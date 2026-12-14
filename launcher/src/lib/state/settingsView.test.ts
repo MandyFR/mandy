@@ -57,7 +57,7 @@ describe('tabModifiedCount', () => {
     const config = testConfig()
     config.launch.console = 'series-s'
     config.launch.skipIntro = false
-    config.launch.lazyPipelines = true
+    config.launch.subrenderWorkers = 4
     const ctx = context({
       config,
       values: { upscaler: 'dlss', frame_rate: '60' },
@@ -95,7 +95,7 @@ describe('tabModifiedCount', () => {
 
   test('the Advanced tab adds the definitions no row shows (not the launch-only ones) and counts a raw options text once', () => {
     const config = testConfig()
-    config.launch.lazyPipelines = true
+    config.launch.subrenderWorkers = 4
     config.launch.advanced = ' LEONIDA_A=1 '
     const ctx: RowContext = {
       ...context({ config, values: { first_person: 'on', texture_quality: 'high', frame_rate: '60', taa: '1' } }),
@@ -106,7 +106,7 @@ describe('tabModifiedCount', () => {
         def('frame_rate'),
       ],
     }
-    // lazyPipelines + raw text + taa (a row) + first_person + texture_quality (not placed)
+    // subrenderWorkers + raw text + taa (a row) + first_person + texture_quality (not placed)
     expect(tabModifiedCount('advanced', ctx)).toBe(5)
   })
 

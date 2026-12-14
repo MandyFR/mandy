@@ -77,7 +77,42 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// Its draws dropped in play while it was being made ([`note_skipped`]): the frame of the first (`u64::MAX`:
+    /// none) and of the last (0: none), when the first was (host ms), and whether a draw has had it since it was made
+    /// ([`SKIP_NONE`], [`SKIP_WAITING`], [`SKIP_SHOWN`]).
+    skips: Skips,
+    /// Title threads waiting for it in [`until_made`] now: a worker that takes it is raised only then
+    /// ([`boost_on_pop`]); a draw that went without it waits for nothing.
+    waiters: AtomicU32,
+    /// Queued at the title's creation in play and asked for by nothing yet ([`start_with`]): not counted for
+    /// the watchdog's feeding ([`BACKLOG`]) nor kept by `LEONIDA_KEEP_GRAPHICS_PIPELINES` once made.
+    backlog: AtomicBool,
 }
+
+/// [`Pending::skips`].
+struct Skips {
+    first: AtomicU64,
+    last: AtomicU64,
+    at_ms: AtomicU64,
+    state: AtomicU8,
+}
+
+impl Skips {
+    const fn new() -> Self {
+        Self {
+            first: AtomicU64::new(u64::MAX),
+            // (Raised by each drop, `fetch_max`: from 0.)
+            last: AtomicU64::new(0),
+            at_ms: AtomicU64::new(0),
+            state: AtomicU8::new(SKIP_NONE),
+        }
+    }
+}
+
+/// [`Skips::state`]: no draw of it was dropped; one was and none has had it since it was made; one has.
+const SKIP_NONE: u8 = 0;
+const SKIP_WAITING: u8 = 1;
+const SKIP_SHOWN: u8 = 2;
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
 // elements point into its own names) is only read after creation.
@@ -112,6 +147,9 @@ impl Pending {
             dropped_once: AtomicBool::new(false),
             listed: AtomicBool::new(false),
             base: None,
+            skips: Skips::new(),
+            waiters: AtomicU32::new(0),
+            backlog: AtomicBool::new(false),
         }
     }
 
@@ -134,6 +172,9 @@ impl Pending {
             dropped_once: AtomicBool::new(false),
             listed: AtomicBool::new(false),
             base: Some(base.clone()),
+            skips: Skips::new(),
+            waiters: AtomicU32::new(0),
+            backlog: AtomicBool::new(false),
         }
     }
 
@@ -214,7 +255,10 @@ impl Pending {
         // commit guard as the drawn ones and the quad mask variants.
         let world = !compute
             && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
-        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
+        // `LEONIDA_KEEP_GRAPHICS_PIPELINES` keeps what the title's draws and loading ask for, not the in-play
+        // backlog's creations nothing asked for yet ([`Pending::backlog`]): those are made for their blob.
+        let keep_all = keep_graphics_pipelines() && !self.backlog.load(Ordering::Relaxed);
+        let keep_resident = compute || keep_quad || keep_all || keep_drawn || world;
         let warming = self.needs_blob_only(keep_resident);
         let warmed = warm_or_make(
             // Leonida (Mandy's `make_with`): one made only for its blob is passed over when its blob is kept
@@ -333,6 +377,27 @@ impl Pending {
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
     }
 
+    /// Its graphics state: its own, or its base's for a quad mask variant (which has none of its own).
+    fn graphics_state(&self) -> Option<&GraphicsState> {
+        self.learned_as().0
+    }
+
+    /// Whether a draw with it may go without it while the workers make it, in play ([`waits_in_full`]): a
+    /// graphics pipeline whose loss does not last ([`Pending::lasting`]) that draws depth-tested geometry into
+    /// colour targets ([`GraphicsState::is_depth_tested_geometry`]). Its draw is dropped for the frames until it
+    /// is made, and the title draws it again in the next one. Not a quad mask variant when
+    /// `LEONIDA_QUAD_VARIANT_WAIT=1` asks its draws to wait for it ([`quad_variant_waits`]).
+    ///
+    /// Adapted from skuza-oss/vodka v0.2.1 (`6ac2444`, GPL-3.0-or-later): `Pending::is_async_geometry`.
+    fn is_async_geometry(&self) -> bool {
+        async_geometry_of(
+            self.lasting(),
+            self.graphics_state().is_some_and(GraphicsState::is_depth_tested_geometry),
+            self.base.is_some(),
+            quad_variant_waits(),
+        )
+    }
+
     /// Its shaders with the title's names for them, from their containers
     /// (diagnostics).
     #[cfg(feature = "diagnostics")]
@@ -343,6 +408,48 @@ impl Pending {
             .map(|s| format!("{} {} {}", s.stage, s.hash, entry_name(&s.container).unwrap_or("?")))
             .collect();
         named.join(", ")
+    }
+}
+
+/// Whether `p` draws depth-tested geometry into colour targets it writes (its own state, or its base's for a
+/// quad mask variant): what counts for the render size (`crate::draw`).
+pub(crate) fn draws_geometry(p: &Pending) -> bool {
+    p.graphics_state().is_some_and(GraphicsState::is_depth_tested_geometry)
+}
+
+/// [`Pending::is_async_geometry`] of a pipeline whose loss lasts or not (`lasting`), that draws depth-tested
+/// geometry or not (`geometry`), a quad mask variant or not (`quad`), with `LEONIDA_QUAD_VARIANT_WAIT=1` or
+/// not (`quad_waits`).
+fn async_geometry_of(lasting: bool, geometry: bool, quad: bool, quad_waits: bool) -> bool {
+    !lasting && geometry && !(quad && quad_waits)
+}
+
+/// Here and not in `host.rs`: `host.rs` is one of the sources whose hash names the pipelines' blobs
+/// (`super::precompile::naming`), and a change there would make the first start go over its list again.
+impl GraphicsState {
+    /// Whether it draws depth-tested geometry into colour targets: the depth test on, a depth format, and at
+    /// least one render target it writes (a write mask not 0). A pass with no colour target written (a shadow
+    /// map, the shadow cache's cascades, a depth prepass, with no target or with its targets masked) is not:
+    /// dropped, a cached shadow would be kept without its casters. Neither are the full-screen passes, the
+    /// post-processing and the interface, which draw without a depth test.
+    ///
+    /// Adapted from skuza-oss/vodka v0.2.1 (`6ac2444`, GPL-3.0-or-later): `GraphicsState::is_depth_tested_geometry`; the
+    /// write mask is ours.
+    pub(super) fn is_depth_tested_geometry(&self) -> bool {
+        self.depth.DepthEnable.as_bool()
+            && self.depth_format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN
+            && self.writes_a_colour_target()
+    }
+
+    /// Whether one of its render targets is written: of the first `NumRenderTargets`, one with a write mask
+    /// not 0 (the first one's for all of them without independent blending, as D3D12 reads it).
+    fn writes_a_colour_target(&self) -> bool {
+        let n = (self.targets.NumRenderTargets as usize).min(self.blend.RenderTarget.len());
+        if self.blend.IndependentBlendEnable.as_bool() {
+            self.blend.RenderTarget[..n].iter().any(|t| t.RenderTargetWriteMask != 0)
+        } else {
+            n > 0 && self.blend.RenderTarget[0].RenderTargetWriteMask != 0
+        }
     }
 }
 
@@ -953,9 +1060,19 @@ pub(crate) fn waiting() -> u64 {
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
-/// queues it on first use.
+/// queues it on first use. Never drops a draw of depth-tested geometry for want of it ([`ready_for`]).
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    ready_for(p, || false)
+}
+
+/// [`ready`] for a draw that may go without its pipeline while it is made (`may_skip`, asked only then: its
+/// depth target is at the render size, `crate::draw`): in play, one of depth-tested geometry not made yet is
+/// not waited for ([`waits_in_full`]).
+pub(crate) fn ready_for(p: &Arc<Pending>, may_skip: impl FnOnce() -> bool) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
+    if p.skips.state.load(Ordering::Acquire) == SKIP_WAITING && p.made.get().is_some() {
+        note_shown(p, frame);
+    }
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
@@ -990,7 +1107,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
             BudgetedWait::DefaultPath => {
                 if waits_for_all() {
-                    wait_for(p, frame);
+                    if !skips_draw(p.is_async_geometry(), in_play(), wait_pipelines(), may_skip) {
+                        wait_for(p, frame);
+                    } else {
+                        // Among the asked for (`start` above), which any worker takes, in play too
+                        // (`works_now`): no wait, the draw is dropped (`crate::draw` counts it) and asks again
+                        // in the next frame, until a worker has made it.
+                        note_skipped(p, frame);
+                    }
                 } else {
                     wait(p, frame);
                     if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
@@ -1001,6 +1125,459 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// Whether a draw or dispatch whose pipeline is not made yet waits for it in full ([`wait_for`], where the
+/// title's watchdog is fed). Not a draw at the render size ([`ready_for`]) with a pipeline of depth-tested
+/// geometry (`async_geometry`, [`Pending::is_async_geometry`]) in play (`in_play`, [`in_play`]): made on the
+/// waiting thread, each held the whole frame (300 to 1,500 ms, up to 25 s for one frame, at a new area's first
+/// sight), and its draw dropped for a frame or two shows as an object that comes in late. The shadow passes,
+/// the full-screen ones, compute, what lasts and what draws into a target of another size (a reflection
+/// probe, an impostor's tile, a portrait) still wait. `LEONIDA_WAIT_PIPELINES=1` (`wait_all`) waits for every
+/// one, as before. The first start and the loadings (no tick of the game in play) are not in play: unchanged.
+fn waits_in_full(async_geometry: bool, in_play: bool, wait_all: bool) -> bool {
+    !(async_geometry && in_play) || wait_all
+}
+
+/// Whether a draw goes without its pipeline not made yet ([`ready_for`]): not [`waits_in_full`], and the
+/// draw is at the render size (`may_skip`, which looks at its targets: asked last, only then).
+fn skips_draw(async_geometry: bool, in_play: bool, wait_all: bool, may_skip: impl FnOnce() -> bool) -> bool {
+    !waits_in_full(async_geometry, in_play, wait_all) && may_skip()
+}
+
+/// The depth targets' sizes the draws of geometry were recorded with, sampled (`crate::draw`,
+/// [`note_draw_extent`]): each size (`width << 32 | height`) and its draws since the window began, and the
+/// size the window before had most.
+struct ExtentVotes {
+    began: Option<Instant>,
+    votes: Vec<(u64, u32)>,
+    before: u64,
+}
+
+impl ExtentVotes {
+    const fn new() -> Self {
+        Self { began: None, votes: Vec::new(), before: 0 }
+    }
+
+    /// Counts a draw at size `extent` at `now`. At the end of a window, the size with most draws if the window
+    /// before had it most too (two windows agree: a window of the shadow cascades' atlas, or of the menu
+    /// before play, does not move the render size); `None` otherwise.
+    fn vote(&mut self, extent: u64, now: Instant) -> Option<u64> {
+        let began = *self.began.get_or_insert(now);
+        if let Some(at) = self.votes.iter().position(|(e, _)| *e == extent) {
+            self.votes[at].1 = self.votes[at].1.saturating_add(1);
+        } else if self.votes.len() < EXTENT_SIZES {
+            self.votes.push((extent, 1));
+        }
+        if now.duration_since(began) < EXTENT_WINDOW {
+            return None;
+        }
+        let most = most_voted(&self.votes);
+        let agreed = most != 0 && most == self.before;
+        self.before = most;
+        self.votes.clear();
+        self.began = Some(now);
+        agreed.then_some(most)
+    }
+
+    /// Forgets the window's counts: play begins ([`entered_play`]). The size the last windows agreed on stays
+    /// ([`RENDER_EXTENT`]), and so does the last winner: a loading does not change the render size.
+    fn reset_window(&mut self) {
+        self.began = None;
+        self.votes.clear();
+    }
+}
+
+static EXTENT_VOTES: Mutex<ExtentVotes> = Mutex::new(ExtentVotes::new());
+
+/// The render size: the depth target size most draws of geometry in play use, two windows in agreement
+/// ([`ExtentVotes::vote`]), and a plausible one for the output ([`plausible_render_size`]); 0 before. Kept
+/// from one stretch of play to the next. Written under [`EXTENT_VOTES`]' lock. The world's passes draw at it; a
+/// reflection probe, an impostor's tile or a portrait at a size of its own.
+static RENDER_EXTENT: AtomicU64 = AtomicU64::new(0);
+
+/// How long a window of [`ExtentVotes`] lasts, and the most sizes it counts.
+const EXTENT_WINDOW: Duration = Duration::from_secs(2);
+const EXTENT_SIZES: usize = 16;
+
+/// A draw of depth-tested geometry into colour targets, its viewport over its whole depth target, was
+/// recorded with a depth target of size `extent` (`width << 32 | height`; 0: none), one in every few
+/// (`crate::draw`): counted for the render size ([`RENDER_EXTENT`]) in play only (not the menu's, nor a
+/// loading's). Its first 16 changes are said.
+pub(crate) fn note_draw_extent(extent: u64) {
+    if extent == 0 || !in_play() {
+        return;
+    }
+    let mut votes = EXTENT_VOTES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(most) = votes.vote(extent, Instant::now()) else { return };
+    if !plausible_render_size(most, crate::host::output_size()) {
+        return;
+    }
+    if RENDER_EXTENT.swap(most, Ordering::Relaxed) != most {
+        drop(votes);
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::info!(
+                width = most >> 32,
+                height = most & 0xffff_ffff,
+                "pipelines: the render size (the depth target most draws of geometry in play use, two windows of \
+                 2 s in agreement): geometry drawn at it may go without its pipeline while it is made in play"
+            );
+        }
+    }
+}
+
+/// Whether `extent` (`width << 32 | height`) may be the render size for an output of size `output` (0: not
+/// known, any): its sides' ratio within 5 % of the output's, and each side a third of the output's at least
+/// (a little under, for the title's grid). A run of square captures (a probe's faces, a portrait) winning two
+/// windows is not taken for it.
+fn plausible_render_size(extent: u64, output: u64) -> bool {
+    let side = |v: u64| ((v >> 32) as f64, (v & 0xffff_ffff) as f64);
+    let ((w, h), (ow, oh)) = (side(extent), side(output));
+    if output == 0 || ow == 0.0 || oh == 0.0 {
+        return true;
+    }
+    if w == 0.0 || h == 0.0 {
+        return false;
+    }
+    ((w / h) / (ow / oh) - 1.0).abs() <= 0.05 && w >= ow / 3.0 * 0.97 && h >= oh / 3.0 * 0.97
+}
+
+/// Whether a draw counts for the render size ([`note_draw_extent`]): its pipeline draws depth-tested geometry
+/// into colour targets (`geometry`: not a depth-only pass, a shadow map or the cascades' atlas) and its
+/// viewport covers its depth target (`full_view`: not a tile of an atlas).
+pub(crate) fn votes_for_render_size(geometry: bool, full_view: bool) -> bool {
+    geometry && full_view
+}
+
+/// Whether a viewport at `x`, `y` of `width` x `height` covers a target of size `extent` (`width << 32 |
+/// height`): from its corner, nine tenths of each side at least (a render size on the title's grid is a few
+/// lines past its viewport: 1088 lines for 1080).
+pub(crate) fn covers_target(x: f32, y: f32, width: f32, height: f32, extent: u64) -> bool {
+    let (w, h) = ((extent >> 32) as f32, (extent & 0xffff_ffff) as f32);
+    extent != 0 && x <= 0.0 && y <= 0.0 && width >= w * 0.9 && height >= h * 0.9
+}
+
+/// The size with the most draws of `votes` (the first of those with as many); 0 for none.
+fn most_voted(votes: &[(u64, u32)]) -> u64 {
+    votes.iter().fold((0u64, 0u32), |best, &(e, n)| if n > best.1 { (e, n) } else { best }).0
+}
+
+/// Whether a draw with a depth target of size `extent` draws at the render size ([`RENDER_EXTENT`]): never
+/// while it is not known.
+pub(crate) fn at_render_extent(extent: u64) -> bool {
+    extent_matches(extent, RENDER_EXTENT.load(Ordering::Relaxed))
+}
+
+/// [`at_render_extent`] against the render size `render`.
+fn extent_matches(extent: u64, render: u64) -> bool {
+    render != 0 && extent == render
+}
+
+/// When the title's last tick in play began (host ms, [`ingame_tick`]); 0 before the first.
+static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Title threads in a full wait ([`wait_for`]) counted for play ([`InPlayWait`]), and when the last of them
+/// ended (host ms): play lasts while one waits, however long, and [`IN_PLAY_WITHIN_MS`] after the last ended,
+/// so that waits one after the other on a held frame keep it ([`in_play`]).
+static IN_PLAY_WAITS: AtomicU64 = AtomicU64::new(0);
+static IN_PLAY_WAIT_ENDED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// How long after its last tick in play, or the end of a full wait counted for play, the title still counts
+/// as in play: a loading screen, which does not tick, ends it. A loading that begins right after a tick is
+/// taken for play for as long: no detour tells its start (the title's table has none for it).
+const IN_PLAY_WITHIN_MS: u64 = 1_500;
+
+/// The longest after its last tick that the ends of waits keep the title in play ([`in_play_since`]): waits
+/// one after the other in a loading cannot keep it so for longer.
+const IN_PLAY_WAITS_AT_MOST_MS: u64 = 30_000;
+
+/// The title's update thread begins a tick of the game in play (`frame_game_state_ingame_tick_q`, whose
+/// detour calls this): the loading screens (the world's load, a respawn, a fast travel, a save's load) do not
+/// come through it. After a stretch without ticks or waits in play, play begins again ([`entered_play`]).
+pub(crate) fn ingame_tick() {
+    let now = crate::host::now_ms().max(1);
+    let ended = IN_PLAY_WAIT_ENDED_MS.load(Ordering::Relaxed);
+    let last = LAST_TICK_MS.swap(now, Ordering::Relaxed);
+    if IN_PLAY_WAITS.load(Ordering::Relaxed) == 0 && !in_play_at(in_play_since(last, ended), now) {
+        entered_play(last, now);
+    }
+}
+
+/// Play begins at `now` (host ms), the last tick before at `last` (0: none): the render size's window counts
+/// anew (the size agreed on stays, [`ExtentVotes::reset_window`]), and the first 64 are said.
+fn entered_play(last: u64, now: u64) {
+    EXTENT_VOTES.lock().unwrap_or_else(|e| e.into_inner()).reset_window();
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 64 {
+        tracing::info!(
+            frame = crate::frame::current(),
+            without_ticks_ms = if last == 0 { None } else { Some(now.saturating_sub(last)) },
+            being_made = waiting(),
+            "pipelines: in play (the game ticks): geometry draws at the render size go without a pipeline being \
+             made, at most the in-game workers make the pipelines not asked for, below normal priority; until it \
+             stops ticking (a loading): every draw waits, every worker, normal priority"
+        );
+    }
+}
+
+/// Whether the title is in play: it ticked in play within the last [`IN_PLAY_WITHIN_MS`], or a full wait
+/// counted for play is under way or ended within as long ([`IN_PLAY_WAITS`], bounded by
+/// [`IN_PLAY_WAITS_AT_MOST_MS`]). Not during the menu and the loadings, nor in the first start's processes,
+/// nor at all without the tick's hook for this build: nothing changes from the earlier behaviour then. Logs
+/// nothing (asked under the queue's lock).
+fn in_play() -> bool {
+    in_play_from(
+        LAST_TICK_MS.load(Ordering::Relaxed),
+        IN_PLAY_WAIT_ENDED_MS.load(Ordering::Relaxed),
+        IN_PLAY_WAITS.load(Ordering::Relaxed),
+        crate::host::now_ms(),
+    )
+}
+
+/// [`in_play`] with the last tick at `last`, the last counted wait ended at `ended`, `waits` counted waits
+/// under way, at `now` (host ms).
+fn in_play_from(last: u64, ended: u64, waits: u64, now: u64) -> bool {
+    waits != 0 || in_play_at(in_play_since(last, ended), now)
+}
+
+/// From when play is counted: the last tick (`last`), or the end of the last counted wait (`ended`) if it
+/// is later and within [`IN_PLAY_WAITS_AT_MOST_MS`] of that tick.
+fn in_play_since(last: u64, ended: u64) -> u64 {
+    if ended > last && ended.saturating_sub(last) <= IN_PLAY_WAITS_AT_MOST_MS { ended } else { last }
+}
+
+/// Whether `now` is within [`IN_PLAY_WITHIN_MS`] of `last` (0: never).
+fn in_play_at(last: u64, now: u64) -> bool {
+    last != 0 && now.saturating_sub(last) < IN_PLAY_WITHIN_MS
+}
+
+/// Whether a full wait beginning at `now` counts for play ([`InPlayWait`]): within the tick's window or the
+/// grace after the last counted wait ([`in_play_since`]), not because other counted waits are under way (a
+/// loading's waits overlapping would keep it in play).
+fn wait_counts_for_play(last: u64, ended: u64, now: u64) -> bool {
+    in_play_at(in_play_since(last, ended), now)
+}
+
+/// A full wait ([`wait_for`]) for as long as it lasts: counted in [`IN_PLAY_WAITS`] if it began in play
+/// ([`wait_counts_for_play`]).
+struct InPlayWait(bool);
+
+impl InPlayWait {
+    fn begin() -> Self {
+        let counted = wait_counts_for_play(
+            LAST_TICK_MS.load(Ordering::Relaxed),
+            IN_PLAY_WAIT_ENDED_MS.load(Ordering::Relaxed),
+            crate::host::now_ms(),
+        );
+        if counted {
+            IN_PLAY_WAITS.fetch_add(1, Ordering::Relaxed);
+        }
+        Self(counted)
+    }
+}
+
+impl Drop for InPlayWait {
+    fn drop(&mut self) {
+        if self.0 {
+            // The end first: a wait right after it on the same frame finds the grace ([`in_play_since`]).
+            IN_PLAY_WAIT_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
+            IN_PLAY_WAITS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// `LEONIDA_WAIT_PIPELINES=1`: draws wait for their depth-tested geometry pipeline in play, as before
+/// ([`waits_in_full`]).
+fn wait_pipelines() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_wait_pipelines(std::env::var("LEONIDA_WAIT_PIPELINES").ok().as_deref());
+        if on {
+            tracing::info!("pipelines: in play, draws wait for their geometry pipeline being made (LEONIDA_WAIT_PIPELINES)");
+        }
+        on
+    })
+}
+
+/// The value of `LEONIDA_WAIT_PIPELINES`: on only for `1`.
+fn parse_wait_pipelines(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Asks for a geometry pipeline not made that were not waited for in play ([`waits_in_full`]): each one's draw
+/// was dropped.
+static ASYNC_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+/// The pipelines a draw went without in play, until a draw has had them once made or they are judged
+/// ([`report_skips`]).
+static SKIPPED: Mutex<Vec<(std::sync::Weak<Pending>, Option<Instant>)>> = Mutex::new(Vec::new());
+
+/// What the skips came to in the window since the last line ([`report_skips`]): asks dropped, pipelines first
+/// dropped, and for each pipeline a draw has had again once made, how long its draws were missing (frames, ms).
+struct SkipWindow {
+    asks: u64,
+    first: u64,
+    shown: Vec<(u64, u64)>,
+}
+
+static WINDOW: Mutex<SkipWindow> = Mutex::new(SkipWindow { asks: 0, first: 0, shown: Vec::new() });
+
+/// Pipelines made whose draws were dropped in a single frame and that no draw asked for again in the
+/// [`SKIP_WINDOW`] after they were made; and those dropped over more frames and not asked for again either.
+/// An indicator, not a proof either way: it counts objects seen for one frame only, at no loss, and misses a
+/// draw made once whose pipeline other draws use every frame, and a pipeline the title destroyed meanwhile.
+static ONE_FRAME_UNSHOWN: AtomicU64 = AtomicU64::new(0);
+static UNSHOWN: AtomicU64 = AtomicU64::new(0);
+
+/// How often the skips' line is said while they happen, and how long a pipeline made may go unasked before it
+/// is judged ([`report_skips`]).
+const SKIP_WINDOW: Duration = Duration::from_secs(5);
+
+/// A draw's ask for its geometry pipeline not waited for in frame `frame` ([`ASYNC_SKIPS`]); the first is said.
+fn note_skipped(p: &Arc<Pending>, frame: u64) {
+    if ASYNC_SKIPS.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::info!(
+            being_made = waiting(),
+            "pipelines: in play, a draw of depth-tested geometry at the render size whose pipeline is not made yet \
+             is dropped until a worker has made it, not waited for (LEONIDA_WAIT_PIPELINES=1 waits)"
+        );
+    }
+    let first = p.skips.first.load(Ordering::Relaxed) == u64::MAX
+        && p.skips.first.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    if first {
+        p.skips.at_ms.store(crate::host::now_ms(), Ordering::Relaxed);
+        p.skips.state.store(SKIP_WAITING, Ordering::Release);
+        SKIPPED.lock().unwrap_or_else(|e| e.into_inner()).push((Arc::downgrade(p), None));
+    }
+    p.skips.last.fetch_max(frame, Ordering::Relaxed);
+    let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    window.asks += 1;
+    window.first += u64::from(first);
+}
+
+/// A draw has `p` again in frame `frame`, made after draws went without it ([`note_skipped`]): how long they
+/// did, once.
+fn note_shown(p: &Pending, frame: u64) {
+    // (Acquire: `first` and `at_ms` were stored before the state, Release, `note_skipped`.)
+    if p.skips.state.compare_exchange(SKIP_WAITING, SKIP_SHOWN, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let frames = frame.saturating_sub(p.skips.first.load(Ordering::Relaxed));
+    let ms = crate::host::now_ms().saturating_sub(p.skips.at_ms.load(Ordering::Relaxed));
+    WINDOW.lock().unwrap_or_else(|e| e.into_inner()).shown.push((frames, ms));
+}
+
+/// What a pipeline a draw went without is now ([`judge_skipped`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Skipped {
+    /// Not made yet, or made less than [`SKIP_WINDOW`] ago: looked at again.
+    Pending,
+    /// A draw has had it once made: done.
+    Shown,
+    /// Made [`SKIP_WINDOW`] ago or more and asked for by no draw since: dropped in one frame only, or in more.
+    OneFrameUnshown,
+    Unshown,
+}
+
+/// [`Skipped`] of a pipeline in state `state` ([`Skips::state`]), made or not (`made`), first and last dropped
+/// in frames `first` and `last`, first seen made `seen_made_for` ago.
+fn judge_skipped(state: u8, made: bool, first: u64, last: u64, seen_made_for: Option<Duration>) -> Skipped {
+    if state == SKIP_SHOWN {
+        return Skipped::Shown;
+    }
+    match seen_made_for {
+        Some(d) if made && d >= SKIP_WINDOW => {
+            if first == last { Skipped::OneFrameUnshown } else { Skipped::Unshown }
+        }
+        _ => Skipped::Pending,
+    }
+}
+
+/// The median and the largest of `values` (0, 0 for none).
+fn median_max(values: &mut [u64]) -> (u64, u64) {
+    if values.is_empty() {
+        return (0, 0);
+    }
+    values.sort_unstable();
+    (values[values.len() / 2], values[values.len() - 1])
+}
+
+/// Every [`SKIP_WINDOW`] (called twice a second by the watchdog's feeder): judges the pipelines draws went
+/// without ([`judge_skipped`]) and, when any draw was dropped, shown again or judged since the last one, says
+/// the line: how long objects were missing (frames and ms, median and largest), and the candidates for a
+/// draw lost for good. Said in release builds.
+fn report_skips() {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if last.is_some_and(|at| now.duration_since(at) < SKIP_WINDOW) {
+            return;
+        }
+        *last = Some(now);
+    }
+    let (mut not_made, mut judged_one, mut judged_more) = (0u64, 0u64, 0u64);
+    SKIPPED.lock().unwrap_or_else(|e| e.into_inner()).retain_mut(|(weak, seen_made)| {
+        let Some(p) = weak.upgrade() else { return false };
+        let made = p.made.get().is_some();
+        if made && seen_made.is_none() {
+            *seen_made = Some(Instant::now());
+        }
+        let judged = judge_skipped(
+            p.skips.state.load(Ordering::Acquire),
+            made,
+            p.skips.first.load(Ordering::Relaxed),
+            p.skips.last.load(Ordering::Relaxed),
+            seen_made.map(|at| at.elapsed()),
+        );
+        match judged {
+            Skipped::Pending => {
+                not_made += u64::from(!made);
+                true
+            }
+            Skipped::Shown => false,
+            Skipped::OneFrameUnshown => {
+                judged_one += 1;
+                false
+            }
+            Skipped::Unshown => {
+                judged_more += 1;
+                false
+            }
+        }
+    });
+    let one_total = ONE_FRAME_UNSHOWN.fetch_add(judged_one, Ordering::Relaxed) + judged_one;
+    let more_total = UNSHOWN.fetch_add(judged_more, Ordering::Relaxed) + judged_more;
+    let (asks, first, mut shown) = {
+        let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = (window.asks, window.first, std::mem::take(&mut window.shown));
+        (window.asks, window.first) = (0, 0);
+        taken
+    };
+    if asks == 0 && shown.is_empty() && judged_one == 0 && judged_more == 0 {
+        return;
+    }
+    let mut frames: Vec<u64> = shown.iter().map(|s| s.0).collect();
+    let (frames_median, frames_max) = median_max(&mut frames);
+    let mut ms: Vec<u64> = shown.drain(..).map(|s| s.1).collect();
+    let (ms_median, ms_max) = median_max(&mut ms);
+    tracing::info!(
+        // Asks: each a draw dropped; a draw that asks twice (an indexed rectangle draw) counts twice.
+        asks_dropped = asks,
+        pipelines_first_dropped = first,
+        pipelines_shown = ms.len(),
+        missing_frames_median = frames_median,
+        missing_frames_max = frames_max,
+        missing_ms_median = ms_median,
+        missing_ms_max = ms_max,
+        still_being_made = not_made,
+        one_frame_unshown_total = one_total,
+        more_frames_unshown_total = more_total,
+        "pipelines in play: geometry drawn late (each 5 s while it happens; one_frame_unshown is an indicator, \
+         not a test: made, dropped in one frame and not drawn in the 5 s since, a draw made once maybe, or an \
+         object seen for one frame only)"
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1180,6 +1757,8 @@ fn blocked_ms() -> f64 {
 /// can take many seconds, and those waits can end.)
 fn wait_for(p: &Arc<Pending>, frame: u64) {
     let _zone = leonida_tracy::zone!("pipeline: wait until made");
+    // Begun in play, the title stays in play until it ends: its frame is held, no tick comes meanwhile.
+    let _in_play = InPlayWait::begin();
     feeder();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
         let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1367,8 +1946,9 @@ fn feeder() {
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 let at = HEARTBEAT.load(Ordering::Relaxed);
+                // (Not for the in-play backlog alone, [`BACKLOG`].)
                 if at != 0
-                    && (WAITING.load(Ordering::Relaxed) != 0
+                    && (WAITING.load(Ordering::Relaxed).saturating_sub(BACKLOG.load(Ordering::Relaxed)) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || feeds_always())
                 {
@@ -1389,6 +1969,7 @@ fn feeder() {
                 }
                 end_episode();
                 tell_episode();
+                report_skips();
             }
         });
         if let Err(e) = spawned {
@@ -1462,7 +2043,10 @@ fn claim(p: &Pending) -> bool {
 /// title threads made the last ones of world entry, and the "all
 /// made" line after it never came).
 ///
-/// Its creation is counted towards the in-play split ([`in_play_counts`]).
+/// Its creation is counted towards the in-play split ([`in_play_counts`]). Since geometry at the render size
+/// goes without its pipeline in play ([`waits_in_full`]), that split (`created_in_play*`), [`MADE_HERE`] and
+/// [`BLOCKED_US`] count what title threads still make and wait for (shadow passes, compute, full-screen and
+/// off-size draws), no longer a new area's geometry: lower than in earlier runs' logs by that, not comparable.
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     let _ = super::library::take_last_came();
@@ -1471,6 +2055,7 @@ fn make_here(p: &Pending) {
     note_in_play(super::library::take_last_came(), began.elapsed());
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
+    left_backlog(p);
     finished();
 }
 
@@ -1622,6 +2207,15 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 /// worker that takes it raises itself then, the ask being made before
 /// ([`boost_on_pop`]).
 fn until_made(p: &Pending, left: Duration) {
+    /// Counts the calling thread among `p`'s waiters while it waits ([`Pending::waiters`]).
+    struct Waiting<'a>(&'a AtomicU32);
+    impl Drop for Waiting<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    p.waiters.fetch_add(1, Ordering::SeqCst);
+    let _waiting = Waiting(&p.waiters);
     let started = Instant::now();
     let (lock, done) = &DONE;
     loop {
@@ -1657,6 +2251,11 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`LEONIDA_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) {
+    queue_with(p, false);
+}
+
+/// [`queue`], into the in-play backlog (`backlog`, [`BACKLOG`]).
+fn queue_with(p: &Arc<Pending>, backlog: bool) {
     // One made and released already has its blob: its first draw makes it,
     // unless the title created it during its world's load: a blob on disk
     // is not a live pipeline, so that one is made and kept now.
@@ -1664,7 +2263,7 @@ fn queue(p: &Arc<Pending>) {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
-        start(p, QUEUED);
+        start_with(p, QUEUED, backlog);
     }
 }
 
@@ -1713,6 +2312,13 @@ fn on_creation(p: Pending) -> Arc<Pending> {
     if starts_early(&p) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         queue(&p);
+    } else if queues_at_creation(in_play(), queue_in_play(), p.computes()) {
+        // In play, the title creates what it will draw soon (a new area's): made now by the capped workers as
+        // nothing asks for it, so its first draw finds it, or its blob (one with its blob on disk is passed
+        // over, `super::library::unless_kept`; one made is let go with its blob kept, `Pending::make`).
+        // Its first draw puts it among the asked for ([`ready_for`]). The in-play backlog ([`BACKLOG`]).
+        QUEUED_IN_PLAY.fetch_add(1, Ordering::Relaxed);
+        queue_with(&p, true);
     }
     // `LEONIDA_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
@@ -1758,6 +2364,35 @@ fn starts_early(p: &Pending) -> bool {
 fn starts_at_creation(used: bool, world: bool) -> bool {
     used || world
 }
+
+/// Whether the title's creation of a pipeline not started early ([`starts_early`]) queues it: a graphics one
+/// (not `compute`: a compute pipeline is kept once made, [`Pending::make`], and one never dispatched would be
+/// held for nothing) in play (`in_play`, [`in_play`]), unless `LEONIDA_PIPELINE_QUEUE_IN_PLAY=0` (`on`).
+/// While the title loads, and in the first start, nothing changes: made at its first draw or dispatch.
+///
+/// Adapted from skuza-oss/vodka `created` (GPL-3.0-or-later, `6ac2444` and later): its creations are queued as
+/// made; here only graphics ones in play, and the queue's worker passes over one whose blob is on disk.
+fn queues_at_creation(in_play: bool, on: bool, compute: bool) -> bool {
+    in_play && on && !compute
+}
+
+/// `LEONIDA_PIPELINE_QUEUE_IN_PLAY=0`: the title's creations in play are not queued ([`queues_at_creation`]).
+fn queue_in_play() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LEONIDA_PIPELINE_QUEUE_IN_PLAY").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false")
+        );
+        if !on {
+            tracing::info!("pipelines: the title's creations in play wait for their first draw (LEONIDA_PIPELINE_QUEUE_IN_PLAY=0)");
+        }
+        on
+    })
+}
+
+/// The title's creations queued in play ([`queues_at_creation`]).
+static QUEUED_IN_PLAY: AtomicU64 = AtomicU64::new(0);
 
 /// Pipelines made and kept because the title created them during its
 /// world's load ([`Pending::world`]).
@@ -1902,7 +2537,9 @@ pub fn render_phases_built() {
     PHASES_DONE.store(true, Ordering::Relaxed);
     tracing::info!(
         queued_now = WAITING.load(Ordering::Relaxed),
-        "pipelines: the title's render phases are built"
+        in_game_workers = in_game_worker_cap(),
+        geometry_waited = wait_pipelines(),
+        "pipelines: the title's render phases are built (in play from now)"
     );
     if keep_world_load() {
         tracing::info!(
@@ -2188,17 +2825,28 @@ impl Queue {
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.pop_of(worker, true)
+    }
+
+    /// [`Queue::pop`] of the pipelines a draw asks for only: for a worker past the cap in play ([`works_now`]).
+    fn pop_asked(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.pop_of(worker, false)
+    }
+
+    /// [`Queue::pop`], of every lane (`all`) or of the asked for only.
+    fn pop_of(&mut self, worker: usize, all: bool) -> Option<Arc<Pending>> {
         self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
         // A queued entry can have been asked for since, and claimed.
-        let p = requested
-            .or_else(|| {
-                std::iter::from_fn(|| self.compute_queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })
-            .or_else(|| self.pop_graphics())?;
+        let p = match requested {
+            Some(p) => p,
+            None if !all => return None,
+            None => std::iter::from_fn(|| self.compute_queued.pop_front())
+                .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+                .or_else(|| self.pop_graphics())?,
+        };
         for key in p.stage_keys() {
             if self.started.insert(key) {
                 self.compiling.push((worker, key));
@@ -2264,11 +2912,35 @@ impl Drop for Leaving<'_> {
 }
 static AVAILABLE: Condvar = Condvar::new();
 
+/// Pipelines of the in-play backlog ([`Pending::backlog`]): queued at the title's creation in play, not
+/// asked for and not made yet. The title's watchdog is fed while pipelines are queued ([`feeder`]) but not
+/// for these: a backlog of a new area's creations, made over minutes by the capped workers, would keep it fed
+/// for as long and hide a real hang.
+static BACKLOG: AtomicU64 = AtomicU64::new(0);
+
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
+    start_with(p, priority, false);
+}
+
+/// `p` leaves the in-play backlog ([`BACKLOG`]): asked for, or made (or passed over) by a worker or a
+/// title thread.
+fn left_backlog(p: &Pending) {
+    if p.backlog.swap(false, Ordering::Relaxed) {
+        BACKLOG.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// [`start`], for a pipeline of the in-play backlog (`backlog`, [`BACKLOG`]) when it is new to the queue.
+fn start_with(p: &Arc<Pending>, priority: u8, backlog: bool) {
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
-    // to release the pipeline it is making ([`Pending::make`]).
+    // to release the pipeline it is making ([`Pending::make`]). Not one asked for already: pushed as asked for,
+    // its ask was set before ([`ready_for`]) and seen by the worker that takes it, which never releases it; so
+    // each draw's ask of one not made yet costs no lock.
+    if priority == REQUESTED && p.queue_state.load(Ordering::Relaxed) == REQUESTED {
+        return;
+    }
     if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
         return;
     }
@@ -2279,7 +2951,14 @@ fn start(p: &Arc<Pending>, priority: u8) {
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority) {
+    if priority == REQUESTED {
+        // Asked for: no longer the backlog's, counted for the watchdog's feeding.
+        left_backlog(p);
+    }
+    if let Some(new) = push_and_wake(&mut queue, &AVAILABLE, &ASKED_ONLY, p, priority) {
+        if new && backlog && !p.backlog.swap(true, Ordering::Relaxed) {
+            BACKLOG.fetch_add(1, Ordering::Relaxed);
+        }
         if new {
             let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
             PEAK.fetch_max(waiting, Ordering::Relaxed);
@@ -2287,17 +2966,122 @@ fn start(p: &Arc<Pending>, priority: u8) {
                 BATCH_PEAK.fetch_max(waiting, Ordering::Relaxed);
             }
         }
-        AVAILABLE.notify_one();
     }
 }
 
+/// Pushes `p` into `queue` ([`Queue::push`]) and wakes a worker for it: one waiting on `available` (those
+/// that take every pipeline), and for one asked for also one waiting on `asked` (the workers past the cap in
+/// play take those too, [`works_now`]). Under the queue's lock.
+fn push_and_wake(queue: &mut Queue, available: &Condvar, asked: &Condvar, p: &Arc<Pending>, priority: u8) -> Option<bool> {
+    let new = queue.push(p, priority)?;
+    available.notify_one();
+    if priority == REQUESTED {
+        asked.notify_one();
+    }
+    Some(new)
+}
+
+/// Where the workers past the cap in play wait ([`works_now`]): for a pipeline a draw asks for, which any
+/// worker takes ([`start`]), or the end of play ([`ASKED_ONLY_LOOK`]).
+static ASKED_ONLY: Condvar = Condvar::new();
+
+/// How often a worker past the cap looks again whether the title still plays: a loading screen ends play with
+/// no call of ours ([`in_play`]), and the workers past the cap then take every pipeline again.
+const ASKED_ONLY_LOOK: Duration = Duration::from_secs(1);
+
 fn next(worker: usize) -> Arc<Pending> {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    next_in(&QUEUE, &AVAILABLE, &ASKED_ONLY, ASKED_ONLY_LOOK, worker, || {
+        works_now(worker, in_play(), in_game_worker_cap())
+    })
+}
+
+/// The next pipeline for worker `worker` from `queue`. While it may take every pipeline (`works`) it waits on
+/// `available`; past the cap in play it takes only those a draw asks for ([`Queue::pop_asked`]: the cap never
+/// keeps a draw from its pipeline, whatever the workers under it are doing), and waits for one on `asked`, or
+/// `look` at most. A worker that finds itself past the cap after a wake on `available` passes the wake on: the
+/// queued pipeline it was for goes to a worker that may take it (one `notify_one` from [`start`] is otherwise
+/// lost on a sleeper that cannot).
+fn next_in(
+    queue: &Mutex<Queue>,
+    available: &Condvar,
+    asked: &Condvar,
+    look: Duration,
+    worker: usize,
+    works: impl Fn() -> bool,
+) -> Arc<Pending> {
+    let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+    // Whether it waited on `asked` last: a wake there is not one meant for the whole queue, and is not passed on.
+    let mut waited_asked = false;
     loop {
-        if let Some(p) = queue.pop(worker) {
+        if works() {
+            waited_asked = false;
+            if let Some(p) = queue.pop(worker) {
+                return p;
+            }
+            queue = available.wait(queue).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        if let Some(p) = queue.pop_asked(worker) {
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        if !waited_asked {
+            available.notify_one();
+        }
+        waited_asked = true;
+        queue = asked.wait_timeout(queue, look).unwrap_or_else(|e| e.into_inner()).0;
+    }
+}
+
+/// Whether worker `worker` takes every pipeline now, not only those a draw asks for: all of them while the
+/// title loads (the first start's precompile, in its own processes, never comes here), the first `cap` in play
+/// ([`in_game_worker_cap`]).
+///
+/// Adapted from skuza-oss/vodka `a89d025` (GPL-3.0-or-later): `Work::for_worker`; here a worker past the cap still takes
+/// the pipelines asked for, whichever it is.
+fn works_now(worker: usize, in_play: bool, cap: usize) -> bool {
+    !in_play || worker < cap
+}
+
+/// How many workers make the pipelines no draw asks for in play ([`works_now`]), by the PC: a sixth of the
+/// logical processors, 1 to 3 (1 on 4 to 11, 2 on 12 to 17, 3 from 18). In play every worker (16 on 22 logical
+/// processors) competed with the title's own threads, the driver's compile running on each, beside the frame.
+/// While the title loads all of them make every pipeline; those a draw asks for any worker makes, always.
+/// `LEONIDA_IN_GAME_PIPELINE_WORKERS=<n>` sets it (1 to 32; one at or past the workers' count is no cap).
+///
+/// Adapted from skuza-oss/vodka `a89d025` (GPL-3.0-or-later): `in_world_worker_cap`.
+fn in_game_worker_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let raw = std::env::var("LEONIDA_IN_GAME_PIPELINE_WORKERS").ok();
+        let (cap, valid) = in_game_workers_for(logical, raw.as_deref());
+        if !valid {
+            tracing::warn!(
+                value = raw.as_deref().unwrap_or(""),
+                default = cap,
+                "host pipeline workers: LEONIDA_IN_GAME_PIPELINE_WORKERS is not a number from 1 to 32; the default is used"
+            );
+        }
+        tracing::info!(
+            in_game = cap,
+            logical,
+            set = raw.is_some() && valid,
+            "host pipeline workers: in play, at most this many make the pipelines no draw asks for; any makes those \
+             a draw asks for (LEONIDA_IN_GAME_PIPELINE_WORKERS)"
+        );
+        cap
+    })
+}
+
+/// [`in_game_worker_cap`] for `logical` processors and the value of `LEONIDA_IN_GAME_PIPELINE_WORKERS`
+/// (`raw`), and whether that value was taken: a number from 1 to 32 (one past 32 is taken as 32); unset, the
+/// default; anything else (0, a word) the default, and not taken.
+fn in_game_workers_for(logical: usize, raw: Option<&str>) -> (usize, bool) {
+    let default = (logical / 6).clamp(1, 3);
+    match raw.map(|v| v.trim().parse::<usize>()) {
+        None => (default, true),
+        Some(Ok(n)) if n >= 1 => (n.min(32), true),
+        Some(_) => (default, false),
     }
 }
 
@@ -2319,7 +3103,7 @@ fn next(worker: usize) -> Arc<Pending> {
 fn worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
-    let default = default_workers_for(logical, ram_gib);
+    let default = default_workers_for(logical, ram_gib).min(vendor_cap(amd_card()));
     let env_val = std::env::var("LEONIDA_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LEONIDA_PRELOAD_CPU"))
         .ok();
@@ -2332,8 +3116,30 @@ fn worker_count() -> usize {
         None => None,
     };
     let workers = asked.unwrap_or(default);
-    tracing::info!(workers, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    tracing::info!(workers, logical, ram_gib = ?ram_gib, amd = amd_card(), "host pipeline workers: started");
     workers
+}
+
+/// The most driver compiles at once on an AMD card: AMD's compiler (`amdxc64.dll`) has
+/// crashed with more in flight in one process, other ports found (a fault inside the
+/// driver, not a refusal). Asked counts (`LEONIDA_PRELOAD_THREADS`) are kept as asked.
+const AMD_COMPILES: usize = 8;
+
+/// [`AMD_COMPILES`] on an AMD card (`amd`), no cap elsewhere.
+fn vendor_cap(amd: bool) -> usize {
+    if amd { AMD_COMPILES } else { usize::MAX }
+}
+
+/// Whether this process compiles for an AMD card: the host device's adapter once it is
+/// made (an NVIDIA or Intel host is never taken for AMD, whatever else the PC holds), else
+/// the card DXGI puts first for performance (`crate::hwinfo`), as a precompile that starts
+/// its processes before any device asks.
+fn amd_card() -> bool {
+    static AMD: OnceLock<bool> = OnceLock::new();
+    match crate::host::host_if_initialized() {
+        Some(host) => host.is_amd(),
+        None => *AMD.get_or_init(|| crate::hwinfo::detect().vendor == crate::hwinfo::Vendor::Amd),
+    }
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
@@ -2368,7 +3174,7 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 /// its installed memory): the precompile before the title caps its
 /// processes by it (`super::precompile::compile_memory_cap`).
 pub(super) fn compile_memory_cap() -> usize {
-    memory_cap(total_ram_gib())
+    memory_cap(total_ram_gib()).min(vendor_cap(amd_card()))
 }
 
 /// The most workers a PC's memory lets compile at once.
@@ -2406,6 +3212,8 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
+        // Read and said here, not first under the queue's lock where the workers look at it ([`next`]).
+        let _ = in_game_worker_cap();
         for i in 0..worker_count() {
             let mut builder = std::thread::Builder::new().name(format!("leonida-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
@@ -2422,6 +3230,8 @@ fn workers() -> bool {
                         _ => (&spare.0, &spare.1),
                     };
                     let mut raised: Option<bool> = None;
+                    // On the efficiency cores now ([`sync_worker_cores`]).
+                    let mut on_slow_cores: Option<bool> = None;
                     loop {
                         let asked = Instant::now();
                         let p = next(i);
@@ -2434,12 +3244,22 @@ fn workers() -> bool {
                         if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
                             BOOSTS.fetch_add(1, Ordering::Relaxed);
                         }
-                        // Below the title's own threads (loading, recording);
-                        // not over a raise a waiter made meanwhile
-                        // ([`set_own_priority`]).
-                        raised = set_own_priority(lock, mark, raised, false, |normal| {
+                        // In play, below the title's own threads (recording,
+                        // streaming); at normal priority while the title
+                        // loads ([`worker_normal_priority`]); not over a raise
+                        // a waiter made meanwhile ([`set_own_priority`]).
+                        let playing = in_play();
+                        raised = set_own_priority(lock, mark, raised, worker_normal_priority(playing), |normal| {
                             set_own_thread_priority(normal);
                         });
+                        // In play on a hybrid processor's efficiency cores, off the title's: only a pipeline no
+                        // draw asks for (one asked for may be waited for, [`pins_to_slow_cores`]).
+                        sync_worker_cores(pins_to_slow_cores(playing, p.asked.load(Ordering::Relaxed) != u64::MAX), &mut on_slow_cores);
+                        // A waiter raised it (and put it back on every processor) just before it placed itself
+                        // on the efficiency cores: back on every processor, as the raise wanted.
+                        if on_slow_cores == Some(true) && mark.load(Ordering::SeqCst) == BOOST_RAISED {
+                            sync_worker_cores(false, &mut on_slow_cores);
+                        }
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         {
@@ -2452,6 +3272,12 @@ fn workers() -> bool {
                         // Raised by a waiter: only the worker sets itself
                         // back, at its next pipeline ([`after_made`]).
                         raised = after_made(lock, mark, raised);
+                        if raised.is_none() {
+                            // A waiter raised it, and put it back on every processor ([`boost_maker`]).
+                            on_slow_cores = None;
+                        }
+                        // Out of the in-play backlog, made or passed over ([`left_backlog`]).
+                        left_backlog(&p);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
@@ -2468,6 +3294,47 @@ fn workers() -> bool {
         }
         running
     })
+}
+
+/// Whether a worker runs at normal priority for its next pipeline: while the title loads (not `in_play`),
+/// with no frame of play to keep smooth, so what it makes is ready sooner; below normal in play, beside the
+/// frame.
+fn worker_normal_priority(in_play: bool) -> bool {
+    !in_play
+}
+
+/// What places the calling pipeline worker on a hybrid processor's efficiency cores (true) or back on all of
+/// the process's processors (false), and what puts another worker (by a handle of [`WORKER_HANDLES`]) back on
+/// all of them, from the thread placement (`leonida_hle` `placement`, [`on_worker_cores`]); unset on a
+/// processor with one kind of core, with `LEONIDA_PIPELINE_ECORES=0` or without placement.
+static WORKER_CORES: OnceLock<(fn(bool), fn(usize))> = OnceLock::new();
+
+/// Sets what places the pipeline workers in play ([`WORKER_CORES`]).
+pub(crate) fn on_worker_cores(place: fn(bool), unpin: fn(usize)) {
+    let _ = WORKER_CORES.set((place, unpin));
+}
+
+/// Whether a worker goes to the efficiency cores for its next pipeline: in play (`in_play`), and only for one
+/// no draw has asked for (`asked`): a pipeline asked for may hold a frame that waits for it (a shadow pass, a
+/// dispatch, a draw off the render size). A wait that comes later, while it is made there, puts the worker
+/// back on every processor ([`boost_maker`]).
+fn pins_to_slow_cores(in_play: bool, asked: bool) -> bool {
+    in_play && !asked
+}
+
+/// Places the calling worker for its next pipeline: on the efficiency cores in play (`in_play`), on all of the
+/// process's processors while the title loads; nothing when that is where it is (`current`, which it updates)
+/// or nothing places workers ([`WORKER_CORES`]).
+///
+/// Adapted from skuza-oss/vodka `aa9281b` (GPL-3.0-or-later): `sync_worker_priority`'s placement half (the priority
+/// half is [`worker_normal_priority`], under the raises of [`set_own_priority`]).
+fn sync_worker_cores(in_play: bool, current: &mut Option<bool>) {
+    let Some((place, _)) = WORKER_CORES.get() else { return };
+    if *current == Some(in_play) {
+        return;
+    }
+    *current = Some(in_play);
+    place(in_play);
 }
 
 /// Workers a waiting thread can raise ([`boost_maker`]); any past these
@@ -2632,12 +3499,13 @@ fn set_own_priority(
 }
 
 /// Raises a worker that just took `p` ([`Queue::pop`]) itself (`raise`), if
-/// a draw asked for `p` before ([`ready`] marks the ask before it queues it,
-/// under the queue's lock): whether it did ([`raise_marked`]). A thread that
-/// waits for `p` and looks at its maker later ([`boost_maker`]) finds it
-/// marked and leaves it.
+/// a title thread waits for it ([`Pending::waiters`], counted by [`until_made`] before its first look for a
+/// maker): whether it did ([`raise_marked`]). A thread that waits for `p` and looks at its maker later
+/// ([`boost_maker`]) finds it marked and leaves it. A pipeline asked for by a draw that went without it (in
+/// play, [`waits_in_full`]) has nobody waiting: its worker stays below normal, as a burst of a new area's
+/// pipelines would otherwise run at normal priority beside the frame.
 fn boost_on_pop(lock: &Mutex<()>, mark: &AtomicU8, p: &Pending, raise: impl FnOnce() -> bool) -> bool {
-    p.asked.load(Ordering::Relaxed) != u64::MAX && raise_marked(lock, mark, || true, raise)
+    p.waiters.load(Ordering::SeqCst) != 0 && raise_marked(lock, mark, || true, raise)
 }
 
 /// Raises the worker making `p` (`raise`, given its index), through its
@@ -2660,11 +3528,18 @@ fn boost_maker(p: &Pending) {
     let raised = boost_maker_in(p, &PRIORITY_LOCKS, &BOOSTED, |i| {
         let handle = WORKER_HANDLES[i].load(Ordering::Acquire);
         // SAFETY: a handle of ours with the right to set the priority, never closed.
-        handle != 0
+        let raised = handle != 0
             && unsafe {
                 use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
                 SetThreadPriority(handle as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL) != 0
-            }
+            };
+        // Off the efficiency cores too, where it made a pipeline no draw had asked for ([`pins_to_slow_cores`]):
+        // the frame waits for it now. It places itself again at its next pipeline (the worker loop forgets
+        // where it is once raised).
+        if raised && let Some((_, unpin)) = WORKER_CORES.get() {
+            unpin(handle);
+        }
+        raised
     });
     if raised {
         BOOSTS.fetch_add(1, Ordering::Relaxed);
@@ -2728,6 +3603,8 @@ fn say_drained() {
             compiled_driver_ms = format_args!("{:.1}", compiled.total_ms),
             compiled_longest_ms = format_args!("{:.1}", compiled.longest_ms),
             blocked_ms_total = format_args!("{:.3}", blocked_ms()),
+            geometry_asks_not_waited = ASYNC_SKIPS.load(Ordering::Relaxed),
+            queued_at_creation_in_play = QUEUED_IN_PLAY.load(Ordering::Relaxed),
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
@@ -2782,9 +3659,42 @@ pub(super) fn release_line() {
 }
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
-/// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Skipped automatically
-/// on AMD GPUs unless `LEONIDA_AMD_GLASS_PREPASS=1`.
+/// shader compiler on RX 9060 XT / 9070 XT (RDNA 4). Left out on AMD GPUs but
+/// the RX 6000 and 7000 cards where it is known to compile
+/// ([`glass_known_good`]); `LEONIDA_AMD_GLASS_PREPASS` `1` keeps it, `0` leaves
+/// it out, on any AMD card.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
+
+/// Whether the AMD card with this PCI device id compiles [`AMD_GLASS_PREPASS`]:
+/// the RX 6000 (RDNA 2) and RX 7000 (RDNA 3) desktop cards on which players of
+/// other ports ran it, by the ids the public PCI id lists give them. Left out
+/// there, car glass can show black or flicker. An id not listed (RX 9000, an
+/// APU's graphics, a card not seen yet) keeps the workaround.
+fn glass_known_good(device: u32) -> bool {
+    matches!(
+        device,
+        // Navi 21: RX 6950 XT, 6900 XT, 6800 / 6800 XT
+        0x73A5 | 0x73AF | 0x73BF
+        // Navi 22: RX 6700 / 6700 XT / 6750 XT
+        | 0x73DF
+        // Navi 23: RX 6600 / 6600 XT / 6650 XT
+        | 0x73EF | 0x73FF
+        // Navi 24: RX 6400 / 6500 XT
+        | 0x7424 | 0x743F
+        // Navi 31: RX 7900 GRE / XT / XTX
+        | 0x744C
+        // Navi 32: RX 7700 XT / 7800 XT
+        | 0x747E
+        // Navi 33: RX 7600 / 7600 XT and their mobile parts
+        | 0x73F0 | 0x7480 | 0x7483 | 0x7499 | 0x749F
+    )
+}
+
+/// Whether the glass prepass is left out on a card that is AMD's (`amd`) or not,
+/// known to compile it (`good`) or not, `LEONIDA_AMD_GLASS_PREPASS` saying `asked`.
+fn glass_left_out_on(amd: bool, good: bool, asked: Option<bool>) -> bool {
+    amd && !asked.unwrap_or(good)
+}
 
 /// Parses `LEONIDA_LEAVE_OUT` hashes (with an optional `0x` prefix) and invalid entries.
 fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
@@ -2829,13 +3739,21 @@ fn leave_out() -> &'static [String] {
 }
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("LEONIDA_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
+    if !shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS)) {
         return false;
     }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    static LEFT_OUT: OnceLock<bool> = OnceLock::new();
+    *LEFT_OUT.get_or_init(|| {
+        let host = crate::host::host();
+        let amd = host.is_some_and(|h| h.is_amd());
+        let good = host.and_then(|h| h.device_id()).is_some_and(glass_known_good);
+        let asked = leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_AMD_GLASS_PREPASS").ok().as_deref());
+        let left_out = glass_left_out_on(amd, good, asked);
+        if amd {
+            tracing::info!(known_good = good, ?asked, left_out, "AMD card: the breakable-glass prepass");
+        }
+        left_out
+    })
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
@@ -2851,6 +3769,29 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The glass prepass is left out on an AMD card unless it is one known to compile it;
+    /// the switch wins on any AMD card; another card always keeps it.
+    #[test]
+    fn the_glass_prepass_is_kept_on_known_rx_6000_and_7000_cards() {
+        // RX 6800 XT, 6700 XT, 6600, 6500 XT, 7900 XTX, 7800 XT, 7600.
+        for id in [0x73BF, 0x73DF, 0x73FF, 0x743F, 0x744C, 0x747E, 0x7480] {
+            assert!(glass_known_good(id), "{id:#06x}");
+            assert!(!glass_left_out_on(true, glass_known_good(id), None), "{id:#06x}");
+        }
+        // RX 9070 XT, RX 5700 XT, an APU's graphics, an unknown id.
+        for id in [0x7550, 0x731F, 0x164E, 0x0000] {
+            assert!(!glass_known_good(id), "{id:#06x}");
+            assert!(glass_left_out_on(true, glass_known_good(id), None), "{id:#06x}");
+        }
+        for good in [false, true] {
+            assert!(!glass_left_out_on(true, good, Some(true)));
+            assert!(glass_left_out_on(true, good, Some(false)));
+            for asked in [None, Some(false), Some(true)] {
+                assert!(!glass_left_out_on(false, good, asked));
+            }
+        }
+    }
 
     #[test]
     fn a_paused_guard_is_sampled_with_every_retention_setting_off() {
@@ -3173,6 +4114,10 @@ mod tests {
         // Never fewer than 2, and memory never raises the count.
         assert_eq!(default_workers_for(1, Some(7)), 2);
         assert_eq!(default_workers_for(4, Some(127)), 3);
+        // An AMD card compiles 8 at most, whatever the PC; another card is not capped.
+        assert_eq!(default_workers_for(32, Some(127)).min(vendor_cap(true)), 8);
+        assert_eq!(default_workers_for(12, Some(15)).min(vendor_cap(true)), 4);
+        assert_eq!(default_workers_for(32, Some(127)).min(vendor_cap(false)), 24);
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
@@ -3956,8 +4901,9 @@ mod tests {
         let boosted = [const { AtomicU8::new(BOOST_NONE) }; 4];
         let mut queue = Queue::new();
         let [asked, unasked] = [pending("pixel", "asked"), pending("vertex", "unasked")];
-        // As `ready` does: the ask is marked, then the pipeline queued.
+        // As `ready` does: the ask is marked, then the pipeline queued; a thread waits for it (`until_made`).
         asked.asked.store(7, Ordering::Relaxed);
+        asked.waiters.store(1, Ordering::SeqCst);
         assert_eq!(queue.push(&unasked, QUEUED), Some(true));
         assert_eq!(queue.push(&asked, REQUESTED), Some(true));
         // A waiter now finds no maker.
@@ -3987,6 +4933,15 @@ mod tests {
         assert!(Arc::ptr_eq(&second, &unasked));
         assert!(!boost_on_pop(&locks[1], &boosted[1], &second, || panic!("not asked for")));
         assert_eq!(boosted[1].load(Ordering::SeqCst), BOOST_NONE);
+
+        // One asked for by a draw that went without it (in play): nobody waits, the worker stays below normal.
+        let skipped = pending("pixel", "skipped");
+        skipped.asked.store(8, Ordering::Relaxed);
+        assert_eq!(queue.push(&skipped, REQUESTED), Some(true));
+        let third = queue.pop(3).unwrap();
+        assert!(Arc::ptr_eq(&third, &skipped));
+        assert!(!boost_on_pop(&locks[3], &boosted[3], &third, || panic!("nobody waits for it")));
+        assert_eq!(boosted[3].load(Ordering::SeqCst), BOOST_NONE);
     }
 
     /// A pipeline passed over for its blob (`warming` decided while nothing had asked for it,
@@ -4088,6 +5043,470 @@ mod tests {
         // The successor's own guard clears it.
         drop(Making::new(&taken.maker, worker_id(5)));
         assert_eq!(taken.maker.load(Ordering::Acquire), 0);
+    }
+
+    /// A graphics state: the depth test on or off, a depth format or none, and `targets` colour targets, all
+    /// written.
+    fn state(depth_test: bool, depth_format: bool, targets: u32) -> GraphicsState {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN};
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = depth_test.into();
+        g.depth_format = if depth_format { DXGI_FORMAT_D32_FLOAT } else { DXGI_FORMAT_UNKNOWN };
+        g.targets.NumRenderTargets = targets;
+        for f in g.targets.RTFormats.iter_mut().take(targets as usize) {
+            *f = DXGI_FORMAT_R8G8B8A8_UNORM;
+        }
+        g
+    }
+
+    /// A graphics pipeline of a vertex and a pixel shader (`pixel` its hash) with the state `g`.
+    fn graphics(pixel: &str, g: GraphicsState) -> Arc<Pending> {
+        Arc::new(Pending::new(vec![shader("vertex", "v"), shader("pixel", pixel)], Some(Arc::new(g))))
+    }
+
+    /// Depth-tested geometry is drawn into colour targets it writes, with a depth format; a pass with no colour
+    /// target or its targets masked (shadows, a depth prepass), one with no depth test (full screen,
+    /// post-processing, the interface) or no depth format is not.
+    #[test]
+    fn depth_tested_geometry_is_only_a_depth_tested_draw_into_colour_targets() {
+        assert!(state(true, true, 1).is_depth_tested_geometry());
+        assert!(state(true, true, 4).is_depth_tested_geometry(), "a G-buffer");
+        assert!(!state(true, true, 0).is_depth_tested_geometry(), "a shadow map or depth prepass");
+        assert!(!state(false, false, 1).is_depth_tested_geometry(), "a full-screen pass");
+        assert!(!state(false, true, 1).is_depth_tested_geometry(), "the depth test off");
+        assert!(!state(true, false, 1).is_depth_tested_geometry(), "no depth target");
+        assert!(!GraphicsState::default().is_depth_tested_geometry(), "D3D12's defaults: no target at all");
+    }
+
+    /// A target bound with its writes masked does not make a pass geometry: a depth prepass or a shadow cache
+    /// pass with a colour target it never writes waits as before.
+    #[test]
+    fn a_masked_colour_target_is_no_colour_target() {
+        let mut masked = state(true, true, 1);
+        masked.blend.RenderTarget[0].RenderTargetWriteMask = 0;
+        assert!(!masked.is_depth_tested_geometry(), "its one target masked");
+        // Without independent blending the first target's mask is every target's.
+        let mut two = state(true, true, 2);
+        two.blend.RenderTarget[0].RenderTargetWriteMask = 0;
+        assert!(!two.is_depth_tested_geometry());
+        two.blend.IndependentBlendEnable = true.into();
+        assert!(two.is_depth_tested_geometry(), "independent blending: the second target is written");
+        two.blend.RenderTarget[1].RenderTargetWriteMask = 0;
+        assert!(!two.is_depth_tested_geometry(), "both masked");
+        // A mask past the bound targets does not count.
+        let mut past = state(true, true, 1);
+        past.blend.IndependentBlendEnable = true.into();
+        past.blend.RenderTarget[0].RenderTargetWriteMask = 0;
+        assert!(!past.is_depth_tested_geometry());
+    }
+
+    /// Geometry is not waited for in play; a shadow pass, a full-screen one, a compute pipeline, a bake (whose
+    /// loss lasts) are; the quad mask variant of geometry follows its base's state.
+    #[test]
+    fn only_geometry_whose_loss_does_not_last_goes_without_its_pipeline() {
+        let geometry = graphics("p", state(true, true, 1));
+        assert!(geometry.is_async_geometry());
+        assert!(!graphics("p", state(true, true, 0)).is_async_geometry(), "shadow");
+        assert!(!graphics("p", state(false, false, 1)).is_async_geometry(), "full screen");
+        assert!(!pending("compute", "c").is_async_geometry(), "compute");
+        let bake = graphics(crate::draw::BAKE_PIXEL_SHADERS[0], state(true, true, 1));
+        assert!(bake.lasting());
+        assert!(!bake.is_async_geometry(), "a bake: its loss lasts");
+        assert!(Pending::quad_of(&geometry).is_async_geometry(), "a quad mask variant: its base's state");
+        assert!(!Pending::quad_of(&graphics("p", state(true, true, 0))).is_async_geometry());
+    }
+
+    /// `LEONIDA_QUAD_VARIANT_WAIT=1` keeps every quad mask variant waited for, geometry or not; other
+    /// pipelines do not change with it.
+    #[test]
+    fn a_quad_variant_waits_with_quad_variant_wait() {
+        // (lasting, geometry, quad, quad_waits)
+        assert!(async_geometry_of(false, true, true, false), "a geometry variant by default: not waited for");
+        assert!(!async_geometry_of(false, true, true, true), "LEONIDA_QUAD_VARIANT_WAIT=1: waited for");
+        assert!(async_geometry_of(false, true, false, true), "a base pipeline: unchanged by it");
+        assert!(!async_geometry_of(true, true, false, false), "lasting");
+        assert!(!async_geometry_of(false, false, false, false), "not geometry");
+    }
+
+    /// In play, a geometry pipeline not made is not waited for, ask after ask (nothing like `dropped_once`
+    /// turns it back into a wait); while loading and with `LEONIDA_WAIT_PIPELINES=1` it is, and every other
+    /// pipeline is waited for always.
+    #[test]
+    fn geometry_is_not_waited_for_in_play_unless_asked() {
+        for _ask in 0..3 {
+            assert!(!waits_in_full(true, true, false));
+        }
+        assert!(waits_in_full(true, false, false), "loading: unchanged");
+        assert!(waits_in_full(true, true, true), "LEONIDA_WAIT_PIPELINES=1");
+        for in_play in [false, true] {
+            for wait_all in [false, true] {
+                assert!(waits_in_full(false, in_play, wait_all), "shadow, full screen, compute, bake, off size");
+            }
+        }
+        assert!(parse_wait_pipelines(Some("1")));
+        assert!(parse_wait_pipelines(Some(" 1 ")));
+        assert!(!parse_wait_pipelines(Some("0")));
+        assert!(!parse_wait_pipelines(Some("on")));
+        assert!(!parse_wait_pipelines(None));
+        // No budget, not lasting, not a quad variant: the default path, where `waits_in_full` decides.
+        assert_eq!(budgeted_wait(false, false, false, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, true, None, false), BudgetedWait::DefaultPath);
+    }
+
+    /// In play is a tick within the last 1.5 s: a loading screen, which does not tick, ends it; never before
+    /// the first tick.
+    #[test]
+    fn in_play_is_a_tick_within_the_last_one_and_a_half_seconds() {
+        assert!(!in_play_at(0, 10_000), "no tick yet");
+        assert!(in_play_at(10_000, 10_000));
+        assert!(in_play_at(10_000, 11_499), "a held frame");
+        assert!(!in_play_at(10_000, 11_500), "a loading screen");
+        assert!(!in_play_at(10_000, 60_000));
+        assert!(in_play_at(10_000, 9_000), "a clock read before the tick's store");
+    }
+
+    /// N2: a full wait begun in play keeps the title in play however long it holds the frame (no tick comes
+    /// meanwhile); without one, play ends 1.5 s after the last tick.
+    #[test]
+    fn a_full_wait_begun_in_play_keeps_play_until_it_ends() {
+        let tick = 10_000;
+        assert!(!in_play_from(tick, 0, 0, tick + 14_000), "a 14 s compile, no wait counted: play would end");
+        assert!(in_play_from(tick, 0, 1, tick + 14_000), "a wait begun in play under way: still in play");
+        assert!(in_play_from(0, 0, 2, 5), "counted waits alone");
+        assert!(!in_play_from(0, 0, 0, 5), "no tick, no wait: not in play");
+    }
+
+    /// M1: waits one after the other on a held frame keep the title in play: wait A counted (in the tick's
+    /// window) ends 2.5 s after the tick, wait B begins then on the same thread and is counted by A's grace;
+    /// no new entry into play at the next tick. The grace never reaches past 30 s after the last tick.
+    #[test]
+    fn waits_one_after_the_other_keep_play() {
+        let tick = 10_000;
+        // A: begins at tick + 100, in the tick's window.
+        assert!(wait_counts_for_play(tick, 0, tick + 100));
+        // A ends at tick + 2_600 (ended), B begins then: counted by A's grace, though the tick is 2.6 s old.
+        let a_ended = tick + 2_600;
+        assert!(wait_counts_for_play(tick, a_ended, a_ended));
+        assert!(in_play_from(tick, a_ended, 0, a_ended + 100), "between A and B: in play");
+        // B ends at tick + 5_000; the next tick at tick + 5_100 finds play (no `entered_play`).
+        let b_ended = tick + 5_000;
+        assert!(in_play_at(in_play_since(tick, b_ended), tick + 5_100));
+        // Waits that end more than 30 s after the last tick do not extend play any more.
+        assert_eq!(in_play_since(tick, tick + 30_000), tick + 30_000);
+        assert_eq!(in_play_since(tick, tick + 30_001), tick, "past the bound: the last tick");
+        assert!(!wait_counts_for_play(tick, tick + 31_000, tick + 31_000), "a loading's chain of waits ends");
+        // S1: a wait is counted by the tick's window or the grace only, not because other counted waits run.
+        assert!(!wait_counts_for_play(tick, 0, tick + 2_000), "2 s after the tick, no counted wait ended");
+        assert!(in_play_from(tick, 0, 1, tick + 2_000), "while play lasts by a wait under way");
+    }
+
+    /// S2: a render size must look like one for the output: its sides' ratio within 5 % of the output's, and
+    /// each side a third of the output's at least; an unknown output takes any.
+    #[test]
+    fn the_render_size_must_look_like_one_for_the_output() {
+        let size = |w: u64, h: u64| w << 32 | h;
+        let output = size(3840, 2160);
+        assert!(plausible_render_size(size(1920, 1088), output), "DLSS performance, on the grid");
+        assert!(plausible_render_size(size(2560, 1440), output), "DLSS quality");
+        assert!(plausible_render_size(size(1280, 720), output), "ultra performance: a third");
+        assert!(!plausible_render_size(size(1024, 1024), output), "a probe's face: square");
+        assert!(!plausible_render_size(size(512, 288), output), "the right shape, too small");
+        assert!(!plausible_render_size(size(1024, 4096), output), "the shadow cascades' atlas");
+        assert!(plausible_render_size(size(1024, 1024), 0), "the output not known yet");
+        assert!(!plausible_render_size(0, output));
+    }
+
+    /// N1: the render size moves only when two windows agree, so a window of the shadow cascades' atlas or of
+    /// the menu does not move it; a reset (entry into play) forgets every count.
+    #[test]
+    fn the_render_size_needs_two_windows_in_agreement() {
+        let size = |w: u64, h: u64| w << 32 | h;
+        let (menu, render, atlas) = (size(3840, 2160), size(1920, 1088), size(1024, 4096));
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut votes = ExtentVotes::new();
+        // The menu's window, then play: one window each, no agreement yet.
+        assert_eq!(votes.vote(menu, at(0)), None);
+        assert_eq!(votes.vote(menu, at(2)), None, "first window ends: nothing before it");
+        assert_eq!(votes.vote(render, at(2)), None);
+        assert_eq!(votes.vote(render, at(4)), None, "the render size wins once, the menu before");
+        assert_eq!(votes.vote(render, at(6)), Some(render), "two windows agree");
+        // One window of the atlas does not move it.
+        for _ in 0..10 {
+            votes.vote(atlas, at(6));
+        }
+        assert_eq!(votes.vote(atlas, at(8)), None, "one window of the atlas");
+        assert_eq!(votes.vote(render, at(10)), None, "the window after disagrees with the atlas");
+        // A new entry into play forgets the window's counts, not the last winner (a loading does not change the
+        // render size): the first full window of play agrees with it.
+        assert_eq!(votes.vote(render, at(12)), Some(render), "render won the window before too");
+        for _ in 0..10 {
+            votes.vote(atlas, at(12));
+        }
+        votes.reset_window();
+        assert_eq!(votes.vote(render, at(13)), None, "the window's atlas counts are gone");
+        assert_eq!(votes.vote(render, at(15)), Some(render), "agrees with the winner kept");
+        // Only geometry with its viewport over the whole target votes; a depth-only pass or a tile does not.
+        assert!(votes_for_render_size(true, true));
+        assert!(!votes_for_render_size(false, true), "a depth-only pass, a shadow cascade");
+        assert!(!votes_for_render_size(true, false), "a tile of an atlas");
+        // A viewport covers its target from its corner, nine tenths of each side at least (1080 of 1088).
+        assert!(covers_target(0.0, 0.0, 1920.0, 1080.0, render));
+        assert!(!covers_target(0.0, 0.0, 512.0, 512.0, atlas), "a cascade's tile");
+        assert!(!covers_target(960.0, 0.0, 960.0, 1088.0, render), "not from the corner");
+        assert!(!covers_target(0.0, 0.0, 1920.0, 1088.0, 0), "no target");
+    }
+
+    /// A draw goes without its pipeline only when every condition holds, the render size test (`may_skip`)
+    /// last and only then.
+    #[test]
+    fn a_draw_skips_only_at_the_render_size() {
+        assert!(skips_draw(true, true, false, || true));
+        assert!(!skips_draw(true, true, false, || false), "off the render size: waited for");
+        assert!(!skips_draw(true, false, false, || panic!("not asked while loading")));
+        assert!(!skips_draw(false, true, false, || panic!("not asked for a shadow pass")));
+        assert!(!skips_draw(true, true, true, || panic!("not asked with LEONIDA_WAIT_PIPELINES=1")));
+    }
+
+    /// From a draw's ask to its pipeline drawn: in play the draw goes without it, it is asked for, a worker
+    /// past the cap takes it and makes it, and the next ask finds it and notes it shown (how long it was
+    /// missing). (Made here as refused, `None`: a host pipeline needs a device.)
+    #[test]
+    fn a_skipped_draw_is_made_by_a_worker_and_shown_at_the_next_ask() {
+        use std::sync::mpsc;
+        static Q: Mutex<Queue> = Mutex::new(Queue::new());
+        static AVAILABLE_T: Condvar = Condvar::new();
+        static ASKED_T: Condvar = Condvar::new();
+        let p = graphics("end to end", state(true, true, 1));
+        assert!(p.is_async_geometry());
+        // The draw's ask, in play at the render size: not waited for, asked for and dropped.
+        assert!(skips_draw(p.is_async_geometry(), true, false, || true));
+        p.asked.store(200, Ordering::Relaxed);
+        note_skipped(&p, 200);
+        // A worker past the cap (worker 5, cap 1), waiting for one asked for only: woken by the push.
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let taken = next_in(&Q, &AVAILABLE_T, &ASKED_T, Duration::from_secs(60), 5, || works_now(5, true, 1));
+            let _ = taken.made.set(None);
+            let _ = tx.send(());
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        {
+            let mut q = Q.lock().unwrap();
+            assert_eq!(push_and_wake(&mut q, &AVAILABLE_T, &ASKED_T, &p, REQUESTED), Some(true));
+        }
+        rx.recv_timeout(Duration::from_secs(5)).expect("the worker past the cap took it");
+        worker.join().unwrap();
+        // The next ask: made, so shown, once.
+        assert!(p.made.get().is_some());
+        assert_eq!(p.skips.state.load(Ordering::Acquire), SKIP_WAITING);
+        let _ = ready_for(&p, || unreachable!("made: no decision"));
+        assert_eq!(p.skips.state.load(Ordering::Acquire), SKIP_SHOWN);
+    }
+
+    /// A worker past the cap, waiting for one asked for with no look before a minute, is woken by the push
+    /// alone: the wake on `asked` is what reaches it.
+    #[test]
+    fn an_asked_for_push_wakes_a_worker_past_the_cap() {
+        use std::sync::mpsc;
+        static Q: Mutex<Queue> = Mutex::new(Queue::new());
+        static AVAILABLE_T: Condvar = Condvar::new();
+        static ASKED_T: Condvar = Condvar::new();
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let taken = next_in(&Q, &AVAILABLE_T, &ASKED_T, Duration::from_secs(60), 3, || works_now(3, true, 1));
+            let _ = tx.send(taken.shaders[0].hash.clone());
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        {
+            let mut q = Q.lock().unwrap();
+            assert_eq!(push_and_wake(&mut q, &AVAILABLE_T, &ASKED_T, &pending("pixel", "woken"), REQUESTED), Some(true));
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).expect("woken by the push"), "woken");
+        worker.join().unwrap();
+    }
+
+    /// The in-play backlog leaves the watchdog's count when asked for or made, once.
+    #[test]
+    fn the_backlog_is_left_once_when_asked_for_or_made() {
+        let p = pending("pixel", "backlog");
+        let before = BACKLOG.load(Ordering::Relaxed);
+        p.backlog.store(true, Ordering::Relaxed);
+        BACKLOG.fetch_add(1, Ordering::Relaxed);
+        left_backlog(&p);
+        left_backlog(&p);
+        assert!(!p.backlog.load(Ordering::Relaxed));
+        assert!(BACKLOG.load(Ordering::Relaxed) <= before, "left once");
+    }
+
+    /// The render size is the depth size most draws use; a draw at another size (a probe, a tile) is not at it,
+    /// and none is while it is not known.
+    #[test]
+    fn the_render_size_is_the_most_drawn_depth_size() {
+        let size = |w: u64, h: u64| w << 32 | h;
+        let (render, probe, shadow) = (size(2560, 1440), size(256, 256), size(4096, 4096));
+        assert_eq!(most_voted(&[(probe, 40), (render, 900), (shadow, 120)]), render);
+        assert_eq!(most_voted(&[]), 0);
+        assert_eq!(most_voted(&[(render, 5), (probe, 5)]), render, "the first of a tie");
+        assert!(extent_matches(render, render));
+        assert!(!extent_matches(probe, render), "a reflection probe");
+        assert!(!extent_matches(render, 0), "not known yet: waited for");
+        assert!(!extent_matches(0, 0));
+    }
+
+    /// A skip records the first and last frame and is said shown once a draw has the pipeline made; judged
+    /// only after the window, a pipeline dropped in one frame and never drawn since is a candidate for a draw
+    /// lost for good.
+    #[test]
+    fn skipped_pipelines_are_followed_until_shown_or_judged() {
+        let p = graphics("skipped", state(true, true, 1));
+        let before = ASYNC_SKIPS.load(Ordering::Relaxed);
+        note_skipped(&p, 100);
+        note_skipped(&p, 101);
+        assert!(ASYNC_SKIPS.load(Ordering::Relaxed) >= before + 2, "each dropped ask counted");
+        assert_eq!(p.skips.first.load(Ordering::Relaxed), 100);
+        assert_eq!(p.skips.last.load(Ordering::Relaxed), 101);
+        assert_eq!(p.skips.state.load(Ordering::Relaxed), SKIP_WAITING);
+        note_shown(&p, 104);
+        assert_eq!(p.skips.state.load(Ordering::Relaxed), SKIP_SHOWN);
+        // Shown once only.
+        note_shown(&p, 105);
+        assert_eq!(p.skips.state.load(Ordering::Relaxed), SKIP_SHOWN);
+        let w = SKIP_WINDOW;
+        assert_eq!(judge_skipped(SKIP_SHOWN, true, 1, 1, Some(w)), Skipped::Shown);
+        assert_eq!(judge_skipped(SKIP_WAITING, false, 1, 1, None), Skipped::Pending, "not made");
+        assert_eq!(judge_skipped(SKIP_WAITING, true, 1, 1, Some(w / 2)), Skipped::Pending, "made just now");
+        assert_eq!(judge_skipped(SKIP_WAITING, true, 7, 7, Some(w)), Skipped::OneFrameUnshown);
+        assert_eq!(judge_skipped(SKIP_WAITING, true, 7, 9, Some(w)), Skipped::Unshown);
+        let mut values = [9, 1, 5, 3, 7];
+        assert_eq!(median_max(&mut values), (5, 9));
+        assert_eq!(median_max(&mut []), (0, 0));
+    }
+
+    /// In play, a sixth of the logical processors make the pipelines no draw asks for, 1 to 3; the variable
+    /// sets it, and an invalid value is told and gives the default.
+    #[test]
+    fn in_game_workers_are_a_sixth_of_the_processors_one_to_three() {
+        for (logical, cap) in [(4, 1), (6, 1), (12, 2), (16, 2), (22, 3), (24, 3), (32, 3)] {
+            assert_eq!(in_game_workers_for(logical, None), (cap, true), "{logical} logical processors");
+        }
+        assert_eq!(in_game_workers_for(8, None), (1, true));
+        assert_eq!(in_game_workers_for(64, None), (3, true));
+        assert_eq!(in_game_workers_for(22, Some("6")), (6, true));
+        assert_eq!(in_game_workers_for(22, Some(" 1 ")), (1, true));
+        assert_eq!(in_game_workers_for(22, Some("100")), (32, true));
+        assert_eq!(in_game_workers_for(22, Some("0")), (3, false), "0: invalid, the default");
+        assert_eq!(in_game_workers_for(22, Some("all")), (3, false), "not a number: invalid, the default");
+        assert_eq!(in_game_workers_for(22, Some("")), (3, false));
+        // Every worker while loading, the first `cap` in play.
+        for worker in 0..16 {
+            assert!(works_now(worker, false, 3));
+            assert_eq!(works_now(worker, true, 3), worker < 3);
+        }
+        assert!(worker_normal_priority(false), "loading: normal");
+        assert!(!worker_normal_priority(true), "in play: below normal");
+        // Graphics creations are queued in play only (the first start and the loadings unchanged), unless
+        // turned off; compute ones never (they would be kept once made).
+        assert!(queues_at_creation(true, true, false));
+        assert!(!queues_at_creation(false, true, false));
+        assert!(!queues_at_creation(true, false, false));
+        assert!(!queues_at_creation(true, true, true), "compute");
+        // The efficiency cores: in play, for a pipeline nobody asked for only.
+        assert!(pins_to_slow_cores(true, false));
+        assert!(!pins_to_slow_cores(true, true), "asked for: may be waited for");
+        assert!(!pins_to_slow_cores(false, false), "loading");
+    }
+
+    /// A worker past the cap takes what a draw asks for and nothing else.
+    #[test]
+    fn past_the_cap_only_the_asked_for_are_popped() {
+        let mut queue = Queue::new();
+        let (queued, compute, asked) = (pending("pixel", "queued"), pending("compute", "c"), pending("pixel", "asked"));
+        queue.push(&queued, QUEUED);
+        queue.push(&compute, QUEUED);
+        assert!(queue.pop_asked(5).is_none(), "nothing asked for");
+        queue.push(&asked, REQUESTED);
+        assert_eq!(queue.pop_asked(5).unwrap().shaders[0].hash, "asked");
+        assert!(queue.pop_asked(5).is_none());
+        assert_eq!(drained(&mut queue), ["c", "queued"], "the rest is left to the workers under the cap");
+    }
+
+    /// The worker under the cap is busy with a long compile no draw asked for (or dead): a pipeline a draw
+    /// asks for is still taken, by a worker past the cap; a queued one it leaves.
+    #[test]
+    fn a_busy_worker_under_the_cap_never_holds_up_an_asked_for_pipeline() {
+        use std::sync::mpsc;
+        static Q: Mutex<Queue> = Mutex::new(Queue::new());
+        static AVAILABLE_T: Condvar = Condvar::new();
+        static ASKED_T: Condvar = Condvar::new();
+        let (tx, rx) = mpsc::channel();
+        // Worker 0 (under the cap of 1) is not here: busy elsewhere. Worker 1 is past it, in play.
+        let w1 = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let p = next_in(&Q, &AVAILABLE_T, &ASKED_T, Duration::from_millis(50), 1, || works_now(1, true, 1));
+                let _ = tx.send(p.shaders[0].hash.clone());
+            }
+        });
+        Q.lock().unwrap().push(&pending("pixel", "not asked"), QUEUED);
+        AVAILABLE_T.notify_all();
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "past the cap: what no draw asks for waits");
+        {
+            let mut q = Q.lock().unwrap();
+            q.push(&pending("pixel", "asked"), REQUESTED);
+            ASKED_T.notify_one();
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).expect("taken past the cap"), "asked");
+        // Asked for later, the queued one is taken too.
+        {
+            let mut q = Q.lock().unwrap();
+            let again = q.queued.front().cloned().unwrap();
+            again.asked.store(1, Ordering::Relaxed);
+            q.push(&again, REQUESTED);
+            ASKED_T.notify_one();
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).expect("asked for since"), "not asked");
+        w1.join().unwrap();
+    }
+
+    /// A wake meant for the whole queue that lands on a worker past the cap is passed on to one under it; a
+    /// worker past the cap takes every pipeline again once play ends, within its look.
+    #[test]
+    fn workers_past_the_in_game_cap_pass_their_wake_on_and_resume_after_play() {
+        use std::sync::mpsc;
+        static Q: Mutex<Queue> = Mutex::new(Queue::new());
+        static AVAILABLE_T: Condvar = Condvar::new();
+        static ASKED_T: Condvar = Condvar::new();
+        static IN_PLAY_T: AtomicBool = AtomicBool::new(false);
+        let spawn = |worker: usize, tx: mpsc::Sender<(usize, String)>| {
+            std::thread::spawn(move || {
+                let works = move || works_now(worker, IN_PLAY_T.load(Ordering::SeqCst), 1);
+                let p = next_in(&Q, &AVAILABLE_T, &ASKED_T, Duration::from_millis(50), worker, works);
+                let _ = tx.send((worker, p.shaders[0].hash.clone()));
+            })
+        };
+        let (tx, rx) = mpsc::channel();
+        // Both wait while loading: worker 1 sleeps on the queue's condition, eligible then.
+        let w1 = spawn(1, tx.clone());
+        let w0 = spawn(0, tx.clone());
+        std::thread::sleep(Duration::from_millis(100));
+        // In play from now: the cap is 1, worker 1 is past it.
+        IN_PLAY_T.store(true, Ordering::SeqCst);
+        {
+            let mut q = Q.lock().unwrap();
+            q.push(&pending("pixel", "first"), QUEUED);
+            AVAILABLE_T.notify_one();
+        }
+        let (worker, name) = rx.recv_timeout(Duration::from_secs(5)).expect("the queued pipeline is taken");
+        assert_eq!((worker, name.as_str()), (0, "first"), "by the worker under the cap");
+        w0.join().unwrap();
+        Q.lock().unwrap().push(&pending("pixel", "second"), QUEUED);
+        AVAILABLE_T.notify_all();
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "worker 1 leaves it past the cap");
+        // Play ends (a loading screen): within its look, worker 1 takes it.
+        IN_PLAY_T.store(false, Ordering::SeqCst);
+        let (worker, name) = rx.recv_timeout(Duration::from_secs(5)).expect("worker 1 works again");
+        assert_eq!((worker, name.as_str()), (1, "second"));
+        w1.join().unwrap();
     }
 }
 

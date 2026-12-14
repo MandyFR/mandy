@@ -53,6 +53,7 @@ testers found it on 2026-12-13.
 |---|---|
 | First start | the shader preparation with an empty cache, measured on 2026-12-13: about 22 minutes on an RTX 3090 with an i9-13900K, about 92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600 ([details](docs/pipeline-recipes.md)). Later starts take seconds |
 | What works | loading a save into the open world; walking and driving; keyboard and mouse, Xbox and PlayStation pads, each with its own button prompts ([controls](docs/controls-and-input.md)) |
+| Players' reports | RTX 4060 Laptop: about 20 to 29 frames a second (a player's first report of 2.0.2, 2026-12-14; settings not stated) |
 | Goal | a steady 30 rendered frames a second. **Not reached yet**: the frame rate is what most of the work goes into |
 
 ## Playing it
@@ -84,7 +85,11 @@ source and let each player supply their own copy.
   |---|---|
   | under 7 GB | Series S profile, textures two levels down |
   | 7 to 10 GB | Series S profile |
-  | 11 GB and more | no recommendation |
+  | 11 GB and more | Series X profile |
+
+  On its very first start the launcher picks the profile from this table (Series S when the video memory cannot be
+  read). After that the choice is yours: PC Setup offers the recommendation with an *Apply* button and never changes
+  a saved setting by itself.
 
 - **16 GB of RAM or more, and a Windows page file.** The game commits far more memory than most PCs have; with the
   page file turned off it crashes. The PC Setup page checks both.
@@ -304,29 +309,60 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) first (the rules, the claim before a pul
 [AGENTS.md](AGENTS.md) before letting a coding agent work on the repository. Never attach game files, extracted
 assets, generated shaders, or logs and screenshots that quote them to issues or pull requests.
 
+## The people behind Mandy
+
+Mandy 2 was made by a small team, on their own PCs and in their own time:
+
+- **OreoFR**: maintainer, the releases, the launcher and the Direct3D 12 work.
+- **MoonEyes**: maintainer, the translator and the runtime, and the reviews that keep both honest.
+- **Enlighted** (underlight3d): tests and measurements on RTX 3090 and RTX 5070 Ti, first starts and pipeline lists.
+- **Tweek**: reviews, the release checks, tests on RTX 5090 and launcher work.
+- **TheGeogeo**: Direct3D 12 performance work.
+- **Vayko**: reviews.
+
+Thank you as well to everyone who contributed to Leonida and to Mandy 1, whose work this version stands on, to the
+players who tested it and sent us their reports, and to the projects listed below.
+
 ## Credits
 
 - **[larpcity/larp](https://github.com/larpcity/larp)** (formerly `gamingwithhomie/larp`, GPL-3.0-or-later), by
   gamingwithhomie and the people its own credits name, itself based on CNF's original source (commit
   `1c2a608`) and on [VIctory](https://github.com/Marvisak/VIctory): the whole layer of this branch comes from
   its `v1.3.0` release (`f2d29fe`), renamed. Used with its maintainer's written agreement.
-- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0), by skuza: the desktop launcher in
+- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), by skuza: the desktop launcher in
   `launcher/` comes from its `v0.4.13` launcher, renamed and put in Mandy's look. Its fonts (Archivo) are under
   the SIL Open Font License, kept beside them (`launcher/src/assets/fonts/OFL.txt`). The launcher's monospace font,
   JetBrains Mono, is under the same license (`launcher/src/assets/fonts/OFL-JetBrainsMono.txt`). Its `v0.6.1`
-  (`a3afc7a`, itself adapting work by iPixzl, `ba78cbc` and `a0267cf`) is the source of four switches, adapted,
-  off by default: the narrowed heap search and the allocation-info cache of the placed textures' allocator
+  (`a3afc7a`, itself adapting work by iPixzl, `ba78cbc` and `a0267cf`) is the source of four switches, adapted:
+  the narrowed heap search and the allocation-info cache of the placed textures' allocator
   (`LEONIDA_TEXHEAP_NARROW_SEARCH`, `LEONIDA_TEXHEAP_INFO_CACHE`), the asynchronous residency of read-only textures
   (`LEONIDA_ASYNC_RESIDENT`, `crates/leonida-gpu/src/pagein.rs`) and the kept mip read buffers with their storage
-  queue change (`LEONIDA_MIPS_READ_POOL`). Its `v0.6.2` (`bc10254`, GPL-3.0-or-later, itself adapting work by
-  s3lverd and qwe4559999) is the source of three more, off by default: the longer logs of ended views and copy
+  queue change (`LEONIDA_MIPS_READ_POOL`); the first three are on by default since 2.0.3, the last is off. Its `v0.6.2` (`bc10254`, GPL-3.0-or-later, itself adapting work by
+  s3lverd and qwe4559999) is the source of three more, on by default since 2.0.3: the longer logs of ended views and copy
   changes (`LEONIDA_STREAM_HISTORY`), the small host copies placed in shared heaps (`LEONIDA_SHADOW_SLABS`,
   `crates/leonida-gpu/src/ownedslab.rs`) and the descriptor readers' 4,096 stripes with parking
   (`LEONIDA_DESCRIPTOR_READ_PARK`). Taken nearly as written there: the logs' index window (`history_window`), the
   bounded look back of one view (`met_in_long`, its `met_in`), the stripe constants and hashing, the last writer's
   wake (`Writing::drop`), `wait_for_writer` and most of these switches' tests. Written here: the switch gate of
   each, the three sets of shared heaps (one per kind of copy, with their bounds and residency priority) and the
-  CPU-time line (`crates/leonida-gpu/src/stallcost.rs`).
+  CPU-time line (`crates/leonida-gpu/src/stallcost.rs`). Its `v0.2.1` (`6ac2444`, GPL-3.0-or-later) is the
+  source of the asynchronous geometry pipelines in play (`is_depth_tested_geometry`, `is_async_geometry`): a
+  draw of depth-tested geometry into colour targets whose pipeline is not made yet is dropped until a worker
+  has made it, not waited for (shadow, full-screen and compute passes still wait; `LEONIDA_WAIT_PIPELINES=1`
+  waits for all), and of the queueing of the title's creations (`created`, here in play only,
+  `LEONIDA_PIPELINE_QUEUE_IN_PLAY`). Written here: the colour write mask, the render-size test, the in-play
+  test by the game's tick and the counts of objects drawn late. Its `a89d025` (GPL-3.0-or-later) is the source of the
+  in-play cap on the pipeline workers, a sixth of the logical processors from 1 to 3
+  (`in_world_worker_cap`, `Work::for_worker`, `LEONIDA_IN_GAME_PIPELINE_WORKERS`; here the cap holds only for
+  the pipelines no draw asks for), and its `aa9281b` (GPL-3.0-or-later) of the workers' priority, normal while the game
+  loads and below normal in play, and of their placement on a hybrid processor's efficiency cores in play
+  (`sync_worker_priority`, `spare_cores`, `LEONIDA_PIPELINE_ECORES`) (`crates/leonida-gpu/src/pipeline/make.rs`,
+  `crates/leonida-hle/src/modules/placement.rs`). Its `3fa131b` (v0.6.0) and `0585b40` (v0.7.1), GPL-3.0-or-later, are
+  the source of the elastic streamed pool budget of small cards (`LEONIDA_STREAM_BUDGET_ELASTIC`, on by default since
+  2.0.3, `crates/leonida-gpu/src/pager.rs`): the 32 MB step a frame while loads are refused and the card has room,
+  the 300 calm frames before a step down, the floor at the pool's use, the textures' heaps' room and the check again
+  under the title's lock. Written here: the bounds (the automatic third up to the title's own budget), the step down
+  while the card is past its target, the switch and the log line.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a

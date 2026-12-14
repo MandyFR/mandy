@@ -188,6 +188,12 @@ pub fn run(
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
     });
     leonida_shader::emit::set_host_nvidia(nvidia);
+    // `LEONIDA_HOST_AMD=1` (and `LEONIDA_HOST_RDNA2=1` for an RX 6000 card): translate
+    // with the AMD forms as an AMD host has them (`leonida_shader::emit::amd`).
+    let amd = leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_HOST_AMD").ok().as_deref()) == Some(true);
+    let rdna2 = leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_HOST_RDNA2").ok().as_deref()) == Some(true);
+    leonida_shader::emit::set_host_amd(amd);
+    leonida_shader::emit::set_host_rdna2(amd && rdna2);
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

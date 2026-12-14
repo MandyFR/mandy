@@ -420,6 +420,8 @@ async fn install_update(
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("mandy-releases", "https://git.leonida.now/leonida/mandy/releases"),
+    // Mandy's Discord server, for help and news (the README's link).
+    ("discord", "https://discord.gg/GrandTheftPC"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     // The licence Intel's XeSS DLLs (the `xess` runtime) are under.
     ("xess-license", "https://github.com/intel/xess/blob/v3.0.2/LICENSE.txt"),
@@ -470,9 +472,33 @@ async fn recommend(state: State<'_, Launcher>, config: Config, action: String) -
         .map_err(|error| format!("{error:#}"))
 }
 
+/// The saves Mandy can import (pcsetup::find_saves): looked for off the main thread, the disk walk takes a moment.
 #[tauri::command]
-fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Vec<pcsetup::SaveSource> {
-    pcsetup::find_saves(&data_dir, extra.as_deref())
+async fn find_saves(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    game_dir: Option<PathBuf>,
+    extra: Option<PathBuf>,
+) -> Reply<Vec<pcsetup::SaveSource>> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        // The install folder saved after a first install, read as it is (Config::load may write the file back).
+        let install_dir = fs::read(base.join("launcher-config.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Config>(settings::without_bom(&bytes)).ok())
+            .map(|config| config.install_dir)
+            .filter(|dir| !dir.as_os_str().is_empty());
+        let search = pcsetup::SaveSearch::of_this_pc(Some(base), game_dir, install_dir);
+        pcsetup::find_saves(&data_dir, extra.as_deref(), &search)
+    })
+    .await
+        .map_err(|error| error.to_string())
+}
+
+/// Mandy's own story save (pcsetup::current_save), read off the main thread.
+#[tauri::command]
+async fn current_save(data_dir: PathBuf) -> Reply<pcsetup::CurrentSave> {
+    async_runtime::spawn_blocking(move || pcsetup::current_save(&data_dir)).await.map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -916,6 +942,7 @@ fn main() {
             fg_tools,
             recommend,
             find_saves,
+            current_save,
             import_saves,
             window_is_foreground,
         ])

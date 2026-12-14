@@ -44,6 +44,12 @@ pub(super) fn read_words<const N: usize>(handle: u64) -> [u32; N] {
     words
 }
 
+/// The reader without `LEONIDA_DESCRIPTOR_READ_PARK` (`0`; on by default):
+/// its 64 stripes, spins and 1 ms sleeps, whatever the switch says.
+fn narrow_writing(handle: u64) -> super::Writing {
+    super::writing_in(super::stripe_in(handle, false))
+}
+
 #[test]
 fn contended_reader_retries_until_the_record_is_published() {
     #[repr(align(32))]
@@ -61,12 +67,12 @@ fn contended_reader_retries_until_the_record_is_published() {
                 .recv_timeout(Duration::from_secs(10))
                 .expect("reader did not reach checkpoint")
         };
-        let writer = super::writing(handle);
+        let writer = narrow_writing(handle);
         // SAFETY: this aligned slot outlives the reader; it has not started yet.
         unsafe { (*record)[0] = first[0] };
         let reader = scope.spawn(move || {
             STEPS.set(Some(steps));
-            super::read_record::<8>(handle)
+            super::read_spinning::<8>(handle)
         });
 
         let (step, resume) = next();
@@ -89,7 +95,7 @@ fn contended_reader_retries_until_the_record_is_published() {
                 break resume;
             }
         };
-        let writer = super::writing(handle);
+        let writer = narrow_writing(handle);
         // SAFETY: the reader copied the first record and is paused before validation.
         unsafe { record.write(last) };
         drop(writer);

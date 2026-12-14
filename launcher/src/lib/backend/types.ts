@@ -26,7 +26,6 @@ export interface LaunchOptions {
   rt: string
   mipBias: number | null
   subrenderWorkers: number
-  lazyPipelines: boolean
   ultrawide: boolean
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
@@ -60,6 +59,11 @@ export interface Config {
    * folder, or not installed yet.
    */
   installDir?: string
+  /**
+   * The start's notice "Saves found on this PC: import them?" was closed or used: not shown again. An older config
+   * without it reads false.
+   */
+  savesOffered?: boolean
 }
 
 /**
@@ -262,11 +266,39 @@ export interface SetupCheck {
   expected?: SetupFact | null
 }
 
+/** Where a source of saves was found (pcsetup.rs, SaveKind): the card names it from this. */
+export type SaveKind = 'mandy15' | 'mandy2' | 'mandyCopy' | 'vodka' | 'folder' | 'chosen'
+
 export interface SaveSource {
-  dataDir: string
+  /** The saves folder Import copies (a `7952987A\saves` or a `saves-backup-*`). */
+  savesDir: string
+  kind: SaveKind
+  /** The folder's name, for a `folder` or a `chosen` source; empty otherwise. */
   label: string
   slots: number
+  /** Newest save, seconds since 1970. */
   newest: number
+  /** When a `mandyCopy` was set aside, seconds since 1970; 0 otherwise. */
+  copied: number
+  /** The title the game shows for the newest story save (read from its header), without its "(Auto)", or null when it
+   * does not read. */
+  title: string | null
+  /** That save is an autosave (its title began with "(Auto)"): the row says so on its right. */
+  auto: boolean
+  /** The source holds the same story saves as Mandy's own (the newest version of each slot has the same content). */
+  current: boolean
+}
+
+/** Mandy's own story save, the one the game loads now (pcsetup.rs, CurrentSave). */
+export interface CurrentSave {
+  /** Story save slots in Mandy's data folder; 0: none. */
+  slots: number
+  /** Newest save, seconds since 1970; 0 without one. */
+  newest: number
+  /** Its title without "(Auto)", or null when it does not read. */
+  title: string | null
+  /** It is an autosave. */
+  auto: boolean
 }
 
 /** A file of the game folder that does not match the package's manifest (diagnostics.rs). */

@@ -8,11 +8,11 @@
 //! 2,320 (640 ms). Placing a buffer in a heap made already takes
 //! microseconds.
 //!
-//! A copy is placed at the next free offset of the heap made last, and a
-//! range is never placed twice: a heap is zeroed when it is made, so a copy
-//! starts with zeroed bytes, as a committed buffer did. When a copy does not
-//! fit, a new heap is made and the last one is let go here: each placed copy
-//! holds its heap (`crate::poolheap::hold`), so a heap goes with the last
+//! A copy is placed at the next free offset of the heap made last: a heap
+//! is zeroed when it is made, so a copy starts with zeroed bytes, as a
+//! committed buffer did. When a copy does not fit, a new heap is made and
+//! the last one is let go here: each placed copy holds its heap (its
+//! [`Placed`], and `crate::poolheap::hold`), so a heap goes with the last
 //! copy in it, after the card is done with that copy. A copy larger than
 //! [`LARGEST`] is committed as before, and so is one whose heap or placement
 //! the host refuses.
@@ -26,14 +26,39 @@
 //! kept never pass twice the most bytes of copies alive at once, the slack
 //! and the heap being filled; a committed buffer each kept the bytes alive.
 //!
-//! **Other copies** (`LEONIDA_SHADOW_SLABS`, off by default). The copies of
+//! **Ranges placed again** (`LEONIDA_SHADOW_SLAB_REUSE`, on by default; `0`
+//! turns it off). Without it a range is never placed twice, and in play a
+//! few copies that live on among many that come and go pin every heap: on
+//! a 4070 Laptop the heaps kept reached the limit about two minutes after
+//! the world's entry, and from then on most copies were committed again,
+//! about 1.7 ms each on the render thread instead of 0.04. With it, the
+//! range of a copy of the PC's memory ([`shared_copy`]) or of a buffer
+//! object's copy in the card's memory ([`card_copy`]) is given back to its
+//! heap once every submission running when the copy was let go has finished
+//! (`crate::host::retire`), merged with the free ranges beside it, and a
+//! copy that does not fit the last heap takes a free range of a heap kept
+//! before a new heap is made. The CPU maps those heaps, so a range placed
+//! again is zeroed through the mapping before the copy is handed out. The
+//! copies of buffer objects in the card's memory ([`card_copy`]) are placed
+//! again the same way: their first upload, queued before any list can find
+//! the copy, sends the whole range with its tail past the object zeroed
+//! (`crate::shadow`), so the card never reads another copy's bytes. The
+//! copies of memory the GPU owns ([`place`]) are not placed again.
+//!
+//! **Other copies** (`LEONIDA_SHADOW_SLABS`, on by default; `0` turns it off). The copies of
 //! buffer objects in the card's memory and the copies the CPU maps (title
 //! buffers, loose windows) of 1 MiB or less are placed the same way, each
 //! kind in heaps and counts of its own, at the residency priority their
 //! committed buffers had ([`card_copy`], [`shared_copy`]).
+//!
+//! **Counts** ([`counts_line`], on the `zoom stalls` line): per set, the
+//! copies placed in a fresh range, placed again, and left to commit, and
+//! the refusals by reason: past [`LARGEST`], at the limit of [`may_grow`],
+//! or refused by the host.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
@@ -62,27 +87,109 @@ static COUNTS: Counts = Counts {
     kept: AtomicU64::new(0),
 };
 
-/// A heap's share of `Counts::kept`, given back when the last copy in it
-/// and the heap's turn as the one placed in are over.
-struct Book {
+/// What is done with a range given back: handed to `crate::host::retire`
+/// in the game, so that it comes back to its heap's free ranges once the
+/// card is done with the copy (dropped at once or later in the tests).
+type Defer<H> = fn(Freed<H>);
+
+/// A heap: its share of `Counts::kept`, given back when the last copy in
+/// it, the last range waiting to come back to it and its turn as the one
+/// placed in are over; and, where ranges are placed again, the heap and
+/// its free ranges (offset to bytes, merged with their neighbours).
+struct Book<H: 'static> {
     counts: &'static Counts,
+    heap: H,
+    /// Where ranges let go go; `None`: never placed again.
+    defer: Option<Defer<H>>,
+    free: Mutex<BTreeMap<u64, u64>>,
 }
 
-impl Drop for Book {
+impl<H: 'static> Drop for Book<H> {
     fn drop(&mut self) {
         self.counts.kept.fetch_sub(HEAP, Relaxed);
     }
 }
 
+impl<H: 'static> Book<H> {
+    /// Gives `[at, at + bytes)` back to the free ranges, merged with the
+    /// ranges just before and after it.
+    fn give_back(&self, mut at: u64, mut bytes: u64) {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((&before, &len)) = free.range(..at).next_back()
+            && before + len == at
+        {
+            free.remove(&before);
+            at = before;
+            bytes += len;
+        }
+        if let Some(len) = free.remove(&(at + bytes)) {
+            bytes += len;
+        }
+        free.insert(at, bytes);
+    }
+
+    /// The offset of a free range of at least `bytes` (the first such by
+    /// offset), cut from the free ranges.
+    fn take(&self, bytes: u64) -> Option<u64> {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        let (&at, &len) = free.iter().find(|&(_, &len)| len >= bytes)?;
+        free.remove(&at);
+        if len > bytes {
+            free.insert(at + bytes, len - bytes);
+        }
+        Some(at)
+    }
+}
+
 /// A copy's place: kept with the copy, it counts the copy's bytes as alive
-/// and its heap as kept until the copy is let go.
-pub(crate) struct Placed {
-    book: Arc<Book>,
+/// and its heap as kept until the copy is let go; then, where ranges are
+/// placed again, its range waits for the card ([`Freed`]).
+pub(crate) struct Placed<H: 'static = ID3D12Heap> {
+    book: Arc<Book<H>>,
+    at: u64,
+    bytes: u64,
+    /// The range was placed before: its bytes are not zeroed.
+    again: bool,
+}
+
+impl<H: 'static> Placed<H> {
+    /// Whether the copy's range was placed before (its bytes are another
+    /// copy's, not zeros): a copy in the card's memory placed again must
+    /// have its whole range written before the card reads it
+    /// (`crate::shadow`'s first upload of a buffer object's copy).
+    pub(crate) fn again(&self) -> bool {
+        self.again
+    }
+}
+
+impl<H: 'static> Drop for Placed<H> {
+    fn drop(&mut self) {
+        match self.book.defer {
+            Some(defer) => defer(Freed {
+                book: self.book.clone(),
+                at: self.at,
+                bytes: self.bytes,
+            }),
+            None => {
+                self.book.counts.live.fetch_sub(self.bytes, Relaxed);
+            }
+        }
+    }
+}
+
+/// The range of a copy let go, on its way back to its heap: still counted
+/// alive, and its heap kept, until it is dropped, which gives the range
+/// back. Dropped by `crate::host::retire` once every submission running
+/// when the copy was let go has finished.
+pub(crate) struct Freed<H: 'static = ID3D12Heap> {
+    book: Arc<Book<H>>,
+    at: u64,
     bytes: u64,
 }
 
-impl Drop for Placed {
+impl<H: 'static> Drop for Freed<H> {
     fn drop(&mut self) {
+        self.book.give_back(self.at, self.bytes);
         self.book.counts.live.fetch_sub(self.bytes, Relaxed);
     }
 }
@@ -107,26 +214,61 @@ fn may_grow(live: u64, kept: u64, size: u64) -> bool {
 }
 
 /// The heap placed in now, and its next free offset.
-struct Now<H> {
-    heap: H,
+struct Now<H: 'static> {
     next: u64,
-    book: Arc<Book>,
+    book: Arc<Book<H>>,
+}
+
+/// Why a copy is committed on its own.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Refusal {
+    /// No bytes, or past [`LARGEST`].
+    Size,
+    /// The heaps kept are at the limit of [`may_grow`].
+    Limit,
+    /// The host made no heap, or no buffer in it.
+    Host,
+}
+
+/// A place for a copy: its heap and offset, the place to keep with the
+/// copy, and whether the range was placed before (its bytes then are not
+/// zeroed: the caller zeroes them).
+struct Spot<H: 'static> {
+    heap: H,
+    at: u64,
+    placed: Placed<H>,
+    again: bool,
 }
 
 /// The heaps copies are placed in, of `H` (a host heap; a stand-in in the
 /// tests).
-struct Slabs<H> {
+struct Slabs<H: 'static> {
     counts: &'static Counts,
     now: Option<Now<H>>,
+    /// Where ranges of copies let go go, for a set whose ranges may be
+    /// placed again; `None` for the others.
+    defer: Option<Defer<H>>,
+    /// The heaps made with `defer`, while they are kept.
+    books: Vec<Weak<Book<H>>>,
 }
 
-impl<H: Clone> Slabs<H> {
-    /// A heap and an offset in it, never placed before, for a buffer of
-    /// `size` bytes, made by `make` if the last does not hold it; `None`
-    /// for a copy to commit on its own.
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+impl<H: Clone + 'static> Slabs<H> {
+    const fn new(counts: &'static Counts, defer: Option<Defer<H>>) -> Self {
+        Slabs {
+            counts,
+            now: None,
+            defer,
+            books: Vec::new(),
+        }
+    }
+
+    /// A heap and an offset in it for a buffer of `size` bytes: in the last
+    /// heap made, past its last copy; else, with `again` (and a `defer`), in
+    /// a free range of a heap kept; else in a heap made by `make`. The
+    /// reason a copy is to be committed on its own otherwise.
+    fn place(&mut self, size: u64, again: bool, make: impl FnOnce() -> Option<H>) -> Result<Spot<H>, Refusal> {
         if size == 0 || size > LARGEST {
-            return None;
+            return Err(Refusal::Size);
         }
         let bytes = size.next_multiple_of(ALIGN);
         let counts = self.counts;
@@ -135,39 +277,59 @@ impl<H: Clone> Slabs<H> {
         {
             n.next = end;
             counts.live.fetch_add(bytes, Relaxed);
-            let placed = Placed {
-                book: n.book.clone(),
-                bytes,
-            };
-            return Some((n.heap.clone(), at, placed));
+            let book = n.book.clone();
+            let heap = book.heap.clone();
+            let placed = Placed { book, at, bytes, again: false };
+            return Ok(Spot { heap, at, placed, again: false });
+        }
+        let again = again && self.defer.is_some();
+        if again {
+            self.books.retain(|b| b.strong_count() > 0);
+            for book in self.books.iter().filter_map(Weak::upgrade) {
+                if let Some(at) = book.take(bytes) {
+                    counts.live.fetch_add(bytes, Relaxed);
+                    let heap = book.heap.clone();
+                    let placed = Placed { book, at, bytes, again: true };
+                    return Ok(Spot { heap, at, placed, again: true });
+                }
+            }
         }
         // The last heap is let go here: the copies in it hold it.
         self.now = None;
         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
-            return None;
+            return Err(Refusal::Limit);
         }
-        let heap = make()?;
+        let heap = make().ok_or(Refusal::Host)?;
         counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
-        let (at, end) = fit(0, bytes)?;
+        let book = Arc::new(Book {
+            counts,
+            heap: heap.clone(),
+            defer: if again { self.defer } else { None },
+            free: Mutex::new(BTreeMap::new()),
+        });
+        if again {
+            self.books.push(Arc::downgrade(&book));
+        }
+        let (at, end) = fit(0, bytes).ok_or(Refusal::Size)?;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
+            at,
             bytes,
+            again: false,
         };
-        self.now = Some(Now {
-            heap: heap.clone(),
-            next: end,
-            book,
-        });
-        Some((heap, at, placed))
+        self.now = Some(Now { next: end, book });
+        Ok(Spot { heap, at, placed, again: false })
     }
 }
 
-static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
-    counts: &COUNTS,
-    now: None,
-});
+/// A range let go of a heap whose ranges are placed again: back to its
+/// heap once every submission running now has finished.
+fn retire_freed(freed: Freed<ID3D12Heap>) {
+    crate::host::retire(freed);
+}
+
+static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&COUNTS, None));
 
 /// The heaps of `LEONIDA_SHADOW_SLABS` (`crate::perf_flags::shadow_slabs`),
 /// each set with its own counts so that one kind of memory never holds the
@@ -183,8 +345,8 @@ static SHARED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
 };
-static CARD: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &CARD_COUNTS, now: None });
-static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None });
+static CARD: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&CARD_COUNTS, Some(retire_freed)));
+static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&SHARED_COUNTS, Some(retire_freed)));
 
 /// Which heaps a buffer is placed in.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -197,33 +359,89 @@ enum Set {
     Shared,
 }
 
+/// Per set (`Set as usize`): copies placed in a fresh range, placed again,
+/// refused past [`LARGEST`], at the limit, by the host; since the last
+/// [`counts_line`].
+static TALLY: [[AtomicU64; 5]; 3] = [const { [const { AtomicU64::new(0) }; 5] }; 3];
+
+/// Counts where a copy of `set` went.
+fn tally(set: Set, outcome: Result<bool, Refusal>) {
+    let i = match outcome {
+        Ok(false) => 0,
+        Ok(true) => 1,
+        Err(Refusal::Size) => 2,
+        Err(Refusal::Limit) => 3,
+        Err(Refusal::Host) => 4,
+    };
+    TALLY[set as usize][i].fetch_add(1, Relaxed);
+}
+
+/// The counts since the last call, for the `zoom stalls` line: per set the
+/// copies placed fresh / placed again / committed, then the refusals by
+/// reason; started again from 0.
+pub(crate) fn counts_line() -> String {
+    let t: [[u64; 5]; 3] = std::array::from_fn(|s| std::array::from_fn(|i| TALLY[s][i].swap(0, Relaxed)));
+    let set = |s: usize| format!("{}/{}/{}", t[s][0], t[s][1], t[s][2] + t[s][3] + t[s][4]);
+    let sum = |i: usize| t.iter().map(|s| s[i]).sum::<u64>();
+    format!(
+        "per set placed/again/committed: card {}, shared {}, owned {}; refused: {} past 1 MiB, {} at the limit, {} by the host",
+        set(Set::Card as usize),
+        set(Set::Shared as usize),
+        set(Set::Owned as usize),
+        sum(2),
+        sum(3),
+        sum(4),
+    )
+}
+
 /// A heap and an offset in it, never placed before, for a buffer of
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    SLABS
+    let spot = SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place(size, || make(Set::Owned))
+        .place(size, false, || make(Set::Owned));
+    tally(Set::Owned, spot.as_ref().map(|s| s.again).map_err(|&r| r));
+    spot.ok().map(|s| (s.heap, s.at, s.placed))
 }
 
 /// With `LEONIDA_SHADOW_SLABS`, the buffer of a host copy of `size` bytes
 /// in the card's memory that shaders may write, as `Host::uav_buffer`
-/// makes it but placed in a heap shared with other copies: zeroed (a range
-/// never placed before of a heap made zeroed), the same description and
-/// state, the heap at the committed buffer's residency priority. `None`
-/// without the switch, past [`LARGEST`] or on a refusal: the caller
+/// makes it but placed in a heap shared with other copies, the same
+/// description and state, the heap at the committed buffer's residency
+/// priority. Zeroed when its range is fresh (a heap made zeroed); with
+/// `LEONIDA_SHADOW_SLAB_REUSE` its range may have been placed before
+/// ([`Placed::again`]): not zeroed then, the caller writes all of it before
+/// the card reads it (only a buffer object's copy is made here, whose first
+/// upload then sends the whole range, its tail zeroed: `crate::shadow`).
+/// `None` without the switch, past [`LARGEST`] or on a refusal: the caller
 /// commits it as before.
 pub(crate) fn card_copy(size: u64) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Placed)> {
-    if size == 0 || size > LARGEST || !crate::perf_flags::shadow_slabs() {
+    if !crate::perf_flags::shadow_slabs() {
         return None;
     }
-    let (heap, offset, placed) = CARD.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(Set::Card))?;
-    let buffer = crate::host::host()?.uav_buffer_from(&heap, offset, size)?;
-    // The buffer holds its heap: the heap goes after the last buffer in it.
-    if !crate::poolheap::hold(&buffer, &heap) {
+    let again = crate::perf_flags::shadow_slab_reuse();
+    let spot = CARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .place(size, again, || make(Set::Card));
+    let Spot { heap, at, placed, again } = match spot {
+        Ok(spot) => spot,
+        Err(r) => {
+            tally(Set::Card, Err(r));
+            return None;
+        }
+    };
+    let buffer = crate::host::host()
+        .and_then(|host| host.uav_buffer_from(&heap, at, size))
+        // The buffer holds its heap: the heap goes after the last buffer in it.
+        .filter(|buffer| crate::poolheap::hold(buffer, &heap));
+    let Some(buffer) = buffer else {
+        tally(Set::Card, Err(Refusal::Host));
         return None;
-    }
+    };
+    tally(Set::Card, Ok(again));
     crate::host::note_buffer("unordered access", &buffer, size);
     Some((buffer, placed))
 }
@@ -231,25 +449,58 @@ pub(crate) fn card_copy(size: u64) -> Option<(windows::Win32::Graphics::Direct3D
 /// With `LEONIDA_SHADOW_SLABS`, the buffer of a host copy of `size` bytes
 /// in the PC's memory, mapped whole, as `Host::shared_buffer` makes it but
 /// placed in a heap shared with other copies (custom heap, write-back
-/// pages, L0: the same memory; zeroed as [`card_copy`]'s). `None` as there.
+/// pages, L0: the same memory), zeroed: a fresh range of a heap made
+/// zeroed, or with `LEONIDA_SHADOW_SLAB_REUSE` a range placed before,
+/// zeroed here through the mapping. `None` as [`card_copy`]'s.
 pub(crate) fn shared_copy(size: u64) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, *mut u8, Placed)> {
-    if size == 0 || size > LARGEST || !crate::perf_flags::shadow_slabs() {
+    if !crate::perf_flags::shadow_slabs() {
         return None;
     }
-    let (heap, offset, placed) = SHARED.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(Set::Shared))?;
-    let buffer = crate::host::host()?.uav_buffer_from(&heap, offset, size)?;
-    if !crate::poolheap::hold(&buffer, &heap) {
+    let again = crate::perf_flags::shadow_slab_reuse();
+    let spot = SHARED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .place(size, again, || make(Set::Shared));
+    let Spot { heap, at, placed, again } = match spot {
+        Ok(spot) => spot,
+        Err(r) => {
+            tally(Set::Shared, Err(r));
+            return None;
+        }
+    };
+    let mapped = crate::host::host()
+        .and_then(|host| host.uav_buffer_from(&heap, at, size))
+        .filter(|buffer| crate::poolheap::hold(buffer, &heap))
+        .and_then(|buffer| {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: a live buffer in a heap the CPU maps, mapped whole. On a
+            // refusal the buffer goes here, and its place with it.
+            unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
+            (!data.is_null()).then_some((buffer, data.cast::<u8>()))
+        });
+    let Some((buffer, data)) = mapped else {
+        tally(Set::Shared, Err(Refusal::Host));
         return None;
-    }
-    let mut data = std::ptr::null_mut();
-    // SAFETY: a live buffer in a heap the CPU maps, mapped whole. On a
-    // refusal the buffer goes here, and its place with it.
-    unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
-    if data.is_null() {
-        return None;
-    }
+    };
+    // SAFETY: the buffer is mapped whole and `size` bytes long; nothing else
+    // reaches its range: the copy placed there before was let go, and the
+    // card done with it, before the range came back.
+    unsafe { zero_again(data, size, again) };
+    tally(Set::Shared, Ok(again));
     crate::host::note_buffer("shared", &buffer, size);
-    Some((buffer, data.cast(), placed))
+    Some((buffer, data, placed))
+}
+
+/// Zeroes the `size` bytes at `data` of a range placed `again` (a fresh
+/// range is zeroed already, by the host).
+///
+/// # Safety
+/// `data` is valid for writes of `size` bytes that nothing else reaches.
+unsafe fn zero_again(data: *mut u8, size: u64, again: bool) {
+    if again {
+        // SAFETY: as the caller promised.
+        unsafe { std::ptr::write_bytes(data, 0, size as usize) };
+    }
 }
 
 /// The properties of a heap of `set`: the card's memory, or for
@@ -328,9 +579,31 @@ fn make(set: Set) -> Option<ID3D12Heap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
 
     fn counts() -> &'static Counts {
         Box::leak(Box::default())
+    }
+
+    thread_local! {
+        /// Ranges let go whose submissions have not finished (the tests'
+        /// stand-in for `crate::host::retire`).
+        static RUNNING: RefCell<Vec<Freed<u32>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// The card is still on the submissions of the copies let go.
+    fn defer(freed: Freed<u32>) {
+        RUNNING.with(|r| r.borrow_mut().push(freed));
+    }
+
+    /// Every submission has finished: the ranges let go come back.
+    fn finish() {
+        let done = RUNNING.with(|r| std::mem::take(&mut *r.borrow_mut()));
+        drop(done);
+    }
+
+    fn slabs(c: &'static Counts, defer: Option<Defer<u32>>) -> Slabs<u32> {
+        Slabs::new(c, defer)
     }
 
     /// The shared heaps are the committed shared buffers' memory; each set
@@ -380,18 +653,18 @@ mod tests {
     #[test]
     fn copies_and_heaps_are_counted_until_let_go() {
         let c = counts();
-        let mut slabs = Slabs::<u32> {
-            counts: c,
-            now: None,
-        };
-        let a = slabs.place(1, || Some(1)).unwrap();
-        let b = slabs.place(ALIGN + 1, || unreachable!()).unwrap();
-        assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
+        let mut slabs = slabs(c, None);
+        let a = slabs.place(1, true, || Some(1)).unwrap();
+        let b = slabs.place(ALIGN + 1, true, || unreachable!()).unwrap();
+        assert_eq!((a.heap, a.at, b.heap, b.at), (1, 0, 1, ALIGN));
         assert_eq!(
             (c.live.load(Relaxed), c.kept.load(Relaxed)),
             (3 * ALIGN, HEAP)
         );
-        assert!(slabs.place(LARGEST + 1, || unreachable!()).is_none());
+        assert_eq!(
+            slabs.place(LARGEST + 1, true, || unreachable!()).err(),
+            Some(Refusal::Size)
+        );
         drop((a, b));
         assert_eq!(c.live.load(Relaxed), 0);
         // The heap placed in now is still kept.
@@ -400,31 +673,127 @@ mod tests {
         assert_eq!(c.kept.load(Relaxed), 0);
     }
 
-    /// Places 200,000 copies of 64 KiB, the `n`th let go `life(n)` copies
-    /// later (never for `None`), and checks after each that the heaps kept
-    /// stay within twice the most copies alive so far, the slack and the
-    /// heap being filled. Returns the copies placed, those left to commit,
-    /// and the bytes of copies alive and of heaps kept at the end.
-    fn churn(life: impl Fn(u32) -> Option<u32>) -> (u32, u32, u64, u64) {
+    /// Fills the heap made first with copies of 64 KiB; returns them.
+    fn fill(slabs: &mut Slabs<u32>) -> Vec<Spot<u32>> {
+        let mut first = Some(1);
+        let spots: Vec<_> = (0..HEAP / ALIGN)
+            .map(|_| slabs.place(ALIGN, true, || first.take()).unwrap())
+            .collect();
+        assert!(spots.iter().all(|s| s.heap == 1 && !s.again));
+        spots
+    }
+
+    /// A range let go is placed again once the card is done with it,
+    /// before any new heap, and said to be placed again (the caller zeroes
+    /// it); merged with the free range beside it.
+    #[test]
+    fn a_range_let_go_is_placed_again_after_the_card() {
         let c = counts();
-        let mut slabs = Slabs::<u32> {
-            counts: c,
-            now: None,
-        };
-        let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
+        let mut slabs = slabs(c, Some(defer));
+        let mut spots = fill(&mut slabs);
+        let five = spots.remove(5);
+        let six = spots.remove(5);
+        drop((five, six));
+        // Still alive until the submissions finish.
+        assert_eq!(c.live.load(Relaxed), HEAP);
+        finish();
+        assert_eq!(c.live.load(Relaxed), HEAP - 2 * ALIGN);
+        // The two ranges are one: a copy of 128 KiB fits there.
+        let again = slabs.place(2 * ALIGN, true, || unreachable!()).unwrap();
+        assert_eq!((again.heap, again.at, again.again), (1, 5 * ALIGN, true));
+        // The copy kept knows it too (a buffer object's first upload then
+        // sends its whole range).
+        assert!(again.placed.again());
+        assert!(!spots[0].placed.again());
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+    }
+
+    /// The copies of the PC's memory and the buffer objects' copies in the
+    /// card's memory are placed again; the copies of memory the GPU owns
+    /// never.
+    #[test]
+    fn card_and_shared_copies_are_placed_again_owned_ones_never() {
+        let lock = |m: &'static Mutex<Slabs<ID3D12Heap>>| m.lock().unwrap_or_else(|e| e.into_inner()).defer.is_some();
+        assert!(lock(&CARD));
+        assert!(lock(&SHARED));
+        assert!(!lock(&SLABS));
+    }
+
+    /// Before the submissions running when a copy was let go finish, its
+    /// range is not placed again: a new heap is asked for (refused here).
+    #[test]
+    fn a_range_is_not_placed_again_before_the_card_is_done() {
+        let c = counts();
+        let mut slabs = slabs(c, Some(defer));
+        let mut spots = fill(&mut slabs);
+        drop(spots.remove(7));
+        assert_eq!(
+            slabs.place(ALIGN, true, || None).err(),
+            Some(Refusal::Host)
+        );
+        finish();
+        let again = slabs.place(ALIGN, true, || unreachable!()).unwrap();
+        assert_eq!((again.at, again.again), (7 * ALIGN, true));
+    }
+
+    /// Without the switch (or for a set never placed again) a range let go
+    /// stays unused and the heap is let go with its last copy.
+    #[test]
+    fn without_the_switch_no_range_is_placed_again() {
+        let c = counts();
+        let mut slabs = slabs(c, Some(defer));
+        let mut spots: Vec<_> = (0..HEAP / ALIGN)
+            .map(|n| slabs.place(ALIGN, false, || Some(n as u32 + 1)).unwrap())
+            .collect();
+        drop(spots.remove(3));
+        finish();
+        let next = slabs.place(ALIGN, false, || Some(9)).unwrap();
+        assert_eq!((next.heap, next.again), (9, false));
+        drop((spots, next));
+        finish();
+        slabs.now = None;
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (0, 0));
+    }
+
+    /// A range placed again is zeroed whole; a fresh one is left as the
+    /// host made it.
+    #[test]
+    fn a_range_placed_again_is_zeroed() {
+        let mut bytes = vec![0xAAu8; ALIGN as usize];
+        // SAFETY: a buffer of ours of that size.
+        unsafe { zero_again(bytes.as_mut_ptr(), ALIGN, false) };
+        assert!(bytes.iter().all(|&b| b == 0xAA));
+        // SAFETY: as above.
+        unsafe { zero_again(bytes.as_mut_ptr(), ALIGN, true) };
+        assert!(bytes.iter().all(|&b| b == 0));
+    }
+
+    /// Places 200,000 copies of 64 KiB, the `n`th let go `life(n)` copies
+    /// later (never for `None`), the card done with them every 64 copies,
+    /// and checks after each that the heaps kept stay within twice the most
+    /// copies alive so far, the slack and the heap being filled. Returns
+    /// the copies placed, those left to commit, and the bytes of copies
+    /// alive and of heaps kept at the end.
+    fn churn(again: bool, life: impl Fn(u32) -> Option<u32>) -> (u32, u32, u64, u64) {
+        let c = counts();
+        let mut slabs = slabs(c, Some(defer));
+        let mut alive: std::collections::BTreeMap<u32, Vec<Placed<u32>>> = Default::default();
         let mut forever = Vec::new();
         let (mut placed, mut committed, mut most) = (0, 0, 0);
         for n in 0..200_000u32 {
             alive.remove(&n);
-            match slabs.place(ALIGN, || Some(n)) {
-                Some((_, _, p)) => {
+            if n % 64 == 0 {
+                finish();
+            }
+            match slabs.place(ALIGN, again, || Some(n)) {
+                Ok(spot) => {
                     placed += 1;
                     match life(n) {
-                        Some(l) => alive.entry(n + l.max(1)).or_default().push(p),
-                        None => forever.push(p),
+                        Some(l) => alive.entry(n + l.max(1)).or_default().push(spot.placed),
+                        None => forever.push(spot.placed),
                     }
                 }
-                None => committed += 1,
+                Err(_) => committed += 1,
             }
             let (live, kept) = (c.live.load(Relaxed), c.kept.load(Relaxed));
             most = most.max(live);
@@ -433,6 +802,7 @@ mod tests {
                 "kept {kept} most alive {most} at {n}"
             );
         }
+        finish();
         (
             placed,
             committed,
@@ -445,28 +815,51 @@ mod tests {
     /// placed.
     #[test]
     fn short_lived_copies_are_all_placed() {
-        let (placed, committed, _, kept) = churn(|n| Some(200 + n % 300));
-        assert_eq!((placed, committed), (200_000, 0));
-        // The copies of about two heaps alive at the end.
-        assert!(kept <= 3 * HEAP, "kept {kept}");
+        for again in [false, true] {
+            let (placed, committed, _, kept) = churn(again, |n| Some(200 + n % 300));
+            assert_eq!((placed, committed), (200_000, 0));
+            // The copies of about two heaps alive at the end.
+            assert!(kept <= 3 * HEAP, "kept {kept}");
+        }
     }
 
     /// Lifetimes from one copy to about 100,000, spread: the heaps kept stay
     /// within the bound, and every copy is placed or committed.
     #[test]
     fn staggered_lifetimes_stay_within_the_bound() {
-        let (placed, committed, _, _) = churn(|n| Some(n.wrapping_mul(2_654_435_761) % 100_000));
-        assert_eq!(placed + committed, 200_000);
+        for again in [false, true] {
+            let (placed, committed, _, _) = churn(again, |n| Some(n.wrapping_mul(2_654_435_761) % 100_000));
+            assert_eq!(placed + committed, 200_000);
+        }
     }
 
-    /// One copy in seven kept for good pins every heap: past the bound the
-    /// rest are committed on their own, and the heaps kept stay within it.
+    /// One copy in seven kept for good pins every heap: without placing
+    /// ranges again, past the bound the rest are committed on their own,
+    /// and the heaps kept stay within it. Placing them again, every copy is
+    /// placed, in heaps the copies alive nearly fill.
     #[test]
     fn copies_kept_for_good_fall_back_to_their_own_buffers() {
-        let (placed, committed, _, _) = churn(|n| (n % 7 != 0).then_some(300));
+        let (placed, committed, _, _) = churn(false, |n| (n % 7 != 0).then_some(300));
         assert!(
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
         );
+        let (placed, committed, live, kept) = churn(true, |n| (n % 7 != 0).then_some(300));
+        assert_eq!((placed, committed), (200_000, 0));
+        assert!(kept <= live + 3 * HEAP, "kept {kept} live {live}");
+    }
+
+    /// The counts line says each set's copies and the refusals by reason,
+    /// and starts again from 0.
+    #[test]
+    fn the_counts_line_says_each_set_and_each_reason() {
+        let _ = counts_line();
+        tally(Set::Shared, Ok(true));
+        tally(Set::Shared, Ok(false));
+        tally(Set::Card, Err(Refusal::Limit));
+        let line = counts_line();
+        // (Other tests may count meanwhile: only the shape is checked.)
+        assert!(line.contains("card ") && line.contains("shared ") && line.contains("owned "), "{line}");
+        assert!(line.contains("at the limit") && line.contains("past 1 MiB") && line.contains("by the host"), "{line}");
     }
 }

@@ -121,9 +121,15 @@ const rows: Row[] = [
   { method: 'openModPage', run: (c) => c.openModPage('vicehook'), command: 'open_mod_page', args: { id: 'vicehook' } },
   {
     method: 'findSaves',
-    run: (c) => c.findSaves('data', 'extra'),
+    run: (c) => c.findSaves('data', 'game', 'extra'),
     command: 'find_saves',
-    args: { dataDir: 'data', extra: 'extra' },
+    args: { dataDir: 'data', gameDir: 'game', extra: 'extra' },
+  },
+  {
+    method: 'currentSave',
+    run: (c) => c.currentSave('data'),
+    command: 'current_save',
+    args: { dataDir: 'data' },
   },
   {
     method: 'importSaves',
@@ -198,7 +204,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(38)
+    expect(COMMAND_NAMES).toHaveLength(39)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

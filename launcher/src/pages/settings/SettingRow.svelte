@@ -12,6 +12,7 @@
   } from '../../lib/settings/rules'
   import { useStores } from '../../lib/state/context'
   import { zoomCap } from '../../lib/state/zoom'
+  import { advisedLabel, recommendedMisses, recommendedSetup } from '../../lib/state/recommended'
   import { commitRow, type RowInput } from '../../lib/state/settingsActions'
   import {
     definitionOfRow,
@@ -191,6 +192,14 @@
   }
 
   const wide = $derived(row.control === 'text')
+
+  // The launcher's advice for this PC (the block at the top of Graphics and Upscaling): a row it covers that differs
+  // from it says what it advises, next to the value. Nothing on a row that is already as advised.
+  const advised = $derived(
+    recommendedMisses(recommendedSetup(stores.hardware.current), stores.settings.config, stores.settings.values)[
+      row.id
+    ] ?? null,
+  )
 </script>
 
 <div
@@ -206,7 +215,12 @@
     <b>{label}</b>
     {#if hint}<span id="hint-{row.id}">{hint}</span>{/if}
   </div>
-  <div class="ctl" inert={current.dimmed}>
+  <div class="ctl" class:marked={advised !== null} inert={current.dimmed}>
+    {#if advised !== null}
+      <span class="advised" data-testid="advised-{row.id}">
+        {t('settings.reco.mark', { value: advisedLabel(row.id, advised) })}
+      </span>
+    {/if}
     {#if row.control === 'segmented'}
       <Segmented {label} options={choices} value={text} onchange={(value) => commit(value)} />
     {:else if row.control === 'select'}
@@ -315,6 +329,16 @@
     height: 6px;
     border-radius: var(--r-round);
     background: var(--pink);
+  }
+  .ctl.marked {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .advised {
+    white-space: nowrap;
+    font-size: var(--fs-hint);
+    color: var(--sub);
   }
   .row.dim .l,
   .row.dim .ctl {

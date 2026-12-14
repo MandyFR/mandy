@@ -171,6 +171,8 @@ pub(crate) extern "system" fn wait(
         // The title's frame as it begins one: the origin event's new token.
         leonida_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
+        // The streamed pool's elastic budget takes its step (small cards).
+        crate::pager::frame_begins();
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {

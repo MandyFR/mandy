@@ -154,6 +154,12 @@ pub const fn tier(vram_mb: u64) -> Tier {
     }
 }
 
+/// The launcher's bound for Series X: from 11 GB of the card's own memory
+/// (`launcher/src-tauri/src/pcsetup.rs`, `recommended_preset`: Series S under
+/// 11 GB, Series X from it), so the game's table and the launcher agree. Under
+/// it the table proposes Series S; from it the console is left alone.
+pub const SERIES_X_FROM_MB: u64 = 11 * 1024;
+
 /// Where a line's key is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
@@ -309,8 +315,18 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
         if family == Family::ArcB {
             advice.push(Advice::ArcB);
         }
-        // The console: Series S renders to 1080p with smaller pools.
-        if tier <= Tier::Gb12 {
+        // The console: Series S renders to 1080p with smaller pools; from 11 GB
+        // Series X, as the launcher recommends.
+        if hw.vram_mb >= SERIES_X_FROM_MB {
+            lines.push(line(
+                Menu,
+                "console",
+                "series-x",
+                Always,
+                "recommend.why.console_x",
+                "the launcher's profile from 11 GB (Series X at 1440p on an RTX 4070, 12 GB)",
+            ));
+        } else {
             let source = match tier {
                 Tier::Gb12 => {
                     "player reports: 5 on 10-12 GB cards (RTX 3060/3080/3080 Ti, RX 6700/6700 XT); 2 run Series X at 1440p on an RTX 4070"
@@ -1301,9 +1317,9 @@ mod tests {
     }
 
     #[test]
-    fn a_12_gb_card_gets_series_s_quality_and_1440p_on_a_1440p_display() {
+    fn a_12_gb_card_gets_series_x_quality_and_1440p_on_a_1440p_display() {
         let p = propose(&pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282), None);
-        assert_eq!(value(&p, "console"), Some("series-s"));
+        assert_eq!(value(&p, "console"), Some("series-x"));
         assert_eq!(value(&p, "upscaler_mode"), Some("quality"));
         assert_eq!(value(&p, "resolution"), Some("2560x1440"));
         assert_eq!(value(&p, "frame_generation"), Some("2x"));
@@ -1345,15 +1361,45 @@ mod tests {
         assert_eq!(value(&p, "upscaler_mode"), Some("quality"));
     }
 
+    /// The console as the launcher recommends it (`recommended_preset`): Series
+    /// S under 11 GB, the console left alone from 11 GB (the launcher's Series
+    /// X), at the nominal sizes and at sizes drivers report.
     #[test]
-    fn a_16_gb_card_keeps_its_console_and_gets_quality_with_frame_generation() {
+    fn the_console_follows_the_launcher_at_10_11_and_12_gb() {
+        for (vram, console) in [
+            (10 * 1024, Some("series-s")),
+            (10053, Some("series-s")),
+            (11 * 1024 - 1, Some("series-s")),
+            (11 * 1024, Some("series-x")),
+            (12 * 1024, Some("series-x")),
+            (12282, Some("series-x")),
+        ] {
+            for (name, vendor) in [
+                ("NVIDIA GeForce RTX 3080", Vendor::Nvidia),
+                ("AMD Radeon RX 6700 XT", Vendor::Amd),
+            ] {
+                let p = propose(&pc(name, vendor, vram), None);
+                assert_eq!(value(&p, "console"), console, "{name} {vram} MiB");
+                // The rest of the 10-12 GB row stays as it was.
+                assert_eq!(
+                    value(&p, "upscaler_mode"),
+                    Some("quality"),
+                    "{name} {vram} MiB"
+                );
+                assert_eq!(value(&p, "texture_detail"), None, "{name} {vram} MiB");
+            }
+        }
+    }
+
+    #[test]
+    fn a_16_gb_card_gets_series_x_and_quality_with_frame_generation() {
         for (name, vendor) in [
             ("NVIDIA GeForce RTX 4070 Ti SUPER", Vendor::Nvidia),
             ("AMD Radeon RX 7800 XT", Vendor::Amd),
             ("AMD Radeon RX 9070 XT", Vendor::Amd),
         ] {
             let p = propose(&pc(name, vendor, 16200), None);
-            assert_eq!(value(&p, "console"), None, "{name}");
+            assert_eq!(value(&p, "console"), Some("series-x"), "{name}");
             assert_eq!(value(&p, "upscaler_mode"), Some("quality"), "{name}");
             assert_eq!(value(&p, "frame_generation"), Some("2x"), "{name}");
             assert_eq!(value(&p, "resolution"), Some("2560x1440"), "{name}");
@@ -1684,12 +1730,13 @@ mod tests {
     fn reading_and_reporting_change_no_file() {
         let dir = scratch("read");
         let settings = dir.join("settings.ini");
+        // A 10 GB card: Series S is proposed over a new install's Series X.
         let p = propose(
-            &pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282),
+            &pc("NVIDIA GeForce RTX 3080", Vendor::Nvidia, 10053),
             Some(None),
         );
         let lines = compare(&p, &current_in_files(&settings));
-        let hw = pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282);
+        let hw = pc("NVIDIA GeForce RTX 3080", Vendor::Nvidia, 10053);
         let out = json(&Report {
             hw: &hw,
             proposal: &p,
@@ -1710,7 +1757,7 @@ mod tests {
         for field in [
             "\"hardware\"",
             "\"class\"",
-            "\"family\": \"rtx40\"",
+            "\"family\": \"rtx30\"",
             "\"tier\": \"10-12gb\"",
             "\"new_install\": true",
             "\"key\": \"console\"",

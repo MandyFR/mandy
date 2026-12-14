@@ -97,6 +97,9 @@
 //!   It binds nothing.
 
 mod alike;
+// amd-only: begin
+pub mod amd;
+// amd-only: end
 mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
@@ -124,6 +127,9 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
+// amd-only: begin
+pub use amd::{host_amd, host_rdna2, rdna2_device, set_host_amd, set_host_rdna2};
+// amd-only: end
 pub use lower::{host_float_bits, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -330,6 +336,41 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    // amd-only: begin
+    let first = translate_for_host(container);
+    // A compute program that does not translate for an RDNA host's 64-lane waves: once more
+    // with the forms of a 32-lane host, where [`amd::WAVE32_RETRY`] says.
+    if matches!(first, Err(ShaderError::Unsupported { .. }))
+        && wave32_retry_wanted(amd::WAVE32_RETRY.on(), lower::host_runs_wave64(), host_uses_wave32())
+        && Container::parse(container).ok().and_then(|c| translated_program(&c).ok()).is_some_and(|n| n.stage == HwStage::Cs)
+        && let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(container))
+    {
+        return Ok(shader);
+    }
+    first
+}
+
+/// Whether a program refused by [`translate_for_host`] is tried again with the forms of a
+/// 32-lane host: the form on (`on`), on a host of 64-lane waves (`wave64`) that is not
+/// already translated for 32 (`wave32`).
+fn wave32_retry_wanted(on: bool, wave64: bool, wave32: bool) -> bool {
+    on && wave64 && !wave32
+}
+
+#[cfg(test)]
+#[test]
+fn a_refused_program_is_tried_for_32_lanes_only_on_a_64_lane_host_with_the_form() {
+    assert!(wave32_retry_wanted(true, true, false));
+    assert!(!wave32_retry_wanted(false, true, false));
+    assert!(!wave32_retry_wanted(true, false, true));
+    assert!(!wave32_retry_wanted(true, true, true));
+    assert!(!wave32_retry_wanted(true, false, false));
+}
+
+/// [`translate`] with the forms of the host's wave size, or those
+/// [`lower::with_forced_wave32`] asks for.
+fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
+    // amd-only: end
     let _zone = leonida_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
@@ -435,6 +476,22 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
+    // amd-only: begin
+    // Where killed lanes do not ask their quad ([`amd::NO_LIVE_QUADS`]): every lane goes on
+    // past the kills ([`amd::KILLS_GO_ON`]), else they leave at them.
+    if amd::NO_LIVE_QUADS.on() {
+        if amd::KILLS_GO_ON.on() && !structure::live_quad_sources(p).is_empty() {
+            return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
+                Err(e) => {
+                    FELL_BACK.with(|f| f.set(Some(e)));
+                    structure::without_live_quads(|| translate_structured(c, native, p))
+                }
+                r => r,
+            };
+        }
+        return structure::without_live_quads(|| translate_structured(c, native, p));
+    }
+    // amd-only: end
     match translate_structured(c, native, p) {
         Err(e) if !structure::live_quad_sources(p).is_empty() => {
             FELL_BACK.with(|f| f.set(Some(e)));

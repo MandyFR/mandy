@@ -3354,11 +3354,40 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let vendor = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| d.VendorId);
+        let desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        let vendor = desc.as_ref().map(|d| d.VendorId);
         let nvidia = vendor == Some(0x10de);
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`leonida_shader::emit::USER_ZERO`), whichever way the device was chosen.
         leonida_shader::emit::set_host_nvidia(nvidia);
+        // And whether it is a Radeon, an RX 6000 one or another: the translation's AMD
+        // forms (`leonida_shader::emit::amd`) follow it. Set before any program is
+        // translated and before the translation cache's key is made.
+        let amd = vendor == Some(0x1002);
+        let rdna2 = amd && desc.as_ref().is_some_and(|d| leonida_shader::emit::rdna2_device(d.DeviceId));
+        leonida_shader::emit::set_host_amd(amd);
+        leonida_shader::emit::set_host_rdna2(rdna2);
+        if amd {
+            let forms: Vec<String> = leonida_shader::emit::amd::forms()
+                .iter()
+                .map(|f| format!("{}={}", f.name(), if f.on() { "on" } else { "off" }))
+                .collect();
+            tracing::info!(
+                rdna2,
+                device = format_args!("{:#06x}", desc.as_ref().map_or(0, |d| d.DeviceId)),
+                forms = %forms.join(" "),
+                "host device: AMD card, the translation's AMD forms follow it"
+            );
+        } else {
+            let asked: Vec<&str> = leonida_shader::emit::amd::forms()
+                .iter()
+                .filter(|f| f.asked() == Some(true))
+                .map(|f| f.name())
+                .collect();
+            if !asked.is_empty() {
+                tracing::info!(switches = %asked.join(" "), "host device: AMD forms asked on a card that is not AMD's");
+            }
+        }
         if nvidia && leonida_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = leonida_shader::emit::host_float_bits(),
@@ -3589,6 +3618,21 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
                  which the layer requires",
             )
         })
+}
+
+/// Whether new tile mappings also go behind every copy-queue write sent so far
+/// ([`Host::tiles_send`]): on an AMD card by default, where a new mapping of one part of
+/// a reserved buffer raced a copy to another part of it (the debug layer's message 1047)
+/// and other ports saw textures go wrong; `LEONIDA_TILES_AFTER_COPIES` `0` or `1` says
+/// otherwise on any card. Unmappings always wait.
+fn tiles_after_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        leonida_shader::emit::amd::form_on(
+            leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_TILES_AFTER_COPIES").ok().as_deref()),
+            leonida_shader::emit::host_amd(),
+        )
+    })
 }
 
 /// Places of a list's `held_lately`.
@@ -8428,8 +8472,16 @@ impl Host {
         };
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
+            // The alias pool's reserved copies made since the head of this
+            // submission (`crate::poolheap`, "Tiles and the queues"): their
+            // mappings on the graphics queue, then the copy queue behind
+            // them (and the pieces' mappings) before any copy into them.
+            crate::poolheap::send(self);
+            let pool = crate::poolheap::copies_wait_due();
             if !pieces.is_empty() {
                 crate::sparse::send(self);
+            }
+            if !pieces.is_empty() || pool {
                 self.copies_behind_tiles();
             }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
@@ -8570,6 +8622,14 @@ impl Host {
                     len: send.len,
                 })
                 .collect();
+            // A copy may go into a reserved copy of the alias pool made
+            // since the head of this submission: its mappings on the
+            // graphics queue first, and the copy queue behind them
+            // (`crate::poolheap`, "Tiles and the queues").
+            crate::poolheap::send(self);
+            if crate::poolheap::copies_wait_due() {
+                self.copies_behind_tiles();
+            }
             self.copy_send(number, &copies);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
@@ -10865,11 +10925,14 @@ impl Host {
     /// flight ([`Host::behind_copies`], [`Host::graphics_send`]): a list
     /// that holds nothing of the tiles may still read or write them there.
     /// New mappings need no wait: nothing sent before them reaches their
-    /// tiles. Either way the send is marked, so that every compute submission
-    /// from here on goes behind it ([`Host::sends_signal`]).
+    /// tiles, but for an AMD card ([`tiles_after_copies`]), where they go
+    /// behind the copy queue's writes too. Either way the send is marked, so
+    /// that every compute submission from here on goes behind it
+    /// ([`Host::sends_signal`]).
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
         Self::send_tile_mappings(
             unmaps,
+            tiles_after_copies(),
             || self.behind_copies(crate::queues::GRAPHICS),
             || self.graphics_send(crate::queues::SEND_TILES, |_| false),
             || self.sends_made.store(true, Ordering::Relaxed),
@@ -10879,6 +10942,7 @@ impl Host {
 
     fn send_tile_mappings(
         unmaps: bool,
+        after_copies: bool,
         wait_for_copies: impl FnOnce(),
         order_graphics_send: impl FnOnce(),
         mark_graphics_send: impl FnOnce(),
@@ -10888,6 +10952,9 @@ impl Host {
             wait_for_copies();
             order_graphics_send();
         } else {
+            if after_copies {
+                wait_for_copies();
+            }
             mark_graphics_send();
         }
         send();
@@ -11215,6 +11282,9 @@ impl Host {
         submitting(1, 1);
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
+        // The alias pool's tile mappings ahead of every send to the queue
+        // (`crate::poolheap`, "Tiles and the queues").
+        crate::poolheap::send(self);
         self.object_send(number, &mut submitted);
         let from = submitted[crate::queues::GRAPHICS];
         let real = list.list.cast().ok();
@@ -11407,7 +11477,10 @@ impl Host {
         }
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
-        // every list of this submission.
+        // every list of this submission. The alias pool's tile mappings
+        // ahead of them, at the head of the sends (`crate::poolheap`, "Tiles
+        // and the queues").
+        crate::poolheap::send(self);
         self.object_send(this_submission, &mut submitted);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
@@ -11718,6 +11791,10 @@ impl Host {
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
+        // Likewise the alias pool's reserved copies made by other threads
+        // while this submission was prepared (`crate::poolheap`), before
+        // the compute queue's mark is signalled (`Host::sends_signal`).
+        crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown);
@@ -15209,6 +15286,11 @@ static PRESENT_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::Atomi
 /// every resize.
 static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The swap chain's size now, `w << 32 | h` ([`OUTPUT_SIZE`]); 0 before it is made.
+pub(crate) fn output_size() -> u64 {
+    OUTPUT_SIZE.load(Ordering::Relaxed)
+}
+
 /// How an `output`-sized picture is shown in a `client`-sized window, if it
 /// is scaled down there along either axis: the scale of each axis (at most
 /// 1, what is kept of its samples) and the share of the picture's pixels
@@ -18680,6 +18762,11 @@ impl Host {
             .is_some_and(|d| d.VendorId == 0x1002)
     }
 
+    /// The host GPU adapter's PCI device id, if DXGI gives it.
+    pub(crate) fn device_id(&self) -> Option<u32> {
+        self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()).map(|d| d.DeviceId)
+    }
+
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
     pub(crate) fn is_discrete_nvidia(&self) -> bool {
         self.adapter
@@ -19123,6 +19210,33 @@ impl Host {
             Ok(()) => buffer,
             Err(error) => {
                 tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
+                None
+            }
+        }
+    }
+
+    /// [`Host::owned_title_buffer`]'s buffer reserved: its memory is the
+    /// tiles of the alias pool's heap its caller maps
+    /// (`crate::poolheap::map`).
+    pub(crate) fn owned_title_buffer_reserved(&self, size: u64) -> Option<ID3D12Resource> {
+        let device = self.device10()?;
+        let desc = crate::poolheap::buffer_desc(size);
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a plain reserved buffer; the out pointer is ours.
+        let made = unsafe {
+            device.CreateReservedResource2(
+                &desc,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                None,
+                None::<&ID3D12ProtectedResourceSession>,
+                None,
+                &mut buffer,
+            )
+        };
+        match made {
+            Ok(()) => buffer,
+            Err(error) => {
+                tracing::warn!(%error, size, "host buffers: no reserved GPU-owned title buffer");
                 None
             }
         }
@@ -19952,11 +20066,12 @@ mod lazy_touch_and_submit_tests {
 
     #[test]
     fn sparse_tile_mappings_wait_only_before_unmaps() {
-        let operations = |unmaps| {
+        let operations = |unmaps, after_copies| {
             let calls = std::cell::RefCell::new(Vec::new());
             let record = |name| calls.borrow_mut().push(name);
             Host::send_tile_mappings(
                 unmaps,
+                after_copies,
                 || record("wait for copies"),
                 || record("order graphics after compute"),
                 || record("mark graphics send"),
@@ -19964,13 +20079,20 @@ mod lazy_touch_and_submit_tests {
             );
             calls.into_inner()
         };
+        for after_copies in [false, true] {
+            assert_eq!(
+                operations(true, after_copies),
+                ["wait for copies", "order graphics after compute", "update tile mappings"]
+            );
+        }
         assert_eq!(
-            operations(true),
-            ["wait for copies", "order graphics after compute", "update tile mappings"]
-        );
-        assert_eq!(
-            operations(false),
+            operations(false, false),
             ["mark graphics send", "update tile mappings"]
+        );
+        // On an AMD card (`tiles_after_copies`) new mappings go behind the copies too.
+        assert_eq!(
+            operations(false, true),
+            ["wait for copies", "mark graphics send", "update tile mappings"]
         );
     }
 

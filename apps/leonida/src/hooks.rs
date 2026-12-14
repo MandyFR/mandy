@@ -1562,6 +1562,8 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    // The pipelines know the title is in play (`leonida_gpu::pipeline::ingame_tick`): no loading screen ticks.
+    leonida_hle::modules::d3d12x::ingame_tick();
     leonida_hle::reflex::tick_begin();
     let result = original(state);
     leonida_hle::reflex::tick_end();

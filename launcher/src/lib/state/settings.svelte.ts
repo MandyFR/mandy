@@ -260,6 +260,13 @@ export class SettingsStore {
     void this.#saveConfig()
   }
 
+  /** The start's saves notice was closed or used: saved with config.json, it is not shown again. */
+  markSavesOffered(): void {
+    if (this.#config.savesOffered) return
+    this.#config.savesOffered = true
+    void this.#saveConfig()
+  }
+
   /** The launcher's language; '' follows the system's. The window shows it at once. */
   setLanguage(setting: '' | Lang): void {
     this.#config.language = setting

@@ -902,43 +902,201 @@ describe('Game files', () => {
 })
 
 describe('Saves', () => {
-  const SOURCE: SaveSource = { dataDir: 'D:\\OldMandy\\data', label: 'Old Mandy', slots: 3, newest: 1_765_000_000 }
+  const source = (over: Partial<SaveSource>): SaveSource => ({
+    savesDir: 'D:\\Old\\data\\7952987A\\saves',
+    kind: 'folder',
+    label: 'Old',
+    slots: 1,
+    newest: 1_765_000_000,
+    copied: 0,
+    title: null,
+    auto: false,
+    current: false,
+    ...over,
+  })
+  const SOURCES: SaveSource[] = [
+    source({ savesDir: 'C:\\Docs\\Leonida-old\\data\\7952987A\\saves', label: 'Leonida-old', slots: 3 }),
+    source({
+      savesDir: 'C:\\Local\\Leonida\\d3d12\\data\\7952987A\\saves',
+      kind: 'mandy15',
+      label: '',
+      slots: 2,
+      title: 'Sample chapter one',
+    }),
+    source({ savesDir: 'C:\\Roaming\\app.skuza.vodka\\data\\7952987A\\saves', kind: 'vodka', label: '' }),
+    source({
+      savesDir: 'C:\\Mandy\\data\\7952987A\\saves-backup-1765000000',
+      kind: 'mandyCopy',
+      label: '',
+      copied: 1_765_000_000,
+    }),
+  ]
+  const card = () => screen.getByRole('heading', { name: 'Import saves?' }).closest('section') as HTMLElement
 
-  test('lists the sources found, and Import calls saves.import with the source', async () => {
-    const { user, t } = await openSetup({ commands: { findSaves: () => Promise.resolve([SOURCE]) } })
-    const card = screen.getByRole('heading', { name: 'Import saves?' }).closest('section') as HTMLElement
-    await waitFor(() => expect(within(card).getByText('Old Mandy')).toBeInTheDocument())
-    expect(card).toHaveTextContent('3 saves')
-    expect(card).toHaveTextContent('Newest save: ')
+  test('lists every source found, one row each: its title (or name), then its name and date', async () => {
+    await openSetup({ commands: { findSaves: () => Promise.resolve(SOURCES) } })
+    const list = await waitFor(() => within(card()).getByRole('radiogroup', { name: 'Saves found' }))
+    const rows = within(list).getAllByRole('radio')
+    expect(rows).toHaveLength(4)
+    expect(within(list).getByRole('radio', { name: /^Leonida-old/ })).toBeInTheDocument()
+    expect(within(list).getByRole('radio', { name: /Mandy 1\.5/ })).toBeInTheDocument()
+    expect(within(list).getByRole('radio', { name: /^VODKA/ })).toBeInTheDocument()
+    expect(within(list).getByRole('radio', { name: /^Mandy 2, copy of / })).toBeInTheDocument()
+    // The newest story save's title, when its header reads, comes first; its source's name and date under it. The
+    // count and the folder are in the row's tooltip only, so the row stays short.
+    expect(within(list).getByRole('radio', { name: /^Sample chapter one/ })).toBeInTheDocument()
+    expect(
+      within(list)
+        .getByRole('radio', { name: /^Sample chapter one/ })
+        .closest('label'),
+    ).toHaveTextContent('Mandy 1.5 · ')
+    expect(
+      within(list)
+        .getByRole('radio', { name: /^Sample chapter one/ })
+        .closest('label')?.title,
+    ).toContain('2 saves')
+    expect(
+      within(list)
+        .getByRole('radio', { name: /^Leonida-old/ })
+        .closest('label'),
+    ).not.toHaveTextContent(' · Sample')
+    expect(card()).not.toHaveTextContent(/beta/i)
+    // Nothing chosen yet: Import waits for a row.
+    expect(within(card()).getByRole('button', { name: 'Import' })).toBeDisabled()
+  })
+
+  test('an autosave shows its title without "(Auto)" and a quiet "auto" on the row’s right', async () => {
+    const auto = source({
+      savesDir: 'C:\\Auto\\data\\7952987A\\saves',
+      label: 'Auto',
+      title: 'Sample prologue',
+      auto: true,
+    })
+    await openSetup({ commands: { findSaves: () => Promise.resolve([auto, ...SOURCES]) } })
+    const list = await waitFor(() => within(card()).getByRole('radiogroup', { name: 'Saves found' }))
+    const row = within(list)
+      .getByRole('radio', { name: /^Sample prologue/ })
+      .closest('label') as HTMLElement
+    expect(row.querySelector('.name')).toHaveTextContent(/^Sample prologue$/)
+    expect(row.querySelector('.auto')).toHaveTextContent(/^auto$/)
+    expect(row.title.split('\n')[0]).toBe('Sample prologue (autosave)')
+    expect(row).not.toHaveTextContent('(Auto)')
+    // Only the autosave carries the mention.
+    expect(list.querySelectorAll('.auto')).toHaveLength(1)
+  })
+
+  test('the row chosen is the one Import copies', async () => {
+    const { user, t } = await openSetup({ commands: { findSaves: () => Promise.resolve(SOURCES) } })
+    const list = await waitFor(() => within(card()).getByRole('radiogroup', { name: 'Saves found' }))
+    await user.click(within(list).getByRole('radio', { name: /Mandy 1\.5/ }))
     const imp = vi.spyOn(stores.saves, 'import')
-    await user.click(within(card).getByRole('button', { name: 'Import' }))
-    expect(imp).toHaveBeenCalledExactlyOnceWith('D:\\OldMandy\\data')
+    await user.click(within(card()).getByRole('button', { name: 'Import' }))
+    expect(imp).toHaveBeenCalledExactlyOnceWith('C:\\Local\\Leonida\\d3d12\\data\\7952987A\\saves')
     await waitFor(() => expect(t.calls.importSaves).toHaveLength(1))
-    await waitFor(() => expect(card).toHaveTextContent('Imported 3 slots (sample).'))
+    expect(t.calls.importSaves?.[0]?.[0]).toBe('C:\\Local\\Leonida\\d3d12\\data\\7952987A\\saves')
+    await waitFor(() => expect(card()).toHaveTextContent('Imported 3 slots (sample).'))
+    // Looked again afterwards: Mandy's previous saves are now a copy to list.
+    await waitFor(() => expect(t.calls.findSaves?.length).toBeGreaterThanOrEqual(2))
+  })
+
+  test('the save in use is on top in green, and the source holding the same save is tagged', async () => {
+    const same = source({
+      savesDir: 'C:\\Docs\\Leonida-old\\data-dada\\7952987A\\saves',
+      label: 'Leonida-old\\data-dada',
+      title: 'Sample chapter two',
+      current: true,
+    })
+    await openSetup({
+      commands: {
+        findSaves: () => Promise.resolve([same, ...SOURCES]),
+        currentSave: () =>
+          Promise.resolve({ slots: 1, newest: 1_765_000_000, title: 'Sample chapter two', auto: false }),
+      },
+    })
+    const now = await waitFor(() => within(card()).getByTestId('saves-current'))
+    expect(now).toHaveTextContent(/^Current: Sample chapter two · /)
+    const list = within(card()).getByRole('radiogroup', { name: 'Saves found' })
+    const tagged = [...list.querySelectorAll('label')].filter((row) => row.querySelector('.tag'))
+    expect(tagged).toHaveLength(1)
+    expect(tagged[0]).toHaveTextContent(/^Sample chapter two\s*current/)
+    expect(tagged[0]).toHaveTextContent('data-dada')
+  })
+
+  test('without a save of its own, the top line says no game is in progress', async () => {
+    await openSetup({
+      commands: {
+        findSaves: () => Promise.resolve(SOURCES),
+        currentSave: () => Promise.resolve({ slots: 0, newest: 0, title: null, auto: false }),
+      },
+    })
+    await waitFor(() => expect(within(card()).getByTestId('saves-current')).toHaveTextContent('No game in progress'))
+    expect(card().querySelectorAll('.tag')).toHaveLength(0)
+  })
+
+  test('after an import, the line and the tags follow the new search', async () => {
+    let imported = false
+    const { user } = await openSetup({
+      commands: {
+        findSaves: () => Promise.resolve(SOURCES.map((s, i) => ({ ...s, current: imported && i === 1 }))),
+        currentSave: () =>
+          Promise.resolve(
+            imported
+              ? { slots: 2, newest: 1_765_000_000, title: 'Sample chapter one', auto: false }
+              : { slots: 0, newest: 0, title: null, auto: false },
+          ),
+        importSaves: () => {
+          imported = true
+          return Promise.resolve('Imported 2 save files.')
+        },
+      },
+    })
+    await waitFor(() => expect(within(card()).getByTestId('saves-current')).toHaveTextContent('No game in progress'))
+    await user.click(within(card()).getByRole('radio', { name: /^Sample chapter one/ }))
+    await user.click(within(card()).getByRole('button', { name: 'Import' }))
+    await waitFor(() =>
+      expect(within(card()).getByTestId('saves-current')).toHaveTextContent(/^Current: Sample chapter one · /),
+    )
+    expect(
+      within(card())
+        .getByRole('radio', { name: /^Sample chapter one/ })
+        .closest('label')
+        ?.querySelector('.tag'),
+    ).not.toBeNull()
+  })
+
+  test('the card comes right under This PC, before the help and the game files', async () => {
+    await openSetup({ commands: { findSaves: () => Promise.resolve(SOURCES) } })
+    const titles = [...document.querySelectorAll('.side section h3')].map((h) => h.textContent)
+    expect(titles.indexOf('Import saves?')).toBe(1)
+    expect(titles.indexOf('Import saves?')).toBeLessThan(titles.indexOf('Game files'))
   })
 
   test('with nothing found it says so', async () => {
     await openSetup({ commands: { findSaves: () => Promise.resolve([]) } })
-    const card = screen.getByRole('heading', { name: 'Import saves?' }).closest('section') as HTMLElement
-    await waitFor(() => expect(card).toHaveTextContent('No other Mandy saves found'))
+    await waitFor(() => expect(card()).toHaveTextContent('No saves found on this PC'))
+    expect(within(card()).getByRole('button', { name: 'Import' })).toBeDisabled()
   })
 
-  test('Pick folder asks for a folder and looks in it too', async () => {
+  test('Pick a folder asks for a folder, looks in it too and chooses what it holds', async () => {
     const pickFolder = vi.fn().mockResolvedValue('E:\\Elsewhere')
+    const chosen = source({ savesDir: 'E:\\Elsewhere\\data\\7952987A\\saves', kind: 'chosen', label: 'Elsewhere' })
     const { user, t } = await openSetup({
-      commands: { findSaves: () => Promise.resolve([]) },
+      commands: { findSaves: (_data, _game, extra) => Promise.resolve(extra ? [chosen] : []) },
       dialogs: { pickFolder },
     })
-    await user.click(screen.getByRole('button', { name: 'Pick folder' }))
+    await user.click(screen.getByRole('button', { name: 'Pick a folder…' }))
     expect(pickFolder).toHaveBeenCalledTimes(1)
-    await waitFor(() => expect(t.calls.findSaves?.at(-1)?.[1]).toBe('E:\\Elsewhere'))
+    await waitFor(() => expect(t.calls.findSaves?.at(-1)?.[2]).toBe('E:\\Elsewhere'))
+    await waitFor(() => expect(within(card()).getByRole('radio', { name: /^Elsewhere/ })).toBeChecked())
+    await user.click(within(card()).getByRole('button', { name: 'Import' }))
+    await waitFor(() => expect(t.calls.importSaves?.[0]?.[0]).toBe('E:\\Elsewhere\\data\\7952987A\\saves'))
   })
 
   test('a folder dialog that is dismissed changes nothing', async () => {
     const pickFolder = vi.fn().mockResolvedValue(null)
     const { user, t } = await openSetup({ commands: { findSaves: () => Promise.resolve([]) }, dialogs: { pickFolder } })
     await waitFor(() => expect(t.calls.findSaves).toHaveLength(1))
-    await user.click(screen.getByRole('button', { name: 'Pick folder' }))
+    await user.click(screen.getByRole('button', { name: 'Pick a folder…' }))
     expect(t.calls.findSaves).toHaveLength(1)
   })
 })

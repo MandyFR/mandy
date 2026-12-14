@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'vitest'
 import { i18n, t, tn } from './index.svelte'
 
 // The decisions taken when the owner read the copy sheet (2026-12-11): one word for the start state, plural families
-// where a count can be 1, a callout that reads right with a card name and with "this PC", clearer labels.
+// where a count can be 1, a recommended mark that reads right, clearer labels.
 
 afterEach(() => i18n.setLang('en'))
 
@@ -62,15 +62,26 @@ describe('counts that can be 1 are plural families', () => {
 })
 
 describe('labels', () => {
-  test('the callout reads right with a card and with "this PC"', () => {
-    expect(t('settings.upscaling.callout.lead', { gpu: 'RTX 3090' })).toBe('Best setup for RTX 3090:')
-    expect(t('settings.upscaling.callout.lead', { gpu: t('settings.upscaling.callout.this_pc') })).toBe(
-      'Best setup for this PC:',
-    )
+  test('the recommended block and marks read right', () => {
+    expect(t('settings.reco.mark', { value: 'Quality' })).toBe('recommended: Quality')
     i18n.setLang('fr')
-    expect(t('settings.upscaling.callout.lead', { gpu: t('settings.upscaling.callout.this_pc') })).toBe(
-      'Meilleur réglage pour ce PC :',
-    )
+    expect(t('settings.reco.mark', { value: 'Qualité' })).toBe('recommandé\u00a0: Qualité')
+    expect(t('settings.reco.title')).toBe('Recommandé pour votre PC')
+    expect(t('play.reco.apply')).toBe('Appliquer les réglages recommandés')
+  })
+
+  // One word for the advice in each language (as the PC Setup notices and the game's own recommendation say it), and
+  // the language's usual form of address: vous in French, tú in Spanish, você in Portuguese, Sie in German.
+  test.each([
+    ['en', 'Recommended for your PC', 'Recommended settings ✓'],
+    ['fr', 'Recommandé pour votre PC', 'Réglages recommandés ✓'],
+    ['es', 'Recomendado para tu PC', 'Ajustes recomendados ✓'],
+    ['pt', 'Recomendado para o seu PC', 'Configurações recomendadas ✓'],
+    ['de', 'Empfohlen für Ihren PC', 'Empfohlene Einstellungen ✓'],
+  ] as const)('%s: the Settings block and the Play line name the advice alike', (lang, title, applied) => {
+    i18n.setLang(lang)
+    expect(t('settings.reco.title')).toBe(title)
+    expect(t('play.reco.applied')).toBe(applied)
   })
 
   test('American spelling', () => {
@@ -78,9 +89,9 @@ describe('labels', () => {
     expect(t('setup.files.cancelled')).toBe('The check was canceled.')
   })
 
-  test('the newest save has a noun', () => {
-    expect(t('setup.saves.newest', { when: 'Dec 5' })).toBe('Newest save: Dec 5')
+  test('a copy of Mandy 2’s saves is named by its date', () => {
+    expect(t('setup.saves.copy', { when: '12/5/26' })).toBe('Mandy 2, copy of 12/5/26')
     i18n.setLang('fr')
-    expect(t('setup.saves.newest', { when: '5 déc.' })).toBe('Sauvegarde la plus récente : 5 déc.')
+    expect(t('setup.saves.copy', { when: '05/12/2026' })).toBe('Mandy 2, copie du 05/12/2026')
   })
 })

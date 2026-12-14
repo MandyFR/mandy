@@ -48,6 +48,85 @@
 //! Sharing is for a card that has no room for a host copy each
 //! (`crate::cardmem::share_pool`); with room, nothing here is used.
 //!
+//! **Tiles** (`LEONIDA_ALIAS_TILED`, on by default; `0` turns it off). A placed resource
+//! is one range of its heap, so the packing above holds more than the
+//! title's pages: two members that share one page overlap over the whole
+//! of the smaller, and one that shares a page with two members that do not
+//! share pushes them apart. With the switch on, and where the host can
+//! ([`tiled_host`]: one heap for any resource, tiled resources of the
+//! second tier, an NVIDIA card, not under Wine), a member's copy is a
+//! reserved resource instead and each of its 64 KiB tiles is mapped to a
+//! tile of the heap ([`tiles::lay_out`]): one heap tile for each of the
+//! title's pages, its `k`th tile on the tile of its `k`th page (address
+//! order), so that members share heap tiles exactly where the title has
+//! them share pages. A heap tile holds only members that share a page with
+//! each other, the restriction above tile by tile, in every build
+//! ([`tiles::lay_out`] splits the members over a page into groups that do;
+//! a layout that broke it would be dropped for the placed one). What the
+//! host cannot reserve (depth and stencil, several samples, 1D, 3D under
+//! the third tier) is placed whole in the same heap. A copy larger than the
+//! title's takes its further tiles wherever every member there shares with
+//! it. Measured elsewhere at 476-499 MB placed against 389 MB in tiles for
+//! the 644 resources of a drive as a Series S.
+//!
+//! Two members that share a page but overlap on it only in part (one has
+//! bytes there the other does not cover) are kept apart in tiles
+//! ([`kept_apart`]): on the console a write of one leaves the other's bytes
+//! outside the overlap as they were, and a pass may read them; on the host
+//! each copy has a layout of its own, swizzled per 64 KiB tile, so a write
+//! of one scrambles the whole shared tile of the other (seen as a fringe at
+//! the water's edge). Overlapping whole on every page they share, nothing
+//! of either is kept there on the console either, and they share as the
+//! title has them.
+//!
+//! **Tiles and the queues** (why no queue reaches a tile before it is
+//! mapped). A reserved copy is made on whichever thread asks for it, and
+//! its mappings wait here ([`map`]) for [`send`], which puts them on the
+//! graphics queue (`UpdateTileMappings`, ordered on its queue with the
+//! lists sent there). Nothing has used the copy then: a list names it only
+//! once it exists, and its first use reaches a queue only through a
+//! submission, under the submission lock, as [`send`] is.
+//! - Graphics queue: [`send`] runs at the head of every submission's sends
+//!   (`Host::submit` and `Host::execute_own`, before `object_send`, the
+//!   first send to the queue), again before the owned sends' copies and
+//!   again with `crate::sparse::send` just ahead of the lists, for copies
+//!   made by other threads while the submission was prepared. Every list
+//!   that may use a copy goes to the queue after its mappings.
+//! - Compute queue: a send is marked (`Host::tiles_send`, as the sparse
+//!   buffers' new mappings), the graphics queue's fence is signalled
+//!   behind it before the submission's lists go (`Host::sends_signal`), and
+//!   every compute submission from there on waits for that value. A
+//!   submission that is not sent ahead settles every flight first and runs
+//!   on the graphics queue.
+//! - Copy queue: the race. The owned sends (`Host::small_send`,
+//!   `Host::small_and_heap_send`) copy the title's bytes into GPU-owned
+//!   copies on the copy queue, which runs beside the graphics queue: a copy
+//!   into a reserved buffer made since the last send would write tiles not
+//!   mapped yet (lost on tier 2) and the bytes would be missing. Here,
+//!   before those copies, [`send`] puts the mappings on the graphics queue
+//!   and signals the tiles' fence behind them (`Host::geometry_tiles_sent`),
+//!   and the copy queue waits for that fence (`Host::copies_behind_tiles`)
+//!   before the copies ([`copies_wait_due`]). Only copies behind a send of
+//!   new mappings make the copy queue wait: at the pool's start and its
+//!   frame resets, and wherever a buffer member's copy is first made, which
+//!   may be mid-run (counted with the pieces' waits,
+//!   `crate::pieces::copies_waited`).
+//! - No unmapping: a copy keeps its mappings for its life and holds the
+//!   heap ([`hold`]); the host lets it go once every submission that may
+//!   use it has finished. So no mapping changes under work in flight, and
+//!   no queue waits as `crate::sparse`'s unmaps do. A copy let go unused
+//!   (another thread's was stored first) is let go by [`send`] through
+//!   `crate::host::retire`, as `crate::sparse` lets its ended buffers go,
+//!   not while its mapping may still be on the queue.
+//! - A read outside a submission (`Host::read_now`) of a copy no
+//!   submission used yet reads tiles maybe not mapped: on tier 2 that
+//!   reads zero, a defined result, where a placed copy shows another
+//!   member's bytes.
+//!
+//! With the switch off, what remains of this on the submission path is a
+//! few relaxed atomic reads per submission ([`send`], [`copies_wait_due`]),
+//! no write.
+//!
 //! Lock order: [`STATE`] is taken under a texture's own lock
 //! (`crate::resource` `hosted`); a buffer's copy asks for its place with no
 //! lock of `crate::shadow`'s held. Under it only the reservations' lock
@@ -57,15 +136,20 @@
 //! was stored first) leaves nothing behind.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap,
-    ID3D12Resource,
+    D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+    D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE, D3D12_TILED_RESOURCES_TIER_2,
+    D3D12_TILED_RESOURCES_TIER_3, ID3D12Heap, ID3D12Resource,
 };
 
 const PAGE: usize = 64 << 10;
@@ -89,6 +173,18 @@ struct Place {
     heap: usize,
     offset: u64,
     desc: D3D12_RESOURCE_DESC,
+    /// In tiles (module comment, "Tiles"): the heap tile of each of its
+    /// tiles; `None`: placed whole at `offset`.
+    tiles: Option<Arc<[u32]>>,
+}
+
+/// Where a member's host copy goes ([`texture`], [`buffer`]).
+pub(crate) enum Where {
+    /// Placed whole in the heap, at the offset.
+    Placed(ID3D12Heap, u64),
+    /// Reserved, its tiles mapped to the heap tiles named, in order
+    /// ([`map`]).
+    Tiled(ID3D12Heap, Arc<[u32]>),
 }
 
 /// A reservation's layout.
@@ -99,6 +195,9 @@ struct Layout {
     placement: u64,
     heaps: Vec<ID3D12Heap>,
     places: HashMap<usize, Place>,
+    /// In tiles: which heap tiles live members' copies are mapped to
+    /// ([`map`], [`gone`]), for the count of tiles in use.
+    uses: Option<tiles::Uses>,
 }
 
 #[derive(Default)]
@@ -136,7 +235,17 @@ const REFUSED: usize = 7;
 /// ([`pool_heap_priority`]), and of them those the device took.
 const PRIORITY_ASKED: usize = 8;
 const PRIORITY_SET: usize = 9;
-const COUNTS: usize = 10;
+/// Reserved copies whose mappings were queued ([`map`]); those refused (more
+/// tiles than laid out, or the heap not held: made on their own); mappings
+/// sent to the graphics queue ([`send`]).
+const TILED_MAPPED: usize = 10;
+const TILED_REFUSED: usize = 11;
+const TILED_SENT: usize = 12;
+/// Pairs kept apart in tiles ([`kept_apart`]); layouts in tiles that broke
+/// the restriction and were placed instead (expected 0).
+const TILED_APART: usize = 13;
+const TILED_UNSOUND: usize = 14;
+const COUNTS: usize = 15;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// Of the layout made last: members, the bytes of a host copy each, the
 /// heaps' bytes.
@@ -159,13 +268,23 @@ pub(crate) fn gone(object: usize, address: usize) {
     let Some(s) = g.as_mut() else { return };
     if s.members.get(&address).is_some_and(|m| m.object == object) {
         s.members.remove(&address);
+        // Its copy's tiles no longer count as in use (the copy itself goes
+        // when the host lets it go).
+        for layout in &mut s.layouts {
+            if let Some(uses) = layout.uses.as_mut()
+                && address >= layout.range.0
+                && address < layout.range.1
+            {
+                uses.unmap(address);
+            }
+        }
     }
 }
 
 /// Where the host copy of the texture at `address`, of host description
-/// `desc`, is placed: the heap and the offset. `None`: it is made with
-/// memory of its own.
-pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+/// `desc`, goes: placed in a heap at an offset, or reserved with its tiles
+/// mapped ([`Where`]). `None`: it is made with memory of its own.
+pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
     let found = place(address, desc);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
@@ -175,7 +294,7 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3
 
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB).
-pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
+pub(crate) fn buffer(address: usize, size: u64) -> Option<Where> {
     let found = place(address, &buffer_desc(size));
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
@@ -229,7 +348,7 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() {
         return None;
@@ -269,12 +388,354 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         COUNT[UNLIKE].fetch_add(1, Relaxed);
         return None;
     }
-    Some((layout.heaps[place.heap].clone(), place.offset))
+    let heap = layout.heaps[place.heap].clone();
+    Some(match &place.tiles {
+        Some(tiles) => Where::Tiled(heap, tiles.clone()),
+        None => Where::Placed(heap, place.offset),
+    })
+}
+
+/// Whether the pool is laid out in tiles where the host can, and whether
+/// `LEONIDA_ALIAS_TILED` was set (on by default, `0` turns it off; module
+/// comment, "Tiles"). Said once, with whether it is the default.
+fn tiled_asked() -> (bool, bool) {
+    static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let (on, set) = crate::perf_flags::default_on("LEONIDA_ALIAS_TILED");
+        tracing::info!(on, source = crate::perf_flags::source(set), "perf: alias pool in 64 KiB tiles (LEONIDA_ALIAS_TILED)");
+        (on, set)
+    })
+}
+
+/// Whether this host lays the pool out in tiles: asked for, one heap for
+/// every kind of resource, tiled resources of the second tier at least
+/// (reads of a tile not mapped give zero, writes to one are dropped; the
+/// first tier leaves both undefined), an NVIDIA card (the only one the
+/// layout was run on; others keep the placed layout until one is tried) and
+/// not under Wine (vkd3d's sparse binding; see `crate::sparse`). Said once,
+/// with why not.
+fn tiled_host(host: &crate::host::Host, options: &D3D12_FEATURE_DATA_D3D12_OPTIONS, one_heap: bool) -> bool {
+    let (asked, set) = tiled_asked();
+    if !asked {
+        return false;
+    }
+    let nvidia = host.is_discrete_nvidia();
+    let tier = options.TiledResourcesTier.0;
+    let why_not = if !one_heap {
+        Some("the host's heaps hold one kind of resource (resource heap tier 1)")
+    } else if tier < D3D12_TILED_RESOURCES_TIER_2.0 {
+        Some("tiled resources under the second tier")
+    } else if !nvidia {
+        Some("not an NVIDIA card (not tried there)")
+    } else if crate::host::on_wine() {
+        Some("under Wine")
+    } else if host.device10().is_none() {
+        Some("no ID3D12Device10 (CreateReservedResource2)")
+    } else {
+        None
+    };
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| match why_not {
+        None => tracing::info!(tier, "alias pool: laid out in 64 KiB tiles (LEONIDA_ALIAS_TILED)"),
+        // On by default, a host that cannot is no surprise: said at info.
+        Some(why) if !set => tracing::info!(tier, "alias pool: placed resources kept, not tiles: {why}"),
+        Some(why) => tracing::warn!(tier, "alias pool: LEONIDA_ALIAS_TILED asked, placed resources kept: {why}"),
+    });
+    why_not.is_none()
+}
+
+/// What the host cannot make reserved in the tiled layout, so it is placed
+/// whole in the heap: depth and stencil, several samples, 1D textures and 3D
+/// ones under the third tier.
+fn whole_in_tiles(desc: &D3D12_RESOURCE_DESC, tier: i32) -> bool {
+    (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0
+        || desc.SampleDesc.Count > 1
+        || desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D
+        || (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && tier < D3D12_TILED_RESOURCES_TIER_3.0)
+}
+
+/// `desc` as its reserved copy is made: a texture laid out in 64 KiB tiles;
+/// a buffer as it is.
+pub(crate) fn reserved_desc(desc: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC {
+    let mut desc = *desc;
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        desc.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+    }
+    desc.Alignment = 0;
+    desc
+}
+
+/// A reserved copy's mappings, waiting for [`send`].
+struct Mapping {
+    resource: ID3D12Resource,
+    heap: ID3D12Heap,
+    /// Its tiles, from its first in order: runs of heap tiles next to each
+    /// other (first, count).
+    runs: Vec<(u32, u32)>,
+    tiles: u32,
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Mapping {}
+
+/// What waits for the graphics queue ([`map`], [`send`]) and whether the
+/// copy queue must go behind the tiles' fence ([`copies_wait_due`]). One
+/// for the process ([`MAPPINGS`]); the tests make their own.
+struct Pending<T> {
+    queued: Mutex<Vec<T>>,
+    /// Something was queued since the last send.
+    due: AtomicBool,
+    /// Mappings were sent that the copy queue has not been put behind yet.
+    copies_due: AtomicBool,
+}
+
+impl<T> Pending<T> {
+    const fn new() -> Self {
+        Self { queued: Mutex::new(Vec::new()), due: AtomicBool::new(false), copies_due: AtomicBool::new(false) }
+    }
+
+    /// `item` waits for the next send. (Marked after it is in: a send that
+    /// misses the mark leaves it to the next, and the copy it maps reaches
+    /// a list only through a later submission, whose sends see it.)
+    fn push(&self, item: T) {
+        self.queued.lock().unwrap_or_else(|e| e.into_inner()).push(item);
+        self.due.store(true, Release);
+    }
+
+    /// Everything queued since the last send, to `send`, which puts it on
+    /// the graphics queue and signals the tiles' fence behind it; the copy
+    /// queue is due to wait from then on, not before. Nothing (one relaxed
+    /// read) when nothing was queued. Whether anything was sent.
+    fn send(&self, send: impl FnOnce(Vec<T>)) -> bool {
+        if !self.due.load(Relaxed) || !self.due.swap(false, Acquire) {
+            return false;
+        }
+        let queued = std::mem::take(&mut *self.queued.lock().unwrap_or_else(|e| e.into_inner()));
+        if queued.is_empty() {
+            return false;
+        }
+        send(queued);
+        self.copies_due.store(true, Release);
+        true
+    }
+
+    /// Whether the copy queue must go behind the tiles' fence before its
+    /// next copies: something was sent since it last was asked. `true`
+    /// once per send.
+    fn copies_wait_due(&self) -> bool {
+        self.copies_due.load(Relaxed) && self.copies_due.swap(false, Acquire)
+    }
+}
+
+static MAPPINGS: Pending<Mapping> = Pending::new();
+
+/// Whether the copy queue must go behind the tiles' fence before its next
+/// copies (`Host::copies_behind_tiles`): mappings were sent ([`send`]) since
+/// it last did. Asked, under the submission lock, right before the owned
+/// sends' copies; `false` always with the placed layout (one relaxed read),
+/// so that path is as before.
+pub(crate) fn copies_wait_due() -> bool {
+    MAPPINGS.copies_wait_due()
+}
+
+/// Of the heap tiles laid out for a member, those a reserved copy of
+/// `count` tiles is mapped to, its first `count`; `None` for a copy of no
+/// tile or of more tiles than laid out ([`map`] refuses it).
+fn tiles_for(count: u32, laid_out: &[u32]) -> Option<&[u32]> {
+    if count == 0 {
+        return None;
+    }
+    laid_out.get(..count as usize)
+}
+
+/// The reserved copy `resource` of the member at `address`
+/// ([`Where::Tiled`]) gets its tiles mapped to `heap`'s tiles `tiles` names,
+/// on the graphics queue ahead of anything that may use it ([`send`], module
+/// comment), and holds the heap ([`hold`]). `false` where it has more tiles
+/// than laid out or cannot hold the heap (counted): the caller lets it go
+/// and makes the copy on its own.
+pub(crate) fn map(address: usize, resource: &ID3D12Resource, heap: &ID3D12Heap, tiles: &Arc<[u32]>) -> bool {
+    let Some(host) = crate::host::host() else { return false };
+    let mut count = 0u32;
+    // SAFETY: a plain query on a live reserved resource; only the count is
+    // asked for.
+    unsafe { host.device.GetResourceTiling(resource, Some(&mut count), None, None, None, 0, std::ptr::null_mut()) };
+    let Some(mine) = tiles_for(count, tiles).filter(|_| hold(resource, heap)) else {
+        COUNT[TILED_REFUSED].fetch_add(1, Relaxed);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                count,
+                laid_out = tiles.len(),
+                "alias pool: a reserved copy has more tiles than laid out (or could not hold its heap): made on its \
+                 own (said once; counted)"
+            );
+        });
+        return false;
+    };
+    MAPPINGS.push(Mapping { resource: resource.clone(), heap: heap.clone(), runs: tiles::runs(mine), tiles: count });
+    COUNT[TILED_MAPPED].fetch_add(1, Relaxed);
+    // For the count of tiles in use: the layout whose heap it is.
+    let mut g = state();
+    if let Some(s) = g.as_mut()
+        && let Some(uses) = s
+            .layouts
+            .iter_mut()
+            .find(|l| l.heaps.iter().any(|h| h == heap) && address >= l.range.0 && address < l.range.1)
+            .and_then(|l| l.uses.as_mut())
+    {
+        uses.map(address, mine);
+    }
+    true
+}
+
+/// The mappings queued since the last send ([`map`]), on the graphics queue,
+/// then the tiles' fence signalled behind them there for the copy queue
+/// (`Host::copies_behind_tiles`, [`copies_wait_due`]). Under the submission
+/// lock, at every place the module comment ("Tiles and the queues") names.
+/// Nothing to do (one relaxed read) when nothing was queued.
+pub(crate) fn send(host: &crate::host::Host) {
+    MAPPINGS.send(|mappings| send_now(host, mappings));
+}
+
+fn send_now(host: &crate::host::Host, mappings: Vec<Mapping>) {
+    // The arrays made before the graphics queue's lock is taken.
+    let arrays: Vec<(Vec<u32>, Vec<u32>)> =
+        mappings.iter().map(|m| (m.runs.iter().map(|r| r.0).collect(), m.runs.iter().map(|r| r.1).collect())).collect();
+    // New mappings: nothing sent before them reaches their tiles through
+    // these copies, so no wait ahead (`Host::tiles_send`); the send is
+    // marked for the compute queue.
+    host.tiles_send(false, |queue| {
+        for (m, (starts, counts)) in mappings.iter().zip(&arrays) {
+            let first = [D3D12_TILED_RESOURCE_COORDINATE::default()];
+            let size = [D3D12_TILE_REGION_SIZE { NumTiles: m.tiles, UseBox: false.into(), ..Default::default() }];
+            // SAFETY: our queue, a live reserved resource and heap (held by
+            // the mapping); one region of all its tiles from its first, in
+            // its tile order; as many ranges as both arrays hold, all inside
+            // the heap (laid out so).
+            unsafe {
+                queue.UpdateTileMappings(
+                    &m.resource,
+                    1,
+                    Some(first.as_ptr()),
+                    Some(size.as_ptr()),
+                    &m.heap,
+                    starts.len() as u32,
+                    None,
+                    Some(starts.as_ptr()),
+                    Some(counts.as_ptr()),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+        }
+    });
+    // For the copy queue's copies into these copies (module comment); the
+    // copy queue is due to wait once this returns ([`Pending::send`]).
+    host.geometry_tiles_sent();
+    COUNT[TILED_SENT].fetch_add(mappings.len() as u64, Relaxed);
+    if crate::cardzones::times() {
+        say_tiles_in_use();
+    }
+    // The resources and heaps the mappings hold, once every submission
+    // running now has finished (this one is counted started): a copy let go
+    // unused has no other owner, and its mapping is on the queue
+    // (`crate::sparse` lets its ended buffers go so).
+    crate::host::retire(mappings);
+}
+
+/// With `LEONIDA_CARD_TIMES`: the pool's heap tiles under live members'
+/// copies against the heaps' tiles, when it moved by a MiB or more.
+fn say_tiles_in_use() {
+    static SAID: AtomicU64 = AtomicU64::new(u64::MAX);
+    let (used, heap) = tiles_in_use();
+    let was = SAID.load(Relaxed);
+    if was != u64::MAX && (used * PAGE as u64).abs_diff(was * PAGE as u64) < 1 << 20 {
+        return;
+    }
+    SAID.store(used, Relaxed);
+    tracing::info!(
+        "alias pool in tiles: {} MiB of its heap tiles under live copies, of {} MiB of heap (LEONIDA_CARD_TIMES)",
+        (used * PAGE as u64) >> 20,
+        (heap * PAGE as u64) >> 20,
+    );
+}
+
+/// Of the live layouts in tiles: heap tiles under live members' copies, and
+/// the heaps' tiles.
+fn tiles_in_use() -> (u64, u64) {
+    let g = state();
+    let Some(s) = g.as_ref() else { return (0, 0) };
+    s.layouts.iter().filter_map(|l| l.uses.as_ref()).fold((0, 0), |(u, h), uses| (u + uses.used() as u64, h + uses.tiles() as u64))
 }
 
 enum Why {
     Busy,
     NoHeap,
+}
+
+/// The largest size of `sizes` (bytes, alignment) and the largest
+/// alignment, no less than 64 KiB; those the host could not say are left
+/// out. What a member is laid out with, so that its copy, however it is
+/// made, never takes more than its place.
+fn largest(sizes: &[Option<(u64, u64)>]) -> (u64, u64) {
+    sizes.iter().flatten().fold((0, PAGE as u64), |(size, alignment), &(s, a)| (size.max(s), alignment.max(a)))
+}
+
+/// A member's title bytes on one page under it: the page, and from and to
+/// (offsets in the page).
+type Span = ([usize; 2], usize, usize);
+
+/// The bytes two members have on the same pages at the same offsets.
+fn common_bytes(a: &[Span], b: &[Span]) -> u64 {
+    let mut total = 0u64;
+    for &(page, a0, a1) in a {
+        for &(other, b0, b1) in b {
+            if page == other && a1.min(b1) > a0.max(b0) {
+                total += (a1.min(b1) - a0.max(b0)) as u64;
+            }
+        }
+    }
+    total
+}
+
+/// Whether `a` and `b` overlap only in part on a page they share: on it,
+/// one of them has bytes outside their common bytes there ([`common_bytes`]
+/// of that page), bytes the console keeps when the other is written. Bytes
+/// on pages they do not share are not counted: no heap tile of theirs is
+/// shared there.
+fn in_part(a: &[Span], b: &[Span]) -> bool {
+    let on = |spans: &[Span], page: [usize; 2]| -> u64 {
+        spans.iter().filter(|s| s.0 == page).map(|s| s.2.saturating_sub(s.1) as u64).sum()
+    };
+    a.iter().any(|&(page, ..)| {
+        let theirs = on(b, page);
+        if theirs == 0 {
+            return false;
+        }
+        let a_there: Vec<Span> = a.iter().copied().filter(|s| s.0 == page).collect();
+        let b_there: Vec<Span> = b.iter().copied().filter(|s| s.0 == page).collect();
+        let common = common_bytes(&a_there, &b_there);
+        common < on(a, page) || common < theirs
+    })
+}
+
+/// Kept apart in tiles (module comment, "Tiles"): every pair that shares a
+/// page and overlaps on one of the pages it shares only in part
+/// ([`in_part`]; `spans` gives each member's bytes). `shares` then says the
+/// two share nothing, and the layout gives them no heap tile in common
+/// ([`tiles::lay_out`]). Overlapping whole on every page they share, they
+/// share as the title has them. How many pairs.
+fn kept_apart(spans: &[&[Span]], shares: &mut [Vec<bool>]) -> usize {
+    let mut apart = 0;
+    for i in 0..spans.len() {
+        for j in i + 1..spans.len() {
+            if shares[i][j] && in_part(spans[i], spans[j]) {
+                shares[i][j] = false;
+                shares[j][i] = false;
+                apart += 1;
+            }
+        }
+    }
+    apart
 }
 
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
@@ -305,6 +766,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         size: u64,
         alignment: u64,
         heap: usize,
+        /// In the tiled layout: placed whole, not reserved.
+        whole: bool,
+        /// The title's pages under it, in address order, each once.
+        pages: Vec<[usize; 2]>,
+        /// Its title bytes on each page under it.
+        spans: Vec<Span>,
     }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a structure of the size given.
@@ -317,36 +784,69 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     }
     .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
+    let mut tiled = tiled_host(host, &options, one_heap);
+    let tier = options.TiledResourcesTier.0;
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
         // One the title gave no pages has no memory of the pool's.
-        let mut any = false;
+        let mut its: Vec<[usize; 2]> = Vec::new();
         for page in under(address, m.end) {
-            by_page.entry(page).or_default().push(ones.len());
-            any = true;
+            if !its.contains(&page) {
+                its.push(page);
+            }
         }
-        if !any {
+        if its.is_empty() {
             continue;
         }
+        let whole = !tiled || whole_in_tiles(&m.desc, tier);
         let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
             (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64)
         } else {
             // SAFETY: a plain query on a live device.
             let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
             if info.SizeInBytes == u64::MAX || info.Alignment == 0 {
-                by_page.values_mut().for_each(|v| v.retain(|&i| i != ones.len()));
                 continue;
             }
             // What it takes made castable, where the host says: no less
-            // than that.
+            // than that. In tiles, no less than reserved in 64 KiB tiles
+            // either, made castable or not: the copy may be made either way
+            // (`crate::resource` drops the casts where the host refuses
+            // them), and `map` refuses a copy with more tiles than laid out.
+            let placed = Some((info.SizeInBytes, info.Alignment));
             let castable = castable_info(host, &m.desc, &m.casts);
-            (
-                info.SizeInBytes.max(castable.map_or(0, |c| c.0)),
-                info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
-            )
+            let (in_tiles, castable_in_tiles) = if whole {
+                (None, None)
+            } else {
+                let reserved = reserved_desc(&m.desc);
+                // SAFETY: as above.
+                let info = unsafe { host.device.GetResourceAllocationInfo(0, &[reserved]) };
+                (
+                    (info.SizeInBytes != u64::MAX && info.Alignment != 0).then_some((info.SizeInBytes, info.Alignment)),
+                    castable_info(host, &reserved, &m.casts),
+                )
+            };
+            largest(&[placed, castable, in_tiles, castable_in_tiles])
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        for &page in &its {
+            by_page.entry(page).or_default().push(ones.len());
+        }
+        let first = pages.partition_point(|p| p.0 < address & !(PAGE - 1));
+        let spans = pages[first..]
+            .iter()
+            .take_while(|p| p.0 < m.end)
+            .map(|p| (p.1, address.max(p.0) - p.0, m.end.min(p.0 + PAGE) - p.0))
+            .collect();
+        ones.push(One {
+            address,
+            desc: m.desc,
+            size,
+            alignment,
+            heap: if one_heap { 0 } else { kind(&m.desc) },
+            whole,
+            pages: its,
+            spans,
+        });
     }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     for there in by_page.values() {
@@ -356,30 +856,86 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             }
         }
     }
-    // Largest first, each at the lowest offset (0, or the end of one
-    // placed) where everything placed that it would overlap shares a page
-    // with it.
-    let mut order: Vec<usize> = (0..ones.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
+    // In tiles, a pair that overlaps only in part on a page it shares is
+    // kept apart ([`kept_apart`]): no heap tile in common. (The placed
+    // layout is left as it was: its image is the reference.) With
+    // `LEONIDA_CARD_TIMES` the layout is made without the rule too, for
+    // what it costs.
+    let as_title = (tiled && crate::cardzones::times()).then(|| shares.clone());
+    let apart = if tiled {
+        let spans: Vec<&[Span]> = ones.iter().map(|o| o.spans.as_slice()).collect();
+        kept_apart(&spans, &mut shares)
+    } else {
+        0
+    };
+    COUNT[TILED_APART].fetch_add(apart as u64, Relaxed);
     let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
     let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        let there = &mut placed[one.heap];
-        let at = ends[one.heap]
+    // Each heap's top and alignment.
+    let mut tops: Vec<(u64, u64)> = vec![(0, PAGE as u64); heaps_n];
+    let mut tile_maps: Vec<Option<Arc<[u32]>>> = vec![None; ones.len()];
+    let mut uses = None;
+    // Heap tiles the rule costs (`LEONIDA_CARD_TIMES`).
+    let mut apart_cost: Option<i64> = None;
+    let laid = if tiled {
+        // Tiles (module comment): one heap, a tile for each of the title's
+        // pages.
+        let input: Vec<tiles::Member> = ones
             .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
+            .map(|o| tiles::Member {
+                tiles: o.size.div_ceil(PAGE as u64) as u32,
+                align: (o.alignment / PAGE as u64).max(1) as u32,
+                whole: o.whole,
+                pages: o.pages.clone(),
+            })
+            .collect();
+        let laid = tiles::lay_out(&input, &shares);
+        // Sound by construction; checked in every build all the same, as a
+        // tile under two members that do not share would show one's bytes
+        // scrambled by the other's writes: the placed layout instead.
+        if tiles::sound(&input, &shares, &laid) {
+            if let Some(as_title) = &as_title {
+                apart_cost = Some(i64::from(laid.top) - i64::from(tiles::lay_out(&input, as_title).top));
+            }
+            Some((input, laid))
+        } else {
+            COUNT[TILED_UNSOUND].fetch_add(1, Relaxed);
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "alias pool: a layout in tiles put members that do not share on one heap tile: placed resources \
+                     instead (said once; counted)"
+                );
+            });
+            None
         }
+    } else {
+        None
+    };
+    if let Some((input, laid)) = laid {
+        for (i, o) in ones.iter().enumerate() {
+            if o.whole {
+                offsets[i] = u64::from(laid.whole[i]) * PAGE as u64;
+            }
+        }
+        for (i, map) in laid.maps.into_iter().enumerate() {
+            tile_maps[i] = map.map(Into::into);
+        }
+        let alignment = ones.iter().filter(|o| o.whole).map(|o| o.alignment).max().unwrap_or(PAGE as u64);
+        tops[0] = (u64::from(laid.top) * PAGE as u64, alignment);
+        // The whole ones are in use from here (they are placed, not mapped).
+        let mut counted = tiles::Uses::new(laid.top);
+        for (i, o) in ones.iter().enumerate().filter(|(_, o)| o.whole) {
+            let first = laid.whole[i];
+            let range: Vec<u32> = (first..first + input[i].tiles).collect();
+            counted.map(o.address, &range);
+        }
+        uses = Some(counted);
+    } else {
+        tiled = false;
+        let blocks: Vec<Block> =
+            ones.iter().map(|o| Block { address: o.address, size: o.size, alignment: o.alignment, heap: o.heap }).collect();
+        (offsets, tops) = pack_placed(&blocks, &shares, heaps_n);
     }
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
@@ -388,11 +944,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     };
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
     let mut held = 0u64;
-    for (n, there) in placed.iter().enumerate() {
-        let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
-        let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
+    for (n, &(top, alignment)) in tops.iter().enumerate() {
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: top.next_multiple_of(alignment),
+            SizeInBytes: heap_bytes(top, alignment),
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: alignment,
             Flags: flags[n],
@@ -432,23 +986,131 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
-    tracing::debug!(
-        "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
-         own each, {} MB in {} heap(s), members overlapping only where the title has them share a page",
+    // The counter: the reservation, the title's pages under its members,
+    // what the host holds for them. A few a run (the start and frame
+    // resets): at info with LEONIDA_CARD_TIMES.
+    let line = Sizes {
+        reserved: (range.1 - range.0) as u64,
+        title_pages: (by_page.len() * PAGE) as u64,
+        heaps: held,
+        own_each: own,
+    };
+    let whole = if tiled { ones.iter().filter(|o| o.whole).count() } else { ones.len() };
+    // In tiles: the pairs kept apart, and with `LEONIDA_CARD_TIMES` the
+    // heap they cost against the layout without the rule.
+    let apart_text = match (tiled, apart_cost) {
+        (false, _) => String::new(),
+        (true, None) => format!("; {apart} pairs overlapping in part on a shared page kept apart"),
+        (true, Some(tiles)) => format!(
+            "; {apart} pairs overlapping in part on a shared page kept apart, {} KiB of heap for it",
+            tiles * (PAGE as i64 >> 10)
+        ),
+    };
+    let text = format!(
+        "alias pool: {:#x}+{:#x} laid out on the host in {}: {}; {} members of {} with pages under them ({} placed \
+         whole), in {} heap(s), members overlapping only where the title has them share a page{apart_text}",
         range.0,
         range.1 - range.0,
+        if tiled { "64 KiB tiles" } else { "placed resources" },
+        line.text(),
         ones.len(),
         members.range(range.0..range.1).count(),
-        own >> 20,
-        held >> 20,
+        whole,
         heaps.len(),
     );
+    if crate::cardzones::times() {
+        tracing::info!("{text} (LEONIDA_CARD_TIMES)");
+    } else {
+        tracing::debug!("{text}");
+    }
     let places = ones
         .iter()
+        .zip(tile_maps)
         .enumerate()
-        .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
+        .map(|(i, (o, tiles))| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc, tiles }))
         .collect();
-    Ok(Layout { range, placement, heaps, places })
+    Ok(Layout { range, placement, heaps, places, uses })
+}
+
+/// A member as the placed layout sees it.
+#[derive(Clone, Copy)]
+struct Block {
+    address: usize,
+    size: u64,
+    alignment: u64,
+    /// Which heap (one kind of resource each where the host's heaps hold
+    /// one kind, [`kind`]).
+    heap: usize,
+}
+
+/// The placed layout (module comment) of `blocks` in `heaps` heaps, with
+/// `shares[i][j]` saying whether the title has `i` and `j` share a page:
+/// largest first, each at the lowest offset (0, or the end of one placed)
+/// on its alignment where everything placed that it would overlap shares a
+/// page with it. Each one's offset, and each heap's top and alignment
+/// ([`heap_bytes`]).
+fn pack_placed(blocks: &[Block], shares: &[Vec<bool>], heaps: usize) -> (Vec<u64>, Vec<(u64, u64)>) {
+    let mut order: Vec<usize> = (0..blocks.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(blocks[i].size), blocks[i].address));
+    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps];
+    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps];
+    let mut offsets = vec![0u64; blocks.len()];
+    for &i in &order {
+        let one = &blocks[i];
+        let there = &mut placed[one.heap];
+        let at = ends[one.heap]
+            .iter()
+            .map(|&end| end.next_multiple_of(one.alignment))
+            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
+            .unwrap_or(0);
+        offsets[i] = at;
+        there.push((at, at + one.size, i));
+        let end = at + one.size;
+        let ends = &mut ends[one.heap];
+        if let Err(spot) = ends.binary_search(&end) {
+            ends.insert(spot, end);
+        }
+    }
+    let tops = placed
+        .iter()
+        .map(|there| {
+            (
+                there.iter().map(|p| p.1).max().unwrap_or(0),
+                there.iter().map(|p| blocks[p.2].alignment).max().unwrap_or(PAGE as u64),
+            )
+        })
+        .collect();
+    (offsets, tops)
+}
+
+/// The bytes of a heap whose members end at `top`, of `alignment`: at
+/// least a 64 KiB tile, on 64 KiB and on its alignment.
+fn heap_bytes(top: u64, alignment: u64) -> u64 {
+    top.max(PAGE as u64).next_multiple_of(PAGE as u64).next_multiple_of(alignment)
+}
+
+/// The sizes of a layout's line: the title's reservation, the title's
+/// pages under its members, the host's heaps, and what a host copy of its
+/// own each would hold.
+struct Sizes {
+    reserved: u64,
+    title_pages: u64,
+    heaps: u64,
+    own_each: u64,
+}
+
+impl Sizes {
+    fn text(&self) -> String {
+        let mib = |b: u64| b.div_ceil(1 << 20);
+        format!(
+            "{} MiB reserved by the title, {} MiB of its pages used, {} MiB in the host's heaps ({} MiB with a copy of its \
+             own each)",
+            mib(self.reserved),
+            mib(self.title_pages),
+            mib(self.heaps),
+            mib(self.own_each),
+        )
+    }
 }
 
 /// The residency priority of the pool's heaps, with the switch
@@ -531,6 +1193,314 @@ pub(crate) fn report() {
         c[PRIORITY_SET],
         c[PRIORITY_ASKED],
     );
+    let (used, heap) = tiles_in_use();
+    tracing::debug!(
+        "alias pool in tiles (LEONIDA_ALIAS_TILED): copies whose mappings were queued {}, sent {}, made on their own \
+         instead {} (expected 0); pairs kept apart {}; layouts placed instead for a tile under members that do not \
+         share {} (expected 0); heap tiles under live copies {} MiB of {} MiB",
+        c[TILED_MAPPED],
+        c[TILED_SENT],
+        c[TILED_REFUSED],
+        c[TILED_APART],
+        c[TILED_UNSOUND],
+        (used * PAGE as u64) >> 20,
+        (heap * PAGE as u64) >> 20,
+    );
+}
+
+/// The bookkeeping of the layout in tiles (module comment, "Tiles"): which
+/// heap tile each member's tiles go to, the runs a mapping is sent as, and
+/// which heap tiles live copies are mapped to. No device here: what the
+/// tests check without a card.
+pub(crate) mod tiles {
+    use std::collections::HashMap;
+
+    /// A member as the layout sees it, in 64 KiB tiles.
+    pub(crate) struct Member {
+        /// Its host copy's tiles (reserved), or its size in tiles (whole).
+        pub(crate) tiles: u32,
+        /// A whole one's alignment in tiles (1 for 64 KiB).
+        pub(crate) align: u32,
+        /// Placed whole (one range of the heap), not reserved.
+        pub(crate) whole: bool,
+        /// The title's pages under it, in address order, each once.
+        pub(crate) pages: Vec<[usize; 2]>,
+    }
+
+    /// A layout: each whole member's first tile (0 for the others), each
+    /// reserved member's heap tile for each of its tiles in order (`None`
+    /// for the whole ones), and the heap's tiles.
+    pub(crate) struct Laid {
+        pub(crate) whole: Vec<u32>,
+        pub(crate) maps: Vec<Option<Vec<u32>>>,
+        pub(crate) top: u32,
+        /// What it took: a member asked about a tile, and each member
+        /// already there it was compared with (the tests' bound).
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) work: u64,
+    }
+
+    /// The heap tiles and the members on each.
+    struct Heap<'a> {
+        on: Vec<Vec<usize>>,
+        shares: &'a [Vec<bool>],
+        work: std::cell::Cell<u64>,
+    }
+
+    impl Heap<'_> {
+        /// Whether tile `t` (one past the end: a new one) takes member `i`:
+        /// it is not on it yet and shares a page with every member there.
+        fn takes(&self, t: usize, i: usize) -> bool {
+            let there = self.on.get(t).map_or(&[][..], Vec::as_slice);
+            let mut compared = 0u64;
+            let takes = there.iter().all(|&j| {
+                compared += 1;
+                j != i && self.shares[i][j]
+            });
+            self.work.set(self.work.get() + 1 + compared);
+            takes
+        }
+
+        fn put(&mut self, t: usize, i: usize) {
+            if self.on.len() <= t {
+                self.on.resize(t + 1, Vec::new());
+            }
+            self.on[t].push(i);
+        }
+    }
+
+    /// The layout of `members`, `shares[i][j]` saying whether `i` and `j`
+    /// may share a heap tile (the title has them share a page, and they are
+    /// not kept apart).
+    ///
+    /// A member's `k`th tile stands for its `k`th page. The reserved members
+    /// over a page go in groups that all share with each other, in member
+    /// order: one group where `shares` says so of all of them (as the
+    /// title's pages alone do), more where a pair of them is kept apart.
+    /// Each group of a page gets one heap tile, so members share heap tiles
+    /// where they share pages, never across groups. First the whole ones,
+    /// largest first, each at the lowest tile on its alignment where every
+    /// tile of its range takes it; a group over a page of one with no tile
+    /// yet goes on the tile that stands for that page in its range, where
+    /// that tile takes the whole group. Then every other group, in the
+    /// order of the pages' names, on the first tile of the whole ones' that
+    /// takes all of it, else on a new tile. Last, a reserved member's tiles
+    /// past its pages (a host copy larger than the title's), each on the
+    /// first tile that takes it, else on a new one. Every member goes on a
+    /// tile only where it shares with every member there, so every tile
+    /// holds only members that share with each other, and none twice
+    /// ([`sound`]), whatever `shares` says.
+    pub(crate) fn lay_out(members: &[Member], shares: &[Vec<bool>]) -> Laid {
+        let n = members.len();
+        let mut heap = Heap { on: Vec::new(), shares, work: std::cell::Cell::new(0) };
+        // The reserved members over each page: those whose own tiles stand
+        // for it (a page past a member's tiles is not one of its tiles).
+        let mut over: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+        for (i, m) in members.iter().enumerate().filter(|(_, m)| !m.whole) {
+            for &page in m.pages.iter().take(m.tiles as usize) {
+                over.entry(page).or_default().push(i);
+            }
+        }
+        // Each page's groups, in the pages' order (index into `groups`).
+        let mut pages: Vec<[usize; 2]> = over.keys().copied().collect();
+        pages.sort_unstable();
+        let mut groups: Vec<([usize; 2], Vec<usize>)> = Vec::new();
+        let mut groups_of: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+        for page in pages {
+            let mut these: Vec<Vec<usize>> = Vec::new();
+            for &j in &over[&page] {
+                match these.iter_mut().find(|g| g.iter().all(|&k| shares[j][k])) {
+                    Some(g) => g.push(j),
+                    None => these.push(vec![j]),
+                }
+            }
+            for g in these {
+                groups_of.entry(page).or_default().push(groups.len());
+                groups.push((page, g));
+            }
+        }
+        let mut tile_of: Vec<Option<u32>> = vec![None; groups.len()];
+        let mut whole = vec![0u32; n];
+        let mut wholes: Vec<usize> = (0..n).filter(|&i| members[i].whole && members[i].tiles > 0).collect();
+        wholes.sort_by_key(|&i| (std::cmp::Reverse(members[i].tiles), i));
+        for i in wholes {
+            let m = &members[i];
+            let (count, step) = (m.tiles as usize, m.align.max(1) as usize);
+            let mut at = 0;
+            while !(0..count).all(|k| heap.takes(at + k, i)) {
+                at += step;
+            }
+            for k in 0..count {
+                heap.put(at + k, i);
+            }
+            whole[i] = at as u32;
+            for (k, page) in m.pages.iter().take(count).enumerate() {
+                for &g in groups_of.get(page).map_or(&[][..], Vec::as_slice) {
+                    let them = &groups[g].1;
+                    if tile_of[g].is_none() && them.iter().all(|&j| heap.takes(at + k, j)) {
+                        for &j in them {
+                            heap.put(at + k, j);
+                        }
+                        tile_of[g] = Some((at + k) as u32);
+                    }
+                }
+            }
+        }
+        let whole_top = heap.on.len();
+        for (g, (_, them)) in groups.iter().enumerate() {
+            if tile_of[g].is_some() {
+                continue;
+            }
+            let t = (0..whole_top).find(|&t| them.iter().all(|&j| heap.takes(t, j))).unwrap_or(heap.on.len());
+            for &j in them {
+                heap.put(t, j);
+            }
+            tile_of[g] = Some(t as u32);
+        }
+        // Each reserved member's heap tile for each page under it.
+        let mut tile_for: HashMap<(usize, [usize; 2]), u32> = HashMap::new();
+        for ((page, them), tile) in groups.iter().zip(&tile_of) {
+            if let Some(tile) = *tile {
+                for &j in them {
+                    tile_for.insert((j, *page), tile);
+                }
+            }
+        }
+        let mut maps: Vec<Option<Vec<u32>>> = vec![None; n];
+        for (i, m) in members.iter().enumerate().filter(|(_, m)| !m.whole) {
+            let mut map: Vec<u32> =
+                m.pages.iter().take(m.tiles as usize).filter_map(|p| tile_for.get(&(i, *p)).copied()).collect();
+            // Its tiles past its pages. (A tile that does not take it now
+            // never will while only its own tiles are added: one cursor.)
+            let mut t = 0;
+            while map.len() < m.tiles as usize {
+                if heap.takes(t, i) {
+                    heap.put(t, i);
+                    map.push(t as u32);
+                }
+                t += 1;
+            }
+            maps[i] = Some(map);
+        }
+        Laid { whole, maps, top: heap.on.len() as u32, work: heap.work.get() }
+    }
+
+    /// Whether `laid` keeps the rules of [`lay_out`] for `members`: every
+    /// reserved member has a heap tile for each of its tiles, none twice;
+    /// every whole one lies on its alignment inside the heap; every tile
+    /// holds only members that share a page with each other.
+    pub(crate) fn sound(members: &[Member], shares: &[Vec<bool>], laid: &Laid) -> bool {
+        let mut on: Vec<Vec<usize>> = vec![Vec::new(); laid.top as usize];
+        for (i, m) in members.iter().enumerate() {
+            let tiles: Vec<u32> = match (&laid.maps[i], m.whole) {
+                (None, true) => {
+                    let at = laid.whole[i];
+                    if !at.is_multiple_of(m.align.max(1)) {
+                        return false;
+                    }
+                    (at..at + m.tiles).collect()
+                }
+                (Some(map), false) => {
+                    let mut seen = map.clone();
+                    seen.sort_unstable();
+                    seen.dedup();
+                    if map.len() != m.tiles as usize || seen.len() != map.len() {
+                        return false;
+                    }
+                    map.clone()
+                }
+                _ => return false,
+            };
+            for t in tiles {
+                let Some(there) = on.get_mut(t as usize) else { return false };
+                there.push(i);
+            }
+        }
+        on.iter().all(|there| there.iter().all(|&i| there.iter().all(|&j| i == j || shares[i][j])))
+    }
+
+    /// `tiles` as runs of heap tiles next to each other (first, count), in
+    /// order: the ranges of one `UpdateTileMappings`.
+    pub(crate) fn runs(tiles: &[u32]) -> Vec<(u32, u32)> {
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        for &t in tiles {
+            match out.last_mut() {
+                Some((first, count)) if first.checked_add(*count) == Some(t) => *count += 1,
+                _ => out.push((t, 1)),
+            }
+        }
+        out
+    }
+
+    /// Where byte `at` of a reserved copy lies in the heap, given its map:
+    /// in the heap tile of its tile (`map[at / 64 KiB]`), at the same offset
+    /// in it. (What [`lay_out`]'s tile of a page means in bytes.)
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn heap_byte(map: &[u32], at: u64) -> Option<u64> {
+        const TILE: u64 = 64 << 10;
+        let t = *map.get(usize::try_from(at / TILE).ok()?)?;
+        Some(u64::from(t) * TILE + at % TILE)
+    }
+
+    /// Which heap tiles live copies are mapped to: each tile's count of
+    /// live members on it, by member (its address). For the count of tiles
+    /// in use; a member mapped again (a second copy at its address) is
+    /// counted once.
+    pub(crate) struct Uses {
+        refs: Vec<u32>,
+        of: HashMap<usize, Box<[u32]>>,
+        used: u32,
+    }
+
+    impl Uses {
+        pub(crate) fn new(top: u32) -> Self {
+            Self { refs: vec![0; top as usize], of: HashMap::new(), used: 0 }
+        }
+
+        /// The member at `key` mapped to `tiles`. `false` if it is mapped
+        /// already (nothing changes).
+        pub(crate) fn map(&mut self, key: usize, tiles: &[u32]) -> bool {
+            if self.of.contains_key(&key) {
+                return false;
+            }
+            for &t in tiles {
+                if let Some(r) = self.refs.get_mut(t as usize) {
+                    if *r == 0 {
+                        self.used += 1;
+                    }
+                    *r += 1;
+                }
+            }
+            self.of.insert(key, tiles.into());
+            true
+        }
+
+        /// The member at `key` ended. `false` if it was not mapped.
+        pub(crate) fn unmap(&mut self, key: usize) -> bool {
+            let Some(tiles) = self.of.remove(&key) else { return false };
+            for &t in &tiles {
+                if let Some(r) = self.refs.get_mut(t as usize)
+                    && *r > 0
+                {
+                    *r -= 1;
+                    if *r == 0 {
+                        self.used -= 1;
+                    }
+                }
+            }
+            true
+        }
+
+        /// Heap tiles with at least one live member on them.
+        pub(crate) fn used(&self) -> u32 {
+            self.used
+        }
+
+        /// The heap's tiles.
+        pub(crate) fn tiles(&self) -> u32 {
+            self.refs.len() as u32
+        }
+    }
 }
 
 #[cfg(test)]
@@ -553,5 +1523,584 @@ mod tests {
         assert_eq!(pool_heap_priority(true), Some(Priority::Critical));
         assert_ne!(pool_heap_priority(true), Some(Priority::Elevated));
         assert_eq!(pool_heap_priority(false), None);
+    }
+}
+
+#[cfg(test)]
+mod tile_tests {
+    use super::tiles::{Member, Uses, heap_byte, lay_out, runs, sound};
+    use super::{
+        Block, D3D12_RESOURCE_DESC, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, Pending, Span, buffer_desc, common_bytes,
+        heap_bytes, in_part, kept_apart, largest, pack_placed, reserved_desc, tiles_for, whole_in_tiles,
+    };
+
+    const T: u64 = 64 << 10;
+    /// A page in bytes, as a span's offsets count them.
+    const P: usize = 64 << 10;
+    /// The most work a pool the size of the title's may take to lay out
+    /// ([`super::tiles::Laid`]'s `work`): measured at 769,087 as the pages
+    /// say, 1,387,313 with a pair in three kept apart; about twice that.
+    const WORK_BOUND: u64 = 3_000_000;
+
+    /// The tests' xorshift, from one seed.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n.max(1)
+        }
+    }
+
+    /// A random pool of up to 40 members over up to 81 pages: reserved ones
+    /// and a fifth placed whole, host copies smaller than, as large as or
+    /// larger than the title's.
+    fn random_pool(rnd: &mut Rng) -> Vec<Member> {
+        let n = 1 + rnd.below(40) as usize;
+        let pool = 2 + rnd.below(80) as usize;
+        let mut members = Vec::new();
+        for _ in 0..n {
+            let mut pages: Vec<usize> = Vec::new();
+            for _ in 0..1 + rnd.below(10) {
+                let p = rnd.below(pool as u64) as usize;
+                if !pages.contains(&p) {
+                    pages.push(p);
+                }
+            }
+            let tiles = (pages.len() as u64 + rnd.below(5)).saturating_sub(2).max(1) as u32;
+            let whole = rnd.below(5) == 0;
+            let align = if whole { 1 << rnd.below(3) } else { 1 };
+            members.push(Member { tiles, align, whole, pages: pages.into_iter().map(page).collect() });
+        }
+        members
+    }
+
+    /// Every page of `pages` whole, as a member's spans.
+    fn full(pages: &[usize]) -> Vec<Span> {
+        pages.iter().map(|&n| (page(n), 0, P)).collect()
+    }
+
+    fn page(n: usize) -> [usize; 2] {
+        [7, n]
+    }
+
+    fn reserved(tiles: u32, pages: &[usize]) -> Member {
+        Member { tiles, align: 1, whole: false, pages: pages.iter().map(|&n| page(n)).collect() }
+    }
+
+    /// Who shares a page with whom, from the members' pages (as the pool
+    /// says it).
+    fn shares_of(members: &[Member]) -> Vec<Vec<bool>> {
+        let n = members.len();
+        let mut s = vec![vec![false; n]; n];
+        for i in 0..n {
+            for j in 0..n {
+                s[i][j] = i != j && members[i].pages.iter().any(|p| members[j].pages.contains(p));
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn a_copys_tiles_go_to_the_queue_as_runs_of_heap_tiles() {
+        assert_eq!(runs(&[3, 4, 5, 9, 0, 1]), vec![(3, 3), (9, 1), (0, 2)]);
+        assert_eq!(runs(&[]), Vec::<(u32, u32)>::new());
+        // Never one run over a tile given twice, nor past the last tile.
+        assert_eq!(runs(&[2, 2]), vec![(2, 1), (2, 1)]);
+        assert_eq!(runs(&[u32::MAX, 0]), vec![(u32::MAX, 1), (0, 1)]);
+    }
+
+    #[test]
+    fn a_byte_of_a_copy_lies_at_its_offset_in_the_heap_tile_its_tile_is_mapped_to() {
+        let map = [5, 2, 9];
+        assert_eq!(heap_byte(&map, 0), Some(5 * T));
+        assert_eq!(heap_byte(&map, T - 1), Some(5 * T + T - 1));
+        assert_eq!(heap_byte(&map, T + 100), Some(2 * T + 100));
+        assert_eq!(heap_byte(&map, 2 * T + 7), Some(9 * T + 7));
+        assert_eq!(heap_byte(&map, 3 * T), None);
+    }
+
+    #[test]
+    fn members_share_heap_tiles_exactly_where_they_share_pages() {
+        // A over pages 1 2 3, B over 3 4: they share page 3 alone. C over 5
+        // shares nothing.
+        let members = [reserved(3, &[1, 2, 3]), reserved(2, &[3, 4]), reserved(1, &[5])];
+        let shares = shares_of(&members);
+        let laid = lay_out(&members, &shares);
+        assert!(sound(&members, &shares, &laid));
+        let a = laid.maps[0].as_ref().unwrap();
+        let b = laid.maps[1].as_ref().unwrap();
+        let c = laid.maps[2].as_ref().unwrap();
+        // A's third tile and B's first stand for page 3: one heap tile.
+        assert_eq!(a[2], b[0]);
+        assert!(!a[..2].contains(&b[1]));
+        assert!(!a.contains(&c[0]) && !b.contains(&c[0]));
+        // One heap tile per page: five, not the six a copy of its own each
+        // would take, nor the five of placing B over A's end.
+        assert_eq!(laid.top, 5);
+    }
+
+    #[test]
+    fn a_copy_larger_than_its_pages_takes_tiles_only_where_everything_shares_with_it() {
+        // A: 4 tiles over 2 pages (1 2); B over page 2; C over page 9.
+        let members = [reserved(4, &[1, 2]), reserved(1, &[2]), reserved(1, &[9])];
+        let shares = shares_of(&members);
+        let laid = lay_out(&members, &shares);
+        assert!(sound(&members, &shares, &laid));
+        let a = laid.maps[0].as_ref().unwrap();
+        let c = laid.maps[2].as_ref().unwrap();
+        assert_eq!(a.len(), 4);
+        // Its tiles past its pages never on C's tile (they share nothing).
+        assert!(!a.contains(&c[0]));
+        assert_eq!(laid.top, 5);
+    }
+
+    #[test]
+    fn a_whole_one_lies_on_its_alignment_with_the_copies_over_its_pages_on_its_tiles() {
+        // D: depth, placed whole, 2 tiles aligned on 2, over pages 1 2. A
+        // over page 2 (shares with D); E over 3 (shares with nobody).
+        let members = [
+            Member { tiles: 2, align: 2, whole: true, pages: vec![page(1), page(2)] },
+            reserved(1, &[2]),
+            reserved(2, &[3, 4]),
+        ];
+        let shares = shares_of(&members);
+        let laid = lay_out(&members, &shares);
+        assert!(sound(&members, &shares, &laid));
+        assert!(laid.maps[0].is_none());
+        assert_eq!(laid.whole[0] % 2, 0);
+        // A on D's second tile, the one that stands for page 2.
+        assert_eq!(laid.maps[1].as_deref(), Some(&[laid.whole[0] + 1][..]));
+        assert!(laid.maps[2].as_ref().unwrap().iter().all(|&t| t >= laid.whole[0] + 2 || t < laid.whole[0]));
+    }
+
+    #[test]
+    fn random_pools_are_laid_out_soundly_and_no_larger_than_a_copy_each() {
+        let mut rnd = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..300 {
+            let members = random_pool(&mut rnd);
+            let shares = shares_of(&members);
+            let laid = lay_out(&members, &shares);
+            assert!(sound(&members, &shares, &laid), "unsound layout");
+            // Never more than a copy of its own each (plus the alignment
+            // the whole ones may skip).
+            let each: u64 = members.iter().map(|m| u64::from(m.tiles + m.align - 1)).sum();
+            assert!(u64::from(laid.top) <= each, "{} tiles for {each}", laid.top);
+        }
+    }
+
+    #[test]
+    fn random_pools_with_pairs_kept_apart_are_laid_out_soundly() {
+        // As the pool's pages say who shares, then a random part of the
+        // pairs that share kept apart: members over one page that may not
+        // share must never get one heap tile.
+        let mut rnd = Rng(0x2545_f491_4f6c_dd1d);
+        for _ in 0..300 {
+            let members = random_pool(&mut rnd);
+            let mut shares = shares_of(&members);
+            let every = 1 + rnd.below(4);
+            for i in 0..members.len() {
+                for j in i + 1..members.len() {
+                    if shares[i][j] && rnd.below(every) == 0 {
+                        shares[i][j] = false;
+                        shares[j][i] = false;
+                    }
+                }
+            }
+            let laid = lay_out(&members, &shares);
+            assert!(sound(&members, &shares, &laid), "unsound layout");
+            let each: u64 = members.iter().map(|m| u64::from(m.tiles + m.align - 1)).sum();
+            assert!(u64::from(laid.top) <= each, "{} tiles for {each}", laid.top);
+        }
+    }
+
+    #[test]
+    fn a_pool_the_size_of_the_titles_is_laid_out_in_bounded_work() {
+        // About the pool of a drive as a Series S: 650 members over 4,400
+        // pages, each sharing with a few neighbours, some larger on the
+        // host. Bounded in work (a member asked about a tile, and each
+        // member there it is compared with), not in time: the same on any
+        // machine and under any load.
+        let mut members = Vec::new();
+        for i in 0..650usize {
+            let first = (i * 37) % 4400;
+            let count = 1 + (i * 7) % 24;
+            let pages: Vec<usize> = (0..count).map(|k| (first + k * 3) % 4400).collect();
+            let tiles = count as u32 + u32::from(i % 5 == 0) * 2;
+            members.push(reserved(tiles, &pages));
+        }
+        members.push(Member { tiles: 64, align: 64, whole: true, pages: (0..64).map(page).collect() });
+        let mut shares = shares_of(&members);
+        let laid = lay_out(&members, &shares);
+        assert!(sound(&members, &shares, &laid));
+        assert!(laid.work < WORK_BOUND, "{} for the pool", laid.work);
+        // A pair in three kept apart: more groups, the work still bounded.
+        let mut k = 0;
+        for i in 0..members.len() {
+            for j in i + 1..members.len() {
+                if shares[i][j] {
+                    k += 1;
+                    if k % 3 == 0 {
+                        shares[i][j] = false;
+                        shares[j][i] = false;
+                    }
+                }
+            }
+        }
+        let laid = lay_out(&members, &shares);
+        assert!(sound(&members, &shares, &laid));
+        assert!(laid.work < WORK_BOUND, "{} with pairs kept apart", laid.work);
+    }
+
+    #[test]
+    fn a_copys_tiles_past_its_pages_are_found_in_one_pass_over_the_heap() {
+        // W, placed whole, over 100 pages; R over one page of its own, 40
+        // tiles on the host, sharing nothing with W. R's 39 tiles past its
+        // page are found by one cursor over the heap (W's 100 tiles, R's
+        // own, then new ones): 541 here, not a scan from the first tile for
+        // each (about 9,900).
+        let members = [
+            Member { tiles: 100, align: 1, whole: true, pages: (0..100).map(page).collect() },
+            reserved(40, &[200]),
+        ];
+        let shares = shares_of(&members);
+        let laid = lay_out(&members, &shares);
+        assert!(sound(&members, &shares, &laid));
+        assert_eq!(laid.maps[1].as_deref(), Some(&(100..140).collect::<Vec<u32>>()[..]));
+        assert!(laid.work < 1_000, "{}", laid.work);
+    }
+
+    #[test]
+    fn tiles_in_use_follow_maps_and_ends_and_come_back_for_reuse() {
+        let mut uses = Uses::new(6);
+        assert_eq!(uses.tiles(), 6);
+        assert!(uses.map(0x100, &[0, 1, 2]));
+        // B shares tile 2 with A.
+        assert!(uses.map(0x200, &[2, 3]));
+        assert_eq!(uses.used(), 4);
+        // No double map: a second copy at A's address counts once.
+        assert!(!uses.map(0x100, &[0, 1, 2]));
+        assert_eq!(uses.used(), 4);
+        // A ends: tile 2 is still B's.
+        assert!(uses.unmap(0x100));
+        assert_eq!(uses.used(), 2);
+        assert!(!uses.unmap(0x100));
+        // A again (the title made it anew): its tiles are used again.
+        assert!(uses.map(0x100, &[0, 1, 2]));
+        assert_eq!(uses.used(), 4);
+        assert!(uses.unmap(0x200));
+        assert!(uses.unmap(0x100));
+        assert_eq!(uses.used(), 0);
+        // A tile past the heap is not counted.
+        assert!(uses.map(0x300, &[5, 6]));
+        assert_eq!(uses.used(), 1);
+    }
+
+    #[test]
+    fn what_cannot_be_reserved_is_placed_whole_and_a_texture_is_reserved_in_tiles() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_TILED_RESOURCES_TIER_2,
+            D3D12_TILED_RESOURCES_TIER_3,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        let (t2, t3) = (D3D12_TILED_RESOURCES_TIER_2.0, D3D12_TILED_RESOURCES_TIER_3.0);
+        let target = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 65536,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        assert!(!whole_in_tiles(&target, t2));
+        assert!(whole_in_tiles(&D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..target }, t3));
+        assert!(whole_in_tiles(&D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..target }, t3));
+        assert!(whole_in_tiles(&D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE1D, ..target }, t3));
+        let volume = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..target };
+        assert!(whole_in_tiles(&volume, t2));
+        assert!(!whole_in_tiles(&volume, t3));
+        assert!(!whole_in_tiles(&buffer_desc(1 << 20), t2));
+        assert_eq!(reserved_desc(&target).Layout, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE);
+        assert_eq!(reserved_desc(&target).Alignment, 0);
+        let buffer = buffer_desc(1 << 16);
+        assert_eq!(reserved_desc(&buffer).Layout, buffer.Layout);
+    }
+
+    #[test]
+    fn members_over_one_page_that_may_not_share_never_get_one_heap_tile() {
+        // A and B over page 1, kept apart: the layout used to trust the
+        // pages and put both on page 1's tile.
+        let members = [reserved(1, &[1]), reserved(2, &[1, 2])];
+        let apart = vec![vec![false; 2]; 2];
+        let laid = lay_out(&members, &apart);
+        assert!(sound(&members, &apart, &laid));
+        let (a, b) = (laid.maps[0].as_ref().unwrap(), laid.maps[1].as_ref().unwrap());
+        assert!(b.iter().all(|t| !a.contains(t)), "{a:?} {b:?}");
+        // A third over the page that shares with both goes with the first
+        // (one group), the second alone: two heap tiles for the page.
+        let members = [reserved(1, &[1]), reserved(1, &[1]), reserved(1, &[1])];
+        let mut shares = shares_of(&members);
+        shares[0][1] = false;
+        shares[1][0] = false;
+        let laid = lay_out(&members, &shares);
+        assert!(sound(&members, &shares, &laid));
+        let tile = |i: usize| laid.maps[i].as_ref().unwrap()[0];
+        assert_eq!(tile(0), tile(2));
+        assert_ne!(tile(0), tile(1));
+        assert_eq!(laid.top, 2);
+        // Over a page of a whole one it is kept apart from: not on its
+        // tiles.
+        let members = [Member { tiles: 2, align: 1, whole: true, pages: vec![page(1), page(2)] }, reserved(1, &[2])];
+        let apart = vec![vec![false; 2]; 2];
+        let laid = lay_out(&members, &apart);
+        assert!(sound(&members, &apart, &laid));
+        let r = laid.maps[1].as_ref().unwrap()[0];
+        assert!(r < laid.whole[0] || r >= laid.whole[0] + 2, "{r} in {}..+2", laid.whole[0]);
+    }
+
+    #[test]
+    fn a_pair_overlapping_in_part_on_a_shared_page_is_kept_apart_whatever_it_is() {
+        // Two buffers, not the water's textures: A over pages 1 2 whole, B
+        // over the first half of page 2 only.
+        let a = full(&[1, 2]);
+        let b = [(page(2), 0, P / 2)];
+        assert!(in_part(&a, &b) && in_part(&b, &a));
+        let mut shares = vec![vec![false, true], vec![true, false]];
+        assert_eq!(kept_apart(&[&a, &b], &mut shares), 1);
+        assert!(!shares[0][1] && !shares[1][0]);
+        // Laid out so: no heap tile in common, B keeping its page.
+        let members = [reserved(2, &[1, 2]), reserved(1, &[2])];
+        let laid = lay_out(&members, &shares);
+        assert!(sound(&members, &shares, &laid));
+        let (ma, mb) = (laid.maps[0].as_ref().unwrap(), laid.maps[1].as_ref().unwrap());
+        assert!(mb.iter().all(|t| !ma.contains(t)), "{ma:?} {mb:?}");
+        // Next to each other on a page, no byte in common: the console
+        // keeps both, so they are kept apart too.
+        let left = [(page(3), 0, P / 2)];
+        let right = [(page(3), P / 2, P)];
+        assert!(in_part(&left, &right));
+        // The water's pair (a texture over pages 1-4, a target over the
+        // second half of page 4 and page 5) is one case of the rule.
+        let storage = full(&[1, 2, 3, 4]);
+        let target = [(page(4), P / 2, P), (page(5), 0, P)];
+        assert_eq!(common_bytes(&storage, &target), (P / 2) as u64);
+        assert!(in_part(&storage, &target));
+        // Of three, only the pair that overlaps in part.
+        let c = full(&[2]);
+        let mut shares = vec![vec![false, true, true], vec![true, false, true], vec![true, true, false]];
+        assert_eq!(kept_apart(&[&a, &b, &c], &mut shares), 2);
+        assert!(shares[0][2] && !shares[0][1] && !shares[1][2]);
+    }
+
+    #[test]
+    fn a_pair_overlapping_whole_on_every_shared_page_shares_as_the_title_has_it() {
+        // A over pages 1-3, B over 3-4, each whole: page 3 is all of both
+        // there; the pages they do not share are not counted.
+        let a = full(&[1, 2, 3]);
+        let b = full(&[3, 4]);
+        assert!(!in_part(&a, &b) && !in_part(&b, &a));
+        let mut shares = vec![vec![false, true], vec![true, false]];
+        assert_eq!(kept_apart(&[&a, &b], &mut shares), 0);
+        assert!(shares[0][1] && shares[1][0]);
+        let members = [reserved(3, &[1, 2, 3]), reserved(2, &[3, 4])];
+        let laid = lay_out(&members, &shares);
+        assert_eq!(laid.maps[0].as_ref().unwrap()[2], laid.maps[1].as_ref().unwrap()[0]);
+        assert_eq!(laid.top, 4);
+        // B ending in half of a page A has nothing on: still whole where
+        // they share.
+        let b_short = [(page(3), 0, P), (page(4), 0, P / 2)];
+        assert!(!in_part(&a, &b_short));
+        // The same bytes of a page each: whole.
+        let half = [(page(6), P / 4, 3 * P / 4)];
+        assert!(!in_part(&half, &half));
+        // No page in common: not in part, and a pair that does not share is
+        // left alone.
+        assert!(!in_part(&full(&[7]), &full(&[8])));
+        let mut none = vec![vec![false; 2]; 2];
+        assert_eq!(kept_apart(&[&full(&[6]), &half], &mut none), 0);
+    }
+
+    #[test]
+    fn mappings_go_to_the_queue_once_and_the_copy_queue_waits_behind_each_send() {
+        let pending: Pending<u32> = Pending::new();
+        // Nothing queued: nothing sent, no wait.
+        assert!(!pending.send(|_| panic!("nothing was queued")));
+        assert!(!pending.copies_wait_due());
+        pending.push(1);
+        pending.push(2);
+        // Not due before the send, nor while it runs (the fence is
+        // signalled in it).
+        assert!(!pending.copies_wait_due());
+        let mut got = Vec::new();
+        assert!(pending.send(|items| {
+            assert!(!pending.copies_wait_due());
+            got = items;
+        }));
+        assert_eq!(got, vec![1, 2]);
+        // The send took its mark back: the next submission's send is one
+        // relaxed read again, not the lock.
+        assert!(!pending.due.load(std::sync::atomic::Ordering::Relaxed));
+        // Due once, for the next copies.
+        assert!(pending.copies_wait_due());
+        assert!(!pending.copies_wait_due());
+        // Sent once.
+        assert!(!pending.send(|_| panic!("sent twice")));
+        // Queued after a send: the next one sends it.
+        pending.push(3);
+        assert!(pending.send(|items| assert_eq!(items, vec![3])));
+        // Two sends before the copies: one wait covers both (the fence's
+        // last value), and a send does not take the wait back.
+        pending.push(4);
+        assert!(pending.send(|items| assert_eq!(items, vec![4])));
+        assert!(pending.copies_wait_due());
+        assert!(!pending.copies_wait_due());
+    }
+
+    #[test]
+    fn mappings_queued_by_other_threads_while_sends_run_are_each_sent_once() {
+        let pending: Pending<u32> = Pending::new();
+        let mut got: Vec<u32> = Vec::new();
+        std::thread::scope(|s| {
+            for t in 0..4u32 {
+                let pending = &pending;
+                s.spawn(move || {
+                    for k in 0..2000 {
+                        pending.push(t * 2000 + k);
+                    }
+                });
+            }
+            while got.len() < 8000 {
+                pending.send(|items| got.extend(items));
+                std::thread::yield_now();
+            }
+        });
+        assert!(!pending.send(|_| panic!("left behind")));
+        got.sort_unstable();
+        assert_eq!(got, (0..8000).collect::<Vec<u32>>());
+        assert!(pending.copies_wait_due());
+    }
+
+    #[test]
+    fn a_copy_with_no_tile_or_more_tiles_than_laid_out_is_refused() {
+        let laid_out = [4, 5, 9];
+        assert_eq!(tiles_for(3, &laid_out), Some(&laid_out[..]));
+        assert_eq!(tiles_for(2, &laid_out), Some(&laid_out[..2]));
+        assert_eq!(tiles_for(4, &laid_out), None);
+        assert_eq!(tiles_for(u32::MAX, &laid_out), None);
+        assert_eq!(tiles_for(0, &laid_out), None);
+        assert_eq!(tiles_for(1, &[]), None);
+    }
+
+    /// The placed layout as it was before tiles, sizes included: a
+    /// texture's size and alignment from the host's placed and castable
+    /// ones, then the packing and the heaps' bytes, as written then.
+    fn placed_as_before(
+        infos: &[((u64, u64), Option<(u64, u64)>, usize, usize)],
+        shares: &[Vec<bool>],
+        heaps_n: usize,
+    ) -> (Vec<u64>, Vec<(u64, u64)>) {
+        let page = T;
+        let ones: Vec<(usize, u64, u64, usize)> = infos
+            .iter()
+            .map(|&(info, castable, heap, address)| {
+                (
+                    address,
+                    info.0.max(castable.map_or(0, |c| c.0)),
+                    info.1.max(castable.map_or(0, |c| c.1)).max(page),
+                    heap,
+                )
+            })
+            .collect();
+        let mut order: Vec<usize> = (0..ones.len()).collect();
+        order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].1), ones[i].0));
+        let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
+        let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
+        let mut offsets = vec![0u64; ones.len()];
+        for &i in &order {
+            let (_, size, alignment, heap) = ones[i];
+            let there = &mut placed[heap];
+            let at = ends[heap]
+                .iter()
+                .map(|&end| end.next_multiple_of(alignment))
+                .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + size || shares[i][j]))
+                .unwrap_or(0);
+            offsets[i] = at;
+            there.push((at, at + size, i));
+            let end = at + size;
+            let ends = &mut ends[heap];
+            if let Err(spot) = ends.binary_search(&end) {
+                ends.insert(spot, end);
+            }
+        }
+        let heaps = placed
+            .iter()
+            .map(|there| {
+                let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(page).next_multiple_of(page);
+                let alignment = there.iter().map(|p| ones[p.2].2).max().unwrap_or(page);
+                (top.next_multiple_of(alignment), alignment)
+            })
+            .collect();
+        (offsets, heaps)
+    }
+
+    #[test]
+    fn the_placed_layout_is_the_one_before_tiles() {
+        // The switch off: each member at its largest placed or castable size
+        // ([`largest`] with no size in tiles), packed ([`pack_placed`]) into
+        // heaps of [`heap_bytes`]: the offsets and heaps as before.
+        let mut rnd = Rng(0x1234_5678_9abc_def1);
+        for _ in 0..300 {
+            let n = 1 + rnd.below(40) as usize;
+            let heaps_n = if rnd.below(2) == 0 { 1 } else { 3 };
+            let pool = 2 + rnd.below(60) as usize;
+            let mut pages: Vec<Vec<usize>> = Vec::new();
+            let mut infos = Vec::new();
+            for i in 0..n {
+                let mut its: Vec<usize> = Vec::new();
+                for _ in 0..1 + rnd.below(8) {
+                    let p = rnd.below(pool as u64) as usize;
+                    if !its.contains(&p) {
+                        its.push(p);
+                    }
+                }
+                pages.push(its);
+                let alignment = [4096, T, 4 << 20][rnd.below(3) as usize];
+                let info = ((1 + rnd.below(40)) * 4096 * (1 + rnd.below(16)), alignment);
+                let castable = (rnd.below(3) == 0).then(|| (info.0 + rnd.below(4) * T, [4096, T][rnd.below(2) as usize]));
+                infos.push((info, castable, rnd.below(heaps_n as u64) as usize, 0x1000_0000 + i * 0x10_0000));
+            }
+            let mut shares = vec![vec![false; n]; n];
+            for i in 0..n {
+                for j in 0..n {
+                    shares[i][j] = i != j && pages[i].iter().any(|p| pages[j].contains(p));
+                }
+            }
+            let blocks: Vec<Block> = infos
+                .iter()
+                .map(|&(info, castable, heap, address)| {
+                    let (size, alignment) = largest(&[Some(info), castable, None, None]);
+                    Block { address, size, alignment, heap }
+                })
+                .collect();
+            let (offsets, tops) = pack_placed(&blocks, &shares, heaps_n);
+            let heaps: Vec<(u64, u64)> = tops.iter().map(|&(top, a)| (heap_bytes(top, a), a)).collect();
+            assert_eq!((offsets, heaps), placed_as_before(&infos, &shares, heaps_n));
+        }
+    }
+
+    #[test]
+    fn a_member_is_laid_out_at_its_largest_size_however_it_is_made() {
+        // Placed, castable, in tiles, in tiles castable: the largest of
+        // each, alignment no less than 64 KiB, the unknown left out.
+        assert_eq!(largest(&[Some((10 * T, T)), Some((11 * T, T)), Some((12 * T, T)), None]), (12 * T, T));
+        assert_eq!(largest(&[Some((13 * T, 4096)), None, Some((12 * T, T)), Some((12 * T, T))]), (13 * T, T));
+        assert_eq!(largest(&[Some((T, 4 << 20)), Some((2 * T, T))]), (2 * T, 4 << 20));
+        assert_eq!(largest(&[None, None]), (0, T));
+        // So its tiles never exceed what was laid out: a copy of any of
+        // those sizes fits.
+        let (size, _) = largest(&[Some((10 * T + 1, T)), Some((12 * T, T))]);
+        assert!(size.div_ceil(T) >= 12);
     }
 }

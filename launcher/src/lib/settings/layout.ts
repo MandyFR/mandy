@@ -339,10 +339,6 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
           ],
         },
       ),
-      own('lazy', launch('lazyPipelines'), 'switch', {
-        label: 'settings.advanced.lazy.label',
-        hint: 'settings.advanced.lazy.hint',
-      }),
       own(
         'workers',
         launch('subrenderWorkers'),

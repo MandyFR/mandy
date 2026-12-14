@@ -24,13 +24,14 @@ function baseName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path
 }
 
-/** Mirrors `pcsetup::recommended_preset` (Rust): console and texture detail by video memory. */
-function recommendedPreset(hardware: Hardware | null): { console: string; texture: string } | null {
+/** Mirrors `pcsetup::recommended_preset` (Rust): console and texture detail by video memory (Series S with textures
+ * two levels down under 7 GB, Series S up to 10 GB, Series X from 11 GB). */
+export function recommendedPreset(hardware: Hardware | null): { console: string; texture: string } | null {
   const gb = (hardware?.vramBytes ?? 0) / 2 ** 30
   if (gb <= 0) return null
   if (gb < 7) return { console: 'series-s', texture: '2 levels down' }
   if (gb < 11) return { console: 'series-s', texture: 'default' }
-  return null
+  return { console: 'series-x', texture: 'default' }
 }
 
 /** The page's own links are not fixes: "Fix all" leaves them to their buttons. */

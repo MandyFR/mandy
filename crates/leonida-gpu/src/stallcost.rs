@@ -170,9 +170,11 @@ pub(crate) fn line(seconds: f64) {
     }
     let extra = format!(
         "switches: stream history {} ({lost} whole passes for lost entries), shadow slabs {} ({placed} placed, \
-         {committed} committed), read park {} ({parked} readers parked)",
+         {committed} committed; ranges placed again {}; {}), read park {} ({parked} readers parked)",
         on(crate::perf_flags::stream_history()),
         on(crate::perf_flags::shadow_slabs()),
+        on(crate::perf_flags::shadow_slab_reuse()),
+        crate::ownedslab::counts_line(),
         on(crate::perf_flags::descriptor_read_park()),
     );
     if let Some(text) = text("zoom stalls", ZOOM, seconds, &sums, &extra) {

@@ -1,5 +1,5 @@
 //! Read-only committed title textures made resident by the paging queue
-//! (`LEONIDA_ASYNC_RESIDENT`, off by default), not on the thread that makes
+//! (`LEONIDA_ASYNC_RESIDENT`, on by default), not on the thread that makes
 //! them. Our `crate::residency` is another thing: the priorities WDDM
 //! keeps memory by.
 //!
@@ -298,15 +298,17 @@ mod tests {
     }
 
     /// With nothing pending, a view or a submission takes no lock and
-    /// waits for nothing; without the switch no texture is made not
-    /// resident.
+    /// waits for nothing; the switch is on unless its variable turns it off
+    /// (`0`), and with it off no texture is made not resident.
     #[test]
     fn nothing_pending_nothing_waits() {
         let _one = one();
         assert_eq!(PENDING.load(Ordering::Acquire), 0);
         assert!(paging().pending.is_empty());
+        let (on, _) = crate::perf_flags::default_on("LEONIDA_ASYNC_RESIDENT");
+        assert_eq!(crate::perf_flags::async_resident(), on);
         if std::env::var_os("LEONIDA_ASYNC_RESIDENT").is_none() {
-            assert!(!crate::perf_flags::async_resident());
+            assert!(crate::perf_flags::async_resident(), "on by default");
         }
     }
 

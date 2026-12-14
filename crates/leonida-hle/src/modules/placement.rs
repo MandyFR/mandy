@@ -265,8 +265,81 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
 pub fn start() {
     if bound_to().is_some() {
         leonida_gpu::on_frame_thread(frame_thread);
+        if worker_cores().is_some() {
+            leonida_gpu::pipeline::on_worker_cores(place_worker, unpin_worker);
+        }
         #[cfg(feature = "diagnostics")]
         leonida_gpu::on_report(report);
+    }
+}
+
+/// The processors of a hybrid processor's slower cores (its efficiency cores) within the process's, where the
+/// pipeline workers go in play (`leonida_gpu::pipeline::on_worker_cores`), and the process's processors, where
+/// they go back while the title loads. `None` on a processor with one kind of core (an X3D's cache-less cores
+/// are of the same kind: nothing changes there), with fewer than 4 processors of either kind, with
+/// `LEONIDA_PIPELINE_ECORES=0`, or where the host does not describe its cores.
+///
+/// Adapted from skuza-oss/vodka `aa9281b` and later (GPL-3.0-or-later): `spare_cores`, `background_ecores_mask`; here
+/// the slower cores are those of a lower efficiency class only, never the ones away from the larger cache.
+fn worker_cores() -> Option<(usize, usize)> {
+    static CORES: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+    *CORES.get_or_init(|| {
+        if !ecores_on(std::env::var("LEONIDA_PIPELINE_ECORES").ok().as_deref()) {
+            tracing::info!("thread placement: the pipeline workers stay on every processor in play (LEONIDA_PIPELINE_ECORES=0)");
+            return None;
+        }
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            return None;
+        }
+        let cores = classed_cores().ok()?;
+        let slow = slower_cores(&cores, allowed as u64)?;
+        tracing::info!(
+            efficiency_cores = listed(slow),
+            "thread placement: in play the pipeline workers run on the processor's efficiency cores, off the title's \
+             (LEONIDA_PIPELINE_ECORES=0 keeps them on every processor)"
+        );
+        Some((slow as usize, allowed))
+    })
+}
+
+/// `LEONIDA_PIPELINE_ECORES`: on unless `0`, `off` or `false`.
+fn ecores_on(value: Option<&str>) -> bool {
+    !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false"))
+}
+
+/// The processors (within `allowed`) of the cores of `cores` (efficiency class, processors) of the class
+/// just below the fastest: the efficiency cores, not a third class of low-power ones (a processor with
+/// low-power efficiency cores on its system die, far slower). `None` where all are of one class, or either
+/// kind has fewer than 4 processors there.
+fn slower_cores(cores: &[(u8, u64)], allowed: u64) -> Option<u64> {
+    let fastest = cores.iter().map(|core| core.0).max()?;
+    let next = cores.iter().map(|core| core.0).filter(|&class| class < fastest).max()?;
+    let of = |wanted: u8| cores.iter().filter(|core| core.0 == wanted).fold(0u64, |all, core| all | core.1) & allowed;
+    let (fast, slow) = (of(fastest), of(next));
+    (slow.count_ones() >= 4 && fast.count_ones() >= 4).then_some(slow)
+}
+
+/// Puts pipeline worker `thread` (a handle with the rights to set its affinity) back on all of the process's
+/// processors: a title thread waits for the pipeline it makes on the efficiency cores ([`worker_cores`]).
+fn unpin_worker(thread: usize) {
+    let Some((_, allowed)) = worker_cores() else { return };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let _ = set(thread as *mut c_void, allowed);
+}
+
+/// Places the calling pipeline worker on the efficiency cores (`slow`) or back on all of the process's
+/// processors ([`worker_cores`]).
+fn place_worker(slow: bool) {
+    let Some((slow_mask, allowed)) = worker_cores() else { return };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    if set(current_thread(), if slow { slow_mask } else { allowed }) == 0 {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::debug!("thread placement: the host refused to place a pipeline worker; it stays where it was");
+        }
     }
 }
 
@@ -574,11 +647,43 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::{
-        CONSOLE_PROCESSORS, CREATE_SUSPENDED, Mode, largest_cache_mask, parse_mode,
-        resume_created_thread,
+        CONSOLE_PROCESSORS, CREATE_SUSPENDED, Mode, ecores_on, largest_cache_mask, parse_mode,
+        resume_created_thread, slower_cores,
     };
     use std::ffi::c_void;
     use std::ffi::OsStr;
+
+    /// The pipeline workers' efficiency cores: those of a lower class on a hybrid processor with 4 or more of
+    /// each kind; none on a processor of one kind of core (an X3D's), nor with too few of either.
+    #[test]
+    fn efficiency_cores_are_only_a_hybrid_processors_slower_class() {
+        // 6 performance cores of 2 processors (class 1), 8 efficiency cores of 1 (class 0): 20 processors.
+        let mut hybrid: Vec<(u8, u64)> = (0..6).map(|c| (1u8, 0b11u64 << (2 * c))).collect();
+        hybrid.extend((0..8).map(|c| (0u8, 1u64 << (12 + c))));
+        assert_eq!(slower_cores(&hybrid, 0xf_ffff), Some(0xf_f000));
+        // Inside the process's processors only; too few of either kind there: none.
+        assert_eq!(slower_cores(&hybrid, 0x0_ffff), Some(0x0_f000));
+        assert_eq!(slower_cores(&hybrid, 0x0_7fff), None, "3 efficiency processors");
+        assert_eq!(slower_cores(&hybrid, 0xf_f007), None, "3 performance processors");
+        // Three classes (performance, efficiency, low-power efficiency on the system die): the efficiency cores
+        // only, not the low-power ones.
+        let mut three = hybrid.clone();
+        for core in three.iter_mut() {
+            core.0 += 1;
+        }
+        three.push((0u8, 1u64 << 20));
+        three.push((0u8, 1u64 << 21));
+        assert_eq!(slower_cores(&three, 0x3f_ffff), Some(0x0f_f000));
+        // One class (an X3D's two dies, a uniform processor): nothing changes.
+        let uniform: Vec<(u8, u64)> = (0..16).map(|c| (0u8, 0b11u64 << (2 * c))).collect();
+        assert_eq!(slower_cores(&uniform, u64::MAX), None);
+        assert_eq!(slower_cores(&[], u64::MAX), None);
+        assert!(ecores_on(None));
+        assert!(ecores_on(Some("1")));
+        assert!(!ecores_on(Some("0")));
+        assert!(!ecores_on(Some(" OFF ")));
+        assert!(!ecores_on(Some("false")));
+    }
 
     #[test]
     fn cores_mode_reads_each_word_whatever_its_case() {

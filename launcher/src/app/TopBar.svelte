@@ -22,6 +22,15 @@
   } = $props()
 
   const stores = useStores()
+
+  /** Mandy's Discord server in the browser (a link the backend knows by name). */
+  async function openDiscord(): Promise<void> {
+    try {
+      await stores.commands.openLink('discord')
+    } catch (error) {
+      stores.notices.push({ tone: 'error', title: t('setup.help.discord_failed'), body: String(error) })
+    }
+  }
   const { setup, run } = stores
 
   /** The PC SETUP badge counts what the page counts as to fix: the backend checks and the runtime packages (PLAY's status line names the same rows). */
@@ -105,6 +114,7 @@
     {#if setup.diagnostic}
       <span class="diag" data-tauri-drag-region>{t('top.diagnostic')}</span>
     {/if}
+    <button type="button" class="discord" title={t('top.discord')} onclick={() => void openDiscord()}>Discord</button>
     <StatusChip />
     <UpdatePill />
     <WindowButtons />
@@ -241,6 +251,19 @@
     align-items: center;
     gap: 14px;
     height: 100%;
+  }
+  .discord {
+    font-size: var(--fs-badge);
+    font-weight: var(--fw-label);
+    letter-spacing: var(--tracking-badge);
+    color: var(--mute);
+    padding: 4px 6px;
+    border-radius: var(--r-diag);
+    transition: color var(--dur-button) ease;
+  }
+  .discord:hover,
+  .discord:focus-visible {
+    color: var(--fg);
   }
   .diag {
     font-size: var(--fs-badge);

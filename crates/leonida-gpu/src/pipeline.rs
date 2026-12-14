@@ -590,6 +590,41 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// [`host_pipeline`] for a draw: in play, one of depth-tested geometry not made yet is not waited for when
+/// `may_skip` says the draw is at the render size (`make::ready_for`); `None` then, and the draw is dropped.
+pub(crate) fn host_pipeline_for_draw<'a>(this: This, may_skip: impl FnOnce() -> bool) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    make::ready_for(&pipeline(this).host, may_skip)
+}
+
+/// A draw was recorded with a depth target of size `extent` (`make::note_draw_extent`).
+pub(crate) fn note_draw_extent(extent: u64) {
+    make::note_draw_extent(extent);
+}
+
+/// Whether title pipeline `this` draws depth-tested geometry into colour targets it writes
+/// (`make::draws_geometry`): only such draws count for the render size.
+pub(crate) fn draws_geometry(this: This) -> bool {
+    !this.is_null() && make::draws_geometry(&pipeline(this).host)
+}
+
+/// Whether a draw counts for the render size (`make::votes_for_render_size`).
+pub(crate) fn votes_for_render_size(geometry: bool, full_view: bool) -> bool {
+    make::votes_for_render_size(geometry, full_view)
+}
+
+/// Whether a viewport covers a target of size `extent` (`make::covers_target`).
+pub(crate) fn covers_target(x: f32, y: f32, width: f32, height: f32, extent: u64) -> bool {
+    make::covers_target(x, y, width, height, extent)
+}
+
+/// Whether a depth target of size `extent` is at the render size (`make::at_render_extent`).
+pub(crate) fn at_render_extent(extent: u64) -> bool {
+    make::at_render_extent(extent)
+}
+
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask
@@ -1049,6 +1084,20 @@ pub fn feed_watchdog_at(at: usize) {
 /// first start.
 pub fn render_phases_built() {
     make::render_phases_built();
+}
+
+/// The title begins a tick of the game in play (the detour of `frame_game_state_ingame_tick_q`): the
+/// pipelines know it is in play (`make::ingame_tick`).
+pub fn ingame_tick() {
+    make::ingame_tick();
+}
+
+/// Sets what places the calling pipeline worker on a hybrid processor's efficiency cores in play (`true`) or
+/// back on all of the process's processors (`false`), and what puts another worker (a thread handle with the
+/// rights to set its affinity) back on all of them when a title thread waits for its pipeline
+/// (`make::on_worker_cores`): the thread placement's.
+pub fn on_worker_cores(place: fn(bool), unpin: fn(usize)) {
+    make::on_worker_cores(place, unpin);
 }
 
 /// The detour that calls [`render_phases_built`] is placed
