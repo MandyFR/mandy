@@ -400,6 +400,15 @@ players who tested it and sent us their reports, and to the projects listed belo
   its output (`LEONIDA_DSP_INPUT_COPY`, `crates/leonida-hle/src/modules/dsp.rs`). Written here: the wait, the frame's
   extent (`xma::frame_end`), the cap reservation of `LEONIDA_AUDIO_LOCK`, the switches, the counted log lines and the
   tests. All on by default since 2.0.5 except the ring's refusal.
+  Its `0585b40` (v0.7.1, GPL-3.0-or-later) is the source of the guard and the bound a pass of the guarded texture
+  heap compaction (`LEONIDA_TEX_COMPACT_GUARDED`, off by default, `crates/leonida-gpu/src/mips.rs`): no pass under
+  three heaps' worth of free space in the pools textures move in, a quarter free asked for until the card is past its
+  target, at most 32 MB, 48 textures or 4 refusals a pass. Its v0.7.1 `mips/maintenance.rs` is the source of the
+  compaction's three steps, for both switches: the textures chosen under the handles' lock (a group whose handles
+  show it under different names left), their new places made out of it, and each move shown under the lock again
+  only where its handles are as chosen, let go otherwise (`choose`, `place_moves`, `publish_ready`). Written here: the
+  switch and its default, `LEONIDA_TEX_COMPACT=0` over it, the placing stopped once past 1 ms, the placements let go after 120 frames waiting, the size checked again once
+  placed, the 5 s log line and the tests.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
