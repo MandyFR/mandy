@@ -88,6 +88,7 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/halves.rs"),
+        include_str!("emit/hpairs.rs"),
         include_str!("emit/lmul.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
@@ -135,6 +136,7 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/line.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
+        include_str!("emit/hpairs_tests.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/validator.rs"),
         include_str!("ir/tests.rs"),
@@ -142,7 +144,7 @@ pub fn aux_sources() -> &'static [&'static str] {
 }
 
 /// The switches the translation of a shader reads (`LEONIDA_...`): part of
-/// what a kept translation was made with.
+/// what a kept translation was made with, each as [`switch_key`] takes it.
 pub const SWITCHES: &[&str] = &[
     "LEONIDA_LOOP_REPORT",
     "LEONIDA_MESH_EDGE_FLAGS",
@@ -151,4 +153,18 @@ pub const SWITCHES: &[&str] = &[
     "LEONIDA_CONSTANTS_CBV",
     "LEONIDA_LEGACY_MUL",
     "LEONIDA_PINGPONG_EXCHANGE",
+    "LEONIDA_HALF_PAIRS",
 ];
+
+/// What a kept translation's key takes of switch `name` (one of [`SWITCHES`]) set to `value`, on a
+/// host where the 16-bit pairs are on by default or not (`half_pairs_on`: `emit::hpairs::default_on`):
+/// the value as it is set, but for `LEONIDA_HALF_PAIRS` the level it gives there (`emit::hpairs`),
+/// so the values that give one level share their translations.
+pub fn switch_key(name: &str, value: Option<&std::ffi::OsStr>, half_pairs_on: bool) -> Option<Vec<u8>> {
+    if name == "LEONIDA_HALF_PAIRS" {
+        // (a value that is no UTF-8 reads as unset, as `std::env::var` gives a run none)
+        let level = emit::hpairs::level_of(value.and_then(|v| v.to_str()), half_pairs_on);
+        return Some(format!("{level:?}").into_bytes());
+    }
+    value.map(|v| v.as_encoded_bytes().to_vec())
+}

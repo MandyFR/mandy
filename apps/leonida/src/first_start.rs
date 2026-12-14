@@ -1097,7 +1097,8 @@ mod tests {
             .env_remove("LEONIDA_STOP_MARKER")
             .env_remove("LEONIDA_PRECOMPILE_TITLE")
             .env_remove("LEONIDA_PIPELINE_RECIPES")
-            .env_remove("LEONIDA_WARM_LIBRARY");
+            .env_remove("LEONIDA_WARM_LIBRARY")
+            .env_remove("LEONIDA_HALF_PAIRS");
         for (key, value) in extra {
             command.env(key, value);
         }
@@ -1406,6 +1407,34 @@ mod tests {
         assert_eq!(in_step, in_game, "the precompile's translations would be another's than the game's");
         assert_eq!(unrelated_setting, in_game, "a variable the translation does not read changed the fingerprint");
         assert_ne!(other_setting, in_game, "a translation setting changes the fingerprint: the check can fail");
+    }
+
+    /// Leonida (this base): the 16-bit pairs' level is in the book's fingerprint as the translator's key takes it on the
+    /// host (`leonida_shader::switch_key`, `shader_cache::build`): off by default on every host for now
+    /// (`leonida_shader::emit::hpairs::default_on`; the measured default, on an NVIDIA card outside Wine, is held off),
+    /// so `LEONIDA_HALF_PAIRS=0` keeps the fingerprint the default gives and `1` changes it, whatever the card. Each
+    /// start is a process of its own, the host made first. (A key that took the host's default wrongly would give a
+    /// bisect with `0` the default's translations.)
+    #[test]
+    #[ignore = "needs a D3D12 device: cargo test -p leonida the_half_pairs_level_keys_the_fingerprint_on_this_host -- --ignored"]
+    fn the_half_pairs_level_keys_the_fingerprint_on_this_host() {
+        let root = sides_root("half-pairs");
+        let start = |value: Option<&str>| {
+            let mut extra = vec![("LEONIDA_FIRST_START_TRIED", "1")];
+            extra.extend(value.map(|v| ("LEONIDA_HALF_PAIRS", v)));
+            let said = side(&root, "game", "identity-level", &extra);
+            let fields: Vec<String> = said.split(' ').map(str::to_owned).collect();
+            assert_eq!(fields.len(), 4, "a fingerprint, the default, NVIDIA's card, Wine: {said}");
+            let flag = |n: usize| fields[n] == "true";
+            (fields[0].clone(), flag(1), flag(2), flag(3))
+        };
+        let (unset, default_on, nvidia, wine) = start(None);
+        let (on, off) = (start(Some("1")).0, start(Some("0")).0);
+        let _ = std::fs::remove_dir_all(&root);
+        eprintln!("this host: NVIDIA's card {nvidia}, Wine {wine}: on by default {default_on}");
+        assert!(!default_on, "off by default on every host: NVIDIA's card {nvidia}, Wine {wine}");
+        assert_ne!(on, off, "1 and 0 give one fingerprint");
+        assert!(off == unset && on != unset, "off by default: unset {unset}, 1 {on}, 0 {off}");
     }
 
     /// Leonida (this base): a precompile (`leonida warm`, as the first start runs it) that left planned pipelines
@@ -1767,19 +1796,28 @@ mod tests {
         match what.as_str() {
             "env" => println!("env {}", translation_settings()),
             "identity" => println!("identity {}", leonida_hle::known_pipelines::fingerprint()),
+            // (the default read once the fingerprint made the host)
+            "identity-level" => println!(
+                "identity-level {} {} {} {}",
+                leonida_hle::known_pipelines::fingerprint(),
+                leonida_shader::emit::hpairs::default_on(),
+                leonida_shader::emit::host_nvidia(),
+                leonida_shader::emit::hpairs::wine()
+            ),
             _ => panic!("{what}"),
         }
     }
 
-    /// The settings the translation takes in, as the translation's build hashes them (`leonida_shader::SWITCHES`,
-    /// `shader_cache::build`), in hex.
+    /// The settings the translation takes in, as the translation's build hashes them (`leonida_shader::SWITCHES`, each
+    /// as `leonida_shader::switch_key` takes it on this host, `shader_cache::build`), in hex.
     fn translation_settings() -> String {
         let mut h = blake3::Hasher::new();
         for name in leonida_shader::SWITCHES {
             h.update(name.as_bytes());
             h.update(b"=");
-            if let Some(value) = std::env::var_os(name) {
-                h.update(value.as_encoded_bytes());
+            let value = std::env::var_os(name);
+            if let Some(value) = leonida_shader::switch_key(name, value.as_deref(), leonida_shader::emit::hpairs::default_on()) {
+                h.update(&value);
             }
             h.update(&[0]);
         }
