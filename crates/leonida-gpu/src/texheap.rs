@@ -361,7 +361,9 @@ pub(crate) fn heap_of(texture: &ID3D12Resource) -> u64 {
 /// The heaps of the pools of textures that are no targets holding at most
 /// [`THIN_MILLI`] of their size, the emptiest first, at most `cap`, and the
 /// free bytes of the other heaps of those pools; `None` before the first
-/// texture or with none.
+/// texture or with none. A sparse heap is listed only where the other heaps
+/// of its own pool have free space, since a texture moves only within its
+/// pool (`d3d12ma/shim.cpp`, `leonida_d3d12ma_sparse`).
 pub(crate) fn sparse(cap: usize) -> Option<(Vec<u64>, u64)> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
     let mut heaps = vec![0u64; cap];
@@ -634,8 +636,30 @@ mod tests {
         assert!(!on.add(0x3000, 1 << 20, -1), "a heap of its own is not counted");
         assert_eq!(on.sparse(), (vec![0x1000], 16 << 20));
         on.sub(0x1000, 16 << 20);
-        assert_eq!(on.sparse(), (vec![], 16 << 20), "an empty heap leaves the account");
+        assert_eq!(on.sparse(), (vec![], 0), "an empty heap leaves the account (and no pool is listed)");
         assert!(on.touches() >= 5);
+    }
+
+    /// A texture moves only within its own pool (`relocate`): a sparse heap
+    /// whose pool has no free space in its other heaps is not listed, even
+    /// where the other pool has some, and the room is its own pool's only.
+    /// Adapted from skuza-oss/vodka v0.7.2, GPL-3.0-or-later.
+    #[test]
+    fn a_sparse_heap_is_listed_only_where_its_own_pool_has_room() {
+        let on = TestHeaps::new(true);
+        // Pool 0: one heap a quarter full, none fuller. Pool 2: one heap
+        // three quarters full (16 MB free).
+        assert!(on.add(0x1000, 16 << 20, 0));
+        assert!(on.add(0x2000, 48 << 20, 2));
+        assert_eq!(on.sparse(), (vec![], 0), "pool 2's free space is no room for pool 0's textures");
+        // A fuller heap in pool 0 (8 MB free): pool 0's sparse heap is listed
+        // with that room only.
+        assert!(on.add(0x3000, 56 << 20, 0));
+        assert_eq!(on.sparse(), (vec![0x1000], 8 << 20));
+        // A sparse heap of pool 2 too: both listed, the emptiest first, with
+        // both pools' room.
+        assert!(on.add(0x4000, 4 << 20, 2));
+        assert_eq!(on.sparse(), (vec![0x4000, 0x1000], 24 << 20));
     }
 
     /// On a device (WARP or the card): an allocator made without the

@@ -2525,6 +2525,8 @@ fn compact(m: &mut Mips, sparse: &[u64], room: u64) {
         .map(|(_, g)| g)
         .collect();
     order.sort_by_key(|g| g.rank);
+    let mut refusals = REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
+    refusals.expire(frame);
     let (budget, moved_from) = run_moves(order, room, |g| g.hosted.bytes(), |g| g.hosted.heap(), |g| {
         let Some(old) = g.hosted.made() else { return Move::Skipped };
         let Some(count) = single_plane_subresources(g.hosted.desc()) else { return Move::Skipped };
@@ -2541,8 +2543,14 @@ fn compact(m: &mut Mips, sparse: &[u64], room: u64) {
         if shown.len() != g.handles.len() {
             return Move::Skipped;
         }
+        let key = Arc::as_ptr(&g.hosted) as usize;
+        if refusals.waits(key, frame) {
+            REFUSED_SKIPS.fetch_add(1, Relaxed);
+            return Move::Skipped;
+        }
         let Some((texture, size)) = crate::texheap::relocate(host, old) else {
             COMPACTED[4].fetch_add(1, Relaxed);
+            refusals.refused(key, frame);
             return Move::Refused;
         };
         let new = g.hosted.moved(texture, size);
@@ -2567,6 +2575,62 @@ fn compact(m: &mut Mips, sparse: &[u64], room: u64) {
         let dropped = m.store.drop_kept_where(frame, |s| drops_kept_of(&moved_from, s.hosted.heap()));
         COMPACTED[3].fetch_add(dropped, Relaxed);
     }
+}
+
+/// How many frames a texture whose move was refused (no place in a fuller
+/// heap of its pool) is passed over by the passes after
+/// (`LEONIDA_TEX_COMPACT_SKIP_REFUSED`, on with the compaction; `0` tries it
+/// again at every pass, as before).
+const REFUSED_WAIT_FRAMES: u64 = 16;
+
+/// The textures refused lately, by their `Hosted`'s address, and the frame
+/// from which they are tried again. A pass ends after [`COMPACT_REFUSED`]
+/// refusals: without this, the same few textures that never fit, first in
+/// the order (the emptiest heaps), would end every pass before the others
+/// are tried. Under the handles' lock's pass only; at most
+/// [`COMPACT_REFUSED`] added a frame, each gone after
+/// [`REFUSED_WAIT_FRAMES`]. An address taken again by another texture
+/// meanwhile only waits out the rest of the wait.
+/// Adapted from skuza-oss/vodka v0.7.2, GPL-3.0-or-later.
+#[derive(Default)]
+struct Refusals {
+    until: HashMap<usize, u64>,
+}
+
+impl Refusals {
+    /// Forgets the waits that are over at `frame`.
+    fn expire(&mut self, frame: u64) {
+        self.until.retain(|_, &mut until| until > frame);
+    }
+
+    /// Whether the texture `key` still waits at `frame`.
+    fn waits(&self, key: usize, frame: u64) -> bool {
+        skip_refused() && self.until.get(&key).is_some_and(|&until| until > frame)
+    }
+
+    /// The move of `key` refused at `frame`.
+    fn refused(&mut self, key: usize, frame: u64) {
+        if skip_refused() {
+            self.until.insert(key, frame.saturating_add(REFUSED_WAIT_FRAMES));
+        }
+    }
+}
+
+static REFUSALS: std::sync::LazyLock<Mutex<Refusals>> = std::sync::LazyLock::new(Default::default);
+/// Since the start: textures passed over as refused lately.
+static REFUSED_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+/// `LEONIDA_TEX_COMPACT_SKIP_REFUSED`: on where unset (with the compaction
+/// on), `0` turns it off; read once.
+fn skip_refused() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let word = leonida_core::switch::word(
+            "LEONIDA_TEX_COMPACT_SKIP_REFUSED",
+            &["0", "off", "false", "no", "1", "on", "true", "yes"],
+        );
+        !matches!(word, Some("0" | "off" | "false" | "no"))
+    })
 }
 
 /// Whether `g`'s texture may move: every user the store counts for it shows
@@ -2604,10 +2668,40 @@ pub(crate) fn compaction_line() -> String {
         c[5]
     );
     format!(
-        "; the registry's textures alive {all} ({} MB), of them the mip handles' {handles} ({} MB); {compaction}",
+        "; the registry's textures alive {all} ({} MB), of them the mip handles' {handles} ({} MB); {compaction}, {} \
+         textures passed over as refused lately (LEONIDA_TEX_COMPACT_SKIP_REFUSED {})",
         mb(all_bytes),
-        mb(handle_bytes)
+        mb(handle_bytes),
+        REFUSED_SKIPS.load(Relaxed),
+        if skip_refused() { "on" } else { "off" }
     )
+}
+
+#[cfg(test)]
+mod refused_tests {
+    use super::{REFUSED_WAIT_FRAMES, Refusals, skip_refused};
+
+    /// A texture refused is passed over for [`REFUSED_WAIT_FRAMES`], then
+    /// tried again; the others are not held up by it.
+    #[test]
+    fn a_refused_texture_waits_a_while_and_only_it() {
+        if !skip_refused() {
+            return; // LEONIDA_TEX_COMPACT_SKIP_REFUSED=0 in the test's environment.
+        }
+        let mut r = Refusals::default();
+        r.refused(1, 100);
+        assert!(r.waits(1, 100));
+        assert!(r.waits(1, 100 + REFUSED_WAIT_FRAMES - 1));
+        assert!(!r.waits(1, 100 + REFUSED_WAIT_FRAMES));
+        assert!(!r.waits(2, 100), "another texture is tried");
+        r.expire(100 + REFUSED_WAIT_FRAMES - 1);
+        assert_eq!(r.until.len(), 1);
+        r.expire(100 + REFUSED_WAIT_FRAMES);
+        assert!(r.until.is_empty(), "a wait over is forgotten");
+        // Refused again: waits again from then.
+        r.refused(1, 200);
+        assert!(r.waits(1, 200 + REFUSED_WAIT_FRAMES - 1));
+    }
 }
 
 #[cfg(test)]
