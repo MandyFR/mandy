@@ -112,6 +112,9 @@ enum Stop {
     /// and those of the first where each console wave can answer for itself
     /// ([`Lower::gone`]).
     Ask(Vec<usize>, Vec<usize>, Vec<usize>),
+    /// An exchange in the test of a loop each lane leaves on its own with two banks of
+    /// exchange dwords ([`Lower::exchange_bank`]): redo the program with one bank.
+    OneBank,
     Fail(ShaderError),
 }
 
@@ -120,11 +123,16 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let fixed = Fixed::new(parts);
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut one_bank = false;
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        match Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise).run() {
+        match Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise, one_bank).run() {
             Ok(l) => return Ok(l),
+            Err(Stop::OneBank) if !one_bank => one_bank = true,
+            Err(Stop::OneBank) => {
+                return Err(ShaderError::Unsupported { offset: 0, what: "a second bank with one bank asked" });
+            }
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
                     return Err(ShaderError::Unsupported {
@@ -678,6 +686,11 @@ struct Lower<'a> {
     exchange_bank_stride: Option<u32>,
     exchange_bank_adds: HashSet<u32>,
     exchange_trailing_syncs: HashSet<u32>,
+    /// With `exchange_bank_stride`: per IR block, the test of a loop each lane leaves on its own
+    /// ([`own_loop_tests`]), where an exchange asks for the program again with one bank.
+    loop_tests: Vec<bool>,
+    /// An exchange stood in one of `loop_tests`: the run ends in [`Stop::OneBank`].
+    one_bank_asked: bool,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -3058,6 +3071,7 @@ impl<'a> Lower<'a> {
         ask: &'a HashSet<usize>,
         together: &'a HashSet<usize>,
         wavewise: &'a HashSet<usize>,
+        one_bank: bool,
     ) -> Self {
         let p = x.p;
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
@@ -3104,6 +3118,7 @@ impl<'a> Lower<'a> {
         let mut exchange_bank_stride: Option<u32> = None;
         // (where the first bank starts and how many dwords it takes)
         let mut second_bank: Option<(u32, u32)> = None;
+        let mut loop_tests = Vec::new();
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
@@ -3248,7 +3263,7 @@ impl<'a> Lower<'a> {
                                 if !own_barriers {
                                     let pairs = 2 * group.div_ceil(64);
                                     // (a second bank of pairs, placed past the other dwords below)
-                                    if pingpong_exchange() && group > 32 && !LOCAL_WAVES.get() {
+                                    if pingpong_exchange() && group > 32 && !LOCAL_WAVES.get() && !one_bank {
                                         second_bank = Some((s.lds_dwords, pairs));
                                     }
                                     s.lds_dwords += pairs;
@@ -3285,11 +3300,14 @@ impl<'a> Lower<'a> {
             }
             // `pingpong_exchange`: the exchange dwords' second bank, last, where the group memory
             // still fits the host's 32 KiB; else the one bank and both barriers
+            // (and not where the loops each lane leaves on its own are unknown: an indirect exit)
             if let Some((first, pairs)) = second_bank
                 && s.lds_dwords + pairs <= host_lds_dwords()
+                && let Some(tests) = own_loop_tests(x.st)
             {
                 exchange_bank_stride = Some(s.lds_dwords - first);
                 s.lds_dwords += pairs;
+                loop_tests = tests;
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
@@ -3428,6 +3446,8 @@ impl<'a> Lower<'a> {
             exchange_bank_stride,
             exchange_bank_adds: HashSet::new(),
             exchange_trailing_syncs: HashSet::new(),
+            loop_tests,
+            one_bank_asked: false,
             halves,
             wave_base: None,
             flat: None,
@@ -4194,6 +4214,9 @@ impl<'a> Lower<'a> {
             && self.free_phis.is_empty())
         {
             return Err(unsupported(0, "a join made after the joins were filled"));
+        }
+        if self.one_bank_asked {
+            return Err(Stop::OneBank);
         }
         if let Some(stride) = self.exchange_bank_stride {
             let _dropped = self
@@ -6043,6 +6066,12 @@ impl<'a> Lower<'a> {
         let pair = self.exchange_pair(slot);
         if self.exchange_bank_stride.is_none() {
             return pair;
+        }
+        // An exchange in the test of a loop each lane leaves on its own: the host waves of a
+        // console wave may pass it a different number of times, and then take different banks.
+        // The program is lowered again with one bank and both barriers ([`Stop::OneBank`]).
+        if self.loop_tests.get(self.ir_block(at)).copied().unwrap_or(false) {
+            self.one_bank_asked = true;
         }
         let zero = self.s.m.i32(0);
         let base = self.s.m.bin(at, Bin::Add, pair, zero);

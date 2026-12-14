@@ -2736,6 +2736,13 @@ mod gpu {
         // buffer_store_dword v6, v7, s[8:11], 0 offen
         w.extend([0x38 << 26 | 0x1C << 18 | 1 << 12, 0x80 << 24 | (8 >> 2) << 16 | 6 << 8 | 7]);
         w.push(S_ENDPGM);
+        pp_shader(&w, lds_granules)
+    }
+
+    /// The program of `w` (a wave64 compute program in groups of [`PP_THREADS`], 5 user SGPRs,
+    /// the group's id in s5, `lds_granules` of 512 bytes of group memory, a raw view from the
+    /// table at user data 4) lowered once, and validated where `dxil.dll` is.
+    fn pp_shader(w: &[u32], lds_granules: u32) -> HostShader {
         let native = NativeProgram {
             stage: HwStage::Cs,
             wave64: true,
@@ -2833,11 +2840,16 @@ mod gpu {
     /// limit `limit`, else the host's): the shader and the barriers its two banks left out
     /// (`None` where it has one bank).
     fn pingpong_lowered(on: bool, lds_granules: u32, limit: Option<u32>) -> (HostShader, Option<usize>) {
+        lowered_with(on, limit, || pingpong_cs(lds_granules))
+    }
+
+    /// `build` lowered on a 32-lane host as [`pingpong_lowered`] says.
+    fn lowered_with(on: bool, limit: Option<u32>, build: impl FnOnce() -> HostShader) -> (HostShader, Option<usize>) {
         let wave32 = lower::TEST_HOST_WAVE32.replace(Some(true));
         let pingpong = lower::TEST_PINGPONG.replace(Some(on));
         let lds = lower::TEST_HOST_LDS_DWORDS.replace(limit);
         lower::TEST_PINGPONG_DROPPED.set(usize::MAX);
-        let shader = pingpong_cs(lds_granules);
+        let shader = build();
         let dropped = lower::TEST_PINGPONG_DROPPED.get();
         lower::TEST_HOST_WAVE32.set(wave32);
         lower::TEST_PINGPONG.set(pingpong);
@@ -3022,4 +3034,50 @@ mod gpu {
         assert_eq!(dropped, None);
         assert_ne!(near.dxil, near_off.dxil);
     }
+
+    /// A lane read in the test of a loop each lane leaves on its own (`own_loop_tests`): lane
+    /// `l` of a console wave goes around `l & 3` more times, reading lane 40 each time
+    /// (`v_readlane_b32` through the exchange dwords), then stores its count plus the read.
+    fn loop_test_lane_read_cs() -> HostShader {
+        const fn sop1(op: u32, d: u32, a: u32) -> u32 {
+            0xBE80_0000 | d << 16 | op << 8 | a
+        }
+        const fn vop2(op: u32, d: u32, a: u32, b: u32) -> u32 {
+            op << 25 | d << 17 | b << 9 | a
+        }
+        let mut w = vec![sop1(0x003, 7, 5), sop1(0x003, 5, 128)];
+        w.extend_from_slice(&s_load_dwordx4(8, 4));
+        w.extend([0xD765_0001, 193 | 128 << 9]); // v_mbcnt_lo_u32_b32 v1, -1, 0
+        w.extend([0xD766_0001, 193 | 257 << 9]); // v_mbcnt_hi_u32_b32 v1, -1, v1
+        w.push(vop2(0x01b, 3, 131, 1)); // v_and_b32 v3, 3, v1
+        w.push(vop1(0x001, 2, 128)); // v_mov_b32 v2, 0
+        w.push(sop1(0x004, 30, 126)); // s_mov_b64 s[30:31], exec
+        let top = w.len();
+        w.push(vop2(0x025, 2, 129, 2)); // v_add_nc_u32 v2, 1, v2
+        w.extend([0xD760_0000 | 20, (128 + 40) << 9 | (256 + 1)]); // v_readlane_b32 s20, v1, 40
+        w.push(0x7C00_0000 | 0x0c4 << 17 | 2 << 9 | 259); // v_cmp_gt_u32 vcc, v3, v2
+        w.push(0x8000_0000 | 0x00f << 23 | 126 << 16 | 106 << 8 | 126); // s_and_b64 exec, exec, vcc
+        let back = top as i32 - (w.len() as i32 + 1);
+        w.push(0xBF80_0000 | 0x009 << 16 | (back as u32 & 0xFFFF)); // s_cbranch_execnz top
+        w.push(sop1(0x004, 126, 30)); // s_mov_b64 exec, s[30:31]
+        w.push(vop2(0x025, 6, 20, 2)); // v_add_nc_u32 v6, s20, v2
+        w.push(vop2(0x01a, 7, 130, 0)); // v_lshlrev_b32 v7, 2, v0
+        w.extend([0x38 << 26 | 0x1C << 18 | 1 << 12, 0x80 << 24 | (8 >> 2) << 16 | 6 << 8 | 7]);
+        w.push(S_ENDPGM);
+        pp_shader(&w, 0)
+    }
+
+    /// The guard of `LEONIDA_PINGPONG_EXCHANGE`: an exchange in the test of a loop each lane
+    /// leaves on its own, which the host waves of a console wave may pass a different number of
+    /// times, keeps the whole program to one bank and both barriers: nothing left out, and the
+    /// DXIL byte for byte as with the switch off.
+    #[test]
+    fn pingpong_exchange_keeps_one_bank_for_an_exchange_in_a_loop_each_lane_leaves() {
+        let (off, dropped_off) = lowered_with(false, None, loop_test_lane_read_cs);
+        let (on, dropped_on) = lowered_with(true, None, loop_test_lane_read_cs);
+        assert_eq!(dropped_off, None);
+        assert_eq!(dropped_on, None, "a second bank around an exchange in a loop's own test");
+        assert_eq!(on.dxil, off.dxil);
+    }
 }
+
