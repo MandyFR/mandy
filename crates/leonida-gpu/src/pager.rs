@@ -280,6 +280,9 @@ fn lower_budget() {
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     BUDGET_FROM.store(from, Relaxed);
+    if from == BUDGET_AUTO {
+        elastic_arm(asked, own);
+    }
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
@@ -357,6 +360,11 @@ impl Locked {
     fn budget(&self) -> u64 {
         // SAFETY: as above.
         unsafe { (self.0.budget as *const u64).read_volatile() }
+    }
+    fn set_budget(&self, v: u64) {
+        // SAFETY: the title's pool budget, eight bytes in its image; the
+        // pager reads it under the lock this holds.
+        unsafe { (self.0.budget as *mut u64).write_volatile(v) }
     }
     fn starve(&self) {
         // SAFETY: the title's flag, a byte in its image.
@@ -1089,6 +1097,9 @@ fn add(i: usize, n: u64) {
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
     add(i, 1);
+    if i == REFUSED_BUDGET {
+        BUDGET_REFUSALS.fetch_add(1, Relaxed);
+    }
     add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
     park::refused();
 }
@@ -1251,12 +1262,238 @@ fn title_use() -> (u64, u64) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The elastic budget (`LEONIDA_STREAM_BUDGET_ELASTIC`).
+//
+// The automatic budget of a small card ([`lower_budget`]) is a third of its
+// budget, which a world keeps full: the title is refused tens of millions
+// of loads a minute and its fit lowers the level caps of its textures. With
+// the elastic budget on, that third is a floor: while the title is refused
+// for the budget and the card has room under its target
+// (`crate::cardmem::Figures::target`, which keeps a small card's margin and
+// a sixteenth of its budget free), the pool's budget rises by
+// [`ELASTIC_STEP`] a frame, up to the title's own; once nothing has been
+// refused for [`ELASTIC_CALM`] frames, or as soon as the card is past its
+// target, it steps down again toward the floor, never under what the pool
+// holds then (rounded up to a step): a budget under the pool's use had the
+// title retry without end and shed slowly (`crate::cardmem` module
+// comment). The category budgets stay as [`lower_budget`] set them.
+//
+// Free space in the placed textures' heaps (`crate::texheap`), less the one
+// heap the allocator keeps, is card memory already counted in the use that
+// the pool's next textures go to first: it counts as room under the target.
+//
+// Adapted from skuza-oss/vodka 3fa131b and 0585b40 (GPL-3.0-or-later): the
+// step, the calm, the floor at the pool's use, the heaps' room and the
+// check again under the title's lock are theirs; the bounds (the automatic
+// budget to the title's own, theirs the title's own to the arena), the
+// switch, the step down past the target while refused, the frame's call
+// and the line are ours.
+
+/// How far the pool's budget moves in one frame.
+const ELASTIC_STEP: u64 = 32 << 20;
+/// Frames in a row without a refusal for the budget before it steps down.
+const ELASTIC_CALM: u64 = 300;
+/// The shortest time between two INFO lines of the elastic budget.
+const ELASTIC_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The elastic budget's floor and ceiling in bytes ([`elastic_bounds`]);
+/// 0: not armed, the budget stays where [`lower_budget`] left it.
+static ELASTIC: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Refusals for the title's budget since the start, never reset: a reader
+/// takes differences.
+static BUDGET_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// The bounds of the elastic budget, if it is armed: with the budget
+/// automatic for a small card (`from`, [`BUDGET_AUTO`]) and the switch `on`,
+/// the automatic budget `floor` to the title's own `own`, both in bytes. A
+/// budget the player set ([`BUDGET_ASKED`]: the settings menu's
+/// `stream_budget` or `--stream-budget`) always stands.
+fn elastic_bounds(from: u8, on: bool, floor: u64, own: u64) -> Option<[u64; 2]> {
+    let ceiling = own & !0xFFFF;
+    (from == BUDGET_AUTO && on && floor != 0 && floor < ceiling).then_some([floor, ceiling])
+}
+
+/// The automatic budget `floor` replaced the title's own `own` (bytes):
+/// the elastic budget is armed between them unless switched off.
+fn elastic_arm(floor: u64, own: u64) {
+    let on = crate::perf_flags::stream_budget_elastic();
+    let Some([floor, ceiling]) = elastic_bounds(BUDGET_AUTO, on, floor, own) else { return };
+    ELASTIC[1].store(ceiling, Relaxed);
+    ELASTIC[0].store(floor, Relaxed);
+    tracing::info!(
+        "streamed memory: elastic budget on (LEONIDA_STREAM_BUDGET_ELASTIC): the pool's budget moves between {} MB \
+         and {} MB by {} MB a frame, while the card has room under its target",
+        floor >> 20,
+        ceiling >> 20,
+        ELASTIC_STEP >> 20
+    );
+}
+
+/// The elastic budget's next value, in bytes: `budget` now between `floor`
+/// and `ceiling`, the pool's use `used`, `refused` refusals for the budget
+/// since the last frame, `calm` frames in a row without any, and the card's
+/// use `card` against its `target`, of it `room` free in the placed
+/// textures' heaps.
+/// Adapted from skuza-oss/vodka 3fa131b (GPL-3.0-or-later).
+#[allow(clippy::too_many_arguments)]
+fn elastic_next(
+    budget: u64,
+    floor: u64,
+    ceiling: u64,
+    used: u64,
+    refused: u64,
+    calm: u64,
+    card: u64,
+    room: u64,
+    target: u64,
+) -> u64 {
+    if refused > 0 && budget < ceiling && card.saturating_sub(room) + ELASTIC_STEP <= target {
+        return (budget + ELASTIC_STEP).min(ceiling);
+    }
+    if budget > floor && (card > target || (refused == 0 && calm >= ELASTIC_CALM)) {
+        // Never under the pool's use, rounded up to a step.
+        let keep = floor.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
+        return budget.saturating_sub(ELASTIC_STEP).max(keep).min(budget);
+    }
+    budget
+}
+
+/// The elastic budget's frames: what [`frame_begins`] carries from one to
+/// the next, and what it did since the last line ([`elastic_line`]).
+struct Elastic {
+    /// [`BUDGET_REFUSALS`] at the last frame, and frames since a refusal.
+    seen: u64,
+    calm: u64,
+    /// Steps up and down since the last line, and their bytes.
+    rises: u64,
+    risen: u64,
+    falls: u64,
+    fallen: u64,
+    /// [`BUDGET_REFUSALS`] at the last line, and when it was said.
+    said_refusals: u64,
+    said: Option<std::time::Instant>,
+    /// The card's use and target at the last frame, in bytes.
+    card: u64,
+    target: u64,
+}
+
+static ELASTIC_FRAMES: Mutex<Elastic> = Mutex::new(Elastic {
+    seen: 0,
+    calm: 0,
+    rises: 0,
+    risen: 0,
+    falls: 0,
+    fallen: 0,
+    said_refusals: 0,
+    said: None,
+    card: 0,
+    target: 0,
+});
+
+/// Free space in the placed textures' heaps less the one heap the allocator
+/// keeps: room under the card's target the pool's next textures take first.
+/// Adapted from skuza-oss/vodka 3fa131b (GPL-3.0-or-later).
+fn texture_heap_room() -> u64 {
+    crate::texheap::bytes()
+        .map_or(0, |[heaps, taken]| heaps.saturating_sub(taken).saturating_sub(crate::texheap::block()))
+}
+
+/// The pool's budget written as `step` gives it from the title's use and
+/// budget read under its lock `l`: a hand-out may have taken the room of a
+/// step down while this thread waited for the lock. The budget before and
+/// after.
+/// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
+fn elastic_apply(l: &Locked, step: impl FnOnce(u64, u64) -> u64) -> (u64, u64) {
+    let budget = l.budget();
+    let next = step(l.used(), budget);
+    if next != budget {
+        l.set_budget(next);
+    }
+    (budget, next)
+}
+
+/// A title frame begins (`crate::frame`): the elastic budget takes its
+/// step, if it is armed. The title's lock is taken only when the budget
+/// moves.
+pub(crate) fn frame_begins() {
+    let [floor, ceiling] = [0, 1].map(|i| ELASTIC[i].load(Relaxed));
+    if floor == 0 {
+        return;
+    }
+    let mut e = match ELASTIC_FRAMES.try_lock() {
+        Ok(e) => e,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let Some(f) = crate::cardmem::figures() else { return };
+    let (card, target, room) = (f.used, f.target(), texture_heap_room());
+    let total = BUDGET_REFUSALS.load(Relaxed);
+    let refused = total.saturating_sub(std::mem::replace(&mut e.seen, total));
+    e.calm = if refused > 0 { 0 } else { e.calm.saturating_add(1) };
+    (e.card, e.target) = (card, target);
+    let calm = e.calm;
+    let step = |used, budget| elastic_next(budget, floor, ceiling, used, refused, calm, card, room, target);
+    let (used, budget) = title_use();
+    if step(used, budget) == budget {
+        return;
+    }
+    let (before, after) = elastic_apply(&Locked::take(), step);
+    if after > before {
+        e.rises += 1;
+        e.risen += after - before;
+    } else if after < before {
+        e.falls += 1;
+        e.fallen += before - after;
+    }
+}
+
+/// The elastic budget's INFO line, at most once an [`ELASTIC_EVERY`], from
+/// the allocator's line.
+fn elastic_line() {
+    let [floor, ceiling] = [0, 1].map(|i| ELASTIC[i].load(Relaxed));
+    if floor == 0 {
+        return;
+    }
+    let mut e = ELASTIC_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if e.said.is_some_and(|s| now.saturating_duration_since(s) < ELASTIC_EVERY) {
+        return;
+    }
+    let since = e.said.replace(now).map(|s| now.saturating_duration_since(s));
+    let total = BUDGET_REFUSALS.load(Relaxed);
+    let refused = total.saturating_sub(std::mem::replace(&mut e.said_refusals, total));
+    let (used, budget) = title_use();
+    tracing::info!("{}", elastic_said(&e, since, [budget, floor, ceiling, used], refused));
+    (e.rises, e.risen, e.falls, e.fallen) = (0, 0, 0, 0);
+}
+
+/// [`elastic_line`]'s words: the pool's `[budget, floor, ceiling, use]` in
+/// bytes, what `e` did `since` the last line, and the `refused` refusals
+/// for the budget.
+fn elastic_said(e: &Elastic, since: Option<std::time::Duration>, pool: [u64; 4], refused: u64) -> String {
+    let [budget, floor, ceiling, used] = pool.map(|b| b >> 20);
+    let since = since.map_or_else(|| "since the start".to_owned(), |d| format!("in the last {} s", d.as_secs()));
+    format!(
+        "streamed memory, elastic budget: {budget} MB ({floor} to {ceiling} MB), in use {used} MB; {since} up {} \
+         times by {} MB, down {} times by {} MB, {refused} refusals for the budget; card {} MB of a target of {} MB",
+        e.rises,
+        e.risen >> 20,
+        e.falls,
+        e.fallen >> 20,
+        e.card >> 20,
+        e.target >> 20,
+    )
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
     if ARENA[1].load(Relaxed) == 0 {
         return;
     }
+    elastic_line();
     let n: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
     let c: [f64; COUNTS] = n.map(|n| n as f64 / frames);
     let mb = |b: u64| b as f64 / (1 << 20) as f64;
@@ -1381,6 +1618,152 @@ mod tests {
             auto_stream_budget(0, process_budget(Some(small)), 8 << 30),
             ((7300 * MIB) / 3) & !0xFFFF
         );
+    }
+
+    const MB: u64 = 1 << 20;
+    /// The 8 GB RTX 4070 Laptop's figures in a Series S run: the automatic
+    /// budget, the title's own, the card's target (a planned budget of
+    /// 6529 MB less a sixteenth).
+    const FLOOR: u64 = 2393 * MB;
+    const CEILING: u64 = 3968 * MB;
+    const TARGET: u64 = 6121 * MB;
+
+    /// One frame of [`elastic_next`] with the floor and ceiling above.
+    fn step(budget: u64, used: u64, refused: u64, calm: u64, card: u64, room: u64) -> u64 {
+        elastic_next(budget, FLOOR, CEILING, used, refused, calm, card, room, TARGET)
+    }
+
+    #[test]
+    fn refused_with_room_on_the_card_rises_a_step_a_frame_up_to_the_titles_own() {
+        let mut budget = FLOOR;
+        let mut frames = 0;
+        while budget < CEILING {
+            let next = step(budget, budget, 1_000, 0, 4000 * MB, 0);
+            assert_eq!(next, (budget + ELASTIC_STEP).min(CEILING));
+            budget = next;
+            frames += 1;
+        }
+        assert_eq!(frames, (CEILING - FLOOR).div_ceil(ELASTIC_STEP));
+        // At the ceiling it stays, refused or not.
+        assert_eq!(step(CEILING, CEILING, 1_000, 0, 4000 * MB, 0), CEILING);
+        // Nothing refused: no rise.
+        assert_eq!(step(FLOOR, FLOOR, 0, 0, 4000 * MB, 0), FLOOR);
+    }
+
+    #[test]
+    fn no_rise_without_a_step_of_room_under_the_cards_target() {
+        // The card at its target, or less than a step under it: refused as before.
+        assert_eq!(step(FLOOR, FLOOR, 1_000, 0, TARGET, 0), FLOOR);
+        assert_eq!(step(FLOOR, FLOOR, 1_000, 0, TARGET - ELASTIC_STEP + 1, 0), FLOOR);
+        assert_eq!(step(FLOOR, FLOOR, 1_000, 0, TARGET - ELASTIC_STEP, 0), FLOOR + ELASTIC_STEP);
+        // Free space in the textures' heaps is room already on the card.
+        assert_eq!(step(FLOOR, FLOOR, 1_000, 0, TARGET, 200 * MB), FLOOR + ELASTIC_STEP);
+        assert_eq!(step(FLOOR, FLOOR, 1_000, 0, TARGET, ELASTIC_STEP / 2), FLOOR);
+    }
+
+    #[test]
+    fn the_card_past_its_target_steps_down_at_once_never_under_the_use() {
+        let raised = 3200 * MB;
+        // Calm or not, refused or not: down a step.
+        assert_eq!(step(raised, 2000 * MB, 0, 1, TARGET + MB, 0), raised - ELASTIC_STEP);
+        assert_eq!(step(raised, 2000 * MB, 1_000, 0, TARGET + MB, 0), raised - ELASTIC_STEP);
+        // Not under the pool's use, rounded up to a step.
+        assert_eq!(step(raised, raised - MB, 1_000, 0, TARGET + MB, 0), raised);
+        assert_eq!(step(raised, raised - ELASTIC_STEP + MB, 0, 1, TARGET + MB, 0), raised);
+        assert_eq!(step(raised, raised - ELASTIC_STEP - MB, 0, 1, TARGET + MB, 0), raised - ELASTIC_STEP);
+        // Nor under the floor.
+        assert_eq!(step(FLOOR + MB * 16, 0, 0, 1, TARGET + MB, 0), FLOOR);
+        assert_eq!(step(FLOOR, 0, 0, 1, 7000 * MB, 0), FLOOR);
+    }
+
+    #[test]
+    fn three_hundred_calm_frames_step_it_down_to_the_floor() {
+        let raised = 3200 * MB;
+        // Under the calm: it stays.
+        assert_eq!(step(raised, 1500 * MB, 0, ELASTIC_CALM - 1, 4000 * MB, 0), raised);
+        // At the calm: a step down a frame, down to the floor.
+        let mut budget = raised;
+        let mut calm = ELASTIC_CALM;
+        while budget > FLOOR {
+            let next = step(budget, 1500 * MB, 0, calm, 4000 * MB, 0);
+            assert_eq!(next, (budget - ELASTIC_STEP).max(FLOOR));
+            budget = next;
+            calm += 1;
+        }
+        assert_eq!(step(FLOOR, 1500 * MB, 0, calm, 4000 * MB, 0), FLOOR);
+    }
+
+    #[test]
+    fn a_budget_the_player_set_never_moves() {
+        // `stream_budget` in the menu or `--stream-budget`: not armed.
+        assert_eq!(elastic_bounds(BUDGET_ASKED, true, 2600 * MB, 3977 * MB), None);
+        // The title's own (a large card): not armed.
+        assert_eq!(elastic_bounds(BUDGET_TITLES, true, 2600 * MB, 3977 * MB), None);
+        // Switched off: not armed.
+        assert_eq!(elastic_bounds(BUDGET_AUTO, false, FLOOR, 3977 * MB), None);
+        // Automatic, on: from the automatic budget to the title's own on 64 KiB.
+        assert_eq!(
+            elastic_bounds(BUDGET_AUTO, true, FLOOR, 3977 * MB + 100),
+            Some([FLOOR, 3977 * MB])
+        );
+        assert_eq!(elastic_bounds(BUDGET_AUTO, true, FLOOR, FLOOR), None);
+        // Not armed, the frame's step does nothing either (ELASTIC unset here).
+        frame_begins();
+    }
+
+    #[test]
+    fn the_step_down_is_checked_again_under_the_titles_lock() {
+        extern "system" fn no_lock(_: usize) {}
+        let (used, budget) = (Box::leak(Box::new(0u64)), Box::leak(Box::new(FLOOR + ELASTIC_STEP)));
+        let (starved, peak) = (Box::leak(Box::new(0u8)), Box::leak(Box::new(0u64)));
+        let t = Box::leak(Box::new(Title {
+            lock: 0,
+            lock_fn: no_lock as *const () as usize,
+            unlock_fn: no_lock as *const () as usize,
+            used: std::ptr::from_mut(used) as usize,
+            budget: std::ptr::from_mut(budget) as usize,
+            starved: std::ptr::from_mut(starved) as usize,
+            peak: std::ptr::from_mut(peak) as usize,
+            categories: 0,
+        }));
+        let l = Locked(t);
+        let calm = |used, budget| elastic_next(budget, FLOOR, CEILING, used, 0, ELASTIC_CALM, 4000 * MB, 0, TARGET);
+        // A hand-out took the step's room before the lock: the budget stays.
+        l.set_used(FLOOR + ELASTIC_STEP - MB);
+        assert_eq!(elastic_apply(&l, calm), (FLOOR + ELASTIC_STEP, FLOOR + ELASTIC_STEP));
+        assert_eq!(l.budget(), FLOOR + ELASTIC_STEP);
+        // Given back: down to the floor.
+        l.set_used(1000 * MB);
+        assert_eq!(elastic_apply(&l, calm), (FLOOR + ELASTIC_STEP, FLOOR));
+        assert_eq!(l.budget(), FLOOR);
+    }
+
+    #[test]
+    fn the_elastic_line_is_one_short_line_with_its_figures() {
+        let e = Elastic {
+            seen: 0,
+            calm: 0,
+            rises: 3,
+            risen: 96 * MB,
+            falls: 1,
+            fallen: 32 * MB,
+            said_refusals: 0,
+            said: None,
+            card: 5200 * MB,
+            target: TARGET,
+        };
+        let line = elastic_said(
+            &e,
+            Some(std::time::Duration::from_secs(5)),
+            [2457 * MB, FLOOR, CEILING, 2450 * MB],
+            41_000,
+        );
+        assert_eq!(
+            line,
+            "streamed memory, elastic budget: 2457 MB (2393 to 3968 MB), in use 2450 MB; in the last 5 s up 3 times \
+             by 96 MB, down 1 times by 32 MB, 41000 refusals for the budget; card 5200 MB of a target of 6121 MB"
+        );
+        assert!(elastic_said(&e, None, [0; 4], 0).contains("since the start"));
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {

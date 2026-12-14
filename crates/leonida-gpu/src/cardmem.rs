@@ -52,7 +52,9 @@
 //! - the title's own demand is left to the title, which bounds it by its
 //!   stream budget: that budget stepped down while the world ran had the
 //!   title retry refused loads tens of thousands of times a frame and shed
-//!   slowly, so nothing here moves it; the player can ask for coarser
+//!   slowly, so nothing here moves it (on a small card `crate::pager`'s
+//!   elastic budget moves it between its automatic third and the title's
+//!   own, never under its use); the player can ask for coarser
 //!   streamed textures (the texture detail, [`ask_texture_drop`]), which the
 //!   title then streams by its own level choice;
 //! - the rest is required and is never refused.
