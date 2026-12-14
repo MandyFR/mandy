@@ -124,10 +124,17 @@ programs, for measurements only.
    with `LEONIDA_SHADER_OPT=0` (only the dead-code pass after it is left out then).
 2. **No offset wraps.** `Module::u32_bound` of the first dword's offset plus the group's bytes is at most
    2^32, so each dword's offset is the first one's plus its own bytes, exactly (a group whose last dword
-   might pass 2^32 would read zeros where the one-dword load reads the view's start). The select of a shifted
-   view (`lower.rs` `shifted`: `select(off + shift <u shift, off, off + shift)`) is read through for dwords
-   of the same shift: the bound is the sum's, so no dword's sum wraps either and each select picks its sum.
-   A select of any other shape is not read through.
+   might pass 2^32 would read zeros where the one-dword load reads the view's start). The offset through a
+   shifted view (`lower.rs` `shifted_in`: `UMax(off + shift, off)`, `off + shift` or `off` where the sum
+   wraps) is read through to its sum for dwords of the same shift. `Module::u32_bound` of a sum is the sum
+   of its operands' bounds, or 2^32 - 1 where that does not fit, which the check above refuses: so where
+   the first dword's offset is such a sum, the sum does not wrap, and the other dwords' sums are it plus
+   their bytes, below 2^32: none wraps, and each maximum is its sum. A dword at byte 0 is read at the shift
+   itself (`shifted_in` gives the shift for the offset 0, and the clean-up folds `UMax(x, 0)` to `x` where
+   an offset folds to 0): it is `0 + shift`, and joins the dwords of that shift. Where it is the first
+   dword, the check bounds the shift itself, and the others' offsets are `4k + shift`, below 2^32 (so this
+   is exact for any value read as `0 + v`). A maximum of any other shape, and a minimum, are not read
+   through.
 3. **On four bytes.** The first dword's offset has its low two bits known zero, as every dword then does.
 4. **The host's bounds, stated.** A view's shift is a dword the program reads from the host (`t253`), and
    a list entry's offset in the heap view is made of a dword of the list (`t252`), so the code cannot bound
@@ -143,22 +150,26 @@ programs, for measurements only.
    WARP for raw loads in general). The GPU test runs both forms on the device and on WARP and compares them
    with the memory's dwords: through a view at a slot of its own whose raw view begins 0, 4, 8 or 12 bytes
    early (so groups lie 0, 4, 8 or 12 bytes past 16), with groups of two, three and four dwords that end
-   before the view's end, cross it with any number of their dwords in, or begin at it, and through the heap
-   view. It passed five runs of five on an RTX 3090 (driver 621.40) and on WARP.
+   before the view's end, cross it with any number of their dwords in, or begin at it, a group of four at
+   byte 0 (read at the shift itself), and through the heap view. It passed on an RTX 3090 (driver 621.40)
+   and on WARP.
 6. **Measured, and why it is the default.** One counted A B B A run per card, one setting and one route each
    (the same save and drive in every run; each arm with its own warm translations and pipelines). RTX 3090
    (driver 621.40), the 2.0.4 tree with bit `8`, A = the switch unset (then `7`), B = `15`; 1920x1088 rendered to
    3840x2160, DLSS Performance preset K, ray tracing on, no frame generation, frame cap 60: 25.3 / 26.0 / 25.75 /
    24.95 fps, +0.75 fps (+3.0 %); graphics queue median 37.46 / 36.53 / 36.88 / 37.955 ms, -1.0 ms; p99 45.25 to
-   44.1 ms; no errors, no device loss, card memory unchanged. RTX 5070 Ti (an earlier tree with the same pass):
-   +1.1 % fps, graphics queue -0.37 ms. Not measured: other settings and routes, AMD and Intel cards,
+   44.1 ms; no errors, no device loss, card memory unchanged. RTX 5070 Ti (an earlier tree with the same pass,
+   the batch at dc3474b5c): +1.1 % fps, graphics queue -0.37 ms. RTX 4070 Laptop (the same pass at b3cf5a495):
+   +3.4 % fps in one A B pair. Those trees read a shifted view through a compare and select, not `UMax`:
+   this code was not measured itself. Not measured: other settings and routes, AMD and Intel cards,
    Wine/VKD3D-Proton.
 7. **The same rule on every host.** Nothing in it depends on the vendor: D3D gives 0 for each 32-bit component
    of a raw load out of bounds on its own (the `ld_raw` reference: "Out of bounds addressing on u#/t# of any
    given 32-bit component returns 0 for that component"), the one-dword loads' alignment 4 stays (`groups.rs`
    `make_groups` changes only the offset and the component mask: `args[2] = g.offset;`,
    `args[4] = self.i8((1 << g.words.len()) - 1);`), and the masks state what the host writes on every card.
-   So bit `8` is on on every host, as bit `1` is; only NVIDIA cards and WARP ran it.
+   So bit `8` is on on every host, as bit `1` is: exact by the D3D rules, and run on an RTX 3090 and on WARP
+   only.
    `LEONIDA_CONSTANTS_CBV=7` is the way back.
 
 **What bit 8 changes, for an A/B.** The two masks change the DXIL of nearly every program that reads a

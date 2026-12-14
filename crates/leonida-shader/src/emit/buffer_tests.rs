@@ -3224,21 +3224,22 @@ mod gpu {
     // `LEONIDA_CONSTANTS_CBV` bit 8 (`CBV_RAW_GROUPS`): adjacent one-dword raw loads read as one.
 
     /// Where [`groups_cs`] reads its table's raw view: eight dwords at byte `GROUP_AT`, four at
-    /// byte `GROUP_END`, three at `GROUP_THREE` (two loads) and two at `GROUP_TWO`.
+    /// byte `GROUP_END`, three at `GROUP_THREE` (two loads), two at `GROUP_TWO`, and four at byte 0.
     const GROUP_AT: u32 = 0x20;
     const GROUP_END: u32 = 0x1F8;
     const GROUP_THREE: u32 = 0x40;
     const GROUP_TWO: u32 = 0x60;
     /// The scalar registers [`groups_cs`] stores, in order.
-    const GROUP_REGS: [u16; 19] = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 38, 39];
+    const GROUP_REGS: [u16; 23] = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 38, 39, 40, 41, 42, 43];
     /// The dwords [`groups_cs`] stores.
     const GROUP_DWORDS: usize = GROUP_REGS.len();
 
     /// A one-group program that reads its table's raw view (an SRV at table byte 0, descriptor in
     /// `s[8:11]`): eight dwords at byte [`GROUP_AT`] (`s_buffer_load_dwordx8`), four at byte
     /// [`GROUP_END`] (`s_buffer_load_dwordx4`), two at byte `s0` (a root constant), three at
-    /// [`GROUP_THREE`] (`s_buffer_load_dwordx2` and `s_buffer_load_dword`) and two at [`GROUP_TWO`],
-    /// stored in that order from byte 0 of the raw view at table byte 32; translated with
+    /// [`GROUP_THREE`] (`s_buffer_load_dwordx2` and `s_buffer_load_dword`), two at [`GROUP_TWO`]
+    /// and four at byte 0 (the view's shift itself, as the translator reads byte 0), stored in
+    /// that order from byte 0 of the raw view at table byte 32; translated with
     /// `LEONIDA_CONSTANTS_CBV=bits`.
     fn groups_cs(bits: u32) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)];
@@ -3250,6 +3251,7 @@ mod gpu {
         words.extend(s_buffer_load(9, 34, 8, GROUP_THREE, 125));
         words.extend(s_buffer_load(8, 36, 8, GROUP_THREE + 8, 125));
         words.extend(s_buffer_load(9, 38, 8, GROUP_TWO, 125));
+        words.extend(s_buffer_load(10, 40, 8, 0, 125));
         for (k, reg) in (0u16..).zip(GROUP_REGS) {
             words.push(vop1(0x001, 0, reg));
             words.extend(buffer_store_dword(0, 16, 4 * k));
@@ -3306,11 +3308,12 @@ mod gpu {
     }
 
     /// With bit 8, the table view's eight dwords at a fixed byte are two loads of four, its four at
-    /// another one load, its three (read by two instructions) one load of three and its two one
-    /// load of two, each at the first dword's byte plus the view's place: a list entry's offset in
-    /// the heap view, which the program reads as below 2^30 ([`IN_HEAP_UNITS`]), or the view's
-    /// shift, at most 0xfc ([`SHIFT_MASK`]). The two dwords at a byte the code computes (a root
-    /// constant, any value) stay one load each. Without the bit every dword is a load of its own.
+    /// another one load, its three (read by two instructions) one load of three, its two one load
+    /// of two and its four at byte 0 one load of four, each at the first dword's byte plus the
+    /// view's place: a list entry's offset in the heap view, which the program reads as below
+    /// 2^30 ([`IN_HEAP_UNITS`]), or the view's shift, at most 0xfc ([`SHIFT_MASK`]). The two dwords
+    /// at a byte the code computes (a root constant, any value) stay one load each. Without the
+    /// bit every dword is a load of its own.
     #[test]
     fn a_table_view_s_fixed_dwords_are_read_in_fours_with_bit_8() {
         use super::super::shader::{CBV_RAW_GROUPS, CONSTANTS_CBV_DEFAULT, IN_HEAP_UNITS, SHIFT_MASK};
@@ -3326,41 +3329,45 @@ mod gpu {
                 (15, GROUP_END + place, 4),
                 (7, GROUP_THREE + place, 4),
                 (3, GROUP_TWO + place, 4),
+                (15, place, 4),
             ],
             "{on:x?}"
         );
-        assert_eq!(on.len() + 12, off.len(), "twelve one-dword loads fewer: {on:x?} of {off:x?}");
+        assert_eq!(on.len() + 15, off.len(), "fifteen one-dword loads fewer: {on:x?} of {off:x?}");
     }
 
     /// With bit 8, four dwords read through a view the program picks from the heap are one load
     /// at the first dword's byte plus the view's shift, which the program reads as at most 0xfc
-    /// ([`SHIFT_MASK`]); without it, four.
+    /// ([`SHIFT_MASK`]), from a byte inside the view as from its byte 0 (the shift itself); without
+    /// it, four.
     #[test]
     fn a_heap_view_s_dwords_are_read_as_one_past_its_shift_with_bit_8() {
         use super::super::shader::{CBV_RAW_GROUPS, CONSTANTS_CBV_DEFAULT, CONSTANTS_CBV_TEST, SHIFT_MASK};
-        // s7 = 0 (the heap's high dword); the descriptor at the heap byte in root constant 3.
-        let mut body = vec![s_mov_b32(7, 0x80)];
-        body.extend(s_load_dwordx4_at(12, 6, 3));
-        body.extend(s_buffer_load(10, 20, 12, GROUP_AT, 125));
-        // (Every dword stored, to the table's raw view in `s[8:11]`.)
-        for k in 0..4 {
-            body.push(vop1(0x001, 0, sgpr(20 + k)));
-            body.extend(buffer_store_dword(0, 8, 4 * u16::from(k)));
+        for at in [GROUP_AT, 0] {
+            // s7 = 0 (the heap's high dword); the descriptor at the heap byte in root constant 3.
+            let mut body = vec![s_mov_b32(7, 0x80)];
+            body.extend(s_load_dwordx4_at(12, 6, 3));
+            body.extend(s_buffer_load(10, 20, 12, at, 125));
+            // (Every dword stored, to the table's raw view in `s[8:11]`.)
+            for k in 0..4 {
+                body.push(vop1(0x001, 0, sgpr(20 + k)));
+                body.extend(buffer_store_dword(0, 8, 4 * u16::from(k)));
+            }
+            let loads = |bits| {
+                CONSTANTS_CBV_TEST.set(Some(bits));
+                let l = finished_loads(|| build_cs(&body, true));
+                CONSTANTS_CBV_TEST.set(None);
+                l
+            };
+            let off = loads(CONSTANTS_CBV_DEFAULT & !CBV_RAW_GROUPS);
+            assert!(wide(&off).is_empty(), "no group without the bit: {off:x?}");
+            let on = loads(CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS);
+            assert_eq!(wide(&on), [(15, at + SHIFT_MASK, 4)], "byte {at:#x}: {on:x?}");
+            assert_eq!(on.len() + 3, off.len(), "byte {at:#x}: three one-dword loads fewer: {on:x?} of {off:x?}");
         }
-        let loads = |bits| {
-            CONSTANTS_CBV_TEST.set(Some(bits));
-            let l = finished_loads(|| build_cs(&body, true));
-            CONSTANTS_CBV_TEST.set(None);
-            l
-        };
-        let off = loads(CONSTANTS_CBV_DEFAULT & !CBV_RAW_GROUPS);
-        assert!(wide(&off).is_empty(), "no group without the bit: {off:x?}");
-        let on = loads(CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS);
-        assert_eq!(wide(&on), [(15, GROUP_AT + SHIFT_MASK, 4)], "{on:x?}");
-        assert_eq!(on.len() + 3, off.len(), "three one-dword loads fewer: {on:x?} of {off:x?}");
     }
 
-    /// The bytes of the memory [`run_groups`] reads.
+    /// The bytes of the memory [`run_raw_groups`] reads.
     const GROUP_MEMORY: u32 = 1 << 16;
 
     /// Runs `shader` ([`groups_cs`]) with its table's list dword `entry` and root constant `s0`;
@@ -3511,7 +3518,8 @@ mod gpu {
     /// raw view begins 0, 4, 8 or 12 bytes early, with the view ending before, inside (two dwords
     /// in, two past it) and after the group at [`GROUP_END`], and before the second group at
     /// [`GROUP_AT`]; and through the heap view, at its start and where the group straddles its
-    /// end. Dwords past a view's end read zero in both forms.
+    /// end. The group at byte 0 reads at the view's shift itself. Dwords past a view's end read
+    /// zero in both forms.
     #[test]
     fn groups_read_what_their_dwords_read_including_across_a_view_s_end() {
         use super::super::shader::{CBV_RAW_GROUPS, CONSTANTS_CBV_DEFAULT};
@@ -3531,10 +3539,10 @@ mod gpu {
             cases.push((heap | byte >> 4, byte, GROUP_MEMORY - byte, 0));
         }
         let forms = [CONSTANTS_CBV_DEFAULT & !CBV_RAW_GROUPS, CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS].map(groups_cs);
-        // (The second form has its groups: five loads of several dwords, the first none.)
+        // (The second form has its groups: six loads of several dwords, the first none.)
         let wide_of = |bits| wide(&finished_loads(|| groups_cs(bits))).iter().map(|l| l.0).collect::<Vec<_>>();
         assert!(wide_of(CONSTANTS_CBV_DEFAULT & !CBV_RAW_GROUPS).is_empty());
-        assert_eq!(wide_of(CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS), [15, 15, 15, 7, 3]);
+        assert_eq!(wide_of(CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS), [15, 15, 15, 7, 3, 15]);
         let mut ran = 0;
         for (backend, warp) in [("hardware", false), ("WARP", true)] {
             let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -3554,6 +3562,7 @@ mod gpu {
                     want.extend([at(s0), at(s0 + 4)]);
                     want.extend((0..3).map(|k| at(GROUP_THREE + 4 * k)));
                     want.extend((0..2).map(|k| at(GROUP_TWO + 4 * k)));
+                    want.extend((0..4).map(|k| at(4 * k)));
                     for (form, what) in forms.iter().zip(["one-dword loads", "groups"]) {
                         let got = run_raw_groups(&host, form, entry, (base, shift, bytes), s0)
                             .unwrap_or_else(|e| panic!("{backend}, {what}: {e} (list dword {entry:#x}, view {base:#x}+{bytes:#x} shift {shift}, s0 {s0:#x})"));

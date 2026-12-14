@@ -1714,7 +1714,8 @@ mod coalesce_tests {
     #[test]
     fn a_legacy_buffer_barrier_orders_constant_buffer_reads_with_bit_1() {
         use leonida_shader::emit::{CBV_HEAP_UNGUARDED, CBV_UNGUARDED, CBV_VIEWS};
-        // (`unbound` is the earlier default, 6, the way back; the default is all three bits.)
+        // (`unbound` is the earlier default, 6, the way back; the default has bit 1 too, and bit 8,
+        // which no wait reads.)
         let unbound = CBV_UNGUARDED | CBV_HEAP_UNGUARDED;
         assert_eq!(super::buffer_waits(true, CBV_VIEWS), (true, Some(FULL)));
         assert_eq!(super::buffer_waits(true, leonida_shader::emit::CONSTANTS_CBV_DEFAULT), (true, Some(FULL)));

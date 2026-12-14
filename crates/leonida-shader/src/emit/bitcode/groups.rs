@@ -9,9 +9,11 @@
 //!   ([`Module::linear`]). At most four make a group; a longer run groups from its first dword.
 //! - The code bounds the first dword's offset so that no dword's wraps (`Module::u32_bound` of it
 //!   plus the group's bytes at most 2^32): each dword's offset is then the first one's plus its own
-//!   bytes, exactly. The select of a shifted view (`lower.rs` `shifted`: `off + shift`, or `off`
-//!   where that wraps) is read through for dwords of the same shift: the bound is the sum's, so no
-//!   dword's sum wraps either, and each select picks its sum.
+//!   bytes, exactly. The maximum of a shifted view (`lower.rs` `shifted_in`: `UMax(off + shift,
+//!   off)`, `off + shift` or `off` where that wraps) is read through for dwords of the same shift:
+//!   the bound is the sum's, so no dword's sum wraps either, and each maximum is its sum. A dword
+//!   at a shifted view's byte 0 is read at the shift itself (`shifted_in` of the offset 0, or the
+//!   clean-up's `UMax(x, 0) = x`), which is `0 + shift`: it joins that shift's dwords.
 //! - The code puts the first dword's offset on four bytes (its low two bits known zero).
 //!
 //! The group's load is put where its first load was. Past a view's end, each dword of a wider raw
@@ -22,7 +24,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::opt::Effect;
-use super::{Bin, Const, Inst, Module, Op, V, for_each_operand, pred};
+use super::{Bin, Const, Inst, Module, Op, V, for_each_operand};
 
 /// A term of an offset's sum ([`Module::linear`]).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -37,7 +39,8 @@ enum Part {
 struct Key {
     handle: V,
     func: u32,
-    /// The shift of a shifted view's select, read through ([`Module::through_shift`]).
+    /// The shift of a shifted view's maximum, read through ([`Module::through_shift`]), or of a
+    /// dword at its byte 0.
     shift: Option<V>,
     parts: Vec<Part>,
 }
@@ -50,7 +53,7 @@ struct Word {
     inst: u32,
     /// The constant of its offset's sum.
     c: u32,
-    /// Its offset, through a shifted view's select.
+    /// Its offset, through a shifted view's maximum.
     offset: V,
 }
 
@@ -131,6 +134,19 @@ impl Module {
     fn groups_in(&self, b: usize, loads: &HashMap<u32, Vec<u32>>, effects: &[Effect], out: &mut Vec<Group>) {
         let body = &self.blocks[b].body;
         let place: HashMap<u32, usize> = body.iter().enumerate().map(|(at, &i)| (i, at)).collect();
+        // Each load's offset through a shifted view's maximum, and the shifts read through: a load
+        // at the shift itself is at byte 0 of that view, `0 + shift`, and joins its dwords. (Exact
+        // for any value `v` read so: as a group's first dword, the group's bound is `v`'s, and the
+        // others' `UMax(4k + v, 4k)` are `4k + v`, below 2^32.)
+        let through: HashMap<u32, (V, Option<V>)> = body
+            .iter()
+            .filter(|i| loads.contains_key(i))
+            .filter_map(|&i| match &self.insts[i as usize].op {
+                Op::Call(_, a) => Some((i, self.through_shift(a[2]))),
+                _ => None,
+            })
+            .collect();
+        let shifts: HashSet<V> = through.values().filter_map(|&(_, shift)| shift).collect();
         let mut window: HashMap<Key, Vec<Word>> = HashMap::new();
         for (at, &i) in body.iter().enumerate() {
             let op = &self.insts[i as usize].op;
@@ -147,7 +163,10 @@ impl Module {
             if !loads.contains_key(&i) {
                 continue;
             }
-            let (offset, shift) = self.through_shift(a[2]);
+            let (offset, shift) = match through[&i] {
+                (v, None) if shifts.contains(&v) => (v, Some(v)),
+                t => t,
+            };
             let mut parts = Vec::new();
             let c = self.linear(offset, 12, &mut parts);
             parts.sort();
@@ -240,20 +259,30 @@ impl Module {
         removed
     }
 
-    /// `v` through the select of a shifted view (`lower.rs` `shifted`: `select(sum <u shift, off,
-    /// sum)`, `sum = off + shift`): the sum and the shift; `v` and none for anything else.
+    /// `v` through the maximum of a shifted view (`lower.rs` `shifted_in`: `UMax(sum, off)`,
+    /// `sum = off + shift`, `dx.op.binary.i32` 39; either order of each): the sum and the shift;
+    /// `v` and none for anything else. (The maximum is the sum where the sum does not wrap, which
+    /// the group's bound shows: [`Module::group`].)
     fn through_shift(&self, v: V) -> (V, Option<V>) {
         let op = |v: V| match v {
             V::Inst(i) => Some(&self.insts[i as usize].op),
             _ => None,
         };
-        if let Some(&Op::Select(cond, off, sum)) = op(v)
-            && let Some(&Op::Cmp(pred::IULT, wrapped, shift)) = op(cond)
-            && wrapped == sum
-            && let Some(&Op::Bin(Bin::Add, x, y)) = op(sum)
-            && ((x, y) == (off, shift) || (x, y) == (shift, off))
+        if let Some(Op::Call(f, a)) = op(v)
+            && a.len() == 3
+            && self.int_value(a[0]) == Some(39)
+            && self.funcs[*f as usize].name == "dx.op.binary.i32"
         {
-            return (sum, Some(shift));
+            for (sum, off) in [(a[1], a[2]), (a[2], a[1])] {
+                if let Some(&Op::Bin(Bin::Add, x, y)) = op(sum) {
+                    if x == off {
+                        return (sum, Some(y));
+                    }
+                    if y == off {
+                        return (sum, Some(x));
+                    }
+                }
+            }
         }
         (v, None)
     }
@@ -342,15 +371,18 @@ impl Module {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Attr, Bin, Module, Op, Term, V, pred};
+    use super::super::{Attr, Bin, Module, Op, Term, V};
 
-    /// What a test module reads with: its block, two handles, and its load and store functions.
+    /// What a test module reads with: its block, two handles, its load and store functions, the
+    /// integer `dx.op.binary` (UMax, UMin) and the barrier.
     struct Reads {
         m: Module,
         b: usize,
         h: [V; 2],
         load: V,
         store: V,
+        binary: V,
+        barrier: V,
         /// Each load's first component, in the order the loads were made.
         firsts: Vec<V>,
     }
@@ -367,23 +399,45 @@ mod tests {
             let void = m.void();
             let store_ty = m.func_ty(void, vec![i32t, handle, i32t, i32t, f32t, f32t, f32t, f32t, i8t, i32t]);
             let store = m.function("dx.op.rawBufferStore.f32", store_ty, Some(Attr::NoUnwind), false);
+            let binary_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            let binary = m.function("dx.op.binary.i32", binary_ty, Some(Attr::ReadNone), false);
+            let barrier_ty = m.func_ty(void, vec![i32t, i32t]);
+            let barrier = m.function("dx.op.barrier", barrier_ty, Some(Attr::NoDuplicate), false);
             let b = m.new_block();
             // (Two distinct handles: their own instructions, as `annotateHandle` results are.)
             let pick_ty = m.func_ty(handle, vec![i32t]);
             let pick = m.function("dx.op.testHandle", pick_ty, Some(Attr::ReadNone), false);
             let (zero, one) = (m.i32(0), m.i32(1));
             let h = [m.call(b, pick, vec![zero]), m.call(b, pick, vec![one])];
-            Self { m, b, h, load, store, firsts: Vec::new() }
+            Self { m, b, h, load, store, binary, barrier, firsts: Vec::new() }
         }
 
         /// A one-dword load through handle `h` at byte `off`; its first component is kept.
         fn read(&mut self, h: usize, off: V) {
+            self.read_as(h, off, 1, 4);
+        }
+
+        /// A raw load of component mask `mask` at alignment `align` through handle `h` at byte
+        /// `off`; its first component is kept.
+        fn read_as(&mut self, h: usize, off: V, mask: u8, align: u32) {
             let m = &mut self.m;
             let (op, i32t) = (m.i32(139), m.int(32));
-            let (iu, mask, align) = (m.undef(i32t), m.i8(1), m.i32(4));
+            let (iu, mask, align) = (m.undef(i32t), m.i8(mask), m.i32(align));
             let r = m.call(self.b, self.load, vec![op, self.h[h], off, iu, mask, align]);
             let x = m.extract(self.b, r, 0);
             self.firsts.push(x);
+        }
+
+        /// `dx.op.binary.i32` of opcode `op` (39 UMax, 40 UMin) of `a` and `b`.
+        fn binary(&mut self, op: u32, a: V, b: V) -> V {
+            let op = self.m.i32(op);
+            self.m.call(self.b, self.binary, vec![op, a, b])
+        }
+
+        /// A group barrier of mode `mode` (`dx.op.barrier`).
+        fn barrier(&mut self, mode: u32) {
+            let (op, mode) = (self.m.i32(80), self.m.i32(mode));
+            self.m.call(self.b, self.barrier, vec![op, mode]);
         }
 
         fn read_at(&mut self, h: usize, off: u32) {
@@ -636,22 +690,86 @@ mod tests {
     }
 
     #[test]
-    fn a_select_is_read_through_only_as_a_shifted_view_s() {
-        // `select(z <u shift, off, off + shift)` with `z` another value than the sum: not the shape
-        // `lower.rs` `shifted` makes, and it may pick `off` for some dwords and the sum for others.
+    fn a_maximum_is_read_through_only_as_a_shifted_view_s() {
+        // Not the shape `lower.rs` `shifted_in` makes, and each may give another value than the sum
+        // for some dwords: `UMax(off + shift, z)` with `z` another value than `off`, `UMax(z + shift,
+        // off)` whose sum is not of `off`, and the minimum `UMin(off + shift, off)` (`off` where the
+        // sum does not wrap).
+        type Shape = fn(&mut Reads, V, V, V) -> V;
+        let shapes: [(&str, Shape); 3] = [
+            ("UMax(off + shift, z)", |r, off, shift, z| {
+                let sum = r.m.bin(r.b, Bin::Add, off, shift);
+                r.binary(39, sum, z)
+            }),
+            ("UMax(z + shift, off)", |r, off, shift, z| {
+                let sum = r.m.bin(r.b, Bin::Add, z, shift);
+                r.binary(39, sum, off)
+            }),
+            ("UMin(off + shift, off)", |r, off, shift, _| {
+                let sum = r.m.bin(r.b, Bin::Add, off, shift);
+                r.binary(40, sum, off)
+            }),
+        ];
+        for (what, shape) in shapes {
+            let mut r = Reads::new();
+            let (i32t, b) = (r.m.int(32), r.b);
+            let (raw, z) = (r.m.undef(i32t), r.m.undef(i32t));
+            let mask = r.k(0xfc);
+            let shift = r.m.bin(b, Bin::And, raw, mask);
+            for o in [0x20, 0x24, 0x28, 0x2c] {
+                let off = r.k(o);
+                let at = shape(&mut r, off, shift, z);
+                r.read(0, at);
+            }
+            assert_eq!(r.merge(), 0, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_maximum_whose_sum_may_wrap_keeps_its_dword_apart() {
+        // `x` on 16 bytes, at most 0xff0, read at `x`; then `UMax(K + (x + 12), K)` with
+        // K = 0xffff_fff8: its sum is `x + 4` modulo 2^32, the same terms as `x` and 4 more, but
+        // `K + x + 12` passes 2^32, so the maximum is K, not `x + 4`. (Read through, it would join
+        // `x`'s group, whose own bound is fine.)
         let mut r = Reads::new();
         let (i32t, b) = (r.m.int(32), r.b);
-        let (raw, z) = (r.m.undef(i32t), r.m.undef(i32t));
-        let mask = r.k(0xfc);
-        let shift = r.m.bin(b, Bin::And, raw, mask);
-        for o in [0x20, 0x24, 0x28, 0x2c] {
-            let off = r.k(o);
-            let sum = r.m.bin(b, Bin::Add, off, shift);
-            let small = r.m.cmp(b, pred::IULT, z, shift);
-            let at = r.m.select(b, small, off, sum);
-            r.read(0, at);
-        }
+        let raw = r.m.undef(i32t);
+        let mask = r.k(0xff0);
+        let x = r.m.bin(b, Bin::And, raw, mask);
+        r.read(0, x);
+        let (big, twelve) = (r.k(0xffff_fff8), r.k(12));
+        let shift = r.m.bin(b, Bin::Add, x, twelve);
+        let sum = r.m.bin(b, Bin::Add, big, shift);
+        let at = r.binary(39, sum, big);
+        r.read(0, at);
         assert_eq!(r.merge(), 0);
+    }
+
+    #[test]
+    fn a_barrier_between_keeps_the_loads_apart() {
+        // (A group barrier of group memory alone, `1 | 8`, the mode ping-pong's exchanges keep:
+        // device memory is not its business, and still nothing is merged across it.)
+        for mode in [1 | 8, 1 | 2 | 8] {
+            let mut r = Reads::new();
+            r.read_at(0, 0);
+            r.barrier(mode);
+            r.read_at(0, 4);
+            assert_eq!(r.merge(), 0, "mode {mode}");
+            assert_eq!(r.loads().len(), 2);
+        }
+    }
+
+    #[test]
+    fn loads_of_more_than_a_dword_or_another_alignment_are_not_merged() {
+        // A load of two dwords (mask 3), or of one at alignment 8, beside a one-dword load at the
+        // next dword: only one-dword loads at alignment 4 join.
+        for (mask, align) in [(3, 4), (1, 8)] {
+            let mut r = Reads::new();
+            let zero = r.k(0);
+            r.read_as(0, zero, mask, align);
+            r.read_at(0, 4);
+            assert_eq!(r.merge(), 0, "mask {mask}, alignment {align}");
+        }
     }
 
     #[test]
@@ -711,16 +829,49 @@ mod tests {
         assert_eq!(r.merge(), 0);
     }
 
-    /// `lower.rs` `shifted` of each dword's offset: `off + shift`, or `off` where that wraps.
+    /// `lower.rs` `shifted_in` of each dword's offset, as the clean-up leaves it: `UMax(off +
+    /// shift, off)` (`off + shift`, or `off` where that wraps), and the shift itself at byte 0.
     fn read_shifted(r: &mut Reads, offs: &[u32], shift: V) {
         let b = r.b;
         for &o in offs {
-            let off = r.k(o);
-            let biased = r.m.bin(b, Bin::Add, off, shift);
-            let wrapped = r.m.cmp(b, pred::IULT, biased, shift);
-            let at = r.m.select(b, wrapped, off, biased);
+            let at = if o == 0 {
+                shift
+            } else {
+                let off = r.k(o);
+                let biased = r.m.bin(b, Bin::Add, off, shift);
+                r.binary(39, biased, off)
+            };
             r.read(0, at);
         }
+    }
+
+    #[test]
+    fn a_load_at_a_shifted_view_s_byte_0_joins_its_dwords() {
+        // Byte 0 reads at the shift itself, `0 + shift`: one load of four at the shift.
+        let mut r = Reads::new();
+        let (i32t, b) = (r.m.int(32), r.b);
+        let raw = r.m.undef(i32t);
+        let mask = r.k(0xfc);
+        let shift = r.m.bin(b, Bin::And, raw, mask);
+        read_shifted(&mut r, &[0, 4, 8, 12], shift);
+        assert_eq!(r.merge(), 3);
+        assert_eq!(r.loads(), [(15, shift, 4)]);
+        assert_eq!(r.sources().iter().map(|&(_, k)| k).collect::<Vec<_>>(), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_load_at_byte_0_of_another_shift_stays_apart() {
+        // The dwords at 4, 8 and 12 through one shift are one load; the dword at byte 0 of another
+        // view's shift is not theirs.
+        let mut r = Reads::new();
+        let (i32t, b) = (r.m.int(32), r.b);
+        let (raw, other) = (r.m.undef(i32t), r.m.undef(i32t));
+        let mask = r.k(0xfc);
+        let (shift, theirs) = (r.m.bin(b, Bin::And, raw, mask), r.m.bin(b, Bin::And, other, mask));
+        read_shifted(&mut r, &[0], theirs);
+        read_shifted(&mut r, &[4, 8, 12], shift);
+        assert_eq!(r.merge(), 2);
+        assert_eq!(r.loads().iter().map(|l| l.0).collect::<Vec<_>>(), [1, 7]);
     }
 
     #[test]
