@@ -502,13 +502,14 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             // The pad's chord and the menu's key that opened it act only
             // once let go: LB + RB + View let go one by one is then
             // neither a page turned nor anything else. (Other buttons
-            // held then, A for a sprint, do not hold the menu up.)
+            // held then, A for a sprint or LB and RB to aim with View +
+            // Menu, do not hold the menu up.)
             let keys: Vec<u8> = raw_vks
                 .iter()
                 .copied()
                 .filter(|vk| MENU_KEYS.contains(vk))
                 .collect();
-            let chord = pad_buttons & crate::modules::gameinput::MENU_CHORD_BUTTONS;
+            let chord = crate::modules::gameinput::opening_chord(pad_buttons);
             s.menu.opened_with = Some(Swallow::start(TOGGLE, chord, &keys, now));
             s.menu.look.hover = None;
             s.menu.mouse.clear();
@@ -891,12 +892,10 @@ mod dialog_cap_tests {
     #[test]
     fn what_opened_the_menu_acts_only_once_let_go() {
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        use crate::modules::gameinput::MENU_CHORD_BUTTONS;
         const LB: u32 = 0x400;
         const RB: u32 = 0x800;
         const VIEW: u32 = 0x2;
         const BUMPERS_VIEW: u32 = LB | RB | VIEW;
-        assert_eq!(MENU_CHORD_BUTTONS & BUMPERS_VIEW, BUMPERS_VIEW);
         install(Menu::default());
         input_with_state(TOGGLE | PREV_PAGE | NEXT_PAGE, BUMPERS_VIEW, &[]);
         input_with_state(NEXT_PAGE, RB, &[]);
@@ -928,10 +927,25 @@ mod dialog_cap_tests {
             s.menu.open && s.menu.opened_with.is_none(),
             "A does not hold it up"
         );
+        // LB held (to aim) while View + Menu opens it: once View and Menu
+        // are let go, LB still down holds nothing up and is no press, and a
+        // fresh LB turns the page back.
+        install(Menu::default());
+        input_with_state(TOGGLE | PREV_PAGE, LB | VIEW | 0x1, &[]);
+        input_with_state(PREV_PAGE, LB, &[]);
+        let s = take_state();
+        assert!(s.menu.open && s.menu.opened_with.is_none(), "LB does not hold it up");
+        assert_eq!(s.menu.look.tab, 0, "held from before: no page");
+        install(s.menu);
+        input_with_state(NEXT_PAGE, RB, &[]);
+        input_with_state(0, 0, &[]);
+        input_with_state(PREV_PAGE, LB, &[]);
+        let s = take_state();
+        assert_eq!(s.menu.look.tab, 0, "RB, then a fresh LB: there and back");
     }
 
-    /// RB with the d-pad, in game: the title's (its character switch). The
-    /// menu stays closed and the title gets the poll.
+    /// RB with the d-pad, in game: the title's (players reported it switches
+    /// the character). The menu stays closed and the title gets the poll.
     #[test]
     fn rb_with_the_d_pad_in_game_is_the_titles() {
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());

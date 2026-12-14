@@ -21,7 +21,7 @@ Mandy's `docs/mod-menu.md` (on `main`, with the history of how the title's funct
 
 | Key | Pad | Does |
 |---|---|---|
-| F4 | LB + RB + Menu | open / close (kept from the game until let go; RB with the d-pad stays the game's character switch) |
+| F4 | LB + RB held, then Menu held about 0.4 s (PlayStation: L1 + R1, then Options) | open / close. Menu is kept from the game while held; let go sooner, the game gets its press (the pause menu). LB and RB always reach the game. Read on every pad (XInput, native PlayStation, SDL3). Players reported that RB with the d-pad switches the character, so no combination here uses it |
 | Up, Down or numpad 8, 2 | d-pad Up, Down | move (repeats while held, wraps round) |
 | Left, Right or numpad 4, 6 | d-pad Left, Right | change a number or an option |
 | Enter or numpad 5 | A | select: open a page, flip a toggle, run an action |
