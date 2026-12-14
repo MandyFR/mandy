@@ -1744,9 +1744,10 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             }
         }
     }
-    // (a texture the host had no memory for holds nothing)
-    whole &= !hosted.unmade();
-    if keeps_shown(r.shown.is_some() && r.shown_whole, whole) && crate::perf_flags::mips_keep_complete() {
+    let keep = crate::perf_flags::mips_keep_complete();
+    let drop_change;
+    (drop_change, whole) = keeps_shown(keep, r.shown.is_some() && r.shown_whole, whole, hosted.unmade());
+    if drop_change {
         // The complete texture stays shown, and the source of the levels the next change keeps;
         // this one's texture goes with the change.
         let n = KEPT_COMPLETE.fetch_add(1, Relaxed) + 1;
@@ -1781,9 +1782,17 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 /// (`shown_whole`) and the change's would not (`whole`: a slice not read, a
 /// kept level not in the texture before, a texture the host had no memory
 /// for). The levels it brought are shown when a later change brings them
-/// whole. Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
-fn keeps_shown(shown_whole: bool, whole: bool) -> bool {
-    shown_whole && !whole
+/// whole. With the rule (`keep`, `LEONIDA_MIPS_KEEP_COMPLETE`) a texture the
+/// host had no memory for (`unmade`) counts as not whole. Gives whether the
+/// change is dropped and its `whole` from now on; without the rule, `false`
+/// and `whole` untouched: the path before 2.0.5 exactly. Adapted from
+/// skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
+fn keeps_shown(keep: bool, shown_whole: bool, whole: bool, unmade: bool) -> (bool, bool) {
+    if !keep {
+        return (false, whole);
+    }
+    let whole = whole && !unmade;
+    (shown_whole && !whole, whole)
 }
 
 /// Changes of levels dropped by [`keeps_shown`]: since the start.
@@ -1792,11 +1801,27 @@ static KEPT_COMPLETE: AtomicU64 = AtomicU64::new(0);
 #[test]
 fn an_incomplete_change_never_replaces_a_complete_texture() {
     // A complete texture shown: only a complete change replaces it.
-    assert!(keeps_shown(true, false));
-    assert!(!keeps_shown(true, true));
+    assert_eq!(keeps_shown(true, true, false, false), (true, false));
+    assert_eq!(keeps_shown(true, true, true, false), (false, true));
+    // A texture the host had no memory for is not whole.
+    assert_eq!(keeps_shown(true, true, true, true), (true, false));
     // An incomplete one shown (or none yet): the change is shown, whole or not, as before.
-    assert!(!keeps_shown(false, false));
-    assert!(!keeps_shown(false, true));
+    assert_eq!(keeps_shown(true, false, false, false), (false, false));
+    assert_eq!(keeps_shown(true, false, true, false), (false, true));
+    assert_eq!(keeps_shown(true, false, true, true), (false, false));
+}
+
+#[test]
+fn without_the_rule_a_change_is_shown_as_before_2_0_5() {
+    // `LEONIDA_MIPS_KEEP_COMPLETE=0`: never dropped, and `whole` as the path before computed it
+    // (an unmade texture not taken into account), for every case.
+    for shown_whole in [false, true] {
+        for whole in [false, true] {
+            for unmade in [false, true] {
+                assert_eq!(keeps_shown(false, shown_whole, whole, unmade), (false, whole));
+            }
+        }
+    }
 }
 
 /// `hosted` (of `shape`, from title level `first`) is `handle`'s texture

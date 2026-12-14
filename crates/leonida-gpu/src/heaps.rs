@@ -176,7 +176,8 @@ unsafe impl Send for Pool {}
 
 /// Whether a pool may make a heap. A creation refused for want of memory
 /// (`E_OUTOFMEMORY`: the card or the system was full a moment) is tried again
-/// a second later ([`RETRY_MS`]), its buffers committed meanwhile; refused
+/// a second later ([`RETRY_MS`]), its buffers committed meanwhile, and after
+/// each refusal in a row twice as late, up to [`RETRY_MOST_MS`]; refused
 /// otherwise (the device is lost, the kind is not supported), or with
 /// `LEONIDA_HEAP_RETRY=0`, no heap of the kind is made again, as before 2.0.5.
 /// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
@@ -184,21 +185,29 @@ unsafe impl Send for Pool {}
 enum Growth {
     #[default]
     Ready,
-    /// Refused for want of memory: not tried again before this time
-    /// (`crate::host::now_ms`).
-    RetryAfter(u64),
+    /// Refused for want of memory `streak` times in a row (from 1): not
+    /// tried again before `at` (`crate::host::now_ms`).
+    RetryAfter { at: u64, streak: u32 },
     /// Refused for good.
     Unsupported,
 }
 
-/// How long a pool waits after a creation refused for want of memory.
+/// How long a pool waits after a creation refused for want of memory, and
+/// the longest it waits after refusals in a row.
 const RETRY_MS: u64 = 1_000;
+const RETRY_MOST_MS: u64 = 30_000;
+
+/// The wait after the `streak`th refusal in a row (from 1): 1 s, 2 s, 4 s...
+/// up to [`RETRY_MOST_MS`].
+fn retry_delay(streak: u32) -> u64 {
+    RETRY_MS.checked_shl(streak.saturating_sub(1)).unwrap_or(u64::MAX).min(RETRY_MOST_MS)
+}
 
 impl Growth {
     fn allowed(self, now: u64) -> bool {
         match self {
             Self::Ready => true,
-            Self::RetryAfter(deadline) => now >= deadline,
+            Self::RetryAfter { at, .. } => now >= at,
             Self::Unsupported => false,
         }
     }
@@ -208,7 +217,11 @@ impl Growth {
     /// (`LEONIDA_HEAP_RETRY`).
     fn failed(self, error: Option<HRESULT>, now: u64, retry: bool) -> Self {
         if retry && self != Self::Unsupported && error == Some(HRESULT(crate::object::E_OUTOFMEMORY)) {
-            Self::RetryAfter(now.saturating_add(RETRY_MS))
+            let streak = match self {
+                Self::RetryAfter { streak, .. } => streak.saturating_add(1),
+                _ => 1,
+            };
+            Self::RetryAfter { at: now.saturating_add(retry_delay(streak)), streak }
         } else {
             Self::Unsupported
         }
@@ -217,9 +230,10 @@ impl Growth {
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([const { Pool { heaps: Vec::new(), growth: Growth::Ready } }; 4]);
 
-/// Heaps made again after a creation refused for want of memory, and
-/// creations tried again and refused again: since the start.
-static RETRIED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Heaps made again after a creation refused for want of memory, creations
+/// tried again and refused again, and first refusals (a pool that was
+/// ready): since the start.
+static RETRIED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// A heap's name for the debug layer and DRED: its kind, a number no other
 /// heap had (a released heap's slot is taken by the next one, and DRED can
@@ -305,16 +319,29 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         let state = pool.growth;
         drop(pools);
         match (previous, state) {
-            (Growth::Ready, Growth::RetryAfter(_)) => tracing::warn!(
-                ?kind,
-                ?error,
-                "no heap for placed buffers: buffers of this kind are committed, a heap is tried again in a second \
-                 (LEONIDA_HEAP_RETRY)"
-            ),
-            (Growth::RetryAfter(_), Growth::RetryAfter(_)) => {
+            (Growth::Ready, Growth::RetryAfter { .. }) => {
+                let n = RETRIED[2].fetch_add(1, Ordering::Relaxed) + 1;
+                if crate::perf_flags::worth_saying(n) {
+                    tracing::warn!(
+                        ?kind,
+                        ?error,
+                        refused = n,
+                        "no heap for placed buffers: buffers of this kind are committed, a heap is tried again in a \
+                         second (LEONIDA_HEAP_RETRY)"
+                    );
+                }
+            }
+            (Growth::RetryAfter { .. }, Growth::RetryAfter { streak, .. }) => {
                 let n = RETRIED[1].fetch_add(1, Ordering::Relaxed) + 1;
                 if crate::perf_flags::worth_saying(n) {
-                    tracing::info!(?kind, ?error, refused_again = n, "no heap for placed buffers yet: tried again in a second");
+                    tracing::info!(
+                        ?kind,
+                        ?error,
+                        refused_again = n,
+                        in_a_row = streak,
+                        wait_ms = retry_delay(streak),
+                        "no heap for placed buffers yet: tried again later"
+                    );
                 }
             }
             (previous, Growth::Unsupported) if previous != Growth::Unsupported => tracing::warn!(
@@ -340,7 +367,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
-    if matches!(pool.growth, Growth::RetryAfter(_)) {
+    if matches!(pool.growth, Growth::RetryAfter { .. }) {
         pool.growth = Growth::Ready;
         let n = RETRIED[0].fetch_add(1, Ordering::Relaxed) + 1;
         if crate::perf_flags::worth_saying(n) {
@@ -597,11 +624,11 @@ mod tests {
     fn a_heap_refused_for_want_of_memory_is_tried_again_a_second_later() {
         let oom = Some(HRESULT(crate::object::E_OUTOFMEMORY));
         let cooling = Growth::Ready.failed(oom, 100, true);
-        assert_eq!(cooling, Growth::RetryAfter(100 + RETRY_MS));
+        assert_eq!(cooling, Growth::RetryAfter { at: 100 + RETRY_MS, streak: 1 });
         assert!(!cooling.allowed(100 + RETRY_MS - 1));
         assert!(cooling.allowed(100 + RETRY_MS));
-        // Refused again: a second more.
-        assert_eq!(cooling.failed(oom, 1200, true), Growth::RetryAfter(1200 + RETRY_MS));
+        // Refused again: twice as long.
+        assert_eq!(cooling.failed(oom, 1200, true), Growth::RetryAfter { at: 1200 + 2 * RETRY_MS, streak: 2 });
         // Another error (a lost device), or the switch off: no heap of the kind again.
         let lost = Some(HRESULT(0x887A_0005_u32 as i32));
         assert_eq!(Growth::Ready.failed(lost, 100, true), Growth::Unsupported);
@@ -611,6 +638,21 @@ mod tests {
         assert_eq!(Growth::Unsupported.failed(oom, 100, true), Growth::Unsupported);
         assert!(!Growth::Unsupported.allowed(u64::MAX));
         assert!(Growth::Ready.allowed(0));
+    }
+
+    #[test]
+    fn refusals_in_a_row_wait_twice_as_long_up_to_thirty_seconds() {
+        let waits: Vec<u64> = (1..=8).map(retry_delay).collect();
+        assert_eq!(waits, [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]);
+        assert_eq!(retry_delay(u32::MAX), RETRY_MOST_MS);
+        // A streak kept through refusals, the wait capped.
+        let oom = Some(HRESULT(crate::object::E_OUTOFMEMORY));
+        let mut g = Growth::Ready;
+        for (i, now) in (0..10u64).map(|i| (i, i * 100_000)) {
+            g = g.failed(oom, now, true);
+            let streak = i as u32 + 1;
+            assert_eq!(g, Growth::RetryAfter { at: now + retry_delay(streak), streak });
+        }
     }
 
     // Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
