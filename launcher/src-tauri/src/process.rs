@@ -509,10 +509,6 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
             "LEONIDA_SUBRENDER_WORKERS",
             launch.subrender_workers.to_string(),
         )
-        .env(
-            "LEONIDA_LAZY_PIPELINES",
-            if launch.lazy_pipelines { "1" } else { "0" },
-        )
         .env("LEONIDA_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
     if let Some(bias) = launch.mip_bias {
         child.env("LEONIDA_MIP_BIAS", bias.to_string());

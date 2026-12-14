@@ -18,7 +18,7 @@
       title={t(item.label)}
       onclick={() => onselect(item.id)}
     >
-      <span class="l">{t(item.label)}</span>
+      <span class="l">{t(item.short ?? item.label)}</span>
       {#if counts[item.id] > 0}
         <span class="c" title={tn('settings.tab.changed', counts[item.id])}>{counts[item.id]}</span>
       {/if}

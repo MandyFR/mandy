@@ -910,6 +910,7 @@ describe('Saves', () => {
     newest: 1_765_000_000,
     copied: 0,
     title: null,
+    auto: false,
     current: false,
     ...over,
   })
@@ -964,6 +965,26 @@ describe('Saves', () => {
     expect(within(card()).getByRole('button', { name: 'Import' })).toBeDisabled()
   })
 
+  test('an autosave shows its title without "(Auto)" and a quiet "auto" on the row’s right', async () => {
+    const auto = source({
+      savesDir: 'C:\\Auto\\data\\7952987A\\saves',
+      label: 'Auto',
+      title: 'Sample prologue',
+      auto: true,
+    })
+    await openSetup({ commands: { findSaves: () => Promise.resolve([auto, ...SOURCES]) } })
+    const list = await waitFor(() => within(card()).getByRole('radiogroup', { name: 'Saves found' }))
+    const row = within(list)
+      .getByRole('radio', { name: /^Sample prologue/ })
+      .closest('label') as HTMLElement
+    expect(row.querySelector('.name')).toHaveTextContent(/^Sample prologue$/)
+    expect(row.querySelector('.auto')).toHaveTextContent(/^auto$/)
+    expect(row.title.split('\n')[0]).toBe('Sample prologue (autosave)')
+    expect(row).not.toHaveTextContent('(Auto)')
+    // Only the autosave carries the mention.
+    expect(list.querySelectorAll('.auto')).toHaveLength(1)
+  })
+
   test('the row chosen is the one Import copies', async () => {
     const { user, t } = await openSetup({ commands: { findSaves: () => Promise.resolve(SOURCES) } })
     const list = await waitFor(() => within(card()).getByRole('radiogroup', { name: 'Saves found' }))
@@ -988,7 +1009,8 @@ describe('Saves', () => {
     await openSetup({
       commands: {
         findSaves: () => Promise.resolve([same, ...SOURCES]),
-        currentSave: () => Promise.resolve({ slots: 1, newest: 1_765_000_000, title: 'Sample chapter two' }),
+        currentSave: () =>
+          Promise.resolve({ slots: 1, newest: 1_765_000_000, title: 'Sample chapter two', auto: false }),
       },
     })
     const now = await waitFor(() => within(card()).getByTestId('saves-current'))
@@ -1004,7 +1026,7 @@ describe('Saves', () => {
     await openSetup({
       commands: {
         findSaves: () => Promise.resolve(SOURCES),
-        currentSave: () => Promise.resolve({ slots: 0, newest: 0, title: null }),
+        currentSave: () => Promise.resolve({ slots: 0, newest: 0, title: null, auto: false }),
       },
     })
     await waitFor(() => expect(within(card()).getByTestId('saves-current')).toHaveTextContent('No game in progress'))
@@ -1019,8 +1041,8 @@ describe('Saves', () => {
         currentSave: () =>
           Promise.resolve(
             imported
-              ? { slots: 2, newest: 1_765_000_000, title: 'Sample chapter one' }
-              : { slots: 0, newest: 0, title: null },
+              ? { slots: 2, newest: 1_765_000_000, title: 'Sample chapter one', auto: false }
+              : { slots: 0, newest: 0, title: null, auto: false },
           ),
         importSaves: () => {
           imported = true

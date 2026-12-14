@@ -255,6 +255,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
           newest: 1_765_000_000,
           copied: 0,
           title: 'Sample chapter',
+          auto: true,
           current: true,
         },
         {
@@ -265,6 +266,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
           newest: 1_764_000_000,
           copied: 0,
           title: 'Sample prologue',
+          auto: false,
           current: false,
         },
         {
@@ -275,11 +277,12 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
           newest: 1_762_900_000,
           copied: 1_763_000_000,
           title: null,
+          auto: false,
           current: false,
         },
       ]),
     // Mandy holds a save already: the start's import notice stays away (a test answers 0 slots to see it).
-    currentSave: () => Promise.resolve({ slots: 3, newest: 1_765_000_000, title: 'Sample chapter' }),
+    currentSave: () => Promise.resolve({ slots: 3, newest: 1_765_000_000, title: 'Sample chapter', auto: true }),
     importSaves: () => Promise.resolve('Imported 3 slots (sample).'),
     clearShaderCache: () => Promise.resolve(1234),
     copyInfo: () => Promise.resolve('Sample diagnostics text.'),

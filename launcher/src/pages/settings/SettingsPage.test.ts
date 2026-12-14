@@ -138,7 +138,9 @@ describe('the tabs', () => {
     const names = within(nav())
       .getAllByRole('button')
       .map((b) => b.textContent?.replace(/\d+$/, '').trim())
-    expect(names).toEqual(['Graphics', 'Upscaling & Frame Gen', 'Game & Paths', 'Advanced'])
+    expect(names).toEqual(['Graphics', 'Upscaling & FG', 'Game & Paths', 'Advanced'])
+    // The short label fits one line beside the count; the whole title is the tooltip.
+    expect(within(nav()).getByRole('button', { name: /^Upscaling/ })).toHaveAttribute('title', 'Upscaling & Frame Gen')
     const count = (name: RegExp) =>
       within(within(nav()).getByRole('button', { name })).queryByText(/^\d+$/)?.textContent ?? null
     expect(count(/^Graphics/)).toBe('1')

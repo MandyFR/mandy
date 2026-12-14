@@ -81,7 +81,6 @@ const defaultLaunch: LaunchOptions = {
   rt: 'off',
   mipBias: null,
   subrenderWorkers: 4,
-  lazyPipelines: false,
   ultrawide: false,
   dstorageCacheGb: null,
   useMfgUnlocker: false,

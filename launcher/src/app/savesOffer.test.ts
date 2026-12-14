@@ -28,6 +28,7 @@ const FOUND: SaveSource = {
   newest: 1_765_000_000,
   copied: 0,
   title: null,
+  auto: false,
   current: false,
 }
 
@@ -53,7 +54,7 @@ async function start({ own = 0, found = [FOUND], config = {}, selfInstall, optio
   const handle = testBackend({
     ...options,
     commands: {
-      currentSave: () => Promise.resolve({ slots: own, newest: own ? 1_765_000_000 : 0, title: null }),
+      currentSave: () => Promise.resolve({ slots: own, newest: own ? 1_765_000_000 : 0, title: null, auto: false }),
       findSaves: () => Promise.resolve(found),
       ...options.commands,
     },

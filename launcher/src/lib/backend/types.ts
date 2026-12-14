@@ -26,7 +26,6 @@ export interface LaunchOptions {
   rt: string
   mipBias: number | null
   subrenderWorkers: number
-  lazyPipelines: boolean
   ultrawide: boolean
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
@@ -281,8 +280,11 @@ export interface SaveSource {
   newest: number
   /** When a `mandyCopy` was set aside, seconds since 1970; 0 otherwise. */
   copied: number
-  /** The title the game shows for the newest story save (read from its header), or null when it does not read. */
+  /** The title the game shows for the newest story save (read from its header), without its "(Auto)", or null when it
+   * does not read. */
   title: string | null
+  /** That save is an autosave (its title began with "(Auto)"): the row says so on its right. */
+  auto: boolean
   /** The source holds the same story saves as Mandy's own (the newest version of each slot has the same content). */
   current: boolean
 }
@@ -293,7 +295,10 @@ export interface CurrentSave {
   slots: number
   /** Newest save, seconds since 1970; 0 without one. */
   newest: number
+  /** Its title without "(Auto)", or null when it does not read. */
   title: string | null
+  /** It is an autosave. */
+  auto: boolean
 }
 
 /** A file of the game folder that does not match the package's manifest (diagnostics.rs). */

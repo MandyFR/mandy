@@ -65,8 +65,23 @@ describe('labels', () => {
   test('the recommended block and marks read right', () => {
     expect(t('settings.reco.mark', { value: 'Quality' })).toBe('recommended: Quality')
     i18n.setLang('fr')
-    expect(t('settings.reco.mark', { value: 'Qualité' })).toBe('conseillé\u00a0: Qualité')
-    expect(t('settings.reco.title')).toBe('Conseillé pour votre PC')
+    expect(t('settings.reco.mark', { value: 'Qualité' })).toBe('recommandé\u00a0: Qualité')
+    expect(t('settings.reco.title')).toBe('Recommandé pour votre PC')
+    expect(t('play.reco.apply')).toBe('Appliquer les réglages recommandés')
+  })
+
+  // One word for the advice in each language (as the PC Setup notices and the game's own recommendation say it), and
+  // the language's usual form of address: vous in French, tú in Spanish, você in Portuguese, Sie in German.
+  test.each([
+    ['en', 'Recommended for your PC', 'Recommended settings ✓'],
+    ['fr', 'Recommandé pour votre PC', 'Réglages recommandés ✓'],
+    ['es', 'Recomendado para tu PC', 'Ajustes recomendados ✓'],
+    ['pt', 'Recomendado para o seu PC', 'Configurações recomendadas ✓'],
+    ['de', 'Empfohlen für Ihren PC', 'Empfohlene Einstellungen ✓'],
+  ] as const)('%s: the Settings block and the Play line name the advice alike', (lang, title, applied) => {
+    i18n.setLang(lang)
+    expect(t('settings.reco.title')).toBe(title)
+    expect(t('play.reco.applied')).toBe(applied)
   })
 
   test('American spelling', () => {
