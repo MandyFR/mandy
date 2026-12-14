@@ -26,7 +26,7 @@
 //! kept never pass twice the most bytes of copies alive at once, the slack
 //! and the heap being filled; a committed buffer each kept the bytes alive.
 //!
-//! **Other copies** (`LEONIDA_SHADOW_SLABS`, off by default). The copies of
+//! **Other copies** (`LEONIDA_SHADOW_SLABS`, on by default; `0` turns it off). The copies of
 //! buffer objects in the card's memory and the copies the CPU maps (title
 //! buffers, loose windows) of 1 MiB or less are placed the same way, each
 //! kind in heaps and counts of its own, at the residency priority their

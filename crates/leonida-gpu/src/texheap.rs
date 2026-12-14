@@ -548,16 +548,22 @@ mod tests {
         assert!(shortened > 0, "no search was narrowed: the test does not reach the narrowed path");
     }
 
-    /// The switches are off unless asked: the allocator is made with no
-    /// flag, as before them.
+    /// The allocator's flags follow the switches: the kept allocation info
+    /// and the narrowed search are on by default (`0` turns each off), the
+    /// account only with the compaction.
     #[test]
-    fn no_flag_without_the_switches() {
+    fn flags_follow_the_switches() {
+        let (info, _) = crate::perf_flags::default_on("LEONIDA_TEXHEAP_INFO_CACHE");
+        let (narrow, _) = crate::perf_flags::default_on("LEONIDA_TEXHEAP_NARROW_SEARCH");
+        assert_eq!(allocator_flags() & INFO_CACHE != 0, info);
+        assert_eq!(allocator_flags() & NARROW_SEARCH != 0, narrow);
+        assert_eq!(allocator_flags() & ACCOUNT != 0, crate::mips::compaction_on());
         if std::env::var_os("LEONIDA_TEXHEAP_INFO_CACHE").is_none()
             && std::env::var_os("LEONIDA_TEXHEAP_NARROW_SEARCH").is_none()
-            && std::env::var_os("LEONIDA_TEX_COMPACT").is_none()
         {
-            assert_eq!(allocator_flags(), 0);
-            assert_eq!(allocator_flags() & ACCOUNT, 0, "no account without the compaction");
+            assert_eq!(allocator_flags() & (INFO_CACHE | NARROW_SEARCH), INFO_CACHE | NARROW_SEARCH, "on by default");
+        }
+        if !crate::mips::compaction_on() {
             assert_eq!(pools_line(), "", "the budget's line as before the compaction");
             assert_eq!(crate::mips::compaction_line(), "", "the budget's line as before the compaction");
         }

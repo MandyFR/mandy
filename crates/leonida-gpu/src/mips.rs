@@ -2166,16 +2166,18 @@ fn window_step(len: usize, n: usize) -> usize {
 /// When the compaction runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Compact {
-    /// Never (the default).
+    /// Never (`0`, `off`, `false`, `no`).
     Off,
-    /// While the card's use with the heaps' reserve is past the target.
+    /// While the card's use with the heaps' reserve is past the target (the
+    /// default).
     Near,
     /// At every frame (to test it on a card with room).
     Always,
 }
 
-/// `LEONIDA_TEX_COMPACT`: `1`/`on` (while near the target), `always`, or
-/// off (unset, `0`, `off`); read once.
+/// `LEONIDA_TEX_COMPACT`: on while near the target by default (unset, `1`,
+/// `on`), `always`, or off (`0`, `off`, `false`, `no`); read once, its
+/// state said with whether it is the default or was set.
 fn compact_mode() -> Compact {
     static MODE: std::sync::OnceLock<Compact> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
@@ -2183,29 +2185,31 @@ fn compact_mode() -> Compact {
             "LEONIDA_TEX_COMPACT",
             &["0", "off", "false", "no", "1", "on", "true", "yes", "always"],
         ));
-        if mode != Compact::Off {
-            tracing::info!(
-                ?mode,
-                "streamed textures: the mip handles' textures are moved out of heaps at most half full, so that \
-                 those heaps empty and go back (LEONIDA_TEX_COMPACT)"
-            );
-        }
+        let (_, set) = crate::perf_flags::default_on("LEONIDA_TEX_COMPACT");
+        tracing::info!(
+            ?mode,
+            source = crate::perf_flags::source(set),
+            "perf: streamed textures: the mip handles' textures are moved out of heaps at most half full, so that \
+             those heaps empty and go back (LEONIDA_TEX_COMPACT)"
+        );
         mode
     })
 }
 
-/// Whether `LEONIDA_TEX_COMPACT` asks for the compaction: with it off,
+/// Whether `LEONIDA_TEX_COMPACT` leaves the compaction on: with it off,
 /// nothing of it runs nor is counted (the heaps' account included,
 /// `crate::texheap`).
 pub(crate) fn compaction_on() -> bool {
     compact_mode() != Compact::Off
 }
 
+/// The mode `LEONIDA_TEX_COMPACT`'s word asks for: none (unset, empty, or
+/// a word not listed) is the default, on while near the target.
 fn parse_compact(word: Option<&str>) -> Compact {
     match word.map(str::to_ascii_lowercase).as_deref() {
-        Some("1" | "on" | "true" | "yes") => Compact::Near,
+        Some("0" | "off" | "false" | "no") => Compact::Off,
         Some("always") => Compact::Always,
-        _ => Compact::Off,
+        _ => Compact::Near,
     }
 }
 
@@ -2544,13 +2548,28 @@ mod compact_tests {
     use windows::Win32::Graphics::Dxgi::Common::*;
 
     #[test]
-    fn the_compaction_is_off_unless_asked() {
-        assert_eq!(parse_compact(None), Compact::Off);
+    fn the_compaction_is_on_unless_turned_off() {
+        assert_eq!(parse_compact(None), Compact::Near, "unset: on near the target, the default");
         assert_eq!(parse_compact(Some("0")), Compact::Off);
         assert_eq!(parse_compact(Some("off")), Compact::Off);
+        assert_eq!(parse_compact(Some("OFF")), Compact::Off);
+        assert_eq!(parse_compact(Some("false")), Compact::Off);
+        assert_eq!(parse_compact(Some("no")), Compact::Off);
         assert_eq!(parse_compact(Some("1")), Compact::Near);
         assert_eq!(parse_compact(Some("ON")), Compact::Near);
         assert_eq!(parse_compact(Some("always")), Compact::Always);
+    }
+
+    /// The compaction follows its variable: on when it is not set.
+    #[test]
+    fn the_compaction_follows_its_variable() {
+        if std::env::var_os("LEONIDA_TEX_COMPACT").is_none() {
+            assert!(super::compaction_on(), "on by default");
+        }
+        let (on, _) = crate::perf_flags::default_on("LEONIDA_TEX_COMPACT");
+        if !on {
+            assert!(!super::compaction_on(), "0 turns it off");
+        }
     }
 
     #[test]
