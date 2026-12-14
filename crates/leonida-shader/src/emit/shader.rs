@@ -144,16 +144,19 @@ pub fn constants_cbv() -> u32 {
     *BITS.get_or_init(|| parse_constants_cbv(std::env::var("LEONIDA_CONSTANTS_CBV").ok().as_deref()))
 }
 
-/// The bits of [`constants_cbv`] when the switch does not say: all three.
+/// The bits of [`constants_cbv`] when the switch does not say: all four.
 /// [`CBV_UNGUARDED`] and [`CBV_HEAP_UNGUARDED`] change no bit a program reads
 /// or writes (`docs/design.md`). [`CBV_VIEWS`] reads the same bytes through
 /// another view (`docs/design.md`, the constant buffer views' row), and was
 /// measured on four cards with the picture identical to the bit's absence:
 /// +13 % fps on an RTX 4070 at 4K, a gain on an RTX 3090, an RTX 5070 Ti and
-/// an RTX 5090, a loss on none. `0` (or `6`, the earlier default) translates
-/// without it, the player's way back: the host then makes no constant buffer
-/// views either.
-pub const CONSTANTS_CBV_DEFAULT: u32 = CBV_VIEWS | CBV_UNGUARDED | CBV_HEAP_UNGUARDED;
+/// an RTX 5090, a loss on none. [`CBV_RAW_GROUPS`] reads the same bits with
+/// fewer loads (`docs/design.md`, "Bit 8"), and was measured on two cards:
+/// +3.0 % fps on an RTX 3090 at 4K output, +1.1 % on an RTX 5070 Ti. `7` (the
+/// default before bit 8) translates without it; `0` (or `6`, the default
+/// before bit 1) without bit 1 too, the player's way back: the host then
+/// makes no constant buffer views either.
+pub const CONSTANTS_CBV_DEFAULT: u32 = CBV_VIEWS | CBV_UNGUARDED | CBV_HEAP_UNGUARDED | CBV_RAW_GROUPS;
 
 /// [`constants_cbv`] of the switch's value `v`.
 fn parse_constants_cbv(v: Option<&str>) -> u32 {
@@ -213,7 +216,10 @@ pub const CBV_HEAP_UNGUARDED: u32 = 4;
 /// [`constants_cbv`] bit: adjacent one-dword raw loads read as one load of two to four dwords
 /// (`bitcode::groups`), where the code proves the first dword's byte on four bytes and its last
 /// below 2^32; and the host's bounds on the bytes a view's offsets take ([`SHIFT_MASK`],
-/// [`IN_HEAP_UNITS`]) stated in the code, which such a proof needs. Off by default.
+/// [`IN_HEAP_UNITS`]) stated in the code, which such a proof needs. On by default
+/// ([`CONSTANTS_CBV_DEFAULT`]) on every host: D3D gives 0 for each 32-bit component of a raw load
+/// out of bounds on its own, and the group's load keeps the one-dword loads' alignment
+/// (`docs/design.md`, "Bit 8"). `LEONIDA_CONSTANTS_CBV=7` turns it off alone.
 pub const CBV_RAW_GROUPS: u32 = 8;
 
 /// With [`CBV_RAW_GROUPS`]: the bits of a dword of the host's table of view shifts
@@ -1604,14 +1610,18 @@ mod tests {
     }
 
     #[test]
-    fn constants_cbv_is_bits_1_2_and_4_unless_the_switch_says() {
-        assert_eq!(CONSTANTS_CBV_DEFAULT, CBV_VIEWS | CBV_UNGUARDED | CBV_HEAP_UNGUARDED);
-        assert_eq!(parse_constants_cbv(None), 7);
-        assert_eq!(parse_constants_cbv(Some("")), 7);
-        assert_eq!(parse_constants_cbv(Some("on")), 7);
-        assert_eq!(parse_constants_cbv(Some(" 7 ")), 7);
-        // The way back: none of the rules, or the earlier default (no
-        // constant buffer views, so the host makes none either).
+    fn constants_cbv_is_bits_1_2_4_and_8_unless_the_switch_says() {
+        assert_eq!(CONSTANTS_CBV_DEFAULT, CBV_VIEWS | CBV_UNGUARDED | CBV_HEAP_UNGUARDED | CBV_RAW_GROUPS);
+        assert_eq!(parse_constants_cbv(None), 15);
+        assert_eq!(parse_constants_cbv(Some("")), 15);
+        assert_eq!(parse_constants_cbv(Some("on")), 15);
+        assert_eq!(parse_constants_cbv(Some(" 15 ")), 15);
+        // The way back: the default before bit 8 (one-dword raw loads, and
+        // no host bounds stated in the code), none of the rules, or the
+        // default before bit 1 (no constant buffer views, so the host makes
+        // none either).
+        assert_eq!(parse_constants_cbv(Some("7")), 7);
+        assert_eq!(parse_constants_cbv(Some("7")) & CBV_RAW_GROUPS, 0);
         assert_eq!(parse_constants_cbv(Some("0")), 0);
         assert_eq!(parse_constants_cbv(Some("6")), 6);
         assert_eq!(parse_constants_cbv(Some("0x6")), 6);
@@ -1771,7 +1781,7 @@ mod tests {
             all.pop().expect("a finished module")
         };
         let masks = |bits| loads(bits).iter().map(|l| l.0).collect::<Vec<_>>();
-        assert_eq!(masks(CONSTANTS_CBV_DEFAULT), [1, 1, 1, 1]);
+        assert_eq!(masks(CONSTANTS_CBV_DEFAULT & !CBV_RAW_GROUPS), [1, 1, 1, 1]);
         assert_eq!(masks(CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS), [15]);
     }
 }

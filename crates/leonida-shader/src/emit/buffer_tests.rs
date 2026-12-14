@@ -3315,7 +3315,7 @@ mod gpu {
     fn a_table_view_s_fixed_dwords_are_read_in_fours_with_bit_8() {
         use super::super::shader::{CBV_RAW_GROUPS, CONSTANTS_CBV_DEFAULT, IN_HEAP_UNITS, SHIFT_MASK};
         let place = (IN_HEAP_UNITS << 4).max(SHIFT_MASK);
-        let off = finished_loads(|| groups_cs(CONSTANTS_CBV_DEFAULT));
+        let off = finished_loads(|| groups_cs(CONSTANTS_CBV_DEFAULT & !CBV_RAW_GROUPS));
         assert!(wide(&off).is_empty(), "no group without the bit: {off:x?}");
         let on = finished_loads(|| groups_cs(CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS));
         assert_eq!(
@@ -3353,7 +3353,7 @@ mod gpu {
             CONSTANTS_CBV_TEST.set(None);
             l
         };
-        let off = loads(CONSTANTS_CBV_DEFAULT);
+        let off = loads(CONSTANTS_CBV_DEFAULT & !CBV_RAW_GROUPS);
         assert!(wide(&off).is_empty(), "no group without the bit: {off:x?}");
         let on = loads(CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS);
         assert_eq!(wide(&on), [(15, GROUP_AT + SHIFT_MASK, 4)], "{on:x?}");
@@ -3530,10 +3530,10 @@ mod gpu {
         for byte in [0, GROUP_MEMORY - GROUP_END - 8] {
             cases.push((heap | byte >> 4, byte, GROUP_MEMORY - byte, 0));
         }
-        let forms = [CONSTANTS_CBV_DEFAULT, CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS].map(groups_cs);
+        let forms = [CONSTANTS_CBV_DEFAULT & !CBV_RAW_GROUPS, CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS].map(groups_cs);
         // (The second form has its groups: five loads of several dwords, the first none.)
         let wide_of = |bits| wide(&finished_loads(|| groups_cs(bits))).iter().map(|l| l.0).collect::<Vec<_>>();
-        assert!(wide_of(CONSTANTS_CBV_DEFAULT).is_empty());
+        assert!(wide_of(CONSTANTS_CBV_DEFAULT & !CBV_RAW_GROUPS).is_empty());
         assert_eq!(wide_of(CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS), [15, 15, 15, 7, 3]);
         let mut ran = 0;
         for (backend, warp) in [("hardware", false), ("WARP", true)] {
