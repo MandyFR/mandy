@@ -2758,6 +2758,20 @@ thread_local! {
     pub(super) static TEST_PINGPONG: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// For tests on this thread: the barriers the last lowering's two banks left out.
     pub(super) static TEST_PINGPONG_DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// For tests on this thread: [`host_lds_dwords`] as if the host's limit were this.
+    pub(super) static TEST_HOST_LDS_DWORDS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The group memory a D3D12 thread group may declare: 32 KiB, in dwords.
+const HOST_LDS_DWORDS: u32 = 32 * 1024 / 4;
+
+/// [`HOST_LDS_DWORDS`], or what a test on this thread set ([`TEST_HOST_LDS_DWORDS`]).
+fn host_lds_dwords() -> u32 {
+    #[cfg(test)]
+    if let Some(n) = TEST_HOST_LDS_DWORDS.get() {
+        return n;
+    }
+    HOST_LDS_DWORDS
 }
 
 /// `LEONIDA_PINGPONG_EXCHANGE` (off unless `1`, `on` or `true`): a console wave64 program run as
@@ -3272,7 +3286,7 @@ impl<'a> Lower<'a> {
             // `pingpong_exchange`: the exchange dwords' second bank, last, where the group memory
             // still fits the host's 32 KiB; else the one bank and both barriers
             if let Some((first, pairs)) = second_bank
-                && s.lds_dwords + pairs <= 8192
+                && s.lds_dwords + pairs <= host_lds_dwords()
             {
                 exchange_bank_stride = Some(s.lds_dwords - first);
                 s.lds_dwords += pairs;

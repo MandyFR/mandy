@@ -381,7 +381,11 @@ players who tested it and sent us their reports, and to the projects listed belo
   #729), and the formats kept on their own (`LEONIDA_ALIAS_OWN`, off by default here) with the layout made again
   without them where that leaves no heap or no room (its `AliasPolicy`, after clancy-larp `adae0edb`). Written here:
   the rules over our page spans and `shares`, the room check on what the list costs, the log line with each rule's
-  heap, and the tests.
+  heap, and the tests. Its `v0.7.2` (`60e4ffd`, GPL-3.0-or-later) is the source of the two banks of exchange dwords
+  of a console wave64 program in two host waves of 32, taken in turn with one group barrier an exchange
+  (`LEONIDA_PINGPONG_EXCHANGE`, off by default, `Module::ping_pong_exchanges` in
+  `crates/leonida-shader/src/emit/bitcode.rs`). Written here: the second bank placed last within the host's 32 KiB,
+  the bank of the lane read's exchange, no bank join past the last exchange, and the tests.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
