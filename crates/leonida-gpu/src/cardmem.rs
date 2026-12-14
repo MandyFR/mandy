@@ -489,10 +489,17 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// theirs. With no figures, it may. What was allowed since the frame's look
 /// is counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = fits_placed(&f, PLACED_SINCE.load(Relaxed), bytes, FG_ROOM_NOW.load(Relaxed));
+    may_place_by(figures(), &PLACED_SINCE, &FG_ROOM_NOW, bytes)
+}
+
+/// [`may_place`] by the figures `f` (none: it may), with what was allowed
+/// since the look in `placed`, which a copy allowed adds to, and the room
+/// the look left in `room`.
+fn may_place_by(f: Option<Figures>, placed: &AtomicU64, room: &AtomicU64, bytes: u64) -> bool {
+    let Some(f) = f else { return true };
+    let may = fits_placed(&f, placed.load(Relaxed), bytes, room.load(Relaxed));
     if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
+        placed.fetch_add(bytes, Relaxed);
     }
     may
 }
@@ -511,19 +518,22 @@ fn placement_cap(budget: u64, room: u64) -> u64 {
 }
 
 /// The room in bytes kept out of [`placement_cap`] while frame generation or
-/// DLSS NR runs on a card whose budget before a small card's margin
-/// ([`Figures::unplanned`]) is under [`SHARE_UNDER`]: `LEONIDA_FG_CARD_ROOM_MB`
-/// in MiB ([`fg_room_mb`]), 512 when unset. Cards with more budget keep the
-/// cap as it was, whatever the variable says.
+/// DLSS NR runs ([`fg_running`]), on a card whose budget before a small
+/// card's margin ([`Figures::unplanned`]: the system's, or `--card-budget`
+/// where lower) was under [`SHARE_UNDER`] at the run's first figures
+/// ([`under_line_at`]): `LEONIDA_FG_CARD_ROOM_MB` in MiB ([`fg_room_mb`]),
+/// 512 when unset. Other cards keep the cap as it was, whatever the variable
+/// says. On by default; kept or taken back by what a run on an 8 GB card
+/// with frame generation measures (none yet).
 ///
-/// What frame generation takes on the card (its own targets and input
-/// copies, and what NGX, Streamline, AMD's or Intel's runtime make for
-/// themselves) is in the system's count of the use, which no pool of ours
-/// names: past the copies' cap they would push the card over its budget.
-/// The copies made while it runs then go to the PC's memory sooner, and the
-/// card keeps that room for it. An estimate, not a measurement: the 2.0.3
-/// log of an RTX 3070 8 GB at 1440p with DLSS-G (Streamline) held the card
-/// some 650 MB over its target.
+/// What frame generation takes on the card is in the system's count of the
+/// use: what NGX, Streamline, AMD's or Intel's runtime make for themselves
+/// in no pool of ours, the layer's own generator (MVFG) and our input copies
+/// in the frame generation pool. The copies' cap weighs neither apart, and
+/// copies made while it runs would leave it no room under the budget. They
+/// then go to the PC's memory sooner, and the card keeps that room for it.
+/// An estimate, not a measurement: the 2.0.3 log of an RTX 3070 8 GB at
+/// 1440p with DLSS-G (Streamline) held the card some 650 MB over its target.
 ///
 /// The cap's room for the upscaler and frame generation is adapted from
 /// skuza-oss/vodka 0585b40 (GPL-3.0-or-later), `UPSCALER_ROOM` and
@@ -531,7 +541,7 @@ fn placement_cap(budget: u64, room: u64) -> u64 {
 /// line at the alias pool's 10 GiB are theirs. Written here: the generators
 /// asked (DLSS, FSR, MVFG, DittoSR, Streamline's DLSS-G, XeFG) and DLSS NR in
 /// place of their Ray Reconstruction, which this layer has not, the switch,
-/// the room taken once a look and the log lines.
+/// the line decided once a run, the room taken once a look and the log lines.
 fn fg_room() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| fg_room_mb(std::env::var("LEONIDA_FG_CARD_ROOM_MB").ok().as_deref()) << 20)
@@ -544,8 +554,10 @@ fn fg_room_mb(given: Option<&str>) -> u64 {
     mb_or_default(given, 512)
 }
 
-/// Whether frame generation (any generator) or DLSS NR runs now: their own
-/// targets are then on the card.
+/// Whether frame generation (any generator) or DLSS NR has its memory on
+/// the card now: one of ours generates, Streamline's DLSS-G or XeFG is in
+/// with the menu's frame generation on (DLSS-G is off on loading screens
+/// and keeps its memory), or DLSS NR evaluates.
 fn fg_running() -> bool {
     crate::dlssfg::generated_each() > 0
         || crate::slfg::generating()
@@ -553,26 +565,52 @@ fn fg_running() -> bool {
         || crate::dlssnr::running()
 }
 
-/// The room [`placement_cap`] keeps by `f`, with frame generation or DLSS NR
-/// `running` and a room of `room` bytes asked: `room` on a card with a
-/// budget before a small card's margin under [`SHARE_UNDER`], else none.
-fn fg_room_for(f: &Figures, running: bool, room: u64) -> u64 {
-    if running && f.unplanned < SHARE_UNDER { room } else { 0 }
+/// Whether the room is for this card ([`fg_room`]), kept in `decided`:
+/// decided once, at the run's first figures `f`, by its budget before a
+/// small card's margin. The budget moves while the title runs (a large
+/// card's fell by some 900 MB with the first world frame,
+/// `Host::video_memory`): a 12 GB card is not taken for one under the line
+/// when it does, nor the room given and taken back with it.
+fn under_line_at(decided: &std::sync::OnceLock<bool>, f: &Figures) -> bool {
+    *decided.get_or_init(|| f.unplanned < SHARE_UNDER)
+}
+
+/// The room [`placement_cap`] keeps on a card `under_line`
+/// ([`under_line_at`]), with frame generation or DLSS NR `running` and a
+/// room of `room` bytes asked: `room`, or none.
+fn fg_room_for(under_line: bool, running: bool, room: u64) -> u64 {
+    if running && under_line { room } else { 0 }
 }
 
 /// The room [`may_place`] keeps out of the cap until the next look, in bytes
 /// ([`fg_room_now`]).
 static FG_ROOM_NOW: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the room is for this card ([`under_line_at`]).
+static FG_ROOM_LINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 /// At each look with figures `f`: the room the copies' cap keeps for frame
-/// generation now ([`fg_room_for`]), held for [`may_place`] until the next
-/// look, and an INFO line when it comes or goes.
+/// generation now, held for [`may_place`] until the next look, and an INFO
+/// line when it comes or goes.
 fn fg_room_now(f: &Figures) {
-    let room = fg_room_for(f, fg_running(), fg_room());
-    let before = FG_ROOM_NOW.swap(room, Relaxed);
-    if before != room {
-        tracing::info!("{}", fg_room_said(f.budget, before, room));
+    if let Some(said) = fg_room_step(&FG_ROOM_NOW, &FG_ROOM_LINE, f, fg_running(), fg_room()) {
+        tracing::info!("{said}");
     }
+}
+
+/// [`fg_room_now`] with its room kept in `now` and its line in `line`, for
+/// frame generation `running` and `room` bytes asked: the log's line where
+/// the room changed.
+fn fg_room_step(
+    now: &AtomicU64,
+    line: &std::sync::OnceLock<bool>,
+    f: &Figures,
+    running: bool,
+    room: u64,
+) -> Option<String> {
+    let room = fg_room_for(under_line_at(line, f), running, room);
+    let before = now.swap(room, Relaxed);
+    (before != room).then(|| fg_room_said(f.budget, before, room))
 }
 
 /// The log's line when the room kept out of the copies' cap on a budget of
@@ -1038,15 +1076,21 @@ mod share_tests {
 
 #[cfg(test)]
 mod fg_room_tests {
-    use super::{SHARE_UNDER, figures_of, fg_room_for, fg_room_mb, fg_room_said, fits_placed, placement_cap};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use super::{
+        SHARE_UNDER, fg_room_for, fg_room_mb, fg_room_said, fg_room_step, figures_of, fits_placed, may_place_by,
+        placement_cap, under_line_at,
+    };
     const MB: u64 = 1 << 20;
     const ROOM: u64 = 512 * MB;
 
     #[test]
-    fn a_small_card_with_frame_generation_places_512_mb_less() {
+    fn a_card_under_10_gib_with_frame_generation_places_512_mb_less() {
         // An 8 GB card's budget of 6,800 MB, planned at 6,288 (the margin).
         let f = figures_of(6800 * MB, 0, 0, true, 512 * MB);
-        let room = fg_room_for(&f, true, ROOM);
+        let room = fg_room_for(under_line_at(&OnceLock::new(), &f), true, ROOM);
         assert_eq!(room, ROOM);
         assert_eq!(placement_cap(f.budget, 0) - placement_cap(f.budget, room), ROOM);
         // A copy that fits under four fifths but eats the room is refused.
@@ -1063,24 +1107,37 @@ mod fg_room_tests {
     #[test]
     fn without_frame_generation_the_cap_is_as_before() {
         let f = figures_of(6800 * MB, 0, 0, true, 512 * MB);
-        assert_eq!(fg_room_for(&f, false, ROOM), 0);
+        assert_eq!(fg_room_for(true, false, ROOM), 0);
         assert_eq!(placement_cap(f.budget, 0), f.budget / 10 * 8);
         let f = figures_of(6800 * MB, f.budget / 10 * 8 - MB, 0, true, 512 * MB);
-        assert!(fits_placed(&f, 0, MB, fg_room_for(&f, false, ROOM)));
-        assert!(!fits_placed(&f, 0, MB + 1, fg_room_for(&f, false, ROOM)));
+        assert!(fits_placed(&f, 0, MB, fg_room_for(true, false, ROOM)));
+        assert!(!fits_placed(&f, 0, MB + 1, fg_room_for(true, false, ROOM)));
     }
 
     #[test]
-    fn a_large_card_keeps_its_cap_with_frame_generation() {
+    fn a_card_at_10_gib_or_more_keeps_its_cap_with_frame_generation() {
         // By the budget before a small card's margin: 10 GiB and over, none.
         for system in [SHARE_UNDER, 11_242 * MB, 15_000 * MB, 23_000 * MB] {
             let f = figures_of(system, 0, 0, false, 512 * MB);
-            assert_eq!(fg_room_for(&f, true, ROOM), 0, "budget {} MB", system >> 20);
+            assert!(!under_line_at(&OnceLock::new(), &f), "budget {} MB", system >> 20);
+            assert_eq!(fg_room_for(false, true, ROOM), 0);
         }
         // A 10 GB card's budget, some 9.4 GB, is under the line: room kept.
-        assert_eq!(fg_room_for(&figures_of(9400 * MB, 0, 0, false, 512 * MB), true, ROOM), ROOM);
+        assert!(under_line_at(&OnceLock::new(), &figures_of(9400 * MB, 0, 0, false, 512 * MB)));
         // A large card run with a lower --card-budget behaves as a small one.
-        assert_eq!(fg_room_for(&figures_of(15_000 * MB, 0, 8192 * MB, false, 512 * MB), true, ROOM), ROOM);
+        assert!(under_line_at(&OnceLock::new(), &figures_of(15_000 * MB, 0, 8192 * MB, false, 512 * MB)));
+    }
+
+    #[test]
+    fn the_line_is_decided_once_at_the_first_figures() {
+        // A 12 GB card whose budget falls under 10 GiB as the world loads
+        // stays over the line; an 8 GB card whose budget rises stays under.
+        let line = OnceLock::new();
+        assert!(!under_line_at(&line, &figures_of(11_242 * MB, 0, 0, false, 512 * MB)));
+        assert!(!under_line_at(&line, &figures_of(9_800 * MB, 0, 0, false, 512 * MB)));
+        let line = OnceLock::new();
+        assert!(under_line_at(&line, &figures_of(6800 * MB, 0, 0, true, 512 * MB)));
+        assert!(under_line_at(&line, &figures_of(10_400 * MB, 0, 0, true, 512 * MB)));
     }
 
     #[test]
@@ -1088,7 +1145,7 @@ mod fg_room_tests {
         assert_eq!(fg_room_mb(Some("0")), 0);
         assert_eq!(fg_room_mb(Some(" off ")), 0);
         let f = figures_of(6800 * MB, 0, 0, true, 512 * MB);
-        let room = fg_room_for(&f, true, fg_room_mb(Some("0")) << 20);
+        let room = fg_room_for(true, true, fg_room_mb(Some("0")) << 20);
         assert_eq!(room, 0);
         assert_eq!(placement_cap(f.budget, room), f.budget / 10 * 8);
     }
@@ -1100,6 +1157,31 @@ mod fg_room_tests {
         assert_eq!(fg_room_mb(Some("x")), 512);
         assert_eq!(fg_room_mb(Some(" 256 ")), 256);
         assert_eq!(fg_room_mb(Some("9000")), 2048);
+    }
+
+    #[test]
+    fn a_look_sets_the_room_may_place_goes_by() {
+        // The look's step and the placement's check, with their own state.
+        let (now, line, placed) = (AtomicU64::new(0), OnceLock::new(), AtomicU64::new(0));
+        let f = figures_of(6800 * MB, 0, 0, true, 512 * MB);
+        let cap = placement_cap(f.budget, 0);
+        let f = figures_of(6800 * MB, cap - ROOM, 0, true, 512 * MB);
+        // Before frame generation: the whole four fifths.
+        assert_eq!(fg_room_step(&now, &line, &f, false, ROOM), None);
+        assert!(may_place_by(Some(f), &placed, &now, MB));
+        assert_eq!(placed.load(Relaxed), MB);
+        placed.store(0, Relaxed);
+        // It starts: one line, and the room is kept until it stops.
+        assert!(fg_room_step(&now, &line, &f, true, ROOM).is_some_and(|s| s.contains("512 MB kept")));
+        assert_eq!(now.load(Relaxed), ROOM);
+        assert!(!may_place_by(Some(f), &placed, &now, MB));
+        assert_eq!(placed.load(Relaxed), 0, "a refused copy is not counted");
+        assert_eq!(fg_room_step(&now, &line, &f, true, ROOM), None, "said once");
+        // It stops: one line, the cap as before.
+        assert!(fg_room_step(&now, &line, &f, false, ROOM).is_some_and(|s| s.contains("stopped")));
+        assert!(may_place_by(Some(f), &placed, &now, MB));
+        // No figures: a copy may be placed, as before.
+        assert!(may_place_by(None, &placed, &now, u64::MAX));
     }
 
     #[test]
