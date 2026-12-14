@@ -200,10 +200,22 @@ const LEFT_SHOULDER: u32 = 0x400;
 const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
-/// The pad buttons of the chords that open and close the settings menu (RB
-/// with Right, View + Menu, LB + RB + View): kept from acting until let go
-/// once the menu opened (`crate::settings`), unlike the others held then.
-pub(crate) const MENU_CHORD_BUTTONS: u32 = RIGHT_SHOULDER | RIGHT | VIEW | MENU | LEFT_SHOULDER;
+/// The chords that open and close the settings menu (F1): View + Menu
+/// (Back + Start, Create + Options) and LB + RB + View (L1 + R1 + Create).
+/// No d-pad: players reported that RB with the d-pad switches the character
+/// in game, and opened our menus instead while it was one of ours.
+const CHORD_VIEW_MENU: u32 = VIEW | MENU;
+const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
+
+/// The buttons of the settings menu's chords held in `buttons`: those that
+/// opened it are kept from acting until let go (`crate::settings`), unlike
+/// the others held then (LB and RB held to aim, with View + Menu).
+pub(crate) fn opening_chord(buttons: u32) -> u32 {
+    [CHORD_VIEW_MENU, CHORD_BUMPERS_VIEW]
+        .into_iter()
+        .filter(|&chord| buttons & chord == chord)
+        .fold(0, |all, chord| all | chord)
+}
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
 const PADS: usize = 4;
@@ -567,19 +579,10 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
     for pad in pads.iter().flatten() {
-        // RB with the d-pad's Right opens and closes the menu, alone: neither
-        // the next tab nor Right.
-        if pad.buttons & (RIGHT_SHOULDER | RIGHT) == RIGHT_SHOULDER | RIGHT {
-            held |= menu::TOGGLE;
-            continue;
-        }
-        // Controller toggle for the settings menu (Issue #32) as well:
-        // View + Menu (Back+Start / Create+Options) or LB + RB + View.
-        const CHORD_VIEW_MENU: u32 = VIEW | MENU;
-        const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
-        if (pad.buttons & CHORD_VIEW_MENU) == CHORD_VIEW_MENU
-            || (pad.buttons & CHORD_BUMPERS_VIEW) == CHORD_BUMPERS_VIEW
-        {
+        // Controller toggle for the settings menu (Issue #32): View + Menu
+        // (Back+Start / Create+Options) or LB + RB + View. Not RB with the
+        // d-pad (players reported it switches the character in game).
+        if opening_chord(pad.buttons) != 0 {
             held |= menu::TOGGLE;
         }
         held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
@@ -610,7 +613,7 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
 
 #[cfg(test)]
 #[test]
-fn the_menu_opens_on_f1_and_rb_with_right_alone() {
+fn the_menu_opens_on_f1_and_its_pad_chords_not_rb_with_the_d_pad() {
     use crate::settings as menu;
     let key = |vk| KeyState {
         scan_code: 0,
@@ -649,12 +652,12 @@ fn the_menu_opens_on_f1_and_rb_with_right_alone() {
         0,
         "F9 is nobody's"
     );
+    // RB with the d-pad (players reported it switches the character in
+    // game) is the title's: no toggle, in game or in the open menu (the
+    // next tab and a change of the row there).
     let (held, buttons, _) = menu_poll_state(&pad(RIGHT_SHOULDER | RIGHT), &[]);
-    assert_eq!(
-        (held, buttons),
-        (menu::TOGGLE, RIGHT_SHOULDER | RIGHT),
-        "neither the next tab nor Right"
-    );
+    assert_eq!((held, buttons), (menu::NEXT_PAGE | menu::RIGHT, RIGHT_SHOULDER | RIGHT));
+    assert_eq!(menu_poll_state(&pad(RIGHT_SHOULDER | LEFT), &[]).0, menu::NEXT_PAGE | menu::LEFT);
     assert_eq!(
         menu_poll_state(&pad(RIGHT_SHOULDER), &[]).0,
         menu::NEXT_PAGE
@@ -663,8 +666,21 @@ fn the_menu_opens_on_f1_and_rb_with_right_alone() {
     assert_eq!(
         menu_poll_state(&pad(VIEW | MENU), &[]).0,
         menu::TOGGLE,
-        "the old chord stays"
+        "View + Menu"
     );
+    let (held, buttons, _) = menu_poll_state(&pad(LEFT_SHOULDER | RIGHT_SHOULDER | VIEW), &[]);
+    assert_eq!(held & menu::TOGGLE, menu::TOGGLE, "LB + RB + View");
+    assert_eq!(opening_chord(buttons), LEFT_SHOULDER | RIGHT_SHOULDER | VIEW, "held until let go");
+    // Only the chord that opened it: LB and RB held to aim are not kept with View + Menu.
+    let both = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW | MENU;
+    assert_eq!(opening_chord(both), both, "both chords held: both kept");
+    assert_eq!(opening_chord(LEFT_SHOULDER | VIEW | MENU | A), VIEW | MENU);
+    assert_eq!(opening_chord(RIGHT_SHOULDER | VIEW | MENU), VIEW | MENU);
+    // The trainer's chord (LB + RB, then Menu) and parts of ours open nothing here.
+    for buttons in [LEFT_SHOULDER | RIGHT_SHOULDER | MENU, VIEW, MENU, LEFT_SHOULDER | RIGHT_SHOULDER, RIGHT_SHOULDER | VIEW] {
+        assert_eq!(menu_poll_state(&pad(buttons), &[]).0 & menu::TOGGLE, 0, "{buttons:#x}");
+    }
+    assert_eq!((CHORD_VIEW_MENU | CHORD_BUMPERS_VIEW) & (UP | DOWN | LEFT | RIGHT), 0, "no d-pad in the chords");
 }
 
 #[cfg(test)]
@@ -987,6 +1003,10 @@ pub struct Hub {
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
+    /// The trainer menu's pad chord, per host pad ([`TrainerChord`]).
+    chords: Mutex<[TrainerChord; PADS]>,
+    /// Whether the trainer menu takes its chord now ([`trainer_takes_its_chord`]).
+    trainer_on: fn() -> bool,
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1008,6 +1028,11 @@ fn now() -> u64 {
 
 impl Hub {
     fn new(source: Box<dyn Source>) -> &'static Hub {
+        Hub::with_trainer(source, trainer_takes_its_chord)
+    }
+
+    /// A hub whose trainer menu is on when `trainer_on` says so.
+    fn with_trainer(source: Box<dyn Source>, trainer_on: fn() -> bool) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
@@ -1026,6 +1051,8 @@ impl Hub {
                 running: Vec::new(),
             }),
             returned: Condvar::new(),
+            chords: Mutex::new([TrainerChord::default(); PADS]),
+            trainer_on,
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
         unsafe {
@@ -1079,22 +1106,7 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys) = {
-            let asked = Instant::now();
-            let mut source = lock(&self.source);
-            let wait = asked.elapsed();
-            let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            // `LEONIDA_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
-            let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
-            let held_by_trainer = menu_share::exchange(all_buttons);
-            // And the buttons Leonida's trainer menu (F4) reads while it is open, whatever reads the pads
-            // (XInput, SDL3 or a script).
-            hold_buttons(&mut pads, held_by_trainer | host::our_buttons(leonida_menu::withheld_pad()));
-            let typed = Instant::now();
-            let keys = source.keys();
-            stats::poll_host(wait, typed.elapsed());
-            (pads, keys)
-        };
+        let (pads, keys) = self.read_host(Instant::now());
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
@@ -1104,6 +1116,43 @@ impl Hub {
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
+    }
+
+    /// The host's pads, as the title is to get them, and its keys, read at
+    /// `now`.
+    fn read_host(&self, now: Instant) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+        let asked = Instant::now();
+        let mut source = lock(&self.source);
+        let wait = asked.elapsed();
+        let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+        // `LEONIDA_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
+        let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
+        let held_by_trainer = menu_share::exchange(all_buttons);
+        // Leonida's trainer menu navigates with every pad's buttons, read here (as XInput's bits).
+        leonida_menu::set_host_pad_buttons(host::xinput_buttons(all_buttons));
+        // Leonida's trainer menu (F4): its pad chord, read here alone, on every pad whatever reads it
+        // (XInput, native PlayStation, SDL3 or a script); the menu is told, and Menu kept or handed back.
+        let on = (self.trainer_on)();
+        let mut toggle = false;
+        for (pad, chord) in pads.iter_mut().zip(lock(&self.chords).iter_mut()) {
+            match pad {
+                Some(pad) => {
+                    let (buttons, toggled) = chord.step(pad.buttons, on, now);
+                    pad.buttons = buttons;
+                    toggle |= toggled;
+                }
+                None => *chord = TrainerChord::default(),
+            }
+        }
+        if toggle {
+            leonida_menu::pad_toggle();
+        }
+        // And the buttons the trainer menu reads while it is open.
+        hold_buttons(&mut pads, held_by_trainer | host::our_buttons(leonida_menu::withheld_pad()));
+        let typed = Instant::now();
+        let keys = source.keys();
+        stats::poll_host(wait, typed.elapsed());
+        (pads, keys)
     }
 
     /// Runs callbacks, never under our lock: they call back into us. One
@@ -1823,6 +1872,322 @@ pub(crate) fn module() -> HleModule {
             name: "#1",
             address: GameInputCreate as *const () as usize,
         }],
+    }
+}
+
+/// Whether the trainer menu takes its pad chord now: on, and the settings
+/// menu (F1, which has the whole pad while open) closed.
+fn trainer_takes_its_chord() -> bool {
+    leonida_menu::enabled() && !crate::settings::menu_open()
+}
+
+/// Held this long with LB and RB, Menu opens or closes the trainer menu;
+/// let go sooner, it is the title's press (its pause menu).
+const TRAINER_HOLD: Duration = Duration::from_millis(400);
+/// A short press of Menu handed back to the title: held this long, so a
+/// frame that takes long (a hitch) still sees it.
+const MENU_REPLAY: Duration = Duration::from_millis(150);
+/// Short presses handed back at most, one after the other.
+const REPLAYS_QUEUED: u8 = 3;
+
+/// The trainer menu's chord on one pad: LB + RB held, then Menu held for
+/// [`TRAINER_HOLD`]. Only Menu is kept from the title, from its press until
+/// let go: LB and RB stay the title's (no false release under a weapon
+/// wheel). Menu let go sooner is the title's after all: pressed again for
+/// it ([`MENU_REPLAY`]), each such press apart from any other by a poll
+/// with Menu up, so two never merge into one. LB or RB let go first, the
+/// trainer turned off, or Menu pressed before LB and RB: Menu is the
+/// title's at once. No d-pad: players reported that RB with the d-pad
+/// switches the character in game, and opened our menus while it was one
+/// of ours.
+#[derive(Clone, Copy, Debug, Default)]
+struct TrainerChord {
+    /// Menu went down with LB and RB held and the trainer on: when.
+    since: Option<Instant>,
+    /// The hold opened or closed the trainer menu.
+    toggled: bool,
+    /// A short press handed back: Menu down for the title until then.
+    replay: Option<Instant>,
+    /// Short presses waiting to be handed back.
+    queued: u8,
+    /// A handed-back press just ended: Menu up for the title this poll.
+    rest: bool,
+    /// Menu as the title got it at the last poll.
+    title_menu: bool,
+    /// Menu down at the last poll.
+    menu_was: bool,
+}
+
+impl TrainerChord {
+    /// The pad's `buttons` as the title is to get them at `now`, and
+    /// whether the trainer menu is to open or close, the trainer `on`.
+    fn step(&mut self, buttons: u32, on: bool, now: Instant) -> (u32, bool) {
+        const BUMPERS: u32 = LEFT_SHOULDER | RIGHT_SHOULDER;
+        let menu = buttons & MENU != 0;
+        let was = std::mem::replace(&mut self.menu_was, menu);
+        let pressed = menu && !was;
+        let bumpers = buttons & BUMPERS == BUMPERS;
+        let mut toggle = false;
+        if let Some(since) = self.since {
+            if !menu {
+                // Let go: a short press is the title's after all.
+                self.since = None;
+                if !self.toggled {
+                    self.queued = (self.queued + 1).min(REPLAYS_QUEUED);
+                }
+            } else if !self.toggled && (!on || !bumpers) {
+                // LB or RB let go first (or the trainer gone): Menu, still
+                // down, is the title's from now on, a press of its own.
+                self.since = None;
+            } else if !self.toggled && now.duration_since(since) >= TRAINER_HOLD {
+                self.toggled = true;
+                toggle = true;
+            }
+        } else if pressed && on && bumpers {
+            // A press handed back meanwhile is not lost.
+            self.since = Some(now);
+            self.toggled = false;
+        }
+        if self.replay.is_some_and(|until| now >= until) {
+            self.replay = None;
+            self.rest = true;
+        }
+        let mut out = buttons;
+        if self.since.is_some() {
+            out &= !MENU;
+        }
+        if self.replay.is_some() {
+            out |= MENU;
+        } else if std::mem::take(&mut self.rest) {
+            out &= !MENU;
+        } else if self.queued > 0 && !self.title_menu && out & MENU == 0 {
+            self.queued -= 1;
+            self.replay = Some(now + MENU_REPLAY);
+            out |= MENU;
+        }
+        self.title_menu = out & MENU != 0;
+        (out, toggle)
+    }
+}
+
+#[cfg(test)]
+mod trainer_chord_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    const BUMPERS: u32 = LEFT_SHOULDER | RIGHT_SHOULDER;
+    const CHORD: u32 = BUMPERS | MENU;
+
+    /// A host with pads in slots 0 and 1 pressing what the test sets (no
+    /// pad where it sets `None`): pads of no XInput slot, as native
+    /// PlayStation and SDL3 pads are.
+    struct Pads(Arc<[AtomicU64; 2]>);
+
+    /// A slot's buttons as the test sets them, `GONE` for no pad.
+    const GONE: u64 = u64::MAX;
+
+    impl Source for Pads {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            let b = self.0.get(slot)?.load(Ordering::Relaxed);
+            (b != GONE).then(|| PadState { buttons: b as u32, ..PadState::default() })
+        }
+        fn keys(&mut self) -> Vec<KeyState> {
+            Vec::new()
+        }
+        fn rumbler(&self) -> Rumbler {
+            Box::new(|_, _, _| {})
+        }
+    }
+
+    static TRAINER: AtomicBool = AtomicBool::new(false);
+    /// The hub tests share the count of the pad's opens and closes, and the
+    /// trainer switch.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    fn trainer() -> bool {
+        TRAINER.load(Ordering::Relaxed)
+    }
+
+    /// Polls a fresh hub at each `(ms, slot 0, slot 1)` (`None`: no pad):
+    /// what the title got from both pads (`None`: no pad), how many opens
+    /// and closes the trainer menu was told of, and what every pad pressed
+    /// as the trainer menu reads them (`leonida_menu::host_pad_buttons`).
+    fn run2(polls: &[(u64, Option<u32>, Option<u32>)]) -> (Vec<[Option<u32>; 2]>, u32, Vec<Option<u16>>) {
+        let slots = Arc::new([AtomicU64::new(GONE), AtomicU64::new(GONE)]);
+        let hub = Hub::with_trainer(Box::new(Pads(slots.clone())), trainer);
+        let t0 = Instant::now();
+        let asked = leonida_menu::pad_toggles();
+        let mut published = Vec::new();
+        let got = polls
+            .iter()
+            .map(|&(ms, a, b)| {
+                for (slot, v) in slots.iter().zip([a, b]) {
+                    slot.store(v.map_or(GONE, u64::from), Ordering::Relaxed);
+                }
+                let pads = hub.read_host(t0 + Duration::from_millis(ms)).0;
+                published.push(leonida_menu::host_pad_buttons());
+                [pads[0].map(|p| p.buttons), pads[1].map(|p| p.buttons)]
+            })
+            .collect();
+        (got, leonida_menu::pad_toggles().wrapping_sub(asked), published)
+    }
+
+    /// [`run2`] with one pad, in slot 0.
+    fn run(polls: &[(u64, u32)]) -> (Vec<u32>, u32) {
+        let two: Vec<_> = polls.iter().map(|&(ms, b)| (ms, Some(b), None)).collect();
+        let (got, toggles, _) = run2(&two);
+        (got.iter().map(|g| g[0].unwrap()).collect(), toggles)
+    }
+
+    #[test]
+    fn the_trainer_chord_through_the_hub() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // Held long, trainer on: it opens once; Menu never reaches the
+        // title, LB and RB always do (no false release).
+        TRAINER.store(true, Ordering::Relaxed);
+        let (got, toggles) = run(&[(0, BUMPERS), (8, CHORD), (200, CHORD), (420, CHORD), (600, CHORD), (700, BUMPERS), (800, 0)]);
+        assert_eq!(got, [BUMPERS, BUMPERS, BUMPERS, BUMPERS, BUMPERS, BUMPERS, 0]);
+        assert_eq!(toggles, 1, "a long hold opens or closes the trainer, once");
+        // Open, then close on the same pad, a pause press between them:
+        // each Menu let go makes the next press a fresh one.
+        let (got, toggles) = run(&[
+            (0, CHORD), (420, CHORD), (500, 0),
+            (600, MENU), (700, 0),
+            (800, CHORD), (1220, CHORD), (1300, 0),
+        ]);
+        assert_eq!(got, [BUMPERS, BUMPERS, 0, MENU, 0, BUMPERS, BUMPERS, 0]);
+        assert_eq!(toggles, 2, "opened, then closed");
+        // The threshold: 399 ms is not yet a hold, 400 ms is.
+        assert_eq!(run(&[(0, CHORD), (399, CHORD), (450, 0)]).1, 0, "399 ms");
+        assert_eq!(run(&[(0, CHORD), (400, CHORD), (450, 0)]).1, 1, "400 ms");
+        // A short press: no trainer, and the title gets its Menu press once let go.
+        let (got, toggles) = run(&[(0, BUMPERS), (8, CHORD), (150, BUMPERS), (250, BUMPERS), (300, BUMPERS), (310, 0)]);
+        assert_eq!(got, [BUMPERS, BUMPERS, CHORD, CHORD, BUMPERS, 0], "Menu handed back for 150 ms");
+        assert_eq!(toggles, 0);
+        // Menu pressed before LB and RB: the title's at once, no trainer.
+        let (got, toggles) = run(&[(0, MENU), (8, CHORD), (600, CHORD), (700, 0)]);
+        assert_eq!(got, [MENU, CHORD, CHORD, 0]);
+        assert_eq!(toggles, 0);
+        // LB let go first while Menu is held: Menu is the title's from then on.
+        let (got, toggles) = run(&[(0, BUMPERS), (8, CHORD), (100, RIGHT_SHOULDER | MENU), (600, RIGHT_SHOULDER | MENU), (700, 0)]);
+        assert_eq!(got, [BUMPERS, BUMPERS, RIGHT_SHOULDER | MENU, RIGHT_SHOULDER | MENU, 0]);
+        assert_eq!(toggles, 0);
+        // The trainer turned off during the hold: Menu, still down, is the title's (a press), no trainer.
+        let polls = [(0, BUMPERS), (8, CHORD), (100, CHORD), (500, CHORD), (600, 0)];
+        let two: Vec<(u64, Option<u32>, Option<u32>)> = polls.iter().map(|&(ms, b)| (ms, Some(b), None)).collect();
+        let slots = Arc::new([AtomicU64::new(GONE), AtomicU64::new(GONE)]);
+        let hub = Hub::with_trainer(Box::new(Pads(slots.clone())), trainer);
+        let (t0, asked) = (Instant::now(), leonida_menu::pad_toggles());
+        let mut got = Vec::new();
+        for (i, &(ms, a, _)) in two.iter().enumerate() {
+            TRAINER.store(i < 2, Ordering::Relaxed);
+            slots[0].store(u64::from(a.unwrap()), Ordering::Relaxed);
+            got.push(hub.read_host(t0 + Duration::from_millis(ms)).0[0].unwrap().buttons);
+        }
+        assert_eq!(got, [BUMPERS, BUMPERS, CHORD, CHORD, 0]);
+        assert_eq!(leonida_menu::pad_toggles().wrapping_sub(asked), 0);
+        // The trainer off: nothing kept, nothing opened, the pause works.
+        TRAINER.store(false, Ordering::Relaxed);
+        let (got, toggles) = run(&[(0, BUMPERS), (8, CHORD), (600, CHORD), (700, 0)]);
+        assert_eq!(got, [BUMPERS, CHORD, CHORD, 0]);
+        assert_eq!(toggles, 0);
+        // RB with the d-pad (a player's report: the character switch) or the settings menu's chords: the title's.
+        TRAINER.store(true, Ordering::Relaxed);
+        for buttons in [RIGHT_SHOULDER | RIGHT, RIGHT_SHOULDER | LEFT, VIEW | MENU, BUMPERS | VIEW] {
+            let (got, toggles) = run(&[(0, buttons), (600, buttons), (700, 0)]);
+            assert_eq!((got, toggles), (vec![buttons, buttons, 0], 0), "{buttons:#x}");
+        }
+        TRAINER.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn handed_back_presses_never_merge_with_another() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        TRAINER.store(true, Ordering::Relaxed);
+        // A double press of the chord: two presses for the title, a poll
+        // with Menu up between them, and the second chord's own press does
+        // not cut the first one short.
+        let (got, toggles) = run(&[
+            (0, CHORD),
+            (50, BUMPERS),  // first let go: handed back from here
+            (60, CHORD),    // pressed again during it: kept, the hand-back goes on
+            (120, BUMPERS), // let go: queued
+            (150, BUMPERS),
+            (200, BUMPERS), // the first ends: Menu up
+            (208, BUMPERS), // the second
+            (300, BUMPERS),
+            (358, BUMPERS), // ends
+            (366, 0),
+        ]);
+        assert_eq!(got, [BUMPERS, CHORD, CHORD, CHORD, CHORD, BUMPERS, CHORD, CHORD, BUMPERS, 0]);
+        assert_eq!(toggles, 0);
+        // Menu pressed alone while a press is handed back (no chord): the
+        // title gets both, apart.
+        let (got, _) = run(&[(0, CHORD), (50, BUMPERS), (60, MENU), (200, MENU), (208, MENU), (300, 0)]);
+        assert_eq!(got, [BUMPERS, CHORD, MENU, 0, MENU, 0], "up for a poll, then the title's own press");
+        // The hand-back cut short by the pad leaving: nothing left over when it comes back.
+        let (got, _, _) = run2(&[(0, Some(CHORD), None), (50, Some(BUMPERS), None), (60, None, None), (70, Some(0), None), (300, Some(0), None)]);
+        assert_eq!(got.iter().map(|g| g[0]).collect::<Vec<_>>(), [Some(BUMPERS), Some(CHORD), None, Some(0), Some(0)]);
+        TRAINER.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn each_pad_has_its_chord_and_the_trainer_reads_every_pad() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        TRAINER.store(true, Ordering::Relaxed);
+        // The second pad holds the chord: its Menu is kept and the trainer
+        // opens; the first pad's Menu, pressed meanwhile, is the title's.
+        let (got, toggles, published) = run2(&[
+            (0, Some(0), Some(BUMPERS)),
+            (8, Some(0), Some(CHORD)),
+            (200, Some(MENU), Some(CHORD)),
+            (420, Some(0), Some(CHORD | DOWN)),
+            (500, Some(0), Some(0)),
+        ]);
+        assert_eq!(
+            got,
+            [[Some(0), Some(BUMPERS)], [Some(0), Some(BUMPERS)], [Some(MENU), Some(BUMPERS)], [Some(0), Some(BUMPERS | DOWN)], [Some(0), Some(0)]]
+        );
+        assert_eq!(toggles, 1);
+        // What the trainer menu navigates with: every pad's buttons as XInput's bits, before any is held back.
+        assert_eq!(published[3], Some(host::xinput_buttons(CHORD | DOWN)));
+        assert_eq!(published[2], Some(host::xinput_buttons(CHORD | MENU)));
+        // A pad gone during the 400 ms: no trainer; back with the chord held, a new hold starts.
+        let (got, toggles, _) = run2(&[
+            (0, Some(CHORD), None),
+            (200, None, None),
+            (420, Some(CHORD), None),
+            (700, Some(CHORD), None),
+            (820, Some(CHORD), None),
+            (900, Some(0), None),
+        ]);
+        assert_eq!(got.iter().map(|g| g[0]).collect::<Vec<_>>(), [Some(BUMPERS), None, Some(BUMPERS), Some(BUMPERS), Some(BUMPERS), Some(0)]);
+        assert_eq!(toggles, 1, "400 ms after it came back");
+        TRAINER.store(false, Ordering::Relaxed);
+    }
+
+    /// The real switch: off while the settings menu (F1) is open, whatever the trainer says.
+    #[test]
+    fn the_trainer_takes_no_chord_while_f1_is_open() {
+        let _mouse = super::mouse::tests::MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::settings::set_menu_open_for_test(true);
+        let open = trainer_takes_its_chord();
+        crate::settings::set_menu_open_for_test(false);
+        assert!(!open);
+        assert_eq!(trainer_takes_its_chord(), leonida_menu::enabled());
+    }
+
+    #[test]
+    fn once_toggled_menu_stays_kept_until_let_go() {
+        let mut chord = TrainerChord::default();
+        let t0 = Instant::now();
+        assert_eq!(chord.step(CHORD, true, t0), (BUMPERS, false));
+        // Toggled, then LB and RB let go with Menu still down: Menu stays kept until let go.
+        assert_eq!(chord.step(CHORD, true, t0 + TRAINER_HOLD), (BUMPERS, true));
+        assert_eq!(chord.step(MENU, true, t0 + TRAINER_HOLD * 2), (0, false));
+        assert_eq!(chord.step(0, true, t0 + TRAINER_HOLD * 3), (0, false), "no press handed back");
+        assert_eq!(chord.step(MENU, true, t0 + TRAINER_HOLD * 4), (MENU, false), "a fresh Menu is the title's");
     }
 }
 

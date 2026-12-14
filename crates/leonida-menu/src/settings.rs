@@ -617,9 +617,19 @@ fn hints(
             vec![Hint::Pad("LB"), Hint::Pad("RB"), Hint::Label(f.tr("Page"))],
             vec![Hint::Pad("A"), Hint::Label(f.tr("Confirm"))],
             vec![Hint::Pad("B"), Hint::Label(f.tr("Close"))],
+            // The combinations that open and close it, exactly: View + Menu, LB + RB + View. The bar names the
+            // pad's buttons as an Xbox pad does (LB, RB, A, B above), so these too. None uses RB with the d-pad:
+            // players reported it switches the character in game.
             vec![
-                Hint::Dim("RB +"),
-                Hint::Dpad(true),
+                Hint::Pad("View"),
+                Hint::Dim("+"),
+                Hint::Pad("Menu"),
+                Hint::Dim("/"),
+                Hint::Pad("LB"),
+                Hint::Dim("+"),
+                Hint::Pad("RB"),
+                Hint::Dim("+"),
+                Hint::Pad("View"),
                 Hint::Dim(f.tr("opens")),
             ],
             match keys {
