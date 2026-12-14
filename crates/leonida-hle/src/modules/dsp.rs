@@ -62,7 +62,8 @@ fn reverb_enabled() -> bool {
 }
 
 /// Whether an input block that overlaps its output block is copied before
-/// the output is written (`LEONIDA_DSP_INPUT_COPY`, on unless `0`/`off`).
+/// the output is written (`LEONIDA_DSP_INPUT_COPY`, on unless `0`, `off`,
+/// `false` or `no`).
 fn input_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| reverb_enabled_value(std::env::var("LEONIDA_DSP_INPUT_COPY").ok().as_deref()))
@@ -75,8 +76,8 @@ fn blocks_overlap(input: *const f32, output: *mut f32) -> bool {
     a < b.saturating_add(bytes) && b < a.saturating_add(bytes)
 }
 
-/// Counts in-place convolutions; the total is logged at INFO the 1st, 2nd,
-/// 4th, 8th... time.
+/// Counts blocks whose input and output overlap; the total is logged at INFO
+/// the 1st, 2nd, 4th, 8th... time.
 fn count_in_place() {
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -84,9 +85,37 @@ fn count_in_place() {
         tracing::info!(
             count = n,
             switch = "LEONIDA_DSP_INPUT_COPY",
-            "audio DSP: in-place convolution blocks read whole before writing"
+            "audio DSP: blocks with overlapping input and output read whole before writing"
         );
     }
+}
+
+/// Runs `process` on one block of the title's samples. The CPU convolution
+/// already reads its whole input before it writes, but the dry bypass
+/// (`LEONIDA_DSP_REVERB=0`) writes sample `i` as it reads it: with an output
+/// that starts a few samples after its input, each write overwrites input
+/// still to be read. With `copy` (`LEONIDA_DSP_INPUT_COPY`), an input that
+/// overlaps its output is first read whole into our own block, so the result
+/// is the one separate buffers give, and no shared and mutable view of the
+/// same samples coexist. Adapted from skuza-oss/vodka v0.7.1,
+/// GPL-3.0-or-later.
+///
+/// # Safety
+/// `input` and `output` each hold `BLOCK_SIZE` samples.
+unsafe fn run_block(input: *const f32, output: *mut f32, copy: bool, process: impl FnOnce(&[f32], &mut [f32])) {
+    let copied;
+    let input: &[f32] = if copy && blocks_overlap(input, output) {
+        count_in_place();
+        // SAFETY: the caller's `BLOCK_SIZE` input block.
+        copied = unsafe { input.cast::<[f32; BLOCK_SIZE]>().read_unaligned() };
+        &copied
+    } else {
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts(input, BLOCK_SIZE) }
+    };
+    // SAFETY: the caller's `BLOCK_SIZE` output block.
+    let output = unsafe { std::slice::from_raw_parts_mut(output, BLOCK_SIZE) };
+    process(input, output);
 }
 
 /// Dry bypass for a convolution stream, preserving the DSP command's gain ramp.
@@ -278,28 +307,17 @@ pub extern "system" fn XDspSubmitCommand(
         if let Some(conv) = stream.convolution.as_mut()
             && !command.input.is_null()
         {
-            // The title can convolve in place: then the input is read whole
-            // into our own block before the output is borrowed, as a shared
-            // and a mutable view of the same samples must not coexist
-            // (`LEONIDA_DSP_INPUT_COPY`). Adapted from skuza-oss/vodka
-            // v0.7.1, GPL-3.0-or-later.
-            let copy;
-            let input: &[f32] = if input_copy() && blocks_overlap(command.input, command.output) {
-                count_in_place();
-                // SAFETY: the title provides one `BLOCK_SIZE` input block.
-                copy = unsafe { command.input.cast::<[f32; BLOCK_SIZE]>().read_unaligned() };
-                &copy
-            } else {
-                // SAFETY: mono 1024-sample convolution stream; title provides
-                // one `BLOCK_SIZE` input block.
-                unsafe { std::slice::from_raw_parts(command.input, BLOCK_SIZE) }
-            };
-            // SAFETY: the title provides one `BLOCK_SIZE` output block.
-            let output = unsafe { std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE) };
-            if reverb_enabled() {
-                conv.process(input, output, command.gains);
-            } else {
-                dry_passthrough(input, output, command.gains);
+            let gains = command.gains;
+            // SAFETY: mono 1024-sample convolution stream; the title provides
+            // one `BLOCK_SIZE` input block and one `BLOCK_SIZE` output block.
+            unsafe {
+                run_block(command.input, command.output, input_copy(), |input, output| {
+                    if reverb_enabled() {
+                        conv.process(input, output, gains);
+                    } else {
+                        dry_passthrough(input, output, gains);
+                    }
+                });
             }
         } else {
             let samples = (stream.frames * stream.channels) as usize;
@@ -491,6 +509,29 @@ mod tests {
 
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn dry_bypass_with_a_shifted_output_matches_separate_buffers() {
+        // The output starts 3 samples after the input, inside it.
+        let gains = [0.5, 1.0];
+        let source: Vec<f32> = (0..BLOCK_SIZE).map(|i| i as f32 + 1.0).collect();
+        let mut apart = vec![0.0f32; BLOCK_SIZE];
+        dry_passthrough(&source, &mut apart, gains);
+
+        let shifted = |copy: bool| {
+            let mut buffer = source.clone();
+            buffer.extend([0.0; 3]);
+            let base = buffer.as_mut_ptr();
+            // SAFETY: `buffer` holds `BLOCK_SIZE + 3` samples, so both blocks fit.
+            unsafe {
+                run_block(base, base.add(3), copy, |i, o| dry_passthrough(i, o, gains));
+            }
+            buffer[3..].to_vec()
+        };
+        // Without the copy each write overwrote input still to be read (not
+        // run here: the two views of the same samples are undefined behaviour).
+        assert_eq!(shifted(true), apart);
     }
 
     #[test]

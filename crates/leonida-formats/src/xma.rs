@@ -201,6 +201,31 @@ pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<F
     Some(FrameMeta { bits, start, next })
 }
 
+/// The bit just past the frame at `start`, as [`read_frame_into`] would end
+/// it, read from its length field and the headers of the packets it crosses
+/// only (not its payload): what a reader must hold still to copy it out.
+pub fn frame_end(data: &[u8], start: usize) -> Option<usize> {
+    let bits = Cursor { data, pos: start }.bits(LENGTH_BITS)? as usize;
+    if bits <= LENGTH_BITS as usize || bits == 0x7fff {
+        return None;
+    }
+    let mut pos = start;
+    let mut rem = bits;
+    while rem > 0 {
+        if pos.is_multiple_of(PACKET_BITS) {
+            let previous = pos / PACKET_BITS;
+            if previous > 0 {
+                pos = (previous + packet(data, previous - 1)?.skip as usize) * PACKET_BITS;
+            }
+            pos += HEADER_BITS;
+        }
+        let n = rem.min(PACKET_BITS - pos % PACKET_BITS);
+        pos += n;
+        rem -= n;
+    }
+    (pos.div_ceil(8) <= data.len()).then_some(pos)
+}
+
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
 /// payload) of `data`, a buffer of whole packets of one stream.
 pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
@@ -1630,6 +1655,11 @@ mod tests {
         assert_eq!(frame.bits, bits);
         assert_eq!(frame.next, Some(3 * PACKET_BITS + HEADER_BITS));
         assert_eq!(read_frame(&data, 3 * PACKET_BITS + HEADER_BITS).unwrap().next, None);
+        // The extent a reader pins: through the headers it crosses.
+        assert_eq!(frame_end(&data, HEADER_BITS), Some(HEADER_BITS + 16000));
+        assert_eq!(frame_end(&data, second), Some(2 * PACKET_BITS + HEADER_BITS + 64));
+        assert_eq!(frame_end(&data, 3 * PACKET_BITS + HEADER_BITS), Some(3 * PACKET_BITS + HEADER_BITS + 100));
+        assert_eq!(frame_end(&data, 3 * PACKET_BITS + HEADER_BITS + 100), None);
     }
 
     /// The direct sum `imdct_half` stands for (FFmpeg's naive inverse MDCT:
