@@ -15209,6 +15209,11 @@ static PRESENT_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::Atomi
 /// every resize.
 static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The swap chain's size now, `w << 32 | h` ([`OUTPUT_SIZE`]); 0 before it is made.
+pub(crate) fn output_size() -> u64 {
+    OUTPUT_SIZE.load(Ordering::Relaxed)
+}
+
 /// How an `output`-sized picture is shown in a `client`-sized window, if it
 /// is scaled down there along either axis: the scale of each axis (at most
 /// 1, what is kept of its samples) and the share of the picture's pixels
