@@ -315,7 +315,6 @@ Mandy 2 was made by a small team, on their own PCs and in their own time:
 
 - **OreoFR**: maintainer, the releases, the launcher and the Direct3D 12 work.
 - **MoonEyes**: maintainer, the translator and the runtime, and the reviews that keep both honest.
-- **DadaCap**: coordination, the benches and the first measurements that set the direction.
 - **Enlighted** (underlight3d): tests and measurements on RTX 3090 and RTX 5070 Ti, first starts and pipeline lists.
 - **Tweek**: reviews, the release checks, tests on RTX 5090 and launcher work.
 - **TheGeogeo**: Direct3D 12 performance work.
