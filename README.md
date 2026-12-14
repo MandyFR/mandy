@@ -390,6 +390,13 @@ players who tested it and sent us their reports, and to the projects listed belo
   (`LEONIDA_TEX_COMPACT_GUARDED`, off by default, `crates/leonida-gpu/src/mips.rs`): no pass under three heaps'
   worth of free space in the pools, a quarter free asked for until the card is past its target, at most 32 MB or 48
   textures a pass. Written here: the switch, the 5 s log line and the tests.
+  `0585b40` (v0.7.1), GPL-3.0-or-later, are the source of the alias pool's formats kept apart (on by default since
+  2.0.5, `crates/leonida-gpu/src/poolheap.rs`): the shoreline's RGBA32F and R11G11B10 pair kept apart where it
+  overlaps in part (rison1337, its #443), the HDR textures of different formats kept apart in tiles (adwen-007, its
+  #729), and the formats kept on their own (`LEONIDA_ALIAS_OWN`, off by default here) with the layout made again
+  without them where that leaves no heap or no room (its `AliasPolicy`, after clancy-larp `adae0edb`). Written here:
+  the rules over our page spans and `shares`, the room check on what the list costs, the log line with each rule's
+  heap, and the tests.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
