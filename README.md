@@ -407,7 +407,7 @@ players who tested it and sent us their reports, and to the projects listed belo
   compaction's three steps, for both switches: the textures chosen under the handles' lock (a group whose handles
   show it under different names left), their new places made out of it, and each move shown under the lock again
   only where its handles are as chosen, let go otherwise (`choose`, `place_moves`, `publish_ready`). Written here: the
-  switch and its default, `LEONIDA_TEX_COMPACT=0` over it, the 1 ms bound of the placing, the size checked again once
+  switch and its default, `LEONIDA_TEX_COMPACT=0` over it, the placing stopped once past 1 ms, the placements let go after 120 frames waiting, the size checked again once
   placed, the 5 s log line and the tests.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
