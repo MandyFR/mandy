@@ -2117,12 +2117,30 @@ pub(crate) fn submission() {
 // counts for it. A pass moves at most [`COMPACT_BYTES`] and
 // [`COMPACT_TEXTURES`], once a frame, and looks at [`COMPACT_SLOTS`] of the
 // handles' slots, going on from there at the next pass.
+//
+// Guarded (`LEONIDA_TEX_COMPACT_GUARDED=1`, off by default; it turns the
+// compaction on as `LEONIDA_TEX_COMPACT=1` does where that is not set): past
+// the same pressure, a pass runs only while the pools' heaps hold at least
+// [`GUARD_FREE_BLOCKS`] heaps' worth of free space, and, while the card's
+// use alone is not past its target, a quarter of their bytes free
+// ([`guard_lets`]); a pass then moves at most [`COMPACT_BYTES`] (a texture
+// that would take it past is passed over) and [`GUARDED_TEXTURES`]. Without
+// the guard a card of 8 GB that stays past its target may run a pass at
+// every frame (a hypothesis, to be measured with the line below).
+// With any compaction on, a line every 5 s says what the passes moved and
+// what they cost ([`Window`]).
 
 /// The most a pass moves, in bytes and textures, and the refusals (no room
 /// in a fuller heap) after which it ends.
 const COMPACT_BYTES: u64 = 32 << 20;
 const COMPACT_TEXTURES: usize = 64;
 const COMPACT_REFUSED: u32 = 8;
+/// The guarded compaction's most textures a pass, and the free space of the
+/// pools' heaps, in heaps, under which no pass runs ([`guard_lets`]).
+/// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later), its
+/// `COMPACT_MOST_TEXTURES` and `COMPACT_SLACK_BLOCKS`.
+const GUARDED_TEXTURES: usize = 48;
+const GUARD_FREE_BLOCKS: u64 = 3;
 /// The most sparse heaps a pass looks at.
 const COMPACT_HEAPS: usize = 64;
 /// The most handles' slots a pass looks at, under the handles' lock: the
@@ -2176,29 +2194,68 @@ enum Compact {
 
 /// `LEONIDA_TEX_COMPACT`: `1`/`on` (while near the target), `always`, or
 /// off (unset, `0`, `off`); read once.
+/// `LEONIDA_TEX_COMPACT_GUARDED=1` turns it on as `1` does where it is
+/// unset or off ([`with_guard`]).
 fn compact_mode() -> Compact {
     static MODE: std::sync::OnceLock<Compact> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = parse_compact(leonida_core::switch::word(
+        let asked = parse_compact(leonida_core::switch::word(
             "LEONIDA_TEX_COMPACT",
             &["0", "off", "false", "no", "1", "on", "true", "yes", "always"],
         ));
+        let mode = with_guard(asked, guarded());
         if mode != Compact::Off {
             tracing::info!(
                 ?mode,
+                guarded = guarded(),
                 "streamed textures: the mip handles' textures are moved out of heaps at most half full, so that \
-                 those heaps empty and go back (LEONIDA_TEX_COMPACT)"
+                 those heaps empty and go back (LEONIDA_TEX_COMPACT, LEONIDA_TEX_COMPACT_GUARDED)"
             );
         }
         mode
     })
 }
 
-/// Whether `LEONIDA_TEX_COMPACT` asks for the compaction: with it off,
-/// nothing of it runs nor is counted (the heaps' account included,
-/// `crate::texheap`).
+/// `LEONIDA_TEX_COMPACT_GUARDED`: the compaction with the guard and the
+/// guarded bound a pass (comment above); off by default, read once.
+fn guarded() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_TEX_COMPACT_GUARDED"))
+}
+
+/// The mode `LEONIDA_TEX_COMPACT` asks for, with the guarded switch: that
+/// switch turns an unset or off compaction on (while near the target); a
+/// mode asked stays as asked.
+fn with_guard(asked: Compact, guarded: bool) -> Compact {
+    if guarded && asked == Compact::Off { Compact::Near } else { asked }
+}
+
+/// Whether the compaction is asked for (`LEONIDA_TEX_COMPACT` or
+/// `LEONIDA_TEX_COMPACT_GUARDED`): with it off, nothing of it runs nor is
+/// counted (the heaps' account included, `crate::texheap`).
 pub(crate) fn compaction_on() -> bool {
     compact_mode() != Compact::Off
+}
+
+/// The guard of the guarded compaction: whether the pools' heaps, of
+/// `pooled` bytes with `taken` of them in pieces, hold free space enough
+/// for a pass to be worth it. At least [`GUARD_FREE_BLOCKS`] heaps of
+/// `block` bytes' worth, and a quarter of the heaps' bytes, the quarter not
+/// waited for while the card's use is past its target (`card_over`): the
+/// streaming thins the textures then.
+/// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later), its
+/// `compaction_wanted`.
+fn guard_lets(pooled: u64, taken: u64, block: u64, card_over: bool) -> bool {
+    let free = pooled.saturating_sub(taken);
+    block != 0 && free >= block.saturating_mul(GUARD_FREE_BLOCKS) && (card_over || free.saturating_mul(4) >= pooled)
+}
+
+/// Whether the card's use alone is past its target, of its figures
+/// `(used, reserve, target)` (none: not past it).
+/// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later), its
+/// `compaction_pressure`.
+fn card_over(figures: Option<(u64, u64, u64)>) -> bool {
+    figures.is_some_and(|(used, _, target)| used > target)
 }
 
 fn parse_compact(word: Option<&str>) -> Compact {
@@ -2224,16 +2281,23 @@ fn compact_pressed(mode: Compact, figures: Option<(u64, u64, u64)>) -> bool {
 static COMPACT_FRAME: AtomicU64 = AtomicU64::new(0);
 /// Since the start: passes, textures moved, their bytes, kept textures
 /// dropped from sparse heaps, moves refused for room, passes not made for
-/// no free space in fuller heaps.
-static COMPACTED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// no free space in fuller heaps, passes the guard held back.
+static COMPACTED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// A pass of the compaction, at most once a frame, where its switch and the
-/// card's figures ask for one. Never waits for the handles' lock.
+/// card's figures ask for one, and the 5 s line ([`Window`]). Never waits
+/// for the handles' lock.
 fn compaction() {
     let mode = compact_mode();
     if mode == Compact::Off {
         return;
     }
+    let start = std::time::Instant::now();
+    compaction_pass(mode);
+    window_tick(mode, start.elapsed());
+}
+
+fn compaction_pass(mode: Compact) {
     let next = crate::frame::current() + 1;
     if COMPACT_FRAME.swap(next, Relaxed) == next {
         return;
@@ -2241,6 +2305,14 @@ fn compaction() {
     let figures = crate::cardmem::figures().map(|f| (f.used, f.reserve(), f.target()));
     if !compact_pressed(mode, figures) {
         return;
+    }
+    let guarded = guarded();
+    if guarded {
+        let Some([_, pooled, taken]) = crate::texheap::pools_held() else { return };
+        if !guard_lets(pooled, taken, crate::texheap::block(), card_over(figures)) {
+            COMPACTED[6].fetch_add(1, Relaxed);
+            return;
+        }
     }
     let (sparse, room) = match read_listing(crate::texheap::sparse(COMPACT_HEAPS)) {
         Listing::NoSparse => return,
@@ -2253,7 +2325,85 @@ fn compaction() {
     let Ok(mut guard) = MIPS.try_lock() else { return };
     let Some(m) = guard.as_mut() else { return };
     COMPACTED[0].fetch_add(1, Relaxed);
-    compact(m, &sparse, room);
+    compact(m, &sparse, if guarded { PassBudget::guarded(room) } else { PassBudget::new(room) });
+}
+
+/// What the 5 s line of the compaction says, since its last line: the
+/// counts of [`COMPACTED`] then, the pools' heaps then (`crate::texheap`
+/// `pools_held`), and the time [`compaction`] took on the submitting thread.
+struct Window {
+    since: std::time::Instant,
+    counts: [u64; 7],
+    pools: Option<[u64; 3]>,
+    spent: std::time::Duration,
+}
+
+impl Window {
+    fn now() -> Window {
+        Window {
+            since: std::time::Instant::now(),
+            counts: std::array::from_fn(|i| COMPACTED[i].load(Relaxed)),
+            pools: crate::texheap::pools_held(),
+            spent: std::time::Duration::ZERO,
+        }
+    }
+}
+
+/// How often the compaction's line is said, at most.
+const WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+static WINDOW_NOW: Mutex<Option<Window>> = Mutex::new(None);
+
+/// Counts `spent` in the window and, past [`WINDOW`], says its line where a
+/// texture moved or a kept one was dropped in it, and starts the next.
+fn window_tick(mode: Compact, spent: std::time::Duration) {
+    let Ok(mut guard) = WINDOW_NOW.try_lock() else { return };
+    let w = guard.get_or_insert_with(Window::now);
+    w.spent += spent;
+    if w.since.elapsed() < WINDOW {
+        return;
+    }
+    let next = Window::now();
+    let delta: [u64; 7] = std::array::from_fn(|i| next.counts[i].saturating_sub(w.counts[i]));
+    if delta[1] != 0 || delta[3] != 0 {
+        tracing::info!("{}", window_text(mode, guarded(), w.since.elapsed(), &delta, w.pools, next.pools, w.spent));
+    }
+    *w = next;
+}
+
+/// The text of the compaction's 5 s line: the window's passes and what
+/// they moved (`delta`, as [`COMPACTED`]), the pools' heaps and their free
+/// space at its start and end (`[count, bytes, taken]`), and the time spent.
+fn window_text(
+    mode: Compact,
+    guarded: bool,
+    over: std::time::Duration,
+    delta: &[u64; 7],
+    before: Option<[u64; 3]>,
+    after: Option<[u64; 3]>,
+    spent: std::time::Duration,
+) -> String {
+    let mb = |b: u64| b >> 20;
+    let heaps = |p: Option<[u64; 3]>| p.map_or(0, |p| p[0]);
+    let free = |p: Option<[u64; 3]>| p.map_or(0, |p| mb(p[1].saturating_sub(p[2])));
+    let given = heaps(before).saturating_sub(heaps(after));
+    format!(
+        "streamed textures: the compaction ({mode:?}{}) over {:.1} s: {} passes, {} textures moved ({} MB), {} kept \
+         textures dropped, {} moves refused, {} passes held by the guard; the pools' heaps {} to {} ({given} given \
+         back), {} MB free in them to {} MB; {:.2} ms spent per 5 s",
+        if guarded { ", guarded" } else { "" },
+        over.as_secs_f64(),
+        delta[0],
+        delta[1],
+        mb(delta[2]),
+        delta[3],
+        delta[4],
+        delta[6],
+        heaps(before),
+        heaps(after),
+        free(before),
+        free(after),
+        spent.as_secs_f64() * 1000.0 * WINDOW.as_secs_f64() / over.as_secs_f64().max(WINDOW.as_secs_f64()),
+    )
 }
 
 /// What the heaps' listing (`crate::texheap::sparse`: the sparse heaps, the
@@ -2305,12 +2455,11 @@ enum Move {
 /// before the move).
 fn run_moves<C>(
     order: Vec<C>,
-    room: u64,
+    mut budget: PassBudget,
     bytes_of: impl Fn(&C) -> Option<u64>,
     heap_of: impl Fn(&C) -> u64,
     mut try_move: impl FnMut(C) -> Move,
 ) -> (PassBudget, std::collections::HashSet<u64>) {
-    let mut budget = PassBudget::new(room);
     let mut moved_from = std::collections::HashSet::new();
     for c in order {
         if budget.done() {
@@ -2334,29 +2483,41 @@ fn run_moves<C>(
 
 /// What a pass may still move: the free bytes of the fuller heaps (the
 /// listing's `room`), and the pass's caps ([`COMPACT_BYTES`],
-/// [`COMPACT_TEXTURES`], [`COMPACT_REFUSED`]).
+/// [`COMPACT_TEXTURES`], [`COMPACT_REFUSED`]; guarded, [`GUARDED_TEXTURES`]
+/// and [`COMPACT_BYTES`] never passed).
 #[derive(Debug)]
 struct PassBudget {
     room: u64,
     bytes: u64,
     moved: usize,
     refused: u32,
+    most: usize,
+    /// Whether a texture that would take the pass past [`COMPACT_BYTES`] is
+    /// passed over (guarded); otherwise the pass ends once past it.
+    within_bytes: bool,
 }
 
 impl PassBudget {
     fn new(room: u64) -> PassBudget {
-        PassBudget { room, bytes: 0, moved: 0, refused: 0 }
+        PassBudget { room, bytes: 0, moved: 0, refused: 0, most: COMPACT_TEXTURES, within_bytes: false }
+    }
+
+    /// The guarded compaction's pass: at most [`COMPACT_BYTES`] or
+    /// [`GUARDED_TEXTURES`].
+    /// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later), its `place`.
+    fn guarded(room: u64) -> PassBudget {
+        PassBudget { most: GUARDED_TEXTURES, within_bytes: true, ..PassBudget::new(room) }
     }
 
     /// Nothing more to move: no room left, or a cap reached.
     fn done(&self) -> bool {
-        self.room == 0 || self.moved >= COMPACT_TEXTURES || self.bytes >= COMPACT_BYTES || self.refused >= COMPACT_REFUSED
+        self.room == 0 || self.moved >= self.most || self.bytes >= COMPACT_BYTES || self.refused >= COMPACT_REFUSED
     }
 
-    /// Whether a texture of `bytes` fits in the room left (a smaller one
-    /// after it may still).
+    /// Whether a texture of `bytes` fits in the room left, and, guarded, in
+    /// the pass's bytes left (a smaller one after it may still).
     fn fits(&self, bytes: u64) -> bool {
-        bytes <= self.room
+        bytes <= self.room && (!self.within_bytes || bytes <= COMPACT_BYTES.saturating_sub(self.bytes))
     }
 
     /// A texture of `bytes` moved into a fuller heap.
@@ -2416,7 +2577,7 @@ struct Moving {
 /// One pass: the kept textures in the `sparse` heaps (the emptiest first)
 /// leave the store, and the textures shown there move, the emptiest heap's
 /// first (comment above).
-fn compact(m: &mut Mips, sparse: &[u64], room: u64) {
+fn compact(m: &mut Mips, sparse: &[u64], budget: PassBudget) {
     let Some(host) = crate::host::host() else { return };
     let rank = |heap: u64| if heap == 0 { None } else { sparse.iter().position(|&h| h == heap) };
     let frame = crate::frame::current();
@@ -2448,7 +2609,7 @@ fn compact(m: &mut Mips, sparse: &[u64], room: u64) {
         .map(|(_, g)| g)
         .collect();
     order.sort_by_key(|g| g.rank);
-    let (budget, moved_from) = run_moves(order, room, |g| g.hosted.bytes(), |g| g.hosted.heap(), |g| {
+    let (budget, moved_from) = run_moves(order, budget, |g| g.hosted.bytes(), |g| g.hosted.heap(), |g| {
         let Some(old) = g.hosted.made() else { return Move::Skipped };
         let Some(count) = single_plane_subresources(g.hosted.desc()) else { return Move::Skipped };
         // Every handle's shown levels, before anything is placed.
@@ -2515,8 +2676,8 @@ pub(crate) fn compaction_line() -> String {
     }
     let mb = |b: u64| b >> 20;
     let [all, all_bytes, handles, handle_bytes] = crate::texevents::alive();
-    let c: [u64; 6] = std::array::from_fn(|i| COMPACTED[i].load(Relaxed));
-    let compaction = format!(
+    let c: [u64; 7] = std::array::from_fn(|i| COMPACTED[i].load(Relaxed));
+    let mut compaction = format!(
         "the compaction ({mode:?}) since the start: {} passes, {} textures moved ({} MB), {} kept textures \
          dropped from sparse heaps, {} moves refused for room, {} passes not made for no room in fuller heaps",
         c[0],
@@ -2526,6 +2687,9 @@ pub(crate) fn compaction_line() -> String {
         c[4],
         c[5]
     );
+    if guarded() {
+        compaction += &format!(", {} passes held by the guard", c[6]);
+    }
     format!(
         "; the registry's textures alive {all} ({} MB), of them the mip handles' {handles} ({} MB); {compaction}",
         mb(all_bytes),
@@ -2536,9 +2700,9 @@ pub(crate) fn compaction_line() -> String {
 #[cfg(test)]
 mod compact_tests {
     use super::{
-        COMPACT_BYTES, COMPACT_REFUSED, COMPACT_TEXTURES, Compact, PassBudget, compact_pressed, drops_kept_of,
-        Listing, Move, parse_compact, read_listing, run_moves, single_plane_subresources, slot_window, take_window,
-        window_step,
+        COMPACT_BYTES, COMPACT_REFUSED, COMPACT_TEXTURES, Compact, GUARDED_TEXTURES, PassBudget, card_over,
+        compact_pressed, drops_kept_of, guard_lets, Listing, Move, parse_compact, read_listing, run_moves,
+        single_plane_subresources, slot_window, take_window, window_step, window_text, with_guard,
     };
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -2723,8 +2887,12 @@ mod compact_tests {
     }
 
     fn pass(order: Vec<Candidate>, room: u64) -> (Vec<&'static str>, super::PassBudget, Vec<u64>) {
+        pass_with(order, PassBudget::new(room))
+    }
+
+    fn pass_with(order: Vec<Candidate>, budget: PassBudget) -> (Vec<&'static str>, super::PassBudget, Vec<u64>) {
         let mut tried = Vec::new();
-        let (budget, moved_from) = run_moves(order, room, |c| c.bytes, |c| c.heap, |c| {
+        let (budget, moved_from) = run_moves(order, budget, |c| c.bytes, |c| c.heap, |c| {
             tried.push(c.name);
             (c.outcome)(c.bytes.unwrap_or(0))
         });
@@ -2768,6 +2936,132 @@ mod compact_tests {
             .map(|_| Candidate { name: "refused", bytes: Some(1), heap: 0x1000, outcome: |_| Move::Refused })
             .collect();
         assert_eq!(pass(order, mb(64)).0.len(), super::COMPACT_REFUSED as usize);
+    }
+
+    /// The guarded switch turns an unset or off compaction on, near the
+    /// target; a mode asked stays; without it nothing changes.
+    #[test]
+    fn the_guarded_switch_turns_the_compaction_on_near_the_target() {
+        assert_eq!(with_guard(Compact::Off, false), Compact::Off);
+        assert_eq!(with_guard(Compact::Off, true), Compact::Near);
+        assert_eq!(with_guard(Compact::Near, true), Compact::Near);
+        assert_eq!(with_guard(Compact::Always, true), Compact::Always);
+        assert_eq!(with_guard(Compact::Near, false), Compact::Near);
+    }
+
+    /// The guard: no pass while the pools' heaps hold less than three heaps'
+    /// worth of free space, whatever the card; past it, a quarter of their
+    /// bytes free is asked for until the card's use alone is past its
+    /// target.
+    #[test]
+    fn the_guard_holds_a_pass_under_three_free_heaps() {
+        let b = 64u64 << 20;
+        // Under three heaps free: never, card over its target or not.
+        for over in [false, true] {
+            assert!(!guard_lets(21 * b, 19 * b, b, over), "2 heaps free");
+            assert!(!guard_lets(21 * b, 18 * b + 1, b, over), "a byte short of 3");
+            assert!(!guard_lets(3 * b - 1, 0, b, over), "a byte short of 3, all free");
+        }
+        // Three heaps free of 21 (a seventh): only with the card over.
+        assert!(!guard_lets(21 * b, 18 * b, b, false));
+        assert!(guard_lets(21 * b, 18 * b, b, true));
+        // A quarter free: with or without.
+        assert!(guard_lets(20 * b, 15 * b, b, false));
+        assert!(guard_lets(20 * b, 15 * b, b, true));
+        // The 4K drive on 8 GB: 1344 MB of heaps, 476 MB taken.
+        assert!(guard_lets(1344 << 20, 476 << 20, b, false));
+        // No heaps, no block size.
+        assert!(!guard_lets(0, 0, b, true));
+        assert!(!guard_lets(21 * b, 0, 0, true));
+    }
+
+    /// The pressure: a pass is looked at past the target with the reserve
+    /// (as without the guard); the guard waives the quarter only while the
+    /// use alone is past the target.
+    #[test]
+    fn the_guard_waives_the_quarter_only_past_the_target() {
+        let mb = |n: u64| n << 20;
+        // The 4070 Laptop's line: use 7420, reserve 445, target 6684.
+        let over = Some((mb(7420), mb(445), mb(6684)));
+        assert!(compact_pressed(Compact::Near, over) && card_over(over));
+        // Past the target with the reserve, not alone: looked at, the
+        // quarter asked for.
+        let near = Some((mb(6500), mb(445), mb(6684)));
+        assert!(compact_pressed(Compact::Near, near) && !card_over(near));
+        let b = mb(64);
+        assert!(!guard_lets(21 * b, 17 * b, b, card_over(near)), "4 of 21 heaps free, not a quarter");
+        assert!(guard_lets(21 * b, 17 * b, b, card_over(over)));
+        // Room: no pass looked at.
+        let room = Some((mb(5000), mb(445), mb(6684)));
+        assert!(!compact_pressed(Compact::Near, room) && !card_over(room));
+        assert!(!card_over(None));
+        assert!(!card_over(Some((mb(6684), 0, mb(6684)))), "at the target is not past it");
+    }
+
+    /// The guarded pass: at most 48 textures and 32 MB, a texture that would
+    /// take it past 32 MB passed over for a smaller one; the bytes never pass
+    /// 32 MB. Without the guard the caps stay 64 textures, and the pass ends
+    /// once past 32 MB.
+    #[test]
+    fn a_guarded_pass_moves_at_most_32_mb_or_48_textures() {
+        let mb = |n: u64| n << 20;
+        let many = |n: usize, bytes: u64| -> Vec<Candidate> {
+            (0..n).map(|_| Candidate { name: "t", bytes: Some(bytes), heap: 0x1000, outcome: Move::Moved }).collect()
+        };
+        // Small textures: 48, not 64.
+        let (tried, budget, _) = pass_with(many(100, 64 << 10), PassBudget::guarded(u64::MAX));
+        assert_eq!((tried.len(), budget.moved), (GUARDED_TEXTURES, 48));
+        let (_, budget, _) = pass_with(many(100, 64 << 10), PassBudget::new(u64::MAX));
+        assert_eq!(budget.moved, COMPACT_TEXTURES);
+        // 1 MB textures: 32 of them, 32 MB.
+        let (_, budget, _) = pass_with(many(100, mb(1)), PassBudget::guarded(u64::MAX));
+        assert_eq!((budget.moved, budget.bytes), (32, COMPACT_BYTES));
+        // 10 MB then 30 MB then 2 MB: the 30 MB is passed over (40 > 32).
+        let order = vec![
+            Candidate { name: "10", bytes: Some(mb(10)), heap: 0x1000, outcome: Move::Moved },
+            Candidate { name: "30", bytes: Some(mb(30)), heap: 0x1000, outcome: Move::Moved },
+            Candidate { name: "2", bytes: Some(mb(2)), heap: 0x1000, outcome: Move::Moved },
+            Candidate { name: "21", bytes: Some(mb(21)), heap: 0x1000, outcome: Move::Moved },
+        ];
+        let (tried, budget, _) = pass_with(order, PassBudget::guarded(u64::MAX));
+        assert_eq!(tried, ["10", "2"], "never past 32 MB");
+        assert!(budget.bytes <= COMPACT_BYTES);
+        // Without the guard the 30 MB goes, and the pass ends past 32 MB.
+        let order = vec![
+            Candidate { name: "10", bytes: Some(mb(10)), heap: 0x1000, outcome: Move::Moved },
+            Candidate { name: "30", bytes: Some(mb(30)), heap: 0x1000, outcome: Move::Moved },
+            Candidate { name: "2", bytes: Some(mb(2)), heap: 0x1000, outcome: Move::Moved },
+        ];
+        assert_eq!(pass(order, u64::MAX).0, ["10", "30"]);
+        // The room of the fuller heaps still bounds a guarded pass.
+        let (tried, _, _) = pass_with(many(10, mb(1)), PassBudget::guarded(mb(3)));
+        assert_eq!(tried.len(), 3);
+    }
+
+    /// The 5 s line names the window's passes, what moved, the heaps given
+    /// back, the free space before and after and the time per 5 s.
+    #[test]
+    fn the_window_line_says_what_moved_and_what_it_cost() {
+        let mb = |n: u64| n << 20;
+        let delta = [40, 412, mb(118), 96, 3, 0, 210];
+        let text = window_text(
+            Compact::Near,
+            true,
+            std::time::Duration::from_secs(10),
+            &delta,
+            Some([21, mb(1344), mb(476)]),
+            Some([17, mb(1088), mb(476)]),
+            std::time::Duration::from_millis(8),
+        );
+        assert!(text.contains("(Near, guarded) over 10.0 s"), "{text}");
+        let moved = "40 passes, 412 textures moved (118 MB), 96 kept textures dropped, 3 moves refused";
+        assert!(text.contains(moved), "{text}");
+        assert!(text.contains("210 passes held by the guard"), "{text}");
+        assert!(text.contains("the pools' heaps 21 to 17 (4 given back), 868 MB free in them to 612 MB"), "{text}");
+        assert!(text.contains("4.00 ms spent per 5 s"), "{text}");
+        let five = std::time::Duration::from_secs(5);
+        let none = window_text(Compact::Near, false, five, &delta, None, None, Default::default());
+        assert!(none.contains("(Near) over 5.0 s") && none.contains("0 given back"), "{none}");
     }
 }
 
