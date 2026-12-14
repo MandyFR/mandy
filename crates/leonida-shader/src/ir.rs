@@ -1151,14 +1151,30 @@ pub(crate) fn stall_guard_off() -> bool {
     STALL_GUARD_OFF.get()
 }
 
+/// `f` with the thread-local setting `key` at `value`, and the setting as it was again when `f`
+/// returns or unwinds: a caller that catches a translation's panic (the book test; the game
+/// catches none) goes on with the next program on the thread, which must not be lowered under it.
+pub(crate) fn scoped<T: Copy + 'static, R>(key: &'static std::thread::LocalKey<std::cell::Cell<T>>, value: T, f: impl FnOnce() -> R) -> R {
+    /// Puts the setting back.
+    struct Restore<T: Copy + 'static>(&'static std::thread::LocalKey<std::cell::Cell<T>>, T);
+    impl<T: Copy + 'static> Drop for Restore<T> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let _restore = Restore(key, key.replace(value));
+    f()
+}
+
 /// Runs `f` with [`stall_guard_off`]; says whether the program was still left at 64 lanes
 /// ([`note_still_wide`]).
 pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (R, bool) {
-    let before = STALL_GUARD_OFF.replace(true);
-    let wide = STILL_WIDE.replace(false);
-    let r = f();
-    STALL_GUARD_OFF.set(before);
-    (r, STILL_WIDE.replace(wide))
+    scoped(&STALL_GUARD_OFF, true, || {
+        scoped(&STILL_WIDE, false, || {
+            let r = f();
+            (r, STILL_WIDE.get())
+        })
+    })
 }
 
 /// The program translated under [`without_stall_guard`] is left at 64 lanes all the same.
@@ -1168,10 +1184,7 @@ pub(crate) fn note_still_wide() {
 
 /// Runs `f` with [`gone_on`] for the program being translated on this thread.
 pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = GONE.replace(on);
-    let r = f();
-    GONE.set(before);
-    r
+    scoped(&GONE, on, f)
 }
 
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
@@ -2643,3 +2656,41 @@ fn add_regs(op: &Operand, lanes: u8, allow_parked: bool, out: &mut Vec<Reg>) -> 
 
 #[cfg(test)]
 mod tests;
+
+/// [`with_gone`] and [`without_stall_guard`] on a translation that panics.
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    /// A translation that panics under them (a caller that catches it goes on with the next
+    /// program on the thread) leaves their settings as they were.
+    #[test]
+    fn each_setting_is_back_after_a_panic() {
+        assert!(std::panic::catch_unwind(|| with_gone(true, || panic!("a translation panics"))).is_err());
+        assert!(
+            std::panic::catch_unwind(|| without_stall_guard(|| -> () {
+                note_still_wide();
+                panic!("a translation panics")
+            }))
+            .is_err()
+        );
+        let now = [("gone", GONE.get()), ("stall guard off", STALL_GUARD_OFF.get()), ("still wide", STILL_WIDE.get())];
+        let left: Vec<&str> = now.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect();
+        assert!(left.is_empty(), "left set after a panic: {left:?}");
+    }
+
+    /// [`with_gone`] holds the value it is given inside (off inside on too), the one outside after;
+    /// [`without_stall_guard`] says whether the program was still left wide inside.
+    #[test]
+    fn each_setting_holds_the_value_given() {
+        with_gone(true, || {
+            assert!(GONE.get());
+            with_gone(false, || assert!(!GONE.get(), "off inside on"));
+            assert!(GONE.get(), "on again after");
+        });
+        assert!(!GONE.get());
+        assert_eq!(without_stall_guard(|| assert!(STALL_GUARD_OFF.get())), ((), false));
+        assert_eq!(without_stall_guard(note_still_wide), ((), true));
+        assert!(!STALL_GUARD_OFF.get() && !STILL_WIDE.get());
+    }
+}

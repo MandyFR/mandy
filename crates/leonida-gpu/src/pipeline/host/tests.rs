@@ -138,3 +138,147 @@ fn without_a_geometry_stage_a_refusal_is_not_retried() {
     let (made, ..) = run(false, &[Outcome::PassedOver]);
     assert!(matches!(made, Fallback::PassedOver), "{made:?}");
 }
+
+/// A translated program for [`each_stage_runs_the_form_its_pipeline_needs`]: whether its
+/// translation exports 16-bit pairs packed, and whether its code is a replacement's.
+fn translated(packed_outputs: bool, replaced: bool) -> super::Translated {
+    super::Translated {
+        host: leonida_shader::emit::HostShader {
+            stage: leonida_shader::HwStage::Vs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            packed_outputs,
+        },
+        used: Vec::new(),
+        stores: false,
+        stores_by_address: false,
+        stores_images: false,
+        threads: None,
+        replaced,
+    }
+}
+
+/// The translation each stage of a graphics pipeline runs, from its first stage's and its pixel
+/// stage's translations (the plain ones), whether it is a quad mask variant and whether it draws
+/// rectangle lists: the first stage unpacked where the pixel is a replacement (its signature
+/// declares the pairs unpacked) and the first stage packs; both unpacked (the pixel's quad mask
+/// variant too) for rectangle lists whose first stage packs (the geometry stage's fourth corner
+/// would copy a packed dword); else each as it is. A pipeline without a pixel program (the quad
+/// mask stage made for it reads only the position) and a replaced first stage run theirs as they
+/// are.
+#[test]
+fn each_stage_runs_the_form_its_pipeline_needs() {
+    use super::super::Form::{Plain, QuadMasked, QuadMaskedUnpacked, Unpacked};
+    use super::stage_forms;
+    let t = translated;
+    let (packs, plain, replaced, both) = (
+        t(true, false),
+        t(false, false),
+        t(false, true),
+        t(true, true),
+    );
+    // (first, pixel, quad, rectangles) -> (first's form, pixel's form)
+    let cases = [
+        (
+            (&packs, Some(&replaced), false, false),
+            (Unpacked, Some(Plain)),
+        ),
+        (
+            (&packs, Some(&replaced), true, false),
+            (Unpacked, Some(QuadMasked)),
+        ),
+        (
+            (&packs, Some(&replaced), false, true),
+            (Unpacked, Some(Plain)),
+        ),
+        ((&packs, Some(&plain), false, false), (Plain, Some(Plain))),
+        (
+            (&packs, Some(&plain), true, false),
+            (Plain, Some(QuadMasked)),
+        ),
+        (
+            (&packs, Some(&plain), false, true),
+            (Unpacked, Some(Unpacked)),
+        ),
+        (
+            (&packs, Some(&plain), true, true),
+            (Unpacked, Some(QuadMaskedUnpacked)),
+        ),
+        ((&packs, None, false, true), (Plain, None)),
+        ((&packs, None, true, false), (Plain, None)),
+        (
+            (&plain, Some(&replaced), false, false),
+            (Plain, Some(Plain)),
+        ),
+        (
+            (&plain, Some(&plain), true, true),
+            (Plain, Some(QuadMasked)),
+        ),
+        ((&both, Some(&replaced), false, false), (Plain, Some(Plain))),
+        ((&both, Some(&plain), false, true), (Plain, Some(Plain))),
+    ];
+    for ((first, pixel, quad, rects), want) in cases {
+        let what = (
+            first.host.packed_outputs,
+            first.replaced,
+            pixel.map(|p| p.replaced),
+            quad,
+            rects,
+        );
+        assert_eq!(stage_forms(first, pixel, quad, rects), want, "{what:?}");
+    }
+}
+
+/// A graphics state whose topology is `topology` (the console's: 19 rectangle lists).
+fn state_of(topology: i32) -> GraphicsState {
+    GraphicsState {
+        topology: windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE(topology),
+        ..Default::default()
+    }
+}
+
+/// A pipeline's stages take their forms from its graphics state: one of rectangle lists (19)
+/// whose first stage packs runs both stages unpacked (the quad mask variant's pixel too); one of
+/// triangles, or without a graphics state, as the quad flag alone says.
+#[test]
+fn a_pipeline_of_rectangle_lists_runs_both_stages_unpacked() {
+    use super::super::Form::{Plain, QuadMasked, QuadMaskedUnpacked, Unpacked};
+    use super::forms_for;
+    let (packs, plain) = (translated(true, false), translated(false, false));
+    let (rects, triangles) = (state_of(19), state_of(3));
+    assert_eq!(
+        forms_for(&packs, Some(&plain), Some(&rects), false),
+        (Unpacked, Some(Unpacked))
+    );
+    assert_eq!(
+        forms_for(&packs, Some(&plain), Some(&rects), true),
+        (Unpacked, Some(QuadMaskedUnpacked))
+    );
+    assert_eq!(
+        forms_for(&packs, Some(&plain), Some(&triangles), false),
+        (Plain, Some(Plain))
+    );
+    assert_eq!(
+        forms_for(&packs, Some(&plain), Some(&triangles), true),
+        (Plain, Some(QuadMasked))
+    );
+    assert_eq!(
+        forms_for(&packs, Some(&plain), None, true),
+        (Plain, Some(QuadMasked))
+    );
+    assert_eq!(
+        forms_for(&plain, Some(&plain), Some(&rects), true),
+        (Plain, Some(QuadMasked))
+    );
+}

@@ -110,6 +110,10 @@ pub mod sites;
 mod container;
 mod counted;
 pub mod lmul;
+pub mod hpairs;
+/// The 16-bit pairs kept packed, translated with each level.
+#[cfg(test)]
+mod hpairs_tests;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
@@ -300,6 +304,11 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// A vertex or mesh program's translation that exports 16-bit attribute pairs packed
+    /// ([`hpairs`]): a pixel program that declares them unpacked (one replaced by hand-written
+    /// code, `leonida-gpu` `shader_replace`) links only with the program's translation unpacked
+    /// ([`translate_unpacked`]), which says false.
+    pub packed_outputs: bool,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -394,6 +403,21 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
+/// [`translate`] with the console's 16-bit attribute pairs unpacked whatever
+/// `LEONIDA_HALF_PAIRS` says ([`hpairs`]): each 16-bit value a 32-bit component of its own, as
+/// with the switch off. For a vertex or mesh program whose pipeline's pixel program is replaced
+/// by hand-written code (`leonida-gpu` `shader_replace`), which declares the pairs so.
+pub fn translate_unpacked(container: &[u8]) -> Result<HostShader, ShaderError> {
+    hpairs::with_level(hpairs::Level::Off, || translate(container))
+}
+
+/// [`translate_quad_masked`] with the 16-bit pairs unpacked, as [`translate_unpacked`]: a pixel
+/// program's quad mask variant in a pipeline whose stages run unpacked (a rectangle list,
+/// `leonida-gpu` `pipeline/host.rs` `stage_forms`).
+pub fn translate_quad_masked_unpacked(container: &[u8]) -> Result<HostShader, ShaderError> {
+    hpairs::with_level(hpairs::Level::Off, || translate_quad_masked(container))
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels
@@ -435,6 +459,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
+        packed_outputs: false,
     })
 }
 
@@ -1138,6 +1163,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        packed_outputs: l.packed_outputs,
     };
     Ok((shader, wave_size))
 }

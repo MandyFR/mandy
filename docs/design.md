@@ -10,6 +10,7 @@ head and the hardware it ran on.
 | No `UMin(offset, limit)` where the code computes the offset so that it is at most the limit already | `LEONIDA_CONSTANTS_CBV` bit `2` (on) | `shader.rs` (`Shader::op`), `bitcode.rs` (`Module::u32_bound`) | `UMin(x, limit)` is `x` for every `x` at most `limit`: the same value on every host, root views included | `offsets_the_code_bounds`, `bounds_left_out_only_where_the_code_bounds_the_offset` |
 | The legacy product (`v_mul_legacy_f32`, `v_mac_legacy_f32`, `v_mad_legacy_f32`) as the plain product where the factors prove it exact | `LEONIDA_LEGACY_MUL` (on) | `crates/leonida-shader/src/emit/lmul.rs`, `lower.rs` (`Lower::legacy_mul`) | A positive normal constant times a factor never -0 nor a negative denormal, or two finite factors never below +0 and never denormal: the zero test cannot change the result | `legacy_mul_tests` in `lower.rs` (both forms on the CPU over ±0, denormals, infinities and NaNs) |
 | A table's constants read at fixed offsets in their first 32 KiB, of an entry all lanes share, through constant buffer views | `LEONIDA_CONSTANTS_CBV` bit `1` (on) | `lower.rs` (`Lower::table_constants`, `Lower::table_row`), `leonida-gpu` `descriptor/host.rs` (`HostHeap::window_whole`), `draw.rs` (`table_constants`), `barriers.rs` (`Read::widen_with`, `buffer_wait`), `list.rs` (`barrier`) | The row lies whole in a 64 KiB window the host makes only where all of it shows (constants are named in the heap view only there), or in the constant buffer view behind the constants' single slot, which has the raw view's bytes: the same bytes as the raw view. (An entry named as constants whose record is another view reads zeros there instead: see "Bit 1: an entry named as constants whose record is another view" below.) The constant cache is ordered after writes as the raw read is: every title entry kept as a global barrier (a buffer entry, and the global barrier of a depth texture with a colour twin) whose AccessAfter has SHADER_RESOURCE behind a sync D3D12 allows CONSTANT_BUFFER with (NON_PIXEL_SHADING included, by aggregation) also names CONSTANT_BUFFER, an entry outside the title's mappings or a pair no global barrier takes names every access, a title legacy barrier on a buffer gets a barrier of every access beside its UAV barrier, a copy on the card in a title list is followed by a barrier to every access (`Wait::CopyAfter`), and the fed heap's copies run in ExecuteCommandLists calls of the copy queue that the submission's queue waits for. (Entries with SyncBefore or SyncAfter NONE are dropped, for raw reads as for these.) | `constants_cbv_changes_only_rows_at_fixed_offsets_and_bounded_offsets`, `shader_resource_reads_behind_every_shading_sync_are_constant_buffer_reads_with_bit_1`, `a_legacy_buffer_barrier_orders_constant_buffer_reads_with_bit_1`; GPU test `constants_are_the_same_raw_and_through_constant_buffer_views`; device test `shading_syncs_with_constant_buffer_reads_close_and_run_on_the_device` (ignored); in the game, the picture identical with and without the bit on an RTX 4070, an RTX 3090, an RTX 5070 Ti and an RTX 5090 |
+| The console's 16-bit vertex and mesh outputs kept two per dword (one u32 component per console dword), the pixel interpolating each 16-bit value itself | `LEONIDA_HALF_PAIRS` (on on NVIDIA cards outside Wine and Proton, off elsewhere) | `crates/leonida-shader/src/emit/hpairs.rs`, `lower.rs` (`Lower::pair_half`, `packed_layout`), `leonida-gpu` `pipeline/host.rs` (`stage_forms`) | A flat dword is the producer's bits, stored and loaded as they are (bit-exact: even a signalling NaN, which the 32-bit path quiets). An interpolated value takes the same widening (`legacyF16ToF32`), the same weights (`SV_Barycentrics` of the read's own mode) and the same rounding to 16 bits as the host's interpolation, so it is within one f16 ulp of it, and the same value where the driver's barycentrics are the weights its interpolation takes. It rests on the driver: see below | `hpairs_tests.rs` (signatures, stores, loads, which parameters pack, the pixel cost, the translations off pinned); GPU tests through a vertex and a mesh program on an RTX 3090 and WARP (flat dwords bit-exact, interpolated values the same as off in three modes, quad differences, a replaced pixel linking with its producer unpacked, a rectangle list drawn as off); book test `tests/half_pairs_book.rs` (every program of the title's book, see below) |
 
 ## Bit 4: why a heap view needs no bound
 
@@ -76,6 +77,142 @@ on four cards: bit `1` alone +4.2 % fps on an RTX 4070 Laptop at 4K, +4.4 % on a
 on the RTX 3090 against the previous default. `LEONIDA_CONSTANTS_CBV=6` translates as the earlier default did (no constant buffer views, and the host
 makes none), `LEONIDA_CONSTANTS_CBV=0` as before all three rules. `LEONIDA_CONSTANTS_CBV_ONLY=<file>` limits the
 switch to the listed programs, for measurements only.
+
+## 16-bit pairs kept packed (`LEONIDA_HALF_PAIRS`)
+
+The console exports a vertex or mesh program's 16-bit attributes two per dword of a parameter. The translation
+declared each 16-bit value a 32-bit component of its own: the export widened each half, the pixel narrowed it back.
+With the switch on such a parameter travels as the console packs it, one u32 component per dword: a mesh group's 16-bit
+outputs take half the output storage, which is taken per component. It is on by default where the card is NVIDIA's and
+the game does not run under Wine or Proton, where it was measured (both cards ran Windows), and off by default on AMD
+and Intel cards and under Wine or Proton (vkd3d-proton gives the barycentrics and the vertices' values through its own
+path) until it is measured there; `1` turns it on and `0` off on any host (or the words listed in
+`docs/environment-variables.md`). The start line says the level and why (the
+value, or the card's vendor and Wine). The default is one constant, `hpairs::NVIDIA_DEFAULT_ON`; holding it off again
+also changes its test (`on_by_default_on_an_nvidia_host_outside_wine`) and these docs.
+
+**Rare translator events (seen at both levels).** Whole-book runs (`tests/half_pairs_book.rs`, below) and one repro
+process have met two kinds of rare event that do not come back when the same programs are translated again:
+- access violations and panics, so far all at on: an access violation and a panic ("forward reference outside a
+  phi", in the bitcode writer) with the DXIL validator loaded in the process; without it a panic (an index out of
+  range in `structure.rs` `meet_in`, which safe code cannot reach unless memory changed under it) and the access
+  violation of the first control below; and one more access violation, at on without the validator, in a repro
+  process that translated one program alone and then among its neighbours;
+- a translation that never ended, once, in main's translator, which has no half-pairs code (second control below).
+
+Two controls, 25 runs each, without the validator, the host taken as NVIDIA's, 4 threads, run side by side:
+
+| Control | Pass position | Level | Passes | Events |
+|---|---|---|---|---|
+| This branch, passes as set (off then), on, off, unpacked | 1 | off | 25 | 0 |
+| | 2 | on | 25 | 1: an access violation in a hash map lookup in `emit::bitcode` |
+| | 3 | off | 24 | 0 |
+| | 4 | off (producers unpacked) | 24 | 0 |
+| Main's translator (2.0.4, before this switch), three passes | 1 | off | 25 | 0 |
+| | 2 | off | 25 | 1: a translation that never ended, looping in `bitcode::opt::map_operands` under `Module::merge` (`Module::optimise`) |
+| | 3 | off | 24 | 0 |
+
+Over every whole-book pass of this branch, up to the four book runs that verified this change last (producers-unpacked
+passes left out), the access violations and panics came 4 in 83 passes at on and 0 in 95 off (one-sided Fisher p about
+0.045); after each process's first pass, 4 in 59 at on and 0 in 56 off (p about 0.07); without the validator, 2 in 65
+at on and 0 in 77 off (p about 0.2). The hang is an event of the other kind: 1 in 169 off passes with main's 74
+counted. Two things confound the level: the validator (two of the four came with it loaded) and the pass position, or
+how long the process had translated (none came in a first pass of this branch's or main's book processes, 0 of 88). An
+access violation (exit code only, no fault report; where it happened is not recorded) was also seen once in a book
+run of another local tree without half-pairs code (other unpublished translator changes, the validator loaded, in a
+first pass, after about 1.5 minutes). The two programs at the first control's access violation and at the
+`meet_in` panic translate to the same code on and off. The program of the `meet_in` panic, translated at on 200 times
+alone and 200 rounds among its 64 neighbours each side on 4 threads (25,800 translations more), gave the same code
+every time, the book's. Whether packing changes the rate is not known: one event against one in the matched second
+passes cannot show it. The default is on for NVIDIA cards as a judgment from the measured gain, not as a proof that
+packing plays no part; `LEONIDA_HALF_PAIRS=0` is the way back. The events are reported in the pull request that adds
+this (every program is translated at the first start after an update); the repro tests are below.
+
+How the controls were run. The first is the book test with `LEONIDA_HALF_PAIRS=0`, `LEONIDA_TEST_NVIDIA=1` and
+`LEONIDA_TEST_ON_FIRST=1` (its as-set pass is then off). The second ran a copy of the pass loop and fault report of
+`each_pass_over_the_book_translates_alike` built against main at 109ab0267 (main has no `hpairs`), with
+`LEONIDA_TEST_BOOK`, `LEONIDA_TEST_OUT`, `LEONIDA_TEST_JOBS=4`, `LEONIDA_TEST_NVIDIA=1` and three passes; this
+branch's analogue is that test with `LEONIDA_HALF_PAIRS=0`: the same output, not the same code. The repro is
+`one_program_translates_alike_alone_and_among_its_neighbours`. Both locations in the table were found by hand: the
+access violation from the test's report (module and offset) and the build's symbols, the hang from stack samples
+of the stuck thread. The pass loop has no watchdog: a translation that never ends is not reported, the run only does
+not end.
+
+**Measured** on earlier builds of this change, when it was off by default, and not re-measured on this head (main's
+own changes since then alter most translations in both arms): counted A B B A, the switch unset (A) and `=1` (B), each
+arm its own warm cache, 0 errors and 0 pipeline failures, the same refusals in both arms. A 1080p render to a 3840x2160
+output (DLSS Performance, preset K), ray tracing on, no frame generation; on the RTX 3090 the card timer
+(`LEONIDA_CARD_TIMES=1`) was on in both arms. The builds: on the RTX 3090 (NVIDIA driver 621.40) an executable built
+from a local merge of an unpublished earlier version of this branch into a local tree (no public commit); that
+version's `hpairs.rs` and `lower.rs` differ from 2cf2e8d36's (whether their translations differ was not checked). On
+the RTX 5070 Ti main at fd2cdae4e with 2cf2e8d36 merged; its driver version is not known to us. Each figure is the mean
+of the arm's two runs: fps; the frame time is each run's median frame time, present to present (so not 1000 / fps);
+the graphics queue's time a frame (on the RTX 3090 as a range); the heaviest mesh and pixel family's card time a
+frame.
+
+| Card | fps, off to on | Median frame time | Graphics queue | Heaviest mesh and pixel family, a frame |
+|---|---|---|---|---|
+| RTX 3090 | 25.2 to 26.6 (+5.6 %) | -2.25 ms | -1.9 to -2.45 ms | 0.97 to 0.67 ms |
+| RTX 5070 Ti | 35.58 to 36.85 (+3.6 %) | -1.05 ms | -1.13 ms | 1.65 and 1.88 to 0.89 and 0.89 ms (each run) |
+
+**What the values rest on.** A dword read flat is the producer's bits, stored and loaded as they are. An interpolated
+16-bit value is computed by the pixel from the three vertices' dwords (`attributeAtVertex`) and the driver's
+barycentrics (`SV_Barycentrics` of the read's own mode), where off the driver interpolated it. Widening and rounding are
+the ones off, so the value is within one f16 ulp of the host's own interpolation (the tests' bound, and two ulps for its
+quad differences, from which a sample's level of detail comes). On an RTX 3090, and on WARP with the triangle face on,
+every value tested is the one off. WARP's barycentrics are wrong at a slant (vertices of different w): there the values
+are wrong with the switch on and right off. AMD and Intel cards are not tested (wave64 or otherwise), nor is Wine or Proton
+on any card, which is why the measured default leaves the switch off there.
+
+**Limits.**
+- Lines and points: a value interpolated on a line or a point reads `attributeAtVertex(2)` (and 1 on a point), which
+  D3D12 does not define there. Mesh programs draw triangles only; a vertex program's pipeline that draws lines or
+  points and interpolates a packed value is not covered. The book has none: 0 line and 0 point pipelines (D3D12 topology
+  types 2 and 1, strips included; the book test counts them).
+- Wine and Proton are told apart from Windows by ntdll's `wine_get_version`: a Wine setup that hides it reads as
+  Windows and takes the NVIDIA default.
+- MSAA: DXIL takes one perspective and one noperspective barycentrics element, so a second mode of the same kind
+  (centroid, sample) reads the first one's element. That is the same at one sample a pixel, not under MSAA, where a
+  sample read folded into a center element no longer makes the program run per sample. This holds with the switch
+  off too.
+- A vertex difference (P10, P20) or a flat read of a packed dword's high half fails the program's translation.
+- A producer that declares an element in a packed parameter's rows that its pixel does not declare packs nothing
+  where the pixel packs: their pipeline does not link.
+- A pixel program replaced by hand-written code (`shader_replace`) declares the pairs unpacked. Its pipeline's first
+  stage then runs its program's translation unpacked (`translate_unpacked`, a cache entry of its own) where that
+  translation packs, so the two link and draw as off. A replaced vertex or mesh program beside a translated pixel that
+  packs is not handled (no such replacement exists).
+- Rectangle lists: the geometry stage that makes a rectangle's fourth corner (`rect_list_gs`) continues float outputs
+  and copies the first vertex's integer ones, so a packed dword would carry the first vertex's two values into the
+  rectangle's second triangle. A rectangle-list pipeline whose first stage packs therefore runs both stages unpacked
+  (the pixel's quad mask variant too: `translate_quad_masked_unpacked`), which is off's picture
+  (`pipeline/host.rs` `stage_forms`). None of the book's 411 rectangle-list pipelines of a vertex and a pixel program
+  has a vertex program that packs.
+- Cost: about 9 DXIL instructions per interpolated value read; producers lose 24 to 32 each on average.
+
+**The title's book** (`tests/half_pairs_book.rs`, every vertex, mesh and pixel program of the pipelines a run kept):
+16,377 programs, none fails to translate either way, and all 85,149 pipelines of a producer and a pixel
+link either way. 6,997 programs translate otherwise packed (189 vertex, 3,166 mesh and 3,642 pixel programs),
+held by 11,124 of the book's 94,123 pipelines. Off, the translations are byte-identical to main's at
+109ab0267, all 16,377: with the host taken as NVIDIA's, with `0` and forced off; with the host taken as not NVIDIA's,
+unset (its default there) and forced off. With `1` they are those on, and so they are unset with the host taken as
+NVIDIA's. Each of the 3,355 vertex and mesh programs
+that pack translates unpacked (`translate_unpacked`) to its translation off. Of its 414 rectangle-list pipelines, 411
+have a vertex and a pixel program, and in none of them does the vertex program pack.
+
+**The first start after the update** translates every program again, as after any change of the translator.
+Pipelines are named by their code. On an NVIDIA card outside Wine and Proton (or with `1`), those holding a program
+that translates otherwise packed (11,124 of the book's 94,123 entries; quad mask variants made from them are not
+counted) are made again, and the others keep their names and the driver's blobs. On other cards and under Wine or
+Proton the code is the translator's before the switch, so none is made again. These follow from the book's byte
+identity and the pipelines' names; no first start was run on a device to count them.
+
+**To bisect** a visual difference on an NVIDIA card, run with `LEONIDA_HALF_PAIRS=0`: every program of the book
+translates as before the switch (a program that reads two barycentrics modes of one kind is the exception: see
+"Limits", MSAA). Its translations are kept apart from the default's, so the first start with it translates every
+program again and makes the pipelines whose code changed again. A difference that goes away with `0` comes from the
+packing: report it with the pixel program's hash and its producer's. (On another card, and under Wine or Proton, the
+switch is off unless `1`.)
 
 ## Translator contract: host-specific forms
 
