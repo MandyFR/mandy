@@ -827,6 +827,15 @@ fn with_own_or_without<T>(own: &Own, any_own: bool, mut attempt: impl FnMut(&[i3
     }
 }
 
+/// Whether the card has room for heaps of `bytes` with the default list of
+/// `LEONIDA_ALIAS_OWN` ([`lay_out_with`]): under the target, less the free
+/// space the streamed textures' heaps are held at. No figures: no room
+/// said, so the layout is made again without the list. Adapted from
+/// skuza-oss/vodka 0585b40 (GPL-3.0-or-later, `AliasPolicy::fits`).
+fn room_for(figures: Option<&crate::cardmem::Figures>, bytes: u64) -> bool {
+    figures.is_some_and(|f| bytes <= f.target().saturating_sub(f.used).saturating_sub(f.reserve()))
+}
+
 /// The bits of a texture's flags these rules look at.
 fn written_as(desc: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_FLAGS {
     desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
@@ -944,11 +953,21 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
     let own = Own::current();
     let any_own = members.range(range.0..range.1).any(|(_, m)| own.formats.contains(&m.desc.Format.0));
-    with_own_or_without(own, any_own, |formats| lay_out_with(members, range, placement, formats))
+    with_own_or_without(own, any_own, |formats| {
+        lay_out_with(members, range, placement, formats, own.automatic && !formats.is_empty())
+    })
 }
 
-/// [`lay_out`] with the members of the formats `own` kept on their own.
-fn lay_out_with(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64, own: &[i32]) -> Result<Layout, Why> {
+/// [`lay_out`] with the members of the formats `own` kept on their own;
+/// with `room_asked` (the default list), refused ([`Why::NoHeap`]) where
+/// the card has no room for its heaps ([`room_for`]).
+fn lay_out_with(
+    members: &BTreeMap<usize, Member>,
+    range: (usize, usize),
+    placement: u64,
+    own: &[i32],
+    room_asked: bool,
+) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
     // (The pages come in address order.)
@@ -1158,6 +1177,20 @@ fn lay_out_with(members: &BTreeMap<usize, Member>, range: (usize, usize), placem
         if let Some(without) = &without_format {
             let bytes = |tops: &[(u64, u64)]| tops.iter().map(|&(top, alignment)| heap_bytes(top, alignment) as i64).sum::<i64>();
             format_cost = Some(bytes(&tops) - bytes(&pack_placed(&blocks, without, heaps_n).1));
+        }
+    }
+    // With the default list and a member of its formats: only where the
+    // card has room for the heaps, else made again without it.
+    if room_asked && ones.iter().any(|o| own.contains(&o.desc.Format.0)) {
+        let bytes: u64 = tops.iter().map(|&(top, alignment)| heap_bytes(top, alignment)).sum();
+        let figures = crate::cardmem::figures();
+        if !room_for(figures.as_ref(), bytes) {
+            tracing::info!(
+                bytes,
+                ?figures,
+                "alias pool: no room on the card for the layout with the R11G11B10 targets on their own (LEONIDA_ALIAS_OWN)"
+            );
+            return Err(Why::NoHeap);
         }
     }
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
@@ -2351,7 +2384,7 @@ mod format_tests {
     use super::{
         Block, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, FormatApart, Formed, Own,
-        Span, Why, in_part, kept_apart_by_format, pack_placed, with_own_or_without,
+        Span, Why, in_part, kept_apart_by_format, pack_placed, room_for, with_own_or_without,
     };
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE;
     use windows::Win32::Graphics::Dxgi::Common::{
@@ -2534,6 +2567,11 @@ mod format_tests {
         });
         assert!(matches!(busy, Err(Why::Busy)));
         assert_eq!(calls, 1);
+        // No room on the card for the heaps: as no heap (`lay_out_with`).
+        let f = crate::cardmem::Figures { budget: 8 << 30, unplanned: 8 << 30, system: 8 << 30, margin: 0, used: 6 << 30 };
+        assert!(room_for(Some(&f), 256 << 20));
+        assert!(!room_for(Some(&f), 2 << 30));
+        assert!(!room_for(None, 1));
         // A layout made at once: once.
         let mut tried = Vec::new();
         assert!(matches!(with_own_or_without(&Own::parse(Some("")), true, attempt(&mut tried)), Ok(7)));
