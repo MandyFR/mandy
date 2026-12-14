@@ -71,12 +71,6 @@ export const LAUNCH_FIELDS: readonly LaunchField[] = [
     control: 'toggle',
   },
   { key: 'skipIntro', label: 'settings.paths.skipIntro.label', control: 'toggle' },
-  {
-    key: 'lazyPipelines',
-    label: 'settings.advanced.lazy.label',
-    hint: 'settings.advanced.lazy.hint',
-    control: 'toggle',
-  },
   { key: 'subrenderWorkers', label: 'settings.advanced.workers.label', control: 'select', choices: workers },
   {
     key: 'dlssPreset',

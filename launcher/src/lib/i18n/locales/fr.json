@@ -973,8 +973,6 @@
   "setting.world_height_shadow_quality.hint": "",
   "setting.world_height_shadow_quality.label": "Qualité des ombres du terrain",
   "settings.advanced.dsCache.label": "Taille max. du cache DirectStorage",
-  "settings.advanced.lazy.hint": "Compile les pipelines pendant le jeu plutôt qu’avant",
-  "settings.advanced.lazy.label": "Compilation des pipelines à la demande",
   "settings.advanced.mfgDll.label": "DLL MFG Unlocker personnalisée",
   "settings.advanced.mipBias.label": "Biais des mips de texture",
   "settings.advanced.raw.hint": "NOM=valeur, séparés par des points-virgules. Les noms commencent par LEONIDA_.",

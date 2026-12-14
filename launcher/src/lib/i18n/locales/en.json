@@ -973,8 +973,6 @@
   "setting.world_height_shadow_quality.hint": "",
   "setting.world_height_shadow_quality.label": "Terrain shadow quality",
   "settings.advanced.dsCache.label": "DirectStorage cache cap",
-  "settings.advanced.lazy.hint": "Compiles pipelines during play instead of before",
-  "settings.advanced.lazy.label": "Lazy pipeline compilation",
   "settings.advanced.mfgDll.label": "Custom MFG Unlocker DLL",
   "settings.advanced.mipBias.label": "Texture mip bias",
   "settings.advanced.raw.hint": "NAME=value, separated by semicolons. Names start with LEONIDA_.",

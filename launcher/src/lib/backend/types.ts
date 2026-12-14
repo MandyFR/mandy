@@ -26,7 +26,6 @@ export interface LaunchOptions {
   rt: string
   mipBias: number | null
   subrenderWorkers: number
-  lazyPipelines: boolean
   ultrawide: boolean
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean

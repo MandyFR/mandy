@@ -17,7 +17,6 @@ const launch: LaunchOptions = {
   rt: 'hardware',
   mipBias: null,
   subrenderWorkers: 8,
-  lazyPipelines: false,
   ultrawide: false,
   dstorageCacheGb: null,
   useMfgUnlocker: false,
