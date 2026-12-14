@@ -660,8 +660,10 @@ fn wanted(text: Option<&str>, most: usize) -> Option<usize> {
 /// The recording threads for `logical` processors of the title's: half of
 /// them, at least one more than the title's [`BUILT`] (6 at 12 or fewer,
 /// 7 at 14, 8 from 16), at most `most`; `None` where the build adds none.
-/// Eight recording threads beside the title's job threads oversubscribe a
-/// six-core processor.
+/// The source found eight recording threads beside its own list translators
+/// oversubscribe a six-core processor; this tree has no such translators, so
+/// here that is a hypothesis to A/B. Unlike the source, the cap also lowers an
+/// explicit `LEONIDA_SUBRENDER_WORKERS`, since the launcher always sets it.
 ///
 /// Adapted from skuza-oss/vodka v0.7.3, GPL-3.0-or-later.
 fn by_cores(most: usize, logical: usize) -> Option<usize> {

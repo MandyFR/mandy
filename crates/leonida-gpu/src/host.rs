@@ -8397,8 +8397,7 @@ impl Host {
             // Those whose submission has finished give their allocators back
             // (dropped outside SMALL_LISTS, as in `copy_list`: the last lease
             // of an allocator resets it, a driver call other submitting
-            // threads would wait behind).
-            // Adapted from skuza-oss/vodka v0.7.3, GPL-3.0-or-later.
+            // threads would wait behind). The same pattern as `copy_list`, ours.
             for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
                 if let Some(l) = lease.take() {
                     dropped_leases.push(l);
