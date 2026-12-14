@@ -243,6 +243,12 @@ pub fn presents() -> bool {
 
 static PRESENTS: AtomicBool = AtomicBool::new(false);
 
+/// Intel's swap chain presents and the menu's frame generation is on (off pauses it, [`tag`]): XeFG's own targets
+/// are on the card (`crate::cardmem`'s room for frame generation).
+pub(crate) fn generating() -> bool {
+    presents() && multiplier_asked(GENERATOR, crate::dlssfg::asked_count()) > 0
+}
+
 /// The frames shown to each of the title's while XeFG generates now (0: not generating).
 static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
 /// The multiplier XeFG runs at when that is less than asked (Intel's 2x off Intel cards); 0 when not.

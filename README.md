@@ -363,7 +363,10 @@ players who tested it and sent us their reports, and to the projects listed belo
   2.0.3, `crates/leonida-gpu/src/pager.rs`): the 32 MB step a frame while loads are refused and the card has room,
   the 300 calm frames before a step down, the floor at the pool's use, the textures' heaps' room and the check again
   under the title's lock. Written here: the bounds (the automatic third up to the title's own budget), the step down
-  while the card is past its target, the switch and the log line.
+  while the card is past its target, the switch and the log line. Its `0585b40` is also the source of the room kept
+  for frame generation on cards under a 10 GiB budget (`LEONIDA_FG_CARD_ROOM_MB`, 512 MB by default,
+  `crates/leonida-gpu/src/cardmem.rs`): while it runs, copies are placed in the card's memory up to four fifths of the
+  budget less that room. Written here: which generators count (and DLSS NR), the switch and the log lines.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
