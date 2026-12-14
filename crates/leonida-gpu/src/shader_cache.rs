@@ -119,7 +119,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| leonida_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation_of(container, "shader.dxil", translate)
+    translation_of(container, "shader.dxil", None, translate)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -127,27 +127,50 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| leonida_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation_of(container, "shader-quad-mask.dxil", translate)
+    translation_of(container, "shader-quad-mask.dxil", None, translate)
+}
+
+/// The variant of a vertex or mesh program's translation keeping only `kept` of its outputs
+/// (`leonida_shader::emit::translate_kept`, `LEONIDA_MESH_TRIM`), from the cache when there is
+/// one: an entry of its own per set kept ([`kept_rules`]), beside the program's translation.
+pub(crate) fn host_shader_kept(container: &[u8], kept: &leonida_shader::emit::meshtrim::Kept) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| leonida_shader::emit::translate_kept(c, kept).map_err(|e| e.to_string());
+    translation_of(container, "shader-kept.dxil", Some(&kept.bytes()), translate)
+}
+
+/// The rules digest of a variant's key: the program's own (`rules`) with the variant's bytes
+/// (`also`, the set of outputs a kept-outputs variant keeps), so that each set has its entry.
+fn kept_rules(rules: &[u8; 32], also: &[u8]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(rules);
+    hash.update(also);
+    *hash.finalize().as_bytes()
 }
 
 // Leonida (this base): named `translation` on beta; renamed, Mandy's [`translation`] takes the name.
+/// `also`: a variant's bytes the key takes with the rules ([`kept_rules`]).
 fn translation_of(
     container: &[u8],
     id: &'static str,
+    also: Option<&[u8]>,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     match CACHE.get() {
-        Some(cache) => cached(
-            cache,
-            id,
-            build(),
-            leonida_shader::emit::host_uses_wave32(),
-            leonida_shader::emit::differs_by_diagnostics(container),
+        Some(cache) => {
             // (and the setting of the plain legacy products, `LEONIDA_LEGACY_MUL`)
-            &leonida_shader::emit::lmul::keyed(leonida_shader::emit::rules_for(container)),
-            container,
-            translate,
-        ),
+            let rules = leonida_shader::emit::lmul::keyed(leonida_shader::emit::rules_for(container));
+            let rules = also.map_or(rules, |also| kept_rules(&rules, also));
+            cached(
+                cache,
+                id,
+                build(),
+                leonida_shader::emit::host_uses_wave32(),
+                leonida_shader::emit::differs_by_diagnostics(container),
+                &rules,
+                container,
+                translate,
+            )
+        }
         None => translate(container),
     }
 }

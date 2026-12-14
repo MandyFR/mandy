@@ -64,7 +64,13 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// A vertex or mesh program's variants keeping some of its outputs, by the outputs kept
+    /// ([`Shader::kept_translated`]).
+    kept: Mutex<Vec<(leonida_shader::emit::meshtrim::Kept, Arc<KeptTranslation>)>>,
 }
+
+/// A variant's translation, made on first use ([`Shader::kept_translated`]).
+pub(crate) type KeptTranslation = OnceLock<Option<Translated>>;
 
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -112,6 +118,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                kept: Mutex::new(Vec::new()),
             })
         })
         .clone()
@@ -317,6 +324,54 @@ impl Shader {
     }
 }
 
+impl Shader {
+    /// A vertex or mesh program's variant keeping only `kept` of its arbitrary outputs
+    /// (`leonida_shader::emit::translate_kept`, `LEONIDA_MESH_TRIM`), made on first use, once per
+    /// set: the translation a pipeline whose pixel program declares those inputs alone runs. None
+    /// for other stages, for a program that does not translate, for one whose code is a
+    /// replacement's (it keeps every output), and for a variant that does not translate: its
+    /// pipelines run the program's translation. Each is said once.
+    pub(crate) fn kept_translated(&self, kept: &leonida_shader::emit::meshtrim::Kept) -> Option<Arc<KeptTranslation>> {
+        if !matches!(self.stage, "vertex" | "mesh") || self.translated()?.replaced {
+            return None;
+        }
+        let cell = {
+            let mut variants = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            match variants.iter().find(|v| &v.0 == kept) {
+                Some(v) => v.1.clone(),
+                None => {
+                    let cell = Arc::new(OnceLock::new());
+                    variants.push((kept.clone(), cell.clone()));
+                    cell
+                }
+            }
+        };
+        timed(&cell, || {
+            let zone = leonida_tracy::zone!("shader translation (kept outputs)", "{}", self.hash);
+            let done = translate_kept(&self.container, kept);
+            drop(zone);
+            match done {
+                Ok(t) => {
+                    tracing::trace!(hash = %self.hash, kept = ?kept.elements(), "kept outputs variant: translated");
+                    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        hash = %self.hash,
+                        kept = ?kept.elements(),
+                        error = %e,
+                        "kept outputs variant: does not translate, its pipelines run the whole program"
+                    );
+                    None
+                }
+            }
+        })?;
+        Some(cell)
+    }
+}
+
 /// The time taken to have a shader's translation (or its quad mask
 /// variant's), in ns since the start: by the thread that made it (with the
 /// cache's read and the console program's parse; a variant's includes its
@@ -390,6 +445,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        kept: Mutex::new(Vec::new()),
     }))
 }
 
@@ -423,6 +479,19 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         crate::shader_cache::host_shader(container)?
     };
     Ok(native_half(host, programs))
+}
+
+/// The variant of `container` keeping only `kept` of its outputs
+/// (`leonida_shader::emit::translate_kept`).
+fn translate_kept(container: &[u8], kept: &leonida_shader::emit::meshtrim::Kept) -> Result<Translated, String> {
+    use leonida_shader::{Container, FourCC};
+    crate::descriptor::host::probe_view_limit();
+    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    let programs = match c.part(FourCC::DXIL) {
+        Some(part) => leonida_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    Ok(native_half(crate::shader_cache::host_shader_kept(container, kept)?, programs))
 }
 
 /// [`Translated`] of `host` and the console programs of its container.

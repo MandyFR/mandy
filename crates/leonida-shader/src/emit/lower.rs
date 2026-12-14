@@ -337,6 +337,14 @@ struct Fixed<'a> {
     /// row each one's element there and dwords.
     paired: Option<Vec<SigElement>>,
     pairs: HashMap<u8, (usize, u8)>,
+    /// A vertex or mesh program translated keeping some of its outputs ([`super::meshtrim`]):
+    /// its host outputs before any was left out, which decide a mesh program's maxima as they do
+    /// without the variant.
+    untrimmed: Option<Vec<SigElement>>,
+    /// A pixel program that leaves out inputs it never reads ([`super::meshtrim`]): the rows the
+    /// lowering adds inputs at are taken after the console signature's rows too, where they are
+    /// with every input declared.
+    narrowed: bool,
     writes_uavs: bool,
 }
 
@@ -392,12 +400,32 @@ impl<'a> Fixed<'a> {
         let pixel = x.native.stage == HwStage::Ps;
         let side = if pixel { &x.inputs } else { &x.outputs };
         let level = super::hpairs::current();
-        let packed = super::hpairs::packed(&x.native.io, side, level);
-        let unread = if pixel && level != super::hpairs::Level::Off {
+        let mut packed = super::hpairs::packed(&x.native.io, side, level);
+        let mut unread = if pixel && level != super::hpairs::Level::Off {
             super::hpairs::unread(&x.native.io, side)
         } else {
             Vec::new()
         };
+        // `LEONIDA_MESH_TRIM` ([`super::meshtrim`]): a pixel's inputs no read reaches, a producer
+        // variant's outputs not kept, left out like the unread 16-bit inputs above (a packed
+        // parameter whole).
+        let gone = super::meshtrim::left_out(x, side, &packed);
+        let trimmed = gone.iter().any(|i| !unread.contains(i));
+        let untrimmed = (trimmed && !pixel).then(|| {
+            if packed.is_empty() && unread.is_empty() {
+                side.clone()
+            } else {
+                super::hpairs::host_signature(side, &packed, &unread).0
+            }
+        });
+        if trimmed {
+            packed.retain(|p| !p.elements.iter().all(|i| gone.contains(i)));
+            for &i in &gone {
+                if !unread.contains(&i) && !packed.iter().any(|p| p.elements.contains(&i)) {
+                    unread.push(i);
+                }
+            }
+        }
         let (paired, pairs) = if packed.is_empty() && unread.is_empty() {
             (None, HashMap::new())
         } else {
@@ -456,6 +484,8 @@ impl<'a> Fixed<'a> {
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             paired,
             pairs,
+            untrimmed,
+            narrowed: trimmed && pixel,
             writes_uavs: p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
                 matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                     && (i.name().contains("store") || i.name().contains("atomic"))
@@ -703,6 +733,10 @@ struct Lower<'a> {
     half_outputs: &'a HashMap<u8, (bool, Option<u8>)>,
     /// The parameters of 16-bit pairs that travel packed ([`Fixed::pairs`]).
     pairs: &'a HashMap<u8, (usize, u8)>,
+    /// [`Fixed::untrimmed`].
+    untrimmed: Option<&'a [SigElement]>,
+    /// [`Fixed::narrowed`].
+    narrowed: bool,
     /// How lane masks become data.
     mask_data: MaskData,
     /// The instruction being lowered may read lane masks as data.
@@ -2806,7 +2840,7 @@ pub(super) fn packed_layout(elements: &[SigElement], packs: &[(u8, Option<u8>)])
 /// whose first 16-bit row is `a` comes from: a register and column of
 /// `elements`, none for padding ([`packed_layout`]; `packs` lists every
 /// parameter packing two 16-bit rows per dword).
-fn packed_half(
+pub(super) fn packed_half(
     elements: &[SigElement],
     packs: &[(u8, Option<u8>)],
     a: u8,
@@ -2957,8 +2991,9 @@ impl<'a> Lower<'a> {
         }
         let quad_mask = s.pixel && QUAD_MASK.get();
         if quad_mask && !s.inputs.iter().any(|e| e.kind == 3) {
-            // (in a row of its own after the program's)
-            let row = s.inputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+            // (in a row of its own after the program's; a narrowed pixel's after the console's)
+            let console = fixed.narrowed.then_some(&x.inputs).into_iter().flatten();
+            let row = s.inputs.iter().chain(console).filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
             s.inputs.push(SigElement {
                 name: "SV_Position".into(),
                 index: 0,
@@ -3301,6 +3336,8 @@ impl<'a> Lower<'a> {
             no_barrier,
             half_outputs: &fixed.half_outputs,
             pairs: &fixed.pairs,
+            untrimmed: fixed.untrimmed.as_deref(),
+            narrowed: fixed.narrowed,
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
                 HwStage::Ps | HwStage::Vs => MaskData::Host,
@@ -4202,14 +4239,7 @@ impl<'a> Lower<'a> {
             }
             _ => return Val::Missing("a pixel system input"),
         };
-        let free = self
-            .s
-            .inputs
-            .iter()
-            .filter_map(|e| e.row)
-            .map(|r| r + 1)
-            .max()
-            .unwrap_or(0);
+        let free = self.free_input_row();
         let id = match self.s.inputs.iter().position(|e| e.kind == kind) {
             Some(id) => {
                 if kind != 3 {
@@ -4221,14 +4251,7 @@ impl<'a> Lower<'a> {
             None => {
                 // The console signature leaves out vertex and instance ids; PC
                 // gives them a row after the others.
-                let row = self
-                    .s
-                    .inputs
-                    .iter()
-                    .filter_map(|e| e.row)
-                    .map(|r| r + 1)
-                    .max()
-                    .unwrap_or(0);
+                let row = self.free_input_row();
                 self.s.inputs.push(SigElement {
                     name: ["", "SV_VertexID", "SV_InstanceID"][kind as usize].into(),
                     index: 0,
@@ -4245,6 +4268,13 @@ impl<'a> Lower<'a> {
             }
         };
         self.load_input(id, col)
+    }
+
+    /// The row after the input signature's rows, where the lowering adds an input: a narrowed
+    /// pixel's after the console signature's too ([`Fixed::narrowed`]).
+    fn free_input_row(&self) -> u32 {
+        let console = self.narrowed.then_some(&self.x.inputs).into_iter().flatten();
+        self.s.inputs.iter().chain(console).filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0)
     }
 
     /// A component of a compute thread or group id, read in the entry block.
@@ -6739,7 +6769,8 @@ impl<'a> Lower<'a> {
         // never reached: they come down to the lane count when the outputs
         // do not fit.
         use super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
-        let (outputs, prims) = (&self.s.outputs, &self.s.prims);
+        // (a variant keeping some outputs: its whole outputs', as without it, [`Fixed::untrimmed`])
+        let (outputs, prims) = (self.untrimmed.unwrap_or(&self.s.outputs), &self.s.prims);
         let fits = |m: super::shader::Mesh| {
             mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
         };

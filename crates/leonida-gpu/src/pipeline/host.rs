@@ -401,6 +401,9 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
+    /// The stage runs its program's variant keeping only the outputs the pipeline's pixel stage
+    /// declares (`Shader::kept_translated`, `LEONIDA_MESH_TRIM`): the first stage only.
+    pub(crate) kept: Option<Arc<super::KeptTranslation>>,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
@@ -553,8 +556,31 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
+        if let Some(kept) = &self.kept {
+            return kept.get().and_then(Option::as_ref).expect("host pipelines are made from translated shaders");
+        }
         if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
             .expect("host pipelines are made from translated shaders")
+    }
+}
+
+/// What a pipeline's first stage (translated as `first`) keeps of its arbitrary outputs for its
+/// pixel stage (translated as `pixel`; none: the pipeline has none) with `LEONIDA_MESH_TRIM`
+/// (`on`): the outputs that pixel stage declares (`leonida_shader::emit::meshtrim::kept_for`).
+/// `None` for the whole translation: the switch off, every output declared, a program on either
+/// side whose code is a replacement's (`crate::shader_replace`: what it declares is its own
+/// code's, not the translation's), or translations whose signatures do not read (said once).
+fn kept_outputs(on: bool, first: &Translated, pixel: Option<&Translated>) -> Option<leonida_shader::emit::meshtrim::Kept> {
+    if !on || first.replaced || pixel.is_some_and(|p| p.replaced) {
+        return None;
+    }
+    match leonida_shader::emit::meshtrim::kept_for(&first.host.dxil, pixel.map(|p| &p.host.dxil[..])) {
+        Ok(kept) => kept,
+        Err(e) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(error = %e, "kept outputs: a signature that does not read, the whole first stage runs"));
+            None
+        }
     }
 }
 
@@ -701,6 +727,24 @@ impl HostPipeline {
         for &(s, _, quad) in &stages {
             translation(s, quad)?;
         }
+        // `LEONIDA_MESH_TRIM`: the first stage's variant keeping only the outputs the pixel stage
+        // (the quad mask variant's where it is that) declares; its whole translation where it has
+        // none, or that variant does not translate.
+        let kept = match stages.first() {
+            Some(&(first, _, _)) if compute.is_none() => {
+                let pixel = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
+                let on = leonida_shader::emit::meshtrim::level() == leonida_shader::emit::meshtrim::Level::On;
+                kept_outputs(on, first.translated()?, pixel).and_then(|k| first.kept_translated(&k))
+            }
+            _ => None,
+        };
+        // Stage i's translation, as the pipeline runs it.
+        let translated_at = |i: usize| -> Option<&Translated> {
+            match (i, &kept) {
+                (0, Some(kept)) => kept.get().and_then(Option::as_ref),
+                _ => stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)),
+            }
+        };
         let host = host()?;
 
         // The root signature the translated shaders' bindings define.
@@ -712,8 +756,8 @@ impl HostPipeline {
         let mut bound = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places = Vec::new();
-        for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad)?;
+        for (i, &(shader, visibility, quad)) in stages.iter().enumerate() {
+            let translated = translated_at(i)?;
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
@@ -725,6 +769,7 @@ impl HostPipeline {
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(leonida_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
+                kept: if i == 0 { kept.clone() } else { None },
                 plan: Plan::of(translated),
             };
             let dwords = t.user_data_dwords();
@@ -849,7 +894,7 @@ impl HostPipeline {
         // Only names the cached blobs from here on.
         root_blob.extend(places);
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
+            translated_at(i).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: t.host.dxil.as_ptr().cast(),
@@ -859,7 +904,7 @@ impl HostPipeline {
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
+        let dxil = |i: usize| code_slice(translated_at(i));
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -972,8 +1017,8 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
+            let ps = translated_at(1);
+            let vs = &translated_at(0)?.host.dxil;
             match leonida_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
@@ -1575,6 +1620,105 @@ mod cache_tests {
         if two_devices {
             assert!(device2(&warp).is_none(), "another device asks afresh");
         }
+    }
+}
+
+#[cfg(test)]
+mod kept_outputs_tests {
+    use leonida_shader::emit::meshtrim::Kept;
+
+    use super::*;
+
+    /// A container holding one signature part (`fourcc`) of these elements: (semantic, index,
+    /// system value, register, mask), each a float.
+    fn container(fourcc: &[u8; 4], elements: &[(&str, u32, u32, u32, u8)]) -> Vec<u8> {
+        let mut part = Vec::new();
+        part.extend((elements.len() as u32).to_le_bytes());
+        part.extend(8u32.to_le_bytes());
+        let names_at = 8 + 32 * elements.len();
+        let mut names = Vec::new();
+        for &(name, index, system, register, mask) in elements {
+            let name_at = (names_at + names.len()) as u32;
+            names.extend(name.as_bytes());
+            names.push(0);
+            for word in [0, name_at, index, system, 3, register] {
+                part.extend(u32::to_le_bytes(word));
+            }
+            part.extend([mask, mask, 0, 0]);
+            part.extend(0u32.to_le_bytes());
+        }
+        part.extend(names);
+        let total = 32 + 4 + 8 + part.len();
+        let mut c = b"DXBC".to_vec();
+        c.extend([0; 16]);
+        c.extend(1u16.to_le_bytes());
+        c.extend(0u16.to_le_bytes());
+        c.extend((total as u32).to_le_bytes());
+        c.extend(1u32.to_le_bytes());
+        c.extend(36u32.to_le_bytes());
+        c.extend(fourcc);
+        c.extend((part.len() as u32).to_le_bytes());
+        c.extend(part);
+        c
+    }
+
+    fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
+        Translated {
+            host: leonida_shader::emit::HostShader {
+                stage: leonida_shader::HwStage::Vs,
+                dxil,
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0, 0],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+            },
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced,
+        }
+    }
+
+    /// A first stage writing the position (system value 1) and TEXCOORD0 and TEXCOORD1.
+    fn first(replaced: bool) -> Translated {
+        let outputs = [("SV_Position", 0, 1, 0, 0xF), ("TEXCOORD", 0, 0, 1, 0x3), ("TEXCOORD", 1, 0, 2, 0xF)];
+        translated(container(b"OSG1", &outputs), replaced)
+    }
+
+    /// A pixel stage reading the position and TEXCOORD1.
+    fn pixel(replaced: bool) -> Translated {
+        translated(container(b"ISG1", &[("SV_Position", 0, 1, 0, 0xF), ("TEXCOORD", 1, 0, 2, 0xF)]), replaced)
+    }
+
+    /// With the switch on, the first stage keeps the arbitrary outputs its pixel stage declares
+    /// (none with no pixel stage); a pixel declaring them all keeps it whole.
+    #[test]
+    fn the_first_stage_keeps_what_the_pixel_stage_declares() {
+        let kept = |v: &[u32]| Some(Kept::of(v.iter().map(|&i| ("TEXCOORD".to_owned(), i))));
+        assert_eq!(kept_outputs(true, &first(false), Some(&pixel(false))), kept(&[1]));
+        assert_eq!(kept_outputs(true, &first(false), None), kept(&[]));
+        let every = translated(container(b"ISG1", &[("TEXCOORD", 0, 0, 1, 0x3), ("texcoord", 1, 0, 2, 0xF)]), false);
+        assert_eq!(kept_outputs(true, &first(false), Some(&every)), None);
+    }
+
+    /// The whole first stage: the switch off, a replaced pixel program (what it declares is its
+    /// own code's), a replaced first stage (no variant of a replacement).
+    #[test]
+    fn replaced_programs_and_the_switch_off_keep_the_whole_first_stage() {
+        assert_eq!(kept_outputs(false, &first(false), Some(&pixel(false))), None);
+        assert_eq!(kept_outputs(true, &first(false), Some(&pixel(true))), None);
+        assert_eq!(kept_outputs(true, &first(true), Some(&pixel(false))), None);
+        assert_eq!(kept_outputs(true, &first(true), None), None);
     }
 }
 

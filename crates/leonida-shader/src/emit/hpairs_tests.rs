@@ -18,7 +18,7 @@ use crate::dxbc::FourCC;
 use crate::native::{HwStage, NativeProgram, PsInput, StageIo, Usage, VsOutput};
 use crate::{io, ir, resource, structure};
 
-const S_ENDPGM: u32 = 0xBF81_0000;
+pub(super) const S_ENDPGM: u32 = 0xBF81_0000;
 
 /// What the producers export in parameter 0, dword 0 (the first vertex's: they XOR it with the
 /// vertex's number): an f16 signalling NaN low, a negative denormal high.
@@ -28,25 +28,25 @@ pub(super) const PARAM0_DWORD1: u32 = 0x7BFF_8000;
 /// Parameter 1, dwords 0 and 1: 1.0 and 2.0, 0.5 and -1.0.
 pub(super) const PARAM1: [u32; 2] = [0x4000_3C00, 0xBC00_3800];
 
-const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+pub(super) const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
     0x7E00_0000 | vdst << 17 | op << 9 | (src0 & 0x1FF)
 }
 
-const fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
+pub(super) const fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
     op << 25 | vdst << 17 | vsrc1 << 9 | (src0 & 0x1FF)
 }
 
-const fn vop3(op: u32, vdst: u32, src0: u32, src1: u32, src2: u32) -> [u32; 2] {
+pub(super) const fn vop3(op: u32, vdst: u32, src0: u32, src1: u32, src2: u32) -> [u32; 2] {
     [0x35 << 26 | (op & 0x3FF) << 16 | vdst, (src2 & 0x1FF) << 18 | (src1 & 0x1FF) << 9 | (src0 & 0x1FF)]
 }
 
 /// VINTRP `op vdst, vsrc, attr<attr>.<chan>` (op 2: `v_interp_mov_f32`, vsrc 2: P0).
-const fn vintrp(op: u32, vdst: u32, attr: u32, chan: u32, vsrc: u32) -> u32 {
+pub(super) const fn vintrp(op: u32, vdst: u32, attr: u32, chan: u32, vsrc: u32) -> u32 {
     0xC800_0000 | vdst << 18 | op << 16 | attr << 10 | chan << 8 | vsrc
 }
 
 /// `exp <target> v[srcs]` with the channels `en` enables.
-const fn exp(target: u32, en: u32, done: bool, vm: bool, srcs: [u32; 4]) -> [u32; 2] {
+pub(super) const fn exp(target: u32, en: u32, done: bool, vm: bool, srcs: [u32; 4]) -> [u32; 2] {
     [
         0xF800_0000 | (vm as u32) << 12 | (done as u32) << 11 | target << 4 | en,
         srcs[3] << 24 | srcs[2] << 16 | srcs[1] << 8 | srcs[0],
@@ -54,7 +54,7 @@ const fn exp(target: u32, en: u32, done: bool, vm: bool, srcs: [u32; 4]) -> [u32
 }
 
 /// A 32-bit element of four columns at `row` (`kind`: 3 position, 16 target; `comp` its type).
-fn whole_row(name: &str, kind: u8, comp: u8, interp: u8, row: u32) -> SigElement {
+pub(super) fn whole_row(name: &str, kind: u8, comp: u8, interp: u8, row: u32) -> SigElement {
     SigElement {
         name: name.into(),
         index: 0,
@@ -70,7 +70,7 @@ fn whole_row(name: &str, kind: u8, comp: u8, interp: u8, row: u32) -> SigElement
 }
 
 /// `TEXCOORD<index>`: two 16-bit floats at `row` (columns `col` and the next).
-fn halves(index: u32, interp: u8, row: u32, col: u8) -> SigElement {
+pub(super) fn halves(index: u32, interp: u8, row: u32, col: u8) -> SigElement {
     SigElement {
         name: "TEXCOORD".into(),
         index,
@@ -204,7 +204,7 @@ pub(super) fn console_ps() -> (NativeProgram, Vec<SigElement>, Vec<SigElement>) 
 
 /// `native` lowered with these console signatures, or why it was not; validated where `dxil.dll`
 /// is.
-fn try_lowered(native: &NativeProgram, inputs: Vec<SigElement>, outputs: Vec<SigElement>) -> Result<lower::Lowered, String> {
+pub(super) fn try_lowered(native: &NativeProgram, inputs: Vec<SigElement>, outputs: Vec<SigElement>) -> Result<lower::Lowered, String> {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
@@ -292,7 +292,7 @@ fn at<T>(level: Level, f: impl FnOnce() -> T) -> T {
 }
 
 /// The elements of an emitted container's signature part.
-fn signature_of(dxil: &[u8], fourcc: FourCC) -> Vec<SigElement> {
+pub(super) fn signature_of(dxil: &[u8], fourcc: FourCC) -> Vec<SigElement> {
     let c = crate::dxbc::Container::parse(dxil).expect("a container");
     super::signature(c.part(fourcc).expect("the signature part").data).expect("a signature")
 }
@@ -304,7 +304,7 @@ fn components(elements: &[SigElement]) -> u32 {
 }
 
 /// (name, index, component type, row, column, columns) of the non-system elements, sorted.
-fn varyings_of(elements: &[SigElement]) -> Vec<(String, u32, u8, Option<u32>, u8, u8)> {
+pub(super) fn varyings_of(elements: &[SigElement]) -> Vec<(String, u32, u8, Option<u32>, u8, u8)> {
     let mut v: Vec<_> = elements
         .iter()
         .filter(|e| e.kind == 0)
@@ -314,7 +314,7 @@ fn varyings_of(elements: &[SigElement]) -> Vec<(String, u32, u8, Option<u32>, u8
     v
 }
 
-fn names(dxil: &[u8]) -> Vec<String> {
+pub(super) fn names(dxil: &[u8]) -> Vec<String> {
     super::lower::int_image_load_tests::dxil_names(dxil)
 }
 
@@ -510,7 +510,7 @@ fn unread_pairs_are_left_out_of_the_pixel_signature() {
 
 /// The DXIL validator (`dxil.dll`, `LEONIDA_DXIL` or the newest Windows SDK's): these tests need
 /// it, and fail when it cannot be loaded rather than pass unchecked.
-fn validated(dxil: &[u8]) {
+pub(super) fn validated(dxil: &[u8]) {
     let mut v = super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
         .unwrap_or_else(|e| panic!("no DXIL validator (set LEONIDA_DXIL): {e}"));
     let mut copy = dxil.to_vec();
@@ -924,7 +924,7 @@ fn f16_value(bits: u16) -> f64 {
 /// Draws with the translations on the hardware adapter and WARP: the pixel reads what the
 /// producer exported.
 #[cfg(windows)]
-mod gpu {
+pub(super) mod gpu {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D::*;
     use windows::Win32::Graphics::Direct3D12::*;
@@ -941,7 +941,7 @@ mod gpu {
     }
 
     /// The default adapter (not the software one), or WARP: SM 6.6, and with `mesh` mesh shaders.
-    fn device(warp: bool, mesh: bool) -> Result<Host, String> {
+    pub(in crate::emit) fn device(warp: bool, mesh: bool) -> Result<Host, String> {
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
@@ -991,7 +991,7 @@ mod gpu {
     /// Draws one triangle over a `side` by `side` target of 4 channels (u32 or float, as `ps`
     /// writes) with `first` (a vertex program, or a mesh program with `mesh`) and `ps`; the
     /// target's pixels, row by row.
-    fn draw(host: &Host, first: &HostShader, ps: &HostShader, mesh: bool, side: u32) -> Result<Vec<[u32; 4]>, String> {
+    pub(in crate::emit) fn draw(host: &Host, first: &HostShader, ps: &HostShader, mesh: bool, side: u32) -> Result<Vec<[u32; 4]>, String> {
         let (root, pso) = if mesh { host.mesh_pipeline(first, ps)? } else { host.pipeline(first, ps)? };
         let float = signature_of(&ps.dxil, FourCC::OSG1).iter().any(|e| e.kind == 16 && e.comp == 9);
         let format = if float { DXGI_FORMAT_R32G32B32A32_FLOAT } else { DXGI_FORMAT_R32G32B32A32_UINT };

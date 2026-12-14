@@ -79,6 +79,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/lmul.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
+        include_str!("emit/meshtrim.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
@@ -124,6 +125,7 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/hpairs_tests.rs"),
+        include_str!("emit/meshtrim_tests.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/validator.rs"),
         include_str!("ir/tests.rs"),
@@ -140,4 +142,5 @@ pub const SWITCHES: &[&str] = &[
     "LEONIDA_CONSTANTS_CBV",
     "LEONIDA_LEGACY_MUL",
     "LEONIDA_HALF_PAIRS",
+    "LEONIDA_MESH_TRIM",
 ];

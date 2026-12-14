@@ -3160,6 +3160,7 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            kept: std::sync::Mutex::new(Vec::new()),
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -3190,6 +3191,7 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            kept: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -3417,6 +3419,7 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            kept: std::sync::Mutex::new(Vec::new()),
         });
         let waiting = WAITING.load(Ordering::Relaxed);
         let p = on_creation(Pending::new(vec![shader], None));
@@ -3435,6 +3438,7 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            kept: std::sync::Mutex::new(Vec::new()),
         });
         let waiting = WAITING.load(Ordering::Relaxed);
         let p = on_creation(Pending::new(vec![shader], None));

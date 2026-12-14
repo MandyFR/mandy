@@ -111,6 +111,10 @@ pub mod hpairs;
 /// The 16-bit pairs kept packed, translated with each level.
 #[cfg(test)]
 mod hpairs_tests;
+pub mod meshtrim;
+/// A producer's outputs its pixel does not declare, left out.
+#[cfg(test)]
+mod meshtrim_tests;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
@@ -355,6 +359,14 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// (`lower::with_quad_mask`). Programs of other stages translate as by [`translate`].
 pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_quad_mask(|| translate(container))
+}
+
+/// [`translate`] of a vertex or mesh program's container keeping only `kept` of its arbitrary
+/// (no system value) outputs ([`meshtrim`], `LEONIDA_MESH_TRIM`): the variant a pipeline whose
+/// pixel program declares those inputs alone runs. Programs of other stages translate as by
+/// [`translate`].
+pub fn translate_kept(container: &[u8], kept: &meshtrim::Kept) -> Result<HostShader, ShaderError> {
+    meshtrim::with_kept(kept, || translate(container))
 }
 
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
