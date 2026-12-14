@@ -1180,18 +1180,20 @@ impl ExtentVotes {
         agreed.then_some(most)
     }
 
-    /// Forgets every count: play begins ([`entered_play`]).
-    fn reset(&mut self) {
-        *self = Self::new();
+    /// Forgets the window's counts: play begins ([`entered_play`]). The size the last windows agreed on stays
+    /// ([`RENDER_EXTENT`]), and so does the last winner: a loading does not change the render size.
+    fn reset_window(&mut self) {
+        self.began = None;
+        self.votes.clear();
     }
 }
 
 static EXTENT_VOTES: Mutex<ExtentVotes> = Mutex::new(ExtentVotes::new());
 
-/// The render size: the depth target size most draws of geometry use, two windows in agreement
-/// ([`ExtentVotes::vote`]); 0 before, and again from each entry into play until two windows of play agree
-/// ([`entered_play`]). The world's passes draw at it; a reflection probe, an impostor's tile or a portrait at a
-/// size of its own.
+/// The render size: the depth target size most draws of geometry in play use, two windows in agreement
+/// ([`ExtentVotes::vote`]), and a plausible one for the output ([`plausible_render_size`]); 0 before. Kept
+/// from one stretch of play to the next. Written under [`EXTENT_VOTES`]' lock. The world's passes draw at it; a
+/// reflection probe, an impostor's tile or a portrait at a size of its own.
 static RENDER_EXTENT: AtomicU64 = AtomicU64::new(0);
 
 /// How long a window of [`ExtentVotes`] lasts, and the most sizes it counts.
@@ -1200,25 +1202,45 @@ const EXTENT_SIZES: usize = 16;
 
 /// A draw of depth-tested geometry into colour targets, its viewport over its whole depth target, was
 /// recorded with a depth target of size `extent` (`width << 32 | height`; 0: none), one in every few
-/// (`crate::draw`): counted for the render size ([`RENDER_EXTENT`]). Its first 16 changes are said.
+/// (`crate::draw`): counted for the render size ([`RENDER_EXTENT`]) in play only (not the menu's, nor a
+/// loading's). Its first 16 changes are said.
 pub(crate) fn note_draw_extent(extent: u64) {
-    if extent == 0 {
+    if extent == 0 || !in_play() {
         return;
     }
-    let agreed = EXTENT_VOTES.lock().unwrap_or_else(|e| e.into_inner()).vote(extent, Instant::now());
-    if let Some(most) = agreed
-        && RENDER_EXTENT.swap(most, Ordering::Relaxed) != most
-    {
+    let mut votes = EXTENT_VOTES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(most) = votes.vote(extent, Instant::now()) else { return };
+    if !plausible_render_size(most, crate::host::output_size()) {
+        return;
+    }
+    if RENDER_EXTENT.swap(most, Ordering::Relaxed) != most {
+        drop(votes);
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
             tracing::info!(
                 width = most >> 32,
                 height = most & 0xffff_ffff,
-                "pipelines: the render size (the depth target most draws of geometry use, two windows of 2 s in \
-                 agreement): geometry drawn at it may go without its pipeline while it is made in play"
+                "pipelines: the render size (the depth target most draws of geometry in play use, two windows of \
+                 2 s in agreement): geometry drawn at it may go without its pipeline while it is made in play"
             );
         }
     }
+}
+
+/// Whether `extent` (`width << 32 | height`) may be the render size for an output of size `output` (0: not
+/// known, any): its sides' ratio within 5 % of the output's, and each side a third of the output's at least
+/// (a little under, for the title's grid). A run of square captures (a probe's faces, a portrait) winning two
+/// windows is not taken for it.
+fn plausible_render_size(extent: u64, output: u64) -> bool {
+    let side = |v: u64| ((v >> 32) as f64, (v & 0xffff_ffff) as f64);
+    let ((w, h), (ow, oh)) = (side(extent), side(output));
+    if output == 0 || ow == 0.0 || oh == 0.0 {
+        return true;
+    }
+    if w == 0.0 || h == 0.0 {
+        return false;
+    }
+    ((w / h) / (ow / oh) - 1.0).abs() <= 0.05 && w >= ow / 3.0 * 0.97 && h >= oh / 3.0 * 0.97
 }
 
 /// Whether a draw counts for the render size ([`note_draw_extent`]): its pipeline draws depth-tested geometry
@@ -1255,33 +1277,37 @@ fn extent_matches(extent: u64, render: u64) -> bool {
 /// When the title's last tick in play began (host ms, [`ingame_tick`]); 0 before the first.
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
 
-/// Title threads in a full wait ([`wait_for`]) begun in play, and when the last of them ended (host ms): play
-/// lasts while one waits, however long ([`in_play`]); a wait begun while loading does not count.
+/// Title threads in a full wait ([`wait_for`]) counted for play ([`InPlayWait`]), and when the last of them
+/// ended (host ms): play lasts while one waits, however long, and [`IN_PLAY_WITHIN_MS`] after the last ended,
+/// so that waits one after the other on a held frame keep it ([`in_play`]).
 static IN_PLAY_WAITS: AtomicU64 = AtomicU64::new(0);
 static IN_PLAY_WAIT_ENDED_MS: AtomicU64 = AtomicU64::new(0);
 
-/// How long after its last tick in play (or the end of a full wait begun in play) the title still counts as
-/// in play: a loading screen, which does not tick, ends it. A loading that begins right after a tick is taken
-/// for play for as long: no detour tells its start (the title's table has none for it).
+/// How long after its last tick in play, or the end of a full wait counted for play, the title still counts
+/// as in play: a loading screen, which does not tick, ends it. A loading that begins right after a tick is
+/// taken for play for as long: no detour tells its start (the title's table has none for it).
 const IN_PLAY_WITHIN_MS: u64 = 1_500;
+
+/// The longest after its last tick that the ends of waits keep the title in play ([`in_play_since`]): waits
+/// one after the other in a loading cannot keep it so for longer.
+const IN_PLAY_WAITS_AT_MOST_MS: u64 = 30_000;
 
 /// The title's update thread begins a tick of the game in play (`frame_game_state_ingame_tick_q`, whose
 /// detour calls this): the loading screens (the world's load, a respawn, a fast travel, a save's load) do not
 /// come through it. After a stretch without ticks or waits in play, play begins again ([`entered_play`]).
 pub(crate) fn ingame_tick() {
     let now = crate::host::now_ms().max(1);
+    let ended = IN_PLAY_WAIT_ENDED_MS.load(Ordering::Relaxed);
     let last = LAST_TICK_MS.swap(now, Ordering::Relaxed);
-    let since = last.max(IN_PLAY_WAIT_ENDED_MS.load(Ordering::Relaxed));
-    if IN_PLAY_WAITS.load(Ordering::Relaxed) == 0 && !in_play_at(since, now) {
+    if IN_PLAY_WAITS.load(Ordering::Relaxed) == 0 && !in_play_at(in_play_since(last, ended), now) {
         entered_play(last, now);
     }
 }
 
-/// Play begins at `now` (host ms), the last tick before at `last` (0: none): the render size is counted anew
-/// ([`RENDER_EXTENT`]: what the menu or the loading drew does not count), and the first 64 are said.
+/// Play begins at `now` (host ms), the last tick before at `last` (0: none): the render size's window counts
+/// anew (the size agreed on stays, [`ExtentVotes::reset_window`]), and the first 64 are said.
 fn entered_play(last: u64, now: u64) {
-    EXTENT_VOTES.lock().unwrap_or_else(|e| e.into_inner()).reset();
-    RENDER_EXTENT.store(0, Ordering::Relaxed);
+    EXTENT_VOTES.lock().unwrap_or_else(|e| e.into_inner()).reset_window();
     static SAID: AtomicU64 = AtomicU64::new(0);
     if SAID.fetch_add(1, Ordering::Relaxed) < 64 {
         tracing::info!(
@@ -1296,20 +1322,29 @@ fn entered_play(last: u64, now: u64) {
 }
 
 /// Whether the title is in play: it ticked in play within the last [`IN_PLAY_WITHIN_MS`], or a full wait
-/// begun in play is under way ([`IN_PLAY_WAITS`]). Not during the menu and the loadings, nor in the first
-/// start's processes, nor at all without the tick's hook for this build: nothing changes from the earlier
-/// behaviour then. Logs nothing (asked under the queue's lock).
+/// counted for play is under way or ended within as long ([`IN_PLAY_WAITS`], bounded by
+/// [`IN_PLAY_WAITS_AT_MOST_MS`]). Not during the menu and the loadings, nor in the first start's processes,
+/// nor at all without the tick's hook for this build: nothing changes from the earlier behaviour then. Logs
+/// nothing (asked under the queue's lock).
 fn in_play() -> bool {
     in_play_from(
         LAST_TICK_MS.load(Ordering::Relaxed),
+        IN_PLAY_WAIT_ENDED_MS.load(Ordering::Relaxed),
         IN_PLAY_WAITS.load(Ordering::Relaxed),
         crate::host::now_ms(),
     )
 }
 
-/// [`in_play`] with the last tick at `last`, `waits` full waits begun in play under way, at `now` (host ms).
-fn in_play_from(last: u64, waits: u64, now: u64) -> bool {
-    waits != 0 || in_play_at(last, now)
+/// [`in_play`] with the last tick at `last`, the last counted wait ended at `ended`, `waits` counted waits
+/// under way, at `now` (host ms).
+fn in_play_from(last: u64, ended: u64, waits: u64, now: u64) -> bool {
+    waits != 0 || in_play_at(in_play_since(last, ended), now)
+}
+
+/// From when play is counted: the last tick (`last`), or the end of the last counted wait (`ended`) if it
+/// is later and within [`IN_PLAY_WAITS_AT_MOST_MS`] of that tick.
+fn in_play_since(last: u64, ended: u64) -> u64 {
+    if ended > last && ended.saturating_sub(last) <= IN_PLAY_WAITS_AT_MOST_MS { ended } else { last }
 }
 
 /// Whether `now` is within [`IN_PLAY_WITHIN_MS`] of `last` (0: never).
@@ -1317,12 +1352,24 @@ fn in_play_at(last: u64, now: u64) -> bool {
     last != 0 && now.saturating_sub(last) < IN_PLAY_WITHIN_MS
 }
 
-/// A full wait ([`wait_for`]) for as long as it lasts: counted in [`IN_PLAY_WAITS`] if it began in play.
+/// Whether a full wait beginning at `now` counts for play ([`InPlayWait`]): within the tick's window or the
+/// grace after the last counted wait ([`in_play_since`]), not because other counted waits are under way (a
+/// loading's waits overlapping would keep it in play).
+fn wait_counts_for_play(last: u64, ended: u64, now: u64) -> bool {
+    in_play_at(in_play_since(last, ended), now)
+}
+
+/// A full wait ([`wait_for`]) for as long as it lasts: counted in [`IN_PLAY_WAITS`] if it began in play
+/// ([`wait_counts_for_play`]).
 struct InPlayWait(bool);
 
 impl InPlayWait {
     fn begin() -> Self {
-        let counted = in_play();
+        let counted = wait_counts_for_play(
+            LAST_TICK_MS.load(Ordering::Relaxed),
+            IN_PLAY_WAIT_ENDED_MS.load(Ordering::Relaxed),
+            crate::host::now_ms(),
+        );
         if counted {
             IN_PLAY_WAITS.fetch_add(1, Ordering::Relaxed);
         }
@@ -1333,6 +1380,7 @@ impl InPlayWait {
 impl Drop for InPlayWait {
     fn drop(&mut self) {
         if self.0 {
+            // The end first: a wait right after it on the same frame finds the grace ([`in_play_since`]).
             IN_PLAY_WAIT_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
             IN_PLAY_WAITS.fetch_sub(1, Ordering::Relaxed);
         }
@@ -3207,6 +3255,11 @@ fn workers() -> bool {
                         // In play on a hybrid processor's efficiency cores, off the title's: only a pipeline no
                         // draw asks for (one asked for may be waited for, [`pins_to_slow_cores`]).
                         sync_worker_cores(pins_to_slow_cores(playing, p.asked.load(Ordering::Relaxed) != u64::MAX), &mut on_slow_cores);
+                        // A waiter raised it (and put it back on every processor) just before it placed itself
+                        // on the efficiency cores: back on every processor, as the raise wanted.
+                        if on_slow_cores == Some(true) && mark.load(Ordering::SeqCst) == BOOST_RAISED {
+                            sync_worker_cores(false, &mut on_slow_cores);
+                        }
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         {
@@ -5117,10 +5170,50 @@ mod tests {
     #[test]
     fn a_full_wait_begun_in_play_keeps_play_until_it_ends() {
         let tick = 10_000;
-        assert!(!in_play_from(tick, 0, tick + 14_000), "a 14 s compile, no wait counted: play would end");
-        assert!(in_play_from(tick, 1, tick + 14_000), "a wait begun in play under way: still in play");
-        assert!(in_play_from(0, 2, 5), "counted waits alone");
-        assert!(!in_play_from(0, 0, 5), "no tick, no wait: not in play");
+        assert!(!in_play_from(tick, 0, 0, tick + 14_000), "a 14 s compile, no wait counted: play would end");
+        assert!(in_play_from(tick, 0, 1, tick + 14_000), "a wait begun in play under way: still in play");
+        assert!(in_play_from(0, 0, 2, 5), "counted waits alone");
+        assert!(!in_play_from(0, 0, 0, 5), "no tick, no wait: not in play");
+    }
+
+    /// M1: waits one after the other on a held frame keep the title in play: wait A counted (in the tick's
+    /// window) ends 2.5 s after the tick, wait B begins then on the same thread and is counted by A's grace;
+    /// no new entry into play at the next tick. The grace never reaches past 30 s after the last tick.
+    #[test]
+    fn waits_one_after_the_other_keep_play() {
+        let tick = 10_000;
+        // A: begins at tick + 100, in the tick's window.
+        assert!(wait_counts_for_play(tick, 0, tick + 100));
+        // A ends at tick + 2_600 (ended), B begins then: counted by A's grace, though the tick is 2.6 s old.
+        let a_ended = tick + 2_600;
+        assert!(wait_counts_for_play(tick, a_ended, a_ended));
+        assert!(in_play_from(tick, a_ended, 0, a_ended + 100), "between A and B: in play");
+        // B ends at tick + 5_000; the next tick at tick + 5_100 finds play (no `entered_play`).
+        let b_ended = tick + 5_000;
+        assert!(in_play_at(in_play_since(tick, b_ended), tick + 5_100));
+        // Waits that end more than 30 s after the last tick do not extend play any more.
+        assert_eq!(in_play_since(tick, tick + 30_000), tick + 30_000);
+        assert_eq!(in_play_since(tick, tick + 30_001), tick, "past the bound: the last tick");
+        assert!(!wait_counts_for_play(tick, tick + 31_000, tick + 31_000), "a loading's chain of waits ends");
+        // S1: a wait is counted by the tick's window or the grace only, not because other counted waits run.
+        assert!(!wait_counts_for_play(tick, 0, tick + 2_000), "2 s after the tick, no counted wait ended");
+        assert!(in_play_from(tick, 0, 1, tick + 2_000), "while play lasts by a wait under way");
+    }
+
+    /// S2: a render size must look like one for the output: its sides' ratio within 5 % of the output's, and
+    /// each side a third of the output's at least; an unknown output takes any.
+    #[test]
+    fn the_render_size_must_look_like_one_for_the_output() {
+        let size = |w: u64, h: u64| w << 32 | h;
+        let output = size(3840, 2160);
+        assert!(plausible_render_size(size(1920, 1088), output), "DLSS performance, on the grid");
+        assert!(plausible_render_size(size(2560, 1440), output), "DLSS quality");
+        assert!(plausible_render_size(size(1280, 720), output), "ultra performance: a third");
+        assert!(!plausible_render_size(size(1024, 1024), output), "a probe's face: square");
+        assert!(!plausible_render_size(size(512, 288), output), "the right shape, too small");
+        assert!(!plausible_render_size(size(1024, 4096), output), "the shadow cascades' atlas");
+        assert!(plausible_render_size(size(1024, 1024), 0), "the output not known yet");
+        assert!(!plausible_render_size(0, output));
     }
 
     /// N1: the render size moves only when two windows agree, so a window of the shadow cascades' atlas or of
@@ -5144,11 +5237,15 @@ mod tests {
         }
         assert_eq!(votes.vote(atlas, at(8)), None, "one window of the atlas");
         assert_eq!(votes.vote(render, at(10)), None, "the window after disagrees with the atlas");
-        // A reset forgets the last winner: the next window alone does not agree.
-        votes.reset();
-        assert_eq!(votes.vote(render, at(12)), None);
-        assert_eq!(votes.vote(render, at(14)), None, "after a reset, the first window has none before it");
-        assert_eq!(votes.vote(render, at(16)), Some(render));
+        // A new entry into play forgets the window's counts, not the last winner (a loading does not change the
+        // render size): the first full window of play agrees with it.
+        assert_eq!(votes.vote(render, at(12)), Some(render), "render won the window before too");
+        for _ in 0..10 {
+            votes.vote(atlas, at(12));
+        }
+        votes.reset_window();
+        assert_eq!(votes.vote(render, at(13)), None, "the window's atlas counts are gone");
+        assert_eq!(votes.vote(render, at(15)), Some(render), "agrees with the winner kept");
         // Only geometry with its viewport over the whole target votes; a depth-only pass or a tile does not.
         assert!(votes_for_render_size(true, true));
         assert!(!votes_for_render_size(false, true), "a depth-only pass, a shadow cascade");
