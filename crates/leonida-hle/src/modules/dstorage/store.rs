@@ -562,6 +562,28 @@ fn take_batch(queue: &mut VecDeque<Entry>, batch: &mut Vec<Entry>) {
     batch.extend(queue.drain(..count));
 }
 
+/// Whether `entry` is stored already (`index`) or comes earlier in its batch
+/// (`earlier`).
+fn is_duplicate(index: &IndexMap, earlier: &[&Entry], entry: &Entry) -> bool {
+    index.contains_key(&entry.key) || earlier.iter().any(|e| e.key == entry.key)
+}
+
+/// Drops from `batch` the entries stored already or earlier in it (counted),
+/// so that they take none of the drive's room ([`write_batched`]).
+fn drop_duplicates(store: &Store, batch: &mut Vec<Entry>) {
+    let index = store.index.read().unwrap_or_else(|e| e.into_inner());
+    let mut seen: Vec<Key> = Vec::with_capacity(batch.len());
+    batch.retain(|entry| {
+        let duplicate = index.contains_key(&entry.key) || seen.contains(&entry.key);
+        if duplicate {
+            DUPLICATES.fetch_add(1, Relaxed);
+        } else {
+            seen.push(entry.key);
+        }
+        !duplicate
+    });
+}
+
 /// Appends the entries of `batch` not already stored (in the index or
 /// earlier in the batch) and within the cap: their data records one after
 /// another, then their index records in one write, then publishes them
@@ -577,7 +599,7 @@ fn append_batch(
         let index = store.index.read().unwrap_or_else(|e| e.into_inner());
         let mut fresh: Vec<&Entry> = Vec::with_capacity(batch.len());
         for entry in batch {
-            if index.contains_key(&entry.key) || fresh.iter().any(|f| f.key == entry.key) {
+            if is_duplicate(&index, &fresh, entry) {
                 DUPLICATES.fetch_add(1, Relaxed);
             } else {
                 fresh.push(entry);
@@ -687,6 +709,10 @@ fn write_batched(store: &Store, mut files: Files) {
                 queue = store.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
             }
         }
+        // Duplicates first: they take none of the drive's room (only the
+        // writer adds to the index, so none appears between here and the
+        // append).
+        drop_duplicates(store, &mut batch);
         let mut end = files.data_end;
         batch.retain(|entry| {
             let len = (RECORD_HEAD + entry.path.len() + entry.bytes.0.len()) as u64;
@@ -1243,6 +1269,40 @@ mod tests {
         batch.clear();
         take_batch(&mut queue, &mut batch);
         assert_eq!((batch.len(), queue.len()), (BATCH_ENTRIES, 3));
+    }
+
+    #[test]
+    fn a_duplicate_within_a_batch_is_written_once_and_takes_no_room() {
+        let dir = TempDir::new("batch-dup");
+        let store = Store::new(&dir.0, 64 << 20);
+        let mut files = load(&store, &dir.0).expect("load store");
+        let file = fake_file("G:\\data\\batch-dup.rpf");
+        let a: Vec<u8> = (0..8192u32).map(|i| (i * 13 & 0xff) as u8).collect();
+        let b: Vec<u8> = (0..(BATCH_MERGE_MAX + 4096)).map(|i| (i * 29 & 0xff) as u8).collect();
+        let mut batch = vec![
+            make_entry(&file, 0x100, a.clone()),
+            make_entry(&file, 0x100, a.clone()),
+            make_entry(&file, 0x200, b.clone()),
+        ];
+        let before = DUPLICATES.load(Relaxed);
+        drop_duplicates(&store, &mut batch);
+        assert_eq!(batch.len(), 2, "the second copy is dropped before the room is counted");
+        assert!(DUPLICATES.load(Relaxed) > before);
+        // append_batch alone also drops one (the writer checks both ways).
+        let unfiltered = vec![make_entry(&file, 0x100, a.clone()), make_entry(&file, 0x100, a.clone())];
+        let (mut write_buf, mut index_buf) = (Vec::new(), Vec::new());
+        append_batch(&store, &mut files, &unfiltered, &mut write_buf, &mut index_buf).expect("append duplicates");
+        append_batch(&store, &mut files, &batch, &mut write_buf, &mut index_buf).expect("append batch");
+        assert_eq!(store.index.read().unwrap().len(), 2);
+        assert_eq!(files.index_end, HEADER + 2 * INDEX_RECORD as u64);
+        let (key_a, key_b) = (batch[0].key, batch[1].key);
+        drop(files);
+        READER.with(|c| c.borrow_mut().open = None);
+        let reloaded = Store::new(&dir.0, 64 << 20);
+        let files = load(&reloaded, &dir.0).expect("reload");
+        assert_eq!(files.index_end, HEADER + 2 * INDEX_RECORD as u64);
+        assert_eq!(Wanted { key: key_a, file: &file }.get_from(&reloaded).expect("hit a").bytes(), a.as_slice());
+        assert_eq!(Wanted { key: key_b, file: &file }.get_from(&reloaded).expect("hit b").bytes(), b.as_slice());
     }
 
     #[test]

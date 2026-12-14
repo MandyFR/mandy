@@ -596,14 +596,17 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
 
 // Overflow workers (`LEONIDA_DSTORAGE_BURST`, off by default).
 //
-// On a CPU of 12 threads or fewer, a burst of ordinary reads (a cold drive)
+// On a CPU of 12 threads or fewer with one kind of core, a burst of ordinary
+// reads (a cold drive)
 // can take every logical processor beside the title's threads and the list
 // translation. With the switch on, such a CPU runs two primary workers and
 // up to two overflow workers that sleep while the streaming is light and
 // help only when reads pile up ([`Lanes::burst_needed`]: the queued reads
 // reach twice the primaries, at least 4) or when a High or Realtime read
 // waits while every primary is busy. An explicit `LEONIDA_DSTORAGE_WORKERS`
-// keeps its count and no overflow worker. What is read and decoded is the
+// keeps its count and no overflow worker, and so does a hybrid processor
+// (4 efficiency-core processors or more: `placement::efficiency_processors`),
+// whose slower cores already take background work. What is read and decoded is the
 // same; only which thread runs it changes.
 // Adapted from skuza-oss/vodka v0.7.3, GPL-3.0-or-later.
 
@@ -614,10 +617,12 @@ fn burst_on() -> bool {
 }
 
 /// Primary and overflow workers for `base` default workers on a CPU of
-/// `parallelism` threads, with the switch `on`: two primaries and up to two
-/// overflow workers on 12 threads or fewer; `base` and none otherwise.
-fn burst_workers_for(base: usize, parallelism: usize, on: bool) -> (usize, usize) {
-    if !on || parallelism > 12 {
+/// `parallelism` threads, `ecores` of them on efficiency cores, with the
+/// switch `on`: two primaries and up to two overflow workers on 12 threads
+/// or fewer with fewer than 4 efficiency-core processors; `base` and none
+/// otherwise.
+fn burst_workers_for(base: usize, parallelism: usize, ecores: usize, on: bool) -> (usize, usize) {
+    if !on || parallelism > 12 || ecores >= 4 {
         return (base, 0);
     }
     let primary = base.min(2);
@@ -682,7 +687,10 @@ fn scheduler() -> Option<&'static Scheduler> {
         let asked_burst = explicit.is_none() && burst_on();
         let (workers, burst) = match explicit {
             Some(n) => (n.clamp(1, 64), 0),
-            None => burst_workers_for(default_workers, parallelism, asked_burst),
+            None => {
+                let ecores = if asked_burst { crate::modules::placement::efficiency_processors() } else { 0 };
+                burst_workers_for(default_workers, parallelism, ecores, asked_burst)
+            }
         };
         let (started, burst_started) = spawn_workers(workers, burst, |i, overflow| {
             let name = if overflow { format!("dstorage burst {i}") } else { format!("dstorage {i}") };
@@ -705,7 +713,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 overflow = burst_started,
                 threads = parallelism,
                 "dstorage: overflow workers help the primaries only when reads pile up or an urgent read waits \
-                 (LEONIDA_DSTORAGE_BURST; none above 12 threads)"
+                 (LEONIDA_DSTORAGE_BURST; none above 12 threads or on a hybrid processor)"
             );
         }
         #[cfg(feature = "diagnostics")]
@@ -1978,11 +1986,14 @@ mod queue_tests {
 
     #[test]
     fn overflow_workers_only_with_the_switch_on_small_cpus() {
-        assert_eq!(burst_workers_for(4, 8, false), (4, 0));
-        assert_eq!(burst_workers_for(4, 8, true), (2, 2));
-        assert_eq!(burst_workers_for(3, 12, true), (2, 1));
-        assert_eq!(burst_workers_for(2, 4, true), (2, 0));
-        assert_eq!(burst_workers_for(12, 16, true), (12, 0));
+        assert_eq!(burst_workers_for(4, 8, 0, false), (4, 0));
+        assert_eq!(burst_workers_for(4, 8, 0, true), (2, 2));
+        assert_eq!(burst_workers_for(3, 12, 0, true), (2, 1));
+        assert_eq!(burst_workers_for(2, 4, 0, true), (2, 0));
+        assert_eq!(burst_workers_for(12, 16, 0, true), (12, 0));
+        // A hybrid processor keeps its workers and gets no overflow ones.
+        assert_eq!(burst_workers_for(4, 12, 4, true), (4, 0));
+        assert_eq!(burst_workers_for(4, 12, 2, true), (2, 2));
     }
 
     #[test]

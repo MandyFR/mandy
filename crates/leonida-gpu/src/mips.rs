@@ -708,16 +708,22 @@ fn sync_kept_bytes(m: &Mips) {
     KEPT_BYTES.store(m.store.kept_bytes, Relaxed);
 }
 
-/// Looks taken shared by [`with_mips_read`] since the start.
+/// Looks taken shared by [`with_mips_read`] since the start: diagnostics
+/// builds only, so that the shared looks of other builds do not all write
+/// one cache line.
+#[cfg(feature = "diagnostics")]
 static SHARED_LOOKS: AtomicU64 = AtomicU64::new(0);
 
 /// `f` with the handles (none made yet: `None`), the lock taken shared with
 /// `LEONIDA_MIPS_SHARED_READ` and whole otherwise. `f` only looks.
 fn with_mips_read<R>(f: impl FnOnce(Option<&Mips>) -> R) -> R {
     if shared_read() {
-        let n = SHARED_LOOKS.fetch_add(1, Relaxed) + 1;
-        if n.is_power_of_two() && n >= 1 << 16 {
-            tracing::info!(looks = n, "mip handles: looks that shared the handles' lock so far (LEONIDA_MIPS_SHARED_READ)");
+        #[cfg(feature = "diagnostics")]
+        {
+            let n = SHARED_LOOKS.fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() && n >= 1 << 16 {
+                tracing::info!(looks = n, "mip handles: looks that shared the handles' lock so far (LEONIDA_MIPS_SHARED_READ)");
+            }
         }
         let g = MIPS.read().unwrap_or_else(|e| e.into_inner());
         f(g.as_ref())

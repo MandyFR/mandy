@@ -11,10 +11,20 @@
 //! Bounded: at most [`MOST_PENDING`] of heaps wait or are being released at
 //! once (a heap counts until its release has returned), and at most
 //! [`QUEUE`] batches wait. A heap that does not fit, one handed over while
-//! the card's use is at or past its target (its memory is wanted back now),
-//! or one the thread cannot take (not started, queue full) is released at
-//! once, where it was before. Nothing drawn changes: no piece of a heap is
-//! in use when it goes, and the heap goes all the same, a moment later.
+//! the card's use is at or past its target or the RAM is short
+//! (`crate::heaps::ram_short_now`: its memory is wanted back now), or one
+//! the thread cannot take (not started, queue full) is released at once,
+//! where it was before. Nothing drawn changes: no piece of a heap is in use
+//! when it goes, and the heap goes all the same, a moment later.
+//!
+//! The memory line counts a deferred heap as gone a moment early: its
+//! caller (`crate::heaps`, `release`) says `crate::hostmem::heap_of_pieces_gone`
+//! before handing it here, so for the time it waits (at most
+//! [`MOST_PENDING`]) the line shows up to that much less than the driver
+//! still holds.
+//!
+//! The release thread is never stopped: it sleeps on its queue for the rest
+//! of the run, and the heaps still queued at exit go with the process.
 //! Adapted from skuza-oss/vodka v0.7.3, GPL-3.0-or-later.
 
 use std::sync::OnceLock;
@@ -80,10 +90,11 @@ fn reserve(pending: &AtomicU64, bytes: u64, pressed: bool) -> Option<Reserved<'_
     Some(Reserved { pending, bytes })
 }
 
-/// Whether the card's use is at or past its target: an emptied heap goes at
-/// once then.
-fn pressed(figures: Option<crate::cardmem::Figures>) -> bool {
-    figures.is_some_and(|f| f.budget != 0 && f.used >= f.target())
+/// Whether the card's use is at or past its target (`figures`) or the RAM
+/// is short (`ram_short`, asked only when the card is not): an emptied heap
+/// goes at once then.
+fn pressed(figures: Option<crate::cardmem::Figures>, ram_short: impl FnOnce() -> bool) -> bool {
+    figures.is_some_and(|f| f.budget != 0 && f.used >= f.target()) || ram_short()
 }
 
 /// A heap and its share of [`PENDING`]: dropped, the heap is released first.
@@ -149,7 +160,7 @@ pub(crate) fn release(heap: ID3D12Heap, bytes: u64) {
         drop(heap);
         return;
     }
-    let is_pressed = pressed(crate::cardmem::figures());
+    let is_pressed = pressed(crate::cardmem::figures(), crate::heaps::ram_short_now);
     let Some(reserved) = reserve(&PENDING, bytes, is_pressed) else {
         drop(heap);
         count(if is_pressed { PRESSED } else { NO_ROOM });
@@ -188,6 +199,7 @@ mod tests {
         let pending = AtomicU64::new(0);
         assert!(reserve(&pending, 1 << 20, true).is_none());
         assert_eq!(pending.load(Relaxed), 0);
-        assert!(!pressed(None));
+        assert!(!pressed(None, || false));
+        assert!(pressed(None, || true), "a short RAM releases at once");
     }
 }

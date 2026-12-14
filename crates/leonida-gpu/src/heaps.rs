@@ -515,6 +515,15 @@ fn ram_left() -> Option<(u64, u64)> {
     (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some((m.ullAvailPageFile, m.ullAvailPhys))
 }
 
+/// Whether the RAM is short now, for a heap emptied with
+/// `LEONIDA_HEAP_DEFER_RELEASE` (`crate::heapreap`): asked of Windows at
+/// the call (a heap empties a few times a second at most), with the line
+/// [`second`] last kept (`LEONIDA_HEAP_SPARE_TRIM`; [`RAM_SHORT`] when it
+/// keeps none).
+pub(crate) fn ram_short_now() -> bool {
+    ram_short(RAM_SHORT_NOW.load(Ordering::Relaxed), ram_left())
+}
+
 /// The RAM's last answer ([`ram_short`]).
 static RAM_SHORT_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Since the start: spares released, of the card's and of the PC's memory;
