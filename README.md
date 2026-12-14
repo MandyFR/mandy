@@ -374,7 +374,7 @@ players who tested it and sent us their reports, and to the projects listed belo
   (`keeps_shown`, `LEONIDA_MIPS_KEEP_COMPLETE`, `crates/leonida-gpu/src/mips.rs`).
   The submission passing its turn to trim the kept mip textures while their lock is held, after its #947
   (`trim_store_for_submission`, `LEONIDA_MIPS_TRIM_TRY`, `crates/leonida-gpu/src/mips.rs`).
-  while the card is past its target, the switch and the log line. Its `f66e98a` (v0.6.0), `ad61e45` (v0.7.0) and
+  Its `f66e98a` (v0.6.0), `ad61e45` (v0.7.0) and
   `0585b40` (v0.7.1), GPL-3.0-or-later, are the source of the alias pool's formats kept apart (on by default since
   2.0.5, `crates/leonida-gpu/src/poolheap.rs`): the shoreline's RGBA32F and R11G11B10 pair kept apart where it
   overlaps in part (rison1337, its #443), the HDR textures of different formats kept apart in tiles (adwen-007, its
