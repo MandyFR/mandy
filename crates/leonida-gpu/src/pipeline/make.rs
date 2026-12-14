@@ -1294,7 +1294,11 @@ static IN_PLAY_WAIT_ENDED_MS: AtomicU64 = AtomicU64::new(0);
 
 /// How long after its last tick in play, or the end of a full wait counted for play, the title still counts
 /// as in play: a loading screen, which does not tick, ends it. A loading that begins right after a tick is
-/// taken for play for as long: no detour tells its start (the title's table has none for it).
+/// taken for play for as long: no detour tells its start (the title's table has none for it). Full waits keep
+/// play for longer ([`in_play`]): one counted for play holds it however long it lasts, and the ends of waits
+/// one after the other carry it on until [`IN_PLAY_WAITS_AT_MOST_MS`] (30 s) after the last tick, then these
+/// 1.5 s; so a loading whose first wait began within 1.5 s of a tick can be taken for play for that long
+/// (said past [`HELD_SAID_PAST_MS`], [`held_without_tick`]).
 const IN_PLAY_WITHIN_MS: u64 = 1_500;
 
 /// The longest after its last tick that the ends of waits keep the title in play ([`in_play_since`]): waits
@@ -1323,9 +1327,64 @@ fn entered_play(last: u64, now: u64) {
             frame = crate::frame::current(),
             without_ticks_ms = if last == 0 { None } else { Some(now.saturating_sub(last)) },
             being_made = waiting(),
-            "pipelines: in play (the game ticks): geometry draws at the render size go without a pipeline being \
-             made, at most the in-game workers make the pipelines not asked for, below normal priority; until it \
-             stops ticking (a loading): every draw waits, every worker, normal priority"
+            "{}",
+            entered_play_said(wait_pipelines())
+        );
+    }
+}
+
+/// [`entered_play`]'s words, with `LEONIDA_WAIT_PIPELINES=1` (`wait`) or without: the draws go without
+/// their pipeline only without it ([`skips_draw`]).
+fn entered_play_said(wait: bool) -> &'static str {
+    if wait {
+        "pipelines: in play (the game ticks): geometry draws wait for a pipeline being made \
+         (LEONIDA_WAIT_PIPELINES=1), at most the in-game workers make the pipelines not asked for, below normal \
+         priority; until it stops ticking (a loading): every worker, normal priority"
+    } else {
+        "pipelines: in play (the game ticks): geometry draws at the render size go without a pipeline being \
+         made, at most the in-game workers make the pipelines not asked for, below normal priority; until it \
+         stops ticking (a loading): every draw waits, every worker, normal priority"
+    }
+}
+
+/// How long without a tick full waits may keep the title in play before it is said ([`held_without_tick`]).
+const HELD_SAID_PAST_MS: u64 = 5_000;
+
+/// How long full waits counted for play have kept the title in play without a tick, at `now` with the last
+/// tick at `last` (host ms), if past [`HELD_SAID_PAST_MS`]: a loading taken for play, or a frame held that
+/// long by pipelines being made. `None` under it, or before the first tick.
+fn held_without_tick(last: u64, now: u64) -> Option<u64> {
+    let held = now.saturating_sub(last);
+    (last != 0 && held > HELD_SAID_PAST_MS).then_some(held)
+}
+
+/// Whether a stretch without ticks since the tick at `last` is said: once a stretch (`said` keeps the last
+/// tick said for), and 32 stretches a run at most (`count`).
+fn held_is_said(said: &AtomicU64, count: &AtomicU64, last: u64) -> bool {
+    said.swap(last, Ordering::Relaxed) != last && count.fetch_add(1, Ordering::Relaxed) < 32
+}
+
+/// A full wait counted for play ends at `now` (host ms): if waits have kept the title in play for more than
+/// [`HELD_SAID_PAST_MS`] since its last tick, it is said, once a stretch.
+fn note_held(now: u64) {
+    static SAID_FOR: AtomicU64 = AtomicU64::new(0);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let last = LAST_TICK_MS.load(Ordering::Relaxed);
+    let Some(held) = held_without_tick(last, now) else { return };
+    if held_is_said(&SAID_FOR, &SAID, last) {
+        tracing::info!(
+            frame = crate::frame::current(),
+            without_ticks_ms = held,
+            waits = IN_PLAY_WAITS.load(Ordering::Relaxed),
+            being_made = waiting(),
+            "pipelines: full waits keep the title in play without a tick for more than {} s (a loading taken for \
+             play, or a frame held by pipelines being made): {}",
+            HELD_SAID_PAST_MS / 1000,
+            if wait_pipelines() {
+                "draws wait as in play"
+            } else {
+                "geometry draws at the render size go without a pipeline being made meanwhile"
+            }
         );
     }
 }
@@ -1390,8 +1449,10 @@ impl Drop for InPlayWait {
     fn drop(&mut self) {
         if self.0 {
             // The end first: a wait right after it on the same frame finds the grace ([`in_play_since`]).
-            IN_PLAY_WAIT_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
+            let now = crate::host::now_ms().max(1);
+            IN_PLAY_WAIT_ENDED_MS.store(now, Ordering::Relaxed);
             IN_PLAY_WAITS.fetch_sub(1, Ordering::Relaxed);
+            note_held(now);
         }
     }
 }
@@ -5332,6 +5393,36 @@ mod tests {
         // S1: a wait is counted by the tick's window or the grace only, not because other counted waits run.
         assert!(!wait_counts_for_play(tick, 0, tick + 2_000), "2 s after the tick, no counted wait ended");
         assert!(in_play_from(tick, 0, 1, tick + 2_000), "while play lasts by a wait under way");
+    }
+
+    /// The entry into play says what draws do by `LEONIDA_WAIT_PIPELINES`: with it they wait.
+    #[test]
+    fn the_entry_into_play_says_what_draws_do_by_the_switch() {
+        let without = entered_play_said(false);
+        assert!(without.contains("go without a pipeline"), "{without}");
+        let with = entered_play_said(true);
+        assert!(!with.contains("go without"), "{with}");
+        assert!(with.contains("geometry draws wait") && with.contains("LEONIDA_WAIT_PIPELINES=1"), "{with}");
+        assert!(!with.contains("  ") && !without.contains("  "), "one space between words");
+    }
+
+    /// r4 S1: waits that keep the title in play more than 5 s after its last tick are said, once a stretch
+    /// without ticks; never before the first tick.
+    #[test]
+    fn waits_holding_play_past_five_seconds_without_a_tick_are_said_once() {
+        let tick = 10_000;
+        assert_eq!(held_without_tick(0, 60_000), None, "no tick yet");
+        assert_eq!(held_without_tick(tick, tick + HELD_SAID_PAST_MS), None);
+        assert_eq!(held_without_tick(tick, tick + HELD_SAID_PAST_MS + 1), Some(HELD_SAID_PAST_MS + 1));
+        assert_eq!(held_without_tick(tick, tick - 5), None, "a clock read before the tick's store");
+        let (said, count) = (AtomicU64::new(0), AtomicU64::new(0));
+        assert!(held_is_said(&said, &count, tick));
+        assert!(!held_is_said(&said, &count, tick), "the same stretch");
+        assert!(held_is_said(&said, &count, tick + 40_000), "a stretch after a new tick");
+        for n in 2..32 {
+            assert!(held_is_said(&said, &count, tick + 40_000 + n));
+        }
+        assert!(!held_is_said(&said, &count, tick + 90_000), "32 a run at most");
     }
 
     /// S2: a render size must look like one for the output: its sides' ratio within 5 % of the output's, and
