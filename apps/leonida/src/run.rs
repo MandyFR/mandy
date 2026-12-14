@@ -241,8 +241,9 @@ pub fn run(
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
-    // The game actions (`LEONIDA_GAME_ACTIONS=1`, game_actions.rs): the title's cheat update, once a
-    // frame, goes through the runtime, which runs there what the Lua mods (and the trainer) ask.
+    // The game actions (the trainer menu on at the start, read from the settings above, or
+    // `LEONIDA_GAME_ACTIONS=1`; game_actions.rs): the title's cheat update, once a frame, goes through
+    // the runtime, which runs there what the trainer (and the Lua mods) ask.
     // SAFETY: the image stays mapped, and nothing of it has run yet.
     let _ = unsafe { crate::game_actions::install(image.base(), image.info()) };
     dlss(&hash, &image)?;

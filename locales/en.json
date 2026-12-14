@@ -474,7 +474,7 @@
         "setting.texture_upgrades_a_frame.label": "Texture upgrades a frame",
         "setting.timecycle_quality.about": "Quality of the time-of-day effects.",
         "setting.timecycle_quality.label": "Time-of-day quality",
-        "setting.trainer.about": "The trainer menu over the game (teleport, vehicles, the Lua mods' pages). Off by default: F4 opens nothing until it is on. Takes effect at once; the Lua mods run either way.",
+        "setting.trainer.about": "The trainer menu over the game (teleport, vehicles, the Lua mods' pages). Off by default: F4 opens nothing until it is on. The menu takes effect at once; its game actions (teleport, vehicles, weather...) start with the game: turned on while playing, they work from the next start. The Lua mods run either way.",
         "setting.trainer.label": "Trainer menu (F4)",
         "setting.transfer_queues_enabled.about": "Lets the title use its transfer queues.",
         "setting.transfer_queues_enabled.label": "Transfer queues",

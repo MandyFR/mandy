@@ -168,8 +168,8 @@ link that leads out of it is refused), reads up to 4 MiB, writes up to 1 MiB, ne
 `leonida.teleport(x, y, z [, hold_seconds])` and `leonida.player_position()` move and read the player, once the
 runtime knows where the player is (until then they give `nil` and why).
 
-With `LEONIDA_GAME_ACTIONS=1`, a mod can also act in the title through the title's own code, on the title's own
-thread (`apps/leonida/src/game_actions.rs`):
+With the game actions on (the trainer menu on at the start, or `LEONIDA_GAME_ACTIONS=1`), a mod can also act in the
+title through the title's own code, on the title's own thread (`apps/leonida/src/game_actions.rs`):
 
 - `leonida.game(command)` queues one of the game actions' commands (time of day, pause, weather, spawning...): true,
   or nil and why;

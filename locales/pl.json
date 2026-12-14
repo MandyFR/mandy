@@ -473,7 +473,7 @@
         "setting.texture_upgrades_a_frame.label": "Ulepszenia tekstur na klatkę",
         "setting.timecycle_quality.about": "Jakość efektów pory dnia.",
         "setting.timecycle_quality.label": "Jakość pory dnia",
-        "setting.trainer.about": "Menu trainera nad grą (teleport, pojazdy, strony modów Lua). Domyślnie wyłączone: F4 nic nie otwiera, dopóki go nie włączysz. Działa od razu; mody Lua działają tak czy inaczej.",
+        "setting.trainer.about": "Menu trainera nad grą (teleport, pojazdy, strony modów Lua). Domyślnie wyłączone: F4 nic nie otwiera, dopóki go nie włączysz. Menu działa od razu; jego akcje w grze (teleport, pojazdy, pogoda…) startują razem z grą: włączone w trakcie gry, działają od następnego uruchomienia. Mody Lua działają tak czy inaczej.",
         "setting.trainer.label": "Menu trainera (F4)",
         "setting.transfer_queues_enabled.about": "Pozwala grze używać kolejek transferu.",
         "setting.transfer_queues_enabled.label": "Kolejki transferu",

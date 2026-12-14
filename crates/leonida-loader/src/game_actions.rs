@@ -1,5 +1,6 @@
 //! Where the title's own code for the trainer menu's game actions is, and the hook that runs them once a frame
-//! on the title's own thread (`docs/mod-menu.md`, "Game actions"). Off unless `LEONIDA_GAME_ACTIONS=1`.
+//! on the title's own thread (`docs/mod-menu.md`, "Game actions"). On when the trainer menu is on at the start, or
+//! with `LEONIDA_GAME_ACTIONS=1`; `LEONIDA_GAME_ACTIONS=0` keeps them off ([`wanted_with`]).
 //!
 //! The title has a cheat system of its own: a function reads the pad once a frame (a step of the title's update
 //! graph), and a typed cheat is run through a table of sixteen handlers that take no argument. That function is
@@ -15,12 +16,24 @@
 
 use crate::pattern::Pattern;
 
-/// The environment variable that turns the game actions on (`=1`).
+/// The environment variable that turns the game actions on (`=1`) or off (`=0`), over the trainer menu.
 pub const ENV: &str = "LEONIDA_GAME_ACTIONS";
 
-/// Whether this run asks for the game actions.
-pub fn wanted() -> bool {
-    std::env::var_os(ENV).is_some_and(|v| v == "1")
+/// Whether this run asks for the game actions, `trainer` being whether the trainer menu is on at the start (its
+/// `trainer` option in `settings.ini`, or `LEONIDA_MENU`): see [`wanted_with`].
+pub fn wanted(trainer: bool) -> bool {
+    wanted_with(std::env::var_os(ENV).as_deref(), trainer)
+}
+
+/// [`wanted`] from the variable's value: `1` (or `on`) turns the game actions on and `0` (or `off`) off, whatever
+/// the trainer menu; unset or any other value, they are on when the trainer menu is. The launcher clears every
+/// `LEONIDA_` variable, so a player who turns the trainer on in F1 or the launcher has its actions this way.
+pub fn wanted_with(env: Option<&std::ffi::OsStr>, trainer: bool) -> bool {
+    match env.and_then(|v| v.to_str()).map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") => true,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") => false,
+        _ => trainer,
+    }
 }
 
 /// What the actions need of the title, each an offset in its image (or a number read from its code).
@@ -423,6 +436,26 @@ mod tests {
             code[place_at(i)..][..bytes.len()].copy_from_slice(&bytes);
         }
         code
+    }
+
+    #[test]
+    fn the_variable_wins_and_else_the_trainer_decides() {
+        use std::ffi::OsStr;
+        for trainer in [false, true] {
+            // Unset: as the trainer menu at the start.
+            assert_eq!(wanted_with(None, trainer), trainer);
+            // `1` on, `0` off, whatever the trainer menu.
+            assert!(wanted_with(Some(OsStr::new("1")), trainer));
+            assert!(!wanted_with(Some(OsStr::new("0")), trainer));
+            assert!(wanted_with(Some(OsStr::new(" on ")), trainer));
+            assert!(!wanted_with(Some(OsStr::new("OFF")), trainer));
+            // Anything else is as unset.
+            assert_eq!(wanted_with(Some(OsStr::new("")), trainer), trainer);
+            assert_eq!(
+                wanted_with(Some(OsStr::new("yes please")), trainer),
+                trainer
+            );
+        }
     }
 
     #[test]

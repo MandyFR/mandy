@@ -566,7 +566,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "trainer",
         page: Page::Picture,
         label: "Trainer menu (F4)",
-        about: "The trainer menu over the game (teleport, vehicles, the Lua mods' pages). Off by default: F4 opens nothing until it is on. Takes effect at once; the Lua mods run either way.",
+        // The menu follows the option at once (`leonida_menu::set_trainer`); its game actions hook the title before
+        // it runs (`apps/leonida/src/game_actions.rs`, `install`), so only an option on at the start has them.
+        about: "The trainer menu over the game (teleport, vehicles, the Lua mods' pages). Off by default: F4 opens nothing until it is on. The menu takes effect at once; its game actions (teleport, vehicles, weather...) start with the game: turned on while playing, they work from the next start. The Lua mods run either way.",
         target: Target::Trainer,
         choices: SWITCH,
         when: When::Now,

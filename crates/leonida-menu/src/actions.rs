@@ -7,9 +7,11 @@
 //! today is [`NotYet`], which answers every one with the reason, except the
 //! teleports: [`Player`] does those by writing the player's position into the
 //! title's memory (`knobs::PlayerHook`), when the runtime found where it is.
-//! With `LEONIDA_GAME_ACTIONS=1` the runtime also lends a `knobs::GameHook`:
-//! wanted level, time of day, weather and the title's own cheats, run by the
-//! title's own code on its own thread; [`Player`] asks it first.
+//! With the trainer on at the start (or `LEONIDA_GAME_ACTIONS=1`) the runtime
+//! also lends a `knobs::GameHook`: wanted level, time of day, weather and the
+//! title's own cheats, run by the title's own code on its own thread;
+//! [`Player`] asks it first. Without it, a script feature says
+//! [`OFF_THIS_RUN`].
 
 use crate::knobs::{self, NO_PLAYER};
 use crate::model::{Id, Value};
@@ -25,8 +27,12 @@ pub trait GameActions: Send {
     fn apply(&mut self, id: Id, value: Value) -> Result<Option<String>, String>;
 }
 
-/// The reason given for every script feature today.
+/// The reason given for a script feature the game actions do not have.
 pub const NOT_YET: &str = "Not available yet: needs the title's script natives, which the runtime cannot call yet (docs/mod-menu.md).";
+
+/// The reason given for every script feature when the game actions do not run in this process: they start with
+/// the game, when the trainer is on then (`apps/leonida/src/game_actions.rs`, `install`).
+pub const OFF_THIS_RUN: &str = "Not available in this run: the game actions start with the game when the trainer is on. Turned on while playing, they work from the next start; on at the start, the log says why not (game actions).";
 
 /// No script features.
 pub struct NotYet;
@@ -83,6 +89,7 @@ impl GameActions for Player {
                     "No Vice City position: set LEONIDA_VICE_CITY=x,y,z (docs/mod-menu.md).".into()
                 })
             }
+            _ if knobs::game().is_none() => Err(OFF_THIS_RUN.into()),
             _ => NotYet.available(id),
         }
     }
@@ -142,10 +149,19 @@ mod tests {
     #[test]
     fn the_game_hook_answers_its_items_and_the_rest_say_why_not() {
         let _one = knobs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Without a hook every script feature says why it is not there.
+        // Without a hook every script feature says why it is not there: the
+        // game actions are not running in this run.
         let mut player = Player::default();
         if knobs::game().is_none() {
-            assert_eq!(player.available("player.wanted"), Err(NOT_YET.into()));
+            assert_eq!(player.available("player.wanted"), Err(OFF_THIS_RUN.into()));
+            assert_eq!(
+                player.available("teleport.waypoint"),
+                Err(OFF_THIS_RUN.into())
+            );
+            assert_eq!(
+                player.apply("teleport.waypoint", Value::None),
+                Err(OFF_THIS_RUN.into())
+            );
             assert_eq!(player.value("player.wanted"), Value::None);
         }
         knobs::provide_game(knobs::GameHook {

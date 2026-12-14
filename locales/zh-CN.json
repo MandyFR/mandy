@@ -477,7 +477,7 @@
         "setting.texture_upgrades_a_frame.label": "每帧纹理升级数",
         "setting.timecycle_quality.about": "昼夜时间循环效果品质。",
         "setting.timecycle_quality.label": "昼夜效果品质",
-        "setting.trainer.about": "游戏上方的修改器菜单（传送、载具、Lua 模组页面）。默认关闭：开启前按 F4 不会打开任何内容。立即生效；Lua 模组始终照常运行。",
+        "setting.trainer.about": "游戏上方的修改器菜单（传送、载具、Lua 模组页面）。默认关闭：开启前按 F4 不会打开任何内容。菜单立即生效；其游戏操作（传送、载具、天气等）随游戏启动：游戏中开启后，需下次启动才可用。Lua 模组始终照常运行。",
         "setting.trainer.label": "修改器菜单 (F4)",
         "setting.transfer_queues_enabled.about": "允许游戏使用传输队列。",
         "setting.transfer_queues_enabled.label": "传输队列",

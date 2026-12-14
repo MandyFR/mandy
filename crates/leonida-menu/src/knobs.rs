@@ -158,8 +158,9 @@ pub fn player() -> Option<&'static PlayerHook> {
 }
 
 /// What the runtime can do in the title itself, through the title's own code on the title's own thread
-/// (`apps/leonida/src/game_actions.rs`, `LEONIDA_GAME_ACTIONS=1`): wanted level, time of day, weather, the
-/// title's cheats. Each answers `None` for an item that is not its own, and the menu then asks elsewhere.
+/// (`apps/leonida/src/game_actions.rs`; the trainer on at the start, or `LEONIDA_GAME_ACTIONS=1`): wanted level,
+/// time of day, weather, the title's cheats. Each answers `None` for an item that is not its own, and the menu
+/// then asks elsewhere.
 pub struct GameHook {
     /// `Ok` when the item can work now, else why not.
     pub available: fn(id: &str) -> Option<Result<(), String>>,
@@ -233,8 +234,7 @@ pub fn script() -> Option<&'static ScriptHook> {
 }
 
 /// Why a script cannot act in the title.
-pub const NO_SCRIPT: &str =
-    "Not available: the game actions are off (LEONIDA_GAME_ACTIONS=1 turns them on).";
+pub const NO_SCRIPT: &str = "Not available: the game actions are off (the trainer on at the start, or LEONIDA_GAME_ACTIONS=1, turns them on).";
 
 /// Why nothing can be done with the player.
 pub const NO_PLAYER: &str =

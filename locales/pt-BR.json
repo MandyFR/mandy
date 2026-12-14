@@ -473,7 +473,7 @@
         "setting.texture_upgrades_a_frame.label": "Atualiz. de textura/quadro",
         "setting.timecycle_quality.about": "Qualidade dos efeitos de hora do dia.",
         "setting.timecycle_quality.label": "Qualidade do ciclo de horário",
-        "setting.trainer.about": "O menu do trainer sobre o jogo (teleporte, veículos, as páginas dos mods Lua). Desligado por padrão: F4 não abre nada até ser ligado. Vale na hora; os mods Lua rodam de qualquer forma.",
+        "setting.trainer.about": "O menu do trainer sobre o jogo (teleporte, veículos, as páginas dos mods Lua). Desligado por padrão: F4 não abre nada até ser ligado. O menu vale na hora; suas ações de jogo (teleporte, veículos, clima…) começam com o jogo: ligadas durante a partida, funcionam a partir do próximo início. Os mods Lua rodam de qualquer forma.",
         "setting.trainer.label": "Menu do trainer (F4)",
         "setting.transfer_queues_enabled.about": "Permite que o jogo use suas filas de transferência.",
         "setting.transfer_queues_enabled.label": "Filas de transferência",
