@@ -884,6 +884,19 @@ describe('setMfgUnlocker', () => {
   })
 })
 
+describe('setMfgUnlocker and the F1 menu file', () => {
+  test('off while the F1 menu has it on: the F1 line goes, the switch then shows off', async () => {
+    const { store, commands } = setup({}, {}, { 'menu_style.mfg_unlocker': '1' })
+    await store.loadValues()
+    const setValue = vi.spyOn(store, 'setValue')
+    store.setMfgUnlocker(false)
+    expect(setValue.mock.calls).toEqual([['menu_style.mfg_unlocker', 'default']])
+    expect(store.values['menu_style.mfg_unlocker']).toBeUndefined()
+    await store.flush()
+    expect(commands.saveSettings).toHaveBeenCalledWith(expect.anything(), { 'menu_style.mfg_unlocker': 'default' })
+  })
+})
+
 describe('setMfgUnlocker when settings.ini refuses its part', () => {
   const refused = () => vi.fn(async () => Promise.reject(new BackendError('save_settings', 'Read-only')))
   const lastSaved = (commands: ReturnType<typeof setup>['commands']) =>

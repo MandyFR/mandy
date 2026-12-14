@@ -260,6 +260,51 @@ export function mfgUnlockerWrites(
   return { useMfgUnlocker: on, settings }
 }
 
+/** The values of the game's F1 menu file the launcher reads come with settings.ini's, after this prefix (settings.rs `MENU_PREFIX`). */
+export const MENU_PREFIX = 'menu_style.'
+
+/** The launch options whose choice the game's F1 menu keeps in its own file (menu_style.ini), by their key there. */
+const F1_KEPT: Partial<Record<keyof LaunchOptions, string>> = {
+  displayMode: 'display_mode',
+  streamBudget: 'stream_budget',
+  cardBudget: 'card_budget',
+  useMfgUnlocker: 'mfg_unlocker',
+}
+
+/**
+ * The game's F1 menu choice for the launch option `key`, while the launcher leaves that option at its default: PLAY
+ * passes nothing for it then and the game takes the F1 choice, so the row shows it. Null for another option, an option
+ * the launcher changed, or no F1 choice in the file.
+ */
+export function f1Choice(
+  key: keyof LaunchOptions,
+  launch: LaunchOptions,
+  defaultLaunch: LaunchOptions,
+  values: Values,
+): string | null {
+  const kept = F1_KEPT[key]
+  if (kept === undefined || launch[key] !== defaultLaunch[key]) return null
+  return values[MENU_PREFIX + kept] ?? null
+}
+
+/**
+ * Whether the MFG Unlocker shows on (the PLAY drawer's card, SETTINGS › Upscaling): on in the launcher, or left off there
+ * and on in the game's F1 menu (PLAY then says nothing over it, process.rs `mfg_off_said`).
+ */
+export function mfgUnlockerShown(launch: Pick<LaunchOptions, 'useMfgUnlocker'>, values: Values): boolean {
+  return launch.useMfgUnlocker || values[MENU_PREFIX + F1_KEPT.useMfgUnlocker] === '1'
+}
+
+/**
+ * What the MFG Unlocker switch writes into the F1 menu file: turned off, the file's own choice goes (`default`: no line,
+ * off, as the game writes it), or it would stand under the launcher's off, the option's default; nothing otherwise (on,
+ * the launcher passes the unlocker and the F1 row follows the game's start).
+ */
+export function mfgUnlockerMenuWrite(on: boolean, values: Values): { key: string; value: string } | null {
+  const key = MENU_PREFIX + F1_KEPT.useMfgUnlocker
+  return !on && values[key] !== undefined ? { key, value: 'default' } : null
+}
+
 const MFG_DEFAULT_KEY = 'mfgDefaultApplied'
 
 /**

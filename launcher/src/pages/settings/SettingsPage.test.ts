@@ -1353,3 +1353,33 @@ describe('search', () => {
     expect(setLaunch).toHaveBeenCalledWith('ultrawide', true)
   })
 })
+
+describe("the F1 menu file under the launcher's defaults", () => {
+  const values = {
+    'menu_style.display_mode': 'windowed',
+    'menu_style.stream_budget': '4000',
+    'menu_style.mfg_unlocker': '1',
+  }
+
+  test('the display mode at its default says what F1 keeps, and a choice made here wins as before', async () => {
+    await open({ values })
+    const row = rowOf('Display mode')
+    const kept = within(row).getByRole('radio', { name: 'Game default (F1: Windowed)' })
+    expect(kept).toBeChecked()
+    expect(row).not.toHaveAttribute('data-changed')
+    await userEvent.setup().click(within(row).getByRole('radio', { name: 'Borderless' }))
+    await stores.settings.flush()
+    expect(within(rowOf('Display mode')).getByRole('radio', { name: 'Game default' })).not.toBeChecked()
+  })
+
+  test('a budget left empty shows the F1 budget, and the MFG Unlocker the F1 switch', async () => {
+    await open({ tab: /^Advanced/, values })
+    const field = within(rowOf('Stream budget')).getByRole('textbox')
+    expect(field).toHaveValue('')
+    expect(field).toHaveAttribute('placeholder', '4000 (F1)')
+    expect(within(rowOf('Video memory budget')).getByRole('textbox')).toHaveAttribute('placeholder', 'Auto')
+    await goTab(/^Upscaling/)
+    expect(within(rowOf('MFG Unlocker')).getByRole('switch')).toBeChecked()
+    expect(stores.settings.config.launch.useMfgUnlocker).toBe(false)
+  })
+})

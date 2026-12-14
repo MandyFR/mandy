@@ -999,6 +999,8 @@
   "settings.error.no_data_dir": "Legen Sie unter Einstellungen → Spiel & Ordner den Datenordner fest, um settings.ini zu speichern.",
   "settings.error.number": "Geben Sie eine gültige Zahl für {what} ein.",
   "settings.error.save": "Nicht gespeichert: {message}",
+  "settings.f1.default_kept": "{default} (F1: {value})",
+  "settings.f1.number": "{value} (F1)",
   "settings.graphics.console.hint": "Series S braucht weniger Videospeicher",
   "settings.graphics.console.label": "Grafik-Preset",
   "settings.graphics.console.option.series_s": "Series S",

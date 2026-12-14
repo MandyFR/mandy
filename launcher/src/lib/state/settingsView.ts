@@ -2,6 +2,7 @@ import type { Config, Definition, LaunchOptions, Values } from '../backend/types
 import { t, tId, type MessageId } from '../i18n/index.svelte'
 import { choiceId } from '../settings/choices'
 import { SETTINGS_LAYOUT, isDimmed, unplacedDefinitions, type LayoutRow, type SettingsTabId } from '../settings/layout'
+import { f1Choice } from '../settings/rules'
 import type { ThemeId } from './theme'
 
 export type RowValue = string | number | boolean
@@ -9,7 +10,7 @@ export type RowValue = string | number | boolean
 /** What a row reads: the settings store's data and the window's own settings. */
 export interface RowContext {
   config: Config
-  /** settings.ini as it shows (an absent key is `default`). */
+  /** settings.ini as it shows (an absent key is `default`), with the F1 menu file's own options (`MENU_PREFIX`). */
   values: Values
   definitions: readonly Definition[]
   /** The launch options the launcher starts with: a row differs from them when it is "changed". */
@@ -62,6 +63,16 @@ function valueAndDefault(row: LayoutRow, ctx: RowContext): { value: RowValue; is
     case 'action':
       return { value: '', isDefault: true }
   }
+}
+
+/**
+ * The game's F1 menu choice a launch row shows while the launcher leaves it at its default (`f1Choice`): the display
+ * mode, the two budgets, the MFG Unlocker. Null for any other row.
+ */
+export function rowF1Choice(row: LayoutRow, ctx: RowContext): string | null {
+  return row.source.kind === 'launch'
+    ? f1Choice(row.source.key, ctx.config.launch, ctx.defaultLaunch, ctx.values)
+    : null
 }
 
 /** The state of one row: its value, whether it is at its default and whether a row it depends on greys it out. */
