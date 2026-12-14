@@ -2120,7 +2120,17 @@ static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
 /// the host submission lock, so repeated submissions take the fast path.
 pub(crate) fn submission() {
     if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current() {
-        trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, crate::frame::current, Store::trim);
+        let wait = !crate::perf_flags::mips_trim_try();
+        if !trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, wait, crate::frame::current, Store::trim) {
+            let n = TRIM_PASSED.fetch_add(1, Relaxed) + 1;
+            if crate::perf_flags::worth_saying(n) {
+                tracing::info!(
+                    passed = n,
+                    "mip handles: the store's lock was held, the submission did not wait to trim it; a later one \
+                     does (LEONIDA_MIPS_TRIM_TRY)"
+                );
+            }
+        }
     }
     compaction();
 }
@@ -2813,19 +2823,40 @@ mod compact_tests {
     }
 }
 
+/// Submissions that passed their turn to trim the store, its lock held
+/// ([`trim_store_for_submission`]): since the start.
+static TRIM_PASSED: AtomicU64 = AtomicU64::new(0);
+
+/// Trims the store once per title frame. With `wait` false the submission
+/// does not wait for the store's lock (a storage worker may hold it for a
+/// whole read): it passes its turn (`false`) and the frame stays unchecked,
+/// for the next submission. The limit still holds at every entry
+/// (`Store::release`), and the ops the submission takes do not need this
+/// lock. Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later), after its
+/// #947.
 fn trim_store_for_submission(
     mips: &Mutex<Option<Mips>>,
     trimmed: &AtomicU64,
+    wait: bool,
     frame: impl FnOnce() -> u64,
     trim: impl FnOnce(&mut Store),
-) {
-    let mut mips = mips.lock().unwrap_or_else(|e| e.into_inner());
+) -> bool {
+    let mut mips = if wait {
+        mips.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        match mips.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        }
+    };
     // The frame may have advanced while we waited for the store.
     let checked = frame() + 1;
     if trimmed.load(Relaxed) < checked {
         trim(&mut mips.get_or_insert_with(Mips::default).store);
         trimmed.store(checked, Relaxed);
     }
+    true
 }
 
 #[test]
@@ -2834,7 +2865,7 @@ fn mip_submissions_in_the_same_title_frame_skip_rechecking_the_store() {
     let trimmed = AtomicU64::new(0);
     let mut checks = 0;
     for frame in [0, 0, 0, 1, 1, 3, 2, 3] {
-        trim_store_for_submission(&mips, &trimmed, || frame, |_| checks += 1);
+        trim_store_for_submission(&mips, &trimmed, true, || frame, |_| checks += 1);
     }
     assert_eq!(checks, 3);
 }
@@ -2855,7 +2886,7 @@ fn concurrent_mip_submissions_recheck_under_the_store_lock() {
                 assert!(trimmed.load(Relaxed) <= frame.load(Relaxed));
                 ready.wait();
                 wait.wait();
-                trim_store_for_submission(&mips, &trimmed, || frame.load(Relaxed), |_| {
+                trim_store_for_submission(&mips, &trimmed, true, || frame.load(Relaxed), |_| {
                     checks.fetch_add(1, Relaxed);
                 });
             });
@@ -2867,6 +2898,28 @@ fn concurrent_mip_submissions_recheck_under_the_store_lock() {
 
     assert_eq!(checks.load(Relaxed), 1);
     assert_eq!(trimmed.load(Relaxed), 2);
+}
+
+// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
+#[test]
+fn a_submission_passes_its_turn_to_trim_while_the_store_is_held() {
+    let mips = Mutex::new(None);
+    let trimmed = AtomicU64::new(0);
+    let mut checks = 0;
+    {
+        let _worker = mips.lock().unwrap();
+        // Held by a storage worker: no wait, no trim, and the frame stays unchecked.
+        assert!(!trim_store_for_submission(&mips, &trimmed, false, || 11, |_| checks += 1));
+        assert_eq!(trimmed.load(Relaxed), 0);
+    }
+    assert_eq!(checks, 0);
+    // Let go: the next submission of the frame trims, the one after has nothing to do.
+    assert!(trim_store_for_submission(&mips, &trimmed, false, || 11, |_| checks += 1));
+    assert!(trim_store_for_submission(&mips, &trimmed, false, || 11, |_| checks += 1));
+    assert_eq!(checks, 1);
+    assert!(trim_store_for_submission(&mips, &trimmed, false, || 12, |_| checks += 1));
+    assert_eq!(checks, 2);
+    assert_eq!(trimmed.load(Relaxed), 13);
 }
 
 /// Diagnostics builds with `LEONIDA_KEPT_CHECK=1` (read once): a change

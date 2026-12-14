@@ -293,6 +293,15 @@ pub(crate) fn mips_keep_complete() -> bool {
     env_default_on(&ON, "LEONIDA_MIPS_KEEP_COMPLETE", "an incomplete change of mip levels never replaces a complete texture")
 }
 
+/// Whether a submission that finds the mip store's lock held passes its turn
+/// to trim the store rather than wait for it (`crate::mips`
+/// `trim_store_for_submission`; on by default, `0` waits, as before 2.0.5).
+/// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
+pub(crate) fn mips_trim_try() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_MIPS_TRIM_TRY", "the submission does not wait for the mip store's lock to trim it")
+}
+
 /// Whether the `n`th time (from 1) a stability fix acts is worth a line in the
 /// log: the first eight, then each power of two, so that a fix acting every
 /// frame says so without filling the log.
