@@ -429,7 +429,8 @@ fn release(kind: usize, released: Option<Heap>) {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
+        // Here, or on a thread of its own (`LEONIDA_HEAP_DEFER_RELEASE`).
+        crate::heapreap::release(h.heap, HEAP);
     }
 }
 

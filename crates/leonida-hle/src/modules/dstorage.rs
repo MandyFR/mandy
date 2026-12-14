@@ -497,6 +497,16 @@ struct Lanes {
     clock: [u64; PRIORITY_CLASSES],
     now: u64,
     lane_now: [u64; PRIORITY_CLASSES],
+    /// Primary workers started, and how many of them run a read now: only
+    /// they count toward urgent-read contention ([`Lanes::burst_needed`]).
+    primary_workers: usize,
+    busy_primaries: usize,
+    /// Queued reads from which the overflow workers help; none when no
+    /// overflow worker started (`LEONIDA_DSTORAGE_BURST` off: the default).
+    burst_threshold: Option<usize>,
+    /// Threads waiting on `Scheduler::finished` (a full queue, `close_lane`):
+    /// a finish wakes that condition only when one waits.
+    finished_waiters: usize,
 }
 
 /// A queue's requests in the scheduler.
@@ -528,6 +538,8 @@ unsafe impl Send for Lane {}
 struct Job {
     lane: u64,
     seq: u64,
+    /// Run by an overflow worker ([`burst_workers_for`]).
+    burst: bool,
     request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
@@ -582,6 +594,53 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
+// Overflow workers (`LEONIDA_DSTORAGE_BURST`, off by default).
+//
+// On a CPU of 12 threads or fewer, a burst of ordinary reads (a cold drive)
+// can take every logical processor beside the title's threads and the list
+// translation. With the switch on, such a CPU runs two primary workers and
+// up to two overflow workers that sleep while the streaming is light and
+// help only when reads pile up ([`Lanes::burst_needed`]: the queued reads
+// reach twice the primaries, at least 4) or when a High or Realtime read
+// waits while every primary is busy. An explicit `LEONIDA_DSTORAGE_WORKERS`
+// keeps its count and no overflow worker. What is read and decoded is the
+// same; only which thread runs it changes.
+// Adapted from skuza-oss/vodka v0.7.3, GPL-3.0-or-later.
+
+/// `LEONIDA_DSTORAGE_BURST`: overflow workers on small CPUs (comment above);
+/// off by default.
+fn burst_on() -> bool {
+    leonida_core::switch::on("LEONIDA_DSTORAGE_BURST")
+}
+
+/// Primary and overflow workers for `base` default workers on a CPU of
+/// `parallelism` threads, with the switch `on`: two primaries and up to two
+/// overflow workers on 12 threads or fewer; `base` and none otherwise.
+fn burst_workers_for(base: usize, parallelism: usize, on: bool) -> (usize, usize) {
+    if !on || parallelism > 12 {
+        return (base, 0);
+    }
+    let primary = base.min(2);
+    (primary, base.saturating_sub(primary).min(2))
+}
+
+/// Spends the spawn attempts on primaries first: a failed attempt never
+/// leaves the only surviving worker an overflow one, which waits for a
+/// backlog. `spawn(i, overflow)` starts worker `i`. The primaries and the
+/// overflow workers started; none when none started.
+fn spawn_workers(primary: usize, burst: usize, mut spawn: impl FnMut(usize, bool) -> bool) -> Option<(usize, usize)> {
+    let mut started = 0;
+    for i in 0..primary + burst {
+        if spawn(i, started >= primary) {
+            started += 1;
+        }
+    }
+    (started != 0).then_some((started.min(primary), started.saturating_sub(primary)))
+}
+
+/// Reads run by overflow workers since the start.
+static BURST_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -602,6 +661,10 @@ fn scheduler() -> Option<&'static Scheduler> {
                     clock: [0; PRIORITY_CLASSES],
                     now: 0,
                     lane_now: [0; PRIORITY_CLASSES],
+                    primary_workers: 0,
+                    busy_primaries: 0,
+                    burst_threshold: None,
+                    finished_waiters: 0,
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -612,22 +675,39 @@ fn scheduler() -> Option<&'static Scheduler> {
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
         let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
-        let workers = std::env::var("LEONIDA_DSTORAGE_WORKERS")
+        let explicit = std::env::var("LEONIDA_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64))
-            .unwrap_or(default_workers);
-        let started = (0..workers)
-            .filter(|i| {
-                std::thread::Builder::new()
-                    .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
-                    .is_ok()
-            })
-            .count();
-        scheduler.workers_started.store(started, Ordering::Release);
-        tracing::debug!(workers = started, "dstorage: workers");
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        let asked_burst = explicit.is_none() && burst_on();
+        let (workers, burst) = match explicit {
+            Some(n) => (n.clamp(1, 64), 0),
+            None => burst_workers_for(default_workers, parallelism, asked_burst),
+        };
+        let (started, burst_started) = spawn_workers(workers, burst, |i, overflow| {
+            let name = if overflow { format!("dstorage burst {i}") } else { format!("dstorage {i}") };
+            std::thread::Builder::new()
+                .name(name)
+                .spawn(move || work(scheduler, overflow))
+                .is_ok()
+        })
+        .unwrap_or((0, 0));
+        {
+            let mut lanes = scheduler.lock();
+            lanes.primary_workers = started;
+            lanes.burst_threshold = (burst_started > 0).then_some((started * 2).max(4));
+        }
+        scheduler.workers_started.store(started + burst_started, Ordering::Release);
+        tracing::debug!(workers = started, burst = burst_started, "dstorage: workers");
+        if asked_burst {
+            tracing::info!(
+                primary = started,
+                overflow = burst_started,
+                threads = parallelism,
+                "dstorage: overflow workers help the primaries only when reads pile up or an urgent read waits \
+                 (LEONIDA_DSTORAGE_BURST; none above 12 threads)"
+            );
+        }
         #[cfg(feature = "diagnostics")]
         leonida_gpu::on_report(stats::report);
     });
@@ -665,8 +745,9 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-/// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+/// A worker: runs the next read of the most deserving queue. An overflow
+/// worker (`burst`) runs one only when [`Lanes::burst_needed`].
+fn work(scheduler: &'static Scheduler, burst: bool) {
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
     unsafe {
@@ -677,11 +758,17 @@ fn work(scheduler: &'static Scheduler) {
     }
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let Some(mut job) = lanes.start_for(burst, &scheduler.work) else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
+        if burst {
+            let n = BURST_RUNS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::info!(reads = n, "dstorage: reads run by overflow workers so far (LEONIDA_DSTORAGE_BURST)");
+            }
+        }
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
@@ -711,11 +798,47 @@ fn work(scheduler: &'static Scheduler) {
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
-        scheduler.finished.notify_all();
+        if lanes.finished_waiters > 0 {
+            scheduler.finished.notify_all();
+        }
     }
 }
 
 impl Lanes {
+    /// [`Lanes::start`] for a primary worker; for an overflow one (`burst`)
+    /// only when [`Lanes::burst_needed`]. Declining for a light load marks
+    /// no staging starved and counts no refusal. A primary that takes the
+    /// last idle one wakes the sleeping overflow workers if that makes them
+    /// needed (an urgent read now waits behind busy primaries).
+    /// Adapted from skuza-oss/vodka v0.7.3, GPL-3.0-or-later.
+    fn start_for(&mut self, burst: bool, work: &Condvar) -> Option<Job> {
+        if burst && !self.burst_needed() {
+            return None;
+        }
+        let mut job = self.start()?;
+        job.burst = burst;
+        if !burst {
+            self.busy_primaries += 1;
+            if self.busy_primaries == self.primary_workers && self.burst_needed() {
+                work.notify_all();
+            }
+        }
+        Some(job)
+    }
+
+    /// Whether an overflow worker helps: queued reads at the threshold, or
+    /// a High or Realtime read (class 2 or 3) waiting while every primary
+    /// is busy. Never without an overflow worker started.
+    fn burst_needed(&self) -> bool {
+        let Some(threshold) = self.burst_threshold else { return false };
+        let busy = self.busy_primaries >= self.primary_workers;
+        let mut waiting = 0;
+        self.lanes.values().any(|lane| {
+            waiting += lane.reads.len();
+            waiting >= threshold || (busy && lane.class >= 2 && !lane.reads.is_empty())
+        })
+    }
+
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any). If the winning lane's
@@ -804,6 +927,7 @@ impl Lanes {
         Some(Job {
             lane: id,
             seq,
+            burst: false,
             request,
             into,
             staging,
@@ -816,6 +940,9 @@ impl Lanes {
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+        if !job.burst {
+            self.busy_primaries = self.busy_primaries.saturating_sub(1);
+        }
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             if let Some(dest) = lane.running.remove(&job.seq) { self.destinations.remove(dest); }
@@ -957,13 +1084,17 @@ fn close_lane(id: u64) {
     }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+        lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        lanes.finished_waiters -= 1;
     }
     lanes.lanes.remove(&id);
-    scheduler.finished.notify_all();
+    if lanes.finished_waiters > 0 {
+        scheduler.finished.notify_all();
+    }
     drop(lanes);
     drop(dropped_requests);
     for into in dropped {
@@ -1187,10 +1318,12 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.work.notify_all();
             continue;
         }
+        lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        lanes.finished_waiters -= 1;
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -1843,6 +1976,87 @@ mod queue_tests {
         ));
     }
 
+    #[test]
+    fn overflow_workers_only_with_the_switch_on_small_cpus() {
+        assert_eq!(burst_workers_for(4, 8, false), (4, 0));
+        assert_eq!(burst_workers_for(4, 8, true), (2, 2));
+        assert_eq!(burst_workers_for(3, 12, true), (2, 1));
+        assert_eq!(burst_workers_for(2, 4, true), (2, 0));
+        assert_eq!(burst_workers_for(12, 16, true), (12, 0));
+    }
+
+    #[test]
+    fn failed_spawns_go_to_primaries_first_and_none_started_is_none() {
+        assert_eq!(spawn_workers(2, 2, |_, _| false), None);
+        // Only the last attempt starts: it is a primary, not an overflow worker.
+        let mut roles = Vec::new();
+        assert_eq!(
+            spawn_workers(2, 2, |i, overflow| {
+                roles.push(overflow);
+                i == 3
+            }),
+            Some((1, 0))
+        );
+        assert_eq!(roles, [false, false, false, false]);
+        roles.clear();
+        assert_eq!(
+            spawn_workers(2, 2, |i, overflow| {
+                roles.push(overflow);
+                i != 0
+            }),
+            Some((2, 1))
+        );
+        assert_eq!(roles, [false, false, false, true]);
+    }
+
+    #[test]
+    fn overflow_worker_sleeps_on_light_load_and_helps_on_backlog_or_urgent_reads() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.burst_threshold = Some(4);
+        lanes.lanes.insert(1, Lane::new(0, 16)); // normal (class 1)
+        lanes.lanes.insert(2, Lane::new(1, 16)); // high (class 2)
+        let work = Condvar::new();
+        for _ in 0..3 {
+            push_read(&mut lanes, 1, 1 << 20);
+        }
+        assert!(lanes.start_for(true, &work).is_none());
+        assert!(!lanes.starved, "declining for a light load starves nothing");
+        push_read(&mut lanes, 1, 1 << 20);
+        let helped = lanes.start_for(true, &work).expect("four queued reads wake an overflow worker");
+        assert!(helped.burst);
+        lanes.finish(&helped, Ok(()));
+        assert_eq!(lanes.busy_primaries, 0, "an overflow read is not a primary's");
+        for _ in 0..3 {
+            let job = lanes.start_for(false, &work).unwrap();
+            lanes.finish(&job, Ok(()));
+        }
+        assert_eq!(lanes.busy_primaries, 0);
+        push_read(&mut lanes, 1, 2 << 20);
+        push_read(&mut lanes, 1, 2 << 20);
+        let p1 = lanes.start_for(false, &work).unwrap();
+        let p2 = lanes.start_for(false, &work).unwrap();
+        assert_eq!(lanes.busy_primaries, 2);
+        push_read(&mut lanes, 2, 1 << 20);
+        let urgent = lanes.start_for(true, &work).expect("an urgent read behind busy primaries wakes it");
+        assert_eq!(urgent.lane, 2);
+        for job in [urgent, p1, p2] {
+            lanes.finish(&job, Ok(()));
+        }
+        assert_eq!(lanes.busy_primaries, 0);
+    }
+
+    #[test]
+    fn without_overflow_workers_nothing_changes() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 64));
+        for _ in 0..16 {
+            push_read(&mut lanes, 1, 4096);
+        }
+        assert!(!lanes.burst_needed());
+        assert!(lanes.start_for(true, &Condvar::new()).is_none());
+        assert!(lanes.start_for(false, &Condvar::new()).is_some());
+    }
+
     fn test_lanes(staging: u64) -> Lanes {
         Lanes {
             lanes: HashMap::new(),
@@ -1856,6 +2070,10 @@ mod queue_tests {
             clock: [0; PRIORITY_CLASSES],
             now: 0,
             lane_now: [0; PRIORITY_CLASSES],
+            primary_workers: 2,
+            busy_primaries: 0,
+            burst_threshold: None,
+            finished_waiters: 0,
         }
     }
 

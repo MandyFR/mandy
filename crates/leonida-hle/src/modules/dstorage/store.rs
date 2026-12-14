@@ -71,6 +71,12 @@ const LOOK_EVERY: u64 = 256 << 20;
 const SCRATCH_RETAIN_CAP: usize = 8 << 20;
 /// Payloads up to this size are merged with their record header into one write.
 const WRITE_MERGE_MAX: usize = 16 << 10;
+/// With `LEONIDA_DSTORAGE_STORE_BATCH` ([`write_batched`]): payloads up to
+/// this size are merged with their header, and a batch takes at most this
+/// many entries and bytes (one entry larger than the bytes goes alone).
+const BATCH_MERGE_MAX: usize = 64 << 10;
+const BATCH_ENTRIES: usize = 32;
+const BATCH_BYTES: usize = 16 << 20;
 /// Records read per chunk when loading `index.bin` at startup (~64 KiB).
 const INDEX_CHUNK_RECORDS: usize = 910;
 
@@ -474,14 +480,7 @@ fn append_entry(
     if merge {
         write_buf.extend_from_slice(bytes);
     }
-    let mut record = [0u8; INDEX_RECORD];
-    record[..KEY].copy_from_slice(&entry.key.0);
-    record[KEY..KEY + 8].copy_from_slice(&loc.offset.to_le_bytes());
-    record[KEY + 8..KEY + 12].copy_from_slice(&loc.path_len.to_le_bytes());
-    record[KEY + 12..KEY + 16].copy_from_slice(&loc.len.to_le_bytes());
-    record[KEY + 16..KEY + 20].copy_from_slice(&loc.crc.to_le_bytes());
-    let own = zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]);
-    record[INDEX_RECORD - 4..].copy_from_slice(&own.to_le_bytes());
+    let record = index_record(&entry.key, &loc);
 
     if merge {
         write_all_at(&files.data, write_buf, loc.offset)?;
@@ -507,10 +506,223 @@ fn append_entry(
     Ok(WriteOutcome::Stored)
 }
 
+/// The index record of an entry whose data record is at `loc`: its key,
+/// where and how long the data record is, the payload's CRC-32, then the
+/// record's own CRC-32.
+fn index_record(key: &Key, loc: &Loc) -> [u8; INDEX_RECORD] {
+    let mut record = [0u8; INDEX_RECORD];
+    record[..KEY].copy_from_slice(&key.0);
+    record[KEY..KEY + 8].copy_from_slice(&loc.offset.to_le_bytes());
+    record[KEY + 8..KEY + 12].copy_from_slice(&loc.path_len.to_le_bytes());
+    record[KEY + 12..KEY + 16].copy_from_slice(&loc.len.to_le_bytes());
+    record[KEY + 16..KEY + 20].copy_from_slice(&loc.crc.to_le_bytes());
+    let own = zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]);
+    record[INDEX_RECORD - 4..].copy_from_slice(&own.to_le_bytes());
+    record
+}
+
+// Batched writes (`LEONIDA_DSTORAGE_STORE_BATCH`, off by default).
+//
+// The writer takes up to [`BATCH_ENTRIES`] queued entries and
+// [`BATCH_BYTES`] of payload at once (one larger entry goes alone, so it
+// still goes), writes their data records in queue order, then all their
+// index records in one write, and publishes them under one take of the
+// index's write lock: fewer system calls and fewer takes of the lock the
+// storage workers read the index under. The files' format and order are the
+// same (a data record is always written before the index record naming
+// it, so a run killed in a batch leaves data no record names, cut at the
+// next start, as before); the bytes on disk are identical to the one-by-one
+// writer's (test `a_batch_writes_the_same_bytes_as_one_by_one`).
+// Adapted from skuza-oss/vodka v0.7.3, GPL-3.0-or-later.
+
+/// `LEONIDA_DSTORAGE_STORE_BATCH`: batched writes (comment above); off by
+/// default, read once.
+fn batch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_DSTORAGE_STORE_BATCH"))
+}
+
+/// Batches written and the entries they held, since the start.
+static BATCHES: AtomicU64 = AtomicU64::new(0);
+static BATCHED: AtomicU64 = AtomicU64::new(0);
+
+/// Moves the first queued entries into `batch`: at most [`BATCH_ENTRIES`],
+/// and no entry that would take the batch past [`BATCH_BYTES`] unless it is
+/// the first.
+fn take_batch(queue: &mut VecDeque<Entry>, batch: &mut Vec<Entry>) {
+    let (mut bytes, mut count) = (0usize, 0usize);
+    for entry in queue.iter().take(BATCH_ENTRIES) {
+        let next = bytes + entry.bytes.0.len();
+        if count != 0 && next > BATCH_BYTES {
+            break;
+        }
+        bytes = next;
+        count += 1;
+    }
+    batch.extend(queue.drain(..count));
+}
+
+/// Appends the entries of `batch` not already stored (in the index or
+/// earlier in the batch) and within the cap: their data records one after
+/// another, then their index records in one write, then publishes them
+/// under one take of the index's lock.
+fn append_batch(
+    store: &Store,
+    files: &mut Files,
+    batch: &[Entry],
+    write_buf: &mut Vec<u8>,
+    index_buf: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    let fresh: Vec<&Entry> = {
+        let index = store.index.read().unwrap_or_else(|e| e.into_inner());
+        let mut fresh: Vec<&Entry> = Vec::with_capacity(batch.len());
+        for entry in batch {
+            if index.contains_key(&entry.key) || fresh.iter().any(|f| f.key == entry.key) {
+                DUPLICATES.fetch_add(1, Relaxed);
+            } else {
+                fresh.push(entry);
+            }
+        }
+        fresh
+    };
+    index_buf.clear();
+    let mut placed: Vec<(Key, Loc)> = Vec::with_capacity(fresh.len());
+    let mut end = files.data_end;
+    let mut stored_bytes = 0u64;
+    for entry in fresh {
+        let bytes = &entry.bytes.0;
+        let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
+            DROPPED.fetch_add(1, Relaxed);
+            continue;
+        };
+        let loc = Loc {
+            offset: end,
+            path_len,
+            len,
+            crc: zlib_rs::crc32::crc32(0, bytes),
+        };
+        if end.saturating_add(loc.record_len()) > store.cap {
+            if !FULL.swap(true, Relaxed) {
+                tracing::debug!(
+                    cap_gb = store.cap >> 30,
+                    "dstorage store: full (LEONIDA_DSTORAGE_CACHE_GB); nothing more is stored"
+                );
+            }
+            OVER_CAP.fetch_add(1, Relaxed);
+            continue;
+        }
+        let head_len = RECORD_HEAD + entry.path.len();
+        let merge = bytes.len() <= BATCH_MERGE_MAX;
+        write_buf.clear();
+        write_buf.reserve(if merge { head_len + bytes.len() } else { head_len });
+        write_buf.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
+        write_buf.extend_from_slice(&loc.path_len.to_le_bytes());
+        write_buf.extend_from_slice(&entry.key.0);
+        write_buf.extend_from_slice(entry.path.as_bytes());
+        if merge {
+            write_buf.extend_from_slice(bytes);
+        }
+        write_all_at(&files.data, write_buf, loc.offset)?;
+        if !merge {
+            write_all_at(&files.data, bytes, loc.offset + head_len as u64)?;
+        }
+        index_buf.extend_from_slice(&index_record(&entry.key, &loc));
+        end += loc.record_len();
+        stored_bytes += u64::from(loc.len);
+        placed.push((entry.key, loc));
+    }
+    if write_buf.capacity() > SCRATCH_RETAIN_CAP {
+        *write_buf = Vec::new();
+    }
+    if placed.is_empty() {
+        return Ok(());
+    }
+    write_all_at(&files.index, index_buf, files.index_end)?;
+    files.data_end = end;
+    files.index_end += index_buf.len() as u64;
+    let stored = placed.len() as u64;
+    let entries = {
+        let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
+        index.extend(placed);
+        index.len()
+    };
+    STORED.fetch_add(stored, Relaxed);
+    STORED_BYTES.fetch_add(stored_bytes, Relaxed);
+    ENTRIES.store(entries as u64, Relaxed);
+    DATA_END.store(files.data_end, Relaxed);
+    let n = BATCHES.fetch_add(1, Relaxed) + 1;
+    let held = BATCHED.fetch_add(stored, Relaxed) + stored;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::info!(
+            batches = n,
+            entries = held,
+            "dstorage store: entries written in batches so far (LEONIDA_DSTORAGE_STORE_BATCH)"
+        );
+    }
+    Ok(())
+}
+
+/// [`write`] with `LEONIDA_DSTORAGE_STORE_BATCH`: batches of queued entries
+/// ([`take_batch`], [`append_batch`]), each entry first checked against
+/// its drive's free space as [`write`] checks it.
+fn write_batched(store: &Store, mut files: Files) {
+    let mut write_buf = Vec::new();
+    let mut index_buf = Vec::new();
+    let mut batch = Vec::with_capacity(BATCH_ENTRIES);
+    let mut room = Room::new();
+    let dir = store.data.parent().map(Path::to_path_buf).unwrap_or_default();
+    loop {
+        batch.clear();
+        {
+            let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if !WRITING.load(Acquire) {
+                    queue.clear();
+                    return;
+                }
+                if !queue.is_empty() {
+                    take_batch(&mut queue, &mut batch);
+                    break;
+                }
+                queue = store.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        let mut end = files.data_end;
+        batch.retain(|entry| {
+            let len = (RECORD_HEAD + entry.path.len() + entry.bytes.0.len()) as u64;
+            if room.allows(end, len, || crate::modules::storage::disk_free(&dir)) {
+                end += len;
+                return true;
+            }
+            if !FULL.swap(true, Relaxed) {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    gb = files.data_end >> 30,
+                    keep_free_gb = KEEP_FREE >> 30,
+                    "dstorage store: its drive is nearly full; nothing more is stored"
+                );
+            }
+            OVER_CAP.fetch_add(1, Relaxed);
+            false
+        });
+        if let Err(error) = append_batch(store, &mut files, &batch, &mut write_buf, &mut index_buf) {
+            tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
+            stop_writing_with(store, &WRITING);
+            return;
+        }
+    }
+}
+
 /// The writer: appends each queued entry not already stored, data record
 /// first, then its index record, then makes it visible. Stops cleanly after
 /// any write error so late-enqueued entries do not overwrite or spam logs.
-fn write(store: &Store, mut files: Files) {
+fn write(store: &Store, files: Files) {
+    if batch_on() {
+        tracing::info!("dstorage store: queued entries are written in batches (LEONIDA_DSTORAGE_STORE_BATCH)");
+        write_batched(store, files);
+        return;
+    }
+    let mut files = files;
     let mut write_buf = Vec::new();
     let mut room = Room::new();
     let dir = store.data.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -1008,6 +1220,72 @@ mod tests {
             key,
             path: file.path.clone(),
             bytes: Kept(payload),
+        }
+    }
+
+    #[test]
+    fn a_batch_stops_before_its_byte_cap_and_a_large_entry_goes_alone() {
+        let file = fake_file("batch.rpf");
+        let mib = 1usize << 20;
+        let mut queue: VecDeque<Entry> = [15 * mib, mib + 1, 15 * mib - 1, 16 * mib + 1, 1]
+            .into_iter()
+            .enumerate()
+            .map(|(i, len)| make_entry(&file, i as u64, vec![0; len]))
+            .collect();
+        let mut batch = Vec::new();
+        for expected in [&[15 * mib][..], &[mib + 1, 15 * mib - 1], &[16 * mib + 1], &[1]] {
+            batch.clear();
+            take_batch(&mut queue, &mut batch);
+            assert_eq!(batch.iter().map(|e| e.bytes.0.len()).collect::<Vec<_>>(), expected);
+        }
+        assert!(queue.is_empty());
+        let mut queue: VecDeque<Entry> = (0..BATCH_ENTRIES as u64 + 3).map(|i| make_entry(&file, i, vec![1; 16])).collect();
+        batch.clear();
+        take_batch(&mut queue, &mut batch);
+        assert_eq!((batch.len(), queue.len()), (BATCH_ENTRIES, 3));
+    }
+
+    #[test]
+    fn a_batch_writes_the_same_bytes_as_one_by_one() {
+        let file = fake_file("G:\\data\\batch.rpf");
+        // Sizes on both sides of both merge limits, and a duplicate.
+        let sizes = [100usize, WRITE_MERGE_MAX, WRITE_MERGE_MAX + 1, BATCH_MERGE_MAX, BATCH_MERGE_MAX + 1, 7];
+        let payload = |i: usize, len: usize| (0..len).map(|j| ((j * 31 + i * 7) & 0xff) as u8).collect::<Vec<u8>>();
+        let entries = |offset: u64| {
+            let mut v: Vec<Entry> =
+                sizes.iter().enumerate().map(|(i, &len)| make_entry(&file, offset + i as u64, payload(i, len))).collect();
+            v.push(make_entry(&file, offset, payload(0, sizes[0])));
+            v
+        };
+        let one = TempDir::new("one-by-one");
+        let store_one = Store::new(&one.0, 64 << 20);
+        let mut files_one = load(&store_one, &one.0).expect("load");
+        let mut write_buf = Vec::new();
+        for e in entries(0x100) {
+            append_entry(&store_one, &mut files_one, &e, &mut write_buf).expect("write");
+        }
+        let all = TempDir::new("batched");
+        let store_all = Store::new(&all.0, 64 << 20);
+        let mut files_all = load(&store_all, &all.0).expect("load");
+        let mut index_buf = Vec::new();
+        let batch = entries(0x100);
+        append_batch(&store_all, &mut files_all, &batch[..3], &mut write_buf, &mut index_buf).expect("batch 1");
+        append_batch(&store_all, &mut files_all, &batch[3..], &mut write_buf, &mut index_buf).expect("batch 2");
+        assert_eq!((files_one.data_end, files_one.index_end), (files_all.data_end, files_all.index_end));
+        assert_eq!(store_all.index.read().unwrap().len(), sizes.len());
+        drop((files_one, files_all));
+        for name in ["data.bin", "index.bin"] {
+            let a = std::fs::read(one.0.join(name)).unwrap();
+            let b = std::fs::read(all.0.join(name)).unwrap();
+            assert!(a == b, "{name} differs between the one-by-one and the batched writer");
+        }
+        // Read back from a reloaded batched store.
+        READER.with(|c| c.borrow_mut().open = None);
+        let reloaded = Store::new(&all.0, 64 << 20);
+        let _files = load(&reloaded, &all.0).expect("reload");
+        for (i, &len) in sizes.iter().enumerate() {
+            let w = Wanted { key: batch[i].key, file: &file };
+            assert_eq!(w.get_from(&reloaded).expect("hit").bytes(), payload(i, len).as_slice());
         }
     }
 
