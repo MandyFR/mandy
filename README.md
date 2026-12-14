@@ -344,7 +344,8 @@ players who tested it and sent us their reports, and to the projects listed belo
   (`LEONIDA_DESCRIPTOR_READ_PARK`). Taken nearly as written there: the logs' index window (`history_window`), the
   bounded look back of one view (`met_in_long`, its `met_in`), the stripe constants and hashing, the last writer's
   wake (`Writing::drop`), `wait_for_writer` and most of these switches' tests. Written here: the switch gate of
-  each, the three sets of shared heaps (one per kind of copy, with their bounds and residency priority) and the
+  each, the three sets of shared heaps (one per kind of copy, with their bounds and residency priority), the
+  ranges of copies let go placed again (`LEONIDA_SHADOW_SLAB_REUSE`, on by default since 2.0.3) and the
   CPU-time line (`crates/leonida-gpu/src/stallcost.rs`). Its `v0.2.1` (`6ac2444`, GPL-3.0-or-later) is the
   source of the asynchronous geometry pipelines in play (`is_depth_tested_geometry`, `is_async_geometry`): a
   draw of depth-tested geometry into colour targets whose pipeline is not made yet is dropped until a worker

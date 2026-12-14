@@ -232,8 +232,11 @@ pub(crate) fn shadow_slabs() -> bool {
     env_default_on(&ON, "LEONIDA_SHADOW_SLABS", "small host copies placed in shared heaps")
 }
 
-/// Whether the range of a small host copy in the PC's memory let go is
-/// placed again, zeroed, once the card is done with it, instead of never
+/// Whether the range of a small host copy in a shared heap is placed again
+/// once its buffer is destroyed and the card done with it, instead of
+/// never: the copies the CPU maps (zeroed on the CPU) and the buffer
+/// objects' copies in the card's memory (their first upload sends the
+/// whole range, tail zeroed); never the copies of memory the GPU owns
 /// (`LEONIDA_SHADOW_SLAB_REUSE`, `crate::ownedslab`; on by default, `0`
 /// turns it off). Only with [`shadow_slabs`].
 pub(crate) fn shadow_slab_reuse() -> bool {
