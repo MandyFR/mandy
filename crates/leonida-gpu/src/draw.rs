@@ -1646,17 +1646,7 @@ fn count_listed(this: This) {
 
 /// Leonida: the host pipeline of the title pipeline `this` for a dispatch (direct or indirect), as
 /// [`crate::pipeline::host_pipeline`]; when there is none, a drop [`count_listed`] counts if a list keeps it out.
-/// One draw in [`EXTENT_EVERY`] with its pipeline ready gives its depth target's size (`depth`, a title
-/// resource; 0: none) to the render size's count (`crate::pipeline::note_draw_extent`).
-fn vote_render_extent(depth: usize) {
-    static DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if depth == 0 || !DRAWS.fetch_add(1, Ordering::Relaxed).is_multiple_of(EXTENT_EVERY) {
-        return;
-    }
-    crate::pipeline::note_draw_extent(crate::resource::texture_extent(depth as This));
-}
-
-/// How many draws [`vote_render_extent`] takes one in.
+/// How many draws `State::vote_render_extent` takes one in.
 const EXTENT_EVERY: u32 = 32;
 
 fn host_or_listed<'a>(this: This) -> Option<&'a HostPipeline> {
@@ -3360,10 +3350,46 @@ impl State {
     /// asked only then); a draw into a target of another size (a reflection probe, an impostor's tile, a
     /// portrait, drawn once) waits for it as before.
     fn draw_pipeline<'p>(&self) -> Option<&'p HostPipeline> {
-        let depth = self.depth;
-        crate::pipeline::host_pipeline_for_draw(self.pipeline as This, move || {
-            crate::pipeline::at_render_extent(crate::resource::texture_extent(depth as This))
+        crate::pipeline::host_pipeline_for_draw(self.pipeline as This, || {
+            let extent = crate::resource::texture_extent(self.depth as This);
+            // Its viewport over the whole target too: not a tile of an atlas at the render size.
+            self.views_whole(extent) && crate::pipeline::at_render_extent(extent)
         })
+    }
+
+    /// Whether the first viewport covers a target of size `extent` (`crate::pipeline::covers_target`).
+    fn views_whole(&self, extent: u64) -> bool {
+        self.viewports
+            .first()
+            .is_some_and(|v| crate::pipeline::covers_target(v.TopLeftX, v.TopLeftY, v.Width, v.Height, extent))
+    }
+
+    /// One draw in [`EXTENT_EVERY`] on this thread with its pipeline ready counts for the render size
+    /// (`crate::pipeline::note_draw_extent`): a draw of depth-tested geometry into colour targets, its viewport
+    /// over its whole depth target (not a depth-only pass, a shadow cascade's atlas, a tile).
+    fn vote_render_extent(&self) {
+        thread_local! {
+            /// Draws seen on this thread (plain data: nothing to drop at the thread's end).
+            static DRAWS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        if self.depth == 0 {
+            return;
+        }
+        let n = DRAWS.with(|d| {
+            let n = d.get();
+            d.set(n.wrapping_add(1));
+            n
+        });
+        if !n.is_multiple_of(EXTENT_EVERY) {
+            return;
+        }
+        let extent = crate::resource::texture_extent(self.depth as This);
+        if crate::pipeline::votes_for_render_size(
+            crate::pipeline::draws_geometry(self.pipeline as This),
+            self.views_whole(extent),
+        ) {
+            crate::pipeline::note_draw_extent(extent);
+        }
     }
 
     /// Brings the host list up to date for a draw; false if the draw cannot
@@ -3380,7 +3406,7 @@ impl State {
         let Some(p) = self.draw_pipeline() else {
             return false;
         };
-        vote_render_extent(self.depth);
+        self.vote_render_extent();
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
             return false;
@@ -7202,7 +7228,18 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = host_or_listed(self.pipeline as This) else {
+        // A draw (not a dispatch) may go without its pipeline being made in play, as a direct one does
+        // (`draw_pipeline`); `masked_out` above asked as it does.
+        let p = if kind == DISPATCH {
+            host_or_listed(self.pipeline as This)
+        } else {
+            let p = self.draw_pipeline();
+            if p.is_none() {
+                count_listed(self.pipeline as This);
+            }
+            p
+        };
+        let Some(p) = p else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;

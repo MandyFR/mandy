@@ -604,6 +604,22 @@ pub(crate) fn note_draw_extent(extent: u64) {
     make::note_draw_extent(extent);
 }
 
+/// Whether title pipeline `this` draws depth-tested geometry into colour targets it writes
+/// (`make::draws_geometry`): only such draws count for the render size.
+pub(crate) fn draws_geometry(this: This) -> bool {
+    !this.is_null() && make::draws_geometry(&pipeline(this).host)
+}
+
+/// Whether a draw counts for the render size (`make::votes_for_render_size`).
+pub(crate) fn votes_for_render_size(geometry: bool, full_view: bool) -> bool {
+    make::votes_for_render_size(geometry, full_view)
+}
+
+/// Whether a viewport covers a target of size `extent` (`make::covers_target`).
+pub(crate) fn covers_target(x: f32, y: f32, width: f32, height: f32, extent: u64) -> bool {
+    make::covers_target(x, y, width, height, extent)
+}
+
 /// Whether a depth target of size `extent` is at the render size (`make::at_render_extent`).
 pub(crate) fn at_render_extent(extent: u64) -> bool {
     make::at_render_extent(extent)
@@ -1076,10 +1092,12 @@ pub fn ingame_tick() {
     make::ingame_tick();
 }
 
-/// Sets what places the pipeline workers on a hybrid processor's efficiency cores in play (`true`) or back on
-/// all of the process's processors (`false`) (`make::on_worker_cores`): the thread placement's.
-pub fn on_worker_cores(place: fn(bool)) {
-    make::on_worker_cores(place);
+/// Sets what places the calling pipeline worker on a hybrid processor's efficiency cores in play (`true`) or
+/// back on all of the process's processors (`false`), and what puts another worker (a thread handle with the
+/// rights to set its affinity) back on all of them when a title thread waits for its pipeline
+/// (`make::on_worker_cores`): the thread placement's.
+pub fn on_worker_cores(place: fn(bool), unpin: fn(usize)) {
+    make::on_worker_cores(place, unpin);
 }
 
 /// The detour that calls [`render_phases_built`] is placed

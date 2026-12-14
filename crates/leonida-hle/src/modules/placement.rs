@@ -266,7 +266,7 @@ pub fn start() {
     if bound_to().is_some() {
         leonida_gpu::on_frame_thread(frame_thread);
         if worker_cores().is_some() {
-            leonida_gpu::pipeline::on_worker_cores(place_worker);
+            leonida_gpu::pipeline::on_worker_cores(place_worker, unpin_worker);
         }
         #[cfg(feature = "diagnostics")]
         leonida_gpu::on_report(report);
@@ -279,7 +279,7 @@ pub fn start() {
 /// are of the same kind: nothing changes there), with fewer than 4 processors of either kind, with
 /// `LEONIDA_PIPELINE_ECORES=0`, or where the host does not describe its cores.
 ///
-/// Adapted from skuza-oss/vodka `aa9281b` and later (GPL-3.0): `spare_cores`, `background_ecores_mask`; here
+/// Adapted from skuza-oss/vodka `aa9281b` and later (GPL-3.0-or-later): `spare_cores`, `background_ecores_mask`; here
 /// the slower cores are those of a lower efficiency class only, never the ones away from the larger cache.
 fn worker_cores() -> Option<(usize, usize)> {
     static CORES: OnceLock<Option<(usize, usize)>> = OnceLock::new();
@@ -310,15 +310,24 @@ fn ecores_on(value: Option<&str>) -> bool {
     !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false"))
 }
 
-/// The processors (within `allowed`) of the cores of `cores` (efficiency class, processors) below the
-/// fastest class: `None` where all are of one class, or either kind has fewer than 4 processors there.
+/// The processors (within `allowed`) of the cores of `cores` (efficiency class, processors) of the class
+/// just below the fastest: the efficiency cores, not a third class of low-power ones (a processor with
+/// low-power efficiency cores on its system die, far slower). `None` where all are of one class, or either
+/// kind has fewer than 4 processors there.
 fn slower_cores(cores: &[(u8, u64)], allowed: u64) -> Option<u64> {
     let fastest = cores.iter().map(|core| core.0).max()?;
-    let (fast, slow) = cores.iter().fold((0u64, 0u64), |(fast, slow), &(class, mask)| {
-        if class == fastest { (fast | mask, slow) } else { (fast, slow | mask) }
-    });
-    let (fast, slow) = (fast & allowed, slow & allowed);
+    let next = cores.iter().map(|core| core.0).filter(|&class| class < fastest).max()?;
+    let of = |wanted: u8| cores.iter().filter(|core| core.0 == wanted).fold(0u64, |all, core| all | core.1) & allowed;
+    let (fast, slow) = (of(fastest), of(next));
     (slow.count_ones() >= 4 && fast.count_ones() >= 4).then_some(slow)
+}
+
+/// Puts pipeline worker `thread` (a handle with the rights to set its affinity) back on all of the process's
+/// processors: a title thread waits for the pipeline it makes on the efficiency cores ([`worker_cores`]).
+fn unpin_worker(thread: usize) {
+    let Some((_, allowed)) = worker_cores() else { return };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let _ = set(thread as *mut c_void, allowed);
 }
 
 /// Places the calling pipeline worker on the efficiency cores (`slow`) or back on all of the process's
@@ -656,6 +665,15 @@ mod tests {
         assert_eq!(slower_cores(&hybrid, 0x0_ffff), Some(0x0_f000));
         assert_eq!(slower_cores(&hybrid, 0x0_7fff), None, "3 efficiency processors");
         assert_eq!(slower_cores(&hybrid, 0xf_f007), None, "3 performance processors");
+        // Three classes (performance, efficiency, low-power efficiency on the system die): the efficiency cores
+        // only, not the low-power ones.
+        let mut three = hybrid.clone();
+        for core in three.iter_mut() {
+            core.0 += 1;
+        }
+        three.push((0u8, 1u64 << 20));
+        three.push((0u8, 1u64 << 21));
+        assert_eq!(slower_cores(&three, 0x3f_ffff), Some(0x0f_f000));
         // One class (an X3D's two dies, a uniform processor): nothing changes.
         let uniform: Vec<(u8, u64)> = (0..16).map(|c| (0u8, 0b11u64 << (2 * c))).collect();
         assert_eq!(slower_cores(&uniform, u64::MAX), None);
