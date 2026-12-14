@@ -2978,7 +2978,7 @@ fn host_lds_dwords() -> u32 {
     HOST_LDS_DWORDS
 }
 
-/// `LEONIDA_PINGPONG_EXCHANGE` (off unless `1`, `on` or `true`): a console wave64 program run as
+/// `LEONIDA_PINGPONG_EXCHANGE` (on unless `0`, `off` or `false`): a console wave64 program run as
 /// two host waves of 32 in groups of more than 32 threads exchanges between its halves through
 /// two banks of exchange dwords taken in turn, with one group barrier an exchange instead of two
 /// ([`super::bitcode::Module::ping_pong_exchanges`]). Part of every translation's key
@@ -2990,8 +2990,8 @@ pub(crate) fn pingpong_exchange() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LEONIDA_PINGPONG_EXCHANGE").ok().as_deref().map(str::trim).is_some_and(|v| {
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+        !std::env::var("LEONIDA_PINGPONG_EXCHANGE").ok().as_deref().map(str::trim).is_some_and(|v| {
+            v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
         })
     })
 }

@@ -383,7 +383,7 @@ players who tested it and sent us their reports, and to the projects listed belo
   the rules over our page spans and `shares`, the room check on what the list costs, the log line with each rule's
   heap, and the tests. Its `v0.7.2` (`60e4ffd`, GPL-3.0-or-later) is the source of the two banks of exchange dwords
   of a console wave64 program in two host waves of 32, taken in turn with one group barrier an exchange
-  (`LEONIDA_PINGPONG_EXCHANGE`, off by default, `Module::ping_pong_exchanges` in
+  (`LEONIDA_PINGPONG_EXCHANGE`, on by default, `Module::ping_pong_exchanges` in
   `crates/leonida-shader/src/emit/bitcode.rs`). Written here: the second bank placed last within the host's 32 KiB,
   the bank of the lane read's exchange, no bank join past the last exchange, and the tests.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
