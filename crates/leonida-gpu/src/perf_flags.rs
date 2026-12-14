@@ -274,6 +274,15 @@ pub(crate) fn rt_write_recheck() -> bool {
     env_default_on(&ON, "LEONIDA_RT_WRITE_RECHECK", "ray tracing builds checked against their range when recorded")
 }
 
+/// Whether a heap of placed buffers refused for want of memory is tried
+/// again a second later (`crate::heaps` `Growth`; on by default, `0` commits
+/// that kind's buffers until the end of the game after the first refusal, as
+/// before 2.0.5). Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
+pub(crate) fn heap_retry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_HEAP_RETRY", "heaps of placed buffers tried again after a refusal for want of memory")
+}
+
 /// Whether the `n`th time (from 1) a stability fix acts is worth a line in the
 /// log: the first eight, then each power of two, so that a fix acting every
 /// frame says so without filling the log.

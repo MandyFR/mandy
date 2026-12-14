@@ -71,7 +71,7 @@ fn piece_len(size: u64) -> Option<u64> {
 const STEP: u64 = 64 << 10;
 
 /// Where a buffer's memory is and how it is reached.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
 pub(crate) enum Kind {
     /// The card's memory; shaders may write it.
@@ -168,18 +168,68 @@ impl Free {
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
-    /// Said once: no more heaps of this kind can be made.
-    refused: bool,
+    /// Whether a heap of this kind may be made now ([`Growth`]).
+    growth: Growth,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-]);
+/// Whether a pool may make a heap. A creation refused for want of memory
+/// (`E_OUTOFMEMORY`: the card or the system was full a moment) is tried again
+/// a second later ([`RETRY_MS`]), its buffers committed meanwhile; refused
+/// otherwise (the device is lost, the kind is not supported), or with
+/// `LEONIDA_HEAP_RETRY=0`, no heap of the kind is made again, as before 2.0.5.
+/// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum Growth {
+    #[default]
+    Ready,
+    /// Refused for want of memory: not tried again before this time
+    /// (`crate::host::now_ms`).
+    RetryAfter(u64),
+    /// Refused for good.
+    Unsupported,
+}
+
+/// How long a pool waits after a creation refused for want of memory.
+const RETRY_MS: u64 = 1_000;
+
+impl Growth {
+    fn allowed(self, now: u64) -> bool {
+        match self {
+            Self::Ready => true,
+            Self::RetryAfter(deadline) => now >= deadline,
+            Self::Unsupported => false,
+        }
+    }
+
+    /// The state after a creation refused with `error` at `now`; `retry`:
+    /// whether a refusal for want of memory is tried again
+    /// (`LEONIDA_HEAP_RETRY`).
+    fn failed(self, error: Option<HRESULT>, now: u64, retry: bool) -> Self {
+        if retry && self != Self::Unsupported && error == Some(HRESULT(crate::object::E_OUTOFMEMORY)) {
+            Self::RetryAfter(now.saturating_add(RETRY_MS))
+        } else {
+            Self::Unsupported
+        }
+    }
+}
+
+static POOLS: Mutex<[Pool; 4]> = Mutex::new([const { Pool { heaps: Vec::new(), growth: Growth::Ready } }; 4]);
+
+/// Heaps made again after a creation refused for want of memory, and
+/// creations tried again and refused again: since the start.
+static RETRIED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A heap's name for the debug layer and DRED: its kind, a number no other
+/// heap had (a released heap's slot is taken by the next one, and DRED can
+/// list released heaps beside live ones) and its size. Adapted from
+/// skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
+fn heap_name(kind: Kind, size: u64) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let generation = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("placed buffer heap {kind:?} gen={generation} bytes={size}")
+}
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
@@ -223,7 +273,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             h.free.take(at, n, len);
             return Some((h.heap.clone(), i, at));
         }
-        if pool.refused {
+        if !pool.growth.allowed(crate::host::now_ms()) {
             return None;
         }
     }
@@ -246,12 +296,33 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let error = made.as_ref().err().map(windows::core::Error::code);
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        let previous = pool.growth;
+        pool.growth = previous.failed(error, crate::host::now_ms(), crate::perf_flags::heap_retry());
+        let state = pool.growth;
+        drop(pools);
+        match (previous, state) {
+            (Growth::Ready, Growth::RetryAfter(_)) => tracing::warn!(
+                ?kind,
+                ?error,
+                "no heap for placed buffers: buffers of this kind are committed, a heap is tried again in a second \
+                 (LEONIDA_HEAP_RETRY)"
+            ),
+            (Growth::RetryAfter(_), Growth::RetryAfter(_)) => {
+                let n = RETRIED[1].fetch_add(1, Ordering::Relaxed) + 1;
+                if crate::perf_flags::worth_saying(n) {
+                    tracing::info!(?kind, ?error, refused_again = n, "no heap for placed buffers yet: tried again in a second");
+                }
+            }
+            (previous, Growth::Unsupported) if previous != Growth::Unsupported => tracing::warn!(
+                ?kind,
+                ?error,
+                "no heap for placed buffers: buffers of this kind are committed from now on"
+            ),
+            _ => {}
         }
         return None;
     };
@@ -262,13 +333,20 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         &heap,
         if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
-    crate::host::name(&heap, || "a heap of placed buffers".into());
+    crate::host::name(&heap, || heap_name(kind, HEAP));
     let made = Heap {
         heap: heap.clone(),
         free: Free::first_taken(HEAP, len),
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
+    if matches!(pool.growth, Growth::RetryAfter(_)) {
+        pool.growth = Growth::Ready;
+        let n = RETRIED[0].fetch_add(1, Ordering::Relaxed) + 1;
+        if crate::perf_flags::worth_saying(n) {
+            tracing::info!(?kind, made_again = n, "a heap for placed buffers made again after a refusal: buffers of this kind are placed again");
+        }
+    }
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -513,6 +591,47 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
+    #[test]
+    fn a_heap_refused_for_want_of_memory_is_tried_again_a_second_later() {
+        let oom = Some(HRESULT(crate::object::E_OUTOFMEMORY));
+        let cooling = Growth::Ready.failed(oom, 100, true);
+        assert_eq!(cooling, Growth::RetryAfter(100 + RETRY_MS));
+        assert!(!cooling.allowed(100 + RETRY_MS - 1));
+        assert!(cooling.allowed(100 + RETRY_MS));
+        // Refused again: a second more.
+        assert_eq!(cooling.failed(oom, 1200, true), Growth::RetryAfter(1200 + RETRY_MS));
+        // Another error (a lost device), or the switch off: no heap of the kind again.
+        let lost = Some(HRESULT(0x887A_0005_u32 as i32));
+        assert_eq!(Growth::Ready.failed(lost, 100, true), Growth::Unsupported);
+        assert_eq!(cooling.failed(lost, 1200, true), Growth::Unsupported);
+        assert_eq!(Growth::Ready.failed(None, 100, true), Growth::Unsupported);
+        assert_eq!(Growth::Ready.failed(oom, 100, false), Growth::Unsupported);
+        assert_eq!(Growth::Unsupported.failed(oom, 100, true), Growth::Unsupported);
+        assert!(!Growth::Unsupported.allowed(u64::MAX));
+        assert!(Growth::Ready.allowed(0));
+    }
+
+    // Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
+    #[test]
+    fn heap_names_tell_kinds_and_reused_slots_apart() {
+        let mut generations = std::collections::HashSet::new();
+        for (kind, label) in [
+            (Kind::Card, "Card"),
+            (Kind::Upload, "Upload"),
+            (Kind::ReadBack, "ReadBack"),
+            (Kind::Shared, "Shared"),
+            (Kind::Card, "Card"), // a heap made again in the same slot
+        ] {
+            let name = heap_name(kind, HEAP);
+            let (prefix, rest) = name.split_once(" gen=").unwrap();
+            assert_eq!(prefix, format!("placed buffer heap {label}"));
+            let (generation, bytes) = rest.split_once(" bytes=").unwrap();
+            assert_eq!(bytes.parse::<u64>().unwrap(), HEAP);
+            assert!(generations.insert(generation.parse::<u64>().unwrap()));
+        }
+    }
 
     #[test]
     fn a_piece_is_whole_steps_up_to_the_largest() {
