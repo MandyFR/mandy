@@ -157,10 +157,11 @@ pub fn size_of(v: f64) -> (u32, u32) {
 }
 
 /// The most pixels the automatic output size gives the Series S console:
-/// 2560x1440's. The Series S profile is the one for small cards, where a 4K
-/// output gives 2 to 12 frames a second (`recommend.rs`, four player
-/// reports); an explicit `resolution` is not held to it.
-pub const SERIES_S_AUTO_PIXELS: u64 = 2560 * 1440;
+/// 1920x1080's, the console's own output. The Series S profile is the one for
+/// small cards, where a larger output costs frames (a 4K output gives 2 to 12
+/// frames a second, `recommend.rs`, four player reports); an explicit
+/// `resolution` (the launcher's or F1's) is not held to it.
+pub const SERIES_S_AUTO_PIXELS: u64 = 1920 * 1080;
 
 /// The output size `resolution` left at `default` takes on a `monitor` of
 /// that many pixels: the monitor's own size when the title lists it (the
@@ -812,11 +813,12 @@ mod auto_output_tests {
     }
 
     #[test]
-    fn series_s_takes_at_most_1440p_s_pixels() {
+    fn series_s_takes_at_most_1080p_s_pixels() {
         let s = Some(SERIES_S_AUTO_PIXELS);
-        assert_eq!(auto_output_size((3840, 2160), s), Some((2560, 1440)));
-        assert_eq!(auto_output_size((2560, 1600), s), Some((2560, 1440)));
-        assert_eq!(auto_output_size((3440, 1440), s), Some((2560, 1440)));
+        assert_eq!(auto_output_size((3840, 2160), s), Some((1920, 1080)));
+        assert_eq!(auto_output_size((2560, 1600), s), Some((1920, 1080)));
+        assert_eq!(auto_output_size((3440, 1440), s), Some((1920, 1080)));
+        assert_eq!(auto_output_size((2560, 1440), s), Some((1920, 1080)));
         assert_eq!(auto_output_size((1920, 1080), s), Some((1920, 1080)));
         assert_eq!(auto_output_size((1366, 768), s), Some((1280, 720)));
     }
