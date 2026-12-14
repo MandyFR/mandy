@@ -414,6 +414,11 @@ players who tested it and sent us their reports, and to the projects listed belo
   only where its handles are as chosen, let go otherwise (`choose`, `place_moves`, `publish_ready`). Written here: the
   switch and its default, `LEONIDA_TEX_COMPACT=0` over it, the placing stopped once past 1 ms, the placements let go after 120 frames waiting, the size checked again once
   placed, the 5 s log line and the tests.
+  Its `v0.7.2` (`60e4ffd`, GPL-3.0-or-later) is the source of the two banks of exchange dwords
+  of a console wave64 program in two host waves of 32, taken in turn with one group barrier an exchange
+  (`LEONIDA_PINGPONG_EXCHANGE`, on by default, `Module::ping_pong_exchanges` in
+  `crates/leonida-shader/src/emit/bitcode.rs`). Written here: the second bank placed last within the host's 32 KiB,
+  the bank of the lane read's exchange, no bank join past the last exchange, and the tests.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a

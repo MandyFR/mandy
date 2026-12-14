@@ -9,9 +9,10 @@
 //!   console instruction writes; a guarded write reads the register's old
 //!   value whether anything reads the new one or not).
 //! - [`FOLD`]: integer arithmetic on constants is done here, and identities
-//!   (`x + 0`, `x & -1`, a select between a value and itself, a cast there
-//!   and back, a join of one value) give their operand. Float arithmetic is
-//!   left alone: `x + 0.0` and `x * 1.0` are not `x` for every `x`.
+//!   (`x + 0`, `x & -1`, the unsigned `UMax(x, 0)` and `UMin(x, -1)`, a
+//!   select between a value and itself, a cast there and back, a join of one
+//!   value) give their operand. Float arithmetic is left alone: `x + 0.0` and
+//!   `x * 1.0` are not `x` for every `x`.
 //! - [`REUSE`]: an instruction without an effect whose operands are those
 //!   of an earlier one that every path to it has run gives that one's
 //!   result (a descriptor handle made again in each block, an index clamped
@@ -840,6 +841,35 @@ impl Module {
                         None
                     }
                     _ => None,
+                }
+            }
+            // `dx.op.binary.i32` UMax and UMin (unsigned): of two constants, the constant; UMax
+            // with 0 and UMin with all ones give the other operand, either of a value and
+            // itself the value. (The wrap of a shifted view, `UMax(off + shift, off)`, is then
+            // the shift where `off` folds to 0, as the compare and select it replaced folded.
+            // The bound `Shader::heap_handle` puts on a view's or sampler's index,
+            // `UMin(index, limit)`, folds too at a constant index, to the value it gives.)
+            Op::Call(f, ref args)
+                if args.len() == 3 && self.funcs[f as usize].name == "dx.op.binary.i32" =>
+            {
+                let (op, a, b) = (args[0], args[1], args[2]);
+                let max = match self.int_k(op)?.1 {
+                    39 => true,
+                    40 => false,
+                    _ => return None,
+                };
+                let bits = self.int_bits(ty)?;
+                let (ka, kb) = (self.int_k(a).map(|k| k.1), self.int_k(b).map(|k| k.1));
+                if let (Some(x), Some(y)) = (ka, kb) {
+                    return Some(self.k(ty, bits, if max { x.max(y) } else { x.min(y) }));
+                }
+                let identity = if max { 0 } else { mask(bits) };
+                if kb == Some(identity) || a == b {
+                    Some(a)
+                } else if ka == Some(identity) {
+                    Some(b)
+                } else {
+                    None
                 }
             }
             _ => None,
@@ -1765,6 +1795,104 @@ mod tests {
         );
         m.terminate(b_exit, Term::Ret);
         m
+    }
+
+    /// `dx.op.binary.i32` UMax (39) and UMin (40): of two constants, the constant (compared
+    /// unsigned); UMax with 0, UMin with all ones, or either of a value and itself, the value;
+    /// anything else, and the signed IMax (37) and IMin (38), left as they are.
+    #[test]
+    fn unsigned_maxima_and_minima_fold_with_constants_and_identities() {
+        use crate::emit::shader::Shader;
+        let mut s = Shader::new(false);
+        let (c, i32t) = (s.entry, s.t.i32);
+        let (k0, k1) = (s.m.i32(0), s.m.i32(1));
+        let x = s.op(c, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let y = s.op(c, "threadId.i32", Attr::ReadNone, i32t, 93, &[k1]);
+        let (k3, big, ones, k5) = (
+            s.m.i32(3),
+            s.m.i32(0xFFFF_FFF0),
+            s.m.i32(u32::MAX),
+            s.m.i32(5),
+        );
+        // (opcode, a, b, the value it folds to: an operand, a constant's bits, or nothing)
+        enum To {
+            Is(V),
+            K(u32),
+            Kept,
+        }
+        let cases = [
+            (39, x, k0, To::Is(x)),
+            (39, k0, x, To::Is(x)),
+            (39, x, x, To::Is(x)),
+            (39, k3, big, To::K(0xFFFF_FFF0)),
+            (39, big, k3, To::K(0xFFFF_FFF0)),
+            (40, k3, big, To::K(3)),
+            (40, x, ones, To::Is(x)),
+            (40, ones, x, To::Is(x)),
+            (40, x, x, To::Is(x)),
+            (39, x, y, To::Kept),
+            (39, x, k5, To::Kept),
+            (40, x, k0, To::Kept),
+            (40, x, k5, To::Kept),
+            (37, x, k0, To::Kept),
+            (38, x, ones, To::Kept),
+            (38, k3, big, To::Kept),
+        ];
+        for (n, (opcode, a, b, to)) in cases.into_iter().enumerate() {
+            let r = s.op(c, "binary.i32", Attr::ReadNone, i32t, opcode, &[a, b]);
+            let V::Inst(i) = r else {
+                panic!("case {n}: not an instruction")
+            };
+            let got = s.m.simplify(i, &mut false);
+            match to {
+                To::Is(v) => assert_eq!(got, Some(v), "case {n}"),
+                To::K(k) => {
+                    let got = got.unwrap_or_else(|| panic!("case {n}: not folded"));
+                    assert_eq!(s.m.int_k(got), Some((32, u64::from(k))), "case {n}");
+                }
+                To::Kept => assert_eq!(got, None, "case {n}"),
+            }
+        }
+    }
+
+    /// The bound `Shader::heap_handle` puts on a sampler's index, `UMin(index, 2047)` (a view's
+    /// index takes the same instruction with the host heap's null slot), is the UMin of two
+    /// constants at a constant index: it folds to the value the instruction gives unfolded,
+    /// run on the CPU, the index itself up to the bound and the bound past it.
+    #[test]
+    fn the_bound_of_a_heap_handle_at_a_constant_index_folds_to_the_value_it_gives() {
+        use crate::emit::bitcode::Host;
+        use crate::emit::shader::Shader;
+        for index in [0, 5, 2046, 2047, 2048, 3000, 0x8000_0000, u32::MAX] {
+            let mut s = Shader::new(false);
+            let (c, i32t) = (s.entry, s.t.i32);
+            let k0 = s.m.i32(0);
+            // (an input the bound does not read: its operands are constants)
+            let unread = s.op(c, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+            let k = s.m.i32(index);
+            s.heap_handle(c, k, true, false, (14, 0));
+            let bounds: Vec<u32> = (0..s.m.insts.len() as u32)
+                .filter(|&i| {
+                    matches!(&s.m.insts[i as usize].op, Op::Call(f, args)
+                        if s.m.funcs[*f as usize].name == "dx.op.binary.i32"
+                            && s.m.int_value(args[0]) == Some(40)
+                            && args[1] == k)
+                })
+                .collect();
+            assert_eq!(bounds.len(), 1, "index {index:#x}");
+            let unfolded =
+                s.m.straight_line(unread, V::Inst(bounds[0]))
+                    .run(0, Host::IEEE, &mut Vec::new());
+            assert_eq!(unfolded, index.min(2047), "index {index:#x}");
+            let got =
+                s.m.simplify(bounds[0], &mut false)
+                    .unwrap_or_else(|| panic!("index {index:#x}: not folded"));
+            assert_eq!(
+                s.m.int_k(got),
+                Some((32, u64::from(unfolded))),
+                "index {index:#x}"
+            );
+        }
     }
 
     #[test]
