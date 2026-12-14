@@ -870,6 +870,147 @@ mod gpu {
         }
     }
 
+    /// The hardware adapter's vendor and device ids and name, for a test's output.
+    fn adapter_of(host: &Host) -> String {
+        // SAFETY: plain DXGI calls with valid out pointers on a live device.
+        unsafe {
+            let desc = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+                .and_then(|a| a.GetDesc1());
+            match desc {
+                Ok(d) => {
+                    let name = String::from_utf16_lossy(&d.Description);
+                    format!("{:04x}:{:04x} {}", d.VendorId, d.DeviceId, name.trim_end_matches('\0'))
+                }
+                Err(e) => format!("unknown adapter ({e})"),
+            }
+        }
+    }
+
+    /// A maximum, a minimum, a three-way maximum and a legacy product beside a value the program
+    /// computes never ±0 nor a denormal (`bitcode::Module::float_sign`): `0.5 + float(u32 x)`,
+    /// `max(0.5, float(u32 x))`, and `f32::MAX + max(f32::MAX, float(u32 x))`, a sum that
+    /// overflows to +∞. The new forms leave out the order of zeros and the computed factor's
+    /// compare (`lower.rs` `max_min_in`, `legacy_product_in`); the old forms
+    /// (`LEONIDA_LEGACY_MUL=0`) keep them. Both run on the hardware adapter and on WARP with
+    /// the other operands ±0, denormals, normals, infinities and quiet and signalling NaNs of
+    /// both signs, and give the same bits, whatever each backend does with denormals (printed).
+    /// A value that can be +0, `max(0.5, float(u32 x)) - 0.5`, is not taken: both forms are the
+    /// same program, the zero test kept (+0 × ∞ is +0, where a plain product gives a NaN).
+    #[test]
+    fn computed_operands_never_zero_run_as_the_old_forms() {
+        use super::super::lmul;
+        const ADD: u32 = 0x03;
+        const MUL_LEGACY: u32 = 0x07;
+        const MIN: u32 = 0x0F;
+        const MAX: u32 = 0x10;
+        const fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
+            op << 25 | vdst << 17 | vsrc1 << 9 | src0
+        }
+        // inline constants 0.5 and -0.5, the literal after the instruction, and f32::MAX
+        let (half, minus_half, literal, top) = (240, 241, 255, f32::MAX.to_bits());
+        let v = |n: u32| 256 + n;
+        // v6 from x = v1 (v5 = float(u32 x)): (name, taken as never ±0 nor a denormal, code)
+        let operands: [(&str, bool, Vec<u32>); 4] = [
+            ("0.5 + float(u32 x)", true, vec![vop1(0x06, 5, vgpr(1)), vop2(ADD, 6, 5, half)]),
+            ("max(0.5, float(u32 x))", true, vec![vop1(0x06, 5, vgpr(1)), vop2(MAX, 6, 5, half)]),
+            (
+                "max + max(max, float(u32 x))",
+                true,
+                vec![vop1(0x06, 5, vgpr(1)), vop2(MAX, 6, 5, literal), top, vop2(ADD, 6, 6, literal), top],
+            ),
+            (
+                "max(0.5, float(u32 x)) - 0.5",
+                false,
+                vec![vop1(0x06, 5, vgpr(1)), vop2(MAX, 6, 5, half), vop2(ADD, 6, 6, minus_half)],
+            ),
+        ];
+        // v0 from v6, y = v2 and z = v3: (name, reads z, code)
+        let ops: [(&str, bool, Vec<u32>); 4] = [
+            ("max(v6, y)", false, vec![vop2(MAX, 0, 2, v(6))]),
+            ("min(y, v6)", false, vec![vop2(MIN, 0, 6, v(2))]),
+            // VOP3 v_max3_f32 v0, v6, v2, v3
+            ("max3(v6, y, z)", true, vec![0x35 << 26 | 0x154 << 16, v(3) << 18 | v(2) << 9 | v(6)]),
+            ("legacy(v6, y)", false, vec![vop2(MUL_LEGACY, 0, 2, v(6))]),
+        ];
+        let xs = [0, 1, 2, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF];
+        let mut ys: Vec<u32> = vec![
+            0x0000_0000, // ±0
+            0x0000_0001, // the least and the greatest denormals
+            0x007F_FFFF,
+            0x0080_0000, // the least normal
+            0x3F00_0000, // 0.5, 1, 2^31, 2^32, the greatest
+            0x3F80_0000,
+            0x4F00_0000,
+            0x4F80_0000,
+            0x7F7F_FFFF,
+            0x7F80_0000, // ∞
+            0x7FC0_0000, // quiet NaNs
+            0x7FC1_2345,
+            0x7F80_0001, // signalling NaNs
+            0x7FA0_0000,
+        ];
+        let negatives: Vec<u32> = ys.iter().map(|y| y | 0x8000_0000).collect();
+        ys.extend(negatives);
+        let zs = [0, 0x8000_0000, 0x8000_0001, 0x3F80_0000, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0x7F80_0001];
+        {
+            let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            match device(false) {
+                Ok(host) => eprintln!("hardware: {}", adapter_of(&host)),
+                Err(e) => eprintln!("hardware: none ({e})"),
+            }
+        }
+        let mut flushed: Vec<(String, bool)> = Vec::new();
+        for (operand, taken, code) in &operands {
+            for (op, reads_z, op_code) in &ops {
+                if !taken && *reads_z {
+                    continue;
+                }
+                let name = format!("{op} of v6 = {operand}");
+                let mut body = code.clone();
+                body.extend(op_code);
+                let build = |on| {
+                    let before = lmul::set_test(Some(on));
+                    let shader = build_valu_cs(&body);
+                    lmul::set_test(before);
+                    shader
+                };
+                let (new, old) = (build(true), build(false));
+                let cases: Vec<[u32; 4]> = xs
+                    .iter()
+                    .flat_map(|&x| ys.iter().map(move |&y| (x, y)))
+                    .flat_map(|(x, y)| {
+                        let zs: &[u32] = if *reads_z { &zs } else { &[0] };
+                        zs.iter().map(move |&z| [x, y, z, 0])
+                    })
+                    .collect();
+                let mut want = Vec::new();
+                run_cases(&old, &cases, |backend, case, got| want.push((backend.to_owned(), case, got)));
+                let mut next = want.iter();
+                run_cases(&new, &cases, |backend, case, got| {
+                    let (b, c, w) = next.next().expect("as many results");
+                    assert_eq!((b.as_str(), c), (backend, &case));
+                    assert_eq!(
+                        got, *w,
+                        "{backend}: {name} of x {:#010x}, y {:#010x}, z {:#010x}: {got:#010x} new, {w:#010x} old",
+                        case[0], case[1], case[2]
+                    );
+                    // min(y, v6) of a negative denormal y below v6: y, or -0 where results flush
+                    if *op == "min(y, v6)" && *taken && case[1] == 0x8000_0001 {
+                        flushed.push((backend.to_owned(), got == 0x8000_0000));
+                    }
+                });
+                assert_eq!(new.dxil != old.dxil, *taken, "{name}: the new form taken");
+            }
+        }
+        flushed.sort();
+        flushed.dedup();
+        for (backend, flush) in &flushed {
+            eprintln!("{backend}: f32 denormal results {}", if *flush { "flushed" } else { "kept" });
+        }
+        assert!(!flushed.is_empty(), "no backend ran");
+    }
+
     /// d16 data through a typed view the program picks from the view heap,
     /// as the face network keeps its tensors (`R16G16B16A16_UINT`): stored
     /// (`buffer_store_format_d16_xyzw` at element 0 of the unordered view at
