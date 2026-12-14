@@ -1,7 +1,7 @@
 <script lang="ts">
   import { t, tBackend } from '../../lib/i18n/index.svelte'
   import { useStores } from '../../lib/state/context'
-  import { isRtx20or30, pastTwoTimes, xefgTwoTimesOnly, xefgWrites } from '../../lib/settings/rules'
+  import { isRtx20or30, mfgUnlockerShown, pastTwoTimes, xefgTwoTimesOnly, xefgWrites } from '../../lib/settings/rules'
   import Button from '../../lib/ui/Button.svelte'
   import Drawer from '../../lib/ui/Drawer.svelte'
   import Segmented from '../../lib/ui/Segmented.svelte'
@@ -105,7 +105,7 @@
         </div>
         <Switch
           label={t('drawer.mfg.title', { series })}
-          checked={config.launch.useMfgUnlocker}
+          checked={mfgUnlockerShown(config.launch, settings.values)}
           onchange={(on) => settings.setMfgUnlocker(on, hardware.current)}
         />
       </div>

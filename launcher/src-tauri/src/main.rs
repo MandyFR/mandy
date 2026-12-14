@@ -128,13 +128,20 @@ fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
 #[tauri::command]
 fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
-    reply(config::data_dir(&data_dir).and_then(|dir| settings::load(&dir)))
+    // With the F1 menu's own options the launcher shows (`settings::with_menu`).
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::load(&dir).map(|values| settings::with_menu(&dir, values))))
 }
 
 #[tauri::command]
 fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
-    reply(config::data_dir(&data_dir).and_then(|dir| settings::save(&dir, &changes)))
+    // The F1 menu's options go to its own file (`settings::save_menu`), the rest to settings.ini.
+    let (changes, menu) = settings::split_menu(&changes);
+    reply(config::data_dir(&data_dir).and_then(|dir| {
+        let values = settings::save(&dir, &changes)?;
+        settings::save_menu(&dir, &menu)?;
+        Ok(settings::with_menu(&dir, values))
+    }))
 }
 
 #[tauri::command]

@@ -2,7 +2,7 @@ import type { Commands } from '../backend/commands'
 import type { Bootstrap, Config, Definition, Hardware, LaunchOptions, Paths, Values } from '../backend/types'
 import { i18n, pickLanguage, t, type Lang } from '../i18n/index.svelte'
 import { SETTINGS_LAYOUT, unplacedDefinitions, type SettingsTabId } from '../settings/layout'
-import { applyMfgDefault, mfgUnlockerWrites } from '../settings/rules'
+import { applyMfgDefault, mfgUnlockerMenuWrite, mfgUnlockerWrites } from '../settings/rules'
 import { tabModifiedCount } from './settingsView'
 import { CHECKED_AT_START } from './setupRules'
 import { THEME_PRESET, themeFromPreset, type ThemeId } from './theme'
@@ -346,13 +346,17 @@ export class SettingsStore {
    * The MFG Unlocker switch (PLAY drawer and SETTINGS): the option, and when it goes on the DLSS frame generator and, from
    * off or default, 2x frame generation; when it goes off, DLSS frame generation off (`mfgUnlockerWrites`; `hardware`
    * tells whether a default generator is DLSS). An FSR setup stays. The two parts go together: the settings are written
-   * at once, and when settings.ini refuses them the option goes back to what it was (`error` says why).
+   * at once, and when settings.ini refuses them the option goes back to what it was (`error` says why). The game's F1
+   * menu file follows (`mfgUnlockerMenuWrite`): an "off" takes its own choice out, which would stand otherwise (the
+   * launcher's off is the option's default, under which PLAY says nothing over the F1 choice).
    */
   setMfgUnlocker(on: boolean, hardware?: Pick<Hardware, 'gpu'> | null): void {
     const before = this.#config.launch.useMfgUnlocker
     const writes = mfgUnlockerWrites(on, this.values, hardware)
     this.setLaunch('useMfgUnlocker', writes.useMfgUnlocker)
     for (const { key, value } of writes.settings) this.setValue(key, value)
+    const menu = mfgUnlockerMenuWrite(on, this.values)
+    if (menu) this.setValue(menu.key, menu.value)
     if (writes.settings.length === 0 || writes.useMfgUnlocker === before) return
     // A switch made while an earlier one is still being written goes back, if refused, to where that one would.
     if (this.#mfgWrites === 0) this.#mfgAgreed = before

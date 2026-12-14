@@ -14,6 +14,9 @@ import {
   isNvidiaOrUnknown,
   isRtx20or30,
   isTitleModified,
+  f1Choice,
+  mfgUnlockerMenuWrite,
+  mfgUnlockerShown,
   mfgUnlockerWrites,
   optionalAndMissing,
   pastTwoTimes,
@@ -565,5 +568,41 @@ describe('DLSS 5 (Neural Rendering)', () => {
     expect(dlssNrWithFrameGeneration({ neural_rendering: 'on' })).toBe(false)
     expect(dlssNrWithFrameGeneration({ neural_rendering: 'off', frame_generation: '4x' })).toBe(false)
     expect(dlssNrWithFrameGeneration({ frame_generation: '4x' })).toBe(false)
+  })
+})
+
+describe("the F1 menu file under the launcher's defaults", () => {
+  const launch = (over: Partial<LaunchOptions> = {}): LaunchOptions =>
+    ({ displayMode: 'default', streamBudget: null, cardBudget: null, useMfgUnlocker: false, ...over }) as LaunchOptions
+  const values: Values = {
+    taa: 'on',
+    'menu_style.display_mode': 'windowed',
+    'menu_style.stream_budget': '4000',
+    'menu_style.card_budget': '6144',
+    'menu_style.mfg_unlocker': '1',
+  }
+
+  test("a row at the launcher's default shows the F1 choice; one the launcher changed, or another option, does not", () => {
+    expect(f1Choice('displayMode', launch(), launch(), values)).toBe('windowed')
+    expect(f1Choice('streamBudget', launch(), launch(), values)).toBe('4000')
+    expect(f1Choice('cardBudget', launch(), launch(), values)).toBe('6144')
+    expect(f1Choice('useMfgUnlocker', launch(), launch(), values)).toBe('1')
+    expect(f1Choice('displayMode', launch({ displayMode: 'borderless' }), launch(), values)).toBeNull()
+    expect(f1Choice('streamBudget', launch({ streamBudget: 3000 }), launch(), values)).toBeNull()
+    expect(f1Choice('displayMode', launch(), launch(), { taa: 'on' })).toBeNull()
+    expect(f1Choice('hdr' as keyof LaunchOptions, launch(), launch(), values)).toBeNull()
+  })
+
+  test('the MFG Unlocker shows on when the launcher or the F1 menu has it on', () => {
+    expect(mfgUnlockerShown({ useMfgUnlocker: false }, values)).toBe(true)
+    expect(mfgUnlockerShown({ useMfgUnlocker: true }, {})).toBe(true)
+    expect(mfgUnlockerShown({ useMfgUnlocker: false }, {})).toBe(false)
+    expect(mfgUnlockerShown({ useMfgUnlocker: false }, { 'menu_style.mfg_unlocker': '0' })).toBe(false)
+  })
+
+  test('turned off, the switch takes the F1 choice out of the file; nothing otherwise', () => {
+    expect(mfgUnlockerMenuWrite(false, values)).toEqual({ key: 'menu_style.mfg_unlocker', value: 'default' })
+    expect(mfgUnlockerMenuWrite(false, {})).toBeNull()
+    expect(mfgUnlockerMenuWrite(true, values)).toBeNull()
   })
 })

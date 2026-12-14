@@ -1000,6 +1000,8 @@
   "settings.error.no_data_dir": "Elige la carpeta de datos en Ajustes → Juego y carpetas para guardar settings.ini.",
   "settings.error.number": "Introduce un número válido para {what}.",
   "settings.error.save": "No se guardó: {message}",
+  "settings.f1.default_kept": "{default} (F1: {value})",
+  "settings.f1.number": "{value} (F1)",
   "settings.graphics.console.hint": "Series S necesita menos memoria de vídeo",
   "settings.graphics.console.label": "Preajuste gráfico",
   "settings.graphics.console.option.series_s": "Series S",

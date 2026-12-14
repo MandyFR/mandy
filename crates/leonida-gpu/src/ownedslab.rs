@@ -219,6 +219,18 @@ pub(crate) struct Freed<H: 'static = ID3D12Heap> {
     bytes: u64,
 }
 
+impl<H: 'static> Freed<H> {
+    /// Sends the range where its heap's ranges go ([`Book::defer`]:
+    /// `crate::host::retire`, [`retire_freed`]); given back at once for a
+    /// heap whose ranges are never placed again (none is handed over).
+    fn send(self) {
+        match self.book.defer {
+            Some(defer) => defer(self),
+            None => drop(self),
+        }
+    }
+}
+
 impl<H: 'static> Drop for Freed<H> {
     fn drop(&mut self) {
         self.book.give_back(self.at, self.bytes);
@@ -294,11 +306,30 @@ impl<H: Clone + 'static> Slabs<H> {
         }
     }
 
-    /// A heap and an offset in it for a buffer of `size` bytes: in the last
-    /// heap made, past its last copy; else, with `again` (and a `defer`), in
-    /// a free range of a heap kept; else in a heap made by `make`. The
-    /// reason a copy is to be committed on its own otherwise.
+    /// [`Slabs::place_with`] where the switch and the wish are one: with
+    /// `again`, ranges are placed again (the tests' switch).
+    #[cfg(test)]
     fn place(&mut self, size: u64, again: bool, make: impl FnOnce() -> Option<H>) -> Result<Spot<H>, Refusal> {
+        self.place_with(size, again, again, make)
+    }
+
+    /// A heap and an offset in it for a buffer of `size` bytes: in the last
+    /// heap made, past its last copy; else, with `search` (and `reuse`, and
+    /// a `defer`), in a free range of a heap kept; else in a heap made by
+    /// `make`. The reason a copy is to be committed on its own otherwise.
+    ///
+    /// `reuse` is the switch (`LEONIDA_SHADOW_SLAB_REUSE`): with it, a heap
+    /// made here gives its ranges back to be placed again, whatever this
+    /// copy asks. `search` is this copy's wish: without it the copy takes a
+    /// fresh range only (never placed before: zeroed), and the heap it may
+    /// make still gives back the ranges of the copies placed in it later.
+    fn place_with(
+        &mut self,
+        size: u64,
+        reuse: bool,
+        search: bool,
+        make: impl FnOnce() -> Option<H>,
+    ) -> Result<Spot<H>, Refusal> {
         if size == 0 || size > LARGEST {
             return Err(Refusal::Size);
         }
@@ -314,8 +345,8 @@ impl<H: Clone + 'static> Slabs<H> {
             let placed = Placed { book, at, bytes, again: false, handed: false };
             return Ok(Spot { heap, at, placed, again: false });
         }
-        let again = again && self.defer.is_some();
-        if again {
+        let reuse = reuse && self.defer.is_some();
+        if reuse && search {
             self.books.retain(|b| b.strong_count() > 0);
             for book in self.books.iter().filter_map(Weak::upgrade) {
                 if let Some(at) = book.take(bytes) {
@@ -336,10 +367,10 @@ impl<H: Clone + 'static> Slabs<H> {
         let book = Arc::new(Book {
             counts,
             heap: heap.clone(),
-            defer: if again { self.defer } else { None },
+            defer: if reuse { self.defer } else { None },
             free: Mutex::new(BTreeMap::new()),
         });
-        if again {
+        if reuse {
             self.books.push(Arc::downgrade(&book));
         }
         let (at, end) = fit(0, bytes).ok_or(Refusal::Size)?;
@@ -370,11 +401,14 @@ fn retire_freed<H: 'static>(freed: Freed<H>) {
 /// done with the buffer, as a committed buffer's memory is given back. A
 /// minimal COM object, as `crate::host`'s `Gone`: its first field is the
 /// table of `IUnknown`'s three methods.
+///
+/// Of `H`, the heap's type: a host heap in the game, a stand-in in the
+/// tests, whose ranges go where their heap's `defer` sends them.
 #[repr(C)]
-struct Return {
+struct Return<H: 'static = ID3D12Heap> {
     methods: &'static ReturnMethods,
     refs: std::sync::atomic::AtomicU32,
-    freed: Option<Freed<ID3D12Heap>>,
+    freed: Option<Freed<H>>,
 }
 
 #[repr(C)]
@@ -387,13 +421,18 @@ struct ReturnMethods {
 /// The key of [`Return`] in a buffer's private data.
 const RETURN_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x3f6a_2c91_d4b7_4e58_a1c3_7b0e_95d2_4a61);
 
-static RETURN_METHODS: ReturnMethods = ReturnMethods {
-    query: Return::query,
-    add_ref: Return::add_ref,
-    release: Return::release,
-};
+impl<H: 'static> Return<H> {
+    /// The table of `IUnknown`'s methods for a [`Return`] of `H`.
+    fn methods() -> &'static ReturnMethods {
+        &const {
+            ReturnMethods {
+                query: Return::<H>::query,
+                add_ref: Return::<H>::add_ref,
+                release: Return::<H>::release,
+            }
+        }
+    }
 
-impl Return {
     unsafe extern "system" fn query(
         this: *mut std::ffi::c_void,
         iid: *const windows::core::GUID,
@@ -405,7 +444,7 @@ impl Return {
         // SAFETY: the caller passes an interface id and a place for the answer.
         unsafe {
             if !iid.is_null() && *iid == windows::core::IUnknown::IID {
-                Return::add_ref(this);
+                Return::<H>::add_ref(this);
                 *out = this;
                 return windows::Win32::Foundation::S_OK;
             }
@@ -416,18 +455,18 @@ impl Return {
 
     unsafe extern "system" fn add_ref(this: *mut std::ffi::c_void) -> u32 {
         // SAFETY: a live `Return`.
-        let r = unsafe { &*this.cast::<Return>() };
+        let r = unsafe { &*this.cast::<Return<H>>() };
         r.refs.fetch_add(1, Relaxed) + 1
     }
 
     unsafe extern "system" fn release(this: *mut std::ffi::c_void) -> u32 {
         // SAFETY: a live `Return`.
-        let left = unsafe { &*this.cast::<Return>() }.refs.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) - 1;
+        let left = unsafe { &*this.cast::<Return<H>>() }.refs.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) - 1;
         if left == 0 {
-            // SAFETY: the last reference: made by `Box::into_raw` in `attach`.
-            let r = unsafe { Box::from_raw(this.cast::<Return>()) };
+            // SAFETY: the last reference: made by `Box::into_raw` in `attach_with`.
+            let r = unsafe { Box::from_raw(this.cast::<Return<H>>()) };
             if let Some(freed) = r.freed {
-                retire_freed(freed);
+                freed.send();
             }
         }
         left
@@ -440,20 +479,31 @@ impl Return {
 /// caller lets the buffer go and commits the copy; the range goes back
 /// then, the card never having had the buffer.
 fn attach(buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, placed: &mut Placed) -> bool {
+    // SAFETY: a plain call on a live object; the host takes a reference of
+    // its own and releases it when it destroys the buffer.
+    attach_with(placed, |unknown| unsafe { buffer.SetPrivateDataInterface(&RETURN_KEY, unknown) })
+}
+
+/// [`attach`] with the buffer's `SetPrivateDataInterface` as `keep` (a
+/// stand-in in the tests): the [`Return`] made here goes to `keep`, which
+/// takes a reference of its own; this one is let go on the way out, so on a
+/// refusal the range goes back at once.
+fn attach_with<H: 'static>(
+    placed: &mut Placed<H>,
+    keep: impl FnOnce(&windows::core::IUnknown) -> windows::core::Result<()>,
+) -> bool {
     let Some(freed) = placed.hand_over() else {
         return true;
     };
     let r = Box::into_raw(Box::new(Return {
-        methods: &RETURN_METHODS,
+        methods: Return::<H>::methods(),
         refs: std::sync::atomic::AtomicU32::new(1),
         freed: Some(freed),
     }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { windows::core::IUnknown::from_raw(r.cast()) };
-    // SAFETY: a plain call on a live object; the host takes a reference of
-    // its own and releases it when it destroys the buffer.
-    match unsafe { buffer.SetPrivateDataInterface(&RETURN_KEY, &unknown) } {
+    match keep(&unknown) {
         Ok(()) => true,
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -535,7 +585,7 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     let spot = SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place(size, false, || make(Set::Owned));
+        .place_with(size, false, false, || make(Set::Owned));
     tally(Set::Owned, spot.as_ref().map(|s| s.again).map_err(|&r| r));
     spot.ok().map(|s| (s.heap, s.at, s.placed))
 }
@@ -549,8 +599,10 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
 /// ([`Placed::again`]): not zeroed then, the caller writes all of it before
 /// the card reads it (only a buffer object's copy is made here, whose first
 /// upload then sends the whole range, its tail zeroed: `crate::shadow`).
-/// `None` without the switch, past [`LARGEST`] or on a refusal: the caller
-/// commits it as before.
+/// Without `reuse` (a copy made again in a fresh range) it takes a fresh
+/// range only; a heap it makes still gives the ranges of later copies back
+/// with the switch. `None` without `LEONIDA_SHADOW_SLABS`, past [`LARGEST`]
+/// or on a refusal: the caller commits it as before.
 pub(crate) fn card_copy(size: u64, reuse: bool) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Placed)> {
     if size == 0 || !crate::perf_flags::shadow_slabs() {
         return None;
@@ -559,11 +611,13 @@ pub(crate) fn card_copy(size: u64, reuse: bool) -> Option<(windows::Win32::Graph
         tally(Set::Card, Err(Refusal::Size));
         return None;
     }
-    let again = reuse && crate::perf_flags::shadow_slab_reuse();
+    // The switch goes with every heap made; `reuse` only says whether this
+    // copy may take a range placed before.
+    let on = crate::perf_flags::shadow_slab_reuse();
     let spot = CARD
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place(size, again, || make(Set::Card));
+        .place_with(size, on, reuse, || make(Set::Card));
     let Spot { heap, at, mut placed, again } = match spot {
         Ok(spot) => spot,
         Err(r) => {
@@ -599,11 +653,11 @@ pub(crate) fn shared_copy(size: u64) -> Option<(windows::Win32::Graphics::Direct
         tally(Set::Shared, Err(Refusal::Size));
         return None;
     }
-    let again = crate::perf_flags::shadow_slab_reuse();
+    let on = crate::perf_flags::shadow_slab_reuse();
     let spot = SHARED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place(size, again, || make(Set::Shared));
+        .place_with(size, on, on, || make(Set::Shared));
     let Spot { heap, at, mut placed, again } = match spot {
         Ok(spot) => spot,
         Err(r) => {
@@ -718,6 +772,20 @@ fn make(set: Set) -> Option<ID3D12Heap> {
         "host copies: a heap made for copies"
     );
     Some(heap)
+}
+
+/// A copy's place of a stand-in heap, for the tests of `crate::shadow`:
+/// fresh, or `again` (its range placed before).
+#[cfg(test)]
+pub(crate) fn placed_for_tests(again: bool) -> Placed<u32> {
+    static TEST_COUNTS: Counts = Counts {
+        live: AtomicU64::new(0),
+        kept: AtomicU64::new(0),
+    };
+    TEST_COUNTS.kept.fetch_add(HEAP, Relaxed);
+    let book = Arc::new(Book { counts: &TEST_COUNTS, heap: 0u32, defer: None, free: Mutex::new(BTreeMap::new()) });
+    TEST_COUNTS.live.fetch_add(ALIGN, Relaxed);
+    Placed { book, at: 0, bytes: ALIGN, again, handed: false }
 }
 
 #[cfg(test)]
@@ -899,6 +967,41 @@ mod tests {
         assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (0, 0));
     }
 
+    /// A copy that asks for a fresh range only (a buffer object's copy made
+    /// again, `crate::shadow`) and makes a heap for it: with the switch on,
+    /// that heap, the one placed in next, still gives back the ranges of the
+    /// copies in it, and they are placed again.
+    #[test]
+    fn a_fresh_copys_heap_still_gives_its_ranges_back() {
+        let c = counts();
+        let mut slabs = slabs(c, Some(defer));
+        let mut spots = fill(&mut slabs);
+        drop(spots.remove(4));
+        finish();
+        // Fresh only: the free range of heap 1 is not taken, heap 2 is made.
+        let fresh = slabs.place_with(ALIGN, true, false, || Some(2)).unwrap();
+        assert_eq!((fresh.heap, fresh.at, fresh.again), (2, 0, false));
+        // The copies placed in heap 2 after it give their ranges back, and
+        // so does the fresh copy itself.
+        let mut later = slabs.place(ALIGN, true, || unreachable!()).unwrap();
+        assert_eq!((later.heap, later.at), (2, ALIGN));
+        assert!(later.placed.hand_over().is_some(), "heap 2's ranges go back");
+        drop(later);
+        drop(fresh);
+        finish();
+        let book = slabs.books[1].upgrade().expect("heap 2 is kept with the ones placed again");
+        let free: Vec<_> = book.free.lock().unwrap().iter().map(|(&a, &l)| (a, l)).collect();
+        // Both ranges, merged: the one handed over went back with its taker
+        // (dropped at once here), the fresh copy's after the card.
+        assert_eq!(free, vec![(0, 2 * ALIGN)]);
+        assert_eq!(c.live.load(Relaxed), HEAP - ALIGN);
+        // And without the switch nothing of the sort.
+        let c = counts();
+        let mut off = slabs_of(c, Some(defer));
+        let mut spot = off.place_with(ALIGN, false, false, || Some(3)).unwrap();
+        assert!(spot.placed.hand_over().is_none());
+    }
+
     /// A range placed again is zeroed whole; a fresh one is left as the
     /// host made it.
     #[test]
@@ -982,6 +1085,91 @@ mod tests {
         let mut never = slabs_of(c, None);
         let mut spot = never.place(ALIGN, true, || Some(1)).unwrap();
         assert!(spot.placed.hand_over().is_none());
+    }
+
+    /// A placed copy's range handed to its buffer ([`attach_with`], the
+    /// buffer's private data a stand-in that keeps a reference as the host
+    /// does) goes back when the buffer's last holder lets the [`Return`] go,
+    /// and then only after the card: not with the copy's place, nor with
+    /// `attach`'s own reference.
+    #[test]
+    fn a_range_attached_to_its_buffer_goes_back_with_the_buffer() {
+        let c = counts();
+        let mut slabs = slabs(c, Some(defer));
+        let mut spots = fill(&mut slabs);
+        let mut three = spots.remove(3);
+        let mut kept: Option<windows::core::IUnknown> = None;
+        assert!(attach_with(&mut three.placed, |u| {
+            kept = Some(u.clone());
+            Ok(())
+        }));
+        drop(three);
+        finish();
+        assert!(free_of(&slabs).is_empty(), "the buffer still holds its range");
+        let buffer = kept.take().expect("the buffer keeps its private data");
+        // Another holder (a list): the range waits for it too.
+        let list = buffer.clone();
+        drop(buffer);
+        finish();
+        assert!(free_of(&slabs).is_empty(), "a holder is left");
+        drop(list);
+        assert!(free_of(&slabs).is_empty(), "sent to wait for the card");
+        assert_eq!(c.live.load(Relaxed), HEAP);
+        finish();
+        assert_eq!(free_of(&slabs), vec![(3 * ALIGN, ALIGN)]);
+        assert_eq!(c.live.load(Relaxed), HEAP - ALIGN);
+    }
+
+    /// A buffer that takes no private data: `attach` says so, and the range
+    /// goes back once (after the card) as the caller lets the buffer go; a
+    /// set never placed again has nothing to attach.
+    #[test]
+    fn a_refused_attach_gives_the_range_back_once() {
+        let c = counts();
+        let mut slabs = slabs(c, Some(defer));
+        let mut spots = fill(&mut slabs);
+        let mut six = spots.remove(6);
+        assert!(!attach_with(&mut six.placed, |_| Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))));
+        drop(six);
+        finish();
+        assert_eq!(free_of(&slabs), vec![(6 * ALIGN, ALIGN)]);
+        assert_eq!(c.live.load(Relaxed), HEAP - ALIGN);
+        let c = counts();
+        let mut never = slabs_of(c, None);
+        let mut spot = never.place(ALIGN, true, || Some(1)).unwrap();
+        assert!(attach_with(&mut spot.placed, |_| unreachable!("nothing to attach")));
+    }
+
+    /// The [`Return`] answers `IUnknown` and nothing else, and counts its
+    /// references.
+    #[test]
+    fn the_return_is_an_iunknown_that_counts_its_references() {
+        use windows::core::Interface as _;
+        let c = counts();
+        let mut slabs = slabs(c, Some(defer));
+        let mut spots = fill(&mut slabs);
+        let mut one = spots.remove(1);
+        let mut kept: Option<windows::core::IUnknown> = None;
+        assert!(attach_with(&mut one.placed, |u| {
+            kept = Some(u.clone());
+            Ok(())
+        }));
+        drop(one);
+        let unknown = kept.take().unwrap();
+        let again: windows::core::IUnknown = unknown.cast().expect("IUnknown");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: a live object, a valid out pointer.
+        let other = unsafe { unknown.query(&windows::Win32::Graphics::Direct3D12::ID3D12Resource::IID, &mut out) };
+        assert_eq!(other, windows::Win32::Foundation::E_NOINTERFACE);
+        assert!(out.is_null());
+        // SAFETY: as above.
+        assert_eq!(unsafe { unknown.query(&windows::core::IUnknown::IID, std::ptr::null_mut()) }, windows::Win32::Foundation::E_POINTER);
+        drop(unknown);
+        finish();
+        assert!(free_of(&slabs).is_empty(), "the cast holds it");
+        drop(again);
+        finish();
+        assert_eq!(free_of(&slabs), vec![(ALIGN, ALIGN)]);
     }
 
     fn slabs_of(c: &'static Counts, defer: Option<Defer<u32>>) -> Slabs<u32> {

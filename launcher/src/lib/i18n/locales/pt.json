@@ -1000,6 +1000,8 @@
   "settings.error.no_data_dir": "Escolha a pasta de dados em Configurações → Jogo e pastas para salvar o settings.ini.",
   "settings.error.number": "Digite um número válido para {what}.",
   "settings.error.save": "Não foi possível salvar: {message}",
+  "settings.f1.default_kept": "{default} (F1: {value})",
+  "settings.f1.number": "{value} (F1)",
   "settings.graphics.console.hint": "O Series S usa menos memória de vídeo",
   "settings.graphics.console.label": "Predefinição gráfica",
   "settings.graphics.console.option.series_s": "Series S",
