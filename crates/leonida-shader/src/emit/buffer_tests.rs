@@ -1797,7 +1797,7 @@ mod gpu {
         }
     }
 
-    /// A panic inside [`lower::with_split_joins`] (caught, as a compile worker does) leaves the
+    /// A panic inside [`lower::with_split_joins`] (caught, as a test may) leaves the
     /// setting it found: the next program on the thread is widened again, and inside an outer
     /// `with_split_joins` it stays per-lane.
     #[test]
