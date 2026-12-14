@@ -4,12 +4,18 @@
 //! constant times a factor that is never -0 nor a negative denormal (an integer converted to
 //! float, an absolute value, a square, a select of those), or two factors that are finite
 //! numbers never below +0 and never denormal (integers converted unsigned, +0, positive
-//! normal constants). No zero test and no select for those.
+//! normal constants), or two factors never ±0 nor a denormal (constants other than those; a
+//! sum of a value at least the least normal and one at least +0, neither a NaN; a maximum or
+//! minimum of two values that are never NaNs, as `bitcode::Module::float_sign` says; selects of
+//! those). No zero test and no select for those. Where only one factor is never ±0 nor a
+//! denormal, the zero test is the other factor's alone: one compare and the select.
 //!
-//! On by default; `LEONIDA_LEGACY_MUL=0` (or `off`) keeps the zero test on every legacy
-//! product, for an A/B. The proof, case by case over ±0, denormals, infinities and NaNs with
-//! the program's denormals kept or flushed, is in `lower.rs` (`legacy_mul_tests`), which runs
-//! both forms on the CPU.
+//! On by default; `LEONIDA_LEGACY_MUL=0` (or `off`) keeps the whole zero test on every legacy
+//! product, for an A/B, and keeps the order of zeros of a maximum or minimum (`v_max_f32`,
+//! `v_min_f32`, `v_max3_f32`, `v_min3_f32`) where only those facts, not a constant operand,
+//! would leave it out (`lower.rs` `never_zero_bits`). The proof, case by case over ±0,
+//! denormals, infinities and NaNs with the program's denormals kept or flushed, is in
+//! `lower.rs` (`legacy_mul_tests`), which runs both forms on the CPU.
 //!
 //! The setting is part of every program's key in the shader cache ([`keyed`]): the two
 //! settings never share a translation.
