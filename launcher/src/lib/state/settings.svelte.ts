@@ -8,6 +8,9 @@ import { CHECKED_AT_START } from './setupRules'
 import { THEME_PRESET, themeFromPreset, type ThemeId } from './theme'
 import { messageOf } from '../util'
 
+/** settings.ini's key of the output size, the launch option `resolution` (`#followResolution`). */
+const RESOLUTION = 'resolution'
+
 /** Title settings changed within this time are written together. */
 export const SETTING_WRITE_DELAY_MS = 300
 
@@ -153,6 +156,7 @@ export class SettingsStore {
         if (request !== this.#loadRequest || this.#valueWrites > 0) return
         this.#loaded = snapshot
         this.#readError = null
+        this.#followResolution()
       } catch (error) {
         if (request === this.#loadRequest) this.#readError = messageOf(error)
       }
@@ -166,9 +170,26 @@ export class SettingsStore {
     }
   }
 
-  /** A launch option: saved with config.json. */
+  /**
+   * A launch option: saved with config.json. The resolution is written into settings.ini too, where the game's F1 menu
+   * keeps it (`#followResolution`).
+   */
   setLaunch<K extends keyof LaunchOptions>(key: K, value: LaunchOptions[K]): void {
     this.#config.launch[key] = value
+    void this.#saveConfig()
+    if (key === 'resolution') this.setValue(RESOLUTION, String(value))
+  }
+
+  /**
+   * settings.ini's `resolution` is the one place the output size is kept: the game's F1 menu writes it while the game
+   * runs, PLAY no longer passes the launcher's own over it (process.rs `launch_resolution`), and the launch option
+   * follows the file (a written `default` too) whenever it is read. A file without the line leaves the option as it is
+   * (PLAY writes it there); a change of the row not written yet wins.
+   */
+  #followResolution(): void {
+    const written = this.#loaded[RESOLUTION]
+    if (written === undefined || RESOLUTION in this.#pending || written === this.#config.launch.resolution) return
+    this.#config.launch.resolution = written
     void this.#saveConfig()
   }
 
@@ -304,14 +325,16 @@ export class SettingsStore {
     }
 
     let launchChanged = false
+    const changes: Values = {}
     for (const key of launchKeys) {
       if (this.#config.launch[key] === this.#defaultLaunch[key]) continue
       Object.assign(this.#config.launch, { [key]: this.#defaultLaunch[key] })
       launchChanged = true
+      // Kept in settings.ini too (`setLaunch`).
+      if (key === 'resolution') changes[RESOLUTION] = this.#defaultLaunch.resolution
     }
     if (launchChanged) void this.#saveConfig()
 
-    const changes: Values = {}
     for (const key of settingKeys) {
       if (key in values) changes[key] = 'default'
     }
@@ -426,7 +449,10 @@ export class SettingsStore {
         this.#valuesError = null
         this.#readError = null
         this.#saves++
-        if (this.#valueWrites === 0) this.#loaded = result
+        if (this.#valueWrites === 0) {
+          this.#loaded = result
+          this.#followResolution()
+        }
         this.#busy--
         onAnswer?.(true)
       },

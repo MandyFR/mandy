@@ -1,5 +1,5 @@
 //! The trainer menu's game actions, done by the title's own code on the title's own thread
-//! (`LEONIDA_GAME_ACTIONS=1`; `docs/mod-menu.md`, "Game actions").
+//! (the trainer menu on at the start, or `LEONIDA_GAME_ACTIONS=1`; `docs/mod-menu.md`, "Game actions").
 //!
 //! The title has a cheat system of its own, and the functions its cheats call take plain arguments: a ped and
 //! a wanted level, an hour, a weather type. `leonida_loader::game_actions` finds them by the patterns of their
@@ -8,7 +8,9 @@
 //! own cheats go through) a function of ours, and that function does what was asked where the title would run
 //! a cheat. Nothing of the title is called from a thread of ours.
 //!
-//! - `LEONIDA_GAME_ACTIONS=1` turns it on (off by default until it has been seen to work in the title).
+//! - On when the trainer menu is on at the start (its `trainer` option in F1, the launcher or `settings.ini`, or
+//!   `LEONIDA_MENU=1`); `LEONIDA_GAME_ACTIONS=1` turns it on without the menu (the Lua mods, a test) and
+//!   `LEONIDA_GAME_ACTIONS=0` keeps it off whatever the menu.
 //! - `LEONIDA_GAME_ACTIONS_RUN="<s>:<command>;..."` asks for commands that many seconds after the start, for a
 //!   test without the keyboard: `info`, `cheat <n>`, `wanted <n>`, `time <h> [m [s]]`, `hours <+-n>`,
 //!   `pause <0|1>`, `weather <n|name|free>`, `nudge <dx> <dy> <dz> [frames]`, `spawn <model name|0x key>` (a
@@ -2505,26 +2507,51 @@ fn run_script(script: Vec<(f32, Command)>) {
     }
 }
 
-/// With `LEONIDA_GAME_ACTIONS=1`: finds the title's code in the image just mapped, hooks its cheat update and
-/// lends the menu the actions. Nothing is changed in the title otherwise. Gives what it found of the title,
-/// `None` when it did not look.
+/// With the trainer menu on at the start (its `trainer` option, `LEONIDA_MENU=1`) or `LEONIDA_GAME_ACTIONS=1`, and
+/// not `LEONIDA_GAME_ACTIONS=0` (`leonida_loader::game_actions::wanted_with`): finds the title's code in the image
+/// just mapped, hooks its cheat update and lends the menu the actions. Nothing is changed in the title otherwise.
+/// Gives what it found of the title, `None` when it did not look.
+///
+/// The hook is placed here only, before the title runs: the trainer turned on in F1 later has its menu at once
+/// and its game actions from the next start (the option's text says so). It is not placed for every player, so a
+/// run without the trainer keeps the title's cheat update untouched.
 ///
 /// # Safety
-/// `base` is the title's executable `info` describes, mapped, and none of its code runs yet.
+/// `base` is the title's executable `info` describes, mapped, and none of its code runs yet. Call it after
+/// `leonida_hle::settings::load`, which gives the menu the `trainer` option.
 pub unsafe fn install(base: usize, info: &leonida_pe::ImageInfo) -> Option<Sites> {
-    if !places::wanted() {
+    let trainer = leonida_menu::enabled();
+    if !places::wanted(trainer) {
+        if trainer {
+            say!(
+                "game actions   off ({}=0): the trainer's items that need the title's code say why not",
+                places::ENV
+            );
+        }
         return None;
     }
+    let forced = std::env::var_os(places::ENV).is_some_and(|v| places::wanted_with(Some(&v), false));
+    let why = if forced {
+        format!("{}=1", places::ENV)
+    } else {
+        "the trainer menu is on".to_owned()
+    };
     // SAFETY: forwarded from this function's contract; the hook is a function of this program.
     let (sites, hooked) =
         unsafe { places::install(base, info, frame_hook as extern "win64" fn() as usize) };
     let found = sites.clone();
-    start(base, info, sites, hooked);
+    start(base, info, sites, hooked, &why);
     Some(found)
 }
 
 /// The rest of [`install`]: the actions, when the hook is in.
-fn start(base: usize, info: &leonida_pe::ImageInfo, sites: Sites, hooked: Result<(), String>) {
+fn start(
+    base: usize,
+    info: &leonida_pe::ImageInfo,
+    sites: Sites,
+    hooked: Result<(), String>,
+    why: &str,
+) {
     for line in &sites.missing {
         say!("game actions   not found: {line}");
     }
@@ -2566,8 +2593,7 @@ fn start(base: usize, info: &leonida_pe::ImageInfo, sites: Sites, hooked: Result
         Ordering::Relaxed,
     );
     say!(
-        "game actions   on ({}=1): the title's cheat update is hooked; {} of {} things found; log in {}",
-        places::ENV,
+        "game actions   on ({why}): the title's cheat update is hooked; {} of {} things found; log in {}",
         game.sites.count(),
         places::SITES,
         out_dir().display()

@@ -7,7 +7,13 @@ It is **off by default**: F4 opens nothing, and no key or pad button is kept fro
 (F4)* option is on: in the F1 menu (*HUD and stats* tab, *Menu*), in the launcher (*Game & Paths*, *In game*) or as
 `trainer = on` in `settings.ini`. Turned on in F1 while the game runs, F4 works at once, without a restart; turned
 off, the menu closes and F4 opens nothing again. The Lua mods run whether it is on or off: only their *Mods* page
-(below) is out of reach while it is off. Mandy's menu: its pages, backend and input thread
+(below) is out of reach while it is off.
+
+Its items that need the title's own code (the game actions, below: teleports, vehicles, weapons, wanted level,
+time, weather) start with the game: they are on when the option is on at the start, with no variable to set (the
+launcher clears every `LEONIDA_` variable before it starts the game). They hook the title's cheat update before the
+title runs, so the option turned on in F1 while the game runs gives the menu at once and these items from the next
+start; until then they say so. A run with the option off keeps the title's code untouched. Mandy's menu: its pages, backend and input thread
 are `crates/leonida-menu`, the game's side `apps/leonida/src/game_actions.rs`; this document is a short form of
 Mandy's `docs/mod-menu.md` (on `main`, with the history of how the title's functions and natives were found).
 
@@ -39,7 +45,9 @@ one in the trainer.
 | `LEONIDA_MENU=0` | no trainer menu whatever the `trainer` option says: no thread, nothing read, nothing drawn |
 | `LEONIDA_MENU=1` | the trainer menu on whatever the `trainer` option says (off by default) |
 | `LEONIDA_MENU_OPEN=1` | the menu on, and open on its first page from the start, for a run that cannot press F4 |
-| `LEONIDA_GAME_ACTIONS=1` | the items that need the title's own code (below) work; without it they say why not |
+| `LEONIDA_GAME_ACTIONS=1` | the game actions (below) on even with the trainer off at the start, for the Lua mods or a test |
+| `LEONIDA_GAME_ACTIONS=0` | the game actions off even with the trainer on: the menu's items that need them say why not |
+| `LEONIDA_GAME_ACTIONS_WARP=1` | an experiment, apart: where the title's teleport native was not found, a teleport writes the ped's position instead |
 | `LEONIDA_VICE_CITY=x,y,z` | the place Teleport, To Vice City goes to, in metres |
 
 The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its launcher.
@@ -50,9 +58,14 @@ The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its laun
   radio, colour filters), Settings (the menu's size) and, while Lua mods run (`mods/`), Mods with the pages
   they add. The 33 weather names are those of the title's 167 types whose hashes match a name of ScriptHook VI's
   lists; "(ambient)" marks its `am_` variants.
-- With `LEONIDA_GAME_ACTIONS=1`, the title's own code does the work on its own thread, where it runs its own
-  cheats: its wanted-level, time-of-day and weather functions, its cheat table (heal, vehicles), and its script
-  natives called by their hashes (`apps/leonida/src/game_actions/effects.rs` names each one's confidence).
+- Game actions (on with the trainer at the start, or `LEONIDA_GAME_ACTIONS=1`): the title's own code does the work
+  on its own thread, where it runs its own cheats: its wanted-level, time-of-day and weather functions, its cheat
+  table (heal, vehicles), and its script natives called by their hashes (`apps/leonida/src/game_actions/effects.rs`
+  names each one's confidence). The teleports (To waypoint, Save and Load position, Forward 10 m, To Vice City) are
+  the title's own SET_ENTITY_COORDS and need nothing more (To Vice City its place: `LEONIDA_VICE_CITY`, or
+  `vice.txt` in `%TEMP%\leonida-player\` when the launcher starts the game). `LEONIDA_GAME_ACTIONS_WARP=1` stays
+  a variable of its own: it is used only where that native was not found, and then writes the ped's position for
+  some frames, a write of the title's memory not seen to be safe, which no player gets without asking for it.
 - Vehicle > Spawn vehicle: "Spawn inside", a search by name, every vehicle model by name in 13 categories
   (`crates/leonida-menu/src/vehicles.rs`; models and keys from the GTA VI NativeDB of ScriptHook VI, CC BY 4.0),
   then the title's nine vehicle cheats. The title's own spawn makes it (the vehicle spawned before is removed).

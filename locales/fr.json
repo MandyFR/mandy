@@ -477,7 +477,7 @@
         "setting.texture_upgrades_a_frame.label": "Hausses texture/image",
         "setting.timecycle_quality.about": "Qualité des effets du cycle jour/nuit.",
         "setting.timecycle_quality.label": "Qualité cycle jour/nuit",
-        "setting.trainer.about": "Le menu trainer par-dessus le jeu (téléportation, véhicules, pages des mods Lua). Désactivé par défaut : F4 n'ouvre rien tant qu'il n'est pas activé. Prend effet tout de suite ; les mods Lua tournent dans tous les cas.",
+        "setting.trainer.about": "Le menu trainer par-dessus le jeu (téléportation, véhicules, pages des mods Lua). Désactivé par défaut : F4 n'ouvre rien tant qu'il n'est pas activé. Le menu prend effet tout de suite ; ses actions de jeu (téléportation, véhicules, météo…) démarrent avec le jeu : activées en cours de partie, elles marchent au prochain démarrage. Les mods Lua tournent dans tous les cas.",
         "setting.trainer.label": "Menu trainer (F4)",
         "setting.transfer_queues_enabled.about": "Autorise le titre à utiliser ses files de transfert.",
         "setting.transfer_queues_enabled.label": "Files de transfert",

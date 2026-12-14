@@ -397,6 +397,13 @@ fn run_enter_submit_guard_hook(stage: GuardHookStage) {
     });
 }
 
+/// Tests of other modules: `hook` runs at the next [`retire`] on this
+/// thread (it shows a path goes through it).
+#[cfg(test)]
+pub(crate) fn on_next_retire(hook: Box<dyn FnOnce()>) {
+    RETIRE_ENTRY_HOOK.with(|slot| slot.set(Some(hook)));
+}
+
 #[cfg(test)]
 fn run_retire_entry_hook() {
     if let Some(hook) = RETIRE_ENTRY_HOOK.with(|slot| slot.take()) {
@@ -1780,7 +1787,10 @@ pub(crate) fn retire<T: 'static>(object: T) {
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
 /// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
-/// never completion side effects such as `rt::Remake`.
+/// never completion side effects such as `rt::Remake`. A shadow's buffer
+/// placed in a shared heap (`crate::ownedslab`) may, at its destruction,
+/// hand its range to [`retire`]: cheap, no lock of the reaper's is held,
+/// and safe on the reaper's thread.
 type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
 static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
 /// Approximate upload bytes currently queued in `leonida-reaper`; batches that

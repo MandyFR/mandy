@@ -174,6 +174,78 @@ describe('Display mode and HDR', () => {
   })
 })
 
+describe("the resolution, shared with the game's F1 menu in settings.ini", () => {
+  /** settings.ini as the real backend keeps it: `resolution = default` stays written (settings.rs `at_launch`). */
+  function shared(file: Values) {
+    return setup(
+      {
+        saveSettings: vi.fn(async (_dir: string, changes: Values): Promise<Values> => {
+          for (const [key, value] of Object.entries(changes)) {
+            if (value === 'default' && key !== 'resolution') delete file[key]
+            else file[key] = value
+          }
+          return { ...file }
+        }),
+      },
+      {},
+      file,
+    )
+  }
+
+  test('a size picked in F1 shows in the launcher once the file is read again (run end, opening the page)', async () => {
+    const file: Values = {}
+    const { store, commands } = shared(file)
+    store.setLaunch('resolution', '2560x1440')
+    await store.flush()
+    expect(commands.saveSettings).toHaveBeenLastCalledWith('C:/data', { resolution: '2560x1440' })
+    expect(file.resolution).toBe('2560x1440')
+
+    // In the game, F1 writes 1920x1080 into settings.ini; the run ends and the launcher reads the file again.
+    file.resolution = '1920x1080'
+    commands.saveConfig.mockClear()
+    await store.loadValues()
+    await store.flush()
+    expect(store.config.launch.resolution).toBe('1920x1080')
+    expect((commands.saveConfig.mock.calls.at(-1)![0] as Config).launch.resolution).toBe('1920x1080')
+    // Another setting written by the launcher leaves the F1 choice in the file.
+    store.setValue('upscaler', 'dlss')
+    await store.flush()
+    expect(file.resolution).toBe('1920x1080')
+    expect(store.config.launch.resolution).toBe('1920x1080')
+
+    // F1 back to the title's own size: written as `default`, the launcher follows.
+    file.resolution = 'default'
+    await store.loadValues()
+    expect(store.config.launch.resolution).toBe('default')
+  })
+
+  test('a file without the line (older launcher) keeps the launch option: PLAY writes it there', async () => {
+    const { store, commands } = shared({})
+    store.setLaunch('resolution', '2560x1440')
+    await store.flush()
+    commands.loadSettings.mockResolvedValueOnce({})
+    await store.loadValues()
+    expect(store.config.launch.resolution).toBe('2560x1440')
+  })
+
+  test('a change of the row not written yet wins over the file read meanwhile, and a reset writes the default', async () => {
+    const file: Values = { resolution: '1280x720' }
+    const { store, commands } = shared(file)
+    await store.loadValues()
+    expect(store.config.launch.resolution).toBe('1280x720')
+    store.setLaunch('resolution', '3840x2160')
+    await store.loadValues()
+    expect(store.config.launch.resolution).toBe('3840x2160')
+    await store.flush()
+    expect(file.resolution).toBe('3840x2160')
+
+    await store.resetTab('graphics')
+    expect(commands.saveSettings).toHaveBeenLastCalledWith('C:/data', { resolution: 'default' })
+    expect(file.resolution).toBe('default')
+    expect(store.config.launch.resolution).toBe('default')
+  })
+})
+
 describe('defaultLaunch', () => {
   test('is the launch options the bootstrap gave as defaults, and a change of the config does not move it', () => {
     const { store } = setup()

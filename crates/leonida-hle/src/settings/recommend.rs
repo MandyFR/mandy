@@ -1791,6 +1791,7 @@ mod tests {
                     queued: None,
                     title: None,
                     env: None,
+                    auto: None,
                 })
                 .collect(),
             menu: menu::Menu::default(),

@@ -168,13 +168,18 @@ pub(crate) fn line(seconds: f64) {
             tracing::info!("{text}");
         }
     }
+    // The slabs' own counts, taken every window; said with the switch on.
+    let slab_counts = crate::ownedslab::counts_line();
+    let slabs = if crate::perf_flags::shadow_slabs() {
+        format!("; ranges placed again {}; {slab_counts}", on(crate::perf_flags::shadow_slab_reuse()))
+    } else {
+        String::new()
+    };
     let extra = format!(
         "switches: stream history {} ({lost} whole passes for lost entries), shadow slabs {} ({placed} placed, \
-         {committed} committed; ranges placed again {}; {}), read park {} ({parked} readers parked)",
+         {committed} committed{slabs}), read park {} ({parked} readers parked)",
         on(crate::perf_flags::stream_history()),
         on(crate::perf_flags::shadow_slabs()),
-        on(crate::perf_flags::shadow_slab_reuse()),
-        crate::ownedslab::counts_line(),
         on(crate::perf_flags::descriptor_read_park()),
     );
     if let Some(text) = text("zoom stalls", ZOOM, seconds, &sums, &extra) {

@@ -87,6 +87,10 @@ pub(crate) struct Pending {
     /// Queued at the title's creation in play and asked for by nothing yet ([`start_with`]): not counted for
     /// the watchdog's feeding ([`BACKLOG`]) nor kept by `LEONIDA_KEEP_GRAPHICS_PIPELINES` once made.
     backlog: AtomicBool,
+    /// Its draws have gone without it for [`STARVED_MS`] or more ([`starving`]): taken before every other
+    /// ([`Queue::starved`]), its worker raised as for a thread that waits while among the oldest starved
+    /// ([`starved_turn`], [`boost_on_pop`], [`boost_maker`]).
+    starved: AtomicBool,
 }
 
 /// [`Pending::skips`].
@@ -150,6 +154,7 @@ impl Pending {
             skips: Skips::new(),
             waiters: AtomicU32::new(0),
             backlog: AtomicBool::new(false),
+            starved: AtomicBool::new(false),
         }
     }
 
@@ -175,6 +180,7 @@ impl Pending {
             skips: Skips::new(),
             waiters: AtomicU32::new(0),
             backlog: AtomicBool::new(false),
+            starved: AtomicBool::new(false),
         }
     }
 
@@ -1113,7 +1119,10 @@ pub(crate) fn ready_for(p: &Arc<Pending>, may_skip: impl FnOnce() -> bool) -> Op
                         // Among the asked for (`start` above), which any worker takes, in play too
                         // (`works_now`): no wait, the draw is dropped (`crate::draw` counts it) and asks again
                         // in the next frame, until a worker has made it.
-                        note_skipped(p, frame);
+                        // Missing for [`STARVED_MS`]: taken before every other, and (among the oldest
+                        // `in_game_worker_cap` of them) its worker raised as for a wait: normal priority, every
+                        // processor, whether it took it as asked for or as the backlog's.
+                        on_skip(p, frame, crate::host::now_ms(), &QUEUE, &STARVED_ORDER, in_game_worker_cap(), boost_maker);
                     }
                 } else {
                     wait(p, frame);
@@ -1435,7 +1444,14 @@ static UNSHOWN: AtomicU64 = AtomicU64::new(0);
 const SKIP_WINDOW: Duration = Duration::from_secs(5);
 
 /// A draw's ask for its geometry pipeline not waited for in frame `frame` ([`ASYNC_SKIPS`]); the first is said.
+/// (The game goes through [`on_skip`]; the tests note skips with it.)
+#[cfg(test)]
 fn note_skipped(p: &Arc<Pending>, frame: u64) {
+    note_skipped_at(p, frame, crate::host::now_ms());
+}
+
+/// [`note_skipped`] at host time `now` (ms).
+fn note_skipped_at(p: &Arc<Pending>, frame: u64, now: u64) {
     if ASYNC_SKIPS.fetch_add(1, Ordering::Relaxed) == 0 {
         tracing::info!(
             being_made = waiting(),
@@ -1446,7 +1462,7 @@ fn note_skipped(p: &Arc<Pending>, frame: u64) {
     let first = p.skips.first.load(Ordering::Relaxed) == u64::MAX
         && p.skips.first.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
     if first {
-        p.skips.at_ms.store(crate::host::now_ms(), Ordering::Relaxed);
+        p.skips.at_ms.store(now.max(1), Ordering::Relaxed);
         p.skips.state.store(SKIP_WAITING, Ordering::Release);
         SKIPPED.lock().unwrap_or_else(|e| e.into_inner()).push((Arc::downgrade(p), None));
     }
@@ -1454,6 +1470,93 @@ fn note_skipped(p: &Arc<Pending>, frame: u64) {
     let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
     window.asks += 1;
     window.first += u64::from(first);
+}
+
+/// How long a pipeline's draws go without it before it is starved ([`starving`]): taken before every other
+/// ([`Queue::starved`]) and its worker raised as for a wait. In time, not frames (30 frames are 0.2 s at 144
+/// frames a second). Below it, the backlog's low priority and efficiency cores stay: a burst of a new area's
+/// pipelines does not run at normal priority beside the frame for the short while most take.
+const STARVED_MS: u64 = 1_000;
+
+/// Pipelines whose draws went without them for [`STARVED_MS`] (said in the skips' line), and the raises of
+/// their workers that took, by a draw's ask ([`on_skip`]) or by the worker that takes one ([`boost_on_pop`]).
+static STARVED: AtomicU64 = AtomicU64::new(0);
+static STARVED_RAISES: AtomicU64 = AtomicU64::new(0);
+
+/// The starved pipelines not made yet, in the order they starved ([`starving`]): only the first
+/// [`in_game_worker_cap`] of them have their workers raised ([`starved_turn`]), so a cold area's whole burst
+/// does not go to normal priority a second after it was asked for.
+static STARVED_ORDER: Mutex<VecDeque<std::sync::Weak<Pending>>> = Mutex::new(VecDeque::new());
+
+/// A draw went without `p` in frame `frame` at host time `now` (ms): noted ([`note_skipped_at`]); starved
+/// ([`starving`]), it goes into `queue`'s starved lane if it is still asked for and not taken, into `order`;
+/// and, among the first `cap` of `order` ([`starved_turn`]), its maker is raised (`raise`, [`boost_maker`]).
+/// Whether a raise was done.
+fn on_skip(
+    p: &Arc<Pending>,
+    frame: u64,
+    now: u64,
+    queue: &Mutex<Queue>,
+    order: &Mutex<VecDeque<std::sync::Weak<Pending>>>,
+    cap: usize,
+    raise: impl FnOnce(&Pending) -> bool,
+) -> bool {
+    note_skipped_at(p, frame, now);
+    match starving(p, now) {
+        Starving::Not => return false,
+        Starving::Now => {
+            order.lock().unwrap_or_else(|e| e.into_inner()).push_back(Arc::downgrade(p));
+            let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+            if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
+                // (The entry in the asked-for lane is passed over once a worker has taken it from this one.)
+                queue.starved.push_back(p.clone());
+            }
+        }
+        Starving::Already => {}
+    }
+    let raised = starved_turn(p, order, cap) && raise(p);
+    if raised {
+        STARVED_RAISES.fetch_add(1, Ordering::Relaxed);
+    }
+    raised
+}
+
+/// What [`starving`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Starving {
+    /// Not missing for [`STARVED_MS`] yet (or never dropped).
+    Not,
+    /// Starved by this ask: marked ([`Pending::starved`]) and counted ([`STARVED`]).
+    Now,
+    /// Starved before.
+    Already,
+}
+
+/// Whether `p`'s draws have gone without it for [`STARVED_MS`] at host time `now` ([`starved_by`]).
+fn starving(p: &Pending, now: u64) -> Starving {
+    let dropped = p.skips.first.load(Ordering::Relaxed) != u64::MAX;
+    if !starved_by(dropped, p.skips.at_ms.load(Ordering::Relaxed), now) {
+        return Starving::Not;
+    }
+    if p.starved.swap(true, Ordering::SeqCst) {
+        return Starving::Already;
+    }
+    STARVED.fetch_add(1, Ordering::Relaxed);
+    Starving::Now
+}
+
+/// Whether draws first dropped (`dropped`) at host time `at` (ms) have gone without their pipeline for
+/// [`STARVED_MS`] at `now`.
+fn starved_by(dropped: bool, at: u64, now: u64) -> bool {
+    dropped && at != 0 && now.saturating_sub(at) >= STARVED_MS
+}
+
+/// Whether `p` is among the first `cap` starved pipelines not made yet of `order` (the made and the dropped
+/// leave it here): its worker may be raised.
+fn starved_turn(p: &Pending, order: &Mutex<VecDeque<std::sync::Weak<Pending>>>, cap: usize) -> bool {
+    let mut order = order.lock().unwrap_or_else(|e| e.into_inner());
+    order.retain(|w| w.upgrade().is_some_and(|q| q.made.get().is_none()));
+    order.iter().take(cap).any(|w| std::ptr::eq(w.as_ptr(), p))
 }
 
 /// A draw has `p` again in frame `frame`, made after draws went without it ([`note_skipped`]): how long they
@@ -1572,6 +1675,9 @@ fn report_skips() {
         missing_ms_median = ms_median,
         missing_ms_max = ms_max,
         still_being_made = not_made,
+        // Missing for 30 frames or more: those pipelines, and their workers raised as for a wait.
+        starved_total = STARVED.load(Ordering::Relaxed),
+        starved_raised_total = STARVED_RAISES.load(Ordering::Relaxed),
         one_frame_unshown_total = one_total,
         more_frames_unshown_total = more_total,
         "pipelines in play: geometry drawn late (each 5 s while it happens; one_frame_unshown is an indicator, \
@@ -2002,7 +2108,12 @@ const LASTING_BANK: Duration = Duration::from_secs(8);
 
 /// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
 fn bump(p: &Arc<Pending>) {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    bump_in(&mut QUEUE.lock().unwrap_or_else(|e| e.into_inner()), p);
+}
+
+/// [`bump`] in `queue`: ahead of every pipeline asked for, and so of those no draw asks for (the in-play
+/// backlog's).
+fn bump_in(queue: &mut Queue, p: &Arc<Pending>) {
     if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
         // The entry further back is passed over once a worker has taken it.
         queue.requested.push_front(p.clone());
@@ -2780,6 +2891,10 @@ struct Queue {
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Pipelines asked for whose draws have gone without them for [`STARVED_MS`] ([`starving`]), in the
+    /// order they got there: taken before every other, by every worker ([`Queue::pop_of`]). The longest
+    /// missing first, not the latest asked for.
+    starved: VecDeque<Arc<Pending>>,
     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
     /// first pipeline with one has the driver compile it.
     started: BTreeSet<usize>,
@@ -2794,6 +2909,7 @@ impl Queue {
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            starved: VecDeque::new(),
             started: BTreeSet::new(),
             compiling: Vec::new(),
         }
@@ -2836,9 +2952,12 @@ impl Queue {
     /// [`Queue::pop`], of every lane (`all`) or of the asked for only.
     fn pop_of(&mut self, worker: usize, all: bool) -> Option<Arc<Pending>> {
         self.done(worker);
-        // A requested entry can have been claimed by a title thread ([`claim`]).
-        let requested = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+        // The starved first, oldest first ([`Queue::starved`]); then the asked for. Either entry can have been
+        // claimed by a title thread ([`claim`]) or taken from the other lane: passed over then.
+        let asked = |p: &Arc<Pending>| p.queue_state.load(Ordering::Relaxed) == REQUESTED;
+        let requested = std::iter::from_fn(|| self.starved.pop_front())
+            .find(asked)
+            .or_else(|| std::iter::from_fn(|| self.requested.pop_front()).find(asked));
         // A queued entry can have been asked for since, and claimed.
         let p = match requested {
             Some(p) => p,
@@ -3241,8 +3360,14 @@ fn workers() -> bool {
                         // ([`until_made`] raises at each wake, and the next
                         // wake may be this pipeline made). Raised from the
                         // start, and set back after it ([`after_made`]).
-                        if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
+                        // (Starved, it is raised among the oldest `in_game_worker_cap` only, [`starved_turn`].)
+                        let starved_turn =
+                            p.starved.load(Ordering::SeqCst) && starved_turn(&p, &STARVED_ORDER, in_game_worker_cap());
+                        if boost_on_pop(lock, mark, &p, starved_turn, || set_own_thread_priority(true)) {
                             BOOSTS.fetch_add(1, Ordering::Relaxed);
+                            if starved_turn && p.waiters.load(Ordering::SeqCst) == 0 {
+                                STARVED_RAISES.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                         // In play, below the title's own threads (recording,
                         // streaming); at normal priority while the title
@@ -3503,9 +3628,17 @@ fn set_own_priority(
 /// maker): whether it did ([`raise_marked`]). A thread that waits for `p` and looks at its maker later
 /// ([`boost_maker`]) finds it marked and leaves it. A pipeline asked for by a draw that went without it (in
 /// play, [`waits_in_full`]) has nobody waiting: its worker stays below normal, as a burst of a new area's
-/// pipelines would otherwise run at normal priority beside the frame.
-fn boost_on_pop(lock: &Mutex<()>, mark: &AtomicU8, p: &Pending, raise: impl FnOnce() -> bool) -> bool {
-    p.waiters.load(Ordering::SeqCst) != 0 && raise_marked(lock, mark, || true, raise)
+/// pipelines would otherwise run at normal priority beside the frame; until its draws have gone without it
+/// for [`STARVED_MS`] and it is among the oldest starved (`starved_turn`, [`starved_turn`]): raised as for a
+/// wait then.
+fn boost_on_pop(
+    lock: &Mutex<()>,
+    mark: &AtomicU8,
+    p: &Pending,
+    starved_turn: bool,
+    raise: impl FnOnce() -> bool,
+) -> bool {
+    (p.waiters.load(Ordering::SeqCst) != 0 || starved_turn) && raise_marked(lock, mark, || true, raise)
 }
 
 /// Raises the worker making `p` (`raise`, given its index), through its
@@ -3524,7 +3657,7 @@ fn boost_maker_in(p: &Pending, locks: &[Mutex<()>], marks: &[AtomicU8], raise: i
 /// threads while the title's render thread waits on it (priority
 /// inversion). Once per worker until it sets itself back ([`after_made`]);
 /// never one that is done with `p` ([`boost_maker_in`]).
-fn boost_maker(p: &Pending) {
+fn boost_maker(p: &Pending) -> bool {
     let raised = boost_maker_in(p, &PRIORITY_LOCKS, &BOOSTED, |i| {
         let handle = WORKER_HANDLES[i].load(Ordering::Acquire);
         // SAFETY: a handle of ours with the right to set the priority, never closed.
@@ -3544,6 +3677,7 @@ fn boost_maker(p: &Pending) {
     if raised {
         BOOSTS.fetch_add(1, Ordering::Relaxed);
     }
+    raised
 }
 
 /// Workers raised by a waiting thread ([`boost_maker`]), since the start.
@@ -4913,7 +5047,7 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &asked));
         let mut raises = 0;
         assert!(
-            boost_on_pop(&locks[2], &boosted[2], &first, || {
+            boost_on_pop(&locks[2], &boosted[2], &first, false, || {
                 raises += 1;
                 true
             }),
@@ -4931,7 +5065,7 @@ mod tests {
         // One nothing asked for keeps the worker where it is.
         let second = queue.pop(1).unwrap();
         assert!(Arc::ptr_eq(&second, &unasked));
-        assert!(!boost_on_pop(&locks[1], &boosted[1], &second, || panic!("not asked for")));
+        assert!(!boost_on_pop(&locks[1], &boosted[1], &second, false, || panic!("not asked for")));
         assert_eq!(boosted[1].load(Ordering::SeqCst), BOOST_NONE);
 
         // One asked for by a draw that went without it (in play): nobody waits, the worker stays below normal.
@@ -4940,7 +5074,7 @@ mod tests {
         assert_eq!(queue.push(&skipped, REQUESTED), Some(true));
         let third = queue.pop(3).unwrap();
         assert!(Arc::ptr_eq(&third, &skipped));
-        assert!(!boost_on_pop(&locks[3], &boosted[3], &third, || panic!("nobody waits for it")));
+        assert!(!boost_on_pop(&locks[3], &boosted[3], &third, false, || panic!("nobody waits for it")));
         assert_eq!(boosted[3].load(Ordering::SeqCst), BOOST_NONE);
     }
 
@@ -5337,6 +5471,94 @@ mod tests {
         left_backlog(&p);
         assert!(!p.backlog.load(Ordering::Relaxed));
         assert!(BACKLOG.load(Ordering::Relaxed) <= before, "left once");
+    }
+
+    /// M1: draws go without A, B and C (in that order); A starves first: A is taken first, ahead of B and C
+    /// asked for after it and of the backlog's, then the others in the order they were asked for (not the
+    /// latest first).
+    #[test]
+    fn a_starved_pipeline_is_taken_first_in_the_order_it_starved() {
+        let queue = Mutex::new(Queue::new());
+        let order = Mutex::new(VecDeque::new());
+        let backlog = pending("pixel", "backlog");
+        let [a, b, c] = ["A", "B", "C"].map(|n| graphics(n, state(true, true, 1)));
+        {
+            let mut q = queue.lock().unwrap();
+            assert_eq!(q.push(&backlog, QUEUED), Some(true));
+            for p in [&a, &b, &c] {
+                assert_eq!(q.push(p, REQUESTED), Some(true));
+            }
+        }
+        let t = 50_000;
+        // Each skipped once, A first; then A's next ask 1 s later: starved.
+        for (i, p) in [&a, &b, &c].into_iter().enumerate() {
+            assert!(!on_skip(p, 10 + i as u64, t + i as u64 * 100, &queue, &order, 3, |_| panic!("not starved")));
+        }
+        let mut raised = 0;
+        on_skip(&a, 70, t + 1_000, &queue, &order, 3, |_| {
+            raised += 1;
+            false
+        });
+        assert_eq!(raised, 1, "its maker is raised (none yet here: the one that takes it raises itself)");
+        let mut q = queue.lock().unwrap();
+        let drained: Vec<String> =
+            std::iter::from_fn(|| q.pop(0)).map(|p| p.shaders.last().unwrap().hash.clone()).collect();
+        assert_eq!(drained, ["A", "B", "C", "backlog"], "A, then the asked for in order, then the backlog");
+    }
+
+    /// S3: starved after a second of its draws going without it, whatever the frame rate; never without a
+    /// skip.
+    #[test]
+    fn starved_after_a_second_not_a_number_of_frames() {
+        assert!(!starved_by(false, 1_000, 1_000_000), "never dropped");
+        assert!(!starved_by(true, 0, 1_000_000), "no time noted");
+        assert!(!starved_by(true, 10_000, 10_999));
+        assert!(starved_by(true, 10_000, 11_000));
+        // At 144 frames a second, 30 frames (0.2 s) are not enough.
+        let p = graphics("fast", state(true, true, 1));
+        note_skipped_at(&p, 100, 20_000);
+        assert_eq!(starving(&p, 20_208), Starving::Not, "30 frames at 144 fps");
+        assert!(!p.starved.load(Ordering::SeqCst));
+        let before = STARVED.load(Ordering::Relaxed);
+        assert_eq!(starving(&p, 21_000), Starving::Now);
+        assert!(STARVED.load(Ordering::Relaxed) > before);
+        assert_eq!(starving(&p, 22_000), Starving::Already, "counted once");
+        let never = pending("pixel", "never skipped");
+        assert_eq!(starving(&never, u64::MAX / 2), Starving::Not);
+    }
+
+    /// S1, S4: only the oldest `cap` starved pipelines not made yet have their workers raised; one made leaves
+    /// the order and the next gets its turn. A skip that does not starve raises nothing, and one that does goes
+    /// into the starved lane.
+    #[test]
+    fn only_the_oldest_starved_up_to_the_cap_are_raised() {
+        let queue = Mutex::new(Queue::new());
+        let order = Mutex::new(VecDeque::new());
+        let ps: Vec<Arc<Pending>> = (0..4).map(|i| graphics(&format!("s{i}"), state(true, true, 1))).collect();
+        let t = 80_000;
+        for (i, p) in ps.iter().enumerate() {
+            queue.lock().unwrap().push(p, REQUESTED);
+            assert!(!on_skip(p, i as u64, t, &queue, &order, 2, |_| panic!("not starved yet")));
+        }
+        // All starve, in order 0..4; with a cap of 2 only 0 and 1 are raised.
+        let mut raised = Vec::new();
+        for (i, p) in ps.iter().enumerate() {
+            on_skip(p, 100, t + 1_000, &queue, &order, 2, |_| {
+                raised.push(i);
+                true
+            });
+        }
+        assert_eq!(raised, [0, 1]);
+        assert_eq!(queue.lock().unwrap().starved.len(), 4, "every starved one in the starved lane");
+        // 0 is made: 2 gets its turn, 3 still not.
+        let _ = ps[0].made.set(None);
+        assert!(starved_turn(&ps[2], &order, 2));
+        assert!(!starved_turn(&ps[3], &order, 2));
+        // The worker that takes one: raised only on its turn (or with a waiter).
+        let locks = [const { Mutex::new(()) }; 2];
+        let marks = [const { AtomicU8::new(BOOST_NONE) }; 2];
+        assert!(!boost_on_pop(&locks[0], &marks[0], &ps[3], false, || panic!("not its turn, nobody waits")));
+        assert!(boost_on_pop(&locks[1], &marks[1], &ps[2], true, || true));
     }
 
     /// The render size is the depth size most draws use; a draw at another size (a probe, a tile) is not at it,
