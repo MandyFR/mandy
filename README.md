@@ -382,6 +382,14 @@ players who tested it and sent us their reports, and to the projects listed belo
   without them where that leaves no heap or no room (its `AliasPolicy`, after clancy-larp `adae0edb`). Written here:
   the rules over our page spans and `shares`, the room check on what the list costs, the log line with each rule's
   heap, and the tests.
+  Its `v0.7.2` (GPL-3.0-or-later, itself adapting work by borxR, JamesCicada, hodenbaer and HailLucifer666) is the
+  source of four memory changes, written here in our own code: a streamed block given back takes off the counts what it
+  was charged and the title's count never wraps below zero (`LEONIDA_PAGER_CHARGED`, on,
+  `crates/leonida-gpu/src/pager.rs`); the placed buffers' empty spare heaps given back under card or RAM pressure
+  (`LEONIDA_HEAP_SPARE_TRIM`, off, `crates/leonida-gpu/src/heaps.rs`); the textures' compaction listing a sparse heap
+  only where its own pool has room, and passing over a texture refused lately (`d3d12ma/shim.cpp`,
+  `LEONIDA_TEX_COMPACT_SKIP_REFUSED`, with `LEONIDA_TEX_COMPACT`); and the NVIDIA driver's shader cache views taken out
+  of the working set (`LEONIDA_DRIVER_CACHE_TRIM`, off, `crates/leonida-gpu/src/drivercache.rs`).
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a

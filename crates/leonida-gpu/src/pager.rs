@@ -354,6 +354,25 @@ impl Locked {
         // SAFETY: as above.
         unsafe { (self.0.used as *mut u64).write_volatile(v) }
     }
+    /// Takes `bytes` given back off the title's count. With
+    /// [`charged_release`] on, a release past the count stops at zero (said
+    /// and counted) instead of wrapping to near `u64::MAX`, which the title
+    /// would read as a budget spent for good (every hand-out refused).
+    /// Adapted from skuza-oss/vodka v0.7.2, GPL-3.0-or-later.
+    fn release_used(&self, bytes: u64) {
+        let used = self.used();
+        if !charged_release() {
+            self.set_used(used.wrapping_sub(bytes));
+            return;
+        }
+        if bytes > used {
+            CHARGED[1].fetch_add(1, Relaxed);
+            breach(format_args!(
+                "a release of {bytes:#x} bytes past the title's count of {used:#x}; the count stops at 0"
+            ));
+        }
+        self.set_used(used.saturating_sub(bytes));
+    }
     fn budget(&self) -> u64 {
         // SAFETY: as above.
         unsafe { (self.0.budget as *const u64).read_volatile() }
@@ -486,6 +505,44 @@ fn order_for(bytes: u64) -> usize {
 fn round64k(bytes: u64) -> u64 {
     bytes.wrapping_add(0xFFFF) & !0xFFFF
 }
+
+/// The bytes a block of a chunk of `bytes` commits and is charged: its
+/// whole 64 KiB pages. The same as [`round64k`] for every size the title
+/// makes, but it does not wrap for a size near `u64::MAX`.
+fn charge_of(bytes: u64) -> u64 {
+    bytes.div_ceil(PAGE as u64).saturating_mul(PAGE as u64)
+}
+
+/// `LEONIDA_PAGER_CHARGED` (on where unset; `0` gives the count of before):
+/// a block given back takes off the title's count and the allocator's what
+/// it was charged when handed out (its committed pages), not what the
+/// release's size rounds to, and no release takes the title's count below
+/// zero ([`Locked::release_used`]). Read once.
+/// Adapted from skuza-oss/vodka v0.7.2, GPL-3.0-or-later.
+fn charged_release() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let word = leonida_core::switch::word(
+            "LEONIDA_PAGER_CHARGED",
+            &["0", "off", "false", "no", "1", "on", "true", "yes"],
+        );
+        let on = !matches!(word, Some("0" | "off" | "false" | "no"));
+        tracing::info!(
+            on,
+            "streamed memory: a block given back leaves the counts by the pages it was charged, and the title's \
+             count never goes below zero (LEONIDA_PAGER_CHARGED)"
+        );
+        on
+    })
+}
+
+/// Since the start: blocks given back with a size whose pages differ from
+/// those charged, and releases that would have taken the title's count
+/// below zero; the bytes the first set right (charged less the release's
+/// rounded size, either way).
+static CHARGED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The counts of [`CHARGED`] last said, and when.
+static CHARGED_SAID: Mutex<([u64; 3], Option<std::time::Instant>)> = Mutex::new(([0; 3], None));
 
 struct State {
     base: usize,
@@ -653,23 +710,25 @@ impl State {
         COMMITTED.fetch_sub(len as u64, Relaxed);
     }
 
-    /// A block that holds `bytes`, handed out as `kind`: it counts `bytes`
-    /// (a multiple of 64 KiB).
+    /// A block that holds `bytes`, handed out as `kind`: it commits and
+    /// counts the whole 64 KiB pages of `bytes` ([`charge_of`]).
     fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
         let order = order_for(bytes);
+        let charge = charge_of(bytes);
         self.settle();
         let Some(page) = self.buddy.take(order) else {
-            refuse(REFUSED_ROOM, round64k(bytes));
+            refuse(REFUSED_ROOM, charge);
             return None;
         };
-        let committed = (round64k(bytes) / PAGE as u64) as u32;
+        // A block the buddy gave holds at most 2^MAX_ORDER pages.
+        let committed = (charge / PAGE as u64) as u32;
         if !self.commit(page, committed) {
             self.buddy.give(page, order);
-            refuse(REFUSED_ROOM, round64k(bytes));
+            refuse(REFUSED_ROOM, charge);
             return None;
         }
         self.blocks.insert(page, Block { order: order as u8, kind, committed });
-        self.counted += round64k(bytes);
+        self.counted += charge;
         Some(self.address(page))
     }
 
@@ -692,7 +751,7 @@ impl State {
         }
         self.blocks.remove(&page);
         self.give(page, b.order as usize, b.committed);
-        self.counted = self.counted.saturating_sub(round64k(bytes));
+        self.counted = self.counted.saturating_sub(released_bytes(&b, bytes));
         // The buffers whose memory lies in it have their pieces released, and the
         // ray-tracing structures named in it end.
         crate::pieces::released(address, PAGE << b.order);
@@ -813,7 +872,7 @@ impl State {
         self.index(page, self.small[&page], false);
         self.small.remove(&page);
         self.give(page, 0, 1);
-        t.set_used(t.used().wrapping_sub(PAGE as u64));
+        t.release_used(PAGE as u64);
         self.counted = self.counted.saturating_sub(PAGE as u64);
         add(SMALL_EMPTIED, 1);
         // The title's pager unmaps it for both processors.
@@ -877,7 +936,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         let at = if s < BIG {
             st.slots(&t, slots_for(s), gpu)
         } else {
-            st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
+            st.block(s, if gpu { Kind::Gpu } else { Kind::Cpu })
         };
         let Some(at) = at else { break };
         // SAFETY: as above.
@@ -895,7 +954,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
                 st.unslot(&t, at, slots_for(s), "a refused map's hand-out back");
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
-                let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
+                let _ = st.unblock(at, s, kind, "a refused map's hand-out back");
             }
         }
         add(REFUSED_MAPS, 1);
@@ -905,7 +964,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         let s = size(i);
         let gpu = i >= virtuals;
         if s >= BIG {
-            t.set_used(t.used().wrapping_add(round64k(s)));
+            t.set_used(t.used().wrapping_add(charge_of(s)));
             add(if gpu { BLOCKS_GPU } else { BLOCKS_CPU }, 1);
         } else {
             add(if gpu { SLOTS_GPU } else { SLOTS_CPU }, 1);
@@ -978,11 +1037,11 @@ unsafe fn give_map(map: *mut u8) {
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
         }
-        let bytes = round64k(size);
-        if st.unblock(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk").is_none() {
+        let Some(block) = st.unblock(at, size, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk") else {
             continue;
-        }
-        t.set_used(t.used().wrapping_sub(bytes));
+        };
+        let bytes = released_bytes(&block, size);
+        t.release_used(bytes);
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
             crate::texevents::unmapped(at, bytes as usize);
@@ -1036,6 +1095,42 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
     if u32::from(kept) < n {
         st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk");
     }
+}
+
+/// The bytes a block `b` given back with the release's size `size` takes
+/// off the counts: with [`charged_release`] on, what it was charged when
+/// handed out (its committed pages), a release whose pages differ counted
+/// in [`CHARGED`]; off, the release's size rounded to 64 KiB, as before.
+/// Adapted from skuza-oss/vodka v0.7.2, GPL-3.0-or-later.
+fn released_bytes(b: &Block, size: u64) -> u64 {
+    let charged = u64::from(b.committed) * PAGE as u64;
+    if !charged_release() {
+        return round64k(size);
+    }
+    let asked = charge_of(size);
+    if asked != charged {
+        CHARGED[0].fetch_add(1, Relaxed);
+        CHARGED[2].fetch_add(asked.abs_diff(charged), Relaxed);
+    }
+    charged
+}
+
+/// The INFO line of [`CHARGED`]: where a count moved since the last one, at
+/// most every [`REFUSALS_EVERY`] (none in a run where nothing moves).
+fn charged_line() {
+    let now: [u64; 3] = std::array::from_fn(|i| CHARGED[i].load(Relaxed));
+    let mut said = CHARGED_SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if now == said.0 || said.1.is_some_and(|at| at.elapsed() < REFUSALS_EVERY) {
+        return;
+    }
+    tracing::info!(
+        "streamed memory, charged releases (LEONIDA_PAGER_CHARGED) since the start: {} blocks given back with a size \
+         whose pages differ from those charged ({} MB set right in the counts), {} releases stopped at a count of 0",
+        now[0],
+        now[2] >> 20,
+        now[1]
+    );
+    *said = (now, Some(std::time::Instant::now()));
 }
 
 /// Something the allocator was asked that does not match what it holds:
@@ -1616,6 +1711,7 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     elastic_line();
+    charged_line();
     let n: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
     let c: [f64; COUNTS] = n.map(|n| n as f64 / frames);
     let mb = |b: u64| b as f64 / (1 << 20) as f64;
@@ -1979,6 +2075,64 @@ mod tests {
         assert_eq!(elastic_armed(&cell), None);
         assert_eq!(lowered_from(&cell, 0, || true, FLOOR, 3977 * MB), (BUDGET_AUTO, Some([FLOOR, 3977 * MB])));
         assert_eq!(elastic_armed(&cell), Some([FLOOR, 3977 * MB]));
+    }
+
+    /// A title of plain memory with a lock that does nothing, for the
+    /// counts' tests.
+    fn plain_title(used: u64) -> &'static Title {
+        extern "system" fn no_lock(_: usize) {}
+        let (used, budget) = (Box::leak(Box::new(used)), Box::leak(Box::new(u64::MAX)));
+        let (starved, peak) = (Box::leak(Box::new(0u8)), Box::leak(Box::new(0u64)));
+        Box::leak(Box::new(Title {
+            lock: 0,
+            lock_fn: no_lock as *const () as usize,
+            unlock_fn: no_lock as *const () as usize,
+            used: std::ptr::from_mut(used) as usize,
+            budget: std::ptr::from_mut(budget) as usize,
+            starved: std::ptr::from_mut(starved) as usize,
+            peak: std::ptr::from_mut(peak) as usize,
+            categories: 0,
+        }))
+    }
+
+    #[test]
+    fn a_block_is_charged_its_whole_pages_and_no_size_wraps() {
+        let page = PAGE as u64;
+        assert_eq!(charge_of(BIG), page);
+        assert_eq!(charge_of(page), page);
+        assert_eq!(charge_of(page + 1), 2 * page);
+        assert_eq!(charge_of(3 * page - 7), 3 * page);
+        // The title's rounding wraps to 0 here; the charge does not.
+        assert_eq!(round64k(u64::MAX), 0);
+        assert!(charge_of(u64::MAX) >= u64::MAX - page);
+        for s in [BIG, page, page + 1, 5 * page + 4095, 200 * page] {
+            assert_eq!(charge_of(s), round64k(s), "the same as the title's rounding for {s:#x}");
+        }
+    }
+
+    #[test]
+    fn a_release_takes_off_what_was_charged_and_the_count_never_wraps() {
+        if !charged_release() {
+            return; // LEONIDA_PAGER_CHARGED=0 in the test's environment.
+        }
+        let page = PAGE as u64;
+        let b = Block { order: 2, kind: Kind::Gpu, committed: 3 };
+        let mismatched = CHARGED[0].load(Relaxed);
+        assert_eq!(released_bytes(&b, 3 * page - 1), 3 * page);
+        assert_eq!(CHARGED[0].load(Relaxed), mismatched, "a release of the same pages is no mismatch");
+        // A release with a smaller size (still within the block) took off its
+        // own size before, leaving a page charged for good.
+        assert_eq!(released_bytes(&b, 2 * page), 3 * page);
+        assert!(CHARGED[0].load(Relaxed) > mismatched);
+        // A release past the title's count stops at zero.
+        let l = Locked(plain_title(page));
+        let clamped = CHARGED[1].load(Relaxed);
+        l.release_used(3 * page);
+        assert_eq!(l.used(), 0);
+        assert!(CHARGED[1].load(Relaxed) > clamped);
+        l.set_used(5 * page);
+        l.release_used(2 * page);
+        assert_eq!(l.used(), 3 * page);
     }
 
     #[test]

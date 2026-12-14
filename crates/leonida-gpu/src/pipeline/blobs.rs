@@ -689,6 +689,8 @@ pub(super) fn make<T>(
     let made = create(None)?;
     let took = began.elapsed();
     STATS.without.add(took);
+    // The driver compiled it and may have mapped more of its own cache.
+    crate::drivercache::uncached_pipeline_made();
     let asked = Instant::now();
     let blob = blob_of(&made);
     STATS.get_blob.add(asked.elapsed());
