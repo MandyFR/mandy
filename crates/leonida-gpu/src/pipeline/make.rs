@@ -98,6 +98,8 @@ struct Skips {
     first: AtomicU64,
     last: AtomicU64,
     at_ms: AtomicU64,
+    /// When it was made after a draw first went without it (host ms, [`note_made`]); 0: not made since.
+    made_ms: AtomicU64,
     state: AtomicU8,
 }
 
@@ -108,6 +110,7 @@ impl Skips {
             // (Raised by each drop, `fetch_max`: from 0.)
             last: AtomicU64::new(0),
             at_ms: AtomicU64::new(0),
+            made_ms: AtomicU64::new(0),
             state: AtomicU8::new(SKIP_NONE),
         }
     }
@@ -302,7 +305,11 @@ impl Pending {
             if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
                 refresh_drawn_commit_guard();
             }
+            let shown = made.is_some();
             let _ = self.made.set(made);
+            if shown {
+                note_made(&self.skips, crate::host::now_ms());
+            }
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
@@ -1484,11 +1491,23 @@ static ASYNC_SKIPS: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: Mutex<Vec<(std::sync::Weak<Pending>, Option<Instant>)>> = Mutex::new(Vec::new());
 
 /// What the skips came to in the window since the last line ([`report_skips`]): asks dropped, pipelines first
-/// dropped, and for each pipeline a draw has had again once made, how long its draws were missing (frames, ms).
+/// dropped, and for each pipeline a draw has had again once made ([`Shown`]).
 struct SkipWindow {
     asks: u64,
     first: u64,
-    shown: Vec<(u64, u64)>,
+    shown: Vec<Shown>,
+}
+
+/// A pipeline a draw has had again once made, after draws went without it: from the first draw that went
+/// without it, the frames and ms until a draw had it again (`redrawn_*`), and the ms until it was made
+/// (`made_ms`). The two part where the object is not asked for again at once once made (out of sight, a
+/// draw of some frames only): its draws are missing until it is, though its pipeline was made long before,
+/// and only a pipeline still asked for and not made after [`STARVED_MS`] is starved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shown {
+    redrawn_frames: u64,
+    redrawn_ms: u64,
+    made_ms: u64,
 }
 
 static WINDOW: Mutex<SkipWindow> = Mutex::new(SkipWindow { asks: 0, first: 0, shown: Vec::new() });
@@ -1658,9 +1677,28 @@ fn note_shown(p: &Pending, frame: u64) {
     if p.skips.state.compare_exchange(SKIP_WAITING, SKIP_SHOWN, Ordering::Acquire, Ordering::Relaxed).is_err() {
         return;
     }
-    let frames = frame.saturating_sub(p.skips.first.load(Ordering::Relaxed));
-    let ms = crate::host::now_ms().saturating_sub(p.skips.at_ms.load(Ordering::Relaxed));
-    WINDOW.lock().unwrap_or_else(|e| e.into_inner()).shown.push((frames, ms));
+    let shown = shown_of(&p.skips, frame, crate::host::now_ms());
+    WINDOW.lock().unwrap_or_else(|e| e.into_inner()).shown.push(shown);
+}
+
+/// [`Shown`] of a pipeline whose skips are `skips`, drawn again in frame `frame` at host time `now` (ms). Made
+/// with no time noted ([`note_made`] ran before the first skip was: a draw and the worker at once), it counts
+/// as made at the first skip.
+fn shown_of(skips: &Skips, frame: u64, now: u64) -> Shown {
+    let at = skips.at_ms.load(Ordering::Relaxed);
+    Shown {
+        redrawn_frames: frame.saturating_sub(skips.first.load(Ordering::Relaxed)),
+        redrawn_ms: now.saturating_sub(at),
+        made_ms: skips.made_ms.load(Ordering::Relaxed).saturating_sub(at).min(now.saturating_sub(at)),
+    }
+}
+
+/// The pipeline whose skips are `skips` is made at host time `now` (ms): noted if a draw went without it
+/// before ([`Shown::made_ms`]).
+fn note_made(skips: &Skips, now: u64) {
+    if skips.first.load(Ordering::Relaxed) != u64::MAX {
+        let _ = skips.made_ms.compare_exchange(0, now.max(1), Ordering::Relaxed, Ordering::Relaxed);
+    }
 }
 
 /// What a pipeline a draw went without is now ([`judge_skipped`]).
@@ -1753,21 +1791,28 @@ fn report_skips() {
     if asks == 0 && shown.is_empty() && judged_one == 0 && judged_more == 0 {
         return;
     }
-    let mut frames: Vec<u64> = shown.iter().map(|s| s.0).collect();
+    let mut frames: Vec<u64> = shown.iter().map(|s| s.redrawn_frames).collect();
     let (frames_median, frames_max) = median_max(&mut frames);
-    let mut ms: Vec<u64> = shown.drain(..).map(|s| s.1).collect();
+    let mut ms: Vec<u64> = shown.iter().map(|s| s.redrawn_ms).collect();
     let (ms_median, ms_max) = median_max(&mut ms);
+    let mut made: Vec<u64> = shown.drain(..).map(|s| s.made_ms).collect();
+    let (made_median, made_max) = median_max(&mut made);
     tracing::info!(
         // Asks: each a draw dropped; a draw that asks twice (an indexed rectangle draw) counts twice.
         asks_dropped = asks,
         pipelines_first_dropped = first,
         pipelines_shown = ms.len(),
-        missing_frames_median = frames_median,
-        missing_frames_max = frames_max,
-        missing_ms_median = ms_median,
-        missing_ms_max = ms_max,
+        // From the first draw dropped: until a draw had it again (the object missing, out of sight included),
+        // and until it was made (the workers' part).
+        redrawn_frames_median = frames_median,
+        redrawn_frames_max = frames_max,
+        redrawn_ms_median = ms_median,
+        redrawn_ms_max = ms_max,
+        made_ms_median = made_median,
+        made_ms_max = made_max,
         still_being_made = not_made,
-        // Missing for 30 frames or more: those pipelines, and their workers raised as for a wait.
+        // Still asked for and not made 1 s after the first draw dropped (STARVED_MS): those pipelines, and
+        // their workers raised as for a wait.
         starved_total = STARVED.load(Ordering::Relaxed),
         starved_raised_total = STARVED_RAISES.load(Ordering::Relaxed),
         one_frame_unshown_total = one_total,
@@ -5772,6 +5817,36 @@ mod tests {
         let mut values = [9, 1, 5, 3, 7];
         assert_eq!(median_max(&mut values), (5, 9));
         assert_eq!(median_max(&mut []), (0, 0));
+    }
+
+    /// The neozz case (2.0.4, an RTX 3070): an object missing 5.5 s with nothing starved. Its pipeline was made
+    /// 200 ms after the first draw went without it, and the object was not asked for again until 5.5 s later:
+    /// the line now tells the two apart. Made with no time noted (before the skip was), it counts as made at once.
+    #[test]
+    fn made_and_redrawn_are_told_apart() {
+        let p = graphics("made then out of sight", state(true, true, 1));
+        note_skipped_at(&p, 1_000, 50_000);
+        note_made(&p.skips, 50_200);
+        // A second make (none comes, but a race) keeps the first time.
+        note_made(&p.skips, 52_000);
+        assert_eq!(
+            shown_of(&p.skips, 1_092, 55_459),
+            Shown { redrawn_frames: 92, redrawn_ms: 5_459, made_ms: 200 }
+        );
+        // Never starved: no draw asked for it 1 s after the first while it was not made.
+        assert_eq!(starving(&p, 50_150), Starving::Not);
+        // Made before its first skip was noted: no time, counted as made at the first skip.
+        let raced = graphics("made as it was dropped", state(true, true, 1));
+        note_made(&raced.skips, 60_000);
+        assert_eq!(raced.skips.made_ms.load(Ordering::Relaxed), 0, "not noted without a skip");
+        note_skipped_at(&raced, 2_000, 60_001);
+        assert_eq!(shown_of(&raced.skips, 2_001, 60_050).made_ms, 0);
+        // Not made, shown: never more than until shown.
+        let s = Skips::new();
+        s.first.store(10, Ordering::Relaxed);
+        s.at_ms.store(1_000, Ordering::Relaxed);
+        s.made_ms.store(9_000, Ordering::Relaxed);
+        assert_eq!(shown_of(&s, 12, 2_000).made_ms, 1_000);
     }
 
     /// In play, a sixth of the logical processors make the pipelines no draw asks for, 1 to 3; the variable
