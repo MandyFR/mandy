@@ -14,9 +14,12 @@
 //! - [`Mode::Loose`] first: only what lies outside the window is held, and
 //!   every free stretch inside it stays whole. Other threads' allocations
 //!   then still succeed (they land in the window).
-//! - [`Mode::Tight`] if the loose landing is off the 2 MiB line: the head
-//!   of one stretch is held so that it starts on the line, and every other
-//!   stretch that could take the size is held. [`Want::slack`] free
+//! - [`Mode::Tight`] if the loose landing is off the 2 MiB line: the
+//!   target is the highest fit in the window (a landing leaves the
+//!   process's searches starting there, and the highest leaves the least
+//!   of the window above it); what lies under it in its stretch is held so
+//!   that what is left starts on the line, and every other stretch that
+//!   could take the size is held. [`Want::slack`] free
 //!   addresses are always left after the target: a mapping may take more
 //!   address space than its size. **While tight holds stand, an allocation
 //!   of about the size or more by any other thread fails (it does not
@@ -216,7 +219,8 @@ pub enum Mode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Steer {
     pub mode: Mode,
-    /// The lowest address the mapping can take that is usable.
+    /// Loose: the lowest address the mapping can take that is usable.
+    /// Tight: the highest.
     pub at: usize,
     /// The free stretches left unheld that can take a usable mapping.
     /// Tight: one, from `at`.
@@ -251,6 +255,13 @@ pub fn plan(free: &[Stretch], want: Want, mode: Mode) -> Option<Steer> {
         let at = mid.base.checked_next_multiple_of(want.align)?;
         (at.checked_add(want.size)? <= mid.end()).then_some(at)
     };
+    // The highest usable address in a part that lies in the window, the slack
+    // left after it; where the slack does not fit, the lowest.
+    let fit_high = |mid: Stretch| {
+        let lowest = fit(mid)?;
+        let high = mid.end().checked_sub(want.size)?.saturating_sub(want.slack) / want.align * want.align;
+        Some(high.max(lowest))
+    };
     let mut holds = Vec::new();
     let mut open = Vec::new();
     let at;
@@ -276,7 +287,7 @@ pub fn plan(free: &[Stretch], want: Want, mode: Mode) -> Option<Steer> {
         }
         Mode::Tight => {
             let (target, target_at) =
-                free.iter().enumerate().find_map(|(i, f)| Some((i, fit(parts(f)[1]?)?)))?;
+                free.iter().enumerate().rev().find_map(|(i, f)| Some((i, fit_high(parts(f)[1]?)?)))?;
             at = target_at;
             for (i, f) in free.iter().enumerate() {
                 if i != target {
@@ -1217,15 +1228,19 @@ mod tests {
     fn plan_tight_aligns_to_2mib_and_holds_the_head() {
         let free = [s(8 * GIB + GRAIN, GIB)];
         let steer = plan(&free, want(64 * MIB), Mode::Tight).expect("a plan");
-        assert_eq!(steer.at, 8 * GIB + 2 * MIB);
-        assert!(steer.holds.contains(&s(8 * GIB + GRAIN, 2 * MIB - GRAIN)), "{:?}", steer.holds);
+        assert_eq!(steer.at, 9 * GIB - 128 * MIB);
+        assert_eq!(steer.at % (2 * MIB), 0);
+        assert!(steer.holds.contains(&s(8 * GIB + GRAIN, GIB - 128 * MIB - GRAIN)), "{:?}", steer.holds);
+        assert!(steer.holds.contains(&s(9 * GIB, GRAIN)), "{:?}", steer.holds);
     }
 
     #[test]
-    fn plan_tight_picks_the_lowest_fit_in_the_window() {
+    fn plan_tight_picks_the_highest_fit_in_the_window() {
         let free = [s(GIB, GIB), s(5 * GIB, 32 * MIB), s(6 * GIB, GIB), s(9 * GIB, GIB), s(TOP + GIB, GIB)];
         let steer = plan(&free, want(64 * MIB), Mode::Tight).expect("a plan");
-        assert_eq!(steer.at, 6 * GIB);
+        // The highest stretch in the window that fits, with the slack left after the target.
+        assert_eq!(steer.at, 10 * GIB - 128 * MIB);
+        assert_eq!(steer.open, vec![s(10 * GIB - 128 * MIB, 128 * MIB)]);
     }
 
     #[test]
@@ -1257,7 +1272,8 @@ mod tests {
         for slack in [0, 2 * MIB, 64 * MIB] {
             let w = Want { slack, ..want(64 * MIB) };
             let steer = plan(&free, w, Mode::Tight).expect("a plan");
-            assert_eq!(steer.holds, vec![s(8 * GIB + w.size + slack, GIB - w.size - slack)], "slack {slack}");
+            assert_eq!(steer.at, 9 * GIB - w.size - slack, "slack {slack}");
+            assert_eq!(steer.holds, vec![s(8 * GIB, GIB - w.size - slack)], "slack {slack}");
         }
         // Less room after the target than the slack: nothing of the tail is held.
         let short = [s(8 * GIB, 100 * MIB)];
