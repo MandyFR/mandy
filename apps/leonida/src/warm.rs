@@ -735,39 +735,10 @@ pub fn run(
     todo.truncate(limit.unwrap_or(usize::MAX));
     let unkept = store_as_blobs(&dir, &fingerprint, &mark, &keys, &todo);
     // Leonida: then the blobs given to the driver once for this executable (`LEONIDA_WARM_DRIVER_BLOBS`). It does not
-    // change how the precompile ends. After a precompile that made every pipeline with this executable, the driver's
-    // cache has them: the step is noted done without giving it anything ([`made_every_pipeline`]).
-    let made_all = made_every_pipeline(&keys, &answered, &twins_of, &bad, &struck, unmade, limit);
-    driver_blobs(&dir, limit, made_all);
+    // change how the precompile ends.
+    driver_blobs(&dir, limit);
     // Leonida (this base): pipelines left unmade or not kept: the first start notes `failed` ([`ended`]).
     ended(unmade, unkept)
-}
-
-/// Leonida: whether this precompile made, in its own processes (this executable, so the driver's cache for it), every
-/// pipeline of `keys` the driver-blobs step could give the driver: each key answered in this pass (`answered`: made, or
-/// with no host pipeline and so no blob), the twin of one answered (`twins_of`: the same name, the same pipeline for
-/// the driver), out for good (`bad`) or struck in this pass (`struck`: both left out of the step). Not with pipelines
-/// left unmade (`unmade`), for a slice (`limit`) or an empty book. A pipeline only marked (made by an earlier
-/// precompile, or by name, `LEONIDA_WARM_BY_CONTENT`) was not made by this executable: the step then runs as before.
-fn made_every_pipeline(
-    keys: &[String],
-    answered: &HashSet<usize>,
-    twins_of: &std::collections::HashMap<usize, Vec<usize>>,
-    bad: &HashSet<&str>,
-    struck: &HashSet<&str>,
-    unmade: usize,
-    limit: Option<usize>,
-) -> bool {
-    if unmade > 0 || limit.is_some() || keys.is_empty() {
-        return false;
-    }
-    let mut made: HashSet<&str> = answered.iter().filter_map(|&n| keys.get(n)).map(String::as_str).collect();
-    for (of, twins) in twins_of {
-        if answered.contains(of) {
-            made.extend(twins.iter().filter_map(|&t| keys.get(t)).map(String::as_str));
-        }
-    }
-    keys.iter().all(|key| made.contains(key.as_str()) || bad.contains(key.as_str()) || struck.contains(key.as_str()))
 }
 
 /// The pipelines of `keys` this precompile makes: those not marked made (`done`, unless `again`), not in
@@ -1529,13 +1500,6 @@ fn present_notes(
     }
 }
 
-/// Leonida: the line [`PRESENTED_FILE`] gets under `mark` when the driver-blobs step is skipped after a precompile that
-/// made every pipeline with this executable ([`driver_blobs`]'s `made_all`): the step done for what `want` asks
-/// (`<mark> early`, `<mark> all`), as one that went over all its pipelines notes it; `about` for a person to read.
-fn present_made_notes(mark: &str, want: Present, about: &str) -> Vec<String> {
-    present_notes(mark, present_scope(want), &PresentEnd::Well, 0, &[], None, about, &[])
-}
-
 /// Leonida: how the driver-blobs step's process ended, from what it said: `ended` (why, if it ended badly), `next` the
 /// place reached ([`Reached`]), `end_of_todo` the place after the last it was given, `capped` whether its time limit
 /// was reached. One that ended well short of its pipelines before its time limit did not do what it was given: a
@@ -1674,11 +1638,7 @@ const PRESENT_NOTE_EVERY: Duration = Duration::from_secs(10);
 /// their blob", 2026-12-15). They came back with every new executable: the driver's own cache is cold for it, and it
 /// compiles again behind a blob it accepts. Neither the marks of `warm-done.txt` nor the store (which passes over a
 /// pipeline whose blob is kept) gave a blob to the driver before.
-///
-/// `made_all`: the precompile of this same start made every pipeline with this executable ([`made_every_pipeline`]), so
-/// the driver's cache for it is warm: when the step is due, it is noted done (`<mark> early`, or `<mark> all` when that
-/// is asked) with nothing given to the driver ([`present_made_notes`]), and says so in one line.
-pub(crate) fn driver_blobs(dir: &Path, limit: Option<usize>, made_all: bool) {
+pub(crate) fn driver_blobs(dir: &Path, limit: Option<usize>) {
     let want = present_from(std::env::var("LEONIDA_WARM_DRIVER_BLOBS").ok().as_deref());
     if want == Present::Off {
         say!("driver blobs: skipped (LEONIDA_WARM_DRIVER_BLOBS=0)");
@@ -1709,27 +1669,6 @@ pub(crate) fn driver_blobs(dir: &Path, limit: Option<usize>, made_all: bool) {
         }
         PresentDue::Due => {}
     }
-    let about = format!("# {} {driver}", exe.as_deref().map_or_else(String::new, |p| p.display().to_string()));
-    let note = |lines: Vec<String>| {
-        if lines.is_empty() {
-            return;
-        }
-        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
-        let written =
-            std::fs::OpenOptions::new().create(true).append(true).open(&noted).and_then(|mut f| f.write_all(text.as_bytes()));
-        if let Err(e) = written {
-            say!("driver blobs: {PRESENTED_FILE} could not be written ({e}): the step goes on from where it was at the next start");
-        }
-    };
-    if made_all && limit.is_none() {
-        let scope = present_scope(want);
-        note(present_made_notes(&mark, want, &about));
-        compact_presented(&noted);
-        say!(
-            "driver blobs: skipped, this start's precompile made every pipeline with this executable (the driver's cache has them); noted done for this executable and driver (mark {mark}, {scope})"
-        );
-        return;
-    }
     let began = Instant::now();
     let cap = present_cap(std::env::var("LEONIDA_WARM_DRIVER_BLOBS_SECS").ok().as_deref());
     let keys = known::keys(dir);
@@ -1748,6 +1687,18 @@ pub(crate) fn driver_blobs(dir: &Path, limit: Option<usize>, made_all: bool) {
     let mut todo = order[from..].to_vec();
     todo.truncate(limit.unwrap_or(usize::MAX));
     let scope = present_scope(want);
+    let about = format!("# {} {driver}", exe.as_deref().map_or_else(String::new, |p| p.display().to_string()));
+    let note = |lines: Vec<String>| {
+        if lines.is_empty() {
+            return;
+        }
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let written =
+            std::fs::OpenOptions::new().create(true).append(true).open(&noted).and_then(|mut f| f.write_all(text.as_bytes()));
+        if let Err(e) = written {
+            say!("driver blobs: {PRESENTED_FILE} could not be written ({e}): the step goes on from where it was at the next start");
+        }
+    };
     if todo.is_empty() {
         say!("driver blobs: nothing to make from a blob ({scope}: no pipeline listed); once per executable and driver (mark {mark})");
         note(present_notes(&mark, scope, &PresentEnd::Well, order.len(), &order_keys, limit, &about, &[]));
@@ -3828,51 +3779,6 @@ d x
         let interrupted = format!("{once}{a} failed exit code: 0xc000013a\n");
         assert_eq!(present_due(&interrupted, a, Present::Listed), PresentDue::Due, "an interrupt is no failure");
         assert_eq!(present_due(&format!("{twice}{a} all\n"), a, Present::Listed), PresentDue::Done("all"));
-    }
-
-    /// Leonida: after a precompile that made every pipeline with this executable, the step is noted done for what is
-    /// asked (`early`, or `all`), with nothing given to the driver: the next start finds it done; `early` noted, `all`
-    /// asked later is still due.
-    #[test]
-    fn the_driver_blobs_step_is_noted_done_after_a_full_precompile() {
-        use super::{Present, PresentDue, present_due, present_made_notes};
-        let a = "aaaaaaaaaaaaaaaa";
-        let about = "# C:\\leonida\\leonida.exe blobs-10de";
-        let early = present_made_notes(a, Present::Listed, about);
-        assert_eq!(early, [format!("{a} early {about}")]);
-        let text = format!("{}\n", early.join("\n"));
-        assert_eq!(present_due(&text, a, Present::Listed), PresentDue::Done("early"));
-        assert_eq!(present_due(&text, a, Present::All), PresentDue::Due);
-        let all = present_made_notes(a, Present::All, about);
-        assert_eq!(all, [format!("{a} all {about}")]);
-        let text = format!("{}\n", all.join("\n"));
-        assert_eq!(present_due(&text, a, Present::Listed), PresentDue::Done("all"));
-        assert_eq!(present_due(&text, a, Present::All), PresentDue::Done("all"));
-        assert_eq!(super::present_compact(&text), text, "kept as it is");
-    }
-
-    /// Leonida: a precompile counts as full only when every key of the book was answered in this pass, is the twin of
-    /// one answered, or is out (bad, struck now); not with pipelines unmade, for a slice, or with one only marked.
-    #[test]
-    fn a_precompile_is_full_only_when_it_made_every_pipeline() {
-        use super::made_every_pipeline;
-        use std::collections::{HashMap, HashSet};
-        let keys: Vec<String> = ["k0", "k1", "k2", "k3", "k1"].iter().map(|k| k.to_string()).collect();
-        let answered: HashSet<usize> = [0, 1, 3].into_iter().collect();
-        let none: HashMap<usize, Vec<usize>> = HashMap::new();
-        let empty: HashSet<&str> = HashSet::new();
-        // k2 was not made in this pass (marked by an earlier one, or by name).
-        assert!(!made_every_pipeline(&keys, &answered, &none, &empty, &empty, 0, None));
-        let bad: HashSet<&str> = ["k2"].into_iter().collect();
-        assert!(made_every_pipeline(&keys, &answered, &none, &bad, &empty, 0, None), "k2 out for good");
-        assert!(made_every_pipeline(&keys, &answered, &none, &empty, &bad, 0, None), "k2 struck in this pass");
-        let twins: HashMap<usize, Vec<usize>> = [(3, vec![2])].into_iter().collect();
-        assert!(made_every_pipeline(&keys, &answered, &twins, &empty, &empty, 0, None), "k2 the twin of k3");
-        let orphan: HashMap<usize, Vec<usize>> = [(2, vec![2])].into_iter().collect();
-        assert!(!made_every_pipeline(&keys, &answered, &orphan, &empty, &empty, 0, None), "a twin of one not answered");
-        assert!(!made_every_pipeline(&keys, &answered, &none, &bad, &empty, 1, None), "one left unmade");
-        assert!(!made_every_pipeline(&keys, &answered, &none, &bad, &empty, 0, Some(10)), "a slice");
-        assert!(!made_every_pipeline(&[], &HashSet::new(), &none, &empty, &empty, 0, None), "an empty book");
     }
 
     /// Early first, then slow, then (with `all`) the rest; the longest known first in each, then by key; those

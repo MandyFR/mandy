@@ -174,7 +174,7 @@ impl Steps for Real {
     }
 
     fn present(&mut self, pipelines: &Path) {
-        crate::warm::driver_blobs(pipelines, None, false);
+        crate::warm::driver_blobs(pipelines, None);
     }
 }
 
