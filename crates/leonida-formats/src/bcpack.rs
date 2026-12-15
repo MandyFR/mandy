@@ -299,6 +299,47 @@ thread_local! {
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    decode_with(bc, src, dst, tables, simd_enabled())
+}
+
+/// `LEONIDA_BCPACK_SIMD=0` (or `off`, `false`, `no`) forces the scalar lanes;
+/// otherwise the AVX2 lanes run when the processor has AVX2. Read once.
+fn simd_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var("LEONIDA_BCPACK_SIMD").is_ok_and(|v| switched_off(&v));
+        !off && has_avx2()
+    })
+}
+
+fn switched_off(v: &str) -> bool {
+    ["0", "off", "false", "no"]
+        .iter()
+        .any(|o| v.trim().eq_ignore_ascii_case(o))
+}
+
+fn has_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// [`decode`] with the lanes' implementation chosen by the caller: `simd`
+/// asks for the AVX2 lanes and is ignored where the processor lacks AVX2.
+/// Both give the same bytes and the same errors.
+fn decode_with(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    simd: bool,
+) -> Result<(), Error> {
+    let simd = simd && has_avx2();
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -322,8 +363,7 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         records.clear();
         records.resize(blocks * stride, 0);
         let res = (|| {
-            let mut next = src.iter().copied();
-            lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+            run_lanes(tables, widths, per, blocks, src, &mut records, simd)?;
             let records = records.chunks_exact(stride);
             let out = dst.chunks_exact_mut(block);
             let t = tables;
@@ -453,6 +493,25 @@ fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
     b
 }
 
+fn run_lanes(
+    t: &Tables,
+    widths: &[u8],
+    per: usize,
+    blocks: usize,
+    src: &[u8],
+    records: &mut [u8],
+    simd: bool,
+) -> Result<(), Error> {
+    #[cfg(target_arch = "x86_64")]
+    if simd {
+        // SAFETY: `simd` is only true after `has_avx2` saw AVX2.
+        return unsafe { avx2::lanes(t, widths, per, blocks, src, records) };
+    }
+    let _ = simd;
+    let mut next = src.iter().copied();
+    lanes(t, widths, per, blocks, |_| next.next(), records)
+}
+
 /// Decodes `per` symbols per block on every lane into `records` (one record
 /// of `widths.len() * per` symbols per block), taking input from `fetch`
 /// (given the lane that takes the byte) in the order of the schedule: each
@@ -521,6 +580,350 @@ fn lanes(
         }
     }
     Ok(())
+}
+
+/// The lanes of [`lanes`], 8 at a time in AVX2 registers, with the same
+/// schedule: each round every lane steps, then the lanes that want a byte
+/// take one in lane order (8 at most), then the lanes that hold a symbol
+/// deliver it. The step of one lane never reads another lane, so only the
+/// byte hand-out is serial, and it is done on 16-bit lane masks.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{Error, LOW, ROUND_BYTES, Tables};
+    use std::arch::x86_64::*;
+
+    /// One u32 per lane (16 lanes; the 12-lane formats leave 4 inert).
+    #[derive(Default)]
+    struct State {
+        x: [u32; 16],
+        left: [u32; 16],
+        model: [u32; 16],
+        width: [u32; 16],
+        phase: [u32; 16],
+        /// Masks (all ones or zero) in the next three.
+        long: [u32; 16],
+        reset: [u32; 16],
+        latched: [u32; 16],
+        latch: [u32; 16],
+        out: [u32; 16],
+        row: [u32; 16],
+        /// Bucket starts 1 to 8 of each lane's model, one array per bucket:
+        /// set when a header picks the model, so no table lookup is left on
+        /// the path of a symbol.
+        starts: [[u32; 16]; 8],
+    }
+
+    macro_rules! load {
+        ($a:expr, $h:expr) => {
+            _mm256_loadu_si256($a.as_ptr().add(8 * $h).cast())
+        };
+    }
+    macro_rules! store {
+        ($a:expr, $h:expr, $v:expr) => {
+            _mm256_storeu_si256($a.as_mut_ptr().add(8 * $h).cast(), $v)
+        };
+    }
+
+    /// Lane mask of the bits of `m` that belong to half `h`.
+    #[target_feature(enable = "avx2")]
+    fn expand(m: u32, h: usize) -> __m256i {
+        let bits = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+        let v = _mm256_set1_epi32(((m >> (8 * h)) & 0xff) as i32);
+        _mm256_cmpeq_epi32(_mm256_and_si256(v, bits), bits)
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn bits(v: __m256i) -> u32 {
+        _mm256_movemask_ps(_mm256_castsi256_ps(v)) as u32
+    }
+
+    /// `if m { b } else { a }` per lane.
+    #[target_feature(enable = "avx2")]
+    fn pick(a: __m256i, b: __m256i, m: __m256i) -> __m256i {
+        _mm256_blendv_epi8(a, b, m)
+    }
+
+    /// The step of `Lane::step` for the 8 lanes of half `h`; returns the
+    /// lanes that need a byte afterwards and those that decoded a symbol.
+    #[target_feature(enable = "avx2")]
+    fn step(t: &Tables, s: &mut State, h: usize, stalled: u32, need: u32) -> (u32, u32) {
+        // SAFETY: every access is inside the 16-entry arrays (h is 0 or 1).
+        unsafe {
+            let ones = _mm256_set1_epi32(-1);
+            let zero = _mm256_setzero_si256();
+            let c = |v: i32| _mm256_set1_epi32(v);
+            let run = _mm256_andnot_si256(expand(stalled, h), ones);
+            let phase = load!(s.phase, h);
+            let ph3 = _mm256_cmpeq_epi32(phase, c(3));
+            let latched = load!(s.latched, h);
+            let latch = load!(s.latch, h);
+            let left0 = load!(s.left, h);
+            let x0 = load!(s.x, h);
+            let long0 = load!(s.long, h);
+            let reset0 = load!(s.reset, h);
+            let model0 = load!(s.model, h);
+            let need0 = expand(need, h);
+
+            // Header, length and length-high phases: they consume the latch.
+            let hdr = _mm256_and_si256(_mm256_andnot_si256(ph3, run), latched);
+            let (model, reset, long, hleft, hphase) = if bits(hdr) == 0 {
+                (model0, reset0, long0, left0, phase)
+            } else {
+                let p0 = _mm256_and_si256(hdr, _mm256_cmpeq_epi32(phase, zero));
+                let p1 = _mm256_and_si256(hdr, _mm256_cmpeq_epi32(phase, c(1)));
+                let p2 = _mm256_and_si256(hdr, _mm256_cmpeq_epi32(phase, c(2)));
+                let p1long = _mm256_and_si256(p1, long0);
+                let p1short = _mm256_andnot_si256(long0, p1);
+                let group = _mm256_sub_epi32(load!(s.width, h), _mm256_srli_epi32(latch, 6));
+                let new_model =
+                    _mm256_or_si256(_mm256_slli_epi32(group, 4), _mm256_and_si256(latch, c(15)));
+                let flag = |f: i32| _mm256_cmpeq_epi32(_mm256_and_si256(latch, c(f)), c(f));
+                let model = pick(model0, new_model, p0);
+                let reset = pick(reset0, flag(0x10), p0);
+                let long = pick(long0, flag(0x20), p0);
+                let mut hleft = zero;
+                hleft = pick(hleft, latch, p1long);
+                hleft = pick(hleft, _mm256_add_epi32(latch, c(1)), p1short);
+                let wide = _mm256_or_si256(_mm256_slli_epi32(latch, 8), left0);
+                hleft = pick(hleft, _mm256_add_epi32(wide, c(257)), p2);
+                let mut hphase = pick(phase, c(1), p0);
+                hphase = pick(hphase, c(2), p1long);
+                hphase = pick(hphase, c(3), _mm256_or_si256(p1short, p2));
+                store!(s.model, h, model);
+                let mut fresh = bits(p0);
+                while fresh != 0 {
+                    let j = 8 * h + fresh.trailing_zeros() as usize;
+                    fresh &= fresh - 1;
+                    let m = (s.model[j] & 127) as usize;
+                    for k in 0..8 {
+                        s.starts[k][j] = t.start[m][k + 1];
+                    }
+                }
+                (model, reset, long, hleft, hphase)
+            };
+
+            // Payload phase.
+            let r3 = _mm256_and_si256(run, ph3);
+            let flip = c(i32::MIN);
+            let below =
+                _mm256_cmpgt_epi32(c((LOW ^ 0x8000_0000) as i32), _mm256_xor_si256(x0, flip));
+            let take = _mm256_and_si256(_mm256_and_si256(r3, below), latched);
+            let left3 = _mm256_add_epi32(left0, take);
+            let x3 = pick(x0, _mm256_or_si256(_mm256_slli_epi32(x0, 8), latch), take);
+            let latched3 = _mm256_andnot_si256(take, latched);
+            let left_zero = _mm256_cmpeq_epi32(left3, zero);
+            let above =
+                _mm256_cmpgt_epi32(_mm256_xor_si256(x3, flip), c((LOW ^ 0x8000_0000) as i32));
+            let dec = _mm256_and_si256(r3, above);
+            let fin = _mm256_andnot_si256(above, _mm256_and_si256(r3, left_zero));
+            let cont = _mm256_andnot_si256(above, _mm256_andnot_si256(left_zero, r3));
+            let no_latch3 = _mm256_andnot_si256(latched3, ones);
+            let need3 = _mm256_and_si256(_mm256_andnot_si256(left_zero, ones), no_latch3);
+
+            let mut x = pick(x0, x3, cont);
+            x = pick(x, _mm256_andnot_si256(reset0, x0), fin);
+            let mut out = load!(s.out, h);
+            if bits(dec) != 0 {
+                let slot = _mm256_and_si256(x3, c(0xffff));
+                // The bucket is the number of starts (1 to 8) at or below the
+                // slot; bucket 0 starts at 1 (slot 0 is never used, and its
+                // offset is then `slot - 1` like the scalar path), the one
+                // after the last ends at 65536.
+                let (mut b, mut from) = (zero, c(1));
+                let mut to = load!(s.starts[0], h);
+                for k in 0..8 {
+                    let start = load!(s.starts[k], h);
+                    let above = _mm256_cmpgt_epi32(start, slot);
+                    let after = if k < 7 {
+                        load!(s.starts[k + 1], h)
+                    } else {
+                        c(1 << 16)
+                    };
+                    from = pick(start, from, above);
+                    to = pick(after, to, above);
+                    b = _mm256_add_epi32(b, _mm256_add_epi32(c(1), above));
+                }
+                let width = _mm256_sub_epi32(to, from);
+                let shift = _mm256_max_epi32(_mm256_sub_epi32(b, c(1)), zero);
+                let f = _mm256_srlv_epi32(width, shift);
+                let offset = _mm256_sub_epi32(slot, from);
+                // floor(offset / f): offset and f are below 2^16, so the
+                // correctly rounded f32 quotient never reaches the next integer.
+                let q = _mm256_cvttps_epi32(_mm256_div_ps(
+                    _mm256_cvtepi32_ps(offset),
+                    _mm256_cvtepi32_ps(f),
+                ));
+                let q = _mm256_andnot_si256(_mm256_cmpeq_epi32(b, zero), q);
+                let rem = _mm256_sub_epi32(offset, _mm256_mullo_epi32(q, f));
+                let sym = _mm256_add_epi32(_mm256_srli_epi32(_mm256_sllv_epi32(c(1), b), 1), q);
+                let xd = _mm256_add_epi32(_mm256_mullo_epi32(_mm256_srli_epi32(x3, 16), f), rem);
+                x = pick(x, xd, dec);
+                out = pick(out, sym, dec);
+            }
+
+            // Merge: header lanes, payload lanes, the rest unchanged.
+            let mut needv = pick(need0, ones, hdr);
+            needv = pick(needv, pick(need3, no_latch3, fin), r3);
+            let phase_new = pick(hphase, zero, fin);
+            let left_new = pick(pick(left0, hleft, hdr), left3, r3);
+            let latched_new = pick(_mm256_andnot_si256(hdr, latched), latched3, r3);
+            store!(s.x, h, x);
+            store!(s.left, h, left_new);
+            store!(s.model, h, model);
+            store!(s.phase, h, phase_new);
+            store!(s.long, h, long);
+            store!(s.reset, h, reset);
+            store!(s.latched, h, latched_new);
+            store!(s.out, h, out);
+            (bits(needv), bits(dec))
+        }
+    }
+
+    /// Lane masks as 8-lane halves of the row of delivered symbols.
+    #[target_feature(enable = "avx2")]
+    fn deliver(s: &mut State, h: usize, delivered: u32) {
+        // SAFETY: as in `step`.
+        unsafe {
+            let row = pick(load!(s.row, h), load!(s.out, h), expand(delivered, h));
+            store!(s.row, h, row);
+        }
+    }
+
+    /// For lane `j` of a byte's lane mask `m`: the number of lanes below it
+    /// in the mask if `j` is in it, else 0x80 (a shuffle that yields zero).
+    const fn rank_table() -> [[u8; 8]; 256] {
+        let mut t = [[0x80u8; 8]; 256];
+        let mut m = 0;
+        while m < 256 {
+            let (mut rank, mut j) = (0, 0);
+            while j < 8 {
+                if m >> j & 1 == 1 {
+                    t[m][j] = rank;
+                    rank += 1;
+                }
+                j += 1;
+            }
+            m += 1;
+        }
+        t
+    }
+    static RANK: [[u8; 8]; 256] = rank_table();
+
+    /// Hands the bytes `src[at..]` to the lanes of half `h` in `granted`, in
+    /// lane order. Reads 8 bytes from `at` whatever the count.
+    #[target_feature(enable = "avx2")]
+    fn take(s: &mut State, h: usize, granted: u32, src: &[u8], at: usize) {
+        assert!(at + 8 <= src.len());
+        // SAFETY: the 8 bytes read are inside `src`; the stores are inside the arrays.
+        unsafe {
+            let m = (granted >> (8 * h)) as usize & 0xff;
+            let raw = _mm_loadl_epi64(src.as_ptr().add(at).cast());
+            let by = _mm_shuffle_epi8(raw, _mm_loadl_epi64(RANK[m].as_ptr().cast()));
+            let mask = expand(granted, h);
+            let latch = pick(load!(s.latch, h), _mm256_cvtepu8_epi32(by), mask);
+            store!(s.latch, h, latch);
+            store!(s.latched, h, _mm256_or_si256(load!(s.latched, h), mask));
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn grant(s: &mut State, h: usize, granted: u32) {
+        // SAFETY: as in `step`.
+        unsafe {
+            let l = _mm256_or_si256(load!(s.latched, h), expand(granted, h));
+            store!(s.latched, h, l);
+        }
+    }
+
+    /// [`super::lanes`] with the bytes taken from `src` in order.
+    ///
+    /// # Safety
+    /// The processor must have AVX2.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn lanes(
+        t: &Tables,
+        widths: &[u8],
+        per: usize,
+        blocks: usize,
+        src: &[u8],
+        records: &mut [u8],
+    ) -> Result<(), Error> {
+        let n = widths.len();
+        let mut s = State {
+            width: [3; 16],
+            ..State::default()
+        };
+        for k in 0..8 {
+            s.starts[k] = [t.start[0][k + 1]; 16];
+        }
+        for (w, &width) in s.width.iter_mut().zip(widths) {
+            *w = width.into();
+        }
+        let stride = n * per;
+        let active = (1u32 << n) - 1;
+        let (mut pos, mut at, mut idle, mut spos) = (0, 0, 0, 0);
+        let (mut need, mut stalled, mut holding, mut done) = (active, 0u32, 0u32, 0u32);
+        while pos < blocks * per {
+            let (n0, d0) = step(t, &mut s, 0, stalled, need);
+            let (n1, d1) = step(t, &mut s, 1, stalled, need);
+            need = (n0 | n1 << 8) & active;
+            holding |= (d0 | d1 << 8) & active;
+            let waiting = holding & done;
+            // Lanes that want a byte take one in lane order, 8 at most.
+            let mut asking = need & !waiting;
+            let (taken, capped);
+            if asking.count_ones() as usize <= ROUND_BYTES && src.len() - spos >= 16 {
+                // Every asking lane is served: byte k goes to the k-th lane.
+                taken = asking.count_ones() as usize;
+                take(&mut s, 0, asking, src, spos);
+                let low = (asking & 0xff).count_ones() as usize;
+                take(&mut s, 1, asking, src, spos + low);
+                capped = 0;
+            } else {
+                let cap = (src.len() - spos).min(ROUND_BYTES);
+                let (mut count, mut granted, mut last) = (0, 0u32, 0);
+                while count < cap && asking != 0 {
+                    let j = asking.trailing_zeros() as usize;
+                    asking &= asking - 1;
+                    s.latch[j] = src[spos + count].into();
+                    granted |= 1 << j;
+                    last = j;
+                    count += 1;
+                }
+                grant(&mut s, 0, granted);
+                grant(&mut s, 1, granted);
+                taken = count;
+                // Lanes after the 8th byte's lane wait for the next round.
+                capped = if count == ROUND_BYTES {
+                    need & !((2u32 << last) - 1)
+                } else {
+                    0
+                };
+            }
+            spos += taken;
+            stalled = waiting | capped;
+            let delivered = holding & !stalled;
+            holding &= !delivered;
+            done |= delivered;
+            deliver(&mut s, 0, delivered);
+            deliver(&mut s, 1, delivered);
+            let mut moved = delivered != 0;
+            if done == active {
+                for j in 0..n {
+                    records[at + j * per] = s.row[j] as u8;
+                }
+                pos += 1;
+                at += if pos % per == 0 { stride - per + 1 } else { 1 };
+                done = 0;
+                moved = true;
+            }
+            idle = if taken > 0 || moved { 0 } else { idle + 1 };
+            if idle > 3 {
+                return Err(Error("the stream ends early or is corrupt"));
+            }
+        }
+        Ok(())
+    }
 }
 
 // Blocks.
@@ -1336,5 +1739,257 @@ mod tests {
         oversized.push(0);
         assert!(Tables::parse_with(&oversized, false).is_err());
         assert!(Tables::parse_with(&[], true).is_err());
+    }
+
+    // AVX2 lanes against the scalar lanes. No game data: the streams are
+    // random bytes from a fixed seed. Any byte string is a stream the lanes
+    // can decode (headers pick models, payload bytes feed the rANS states), so
+    // the lanes' records, their errors and the schedule are compared on
+    // arbitrary input; BC1, BC3, BC4 and BC5 blocks come out valid for any
+    // records, and BC6H and BC7 need valid mode and control symbols, which
+    // random records rarely have, so those are compared on many one to three
+    // block streams, of which some decode (the test counts them).
+
+    fn has_avx2() -> bool {
+        super::has_avx2()
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn bytes(&mut self, n: usize) -> Vec<u8> {
+            (0..n).map(|_| (self.next() >> 24) as u8).collect()
+        }
+    }
+
+    const FORMATS: [u8; 6] = [1, 3, 4, 5, 6, 7];
+
+    fn shape(bc: u8) -> (&'static [u8], usize) {
+        match bc {
+            1 => (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+            3 => (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+            4 => (&[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
+            5 => (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
+            6 => (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
+            _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+        }
+    }
+
+    /// Lanes records and result, scalar then AVX2.
+    fn both_lanes(
+        t: &Tables,
+        bc: u8,
+        blocks: usize,
+        src: &[u8],
+    ) -> [(Result<(), Error>, Vec<u8>); 2] {
+        let (widths, per) = shape(bc);
+        let run = |simd: bool| {
+            let mut rec = vec![0u8; blocks * widths.len() * per];
+            let r = run_lanes(t, widths, per, blocks, src, &mut rec, simd);
+            (r, rec)
+        };
+        [run(false), run(true)]
+    }
+
+    /// Streams to try: random, short (the stream ends early), and patterns
+    /// whose headers and lengths sit at the extremes.
+    fn streams(rng: &mut Rng, len: usize) -> Vec<Vec<u8>> {
+        let mut v = vec![rng.bytes(len), rng.bytes(len / 3), rng.bytes(len / 40 + 1)];
+        for fill in [0x00u8, 0xff, 0x10, 0x30, 0x20, 0x3f, 0xc0, 0x7f, 0x80] {
+            v.push(vec![fill; len]);
+        }
+        let mut alt = rng.bytes(len);
+        for b in alt.iter_mut().step_by(2) {
+            *b = if *b & 1 == 0 { 0x00 } else { 0xff };
+        }
+        v.push(alt);
+        v.push(Vec::new());
+        v
+    }
+
+    #[test]
+    fn avx2_lanes_match_scalar() {
+        if !has_avx2() {
+            eprintln!("no AVX2 here: the AVX2 lanes are not run");
+            return;
+        }
+        let t = Tables::builtin().unwrap();
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let (mut ok, mut err) = (0, 0);
+        for bc in FORMATS {
+            for blocks in [1, 2, 3, 5, 7, 16, 33, 255, 256, 257, 1000, 4099] {
+                for src in streams(&mut rng, blocks * 40 + 16) {
+                    let [(rs, a), (rv, b)] = both_lanes(&t, bc, blocks, &src);
+                    assert_eq!(rs, rv, "bc{bc} blocks {blocks} len {}", src.len());
+                    if rs.is_ok() {
+                        assert!(
+                            a == b,
+                            "bc{bc} blocks {blocks} len {}: records differ",
+                            src.len()
+                        );
+                        ok += 1;
+                    } else {
+                        err += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("lanes parity: {ok} streams decoded, {err} ended in the same error");
+        assert!(ok > 100 && err > 20);
+    }
+
+    #[test]
+    fn avx2_decode_matches_scalar() {
+        if !has_avx2() {
+            eprintln!("no AVX2 here: the AVX2 lanes are not run");
+            return;
+        }
+        let t = Tables::builtin().unwrap();
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let mut decoded = [0usize; 8];
+        for bc in FORMATS {
+            let block = if bc == 1 || bc == 4 { 8 } else { 16 };
+            // Few blocks for BC6H and BC7: whole random streams of many blocks
+            // almost never keep every mode and control symbol valid.
+            let sizes: &[usize] = if bc >= 6 {
+                &[1, 1, 1, 2, 3]
+            } else {
+                &[1, 2, 3, 9, 100, 257, 1500]
+            };
+            let rounds = if bc >= 6 { 4000 } else { 12 };
+            for round in 0..rounds {
+                for &blocks in sizes {
+                    let src = if round % 3 == 2 {
+                        rng.bytes(blocks * 3)
+                    } else {
+                        rng.bytes(blocks * 48 + 16)
+                    };
+                    let mut a = vec![0xa5u8; blocks * block];
+                    let mut b = a.clone();
+                    let ra = decode_with(bc, &src, &mut a, &t, false);
+                    let rb = decode_with(bc, &src, &mut b, &t, true);
+                    assert_eq!(ra, rb, "bc{bc} blocks {blocks} round {round}");
+                    assert!(
+                        a == b,
+                        "bc{bc} blocks {blocks} round {round}: output differs"
+                    );
+                    decoded[usize::from(bc)] += usize::from(ra.is_ok());
+                }
+            }
+        }
+        eprintln!("decoded streams per format (index = BC number): {decoded:?}");
+        for bc in [1, 3, 4, 5, 6, 7] {
+            assert!(
+                decoded[bc] > 10,
+                "bc{bc}: too few streams decoded to compare"
+            );
+        }
+    }
+
+    /// Blocks that are not a whole number of blocks, and unsupported formats,
+    /// are refused the same way by both.
+    #[test]
+    fn avx2_decode_refuses_like_scalar() {
+        let t = Tables::builtin().unwrap();
+        let src = [0u8; 64];
+        for simd in [false, true] {
+            assert!(decode_with(1, &src, &mut [], &t, simd).is_err());
+            assert!(decode_with(1, &src, &mut [0; 9], &t, simd).is_err());
+            assert!(decode_with(2, &src, &mut [0; 16], &t, simd).is_err());
+        }
+    }
+
+    /// The forced-scalar path is what `LEONIDA_BCPACK_SIMD=0` selects: the
+    /// same bytes as the AVX2 path on a stream that decodes.
+    #[test]
+    fn forced_scalar_gives_the_same_bytes() {
+        let t = Tables::builtin().unwrap();
+        let mut rng = Rng(77);
+        let src = rng.bytes(64 * 1024);
+        let mut a = vec![0u8; 8 * 1000];
+        let mut b = a.clone();
+        decode_with(1, &src, &mut a, &t, false).unwrap();
+        decode_with(1, &src, &mut b, &t, true).unwrap();
+        assert!(a == b);
+        assert!(a.iter().any(|&v| v != 0));
+    }
+
+    #[test]
+    fn switch_values() {
+        for v in ["0", "off", "OFF", "false", "no", " 0 "] {
+            assert!(switched_off(v), "{v:?}");
+        }
+        for v in ["1", "on", "", "2", "yes"] {
+            assert!(!switched_off(v), "{v:?}");
+        }
+    }
+
+    /// The AVX2 lanes divide in f32: for every slot of every model of the
+    /// shipped tables the f32 quotient is the exact floor the reciprocal gives.
+    #[test]
+    fn float_quotient_matches_reciprocal() {
+        let t = Tables::builtin().unwrap();
+        for m in 0..MODELS {
+            for slot in 0..1u32 << 16 {
+                let b = bucket_of(&t, m as u8, slot);
+                if b == 0 {
+                    continue;
+                }
+                let offset = slot - t.start[m][b];
+                let exact = ((u64::from(offset) * t.recip[m][b]) >> 32) as u32;
+                let float = (offset as f32 / t.freq[m][b] as f32) as u32;
+                assert_eq!(exact, float, "model {m} slot {slot}");
+            }
+        }
+    }
+
+    /// `cargo test -p leonida-formats --release --lib bench_lanes -- --ignored --nocapture`
+    /// Decodes `BCPACK_BENCH_MB` (default 4) MB of output per format from a
+    /// random stream, scalar and AVX2 alternately, and prints the best of 9.
+    #[test]
+    #[ignore]
+    fn bench_lanes() {
+        let t = Tables::builtin().unwrap();
+        let mut rng = Rng(42);
+        let src = rng.bytes(160 << 20);
+        let mb = std::env::var("BCPACK_BENCH_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4usize);
+        for bc in FORMATS {
+            let block = if bc == 1 || bc == 4 { 8 } else { 16 };
+            let blocks = (mb << 20) / block;
+            let (widths, per) = shape(bc);
+            let mut rec = vec![0u8; blocks * widths.len() * per];
+            let mut dst = vec![0u8; blocks * block];
+            let (mut lanes, mut full) = ([f64::MAX; 2], [f64::MAX; 2]);
+            for _ in 0..9 {
+                for (k, simd) in [false, true].into_iter().enumerate() {
+                    let t0 = std::time::Instant::now();
+                    let r = run_lanes(&t, widths, per, blocks, &src, &mut rec, simd);
+                    assert!(r.is_ok(), "bc{bc}: the random stream ran out");
+                    lanes[k] = lanes[k].min(t0.elapsed().as_secs_f64());
+                    if bc < 6 {
+                        let t0 = std::time::Instant::now();
+                        decode_with(bc, &src, &mut dst, &t, simd).unwrap();
+                        full[k] = full[k].min(t0.elapsed().as_secs_f64());
+                    }
+                }
+            }
+            let rate = |s: f64| (blocks * block) as f64 / 1e6 / s;
+            let (ls, lv) = (rate(lanes[0]), rate(lanes[1]));
+            let (fs, fv) = (rate(full[0]), rate(full[1]));
+            println!(
+                "bc{bc}: lanes scalar {ls:.1} MB/s, AVX2 {lv:.1} MB/s (x{:.2}); full decode scalar {fs:.1}, AVX2 {fv:.1} (x{:.2})",
+                lv / ls,
+                fv / fs
+            );
+        }
     }
 }

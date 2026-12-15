@@ -115,6 +115,9 @@ What Mandy takes from each project, file by file. The short list is in the READM
   views pass shared out to scoped threads (`crates/leonida-gpu/src/viewpass.rs`, `LEONIDA_VIEW_PASS_THREADS`).
 - **Kestrel** (GPL-3.0), version 0.15: the early send of the copies queued before a submission to the copy queue
   (`LEONIDA_COPY_EARLY`, `crates/leonida-gpu/src/host.rs` `Host::copy_early`), reimplemented on our submission path.
+- **Foxhound** (GPL-3.0), commit `2262afb` (also taken up by larp-dilih): the idea of decoding BCPack in AVX2 batches
+  with a more compact table (`crates/leonida-formats/src/bcpack.rs`, `LEONIDA_BCPACK_SIMD`); the code is written anew
+  for this decoder's lanes.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
   name replaced by this one's throughout the code.
 - Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this
