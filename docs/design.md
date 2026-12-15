@@ -169,7 +169,9 @@ programs, for measurements only.
    `make_groups` changes only the offset and the component mask: `args[2] = g.offset;`,
    `args[4] = self.i8((1 << g.words.len()) - 1);`), and the masks state what the host writes on every card.
    So bit `8` is on on every host, as bit `1` is: exact by the D3D rules, and run on an RTX 3090 and on WARP
-   only.
+   only. The whole book of one RTX 3090 run (19,059 programs, validated by `dxil.dll`), translated as an NVIDIA
+   host with 32-lane waves, as an AMD RDNA 2 host with 64-lane waves and as a 32-lane host of another vendor,
+   lost no translation at `15` against `7` on any of them, made none newly invalid and unlinked no pipeline.
    `LEONIDA_CONSTANTS_CBV=7` is the way back.
 
 **What bit 8 changes, for an A/B.** The two masks change the DXIL of nearly every program that reads a
