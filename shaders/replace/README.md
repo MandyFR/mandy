@@ -50,11 +50,10 @@ s0..s-1 space0
 ```
 
 To see it before writing anything, put the translator's own output for the program in a folder of its own under the
-replacement's name (it is saved by `LEONIDA_SHADER_SAVE=<dir>` as `<hash>.<stage>.dxil`) and translate the
-program's console container offline
-with that folder named: `LEONIDA_SHADER_REPLACE=<folder> leonida translate <hash>.<stage>.cdxil
---pipelines --list`. The translated program's DXIL, disassembled, shows how it
-reads each binding.
+replacement's name (it is saved by `LEONIDA_SHADER_SAVE=<dir>` as `<hash>.<stage>.dxil`; for a vertex, mesh or pixel
+program save it with `LEONIDA_HALF_PAIRS=0` too, see "Per stage") and translate the program's console container
+offline with that folder named: `LEONIDA_SHADER_REPLACE=<folder> leonida translate <hash>.<stage>.cdxil
+--pipelines --list`. The translated program's DXIL, disassembled, shows how it reads each binding.
 
 ## Bindings
 

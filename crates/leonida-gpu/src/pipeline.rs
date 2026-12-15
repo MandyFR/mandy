@@ -65,7 +65,8 @@ pub(crate) struct Shader {
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
     /// The translation with the 16-bit pairs unpacked ([`Shader::unpacked_translated`]): a vertex
-    /// or mesh program's, or a pixel program's beside a replaced vertex or mesh program.
+    /// or mesh program's, or a pixel program's beside a replaced vertex or mesh program or in a
+    /// rectangle, line or point list ([`Form::Unpacked`]).
     unpacked: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant with the 16-bit pairs unpacked
     /// ([`Shader::translation`] of [`Form::QuadMaskedUnpacked`]).
