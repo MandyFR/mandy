@@ -18946,6 +18946,19 @@ impl Host {
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
+    /// Whether the host device shares the PC's memory
+    /// (`D3D12_FEATURE_ARCHITECTURE1.UMA`): an APU or integrated GPU, whose
+    /// [`Self::adapter_memory`] is RAM reserved in the BIOS. `None` if the
+    /// query fails.
+    pub(crate) fn is_uma(&self) -> Option<bool> {
+        let mut a = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+        // SAFETY: a plain query into a struct of its size (node 0).
+        let asked = unsafe {
+            self.device.CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, (&raw mut a).cast(), size_of_val(&a) as u32)
+        };
+        asked.is_ok().then_some(a.UMA.as_bool())
+    }
+
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter

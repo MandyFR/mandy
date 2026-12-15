@@ -2301,8 +2301,8 @@ pub(crate) fn submission() {
 // Guarded (`LEONIDA_TEX_COMPACT_GUARDED`, on by default, [`GUARDED_DEFAULT`];
 // it turns the compaction on as `LEONIDA_TEX_COMPACT=1` does where that is
 // unset, never where it is set to `0`): past the same pressure, a pass runs
-// only while the pools' heaps hold at least [`GUARD_FREE_BLOCKS`] heaps'
-// worth of free space, and, while the card's use alone is not past its
+// only while the pools' heaps hold at least [`GUARD_FREE_BYTES`] of free
+// space (192 MB, whatever the heaps' size), and, while the card's use alone is not past its
 // target, a quarter of their bytes free ([`guard_lets`]); a pass then moves
 // at most [`COMPACT_BYTES`] (a texture that would take it past is passed
 // over, its piece's real size checked again once placed),
@@ -2321,15 +2321,20 @@ const COMPACT_BYTES: u64 = 32 << 20;
 const COMPACT_TEXTURES: usize = 64;
 const COMPACT_REFUSED: u32 = 8;
 /// The guarded compaction's most textures a pass, its refusals before it
-/// ends, and the free space of the pools' heaps, in heaps, under which no
-/// pass runs ([`guard_lets`]). A refusal costs an allocator search that
+/// ends, and the free space of the pools' heaps under which no pass runs
+/// ([`guard_lets`]). A refusal costs an allocator search that
 /// failed, and a texture refused waits [`REFUSED_WAIT_FRAMES`] before it is
 /// tried again, so 4 a pass is enough to go past the few that never fit.
 /// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later), its
 /// `COMPACT_MOST_TEXTURES`, `COMPACT_MOST_REFUSED` and `COMPACT_SLACK_BLOCKS`.
 const GUARDED_TEXTURES: usize = 48;
 const GUARDED_REFUSED: u32 = 4;
-const GUARD_FREE_BLOCKS: u64 = 3;
+/// The free space is in bytes: three heaps of 64 MB, as measured in 2.0.5,
+/// whatever `LEONIDA_TEXHEAP_BLOCK_MB` (32 MB by default on a small card,
+/// `crate::cardmem::heap_defaults`) makes the heaps; counted in heaps, 32 MB
+/// ones would let a pass run with half the room, nearer the unguarded
+/// compaction that cost an RTX 4060 its fps.
+const GUARD_FREE_BYTES: u64 = 3 * (64 << 20);
 /// The time after which a pass stops making its textures' new places
 /// ([`place_moves`]), on the submitting thread: no new place is begun once
 /// it is past (the one being made then finishes), and what was placed is
@@ -2468,15 +2473,15 @@ pub(crate) fn compaction_on() -> bool {
 
 /// The guard of the guarded compaction: whether the pools' heaps, of
 /// `pooled` bytes with `taken` of them in pieces, hold free space enough
-/// for a pass to be worth it. At least [`GUARD_FREE_BLOCKS`] heaps of
-/// `block` bytes' worth, and a quarter of the heaps' bytes, the quarter not
+/// for a pass to be worth it. At least [`GUARD_FREE_BYTES`], whatever the
+/// heaps' size, and a quarter of the heaps' bytes, the quarter not
 /// waited for while the card's use is past its target (`card_over`): the
 /// streaming thins the textures then.
 /// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later), its
 /// `compaction_wanted`.
-fn guard_lets(pooled: u64, taken: u64, block: u64, card_over: bool) -> bool {
+fn guard_lets(pooled: u64, taken: u64, card_over: bool) -> bool {
     let free = pooled.saturating_sub(taken);
-    block != 0 && free >= block.saturating_mul(GUARD_FREE_BLOCKS) && (card_over || free.saturating_mul(4) >= pooled)
+    free >= GUARD_FREE_BYTES && (card_over || free.saturating_mul(4) >= pooled)
 }
 
 /// Whether the card's use alone is past its target, of its figures
@@ -2550,7 +2555,7 @@ fn compaction_pass(mode: Compact) {
     let guarded = guarded();
     if guarded {
         let Some([_, pooled, taken]) = crate::texheap::pools_held() else { return };
-        if !guard_lets(pooled, taken, crate::texheap::block(), card_over(figures)) {
+        if !guard_lets(pooled, taken, card_over(figures)) {
             COMPACTED[6].fetch_add(1, Relaxed);
             return;
         }
@@ -3257,8 +3262,8 @@ mod refused_tests {
 #[cfg(test)]
 mod compact_tests {
     use super::{
-        COMPACT_BYTES, COMPACT_REFUSED, COMPACT_TEXTURES, Compact, GUARDED_DEFAULT, GUARDED_REFUSED, GUARDED_TEXTURES,
-        Listing, Move, Name, PassBudget, READY_FRAMES, Seen, card_over, compact_pressed, drops_kept_of, guard_lets,
+        COMPACT_BYTES, COMPACT_REFUSED, COMPACT_TEXTURES, Compact, GUARD_FREE_BYTES, GUARDED_DEFAULT, GUARDED_REFUSED,
+        GUARDED_TEXTURES, Listing, Move, Name, PassBudget, READY_FRAMES, Seen, card_over, compact_pressed, drops_kept_of, guard_lets,
         member_still, parse_compact, parse_guarded, publish_each, read_listing, ready_expired, run_moves,
         single_plane_subresources, slot_window, take_window, window_step, window_text, with_guard,
     };
@@ -3557,21 +3562,35 @@ mod compact_tests {
         let b = 64u64 << 20;
         // Under three heaps free: never, card over its target or not.
         for over in [false, true] {
-            assert!(!guard_lets(21 * b, 19 * b, b, over), "2 heaps free");
-            assert!(!guard_lets(21 * b, 18 * b + 1, b, over), "a byte short of 3");
-            assert!(!guard_lets(3 * b - 1, 0, b, over), "a byte short of 3, all free");
+            assert!(!guard_lets(21 * b, 19 * b, over), "2 heaps free");
+            assert!(!guard_lets(21 * b, 18 * b + 1, over), "a byte short of 3");
+            assert!(!guard_lets(3 * b - 1, 0, over), "a byte short of 3, all free");
         }
         // Three heaps free of 21 (a seventh): only with the card over.
-        assert!(!guard_lets(21 * b, 18 * b, b, false));
-        assert!(guard_lets(21 * b, 18 * b, b, true));
+        assert!(!guard_lets(21 * b, 18 * b, false));
+        assert!(guard_lets(21 * b, 18 * b, true));
         // A quarter free: with or without.
-        assert!(guard_lets(20 * b, 15 * b, b, false));
-        assert!(guard_lets(20 * b, 15 * b, b, true));
+        assert!(guard_lets(20 * b, 15 * b, false));
+        assert!(guard_lets(20 * b, 15 * b, true));
         // The 4K drive on 8 GB: 1344 MB of heaps, 476 MB taken.
-        assert!(guard_lets(1344 << 20, 476 << 20, b, false));
-        // No heaps, no block size.
-        assert!(!guard_lets(0, 0, b, true));
-        assert!(!guard_lets(21 * b, 0, 0, true));
+        assert!(guard_lets(1344 << 20, 476 << 20, false));
+        // No heaps.
+        assert!(!guard_lets(0, 0, true));
+    }
+
+    /// The guard is 192 MB free whatever the heaps' size: with heaps of
+    /// 32 MB (a small card's default) it asks six of them, not three.
+    #[test]
+    fn the_guard_is_192_mb_free_whatever_the_heaps() {
+        assert_eq!(GUARD_FREE_BYTES, 192 << 20);
+        let b = 32u64 << 20;
+        for over in [false, true] {
+            assert!(!guard_lets(12 * b, 9 * b, over), "3 heaps of 32 MB, 96 MB free");
+            assert!(!guard_lets(12 * b, 6 * b + 1, over), "a byte short of 192 MB");
+        }
+        assert!(guard_lets(12 * b, 6 * b, true), "6 heaps of 32 MB, 192 MB free");
+        assert!(guard_lets(24 * b, 18 * b, false), "192 MB free, a quarter");
+        assert!(!guard_lets(42 * b, 36 * b, false), "192 MB free, not a quarter");
     }
 
     /// The pressure: a pass is looked at past the target with the reserve
@@ -3588,8 +3607,8 @@ mod compact_tests {
         let near = Some((mb(6500), mb(445), mb(6684)));
         assert!(compact_pressed(Compact::Near, near) && !card_over(near));
         let b = mb(64);
-        assert!(!guard_lets(21 * b, 17 * b, b, card_over(near)), "4 of 21 heaps free, not a quarter");
-        assert!(guard_lets(21 * b, 17 * b, b, card_over(over)));
+        assert!(!guard_lets(21 * b, 17 * b, card_over(near)), "4 of 21 heaps free, not a quarter");
+        assert!(guard_lets(21 * b, 17 * b, card_over(over)));
         // Room: no pass looked at.
         let room = Some((mb(5000), mb(445), mb(6684)));
         assert!(!compact_pressed(Compact::Near, room) && !card_over(room));
