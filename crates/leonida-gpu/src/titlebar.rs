@@ -34,7 +34,11 @@
 //! would make the real mapping: before the title starts, to be handed out
 //! when the title reserves its heap (the size is ours, not the title's).
 //! The probe creates the host device earlier than a start without it
-//! does, so a run with the probe is never a measured run.
+//! does, so a run with the probe is never a measured run. Before steering,
+//! the probe moves where base-less searches start down to the window's end
+//! ([`walk_down`]); after it, what is free from the landing to the window's
+//! end stays reserved for the run ([`Plug`]), so later reservations of the
+//! process land above the window as before.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -70,6 +74,21 @@ pub const HOLD_TARGET: Duration = Duration::from_secs(1);
 /// steer by default: 64 GiB, under a second by the rates measured on one PC
 /// (a design figure). `LEONIDA_TITLE_REBAR=probe,slow` lifts it.
 pub const DOWN_MOST: usize = 64 << 30;
+/// How far down the first steering of a process may make the system search
+/// when the start could not be walked down first: 2 TiB, more than the
+/// starts seen (577 GiB and up to 1.4 TiB above the window on two cards).
+/// Seconds, once, before the title runs; the line flags it.
+pub const DOWN_COLD_MOST: usize = 2 << 40;
+
+/// The limit on the downward search for a steering after `walk` (`None`: no
+/// walk was asked), with `asked` the caller's: raised to [`DOWN_COLD_MOST`]
+/// when the walk failed, so that the mapping still lands.
+pub(crate) fn limit_after(walk: Option<Walk>, asked: usize) -> usize {
+    match walk {
+        Some(Walk::Not { .. }) => asked.max(DOWN_COLD_MOST),
+        _ => asked,
+    }
+}
 
 /// Which of the three calls that make the mapping the holds stand around.
 /// The 3090's driver takes the address space at the heap's creation (the
@@ -116,6 +135,9 @@ pub struct Classes {
     /// `slow`: the probe steers however far down from where searches start
     /// its landing lies ([`DOWN_MOST`] otherwise).
     pub slow: bool,
+    /// `no-walk`: the start is not moved down before steering ([`walk_down`]),
+    /// to measure the first steering of a process as it was.
+    pub no_walk: bool,
 }
 
 /// The classes `value` names: words between commas, spaces and case
@@ -137,6 +159,7 @@ pub fn parse_words(value: Option<&str>) -> Result<Classes, String> {
             "hold-buffer" => classes.around = Around::Buffer,
             "hold-map" => classes.around = Around::Map,
             "slow" => classes.slow = true,
+            "no-walk" => classes.no_walk = true,
             unknown => return Err(unknown.to_owned()),
         }
     }
@@ -1241,6 +1264,50 @@ pub(crate) fn line(t: &Try, size: usize, threads: Option<usize>) -> String {
     s
 }
 
+/// A [`Walk`] in one line.
+pub(crate) fn walk_line(walk: Walk) -> String {
+    match walk {
+        Walk::NotNeeded(at) => format!("base-less searches start at {at:#x}: at or under the window's end already"),
+        Walk::Moved { from, to, steps, ms } => {
+            format!("base-less searches started at {from:#x}: moved to {to:#x} in {steps} reservations, {ms:.2} ms")
+        }
+        Walk::Not { from, why } => format!(
+            "base-less searches start at {from:#x}: NOT MOVED ({why:x?}); the steering makes the system search \
+             downward from there, seconds a TiB, once, every other thread's reservations waiting"
+        ),
+    }
+}
+
+/// One steered mapping for `want`: the start walked down first (`walk`),
+/// loose, then tight if the loose landing is off the line. When the walk
+/// fails the downward search is allowed up to [`DOWN_COLD_MOST`]
+/// ([`limit_after`]). Each step's line goes to `say`. The try whose mapping
+/// landed usable, alive in it; `None` with nothing left mapped otherwise.
+pub(crate) fn steer(
+    want: &Want,
+    around: Around,
+    walk: bool,
+    say: &mut dyn FnMut(String),
+    local: &dyn Fn() -> Option<u64>,
+    map: &dyn Fn(&mut dyn FnMut(Call, bool)) -> Result<Mapped, NoMap>,
+) -> Option<Try> {
+    let threads = thread_count();
+    let walked = walk.then(|| walk_down(want.end, user_top(), WALK_CROSS_MOST));
+    if let Some(walked) = walked {
+        say(walk_line(walked));
+    }
+    let want = &Want { down_most: limit_after(walked, want.down_most), ..*want };
+    let mut t = attempt(want, Some(Mode::Loose), around, HOLD_MOST, false, local, map);
+    say(line(&t, want.size, threads));
+    if matches!(t.verdict, Landing::Misaligned(_)) {
+        // Released first: the card holds one such heap at a time.
+        drop(t);
+        t = attempt(want, Some(Mode::Tight), around, HOLD_MOST, false, local, map);
+        say(line(&t, want.size, threads));
+    }
+    matches!(t.verdict, Landing::Usable(_)).then_some(t)
+}
+
 /// `LEONIDA_TITLE_REBAR=probe`: one steered mapping of `size` bytes (the
 /// write-combined heap's, the only size a later stage would map) made
 /// now, reported and released. Nothing unless the switch says `probe`.
@@ -1298,18 +1365,20 @@ pub fn probe_at_start(size: u64) {
     };
     let local = || host.video_memory().map(|[_, used, ..]| used);
     let map = |each: &mut dyn FnMut(Call, bool)| host.title_mapped_heap(size, each);
-    let threads = thread_count();
     let before = search_start();
-    let mut t = attempt(&want, Some(Mode::Loose), classes.around, HOLD_MOST, false, &local, &map);
-    say(line(&t, want.size, threads));
-    if matches!(t.verdict, Landing::Misaligned(_)) {
-        // Released first: the card holds one such heap at a time.
-        drop(t);
-        t = attempt(&want, Some(Mode::Tight), classes.around, HOLD_MOST, false, &local, &map);
-        say(line(&t, want.size, threads));
-    }
+    let t = steer(&want, classes.around, !classes.no_walk, &mut |text| say(text), &local, &map);
+    let landed = t.as_ref().map(|t| t.landed);
     drop(t);
     say(released_line(live_holds(), [before, search_start()]));
+    // The landing left the process's searches starting in the window: what is
+    // free from there to the window's end is reserved for the rest of the run.
+    if let Some(landed) = landed {
+        let (plug, text) = plug_from(landed, &want);
+        say(text);
+        if let Some(plug) = plug {
+            plug.keep();
+        }
+    }
 }
 
 /// The probe's last line, once everything it made is released, with where
@@ -1792,6 +1861,55 @@ mod tests {
                 && inside.ends_with("INSIDE THE WINDOW: later reservations of the process land there"),
             "{inside}"
         );
+    }
+
+    #[test]
+    fn parse_no_walk() {
+        assert!(parse(Some("probe,no-walk")).no_walk);
+        assert!(!parse(Some("probe")).no_walk);
+    }
+
+    #[test]
+    fn walk_line_says_what_the_walk_did() {
+        assert_eq!(
+            walk_line(Walk::Moved { from: 0x1c5_0000_0000, to: 0x100_0000_0000, steps: 2, ms: 3.5 }),
+            "base-less searches started at 0x1c500000000: moved to 0x10000000000 in 2 reservations, 3.50 ms"
+        );
+        assert_eq!(
+            walk_line(Walk::NotNeeded(0xff_0000_0000)),
+            "base-less searches start at 0xff00000000: at or under the window's end already"
+        );
+        assert_eq!(
+            walk_line(Walk::Not { from: 0x1c5_0000_0000, why: NoWalk::NoPlan }),
+            "base-less searches start at 0x1c500000000: NOT MOVED (NoPlan); the steering makes the system search \
+             downward from there, seconds a TiB, once, every other thread's reservations waiting"
+        );
+    }
+
+    #[test]
+    fn the_limit_on_the_downward_search_after_the_walk() {
+        let moved = Walk::Moved { from: TOP + 577 * GIB, to: TOP, steps: 1, ms: 2.0 };
+        let not = Walk::Not { from: TOP + 577 * GIB, why: NoWalk::NoPlan };
+        // Walked, or no walk asked: the caller's limit.
+        assert_eq!(limit_after(Some(moved), DOWN_MOST), DOWN_MOST);
+        assert_eq!(limit_after(Some(Walk::NotNeeded(TOP)), DOWN_MOST), DOWN_MOST);
+        assert_eq!(limit_after(None, DOWN_MOST), DOWN_MOST);
+        // The walk failed: the slow search is allowed once, up to the cold limit.
+        assert_eq!(limit_after(Some(not), DOWN_MOST), DOWN_COLD_MOST);
+        // No limit asked (`slow`): none.
+        assert_eq!(limit_after(Some(not), usize::MAX), usize::MAX);
+        assert!(DOWN_COLD_MOST >= 2 << 40);
+    }
+
+    #[test]
+    fn steer_says_its_lines_and_gives_nothing_when_nothing_is_mapped() {
+        let _one = one();
+        let w = Want { size: 32 * MIB, ..want(64 * MIB) }; // under the least: no plan
+        let mut said = Vec::new();
+        let t = steer(&w, Around::Heap, false, &mut |s| said.push(s), &|| None, &|_| panic!("mapped with no plan"));
+        assert!(t.is_none());
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("no plan"), "{said:?}");
     }
 
     #[test]
