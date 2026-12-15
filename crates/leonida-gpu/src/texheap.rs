@@ -245,7 +245,10 @@ impl AllocatorCell {
 static ALLOCATOR: AllocatorCell = AllocatorCell::new();
 
 /// Whether the allocator is made: a placement that failed while it was not
-/// failed for want of it, and may succeed at a later ask.
+/// failed for want of it, and may succeed at a later ask. Its texture is not
+/// kept as never made (`crate::texevents::Hosted::texture`), but the detile
+/// that missed it still counts it refused and takes its entry out: it is
+/// made again only if a slot or a drain asks for it, or it is placed anew.
 pub(crate) fn allocator_ready() -> bool {
     ALLOCATOR.get().is_some()
 }

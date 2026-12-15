@@ -432,7 +432,9 @@ pub(crate) struct Hosted {
     title: [u32; 14],
     /// The texture and its bytes on the card, once made; `None` inside:
     /// the host had no memory for it, its allocator made. Unset after a
-    /// make that failed for want of the allocator: a later ask tries again.
+    /// make that failed for want of the allocator: a later ask of this
+    /// `Hosted` tries again, but the detile ([`Hosted::texture`]) does not
+    /// wait for one.
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
     /// Held by the one that makes it: one that asks meanwhile waits.
     making: Mutex<()>,
@@ -600,7 +602,13 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask
     /// ([`Hosted::unmade`]); or the texture allocator is not made yet
-    /// (`crate::texheap::allocator_ready`), and a later ask tries again.
+    /// (`crate::texheap::allocator_ready`), and a later ask of this
+    /// `Hosted` tries again. On the detile's path (`Maker::Thread`, or
+    /// `Maker::Drain` there) such a `None` is still settled as a miss: its
+    /// bytes are not read, `REFUSED` is counted and its entry leaves (the
+    /// registry's `unplace`), as for a texture the host has no memory for.
+    /// It is tried again only if it is asked for elsewhere (a slot showing
+    /// it, `Maker::Slot`, or a drain, `Maker::Drain`), or placed anew.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
         if let Some(made) = self.made.get() {
             return made.as_ref().map(|(texture, _)| texture);
@@ -983,7 +991,9 @@ fn read_late(late: &Late, by_drain: bool) {
     };
     // The host texture, if no slot needed it yet: here, on the texture
     // thread, for nearly every one. One the host has no memory for has no
-    // copy, and its entry leaves: its views read null.
+    // copy, and its entry leaves: its views read null. So does one missed
+    // for want of the texture allocator (not settled in `made`): only an
+    // ask elsewhere (a slot, a drain) or a new placement tries it again.
     if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
         if settle(Bytes::Read(None, 0)) {
             add(REFUSED, 1);

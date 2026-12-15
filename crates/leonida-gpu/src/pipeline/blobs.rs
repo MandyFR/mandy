@@ -687,20 +687,36 @@ pub(super) fn device_lost(code: windows::core::HRESULT) -> bool {
 }
 
 /// The error of a failed creation, `error`, or the device's removal reason
-/// (`removed_reason`, asked only when `error` does not already say the
-/// device is gone) when that says so: after a removal a creation can come
+/// (`removed_reason`) when that says so: after a removal a creation can come
 /// back with a generic error (`E_INVALIDARG`, `E_FAIL`) that would
 /// otherwise be taken for a refused blob and tried again.
+/// `DXGI_ERROR_DEVICE_REMOVED` is taken as it is, the device not asked. A
+/// hung, reset or driver-failed code (the other [`device_lost`] codes) the
+/// creation itself returns says the device is gone only if `removed_reason`
+/// does not answer `S_OK`; with the device still there it is an ordinary
+/// refusal (code `E_FAIL`, the creation's code in its message), so the
+/// making without the blob and the one without the geometry stage are
+/// still tried.
 pub(super) fn creation_failure(
     error: windows::core::Error,
     removed_reason: impl FnOnce() -> windows::core::Result<()>,
 ) -> windows::core::Error {
-    if device_lost(error.code()) {
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+    let code = error.code();
+    if code == DXGI_ERROR_DEVICE_REMOVED {
         return error;
     }
     match removed_reason() {
+        Ok(()) if device_lost(code) => {
+            tracing::debug!(creation_error = %error, "pipeline creation: a device-lost code with the device still there, taken as a refusal");
+            windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                format!("{error} ({:#010x}), the device still there: refused", code.0 as u32),
+            )
+        }
         Ok(()) => error,
         Err(reason) if device_lost(reason.code()) => reason,
+        // Not S_OK: a device-lost code of the creation's is kept as it is.
         Err(reason) => {
             tracing::debug!(creation_error = %error, removal_reason = %reason, "pipeline creation: an unknown removal reason, the creation's error kept");
             error
@@ -1011,6 +1027,56 @@ mod tests {
         // Already the removal: the device is not asked.
         let removed = creation_failure(DXGI_ERROR_DEVICE_REMOVED.into(), || panic!("asked after a removal"));
         assert_eq!(removed.code(), DXGI_ERROR_DEVICE_REMOVED);
+    }
+
+    #[test]
+    fn a_device_lost_code_with_the_device_still_there_is_an_ordinary_refusal() {
+        use windows::Win32::Foundation::E_FAIL;
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        };
+        for code in [DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_RESET] {
+            // The device answers S_OK: a refusal, tried again without the blob.
+            let asked = std::cell::Cell::new(false);
+            let refused = creation_failure(code.into(), || {
+                asked.set(true);
+                Ok(())
+            });
+            assert!(asked.get(), "{code:?}: the device asked");
+            assert_eq!(refused.code(), E_FAIL, "{code:?}");
+            assert!(!device_lost(refused.code()), "{code:?}");
+            // The device is gone: its reason.
+            let gone = creation_failure(code.into(), || Err(DXGI_ERROR_DEVICE_REMOVED.into()));
+            assert_eq!(gone.code(), DXGI_ERROR_DEVICE_REMOVED, "{code:?}");
+            // An answer that is neither S_OK nor a removal: the creation's code.
+            let unknown = creation_failure(code.into(), || Err(E_FAIL.into()));
+            assert_eq!(unknown.code(), code, "{code:?}");
+        }
+        // Through `make`: the blob refused with the device there, made without it.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(Some(dir.path().to_owned()));
+        Driver(RefCell::new(Vec::new())).make(&store, b"driver A");
+        written(dir.path(), NAME, b"driver A");
+        let store = Store::new(Some(dir.path().to_owned()));
+        let calls = RefCell::new(Vec::new());
+        let (made, came) = make(
+            &store,
+            NAME,
+            None,
+            |blob| {
+                calls.borrow_mut().push(blob.is_some());
+                match blob {
+                    Some(_) => Err(creation_failure(DXGI_ERROR_DEVICE_HUNG.into(), || Ok(()))),
+                    None => Ok(7),
+                }
+            },
+            |_| Ok(b"driver B".to_vec()),
+        )
+        .unwrap();
+        assert_eq!(made, 7);
+        assert!(matches!(came, Came::Made { why: "its blob was refused", .. }), "{came:?}");
+        assert_eq!(calls.into_inner(), [true, false]);
     }
 
     #[test]
