@@ -549,6 +549,52 @@ struct TableListsCache {
     made: Vec<(u8, u32)>,
 }
 
+/// What a table was at a bind of a stage's lists ([`State::stage_lists`]),
+/// for whether the lists are kept ([`TableBind::keepable`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct TableBind {
+    /// A table of another heap than the view heap (samplers): its entries'
+    /// slots are made from the title's records at every bind.
+    sampler: bool,
+    /// A persistent table: its list stands while nothing wrote into it,
+    /// which the key does not follow.
+    persistent: bool,
+    /// The stage may be shown unsigned twins of its entries (`half_dwords`):
+    /// found from the heap's records at every bind.
+    half_dwords: bool,
+    /// Twins found at this bind, entries named by their bytes' place read
+    /// as views, the entries the stage reaches and the list's length.
+    twins: usize,
+    viewed: usize,
+    reach: u32,
+    len: usize,
+    /// Work owed for an entry the stage reads ([`Built::owes_read`]): done
+    /// at the next bind.
+    owed: bool,
+}
+
+impl TableBind {
+    /// Whether the stage reads a list of its own made at this bind (twins,
+    /// views of entries named by their bytes' place, entries past the
+    /// table's list), not the table's list as it stands.
+    fn own_list(&self) -> bool {
+        self.twins != 0 || self.viewed != 0 || self.reach as usize > self.len
+    }
+
+    /// Whether a bind under the same key finds this table's list standing
+    /// with nothing to do and reads it where it lies.
+    fn keepable(&self) -> bool {
+        !self.sampler && !self.persistent && !self.half_dwords && !self.own_list() && !self.owed
+    }
+}
+
+/// Whether a stage's lists are kept: every table bound was
+/// [`TableBind::keepable`] (`tables`), and the stage read some table
+/// (`lone`: it reads none, and a list of the null slot is put at each bind).
+fn lists_keepable(tables: bool, lone: bool) -> bool {
+    tables && !lone
+}
+
 /// Stages' table lists a state keeps at most.
 const TABLE_LISTS_KEPT: usize = 8;
 
@@ -5622,12 +5668,18 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
         let key = self.lists_key_now(list, plan, compute);
+        // With `LEONIDA_BIND_CACHE_VERIFY`: the lists kept, worked out all
+        // the same below and compared.
+        let mut verify: Option<(D3D12_GPU_DESCRIPTOR_HANDLE, Vec<(u8, u32)>)> = None;
         if let Some(key) = &key {
             let kept = self.kept_lists(key);
             crate::bindcache::count(crate::bindcache::Kept::Tables, kept.is_some());
             if let Some((handle, kept_made)) = kept {
-                made.extend_from_slice(kept_made);
-                return Some(handle);
+                if !crate::perf_flags::bind_cache_verify() {
+                    made.extend_from_slice(kept_made);
+                    return Some(handle);
+                }
+                verify = Some((handle, kept_made.to_vec()));
             }
         }
         let made_from = made.len();
@@ -5642,6 +5694,22 @@ impl State {
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
+        if let Some((kept, kept_made)) = verify
+            && (handle != Some(kept) || made[made_from..] != kept_made[..])
+        {
+            crate::bindcache::mismatch(
+                crate::bindcache::Kept::Tables,
+                list.id(),
+                format_args!(
+                    "compute {compute}, plan {:#x}: kept view {:#x} and dwords {kept_made:?}, worked out view {:?} and \
+                     dwords {:?}",
+                    std::ptr::from_ref(plan) as usize,
+                    kept.ptr,
+                    handle.map(|h| format!("{:#x}", h.ptr)),
+                    &made[made_from..],
+                ),
+            );
+        }
         if let (Some(key), Some(handle)) = (key, handle)
             && std::mem::take(&mut self.lists_cacheable)
             && !self.tables_gone
@@ -5805,12 +5873,8 @@ impl State {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
         // Whether a bind under the same key ([`ListsKey`]) gives these lists
-        // again with nothing to do ([`State::table_lists`]): every table of
-        // the view heap and transient (a persistent one stands while
-        // nothing wrote into it, which the key does not follow), each read
-        // through its own list as it stands (no twin, no view made at this
-        // bind: those read the heap's records at every bind), and no work
-        // owed for an entry the stage reads (it would be done at the next).
+        // again with nothing to do ([`State::table_lists`]): every table's
+        // [`TableBind::keepable`], and not lone ([`lists_keepable`]).
         let mut cacheable = true;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
@@ -5823,7 +5887,7 @@ impl State {
             // is a sampler heap: the table is of the view heap exactly
             // when it lies in it.)
             let Some(first) = heap.index(table) else {
-                cacheable = false;
+                cacheable &= TableBind { sampler: true, ..TableBind::default() }.keepable();
                 for u in &table_plan.used {
                     if !self.past_host(u, compute) {
                         self.table_entry(list, u, compute);
@@ -5849,10 +5913,7 @@ impl State {
                     return None;
                 }
                 Described::Transient(_) => At::Slot(slot),
-                Described::Persistent(i) => {
-                    cacheable = false;
-                    At::Persistent(i)
-                }
+                Described::Persistent(i) => At::Persistent(i),
             };
             // The entries the stage reads beside those it names: those it
             // selects by a root constant, those it moves halves through (a
@@ -5881,9 +5942,7 @@ impl State {
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
-            if !table_plan.half_dwords.is_empty() || self.built_ref(compute, at).owes_read(&reads) {
-                cacheable = false;
-            }
+            let owed = self.built_ref(compute, at).owes_read(&reads);
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
@@ -5906,10 +5965,20 @@ impl State {
                 })
                 .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
                 .collect();
-            if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            let bound = TableBind {
+                sampler: false,
+                persistent: matches!(described, Described::Persistent(_)),
+                half_dwords: !table_plan.half_dwords.is_empty(),
+                twins: twins.len(),
+                viewed: viewed.len(),
+                reach,
+                len,
+                owed,
+            };
+            cacheable &= bound.keepable();
+            if !bound.own_list() {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
-                cacheable = false;
                 if reach > built.count {
                     once!(
                         slot,
@@ -5974,8 +6043,8 @@ impl State {
         }
         // A stage that reads no view table here still reads its view.
         let lone = starts.is_empty();
+        let cacheable = lists_keepable(cacheable, lone);
         if lone {
-            cacheable = false;
             words.push(host.title_null());
             starts.push(Placed { slot: 0, source: Source::Own(0), len: 1, chunk: 0, offset: 0 });
         }
@@ -9370,7 +9439,9 @@ mod table_lists_cache_tests {
     /// must keep this.
     #[test]
     fn every_change_the_lists_rest_on_moves_the_epoch() {
-        let source = include_str!("draw.rs");
+        // (A checkout with `core.autocrlf` has CRLF lines.)
+        let whole = include_str!("draw.rs").replace("\r\n", "\n");
+        let source = whole.as_str();
         let body = |head: &str| {
             let at = source.find(head).unwrap_or_else(|| panic!("{head}"));
             let end = source[at..].find("\n    }\n").map_or(source.len(), |e| at + e);
@@ -9394,10 +9465,96 @@ mod table_lists_cache_tests {
         assert_eq!(source.matches(concat!("&mut self.", "compute\n")).count(), 1);
         assert_eq!(source.matches(concat!("self.heaps = ", "[0; 2];")).count(), 1, "only set_heaps binds heaps");
         assert_eq!(source.matches(concat!("self.part ", "+= 1;")).count(), 1, "only replay moves the part");
+        // Every place a table's list is put elsewhere moves the epoch next
+        // to it (lists kept for other stages name it where it lay).
+        let placed = concat!("(built.chunk, ", "built.offset) =");
+        let places: Vec<usize> = source.match_indices(placed).map(|(at, _)| at).collect();
+        assert_eq!(places.len(), 3, "the copy into the bind's chunk, a build's put, a walk again's put");
+        for at in places {
+            let near = &source[at.saturating_sub(400)..(at + 300).min(source.len())];
+            assert!(near.contains(moved), "a list put elsewhere at byte {at} moves the epoch");
+        }
+        // A table slot forgotten and a list emptied happen only where the
+        // epoch moves: the state's clear and its tables given back (and
+        // inside a slot's own `forget`).
+        let clear = body("pub(crate) fn clear(&mut self)");
+        let done = body("pub(crate) fn tables_done(");
+        let forget = body("    fn forget(&mut self) {\n        self.table = 0;");
+        let inside = |at: usize, part: &str| {
+            let start = part.as_ptr() as usize - source.as_ptr() as usize;
+            (start..start + part.len()).contains(&at)
+        };
+        for needle in [concat!("SlotTable::", "forget"), concat!("built.", "reuse()"), concat!("b.", "reuse()")] {
+            for (at, _) in source.match_indices(needle) {
+                assert!(
+                    inside(at, clear) || inside(at, done) || inside(at, forget),
+                    "{needle} at byte {at} is outside clear, tables_done and a slot's forget"
+                );
+            }
+        }
         let mut state = Box::<State>::default();
         let before = state.tables_epoch;
         state.set_view(false, 0, 1, 1);
         assert_ne!(state.tables_epoch, before);
+    }
+}
+
+#[cfg(test)]
+mod table_lists_keepable_tests {
+    use super::*;
+
+    /// A table of the view heap, transient, read through its list as it
+    /// stands, nothing owed.
+    fn plain() -> TableBind {
+        TableBind { reach: 4, len: 4, ..TableBind::default() }
+    }
+
+    /// Each case [`TableBind::keepable`] leaves out, one at a time, and a
+    /// lone stage.
+    #[test]
+    fn every_case_left_out_is_not_kept() {
+        assert!(plain().keepable());
+        assert!(lists_keepable(plain().keepable(), false));
+        let cases = [
+            ("persistent", TableBind { persistent: true, ..plain() }),
+            ("sampler", TableBind { sampler: true, ..plain() }),
+            ("half_dwords twin", TableBind { half_dwords: true, ..plain() }),
+            ("twins found", TableBind { twins: 1, ..plain() }),
+            ("viewed", TableBind { viewed: 1, ..plain() }),
+            ("reach past the list", TableBind { reach: 5, ..plain() }),
+            ("owed", TableBind { owed: true, ..plain() }),
+        ];
+        for (what, t) in cases {
+            assert!(!t.keepable(), "{what} is not kept");
+            assert!(!lists_keepable(t.keepable(), false), "{what}: the stage's lists are not kept");
+        }
+        // Own lists: twins, viewed and reach past the list, and only those.
+        assert!(TableBind { twins: 2, ..plain() }.own_list());
+        assert!(TableBind { viewed: 1, ..plain() }.own_list());
+        assert!(TableBind { reach: 5, ..plain() }.own_list());
+        assert!(!TableBind { reach: 3, ..plain() }.own_list());
+        assert!(!TableBind { persistent: true, half_dwords: true, owed: true, ..plain() }.own_list());
+        // Lone: no table read through lists.
+        assert!(!lists_keepable(true, true));
+        // A sampler table beside a plain one leaves the stage out.
+        assert!(!lists_keepable(plain().keepable() & TableBind { sampler: true, ..TableBind::default() }.keepable(), false));
+    }
+
+    /// [`Built::owes_read`]: work owed for an entry the stage names, or
+    /// one it selects, and not for one it does not read.
+    #[test]
+    fn owed_work_counts_only_for_entries_read() {
+        let mut built = Built::default();
+        built.owing = vec![0, 1 << 3];
+        built.owed = 1;
+        let named: Vec<Option<ResourceType>> = vec![None; 70];
+        let read = |built: &Built, bits: &[u64], picks: &[u32]| built.owes_read(&Reads { named: &named, bits, picks });
+        assert!(read(&built, &[0, 1 << 3], &[]), "named entry 67 owed");
+        assert!(!read(&built, &[1 << 3, 1 << 4], &[]), "named entries not owed");
+        assert!(read(&built, &[0, 0], &[67]), "selected entry 67 owed");
+        assert!(!read(&built, &[0, 0], &[66, 68]), "selected entries not owed");
+        built.owed = 0;
+        assert!(!read(&built, &[0, 1 << 3], &[67]), "nothing owed at all");
     }
 }
 

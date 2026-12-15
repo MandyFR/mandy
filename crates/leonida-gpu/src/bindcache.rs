@@ -28,6 +28,31 @@ const EVERY_MS: u64 = 30_000;
 
 /// Per kept answer: given again, worked out.
 static TOTALS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Per kept answer: answers given again that differed from the one worked
+/// out at the same bind (`LEONIDA_BIND_CACHE_VERIFY`), since the last line.
+static MISMATCHES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// With `LEONIDA_BIND_CACHE_VERIFY`, an answer of `kept` given again that
+/// is not the one worked out at the same bind: said (the first 32, then
+/// each power of two) and counted; the caller uses the one worked out.
+pub(crate) fn mismatch(kept: Kept, list: u64, what: std::fmt::Arguments<'_>) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    MISMATCHES[kept as usize].fetch_add(1, Relaxed);
+    let n = SAID.fetch_add(1, Relaxed) + 1;
+    if n <= 32 || n.is_power_of_two() {
+        let cache = match kept {
+            Kept::Ready => "memory ready (LEONIDA_BIND_READY_CACHE)",
+            Kept::Tables => "table lists (LEONIDA_BIND_TABLES_CACHE)",
+        };
+        tracing::warn!(
+            list,
+            mismatches = n,
+            "bind caches (LEONIDA_BIND_CACHE_VERIFY): {cache} gave again an answer that is not the one worked out \
+             ({what}); the one worked out is used"
+        );
+    }
+}
+
 /// When the last line was said ([`crate::host::now_ms`]).
 static SAID_AT: AtomicU64 = AtomicU64::new(0);
 
@@ -66,13 +91,15 @@ fn report() {
         return;
     }
     let t: [u64; 4] = std::array::from_fn(|i| TOTALS[i].swap(0, Relaxed));
+    let wrong: [u64; 2] = std::array::from_fn(|i| MISMATCHES[i].swap(0, Relaxed));
     let share = |hits: u64, misses: u64| {
         let all = hits + misses;
         if all == 0 { 0.0 } else { hits as f64 * 100.0 / all as f64 }
     };
     tracing::info!(
         "bind caches over {:.0} s: memory ready (LEONIDA_BIND_READY_CACHE) {} kept, {} worked out ({:.1}% kept); table \
-         lists (LEONIDA_BIND_TABLES_CACHE) {} kept, {} worked out ({:.1}% kept)",
+         lists (LEONIDA_BIND_TABLES_CACHE) {} kept, {} worked out ({:.1}% kept); verify mismatches \
+         (LEONIDA_BIND_CACHE_VERIFY{}) {} memory ready, {} table lists",
         (now - last) as f64 / 1000.0,
         t[0],
         t[1],
@@ -80,6 +107,9 @@ fn report() {
         t[2],
         t[3],
         share(t[2], t[3]),
+        if crate::perf_flags::bind_cache_verify() { ", on" } else { ", off" },
+        wrong[0],
+        wrong[1],
     );
 }
 

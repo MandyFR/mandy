@@ -98,6 +98,15 @@ pub(crate) fn bind_tables_cache() -> bool {
     env_default_on(&ON, "LEONIDA_BIND_TABLES_CACHE", "bind: table lists kept while nothing moved")
 }
 
+/// Whether every answer the two bind caches give again is also worked out
+/// and compared (`LEONIDA_BIND_CACHE_VERIFY`; off unless `1`, `on`, `true`
+/// or `yes`): a difference is said and the answer worked out is used.
+#[inline]
+pub(crate) fn bind_cache_verify() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_BIND_CACHE_VERIFY", "bind: kept answers worked out again and compared")
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

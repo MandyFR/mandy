@@ -432,9 +432,8 @@ players who tested it and sent us their reports, and to the projects listed belo
   generation (XeFG with XeLL, `crates/leonida-gpu/src/xefg.rs`) is ported from its `crates/jaxe-gpu/src/xefg.rs`.
   Intel's XeSS SDK DLLs are not part of this repository: the launcher downloads them from Intel's release, under
   Intel's own licence.
-- DarlingLucia (Praisser/DarlingLucia, GPL-3.0): the two answers a draw state keeps between binds
-  (`LEONIDA_BIND_READY_CACHE`, `LEONIDA_BIND_TABLES_CACHE`; `crates/leonida-gpu/src/bindcache.rs`) are adapted
-  from its PR #11 (v2.4.10) and its commit `380a5ef7d`.
+- **[DarlingLucia](https://github.com/Praisser/DarlingLucia)** (Praisser/DarlingLucia, GPL-3.0), by Praisser: the bind
+  caches (`bindcache.rs`, `memory.rs`, `draw.rs` of `crates/leonida-gpu/src`), from its PR #11 and `380a5ef7d`.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
   name replaced by this one's throughout the code.
 - Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this

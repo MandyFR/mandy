@@ -947,23 +947,39 @@ pub(crate) fn ready_cached(
         generation: MEMORY_GEN.load(std::sync::atomic::Ordering::Acquire),
         writes,
     };
-    cached_with(cache, key, addresses, constants, || ready_settled(list, heap, addresses, constants, writes))
+    let verify = crate::perf_flags::bind_cache_verify();
+    cached_with(cache, key, addresses, constants, verify, || ready_settled(list, heap, addresses, constants, writes))
 }
 
 /// [`ready_cached`] around any `work` that answers as [`ready_settled`].
+/// `verify` (`LEONIDA_BIND_CACHE_VERIFY`): an answer kept is worked out
+/// all the same and compared; the one worked out is used.
 fn cached_with(
     cache: &mut ReadyCache,
     key: ReadyKey,
     addresses: &[u64],
     constants: &[u32],
+    verify: bool,
     work: impl FnOnce() -> Option<(Ready, bool)>,
 ) -> Option<Ready> {
-    if let Some(answer) = cache.find(&key, addresses, constants) {
-        crate::bindcache::count(crate::bindcache::Kept::Ready, true);
+    let kept = cache.find(&key, addresses, constants);
+    crate::bindcache::count(crate::bindcache::Kept::Ready, kept.is_some());
+    if let Some(answer) = kept
+        && !verify
+    {
         return Some(answer);
     }
-    crate::bindcache::count(crate::bindcache::Kept::Ready, false);
-    match work() {
+    let worked = work();
+    if let Some(kept) = kept
+        && worked.map(|(answer, _)| answer) != Some(kept)
+    {
+        crate::bindcache::mismatch(
+            crate::bindcache::Kept::Ready,
+            key.list,
+            format_args!("kept {kept:?}, worked out {:?}, settled {:?}", worked.map(|w| w.0), worked.map(|w| w.1)),
+        );
+    }
+    match worked {
         Some((answer, true)) => {
             cache.keep(key, addresses, constants, answer);
             Some(answer)
@@ -1140,7 +1156,7 @@ mod ready_cache_tests {
             };
             let fresh = world.clone().ready(list, heap, addresses, writes);
             let worked = Cell::new(false);
-            let got = cached_with(cache, key, addresses, constants, || {
+            let got = cached_with(cache, key, addresses, constants, false, || {
                 worked.set(true);
                 let a = world.ready(list, heap, addresses, writes);
                 Some((a.ready, a.settled))
@@ -1210,6 +1226,31 @@ mod ready_cache_tests {
         assert_eq!(kept, 13);
     }
 
+    /// `LEONIDA_BIND_CACHE_VERIFY`: a kept answer is worked out again; where
+    /// they differ, the one worked out is given and kept.
+    #[test]
+    fn verify_gives_the_answer_worked_out() {
+        let mut cache = ReadyCache::default();
+        let key = ReadyKey { list: 9, heap: 1, frame: 3, generation: 4, writes: false };
+        let a = Ready { directory: 1, faults: 2, base: 3 };
+        let b = Ready { base: 4, ..a };
+        assert_eq!(cached_with(&mut cache, key, &[1], &[2], true, || Some((a, true))), Some(a));
+        // The same: the kept one.
+        let asked = Cell::new(false);
+        let got = cached_with(&mut cache, key, &[1], &[2], true, || {
+            asked.set(true);
+            Some((a, true))
+        });
+        assert_eq!(got, Some(a));
+        assert!(asked.get(), "worked out under verify");
+        // Another: the one worked out, kept from then on.
+        assert_eq!(cached_with(&mut cache, key, &[1], &[2], true, || Some((b, true))), Some(b));
+        assert_eq!(cached_with(&mut cache, key, &[1], &[2], false, || None), Some(b));
+        // None worked out: none given, nothing kept.
+        assert_eq!(cached_with(&mut cache, key, &[1], &[2], true, || None), None);
+        assert_eq!(cached_with(&mut cache, key, &[1], &[2], false, || Some((a, false))), Some(a));
+    }
+
     /// The changes of the table that [`ready`]'s answer or work rests on all
     /// move [`MEMORY_GEN`]: the directory's entries, the hand-outs (`handed`),
     /// the numbers given back, a heap's run forgotten, a new frame. A change
@@ -1217,8 +1258,9 @@ mod ready_cache_tests {
     #[test]
     fn every_change_ready_rests_on_moves_the_generation() {
         let _one = GENERATION.lock().unwrap_or_else(|e| e.into_inner());
-        let source = include_str!("memory.rs");
-        let source = &source[..source.find("#[cfg(test)]\nmod tests").expect("the tests")];
+        // (A checkout with `core.autocrlf` has CRLF lines.)
+        let whole = include_str!("memory.rs").replace("\r\n", "\n");
+        let source = &whole[..whole.find("#[cfg(test)]\nmod tests").expect("the tests")];
         let body = |head: &str| {
             let at = source.find(head).unwrap_or_else(|| panic!("{head}"));
             let end = source[at..].find("\n    }\n").map(|e| at + e).unwrap_or(source.len());
@@ -1229,6 +1271,11 @@ mod ready_cache_tests {
             assert!(body(head).contains("memory_moved();"), "{head} moves the generation");
         }
         assert!(source.contains("m.refused.clear();\n        memory_moved();"), "a new frame moves it");
+        assert_eq!(source.matches("m.frame = ").count(), 1, "the frame the faults were read in moves in one place");
+        assert_eq!(source.matches("self.frame = ").count(), 0);
+        let at = source.find("m.frame = frame;").expect("the new frame");
+        let end = at + source[at..].find("m.take_faults();").expect("its faults");
+        assert!(source[at..end].contains("memory_moved();"), "a new frame moves the generation before its faults");
         assert_eq!(source.matches("handed += 1").count(), 1, "`handed` moves only in bump_handed");
         assert_eq!(source.matches("bump_handed(&mut self.handed)").count(), 2, "hand-outs and orphans");
         assert_eq!(source.matches("self.copy_numbers[page] =").count(), 2, "the directory changes only in fill and empty");
