@@ -334,6 +334,9 @@ players who tested it and sent us their reports, and to the projects listed belo
   gamingwithhomie and the people its own credits name, itself based on CNF's original source (commit
   `1c2a608`) and on [VIctory](https://github.com/Marvisak/VIctory): the whole layer of this branch comes from
   its `v1.3.0` release (`f2d29fe`), renamed. Used with its maintainer's written agreement.
+  Its commits `3bb6c427` and `58f4edc2` are the source of the idea of making the mip handles' textures ahead of
+  the drain, on workers (`LEONIDA_MIPS_AHEAD`, off by default, `crates/leonida-gpu/src/mipsahead.rs`); written here,
+  with the bounds, the card's budget check and the counts.
 - **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), by skuza: the desktop launcher in
   `launcher/` comes from its `v0.4.13` launcher, renamed and put in Mandy's look. Its fonts (Archivo) are under
   the SIL Open Font License, kept beside them (`launcher/src/assets/fonts/OFL.txt`). The launcher's monospace font,

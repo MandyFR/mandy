@@ -665,6 +665,10 @@ struct Mips {
 static MIPS: RwLock<Option<Mips>> = RwLock::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
+    // Before the lock: the workers that make textures ahead
+    // (`crate::mipsahead`) are started by the run's first call here, not
+    // under the locks at their first texture.
+    crate::mipsahead::start();
     let mut g = MIPS.write().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(Mips::default);
     let r = f(m);
@@ -757,7 +761,31 @@ unsafe impl Send for Op {}
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    put(&mut OPS.lock().unwrap_or_else(|e| e.into_inner()), ops);
+}
+
+/// Puts `ops` on the queue `queued` (under its lock) and, with
+/// `LEONIDA_MIPS_AHEAD`, hands the textures they copy into or show to the
+/// workers that make them ahead of the drain (`crate::mipsahead::hand`).
+/// Adapted from a GPL-3.0 port (see README.md, Credits).
+fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
+    let from = queued.len();
+    queued.extend(ops);
+    if !crate::mipsahead::on() {
+        return;
+    }
+    let mut last: Option<&Arc<Hosted>> = None;
+    for op in &queued[from..] {
+        let hosted = match op {
+            Op::Upload { into, .. } | Op::Copy { into, .. } => into,
+            Op::Shows { hosted, .. } => hosted,
+        };
+        // (A change's uploads, copies and showing name one texture.)
+        if last.is_none_or(|l| !Arc::ptr_eq(l, hosted)) {
+            crate::mipsahead::hand(hosted);
+        }
+        last = Some(hosted);
+    }
 }
 
 /// What waits for the submission about to start, in order.
@@ -1918,7 +1946,7 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
-    queued.extend(ops);
+    put(&mut queued, ops);
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -4064,7 +4092,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             *h = handle;
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
-            queued.extend(ops);
+            put(&mut queued, ops);
         }
         handle
     });

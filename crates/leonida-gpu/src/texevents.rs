@@ -433,6 +433,10 @@ pub(crate) struct Hosted {
     /// The texture and its bytes on the card, once made; `None` inside:
     /// the host had no memory for it.
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// A mip handle's texture made by a worker ahead of the drain that
+    /// first needs it (`crate::mipsahead`, `LEONIDA_MIPS_AHEAD`), which
+    /// [`Hosted::texture`] takes from here; empty for any other.
+    ahead: crate::mipsahead::Ahead<(ID3D12Resource, u64)>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -528,6 +532,7 @@ impl Hosted {
             desc,
             title: shape.desc,
             made: OnceLock::new(),
+            ahead: crate::mipsahead::Ahead::new(),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -587,41 +592,27 @@ impl Hosted {
     /// The texture, made now if none needed it before (`by`: who asks; one
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
+    ///
+    /// A texture made ahead ([`Hosted::make_ahead`]) is taken as it is; one
+    /// being made ahead is waited for (the rest of that one making, not a
+    /// second one); one not made ahead is made here as before, and none is
+    /// made ahead after this.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
         self.made
             .get_or_init(|| {
-                let _zone = leonida_tracy::zone!("texture events: a host texture for the placement");
-                let host = crate::host::host()?;
-                let Some((texture, placed)) = crate::resource::placed_host_texture(&self.title) else {
-                    NOT_MADE.fetch_add(1, Relaxed);
-                    return None;
+                let made = match self.ahead.take() {
+                    Some(made) => made,
+                    None => {
+                        let _zone = leonida_tracy::zone!("texture events: a host texture for the placement");
+                        let host = crate::host::host()?;
+                        let Some(made) = self.make_texture(host) else {
+                            NOT_MADE.fetch_add(1, Relaxed);
+                            return None;
+                        };
+                        made
+                    }
                 };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    // With `LEONIDA_TEXHEAP_INFO_CACHE`: the bytes of its piece,
-                    // the device's answer for the description it was placed
-                    // with (`made`), not asked again.
-                    let bytes = if crate::perf_flags::texheap_info_cache() && placed != 0 {
-                        placed
-                    } else {
-                        host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes
-                    };
-                    (made, bytes)
-                };
-                // What the footprints go by ([`footprints`]).
-                let d = &self.desc;
-                let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                    != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                    || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-                if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                    tracing::error!(
-                        ?made,
-                        described = ?d,
-                        "texture events: a host texture was made with another description than the one its levels' \
-                         footprints were worked out from (said once; counted)"
-                    );
-                }
+                let (texture, bytes) = made;
                 // Only for the compaction: with it off nothing is asked of
                 // the texture.
                 if crate::mips::compaction_on() {
@@ -634,6 +625,70 @@ impl Hosted {
             })
             .as_ref()
             .map(|(texture, _)| texture)
+    }
+
+    /// Places its host texture and gives its bytes on the card, counting
+    /// nothing but a texture made with another description than its own.
+    /// `None`: the host had no memory for it.
+    fn make_texture(&self, host: &crate::host::Host) -> Option<(ID3D12Resource, u64)> {
+        let (texture, placed) = crate::resource::placed_host_texture(&self.title)?;
+        // SAFETY: plain queries on a live resource and device.
+        let (made, bytes) = unsafe {
+            let made = texture.GetDesc();
+            // With `LEONIDA_TEXHEAP_INFO_CACHE`: the bytes of its piece,
+            // the device's answer for the description it was placed
+            // with (`made`), not asked again.
+            let bytes = if crate::perf_flags::texheap_info_cache() && placed != 0 {
+                placed
+            } else {
+                host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes
+            };
+            (made, bytes)
+        };
+        // What the footprints go by ([`footprints`]).
+        let d = &self.desc;
+        let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+            != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+            || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+        if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+            tracing::error!(
+                ?made,
+                described = ?d,
+                "texture events: a host texture was made with another description than the one its levels' \
+                 footprints were worked out from (said once; counted)"
+            );
+        }
+        Some((texture, bytes))
+    }
+
+    /// Marks it as handed to the workers that make mip handles' textures
+    /// ahead (`crate::mipsahead`): whether it was not handed before.
+    pub(crate) fn ask_ahead(&self) -> bool {
+        self.ahead.ask()
+    }
+
+    /// Whether a maker settled it: its texture was made, or the host had no
+    /// memory for it.
+    pub(crate) fn settled(&self) -> bool {
+        self.made.get().is_some()
+    }
+
+    /// Makes its texture ahead of the first that needs it, on a worker of
+    /// `crate::mipsahead` that holds no lock of the mip handles'. Kept aside
+    /// until [`Hosted::texture`] takes it: nothing counts it alive, nor
+    /// knows its heap, before then. Within the workers' bounds, reserved by
+    /// the device's size for its description, and only while the streamed
+    /// textures' heaps may grow: else, and when the host had no memory for
+    /// it, it is left to the need, which makes it as before.
+    pub(crate) fn make_ahead(&self) -> crate::mipsahead::Tried {
+        let Some(host) = crate::host::host() else { return crate::mipsahead::Tried::Late };
+        // SAFETY: a plain query of a live device.
+        let estimate = unsafe { host.device.GetResourceAllocationInfo(0, &[self.desc]).SizeInBytes };
+        let room = crate::cardmem::may_grow(crate::texheap::block());
+        self.ahead.make(estimate, room, || {
+            let _zone = leonida_tracy::zone!("texture events: a mip handle's texture made ahead");
+            self.make_texture(host)
+        })
     }
 
     /// Counts a texture of `bytes` of it made: alive, and by kind.
@@ -667,6 +722,7 @@ impl Hosted {
             desc: self.desc,
             title: self.title,
             made,
+            ahead: crate::mipsahead::Ahead::new(),
             kind: self.kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
