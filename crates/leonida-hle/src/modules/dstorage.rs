@@ -1836,13 +1836,27 @@ fn into_destination(
     // SAFETY: the title's destination holds `destination_size` bytes, at
     // least `len`, and nothing else writes it until completion.
     let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-    let done = fill(out);
     // The GPU side is told the bytes changed once they are in: `fill` reads
     // the file and decodes, and told before it a submission or a texture
     // drain that began meanwhile took the destination half written, with
     // nothing to tell it again. (After a failure too: part may be written.)
-    leonida_gpu::kernel_wrote(request.destination as usize, len);
-    done.map(drop)
+    // The guard tells it on every way out, a panic in `fill` included.
+    let _wrote = WroteOnDrop { at: request.destination as usize, len, notify: leonida_gpu::kernel_wrote };
+    fill(out).map(drop)
+}
+
+/// Calls `notify(at, len)` when dropped: [`leonida_gpu::kernel_wrote`] after
+/// `fill`, on a normal return, an error or an unwind alike.
+struct WroteOnDrop<F: Fn(usize, usize)> {
+    at: usize,
+    len: usize,
+    notify: F,
+}
+
+impl<F: Fn(usize, usize)> Drop for WroteOnDrop<F> {
+    fn drop(&mut self) {
+        (self.notify)(self.at, self.len);
+    }
 }
 
 /// Slots by the 2020 order, which the argument shapes at
@@ -2404,6 +2418,25 @@ mod queue_tests {
                 "options {options:#x}"
             );
         }
+    }
+
+    /// The write notice goes out on a normal return, an error and a panic.
+    #[test]
+    fn the_write_notice_is_sent_even_when_the_fill_panics() {
+        let calls = std::cell::Cell::new(0);
+        let seen = std::cell::Cell::new((0, 0));
+        let notify = |at, len| {
+            calls.set(calls.get() + 1);
+            seen.set((at, len));
+        };
+        drop(WroteOnDrop { at: 0x1000, len: 64, notify });
+        assert_eq!((calls.get(), seen.get()), (1, (0x1000, 64)));
+        let run = std::panic::AssertUnwindSafe(|| {
+            let _guard = WroteOnDrop { at: 0x2000, len: 8, notify };
+            panic!("injected fill panic");
+        });
+        assert!(std::panic::catch_unwind(run).is_err());
+        assert_eq!((calls.get(), seen.get()), (2, (0x2000, 8)));
     }
 
     fn push_read(lanes: &mut Lanes, id: u64, source_size: u32) {
