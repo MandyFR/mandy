@@ -110,6 +110,8 @@ What Mandy takes from each project, file by file. The short list is in the READM
 - **[a76374915-coder/smoothlarp](https://github.com/a76374915-coder/smoothlarp)** (GPL-3.0), a fork of
   larpcity/larp: its `1cfbb4d` is the source of the fallback when a pipeline cache file cannot be renamed into place
   (`crates/leonida-gpu/src/pipeline/blobs.rs`, `crates/leonida-gpu/src/pipeline/library.rs`).
+- **[Kosko4578/yotikz](https://github.com/Kosko4578/yotikz)** (GPL-3.0): its `10f0735e7` is the source of the heap buffer
+  views pass shared out to scoped threads (`crates/leonida-gpu/src/viewpass.rs`, `LEONIDA_VIEW_PASS_THREADS`).
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
   name replaced by this one's throughout the code.
 - Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this

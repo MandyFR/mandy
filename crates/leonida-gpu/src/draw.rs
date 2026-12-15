@@ -4255,15 +4255,39 @@ impl State {
         // `LEONIDA_OPT_HEAP_SPANS=0`: every slot taken and put back, and the
         // spans worked out anew, as before the cache.
         let cached_spans = crate::perf_flags::opt_heap_spans();
-        for (n, &index) in slots.iter().enumerate() {
+        // The looks' part that writes nothing on up to four threads
+        // (`crate::viewpass`, after Yotikz): one by one, 5,000 to 8,000
+        // slots took 16 to 33 ms of a frame there, and to look at all
+        // 83,000 takes 0.1 s. A look that would write (make the slot's
+        // view, a host copy or a window) is made below on this thread, in
+        // its place in the order, as are the device's check and what the
+        // copies' asks do on the asking thread: the pass leaves the state
+        // the one-thread pass leaves. (The handles are taken here: the
+        // title's heap object stays on this thread.)
+        let records: Vec<(u32, Option<u64>)> = slots.iter().map(|&index| (index, heap.handle(index))).collect();
+        let probe = |&(index, handle): &(u32, Option<u64>)| {
+            let Some(handle) = handle else {
+                return Some(None);
+            };
+            let view = host.made_view(index, handle)?;
+            let copy = crate::descriptor::host::buffer_copy_unwritten(&view)?;
+            Some(Some((view, copy, crate::descriptor::entry_at(handle))))
+        };
+        let (threads, share) = (crate::viewpass::threads(), crate::viewpass::share());
+        crate::viewpass::look_in_order(&records, threads, share, probe, |n, &(index, handle), looked| {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
             #[cfg(feature = "diagnostics")]
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
-            let handle = heap.handle(index);
-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
+            // Looked at by a thread of the pass with nothing written: its
+            // view, the asks of its copy and the entry its record names.
+            let (view, looked) = match looked {
+                Some(Some((view, copy, entry))) => (Some(view), Some((copy, entry))),
+                Some(None) => (None, None),
+                None => (handle.and_then(|handle| host.mirror(index, handle, true)), None),
+            };
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
@@ -4281,18 +4305,32 @@ impl State {
                         tracing::error!(why, slot = index, "host device: removed while buffer views of the heap were made; one of: {last:#?}");
                         crate::host::log_removal_context();
                     }
-                    // The copy the slot shows (`buffer_copy`), not the one
-                    // the view's range alone would find.
-                    crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
-                        let copy = found.map(|((shadow, address, len), _)| {
-                            #[cfg(feature = "diagnostics")]
-                            if host.shows(index, &shadow.buffer) == Some(false) {
-                                HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
-                            }
-                            (shadow.shared(), address, address + len)
-                        });
-                        Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
-                    })
+                    match looked {
+                        // Looked at by a thread of the pass: what its asks
+                        // do on this thread, here.
+                        Some((copy, entry)) => copy.map(|copy| {
+                            let watch = copy.watch;
+                            let copy = copy.done().inspect(|(_shadow, _, _)| {
+                                #[cfg(feature = "diagnostics")]
+                                if host.shows(index, &_shadow.buffer) == Some(false) {
+                                    HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+                                }
+                            });
+                            Picked { copy, watch, entry }
+                        }),
+                        // The copy the slot shows (`buffer_copy`), not the
+                        // one the view's range alone would find.
+                        None => crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
+                            let copy = found.map(|((shadow, address, len), _)| {
+                                #[cfg(feature = "diagnostics")]
+                                if host.shows(index, &shadow.buffer) == Some(false) {
+                                    HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+                                }
+                                (shadow.shared(), address, address + len)
+                            });
+                            Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
+                        }),
+                    }
                 }
                 _ => None,
             };
@@ -4338,7 +4376,7 @@ impl State {
                 }
             }
             picks.update_with(index, now, cached_spans);
-        }
+        });
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans = picks.published_spans_with(cached_spans);
