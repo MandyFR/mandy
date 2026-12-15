@@ -117,7 +117,8 @@ fn field_size(window: [u32; 2]) -> Option<[u32; 2]> {
 }
 
 /// The field's texture, with its own descriptor and pass. Each list that
-/// writes it keeps a clone until it has run.
+/// writes it keeps a clone of the whole until it has run
+/// (`super::Presented::keep`), so dropping the one in use is always safe.
 #[derive(Clone)]
 pub(crate) struct Field {
     pub(crate) texture: ID3D12Resource,

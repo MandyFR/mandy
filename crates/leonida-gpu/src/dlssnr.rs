@@ -44,7 +44,8 @@
 
 use std::ffi::{CStr, CString, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -211,7 +212,7 @@ enum Route {
 /// The card, for the route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Card {
-    /// GeForce RTX 50 (Blackwell).
+    /// GeForce RTX 50, or a workstation card of its generation (Blackwell).
     Rtx50,
     /// A GeForce or workstation RTX card of the 20, 30 or 40 series.
     Earlier,
@@ -310,7 +311,8 @@ fn route_of(
 
 /// A GeForce RTX 2050 to 4090 (Ti, D, SUPER, laptop), or a workstation RTX
 /// of the Ampere (`RTX A4000`) or Ada (`RTX 4000 Ada Generation`) series, by
-/// the adapter's name.
+/// the adapter's name. The launcher offers neural rendering by the same rule
+/// (`isRtx20to40` in `launcher/src/lib/settings/rules.ts`): change both together.
 fn earlier_rtx(name: &str) -> bool {
     let upper = name.trim_end_matches('\0').to_ascii_uppercase();
     let words: Vec<&str> = upper.split_ascii_whitespace().collect();
@@ -396,6 +398,7 @@ pub fn status() -> String {
         Now::Off => text("status.neural_off").to_owned(),
         Now::Running => text("status.neural_active").to_owned(),
         Now::Waiting if crate::dlss::upscaler() != crate::dlss::DLSS => text("status.neural_needs_dlss").to_owned(),
+        Now::Waiting if NO_ROOM.load(Relaxed) => text("status.neural_no_room").to_owned(),
         Now::Waiting => text("status.neural_next_frame").to_owned(),
         Now::Failed => format("status.not_there", &[&GIVEN_UP.get().map_or("", String::as_str)]),
     }
@@ -447,6 +450,34 @@ void decode(uint3 id : SV_DispatchThreadID) {
     upscaled[id.xy] = float4(max(rgb, 0.0), c.a);
 }
 "#;
+
+/// When a feature may be made, while there is none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Pace {
+    #[default]
+    Now,
+    /// The one before was let go: once the lists that hold it have run, so its
+    /// card memory is back before the budget is looked at, or at this time.
+    Leaving(Instant),
+    /// The card had no room: looked at again at this time.
+    Short(Instant),
+}
+
+/// The longest a new feature waits for the one before it to go.
+const LEAVING: Duration = Duration::from_secs(1);
+/// Between two looks at a card that had no room.
+const SHORT: Duration = Duration::from_secs(5);
+
+impl Pace {
+    /// `gone`: nothing holds the feature before any more.
+    fn due(self, now: Instant, gone: bool) -> bool {
+        match self {
+            Pace::Now => true,
+            Pace::Leaving(until) => gone || now >= until,
+            Pace::Short(until) => now >= until,
+        }
+    }
+}
 
 /// Root constants of the passes: the size, then HDR.
 const CONSTANTS: u32 = 3;
@@ -670,7 +701,35 @@ impl Drop for Feature {
 
 /// Why, once given up.
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
-static FEATURE: Mutex<Option<Arc<Feature>>> = Mutex::new(None);
+static FEATURE: Mutex<Slot> = Mutex::new(Slot { feature: None, before: Weak::new(), pace: Pace::Now });
+
+/// The feature, or when the next one may be made.
+struct Slot {
+    feature: Option<Arc<Feature>>,
+    /// The feature let go last; lists still to run may hold it.
+    before: Weak<Feature>,
+    pace: Pace,
+}
+
+impl Slot {
+    /// Takes the feature out, for the caller to drop outside the lock.
+    fn let_go(&mut self) -> Option<Arc<Feature>> {
+        let old = self.feature.take();
+        self.pace = match &old {
+            Some(old) => {
+                self.before = Arc::downgrade(old);
+                Pace::Leaving(Instant::now() + LEAVING)
+            }
+            // (The one before may still be going.)
+            None if matches!(self.pace, Pace::Leaving(_)) => self.pace,
+            None => Pace::Now,
+        };
+        old
+    }
+}
+/// The card had no room for a feature at the last look ([`Pace::Short`]), for
+/// the settings menu.
+static NO_ROOM: AtomicBool = AtomicBool::new(false);
 /// [`FEATURE`] may hold one (read at each frame without its lock).
 static HELD: AtomicBool = AtomicBool::new(false);
 
@@ -774,14 +833,22 @@ pub(crate) struct Inputs {
     pub dispatch: u64,
 }
 
-/// Makes the feature for an output of `output`, on `list`.
 /// Makes the feature for an output of `output`, on a list of its own, run
-/// and waited for: it is evaluated from the next frame on.
+/// and waited for: it is evaluated from the next frame on. None: given up, or
+/// no room on the card yet ([`NO_ROOM`], the direct route only).
 fn make(ngx: &Ngx, host: &crate::host::Host, output: [u32; 2]) -> Option<Feature> {
     let device = &host.device;
     let via = via(ngx, device)?;
-    if matches!(via, Via::Direct(_)) && !fits_budget(host.video_memory(), output) {
-        give_up(format_args!("too little card memory left for its pictures"));
+    let no_room = matches!(via, Via::Direct(_)) && !fits_budget(host.video_memory(), output);
+    if NO_ROOM.swap(no_room, Relaxed) != no_room && no_room {
+        tracing::warn!(
+            output = format_args!("{}x{}", output[0], output[1]),
+            "DLSS NR: too little card memory left for its pictures; the picture stays as DLSS made it, looked at \
+             again every {} s",
+            SHORT.as_secs()
+        );
+    }
+    if no_room {
         return None;
     }
     let pictures = picture(device, output).and_then(|shown| Ok((shown, picture(device, output)?)));
@@ -883,12 +950,41 @@ fn let_go() {
         return;
     }
     LIVE.store(0, Relaxed);
-    let old = if feature { FEATURE.lock().unwrap_or_else(|e| e.into_inner()).take() } else { None };
+    NO_ROOM.store(false, Relaxed);
+    let old = FEATURE.lock().unwrap_or_else(|e| e.into_inner()).let_go();
     let session = if session { SESSION.lock().unwrap_or_else(|e| e.into_inner()).take() } else { None };
     // Outside the locks: the last share releases the feature, then shuts the
     // compatibility DLL down.
     drop(old);
     drop(session);
+}
+
+/// The feature for an output of `size`; none on a frame that stays as DLSS
+/// made it. One of another size or look is let go first, the next made at a
+/// later frame, once its card memory is back ([`Pace`]).
+fn current(ngx: &Ngx, host: &crate::host::Host, size: [u32; 2]) -> Option<Arc<Feature>> {
+    let mut slot = FEATURE.lock().unwrap_or_else(|e| e.into_inner());
+    let remake = REMAKE.swap(false, Relaxed);
+    if let Some(f) = &slot.feature {
+        if f.output == size && !remake {
+            return Some(f.clone());
+        }
+        LIVE.store(0, Relaxed);
+        HELD.store(false, Relaxed);
+        let old = slot.let_go();
+        // Outside the lock: the last share releases the feature.
+        drop(slot);
+        drop(old);
+        return None;
+    }
+    if !slot.pace.due(Instant::now(), slot.before.strong_count() == 0) {
+        return None;
+    }
+    // Made on a list of its own: this frame stays as DLSS made it too.
+    slot.feature = make(ngx, host, size).map(Arc::new);
+    HELD.store(slot.feature.is_some(), Relaxed);
+    slot.pace = if NO_ROOM.load(Relaxed) { Pace::Short(Instant::now() + SHORT) } else { Pace::Now };
+    None
 }
 
 /// DLSS's evaluation was recorded into `list`: neural rendering behind it,
@@ -913,22 +1009,7 @@ pub(crate) fn record(ngx: &Ngx, list: &HostList, state: &mut crate::draw::State,
     crate::cardzones::own(list, "layer: DLSS neural rendering");
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "DLSS neural rendering (ours), over DLSS's output".to_owned());
-    let (feature, old) = {
-        let mut slot = FEATURE.lock().unwrap_or_else(|e| e.into_inner());
-        match slot.as_ref() {
-            Some(f) if f.output == size && !REMAKE.load(Relaxed) => (Some(f.clone()), None),
-            _ => {
-                // Made on a list of its own: this frame stays as DLSS made it.
-                let made = make(ngx, host, size).map(Arc::new);
-                REMAKE.store(false, Relaxed);
-                HELD.store(made.is_some(), Relaxed);
-                (None, std::mem::replace(&mut *slot, made))
-            }
-        }
-    };
-    // Goes outside the locks: the last share releases the feature.
-    drop(old);
-    let Some(feature) = feature else { return };
+    let Some(feature) = current(ngx, host, size) else { return };
     let l = &list.list;
     let pictures = [(output, typed(desc.Format)), (&feature.shown, PICTURE), (&feature.reworked, PICTURE)];
     writes_done(l);
@@ -1018,7 +1099,9 @@ mod tests {
         assert!(!super::any_card_of(Some("yes please")));
     }
 
-    use super::{INTENSITY, Lacks, Look, Now, PASSES, SKIN, TONE, now_of, route_of};
+    use std::time::Instant;
+
+    use super::{INTENSITY, LEAVING, Lacks, Look, Now, PASSES, Pace, SHORT, SKIN, TONE, now_of, route_of};
 
     #[test]
     fn strengths_are_given_where_nothing_is_set_and_kept_in_range() {
@@ -1092,6 +1175,22 @@ mod tests {
     }
 
     #[test]
+    fn a_feature_waits_for_the_one_before_and_a_full_card_is_not_asked_each_frame() {
+        let t = Instant::now();
+        assert!(Pace::default().due(t, false));
+        // The one before still held by a list: until it is gone, or a second.
+        let leaving = Pace::Leaving(t + LEAVING);
+        assert!(!leaving.due(t, false));
+        assert!(leaving.due(t, true));
+        assert!(leaving.due(t + LEAVING, false));
+        // No room: the time alone counts, and it comes round again.
+        let short = Pace::Short(t + SHORT);
+        assert!(!short.due(t, true));
+        assert!(!short.due(t + SHORT / 2, true));
+        assert!(short.due(t + SHORT, true));
+    }
+
+    #[test]
     fn rtx_20_30_and_40_cards_are_told_by_name() {
         for name in [
             "NVIDIA GeForce RTX 2050 Laptop GPU",
@@ -1106,6 +1205,7 @@ mod tests {
             "RTX A5500 Laptop GPU",
             "RTX 2000 Ada Generation",
             "NVIDIA RTX 4000 SFF Ada Generation",
+            "NVIDIA RTX 5000 Ada Generation",
             "RTX 3500 Ada Laptop GPU",
         ] {
             assert!(super::earlier_rtx(name), "{name}");

@@ -56,6 +56,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
+use crate::cardmem::SpareTrim;
+
 /// A heap's size, and the largest buffer cut from one (larger ones are
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
@@ -568,21 +570,25 @@ fn release(kind: usize, released: Option<Heap>) {
     }
 }
 
-// The spares under pressure (`LEONIDA_HEAP_SPARE_TRIM`, on by default on cards
-// of 2 to 8.5 GiB only, `crate::cardmem::heap_defaults`).
+// The spares under pressure (`LEONIDA_HEAP_SPARE_TRIM`,
+// `crate::cardmem::heap_defaults`): unset, the card's only, on cards of 2 to
+// 8.5 GiB; `1`, the PC memory's too, on any card; `0`, none.
 //
 // Each kind keeps one empty heap of 128 MB for the next buffers ([`put_back`]),
 // for the whole run. Under pressure that heap is memory nothing uses: the
 // card's spare while the card's use is past its target (128 MB of the card),
 // the upload, read-back and shared spares while Windows is short of RAM (up
-// to 384 MB of the PC's memory). With the switch on, once a second
-// ([`second`]) a spare that has stayed empty long enough goes back:
+// to 384 MB of the PC's memory). Once a second ([`second`]) a spare that has
+// stayed empty long enough goes back:
 //
 // - the card's, after [`CARD_OVER_IDLE_MS`] while the use is past the
 //   budget, after [`CARD_NEAR_IDLE_MS`] while it is past the target;
 // - the others, after [`RAM_IDLE_MS`] while the RAM is short: less than
 //   [`RAM_SHORT`] left to commit or physically free, until both are back
 //   above [`RAM_BACK`] (two lines, so a figure at one does not flicker).
+//   Only with the variable set to `1`: no run has exercised it, and on a PC
+//   of 16 GB, short of RAM for a whole game, it could release and make a heap
+//   of 128 MB again and again.
 //
 // A pool that may not make a heap now (a creation refused a moment ago,
 // [`Growth`]) keeps its spare: its next buffer could not have another. What
@@ -597,21 +603,32 @@ const RAM_IDLE_MS: u64 = 1_000;
 const RAM_SHORT: u64 = 2 << 30;
 const RAM_BACK: u64 = 3 << 30;
 
-/// `LEONIDA_HEAP_SPARE_TRIM`: the spares go back under pressure (comment
-/// above); unset, on for a card of 2 to 8.5 GiB and off for any other
-/// (`crate::cardmem::heap_defaults`, read once and said in the log).
-fn spare_trim() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = crate::cardmem::heap_defaults().spare_trim;
-        if on {
-            tracing::info!(
+/// `LEONIDA_HEAP_SPARE_TRIM`: which spares go back under pressure (comment
+/// above), read once (`crate::cardmem::heap_defaults`) and said in the log.
+fn spare_trim() -> SpareTrim {
+    static TRIM: std::sync::OnceLock<SpareTrim> = std::sync::OnceLock::new();
+    *TRIM.get_or_init(|| {
+        let trim = crate::cardmem::heap_defaults().spare_trim;
+        match trim {
+            SpareTrim::Off => {}
+            SpareTrim::Card => tracing::info!(
+                "placed buffers: the card's empty spare heap goes back while the card is past its target; the PC \
+                 memory's stay (LEONIDA_HEAP_SPARE_TRIM=1 gives them back too while the RAM is short)"
+            ),
+            SpareTrim::All => tracing::info!(
                 "placed buffers: an empty spare heap goes back while the card is past its target (its own) or the \
                  RAM is short (the others) (LEONIDA_HEAP_SPARE_TRIM)"
-            );
+            ),
         }
-        on
+        trim
     })
+}
+
+/// How long an empty heap of `kind` must have stayed so to go back: `card`
+/// as [`card_idle_ms`] says; `short`: the RAM is ([`ram_short`]), asked only
+/// with [`SpareTrim::All`]. None: it stays.
+fn spare_idle_ms(kind: usize, card: Option<u64>, short: bool) -> Option<u64> {
+    if kind == Kind::Card as usize { card } else { short.then_some(RAM_IDLE_MS) }
 }
 
 /// Whether the RAM is short, with the last answer `before` and the bytes
@@ -670,15 +687,26 @@ static SPARES_SAID: Mutex<([u64; 3], Option<std::time::Instant>)> = Mutex::new((
 /// The shortest time between two INFO lines of the spares.
 const SPARES_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Once a second (`crate::hostmem::second`): with `LEONIDA_HEAP_SPARE_TRIM`
-/// on, the spares that pressure makes useless go back (comment above).
+/// Whether the RAM is short this second ([`RAM_SHORT_NOW`] kept), asked of
+/// `left` only where the PC memory's spares may go back.
+fn ram_short_for(trim: SpareTrim, left: impl FnOnce() -> Option<(u64, u64)>) -> bool {
+    if trim != SpareTrim::All {
+        return false;
+    }
+    let short = ram_short(RAM_SHORT_NOW.load(Ordering::Relaxed), left());
+    RAM_SHORT_NOW.store(short, Ordering::Relaxed);
+    short
+}
+
+/// Once a second (`crate::hostmem::second`): the spares that pressure makes
+/// useless go back, as `LEONIDA_HEAP_SPARE_TRIM` says (comment above).
 pub(crate) fn second() {
-    if !spare_trim() {
+    let trim = spare_trim();
+    if trim == SpareTrim::Off {
         return;
     }
     let card = card_idle_ms(crate::cardmem::figures());
-    let short = ram_short(RAM_SHORT_NOW.load(Ordering::Relaxed), ram_left());
-    RAM_SHORT_NOW.store(short, Ordering::Relaxed);
+    let short = ram_short_for(trim, ram_left);
     if short {
         SPARES[2].fetch_add(1, Ordering::Relaxed);
     }
@@ -688,8 +716,7 @@ pub(crate) fn second() {
             let mut pools = pools();
             let mut out = Vec::new();
             for (kind, pool) in pools.iter_mut().enumerate() {
-                let idle = if kind == Kind::Card as usize { card } else { short.then_some(RAM_IDLE_MS) };
-                let Some(idle) = idle else { continue };
+                let Some(idle) = spare_idle_ms(kind, card, short) else { continue };
                 let growth = pool.growth;
                 for slot in &mut pool.heaps {
                     if slot.as_ref().is_some_and(|h| h.empty() && spare_goes(growth, h.empty_since, now, idle))
@@ -706,25 +733,26 @@ pub(crate) fn second() {
             release(kind, Some(h));
         }
     }
-    spares_line();
+    spares_line(trim);
 }
 
 /// The INFO line of the spares released: where a count moved since the last
 /// one, at most every [`SPARES_EVERY`].
-fn spares_line() {
+fn spares_line(trim: SpareTrim) {
     let now: [u64; 3] = std::array::from_fn(|i| SPARES[i].load(Ordering::Relaxed));
     let mut said = SPARES_SAID.lock().unwrap_or_else(|e| e.into_inner());
     if now[..2] == said.0[..2] || said.1.is_some_and(|at| at.elapsed() < SPARES_EVERY) {
         return;
     }
+    let pc = if trim == SpareTrim::All {
+        format!("{} of the PC's memory ({} MB) released; RAM short {} s", now[1], now[1] * (HEAP >> 20), now[2])
+    } else {
+        "released; the PC memory's stay".to_owned()
+    };
     tracing::info!(
-        "placed buffers, spares under pressure (LEONIDA_HEAP_SPARE_TRIM) since the start: {} of the card's ({} MB), \
-         {} of the PC's memory ({} MB) released; RAM short {} s",
+        "placed buffers, spares under pressure (LEONIDA_HEAP_SPARE_TRIM) since the start: {} of the card's ({} MB), {pc}",
         now[0],
         now[0] * (HEAP >> 20),
-        now[1],
-        now[1] * (HEAP >> 20),
-        now[2]
     );
     *said = (now, Some(std::time::Instant::now()));
 }
@@ -992,6 +1020,28 @@ mod tests {
         assert_eq!(card_idle_ms(Some(Figures { used: f.target(), ..f })), Some(CARD_NEAR_IDLE_MS));
         assert_eq!(card_idle_ms(Some(Figures { used: budget, ..f })), Some(CARD_NEAR_IDLE_MS));
         assert_eq!(card_idle_ms(Some(Figures { used: budget + 1, ..f })), Some(CARD_OVER_IDLE_MS));
+    }
+
+    /// The automatic setting: short of RAM or not, the PC memory's spares
+    /// stay, and Windows is not asked.
+    #[test]
+    fn only_the_variable_set_gives_the_pc_memorys_spares_back() {
+        let pc = [Kind::Upload, Kind::ReadBack, Kind::Shared].map(|k| k as usize);
+        for trim in [SpareTrim::Off, SpareTrim::Card] {
+            let short = ram_short_for(trim, || panic!("the RAM was asked of with {trim:?}"));
+            assert!(!short);
+            for kind in pc {
+                assert_eq!(spare_idle_ms(kind, Some(CARD_OVER_IDLE_MS), short), None, "{trim:?}");
+            }
+        }
+        assert_eq!(spare_idle_ms(Kind::Card as usize, Some(CARD_NEAR_IDLE_MS), false), Some(CARD_NEAR_IDLE_MS));
+        // Set to 1.
+        assert!(ram_short_for(SpareTrim::All, || Some((1 << 30, 1 << 30))));
+        for kind in pc {
+            assert_eq!(spare_idle_ms(kind, None, true), Some(RAM_IDLE_MS));
+        }
+        assert!(!ram_short_for(SpareTrim::All, || Some((8 << 30, 8 << 30))));
+        assert_eq!(spare_idle_ms(Kind::Card as usize, None, true), None);
     }
 
     #[test]

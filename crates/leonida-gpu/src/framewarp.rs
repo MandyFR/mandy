@@ -33,8 +33,8 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -74,6 +74,7 @@ pub fn ask(on: bool) {
 fn changed(on: bool) {
     GENERATION.fetch_add(1, Relaxed);
     STATE.store(State::Ready as u8, Relaxed);
+    *REPORT.lock().unwrap_or_else(|e| e.into_inner()) = Report::NEW;
     if on {
         tuning();
         match dll() {
@@ -89,8 +90,9 @@ fn changed(on: bool) {
     tracing::info!(on, "frame warp: {}", if on { "on" } else { "off" });
 }
 
-/// Turned off: the NGX feature, our pictures, margins and field go, once the
-/// lists that use them have run.
+/// Turned off: the NGX feature, our pictures, margins and field go. A list
+/// that recorded with them holds its own shares ([`Presented::keep`]), also
+/// one recorded and not submitted yet, which `retire` does not know of.
 fn let_go() {
     if let Some(engine) = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).take() {
         crate::host::retire(engine);
@@ -246,7 +248,8 @@ pub(crate) enum State {
     BlockedByFg = 3,
     /// Streamline refused the distortion field (until a resize).
     FieldRefused = 4,
-    /// The picture is scaled or letterboxed to the window.
+    /// Under frame generation, the picture is scaled or letterboxed to the
+    /// window: the field tagged there is the window's.
     Stretched = 5,
     /// The mouse is used and its scale not known yet.
     CalibratingMouse = 6,
@@ -260,6 +263,16 @@ pub(crate) enum State {
     /// `LEONIDA_SL_TAGS=present`: the tags are not on the present's list,
     /// where the warp and its field are.
     TagsAtPresent = 10,
+    /// `LEONIDA_FG_HUDLESS=0`: the title's interface is not looked for in its
+    /// picture ([`crate::hudless::switched_off`]), so it could be turned too.
+    InterfaceUnseen = 11,
+    /// [`State::Ready`] for the settings menu: no mouse or stick input of the
+    /// player's to turn the picture by.
+    NoInput = 12,
+    /// The same: the frame does not follow the one before it.
+    Cut = 13,
+    /// The same: the turn has no distortion field for frame generation.
+    NoField = 14,
 }
 
 impl State {
@@ -275,8 +288,131 @@ impl State {
             8 => State::NoFrame,
             9 => State::OffWithFg,
             10 => State::TagsAtPresent,
+            11 => State::InterfaceUnseen,
+            12 => State::NoInput,
+            13 => State::Cut,
+            14 => State::NoField,
             _ => State::Ready,
         }
+    }
+
+    /// For the log.
+    fn said(self) -> &'static str {
+        match self {
+            State::Ready => "the turn to add is under 0.02 degrees",
+            State::Active => "warped",
+            State::Failed => "given up for this run (said above)",
+            State::BlockedByFg => "leonida's own frame generation, FSR's or XeSS's runs",
+            State::FieldRefused => "Streamline refused the distortion field, until a resize",
+            State::Stretched => "the picture is scaled or letterboxed to the window under frame generation",
+            State::CalibratingMouse => "the mouse's scale is not known yet",
+            State::InterfaceInPicture => {
+                "the title drew its interface into the picture (as it does at a 3840x2160 output): it would turn too"
+            }
+            State::NoFrame => "no frame of the title's depth and camera came with the present",
+            State::OffWithFg => "LEONIDA_FRAME_WARP_WITH_FG=0 under frame generation",
+            State::TagsAtPresent => "LEONIDA_SL_TAGS=present under frame generation",
+            State::InterfaceUnseen => "LEONIDA_FG_HUDLESS=0: the interface cannot be told from the picture",
+            State::NoInput => "no mouse or stick input of the player's turns the camera",
+            State::Cut => "the camera was cut, or a menu or the title holds it",
+            State::NoField => "the turn has no distortion field for frame generation",
+        }
+    }
+}
+
+/// [`State`]s, then what the run lacks ([`Lacks::Dll`], [`Lacks::Ngx`]).
+const OUTCOMES: usize = 17;
+
+fn outcome_said(outcome: usize) -> &'static str {
+    match outcome {
+        15 => "no nvngx_latewarp.dll",
+        16 => "NGX is not there (no NVIDIA RTX card, or DLSS has not run yet)",
+        v => State::from_u8(v as u8).said(),
+    }
+}
+
+/// The same reason is said again this much later at the soonest.
+const SAID_EVERY: Duration = Duration::from_secs(10);
+/// Between two counts of the frames warped and not.
+const COUNTED_EVERY: Duration = Duration::from_secs(60);
+
+/// What became of each present while Frame Warp is on, for the log.
+struct Report {
+    counts: [u64; OUTCOMES],
+    since: Option<Instant>,
+    /// The reason last said, and when each was.
+    last: Option<usize>,
+    said: [Option<Instant>; OUTCOMES],
+}
+
+impl Report {
+    const NEW: Report = Report { counts: [0; OUTCOMES], since: None, last: None, said: [None; OUTCOMES] };
+
+    /// One present of `outcome` at `now`: whether to say it (it is not what
+    /// was last said, and was not itself said lately: one held back is said
+    /// later if it lasts), and the counts when they are due.
+    fn present(&mut self, outcome: usize, now: Instant) -> (bool, Option<[u64; OUTCOMES]>) {
+        self.counts[outcome] += 1;
+        let say = self.last != Some(outcome)
+            && self.said[outcome].is_none_or(|at| now.duration_since(at) >= SAID_EVERY);
+        if say {
+            self.last = Some(outcome);
+            self.said[outcome] = Some(now);
+        }
+        let since = *self.since.get_or_insert(now);
+        let due = now.duration_since(since) >= COUNTED_EVERY;
+        if due {
+            self.since = Some(now);
+        }
+        (say, due.then(|| std::mem::replace(&mut self.counts, [0; OUTCOMES])))
+    }
+}
+
+static REPORT: Mutex<Report> = Mutex::new(Report::NEW);
+
+/// The counts as the log has them: "2534 warped; 312 not: 300 (why), 12 (why)".
+fn counted(counts: &[u64; OUTCOMES]) -> String {
+    let warped = counts[State::Active as usize];
+    let mut not: Vec<(u64, usize)> = (0..OUTCOMES)
+        .filter(|&i| i != State::Active as usize && counts[i] != 0)
+        .map(|i| (counts[i], i))
+        .collect();
+    not.sort_by_key(|&(n, _)| std::cmp::Reverse(n));
+    let all: u64 = not.iter().map(|(n, _)| n).sum();
+    let why: Vec<String> = not.iter().map(|&(n, i)| format!("{n} ({})", outcome_said(i))).collect();
+    if why.is_empty() {
+        format!("{warped} warped; 0 not")
+    } else {
+        format!("{warped} warped; {all} not: {}", why.join(", "))
+    }
+}
+
+/// A present is over, warped or not: why is said in the log when it changes,
+/// and counted ([`Report`]).
+pub(crate) fn present_done() {
+    if !active() {
+        return;
+    }
+    let outcome = match lacks() {
+        Some(Lacks::Dll) => 15,
+        Some(Lacks::Ngx) => 16,
+        None if FAILED.load(Relaxed) => State::Failed as usize,
+        None => STATE.load(Relaxed) as usize,
+    };
+    let (say, counts) = REPORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .present(outcome, Instant::now());
+    if say {
+        let said = outcome_said(outcome);
+        if outcome == State::Active as usize {
+            tracing::info!("frame warp: frames are warped now");
+        } else {
+            tracing::info!("frame warp: not warped now: {said}");
+        }
+    }
+    if let Some(counts) = counts {
+        tracing::info!("frame warp: presents of the last minute: {}", counted(&counts));
     }
 }
 
@@ -346,7 +482,7 @@ pub fn status() -> String {
             let deg = format!("{:.2}", f64::from(LAST_DEG_X100.load(Relaxed)) / 100.0);
             return format("status.frame_warp_active", &[&age, &deg]);
         }
-        State::Ready => "status.frame_warp_ready",
+        State::Ready | State::NoInput | State::Cut | State::NoField => "status.frame_warp_ready",
         State::Failed => "status.frame_warp_failed",
         State::BlockedByFg => "status.frame_warp_blocked_fg",
         State::FieldRefused => "status.frame_warp_field_refused",
@@ -356,6 +492,7 @@ pub fn status() -> String {
         State::NoFrame => "status.frame_warp_no_frame",
         State::OffWithFg => "status.frame_warp_off_with_fg",
         State::TagsAtPresent => "status.frame_warp_tags_at_present",
+        State::InterfaceUnseen => "status.frame_warp_interface_unseen",
     };
     text(key).to_owned()
 }
@@ -558,8 +695,12 @@ struct Latewarp {
     failed: bool,
 }
 
-// SAFETY: used under the engine's lock and NGX's.
+// SAFETY: used under its own lock and NGX's.
 unsafe impl Send for Latewarp {}
+
+/// The feature, held by whoever made it and by every list that recorded with
+/// it until that list has run: the last share releases it.
+type SharedLatewarp = Arc<Mutex<Latewarp>>;
 
 fn flat(m: &[[f64; 4]; 4]) -> [f32; 16] {
     std::array::from_fn(|i| m[i / 4][i % 4] as f32)
@@ -590,13 +731,18 @@ impl Latewarp {
         })
     }
 
+    /// No feature yet, or one for a picture of `size`.
+    fn fits(&self, size: [u32; 2]) -> bool {
+        self.handle.is_null() || self.size == size
+    }
+
     fn release(&mut self) {
         if !self.handle.is_null()
             && let Some(ngx) = crate::dlss::ngx()
         {
             let _held = crate::dlss::lock();
             // SAFETY: a handle `create` made; no list of ours still uses it
-            // (a resize waits for every submission).
+            // (each holds a share, and a resize waits for every submission).
             unsafe { (ngx.release)(self.handle) };
         }
         self.handle = std::ptr::null_mut();
@@ -631,12 +777,8 @@ impl Latewarp {
             params: self.params,
             layout: ngx.layout,
         };
-        if self.handle.is_null() || self.size != size {
-            if !self.handle.is_null() {
-                // SAFETY: as in `release`.
-                unsafe { (ngx.release)(self.handle) };
-                self.handle = std::ptr::null_mut();
-            }
+        debug_assert!(self.fits(size), "a feature is never made again at another size");
+        if self.handle.is_null() {
             map.set_u32(c"CreationNodeMask", 1);
             map.set_u32(c"VisibilityNodeMask", 1);
             map.set_u32(c"Latewarp.Output.Width", size[0]);
@@ -777,6 +919,12 @@ impl WarpPath {
         }
     }
 
+    /// Whether the picture may be scaled or letterboxed to the window after
+    /// the warp: a picture given to generation is tagged as the window has it.
+    fn scaled(self) -> bool {
+        self == WarpPath::Direct
+    }
+
     /// The eye moves round a pivot only where no field describes the warp.
     fn radius(self, radius: f64) -> f64 {
         if self == WarpPath::RotationField {
@@ -835,6 +983,8 @@ pub(crate) struct WarpFrameInputs {
 pub(crate) struct WarpWork {
     pub(crate) output: Option<ID3D12Resource>,
     margin: Option<margin::Hold>,
+    /// The feature of a warp without margins.
+    ngx: Option<SharedLatewarp>,
     keep: Option<Box<dyn std::any::Any + Send>>,
 }
 
@@ -843,7 +993,7 @@ unsafe impl Send for WarpWork {}
 
 struct Engine {
     margin: margin::Margin,
-    ngx: Option<Latewarp>,
+    ngx: Option<SharedLatewarp>,
     tried: bool,
     output: Option<(ID3D12Resource, [u32; 2], DXGI_FORMAT)>,
     last_log: Option<Instant>,
@@ -859,8 +1009,8 @@ static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 pub(crate) fn before_resize() {
     if let Some(e) = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         e.margin.before_resize();
-        if let Some(ngx) = e.ngx.as_mut() {
-            ngx.release();
+        if let Some(ngx) = e.ngx.as_ref() {
+            ngx.lock().unwrap_or_else(|e| e.into_inner()).release();
         }
         e.output = None;
     }
@@ -932,6 +1082,10 @@ pub(crate) fn record_warp(
         State::Failed
     } else if prediction.calibrating {
         State::CalibratingMouse
+    } else if prediction.cut {
+        State::Cut
+    } else if !prediction.driven {
+        State::NoInput
     } else {
         State::Ready
     });
@@ -965,6 +1119,10 @@ pub(crate) fn record_warp(
         return None;
     }
     let mut engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    // Turned off meanwhile: what `let_go` took is not made again.
+    if !active() {
+        return None;
+    }
     let e = engine.get_or_insert_with(|| Engine {
         margin: margin::Margin::default(),
         ngx: None,
@@ -976,7 +1134,18 @@ pub(crate) fn record_warp(
     // refusal of NGX itself gives it up for the run.
     if !e.tried && lacks().is_none() {
         e.tried = true;
-        e.ngx = Latewarp::new();
+        e.ngx = Latewarp::new().map(|ngx| Arc::new(Mutex::new(ngx)));
+        if e.ngx.is_none() {
+            FAILED.store(true, Relaxed);
+        }
+    }
+    // Made for a picture of another size (the title changes its own without
+    // the window's): lists in flight may hold it, so another is made.
+    let other_size = e.ngx.as_ref().is_some_and(|ngx| {
+        !ngx.lock().unwrap_or_else(|e| e.into_inner()).fits(size)
+    });
+    if other_size {
+        e.ngx = Latewarp::new().map(|ngx| Arc::new(Mutex::new(ngx)));
         if e.ngx.is_none() {
             FAILED.store(true, Relaxed);
         }
@@ -1030,8 +1199,9 @@ pub(crate) fn record_warp(
             work.margin = Some(hold);
             ok
         }
-        None => e.ngx.as_mut().is_some_and(|ngx| {
-            ngx.evaluate(
+        None => e.ngx.as_ref().is_some_and(|ngx| {
+            work.ngx = Some(ngx.clone());
+            ngx.lock().unwrap_or_else(|e| e.into_inner()).evaluate(
                 list,
                 &shown.texture,
                 &inputs.depth,
@@ -1050,7 +1220,7 @@ pub(crate) fn record_warp(
     if !ok {
         // A failed margin falls back to the plain warp at the next frame;
         // a failed plain warp is given up for the run.
-        if e.ngx.as_ref().is_some_and(|n| n.failed) {
+        if e.ngx.as_ref().is_some_and(|n| n.lock().unwrap_or_else(|e| e.into_inner()).failed) {
             FAILED.store(true, Relaxed);
             note(State::Failed);
         }
@@ -1077,8 +1247,10 @@ pub(crate) struct Presented {
     /// The warped picture, in `COPY_SOURCE`, to copy where the title's
     /// picture would have gone; none: the title's picture as it is.
     pub(crate) picture: Option<ID3D12Resource>,
-    /// The distortion field to tag with this frame, in [`field::REST`], and its size.
-    pub(crate) field: Option<(ID3D12Resource, [u32; 2])>,
+    /// The distortion field to tag with this frame, its texture in
+    /// [`field::REST`]: a share of all the list recorded with (descriptor heap,
+    /// root signature, pipeline), so turning Frame Warp off takes none away.
+    pub(crate) field: Option<field::Field>,
     work: WarpWork,
 }
 
@@ -1086,8 +1258,11 @@ impl Presented {
     /// To keep until the present's list has run.
     pub(crate) fn keep(self) -> Option<Box<dyn std::any::Any + Send>> {
         let w = &self.work;
-        let nothing =
-            w.output.is_none() && w.margin.is_none() && w.keep.is_none() && self.field.is_none();
+        let nothing = w.output.is_none()
+            && w.margin.is_none()
+            && w.ngx.is_none()
+            && w.keep.is_none()
+            && self.field.is_none();
         (!nothing).then(|| Box::new((self.work, self.field)) as Box<dyn std::any::Any + Send>)
     }
 }
@@ -1096,14 +1271,32 @@ impl Presented {
 /// again each frame once made (zero on a still frame, never a stale turn).
 static FIELD: Mutex<Option<field::Field>> = Mutex::new(None);
 
-/// At the present of `shown` (`size`, `format`), on the list that fills the
-/// back buffer, before it reads `shown`: the warp, where it runs.
+/// At the present of `shown` (`size`, its own, and `format`), on the list
+/// that fills the back buffer, before it reads `shown`: the warp, where it runs.
 /// `streamline`: the swap chain is Streamline's; `generating`: its frame
 /// generation is asked for; `whole`: the picture is copied to the window as
 /// it is (not scaled or letterboxed); `xefg`: XeSS's swap chain presents;
 /// `plain`: the frame is read back at once.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn at_present(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    shown: &crate::resource::HostTexture,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    streamline: bool,
+    generating: bool,
+    whole: bool,
+    xefg: bool,
+    plain: bool,
+) -> Presented {
+    let out = warp_present(host, list, shown, size, format, streamline, generating, whole, xefg, plain);
+    present_done();
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn warp_present(
     host: &Host,
     list: &ID3D12GraphicsCommandList,
     shown: &crate::resource::HostTexture,
@@ -1133,8 +1326,12 @@ pub(crate) fn at_present(
         Some(WarpPath::Direct)
     };
     let Some(path) = path else { return out };
-    if !whole {
+    if !whole && !path.scaled() {
         note(State::Stretched);
+        return out;
+    }
+    if crate::hudless::switched_off() {
+        note(State::InterfaceUnseen);
         return out;
     }
     if crate::hudless::interface_in_picture() {
@@ -1157,9 +1354,11 @@ pub(crate) fn at_present(
     if path == WarpPath::RotationField {
         let mut slot = FIELD.lock().unwrap_or_else(|e| e.into_inner());
         // After the first field, a still frame writes zeros: a turn of an
-        // earlier frame is never left in it.
-        if target.is_some() || slot.is_some() {
-            let recorded = match field::Field::ensure(&mut slot, &host.device, size) {
+        // earlier frame is never left in it. (Turned off meanwhile: none is
+        // made again after `let_go`.)
+        let mut recorded = false;
+        if active() && (target.is_some() || slot.is_some()) {
+            recorded = match field::Field::ensure(&mut slot, &host.device, size) {
                 Ok(()) => slot.as_ref().is_some_and(|f| {
                     f.record(list, &rendered, &target.unwrap_or(rendered), vectors_scale)
                 }),
@@ -1174,11 +1373,14 @@ pub(crate) fn at_present(
             // A frame without a field (no pure turn, a pole) only goes
             // unwarped; Streamline refusing the field's tag pauses the warp.
             if recorded {
-                out.field = slot.as_ref().map(|f| (f.texture.clone(), f.size));
+                out.field = slot.clone();
             }
-            // A warped picture goes to generation only with its field.
-            use_picture &= recorded;
         }
+        // A warped picture goes to generation only with its field.
+        if use_picture && !recorded {
+            note(State::NoField);
+        }
+        use_picture &= recorded;
     }
     if use_picture {
         out.picture = out.work.output.clone();
@@ -1204,6 +1406,38 @@ mod tests {
         assert_eq!(WarpPath::Direct.radius(2.0), 2.0);
         assert_eq!(WarpPath::FrameGeneration.radius(2.0), 2.0);
         assert_eq!(WarpPath::RotationField.radius(2.0), 0.0);
+        // A 16:9 picture letterboxed on a 16:10 screen is warped too, but not
+        // for generation, whose tags are the window's.
+        assert!(WarpPath::Direct.scaled());
+        assert!(!WarpPath::FrameGeneration.scaled() && !WarpPath::RotationField.scaled());
+    }
+
+    #[test]
+    fn a_reason_is_said_when_it_changes_at_most_every_ten_seconds_and_counted_each_minute() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let (ready, active) = (State::Ready as usize, State::Active as usize);
+        let mut report = Report::NEW;
+        assert_eq!(report.present(ready, at(0)), (true, None));
+        assert_eq!(report.present(ready, at(40)), (false, None));
+        assert_eq!(report.present(active, at(80)), (true, None));
+        // Back and forth: held back, then said once it lasts.
+        assert_eq!(report.present(ready, at(120)), (false, None));
+        assert_eq!(report.present(ready, at(9_999)), (false, None));
+        assert_eq!(report.present(ready, at(10_000)), (true, None));
+        assert_eq!(report.present(ready, at(30_000)), (false, None));
+        let (say, counts) = report.present(active, at(60_000));
+        let counts = counts.expect("the minute's counts");
+        assert!(say);
+        assert_eq!((counts[ready], counts[active]), (6, 2));
+        assert_eq!(counted(&counts), "2 warped; 6 not: 6 (the turn to add is under 0.02 degrees)");
+        // Counted anew.
+        assert_eq!(report.present(active, at(60_040)), (false, None));
+        assert_eq!(report.counts[active], 1);
+        assert_eq!(counted(&[0; OUTCOMES]), "0 warped; 0 not");
+        // Every outcome is told apart.
+        let words: std::collections::HashSet<_> = (0..OUTCOMES).map(outcome_said).collect();
+        assert_eq!(words.len(), OUTCOMES);
     }
 
     #[test]
@@ -1285,11 +1519,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Turned off between a list's recording and its submission: the feature
+    /// lives until the list has run.
+    #[test]
+    fn a_list_keeps_the_feature_it_recorded_with_after_the_engine_is_gone() {
+        // Null handle and map: nothing of NGX's to release.
+        let made: SharedLatewarp = Arc::new(Mutex::new(Latewarp {
+            params: std::ptr::null_mut(),
+            handle: std::ptr::null_mut(),
+            size: [0; 2],
+            frame: 0,
+            matrices: [[0.0; 16]; 4],
+            failed: false,
+        }));
+        let alive = Arc::downgrade(&made);
+        let presented = Presented {
+            work: WarpWork {
+                ngx: Some(made.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        drop(made);
+        let held = presented.keep().expect("the list keeps what it recorded");
+        assert_eq!(alive.strong_count(), 1);
+        drop(held);
+        assert_eq!(alive.strong_count(), 0);
+        assert!(Presented::default().keep().is_none());
+    }
+
     #[test]
     fn states_read_back_and_notes_are_dropped_while_off() {
-        for v in 0..=11u8 {
+        for v in 0..=15u8 {
             let state = State::from_u8(v);
-            assert_eq!(state as u8, if v == 11 { 0 } else { v });
+            assert_eq!(state as u8, if v == 15 { 0 } else { v });
         }
         // Off in the tests: a note changes nothing.
         assert!(!active());
