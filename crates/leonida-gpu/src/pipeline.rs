@@ -64,6 +64,31 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// A vertex or mesh program's translation with the 16-bit pairs unpacked
+    /// ([`Shader::unpacked_translated`]).
+    unpacked: OnceLock<Option<Translated>>,
+    /// A pixel program's quad mask variant with the 16-bit pairs unpacked
+    /// ([`Shader::translation`] of [`Form::QuadMaskedUnpacked`]).
+    quad_unpacked: OnceLock<Option<Translated>>,
+}
+
+/// Which translation of its program a pipeline's stage runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form {
+    /// The translation ([`Shader::translated`]).
+    Plain,
+    /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
+    QuadMasked,
+    /// Its translation with the 16-bit pairs unpacked ([`Shader::unpacked_translated`]): a
+    /// vertex or mesh program's whose pipeline's pixel program is a replacement, both stages' of
+    /// a pipeline that draws rectangle lists, lines or points (`host::stage_forms`).
+    Unpacked,
+    /// A pixel program's quad mask variant with the 16-bit pairs unpacked: the quad mask variant
+    /// of a pipeline whose stages run unpacked (rectangle lists, lines or points, `host::stage_forms`).
+    /// Reached through the draw-time quad variants (`draw.rs` `quad_pipeline`: any graphics
+    /// pipeline drawn with a quad sample mask that leaves pixels out); only the creation-time
+    /// prewarm wants triangles (`GraphicsState::takes_quad_mask`).
+    QuadMaskedUnpacked,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,6 +137,8 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                unpacked: OnceLock::new(),
+                quad_unpacked: OnceLock::new(),
             })
         })
         .clone()
@@ -142,10 +169,10 @@ impl Shader {
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
         timed(
-            &self.translated,
+            self.cell(Form::Plain),
             || {
                 let zone = leonida_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = translate(&self.container, Form::Plain);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -273,8 +300,14 @@ impl Shader {
     /// replacement's (a replacement has no variant): its draws with a quad
     /// sample mask are drawn whole. Each is said once.
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
+        self.quad_translated_as(Form::QuadMasked)
+    }
+
+    /// [`Shader::quad_translated`] in the form `form` ([`Form::QuadMasked`], or
+    /// [`Form::QuadMaskedUnpacked`]).
+    fn quad_translated_as(&self, form: Form) -> Option<&Translated> {
         timed(
-            &self.quad,
+            self.cell(form),
             || {
                 if self.stage != "pixel" || self.translated()?.replaced {
                     if self.stage == "pixel" {
@@ -287,7 +320,7 @@ impl Shader {
                     return None;
                 }
                 let zone = leonida_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(&self.container, form);
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -314,6 +347,61 @@ impl Shader {
                 }
             },
         )
+    }
+
+    /// Its translation with the 16-bit pairs unpacked (`leonida_shader::emit::translate_unpacked`),
+    /// made on first use: what a stage runs where packed pairs would not hold (`host::stage_forms`:
+    /// the first stage beside a replaced pixel program, both stages of a rectangle list, a line or
+    /// a point list). One that does not translate is said once; such pipelines then get no host
+    /// pipeline.
+    pub(crate) fn unpacked_translated(&self) -> Option<&Translated> {
+        timed(self.cell(Form::Unpacked), || {
+            let zone = leonida_tracy::zone!("shader translation (16-bit pairs unpacked)", "{} {}", self.stage, self.hash);
+            let done = translate(&self.container, Form::Unpacked);
+            drop(zone);
+            match done {
+                Ok(t) => {
+                    tracing::debug!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        "16-bit pairs unpacked: translated, for a pipeline whose pixel program is a replacement or \
+                         that draws rectangle lists, lines or points"
+                    );
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "16-bit pairs unpacked: does not translate, its pipelines with a replaced pixel program or of \
+                         rectangle lists, lines or points get no host pipeline"
+                    );
+                    None
+                }
+            }
+        })
+    }
+
+    /// Its program's translation in the form `form`.
+    pub(crate) fn translation(&self, form: Form) -> Option<&Translated> {
+        match form {
+            Form::Plain => self.translated(),
+            Form::QuadMasked => self.quad_translated(),
+            Form::QuadMaskedUnpacked => self.quad_translated_as(form),
+            Form::Unpacked => self.unpacked_translated(),
+        }
+    }
+
+    /// Where its translation in the form `form` is kept, made on first use: a cell of each form's
+    /// own, so a program two pipelines run in two forms gives each its own.
+    fn cell(&self, form: Form) -> &OnceLock<Option<Translated>> {
+        match form {
+            Form::Plain => &self.translated,
+            Form::QuadMasked => &self.quad,
+            Form::Unpacked => &self.unpacked,
+            Form::QuadMaskedUnpacked => &self.quad_unpacked,
+        }
     }
 }
 
@@ -390,6 +478,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        unpacked: OnceLock::new(),
+        quad_unpacked: OnceLock::new(),
     }))
 }
 
@@ -406,22 +496,31 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     Some(native_half(host, programs))
 }
 
-/// The translation of `container`, or with `quad_masked` its quad mask variant
-/// (`leonida_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`translate`] without the probe of the host's view limit, which
+    /// makes the host (a D3D12 device); the translation takes the limit as with no device.
+    static NO_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The translation of `container` in the form `form` (`crate::shader_cache::host_shader_as`).
+fn translate(container: &[u8], form: Form) -> Result<Translated, String> {
     use leonida_shader::{Container, FourCC};
-    // The translation depends on it (a view index past a capped heap).
-    crate::descriptor::host::probe_view_limit();
+    // The translation depends on it (a view index past a capped heap). (It makes the host: a test
+    // on a thread that says so translates without it, as with no device.)
+    #[cfg(test)]
+    let probe = !NO_PROBE.get();
+    #[cfg(not(test))]
+    let probe = true;
+    if probe {
+        crate::descriptor::host::probe_view_limit();
+    }
     let c = Container::parse(container).map_err(|e| e.to_string())?;
     let programs = match c.part(FourCC::DXIL) {
         Some(part) => leonida_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
-    };
+    let host = crate::shader_cache::host_shader_as(form, container)?;
     Ok(native_half(host, programs))
 }
 
@@ -1242,5 +1341,85 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+}
+
+/// Console containers whose programs carry 16-bit pairs (`leonida-shader`'s test fixture), for this
+/// crate's tests (here and `shader_cache`).
+#[cfg(test)]
+#[path = "../../leonida-shader/tests/half_pairs/containers.rs"]
+pub(crate) mod half_pairs_containers;
+
+/// A program's translations by form (`Shader::translation`), on console programs that carry 16-bit
+/// pairs packed (`half_pairs_containers`), with the switch on and no host made (`NO_PROBE`).
+#[cfg(test)]
+mod form_tests {
+    use std::sync::OnceLock;
+
+    use leonida_shader::emit::hpairs::{Level, with_level};
+    use leonida_shader::{Container, FourCC, RootType};
+
+    use super::{Form, NO_PROBE, Shader, half_pairs_containers as containers};
+
+    /// A shader of `container` that no pipeline shares and no replacement names.
+    fn shader(stage: &'static str, container: Vec<u8>) -> Shader {
+        Shader {
+            stage,
+            hash: "no replacement".to_owned(),
+            container,
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            unpacked: OnceLock::new(),
+            quad_unpacked: OnceLock::new(),
+        }
+    }
+
+    /// Whether a translation's input signature declares a 32-bit unsigned element at row 3, as
+    /// the 16-bit pairs of rows 3 and 4 packed (unpacked they are two 32-bit floats a row).
+    fn inputs_packed(dxil: &[u8]) -> bool {
+        let c = Container::parse(dxil).expect("a container");
+        let Some(part) = c.part(FourCC::ISG1) else { return false };
+        let word = |at: usize| u32::from_le_bytes(part.data[at..at + 4].try_into().unwrap());
+        (0..word(0) as usize).any(|i| {
+            let at = word(4) as usize + 32 * i;
+            word(at + 12) == 0 && word(at + 16) == 1 && word(at + 20) == 3
+        })
+    }
+
+    /// Each form of a program is translated as it says and kept apart: with the switch on, a
+    /// vertex program that packs translates packed and, unpacked, packs nothing; a pixel program's
+    /// quad mask variants read the quad mask and its plain forms do not, and its unpacked forms
+    /// declare its 16-bit inputs unpacked; each form asked again gives the translation it gave,
+    /// asked in any order.
+    #[test]
+    fn each_form_of_a_program_is_its_own_translation() {
+        NO_PROBE.set(true);
+        with_level(Level::On, || {
+            let vs = shader("vertex", containers::packing_vertex_container());
+            let packed = vs.translation(Form::Plain).expect("vertex, plain");
+            let unpacked = vs.translation(Form::Unpacked).expect("vertex, unpacked");
+            assert!(packed.host.packed_outputs, "vertex, plain");
+            assert!(!unpacked.host.packed_outputs, "vertex, unpacked");
+            assert!(std::ptr::eq(vs.translation(Form::Plain).unwrap(), packed), "vertex, plain again");
+            assert!(std::ptr::eq(vs.translation(Form::Unpacked).unwrap(), unpacked), "vertex, unpacked again");
+            let ps = shader("pixel", containers::packing_pixel_container());
+            let quad_mask = |t: &super::Translated| {
+                t.host.user_data.iter().any(|u| u.root == RootType::Other(leonida_shader::emit::USER_QUAD_MASK))
+            };
+            // (the quad mask variant asked before the unpacked one, which then must not be it)
+            for form in [Form::Plain, Form::QuadMasked, Form::QuadMaskedUnpacked, Form::Unpacked] {
+                let t = ps.translation(form).unwrap_or_else(|| panic!("pixel, {form:?}"));
+                let (quad, unpacked) = match form {
+                    Form::Plain => (false, false),
+                    Form::QuadMasked => (true, false),
+                    Form::Unpacked => (false, true),
+                    Form::QuadMaskedUnpacked => (true, true),
+                };
+                assert_eq!(quad_mask(t), quad, "pixel, {form:?}: the quad mask");
+                assert_eq!(inputs_packed(&t.host.dxil), !unpacked, "pixel, {form:?}: the inputs packed");
+                assert!(std::ptr::eq(ps.translation(form).unwrap(), t), "pixel, {form:?} again");
+            }
+        });
+        NO_PROBE.set(false);
     }
 }

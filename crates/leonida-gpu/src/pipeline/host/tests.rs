@@ -138,3 +138,197 @@ fn without_a_geometry_stage_a_refusal_is_not_retried() {
     let (made, ..) = run(false, &[Outcome::PassedOver]);
     assert!(matches!(made, Fallback::PassedOver), "{made:?}");
 }
+
+/// A translated program for [`each_stage_runs_the_form_its_pipeline_needs`]: whether its
+/// translation exports 16-bit pairs packed, and whether its code is a replacement's.
+fn translated(packed_outputs: bool, replaced: bool) -> super::Translated {
+    super::Translated {
+        host: leonida_shader::emit::HostShader {
+            stage: leonida_shader::HwStage::Vs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            packed_outputs,
+        },
+        used: Vec::new(),
+        stores: false,
+        stores_by_address: false,
+        stores_images: false,
+        threads: None,
+        replaced,
+    }
+}
+
+/// The translation each stage of a graphics pipeline runs, from its first stage's and its pixel
+/// stage's translations (the plain ones), whether it is a quad mask variant and what it draws: the
+/// first stage unpacked where the pixel is a replacement (its signature declares the pairs
+/// unpacked) and the first stage packs; both unpacked (the pixel's quad mask variant too) for
+/// rectangle lists, lines and points whose first stage packs (the geometry stage's fourth corner
+/// would copy a packed dword; a line's third vertex and a point's second and third are not
+/// defined); else each as it is. A pipeline without a pixel program (the quad mask stage made for
+/// it reads only the position) and a replaced first stage run theirs as they are.
+#[test]
+fn each_stage_runs_the_form_its_pipeline_needs() {
+    use super::super::Form::{Plain, QuadMasked, QuadMaskedUnpacked, Unpacked};
+    use super::stage_forms;
+    use leonida_shader::emit::hpairs::Primitive::{self, Lines, Points, Rectangles, Triangles};
+    let t = translated;
+    let (packs, plain, replaced, both) = (
+        t(true, false),
+        t(false, false),
+        t(false, true),
+        t(true, true),
+    );
+    type Case<'a> = (
+        (
+            &'a super::Translated,
+            Option<&'a super::Translated>,
+            bool,
+            Primitive,
+        ),
+        (super::super::Form, Option<super::super::Form>),
+    );
+    // (first, pixel, quad, primitive) -> (first's form, pixel's form)
+    let mut cases: Vec<Case> = Vec::new();
+    for primitive in [Triangles, Rectangles, Lines, Points] {
+        let whole = primitive != Triangles;
+        let unpacked = if whole { Unpacked } else { Plain };
+        let quad_unpacked = if whole {
+            QuadMaskedUnpacked
+        } else {
+            QuadMasked
+        };
+        cases.extend([
+            (
+                (&packs, Some(&replaced), false, primitive),
+                (Unpacked, Some(Plain)),
+            ),
+            (
+                (&packs, Some(&replaced), true, primitive),
+                (Unpacked, Some(QuadMasked)),
+            ),
+            (
+                (&packs, Some(&plain), false, primitive),
+                (unpacked, Some(unpacked)),
+            ),
+            (
+                (&packs, Some(&plain), true, primitive),
+                (unpacked, Some(quad_unpacked)),
+            ),
+            ((&packs, None, false, primitive), (Plain, None)),
+            ((&packs, None, true, primitive), (Plain, None)),
+            (
+                (&plain, Some(&replaced), false, primitive),
+                (Plain, Some(Plain)),
+            ),
+            (
+                (&plain, Some(&plain), false, primitive),
+                (Plain, Some(Plain)),
+            ),
+            (
+                (&plain, Some(&plain), true, primitive),
+                (Plain, Some(QuadMasked)),
+            ),
+            (
+                (&both, Some(&replaced), false, primitive),
+                (Plain, Some(Plain)),
+            ),
+            (
+                (&both, Some(&plain), false, primitive),
+                (Plain, Some(Plain)),
+            ),
+        ]);
+    }
+    for ((first, pixel, quad, primitive), want) in cases {
+        let what = (
+            first.host.packed_outputs,
+            first.replaced,
+            pixel.map(|p| p.replaced),
+            quad,
+            primitive,
+        );
+        assert_eq!(stage_forms(first, pixel, quad, primitive), want, "{what:?}");
+    }
+}
+
+/// A graphics state whose topology type is `topology` (D3D12's: 1 points, 2 lines, 3 triangles, 4
+/// patches; the console's: 19 rectangle lists, 32 quads).
+fn state_of(topology: i32) -> GraphicsState {
+    GraphicsState {
+        topology: windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE(topology),
+        ..Default::default()
+    }
+}
+
+/// A pipeline's stages take their forms from its graphics state's topology type: one of
+/// rectangle lists (19), lines (2) or points (1) whose first stage packs runs both stages unpacked
+/// (the quad mask variant's pixel too), and so does none of the others (undefined, triangles,
+/// patches, the console's quads, which the host draws as triangles) or one without a graphics
+/// state, which run as the quad flag alone says; beside a replaced pixel the first stage runs
+/// unpacked whatever the type; a first stage that packs nothing runs as it is.
+#[test]
+fn each_topology_type_picks_the_forms_of_its_stages() {
+    use super::super::Form::{Plain, QuadMasked, QuadMaskedUnpacked, Unpacked};
+    use super::forms_for;
+    let (packs, plain, replaced) = (
+        translated(true, false),
+        translated(false, false),
+        translated(false, true),
+    );
+    for (topology, whole) in [
+        (0, false),
+        (1, true),
+        (2, true),
+        (3, false),
+        (4, false),
+        (19, true),
+        (32, false),
+    ] {
+        let g = state_of(topology);
+        let (unpacked, quad_unpacked) = if whole {
+            (Unpacked, QuadMaskedUnpacked)
+        } else {
+            (Plain, QuadMasked)
+        };
+        assert_eq!(
+            forms_for(&packs, Some(&plain), Some(&g), false),
+            (unpacked, Some(unpacked)),
+            "type {topology}"
+        );
+        assert_eq!(
+            forms_for(&packs, Some(&plain), Some(&g), true),
+            (unpacked, Some(quad_unpacked)),
+            "type {topology}, quad"
+        );
+        assert_eq!(
+            forms_for(&packs, Some(&replaced), Some(&g), false),
+            (Unpacked, Some(Plain)),
+            "type {topology}, replaced pixel"
+        );
+        assert_eq!(
+            forms_for(&packs, None, Some(&g), false),
+            (Plain, None),
+            "type {topology}, no pixel"
+        );
+        assert_eq!(
+            forms_for(&plain, Some(&plain), Some(&g), true),
+            (Plain, Some(QuadMasked)),
+            "type {topology}, nothing packed"
+        );
+    }
+    assert_eq!(
+        forms_for(&packs, Some(&plain), None, true),
+        (Plain, Some(QuadMasked)),
+        "no graphics state"
+    );
+}
