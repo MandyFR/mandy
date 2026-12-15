@@ -1092,25 +1092,42 @@ struct Bands<'a> {
 }
 
 impl Bands<'static> {
-    /// Detiles of 8 MiB or more (a 4K BC1 or BC7 mip 0, a 2K RGBA8 one, a
-    /// 3D mip of many slices) on up to 4 threads, or `LEONIDA_DETILE_THREADS`
-    /// (0 or 1: one thread; at most 4), never more than the processor has.
+    /// Detiles of 16 MiB or more (a 4K BC7 mip 0, a 2K RGBA8 one, a 3D mip
+    /// of many slices), or `LEONIDA_DETILE_MIN_MB`, on up to 4 threads, or
+    /// `LEONIDA_DETILE_THREADS` (0 or 1: one thread; at most 4), never more
+    /// than the processor has. Not 8 MiB by default: a 4K BC1 mip 0 (8 MiB)
+    /// detiles in ~0.2 ms on a large-cache desktop processor, less than
+    /// starting and joining the threads costs there.
     fn process() -> Self {
         static MAX: LazyLock<usize> = LazyLock::new(|| {
             let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-            let wanted = std::env::var("LEONIDA_DETILE_THREADS")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(DETILE_THREADS);
+            let wanted = env_number("LEONIDA_DETILE_THREADS").unwrap_or(DETILE_THREADS);
             wanted.clamp(1, DETILE_THREADS).min(cores)
+        });
+        static MIN_BYTES: LazyLock<usize> = LazyLock::new(|| {
+            let mib = env_number("LEONIDA_DETILE_MIN_MB")
+                .filter(|mib| (1..=DETILE_MIN_MB_MAX).contains(mib))
+                .unwrap_or(DETILE_MIN_MB);
+            mib << 20
         });
         Bands {
             max: *MAX,
-            min_bytes: 8 << 20,
+            min_bytes: *MIN_BYTES,
             busy: &DETILE_HELPERS_BUSY,
         }
     }
 }
+
+/// The whole number variable `name` is set to, if it is one.
+fn env_number(name: &str) -> Option<usize> {
+    std::env::var(name).ok().and_then(|v| v.trim().parse().ok())
+}
+
+/// The smallest detile split into bands by default, in MiB.
+const DETILE_MIN_MB: usize = 16;
+
+/// The largest `LEONIDA_DETILE_MIN_MB` taken.
+const DETILE_MIN_MB_MAX: usize = 4096;
 
 /// Most threads one detile runs on, its caller's included.
 const DETILE_THREADS: usize = 4;
@@ -2189,20 +2206,25 @@ mod tests {
         }
     }
 
-    /// Detiles of 8 MiB or more take the banded path through `detile`
-    /// itself and give the one-thread bytes.
+    /// Detiles of 16 MiB or more (the default threshold) take the banded
+    /// path through `detile` itself and give the one-thread bytes; one under
+    /// it (8 MiB) stays on one thread, with the same bytes.
     #[test]
     fn large_detile_matches_one_thread() {
         let cases = [
-            // 2050x1030 RGBA8: 8.05 MiB, odd edges.
-            desc(Dimension::Tex2d, [2050, 1030, 1], 2, 4, 1, Swizzle::SW_64KB_S),
+            // 2048x2048 RGBA8: exactly 16 MiB.
+            (desc(Dimension::Tex2d, [2048, 2048, 1], 1, 4, 1, Swizzle::SW_64KB_S), true),
+            // 2050x2050 RGBA8: 16.03 MiB, odd edges, with a second mip.
+            (desc(Dimension::Tex2d, [2050, 2050, 1], 2, 4, 1, Swizzle::SW_64KB_S), true),
             // 4K BC7: 16 MiB.
-            desc(Dimension::Tex2d, [4096, 4096, 1], 1, 16, 4, Swizzle::SW_64KB_D),
-            // 3D 256x256x40 RGBA8: 10 MiB over 40 slices.
-            desc(Dimension::Tex3d, [256, 256, 40], 1, 4, 1, Swizzle::SW_64KB_S),
+            (desc(Dimension::Tex2d, [4096, 4096, 1], 1, 16, 4, Swizzle::SW_64KB_D), true),
+            // 3D 256x256x66 RGBA8: 16.5 MiB over 66 slices.
+            (desc(Dimension::Tex3d, [256, 256, 66], 1, 4, 1, Swizzle::SW_64KB_S), true),
+            // 4K BC1: 8 MiB, under the threshold.
+            (desc(Dimension::Tex2d, [4096, 4096, 1], 1, 8, 4, Swizzle::SW_64KB_S), false),
         ];
         let busy = AtomicUsize::new(0);
-        for d in cases {
+        for (d, banded) in cases {
             let layout = Layout::new(&d).unwrap();
             let mut tiled = vec![0u8; layout.size as usize];
             fill_pattern(&mut tiled, u64::from(d.width));
@@ -2210,7 +2232,9 @@ mod tests {
             let row_pitch = (m.width as usize * d.element_bytes as usize).next_multiple_of(256);
             let depth_pitch = row_pitch * m.height as usize;
             let len = depth_pitch * m.depth as usize;
-            assert!(len >= 8 << 20);
+            // What `walk` weighs against the threshold: the rows' bytes.
+            let total = m.depth as usize * m.height as usize * m.width as usize * d.element_bytes as usize;
+            assert_eq!(total >= DETILE_MIN_MB << 20, banded, "{d:?}: {total} bytes");
             let one = Bands {
                 max: 1,
                 min_bytes: 0,

@@ -336,8 +336,8 @@ players who tested it and sent us their reports, and to the projects listed belo
   its `v1.3.0` release (`f2d29fe`), renamed. Used with its maintainer's written agreement.
   Its `a23390a7` (its #3635, work of byburak3525) is the source of the large detiles split into bands of macro-tile
   rows on up to four threads, with one budget of three helper threads for the whole process (`Bands`, `Helpers`,
-  `LEONIDA_DETILE_THREADS`, on by default, `crates/leonida-formats/src/texture.rs`). Written here: the 8 MiB
-  threshold, the switch and the tests against the one-thread bytes. Its `fad4e5d2` (its #6555, work of vanya890
+  `LEONIDA_DETILE_THREADS`, on by default, `crates/leonida-formats/src/texture.rs`), and of its 16 MiB threshold. Written here: the
+  switches (with `LEONIDA_DETILE_MIN_MB`) and the tests against the one-thread bytes. Its `fad4e5d2` (its #6555, work of vanya890
   and ows) is the source of the unsent mip levels read from upload memory with aligned streaming loads
   (`tight_upload`, `LEONIDA_MIPS_STREAM_READ`, on by default, `crates/leonida-gpu/src/mips.rs`). Written here: the
   SSE4.1 path, the unaligned row ends, the switch and the tests against the plain copy.
