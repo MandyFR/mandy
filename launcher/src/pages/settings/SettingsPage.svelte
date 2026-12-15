@@ -20,6 +20,7 @@
   import RecommendedBlock from './RecommendedBlock.svelte'
   import UpscalingCallout from './UpscalingCallout.svelte'
   import DlssNrSection from './DlssNrSection.svelte'
+  import FrameWarpSection from './FrameWarpSection.svelte'
   import { provideTouch } from './saveContext'
   import { SETTINGS_TABS, TAB_LABEL } from './tabs'
 
@@ -189,8 +190,12 @@
               <SettingRow {row} {ctx} />
             {/each}
             {#if tab === 'upscaling' && section.id === 'upscaling'}
-              <!-- DLSS 5 (Neural Rendering) works over DLSS upscaling: right after it, GeForce RTX 50 only. -->
+              <!-- DLSS 5 (Neural Rendering) works over DLSS upscaling: right after it, RTX cards only. -->
               <DlssNrSection />
+            {/if}
+            {#if tab === 'upscaling' && section.id === 'frame_generation'}
+              <!-- Frame Warp's DLL (Reflex 2): right after NVIDIA Reflex, RTX cards only. -->
+              <FrameWarpSection />
             {/if}
           </div>
         {/each}
