@@ -221,13 +221,20 @@ fn resolve_runtime_dir(root: &Path, game_dir: &Path, subdir: &str, marker: &str)
 /// Whether DLSS 5 is on is the game's `neural_rendering` in settings.ini, which SETTINGS › Upscaling and the game's F1
 /// menu both write: LEONIDA_DLSS_NR is never passed, as it would win over the file and lock the F1 choice. The strengths
 /// are never passed either: the game's own defaults are kept (all at 1 made skin too red).
+///
+/// The `dlss-nr-compat` runtime (`dlss-nr-compat\`, the unsigned build for RTX 20/30/40, which the game loads itself and
+/// never through NGX) is said the same way, in LEONIDA_DLSS_NR_COMPAT_DIR: never in LEONIDA_DLSS_NR_DIR, which NGX
+/// searches.
 fn dlss_nr_env(root: &Path, game_dir: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
-    let Some(dir) = resolve_runtime_dir(root, game_dir, "dlssnr", "nvngx_dlssnr.dll") else {
-        return Vec::new();
-    };
-    // Always an absolute path: a relative one would depend on the game's working folder.
-    let dir = std::path::absolute(&dir).unwrap_or(dir);
-    vec![("LEONIDA_DLSS_NR_DIR", dir.into_os_string())]
+    [("LEONIDA_DLSS_NR_DIR", "dlssnr"), ("LEONIDA_DLSS_NR_COMPAT_DIR", "dlss-nr-compat")]
+        .into_iter()
+        .filter_map(|(name, folder)| {
+            let dir = resolve_runtime_dir(root, game_dir, folder, "nvngx_dlssnr.dll")?;
+            // Always an absolute path: a relative one would depend on the game's working folder.
+            let dir = std::path::absolute(&dir).unwrap_or(dir);
+            Some((name, dir.into_os_string()))
+        })
+        .collect()
 }
 
 fn resolve_mfg_unlocker(
@@ -3225,7 +3232,11 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 .unwrap();
             for kind in [Kind::Play, Kind::Shaders] {
                 let child = prepare_command(&config, &root, kind).unwrap();
-                for name in ["LEONIDA_DLSS_NR", "LEONIDA_DLSS_NR_DIR", "LEONIDA_DLSS_NR_STYLE"].into_iter().chain(STRENGTHS) {
+                for name in
+                    ["LEONIDA_DLSS_NR", "LEONIDA_DLSS_NR_DIR", "LEONIDA_DLSS_NR_COMPAT_DIR", "LEONIDA_DLSS_NR_STYLE"]
+                        .into_iter()
+                        .chain(STRENGTHS)
+                {
                     assert_eq!(env_value(&child, name), None, "{value} {name}");
                 }
             }
@@ -3261,6 +3272,30 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert_eq!(env.len(), 1);
         assert_eq!(env[0].0, "LEONIDA_DLSS_NR_DIR");
         assert!(PathBuf::from(&env[0].1).is_absolute());
+    }
+
+    /// The compatibility build (RTX 20/30/40) is said in a variable of its own, never in the folder NGX searches.
+    #[test]
+    fn dlss_nr_compat_dir_is_passed_on_its_own_once_installed() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _, _, config) = fixture(temp.path());
+        fs::create_dir_all(root.join("dlss-nr-compat")).unwrap();
+        fs::write(root.join("dlss-nr-compat").join("nvngx_dlssnr.dll"), b"dll").unwrap();
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(env_value(&child, "LEONIDA_DLSS_NR"), None);
+        assert_eq!(env_value(&child, "LEONIDA_DLSS_NR_DIR"), None);
+        let dir = PathBuf::from(env_value(&child, "LEONIDA_DLSS_NR_COMPAT_DIR").expect("the compatibility DLL's folder"));
+        assert!(dir.is_absolute(), "{}", dir.display());
+        assert_eq!(dir, root.join("dlss-nr-compat"));
+        // With NVIDIA's DLL as well: each in its own variable.
+        fs::create_dir_all(root.join("dlssnr")).unwrap();
+        fs::write(root.join("dlssnr").join("nvngx_dlssnr.dll"), b"dll").unwrap();
+        let env = dlss_nr_env(&root, &config.paths.game_dir);
+        assert_eq!(
+            env.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            ["LEONIDA_DLSS_NR_DIR", "LEONIDA_DLSS_NR_COMPAT_DIR"]
+        );
+        assert_ne!(env[0].1, env[1].1);
     }
 
     /// `path` relative to the current folder when it can be (same drive), else as it is.

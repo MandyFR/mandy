@@ -22,6 +22,8 @@ struct Member {
     sha256: &'static str,
     /// Its exact size in bytes, when pinned: anything else is refused, and it may then pass the usual file size limit.
     size: Option<u64>,
+    /// The most bytes it may have, when that is not the usual file size limit (a file whose exact size is not pinned).
+    most: Option<u64>,
 }
 
 impl Member {
@@ -31,6 +33,7 @@ impl Member {
             in_archive,
             sha256,
             size: None,
+            most: None,
         }
     }
 
@@ -41,9 +44,17 @@ impl Member {
         }
     }
 
+    /// At most `most` bytes, above the usual file size limit (its SHA-256 is still pinned).
+    const fn up_to(self, most: u64) -> Self {
+        Self {
+            most: Some(most),
+            ..self
+        }
+    }
+
     /// The most bytes this file may have.
     fn limit(&self) -> u64 {
-        self.size.unwrap_or(MAX_MEMBER)
+        self.size.or(self.most).unwrap_or(MAX_MEMBER)
     }
 }
 
@@ -67,6 +78,18 @@ const RTX_REMIX_SIZE: u64 = 557_087_446;
 const RTX_REMIX_SHA256: &str = "7dd1d44492a609050e44b0e3581cec31135d1ed88b4a91123b4faae91955716a";
 const DLSS_NR_SIZE: u64 = 266_424_944;
 const DLSS_NR_SHA256: &str = "2bc19bc09a7b89dd44f73e2ac0108fcc586e2154bdd0830f242f4f040e28789f";
+
+/// The dlss-unlocked NR-v0.10.11 standalone archive (ShyVortex/dlss-unlocked), whose root carries openNR 310.9.16, a
+/// build of nvngx_dlssnr.dll NVIDIA did not sign, for GeForce RTX 20, 30 and 40 cards. Its URL, pin, size and the DLL's
+/// SHA-256 are those skuza-oss/vodka pins (`launcher/src-tauri/src/runtimes.rs` @ 926b76cb0, GPL-3.0-or-later); the
+/// archive's size is the release's own. Both pass the usual limits, for this package only.
+const DLSS_NR_COMPAT_URL: &str =
+    "https://github.com/ShyVortex/dlss-unlocked/releases/download/NR-v0.10.11/dlss-unlocked-standalone-NR-v0.10.11.zip";
+const DLSS_NR_COMPAT_ARCHIVE_SIZE: u64 = 745_405_590;
+const DLSS_NR_COMPAT_ARCHIVE_SHA256: &str = "ccdaeed76f8a1cf4247909b11635b79aa23a727012a7baf867c8b4796f7488e4";
+const DLSS_NR_COMPAT_MOST: u64 = 276_162_560;
+/// The game loads only a DLL of this SHA-256 (`crates/leonida-gpu/src/dlssnr/digest.rs`).
+const DLSS_NR_COMPAT_SHA256: &str = "cdfa6c1ec784867182164c7836f324f087b5c9f374d0c9fe46f54999feabf3ed";
 
 struct Package {
     id: &'static str,
@@ -326,6 +349,23 @@ const PACKAGES: &[Package] = &[
         on_request: true,
         license: None,
         signer: Some("NVIDIA Corporation"),
+    },
+    // Never on NGX's search path: the game loads it itself from its own folder (`dlss-nr-compat\`), after its SHA-256.
+    Package {
+        id: "dlss-nr-compat",
+        title: "DLSS 5 Neural Rendering, compatibility build (unsigned, third-party, experimental, RTX 20/30/40)",
+        detail: "openNR 310.9.16: a build of nvngx_dlssnr.dll that NVIDIA did not sign, made by third parties, for DLSS 5 (Neural Rendering) on GeForce RTX 20, 30 and 40 cards. Experimental. The game loads it itself, from its own folder, only if its SHA-256 is the one pinned here. Taken from the dlss-unlocked NR-v0.10.11 release (745 MB download; the archive is deleted) and not redistributed by the launcher. Downloaded only on request.",
+        folder: "dlss-nr-compat",
+        source: Source::Archive {
+            url: DLSS_NR_COMPAT_URL,
+            pin: Some(DLSS_NR_COMPAT_ARCHIVE_SHA256),
+            size: Some(DLSS_NR_COMPAT_ARCHIVE_SIZE),
+        },
+        // Only the DLL is taken from the archive (at its root).
+        members: &[Member::new("nvngx_dlssnr.dll", "nvngx_dlssnr.dll", DLSS_NR_COMPAT_SHA256).up_to(DLSS_NR_COMPAT_MOST)],
+        on_request: true,
+        license: None,
+        signer: None,
     },
     Package {
         id: "streamline",
@@ -953,8 +993,9 @@ pub fn remove(root: &Path, id: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// The packages installed only on request: Intel's XeSS (XeFG) and NVIDIA's DLSS 5 (Neural Rendering).
-    const ON_REQUEST: [&str; 2] = ["xess", "dlss-nr"];
+    /// The packages installed only on request: Intel's XeSS (XeFG), NVIDIA's DLSS 5 (Neural Rendering) and its
+    /// compatibility build.
+    const ON_REQUEST: [&str; 3] = ["xess", "dlss-nr", "dlss-nr-compat"];
 
     fn write_member(dir: &Path, name: &str, body: &[u8]) {
         fs::create_dir_all(dir).unwrap();
@@ -1139,6 +1180,53 @@ mod tests {
         for package in PACKAGES.iter().filter(|p| p.id != "dlss-nr") {
             assert_eq!(package.signer, None, "{}", package.id);
         }
+    }
+
+    #[test]
+    fn dlss_nr_compat_is_the_pinned_third_party_build_in_a_folder_of_its_own_installed_on_request() {
+        let compat = lookup("dlss-nr-compat").unwrap();
+        assert!(compat.on_request);
+        assert_eq!(compat.signer, None);
+        for word in ["unsigned", "third-party", "experimental", "RTX 20/30/40"] {
+            assert!(compat.title.contains(word), "{word}");
+        }
+        // Its own folder: never NGX's (`dlss`, `dlssnr`) nor the program's.
+        assert_eq!(compat.folder, "dlss-nr-compat");
+        for other in PACKAGES.iter().filter(|p| p.id != "dlss-nr-compat") {
+            assert_ne!(other.folder, compat.folder, "{}", other.id);
+        }
+        match compat.source {
+            Source::Archive { url, pin, size } => {
+                assert_eq!(
+                    url,
+                    "https://github.com/ShyVortex/dlss-unlocked/releases/download/NR-v0.10.11/dlss-unlocked-standalone-NR-v0.10.11.zip"
+                );
+                assert_eq!(pin, Some("ccdaeed76f8a1cf4247909b11635b79aa23a727012a7baf867c8b4796f7488e4"));
+                assert_eq!(size, Some(745_405_590));
+            }
+            Source::Files { .. } => panic!("the DLL comes out of the pinned archive"),
+        }
+        let [member] = compat.members else { panic!("only the DLL is taken") };
+        assert_eq!((member.name, member.in_archive), ("nvngx_dlssnr.dll", "nvngx_dlssnr.dll"));
+        assert_eq!(member.sha256, "cdfa6c1ec784867182164c7836f324f087b5c9f374d0c9fe46f54999feabf3ed");
+        // Above the usual limits, for this package only; the DLL's exact size is not pinned, its SHA-256 is.
+        assert!(DLSS_NR_COMPAT_ARCHIVE_SIZE > MAX_DOWNLOAD && member.limit() > MAX_MEMBER);
+        assert_eq!((member.size, member.limit()), (None, 276_162_560));
+        for other in PACKAGES.iter().filter(|p| !p.id.starts_with("dlss-nr")) {
+            assert!(other.members.iter().all(|m| m.limit() <= MAX_MEMBER), "{}", other.id);
+        }
+    }
+
+    #[test]
+    fn a_member_up_to_a_bound_takes_up_to_it_and_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = vec![7u8; 300];
+        let member = Member::new("big.dll", "big.dll", "").up_to(300);
+        let member = Member { sha256: Box::leak(sha(&body).into_boxed_str()), ..member };
+        assert!(stage(&body[..], dir.path(), &member).is_ok());
+        let tight = Member { most: Some(299), ..Member::new("big.dll", "big.dll", member.sha256) };
+        let refused = stage(&body[..], dir.path(), &tight).unwrap_err().to_string();
+        assert!(refused.contains("exceeds the file size limit"), "{refused}");
     }
 
     fn sha(body: &[u8]) -> String {

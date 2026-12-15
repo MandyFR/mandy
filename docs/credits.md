@@ -99,6 +99,15 @@ What Mandy takes from each project, file by file. The short list is in the READM
   precompile never ends, Navi 33's `0x73F0` kept on the list (`glass_known_good`, `LEONIDA_AMD_GLASS_PREPASS=1`
   puts it back, `crates/leonida-gpu/src/pipeline/make.rs`).
   Its `7e28100` (v0.7.1, work of VGLALALA): branches on a negated condition made plain (`emit/bitcode/opt.rs`).
+  Its `926b76cb0` (GPL-3.0-or-later) is the source of the direct loader of DLSS 5 Neural Rendering on GeForce RTX
+  20, 30 and 40 cards, its own adaptation of the D3D12 direct loader by @Git-Uzair and @morphberry for
+  @clshortfuse's openNR compatibility builds: the DLL loaded outside NGX with `LoadLibraryExW` and started with
+  `Init_Ext` on the device, its folders opened and kept, its SHA-256 checked against the one known build, its
+  `GetModuleFileName` imports answered as NGX's core during our calls, and the 610.88 driver floor
+  (`crates/leonida-gpu/src/dlssnr/direct.rs`, `caller.rs`, `digest.rs`); and of the launcher's `dlss-nr-compat`
+  package, its archive, pins and size bounds (`launcher/src-tauri/src/runtimes.rs`). Written here: the route
+  beside our NGX path (`dlssnr.rs`), the card test by name, the F1 texts, `LEONIDA_DLSS_NR_COMPAT_DIR` and the
+  tests.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
@@ -136,5 +145,6 @@ What Mandy takes from each project, file by file. The short list is in the READM
 - The files the launcher downloads when a setting needs them come from their publishers' own releases, under their
   own licences, and are not in this repository: Microsoft's Direct3D 12 Agility SDK, NVIDIA's DLSS, Streamline and
   `nvngx_dlssnr.dll` (from NVIDIA's RTX Remix release), AMD's FidelityFX, Intel's XeSS and SDL3. Two community tools
-  come from their authors' own GitHub releases, not from NVIDIA: MFG Unlocker (`dashdogy/MFG-Unlocker`) and the DLSS
-  INT8 accelerator (`sdli1995/dlssg_for_sm86`).
+  come from their authors' own GitHub releases, not from NVIDIA: MFG Unlocker (`dashdogy/MFG-Unlocker`), the DLSS
+  INT8 accelerator (`sdli1995/dlssg_for_sm86`) and, only on request, the unsigned openNR build of `nvngx_dlssnr.dll`
+  for RTX 20/30/40 cards, from the `NR-v0.10.11` release of `ShyVortex/dlss-unlocked`.
