@@ -580,15 +580,15 @@ fn primitive(g: Option<&GraphicsState>) -> Primitive {
 }
 
 /// The translation each stage of a graphics pipeline runs: (its first stage's form, its pixel
-/// stage's if it has a pixel program), from their programs' translations (the plain ones),
-/// whether the pipeline is a quad mask variant (`quad`) and what it draws (`primitive`). The
-/// 16-bit pairs run unpacked where packed ones would not hold
-/// (`leonida_shader::emit::hpairs::unpacked_stages`): the first stage's beside a pixel program
-/// replaced by hand-written code (`crate::shader_replace`, whose signature declares them
-/// unpacked); both stages' in a rectangle list (the geometry stage makes the fourth corner from
-/// three vertices' outputs), a line or a point list (a line's third vertex, a point's second and
-/// third, are not defined). A pipeline without a pixel program (the quad mask stage made for it
-/// reads only the position) runs its first stage's as it is.
+/// stage's if it has a pixel program), from their programs' translations (the plain ones), whether
+/// the pipeline is a quad mask variant (`quad`) and what it draws (`primitive`). The 16-bit pairs
+/// run unpacked where packed ones would not hold (`leonida_shader::emit::hpairs::unpacked_stages`):
+/// the first stage's beside a pixel program replaced by hand-written code (`crate::shader_replace`,
+/// whose signature declares them unpacked), and the pixel's beside a first stage replaced so; both
+/// stages' in a rectangle list (the geometry stage makes the fourth corner from three vertices'
+/// outputs), a line or a point list (a line's third vertex, a point's second and third, are not
+/// defined). A pipeline without a pixel program (the quad mask stage made for it reads only the
+/// position) runs its first stage's as it is.
 pub(crate) fn stage_forms(
     first: &Translated,
     pixel: Option<&Translated>,
@@ -741,7 +741,8 @@ impl HostPipeline {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         // Each stage, and the translation of its program it runs (`stage_forms`: unpacked 16-bit
-        // pairs for a replaced pixel program, rectangle lists, lines or points).
+        // pairs beside a replaced pixel, vertex or mesh program, and for rectangle lists, lines or
+        // points).
         let stages = if let Some(cs) = compute {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL, Form::Plain)]
         } else {

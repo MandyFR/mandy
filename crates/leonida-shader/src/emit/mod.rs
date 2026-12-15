@@ -406,14 +406,17 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
 /// [`translate`] with the console's 16-bit attribute pairs unpacked whatever
 /// `LEONIDA_HALF_PAIRS` says ([`hpairs`]): each 16-bit value a 32-bit component of its own, as
 /// with the switch off. For a vertex or mesh program whose pipeline's pixel program is replaced
-/// by hand-written code (`leonida-gpu` `shader_replace`), which declares the pairs so.
+/// by hand-written code (`leonida-gpu` `shader_replace`), which declares the pairs so; for a pixel
+/// program whose pipeline's vertex or mesh program is; and for both stages of a rectangle list, a
+/// line or a point list (`leonida-gpu` `pipeline/host.rs` `stage_forms`).
 pub fn translate_unpacked(container: &[u8]) -> Result<HostShader, ShaderError> {
     hpairs::with_level(hpairs::Level::Off, || translate(container))
 }
 
 /// [`translate_quad_masked`] with the 16-bit pairs unpacked, as [`translate_unpacked`]: a pixel
-/// program's quad mask variant in a pipeline whose stages run unpacked (a rectangle list, a line
-/// or a point list, `leonida-gpu` `pipeline/host.rs` `stage_forms`).
+/// program's quad mask variant in a pipeline whose pixel stage runs unpacked (a rectangle list, a
+/// line or a point list, or beside a replaced vertex or mesh program; `leonida-gpu`
+/// `pipeline/host.rs` `stage_forms`).
 pub fn translate_quad_masked_unpacked(container: &[u8]) -> Result<HostShader, ShaderError> {
     hpairs::with_level(hpairs::Level::Off, || translate_quad_masked(container))
 }
