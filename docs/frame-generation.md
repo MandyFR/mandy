@@ -12,8 +12,8 @@ page says what leonida does when it finds them, and which path its own DLSS fram
 
 On an RTX 40 or 50, DLSS's generated frames go through **NVIDIA Streamline** by default: DLSS-G presents and spaces
 them itself. leonida's own path (NGX) is the fallback. On an RTX 4070 Laptop at 1440p, 2x, PresentMon gives an
-average jump from one shown interval to the next of 5.1 ms through Streamline against 24.3 ms on the own path, whose
-frames arrive in pairs, for 20.1 title frames a second against 22.1 (2026-12-15, one run each).
+average jump from one shown interval to the next of 3.0 ms through Streamline against 24.3 ms on the own path, whose
+frames arrive in pairs, for 20.8 title frames a second against 22.1 (2026-12-15 and 16, one run each).
 An RTX 4060 (1080p, an older build, a virtual display adapter active) showed the opposite the same day: 15.6 frames a
 second shown through Streamline at 2x, 32.0 on the own path. The default of each family is one constant of
 `crates/leonida-gpu/src/slfg/choice.rs` (`RTX_40`, `RTX_50`).
@@ -21,7 +21,7 @@ second shown through Streamline at 2x, 32.0 on the own path. The default of each
 | | Path |
 |---|---|
 | `LEONIDA_FG_BACKEND` set, or a path picked in the menu (**Frame generation pacing**) | that one, always |
-| RTX 40/50, Windows, Streamline's files complete | Streamline (RTX 40: at 2x; 3x and up, below) |
+| RTX 40/50, Windows, Streamline's files complete | Streamline (RTX 40: 3x and up with the MFG Unlocker, below) |
 | RTX 40/50, a file missing | own path; the log, the menu and the launcher name the file |
 | RTX 40/50, Streamline showed nothing at an earlier start (kept with `LEONIDA_SL_GIVE_UP=1` only) | own path, until the driver, Streamline or Mandy changes |
 | RTX 20/30, other cards, Wine, OptiScaler next to `leonida.exe` | as in "What is chosen" below |
@@ -46,14 +46,14 @@ version was that version's default and is read as auto.
   `streamline\no-frames.txt` in the data folder keeps it for the next starts, for one driver, one Streamline and one
   build of Mandy; it is deleted once Streamline generates again. Only for the automatic pick, never with an external
   MFG Unlocker or OptiScaler.
-- **3x and up on an RTX 40**, with the built-in MFG Unlocker, go through the own path, which showed all its frames at
-  3x on an RTX 4060: Streamline is not loaded where 3x is asked for at the start. One path has the whole run: 3x
-  picked in the menu during a 2x run shows as `2x (3x asked)` and runs from the next start. Without the unlocker both paths make
-  2x, and Streamline keeps it. Through Streamline (`LEONIDA_FG_BACKEND=streamline`, to try it), DLSS-G refuses more frames than `nvngx_dlssg.dll` gives as its most when Streamline
-  takes the device: one, below RTX 50. The gate the built-in MFG Unlocker opens is another check and does not change
-  that number, however early it is opened. With the unlocker on before the start, leonida then raises the number too,
-  in the loaded file and before Streamline reads it (not seen at work in the game yet); with a file it does not know,
-  Streamline stays at 2x. The menu never shows a 3x that does not run.
+- **3x and up on an RTX 40**, with the built-in MFG Unlocker, go through Streamline too. DLSS-G refuses more frames
+  than `nvngx_dlssg.dll` gives as its most when Streamline takes the device: one, below RTX 50. The gate the built-in
+  MFG Unlocker opens is another check and does not change that number, however early it is opened. With the unlocker on
+  before the start, leonida then raises the number too, in the loaded file and before Streamline reads it; with a file
+  it does not know, or the unlocker turned on during the run, Streamline stays at 2x. The menu never shows a 3x that
+  does not run. On an RTX 4070 Laptop at 1440p, 3x: 61.2 frames a second shown and a jump of 1.7 ms, against 59.5 and
+  14.2 ms on the own path, which had fewer of the title's frames over 100 ms (10 against 18; 2026-12-16, one run
+  each). `RTX_40_PAST_2X` in `choice.rs` gives 3x and up back to the own path.
 
 ## What is detected, and how
 

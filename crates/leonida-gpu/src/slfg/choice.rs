@@ -24,12 +24,12 @@ const RTX_40: Way = Way::Streamline;
 /// The same for an RTX 50.
 const RTX_50: Way = Way::Streamline;
 /// What an RTX 40 takes for 3x and up, with the built-in MFG Unlocker, where
-/// [`RTX_40`] is Streamline. leonida's own path showed all its frames there
-/// (an RTX 4060 at 1080p, 2026-12-15); through Streamline it needs a number
-/// raised in NVIDIA's model ([`crate::mfg::raise_streamline_most`]), not seen
-/// at work in the game yet, which `LEONIDA_FG_BACKEND=streamline` tries. Taken
-/// up at the start: one path has the whole run.
-const RTX_40_PAST_2X: Way = Way::Own;
+/// [`RTX_40`] is Streamline. Through Streamline it needs a number raised in
+/// NVIDIA's model ([`crate::mfg::raise_streamline_most`]): an RTX 4070 Laptop
+/// at 1440p showed 61 frames a second so, 1.7 ms from one interval to the next,
+/// against 60 and 14.2 ms on leonida's own path (2026-12-16, one run each).
+/// Taken up at the start: one path has the whole run.
+const RTX_40_PAST_2X: Way = Way::Streamline;
 
 /// What [`choose`] goes by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,11 +358,11 @@ mod tests {
         assert_eq!(choose_with(Facts { files: false, ..ada }, Way::Own, Way::Own), Choice::AsBefore);
     }
 
-    /// 3x and up on an RTX 40 stay on leonida's own path while 2x is
-    /// Streamline's; not without the unlocker, with an external one, or on
+    /// With [`RTX_40_PAST_2X`] turned over, 3x and up on an RTX 40 stay on
+    /// leonida's own path while 2x is Streamline's; not without the unlocker, with an external one, or on
     /// an RTX 50, whose 3x and 4x are its own.
     #[test]
-    fn past_2x_an_rtx_40_stays_on_our_own_path() {
+    fn past_2x_an_rtx_40_takes_the_path_of_its_constant() {
         assert!(past_2x_rule(Way::Own, Arch::Ada, true, false));
         assert!(!past_2x_rule(Way::Own, Arch::Ada, false, false));
         assert!(!past_2x_rule(Way::Own, Arch::Ada, true, true));
