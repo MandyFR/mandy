@@ -1408,6 +1408,7 @@ mod tests {
         assert_eq!(fs::read(root.path().join("Mandy").join(LAUNCHER_EXE)).unwrap(), b"launcher");
         assert!(fetch.asked(&github_zip_url("2.0.5")) && fetch.asked(SUMS_URL), "{:?}", fetch.asked.borrow());
         assert!(!fetch.asked(ZIP_URL) && !fetch.asked(&github_sums_url("2.0.5")), "{:?}", fetch.asked.borrow());
+        assert!(!fetch.asked(&Source::GitHub.tag_api("2.0.5")), "GitHub's API is not asked: {:?}", fetch.asked.borrow());
         assert!(lines.borrow().iter().any(|l| l.starts_with("mandy-win64.zip of v2.0.5 from GitHub,")), "{:?}", lines.borrow());
     }
 
@@ -1456,8 +1457,10 @@ mod tests {
         assert!(!fetch.asked_github(), "{:?}", fetch.asked.borrow());
         install_release(&fetch, &release, &root.path().join("Mandy"), &no_progress()).unwrap();
         assert_eq!(fs::read(root.path().join("Mandy").join(LAUNCHER_EXE)).unwrap(), b"launcher 2.0.6");
-        // For the zip, GitHub's release v2.0.6 is looked for (it has none); its v2.0.5 is never downloaded.
-        assert!(fetch.asked(&Source::GitHub.tag_api("2.0.6")) && !fetch.asked(&github_zip_url("2.0.5")));
+        // For the zip, GitHub's release v2.0.6 is tried at its download address (it has none, HTTP 404); its v2.0.5 is
+        // never downloaded, and its API never asked.
+        assert!(fetch.asked(&github_zip_url("2.0.6")) && !fetch.asked(&github_zip_url("2.0.5")));
+        assert!(!fetch.asked(&Source::GitHub.tag_api("2.0.6")));
     }
 
     /// GitHub serves a zip whose SHA-256 is not SHA256SUMS.txt's: refused, nothing kept.

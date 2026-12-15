@@ -585,11 +585,17 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
     let mode = status.mode.context("Mandy is already installed")?;
     let target = selfinstall::resolve_target(chosen, &places, mode, &selfinstall::forbidden_of_this_pc())?;
     selfinstall::ensure_writable(&target)?;
+    // The last progress shown: a line that says where a file comes from keeps it (the bar does not jump back).
+    let last = std::cell::Cell::new((0u64, None::<u64>));
     let progress = |stage: &str, message: String, bytes: u64, total: Option<u64>| {
         // Where each file comes from, and a switch of host, also go to launcher.log.
-        if stage == updater::SOURCE_STAGE {
+        let (bytes, total) = if stage == updater::SOURCE_STAGE {
             updater::log_line(&state.base, &message);
-        }
+            last.get()
+        } else {
+            last.set((bytes, total));
+            (bytes, total)
+        };
         let _ = app.emit(
             "selfinstall-progress",
             updater::UpdateProgress { stage: stage.to_owned(), message, bytes, total, fallback: None },

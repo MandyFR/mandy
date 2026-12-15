@@ -80,6 +80,20 @@ impl Source {
 /// about 35 MB/s, Mandy's Forgejo at about 1 MB/s (measured 15/12/2026, the same release on both). Each is tried once.
 pub(crate) const FILE_SOURCES: [Source; 2] = [Source::GitHub, Source::Mirror];
 
+/// How slow the first host of [`FILE_SOURCES`] may be before its download is given up for the second: fewer than
+/// `min_bytes` in `window` (no answer at all included). The second host keeps the client's own timeouts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Stall {
+    pub window: Duration,
+    pub min_bytes: u64,
+}
+
+/// GitHub is given up under about 100 KB/s held for 20 s.
+pub(crate) const GITHUB_STALL: Stall = Stall { window: Duration::from_secs(20), min_bytes: 20 * 100 * 1024 };
+
+/// The connection to GitHub for the zip: given up after this (the Forgejo keeps the client's 15 s).
+const GITHUB_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Reads through Mandy's Forgejo, and through GitHub only when the Forgejo cannot be reached ([`is_unreachable`]). Any
 /// other failure of the Forgejo (HTTP 404, a release it describes badly) is the answer: GitHub is not asked. When both
 /// fail, the error names both.
@@ -348,8 +362,12 @@ fn redirect_policy() -> reqwest::redirect::Policy {
 }
 
 pub(crate) fn http_client(timeout: Duration) -> Result<Client> {
+    http_client_with(Duration::from_secs(15), timeout)
+}
+
+fn http_client_with(connect: Duration, timeout: Duration) -> Result<Client> {
     Client::builder()
-        .connect_timeout(Duration::from_secs(15))
+        .connect_timeout(connect)
         .timeout(timeout)
         .redirect(redirect_policy())
         // GitHub's API refuses a request without one; no token is sent (its public API).
@@ -458,6 +476,104 @@ pub(crate) trait Fetch {
         let (reader, _) = self.open(url)?;
         read_text(reader, url, limit)
     }
+
+    /// [`Fetch::open`] for a host given up when it is too slow ([`Stall`]): no wait for the answer or for a piece of
+    /// the body lasts longer than `stall.window`, and the connection is made with a short timeout. The rate itself is
+    /// checked by the reader's caller. The tests' tables answer at once: `open`.
+    fn open_guarded(&self, url: &str, stall: Stall) -> Result<(Box<dyn Read>, Option<u64>)> {
+        let _ = stall;
+        self.open(url)
+    }
+}
+
+/// A piece of an answer read by [`pump`]'s thread.
+enum Piece {
+    Head(Result<Option<u64>>),
+    Data(Vec<u8>),
+    End,
+    Failed(std::io::Error),
+}
+
+/// Opens and reads an answer on a thread of its own, so that no wait lasts longer than `wait`: the answer not there by
+/// then is a host that cannot be reached (`host`), and a body that sends nothing for that long fails its read with a
+/// timeout. The thread ends at its next piece once the reader is dropped, or with the client's own timeout.
+fn pump<F>(open: F, host: String, wait: Duration) -> Result<(Box<dyn Read>, Option<u64>)>
+where
+    F: FnOnce() -> Result<(Box<dyn Read + Send>, Option<u64>)> + Send + 'static,
+{
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+    let (tx, rx) = sync_channel::<Piece>(16);
+    std::thread::spawn(move || {
+        let (mut reader, length) = match open() {
+            Ok(opened) => opened,
+            Err(error) => {
+                let _ = tx.send(Piece::Head(Err(error)));
+                return;
+            }
+        };
+        if tx.send(Piece::Head(Ok(length))).is_err() {
+            return;
+        }
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let piece = match reader.read(&mut buffer) {
+                Ok(0) => Piece::End,
+                Ok(n) => Piece::Data(buffer[..n].to_vec()),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => Piece::Failed(error),
+            };
+            let last = !matches!(piece, Piece::Data(_));
+            if tx.send(piece).is_err() || last {
+                return;
+            }
+        }
+    });
+    match rx.recv_timeout(wait) {
+        Ok(Piece::Head(Ok(length))) => Ok((Box::new(Pumped { rx, wait, pending: Vec::new(), at: 0, done: false }), length)),
+        Ok(Piece::Head(Err(error))) => Err(error),
+        Ok(_) => bail!("{host} answered out of order"),
+        Err(RecvTimeoutError::Timeout) => {
+            Err(anyhow!("no answer within {} s", wait.as_secs_f32()).context(Unreachable(host)))
+        }
+        Err(RecvTimeoutError::Disconnected) => Err(anyhow!("the download stopped").context(Unreachable(host))),
+    }
+}
+
+/// The body [`pump`]'s thread reads.
+struct Pumped {
+    rx: std::sync::mpsc::Receiver<Piece>,
+    wait: Duration,
+    pending: Vec<u8>,
+    at: usize,
+    done: bool,
+}
+
+impl Read for Pumped {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::sync::mpsc::RecvTimeoutError;
+        while self.at == self.pending.len() {
+            if self.done {
+                return Ok(0);
+            }
+            match self.rx.recv_timeout(self.wait) {
+                Ok(Piece::Data(bytes)) => (self.pending, self.at) = (bytes, 0),
+                Ok(Piece::End) => self.done = true,
+                Ok(Piece::Failed(error)) => return Err(error),
+                Ok(Piece::Head(_)) => return Err(std::io::Error::other("answer out of order")),
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("nothing received for {} s", self.wait.as_secs_f32()),
+                    ));
+                }
+                Err(RecvTimeoutError::Disconnected) => return Err(std::io::Error::other("the download stopped")),
+            }
+        }
+        let n = buf.len().min(self.pending.len() - self.at);
+        buf[..n].copy_from_slice(&self.pending[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
 }
 
 fn read_text(reader: Box<dyn Read>, url: &str, limit: u64) -> Result<String> {
@@ -474,7 +590,7 @@ pub(crate) struct HttpFetch(pub(crate) Client);
 const SMALL_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl HttpFetch {
-    fn send(&self, url: &str, timeout: Option<Duration>) -> Result<(Box<dyn Read>, Option<u64>)> {
+    fn send(&self, url: &str, timeout: Option<Duration>) -> Result<(Box<dyn Read + Send>, Option<u64>)> {
         ensure!(allowed_update_url(url), "Refusing to connect to an unknown host: {url}");
         let host = url.trim_start_matches("https://").split('/').next().unwrap_or(url).to_owned();
         let mut request = self.0.get(url).header("Accept", "application/json, application/octet-stream, */*");
@@ -501,7 +617,17 @@ impl HttpFetch {
 
 impl Fetch for HttpFetch {
     fn open(&self, url: &str) -> Result<(Box<dyn Read>, Option<u64>)> {
-        self.send(url, None)
+        let (reader, length) = self.send(url, None)?;
+        Ok((reader, length))
+    }
+
+    fn open_guarded(&self, url: &str, stall: Stall) -> Result<(Box<dyn Read>, Option<u64>)> {
+        ensure!(allowed_update_url(url), "Refusing to connect to an unknown host: {url}");
+        // Its own client: a short connection timeout; the total one bounds how long the thread can stay behind.
+        let fetch = HttpFetch(http_client_with(GITHUB_CONNECT_TIMEOUT, Duration::from_secs(300))?);
+        let host = url.trim_start_matches("https://").split('/').next().unwrap_or(url).to_owned();
+        let owned = url.to_owned();
+        pump(move || fetch.send(&owned, None), host, stall.window)
     }
 
     fn text(&self, url: &str, limit: u64) -> Result<String> {
@@ -578,13 +704,19 @@ fn local(what: &'static str) -> impl FnOnce(std::io::Error) -> anyhow::Error {
 }
 
 /// The address and size of mandy-win64.zip in the release of the same tag on `source`: the metadata's own when it came
-/// from that host, otherwise read from that host's release of tag `v{version}` (which must be that very tag).
+/// from that host; on GitHub otherwise, the release's download address for tag `v{version}`; on the Forgejo otherwise,
+/// read from its release of tag `v{version}` (which must be that very tag).
 fn asset_on(fetch: &dyn Fetch, info: &UpdateInfo, source: Source) -> Result<(String, Option<u64>)> {
     if source == metadata_source(info) {
         let url = info.asset_url.clone().context("Release is missing mandy-win64.zip")?;
         return Ok((url, info.asset_size));
     }
     let version = &info.latest_version;
+    if source == Source::GitHub {
+        // The release's download address, without GitHub's API (60 requests an hour per address, shared behind a
+        // NAT): an HTTP 404 there sends the download to the Forgejo, and the SHA-256 is the Forgejo's anyway.
+        return Ok((format!("https://github.com/{GITHUB_REPO}/releases/download/v{version}/{ASSET_NAME}"), None));
+    }
     let there = release_info(fetch, source, &source.tag_api(version))?;
     ensure!(
         there.latest_version == *version,
@@ -599,7 +731,7 @@ fn asset_on(fetch: &dyn Fetch, info: &UpdateInfo, source: Source) -> Result<(Str
 }
 
 /// Downloads mandy-win64.zip from `source` into a temporary file, within the size limit, and gives it only when its
-/// SHA-256 is `expected`.
+/// SHA-256 is `expected`. With `stall`, the download is given up when it is that slow ([`Stall`]).
 fn download_zip_from(
     fetch: &dyn Fetch,
     info: &UpdateInfo,
@@ -607,6 +739,7 @@ fn download_zip_from(
     expected_hash: &str,
     dir: Option<&Path>,
     progress: Progress<'_>,
+    stall: Option<Stall>,
 ) -> Result<NamedTempFile> {
     let host = source.host();
     let (asset_url, asset_size) = asset_on(fetch, info, source)?;
@@ -616,7 +749,11 @@ fn download_zip_from(
     );
     let downloading = format!("Downloading Mandy v{} from {host}…", info.latest_version);
     progress("downloading", downloading.clone(), 0, asset_size);
-    let (mut response, length) = fetch.open(&asset_url).context("Downloading mandy-win64.zip")?;
+    let (mut response, length) = match stall {
+        Some(stall) => fetch.open_guarded(&asset_url, stall),
+        None => fetch.open(&asset_url),
+    }
+    .context("Downloading mandy-win64.zip")?;
     let total = length.or(asset_size);
     if let Some(len) = total {
         ensure!(len <= MAX_RELEASE_ZIP, "Update archive exceeds size limit");
@@ -631,6 +768,7 @@ fn download_zip_from(
     let mut buffer = [0u8; 64 * 1024];
     let mut downloaded = 0u64;
     let mut last_emit = Instant::now();
+    let (mut window_start, mut window_bytes) = (Instant::now(), 0u64);
     loop {
         let n = response
             .read(&mut buffer)
@@ -639,6 +777,19 @@ fn download_zip_from(
             break;
         }
         downloaded += n as u64;
+        if let Some(stall) = stall {
+            window_bytes += n as u64;
+            let elapsed = window_start.elapsed();
+            if elapsed >= stall.window {
+                ensure!(
+                    window_bytes >= stall.min_bytes,
+                    "{host} sent {window_bytes} bytes in {:.1} s, under {} KB/s: given up",
+                    elapsed.as_secs_f32(),
+                    stall.min_bytes / 1024 / stall.window.as_secs().max(1)
+                );
+                (window_start, window_bytes) = (Instant::now(), 0);
+            }
+        }
         ensure!(
             downloaded <= MAX_RELEASE_ZIP,
             "Update archive exceeded size limit"
@@ -669,7 +820,8 @@ fn download_zip_from(
 
 /// Downloads the release's SHA256SUMS.txt from the host that gave the metadata, then its mandy-win64.zip from the
 /// release of the same tag on GitHub first and on Mandy's Forgejo second ([`FILE_SOURCES`]), each once: the second is
-/// tried when the first has no such release or file, cannot be reached (HTTP 5xx), cuts the download, or serves a zip
+/// tried when the first has no such release or file, cannot be reached (HTTP 5xx), cuts the download, is too slow
+/// ([`GITHUB_STALL`]: under about 100 KB/s for 20 s, its connection given 10 s), or serves a zip
 /// whose SHA-256 is not the one SHA256SUMS.txt names. Every address is one [`allowed_update_url`] takes, within the size
 /// limits; the zip is given only with that SHA-256, and a temporary file goes otherwise. `dir` is where the temporary
 /// file is made (the system's temporary folder when absent or not writable). Where each file came from, and a switch of
@@ -679,6 +831,17 @@ pub(crate) fn download_verified_zip_with(
     info: &UpdateInfo,
     dir: Option<&Path>,
     progress: Progress<'_>,
+) -> Result<NamedTempFile> {
+    download_verified_zip_tuned(fetch, info, dir, progress, GITHUB_STALL)
+}
+
+/// [`download_verified_zip_with`], GitHub given up as slow as `github_stall` says.
+fn download_verified_zip_tuned(
+    fetch: &dyn Fetch,
+    info: &UpdateInfo,
+    dir: Option<&Path>,
+    progress: Progress<'_>,
+    github_stall: Stall,
 ) -> Result<NamedTempFile> {
     let checksums_url = info
         .checksums_url
@@ -718,7 +881,8 @@ pub(crate) fn download_verified_zip_with(
                 None,
             );
         }
-        match download_zip_from(fetch, info, source, &expected_hash, dir, progress) {
+        let stall = (source == Source::GitHub).then_some(github_stall);
+        match download_zip_from(fetch, info, source, &expected_hash, dir, progress, stall) {
             Ok(temp) => {
                 progress(
                     SOURCE_STAGE,
@@ -1080,7 +1244,19 @@ mod tests {
         down: Vec<String>,
         broken: Vec<String>,
         cut: Vec<String>,
+        slow: Vec<String>,
         asked: std::cell::RefCell<Vec<String>>,
+    }
+
+    /// A body that gives one byte every 20 ms.
+    struct SlowReader(std::io::Cursor<Vec<u8>>);
+
+    impl Read for SlowReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(20));
+            let one = buf.len().min(1);
+            self.0.read(&mut buf[..one])
+        }
     }
 
     /// A body that stops with a reset connection once its bytes are read.
@@ -1127,6 +1303,9 @@ mod tests {
             }
             let bytes = self.answers.get(url).ok_or_else(|| NotFound(url.to_owned()))?.clone();
             let len = bytes.len() as u64;
+            if self.slow.iter().any(|c| c == url) {
+                return Ok((Box::new(SlowReader(std::io::Cursor::new(bytes))), Some(len)));
+            }
             if self.cut.iter().any(|c| c == url) {
                 let half = bytes[..bytes.len() / 2].to_vec();
                 return Ok((Box::new(CutReader(std::io::Cursor::new(half))), Some(len)));
@@ -1273,13 +1452,17 @@ mod tests {
 
     /// The check, then the download: the zip's bytes (or the error) and the lines that say where the files came from.
     fn update_through(fetch: &Table) -> (Result<Vec<u8>>, Vec<String>) {
+        update_through_with(fetch, GITHUB_STALL)
+    }
+
+    fn update_through_with(fetch: &Table, github_stall: Stall) -> (Result<Vec<u8>>, Vec<String>) {
         let info = check_with(fetch).unwrap();
         let lines = std::cell::RefCell::new(Vec::new());
-        let result = download_verified_zip_with(fetch, &info, None, &|stage, message, _, _| {
+        let result = download_verified_zip_tuned(fetch, &info, None, &|stage, message, _, _| {
             if stage == SOURCE_STAGE {
                 lines.borrow_mut().push(message);
             }
-        })
+        }, github_stall)
         .map(|mut temp| {
             let mut bytes = Vec::new();
             temp.read_to_end(&mut bytes).unwrap();
@@ -1302,25 +1485,25 @@ mod tests {
         assert_eq!(fake.times(FORGEJO_SUMS), 1);
         assert_eq!(fake.times(&github_sums("9.0.0")), 0);
         assert_eq!(fake.times(&Source::GitHub.latest_api()), 0);
+        // GitHub's API is not asked at all (its hourly limit): the zip's address is the release's download address.
+        assert!(!fake.asked.borrow().iter().any(|url| url.starts_with("https://api.github.com/")), "{:?}", fake.asked.borrow());
         assert!(lines.iter().any(|l| l == "SHA256SUMS.txt of v9.0.0 from Mandy's Forgejo"), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("mandy-win64.zip of v9.0.0 from GitHub,")), "{lines:?}");
     }
 
-    /// GitHub cannot be reached (a timeout, an HTTP 5xx, at its API or at its file), or cuts the zip halfway: the zip
-    /// comes from the Forgejo, and the log says why.
+    /// GitHub cannot be reached (a timeout, an HTTP 5xx), or cuts the zip halfway: the zip comes from the Forgejo, and
+    /// the log says why.
     #[test]
     fn the_zip_comes_from_the_forgejo_when_github_fails() {
         let zip = b"release 9.0.0".as_slice();
-        for failure in ["api down", "api 503", "file down", "file 503", "file cut"] {
+        for failure in ["file down", "file 503", "file cut"] {
             let mut fake = forgejo_and_github(zip, Some(zip));
-            let (list, url) = match failure {
-                "api down" => (&mut fake.down, Source::GitHub.tag_api("9.0.0")),
-                "api 503" => (&mut fake.broken, Source::GitHub.tag_api("9.0.0")),
-                "file down" => (&mut fake.down, github_zip("9.0.0")),
-                "file 503" => (&mut fake.broken, github_zip("9.0.0")),
-                _ => (&mut fake.cut, github_zip("9.0.0")),
+            let list = match failure {
+                "file down" => &mut fake.down,
+                "file 503" => &mut fake.broken,
+                _ => &mut fake.cut,
             };
-            list.push(url);
+            list.push(github_zip("9.0.0"));
             let (bytes, lines) = update_through(&fake);
             assert_eq!(bytes.unwrap(), zip, "{failure}");
             assert_eq!(fake.times(FORGEJO_ZIP), 1, "{failure}");
@@ -1358,26 +1541,82 @@ mod tests {
         assert_eq!((fake.times(&github_zip("9.0.0")), fake.times(FORGEJO_ZIP)), (1, 1));
     }
 
-    /// GitHub has no release of that tag, or one without the zip, or answers with another tag: the zip comes from the
-    /// Forgejo.
+    /// GitHub has no release of that tag, or no zip in it (HTTP 404 at the release's download address): the zip comes
+    /// from the Forgejo, and GitHub's API is not asked.
     #[test]
     fn a_tag_missing_on_github_takes_the_forgejo() {
         let zip = b"release 9.0.0".as_slice();
-        let without_zip = serde_json::json!({"tag_name": "v9.0.0", "assets": [
-            {"name": "SHA256SUMS.txt", "browser_download_url": github_sums("9.0.0")}]})
-        .to_string();
-        let other_tag = String::from_utf8(release_json("8.0.0")).unwrap();
-        for github in [None, Some(without_zip), Some(other_tag)] {
-            let mut fake = forgejo_and_github(zip, None);
-            if let Some(release) = &github {
-                fake = fake.with(&Source::GitHub.tag_api("9.0.0"), release.as_bytes());
+        let fake = forgejo_and_github(zip, None);
+        let (bytes, lines) = update_through(&fake);
+        assert_eq!(bytes.unwrap(), zip);
+        assert_eq!((fake.times(&github_zip("9.0.0")), fake.times(FORGEJO_ZIP)), (1, 1));
+        assert!(!fake.asked.borrow().iter().any(|url| url.starts_with("https://api.github.com/")), "{:?}", fake.asked.borrow());
+        assert!(lines.iter().any(|l| l.contains("HTTP 404")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("mandy-win64.zip of v9.0.0 from Mandy's Forgejo,")), "{lines:?}");
+    }
+
+    /// GitHub sends the zip too slowly (under the rate for a whole window): it is given up and the zip comes from the
+    /// Forgejo, which is not held to that rate. The window is shortened here (50 ms); a fast GitHub is kept with it.
+    #[test]
+    fn a_slow_github_is_given_up_for_the_forgejo() {
+        let zip = b"release 9.0.0".as_slice();
+        let short = Stall { window: Duration::from_millis(50), min_bytes: 1000 };
+        let mut fake = forgejo_and_github(zip, Some(zip));
+        fake.slow.push(github_zip("9.0.0"));
+        let started = Instant::now();
+        let (bytes, lines) = update_through_with(&fake, short);
+        assert_eq!(bytes.unwrap(), zip);
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(lines.iter().any(|l| l.contains("GitHub sent") && l.contains("given up")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("mandy-win64.zip of v9.0.0 from Mandy's Forgejo,")), "{lines:?}");
+        // The Forgejo as slow is still waited for.
+        let mut fake = forgejo_and_github(zip, Some(b"another zip"));
+        fake.slow.push(FORGEJO_ZIP.to_owned());
+        assert_eq!(update_through_with(&fake, short).0.unwrap(), zip);
+        // A GitHub that answers at once is kept, with the same window.
+        let fake = forgejo_and_github(zip, Some(zip));
+        assert_eq!(update_through_with(&fake, short).0.unwrap(), zip);
+        assert_eq!(fake.times(FORGEJO_ZIP), 0);
+    }
+
+    /// The real client's guarded open ([`pump`]): an answer that does not come, or a body that stops sending, fails
+    /// after the window instead of the client's five minutes; a body that comes is read whole.
+    #[test]
+    fn a_host_that_hangs_is_given_up_after_the_window() {
+        let wait = Duration::from_millis(100);
+        let started = Instant::now();
+        let error = pump(|| { std::thread::sleep(Duration::from_secs(2)); bail!("late") }, "github.com".to_owned(), wait)
+            .err()
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        assert!(is_unreachable(&error), "{error:#}");
+
+        struct Hangs(bool);
+        impl Read for Hangs {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::replace(&mut self.0, true) {
+                    std::thread::sleep(Duration::from_secs(2));
+                    return Ok(0);
+                }
+                buf[..3].copy_from_slice(b"abc");
+                Ok(3)
             }
-            let (bytes, lines) = update_through(&fake);
-            assert_eq!(bytes.unwrap(), zip, "{github:?}");
-            assert_eq!(fake.times(&Source::GitHub.tag_api("9.0.0")), 1);
-            assert_eq!(fake.times(FORGEJO_ZIP), 1);
-            assert!(lines.iter().any(|l| l.starts_with("mandy-win64.zip of v9.0.0 from Mandy's Forgejo,")), "{lines:?}");
         }
+        let (mut reader, _) = pump(|| Ok((Box::new(Hangs(false)) as Box<dyn Read + Send>, None)), "github.com".to_owned(), wait).unwrap();
+        let mut bytes = Vec::new();
+        let started = Instant::now();
+        let error = reader.read_to_end(&mut bytes).unwrap_err();
+        assert_eq!((bytes.as_slice(), error.kind()), (b"abc".as_slice(), std::io::ErrorKind::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+
+        let body = vec![7u8; 300 * 1024];
+        let sent = body.clone();
+        let (mut reader, length) =
+            pump(move || Ok((Box::new(std::io::Cursor::new(sent)) as Box<dyn Read + Send>, Some(300 * 1024))), "h".to_owned(), wait)
+                .unwrap();
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!((bytes, length), (body, Some(300 * 1024)));
     }
 
     /// The metadata come from GitHub (the Forgejo cannot be reached): the zip still comes from GitHub, checked against
