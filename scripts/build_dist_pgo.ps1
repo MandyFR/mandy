@@ -49,7 +49,7 @@ try {
     }
     else {
         $raw = @(Get-ChildItem -Path $profiles -Filter '*.profraw' -ErrorAction SilentlyContinue)
-        if ($raw.Count -eq 0) { throw "no .profraw in $profiles: play with the instrumented exe first" }
+        if ($raw.Count -eq 0) { throw "no .profraw in ${profiles}: play with the instrumented exe first" }
         $profdata = Find-ProfData
         & $profdata merge -o $merged @($raw | ForEach-Object { $_.FullName })
         if ($LASTEXITCODE -ne 0) { throw 'llvm-profdata merge failed' }
