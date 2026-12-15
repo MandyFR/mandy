@@ -195,7 +195,7 @@ pub(crate) enum Load {
     /// 3x or more is asked for on an RTX 40 ([`past_2x_is_own`]): as without
     /// Streamline, on leonida's own swap chain.
     Past2x,
-    /// `LEONIDA_SL_PRELOAD=0` and no frame generation asked for at the start.
+    /// No frame generation asked for at the start, nor `LEONIDA_SL_PRELOAD=1`.
     NotAsked,
 }
 
@@ -217,13 +217,15 @@ fn load_rule(automatic: bool, generator: u32, count: u32, preload: bool, past_2x
     }
 }
 
-/// Whether Streamline is loaded at this start. With `LEONIDA_SL_PRELOAD` (on
-/// unless `0`) it is even where frame generation starts off, so that the
-/// menu can turn it on later: the swap chain has to be Streamline's from
-/// the start. As skuza-oss/vodka (`streamline::init`, every run whose folder
+/// Whether Streamline is loaded at this start: where frame generation is on
+/// then. With `LEONIDA_SL_PRELOAD=1` (off unless asked) it is even where it
+/// starts off, so that the menu can turn it on later: the swap chain has to be
+/// Streamline's from the start. Off, because a game without frame generation
+/// would start some four seconds later (an RTX 4070 Laptop) and present through
+/// its proxy for nothing. As skuza-oss/vodka (`streamline::init`, every run whose folder
 /// has the files), GPL-3.0-or-later.
 pub(crate) fn loads() -> Load {
-    let preload = !std::env::var("LEONIDA_SL_PRELOAD").is_ok_and(|v| v.trim() == "0");
+    let preload = std::env::var("LEONIDA_SL_PRELOAD").is_ok_and(|v| v.trim() == "1");
     let count = crate::dlssfg::asked_count();
     load_rule(automatic(), crate::dlssfg::asked_generator(), count, preload, past_2x_is_own(count))
 }

@@ -42,9 +42,10 @@
 //! from then on, on the same device and swap chain, and from the next start
 //! ([`choice`]).
 //!
-//! Picked by itself, it is loaded at the start even with frame generation off
-//! (`LEONIDA_SL_PRELOAD=0`: only where it is asked for then), since the swap
-//! chain has to be Streamline's before the menu turns it on. Another generator
+//! Picked by itself, it is loaded only where frame generation is on at the
+//! start: the swap chain has to be Streamline's from then, so turned on later
+//! in the menu, the own path has it until the next start
+//! (`LEONIDA_SL_PRELOAD=1`: loaded at every start). Another generator
 //! chosen in the menu presents through that swap chain with DLSS-G off
 //! ([`stand_aside`]).
 //!
@@ -313,7 +314,7 @@ pub(crate) fn init() {
             }
             Load::NotAsked => {
                 tracing::info!(
-                    "frame generation: Streamline not loaded, none is asked for at the start (LEONIDA_SL_PRELOAD=0); turned on in the menu, DLSS goes through leonida's own path"
+                    "frame generation: Streamline not loaded, none is asked for at the start; turned on in the menu, DLSS goes through leonida's own path until the next start (LEONIDA_SL_PRELOAD=1 loads it anyway)"
                 );
                 fell_back(Fallback::NextStart);
                 return;

@@ -30,11 +30,12 @@ The menu's row is on **auto** until it is touched, and auto is written nowhere (
 line); leonida's own path picked there is kept as `fg_backend = own`. An `ngx` in a settings file shared from an older
 version was that version's default and is read as auto.
 
-- **Loaded at the start.** The swap chain has to be Streamline's before frame generation is turned on, so Streamline
-  is loaded with the game even where frame generation starts off; DLSS-G then stays off and is told nothing of the
-  frames. `LEONIDA_SL_PRELOAD=0` loads it only where frame generation is on at the start. With another generator
-  chosen at the start (FSR, MVFG, DittoSR, XeFG) nothing of it is loaded. Only the game's process loads it, not the
-  ones that make pipelines.
+- **Loaded where frame generation is on at the start.** The swap chain has to be Streamline's before frame generation
+  is turned on. Turned on later in the menu, DLSS goes through the own path until the next start, and the menu says so.
+  `LEONIDA_SL_PRELOAD=1` loads it at every start, DLSS-G off until it is asked for: off by default, since the start is
+  then some four seconds longer (an RTX 4070 Laptop) and every present goes through its proxy for nothing. With another
+  generator chosen at the start (FSR, MVFG, DittoSR, XeFG) nothing of it is loaded. Only the game's process loads it,
+  not the ones that make pipelines.
 - **Another generator picked in the menu** presents through Streamline's swap chain, DLSS-G off and its resources
   freed; picking DLSS again gives it back.
 - **When it does not start** (a file or its signature refused, DLSS-G not supported, the swap chain not its proxy),
