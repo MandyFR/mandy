@@ -9,11 +9,12 @@
 //! RTX 3090 and 1.05 ms less on an RTX 5070 Ti at a 1080p render to 4K (DLSS Performance), on
 //! earlier builds of this change, not re-measured since (`docs/design.md` says how).
 //!
-//! On by default where the host's card is NVIDIA's (measured there) and it does not run under Wine
-//! or Proton (not measured there: vkd3d-proton gives the barycentrics and the vertices' values
-//! through its own path), off elsewhere until it is measured there ([`level`], [`default_on`],
-//! [`NVIDIA_DEFAULT_ON`]); `1`, `on`, `true` or `yes` turns it on and `0`, `off`, `false` or `no`
-//! off on any host, in any case; any other value is the default, with a warning at the start.
+//! On by default where the host's card is NVIDIA's, any NVIDIA card (measured faster on two), and
+//! it does not run under Wine or Proton (not measured there: vkd3d-proton gives the barycentrics
+//! and the vertices' values through its own path), off elsewhere until it is measured there
+//! ([`level`], [`default_on`], [`NVIDIA_DEFAULT_ON`]); `1`, `on`, `true` or `yes` turns it on and
+//! `0`, `off`, `false` or `no` off on any host, in any case; any other value is the default, with a
+//! warning at the start.
 //! On, such a parameter travels as it is: one u32 component per console dword, in one element
 //! named after the element at the parameter's first dword, at the parameter's first row, declared
 //! constant (nointerpolation); the other rows of the parameter are left out of the signature. The
@@ -185,9 +186,10 @@ fn rule_on() -> bool {
     NVIDIA_DEFAULT_ON
 }
 
-/// The default: on where the host's card is NVIDIA's, where the gain was measured (an RTX 3090 and
-/// an RTX 5070 Ti, both under Windows); off on other cards, and under Wine or Proton whatever the
-/// card, until it is measured there; off on every host where [`NVIDIA_DEFAULT_ON`] is held off.
+/// The default: on where the host's card is NVIDIA's, any NVIDIA card (the gain was measured on an
+/// RTX 3090 and an RTX 5070 Ti, both under Windows); off on other cards, and under Wine or Proton
+/// whatever the card, until it is measured there; off on every host where [`NVIDIA_DEFAULT_ON`] is
+/// held off.
 fn default_on_for(nvidia: bool, wine: bool) -> bool {
     rule_on() && nvidia && !wine
 }

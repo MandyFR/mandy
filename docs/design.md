@@ -188,14 +188,14 @@ almost nothing merges: bit 8 alone adds little but the masks.
 The console exports a vertex or mesh program's 16-bit attributes two per dword of a parameter. The translation
 declared each 16-bit value a 32-bit component of its own: the export widened each half, the pixel narrowed it back.
 With the switch on such a parameter travels as the console packs it, one u32 component per dword: a mesh group's 16-bit
-outputs take half the output storage, which is taken per component. It is on by default where the card is NVIDIA's and
-the game does not run under Wine or Proton, where it was measured (both cards ran Windows), and off on AMD and Intel
-cards and under Wine or Proton (vkd3d-proton gives the barycentrics and the vertices' values through its own path) until
-it is measured there (`hpairs::NVIDIA_DEFAULT_ON`, put in force by the maintainers' decision although the rare
-translator events below, which came at on and once without half-pairs code, are not explained). `0` turns it off and `1`
-on on any host (or the words listed in `docs/environment-variables.md`); the start line says the level and why. Holding
-the default off again changes its tests (`on_by_default_on_an_nvidia_card_outside_wine_as_set`, `leonida`'s
-`the_half_pairs_level_keys_the_fingerprint_on_this_host`) and these docs.
+outputs take half the output storage, which is taken per component. It is on by default on every NVIDIA card where the
+game does not run under Wine or Proton (measured faster on an RTX 3090 and an RTX 5070 Ti, both under Windows), and off
+on AMD and Intel cards and under Wine or Proton (vkd3d-proton gives the barycentrics and the vertices' values through
+its own path) until it is measured there (`hpairs::NVIDIA_DEFAULT_ON`, put in force by the maintainers' decision
+although the rare translator events below, which came at on and once without half-pairs code, are not explained). `0`
+turns it off and `1` on on any host (or the words listed in `docs/environment-variables.md`); the start line says the
+level and why. Holding the default off again changes its tests (`on_by_default_on_an_nvidia_card_outside_wine_as_set`,
+`leonida`'s `the_half_pairs_level_keys_the_fingerprint_on_this_host`) and these docs.
 
 **Rare translator events (seen at both levels).** Whole-book runs (`tests/half_pairs_book.rs`, below) and one repro
 process have met two kinds of rare event that do not come back when the same programs are translated again:
