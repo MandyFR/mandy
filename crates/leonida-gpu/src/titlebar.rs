@@ -2489,4 +2489,74 @@ mod tests {
         assert_eq!(live_holds(), 0, "holds left standing");
         assert!(smallest_usable, "64 MiB did not land usable under any steered row");
     }
+
+    /// On a device: the first steering of a process, with the walk, stands under
+    /// a second; the mapping lands usable; with the plug, base-less searches
+    /// start outside the window, also after the mapping is released. Run alone,
+    /// by its exact name: it moves the process's search start.
+    ///
+    /// The plug is judged first and whatever the walk did: the walk and the
+    /// time the holds stood are judged last, so a walk the system does not
+    /// follow still leaves the plug's lines.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device with GPU_UPLOAD; run alone, only when no game is running"]
+    fn steering_after_the_walk_stands_under_a_second_and_the_plug_restores_the_start() {
+        let _one = one();
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory1, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter3, IDXGIFactory6,
+        };
+        // SAFETY: plain creation and queries.
+        let factory: IDXGIFactory6 = unsafe { CreateDXGIFactory1() }.expect("a DXGI factory");
+        let adapter: IDXGIAdapter3 =
+            unsafe { factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }.expect("an adapter");
+        // SAFETY: a plain query.
+        let desc = unsafe { adapter.GetDesc1() }.expect("the adapter's description");
+        println!("adapter vendor {:#06x} device {:#06x}", desc.VendorId, desc.DeviceId);
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain creation.
+        unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12CreateDevice");
+        let device = device.expect("a device");
+        if !gpu_upload_supported(&device) {
+            println!("skipped: this device has no GPU_UPLOAD heaps");
+            return;
+        }
+        let size = 64 * MIB;
+        let w = Want {
+            size,
+            align: 2 * MIB,
+            lowest: 4 * GIB,
+            end: TOP,
+            most: size,
+            slack: SLACK,
+            hold_low: true,
+            down_most: DOWN_MOST,
+        };
+        let before = search_start();
+        let mut said = Vec::new();
+        let map = |each: &mut dyn FnMut(Call, bool)| mapped_heap(&device, size as u64, each);
+        let t = steer(&w, Around::default(), true, &mut |s| said.push(s), &|| None, &map);
+        for line in &said {
+            println!("{line}");
+        }
+        let t = t.expect("a usable landing");
+        let walked = said[0].contains("moved to") || said[0].contains("already");
+        let (stood, cut) = (t.held_ms, t.cut);
+        let landed = t.landed;
+        let (with_mapping, text) = plug_from(landed, &w);
+        println!("{text}");
+        let after = search_start();
+        drop(t);
+        let (over_hole, text) = plug_from(landed, &w);
+        println!("{text}");
+        let released = search_start();
+        println!(
+            "searches started at {before:#x} before; {after:#x} with the mapping and the plug; {released:#x} once released"
+        );
+        drop((with_mapping, over_hole));
+        assert_eq!(live_holds(), 0);
+        assert!(after >= w.end && released >= w.end, "{after:#x} {released:#x}");
+        assert!(walked, "the start was not walked down: {}", said[0]);
+        assert!(stood < 1000.0 && !cut, "the holds stood {stood} ms");
+    }
 }
