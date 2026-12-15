@@ -256,7 +256,8 @@ pub(crate) fn open(dir: PathBuf) {
 }
 
 /// The store's identity: its format and the decoder (its source and
-/// tables), which fix an entry's bytes. A change to what a key means or
+/// tables, and fast-bcpack's version when it decodes), which fix an entry's
+/// bytes. A change to what a key means or
 /// to the stages before the decoder (`super::unpacked_source`) raises
 /// [`FORMAT`].
 fn identity() -> [u8; 32] {
@@ -268,6 +269,15 @@ fn identity() -> [u8; 32] {
     }
     // the A/B switch changes what the decoder writes for BC7
     hash.update(&[u8::from(leonida_formats::bcpack::old_bc7_reading())]);
+    // fast-bcpack (`LEONIDA_FAST_BCPACK`) decodes some streams ours refuses:
+    // its entries are kept apart from ours, and from another version's. With
+    // the crate off the identity is ours alone, as before it came.
+    if super::fast_bcpack().is_some() {
+        let version = leonida_formats::bcpack_fast::CRATE_VERSION.as_bytes();
+        hash.update(b"fast-bcpack");
+        hash.update(&(version.len() as u64).to_le_bytes());
+        hash.update(version);
+    }
     *hash.finalize().as_bytes()
 }
 
