@@ -145,6 +145,7 @@
   "play.headline.welcome": "Willkommen",
   "play.notice.after_minutes.one": "Das Spiel wurde nach {n} Minute Spielzeit beendet.",
   "play.notice.after_minutes.other": "Das Spiel wurde nach {n} Minuten Spielzeit beendet.",
+  "play.notice.mods_loaded": "Es waren Mods geladen ({mods}): Versuche es zuerst einmal ohne sie, ein Mod kann die Ursache sein.",
   "play.notice.compile_refused": "Das Kompilieren konnte nicht gestartet werden",
   "play.notice.crashed": "Das Spiel wurde unerwartet beendet",
   "play.notice.export_logs": "Logs exportieren",

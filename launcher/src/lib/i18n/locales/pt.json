@@ -145,6 +145,7 @@
   "play.headline.welcome": "Boas-vindas",
   "play.notice.after_minutes.one": "Fechou após {n} minuto de jogo.",
   "play.notice.after_minutes.other": "Fechou após {n} minutos de jogo.",
+  "play.notice.mods_loaded": "Havia mods carregados ({mods}): tente primeiro uma vez sem eles, um mod pode ser a causa.",
   "play.notice.compile_refused": "Não foi possível iniciar a compilação",
   "play.notice.crashed": "O jogo fechou inesperadamente",
   "play.notice.export_logs": "Exportar logs",

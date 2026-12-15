@@ -28,6 +28,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod awake;
 pub mod mouse;
 mod drop_pause;
 mod grace;
@@ -1160,6 +1161,7 @@ impl Hub {
         // the settings overlay owns input.
         let blocked = menu_input(&for_menu, &keys);
         frame_warp_input(&pads, blocked);
+        awake::poll(&for_menu, now() / 1000);
         let (events, rumble_to) = {
             let mut state = self.state();
             let events = state.poll(&self.devices, pads, keys, blocked);
