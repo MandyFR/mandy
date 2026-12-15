@@ -22,8 +22,8 @@
 //! the call, so that a want of heap memory is known where the work can still be refused. The
 //! span's drop counts the users down. A chunk is unmapped (no memory), taken (its piece, the
 //! mapping not yet on a queue) or mapped. A taken chunk whose users go to none gives its piece
-//! back at once: nothing on a queue maps it. A mapped chunk with no user for [`IDLE_US`] is
-//! unmapped: a structure freed and another built in its place a frame later costs no queue
+//! back at once: nothing on a queue maps it. A mapped chunk with no user for [`IDLE_US`] (a
+//! quarter of a second while the card's use is past its target, [`idle_us`]) is unmapped: a structure freed and another built in its place a frame later costs no queue
 //! operation.
 //!
 //! Acceleration structures (the ray-tracing specification, "Acceleration structure memory
@@ -78,6 +78,76 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
+/// The same while the card's use is past its target (`crate::cardmem`), by default
+/// (`LEONIDA_PIECE_IDLE_TIGHT_MS`): an empty chunk's memory is what the card lacks then, and a
+/// quarter of a second still spares the chunks a structure freed and built again a frame later,
+/// or a piece released and made again. Under the target the time stays [`IDLE_US`].
+const IDLE_TIGHT_MS_DEFAULT: u64 = 250;
+/// The bounds `LEONIDA_PIECE_IDLE_TIGHT_MS` is held in (0 aside: off).
+const IDLE_TIGHT_MS_LEAST: u64 = 50;
+
+/// The idle time under pressure from `LEONIDA_PIECE_IDLE_TIGHT_MS`'s value, in microseconds:
+/// unset, empty or not a number, the default; `0` or `off`, none (the time stays [`IDLE_US`]);
+/// else held between [`IDLE_TIGHT_MS_LEAST`] and [`IDLE_US`].
+fn idle_tight_us_of(value: Option<&str>) -> Option<u64> {
+    let said = value.map(str::trim).filter(|v| !v.is_empty());
+    let ms = match said {
+        None => IDLE_TIGHT_MS_DEFAULT,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") => return None,
+        Some(v) => v.parse::<u64>().unwrap_or(IDLE_TIGHT_MS_DEFAULT),
+    };
+    Some((ms * 1000).clamp(IDLE_TIGHT_MS_LEAST * 1000, IDLE_US))
+}
+
+/// `LEONIDA_PIECE_IDLE_TIGHT_MS`, read once ([`idle_tight_us_of`]).
+fn idle_tight_us() -> Option<u64> {
+    static US: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *US.get_or_init(|| {
+        let raw = std::env::var("LEONIDA_PIECE_IDLE_TIGHT_MS").ok();
+        let us = idle_tight_us_of(raw.as_deref());
+        tracing::info!(
+            tight_ms = us.map_or(0, |us| us / 1000),
+            idle_ms = IDLE_US / 1000,
+            source = crate::perf_flags::source(raw.as_deref().is_some_and(|v| !v.trim().is_empty())),
+            "reserved buffers: a chunk with no user is unmapped after idle_ms, after tight_ms while the card's use is \
+             past its target (0: never sooner) (LEONIDA_PIECE_IDLE_TIGHT_MS)"
+        );
+        us
+    })
+}
+
+/// How long a chunk with no user stands mapped, by whether the card's use is past its target
+/// (`tight`) and the time under pressure (`None`: none, [`IDLE_US`] always).
+fn idle_us(tight: bool, tight_us: Option<u64>) -> u64 {
+    match tight_us {
+        Some(us) if tight => us,
+        _ => IDLE_US,
+    }
+}
+
+/// The chunks of `idle` (each: when its last user went, its buffer, its index; oldest first)
+/// that are due at `now` after `idle_for`, taken off it: each one `still` says is still mapped
+/// with no user and idle since that time. One used again since (a user more, or idle from a
+/// later time) is passed over: its entry is stale, and a later one stands for it if it is idle
+/// again. Stops at the first entry not due yet (the rest are later).
+fn due(
+    idle: &mut VecDeque<(u64, u64, u32)>,
+    now: u64,
+    idle_for: u64,
+    mut still: impl FnMut(u64, u32, u64) -> bool,
+) -> Vec<(u64, u64, u32)> {
+    let mut out = Vec::new();
+    while let Some(&(at, id, c)) = idle.front() {
+        if at.saturating_add(idle_for) > now {
+            break;
+        }
+        idle.pop_front();
+        if still(id, c, at) {
+            out.push((at, id, c));
+        }
+    }
+    out
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -136,6 +206,8 @@ pub(crate) struct Span {
     sparse: Arc<Sparse>,
     first: u32,
     last: u32,
+    /// The bytes asked for ([`USED`]).
+    bytes: u64,
 }
 
 /// A chunk with memory: its users, its piece, whether its mapping was sent, and since when it
@@ -196,6 +268,20 @@ static WHOLE: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static REFUSED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static MAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static UNMAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+/// Per [`Class`]: the bytes the live spans asked for (what the chunks' users use of them).
+static USED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+/// Per [`Class`], since the start: the bytes of chunks unmapped for idleness (given back to the
+/// heaps), and of them those unmapped sooner for the card's pressure ([`idle_us`]).
+static GIVEN: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+static GIVEN_TIGHT: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+/// Since the last INFO line ([`summary`]): `UpdateTileMappings` calls and the ranges they
+/// carried, and the ranges merged into a neighbour ([`merge`]).
+static CALLS: AtomicU64 = AtomicU64::new(0);
+static RANGES: AtomicU64 = AtomicU64::new(0);
+static MERGED: AtomicU64 = AtomicU64::new(0);
+/// Per [`Class`]: chunks mapped and unmapped since the last INFO line ([`summary`]).
+static MAPS_SAID: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+static UNMAPS_SAID: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 
 /// The device's tiled resources tier (0 where it is not known).
 fn tier(device: &ID3D12Device) -> i32 {
@@ -346,6 +432,18 @@ impl Sparse {
         &self.resource
     }
 
+    /// The first of `ranges` (bytes at, length) whose every chunk has memory now (taken or
+    /// mapped, used or idle): a span of it maps nothing new, and an idle chunk it lies on is
+    /// kept. One look under the lock for all of them (`crate::pieces` `held_fit`).
+    pub(crate) fn first_held(&self, ranges: &[(u64, u64)]) -> Option<usize> {
+        let r = registry();
+        let entry = r.buffers.get(&self.id)?;
+        ranges.iter().position(|&(at, len)| {
+            span_chunks(self.width, self.chunk, at, len)
+                .is_some_and(|(first, last)| (first..=last).all(|c| entry.chunks.contains_key(&c)))
+        })
+    }
+
     /// A span of the `len` bytes at `at` (from its start): every chunk they touch counts a user
     /// more, and one with no memory takes a piece of a heap now. `None` (counted, said once)
     /// where a piece cannot be had: nothing is taken. `None` too for bytes past its end (not
@@ -388,7 +486,8 @@ impl Sparse {
         if !r.to_map.is_empty() {
             PENDING.store(true, Ordering::Release);
         }
-        Some(Span { sparse: self.clone(), first, last })
+        USED[self.class as usize].fetch_add(len, Ordering::Relaxed);
+        Some(Span { sparse: self.clone(), first, last, bytes: len })
     }
 }
 
@@ -431,6 +530,7 @@ impl Span {
 
 impl Drop for Span {
     fn drop(&mut self) {
+        USED[self.sparse.class as usize].fetch_sub(self.bytes, Ordering::Relaxed);
         release(&mut registry(), self.sparse.id, self.first, self.last);
     }
 }
@@ -471,13 +571,18 @@ struct Op {
 
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
-/// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
+/// [`IDLE_US`] (sooner while the card's use is past its target, [`idle_us`]), and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
+    summary();
     if !PENDING.load(Ordering::Acquire) {
         return;
     }
     let now = crate::host::now_us();
+    // The card's figures (this frame's, `crate::cardmem::figures`), read before the lock: only
+    // the heaps' lock is taken under it (module comment).
+    let tight_us = idle_tight_us();
+    let tight = tight_us.is_some() && crate::cardmem::figures().is_some_and(|f| f.used > f.target());
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -503,16 +608,16 @@ pub(crate) fn send(host: &crate::host::Host) {
             });
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
+            MAPS_SAID[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
-        while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
-                break;
-            }
-            idle.pop_front();
-            let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
-            if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
-                continue;
-            }
+        let idle_for = idle_us(tight, tight_us);
+        let gone = due(idle, now, idle_for, |id, c, at| {
+            buffers.get(&id).filter(|e| !e.dead).is_some_and(|e| {
+                e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at))
+            })
+        });
+        for (at, id, c) in gone {
+            let Some(e) = buffers.get_mut(&id) else { continue };
             let Some(k) = e.chunks.remove(&c) else { continue };
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
@@ -520,7 +625,12 @@ pub(crate) fn send(host: &crate::host::Host) {
             let class = e.class as usize;
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
+            UNMAPS_SAID[class].fetch_add(1, Ordering::Relaxed);
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+            GIVEN[class].fetch_add(e.chunk, Ordering::Relaxed);
+            if at.saturating_add(IDLE_US) > now {
+                GIVEN_TIGHT[class].fetch_add(e.chunk, Ordering::Relaxed);
+            }
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
@@ -530,6 +640,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 back.push(k.tiles);
                 MAPPED[class].fetch_sub(1, Ordering::Relaxed);
                 UNMAPS[class].fetch_add(1, Ordering::Relaxed);
+                UNMAPS_SAID[class].fetch_add(1, Ordering::Relaxed);
                 HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
             }
             RESERVED[class].fetch_sub(e.width, Ordering::Relaxed);
@@ -556,7 +667,8 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
 }
 
-/// The arrays of one `UpdateTileMappings`: `group`, ops of one buffer and heap.
+/// The arrays of one `UpdateTileMappings`: `group`, ops of one buffer and heap, as ranges
+/// (neighbours merged, [`merge`]).
 struct Mapping<'a> {
     group: &'a [Op],
     coords: Vec<D3D12_TILED_RESOURCE_COORDINATE>,
@@ -566,23 +678,71 @@ struct Mapping<'a> {
     counts: Vec<u32>,
 }
 
+/// `LEONIDA_TILE_MERGE` (on by default; `0`, `off`, `false` or `no` turn it off): the ranges of
+/// one `UpdateTileMappings` that follow each other in the buffer, and in the heap where they are
+/// mapped to one, go as one range. Smaller chunks (`crate::pieces` `LEONIDA_PIECE_CHUNK_KB`)
+/// make more ranges for the same bytes; the calls stay one a buffer and heap. The mapping is
+/// the same tile for tile.
+fn merge_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let (on, set) = crate::perf_flags::default_on("LEONIDA_TILE_MERGE");
+        tracing::info!(on, source = crate::perf_flags::source(set), "reserved buffers: neighbouring tile ranges merged (LEONIDA_TILE_MERGE)");
+        on
+    })
+}
+
+/// Ranges of one buffer and heap (each: the buffer's first tile, the tiles, and the heap's
+/// first tile, `None` to NULL), in the buffer's order, with each range that starts where the
+/// last ended, in the buffer and in the heap (or both to NULL), joined to it. The same tiles
+/// map to the same heap tiles.
+fn merge(mut ranges: Vec<(u32, u32, Option<u32>)>) -> Vec<(u32, u32, Option<u32>)> {
+    ranges.sort_unstable_by_key(|r| r.0);
+    let mut out: Vec<(u32, u32, Option<u32>)> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        if let Some(last) = out.last_mut()
+            && last.0.checked_add(last.1) == Some(r.0)
+            && match (last.2, r.2) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.checked_add(last.1) == Some(b),
+                _ => false,
+            }
+        {
+            last.1 += r.1;
+            continue;
+        }
+        out.push(r);
+    }
+    out
+}
+
 /// `ops` grouped by buffer and heap (to NULL: a buffer), each group's arrays
 /// made: the CPU work of [`update`], done before the graphics queue's lock.
 fn prepare(ops: &mut [Op]) -> Vec<Mapping<'_>> {
     let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
     ops.sort_by_key(key);
+    let merging = merge_on();
     let mut mappings = Vec::new();
     for group in ops.chunk_by(|a, b| key(a) == key(b)) {
+        let mut ranges: Vec<(u32, u32, Option<u32>)> =
+            group.iter().map(|o| (o.tile, o.tiles, o.heap.as_ref().map(|h| h.1))).collect();
+        if merging {
+            let before = ranges.len();
+            ranges = merge(ranges);
+            MERGED.fetch_add((before - ranges.len()) as u64, Ordering::Relaxed);
+        }
         let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
-            group.iter().map(|o| D3D12_TILED_RESOURCE_COORDINATE { X: o.tile, Y: 0, Z: 0, Subresource: 0 }).collect();
+            ranges.iter().map(|r| D3D12_TILED_RESOURCE_COORDINATE { X: r.0, Y: 0, Z: 0, Subresource: 0 }).collect();
         let sizes: Vec<D3D12_TILE_REGION_SIZE> =
-            group.iter().map(|o| D3D12_TILE_REGION_SIZE { NumTiles: o.tiles, UseBox: false.into(), ..Default::default() }).collect();
-        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = group
+            ranges.iter().map(|r| D3D12_TILE_REGION_SIZE { NumTiles: r.1, UseBox: false.into(), ..Default::default() }).collect();
+        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = ranges
             .iter()
-            .map(|o| if o.heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL })
+            .map(|r| if r.2.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL })
             .collect();
-        let offsets: Vec<u32> = group.iter().map(|o| o.heap.as_ref().map_or(0, |h| h.1)).collect();
-        let counts: Vec<u32> = group.iter().map(|o| o.tiles).collect();
+        let offsets: Vec<u32> = ranges.iter().map(|r| r.2.unwrap_or(0)).collect();
+        let counts: Vec<u32> = ranges.iter().map(|r| r.1).collect();
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        RANGES.fetch_add(ranges.len() as u64, Ordering::Relaxed);
         mappings.push(Mapping { group, coords, sizes, flags, offsets, counts });
     }
     mappings
@@ -591,7 +751,7 @@ fn prepare(ops: &mut [Op]) -> Vec<Mapping<'_>> {
 /// `mappings` on `queue`: one `UpdateTileMappings` each.
 fn update(queue: &ID3D12CommandQueue, mappings: &[Mapping<'_>]) {
     for m in mappings {
-        let n = m.group.len() as u32;
+        let n = m.coords.len() as u32;
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
         // in the buffer and the heap ranges in the heap (pieces of it).
         unsafe {
@@ -609,6 +769,57 @@ fn update(queue: &ID3D12CommandQueue, mappings: &[Mapping<'_>]) {
             );
         }
     }
+}
+
+/// The shortest time between two INFO lines of [`summary`], in microseconds.
+const SUMMARY_EVERY_US: u64 = 30_000_000;
+
+/// Every [`SUMMARY_EVERY_US`] (from [`send`], each submission; one atomic read otherwise), an
+/// INFO line on the reserved buffers' memory while any is alive: per [`Class`], the bytes
+/// mapped (chunks with memory) against those their users asked for; since the start, the bytes
+/// unmapped for idleness (given back to the heaps), and of them those unmapped sooner for the
+/// card's pressure; the card's heaps of placed buffers emptied and released (`crate::heaps`);
+/// since the last line, the chunks mapped and unmapped and the mapping calls and ranges.
+fn summary() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_us();
+    let last = LAST.load(Ordering::Relaxed);
+    if now < last.saturating_add(SUMMARY_EVERY_US)
+        || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    if last == 0 || BUFFERS.iter().all(|b| b.load(Ordering::Relaxed) == 0) {
+        return;
+    }
+    let mb = |b: u64| b >> 20;
+    let get = |a: &[AtomicU64; CLASSES], c: Class| a[c as usize].load(Ordering::Relaxed);
+    let class = |c: Class| {
+        format!(
+            "mapped {} MB, used {} MB, given back {} MB ({} MB sooner under pressure)",
+            mb(get(&HELD, c)),
+            mb(get(&USED, c)),
+            mb(get(&GIVEN, c)),
+            mb(get(&GIVEN_TIGHT, c)),
+        )
+    };
+    let swap = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
+    let [emptied, emptied_bytes] = crate::heaps::card_released();
+    tracing::info!(
+        "reserved buffers' memory: streamed geometry {} (chunks of {} KiB); ray tracing's structures {}; positions' \
+         pool {}; the card's heaps of placed buffers emptied and released since the start: {emptied} ({} MB); \
+         since the last line: {} chunks mapped, {} unmapped, {} mapping calls of {} ranges ({} neighbours merged)",
+        class(Class::Geometry),
+        crate::pieces::chunk() >> 10,
+        class(Class::Structures),
+        class(Class::Positions),
+        mb(emptied_bytes),
+        MAPS_SAID.iter().map(swap).sum::<u64>(),
+        UNMAPS_SAID.iter().map(swap).sum::<u64>(),
+        swap(&CALLS),
+        swap(&RANGES),
+        swap(&MERGED),
+    );
 }
 
 /// A class's counts for the ray-tracing report.
@@ -674,5 +885,94 @@ mod span_tests {
     fn overflowing_span_end_saturates_at_buffer_end() {
         assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::{IDLE_US, VecDeque, due, idle_tight_us_of, idle_us, merge};
+    use std::collections::BTreeMap;
+
+    const MS: u64 = 1000;
+
+    #[test]
+    fn the_time_under_pressure_is_a_quarter_second_by_default_and_can_be_turned_off() {
+        assert_eq!(idle_tight_us_of(None), Some(250 * MS));
+        assert_eq!(idle_tight_us_of(Some(" ")), Some(250 * MS));
+        assert_eq!(idle_tight_us_of(Some("soon")), Some(250 * MS));
+        assert_eq!(idle_tight_us_of(Some("500")), Some(500 * MS));
+        assert_eq!(idle_tight_us_of(Some("0")), None);
+        assert_eq!(idle_tight_us_of(Some("OFF")), None);
+        // Held between 50 ms and the time without pressure.
+        assert_eq!(idle_tight_us_of(Some("1")), Some(50 * MS));
+        assert_eq!(idle_tight_us_of(Some("60000")), Some(IDLE_US));
+        // Only under pressure, and only where it is on.
+        let tight = idle_tight_us_of(None);
+        assert_eq!(idle_us(false, tight), IDLE_US);
+        assert_eq!(idle_us(true, tight), 250 * MS);
+        assert_eq!(idle_us(true, None), IDLE_US);
+    }
+
+    /// A chunk's state for [`due`]'s `still`: its users and since when it
+    /// is idle.
+    type Chunks = BTreeMap<(u64, u32), (u32, Option<u64>)>;
+
+    fn still(chunks: &Chunks) -> impl FnMut(u64, u32, u64) -> bool + '_ {
+        |id, c, at| chunks.get(&(id, c)).is_some_and(|&(users, idle_at)| users == 0 && idle_at == Some(at))
+    }
+
+    #[test]
+    fn an_idle_chunk_is_unmapped_after_a_quarter_second_under_pressure_and_two_seconds_otherwise() {
+        let tight = idle_tight_us_of(None);
+        let chunks: Chunks = BTreeMap::from([((7, 0), (0, Some(0))), ((7, 1), (0, Some(100 * MS)))]);
+        // 300 ms on, no pressure: nothing is due, the queue stays.
+        let mut idle = VecDeque::from([(0, 7, 0), (100 * MS, 7, 1)]);
+        assert!(due(&mut idle, 300 * MS, idle_us(false, tight), still(&chunks)).is_empty());
+        assert_eq!(idle.len(), 2);
+        // Under pressure: the chunk idle for 300 ms goes, the one idle for 200 ms stays.
+        assert_eq!(due(&mut idle, 300 * MS, idle_us(true, tight), still(&chunks)), vec![(0, 7, 0)]);
+        assert_eq!(idle, VecDeque::from([(100 * MS, 7, 1)]));
+        // Without pressure the other goes at two seconds after its last user.
+        assert!(due(&mut idle, 2_099 * MS, idle_us(false, tight), still(&chunks)).is_empty());
+        assert_eq!(due(&mut idle, 2_100 * MS, idle_us(false, tight), still(&chunks)), vec![(100 * MS, 7, 1)]);
+        assert!(idle.is_empty());
+    }
+
+    #[test]
+    fn a_chunk_used_again_is_not_unmapped_even_under_pressure() {
+        let tight = idle_tight_us_of(None);
+        // Chunk 0: idle at 0, then a piece took it again (a user). Chunk 1:
+        // idle at 0, used, then idle again at 900 ms (a later entry).
+        let mut chunks: Chunks = BTreeMap::from([((3, 0), (1, None)), ((3, 1), (0, Some(900 * MS)))]);
+        let mut idle = VecDeque::from([(0, 3, 0), (0, 3, 1), (900 * MS, 3, 1)]);
+        // At 1 s under pressure the stale entries are dropped, nothing unmapped.
+        assert!(due(&mut idle, 1_000 * MS, idle_us(true, tight), still(&chunks)).is_empty());
+        assert_eq!(idle, VecDeque::from([(900 * MS, 3, 1)]), "the later entry stands for chunk 1");
+        // Chunk 1 is idle since 900 ms: it goes 250 ms later. Chunk 0 never,
+        // while its user holds it.
+        assert_eq!(due(&mut idle, 1_150 * MS, idle_us(true, tight), still(&chunks)), vec![(900 * MS, 3, 1)]);
+        chunks.insert((3, 0), (1, None));
+        assert!(due(&mut idle, 60_000 * MS, idle_us(true, tight), still(&chunks)).is_empty());
+    }
+
+    #[test]
+    fn neighbouring_ranges_merge_only_where_buffer_and_heap_both_follow() {
+        // Chunks of 16 tiles: 0 and 1 follow in the buffer and the heap; 2
+        // follows in the buffer only; 4 stands apart.
+        let ranges = vec![(16, 16, Some(116)), (0, 16, Some(100)), (32, 16, Some(400)), (64, 16, Some(132))];
+        assert_eq!(merge(ranges), vec![(0, 32, Some(100)), (32, 16, Some(400)), (64, 16, Some(132))]);
+        // To NULL: neighbours in the buffer merge.
+        assert_eq!(merge(vec![(32, 16, None), (0, 16, None), (16, 16, None), (80, 16, None)]), vec![(0, 48, None), (80, 16, None)]);
+        // A mapping and an unmapping never merge.
+        assert_eq!(merge(vec![(0, 16, None), (16, 16, Some(16))]).len(), 2);
+        // Every tile keeps its heap tile.
+        let tile_of = |rs: &[(u32, u32, Option<u32>)], t: u32| {
+            rs.iter().find(|r| r.0 <= t && t < r.0 + r.1).and_then(|r| r.2.map(|h| h + t - r.0))
+        };
+        let ranges = vec![(0, 16, Some(100)), (16, 16, Some(116)), (48, 16, Some(0))];
+        let merged = merge(ranges.clone());
+        for t in 0..64 {
+            assert_eq!(tile_of(&ranges, t), tile_of(&merged, t));
+        }
     }
 }

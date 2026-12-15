@@ -36,12 +36,13 @@
 //!   the tail.
 //! - **A large buffer's memory** is where its pieces lie. The buffer is a
 //!   reserved one (`crate::sparse`, class `Geometry`), its memory mapped in
-//!   chunks of [`CHUNK`]: a piece holds the chunks it lies on from its
+//!   chunks of [`chunk`] bytes: a piece holds the chunks it lies on from its
 //!   making until its space is free again, and a chunk no piece holds is
 //!   unmapped after the reserved buffers' idle time. So the card holds the
-//!   pieces' bytes on [`CHUNK`], not [`LARGE`] bytes a buffer: a drive as a
+//!   pieces' bytes on chunks, not [`LARGE`] bytes a buffer: a drive as a
 //!   Series S had 611 MB of pieces in four large buffers, 1,024 MB. Pieces
-//!   are placed first fit, which keeps them low and the chunks few. Where
+//!   are placed first where chunks have memory ([`State::held_fit`]), else
+//!   first fit, which keeps them low and the chunks few. Where
 //!   the host cannot do it (`crate::sparse` has from which tier and why)
 //!   the buffer is committed whole.
 //! - **A piece** is a range of one: on 256 bytes (a constant view's
@@ -128,12 +129,25 @@ const UNIT: u64 = 256;
 const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 /// A piece over this many bytes gets a buffer of its own.
 const OWN: u64 = LARGE / 2;
-/// The bytes of a large buffer that get their memory together: large enough
-/// that the pieces made and released each frame map and unmap few of them
-/// (a mapping is an operation on the graphics queue, which the copy queue
-/// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds.
-const CHUNK: u64 = 4 << 20;
+/// The bytes of a large buffer that get their memory together ([`chunk`],
+/// `LEONIDA_PIECE_CHUNK_KB`), by default: large enough that the pieces made
+/// and released each frame map and unmap few of them (a mapping is an
+/// operation on the graphics queue, which the copy queue then waits for:
+/// `Host::copies_behind_tiles`), small against what a buffer holds. 1 MiB:
+/// at 4 MiB a 6 GB card's run had 764 MB of chunks mapped for 417-517 MB of
+/// pieces, a chunk staying for the last small piece in it; at 1 MiB, with
+/// pieces placed first where chunks have memory ([`State::held_fit`]), 605
+/// MB for 415 MB in the same scene. The mappings are made and undone behind
+/// the idle time (`crate::sparse`), and neighbouring chunks of one send go
+/// as one range (`LEONIDA_TILE_MERGE`), so the calls stay one a buffer and
+/// heap as at 4 MiB.
+const CHUNK_KB_DEFAULT: u64 = 1024;
+/// The bounds of `LEONIDA_PIECE_CHUNK_KB`: a tile, and the size before it.
+const CHUNK_KB_LEAST: u64 = 64;
+const CHUNK_KB_MOST: u64 = 4096;
+/// Free runs of a large buffer looked at for room in chunks that already
+/// have memory ([`State::held_fit`]) before the first fit is taken.
+const FIT_LOOK: usize = 128;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -142,6 +156,51 @@ const OWN_UPLOAD: u64 = 8 << 20;
 const MOST: u64 = 256 << 20;
 /// The arena's bytes one entry of the index by system copy stands for.
 const REACH: usize = 1 << 16;
+
+/// A chunk's bytes from `LEONIDA_PIECE_CHUNK_KB`'s value, in KiB: unset,
+/// empty or not a number, [`CHUNK_KB_DEFAULT`]; else held between
+/// [`CHUNK_KB_LEAST`] and [`CHUNK_KB_MOST`] and rounded up to whole 64 KiB
+/// tiles (a reserved buffer maps whole tiles).
+fn chunk_of(value: Option<&str>) -> u64 {
+    let kb = value
+        .map(str::trim)
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(CHUNK_KB_DEFAULT, |kb| kb.clamp(CHUNK_KB_LEAST, CHUNK_KB_MOST).next_multiple_of(64));
+    kb << 10
+}
+
+/// The bytes of a large buffer that get their memory together
+/// (`LEONIDA_PIECE_CHUNK_KB`, read once; [`chunk_of`]).
+pub(crate) fn chunk() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let raw = std::env::var("LEONIDA_PIECE_CHUNK_KB").ok();
+        let bytes = chunk_of(raw.as_deref());
+        tracing::info!(
+            kib = bytes >> 10,
+            source = crate::perf_flags::source(raw.as_deref().is_some_and(|v| !v.trim().is_empty())),
+            "pieces: streamed geometry's reserved buffers get their memory in chunks of this size \
+             (LEONIDA_PIECE_CHUNK_KB; 4096 is the size before the switch)"
+        );
+        bytes
+    })
+}
+
+/// `LEONIDA_PIECE_HELD_FIT` (on by default; `0`, `off`, `false` or `no`
+/// turn it off): a piece goes first where chunks already have memory
+/// ([`State::held_fit`]), else first fit as before.
+fn held_fit_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let (on, set) = crate::perf_flags::default_on("LEONIDA_PIECE_HELD_FIT");
+        tracing::info!(
+            on,
+            source = crate::perf_flags::source(set),
+            "pieces: a piece goes first into chunks that already have memory (LEONIDA_PIECE_HELD_FIT)"
+        );
+        on
+    })
+}
 
 /// The reserved range: start and length (0 before [`open`]).
 static RANGE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -417,7 +476,7 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                chunk(),
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );
@@ -477,12 +536,14 @@ impl State {
             return Some((slot, 0, None));
         }
         let n = (len / UNIT) as u32;
-        let mut found = None;
-        for (&slot, b) in &mut self.buffers {
-            let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, n) {
-                found = Some((slot, first));
-                break;
+        let mut found = if held_fit_on() { self.held_fit(n) } else { None };
+        if found.is_none() {
+            for (&slot, b) in &mut self.buffers {
+                let Some(free) = b.free.as_mut() else { continue };
+                if let Some(first) = take_units(free, n) {
+                    found = Some((slot, first));
+                    break;
+                }
             }
         }
         let (slot, first) = match found {
@@ -509,6 +570,25 @@ impl State {
             None => None,
         };
         Some((slot, offset, span))
+    }
+
+    /// Room for `n` units in chunks of a reserved large buffer that have
+    /// memory already (taken or mapped, used or idle): its slot and first
+    /// unit, taken. Each of the first [`FIT_LOOK`] free runs of a buffer
+    /// that holds them is tried at its start and at its end (beside the
+    /// next piece) ([`held_fit_in`]). A piece placed so maps nothing new,
+    /// and the chunks a released piece left partly used fill again before
+    /// an empty one is mapped: the first fit alone took the lowest free
+    /// units, whether their chunk had memory or not. `None`: no such room,
+    /// the first fit decides.
+    fn held_fit(&mut self, n: u32) -> Option<(u32, u32)> {
+        for (&slot, b) in &mut self.buffers {
+            let (Some(free), Some(sparse)) = (b.free.as_mut(), b.sparse.as_ref()) else { continue };
+            if let Some(at) = held_fit_in(free, n, FIT_LOOK, |ranges| sparse.first_held(ranges)) {
+                return Some((slot, at));
+            }
+        }
+        None
     }
 
     /// The piece at `address` is released: its space rests until the
@@ -632,6 +712,55 @@ fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
         free.insert(first + n, len - n);
     }
     Some(first)
+}
+
+/// Where `n` units may go, from the first `most` free runs that hold them:
+/// (the run's first unit, the first unit taken), at the run's start and,
+/// where it is longer, at its end.
+fn fit_tries(free: &BTreeMap<u32, u32>, n: u32, most: usize) -> Vec<(u32, u32)> {
+    let mut tries = Vec::new();
+    for (&run, &len) in free.iter().filter(|&(_, &len)| len >= n).take(most) {
+        tries.push((run, run));
+        if len > n {
+            tries.push((run, run + len - n));
+        }
+    }
+    tries
+}
+
+/// Units `[at, at + n)` taken from the free run that starts at `run` (and
+/// holds them): what is left of the run before and after them stays free.
+fn take_at(free: &mut BTreeMap<u32, u32>, run: u32, at: u32, n: u32) {
+    let Some(len) = free.remove(&run) else { return };
+    debug_assert!(run <= at && at + n <= run + len);
+    if at > run {
+        free.insert(run, at - run);
+    }
+    if run + len > at + n {
+        free.insert(at + n, run + len - at - n);
+    }
+}
+
+/// `n` units of `free` where `held` finds every chunk with memory: `held`
+/// is given the tries of the first `most` free runs ([`fit_tries`]) as byte
+/// ranges (at, length) and answers the first whose chunks all have memory.
+/// The units are taken and the first returned; `None` (nothing taken)
+/// where no try has.
+fn held_fit_in(
+    free: &mut BTreeMap<u32, u32>,
+    n: u32,
+    most: usize,
+    held: impl FnOnce(&[(u64, u64)]) -> Option<usize>,
+) -> Option<u32> {
+    let tries = fit_tries(free, n, most);
+    if tries.is_empty() {
+        return None;
+    }
+    let len = u64::from(n) * UNIT;
+    let ranges: Vec<(u64, u64)> = tries.iter().map(|&(_, at)| (u64::from(at) * UNIT, len)).collect();
+    let (run, at) = *tries.get(held(&ranges)?)?;
+    take_at(free, run, at, n);
+    Some(at)
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
@@ -1548,5 +1677,119 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::{UNIT, chunk_of, fit_tries, give, held_fit_in, take_at, take_units};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    /// A chunk of 1 MiB in units.
+    const CHUNK_UNITS: u32 = (1 << 20) / UNIT as u32;
+
+    /// A `held` answer over the chunks of `with_memory` (1 MiB each): the
+    /// first range whose every chunk has memory.
+    fn held_by(with_memory: &BTreeSet<u64>) -> impl Fn(&[(u64, u64)]) -> Option<usize> + '_ {
+        move |ranges| {
+            ranges.iter().position(|&(at, len)| {
+                let (first, last) = (at >> 20, (at + len.max(1) - 1) >> 20);
+                (first..=last).all(|c| with_memory.contains(&c))
+            })
+        }
+    }
+
+    #[test]
+    fn a_chunk_is_a_mebibyte_by_default_and_whole_tiles_within_bounds() {
+        assert_eq!(chunk_of(None), 1 << 20);
+        assert_eq!(chunk_of(Some("")), 1 << 20);
+        assert_eq!(chunk_of(Some("not a number")), 1 << 20);
+        assert_eq!(chunk_of(Some(" 4096 ")), 4 << 20, "the size before the switch");
+        assert_eq!(chunk_of(Some("512")), 512 << 10);
+        // Under a tile, over the old size, or between tiles: held and rounded up.
+        assert_eq!(chunk_of(Some("1")), 64 << 10);
+        assert_eq!(chunk_of(Some("100000")), 4 << 20);
+        assert_eq!(chunk_of(Some("100")), 128 << 10);
+        assert!((64..=4096).step_by(64).all(|kb| chunk_of(Some(&kb.to_string())) % (64 << 10) == 0));
+    }
+
+    #[test]
+    fn a_piece_tries_each_free_run_at_its_start_and_its_end_and_takes_only_its_units() {
+        // Runs: 0..4, 10..30, 40..42 (too short for 3).
+        let mut free = BTreeMap::from([(0, 4), (10, 20), (40, 2)]);
+        assert_eq!(fit_tries(&free, 3, 8), vec![(0, 0), (0, 1), (10, 10), (10, 27)]);
+        assert_eq!(fit_tries(&free, 3, 1), vec![(0, 0), (0, 1)]);
+        // Taken at a run's end: the start stays free; in its middle: both sides.
+        take_at(&mut free, 10, 27, 3);
+        assert_eq!(free, BTreeMap::from([(0, 4), (10, 17), (40, 2)]));
+        take_at(&mut free, 10, 12, 3);
+        assert_eq!(free, BTreeMap::from([(0, 4), (10, 2), (15, 12), (40, 2)]));
+        // Given back, the units join their neighbours again.
+        give(&mut free, 12, 3);
+        give(&mut free, 27, 3);
+        assert_eq!(free, BTreeMap::from([(0, 4), (10, 20), (40, 2)]));
+        assert_eq!(take_units(&mut free, 5), Some(10));
+    }
+
+    #[test]
+    fn a_piece_goes_into_chunks_with_memory_before_the_lowest_free_units() {
+        // Chunk 0 is unmapped and free; chunk 2 has memory and its second
+        // half is free (its first half holds a piece).
+        let mut free = BTreeMap::from([(0, CHUNK_UNITS), (2 * CHUNK_UNITS + CHUNK_UNITS / 2, CHUNK_UNITS / 2)]);
+        let with_memory = BTreeSet::from([2]);
+        let n = 16;
+        // The first fit would take unit 0, mapping chunk 0; the held fit
+        // takes the room in chunk 2 and maps nothing.
+        let at = held_fit_in(&mut free, n, 128, held_by(&with_memory)).expect("room in chunk 2");
+        assert_eq!(at, 2 * CHUNK_UNITS + CHUNK_UNITS / 2);
+        assert_eq!(u64::from(at) * UNIT >> 20, 2);
+        assert_eq!(free.get(&0), Some(&CHUNK_UNITS), "chunk 0 untouched");
+        // Nothing with memory: nothing taken, the first fit decides.
+        let before = free.clone();
+        assert_eq!(held_fit_in(&mut free, n, 128, held_by(&BTreeSet::new())), None);
+        assert_eq!(free, before);
+    }
+
+    #[test]
+    fn a_free_run_reaching_into_a_chunk_with_memory_is_taken_at_its_end() {
+        // One run from the middle of chunk 0 (unmapped) to the end of chunk 1
+        // (with memory): its start would map chunk 0, its end lies in chunk 1.
+        let start = CHUNK_UNITS / 2;
+        let mut free = BTreeMap::from([(start, 2 * CHUNK_UNITS - start)]);
+        let with_memory = BTreeSet::from([1]);
+        let at = held_fit_in(&mut free, 8, 128, held_by(&with_memory)).expect("room at the run's end");
+        assert_eq!(at, 2 * CHUNK_UNITS - 8);
+        assert_eq!(free, BTreeMap::from([(start, 2 * CHUNK_UNITS - 8 - start)]));
+    }
+
+    #[test]
+    fn a_released_pieces_chunk_is_used_again_before_an_empty_one_is_mapped() {
+        // A buffer of 4 chunks, pieces of a quarter chunk made one after the
+        // other: the first fit fills chunk 0 then chunk 1.
+        let quarter = CHUNK_UNITS / 4;
+        let mut free = BTreeMap::from([(0, 4 * CHUNK_UNITS)]);
+        let mut with_memory = BTreeSet::new();
+        let mut pieces = Vec::new();
+        for _ in 0..8 {
+            let at = held_fit_in(&mut free, quarter, 128, held_by(&with_memory))
+                .or_else(|| take_units(&mut free, quarter))
+                .expect("room");
+            with_memory.insert(u64::from(at) * UNIT >> 20);
+            pieces.push(at);
+        }
+        assert_eq!(with_memory, BTreeSet::from([0, 1]));
+        // A piece of chunk 0 and one of chunk 1 are released; chunk 1's
+        // memory stays (idle, not yet unmapped), chunk 0's too.
+        give(&mut free, pieces[1], quarter);
+        give(&mut free, pieces[6], quarter);
+        // The next two pieces go back into those holes: no chunk is mapped.
+        for _ in 0..2 {
+            let at = held_fit_in(&mut free, quarter, 128, held_by(&with_memory)).expect("a hole with memory");
+            assert!(with_memory.contains(&(u64::from(at) * UNIT >> 20)));
+        }
+        assert_eq!(with_memory, BTreeSet::from([0, 1]));
+        // Full chunks: the next piece needs a new chunk (none with room).
+        assert_eq!(held_fit_in(&mut free, quarter, 128, held_by(&with_memory)), None);
+        assert_eq!(take_units(&mut free, quarter), Some(2 * CHUNK_UNITS));
     }
 }

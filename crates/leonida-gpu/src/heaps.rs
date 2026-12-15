@@ -429,6 +429,9 @@ fn release(kind: usize, released: Option<Heap>) {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
+        if kind == Kind::Card as usize {
+            CARD_RELEASED.fetch_add(1, Ordering::Relaxed);
+        }
         // Here, or on a thread of its own (`LEONIDA_HEAP_DEFER_RELEASE`).
         crate::heapreap::release(h.heap, HEAP);
     }
@@ -775,6 +778,16 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
+}
+
+/// The card's heaps released since the start (each emptied of its last piece, or a spare).
+static CARD_RELEASED: AtomicU64 = AtomicU64::new(0);
+
+/// For the reserved buffers' INFO line (`crate::sparse`): the card's heaps of placed buffers
+/// released since the start, and their bytes.
+pub(crate) fn card_released() -> [u64; 2] {
+    let n = CARD_RELEASED.load(Ordering::Relaxed);
+    [n, n * HEAP]
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the
