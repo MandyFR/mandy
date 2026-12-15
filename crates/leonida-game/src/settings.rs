@@ -58,6 +58,8 @@ pub enum Target {
     NeuralStrength(Neural),
     /// Which of NVIDIA's looks it gives, 0 to 2.
     NeuralStyle,
+    /// NVIDIA Reflex 2 Frame Warp (`leonida_gpu::framewarp`): 0 off, 1 on.
+    FrameWarp,
     /// Live exposure brightness offset in EV (`leonida_gpu::planes`): -2.0 to +2.0.
     Exposure,
     HudPlacement,
@@ -103,6 +105,7 @@ impl Target {
             Target::NeuralStrength(Neural::Intensity) => Some("1"),
             Target::NeuralStrength(_) => Some("0.5"),
             Target::NeuralStyle => Some("the DLL's own"),
+            Target::FrameWarp => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
@@ -129,6 +132,7 @@ impl Target {
             | Target::NeuralRendering
             | Target::NeuralStrength(_)
             | Target::NeuralStyle
+            | Target::FrameWarp
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -429,6 +433,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LEONIDA_SHARPENING"),
+    },
+    Setting {
+        key: "frame_warp",
+        page: Page::Picture,
+        label: "Frame Warp (Reflex 2)",
+        about: "Turns the last picture to follow your latest camera move just before it is shown, so turning feels quicker. Experimental: screen edges and close objects may look stretched while turning. Needs an NVIDIA RTX card with DLSS and NVIDIA's nvngx_latewarp.dll, which the game does not include.",
+        target: Target::FrameWarp,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LEONIDA_FRAME_WARP"),
     },
     Setting {
         key: "neural_rendering",

@@ -300,6 +300,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             text.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))
         }
         Target::NeuralStyle => text.trim().parse::<u32>().ok().filter(|v| *v < 3).map(f64::from),
+        Target::FrameWarp => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
         Target::Exposure => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
@@ -382,6 +387,7 @@ fn ours(target: Target, value: Option<f64>) {
             value.map(|v| v as f32),
         ),
         Target::NeuralStyle => leonida_gpu::dlssnr::ask_style(value.map(|v| v as u32)),
+        Target::FrameWarp => leonida_gpu::framewarp::ask(value == Some(1.0)),
         Target::Exposure => leonida_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HudPlacement => leonida_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => leonida_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
@@ -441,6 +447,7 @@ fn ours_status(target: Target) -> String {
         Target::Sharpening => leonida_gpu::sharpen::status(),
         Target::NeuralRendering => leonida_gpu::dlssnr::status(),
         Target::NeuralStrength(_) | Target::NeuralStyle => String::new(),
+        Target::FrameWarp => leonida_gpu::framewarp::status(),
         Target::Exposure => leonida_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => leonida_gpu::dlssfg::status(),
@@ -1037,6 +1044,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NeuralRendering
             | Target::NeuralStrength(_)
             | Target::NeuralStyle
+            | Target::FrameWarp
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1087,6 +1095,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NeuralRendering
             | Target::NeuralStrength(_)
             | Target::NeuralStyle
+            | Target::FrameWarp
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure

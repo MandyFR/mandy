@@ -957,24 +957,28 @@ fn described(texture: &ID3D12Resource, state: u32) -> abi::Resource {
 /// them on `list` ([`tags_now`]). [`before_present`] then switches frame
 /// generation. `hudless`: the picture before the title's interface planes,
 /// at the back buffer's size, in its state (Streamline copies it too).
-/// `plain`: a frame read back at once (a saved one), presented with frame
-/// generation off. Call only on a swap chain that is Streamline's ([`live`]).
+/// `field`: Frame Warp's bidirectional distortion field, in its state, and
+/// its size (`crate::framewarp::field`). `plain`: a frame read back at once
+/// (a saved one), presented with frame generation off. Call only on a swap
+/// chain that is Streamline's ([`live`]). Whether the frame was tagged.
 pub(crate) fn tag_on_list(
     list: &ID3D12GraphicsCommandList,
     frame: u64,
     size: [u32; 2],
     hudless: Option<(&ID3D12Resource, u32)>,
+    field: Option<(&ID3D12Resource, u32, [u32; 2])>,
     plain: bool,
-) {
+) -> bool {
     if !live() || !tags_now() {
-        return;
+        return false;
     }
-    let Some(sl) = SL.get() else { return };
+    let Some(sl) = SL.get() else { return false };
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
-    let (tagged, sizes) = tag_frame(sl, state, Some(list), frame, size, wanted, hudless, plain);
+    let (tagged, sizes) = tag_frame(sl, state, Some(list), frame, size, wanted, hudless, field, plain);
     state.prepared = Some((frame, tagged, sizes));
+    tagged
 }
 
 /// Whether the present's list should copy the HUD-less picture
@@ -1039,6 +1043,7 @@ fn tag_frame(
     size: [u32; 2],
     wanted: u32,
     hudless: Option<(&ID3D12Resource, u32)>,
+    field: Option<(&ID3D12Resource, u32, [u32; 2])>,
     plain: bool,
 ) -> (bool, Option<[[u32; 2]; 3]>) {
     // (The inputs are taken whatever: each frame's are its own.)
@@ -1102,6 +1107,17 @@ fn tag_frame(
         if let Some(hudless) = hudless.as_mut() {
             tags.push(abi::ResourceTag::new(hudless, abi::BUFFER_HUDLESS_COLOR, abi::ONLY_VALID_NOW, abi::Extent::sized(size)));
         }
+        // Frame Warp's distortion field (on `list`, valid now). Adapted from
+        // skuza-oss/vodka (`streamline::tag`), GPL-3.0-or-later.
+        let mut field = field.filter(|_| list.is_some()).map(|(texture, state, size)| (described(texture, state), size));
+        if let Some((field, field_size)) = field.as_mut() {
+            tags.push(abi::ResourceTag::new(
+                field,
+                abi::BUFFER_BIDIRECTIONAL_DISTORTION_FIELD,
+                abi::ONLY_VALID_NOW,
+                abi::Extent::sized(*field_size),
+            ));
+        }
         if send {
             // (No resource: valid until the present whatever the others are.)
             tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, picture));
@@ -1137,7 +1153,13 @@ fn tag_frame(
     });
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_BACKBUFFER]
+        let tags = [
+            abi::BUFFER_DEPTH,
+            abi::BUFFER_MOTION_VECTORS,
+            abi::BUFFER_HUDLESS_COLOR,
+            abi::BUFFER_BIDIRECTIONAL_DISTORTION_FIELD,
+            abi::BUFFER_BACKBUFFER,
+        ]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -1170,7 +1192,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], plain: bool) {
     let state = state.get_or_insert_with(State::default);
     let (tagged, sizes) = match state.prepared.take() {
         Some((prepared, tagged, sizes)) if prepared == frame => (tagged, sizes),
-        _ => tag_frame(sl, state, None, frame, size, wanted, None, plain),
+        _ => tag_frame(sl, state, None, frame, size, wanted, None, None, plain),
     };
     switch(functions, state, tagged, wanted);
     if tagged && state.on {

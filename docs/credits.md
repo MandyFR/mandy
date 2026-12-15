@@ -102,6 +102,13 @@ What Mandy takes from each project, file by file. The short list is in the READM
   precompile never ends, Navi 33's `0x73F0` kept on the list (`glass_known_good`, `LEONIDA_AMD_GLASS_PREPASS=1`
   puts it back, `crates/leonida-gpu/src/pipeline/make.rs`).
   Its `7e28100` (v0.7.1, work of VGLALALA): branches on a negated condition made plain (`emit/bitcode/opt.rs`).
+  Its `926b76c` is the source of NVIDIA Reflex 2 Frame Warp (`crates/leonida-gpu/src/framewarp.rs` and
+  `framewarp/`, `LEONIDA_FRAME_WARP`, off by default): the camera predictor and its tests, the NGX feature 15
+  evaluation, the mirrored margins, the distortion field for DLSS frame generation and the resets on a cut, a menu,
+  a vehicle or a missed present, adapted. VODKA credits the online axis calibrator to
+  `chasmlol/reflex2-framewarp-reshade` and the camera controls, margins, field, stick predictor and mouse smoother
+  to tomk134's `vodka-fw` (`02792df`, `0ede3b2`, GPL-3.0-or-later). Written here: where the inputs are read in
+  this layer, the pause where the interface is drawn into the picture, the F1 entry and its texts.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a

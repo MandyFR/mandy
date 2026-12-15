@@ -981,12 +981,15 @@ pub fn prepare() -> Result<String, String> {
     // The model's folder, searched after the program's own (or `dlss\` beside `leonida.exe`).
     let model = model_folder();
     let neural = crate::dlssnr::folder();
+    // Frame Warp's DLL, where `LEONIDA_LATEWARP_DIR` names a folder of its own.
+    let latewarp = crate::framewarp::folder();
     // Kept for the run: NGX may look in the folders after init returns.
     let paths: &'static [*const u16] = Box::leak(
         model
             .as_deref()
             .into_iter()
             .chain(neural.as_deref())
+            .chain(latewarp.as_deref())
             .map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr())
             .collect(),
     );

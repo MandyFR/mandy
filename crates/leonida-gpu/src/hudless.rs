@@ -56,7 +56,18 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: LEONIDA_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && (crate::dlssfg::generated_each() != 0 || crate::xefg::presents())
+    // Frame Warp looks for the composite too: a frame whose interface is
+    // drawn into its picture is not warped ([`interface_in_picture`]).
+    !OFF.load(Ordering::Relaxed)
+        && (crate::dlssfg::generated_each() != 0 || crate::xefg::presents() || crate::framewarp::active())
+}
+
+/// The last present's picture had the title's interface drawn into it (a
+/// copy was taken in front of its composite): Frame Warp leaves it alone.
+static LAST_HAD_INTERFACE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn interface_in_picture() -> bool {
+    LAST_HAD_INTERFACE.load(Ordering::Relaxed)
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -297,6 +308,7 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     let mut submitted = lock(&HUD_SUBMITTED);
     let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
     submitted.retain(|c| c.target != shown_addr);
+    LAST_HAD_INTERFACE.store(first.is_some(), Ordering::Relaxed);
     if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
     } else if wanted() {
