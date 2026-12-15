@@ -1285,7 +1285,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Frame Warp reads the same copies and camera ([`take_for_framewarp`]).
     if generated_each() == 0
         && !((crate::slfg::live() || crate::xefg::presents()) && asked() != 0)
-        && !crate::framewarp::active()
+        && !crate::framewarp::runs()
     {
         return;
     }
@@ -1331,7 +1331,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
         consumed: crate::framewarp::snapshot_consumed(),
     };
-    if crate::framewarp::active() {
+    if crate::framewarp::runs() {
         // The newest camera the render thread made, for a warp of an older frame.
         let view = inputs.camera.as_ref().filter(|_| !inputs.reset).and_then(|c| View::of(c, &inputs));
         crate::framewarp::publish_view(view, inputs.consumed);
@@ -3351,24 +3351,16 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
 }
 
 /// The last submitted frame's depth and camera, for Frame Warp at a present
-/// without frame generation: taken. None (no frame, or no usable camera)
-/// is a missed present for the warp's predictor.
+/// without frame generation: taken. None (no frame, or no usable camera):
+/// this present is not warped, and the predictor keeps what it learnt.
 pub(crate) fn take_for_framewarp() -> Option<crate::framewarp::WarpFrameInputs> {
-    let warp = held(&SUBMITTED).take().and_then(|inputs| framewarp_inputs(&inputs));
-    if warp.is_none() {
-        crate::framewarp::missed_present();
-    }
-    warp
+    held(&SUBMITTED).take().and_then(|inputs| framewarp_inputs(&inputs))
 }
 
 /// The same for a present under Streamline's frame generation, left for its
 /// tags ([`for_streamline`]) to take after the warp.
 pub(crate) fn peek_for_framewarp() -> Option<crate::framewarp::WarpFrameInputs> {
-    let warp = held(&SUBMITTED).as_ref().and_then(framewarp_inputs);
-    if warp.is_none() {
-        crate::framewarp::missed_present();
-    }
-    warp
+    held(&SUBMITTED).as_ref().and_then(framewarp_inputs)
 }
 
 fn framewarp_inputs(inputs: &Inputs) -> Option<crate::framewarp::WarpFrameInputs> {

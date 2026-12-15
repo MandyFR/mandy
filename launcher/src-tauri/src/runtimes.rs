@@ -337,11 +337,13 @@ const PACKAGES: &[Package] = &[
         source: Source::Files {
             base: "https://github.com/skuza-oss/vodka-runtimes/releases/download/latewarp-310.7",
         },
+        // Its size, as the release lists it.
         members: &[Member::new(
             "nvngx_latewarp.dll",
             "",
             "4cd075c1602458f731480db39c8c84965fb15c36e77c5ecc3304a6c199a893d2",
-        )],
+        )
+        .sized(931_952)],
         on_request: true,
         license: None,
         signer: Some("NVIDIA Corporation"),
@@ -1178,6 +1180,7 @@ mod tests {
         let [member] = warp.members else { panic!("one DLL") };
         assert_eq!(member.name, "nvngx_latewarp.dll");
         assert_eq!(member.sha256, "4cd075c1602458f731480db39c8c84965fb15c36e77c5ecc3304a6c199a893d2");
+        assert_eq!(member.size, Some(931_952));
         assert!(warp.detail.contains("third-party") && warp.detail.contains("off by default"));
     }
 

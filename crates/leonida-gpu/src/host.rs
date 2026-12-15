@@ -18418,7 +18418,7 @@ impl Host {
         // The frame's colour without the interface, for Intel's swap chain
         // (`crate::hudless`; `dlssfg::present` takes it on its own path).
         // (Under Streamline it also says whether Frame Warp finds the interface in the picture.)
-        let hudless_copy = if xefg || (streamline && crate::framewarp::active()) {
+        let hudless_copy = if xefg || (streamline && crate::framewarp::runs()) {
             crate::hudless::presented(&shown.texture).filter(|_| xefg)
         } else {
             None
@@ -18472,7 +18472,7 @@ impl Host {
                 [width, height],
                 format,
                 streamline,
-                crate::slfg::wants_hudless(),
+                streamline && crate::dlssfg::asked_count() != 0,
                 whole,
                 xefg,
                 read_now,
@@ -18634,13 +18634,16 @@ impl Host {
             if streamline {
                 let hudless = sl_hudless.as_ref().map(|t| (t, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32));
                 let field = warp.field.as_ref().map(|(t, size)| (t, crate::framewarp::field::REST.0 as u32, *size));
-                let tagged = crate::slfg::tag_on_list(list, crate::reflex::presenting(), [width, height], hudless, field, read_now);
-                if field.is_some() && !tagged {
+                let field_tag = crate::slfg::tag_on_list(list, crate::reflex::presenting(), [width, height], hudless, field, read_now);
+                // Only Streamline refusing the tag pauses the warp under generation.
+                if field_tag == crate::slfg::FieldTag::Refused {
                     crate::framewarp::field_refused();
                 }
             }
             // What the warp recorded (even a failed one) until the list has run.
-            copy.hold(warp.keep());
+            if let Some(keep) = warp.keep() {
+                copy.hold(keep);
+            }
             crate::cardzones::layer_close(list);
             copy.close();
             let (flown, _copy_marks) = match slot {

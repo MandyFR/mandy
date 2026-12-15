@@ -76,9 +76,28 @@ fn changed(on: bool) {
     STATE.store(State::Ready as u8, Relaxed);
     if on {
         tuning();
-        let _ = dll();
+        match dll() {
+            Some(path) => tracing::info!(dll = %path.display(), "frame warp: {DLL} found"),
+            None => tracing::info!(
+                "frame warp: no {DLL} in LEONIDA_LATEWARP_DIR or where nvngx_dlss.dll is looked for; Frame Warp is \
+                 not available (the DLL is NVIDIA's and is not shipped with the game)"
+            ),
+        }
+    } else {
+        let_go();
     }
     tracing::info!(on, "frame warp: {}", if on { "on" } else { "off" });
+}
+
+/// Turned off: the NGX feature, our pictures, margins and field go, once the
+/// lists that use them have run.
+fn let_go() {
+    if let Some(engine) = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        crate::host::retire(engine);
+    }
+    if let Some(field) = FIELD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        crate::host::retire(field);
+    }
 }
 
 /// As the settings say; before they do, `LEONIDA_FRAME_WARP=1`.
@@ -103,6 +122,13 @@ fn asked() -> bool {
 #[inline]
 pub fn active() -> bool {
     asked()
+}
+
+/// On, and nothing it needs is missing or failed: only then are the frame's
+/// depth, the colour without the interface and the input read for it.
+#[inline]
+pub(crate) fn runs() -> bool {
+    active() && !FAILED.load(Relaxed) && lacks().is_none()
 }
 
 /// `0|off|false|no` and `1|on|true|yes`; anything else keeps `default`.
@@ -227,6 +253,13 @@ pub(crate) enum State {
     /// The title drew its interface into the picture: warping it would move
     /// the interface too.
     InterfaceInPicture = 7,
+    /// A present came without a frame of the title's depth and camera.
+    NoFrame = 8,
+    /// `LEONIDA_FRAME_WARP_WITH_FG=0` under DLSS frame generation.
+    OffWithFg = 9,
+    /// `LEONIDA_SL_TAGS=present`: the tags are not on the present's list,
+    /// where the warp and its field are.
+    TagsAtPresent = 10,
 }
 
 impl State {
@@ -239,6 +272,9 @@ impl State {
             5 => State::Stretched,
             6 => State::CalibratingMouse,
             7 => State::InterfaceInPicture,
+            8 => State::NoFrame,
+            9 => State::OffWithFg,
+            10 => State::TagsAtPresent,
             _ => State::Ready,
         }
     }
@@ -317,6 +353,9 @@ pub fn status() -> String {
         State::Stretched => "status.frame_warp_stretched",
         State::CalibratingMouse => "status.frame_warp_calibrating",
         State::InterfaceInPicture => "status.frame_warp_interface",
+        State::NoFrame => "status.frame_warp_no_frame",
+        State::OffWithFg => "status.frame_warp_off_with_fg",
+        State::TagsAtPresent => "status.frame_warp_tags_at_present",
     };
     text(key).to_owned()
 }
@@ -350,7 +389,7 @@ fn pose() -> MutexGuard<'static, PoseTracker> {
 
 /// Raw mouse motion in counts (`WM_INPUT`) while the mouse turns the camera.
 pub fn record_mouse_counts(dx: i32, dy: i32) {
-    if !active() || (dx == 0 && dy == 0) || locked() {
+    if !runs() || (dx == 0 && dy == 0) || locked() {
         return;
     }
     let mut t = pose();
@@ -361,7 +400,7 @@ pub fn record_mouse_counts(dx: i32, dy: i32) {
 /// The title took the mouse's motion for its camera, at `scale` radians a
 /// count, right and up.
 pub fn mark_input_consumed(scale: [f32; 2]) {
-    if active() {
+    if runs() {
         let mut t = pose();
         t.consumed.scale = scale.map(f64::from);
         t.consume_mouse(now_ns());
@@ -370,7 +409,7 @@ pub fn mark_input_consumed(scale: [f32; 2]) {
 
 /// The mouse's motion was dropped, not given to the camera.
 pub fn discard_mouse() {
-    if active() {
+    if runs() {
         let mut t = pose();
         if t.live_mouse != (t.consumed.mouse_x, t.consumed.mouse_y) {
             t.consume_mouse(now_ns());
@@ -381,7 +420,7 @@ pub fn discard_mouse() {
 
 /// A controller's right stick as polled (`-1..=1`, up positive).
 pub fn record_stick(rx: f32, ry: f32) {
-    if !active() || locked() {
+    if !runs() || locked() {
         return;
     }
     let ts = now_ns();
@@ -414,7 +453,7 @@ pub fn set_vehicle(on: bool) {
 
 /// The input totals beside a frame's camera (at its upscaler dispatch).
 pub(crate) fn snapshot_consumed() -> ConsumedInput {
-    if !active() {
+    if !runs() {
         return ConsumedInput::default();
     }
     let t = pose();
@@ -429,38 +468,35 @@ pub(crate) fn snapshot_consumed() -> ConsumedInput {
 
 /// A newer camera the render thread validated (none: the last was cut).
 pub(crate) fn publish_view(view: Option<View>, c: ConsumedInput) {
-    if active() {
+    if runs() {
         pose().latest = view.map(|v| (v, c));
-    }
-}
-
-/// A present came with no frame of the title's inputs.
-pub(crate) fn missed_present() {
-    if active() {
-        pose().missed_present();
     }
 }
 
 // ---------------------------------------------------------------------------
 // The DLL and NGX's feature.
 
-/// `nvngx_latewarp.dll`: in `LEONIDA_LATEWARP_DIR`, else beside the program
-/// or in the folder NGX takes `nvngx_dlss.dll` from. Looked for once.
+/// `nvngx_latewarp.dll`: in `LEONIDA_LATEWARP_DIR`, where NGX takes
+/// `nvngx_dlss.dll` from (`LEONIDA_DLSS_PATH` or `dlss\` beside the program),
+/// beside the program, in `streamline\` beside it, else anywhere under
+/// NVIDIA's own model folder (`C:\ProgramData\NVIDIA\NGX\models\latewarp`,
+/// four levels down), as VODKA looks. Looked for once.
 fn dll() -> Option<&'static Path> {
     static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
     FOUND
         .get_or_init(|| {
-            let own = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
-            let folders = [folder(), crate::dlss::model_folder()].into_iter().flatten().map(PathBuf::from);
-            let found = find_dll(folders.chain(own));
-            match &found {
-                Some(path) => tracing::info!(dll = %path.display(), "frame warp: {DLL} found"),
-                None => tracing::info!(
-                    "frame warp: no {DLL} in LEONIDA_LATEWARP_DIR or where nvngx_dlss.dll is looked for; Frame Warp \
-                     is not available (the DLL is NVIDIA's and is not shipped with the game)"
-                ),
-            }
-            found
+            let own = std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(Path::to_path_buf));
+            let named = [named_folder(), crate::dlss::model_folder()]
+                .into_iter()
+                .flatten()
+                .map(PathBuf::from);
+            let beside = own
+                .into_iter()
+                .flat_map(|dir| [dir.clone(), dir.join("streamline")]);
+            find_dll(named.chain(beside))
+                .or_else(|| find_below(Path::new(r"C:\ProgramData\NVIDIA\NGX\models\latewarp"), 4))
         })
         .as_deref()
 }
@@ -469,11 +505,46 @@ fn find_dll(mut folders: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
     folders.find_map(|f| Some(f.join(DLL)).filter(|p| p.is_file()))
 }
 
-/// `LEONIDA_LATEWARP_DIR`, given to NGX among its folders at its start.
-pub(crate) fn folder() -> Option<String> {
+/// The DLL anywhere under `dir`, at most `depth` levels down.
+fn find_below(dir: &Path, depth: usize) -> Option<PathBuf> {
+    if depth == 0 || !dir.is_dir() {
+        return None;
+    }
+    let mut below = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(DLL))
+        {
+            return Some(path);
+        }
+        if path.is_dir() {
+            below.push(path);
+        }
+    }
+    below.iter().find_map(|d| find_below(d, depth - 1))
+}
+
+fn named_folder() -> Option<String> {
     std::env::var("LEONIDA_LATEWARP_DIR")
         .ok()
         .filter(|d| !d.trim().is_empty())
+}
+
+/// The folder to add to NGX's at its start: `LEONIDA_LATEWARP_DIR`, or the
+/// folder the DLL was found in when NGX does not look there already.
+pub(crate) fn folder() -> Option<String> {
+    named_folder().or_else(|| {
+        let found = dll()?.parent()?.to_path_buf();
+        let own = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(Path::to_path_buf));
+        let looked = crate::dlss::model_folder().map(PathBuf::from);
+        (Some(&found) != own.as_ref() && Some(&found) != looked.as_ref())
+            .then(|| found.display().to_string())
+    })
 }
 
 /// NGX's Latewarp feature for one output size, and its parameter map.
@@ -729,7 +800,7 @@ pub(crate) fn generation_path() -> Option<WarpPath> {
         note(if s.with_fg {
             State::FieldRefused
         } else {
-            State::BlockedByFg
+            State::OffWithFg
         });
     }
     path
@@ -841,7 +912,7 @@ pub(crate) fn record_warp(
     path: WarpPath,
     work: &mut WarpWork,
 ) -> Option<View> {
-    if !active() {
+    if !runs() {
         return None;
     }
     let settings = tuning();
@@ -901,10 +972,12 @@ pub(crate) fn record_warp(
         output: None,
         last_log: None,
     });
-    if !e.tried {
+    // Tried again while NGX is not there yet (FSR first, then DLSS); a
+    // refusal of NGX itself gives it up for the run.
+    if !e.tried && lacks().is_none() {
         e.tried = true;
         e.ngx = Latewarp::new();
-        if e.ngx.is_none() && lacks().is_none() {
+        if e.ngx.is_none() {
             FAILED.store(true, Relaxed);
         }
     }
@@ -1011,8 +1084,11 @@ pub(crate) struct Presented {
 
 impl Presented {
     /// To keep until the present's list has run.
-    pub(crate) fn keep(self) -> Box<dyn std::any::Any + Send> {
-        Box::new((self.work, self.field))
+    pub(crate) fn keep(self) -> Option<Box<dyn std::any::Any + Send>> {
+        let w = &self.work;
+        let nothing =
+            w.output.is_none() && w.margin.is_none() && w.keep.is_none() && self.field.is_none();
+        (!nothing).then(|| Box::new((self.work, self.field)) as Box<dyn std::any::Any + Send>)
     }
 }
 
@@ -1040,11 +1116,15 @@ pub(crate) fn at_present(
     plain: bool,
 ) -> Presented {
     let mut out = Presented::default();
-    if !active() || plain {
+    if !runs() || plain {
         return out;
     }
     if xefg {
         note(State::BlockedByFg);
+        return out;
+    }
+    if streamline && generating && !crate::slfg::tags_now() {
+        note(State::TagsAtPresent);
         return out;
     }
     let path = if streamline && generating {
@@ -1066,7 +1146,11 @@ pub(crate) fn at_present(
     } else {
         crate::dlssfg::take_for_framewarp()
     };
-    let Some(inputs) = inputs else { return out };
+    // No frame of the title's: not warped, and nothing learnt is forgotten.
+    let Some(inputs) = inputs else {
+        note(State::NoFrame);
+        return out;
+    };
     let (rendered, vectors_scale) = (inputs.view, inputs.vectors_scale);
     let target = record_warp(host, list, shown, size, format, inputs, path, &mut out.work);
     let mut use_picture = target.is_some();
@@ -1080,15 +1164,17 @@ pub(crate) fn at_present(
                     f.record(list, &rendered, &target.unwrap_or(rendered), vectors_scale)
                 }),
                 Err(error) => {
-                    tracing::warn!(%error, "frame warp: no distortion field for DLSS frame generation");
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Relaxed) {
+                        tracing::warn!(%error, "frame warp: no distortion field for DLSS frame generation (said once)");
+                    }
                     false
                 }
             };
+            // A frame without a field (no pure turn, a pole) only goes
+            // unwarped; Streamline refusing the field's tag pauses the warp.
             if recorded {
                 out.field = slot.as_ref().map(|f| (f.texture.clone(), f.size));
-            } else {
-                field_refused();
-                *slot = None;
             }
             // A warped picture goes to generation only with its field.
             use_picture &= recorded;
@@ -1186,14 +1272,24 @@ mod tests {
             find_dll([empty, with.clone()].into_iter()),
             Some(with.join(DLL))
         );
+        // Under a folder, a few levels down, as NVIDIA's model folder keeps it.
+        let deep = root
+            .join("models")
+            .join("latewarp")
+            .join("versions")
+            .join("1");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join(DLL), b"").unwrap();
+        assert_eq!(find_below(&root.join("models"), 4), Some(deep.join(DLL)));
+        assert_eq!(find_below(&root.join("models"), 3), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn states_read_back_and_notes_are_dropped_while_off() {
-        for v in 0..=8u8 {
+        for v in 0..=11u8 {
             let state = State::from_u8(v);
-            assert_eq!(state as u8, if v == 8 { 0 } else { v });
+            assert_eq!(state as u8, if v == 11 { 0 } else { v });
         }
         // Off in the tests: a note changes nothing.
         assert!(!active());

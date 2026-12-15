@@ -546,6 +546,8 @@ impl PoseTracker {
         self.mouse_pitch.reset();
     }
 
+    /// Everything forgotten, the cameras before too.
+    #[cfg(test)]
     pub(super) fn missed_present(&mut self) {
         self.prev_view = None;
         self.prev_consumed = None;

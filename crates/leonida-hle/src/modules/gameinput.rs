@@ -605,9 +605,6 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
     (held, pad_buttons, raw_vks)
 }
 
-/// The settings menu's share of a poll (`crate::settings`): the actions
-/// held on the host's pads and keyboard. While the menu takes the input
-/// the title gets pads at rest and no keys.
 /// What Frame Warp's predictor reads at each poll (`leonida_gpu::framewarp`):
 /// whether our menu takes the input, the seat, the view, whether the title
 /// takes camera input at all, and the right stick of the pad that turns it
@@ -633,6 +630,9 @@ fn frame_warp_input(pads: &[Option<PadState>; PADS], blocked: bool) {
     framewarp::record_stick(stick.0, stick.1);
 }
 
+/// The settings menu's share of a poll (`crate::settings`): the actions
+/// held on the host's pads and keyboard. While the menu takes the input
+/// the title gets pads at rest and no keys.
 fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     use crate::settings as menu;
     let (held, pad_buttons, raw_vks) = menu_poll_state(pads, keys);
