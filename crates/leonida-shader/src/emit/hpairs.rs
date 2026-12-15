@@ -51,7 +51,8 @@
 //! (`leonida-gpu` `shader_replace`) declares the unpacked layout: its pipeline's first stage runs
 //! its program's translation unpacked where that translation packs (`emit::translate_unpacked`,
 //! [`with_level`]; its translation says so, `HostShader::packed_outputs`), so the two link; a
-//! translated pixel beside a replaced vertex or mesh program runs unpacked the same way. A
+//! translated pixel beside a replaced vertex or mesh program runs unpacked, whether or not that
+//! program's translation packs. A
 //! pipeline of the console's rectangle lists, lines or points whose first stage packs runs both
 //! stages unpacked: the geometry stage that makes each rectangle's fourth corner (`rect_list_gs`)
 //! continues float outputs and copies integer ones, which a packed dword is, and a line or a point

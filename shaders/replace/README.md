@@ -154,11 +154,18 @@ samplers from the console's sampler words. One the translation uses for comparis
   is the console's group, plus `Other(260)` in x where listed). Keep the console's group size
   (`[numthreads]` of the translated program) unless the program is written to do one console group's work
   with another. Host waves are 32 lanes on this card; `[WaveSize(64)]` needs a host that supports it.
-- **Vertex, pixel, mesh.** The signatures must be the translated program's: the same semantics, indices,
-  registers, masks and component types (the input layout and the other stage are the title's and the
-  translator's). Pixel outputs are plain 32-bit values. A mesh program keeps the console's lanes per group,
-  its vertex and primitive maxima, triangles; the host draws `DispatchMesh(x, 1, 1)`. A mismatch shows as
-  "host pipeline refused" after the "shader replaced" line.
+- **Vertex, pixel, mesh.** The signatures must be the translated program's with `LEONIDA_HALF_PAIRS=0`
+  (below): the same semantics, indices, registers, masks and component types (the input layout and the other
+  stage are the title's and the translator's). Pixel outputs are plain 32-bit values. A mesh program keeps the
+  console's lanes per group, its vertex and primitive maxima, triangles; the host draws
+  `DispatchMesh(x, 1, 1)`. A mismatch shows as "host pipeline refused" after the "shader replaced" line.
+- **The 16-bit attribute pairs** (`LEONIDA_HALF_PAIRS`, on by default on an NVIDIA card outside Wine or
+  Proton). A vertex, mesh or pixel replacement declares them unpacked: each 16-bit value a 32-bit component of
+  its own, as the program's translation with `LEONIDA_HALF_PAIRS=0` does. Take its signatures from that
+  translation: save it with `LEONIDA_HALF_PAIRS=0` and `LEONIDA_SHADER_SAVE=<dir>`. On such a card the default
+  saves the packed translation, whose signature no longer links beside a replaced stage. The runtime runs the
+  other stage of such a pipeline unpacked, so the two link: the vertex or mesh program beside a replaced
+  pixel, and the pixel (its quad mask variant too) beside a replaced vertex or mesh program.
 
 ## Ray tracing
 

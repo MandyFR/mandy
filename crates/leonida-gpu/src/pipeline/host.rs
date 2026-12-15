@@ -741,7 +741,8 @@ impl HostPipeline {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         // Each stage, and the translation of its program it runs (`stage_forms`: unpacked 16-bit
-        // pairs for a replaced pixel program, rectangle lists, lines or points).
+        // pairs beside a replaced pixel, vertex or mesh program, and for rectangle lists, lines or
+        // points).
         let stages = if let Some(cs) = compute {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL, Form::Plain)]
         } else {

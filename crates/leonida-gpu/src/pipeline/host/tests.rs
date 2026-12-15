@@ -139,12 +139,21 @@ fn without_a_geometry_stage_a_refusal_is_not_retried() {
     assert!(matches!(made, Fallback::PassedOver), "{made:?}");
 }
 
-/// A translated program for [`each_stage_runs_the_form_its_pipeline_needs`]: whether its
+/// A translated vertex program for [`each_stage_runs_the_form_its_pipeline_needs`]: whether its
 /// translation exports 16-bit pairs packed, and whether its code is a replacement's.
 fn translated(packed_outputs: bool, replaced: bool) -> super::Translated {
+    translated_as(leonida_shader::HwStage::Vs, packed_outputs, replaced)
+}
+
+/// [`translated`], a program of stage `stage` (a vertex or a mesh program).
+fn translated_as(
+    stage: leonida_shader::HwStage,
+    packed_outputs: bool,
+    replaced: bool,
+) -> super::Translated {
     super::Translated {
         host: leonida_shader::emit::HostShader {
-            stage: leonida_shader::HwStage::Vs,
+            stage,
             dxil: Vec::new(),
             user_data: Vec::new(),
             samplers: Vec::new(),
@@ -178,7 +187,7 @@ fn translated(packed_outputs: bool, replaced: bool) -> super::Translated {
 /// defined); else each as it is. A pipeline without a pixel program (the quad mask stage made for
 /// it reads only the position) runs its first stage's as it is; a replaced first stage runs its
 /// own code, and a translated pixel beside it runs unpacked (the quad mask variant too), whether
-/// the first stage's translation packs or not.
+/// the first stage's translation packs or not, and whether it is a vertex or a mesh program.
 #[test]
 fn each_stage_runs_the_form_its_pipeline_needs() {
     use super::super::Form::{Plain, QuadMasked, QuadMaskedUnpacked, Unpacked};
@@ -191,6 +200,9 @@ fn each_stage_runs_the_form_its_pipeline_needs() {
         t(false, true),
         t(true, true),
     );
+    // Mesh programs as first stages: one that packs, and replaced ones (packing or not).
+    let ms = |packs, replaced| translated_as(leonida_shader::HwStage::Ms, packs, replaced);
+    let (mesh_packs, mesh_replaced, mesh_both) = (ms(true, false), ms(false, true), ms(true, true));
     type Case<'a> = (
         (
             &'a super::Translated,
@@ -258,14 +270,43 @@ fn each_stage_runs_the_form_its_pipeline_needs() {
                 (Plain, Some(Unpacked)),
             ),
             (
+                (&replaced, Some(&plain), true, primitive),
+                (Plain, Some(QuadMaskedUnpacked)),
+            ),
+            (
                 (&replaced, Some(&replaced), false, primitive),
                 (Plain, Some(Plain)),
             ),
             ((&replaced, None, false, primitive), (Plain, None)),
+            (
+                (&mesh_packs, Some(&replaced), false, primitive),
+                (Unpacked, Some(Plain)),
+            ),
+            (
+                (&mesh_packs, Some(&plain), false, primitive),
+                (unpacked, Some(unpacked)),
+            ),
+            (
+                (&mesh_replaced, Some(&plain), false, primitive),
+                (Plain, Some(Unpacked)),
+            ),
+            (
+                (&mesh_replaced, Some(&plain), true, primitive),
+                (Plain, Some(QuadMaskedUnpacked)),
+            ),
+            (
+                (&mesh_both, Some(&plain), false, primitive),
+                (Plain, Some(Unpacked)),
+            ),
+            (
+                (&mesh_replaced, Some(&replaced), false, primitive),
+                (Plain, Some(Plain)),
+            ),
         ]);
     }
     for ((first, pixel, quad, primitive), want) in cases {
         let what = (
+            first.host.stage,
             first.host.packed_outputs,
             first.replaced,
             pixel.map(|p| p.replaced),

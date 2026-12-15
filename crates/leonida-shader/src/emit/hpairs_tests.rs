@@ -1447,6 +1447,20 @@ mod gpu {
                 }
             }
             let device = device.ok_or("no device")?;
+            // Which adapter answered (AGENTS.md): its vendor and device ids and name.
+            let named = factory
+                .EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())
+                .and_then(|a| a.GetDesc1());
+            match named {
+                Ok(d) => eprintln!(
+                    "{} adapter: {:04x}:{:04x} {}",
+                    if warp { "warp" } else { "hardware" },
+                    d.VendorId,
+                    d.DeviceId,
+                    String::from_utf16_lossy(&d.Description).trim_end_matches('\0')
+                ),
+                Err(e) => eprintln!("adapter: not named ({e})"),
+            }
             let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
                 HighestShaderModel: D3D_SHADER_MODEL_6_6,
             };
@@ -1998,6 +2012,10 @@ mod gpu {
             assert!(
                 first_on.packed_outputs,
                 "mesh {mesh}: the producer packs on"
+            );
+            assert_eq!(
+                unpacked.dxil, ps_off.dxil,
+                "mesh {mesh}: the pixel unpacked is the pixel translated off"
             );
             let (_, pixel) = hpairs::unpacked_stages(
                 first_on.packed_outputs,
