@@ -1614,7 +1614,10 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
 fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     match tables {
         Some(tables) => stats::timed(Phase::Unpack, || bcpack_fast::decode(bc, source, out, tables, fast_bcpack()))
-            .map(|()| out.len())
+            .map(|served| {
+                count_bcpack(served);
+                out.len()
+            })
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
         None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
     }
@@ -1629,12 +1632,21 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
 }
 
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    if libdeflate_on()
-        && let Some(n) = inflate_libdeflate(source, out)
-    {
+    if !libdeflate_on() {
+        return inflate_zlib_rs(source, out);
+    }
+    if let Some(n) = inflate_libdeflate(source, out) {
         return Ok(n);
     }
-    inflate_zlib_rs(source, out)
+    // libdeflate refused, maybe after writing part of `out`. zlib-rs writes
+    // `out[..n]` again; past `n`, zeros where libdeflate may have written,
+    // so a stream zlib-rs takes leaves no libdeflate bytes in the
+    // destination (a title's memory, say).
+    let result = inflate_zlib_rs(source, out);
+    if let Ok(n) = result {
+        out[n..].fill(0);
+    }
+    result
 }
 
 /// `LEONIDA_LIBDEFLATE`: `0`, `off`, `false` or `no` inflates every stream
@@ -1658,7 +1670,7 @@ fn switch_on(v: &str) -> bool {
 /// size, always known here. A stream that ends short of `out` passes, as
 /// with zlib-rs. `None` (bad data, or a stream larger than `out`) sends the
 /// stream to zlib-rs, which gives our result or our error, writing `out`
-/// again from the start.
+/// again from the start (see `inflate_into` for the bytes past its end).
 fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Option<usize> {
     thread_local! {
         static DECOMPRESSOR: std::cell::RefCell<Option<libdeflater::Decompressor>> =
@@ -1734,10 +1746,28 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
+/// Counts the streams our decoder took after fast-bcpack refused one (or
+/// panicked): an INFO line for the first 8, then each power of two. The
+/// streams ours would have refused among those the crate decoded are not
+/// counted: telling them apart would decode every stream twice.
+fn count_bcpack(served: bcpack_fast::Served) {
+    static FALLBACKS: AtomicUsize = AtomicUsize::new(0);
+    static PANICS: AtomicUsize = AtomicUsize::new(0);
+    let (counter, what) = match served {
+        bcpack_fast::Served::Fallback => (&FALLBACKS, "refused"),
+        bcpack_fast::Served::Panicked => (&PANICS, "panicked on"),
+        bcpack_fast::Served::Fast | bcpack_fast::Served::Ours => return,
+    };
+    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::info!(streams = n, "dstorage: BCPack streams fast-bcpack {what}, decoded by ours, so far (LEONIDA_FAST_BCPACK)");
+    }
+}
+
 /// The fast-bcpack crate's tables, from the same file, when
 /// `LEONIDA_FAST_BCPACK` lets it decode (see [`bcpack_fast`]); our decoder
 /// takes every stream it refuses. Read once.
-fn fast_bcpack() -> Option<&'static Fast> {
+pub(super) fn fast_bcpack() -> Option<&'static Fast> {
     static FAST: OnceLock<Option<Fast>> = OnceLock::new();
     FAST.get_or_init(|| {
         if !bcpack_fast::enabled() {

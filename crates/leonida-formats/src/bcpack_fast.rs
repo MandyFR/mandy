@@ -20,11 +20,11 @@
 //! request, the crate fills it. Telling them apart would take our decoder's
 //! whole lane pass, so they are left to the crate.
 //!
-//! This lives apart from `bcpack.rs` on purpose: the dstorage store keys its
-//! entries by that file's source ([`crate::bcpack::IDENTITY`]), and the bytes
-//! of every stream ours decodes are the same either way.
-
-use std::sync::atomic::{AtomicU64, Ordering};
+//! This lives apart from `bcpack.rs`, whose source the dstorage store keys
+//! its entries by ([`crate::bcpack::IDENTITY`]): the store adds
+//! [`CRATE_VERSION`] only while the crate decodes, so with it off the store
+//! is ours alone, as before. A panic in the crate is caught, and ours takes
+//! the stream.
 
 use crate::bcpack::{self, Error, Tables};
 
@@ -58,27 +58,54 @@ fn switch_on(v: &str) -> bool {
     !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
 }
 
-static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+/// The crate's version: the decoded-result store keys its entries by it
+/// when the crate decodes (`dstorage/store.rs`).
+pub const CRATE_VERSION: &str = fast_bcpack::VERSION;
 
-/// Streams the crate refused and our decoder took, since the start.
-pub fn fallbacks() -> u64 {
-    FALLBACKS.load(Ordering::Relaxed)
+/// Which decoder served a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Served {
+    /// The crate decoded it.
+    Fast,
+    /// Ours, as asked (no crate, or a format it was not checked on).
+    Ours,
+    /// Ours, after the crate refused the stream.
+    Fallback,
+    /// Ours, after the crate panicked on the stream.
+    Panicked,
 }
 
 /// [`bcpack::decode`], by the crate when `fast` is given and the format is
-/// one it was checked on, else (and whenever the crate refuses the stream)
-/// by ours. `tables` and `fast` must come from the same table file.
-pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables, fast: Option<&Fast>) -> Result<(), Error> {
-    if let Some(fast) = fast
-        && matches!(bc, 1 | 3..=7)
-    {
-        // The crate leaves `dst` untouched when it refuses.
-        if fast_bcpack::decode(bc, src, dst, &fast.0).is_ok() {
-            return Ok(());
-        }
-        FALLBACKS.fetch_add(1, Ordering::Relaxed);
-    }
-    bcpack::decode(bc, src, dst, tables)
+/// one it was checked on, else (and whenever the crate refuses the stream or
+/// panics) by ours. `tables` and `fast` must come from the same table file.
+///
+/// Which streams ours would have refused among those the crate decodes
+/// cannot be told without decoding them twice: they count as `Fast`.
+pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables, fast: Option<&Fast>) -> Result<Served, Error> {
+    let fast = fast.filter(|_| matches!(bc, 1 | 3..=7));
+    decode_with(bc, src, dst, tables, fast.map(|f| move |dst: &mut [u8]| fast_bcpack::decode(bc, src, dst, &f.0).is_ok()))
+}
+
+/// [`decode`] with the crate's call as `fast` (true: decoded), so a test can
+/// make it panic.
+fn decode_with(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    fast: Option<impl FnOnce(&mut [u8]) -> bool>,
+) -> Result<Served, Error> {
+    let Some(fast) = fast else {
+        return bcpack::decode(bc, src, dst, tables).map(|()| Served::Ours);
+    };
+    // The crate leaves `dst` untouched when it refuses; after a panic ours
+    // writes every block again, or fails as it would have.
+    let served = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fast(&mut *dst))) {
+        Ok(true) => return Ok(Served::Fast),
+        Ok(false) => Served::Fallback,
+        Err(_) => Served::Panicked,
+    };
+    bcpack::decode(bc, src, dst, tables).map(|()| served)
 }
 
 #[cfg(test)]
@@ -169,7 +196,7 @@ mod tests {
                                 (Err(_), Ok(_)) => count.only_theirs += 1,
                             }
                             let mut out = vec![0u8; blocks * block];
-                            let got = decode(bc, input, &mut out, &ours_t, Some(&fast_t)).map(|()| out);
+                            let got = decode(bc, input, &mut out, &ours_t, Some(&fast_t)).map(|_| out);
                             match (&a, got) {
                                 (Ok(a), got) => assert_eq!(got.as_ref(), Ok(a), "{what}: decode is not ours"),
                                 (Err(_), got) => assert_eq!(got.ok(), b.ok(), "{what}: decode is not the crate's"),
@@ -197,9 +224,34 @@ mod tests {
         for bc in [0, 2, 8, 255] {
             let mut out = vec![0u8; 64];
             let want = bcpack::decode(bc, &[0; 64], &mut out.clone(), &t);
-            assert_eq!(decode(bc, &[0; 64], &mut out, &t, Some(&f)), want);
+            assert_eq!(decode(bc, &[0; 64], &mut out, &t, Some(&f)).map(|_| ()), want);
             assert!(want.is_err());
         }
+    }
+
+    /// A panic in the crate is caught: ours decodes the stream (or refuses
+    /// it, as it would have), whatever the crate wrote before panicking.
+    #[test]
+    fn a_panic_in_the_crate_falls_back_to_ours() {
+        let t = Tables::parse_with(BUILTIN, false).unwrap();
+        let f = Fast::builtin().unwrap();
+        let (stream, _) = encode::synthetic(Mode::Bc7, 9, 300, 5000, &f.0);
+        let want = ours(7, &stream, 300, &t).expect("a stream ours decodes");
+        let mut out = vec![0u8; want.len()];
+        let got = decode_with(7, &stream, &mut out, &t, Some(|dst: &mut [u8]| -> bool {
+            dst.fill(0xee);
+            panic!("test: the crate panics")
+        }));
+        assert_eq!(got, Ok(Served::Panicked));
+        assert!(out == want);
+        // A stream ours refuses stays refused.
+        let got = decode_with(7, &stream[..10], &mut out, &t, Some(|_: &mut [u8]| -> bool { panic!("test") }));
+        assert!(got.is_err());
+        // The crate decoding and refusing.
+        let mut out = vec![0u8; want.len()];
+        assert_eq!(decode(7, &stream, &mut out, &t, Some(&f)), Ok(Served::Fast));
+        assert!(out == want);
+        assert_eq!(decode(7, &stream, &mut out, &t, None), Ok(Served::Ours));
     }
 
     /// The values that turn the switch off (the parser `enabled` uses, not
