@@ -3606,7 +3606,12 @@ impl ForStreamline {
     pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
         use crate::slfg::abi;
         let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
-        let camera = StreamlineCameraConstants::of(self.camera.as_ref(), &self.projection);
+        // On a reset both clip-to-clip transforms are of this frame's camera,
+        // not of one an earlier present left behind. Adapted from
+        // skuza-oss/vodka (`View::set_history`), GPL-3.0-or-later.
+        let reset = self.reset || reset_history;
+        let camera = self.camera.map(|c| StreamlineCamera { earlier: c.earlier.filter(|_| !reset), ..c });
+        let camera = StreamlineCameraConstants::of(camera.as_ref(), &self.projection);
         let [right, up, forward, at] = camera.axes;
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
@@ -3626,11 +3631,14 @@ impl ForStreamline {
             camera_far: camera.far,
             camera_fov: camera.fov,
             camera_aspect_ratio: camera.aspect,
-            motion_vectors_invalid_value: 0.0,
+            // No vector value marks a pixel invalid (Streamline's default):
+            // with 0.0 every pixel at rest on screen was one. As
+            // skuza-oss/vodka (`streamline::Constants`), GPL-3.0-or-later.
+            motion_vectors_invalid_value: abi::INVALID_FLOAT,
             depth_inverted: abi::boolean(self.depth_inverted),
             camera_motion_included: abi::TRUE,
             motion_vectors_3d: abi::FALSE,
-            reset: abi::boolean(self.reset || reset_history),
+            reset: abi::boolean(reset),
             orthographic_projection: abi::FALSE,
             motion_vectors_dilated: abi::FALSE,
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
