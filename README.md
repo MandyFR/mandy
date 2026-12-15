@@ -337,7 +337,10 @@ players who tested it and sent us their reports, and to the projects listed belo
   Its `a23390a7` (its #3635, work of byburak3525) is the source of the large detiles split into bands of macro-tile
   rows on up to four threads, with one budget of three helper threads for the whole process (`Bands`, `Helpers`,
   `LEONIDA_DETILE_THREADS`, on by default, `crates/leonida-formats/src/texture.rs`). Written here: the 8 MiB
-  threshold, the switch and the tests against the one-thread bytes.
+  threshold, the switch and the tests against the one-thread bytes. Its `fad4e5d2` (its #6555, work of vanya890
+  and ows) is the source of the unsent mip levels read from upload memory with aligned streaming loads
+  (`tight_upload`, `LEONIDA_MIPS_STREAM_READ`, on by default, `crates/leonida-gpu/src/mips.rs`). Written here: the
+  SSE4.1 path, the unaligned row ends, the switch and the tests against the plain copy.
 - **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), by skuza: the desktop launcher in
   `launcher/` comes from its `v0.4.13` launcher, renamed and put in Mandy's look. Its fonts (Archivo) are under
   the SIL Open Font License, kept beside them (`launcher/src/assets/fonts/OFL.txt`). The launcher's monospace font,

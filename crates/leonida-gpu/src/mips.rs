@@ -4372,7 +4372,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                 }
                 // SAFETY: the upload memory's mapping holds each footprint
                 // (the buffer is kept under the lock held here).
-                let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
+                let bytes = unsafe { tight_upload(u.base, &at, plan.rows, plan.row_bytes) };
                 add(IMAGES_UPLOAD, 1);
                 Some(Got::Image(plan.image(bytes)))
             }
@@ -4541,6 +4541,186 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
         }
     }
     out
+}
+
+/// `LEONIDA_MIPS_STREAM_READ` (on unless `0`): [`tight_upload`] reads the
+/// upload memory with aligned streaming loads.
+fn stream_read_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        const NAME: &str = "LEONIDA_MIPS_STREAM_READ";
+        std::env::var_os(NAME).is_none() || leonida_core::switch::on(NAME)
+    });
+    *ON
+}
+
+/// The streaming loads this processor has: 32 bytes a load (AVX2), 16
+/// (SSE4.1), or none (0).
+fn stream_load_width() -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return 32;
+        }
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            return 16;
+        }
+    }
+    0
+}
+
+/// [`tight`] for pieces in upload memory, which is write-combined: plain
+/// loads from it are uncached and can stall a thread for tens of
+/// milliseconds on a large level. Each row is read in aligned blocks with
+/// streaming loads (`MOVNTDQA`), which fill a line buffer a cache line at a
+/// time, and its unaligned ends with plain copies. The bytes are those of
+/// [`tight`].
+///
+/// # Safety
+/// `base` holds every footprint, and the rows are not written while read
+/// (the producer's writes are ordered before this call).
+unsafe fn tight_upload(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)], rows: u32, row_bytes: u32) -> Vec<u8> {
+    let width = if stream_read_on() { stream_load_width() } else { 0 };
+    // SAFETY: the caller's.
+    unsafe { tight_streamed(base, parts, rows, row_bytes, width) }
+}
+
+/// [`tight_upload`] with loads of `width` bytes (32: AVX2, 16: SSE4.1, 0:
+/// plain copies).
+///
+/// # Safety
+/// As [`tight_upload`]; a `width` of 32 or 16 needs the processor to have
+/// AVX2 or SSE4.1 ([`stream_load_width`]).
+unsafe fn tight_streamed(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+    width: usize,
+) -> Vec<u8> {
+    #[cfg(target_arch = "x86_64")]
+    if width == 32 || width == 16 {
+        let (rows, row_bytes) = (rows as usize, row_bytes as usize);
+        let mut out = Vec::with_capacity(parts.iter().map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes).sum());
+        // SAFETY: the caller's; the fences drain write-combined stores
+        // still pending before the streaming loads, and order them before
+        // what reads the copy.
+        unsafe {
+            std::arch::x86_64::_mm_mfence();
+            for (_, f) in parts {
+                let pitch = f.Footprint.RowPitch as usize;
+                for row in 0..f.Footprint.Depth as usize * rows {
+                    let from = base.add(f.Offset as usize + row * pitch);
+                    let to = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+                    if width == 32 {
+                        stream_row_avx2(from, to, row_bytes);
+                    } else {
+                        stream_row_sse41(from, to, row_bytes);
+                    }
+                    out.set_len(out.len() + row_bytes);
+                }
+            }
+            std::arch::x86_64::_mm_mfence();
+        }
+        return out;
+    }
+    let _ = width;
+    // SAFETY: the caller's.
+    unsafe { tight(base, parts, rows, row_bytes) }
+}
+
+/// The unaligned head, aligned body and tail of a row of `len` bytes at
+/// `from`, for loads of `align` bytes: (head bytes, body bytes).
+#[cfg(target_arch = "x86_64")]
+fn row_split(from: *const u8, len: usize, align: usize) -> (usize, usize) {
+    let head = from.align_offset(align).min(len);
+    let body = (len - head) & !(align - 1);
+    (head, body)
+}
+
+/// Copies `len` bytes from `from` to `to`: 32-byte aligned streaming loads
+/// for the body, plain copies for the ends.
+///
+/// # Safety
+/// AVX2; `from` readable and `to` writable for `len` bytes, not overlapping.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn stream_row_avx2(from: *const u8, to: *mut u8, len: usize) {
+    use std::arch::x86_64::{__m256i, _mm256_storeu_si256, _mm256_stream_load_si256};
+    let (head, body) = row_split(from, len, 32);
+    // SAFETY: the caller's; every load is 32-byte aligned and inside the row.
+    unsafe {
+        std::ptr::copy_nonoverlapping(from, to, head);
+        let mut at = head;
+        while at < head + body {
+            let v = _mm256_stream_load_si256(from.add(at).cast::<__m256i>());
+            _mm256_storeu_si256(to.add(at).cast::<__m256i>(), v);
+            at += 32;
+        }
+        std::ptr::copy_nonoverlapping(from.add(at), to.add(at), len - at);
+    }
+}
+
+/// [`stream_row_avx2`] with 16-byte loads.
+///
+/// # Safety
+/// SSE4.1; as [`stream_row_avx2`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn stream_row_sse41(from: *const u8, to: *mut u8, len: usize) {
+    use std::arch::x86_64::{__m128i, _mm_storeu_si128, _mm_stream_load_si128};
+    let (head, body) = row_split(from, len, 16);
+    // SAFETY: the caller's; every load is 16-byte aligned and inside the row.
+    unsafe {
+        std::ptr::copy_nonoverlapping(from, to, head);
+        let mut at = head;
+        while at < head + body {
+            let v = _mm_stream_load_si128(from.add(at).cast::<__m128i>());
+            _mm_storeu_si128(to.add(at).cast::<__m128i>(), v);
+            at += 16;
+        }
+        std::ptr::copy_nonoverlapping(from.add(at), to.add(at), len - at);
+    }
+}
+
+#[cfg(test)]
+mod stream_read_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT;
+
+    /// Every load width this processor has gives the bytes of [`tight`]:
+    /// pieces out of order, depth slices, aligned and unaligned starts and
+    /// pitches, rows shorter than a load, of a load and odd lengths.
+    #[test]
+    fn streamed_rows_are_the_plain_rows() {
+        #[repr(align(64))]
+        struct Mapped([u8; 8192]);
+        let mut mapped = Box::new(Mapped([0; 8192]));
+        for (i, b) in mapped.0.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(131) ^ (i >> 5)) as u8;
+        }
+        let base = mapped.0.as_ptr();
+        let mut widths = vec![0];
+        widths.extend([16, 32].into_iter().filter(|&w| stream_load_width() >= w));
+        for (offset, pitch) in [(0, 256), (64, 96), (33, 96), (32, 97), (7, 200), (16, 48)] {
+            let footprint = |at: usize, depth: u32| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: at as u64,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT { RowPitch: pitch, Depth: depth, ..Default::default() },
+            };
+            let parts = [(5, footprint(4096 + offset, 2)), (1, footprint(offset, 1)), (3, footprint(2048 + offset, 3))];
+            for rows in [1u32, 2] {
+                for row_bytes in [1u32, 15, 16, 17, 31, 32, 33, 48, 64, 81].into_iter().filter(|&b| b <= pitch) {
+                    // SAFETY: every footprint lies inside the buffer.
+                    let want = unsafe { tight(base, &parts, rows, row_bytes) };
+                    assert_eq!(want.len(), 6 * rows as usize * row_bytes as usize);
+                    for &width in &widths {
+                        // SAFETY: as above; the width is one this processor has.
+                        let got = unsafe { tight_streamed(base, &parts, rows, row_bytes, width) };
+                        assert_eq!(got, want, "width {width} offset {offset} pitch {pitch} rows {rows} row_bytes {row_bytes}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// At the end of a place on this thread (`crate::streamed::placed`, with
