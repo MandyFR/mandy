@@ -320,6 +320,47 @@ pub(crate) fn unless_kept<T>(f: impl FnOnce() -> T) -> (T, bool) {
     drop(back);
     (made, passed)
 }
+
+std::thread_local! {
+    /// Leonida: whether [`pipeline`] makes on this thread only a pipeline whose blob is kept, from that blob
+    /// ([`only_if_kept`]). Plain data, no destructor.
+    static PRESENTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Leonida: runs `f` with [`pipeline`] making only the pipelines whose blob is kept, from their blob: one without a
+/// blob kept (or without a name, or with no blob store) fails at once, quietly ([`naming`]), and nothing is
+/// compiled for it. Gives what `f` gave and whether a pipeline was passed over for want of a blob. For `leonida
+/// warm`'s driver-blobs step ([`super::known::present`]): the driver sees each blob once before the game, and keeps
+/// what it makes of it in its own cache for this executable.
+pub(crate) fn only_if_kept<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    PRESENTING.with(|p| p.set(true));
+    PASSING.with(|p| p.set((false, false)));
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            PRESENTING.with(|p| p.set(false));
+            PASSING.with(|p| p.set((false, false)));
+        }
+    }
+    let back = Back;
+    let made = f();
+    let passed = PASSING.with(std::cell::Cell::get).1;
+    drop(back);
+    (made, passed)
+}
+
+/// Leonida: inside [`only_if_kept`], whether the pipeline named `name` is passed over: no name, no blob store, or no
+/// blob kept under it. The pass is noted ([`naming`] is true from then on, for the rest of `f`).
+fn presenting_without_blob(name: Option<&str>) -> bool {
+    if !PRESENTING.with(std::cell::Cell::get) {
+        return false;
+    }
+    let kept = name.is_some_and(|name| kept().is_some_and(|Kept(store)| store.has(name)));
+    if !kept {
+        PASSING.with(|p| p.set((p.get().0, true)));
+    }
+    !kept
+}
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 /// For the memory lines: the bytes of blobs the last save found written since the save before it.
 pub(crate) static SAVED: AtomicU64 = AtomicU64::new(0);
@@ -536,6 +577,10 @@ fn pipeline_on(
     let create = |blob: Option<&[u8]>| create(blob).map_err(|e| super::blobs::creation_failure(e, &removed_reason));
     if naming() {
         // Named only ([`name_only`]), or passed over ([`unless_kept`]): nothing is asked of the driver.
+        return Err(windows::Win32::Foundation::E_ABORT.into());
+    }
+    if presenting_without_blob(name) {
+        // Presented only from a blob kept ([`only_if_kept`]): nothing is compiled.
         return Err(windows::Win32::Foundation::E_ABORT.into());
     }
     if let Some(name) = name
