@@ -598,9 +598,15 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
 /// most [`SMALL_CARD_WORKERS`] by default.
 const SMALL_CARD_MB: u64 = 8704;
 
-/// Below this dedicated memory (2 GiB, in MiB) the card is an APU or an
-/// integrated GPU (they report 128 to 512 MiB), never measured with
-/// [`SMALL_CARD_WORKERS`]: it keeps the previous default.
+/// Below this dedicated memory (2 GiB, in MiB) the previous default is kept:
+/// most APUs and integrated GPUs report 128 to 512 MiB. An APU whose memory
+/// reserved in the BIOS is 2 to 8.5 GiB (ROG Ally or Ally X, Legion Go, 780M
+/// mini-PCs) reports that size in `DedicatedVideoMemory`, so it is treated as
+/// a small card and gets at most [`SMALL_CARD_WORKERS`], which was not
+/// measured on those machines; with 16 GiB of RAM or less they already had 4
+/// ([`memory_cap`]). A 2 GB NVIDIA card reports about 2047 MiB and so keeps
+/// the previous default too, of no practical effect below the minimum
+/// configuration.
 const SMALL_CARD_MIN_MB: u64 = 2048;
 
 /// Default decompression workers at most on a card of [`SMALL_CARD_MIN_MB`]
@@ -775,7 +781,11 @@ fn scheduler() -> Option<&'static Scheduler> {
             workers = started,
             burst = burst_started,
             reason = why.name(),
-            card_mb = vram_mb.unwrap_or(0),
+            card_mb = %match (why, vram_mb) {
+                (WorkersWhy::Explicit, _) => "not read".to_owned(),
+                (_, Some(mb)) => mb.to_string(),
+                (_, None) => "not known".to_owned(),
+            },
             "dstorage: decompression workers"
         );
         if asked_burst {
