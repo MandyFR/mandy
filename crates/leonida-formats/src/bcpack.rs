@@ -747,8 +747,11 @@ mod avx2 {
                 let shift = _mm256_max_epi32(_mm256_sub_epi32(b, c(1)), zero);
                 let f = _mm256_srlv_epi32(width, shift);
                 let offset = _mm256_sub_epi32(slot, from);
-                // floor(offset / f): offset and f are below 2^16, so the
-                // correctly rounded f32 quotient never reaches the next integer.
+                // floor(offset / f) for offset and f below 2^16: when the
+                // quotient is not an integer it is at least 1/f from one, a
+                // relative gap of at least 1/offset > 2^-17, far above the
+                // f32 half-ulp (2^-24), so the rounded quotient truncates
+                // to the exact floor.
                 let q = _mm256_cvttps_epi32(_mm256_div_ps(
                     _mm256_cvtepi32_ps(offset),
                     _mm256_cvtepi32_ps(f),
@@ -1932,6 +1935,8 @@ mod tests {
 
     /// The AVX2 lanes divide in f32: for every slot of every model of the
     /// shipped tables the f32 quotient is the exact floor the reciprocal gives.
+    /// (A non-integer quotient is at least 1/f from an integer, a relative gap
+    /// of at least 1/offset > 2^-17, above the f32 half-ulp 2^-24.)
     #[test]
     fn float_quotient_matches_reciprocal() {
         let t = Tables::builtin().unwrap();
@@ -1945,6 +1950,30 @@ mod tests {
                 let exact = ((u64::from(offset) * t.recip[m][b]) >> 32) as u32;
                 let float = (offset as f32 / t.freq[m][b] as f32) as u32;
                 assert_eq!(exact, float, "model {m} slot {slot}");
+            }
+        }
+    }
+
+    /// The AVX2 lanes find a slot's bucket by counting the starts 1 to 8 at
+    /// or below it, and take the frequency from two starts: for every slot of
+    /// every model of the shipped tables both equal the scalar path's.
+    #[test]
+    fn bucket_and_frequency_from_starts() {
+        let t = Tables::builtin().unwrap();
+        for m in 0..MODELS {
+            for slot in 0..1u32 << 16 {
+                let b = (1..=8).filter(|&k| t.start[m][k] <= slot).count();
+                assert_eq!(b, bucket_of(&t, m as u8, slot), "model {m} slot {slot}");
+                let from = if b == 0 { 1 } else { t.start[m][b] };
+                let to = t.start[m][b + 1];
+                let f = (to - from) >> b.saturating_sub(1);
+                if b == 0 {
+                    assert!(t.freq[m][0] > 0, "model {m}");
+                    assert_eq!(f, t.freq[m][0] - 1, "model {m} bucket 0");
+                } else {
+                    assert!(t.freq[m][b] > 0, "model {m} bucket {b}");
+                    assert_eq!(f, t.freq[m][b], "model {m} bucket {b}");
+                }
             }
         }
     }
