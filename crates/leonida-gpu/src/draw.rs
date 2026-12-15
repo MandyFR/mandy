@@ -3587,6 +3587,9 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = leonida_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        // The constants this bind copies on the card wait once for the shader
+        // work recorded before it (`crate::barriers::card_copy_before`).
+        list.owe_card_copy_wait();
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
         let _memo = crate::descriptor::host::copy_memo()

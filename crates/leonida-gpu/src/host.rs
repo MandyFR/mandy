@@ -3763,6 +3763,10 @@ pub(crate) struct HostList {
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
     has_barrier: std::sync::atomic::AtomicBool,
+    /// Whether the list owes the wait before a card copy of what shaders
+    /// wrote (`crate::barriers::card_copy_before`): from its start and each
+    /// bind of a title draw or dispatch, until its next such copy.
+    card_copy_owed: std::sync::atomic::AtomicBool,
     /// True for title-owned command lists created by `crate::list`; false for
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
     /// record commands directly onto the host list without touching `deferred`.
@@ -8380,6 +8384,7 @@ impl Host {
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
+                card_copy_owed: std::sync::atomic::AtomicBool::new(true),
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
@@ -12797,6 +12802,7 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
+        self.card_copy_owed.store(true, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
@@ -13344,6 +13350,17 @@ impl HostList {
     /// Whether this host list is owned by a title command list (`crate::list`).
     pub(crate) fn is_title(&self) -> bool {
         self.title
+    }
+
+    /// A title draw or dispatch is being bound on this list: the next card
+    /// copy of what shaders wrote waits (`crate::barriers::card_copy_before`).
+    pub(crate) fn owe_card_copy_wait(&self) {
+        self.card_copy_owed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the list owes that wait, which is then taken as paid.
+    pub(crate) fn take_card_copy_wait(&self) -> bool {
+        self.card_copy_owed.swap(false, Ordering::Relaxed)
     }
 
     /// Notes that a buffer or global barrier was recorded on this list.
@@ -20783,6 +20800,7 @@ pub(crate) mod pix_test_support {
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
+            card_copy_owed: std::sync::atomic::AtomicBool::new(true),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),

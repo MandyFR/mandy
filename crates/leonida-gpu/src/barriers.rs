@@ -93,9 +93,11 @@ pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
+const SYNC_RAYTRACING: u32 = 0x100;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+const SYNC_CLEAR_UNORDERED_ACCESS_VIEW: u32 = 0x8000;
 /// The syncs D3D12 allows with CONSTANT_BUFFER access (DirectX-Specs
 /// `D3D12EnhancedBarriers.md`, "Access Bits Barrier Sync Compatibility"):
 /// ALL, DRAW, VERTEX_SHADING, PIXEL_SHADING, COMPUTE_SHADING, ALL_SHADING;
@@ -998,13 +1000,31 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
 /// The wait before a copy on the card with `LEONIDA_COPY_SOURCE_BARRIER`:
 /// everything before, with the writes that may reach a copy's source or
 /// destination named (a shader's unordered access, a copy's), to the copy
-/// after, reading and writing. Named accesses, not COMMON: NVIDIA's driver
-/// takes COMMON after with COPY after as no access, and the copy then reads
-/// what shaders ahead of it have not yet written ([`Wait::global`]). The
-/// pair is one the common layout holds, so D3D12 takes it in a global
-/// barrier ([`Global::global_takes`]).
+/// after, reading and writing.
+///
+/// Named accesses on both sides. COMMON after with COPY after is what 2.0.5
+/// had, and NVIDIA's driver takes it as no access: the copy then reads what
+/// shaders ahead of it have not yet written ([`Wait::global`]). COMMON
+/// before with named accesses after is refused: D3D12 takes COMMON before in
+/// a global barrier only with COMMON after (the list does not close: one of
+/// the measured pairs of `device_copy_source_tests`, ALL / COMMON to COPY /
+/// COPY_SOURCE, failed its `Close`). The pair is one the common layout
+/// holds, so D3D12 takes it ([`Global::global_takes`]).
 const COPY_SOURCE_WAIT: Global = Global {
     sync: [SYNC_ALL, SYNC_COPY],
+    access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
+};
+
+/// [`Wait::CardCopyBefore`]: [`COPY_SOURCE_WAIT`] with what may write a
+/// card copy's source named by its sync instead of ALL: every shader stage
+/// (draws' and dispatches'), rays, clears of unordered access views and
+/// copies. A list's constants are copied on the card at every draw that
+/// reads constants shaders may write (`HostList::card_constants_at`), so
+/// this wait is in the draw loop; it does not wait for render target, depth
+/// or resolve work, which writes no buffer. Measured with a dispatch's and
+/// with a draw's pixels' atomic writes (`device_copy_source_tests`).
+const CARD_COPY_WAIT: Global = Global {
+    sync: [SYNC_ALL_SHADING | SYNC_RAYTRACING | SYNC_CLEAR_UNORDERED_ACCESS_VIEW | SYNC_COPY, SYNC_COPY],
     access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
 };
 
@@ -1051,7 +1071,10 @@ impl Wait {
     /// orders nothing on NVIDIA: on an RTX 4070 Laptop every one of 16,384
     /// copies behind it read a counter before the atomic writes of the
     /// dispatch ahead (`device_copy_source_tests`; COMMON after with ALL
-    /// after, [`FULL`], orders them).
+    /// after, [`FULL`], orders them). The wait after a copy keeps COMMON
+    /// after, with ALL after: an indirect dispatch fetching the copied
+    /// arguments behind it found them in all 4,096 cases on the same card
+    /// (4,095 of 4,096 did not, with no barrier).
     fn global(self) -> Global {
         self.global_with(crate::perf_flags::copy_source_barrier())
     }
@@ -1067,7 +1090,7 @@ impl Wait {
             },
             Wait::CopyBefore if copy_source => COPY_SOURCE_WAIT,
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
-            Wait::CardCopyBefore => COPY_SOURCE_WAIT,
+            Wait::CardCopyBefore => CARD_COPY_WAIT,
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
             #[cfg(feature = "diagnostics")]
@@ -1093,7 +1116,8 @@ impl Wait {
     fn site(self) -> usize {
         match self {
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
-            Wait::CopyBefore | Wait::CardCopyBefore => stats::SITE_COPY_BEFORE,
+            Wait::CopyBefore => stats::SITE_COPY_BEFORE,
+            Wait::CardCopyBefore => stats::SITE_CARD_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
             Wait::Dump => stats::SITE_DUMP,
@@ -1132,22 +1156,46 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
 /// copy behind it may start, and read, before the dispatch ahead has
 /// written. Of 16,384 copies of a counter behind the atomic writes of a
 /// dispatch and a legacy UAV barrier, 16,375 read it early on an RTX 3090
-/// (driver 621.40) and all 16,384 on an RTX 4070 Laptop; none behind this
-/// wait (`device_copy_source_tests`; WARP shows some early only with no
-/// barrier at all).
+/// (driver 621.40) and all 16,384 on an RTX 4070 Laptop (16,384 too with a
+/// draw's pixels writing); none behind this wait (`device_copy_source_tests`;
+/// WARP shows some early only with no barrier at all).
+///
+/// Once per draw or dispatch at most: a list owes the wait from its start
+/// and from each bind of a title draw or dispatch
+/// (`HostList::owe_card_copy_wait`, called by `crate::draw` `State::bind`,
+/// where the draw's constants are copied), and pays it at its first card
+/// copy after that. The copies of one bind thus wait once, and copies with
+/// no draw or dispatch between them once.
 pub(crate) fn card_copy_before(list: &HostList) {
-    if crate::perf_flags::copy_source_barrier() {
+    if crate::perf_flags::copy_source_barrier() && list.take_card_copy_wait() {
         wait(list, Wait::CardCopyBefore);
     }
 }
 
 /// [`card_copy_before`] on `list`, a list of the layer's own (a prelude, the
-/// copies behind a submission's lists).
+/// copies behind a submission's lists): once a list, so always. Counted
+/// with the waits on host lists (diagnostics). A list without
+/// `ID3D12GraphicsCommandList7` (none on a device the layer runs on, which
+/// has enhanced barriers) gets nothing, said once.
 pub(crate) fn card_copy_before_on(list: &ID3D12GraphicsCommandList) {
-    if crate::perf_flags::copy_source_barrier()
-        && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
-    {
-        record(&list7, &[Wait::CardCopyBefore.global()], &[]);
+    if !crate::perf_flags::copy_source_barrier() {
+        return;
+    }
+    match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => {
+            #[cfg(feature = "diagnostics")]
+            {
+                stats::add(stats::SITE_CARD_COPY_BEFORE, 1);
+                crate::passes::by(stats::SITE_CARD_COPY_BEFORE);
+            }
+            record(&list7, &[Wait::CardCopyBefore.global()], &[]);
+        }
+        Err(e) => {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(%e, "barriers: a list of ours without ID3D12GraphicsCommandList7: no wait before its copies of what shaders wrote (said once)")
+            });
+        }
     }
 }
 
@@ -1869,7 +1917,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    pub(crate) const SITE_CARD_COPY_BEFORE: usize = 34;
+    const COUNTERS: usize = 35;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -2036,7 +2085,8 @@ pub(crate) mod stats {
         );
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
-             {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
+             {:.1} after copies on the card, {:.1} before copies on the card of what shaders wrote \
+             (LEONIDA_COPY_SOURCE_BARRIER), {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
              clamp; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
@@ -2044,6 +2094,7 @@ pub(crate) mod stats {
             c[SITE_COPY_BEFORE],
             c[SITE_COPY_BETWEEN],
             c[SITE_COPY_AFTER],
+            c[SITE_CARD_COPY_BEFORE],
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
@@ -2259,10 +2310,13 @@ mod device_barrier_tests {
         }
         let non_pixel = D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32;
         let read = ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER;
-        let cases: [(&str, Vec<Global>, bool); 3] = [
+        let cases: [(&str, Vec<Global>, bool); 5] = [
             ("ALL_SHADING", vec![Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, read] }], false),
             ("NON_PIXEL_SHADING", vec![Global { sync: [SYNC_COMPUTE_SHADING, non_pixel], access: [ACCESS_UNORDERED_ACCESS, read] }], false),
             ("legacy UAV barrier, then FULL", vec![FULL], true),
+            // The waits around copies of `LEONIDA_COPY_SOURCE_BARRIER`.
+            ("legacy UAV barrier, then CopyBefore", vec![super::Wait::CopyBefore.global_with(true)], true),
+            ("legacy UAV barrier, then CardCopyBefore", vec![super::Wait::CardCopyBefore.global_with(true)], true),
         ];
         let refused = Global { sync: [SYNC_ALL, SYNC_ALL], access: [0x20, ACCESS_SHADER_RESOURCE] };
         let mut ran = 0;
@@ -2311,50 +2365,98 @@ mod device_barrier_tests {
     }
 }
 
-/// A dispatch's atomic writes to a counter, then a copy on the card that reads it (the
-/// counters of the title's particles copied into indirect arguments), on the device: how many
-/// copies read the counter before the dispatch's writes, behind each of the waits the layer
-/// records there (ignored: a device test).
+/// Copies on the card and the shader writes and reads around them, on the device (ignored:
+/// device tests). Before a copy: a dispatch's (or a draw's) atomic writes to a counter, then a
+/// copy that reads it (the counters of the title's particles copied into indirect arguments):
+/// how many copies read the counter before the writes, behind each of the waits the layer
+/// records there. After a copy: a copy into an argument buffer, then a dispatch that reads it,
+/// or an indirect dispatch that takes its arguments from it: how many reads find the bytes from
+/// before the copy.
 #[cfg(test)]
 mod device_copy_source_tests {
-    use super::{ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS, FULL, Global, SYNC_ALL, SYNC_COMPUTE_SHADING, SYNC_COPY, Wait};
-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use super::{
+        ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS, FULL, Global, SYNC_ALL, SYNC_COMPUTE_SHADING, SYNC_COPY, Wait,
+    };
+    use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
     use windows::Win32::Graphics::Direct3D12::*;
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::*;
     use windows::core::Interface;
 
-    /// Groups of 64 threads a dispatch adds 1 to its counter with: what each copy must read.
+    /// Groups of 64 threads a dispatch adds 1 to its counter with, and pixels of the draw's
+    /// 64 x 64 viewport: what each copy must read.
     const GROUPS: u32 = 64;
     const EXPECTED: u32 = 64 * GROUPS;
-    /// Dispatch-then-copy pairs a list, and lists a case: a counter of its own for each pair.
+    /// Write-then-copy pairs a list, and lists a case: a counter of its own for each pair.
     const PAIRS: u32 = 1024;
     const LISTS: u32 = 16;
+    /// Copy-then-read pairs a list, lists a case, the groups the copied arguments ask for, and
+    /// the bytes of the copy ahead of each argument copy (it keeps the copies busy, so a read
+    /// that does not wait for them finds the arguments not yet there).
+    const READ_PAIRS: u32 = 1024;
+    const READ_LISTS: u32 = 4;
+    const ARGS_X: u32 = 16;
+    const FILLER: u64 = 1 << 20;
 
-    const SHADER: &str = "RWByteAddressBuffer counters : register(u0);\n\
+    const COMPUTE_WRITER: &str = "RWByteAddressBuffer counters : register(u0);\n\
         cbuffer Pair : register(b0) { uint slot; };\n\
         [numthreads(64, 1, 1)] void main() { uint before; counters.InterlockedAdd(slot * 4, 1, before); }\n";
+    const RASTER_VERTICES: &str = "float4 main(uint id : SV_VertexID) : SV_Position {\n\
+        float2 uv = float2((id << 1) & 2, id & 2);\n\
+        return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); }\n";
+    const RASTER_PIXELS: &str = "RWByteAddressBuffer counters : register(u0);\n\
+        cbuffer Pair : register(b0) { uint slot; };\n\
+        void main(float4 at : SV_Position) { uint before; counters.InterlockedAdd(slot * 4, 1, before); }\n";
+    const ARGS_READER: &str = "ByteAddressBuffer args : register(t0);\n\
+        RWByteAddressBuffer results : register(u0);\n\
+        cbuffer Pair : register(b0) { uint slot; };\n\
+        [numthreads(1, 1, 1)] void main() { results.Store(slot * 4, args.Load(slot * 12)); }\n";
+    const GROUP_COUNTER: &str = "RWByteAddressBuffer results : register(u0);\n\
+        cbuffer Pair : register(b0) { uint slot; };\n\
+        [numthreads(1, 1, 1)] void main() { uint before; results.InterlockedAdd(slot * 4, 1, before); }\n";
 
-    /// What stands between a dispatch and the copy of its counter.
+    /// What stands between a write and the copy of its counter, or between a copy and the read
+    /// of its bytes.
     #[derive(Clone, Copy, Debug)]
     enum Between {
-        /// Nothing (a control: the race the waits close).
+        /// Nothing (the witness: the race the waits close).
         Nothing,
         /// A legacy UAV barrier of no resource: a title's barrier on a buffer (`crate::list`
-        /// `barrier`), and `HostList::card_constants_at`'s wait before its copy.
+        /// `barrier`), and the wait before the copies of `HostList::card_constants_at`, a
+        /// prelude and the copies back of readback objects in 2.0.5.
         LegacyUav,
-        /// That, then [`Wait::CopyBefore`] as 2.0.5 has it (`LEONIDA_COPY_SOURCE_BARRIER=0`): a
-        /// title's barrier on a buffer, then its copy of memory the GPU owns (`crate::list`
-        /// `copy_owned`).
-        LegacyUavThenCopyBeforeOff,
-        /// The same with [`Wait::CopyBefore`] as `LEONIDA_COPY_SOURCE_BARRIER` makes it.
-        LegacyUavThenCopyBefore,
-        /// [`Wait::CardCopyBefore`] alone.
-        CardCopyBefore,
-        /// A legacy UAV barrier, then [`Wait::CardCopyBefore`].
-        LegacyUavThenCardCopyBefore,
-        /// A global barrier of its own (a reference; its name for the line).
-        Other(#[allow(dead_code)] &'static str, Global),
+        /// A legacy UAV barrier, then a global barrier.
+        LegacyUavThen(&'static str, Global),
+        /// A global barrier.
+        Only(&'static str, Global),
+    }
+
+    impl Between {
+        fn name(self) -> String {
+            match self {
+                Between::Nothing => "nothing".into(),
+                Between::LegacyUav => "legacy UAV barrier".into(),
+                Between::LegacyUavThen(name, _) => format!("legacy UAV barrier, then {name}"),
+                Between::Only(name, _) => name.into(),
+            }
+        }
+
+        /// Records it into `list`.
+        fn record(self, list: &ID3D12GraphicsCommandList, list7: &ID3D12GraphicsCommandList7) {
+            let uav = || {
+                // SAFETY: an open list.
+                unsafe { list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]) }
+            };
+            match self {
+                Between::Nothing => {}
+                Between::LegacyUav => uav(),
+                Between::LegacyUavThen(_, g) => {
+                    uav();
+                    super::record(list7, &[g], &[]);
+                }
+                Between::Only(_, g) => super::record(list7, &[g], &[]),
+            }
+        }
     }
 
     fn buffer(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
@@ -2376,63 +2478,74 @@ mod device_copy_source_tests {
         made.expect("a buffer")
     }
 
-    /// Runs `LISTS` lists of `PAIRS` pairs (a dispatch adding to counter `n`, `between`, a copy
-    /// of counter `n` to slot `n` of another buffer) on one queue, then reads the copies back:
-    /// how many hold another value than the dispatch's count.
-    fn wrong_copies(device: &ID3D12Device, pso: &ID3D12PipelineState, root: &ID3D12RootSignature, between: Between) -> u32 {
-        let n = u64::from(PAIRS * LISTS);
-        let counters = buffer(device, D3D12_HEAP_TYPE_DEFAULT, n * 4, D3D12_RESOURCE_STATE_COMMON);
-        let copies = buffer(device, D3D12_HEAP_TYPE_DEFAULT, n * 4, D3D12_RESOURCE_STATE_COMMON);
-        let back = buffer(device, D3D12_HEAP_TYPE_READBACK, n * 4, D3D12_RESOURCE_STATE_COPY_DEST);
-        // SAFETY: plain D3D12 calls on objects made here, which outlive the lists' run (waited
-        // for below); the read back is mapped after it.
+    fn shader(source: &str, target: windows::core::PCSTR) -> Vec<u8> {
+        crate::host::compile(source, windows::core::s!("main"), target).expect("a shader of the test compiles")
+    }
+
+    fn bytecode(code: &[u8]) -> D3D12_SHADER_BYTECODE {
+        D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() }
+    }
+
+    fn compute_pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, code: &[u8]) -> ID3D12PipelineState {
+        // SAFETY: the description borrows live objects and bytes through the call.
+        unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(root),
+                CS: bytecode(code),
+                ..Default::default()
+            })
+        }
+        .expect("a compute pipeline")
+    }
+
+    /// A pipeline that draws a triangle over the viewport with no target, its pixels adding to
+    /// a counter (raster writes, as a title's pixel shader writes an unordered access view).
+    fn raster_pipeline(device: &ID3D12Device, root: &ID3D12RootSignature) -> ID3D12PipelineState {
+        let (vs, ps) = (shader(RASTER_VERTICES, windows::core::s!("vs_5_1")), shader(RASTER_PIXELS, windows::core::s!("ps_5_1")));
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            // SAFETY: a borrowed pointer, the root signature outlives the call.
+            pRootSignature: unsafe { std::mem::transmute_copy(root) },
+            VS: bytecode(&vs),
+            PS: bytecode(&ps),
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 0,
+            DSVFormat: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        // SAFETY: the description borrows live objects and bytes through the call.
+        unsafe { device.CreateGraphicsPipelineState(&desc) }.expect("a graphics pipeline")
+    }
+
+    /// What writes the counters: a dispatch of [`GROUPS`] groups, or a draw over 64 x 64 pixels.
+    struct Writer {
+        pso: ID3D12PipelineState,
+        raster: bool,
+    }
+
+    /// Runs one list after another on a new queue, then waits for them.
+    fn run(device: &ID3D12Device, lists: u32, mut record: impl FnMut(u32, &ID3D12GraphicsCommandList, &ID3D12GraphicsCommandList7)) {
+        // SAFETY: plain D3D12 calls on objects made here; the lists are kept until their run
+        // was waited for.
         unsafe {
             let queue: ID3D12CommandQueue = device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
                 .expect("a queue");
             let mut kept = Vec::new();
-            for l in 0..=LISTS {
+            for l in 0..lists {
                 let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
                 let list: ID3D12GraphicsCommandList =
                     device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("a list");
                 let list7: ID3D12GraphicsCommandList7 = list.cast().expect("a list with enhanced barriers");
-                if l == LISTS {
-                    // The read back, behind everything.
-                    super::record(&list7, &[FULL], &[]);
-                    list.CopyBufferRegion(&back, 0, &copies, 0, n * 4);
-                } else {
-                    list.SetComputeRootSignature(root);
-                    list.SetPipelineState(pso);
-                    list.SetComputeRootUnorderedAccessView(1, counters.GetGPUVirtualAddress());
-                    for p in 0..PAIRS {
-                        let slot = l * PAIRS + p;
-                        list.SetComputeRoot32BitConstant(0, slot, 0);
-                        list.Dispatch(GROUPS, 1, 1);
-                        let uav = || {
-                            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }])
-                        };
-                        match between {
-                            Between::Nothing => {}
-                            Between::LegacyUav => uav(),
-                            Between::LegacyUavThenCopyBeforeOff => {
-                                uav();
-                                super::record(&list7, &[Wait::CopyBefore.global_with(false)], &[]);
-                            }
-                            Between::LegacyUavThenCopyBefore => {
-                                uav();
-                                super::record(&list7, &[Wait::CopyBefore.global_with(true)], &[]);
-                            }
-                            Between::CardCopyBefore => super::record(&list7, &[Wait::CardCopyBefore.global_with(true)], &[]),
-                            Between::LegacyUavThenCardCopyBefore => {
-                                uav();
-                                super::record(&list7, &[Wait::CardCopyBefore.global_with(true)], &[]);
-                            }
-                            Between::Other(_, g) => super::record(&list7, &[g], &[]),
-                        }
-                        let at = u64::from(slot) * 4;
-                        list.CopyBufferRegion(&copies, at, &counters, at, 4);
-                    }
-                }
+                record(l, &list, &list7);
                 list.Close().expect("the list closes");
                 queue.ExecuteCommandLists(&[Some(list.cast().expect("a command list"))]);
                 kept.push((alloc, list));
@@ -2443,46 +2556,125 @@ mod device_copy_source_tests {
             while fence.GetCompletedValue() < 1 && since.elapsed().as_secs() < 60 {
                 std::thread::yield_now();
             }
-            assert!(fence.GetCompletedValue() >= 1 && device.GetDeviceRemovedReason().is_ok(), "{between:?}: the lists did not run");
+            assert!(fence.GetCompletedValue() >= 1 && device.GetDeviceRemovedReason().is_ok(), "the lists did not run");
+        }
+    }
+
+    /// The dwords of `buffer` (`n`) other than `expected`, read back behind [`FULL`].
+    fn wrong_dwords(device: &ID3D12Device, buffer: &ID3D12Resource, n: u64, expected: u32) -> u32 {
+        let back = self::buffer(device, D3D12_HEAP_TYPE_READBACK, n * 4, D3D12_RESOURCE_STATE_COPY_DEST);
+        run(device, 1, |_, list, list7| {
+            super::record(list7, &[FULL], &[]);
+            // SAFETY: an open list, live buffers.
+            unsafe { list.CopyBufferRegion(&back, 0, buffer, 0, n * 4) };
+        });
+        // SAFETY: the read back's run was waited for; `n` dwords are mapped.
+        unsafe {
             let mut data = std::ptr::null_mut();
             back.Map(0, None, Some(&mut data)).expect("the read back maps");
             let read = std::slice::from_raw_parts(data.cast::<u32>(), n as usize);
-            let wrong = read.iter().filter(|&&v| v != EXPECTED).count() as u32;
+            let wrong = read.iter().filter(|&&v| v != expected).count() as u32;
             back.Unmap(0, None);
             wrong
         }
     }
 
-    /// On the default adapter (and WARP, for reference): the copies behind each wait that read
-    /// the counter before the dispatch's writes. The waits `LEONIDA_COPY_SOURCE_BARRIER` makes
-    /// ([`Wait::CopyBefore`], [`Wait::CardCopyBefore`]) leave none. The others are counted, not
-    /// judged: whether their copies run ahead depends on the card. On an RTX 4070 Laptop all
-    /// 16,384 ran ahead with nothing, behind a legacy UAV barrier, behind 2.0.5's
-    /// [`Wait::CopyBefore`] and behind ALL / UNORDERED_ACCESS to COPY / COMMON; none behind
-    /// [`FULL`] or COMPUTE_SHADING / UNORDERED_ACCESS to COPY / COPY_SOURCE. On an RTX 3090
-    /// (driver 621.40), 16,375 behind a legacy UAV barrier. WARP: 20 ahead with nothing, none
-    /// behind any barrier.
-    #[test]
-    #[ignore = "requires D3D12 (device test)"]
-    fn a_copy_behind_card_copy_before_reads_the_dispatchs_atomic_writes() {
-        let cases = [
-            Between::Nothing,
-            Between::LegacyUav,
-            Between::LegacyUavThenCopyBeforeOff,
-            Between::LegacyUavThenCopyBefore,
-            Between::CardCopyBefore,
-            Between::LegacyUavThenCardCopyBefore,
-            Between::Other("FULL", FULL),
-            Between::Other("ALL/UAV > COPY/COMMON", Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_UNORDERED_ACCESS, 0] }),
-            Between::Other(
-                "COMPUTE/UAV > COPY/COPY_SOURCE",
-                Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COPY], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE] },
-            ),
-        ];
-        let code = crate::host::compile(SHADER, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("the shader compiles");
-        let mut ran = 0;
-        // SAFETY: plain D3D12 and DXGI calls with valid out pointers; the shader's bytes outlive
-        // the pipeline's creation.
+    /// `LISTS` lists of `PAIRS` pairs (a write adding to counter `n`, `between`, a copy of
+    /// counter `n` to slot `n` of another buffer): how many copies hold another value than the
+    /// writer's count.
+    fn wrong_copies(device: &ID3D12Device, root: &ID3D12RootSignature, writer: &Writer, between: Between) -> u32 {
+        let n = u64::from(PAIRS * LISTS);
+        let counters = buffer(device, D3D12_HEAP_TYPE_DEFAULT, n * 4, D3D12_RESOURCE_STATE_COMMON);
+        let copies = buffer(device, D3D12_HEAP_TYPE_DEFAULT, n * 4, D3D12_RESOURCE_STATE_COMMON);
+        run(device, LISTS, |l, list, list7| {
+            // SAFETY: an open list; live objects, held through the run.
+            unsafe {
+                if writer.raster {
+                    list.SetGraphicsRootSignature(root);
+                    list.SetPipelineState(&writer.pso);
+                    list.SetGraphicsRootUnorderedAccessView(1, counters.GetGPUVirtualAddress());
+                    list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    list.RSSetViewports(&[D3D12_VIEWPORT { Width: 64.0, Height: 64.0, MaxDepth: 1.0, ..Default::default() }]);
+                    list.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: 64, bottom: 64 }]);
+                } else {
+                    list.SetComputeRootSignature(root);
+                    list.SetPipelineState(&writer.pso);
+                    list.SetComputeRootUnorderedAccessView(1, counters.GetGPUVirtualAddress());
+                }
+                for p in 0..PAIRS {
+                    let slot = l * PAIRS + p;
+                    if writer.raster {
+                        list.SetGraphicsRoot32BitConstant(0, slot, 0);
+                        list.DrawInstanced(3, 1, 0, 0);
+                    } else {
+                        list.SetComputeRoot32BitConstant(0, slot, 0);
+                        list.Dispatch(GROUPS, 1, 1);
+                    }
+                    between.record(list, list7);
+                    let at = u64::from(slot) * 4;
+                    list.CopyBufferRegion(&copies, at, &counters, at, 4);
+                }
+            }
+        });
+        wrong_dwords(device, &copies, n, EXPECTED)
+    }
+
+    /// `READ_LISTS` lists of `READ_PAIRS` pairs (a copy of [`FILLER`] bytes, a copy of the
+    /// dispatch arguments of pair `n` into an argument buffer that held zeroes, `between`, then
+    /// a read of them): with `indirect`, an indirect dispatch of those arguments whose groups
+    /// each add 1 to result `n`; else a dispatch that stores their first dword in result `n`.
+    /// How many results are not [`ARGS_X`].
+    fn wrong_reads(device: &ID3D12Device, root: &ID3D12RootSignature, pso: &ID3D12PipelineState, indirect: bool, between: Between) -> u32 {
+        let n = u64::from(READ_PAIRS * READ_LISTS);
+        let source = buffer(device, D3D12_HEAP_TYPE_UPLOAD, n * 12, D3D12_RESOURCE_STATE_GENERIC_READ);
+        // SAFETY: an upload buffer of `n` arguments, mapped for this write alone.
+        unsafe {
+            let mut data = std::ptr::null_mut();
+            source.Map(0, None, Some(&mut data)).expect("the arguments map");
+            let args = std::slice::from_raw_parts_mut(data.cast::<[u32; 3]>(), n as usize);
+            args.fill([ARGS_X, 1, 1]);
+            source.Unmap(0, None);
+        }
+        let args = buffer(device, D3D12_HEAP_TYPE_DEFAULT, n * 12, D3D12_RESOURCE_STATE_COMMON);
+        let results = buffer(device, D3D12_HEAP_TYPE_DEFAULT, n * 4, D3D12_RESOURCE_STATE_COMMON);
+        let [from, to] = [(); 2].map(|()| buffer(device, D3D12_HEAP_TYPE_DEFAULT, FILLER, D3D12_RESOURCE_STATE_COMMON));
+        let signature: Option<ID3D12CommandSignature> = indirect.then(|| {
+            let arg = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
+            let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &arg, NodeMask: 0 };
+            let mut made: Option<ID3D12CommandSignature> = None;
+            // SAFETY: a valid description; no root signature for a dispatch-only signature.
+            unsafe { device.CreateCommandSignature(&desc, None, &mut made) }.expect("a command signature");
+            made.expect("a command signature")
+        });
+        run(device, READ_LISTS, |l, list, list7| {
+            // SAFETY: an open list; live objects, held through the run.
+            unsafe {
+                list.SetComputeRootSignature(root);
+                list.SetPipelineState(pso);
+                list.SetComputeRootUnorderedAccessView(1, results.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(2, args.GetGPUVirtualAddress());
+                for p in 0..READ_PAIRS {
+                    let slot = l * READ_PAIRS + p;
+                    let at = u64::from(slot) * 12;
+                    list.CopyBufferRegion(&to, 0, &from, 0, FILLER);
+                    list.CopyBufferRegion(&args, at, &source, at, 12);
+                    between.record(list, list7);
+                    list.SetComputeRoot32BitConstant(0, slot, 0);
+                    match &signature {
+                        Some(signature) => list.ExecuteIndirect(signature, 1, &args, at, None, 0),
+                        None => list.Dispatch(1, 1, 1),
+                    }
+                }
+            }
+        });
+        wrong_dwords(device, &results, n, ARGS_X)
+    }
+
+    /// The default adapter and WARP, each with its device and a root signature of a constant,
+    /// an unordered access view and a shader resource view (root views).
+    fn devices() -> Vec<(String, bool, ID3D12Device, ID3D12RootSignature)> {
+        let mut out = Vec::new();
+        // SAFETY: plain D3D12 and DXGI calls with valid out pointers.
         unsafe {
             let dxgi: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("DXGI");
             let adapters: [(&str, Option<IDXGIAdapter>); 2] = [("hardware", dxgi.EnumAdapters(0).ok()), ("WARP", dxgi.EnumWarpAdapter().ok())];
@@ -2497,41 +2689,132 @@ mod device_copy_source_tests {
                     continue;
                 }
                 let device = device.expect("a device");
-                let name = adapter.GetDesc().map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned()).unwrap_or_default();
+                let desc = adapter.GetDesc().unwrap_or_default();
+                let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
                 let root = crate::host::root_signature_from_params(
                     &device,
-                    &[crate::host::root_param_constants(0, 1), crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)],
+                    &[
+                        crate::host::root_param_constants(0, 1),
+                        crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+                        crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+                    ],
                 )
                 .expect("a root signature");
-                let pso: ID3D12PipelineState = device
-                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                        pRootSignature: std::mem::transmute_copy(&root),
-                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                        ..Default::default()
-                    })
-                    .expect("a pipeline");
-                for between in cases {
-                    let wrong = wrong_copies(&device, &pso, &root, between);
-                    eprintln!("{backend} ({name}), {between:?}: {wrong} of {} copies read the counter early", PAIRS * LISTS);
-                    if matches!(
-                        between,
-                        Between::LegacyUavThenCopyBefore | Between::CardCopyBefore | Between::LegacyUavThenCardCopyBefore
-                    ) {
-                        assert_eq!(wrong, 0, "{backend} ({name}), {between:?}: copies read the counter before the dispatch's writes");
-                    }
-                }
-                ran += 1;
+                out.push((format!("{backend} ({name})"), backend == "hardware" && desc.VendorId == 0x10DE, device, root));
             }
         }
-        assert!(ran > 0, "no device");
+        assert!(!out.is_empty(), "no device");
+        out
     }
 
-    /// The waits before a copy are a pair D3D12 takes in a global barrier
+    /// The witness: on an NVIDIA card the copies with no wait, or behind the waits of 2.0.5,
+    /// must run ahead (else the test shows no hole there, and the waits' 0 proves nothing);
+    /// elsewhere what they give is said, not judged.
+    fn witness(name: &str, nvidia: bool, case: &str, wrong: u32, of: u32) {
+        if wrong == 0 {
+            eprintln!("  WITNESS {name}, {case}: no read early on this device: the test shows no hole here");
+            assert!(!nvidia, "{name}, {case}: the witness found no read early on an NVIDIA card (the hole is expected there)");
+        } else {
+            eprintln!("  witness {name}, {case}: {wrong} of {of} read early (the hole)");
+        }
+    }
+
+    /// Before a copy: on the default adapter (and WARP, for reference), the copies behind each
+    /// wait that read the counter before the writes of a dispatch, or of a draw's pixels. The
+    /// waits `LEONIDA_COPY_SOURCE_BARRIER` makes ([`Wait::CopyBefore`], [`Wait::CardCopyBefore`])
+    /// leave none. With no wait, behind a legacy UAV barrier and behind 2.0.5's
+    /// [`Wait::CopyBefore`] the copies run ahead on an NVIDIA card (the witness, [`witness`]):
+    /// all 16,384 on an RTX 4070 Laptop; 16,375 behind a legacy UAV barrier on an RTX 3090
+    /// (driver 621.40). Also counted: [`FULL`], ALL / UNORDERED_ACCESS to COPY / COMMON (all
+    /// 16,384 ahead on the RTX 4070 Laptop: COMMON after with COPY after orders nothing there)
+    /// and COMPUTE_SHADING / UNORDERED_ACCESS to COPY / COPY_SOURCE. WARP: 20 ahead with
+    /// nothing, none behind any barrier.
+    #[test]
+    #[ignore = "requires D3D12 (device test)"]
+    fn a_copy_behind_the_wait_before_it_reads_what_shaders_wrote() {
+        let fixed = [
+            Between::LegacyUavThen("2.0.6's CopyBefore", Wait::CopyBefore.global_with(true)),
+            Between::LegacyUavThen("CardCopyBefore", Wait::CardCopyBefore.global_with(true)),
+            Between::Only("CardCopyBefore", Wait::CardCopyBefore.global_with(true)),
+        ];
+        let witnesses = [
+            Between::Nothing,
+            Between::LegacyUav,
+            Between::LegacyUavThen("2.0.5's CopyBefore", Wait::CopyBefore.global_with(false)),
+        ];
+        let references = [
+            Between::Only("FULL", FULL),
+            Between::Only("ALL / UAV to COPY / COMMON", Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_UNORDERED_ACCESS, 0] }),
+            Between::Only(
+                "COMPUTE_SHADING / UAV to COPY / COPY_SOURCE",
+                Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COPY], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE] },
+            ),
+        ];
+        let of = PAIRS * LISTS;
+        for (name, nvidia, device, root) in devices() {
+            let writers = [
+                ("dispatch", Writer { pso: compute_pipeline(&device, &root, &shader(COMPUTE_WRITER, windows::core::s!("cs_5_1"))), raster: false }),
+                ("draw", Writer { pso: raster_pipeline(&device, &root), raster: true }),
+            ];
+            for (what, writer) in &writers {
+                let name = format!("{name}, written by a {what}");
+                for between in witnesses {
+                    let wrong = wrong_copies(&device, &root, writer, between);
+                    eprintln!("{name}, {}: {wrong} of {of} copies read the counter early", between.name());
+                    // The raster writes are counted with the witness's words, not judged.
+                    witness(&name, nvidia && !writer.raster, &between.name(), wrong, of);
+                }
+                for between in references {
+                    let wrong = wrong_copies(&device, &root, writer, between);
+                    eprintln!("{name}, {} (a reference, counted): {wrong} of {of} copies read the counter early", between.name());
+                }
+                for between in fixed {
+                    let wrong = wrong_copies(&device, &root, writer, between);
+                    eprintln!("{name}, {}: {wrong} of {of} copies read the counter early", between.name());
+                    assert_eq!(wrong, 0, "{name}, {}: copies read the counter before the writes", between.name());
+                }
+            }
+        }
+    }
+
+    /// After a copy: on the default adapter (and WARP), the reads behind each wait that find the
+    /// copied arguments not yet there: a dispatch reading them through a shader resource view,
+    /// an indirect dispatch fetching them. [`Wait::CopyAfter`] (COPY / COPY_SOURCE | COPY_DEST to
+    /// ALL / COMMON, as in 2.0.5: the switch leaves it) leaves none; [`FULL`] is counted. The
+    /// witness, nothing between: on an RTX 4070 Laptop 4,095 of 4,096 indirect dispatches
+    /// fetched the arguments early (judged on an NVIDIA card) and no dispatch read them early
+    /// (counted, not judged); WARP: all 4,096 early, each way.
+    #[test]
+    #[ignore = "requires D3D12 (device test)"]
+    fn a_read_behind_the_wait_after_a_copy_finds_the_copied_bytes() {
+        let of = READ_PAIRS * READ_LISTS;
+        for (name, nvidia, device, root) in devices() {
+            let readers = [
+                ("a dispatch reading them", false, compute_pipeline(&device, &root, &shader(ARGS_READER, windows::core::s!("cs_5_1")))),
+                ("an indirect dispatch of them", true, compute_pipeline(&device, &root, &shader(GROUP_COUNTER, windows::core::s!("cs_5_1")))),
+            ];
+            for (what, indirect, pso) in &readers {
+                let name = format!("{name}, {what}");
+                let wrong = wrong_reads(&device, &root, pso, *indirect, Between::Nothing);
+                eprintln!("{name}, nothing: {wrong} of {of} reads early");
+                // A dispatch's read showed no hole on the card measured: counted, not judged.
+                witness(&name, nvidia && *indirect, "nothing", wrong, of);
+                let wrong = wrong_reads(&device, &root, pso, *indirect, Between::Only("FULL", FULL));
+                eprintln!("{name}, FULL (a reference, counted): {wrong} of {of} reads early");
+                let between = Between::Only("CopyAfter", Wait::CopyAfter.global());
+                let wrong = wrong_reads(&device, &root, pso, *indirect, between);
+                eprintln!("{name}, {}: {wrong} of {of} reads early", between.name());
+                assert_eq!(wrong, 0, "{name}, {}: reads found the copied bytes not yet there", between.name());
+            }
+        }
+    }
+
+    /// The waits around a copy are pairs D3D12 takes in a global barrier
     /// ([`Global::global_takes`]), with the switch on and off.
     #[test]
-    fn the_waits_before_a_copy_are_global_barriers_d3d12_takes() {
+    fn the_waits_around_a_copy_are_global_barriers_d3d12_takes() {
         for on in [true, false] {
-            for wait in [Wait::CopyBefore, Wait::CardCopyBefore] {
+            for wait in [Wait::CopyBefore, Wait::CardCopyBefore, Wait::CopyAfter] {
                 assert!(wait.global_with(on).global_takes(), "{on}");
             }
         }
