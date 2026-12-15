@@ -6,10 +6,14 @@
 //! What is removed, and when (`LEONIDA_CACHE_CLEANUP=0` keeps everything):
 //! - a translator's folder made by an older source (the commit time `build.rs` puts in the program,
 //!   [`set_source_time`]; without one, the program file's own time) and not used for [`GRACE`];
-//! - the entries of builds before these folders (two hex digit folders right under `shaders`),
-//!   not changed for [`GRACE`];
-//! - nothing while another process uses the folder (each holds its lock shared for its life), and
-//!   nothing of a folder with a file open in it (a WARN line for either).
+//! - the entries of builds before these folders (two hex digit folders right under `shaders`
+//!   holding entry files only), when none of those folders changed for [`GRACE`];
+//! - nothing while another process uses the folder (each holds its lock shared once it has opened
+//!   its translator's folder; an INFO line), nothing of a folder with a file open in it (a WARN
+//!   line), and nothing at all when `shaders` is a link or a junction (a WARN line).
+//!
+//! The precompile's processes (`leonida warm --these`) are started with `LEONIDA_CACHE_CLEANUP=0`:
+//! the process that starts them holds the folder, and has swept it.
 //!
 //! An older program sharing the folder never removes a newer one's translations, and the same
 //! program run with another translator setting (`leonida_shader::SWITCHES`, another card) keeps the
@@ -98,13 +102,16 @@ pub(crate) fn open(root: &Path, build: &[u8; 32]) -> Option<Cache> {
     let spawned = std::thread::Builder::new()
         .name("leonida-shader-cache-tidy".into())
         .spawn(move || {
-            // Below the title's threads and the pipeline workers.
-            // SAFETY: a plain call on this thread.
+            // Below the title's threads and the pipeline workers, its disk reads and writes too
+            // (background mode lowers the thread's I/O and memory priorities).
+            // SAFETY: plain calls on this thread.
             unsafe {
                 use windows::Win32::System::Threading::{
-                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST,
+                    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+                    THREAD_PRIORITY_LOWEST,
                 };
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
             }
             if cleanup_on() {
                 report(
@@ -112,7 +119,7 @@ pub(crate) fn open(root: &Path, build: &[u8; 32]) -> Option<Cache> {
                     tidy(&root, &name, made_at, secs(std::time::SystemTime::now())),
                 );
             } else {
-                tracing::info!(
+                tracing::debug!(
                     "shader cache: {SWITCH}=0, older translators' translations are kept"
                 );
             }
@@ -139,6 +146,7 @@ pub(crate) fn tidy(root: &Path, current: &str, made_at: u64, now: u64) -> std::i
         current,
         &Policy {
             prefix: PREFIX,
+            id_hex: 16,
             made_at,
             now,
             grace: GRACE,
@@ -156,7 +164,7 @@ fn report(root: &Path, swept: std::io::Result<Swept>) {
         }
     };
     if swept.busy {
-        tracing::warn!(
+        tracing::info!(
             folder = %root.display(),
             "shader cache: another leonida uses this cache folder: older translators' translations are not removed this time"
         );
@@ -164,6 +172,9 @@ fn report(root: &Path, swept: std::io::Result<Swept>) {
     }
     for (folder, error) in &swept.refused {
         tracing::warn!(folder, error = %error, "shader cache: an older translator's folder is in use or locked: nothing of it was removed");
+    }
+    for (folder, error) in &swept.unfinished {
+        tracing::warn!(folder, error = %error, "shader cache: an older translator's folder was not deleted whole: the rest is removed at a later start");
     }
     if swept.freed > 0 || !swept.removed.is_empty() {
         tracing::info!(

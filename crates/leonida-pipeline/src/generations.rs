@@ -3,25 +3,34 @@
 //! so that the entries of a generation no build reads any more can be removed
 //! as a whole, without reading their keys.
 //!
-//! - Each generation's folder is `<prefix><id>` under the root, with a mark
-//!   ([`MARK`]) that says when the source of the program that uses it was made
-//!   ([`Mark::made_at`], seconds since 1970) and when a process last started on
-//!   it ([`Mark::used`]). [`enter`] makes the folder and writes the mark.
+//! - Each generation's folder is `<prefix><id>` under the root (`id`: exactly
+//!   [`Policy::id_hex`] lowercase hex digits), with a mark ([`MARK`]) that says
+//!   when the source of the program that uses it was made ([`Mark::made_at`],
+//!   seconds since 1970) and when a process last started on it
+//!   ([`Mark::used`]). [`enter`] makes the folder and writes the mark.
 //! - [`sweep`] removes the folders of other generations that are older (made
 //!   from an older source than the caller's) and not used for [`Policy::grace`]
 //!   seconds, and the entries of the layout before generations (folders of two
-//!   hex digits right under the root, all of one older build) under the same
+//!   hex digits right under the root holding only entry files, `Cache::path_for`,
+//!   all of one older build) when none of those folders changed for the same
 //!   wait. A generation of the same source or of a newer one is never removed:
 //!   an older program sharing the folder does not remove a newer one's
 //!   entries, and the same program with another translator setting keeps both.
-//! - A process that uses the root holds [`LOCK`] shared for its whole life
-//!   ([`hold`]); [`sweep`] removes nothing unless it gets the lock alone.
+//!   Nothing is swept when the root itself is a link or a junction.
+//! - A process that uses the root holds [`LOCK`] shared ([`hold`]) once it has
+//!   entered its generation, for the rest of its life; [`sweep`] removes
+//!   nothing unless it gets the lock alone. Between [`enter`] and [`hold`] the
+//!   lock does not protect the process' generation: its mark, just written
+//!   (used now), does, and the mark is read again once the folder is in the
+//!   bin, which puts back a folder a process entered meanwhile. What is left of
+//!   that window (a process entering between that second read and the delete)
+//!   costs that process its translations, translated again, never a wrong one.
 //! - A folder is first renamed into a `.trash-*` folder, then deleted: on
 //!   Windows a folder with a file open in it cannot be renamed, so a folder
 //!   another process still reads (a program from before the lock) is left as it
 //!   is, and nothing of it is deleted. Of the layout before generations, every
-//!   folder is moved or none (the moved ones are put back). A `.trash-*` folder
-//!   left by a sweep that was cut short is removed by the next one.
+//!   folder is moved or none (the moved ones are put back). The `.trash-*`
+//!   folders an earlier sweep left are emptied first.
 
 use std::fs::File;
 use std::io;
@@ -34,6 +43,8 @@ pub const LOCK: &str = "in-use.lock";
 pub const MARK: &str = "generation.txt";
 /// The start of a folder a sweep is deleting.
 const TRASH: &str = ".trash-";
+/// What [`Swept::removed`] calls the layout before generations.
+pub const LEGACY: &str = "layout before generations";
 
 /// What a generation's [`MARK`] says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +132,9 @@ fn lock_file(root: &Path) -> io::Result<File> {
 pub struct Policy {
     /// The start of a generation's folder name.
     pub prefix: &'static str,
+    /// How many lowercase hex digits follow it: a folder of another name is
+    /// not a generation, and is left.
+    pub id_hex: usize,
     /// When the caller's source was made ([`Mark::made_at`]).
     pub made_at: u64,
     /// Now, seconds since 1970.
@@ -129,27 +143,46 @@ pub struct Policy {
     pub grace: u64,
 }
 
+impl Policy {
+    /// Whether `name` is a generation's folder name.
+    fn is_generation(&self, name: &str) -> bool {
+        name.strip_prefix(self.prefix)
+            .is_some_and(|id| id.len() == self.id_hex && id.bytes().all(is_lower_hex))
+    }
+}
+
 /// What a sweep did.
 #[derive(Debug, Default)]
 pub struct Swept {
     /// Another process holds the root's lock: nothing was removed.
     pub busy: bool,
-    /// The folders removed (the layout before generations counting as one).
+    /// The folders removed whole (the layout before generations counting as one).
     pub removed: Vec<String>,
-    /// The bytes they held.
+    /// The bytes freed.
     pub freed: u64,
     /// Older folders kept: still used, or of the same or a newer source.
     pub kept: usize,
-    /// The folders that could not be removed (a file open in them), and why.
+    /// The folders that could not be removed (a file open in them), and why:
+    /// nothing of them was deleted.
     pub refused: Vec<(String, io::Error)>,
+    /// The folders moved to the bin of which the system would not delete
+    /// everything: their bytes freed are counted, the rest is left in the bin
+    /// for the next sweep.
+    pub unfinished: Vec<(String, io::Error)>,
 }
 
-/// Removes under `root` the generations older than the caller's (`current` is
-/// its folder's name) and unused for the policy's grace, the layout before
-/// generations under the same wait, and the `.trash-*` folders an earlier
-/// sweep left; nothing if another process holds the root's lock ([`hold`]).
-/// The lock is held alone while it runs and let go at its end.
+/// Removes under `root` the `.trash-*` folders an earlier sweep left, the
+/// generations older than the caller's (`current` is its folder's name) and
+/// unused for the policy's grace, and the layout before generations under the
+/// same wait; nothing if another process holds the root's lock ([`hold`]), and
+/// an error if the root is a link or a junction. The lock is held alone while
+/// it runs and let go at its end.
 pub fn sweep(root: &Path, current: &str, policy: &Policy) -> io::Result<Swept> {
+    if is_link(&std::fs::symlink_metadata(root)?) {
+        return Err(io::Error::other(
+            "the cache folder is a link or a junction: nothing is removed through it",
+        ));
+    }
     let lock = lock_file(root)?;
     match lock.try_lock() {
         Ok(()) => {}
@@ -164,8 +197,13 @@ pub fn sweep(root: &Path, current: &str, policy: &Policy) -> io::Result<Swept> {
     let mut swept = Swept::default();
     let mut legacy = Vec::new();
     let mut trash = Vec::new();
+    let mut generations = Vec::new();
     for entry in std::fs::read_dir(root)?.flatten() {
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        // Only plain folders: never a link or a junction, nor what is behind one.
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.is_dir() || is_link(&meta) {
             continue;
         }
         let name = entry.file_name();
@@ -176,35 +214,73 @@ pub fn sweep(root: &Path, current: &str, policy: &Policy) -> io::Result<Swept> {
         if name.starts_with(TRASH) {
             trash.push(entry.path());
         } else if is_fan(name) {
-            legacy.push(entry.path());
-        } else if name
-            .strip_prefix(policy.prefix)
-            .is_some_and(|id| !id.is_empty())
-        {
-            let mark = mark_of(&entry.path());
-            if mark.made_at < policy.made_at && unused(mark.used, policy) {
-                remove(root, name, &[entry.path()], &mut swept);
-            } else {
-                swept.kept += 1;
+            if holds_entries_only(&entry.path()) {
+                legacy.push(entry.path());
             }
+        } else if policy.is_generation(name) {
+            generations.push((name.to_owned(), entry.path()));
+        }
+    }
+    // The bins first: a bin left behind is nothing anyone reads.
+    for dir in trash {
+        let bytes = folder_bytes(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        swept.freed += bytes.saturating_sub(folder_bytes(&dir));
+    }
+    for (name, dir) in generations {
+        let mark = mark_of(&dir);
+        if mark.made_at < policy.made_at && unused(mark.used, policy) {
+            remove_generation(root, &name, &dir, policy, &mut swept);
+        } else {
+            swept.kept += 1;
         }
     }
     if !legacy.is_empty() {
         legacy.sort();
         let used = legacy.iter().map(|d| modified(d)).max().unwrap_or(0);
         if unused(used, policy) {
-            remove(root, "layout before generations", &legacy, &mut swept);
+            if let Some(bin) = to_bin(root, LEGACY, &legacy, &mut swept) {
+                empty_bin(&bin, LEGACY, &mut swept);
+            }
         } else {
             swept.kept += 1;
         }
     }
-    for dir in trash {
-        let bytes = folder_bytes(&dir);
-        let _ = std::fs::remove_dir_all(&dir);
-        swept.freed += bytes.saturating_sub(folder_bytes(&dir));
-    }
     drop(lock);
     Ok(swept)
+}
+
+/// Removes the generation folder `dir` (named `name`): into the bin, its mark
+/// read again there (a process may have entered it since it was read), put
+/// back if it was used within the grace, else deleted.
+fn remove_generation(root: &Path, name: &str, dir: &Path, policy: &Policy, swept: &mut Swept) {
+    let Some(bin) = to_bin(root, name, &[dir.to_path_buf()], swept) else {
+        return;
+    };
+    let moved = bin.join(name);
+    if moved.exists() && !unused(mark_of(&moved).used, policy) {
+        if std::fs::rename(&moved, dir).is_ok() {
+            let _ = std::fs::remove_dir(&bin);
+            swept.kept += 1;
+            return;
+        }
+        // The process that entered it made the folder again meanwhile: what is in the bin is
+        // from before that, and no one reads it.
+    }
+    empty_bin(&bin, name, swept);
+}
+
+/// Whether `meta` (read without following links) is a link or a junction.
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
 }
 
 /// Whether a generation last used at `used` has gone unused for the grace.
@@ -212,22 +288,53 @@ fn unused(used: u64, policy: &Policy) -> bool {
     policy.now.saturating_sub(used) >= policy.grace
 }
 
+fn is_lower_hex(b: u8) -> bool {
+    matches!(b, b'0'..=b'9' | b'a'..=b'f')
+}
+
 /// A folder name of two lowercase hex digits: where the content-addressed
 /// cache files its entries (`Cache::path_for`).
 fn is_fan(name: &str) -> bool {
-    name.len() == 2 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    name.len() == 2 && name.bytes().all(is_lower_hex)
 }
 
-/// Moves `dirs` into a new `.trash-*` folder under `root`, then deletes it.
-/// If one cannot be moved, those moved are put back and nothing is deleted.
-fn remove(root: &Path, what: &str, dirs: &[PathBuf], swept: &mut Swept) {
+/// Whether the folder `dir` holds nothing but what the content-addressed cache
+/// writes there (`Cache::path_for`, `tempfile_in`): files named by the 62 hex
+/// digits after a key's first two, and `.tmp-*` files.
+fn holds_entries_only(dir: &Path) -> bool {
+    let Ok(mut entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.all(|e| {
+        let Ok(e) = e else { return false };
+        let name = e.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        let entry = name.len() == 62 && name.bytes().all(is_lower_hex);
+        let plain_file =
+            std::fs::symlink_metadata(e.path()).is_ok_and(|m| m.is_file() && !is_link(&m));
+        plain_file && (entry || name.starts_with(".tmp-"))
+    })
+}
+
+/// Moves `dirs` into a new `.trash-*` folder under `root`: the bin. If one
+/// cannot be moved, those moved are put back, nothing is deleted, and the
+/// refusal is noted under `what`.
+fn to_bin(root: &Path, what: &str, dirs: &[PathBuf], swept: &mut Swept) -> Option<PathBuf> {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let bin = root.join(format!("{TRASH}{}-{n}", std::process::id()));
-    if let Err(e) = std::fs::create_dir(&bin) {
-        swept.refused.push((what.to_owned(), e));
-        return;
-    }
+    let bin = loop {
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let bin = root.join(format!("{TRASH}{}-{n}", std::process::id()));
+        match std::fs::create_dir(&bin) {
+            Ok(()) => break bin,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                swept.refused.push((what.to_owned(), e));
+                return None;
+            }
+        }
+    };
     let mut moved: Vec<(&PathBuf, PathBuf)> = Vec::new();
     for dir in dirs {
         let to = bin.join(dir.file_name().unwrap_or_default());
@@ -241,15 +348,23 @@ fn remove(root: &Path, what: &str, dirs: &[PathBuf], swept: &mut Swept) {
                 }
                 let _ = std::fs::remove_dir(&bin);
                 swept.refused.push((what.to_owned(), e));
-                return;
+                return None;
             }
         }
     }
-    let bytes = folder_bytes(&bin);
-    let _ = std::fs::remove_dir_all(&bin);
-    // (what a file the system would not delete keeps is not counted; the next sweep tries it again)
-    swept.freed += bytes.saturating_sub(folder_bytes(&bin));
-    swept.removed.push(what.to_owned());
+    Some(bin)
+}
+
+/// Deletes the bin `bin` holding `what`: its bytes freed counted, and `what`
+/// removed only if all of it went (else unfinished, left for the next sweep).
+fn empty_bin(bin: &Path, what: &str, swept: &mut Swept) {
+    let bytes = folder_bytes(bin);
+    let deleted = std::fs::remove_dir_all(bin);
+    swept.freed += bytes.saturating_sub(folder_bytes(bin));
+    match deleted {
+        Ok(()) => swept.removed.push(what.to_owned()),
+        Err(e) => swept.unfinished.push((what.to_owned(), e)),
+    }
 }
 
 /// When `path` was last changed, in seconds since 1970 (0 if not known).
@@ -261,15 +376,16 @@ fn modified(path: &Path) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// The bytes of the files under `dir`.
+/// The bytes of the files under `dir` (links and junctions not followed).
 pub fn folder_bytes(dir: &Path) -> u64 {
     std::fs::read_dir(dir)
         .map(|entries| {
             entries
                 .flatten()
-                .map(|e| match e.file_type() {
-                    Ok(t) if t.is_dir() => folder_bytes(&e.path()),
-                    Ok(_) => e.metadata().map_or(0, |m| m.len()),
+                .map(|e| match std::fs::symlink_metadata(e.path()) {
+                    Ok(m) if is_link(&m) => 0,
+                    Ok(m) if m.is_dir() => folder_bytes(&e.path()),
+                    Ok(m) => m.len(),
                     Err(_) => 0,
                 })
                 .sum()
@@ -306,9 +422,15 @@ mod tests {
             for i in 0..files {
                 let fan = dir.join(format!("{:02x}", i));
                 std::fs::create_dir_all(&fan).unwrap();
-                std::fs::write(fan.join(format!("entry{i}")), [7u8; 100]).unwrap();
+                std::fs::write(fan.join(entry(i)), [7u8; 100]).unwrap();
             }
             dir
+        }
+
+        /// A folder `fan` of the layout before generations, with one entry of `len` bytes.
+        fn legacy(&self, fan: &str, len: usize) {
+            std::fs::create_dir_all(self.0.join(fan)).unwrap();
+            std::fs::write(self.0.join(fan).join(entry(0)), vec![1u8; len]).unwrap();
         }
     }
 
@@ -318,12 +440,30 @@ mod tests {
         }
     }
 
+    /// An entry's file name (`Cache::path_for`: 62 hex digits), `i`.
+    fn entry(i: usize) -> String {
+        format!("{i:062x}")
+    }
+
+    /// A generation's folder name, `id` as its 16 hex digits.
+    fn gen_name(id: u64) -> String {
+        format!("translator-{id:016x}")
+    }
+
     fn policy(made_at: u64) -> Policy {
         Policy {
             prefix: "translator-",
+            id_hex: 16,
             made_at,
             now: NOW,
             grace: 3 * DAY,
+        }
+    }
+
+    fn no_wait(made_at: u64) -> Policy {
+        Policy {
+            grace: 0,
+            ..policy(made_at)
         }
     }
 
@@ -342,17 +482,17 @@ mod tests {
     #[test]
     fn an_older_generation_is_removed_and_the_current_one_kept() {
         let root = Root::new("older");
-        let old = root.generation("translator-aaaa", NOW - 30 * DAY, NOW - 10 * DAY, 3);
-        let current = root.generation("translator-bbbb", NOW - DAY, NOW, 2);
-        let swept = sweep(&root.0, "translator-bbbb", &policy(NOW - DAY)).unwrap();
+        let old = root.generation(&gen_name(0xa), NOW - 30 * DAY, NOW - 10 * DAY, 3);
+        let current = root.generation(&gen_name(0xb), NOW - DAY, NOW, 2);
+        let swept = sweep(&root.0, &gen_name(0xb), &policy(NOW - DAY)).unwrap();
         assert!(!swept.busy);
         assert!(!old.exists(), "the older generation is still there");
-        assert_eq!(swept.removed, ["translator-aaaa"]);
+        assert_eq!(swept.removed, [gen_name(0xa)]);
         assert!(swept.freed >= 300, "freed {}", swept.freed);
-        assert!(swept.refused.is_empty());
+        assert!(swept.refused.is_empty() && swept.unfinished.is_empty());
         for i in 0..2 {
             assert_eq!(
-                std::fs::read(current.join(format!("{i:02x}")).join(format!("entry{i}"))).unwrap(),
+                std::fs::read(current.join(format!("{i:02x}")).join(entry(i))).unwrap(),
                 [7u8; 100]
             );
         }
@@ -383,56 +523,79 @@ mod tests {
     #[test]
     fn newer_same_and_recent_generations_are_kept() {
         let root = Root::new("kept");
-        let newer = root.generation("translator-0001", NOW - DAY, NOW - 10 * DAY, 1);
-        let same = root.generation("translator-0002", NOW - 5 * DAY, NOW - 10 * DAY, 1);
-        let recent = root.generation("translator-0003", NOW - 30 * DAY, NOW - DAY, 1);
-        root.generation("translator-0004", NOW - 5 * DAY, NOW, 1);
-        let swept = sweep(&root.0, "translator-0004", &policy(NOW - 5 * DAY)).unwrap();
+        let newer = root.generation(&gen_name(1), NOW - DAY, NOW - 10 * DAY, 1);
+        let same = root.generation(&gen_name(2), NOW - 5 * DAY, NOW - 10 * DAY, 1);
+        let recent = root.generation(&gen_name(3), NOW - 30 * DAY, NOW - DAY, 1);
+        root.generation(&gen_name(4), NOW - 5 * DAY, NOW, 1);
+        let swept = sweep(&root.0, &gen_name(4), &policy(NOW - 5 * DAY)).unwrap();
         assert!(swept.removed.is_empty(), "{:?}", swept.removed);
         assert_eq!(swept.kept, 3);
         assert!(newer.exists() && same.exists() && recent.exists());
     }
 
-    /// The entries of the layout before generations (two hex digit folders under the root) are
-    /// removed together; other files and folders there are left.
+    /// Only `translator-` and exactly 16 lowercase hex digits is a generation: folders of other
+    /// names, however old their mark, are left.
+    #[test]
+    fn only_a_name_of_sixteen_hex_digits_is_a_generation() {
+        let root = Root::new("names");
+        let others = [
+            "translator-",
+            "translator-0123",
+            "translator-0123456789abcdef0",
+            "translator-0123456789ABCDEF",
+            "translator-0123456789abcdeg",
+            "translators-0123456789abcdef",
+        ];
+        for name in others {
+            root.generation(name, 1, 1, 1);
+        }
+        root.generation(&gen_name(5), NOW, NOW, 0);
+        let swept = sweep(&root.0, &gen_name(5), &no_wait(NOW)).unwrap();
+        assert!(swept.removed.is_empty(), "{:?}", swept.removed);
+        for name in others {
+            assert!(root.0.join(name).join(MARK).is_file(), "{name}");
+        }
+    }
+
+    /// The entries of the layout before generations (two hex digit folders under the root holding
+    /// entry files only) are removed together; other files and folders there are left, and so is a
+    /// two hex digit folder holding anything but entries.
     #[test]
     fn the_layout_before_generations_is_removed() {
         let root = Root::new("legacy");
         for fan in ["00", "7f", "ff"] {
-            std::fs::create_dir_all(root.0.join(fan)).unwrap();
-            std::fs::write(root.0.join(fan).join("x"), [1u8; 10]).unwrap();
+            root.legacy(fan, 10);
         }
+        std::fs::write(root.0.join("7f").join(".tmp-12-3"), b"").unwrap();
+        // Not the cache's: a file of another name, a folder inside.
+        std::fs::create_dir_all(root.0.join("aa")).unwrap();
+        std::fs::write(root.0.join("aa").join("photo.jpg"), b"mine").unwrap();
+        std::fs::create_dir_all(root.0.join("bb").join("sub")).unwrap();
         std::fs::create_dir_all(root.0.join("notes")).unwrap();
         std::fs::write(root.0.join("readme.txt"), b"mine").unwrap();
-        root.generation("translator-cccc", NOW, NOW, 1);
+        root.generation(&gen_name(0xc), NOW, NOW, 1);
         // (the folders were just changed: a wait of 0)
-        let swept = sweep(
-            &root.0,
-            "translator-cccc",
-            &Policy {
-                grace: 0,
-                ..policy(NOW)
-            },
-        )
-        .unwrap();
-        assert_eq!(swept.removed, ["layout before generations"]);
+        let swept = sweep(&root.0, &gen_name(0xc), &no_wait(NOW)).unwrap();
+        assert_eq!(swept.removed, [LEGACY]);
         assert_eq!(swept.freed, 30);
         for fan in ["00", "7f", "ff"] {
             assert!(!root.0.join(fan).exists(), "{fan}");
         }
+        assert!(root.0.join("aa").join("photo.jpg").is_file());
+        assert!(root.0.join("bb").join("sub").is_dir());
         assert!(root.0.join("notes").is_dir() && root.0.join("readme.txt").is_file());
         assert!(
             root.0
-                .join("translator-cccc")
+                .join(gen_name(0xc))
                 .join("00")
-                .join("entry0")
+                .join(entry(0))
                 .is_file()
         );
         // Just changed, with the usual wait: kept.
-        std::fs::create_dir_all(root.0.join("ab")).unwrap();
+        root.legacy("ab", 1);
         let swept = sweep(
             &root.0,
-            "translator-cccc",
+            &gen_name(0xc),
             &Policy {
                 now: modified(&root.0.join("ab")),
                 ..policy(NOW)
@@ -442,21 +605,66 @@ mod tests {
         assert!(swept.removed.is_empty() && root.0.join("ab").exists());
     }
 
+    /// A root that is a junction is not swept at all.
+    #[cfg(windows)]
+    #[test]
+    fn nothing_is_removed_through_a_junction() {
+        let root = Root::new("junction");
+        let real = root.0.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let old = enter(&real, &gen_name(1), 1, 1).unwrap();
+        std::fs::create_dir_all(real.join("00")).unwrap();
+        let link = root.0.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "mklink: {made:?}");
+        let swept = sweep(&link, &gen_name(2), &no_wait(NOW));
+        assert!(swept.is_err(), "{swept:?}");
+        assert!(old.join(MARK).is_file() && real.join("00").is_dir());
+        // (the junction itself, not what it points to)
+        std::fs::remove_dir(&link).unwrap();
+    }
+
     /// With another process on the root (its lock held shared), a sweep removes nothing.
     #[test]
     fn nothing_is_removed_while_another_process_holds_the_root() {
         let root = Root::new("busy");
-        let old = root.generation("translator-aaaa", 1, 1, 1);
-        root.generation("translator-bbbb", NOW, NOW, 1);
+        let old = root.generation(&gen_name(0xa), 1, 1, 1);
+        root.generation(&gen_name(0xb), NOW, NOW, 1);
         let other = hold(&root.0).unwrap();
-        let swept = sweep(&root.0, "translator-bbbb", &policy(NOW)).unwrap();
+        let swept = sweep(&root.0, &gen_name(0xb), &policy(NOW)).unwrap();
         assert!(swept.busy && swept.removed.is_empty());
-        assert!(old.join("00").join("entry0").is_file());
+        assert!(old.join("00").join(entry(0)).is_file());
         drop(other);
-        let swept = sweep(&root.0, "translator-bbbb", &policy(NOW)).unwrap();
-        assert_eq!(swept.removed, ["translator-aaaa"]);
+        let swept = sweep(&root.0, &gen_name(0xb), &policy(NOW)).unwrap();
+        assert_eq!(swept.removed, [gen_name(0xa)]);
         // A sweep lets the lock go: a process can hold the root after it.
         drop(hold(&root.0).unwrap());
+    }
+
+    /// A process that entered a generation after the sweep read its mark (its new mark is found
+    /// once the folder is in the bin): the folder is put back as it was.
+    #[test]
+    fn a_generation_entered_meanwhile_is_put_back() {
+        let root = Root::new("entered");
+        let dir = root.generation(&gen_name(0xa), 1, NOW - DAY, 2);
+        let mut swept = Swept::default();
+        // (the sweep's decision, on the mark as it was before the other process entered)
+        remove_generation(&root.0, &gen_name(0xa), &dir, &policy(NOW), &mut swept);
+        assert!(swept.removed.is_empty(), "{:?}", swept.removed);
+        assert_eq!(swept.kept, 1);
+        assert!(dir.join("01").join(entry(1)).is_file());
+        assert_eq!(mark_of(&dir).used, NOW - DAY);
+        let names: Vec<_> = std::fs::read_dir(&root.0)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from(gen_name(0xa))]);
     }
 
     /// A file open in an older generation (a program from before the lock still reading it): the
@@ -467,64 +675,76 @@ mod tests {
     fn a_locked_file_keeps_its_folder_whole() {
         use std::os::windows::fs::OpenOptionsExt;
         let root = Root::new("locked");
-        let old = root.generation("translator-aaaa", 1, 1, 3);
+        let old = root.generation(&gen_name(0xa), 1, 1, 3);
         for fan in ["00", "01"] {
-            std::fs::create_dir_all(root.0.join(fan)).unwrap();
-            std::fs::write(root.0.join(fan).join("x"), [1u8; 10]).unwrap();
+            root.legacy(fan, 10);
         }
-        root.generation("translator-bbbb", NOW, NOW, 1);
+        root.generation(&gen_name(0xb), NOW, NOW, 1);
         let open_in_old = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(0)
-            .open(old.join("01").join("entry1"))
+            .open(old.join("01").join(entry(1)))
             .unwrap();
         // (a reader as `std` opens files: shared for reading, writing and deleting)
-        let open_in_legacy = std::fs::File::open(root.0.join("01").join("x")).unwrap();
-        let swept = sweep(
-            &root.0,
-            "translator-bbbb",
-            &Policy {
-                grace: 0,
-                ..policy(NOW)
-            },
-        )
-        .unwrap();
+        let open_in_legacy = std::fs::File::open(root.0.join("01").join(entry(0))).unwrap();
+        let swept = sweep(&root.0, &gen_name(0xb), &no_wait(NOW)).unwrap();
         assert!(swept.removed.is_empty(), "{:?}", swept.removed);
         assert_eq!(swept.refused.len(), 2, "{:?}", swept.refused);
         assert_eq!(swept.freed, 0);
         for i in 0..3 {
             assert!(
-                old.join(format!("{i:02x}"))
-                    .join(format!("entry{i}"))
-                    .is_file(),
+                old.join(format!("{i:02x}")).join(entry(i)).is_file(),
                 "entry {i}"
             );
         }
-        assert!(root.0.join("00").join("x").is_file() && root.0.join("01").join("x").is_file());
+        assert!(
+            root.0.join("00").join(entry(0)).is_file()
+                && root.0.join("01").join(entry(0)).is_file()
+        );
         drop((open_in_old, open_in_legacy));
-        let swept = sweep(
-            &root.0,
-            "translator-bbbb",
-            &Policy {
-                grace: 0,
-                ..policy(NOW)
-            },
-        )
-        .unwrap();
+        let swept = sweep(&root.0, &gen_name(0xb), &no_wait(NOW)).unwrap();
         assert_eq!(swept.removed.len(), 2, "{:?}", swept.refused);
         assert!(!old.exists() && !root.0.join("00").exists());
     }
 
-    /// A bin a sweep cut short left is removed by the next one, its bytes counted.
+    /// A bin the system would not delete all of: the bytes freed are counted, the folder is not
+    /// counted removed, and what is left stays in the bin.
+    #[cfg(windows)]
+    #[test]
+    fn a_bin_not_deleted_whole_is_not_counted_removed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = Root::new("unfinished");
+        let bin = root.0.join(".trash-x");
+        for (fan, len) in [("00", 10), ("01", 20)] {
+            std::fs::create_dir_all(bin.join(fan)).unwrap();
+            std::fs::write(bin.join(fan).join("x"), vec![0u8; len]).unwrap();
+        }
+        let open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(bin.join("01").join("x"))
+            .unwrap();
+        let mut swept = Swept::default();
+        empty_bin(&bin, "g", &mut swept);
+        assert!(swept.removed.is_empty(), "{:?}", swept.removed);
+        assert_eq!(swept.unfinished.len(), 1);
+        assert_eq!(swept.freed, 10);
+        assert!(bin.join("01").join("x").is_file());
+        drop(open);
+    }
+
+    /// The bins a sweep cut short left are emptied first, their bytes counted, beside the rest.
     #[test]
     fn a_bin_left_behind_is_emptied() {
         let root = Root::new("bin");
-        let bin = root.0.join(".trash-1-0").join("translator-dead").join("00");
+        let bin = root.0.join(".trash-1-0").join(gen_name(0xd)).join("00");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("x"), [0u8; 42]).unwrap();
-        root.generation("translator-bbbb", NOW, NOW, 0);
-        let swept = sweep(&root.0, "translator-bbbb", &policy(NOW)).unwrap();
-        assert_eq!(swept.freed, 42);
-        assert!(!root.0.join(".trash-1-0").exists());
+        let old = root.generation(&gen_name(0xa), 1, 1, 1);
+        root.generation(&gen_name(0xb), NOW, NOW, 0);
+        let swept = sweep(&root.0, &gen_name(0xb), &policy(NOW)).unwrap();
+        assert!(swept.freed >= 142, "{}", swept.freed);
+        assert_eq!(swept.removed, [gen_name(0xa)]);
+        assert!(!root.0.join(".trash-1-0").exists() && !old.exists());
     }
 }
