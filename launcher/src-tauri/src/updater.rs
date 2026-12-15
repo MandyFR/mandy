@@ -821,7 +821,8 @@ fn download_zip_from(
 /// Downloads the release's SHA256SUMS.txt from the host that gave the metadata, then its mandy-win64.zip from the
 /// release of the same tag on GitHub first and on Mandy's Forgejo second ([`FILE_SOURCES`]), each once: the second is
 /// tried when the first has no such release or file, cannot be reached (HTTP 5xx), cuts the download, is too slow
-/// ([`GITHUB_STALL`]: under about 100 KB/s for 20 s, its connection given 10 s), or serves a zip
+/// ([`GITHUB_STALL`]: under about 100 KB/s for 20 s, its connection given 10 s; only when the Forgejo gave the metadata),
+/// or serves a zip
 /// whose SHA-256 is not the one SHA256SUMS.txt names. Every address is one [`allowed_update_url`] takes, within the size
 /// limits; the zip is given only with that SHA-256, and a temporary file goes otherwise. `dir` is where the temporary
 /// file is made (the system's temporary folder when absent or not writable). Where each file came from, and a switch of
@@ -881,7 +882,9 @@ fn download_verified_zip_tuned(
                 None,
             );
         }
-        let stall = (source == Source::GitHub).then_some(github_stall);
+        // GitHub is given up as slow only when the Forgejo gave the metadata (it answers): with GitHub's metadata the
+        // Forgejo could not be reached, and a slow GitHub is still the one way to the zip.
+        let stall = (source == Source::GitHub && metadata_source(info) == Source::Mirror).then_some(github_stall);
         match download_zip_from(fetch, info, source, &expected_hash, dir, progress, stall) {
             Ok(temp) => {
                 progress(
@@ -1577,6 +1580,22 @@ mod tests {
         let fake = forgejo_and_github(zip, Some(zip));
         assert_eq!(update_through_with(&fake, short).0.unwrap(), zip);
         assert_eq!(fake.times(FORGEJO_ZIP), 0);
+    }
+
+    /// The metadata come from GitHub (the Forgejo cannot be reached): a slow GitHub is not given up, its zip is
+    /// downloaded to the end, and the Forgejo is not asked for it.
+    #[test]
+    fn a_slow_github_is_kept_when_it_gave_the_metadata() {
+        let zip = b"release 9.0.0".as_slice();
+        let short = Stall { window: Duration::from_millis(50), min_bytes: 1000 };
+        let mut fake = forgejo_and_github(zip, Some(zip));
+        fake.down.push(Source::Mirror.latest_api());
+        fake.slow.push(github_zip("9.0.0"));
+        let (bytes, lines) = update_through_with(&fake, short);
+        assert_eq!(bytes.unwrap(), zip);
+        assert!(!lines.iter().any(|l| l.contains("given up")), "{lines:?}");
+        assert_eq!((fake.times(&github_zip("9.0.0")), fake.times(FORGEJO_ZIP)), (1, 0));
+        assert!(lines.iter().any(|l| l.starts_with("mandy-win64.zip of v9.0.0 from GitHub,")), "{lines:?}");
     }
 
     /// The real client's guarded open ([`pump`]): an answer that does not come, or a body that stops sending, fails
