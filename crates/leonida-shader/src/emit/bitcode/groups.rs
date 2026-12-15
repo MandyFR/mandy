@@ -136,8 +136,10 @@ impl Module {
         let place: HashMap<u32, usize> = body.iter().enumerate().map(|(at, &i)| (i, at)).collect();
         // Each load's offset through a shifted view's maximum, and the shifts read through: a load
         // at the shift itself is at byte 0 of that view, `0 + shift`, and joins its dwords. (Exact
-        // for any value `v` read so: as a group's first dword, the group's bound is `v`'s, and the
-        // others' `UMax(4k + v, 4k)` are `4k + v`, below 2^32.)
+        // for any value `v` read so. As a group's first dword, the group's bound is `v`'s, and the
+        // others' `UMax(4k + v, 4k)` are `4k + v`, below 2^32. Behind a first dword
+        // `UMax(off + v, off)`, `off` is 2^32 less the bytes between them, so the bound of that
+        // sum does not fit and [`Module::group`] refuses the group.)
         let through: HashMap<u32, (V, Option<V>)> = body
             .iter()
             .filter(|i| loads.contains_key(i))
@@ -726,11 +728,11 @@ mod tests {
     }
 
     #[test]
-    fn a_maximum_whose_sum_may_wrap_keeps_its_dword_apart() {
+    fn a_maximum_of_the_same_terms_but_its_own_shift_is_kept_out_of_a_group() {
         // `x` on 16 bytes, at most 0xff0, read at `x`; then `UMax(K + (x + 12), K)` with
         // K = 0xffff_fff8: its sum is `x + 4` modulo 2^32, the same terms as `x` and 4 more, but
-        // `K + x + 12` passes 2^32, so the maximum is K, not `x + 4`. (Read through, it would join
-        // `x`'s group, whose own bound is fine.)
+        // `K + x + 12` passes 2^32, so the maximum is K, not `x + 4`. Only the shift in the key
+        // (`x + 12`, not `x`'s) keeps it out of `x`'s group, whose own bound is fine.
         let mut r = Reads::new();
         let (i32t, b) = (r.m.int(32), r.b);
         let raw = r.m.undef(i32t);
@@ -860,9 +862,10 @@ mod tests {
     }
 
     #[test]
-    fn a_load_at_byte_0_of_another_shift_stays_apart() {
+    fn a_view_s_byte_0_joins_only_the_dwords_of_its_own_shift() {
         // The dwords at 4, 8 and 12 through one shift are one load; the dword at byte 0 of another
-        // view's shift is not theirs.
+        // view's shift is not theirs. (This documents the key: the terms differ already, so no
+        // change of the key alone would join it.)
         let mut r = Reads::new();
         let (i32t, b) = (r.m.int(32), r.b);
         let (raw, other) = (r.m.undef(i32t), r.m.undef(i32t));
@@ -872,6 +875,46 @@ mod tests {
         read_shifted(&mut r, &[4, 8, 12], shift);
         assert_eq!(r.merge(), 2);
         assert_eq!(r.loads().iter().map(|l| l.0).collect::<Vec<_>>(), [1, 7]);
+    }
+
+    #[test]
+    fn a_byte_0_dword_behind_a_maximum_that_wraps_is_not_grouped() {
+        // A shift `v = (raw & 0xf0) + 8` read at its byte 0, and `UMax(K + v, K)` with
+        // K = 0xffff_fffc: its sum is `v - 4` modulo 2^32, the dword before `v`, but `K + v` passes
+        // 2^32 for every `v`, so the maximum is K. The pair's first dword is that sum, whose bound
+        // does not fit: no group.
+        let mut r = Reads::new();
+        let (i32t, b) = (r.m.int(32), r.b);
+        let raw = r.m.undef(i32t);
+        let (mask, eight) = (r.k(0xf0), r.k(8));
+        let low = r.m.bin(b, Bin::And, raw, mask);
+        let v = r.m.bin(b, Bin::Add, low, eight);
+        // (Both offsets made before the loads: the place check does not decide it.)
+        let big = r.k(0xffff_fffc);
+        let sum = r.m.bin(b, Bin::Add, big, v);
+        let at = r.binary(39, sum, big);
+        r.read(0, v);
+        r.read(0, at);
+        assert_eq!(r.merge(), 0);
+    }
+
+    #[test]
+    fn a_shifted_view_s_maximum_is_read_in_either_operand_order() {
+        // `UMax(sum, off)` or `UMax(off, sum)`, with `sum` as `off + shift` or `shift + off`.
+        for (max_first, add_first) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut r = Reads::new();
+            let (i32t, b) = (r.m.int(32), r.b);
+            let raw = r.m.undef(i32t);
+            let mask = r.k(0xfc);
+            let shift = r.m.bin(b, Bin::And, raw, mask);
+            for o in [0x20, 0x24, 0x28, 0x2c] {
+                let off = r.k(o);
+                let sum = if add_first { r.m.bin(b, Bin::Add, off, shift) } else { r.m.bin(b, Bin::Add, shift, off) };
+                let at = if max_first { r.binary(39, sum, off) } else { r.binary(39, off, sum) };
+                r.read(0, at);
+            }
+            assert_eq!(r.merge(), 3, "UMax with the sum first {max_first}, the sum's offset first {add_first}");
+        }
     }
 
     #[test]

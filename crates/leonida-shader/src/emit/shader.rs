@@ -151,10 +151,11 @@ pub fn constants_cbv() -> u32 {
 /// measured on four cards with the picture identical to the bit's absence:
 /// +13 % fps on an RTX 4070 at 4K, a gain on an RTX 3090, an RTX 5070 Ti and
 /// an RTX 5090, a loss on none. [`CBV_RAW_GROUPS`] reads the same bits with
-/// fewer loads (`docs/design.md`, "Bit 8"), and was measured on earlier trees
-/// with the same pass: +3.0 % fps on an RTX 3090 (1920x1088 rendered to
-/// 3840x2160, DLSS Performance), +1.1 % on an RTX 5070 Ti, +3.4 % on an RTX
-/// 4070 Laptop in one pair (point 6 there). `7` (the
+/// fewer loads (`docs/design.md`, "Bit 8"). An earlier form of the pass (a
+/// compare and select for a shifted view) was measured on three cards: +3.0 %
+/// fps on an RTX 3090 (1920x1088 rendered to 3840x2160, DLSS Performance),
+/// +1.1 % on an RTX 5070 Ti (inside its run-to-run spread), +3.4 % on an RTX
+/// 4070 Laptop in one pair (`docs/design.md`, "Bit 8", point 6). `7` (the
 /// default before bit 8) translates without it; `0` (or `6`, the default
 /// before bit 1) without bit 1 too, the player's way back: the host then
 /// makes no constant buffer views either.
