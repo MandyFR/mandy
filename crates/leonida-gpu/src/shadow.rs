@@ -3604,12 +3604,12 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// `from` to `until` the buffers that start at or below the address are the
 /// same ones in the same order, and those passed over before the holder end
 /// at or below `from`, so they hold no ask that begins there.
-struct Kept {
+struct Kept<T = Arc<Shadow>> {
     opened: u64,
     from: u64,
     until: u64,
     end: u64,
-    copy: std::rc::Rc<Arc<Shadow>>,
+    copy: std::rc::Rc<T>,
 }
 
 /// A copy [`found`] gives. One a thread's kept answer gives ([`Kept`]) is
@@ -3692,16 +3692,19 @@ fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> 
 /// change has ended, with their copies; with none ended and no place free,
 /// in the place of the oldest.
 fn keep(answer: Kept) {
-    KEPT_ANSWERS.with_borrow_mut(|(kept, next)| {
-        kept.retain(|k| k.opened == answer.opened);
-        if kept.len() < KEPT {
-            kept.push(answer);
-        } else {
-            *next %= KEPT;
-            kept[*next] = answer;
-            *next = (*next + 1) % KEPT;
-        }
-    });
+    KEPT_ANSWERS.with_borrow_mut(|answers| keep_in(answers, answer));
+}
+
+/// [`keep`] in a thread's answers (`kept`, and the place of the oldest).
+fn keep_in<T>((kept, next): &mut (Vec<Kept<T>>, usize), answer: Kept<T>) {
+    kept.retain(|k| k.opened == answer.opened);
+    if kept.len() < KEPT {
+        kept.push(answer);
+    } else {
+        *next %= KEPT;
+        kept[*next] = answer;
+        *next = (*next + 1) % KEPT;
+    }
 }
 
 /// How the layer registers a title buffer (`crate::wcheap::registering`).
@@ -4785,14 +4788,7 @@ impl Asked {
             && kept(then.address, then.end, |_| ()).is_none()
         {
             let opened = OPENED.load(Ordering::Acquire);
-            KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-                if kept.iter().any(|k| k.opened != opened) {
-                    kept.retain(|k| k.opened == opened);
-                }
-            });
-            if let (Some((opened, from, until, end)), Some(copy)) = (then.keep, &self.copy) {
-                keep(Kept { opened, from, until, end, copy: std::rc::Rc::new(copy.clone()) });
-            }
+            KEPT_ANSWERS.with_borrow_mut(|answers| asked_in(answers, opened, then.keep, self.copy.as_ref()));
             if then.small
                 && let Some(copy) = &self.copy
             {
@@ -4800,6 +4796,29 @@ impl Asked {
             }
         }
         self.copy
+    }
+}
+
+/// What [`Asked::done`] does to the thread's answers (`answers`, the
+/// table's count `opened` now): those a change of the table ended go, and
+/// the fed heap's answer the ask found (`keep`: the table's count when it
+/// was found, the asks it answers from and until, its end) is kept if the
+/// table is as it was then. An answer found before a change of the table
+/// is no answer any more: kept, it would let go the answers that still
+/// are ([`keep_in`]) and answer nothing ([`kept`]).
+fn asked_in<T: Clone>(
+    answers: &mut (Vec<Kept<T>>, usize),
+    opened: u64,
+    keep: Option<(u64, u64, u64, u64)>,
+    copy: Option<&T>,
+) {
+    if answers.0.iter().any(|k| k.opened != opened) {
+        answers.0.retain(|k| k.opened == opened);
+    }
+    if let (Some((then, from, until, end)), Some(copy)) = (keep, copy)
+        && then == opened
+    {
+        keep_in(answers, Kept { opened, from, until, end, copy: std::rc::Rc::new(copy.clone()) });
     }
 }
 
@@ -6290,5 +6309,41 @@ mod vram_tight_tests {
         // Exactly 6,387.5 MB: the use and the reserve make the target.
         assert!(vram_tight(&small_card(6387 * MB + MB / 2)));
         assert!(!vram_tight(&small_card(6387 * MB + MB / 2 - 1)));
+    }
+}
+
+#[cfg(test)]
+mod asked_tests {
+    use super::{KEPT, Kept, asked_in};
+
+    fn answer(opened: u64, from: u64, copy: u32) -> Kept<u32> {
+        Kept { opened, from, until: from + 16, end: from + 16, copy: std::rc::Rc::new(copy) }
+    }
+
+    fn held(answers: &(Vec<Kept<u32>>, usize)) -> Vec<(u64, u64, u32)> {
+        answers.0.iter().map(|k| (k.opened, k.from, *k.copy)).collect()
+    }
+
+    /// An answer found before the table changed is not kept, and the
+    /// answers that still stand stay.
+    #[test]
+    fn an_answer_from_before_a_change_is_not_kept() {
+        let mut answers = (vec![answer(5, 0, 1), answer(5, 100, 2)], 0);
+        asked_in(&mut answers, 5, Some((4, 200, 216, 216)), Some(&3));
+        assert_eq!(held(&answers), [(5, 0, 1), (5, 100, 2)]);
+    }
+
+    /// One found with the table as it is now is kept beside them; those a
+    /// change ended go.
+    #[test]
+    fn an_answer_of_the_table_as_it_is_is_kept() {
+        let mut answers = (vec![answer(4, 0, 1), answer(5, 100, 2)], 0);
+        asked_in(&mut answers, 5, Some((5, 200, 216, 216)), Some(&3));
+        assert_eq!(held(&answers), [(5, 100, 2), (5, 200, 3)]);
+        // No fed heap's answer, or no copy: nothing kept.
+        asked_in(&mut answers, 5, None, Some(&4));
+        asked_in(&mut answers, 5, Some((5, 300, 316, 316)), None);
+        assert_eq!(answers.0.len(), 2);
+        assert!(answers.0.len() <= KEPT);
     }
 }

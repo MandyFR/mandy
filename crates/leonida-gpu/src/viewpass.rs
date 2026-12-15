@@ -138,10 +138,73 @@ pub(crate) fn look_in_order<T: Sync, P: Send>(
     probe: impl Fn(&T) -> Option<P> + Sync,
     mut apply: impl FnMut(usize, &T, Option<P>),
 ) {
+    let started = std::time::Instant::now();
     let mut probed = spread(items, threads, share, probe);
+    let shared = !probed.is_empty();
+    let spread_us = started.elapsed().as_micros() as u64;
+    let answered = probed.iter().filter(|p| p.is_some()).count() as u64;
     for (n, item) in items.iter().enumerate() {
         apply(n, item, probed.get_mut(n).and_then(Option::take));
     }
+    let total_us = started.elapsed().as_micros() as u64;
+    let items = items.len() as u64;
+    let add = |at: usize, n: u64| COUNTS[at].fetch_add(n, Relaxed);
+    add(PASSES, 1);
+    add(LOOK_US, total_us);
+    if shared {
+        add(SHARED, 1);
+        add(SPREAD_US, spread_us);
+        add(ANSWERED, answered);
+        add(AGAIN, items - answered);
+    } else {
+        add(ALONE, items);
+    }
+}
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// The passes' counts since the last line ([`line`]), at these indices.
+static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Passes, and those shared out to threads.
+const PASSES: usize = 0;
+const SHARED: usize = 1;
+/// Microseconds of the looks of every pass, and of the threads' part of
+/// the shared ones (from the start until the last thread's answers are
+/// in).
+const LOOK_US: usize = 2;
+const SPREAD_US: usize = 3;
+/// Slots of shared passes answered by a thread with nothing written, and
+/// those looked at again on the pass's thread; slots of passes on one
+/// thread.
+const ANSWERED: usize = 4;
+const AGAIN: usize = 5;
+const ALONE: usize = 6;
+
+/// The line of the passes over `frames` frames (the logged report's, at
+/// most every 5 s), the counts then taken back to 0: for the in-game A/B
+/// of `LEONIDA_VIEW_PASS_THREADS`. The threads' part shows how long they
+/// wait on each other (the view table's lock for views of objects, the
+/// copy table's read lock); the slots looked at again, what stays on the
+/// pass's thread.
+pub(crate) fn line(frames: f64) {
+    let [passes, shared, look_us, spread_us, answered, again, alone, _] =
+        std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+    if passes == 0 || frames <= 0.0 {
+        return;
+    }
+    tracing::info!(
+        "heap buffer views pass per frame ({} threads): {:.1} passes ({:.1} shared out), {:.2} ms looking ({:.2} ms \
+         the threads' part); slots {:.0} answered on the threads, {:.0} looked at again on the pass's thread, {:.0} \
+         in passes on one thread",
+        threads(),
+        passes as f64 / frames,
+        shared as f64 / frames,
+        look_us as f64 / 1e3 / frames,
+        spread_us as f64 / 1e3 / frames,
+        answered as f64 / frames,
+        again as f64 / frames,
+        alone as f64 / frames,
+    );
 }
 
 #[cfg(test)]
