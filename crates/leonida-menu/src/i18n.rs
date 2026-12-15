@@ -94,6 +94,10 @@ pub fn set_host_language(language: HostLanguage) -> bool {
     HOST_LANGUAGE.set(language).is_ok()
 }
 
+/// Held by a test that changes the host's language, and by those that need it to stay.
+#[cfg(test)]
+pub(crate) static ONE_LANGUAGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The language of a host's tag, by its primary part; English for one the
 /// table has no column for.
 fn of_tag(tag: &str) -> Lang {
@@ -108,6 +112,12 @@ pub fn current() -> Lang {
     }
     static LANG: OnceLock<Lang> = OnceLock::new();
     *LANG.get_or_init(|| pick(std::env::var("LEONIDA_LANGUAGE").ok().as_deref(), system()))
+}
+
+/// The tag of the language to show now: the host's as it is (it has more languages than [`Lang`]), else that of
+/// [`current`].
+pub fn current_tag() -> &'static str {
+    HOST_LANGUAGE.get().map_or_else(|| current().code(), |language| language())
 }
 
 /// The menu's own words (its key hints, marks and badges), as message keys of
@@ -241,6 +251,7 @@ mod tests {
                 Lang::En
             ]
         );
+        let _one = ONE_LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
         static NOW: AtomicUsize = AtomicUsize::new(0);
         assert!(set_host_language(|| ["fr", "en", "de"][NOW.load(Relaxed)]));
         assert_eq!(tr("ready"), tr_in(Lang::Fr, "ready"));

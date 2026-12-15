@@ -34,6 +34,8 @@ pub mod gdi;
 pub mod hud;
 pub mod i18n;
 mod i18n_table;
+pub mod i18n_trainer;
+pub mod icons;
 mod mark;
 pub mod input;
 pub mod knobs;
@@ -41,6 +43,7 @@ pub mod model;
 pub mod mods;
 pub mod overlay;
 pub mod paint;
+pub mod peds;
 pub mod png;
 #[cfg(windows)]
 pub mod poll;

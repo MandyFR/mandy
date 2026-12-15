@@ -243,6 +243,11 @@ impl Canvas {
     /// A box with corners of radius `r`, its colour by column (`paint(x)`),
     /// only rows `rows` of it (all: `f32::MIN..f32::MAX`).
     pub fn shape(&mut self, b: Rect, r: f32, rows: (f32, f32), paint: impl Fn(i32) -> Rgba) {
+        self.shape_at(b, r, rows, |x, _| paint(x));
+    }
+
+    /// [`Canvas::shape`] with a colour by column and row.
+    pub fn shape_at(&mut self, b: Rect, r: f32, rows: (f32, f32), paint: impl Fn(i32, i32) -> Rgba) {
         let b = b.snapped();
         let r = r.min(b.w() / 2.0).min(b.h() / 2.0).max(0.0);
         let (y0, y1) = (
@@ -259,7 +264,7 @@ impl Canvas {
                 } else {
                     1.0
                 };
-                self.blend(x, y, paint(x), (cover * 255.0) as u8);
+                self.blend(x, y, paint(x, y), (cover * 255.0) as u8);
             }
         }
     }

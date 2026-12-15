@@ -40,8 +40,10 @@ use crate::out::{say, say_err};
 use crate::player::mem;
 
 mod effects;
+mod peds;
 mod placed;
 mod weapons;
+mod world;
 
 /// The title's deferred call takes four words: what the function is given, the function, how its argument is
 /// copied into the queue and how the copy is dropped (the pattern of `Site::Defer` fills them in that order).
@@ -1936,6 +1938,10 @@ impl Game {
         unsafe { placed::step(self, frame) };
         // SAFETY: forwarded from this function's contract.
         unsafe { effects::enter_spawned(self, frame) };
+        // SAFETY: forwarded from this function's contract.
+        unsafe { peds::step(self, frame) };
+        // SAFETY: forwarded from this function's contract.
+        unsafe { world::step(self) };
         if CLOCK_SYNC.load(Ordering::Relaxed) && self.sites.has(CLOCK_SITES) {
             let (hour, minute, second) = local_time();
             if self
@@ -1999,6 +2005,8 @@ fn work_waits(frame: u64) -> bool {
         || (WORLD_ON.load(Ordering::Relaxed) && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY)
         || effects::waits(frame)
         || placed::waits()
+        || peds::waits(frame)
+        || world::waits()
 }
 
 /// How many of the title's updates apart god mode is given to the player again while it is on.
@@ -2299,7 +2307,11 @@ fn available(id: &str) -> Option<Result<(), String>> {
         "weather.type" | "weather.index" | "weather.freeze" => game.ready(WEATHER_SITES, false).and_then(|()| {
             game.weather().map(|_| ()).ok_or_else(|| "Not yet: the title's weather types are not loaded.".to_owned())
         }),
-        _ => return effects::available(game, id),
+        _ => {
+            return peds::available(game, id)
+                .or_else(|| world::available(game, id))
+                .or_else(|| effects::available(game, id));
+        }
     })
 }
 
@@ -2329,12 +2341,17 @@ fn value(id: &str) -> Option<Value> {
         }
         "weather.index" => Value::Number(game.weather().map_or(0.0, |w| f64::from(w.next))),
         "weather.freeze" => Value::Bool(game.weather().is_some_and(|w| w.forced != u32::MAX)),
-        _ => return effects::value(id).map(Value::Bool),
+        _ => {
+            return peds::value(id).or_else(|| world::value(id)).or_else(|| effects::value(id).map(Value::Bool));
+        }
     })
 }
 
 fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
     let game = GAME.get()?;
+    if let Some(done) = peds::apply(id, value).or_else(|| world::apply(id, value)) {
+        return Some(done);
+    }
     let asked = |request: Request, line: String| -> Result<Option<String>, String> {
         ask(request);
         Ok(Some(line))
@@ -2462,7 +2479,7 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
         (id, Value::Bool(on)) if effects::value(id).is_some() => Ok(effects::set(id, on)),
         (id, _) if effects::action_index(id).is_some() => {
             let index = effects::action_index(id).unwrap_or_default();
-            asked(Request::Effect(index), format!("Asked the title: {id}."))
+            asked(Request::Effect(index), "Sent to the game.".into())
         }
         _ => return None,
     })

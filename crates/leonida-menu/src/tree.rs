@@ -18,11 +18,20 @@ const MISC: usize = 8;
 const SETTINGS: usize = 9;
 const MENU: usize = 10;
 /// The vehicles found by name: its items are [`search`]'s answer for what is typed.
-pub const SEARCH: usize = MENU + 1;
+const SEARCH: usize = MENU + 1;
 /// The title's own nine vehicle cheats, under the categories.
 const QUICK: usize = SEARCH + 1;
+const WORLD: usize = QUICK + 1;
+/// Taking a model's looks: the page, its search and its models (`crate::peds`).
+const SKIN: usize = WORLD + 1;
+const SKIN_SEARCH: usize = SKIN + 1;
+/// Spawning people and animals: the same.
+const PEDS: usize = SKIN_SEARCH + 1;
+const PEDS_SEARCH: usize = PEDS + 1;
+const SKIN_MODELS: usize = PEDS_SEARCH + 1;
+const PEDS_MODELS: usize = SKIN_MODELS + crate::peds::PAGES;
 /// The first of the vehicle pages (`crate::vehicles`): a category's, then its groups'.
-const VEHICLES: usize = QUICK + 1;
+const VEHICLES: usize = PEDS_MODELS + crate::peds::PAGES;
 
 /// The Lua mods' page, when the mods run (`crate::mods`): the first page
 /// after Leonida's own, and the mods' pages follow it.
@@ -76,8 +85,63 @@ const fn page(id: Id, label: &'static str, help: &'static str, to: usize) -> Ite
     Item::new(id, label, help, Kind::Submenu(to))
 }
 
+const fn section(label: &'static str) -> Item {
+    Item::new("", label, "", Kind::Section)
+}
+
+const SKIN_HELP: &str = "Take these looks. On foot only; yours come back with Be yourself again.";
+const SPAWN_HELP: &str = "Spawned in front of you.";
+
+/// What a new NPC does, in the order of the app's `game_actions::peds`.
+const BEHAVIOURS: [&str; 5] = ["Walks around", "Stays put", "Follows you", "Hands up", "Attacks you"];
+/// How fast the world goes: in the order of the app's `game_actions::world`.
+const SPEEDS: [&str; 4] = ["Normal", "75 %", "50 %", "25 %"];
+
+/// The search pages and what finds their items.
+pub const SEARCHES: [(usize, fn(&str) -> Vec<Item>); 3] =
+    [(SEARCH, search), (SKIN_SEARCH, search_skins), (PEDS_SEARCH, search_peds)];
+
+fn search_skins(query: &str) -> Vec<Item> {
+    crate::peds::search(query).into_iter().map(|p| action(p.skin, p.label, SKIN_HELP)).collect()
+}
+
+fn search_peds(query: &str) -> Vec<Item> {
+    crate::peds::search(query).into_iter().map(|p| action(p.spawn, p.label, SPAWN_HELP)).collect()
+}
+
+/// The pages of the models from page `first` on, to take their looks (`skin`) or to spawn them, and the items that
+/// open the categories.
+fn ped_pages(pages: &mut [Page], first: usize, skin: bool) -> Vec<Item> {
+    let list = |g: &crate::peds::Group| -> Vec<Item> {
+        g.peds.iter().map(|p| if skin { action(p.skin, p.label, SKIN_HELP) } else { action(p.spawn, p.label, SPAWN_HELP) }).collect()
+    };
+    let mut next = first;
+    let mut open = Vec::new();
+    for c in crate::peds::CATEGORIES {
+        let at = next;
+        next += 1;
+        open.push(page(if skin { c.skin } else { c.spawn }, c.title, c.help, at));
+        let items = if let [only] = c.groups {
+            list(only)
+        } else {
+            c.groups
+                .iter()
+                .map(|g| {
+                    let to = next;
+                    next += 1;
+                    pages[to] = Page { title: g.title, items: list(g) };
+                    page(if skin { g.skin } else { g.spawn }, g.title, c.help, to)
+                })
+                .collect()
+        };
+        pages[at] = Page { title: c.title, items };
+    }
+    debug_assert_eq!(next, first + crate::peds::PAGES);
+    open
+}
+
 /// The search page's items for `query` ([`SEARCH`]): the vehicles found, spawned as from their own page.
-pub fn search(query: &str) -> Vec<Item> {
+fn search(query: &str) -> Vec<Item> {
     crate::vehicles::search(query).into_iter().map(|(v, g)| action(v.id, v.label, g.help)).collect()
 }
 
@@ -93,23 +157,16 @@ pub fn pages() -> Vec<Page> {
     pages[MAIN] = Page {
         title: "Main menu",
         items: vec![
-            page(
-                "go.player",
-                "Player",
-                "Health, wanted level and abilities.",
-                PLAYER,
-            ),
-            page(
-                "go.vehicle",
-                "Vehicle",
-                "Spawn, repair and tune vehicles.",
-                VEHICLE,
-            ),
+            page("go.player", "Player", "Health, police and abilities.", PLAYER),
+            page("go.skin", "Appearance", "Take the looks of a character, a passer-by or an animal.", SKIN),
+            page("go.peds", "NPCs", "Spawn people and animals near you, and act on those around.", PEDS),
+            page("go.vehicle", "Vehicles", "Spawn, repair and tune vehicles.", VEHICLE),
             page("go.weapons", "Weapons", "Weapons and ammunition.", WEAPONS),
-            page("go.time", "Time", "The time of day.", TIME),
-            page("go.weather", "Weather", "The weather.", WEATHER),
             page("go.teleport", "Teleport", "Move the player.", TELEPORT),
-            page("go.misc", "Misc", "The HUD and the mobile radio.", MISC),
+            page("go.world", "World", "The speed of time, empty streets and fires.", WORLD),
+            page("go.weather", "Weather", "The weather.", WEATHER),
+            page("go.time", "Time", "The time of day.", TIME),
+            page("go.misc", "Misc", "Radio, camera and colour filters.", MISC),
             page("go.settings", "Settings", "The menu itself.", SETTINGS),
         ],
     };
@@ -117,131 +174,108 @@ pub fn pages() -> Vec<Page> {
         title: "Player",
         items: vec![
             action("player.heal", "Heal and armour", "Full health and armour."),
-            action(
-                "player.clear_wanted",
-                "Clear wanted level",
-                "Lose the police at once.",
-            ),
+            action("player.max_health", "Raise maximum health", "To 200, the game's limit, and heals you."),
+            action("player.cash", "Money: 20 000 $", "Fills the cash you carry up to the game's cap (20 000 $)."),
+            action("player.clean", "Clean blood and water", "Wash off blood and dry off."),
+            action("player.bring_second", "Bring the other character here", "Jason or Lucia, whichever you are not playing."),
+            action("player.launch", "Launch upwards", "Throws you some 8 metres up. The fall can hurt."),
+            section("Abilities"),
+            toggle("player.god", "God mode", "The player takes no damage."),
+            toggle("player.stamina", "Unlimited stamina", "Run and swim without tiring."),
+            toggle("player.breath", "Unlimited breath", "Stay underwater as long as you like."),
+            toggle("player.ability", "Special ability always charged", "The special ability's meter stays full."),
+            toggle("player.fast_run", "Fast run", "Run faster."),
+            toggle("player.no_ragdoll", "No ragdoll", "The player does not fall over."),
+            section("Police and people"),
             Item::new(
                 "player.wanted",
                 "Wanted level",
                 "Set the wanted level.",
-                Kind::Number {
-                    min: 0.0,
-                    max: 5.0,
-                    step: 1.0,
-                    decimals: 0,
-                    suffix: "",
-                },
+                Kind::Number { min: 0.0, max: 5.0, step: 1.0, decimals: 0, suffix: "" },
             ),
-            action(
-                "player.cash",
-                "Money: 20 000 $",
-                "Fills the cash you carry up to the game's cap (20 000 $).",
-            ),
-            action("player.clean", "Clean blood and water", "Wash off blood and dry off."),
-            toggle("player.god", "God mode", "The player takes no damage."),
-            toggle(
-                "player.never_wanted",
-                "Never wanted",
-                "The police never come after the player.",
-            ),
-            toggle(
-                "player.stamina",
-                "Unlimited stamina",
-                "Run and swim without tiring.",
-            ),
-            toggle("player.fast_run", "Fast run", "Run faster."),
-            toggle("player.fast_swim", "Fast swim", "Swim faster."),
-            toggle("player.super_jump", "Super jump", "Jump far higher."),
-            toggle(
-                "player.invisible",
-                "Invisible",
-                "Others cannot see the player.",
-            ),
-            toggle(
-                "player.noiseless",
-                "Noiseless",
-                "The player makes no noise.",
-            ),
-            toggle(
-                "player.no_ragdoll",
-                "No ragdoll",
-                "The player does not fall over.",
-            ),
+            action("player.clear_wanted", "Clear wanted level", "Lose the police at once."),
+            toggle("player.never_wanted", "Never wanted", "The police never come after the player."),
             toggle("player.ignored", "Ignored by everyone", "People and police pay you no attention."),
+            toggle("player.invisible", "Invisible", "Others cannot see the player."),
+            section("Movement"),
             toggle("player.freeze", "Freeze position", "You stay where you are."),
             toggle("player.no_gravity", "No gravity", "You float."),
             toggle("player.no_collision", "No collision", "You go through walls and things."),
-            toggle("player.breath", "Unlimited breath", "Stay underwater as long as you like."),
-            toggle("player.ability", "Special ability always charged", "The special ability's meter stays full."),
+        ],
+    };
+    let mut skins = vec![
+        page("go.skin.search", "Search by name", "Type part of a name to find it.", SKIN_SEARCH),
+        action("skin.closest", "Copy the closest NPC", "Take the looks of the person or animal closest to you (15 m)."),
+        action("skin.back", "Be yourself again", "Back to the looks you had before."),
+        section("Choose a model"),
+    ];
+    skins.extend(ped_pages(&mut pages, SKIN_MODELS, true));
+    pages[SKIN] = Page { title: "Appearance", items: skins };
+    pages[SKIN_SEARCH] = Page { title: "Search", items: Vec::new() };
+    let mut people = vec![
+        page("go.ped.search", "Search by name", "Type part of a name to find it.", PEDS_SEARCH),
+        action("ped.closest", "Duplicate the closest NPC", "Another of the person or animal closest to you (15 m)."),
+        Item::new("ped.behaviour", "Behaviour", "What an NPC does once spawned.", Kind::Choice(&BEHAVIOURS)),
+        Item::new(
+            "ped.count",
+            "How many",
+            "How many are spawned at once. 20 of yours at most.",
+            Kind::Number { min: 1.0, max: 5.0, step: 1.0, decimals: 0, suffix: "" },
+        ),
+        toggle("ped.god", "Invincible", "The NPCs you spawn take no damage."),
+        section("Spawn"),
+    ];
+    people.extend(ped_pages(&mut pages, PEDS_MODELS, false));
+    people.extend([
+        section("Around you"),
+        toggle("ped.freeze", "Freeze nearby NPCs", "Those within 15 m stay where they are until you turn it off."),
+        toggle("world.flee", "Everyone flees", "People run away from you."),
+        action("ped.remove", "Remove my NPCs", "Takes away those you spawned."),
+    ]);
+    pages[PEDS] = Page { title: "NPCs", items: people };
+    pages[PEDS_SEARCH] = Page { title: "Search", items: Vec::new() };
+    pages[WORLD] = Page {
+        title: "World",
+        items: vec![
+            Item::new("world.speed", "Game speed", "Slow motion.", Kind::Choice(&SPEEDS)),
+            toggle("world.pause", "Pause the world", "Everything stands still; the menu goes on."),
+            section("Streets"),
+            toggle(
+                "world.empty",
+                "Empty streets",
+                "Clears people and traffic within 150 m, your NPCs and any vehicle you are not in too.",
+            ),
+            action("world.fires", "Put out fires", "Every fire within 50 m."),
         ],
     };
     pages[VEHICLE] = Page {
-        title: "Vehicle",
+        title: "Vehicles",
         items: vec![
-            page(
-                "go.spawn",
-                "Spawn vehicle",
-                "Pick a kind of vehicle to spawn.",
-                SPAWN,
-            ),
+            page("go.spawn", "Spawn vehicle", "Pick a kind of vehicle to spawn.", SPAWN),
+            section("Current vehicle"),
             action("vehicle.repair", "Repair", "Fix the current vehicle."),
-            action(
-                "vehicle.fix_tyres",
-                "Fix tyres",
-                "Mend the current vehicle's burst tyres.",
-            ),
-            action(
-                "vehicle.clean",
-                "Clean",
-                "Wash the current vehicle: dirt and marks (not worn paint).",
-            ),
-            action(
-                "vehicle.flip",
-                "Flip upright",
-                "Put the current vehicle back on its wheels.",
-            ),
-            action(
-                "vehicle.paint",
-                "Random paint",
-                "A new colour for the current vehicle.",
-            ),
+            action("vehicle.fix_tyres", "Fix tyres", "Mend the current vehicle's burst tyres."),
+            action("vehicle.clean", "Clean", "Wash the current vehicle: dirt and marks (not worn paint)."),
+            action("vehicle.flip", "Flip upright", "Put the current vehicle back on its wheels."),
+            action("vehicle.launch", "Launch upwards", "Throws the current vehicle into the air."),
             action("vehicle.open_doors", "Open all doors", "Open every door, the bonnet and the boot."),
             action("vehicle.close_doors", "Close all doors", "Shut them all."),
-            toggle(
-                "vehicle.god",
-                "Indestructible",
-                "The current vehicle takes no damage.",
-            ),
-            toggle(
-                "vehicle.tyres",
-                "Bulletproof tyres",
-                "The current vehicle's tyres cannot burst.",
-            ),
-            toggle(
-                "vehicle.lights",
-                "Unbreakable lights",
-                "The current vehicle's lights cannot break.",
-            ),
+            section("Options"),
+            toggle("vehicle.god", "Indestructible", "The current vehicle takes no damage."),
+            toggle("vehicle.tyres", "Bulletproof tyres", "The current vehicle's tyres cannot burst."),
+            toggle("vehicle.lights", "Unbreakable lights", "The current vehicle's lights cannot break."),
             toggle("vehicle.boost", "Speed boost", "Faster acceleration."),
-            toggle(
-                "vehicle.seatbelt",
-                "Seatbelt",
-                "Never thrown through the windscreen.",
-            ),
+            toggle("vehicle.burnout", "Burnout", "Holds the car in place: accelerate to spin the wheels."),
+            toggle("vehicle.seatbelt", "Seatbelt", "Never thrown through the windscreen."),
             toggle("vehicle.hazards", "Hazard lights", "Both indicators flash."),
             toggle("vehicle.alarm", "Alarm", "The car alarm is set."),
+            section("Details"),
             action(
                 "vehicle.tracker",
                 "Remove tracker",
                 "Take the GPS tracker off the current vehicle (done by itself for a spawned one once you get in). Writes what it finds to the log.",
             ),
-            action(
-                "vehicle.parts",
-                "Vehicle parts",
-                "Lists the items the current vehicle carries (its garage parts), as codes. Only reads.",
-            ),
+            action("vehicle.parts", "Vehicle parts", "Lists the items the current vehicle carries (its garage parts), as codes. Only reads."),
         ],
     };
     let quick = Page {
@@ -287,12 +321,12 @@ pub fn pages() -> Vec<Page> {
                 "On: you are put at the wheel of each vehicle you spawn.",
             ),
             page("go.spawn.search", "Search by name", "Type part of a vehicle's name to find it.", SEARCH),
+            section("Categories"),
         ],
     };
     // Every vehicle by name, after the search: the categories; a category of several groups
     // lists them, else its vehicles.
-    pages.resize(MODS, Page { title: "", items: Vec::new() });
-    pages[SEARCH] = Page { title: "Search by name", items: Vec::new() };
+    pages[SEARCH] = Page { title: "Search", items: Vec::new() };
     pages[QUICK] = quick;
     let list = |g: &crate::vehicles::Group| -> Vec<Item> {
         g.vehicles.iter().map(|v| action(v.id, v.label, g.help)).collect()
@@ -328,29 +362,9 @@ pub fn pages() -> Vec<Page> {
     pages[WEAPONS] = Page {
         title: "Weapons",
         items: vec![
-            action(
-                "weapons.all",
-                "Get all weapons",
-                "Every weapon, with ammunition.",
-            ),
-            toggle(
-                "weapons.infinite_ammo",
-                "Infinite ammo",
-                "Ammunition never runs out.",
-            ),
+            action("weapons.all", "Get all weapons", "Every weapon, with ammunition."),
+            toggle("weapons.infinite_ammo", "Infinite ammo", "Ammunition never runs out."),
             toggle("weapons.no_reload", "No reload", "The clip never empties."),
-            toggle(
-                "weapons.fire",
-                "Fire ammo",
-                "Bullets set what they hit alight.",
-            ),
-            toggle("weapons.explosive", "Explosive ammo", "Bullets explode."),
-            toggle(
-                "weapons.explosive_melee",
-                "Explosive melee",
-                "Punches explode.",
-            ),
-            action("weapons.remove", "Remove all weapons", "Empty hands."),
         ],
     };
     pages[TIME] = Page {
@@ -430,6 +444,7 @@ pub fn pages() -> Vec<Page> {
                 "Back to the remembered place.",
             ),
             action("teleport.forward", "Forward 10 m", "A short hop forward."),
+            action("teleport.second", "To the other character", "To Jason or Lucia, whichever you are not playing."),
             action(
                 "teleport.vice",
                 "To Vice City",
@@ -440,21 +455,17 @@ pub fn pages() -> Vec<Page> {
     pages[MISC] = Page {
         title: "Misc",
         items: vec![
-            toggle("misc.hide_hud", "Hide HUD", "No HUD or radar."),
-            toggle(
-                "misc.radio_off",
-                "Mobile radio off",
-                "No radio outside vehicles.",
-            ),
             action("misc.radio_next", "Next radio station", "Skip to the next station."),
-            action("misc.filter_off", "Colour filter: off", "The game's own colours."),
-            action("misc.filter_vice_neon", "Colour filter: Vice Neon", "A neon look."),
-            action("misc.filter_miami_pink", "Colour filter: Miami Pink", "A pink look."),
-            action("misc.filter_golden_hour", "Colour filter: Golden Hour", "Warm evening light."),
-            action("misc.filter_synthwave", "Colour filter: Synthwave", "Purple and blue."),
-            action("misc.filter_noir", "Colour filter: Noir", "Dark and colourless."),
-            action("misc.filter_old_film", "Colour filter: Old Film", "Washed-out colours."),
-            action("misc.filter_night_vision", "Colour filter: Night Vision", "Green night vision."),
+            toggle("misc.no_shake", "No camera shake", "The camera stays steady."),
+            section("Colour filters"),
+            action("misc.filter_off", "Off", "The game's own colours."),
+            action("misc.filter_vice_neon", "Vice Neon", "A neon look."),
+            action("misc.filter_miami_pink", "Miami Pink", "A pink look."),
+            action("misc.filter_golden_hour", "Golden Hour", "Warm evening light."),
+            action("misc.filter_synthwave", "Synthwave", "Purple and blue."),
+            action("misc.filter_noir", "Noir", "Dark and colourless."),
+            action("misc.filter_old_film", "Old Film", "Washed-out colours."),
+            action("misc.filter_night_vision", "Night Vision", "Green night vision."),
         ],
     };
     pages[SETTINGS] = Page {
@@ -527,7 +538,7 @@ impl Backend for Leonida {
             ("menu.scale", Value::Number(v)) => knobs::MENU_SCALE.set(v as f32),
             ("settings.about", _) => {
                 return Ok(Some(format!(
-                    "Leonida {} trainer menu. F4 opens and closes it; arrows or the number pad move, Enter or 5 selects, Backspace or 0 goes back. Single player only.",
+                    "Mandy Trainer, Leonida {}. F4 opens and closes it. Single player only.",
                     env!("CARGO_PKG_VERSION")
                 )));
             }
@@ -559,9 +570,12 @@ mod tests {
         let pages = pages();
         let mut ids = std::collections::HashSet::new();
         for (i, p) in pages.iter().enumerate() {
-            // The search page's items are found as one types.
-            assert!(!p.title.is_empty() && (i == SEARCH || !p.items.is_empty()), "{}", p.title);
-            for item in &p.items {
+            // The search pages' items are found as one types.
+            let search = SEARCHES.iter().any(|(at, _)| *at == i);
+            assert!(!p.title.is_empty() && (search || !p.items.is_empty()), "{i} {}", p.title);
+            // The cursor opens a page on its first line: never a heading.
+            assert!(p.items.first().is_none_or(|i| i.kind != Kind::Section), "{}", p.title);
+            for item in p.items.iter().filter(|i| i.kind != Kind::Section) {
                 assert!(ids.insert(item.id), "{} twice", item.id);
                 if let Kind::Submenu(to) = item.kind {
                     assert!(to < pages.len() && to != 0);
@@ -572,7 +586,7 @@ mod tests {
         assert_eq!(
             main,
             [
-                "Player", "Vehicle", "Weapons", "Time", "Weather", "Teleport", "Misc", "Settings"
+                "Player", "Appearance", "NPCs", "Vehicles", "Weapons", "Teleport", "World", "Weather", "Time", "Misc", "Settings"
             ]
         );
     }
@@ -600,10 +614,10 @@ mod tests {
         m.handle(Input::Toggle, &mut b);
         m.handle(Input::Up, &mut b); // Mods, the last item
         m.handle(Input::Select, &mut b);
-        assert_eq!(m.view(&b).caption, "MODS");
+        assert_eq!(m.view(&b).caption, "Mods");
         m.handle(Input::Down, &mut b);
         m.handle(Input::Select, &mut b);
-        assert_eq!(m.view(&b).caption, "MINE");
+        assert_eq!(m.view(&b).caption, "Mine");
         crate::mods::take_events();
         m.handle(Input::Select, &mut b);
         let events = crate::mods::take_events();
@@ -619,7 +633,7 @@ mod tests {
         m.handle(Input::Toggle, &mut b);
         m.handle(Input::Select, &mut b); // Player
         let v = m.view(&b);
-        assert_eq!(v.caption, "PLAYER");
+        assert_eq!(v.caption, "Player");
         assert!(!v.rows[0].enabled);
         assert!(v.footer_warns && v.footer.contains("natives"));
         m.handle(Input::Select, &mut b);

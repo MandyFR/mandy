@@ -110,6 +110,19 @@ const FILTERS: [(&str, &str); 7] = [
 ];
 /// SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE (Ped, int state): corroborated; 1 is "never" in the studio's earlier games.
 const SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE: u64 = 0xE4B8_83B7_859A_CA96;
+/// STOP_GAMEPLAY_CAM_SHAKING (BOOL at once): corroborated.
+const STOP_GAMEPLAY_CAM_SHAKING: u64 = 0x6F04_9A06_1F21_BC2D;
+/// SET_ALL_RANDOM_PEDS_FLEE_THIS_FRAME (Ped, the player's): corroborated.
+const SET_ALL_RANDOM_PEDS_FLEE: u64 = 0xD0E2_14F5_2A3E_6759;
+/// SET_ENTITY_VELOCITY (Entity, Vector3 in metres a second): corroborated.
+const SET_ENTITY_VELOCITY: u64 = 0x9169_2E90_E366_4484;
+/// SET_PED_MAX_HEALTH (Ped, int): corroborated; SET_ENTITY_HEALTH (Entity, int, Entity killer, BOOL, BOOL).
+const SET_PED_MAX_HEALTH: u64 = 0xB0CB_E62C_0A09_C873;
+const SET_ENTITY_HEALTH: u64 = 0x7420_54EA_53D8_9812;
+/// VI_GET_SECONDARY_PLAYER_PED () -> Entity: the one of Jason and Lucia who is not played.
+const GET_SECONDARY_PLAYER_PED: u64 = 0xDA47_D31E_9BE2_9968;
+/// STOP_FIRE_IN_RANGE (Vector3, float radius): corroborated.
+const STOP_FIRE_IN_RANGE: u64 = 0x42BD_E8F7_24C7_0DB8;
 /// SET_PED_INTO_VEHICLE (Ped, Vehicle, int seat): corroborated; -1 is the driver's in the studio's earlier games.
 const SET_PED_INTO_VEHICLE: u64 = 0x61E3_F9C2_08A4_F29D;
 /// IS_WAYPOINT_ACTIVE () -> BOOL: corroborated. _GET_WAYPOINT_COORDS () -> Vector3: a `guide` name.
@@ -148,7 +161,15 @@ struct Action {
     run: unsafe fn(&Game) -> Result<String, String>,
 }
 
-static TOGGLES: [Toggle; 21] = [
+static TOGGLES: [Toggle; 24] = [
+    Toggle { id: "misc.no_shake", natives: &[STOP_GAMEPLAY_CAM_SHAKING], keep: Keep::EveryUpdate, set: no_shake },
+    Toggle { id: "world.flee", natives: &[PLAYER_PED_ID, SET_ALL_RANDOM_PEDS_FLEE], keep: Keep::EveryUpdate, set: flee },
+    Toggle {
+        id: "vehicle.burnout",
+        natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_ENTITY_VELOCITY],
+        keep: Keep::EveryUpdate,
+        set: burnout,
+    },
     Toggle { id: "player.ignored", natives: &[PLAYER_PED_ID, SET_EVERYONE_IGNORE_PLAYER], keep: Keep::Every(60), set: ignored },
     Toggle { id: "player.freeze", natives: &[PLAYER_PED_ID, FREEZE_ENTITY_POSITION], keep: Keep::Every(60), set: freeze },
     Toggle { id: "player.no_gravity", natives: &[PLAYER_PED_ID, SET_PED_GRAVITY], keep: Keep::Every(30), set: no_gravity },
@@ -250,7 +271,25 @@ static TOGGLES: [Toggle; 21] = [
     },
 ];
 
-static ACTIONS: [Action; 22] = [
+static ACTIONS: [Action; 28] = [
+    Action { id: "player.max_health", natives: &[PLAYER_PED_ID, SET_PED_MAX_HEALTH, SET_ENTITY_HEALTH], run: max_health },
+    Action { id: "player.launch", natives: &[PLAYER_PED_ID, SET_ENTITY_VELOCITY], run: launch },
+    Action {
+        id: "player.bring_second",
+        natives: &[PLAYER_PED_ID, GET_SECONDARY_PLAYER_PED, SET_ENTITY_COORDS],
+        run: bring_second,
+    },
+    Action {
+        id: "teleport.second",
+        natives: &[PLAYER_PED_ID, GET_SECONDARY_PLAYER_PED, super::GET_ENTITY_COORDS, SET_ENTITY_COORDS],
+        run: to_second,
+    },
+    Action {
+        id: "vehicle.launch",
+        natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_ENTITY_VELOCITY],
+        run: launch_vehicle,
+    },
+    Action { id: "world.fires", natives: &[PLAYER_PED_ID, STOP_FIRE_IN_RANGE], run: fires_out },
     Action { id: "player.clean", natives: &[PLAYER_PED_ID, CLEAR_PED_BLOOD_DAMAGE, CLEAR_PED_WETNESS], run: clean_player },
     Action { id: "vehicle.open_doors", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_DOOR_OPEN], run: open_doors },
     Action { id: "vehicle.close_doors", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_DOORS_SHUT], run: close_doors },
@@ -381,7 +420,7 @@ pub(super) fn value(id: &str) -> Option<bool> {
 
 /// The menu sets a toggle: given to the title at its next update.
 pub(super) fn set(id: &str, on: bool) -> Option<String> {
-    let (i, t) = toggle(id)?;
+    let (i, _) = toggle(id)?;
     if on && id == "vehicle.spawn_inside" {
         // The vehicle a spawn makes is read from now on, to put the player in it.
         super::SPAWNED.lock().unwrap_or_else(|e| e.into_inner()).wanted = true;
@@ -389,7 +428,7 @@ pub(super) fn set(id: &str, on: bool) -> Option<String> {
     ON[i].store(on, Ordering::Relaxed);
     // Release: the title's thread that sees CHANGED (Acquire) sees this ON too.
     CHANGED[i].store(true, Ordering::Release);
-    Some(format!("{}: {}.", t.id, if on { "on" } else { "off" }))
+    Some(if on { "On." } else { "Off." }.to_owned())
 }
 
 /// Whether there is something to give the title at this update.
@@ -1179,6 +1218,96 @@ unsafe fn tyres(game: &Game, on: bool) -> Result<(), String> {
 unsafe fn lights(game: &Game, on: bool) -> Result<(), String> {
     // SAFETY: SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS takes the vehicle and a BOOL.
     unsafe { game.on_vehicle(SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS, &[u64::from(on)]) }
+}
+
+unsafe fn no_shake(game: &Game, on: bool) -> Result<(), String> {
+    if on {
+        // SAFETY: STOP_GAMEPLAY_CAM_SHAKING takes a BOOL (at once).
+        unsafe { game.native(STOP_GAMEPLAY_CAM_SHAKING, &[1]) }?;
+    }
+    Ok(())
+}
+
+unsafe fn flee(game: &Game, on: bool) -> Result<(), String> {
+    if on {
+        // SAFETY: it takes the player's ped, and holds for this update.
+        unsafe { game.on_player(SET_ALL_RANDOM_PEDS_FLEE, &[]) }?;
+    }
+    Ok(())
+}
+
+unsafe fn burnout(game: &Game, on: bool) -> Result<(), String> {
+    if on {
+        // SAFETY: SET_ENTITY_VELOCITY takes the vehicle and a vector of two slots.
+        unsafe { game.on_vehicle(SET_ENTITY_VELOCITY, &[0, 0]) }?;
+    }
+    Ok(())
+}
+
+unsafe fn launch(game: &Game) -> Result<String, String> {
+    // SAFETY: as above, on the player's ped: 12.5 m/s up is some 8 m.
+    unsafe { game.on_player(SET_ENTITY_VELOCITY, &[0, float(12.5)]) }.map(|()| "up".into())
+}
+
+unsafe fn launch_vehicle(game: &Game) -> Result<String, String> {
+    // SAFETY: as above, on the vehicle.
+    unsafe { game.on_vehicle(SET_ENTITY_VELOCITY, &[0, float(25.0)]) }.map(|()| "up".into())
+}
+
+unsafe fn max_health(game: &Game) -> Result<String, String> {
+    // SAFETY: the ped and an int; then the ped, an int, no killer (two slots) and two BOOLs.
+    unsafe {
+        game.on_player(SET_PED_MAX_HEALTH, &[200])?;
+        game.on_player(SET_ENTITY_HEALTH, &[200, 0, 0, 0, 0])?;
+    }
+    Ok("200".into())
+}
+
+/// The character who is not played.
+unsafe fn second(game: &Game) -> Result<[u64; 2], String> {
+    // SAFETY: it takes nothing and gives a reference of two slots.
+    let other = unsafe { game.native(GET_SECONDARY_PLAYER_PED, &[]) }?;
+    // SAFETY: forwarded from this function's contract.
+    let me = unsafe { game.player_ref() }?;
+    if other[0] == 0 || [other[0], other[1]] == me {
+        return Err("the other character is not in the world now".into());
+    }
+    Ok([other[0], other[1]])
+}
+
+unsafe fn bring_second(game: &Game) -> Result<String, String> {
+    // SAFETY: forwarded from this function's contract.
+    let (other, here) = unsafe { (second(game)?, game.world_position().ok_or("no player")?) };
+    let ahead = game.forward().unwrap_or([0.0, 1.0, 0.0]);
+    let [x, y, z] = [here[0] + ahead[0] * 1.5, here[1] + ahead[1] * 1.5, here[2]].map(f32::to_bits);
+    let place = [u64::from(x) | u64::from(y) << 32, u64::from(z)];
+    // SAFETY: SET_ENTITY_COORDS with its nine slots, as [`set_place`] gives them.
+    unsafe { game.native(SET_ENTITY_COORDS, &[other[0], other[1], place[0], place[1], 0, 0, 0, 1, 0]) }?;
+    Ok("the other character is here".into())
+}
+
+unsafe fn to_second(game: &Game) -> Result<String, String> {
+    // SAFETY: GET_ENTITY_COORDS with the reference's two slots and its flag.
+    let out = unsafe {
+        let other = second(game)?;
+        game.native(super::GET_ENTITY_COORDS, &[other[0], other[1], 1])?
+    };
+    let [x, y, z] = [out[0] as u32, (out[0] >> 32) as u32, out[1] as u32].map(f32::from_bits);
+    if !(x.is_finite() && y.is_finite() && z.is_finite()) || (x == 0.0 && y == 0.0) {
+        return Err(format!("the other character's place does not read ({x}, {y}, {z})"));
+    }
+    // SAFETY: forwarded from this function's contract.
+    unsafe { set_place(game, [x + 1.5, y, z]) }?;
+    Ok("beside the other character".into())
+}
+
+unsafe fn fires_out(game: &Game) -> Result<String, String> {
+    // SAFETY: forwarded from this function's contract.
+    let here = unsafe { game.world_position() }.ok_or("no player")?;
+    let [x, y, z] = here.map(f32::to_bits);
+    // SAFETY: a place of two slots and a float.
+    unsafe { game.native(STOP_FIRE_IN_RANGE, &[u64::from(x) | u64::from(y) << 32, u64::from(z), float(50.0)]) }?;
+    Ok("put out within 50 m".into())
 }
 
 unsafe fn flip(game: &Game) -> Result<String, String> {

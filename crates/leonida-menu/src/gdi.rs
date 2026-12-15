@@ -32,6 +32,7 @@ fn named(face: Face) -> (&'static str, i32) {
         Face::Body => ("Segoe UI", FW_NORMAL),
         Face::Bold => ("Segoe UI Semibold", FW_SEMIBOLD),
         Face::Mono => ("Consolas", FW_NORMAL),
+        Face::Icons => ("Segoe MDL2 Assets", FW_NORMAL),
     };
     (name, weight as i32)
 }

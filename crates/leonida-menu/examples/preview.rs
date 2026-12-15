@@ -1,6 +1,6 @@
 //! Paints the menu on the CPU over a made-up backdrop and saves a PNG:
 //! `cargo run -p leonida-menu --example preview -- <out.png> [height] [page]`
-//! (`page`: `main`, `player`, `display`).
+//! (`page`: `main`, `player`, `appearance`, `npcs`, `vehicles`, `world`, `misc`).
 
 use leonida_menu::model::Input;
 
@@ -9,12 +9,28 @@ fn main() {
     let out = args.next().unwrap_or_else(|| "menu-preview.png".into());
     let height: u32 = args.next().and_then(|h| h.parse().ok()).unwrap_or(1080);
     let page = args.next().unwrap_or_else(|| "main".into());
-    let inputs: &[Input] = match page.as_str() {
-        "player" => &[Input::Select, Input::Down, Input::Down],
-        "display" => &[Input::Up, Input::Select, Input::Select, Input::Right],
-        _ => &[Input::Down],
+    // As the host gives its language: any of the launcher's.
+    leonida_menu::i18n::set_host_language(|| {
+        static TAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        TAG.get_or_init(|| std::env::var("LEONIDA_LANGUAGE").unwrap_or_else(|_| "en".into()))
+    });
+    // Where each page is from the main menu, and how far down its cursor goes.
+    let (item, down) = match page.as_str() {
+        "player" => (0, 6),
+        "appearance" => (1, 1),
+        "npcs" => (2, 2),
+        "vehicles" => (3, 12),
+        "world" => (6, 1),
+        "misc" => (9, 2),
+        _ => (usize::MAX, 1),
     };
-    let layers = leonida_menu::preview(inputs, leonida_menu::scale_for(height));
+    let mut inputs = Vec::new();
+    if item != usize::MAX {
+        inputs.extend(vec![Input::Down; item]);
+        inputs.push(Input::Select);
+    }
+    inputs.extend(vec![Input::Down; down]);
+    let layers = leonida_menu::preview(&inputs, leonida_menu::scale_for(height));
     let width = height * 16 / 9;
     // A sky-to-ground backdrop for the menu's translucent rows.
     let mut rgb = Vec::with_capacity((width * height * 3) as usize);

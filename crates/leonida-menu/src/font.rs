@@ -14,6 +14,8 @@ pub enum Face {
     Bold,
     /// Leonida: build ids and other fixed-width text (the F3 panel's header).
     Mono,
+    /// The signs before the trainer's items (`crate::icons`).
+    Icons,
 }
 
 /// Characters past ASCII the styled F1 menu and F3 panel use (separators,

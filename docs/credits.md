@@ -101,7 +101,9 @@ What Mandy takes from each project, file by file. The short list is in the READM
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
-  table; the weather names of the F4 menu come from its lists, and the natives it calls follow the forms its
+  table; the people and animals of its Appearance and NPCs pages (`crates/leonida-menu/src/peds.rs`), from its
+  `ped_models.tsv`, the same way;
+  the weather names of the F4 menu come from its lists, and the natives it calls follow the forms its
   trainer uses.
 - **[MrEikka/jaxe](https://github.com/MrEikka/jaxe)** (GPL-3.0), by MrEikka: the native Intel XeSS frame
   generation (XeFG with XeLL, `crates/leonida-gpu/src/xefg.rs`) is ported from its `crates/jaxe-gpu/src/xefg.rs`.

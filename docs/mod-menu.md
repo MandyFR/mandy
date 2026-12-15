@@ -54,10 +54,24 @@ The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its laun
 
 ## What it does
 
-- Player, Vehicle, Weapons, Time, Weather (33 types by name, any other by its number), Teleport, Misc (HUD,
-  radio, colour filters), Settings (the menu's size) and, while Lua mods run (`mods/`), Mods with the pages
-  they add. The 33 weather names are those of the title's 167 types whose hashes match a name of ScriptHook VI's
-  lists; "(ambient)" marks its `am_` variants.
+- Player, Appearance, NPCs, Vehicles, Weapons, Teleport, World, Weather (33 types by name, any other by its
+  number), Time, Misc (radio, camera shake, colour filters), Settings (the menu's size) and, while Lua mods run
+  (`mods/`), Mods with the pages they add. The 33 weather names are those of the title's 167 types whose hashes
+  match a name of ScriptHook VI's lists; "(ambient)" marks its `am_` variants.
+- The menu speaks the language chosen in the launcher or the F1 menu, and changes with it while the game runs: the
+  texts are in `crates/leonida-menu/src/i18n_trainer/table.rs`, by their English wording. A text or a language that
+  is not there shows the English. Names of people, vehicles and models stay as they are.
+- Appearance: the player takes the looks of any of 843 people and animals (`crates/leonida-menu/src/peds.rs`, from
+  the GTA VI NativeDB of ScriptHook VI, CC BY 4.0), or of the NPC closest to them (15 m), by SET_PLAYER_MODEL. On
+  foot only. "Be yourself again" gives back the model there was before.
+- NPCs: the same models spawned 3 m ahead of the player, one to five at once and 20 at most, who then walk around,
+  stay, follow, put their hands up or attack; the closest NPC duplicated; those within 15 m frozen. The title's
+  native for a spawn belongs to a running script, so the function under it is called instead, found through the
+  native's own code (`game_actions/peds.rs`); in another build where that code differs the items say so and nothing
+  is called. **Not yet seen in game**: written from the title's code.
+- World: the game's speed, the world paused, fires put out, and "Empty streets", which clears people and traffic
+  within 150 m at every update as the autopilot mod's benchmark does (the densities alone change nothing to see).
+  It takes the vehicles the player is not in, and the NPCs spawned, too.
 - Game actions (on with the trainer at the start, or `LEONIDA_GAME_ACTIONS=1`): the title's own code does the work
   on its own thread, where it runs its own cheats: its wanted-level, time-of-day and weather functions, its cheat
   table (heal, vehicles), and its script natives called by their hashes (`apps/leonida/src/game_actions/effects.rs`
@@ -66,7 +80,7 @@ The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its laun
   `vice.txt` in `%TEMP%\leonida-player\` when the launcher starts the game). `LEONIDA_GAME_ACTIONS_WARP=1` stays
   a variable of its own: it is used only where that native was not found, and then writes the ped's position for
   some frames, a write of the title's memory not seen to be safe, which no player gets without asking for it.
-- Vehicle > Spawn vehicle: "Spawn inside", a search by name, every vehicle model by name in 13 categories
+- Vehicles > Spawn vehicle: "Spawn inside", a search by name, every vehicle model by name in 13 categories
   (`crates/leonida-menu/src/vehicles.rs`; models and keys from the GTA VI NativeDB of ScriptHook VI, CC BY 4.0),
   then the title's nine vehicle cheats. The title's own spawn makes it (the vehicle spawned before is removed).
   A car, motorcycle or bicycle is then stood 4 m ahead of the player (where the player is with "Spawn inside",
@@ -87,7 +101,7 @@ The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its laun
 - Left out: what in-game tests showed does nothing (moon gravity, no traffic, no pedestrians, no random police,
   blackout, strong wind; tried again on 12/11 with the natives' "this frame" forms: the traffic and the city's
   lights stay; the toggles for random trains and boats went with them, not seen to work), and what nothing provides on this base
-  (game speed, slow motion, frame recording, screenshots, the frame-rate cap, DLSS sharpness, the FPS panel).
+  (frame recording, screenshots, the frame-rate cap, DLSS sharpness, the FPS panel).
 - "Unlimited breath" off sets 30 s under water: the title's own value is not read back.
 
 ## Cost

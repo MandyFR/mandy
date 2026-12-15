@@ -32,7 +32,7 @@ pub const NOT_YET: &str = "Not available yet: needs the title's script natives, 
 
 /// The reason given for every script feature when the game actions do not run in this process: they start with
 /// the game, when the trainer is on then (`apps/leonida/src/game_actions.rs`, `install`).
-pub const OFF_THIS_RUN: &str = "Not available in this run: the game actions start with the game when the trainer is on. Turned on while playing, they work from the next start; on at the start, the log says why not (game actions).";
+pub const OFF_THIS_RUN: &str = "Not available in this run: the game actions start with the game when the trainer is on. If you just turned it on, restart the game.";
 
 /// No script features.
 pub struct NotYet;
