@@ -18365,6 +18365,7 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            crate::framewarp::resized();
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
@@ -18385,6 +18386,7 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            crate::framewarp::resized();
             // Not under the graphics queue's lock: `before_resize` above holds
             // frame generation's Present and has emptied its queue, so no
             // other thread presents now. Taking the lock here could instead
@@ -18440,7 +18442,12 @@ impl Host {
         let xefg = crate::xefg::presents();
         // The frame's colour without the interface, for Intel's swap chain
         // (`crate::hudless`; `dlssfg::present` takes it on its own path).
-        let hudless_copy = if xefg { crate::hudless::presented(&shown.texture) } else { None };
+        // (Under Streamline it also says whether Frame Warp finds the interface in the picture.)
+        let hudless_copy = if xefg || (streamline && crate::framewarp::runs()) {
+            crate::hudless::presented(&shown.texture).filter(|_| xefg)
+        } else {
+            None
+        };
         if !streamline
             && !xefg
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
@@ -18479,6 +18486,22 @@ impl Host {
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
+            // Frame Warp (`crate::framewarp`, off by default): the picture
+            // before the interface planes, turned by the camera's latest
+            // turn, copied in its place; under Streamline's frame generation
+            // with its distortion field. Recorded before the reads below.
+            let warp = crate::framewarp::at_present(
+                self,
+                list,
+                shown,
+                [width, height],
+                format,
+                streamline,
+                streamline && crate::dlssfg::asked_count() != 0,
+                whole,
+                xefg,
+                read_now,
+            );
             let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
             for plane in &over {
@@ -18497,7 +18520,7 @@ impl Host {
             };
             if whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back, texture);
+                list.CopyResource(&back, warp.picture.as_ref().unwrap_or(texture));
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -18635,7 +18658,16 @@ impl Host {
             // the present (`crate::slfg::tag_on_list`).
             if streamline {
                 let hudless = sl_hudless.as_ref().map(|t| (t, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32));
-                crate::slfg::tag_on_list(list, crate::reflex::presenting(), [width, height], hudless, read_now);
+                let field = warp.field.as_ref().map(|(t, size)| (t, crate::framewarp::field::REST.0 as u32, *size));
+                let field_tag = crate::slfg::tag_on_list(list, crate::reflex::presenting(), [width, height], hudless, field, read_now);
+                // Only Streamline refusing the tag pauses the warp under generation.
+                if field_tag == crate::slfg::FieldTag::Refused {
+                    crate::framewarp::field_refused();
+                }
+            }
+            // What the warp recorded (even a failed one) until the list has run.
+            if let Some(keep) = warp.keep() {
+                copy.hold(keep);
             }
             crate::cardzones::layer_close(list);
             copy.close();

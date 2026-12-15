@@ -828,6 +828,8 @@ struct State {
     previous_sizes: Option<[[u32; 2]; 3]>,
     /// The picture rectangle was last sent as a barred one (see [`send_picture`]).
     barred: bool,
+    /// Frame Warp's distortion field was tagged once: a cleared frame clears it too.
+    field_tagged: bool,
     /// What [`tag_on_list`] did for the coming present: its Reflex frame,
     /// whether the frame was tagged and its sizes. Taken by [`before_present`].
     prepared: Option<(u64, bool, Option<[[u32; 2]; 3]>)>,
@@ -946,7 +948,7 @@ const REFUSED_ADVICE: &str = "with MFG Unlocker on an RTX 20/30 card add OptiSca
 /// DLSS-G reads what was tagged later, on its own thread: a copy taken at the
 /// tag is the frame's own. Adapted from skuza-oss/vodka (`streamline::tag`),
 /// GPL-3.0-or-later.
-fn tags_now() -> bool {
+pub(crate) fn tags_now() -> bool {
     static NOW: OnceLock<bool> = OnceLock::new();
     *NOW.get_or_init(|| {
         let value = std::env::var("LEONIDA_SL_TAGS").unwrap_or_default();
@@ -982,24 +984,40 @@ fn described(texture: &ID3D12Resource, state: u32) -> abi::Resource {
 /// them on `list` ([`tags_now`]). [`before_present`] then switches frame
 /// generation. `hudless`: the picture before the title's interface planes,
 /// at the back buffer's size, in its state (Streamline copies it too).
-/// `plain`: a frame read back at once (a saved one), presented with frame
-/// generation off. Call only on a swap chain that is Streamline's ([`live`]).
+/// `field`: Frame Warp's bidirectional distortion field, in its state, and
+/// its size (`crate::framewarp::field`). `plain`: a frame read back at once
+/// (a saved one), presented with frame generation off. Call only on a swap
+/// chain that is Streamline's ([`live`]). Whether the frame was tagged.
 pub(crate) fn tag_on_list(
     list: &ID3D12GraphicsCommandList,
     frame: u64,
     size: [u32; 2],
     hudless: Option<(&ID3D12Resource, u32)>,
+    field: Option<(&ID3D12Resource, u32, [u32; 2])>,
     plain: bool,
-) {
+) -> FieldTag {
     if !live() || !tags_now() {
-        return;
+        return FieldTag::NotSent;
     }
-    let Some(sl) = SL.get() else { return };
+    let Some(sl) = SL.get() else { return FieldTag::NotSent };
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
-    let (tagged, sizes) = tag_frame(sl, state, Some(list), frame, size, wanted, hudless, plain);
+    let mut answer = FieldTag::NotSent;
+    let (tagged, sizes) = tag_frame(sl, state, Some(list), frame, size, wanted, hudless, field, plain, &mut answer);
     state.prepared = Some((frame, tagged, sizes));
+    answer
+}
+
+/// What became of Frame Warp's field in [`tag_on_list`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FieldTag {
+    /// Not given to Streamline this frame (no field, no frame, no inputs,
+    /// constants refused): the warp just skips the field.
+    NotSent,
+    Tagged,
+    /// `slSetTagForFrame` refused the tags with the field among them.
+    Refused,
 }
 
 /// Whether the present's list should copy the HUD-less picture
@@ -1084,7 +1102,9 @@ fn tag_frame(
     size: [u32; 2],
     wanted: u32,
     hudless: Option<(&ID3D12Resource, u32)>,
+    field: Option<(&ID3D12Resource, u32, [u32; 2])>,
     plain: bool,
+    field_tag: &mut FieldTag,
 ) -> (bool, Option<[[u32; 2]; 3]>) {
     // (The inputs are taken whatever: each frame's are its own.)
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0 && !plain);
@@ -1147,6 +1167,17 @@ fn tag_frame(
         if let Some(hudless) = hudless.as_mut() {
             tags.push(abi::ResourceTag::new(hudless, abi::BUFFER_HUDLESS_COLOR, abi::ONLY_VALID_NOW, abi::Extent::sized(size)));
         }
+        // Frame Warp's distortion field (on `list`, valid now). Adapted from
+        // skuza-oss/vodka (`streamline::tag`), GPL-3.0-or-later.
+        let mut field = field.filter(|_| list.is_some()).map(|(texture, state, size)| (described(texture, state), size));
+        if let Some((field, field_size)) = field.as_mut() {
+            tags.push(abi::ResourceTag::new(
+                field,
+                abi::BUFFER_BIDIRECTIONAL_DISTORTION_FIELD,
+                abi::ONLY_VALID_NOW,
+                abi::Extent::sized(*field_size),
+            ));
+        }
         if send {
             // (No resource: valid until the present whatever the others are.)
             tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, picture));
@@ -1156,6 +1187,10 @@ fn tag_frame(
         // `list` too, where nothing moves them); the lists that wrote them
         // were submitted before this one, or before this present.
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, raw_list) };
+        if field.is_some() {
+            *field_tag = if code == 0 { FieldTag::Tagged } else { FieldTag::Refused };
+            state.field_tagged |= code == 0;
+        }
         if code != 0 {
             REFUSED_CALLS.fetch_add(1, Relaxed);
             once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
@@ -1182,8 +1217,15 @@ fn tag_frame(
     });
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_BACKBUFFER]
-            .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+        // Frame Warp's field among them only where it is on or was tagged:
+        // off, the tags are those they always were.
+        let field = (crate::framewarp::active() || state.field_tagged).then_some(abi::BUFFER_BIDIRECTIONAL_DISTORTION_FIELD);
+        let tags: Vec<_> = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
+            .into_iter()
+            .chain(field)
+            .chain([abi::BUFFER_BACKBUFFER])
+            .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)))
+            .collect();
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
@@ -1215,7 +1257,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], plain: bool) {
     let state = state.get_or_insert_with(State::default);
     let (tagged, sizes) = match state.prepared.take() {
         Some((prepared, tagged, sizes)) if prepared == frame => (tagged, sizes),
-        _ => tag_frame(sl, state, None, frame, size, wanted, None, plain),
+        _ => tag_frame(sl, state, None, frame, size, wanted, None, None, plain, &mut FieldTag::NotSent),
     };
     present_step(functions, state, tagged, sizes, wanted);
 }

@@ -1104,6 +1104,8 @@ struct Inputs {
     vectors_jittered: bool,
     vectors_at_output: bool,
     camera: Option<Camera>,
+    /// The input the frame's camera was made from, for Frame Warp.
+    consumed: crate::framewarp::ConsumedInput,
 }
 
 static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
@@ -1300,7 +1302,11 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg`) and Intel's
     // (`crate::xefg`) tag the same copies.
-    if generated_each() == 0 && !((crate::slfg::live() || crate::xefg::presents()) && asked() != 0) {
+    // Frame Warp reads the same copies and camera ([`take_for_framewarp`]).
+    if generated_each() == 0
+        && !((crate::slfg::live() || crate::xefg::presents()) && asked() != 0)
+        && !crate::framewarp::runs()
+    {
         return;
     }
     let _zone = leonida_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1343,7 +1349,13 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        consumed: crate::framewarp::snapshot_consumed(),
     };
+    if crate::framewarp::runs() {
+        // The newest camera the render thread made, for a warp of an older frame.
+        let view = inputs.camera.as_ref().filter(|_| !inputs.reset).and_then(|c| View::of(c, &inputs));
+        crate::framewarp::publish_view(view, inputs.consumed);
+    }
     let key = title_list as usize;
     let mut pending = held(&PENDING);
     // A list may record another upscaler dispatch before it is submitted.
@@ -1418,19 +1430,19 @@ fn single(m: &M4) -> [[f32; 4]; 4] {
 
 /// A camera as the feature wants it. Vectors are rows and a matrix stands
 /// to their right, as in the title: translation in the fourth row.
-#[derive(Clone, Copy)]
-struct View {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct View {
     /// Camera space to the world, and back.
-    to_world: M4,
-    from_world: M4,
+    pub(crate) to_world: M4,
+    pub(crate) from_world: M4,
     /// Camera space to clip space without jitter, and back.
-    to_clip: M4,
-    from_clip: M4,
-    near: f32,
-    far: f32,
+    pub(crate) to_clip: M4,
+    pub(crate) from_clip: M4,
+    pub(crate) near: f32,
+    pub(crate) far: f32,
     /// Radians.
-    fov: f32,
-    aspect: f32,
+    pub(crate) fov: f32,
+    pub(crate) aspect: f32,
 }
 
 impl View {
@@ -1498,7 +1510,7 @@ impl View {
     }
 
     /// This camera's clip space to `other`'s.
-    fn clip_to_clip_of(&self, other: &View) -> M4 {
+    pub(crate) fn clip_to_clip_of(&self, other: &View) -> M4 {
         mul(&mul(&mul(&self.from_clip, &self.to_world), &other.from_world), &other.to_clip)
     }
 
@@ -2816,6 +2828,9 @@ pub(crate) fn present(
         return false;
     }
     let generator = target.0;
+    // Leonida's own frame generation takes no distortion field: Frame Warp
+    // pauses under it (it runs under DLSS's through Streamline only).
+    crate::framewarp::note(crate::framewarp::State::BlockedByFg);
     let Some(p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
@@ -3352,6 +3367,37 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
         vectors_at_output: inputs.vectors_at_output,
         camera,
         keep: Box::new(inputs.copies.clone()),
+    })
+}
+
+/// The last submitted frame's depth and camera, for Frame Warp at a present
+/// without frame generation: taken. None (no frame, or no usable camera):
+/// this present is not warped, and the predictor keeps what it learnt.
+pub(crate) fn take_for_framewarp() -> Option<crate::framewarp::WarpFrameInputs> {
+    held(&SUBMITTED).take().and_then(|inputs| framewarp_inputs(&inputs))
+}
+
+/// The same for a present under Streamline's frame generation, left for its
+/// tags ([`for_streamline`]) to take after the warp.
+pub(crate) fn peek_for_framewarp() -> Option<crate::framewarp::WarpFrameInputs> {
+    held(&SUBMITTED).as_ref().and_then(framewarp_inputs)
+}
+
+fn framewarp_inputs(inputs: &Inputs) -> Option<crate::framewarp::WarpFrameInputs> {
+    let view = inputs.camera.as_ref().and_then(|c| View::of(c, inputs))?;
+    let (width, height, _) = inputs.copies.made_for[0];
+    if inputs.render.contains(&0) || u64::from(inputs.render[0]) > width || inputs.render[1] > height {
+        return None;
+    }
+    Some(crate::framewarp::WarpFrameInputs {
+        depth: inputs.copies.depth.clone(),
+        depth_size: inputs.render,
+        depth_inverted: inputs.depth_inverted,
+        reset: inputs.reset,
+        view,
+        consumed: inputs.consumed,
+        vectors_scale: inputs.vectors_scale,
+        _keep: Box::new(inputs.copies.clone()),
     })
 }
 
