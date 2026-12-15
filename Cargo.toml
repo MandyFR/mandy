@@ -80,6 +80,16 @@ lto = "thin"
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p leonida --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
+# The build shipped to players (`cargo build --profile dist -p leonida`):
+# release code generation with full LTO over one codegen unit, so calls
+# from `leonida-hle` into `leonida-gpu` can be inlined across the whole
+# program. Slower to build, so tests, A/B runs and iteration keep `release`.
+# A release may add PGO on top (scripts/build_dist_pgo.ps1).
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 [profile.diag]
 inherits = "release"
 
