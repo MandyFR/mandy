@@ -196,12 +196,30 @@ fn lacks() -> Option<Lacks> {
     *LACKS.get_or_init(|| {
         let own = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf));
         let folders = [folder(), crate::dlss::model_folder()].into_iter().flatten().map(Into::into);
-        let lacks = lacks_of(host.is_nvidia_blackwell(), own.into_iter().chain(folders));
+        let blackwell = host.is_nvidia_blackwell();
+        let card = blackwell || any_card();
+        if card && !blackwell {
+            tracing::warn!(
+                "DLSS NR: LEONIDA_DLSS_NR_ANY_CARD=1 asks for neural rendering on a card that is not a GeForce RTX 50; \
+                 NVIDIA made it for those: NGX may refuse it (then it is given up and the log says why) or it may cost much more"
+            );
+        }
+        let lacks = lacks_of(card, own.into_iter().chain(folders));
         if lacks == Some(Lacks::Dll) && folder().is_some() {
             tracing::warn!("DLSS NR: no {DLL} in LEONIDA_DLSS_NR_DIR or where nvngx_dlss.dll is looked for");
         }
         lacks
     })
+}
+
+/// `LEONIDA_DLSS_NR_ANY_CARD=1`: neural rendering is asked for on any card,
+/// not only a GeForce RTX 50 one. Whether NGX takes it is NGX's to say.
+fn any_card() -> bool {
+    any_card_of(std::env::var("LEONIDA_DLSS_NR_ANY_CARD").ok().as_deref())
+}
+
+fn any_card_of(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "on" | "true"))
 }
 
 fn lacks_of(card: bool, mut folders: impl Iterator<Item = std::path::PathBuf>) -> Option<Lacks> {
@@ -748,6 +766,17 @@ fn set_inputs(map: &Map, feature: &Feature, inputs: &Inputs) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn any_card_is_asked_for_by_one_on_or_true_only() {
+        assert!(super::any_card_of(Some("1")));
+        assert!(super::any_card_of(Some(" on ")));
+        assert!(super::any_card_of(Some("true")));
+        assert!(!super::any_card_of(None));
+        assert!(!super::any_card_of(Some("0")));
+        assert!(!super::any_card_of(Some("yes please")));
+    }
+
     use super::{INTENSITY, Lacks, Look, Now, PASSES, SKIN, TONE, lacks_of, now_of};
 
     #[test]
