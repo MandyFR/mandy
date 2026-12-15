@@ -36,12 +36,13 @@
       "kind": "menu",
       "version": "v0.13.0",
       "repo": "https://github.com/KillianG/gta6-cheat-menu",
+      "withdrawn": true,
       "description": {
-        "en": "A small cheat menu drawn by its own mod SDK host. Its author advises turning frame generation off, or using the SDK's separate window.",
-        "fr": "Un petit menu de triche dessiné par son propre hôte de mods (SDK). Son auteur conseille de couper la génération d’images, ou d’utiliser la fenêtre à part du SDK.",
-        "de": "Ein kleines Cheat-Menü, das sein eigener Mod-SDK-Host zeichnet. Der Autor rät, die Frame-Generierung auszuschalten oder das separate Fenster des SDK zu nutzen.",
-        "es": "Un pequeño menú de trucos dibujado por su propio host de mods (SDK). Su autor aconseja desactivar la generación de fotogramas o usar la ventana aparte del SDK.",
-        "pt": "Um pequeno menu de trapaças desenhado pelo próprio host de mods (SDK). O autor recomenda desligar a geração de quadros ou usar a janela separada do SDK."
+        "en": "No longer offered here: the game can stop as it starts with this mod. Remove it if that happens to you.",
+        "fr": "N’est plus proposé ici : avec ce mod, le jeu peut s’arrêter dès le démarrage. Retire-le si ça t’arrive.",
+        "de": "Wird hier nicht mehr angeboten: Mit dieser Mod kann das Spiel schon beim Start abbrechen. Entferne sie, wenn das bei dir passiert.",
+        "es": "Ya no se ofrece aquí: con este mod el juego puede cerrarse al arrancar. Quítalo si te ocurre.",
+        "pt": "Já não é oferecido aqui: com este mod o jogo pode fechar ao iniciar. Remova-o se isso acontecer com você."
       },
       "needs": [],
       "assets": [

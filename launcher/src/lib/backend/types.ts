@@ -230,6 +230,8 @@ export interface ModStatus {
   size: number
   /** No checked SHA-256 in the catalogue yet: shown as coming soon, never downloaded. */
   pending: boolean
+  /** No longer offered: listed only where it is installed, to be removed (mods.rs `Mod::withdrawn`). */
+  withdrawn?: boolean
   state: ModState
   installedVersion: string | null
   /** The launcher's files of a changed install that are missing or no longer as written. */

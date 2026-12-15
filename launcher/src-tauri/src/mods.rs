@@ -106,6 +106,9 @@ pub struct Mod {
     /// The mod's official repository.
     pub repo: String,
     pub description: Texts,
+    /// No longer offered: shown only where its files are in the mods folder, to be removed, and never installed.
+    #[serde(default)]
+    pub withdrawn: bool,
     /// Files the mod needs in the mods folder that another mod brings (ViceHook.dll).
     #[serde(default)]
     pub needs: Vec<String>,
@@ -326,6 +329,8 @@ pub struct Status {
     pub size: u64,
     /// No checked SHA-256 yet: coming soon, nothing is downloaded.
     pub pending: bool,
+    /// No longer offered (`Mod::withdrawn`): it can only be removed.
+    pub withdrawn: bool,
     pub state: State,
     pub installed_version: Option<String>,
     /// The files of a `Changed` install that are missing or no longer as written.
@@ -411,6 +416,7 @@ fn status_of(entry: &Mod, dir: &Path, manifest: &Manifest) -> Status {
             .collect(),
         size: entry.assets.iter().map(|asset| asset.size).sum(),
         pending: entry.pending(),
+        withdrawn: entry.withdrawn,
         state,
         installed_version,
         changed,
@@ -421,11 +427,15 @@ fn report_for(entries: &[Mod], dir: &Path) -> Result<Report> {
     let manifest = load_manifest(dir)?;
     Ok(Report {
         folder: dir.to_owned(),
-        mods: entries.iter().map(|entry| status_of(entry, dir, &manifest)).collect(),
+        mods: entries
+            .iter()
+            .map(|entry| status_of(entry, dir, &manifest))
+            .filter(|status| !status.withdrawn || status.state != State::NotInstalled)
+            .collect(),
     })
 }
 
-/// The catalogue's mods and their state in `dir`.
+/// The catalogue's mods and their state in `dir` (a withdrawn one only where its files are there).
 pub fn report(dir: &Path) -> Result<Report> {
     report_for(catalogue()?, dir)
 }
@@ -558,6 +568,7 @@ fn stage(source: impl Read, parent: &Path, rel: &str) -> Result<(NamedTempFile, 
 /// outside `dir`). Refused when a file of the mod has no checked SHA-256, before anything is fetched. Gives the files
 /// of an earlier install it kept (changed since it was written) instead of deleting them.
 pub fn install(entry: &Mod, dir: &Path, fetch: &mut dyn FnMut(&Asset) -> Result<File>) -> Result<Vec<String>> {
+    ensure!(!entry.withdrawn, "{} is no longer offered by the launcher", entry.name);
     ensure!(
         !entry.pending(),
         "{} has no checked SHA-256 yet: the launcher does not download it (coming soon)",
@@ -762,6 +773,7 @@ mod tests {
             version: "v1".to_owned(),
             repo: "https://github.com/someone/sample".to_owned(),
             description: texts(),
+            withdrawn: false,
             needs: Vec::new(),
             assets,
         }
@@ -845,6 +857,29 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    /// A withdrawn mod is not listed and not installed; one installed before stays listed, and can be removed.
+    #[test]
+    fn a_withdrawn_mod_can_only_be_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let body = b"the mod";
+        let offered = entry("sample", vec![file_asset("sample.dll", body, "sample.dll")]);
+        let withdrawn = Mod { withdrawn: true, ..offered.clone() };
+        let mut served = Served::new(&[("sample.dll", body)]);
+
+        assert!(report_for(&[withdrawn.clone()], temp.path()).unwrap().mods.is_empty());
+        let error = install(&withdrawn, temp.path(), &mut served.fetch()).unwrap_err();
+        assert!(format!("{error:#}").contains("no longer offered"), "{error:#}");
+        assert!(!temp.path().join("sample.dll").exists());
+
+        install(&offered, temp.path(), &mut served.fetch()).unwrap();
+        let status = &report_for(&[withdrawn.clone()], temp.path()).unwrap().mods[0];
+        assert!(status.withdrawn);
+        assert_eq!(status.state, State::Installed);
+        remove("sample", temp.path()).unwrap();
+        assert!(!temp.path().join("sample.dll").exists());
+        assert!(report_for(&[withdrawn], temp.path()).unwrap().mods.is_empty());
     }
 
     #[test]
