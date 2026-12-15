@@ -1757,6 +1757,29 @@ impl HostHeap {
         self.mirror_by(index, handle, if for_draw { By::Draw } else { By::Write })
     }
 
+    /// [`HostHeap::mirror`] for a draw, on a thread that must write
+    /// nothing (`crate::viewpass`): the view, where the slot was made from
+    /// the record it has now, so that the making writes nothing and
+    /// returns it; `None` where it would write (a record changed, ended,
+    /// held or never made, a slot past the heap), for `mirror` to make on
+    /// the pass's own thread. Read under the slot's lock, as a making
+    /// reads.
+    pub(crate) fn made_view(&self, index: u32, handle: u64) -> Option<View> {
+        if index >= self.count {
+            return None;
+        }
+        let _made_guard = self.made_locks[self.stripes.at(index)].0.lock().unwrap_or_else(|e| e.into_inner());
+        let made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+        let [tag, i, generation] = super::read_record::<3>(handle);
+        let key = u64::from(generation) << 32 | u64::from(i);
+        // A making with the key it made the slot from, and a view: it
+        // returns the view and writes nothing (`make_from`).
+        if made == 0 || made != key || tag != VIEW_TAG {
+            return None;
+        }
+        view_at(i, generation)
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws ([`By::Draw`]), which also copy their
@@ -2439,6 +2462,61 @@ pub(crate) fn buffer_copy_watched(
     }
     let found = crate::shadow::found(address, len).map(|shadow| ((shadow, address, len), (address, len)));
     Some((found, watch))
+}
+
+/// [`buffer_copy_watched`] answered on a thread that must write nothing
+/// (`crate::viewpass`): the asks of host copies it made, in their order
+/// (the last one's copy is the answer), the range (address, bytes) the
+/// view reads there, and the memory watched.
+pub(crate) struct CopyAsked {
+    asks: [Option<crate::shadow::Asked>; 2],
+    range: (u64, u64),
+    pub(crate) watch: (u64, u64),
+}
+
+impl CopyAsked {
+    /// On the pass's own thread, what the asks do there besides answering
+    /// ([`crate::shadow::Asked::done`]), in their order: the copy found
+    /// and the title range `[from, to)` the view reads in it.
+    pub(crate) fn done(self) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+        let mut copy = None;
+        for asked in self.asks.into_iter().flatten() {
+            copy = asked.done();
+        }
+        let (address, len) = self.range;
+        copy.map(|copy| (copy, address, address + len))
+    }
+}
+
+/// [`buffer_copy_watched`] on a thread that must write nothing: `None`
+/// where one of its asks would write (`crate::shadow::found_unwritten`),
+/// for it to be asked on the pass's own thread; `Some(None)` where it
+/// answers `None`.
+pub(crate) fn buffer_copy_unwritten(view: &View) -> Option<Option<CopyAsked>> {
+    let Some((address, len)) = buffer_range(view) else {
+        return Some(None);
+    };
+    if len == 0 {
+        return Some(None);
+    }
+    let extent = buffer_extent(view);
+    let end = address.saturating_add(len);
+    let watch = extent.map_or((address, end), |(base, width)| {
+        (base.min(address), base.saturating_add(width.max(1)).max(end))
+    });
+    let mut first = None;
+    if let Some((base, width)) = extent
+        && address >= base
+        && address - base < width.max(1)
+    {
+        let asked = crate::shadow::found_unwritten(base, width)?;
+        if asked.copy().is_some() {
+            return Some(Some(CopyAsked { asks: [Some(asked), None], range: (address, len), watch }));
+        }
+        first = Some(asked);
+    }
+    let asked = crate::shadow::found_unwritten(address, len)?;
+    Some(Some(CopyAsked { asks: [first, Some(asked)], range: (address, len), watch }))
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.

@@ -4747,6 +4747,97 @@ impl Seen {
 #[cfg(feature = "diagnostics")]
 static LOST: AtomicU64 = AtomicU64::new(0);
 
+/// What [`found`] answers to an ask that writes nothing another thread
+/// reads, asked on a thread of the heap buffer views pass
+/// ([`found_unwritten`], `crate::viewpass`): the copy, and what the ask
+/// does besides on its own thread, done on the pass's thread in the ask's
+/// place ([`Asked::done`]).
+pub(crate) struct Asked {
+    copy: Option<Arc<Shadow>>,
+    /// The ask as [`found`] makes it past a piece's answer: `None` for a
+    /// piece's (nothing else done).
+    then: Option<AskedThen>,
+}
+
+/// [`Asked`]'s ask past a piece's answer.
+struct AskedThen {
+    address: u64,
+    end: u64,
+    /// The fed heap's answer the asking thread keeps ([`keep`]): the
+    /// table's count, the asks it answers from and until, its end.
+    keep: Option<(u64, u64, u64, u64)>,
+    /// The copy is noted as asked for this frame ([`note_small`]).
+    small: bool,
+}
+
+impl Asked {
+    /// The copy found.
+    pub(crate) fn copy(&self) -> Option<&Arc<Shadow>> {
+        self.copy.as_ref()
+    }
+
+    /// On the thread the pass runs on, what [`found`] would have done
+    /// there besides answering: an answer the thread keeps answers it,
+    /// else the answers a change of the table ended go, the fed heap's
+    /// answer is kept and the copy noted. The copy.
+    pub(crate) fn done(self) -> Option<Arc<Shadow>> {
+        if let Some(then) = self.then
+            && kept(then.address, then.end, |_| ()).is_none()
+        {
+            let opened = OPENED.load(Ordering::Acquire);
+            KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
+                if kept.iter().any(|k| k.opened != opened) {
+                    kept.retain(|k| k.opened == opened);
+                }
+            });
+            if let (Some((opened, from, until, end)), Some(copy)) = (then.keep, &self.copy) {
+                keep(Kept { opened, from, until, end, copy: std::rc::Rc::new(copy.clone()) });
+            }
+            if then.small
+                && let Some(copy) = &self.copy
+            {
+                note_small(copy);
+            }
+        }
+        self.copy
+    }
+}
+
+/// [`found`] on a thread that must write nothing: its answer where the ask
+/// makes no copy, no window and no count (the copy made, read under the
+/// table's read lock, which recording threads share), with what it does
+/// besides on the asking thread left to [`Asked::done`]; `None` where it
+/// would write, for [`found`] to ask on the pass's own thread.
+pub(crate) fn found_unwritten(address: u64, len: u64) -> Option<Asked> {
+    let end = address.checked_add(len.max(1))?;
+    if crate::pieces::holds(address, len) {
+        return Some(Asked { copy: crate::pieces::answer(address), then: None });
+    }
+    // The arena's asks with no piece are counted (diagnostics builds).
+    #[cfg(feature = "diagnostics")]
+    if crate::pager::in_arena(address as usize, 1) {
+        return None;
+    }
+    // Not answered from this thread's kept answers: whether the pass's
+    // thread has one is asked there, in the ask's place
+    // ([`Asked::done`]); the table gives the same copy while it is as it
+    // was.
+    let map = buffers();
+    // No buffer holds it: a window (`missed`).
+    let (key, from, until) = holding_span(&map, address, end)?;
+    let entry = &map[&key];
+    // No copy yet: made at this ask.
+    let shadow = entry.shadow.as_ref()?;
+    let keep = (entry.object.is_none() && shadow.fed).then(|| (OPENED.load(Ordering::Acquire), from, until, entry.end));
+    let small = match &entry.object {
+        Some(object) if object.in_class() => false,
+        // Its uploaded copy is replaced at this ask.
+        Some(_) if shadow.uploaded.is_some() => return None,
+        _ => true,
+    };
+    Some(Asked { copy: Some(shadow.clone()), then: Some(AskedThen { address, end, keep, small }) })
+}
+
 /// [`found`] by the table of title buffers.
 ///
 /// The table's lock protects the table; the host's calls that make a copy

@@ -432,6 +432,9 @@ players who tested it and sent us their reports, and to the projects listed belo
   generation (XeFG with XeLL, `crates/leonida-gpu/src/xefg.rs`) is ported from its `crates/jaxe-gpu/src/xefg.rs`.
   Intel's XeSS SDK DLLs are not part of this repository: the launcher downloads them from Intel's release, under
   Intel's own licence.
+- Yotikz (Kosko4578/yotikz, GPL-3.0), <https://github.com/Kosko4578/yotikz>: the heap buffer views pass shared out
+  to up to four scoped threads and put back in order (`crates/leonida-gpu/src/viewpass.rs`,
+  `LEONIDA_VIEW_PASS_THREADS`) follows its `10f0735e7` (`draw.rs::look_at_slots`).
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
   name replaced by this one's throughout the code.
 - Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this
