@@ -46,7 +46,7 @@ pub fn set_source_time(secs: u64) {
 
 /// When this program's source was made ([`set_source_time`]), else when its file was written; 0
 /// (older than any other: removes nothing but the layout before these folders) if neither is known.
-fn made_at() -> u64 {
+pub(crate) fn made_at() -> u64 {
     SOURCE_TIME.get().copied().unwrap_or_else(|| {
         std::env::current_exe()
             .ok()
@@ -56,13 +56,13 @@ fn made_at() -> u64 {
     })
 }
 
-fn secs(at: std::time::SystemTime) -> u64 {
+pub(crate) fn secs(at: std::time::SystemTime) -> u64 {
     at.duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
 /// Whether the clean-up is on ([`SWITCH`]): unset or empty, on.
-fn cleanup_on() -> bool {
+pub(crate) fn cleanup_on() -> bool {
     std::env::var_os(SWITCH).is_none_or(|v| v.to_string_lossy().trim().is_empty())
         || leonida_core::switch::on(SWITCH)
 }
