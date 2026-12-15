@@ -1922,6 +1922,20 @@ impl HandBack {
         self.queued = (self.queued + 1).min(REPLAYS_QUEUED);
     }
 
+    /// Whether a handed-back press is down for the title now.
+    fn replaying(&self) -> bool {
+        self.replay.is_some()
+    }
+
+    /// The button the title has had down since `from`, let go: kept down
+    /// for the title until [`REPLAY`] after `from`, so it is no shorter
+    /// than a handed-back press.
+    fn hold_from(&mut self, from: Instant, now: Instant) {
+        if now < from + REPLAY {
+            self.replay = Some(from + REPLAY);
+        }
+    }
+
     /// `out` with `bit` as the title is to get it at `now`.
     fn apply(&mut self, mut out: u32, bit: u32, now: Instant) -> u32 {
         if self.replay.is_some_and(|until| now >= until) {
@@ -2006,15 +2020,22 @@ impl TrainerChord {
 /// make the chord without the title seeing View first (its map, behind the
 /// menu). The chord made, View and Menu are kept from the title until View
 /// is let go (LB and RB stay the title's). No chord by then: View is the
-/// title's, down for as long as it is held; let go sooner, it is handed
-/// back ([`HandBack`]). Menu pressed first is the trainer's business
-/// ([`TrainerChord`]); View joining it is the chord at once.
+/// title's, down for as long as it is held, and at least [`REPLAY`]; let
+/// go sooner, it is handed back ([`HandBack`]), after any press handed
+/// back before it and a poll with View up. Menu pressed first is the
+/// trainer's business ([`TrainerChord`]); View joining it is the chord at
+/// once.
 #[derive(Clone, Copy, Debug, Default)]
 struct ViewChord {
     /// View went down without the rest of a chord: when.
     since: Option<Instant>,
     /// View is part of a settings-menu chord: kept until let go.
     chord: bool,
+    /// The wait is over without a chord: View held is the title's press.
+    waited: bool,
+    /// That press reached the title on its own (no press handed back
+    /// down then): when.
+    seen: Option<Instant>,
     /// Short presses of View handed back.
     hand_back: HandBack,
     /// View down at the last poll.
@@ -2030,11 +2051,20 @@ impl ViewChord {
         let was = std::mem::replace(&mut self.view_was, view);
         let chord = opening_chord(buttons) & VIEW != 0;
         if !view {
-            // Let go before the wait was over and no chord: the title's press.
             if self.since.take().is_some() {
+                // Let go before the wait was over and no chord: the title's press.
                 self.hand_back.queue();
+            } else if self.waited {
+                match self.seen {
+                    // Seen a moment only: kept down for the title a while.
+                    Some(from) => self.hand_back.hold_from(from, now),
+                    // Hidden by a press handed back: a press of its own after it.
+                    None => self.hand_back.queue(),
+                }
             }
             self.chord = false;
+            self.waited = false;
+            self.seen = None;
         } else if chord {
             // Pressed with the rest of a chord, or the rest came while it
             // waited. View held long as the title's stays the title's.
@@ -2047,6 +2077,7 @@ impl ViewChord {
         } else if self.since.is_some_and(|since| now.duration_since(since) >= VIEW_WAIT) {
             // No chord: the title's from now on, held as long as it is.
             self.since = None;
+            self.waited = true;
         }
         let mut out = title;
         if self.since.is_some() {
@@ -2055,7 +2086,11 @@ impl ViewChord {
         if self.chord {
             out &= !(VIEW | MENU);
         }
-        self.hand_back.apply(out, VIEW, now)
+        let out = self.hand_back.apply(out, VIEW, now);
+        if self.waited && self.seen.is_none() && out & VIEW != 0 && !self.hand_back.replaying() {
+            self.seen = Some(now);
+        }
+        out
     }
 }
 
@@ -2331,11 +2366,56 @@ mod trainer_chord_tests {
         assert_eq!(title, [0, VIEW, VIEW | MENU, 0]);
         assert_eq!(f1, [false, false, true, false]);
         // With LB alone (no chord): View waits, then is the title's; LB is the title's throughout.
-        let (title, _, _) = run_f1(&[(0, LEFT_SHOULDER | VIEW), (100, LEFT_SHOULDER | VIEW), (200, 0)]);
+        let (title, _, _) = run_f1(&[(0, LEFT_SHOULDER | VIEW), (100, LEFT_SHOULDER | VIEW), (300, 0)]);
         assert_eq!(title, [LEFT_SHOULDER, LEFT_SHOULDER | VIEW, 0]);
         // Two short presses: two presses for the title, apart.
         let (title, _, _) = run_f1(&[(0, VIEW), (30, 0), (60, VIEW), (90, 0), (180, 0), (188, 0), (300, 0), (338, 0), (346, 0)]);
         assert_eq!(title, [0, VIEW, VIEW, VIEW, 0, VIEW, VIEW, 0, 0]);
+        // Let go just after the wait (108 ms): seen at 100 ms, kept down
+        // for the title until 250 ms (150 ms, a frame at 15 fps sees it).
+        let (title, _, _) = run_f1(&[(0, VIEW), (100, VIEW), (108, 0), (200, 0), (249, 0), (250, 0), (258, 0)]);
+        assert_eq!(title, [0, VIEW, VIEW, VIEW, VIEW, 0, 0]);
+        // Held 140 ms: down for the title from 100 to 250 ms too.
+        let (title, _, _) = run_f1(&[(0, VIEW), (100, VIEW), (140, 0), (249, 0), (250, 0)]);
+        assert_eq!(title, [0, VIEW, VIEW, VIEW, 0]);
+        // A tap (0-30 ms), then a press from 60 to 170 ms whose wait ends
+        // while the tap is handed back (30-180 ms): two presses for the
+        // title, a poll with View up between them, the second 150 ms.
+        let (title, _, _) = run_f1(&[
+            (0, VIEW),
+            (30, 0),
+            (60, VIEW),
+            (100, VIEW),
+            (160, VIEW),
+            (170, 0),
+            (180, 0),
+            (188, 0),
+            (300, 0),
+            (338, 0),
+            (346, 0),
+        ]);
+        assert_eq!(title, [0, VIEW, VIEW, VIEW, VIEW, VIEW, 0, VIEW, VIEW, 0, 0]);
+        // The same second press held on past the hand-back: up for a poll,
+        // then the title's, kept down 150 ms from when it shows.
+        let (title, _, _) = run_f1(&[(0, VIEW), (30, 0), (60, VIEW), (160, VIEW), (180, VIEW), (188, VIEW), (200, 0), (337, 0), (338, 0)]);
+        assert_eq!(title, [0, VIEW, VIEW, VIEW, 0, VIEW, VIEW, VIEW, 0]);
+    }
+
+    #[test]
+    fn a_pad_gone_or_a_chord_during_a_hand_back() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // The pad gone while View waits: nothing handed back when it comes
+        // back; View held then is a fresh press that waits again.
+        let (got, _, _) = run2(&[(0, Some(VIEW), None), (30, None, None), (60, Some(0), None), (300, Some(0), None)]);
+        assert_eq!(got.iter().map(|g| g[0]).collect::<Vec<_>>(), [Some(0), None, Some(0), Some(0)]);
+        let (got, _, _) = run2(&[(0, Some(VIEW), None), (30, None, None), (60, Some(VIEW), None), (140, Some(VIEW), None), (160, Some(VIEW), None)]);
+        assert_eq!(got.iter().map(|g| g[0]).collect::<Vec<_>>(), [Some(0), None, Some(0), Some(0), Some(VIEW)]);
+        // A tap handed back (30-180 ms), then View + Menu during it: F1
+        // reads the chord; the title keeps the tap it was given, gets no
+        // Menu, and nothing more once the chord is let go.
+        let (title, f1, _) = run_f1(&[(0, VIEW), (30, 0), (60, VIEW), (80, VIEW | MENU), (180, VIEW | MENU), (188, VIEW | MENU), (400, 0), (500, 0)]);
+        assert_eq!(title, [0, VIEW, VIEW, VIEW, 0, 0, 0, 0]);
+        assert_eq!(f1, [false, false, false, true, true, true, false, false]);
     }
 
     #[test]

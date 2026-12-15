@@ -35,7 +35,7 @@ Stock `leonida` only supported keyboard-as-gamepad buttons with no mouse input. 
 | **Phone / D-Pad** | `T` for phone, arrow keys for D-pad | D-Pad Up / Down / Left / Right |
 | **Map** | `M` or `V` | View |
 | **Pause** | `Esc` or `P` | Menu |
-| **Leonida Settings Menu** | **`F1`** | View + Menu, or `LB` + `RB` + View (PlayStation: Create + Options, or `L1` + `R1` + Create; Create is Share on a DualShock 4), in either order; View alone reaches the game about 0.1 s late, then stays down as long as it is held |
+| **Leonida Settings Menu** | **`F1`** | View + Menu, or `LB` + `RB` + View (PlayStation: Create + Options, or `L1` + `R1` + Create; Create is Share on a DualShock 4). View first, then Menu (or `LB` + `RB`) within 0.1 s: F1 alone, no map behind it. View alone reaches the game 0.1 s late and stays down as long as it is held; a short press is handed back for about 0.15 s. Same for Create and the touchpad click on a PlayStation pad. Menu first, then View: the game gets Menu at once and may open its pause menu behind F1 |
 | **Leonida Trainer Menu** (when turned on) | **`F4`** | Hold `LB` + `RB`, then hold Menu for about 0.4 s (PlayStation: `L1` + `R1`, then hold Options); a short press of Menu still pauses the game |
 | **Leonida Performance Overlay** | **`F3`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
