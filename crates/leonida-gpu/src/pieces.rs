@@ -133,11 +133,12 @@ const OWN: u64 = LARGE / 2;
 /// `LEONIDA_PIECE_CHUNK_KB`), by default: large enough that the pieces made
 /// and released each frame map and unmap few of them (a mapping is an
 /// operation on the graphics queue, which the copy queue then waits for:
-/// `Host::copies_behind_tiles`), small against what a buffer holds. 1 MiB:
-/// at 4 MiB a 6 GB card's run had 764 MB of chunks mapped for 417-517 MB of
-/// pieces, a chunk staying for the last small piece in it; at 1 MiB, with
-/// pieces placed first where chunks have memory ([`State::held_fit`]), 605
-/// MB for 415 MB in the same scene. The mappings are made and undone behind
+/// `Host::copies_behind_tiles`), small against what a buffer holds. 1 MiB,
+/// from the source's measures (not measured here): at 4 MiB a 6 GB card's
+/// run had 764 MB of chunks mapped for 417-517 MB of pieces, a chunk staying
+/// for the last small piece in it; at 1 MiB, with pieces placed first where
+/// chunks have memory ([`State::held_fit`]), 605 MB for 415 MB in the same
+/// scene. The mappings are made and undone behind
 /// the idle time (`crate::sparse`), and neighbouring chunks of one send go
 /// as one range (`LEONIDA_TILE_MERGE`), so the calls stay one a buffer and
 /// heap as at 4 MiB.
@@ -148,6 +149,10 @@ const CHUNK_KB_MOST: u64 = 4096;
 /// Free runs of a large buffer looked at for room in chunks that already
 /// have memory ([`State::held_fit`]) before the first fit is taken.
 const FIT_LOOK: usize = 128;
+/// The most entries of a buffer's free list [`fit_tries`] goes through,
+/// runs too short included: a list cut in many small holes costs a bounded
+/// look per piece.
+const FIT_SCAN: usize = 512;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -158,13 +163,14 @@ const MOST: u64 = 256 << 20;
 const REACH: usize = 1 << 16;
 
 /// A chunk's bytes from `LEONIDA_PIECE_CHUNK_KB`'s value, in KiB: unset,
-/// empty or not a number, [`CHUNK_KB_DEFAULT`]; else held between
+/// empty, `0` or not a number, [`CHUNK_KB_DEFAULT`]; else held between
 /// [`CHUNK_KB_LEAST`] and [`CHUNK_KB_MOST`] and rounded up to whole 64 KiB
 /// tiles (a reserved buffer maps whole tiles).
 fn chunk_of(value: Option<&str>) -> u64 {
     let kb = value
         .map(str::trim)
         .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&kb| kb != 0)
         .map_or(CHUNK_KB_DEFAULT, |kb| kb.clamp(CHUNK_KB_LEAST, CHUNK_KB_MOST).next_multiple_of(64));
     kb << 10
 }
@@ -714,12 +720,12 @@ fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
     Some(first)
 }
 
-/// Where `n` units may go, from the first `most` free runs that hold them:
-/// (the run's first unit, the first unit taken), at the run's start and,
-/// where it is longer, at its end.
+/// Where `n` units may go, from the first `most` free runs that hold them
+/// among the first [`FIT_SCAN`] of the list: (the run's first unit, the
+/// first unit taken), at the run's start and, where it is longer, at its end.
 fn fit_tries(free: &BTreeMap<u32, u32>, n: u32, most: usize) -> Vec<(u32, u32)> {
     let mut tries = Vec::new();
-    for (&run, &len) in free.iter().filter(|&(_, &len)| len >= n).take(most) {
+    for (&run, &len) in free.iter().take(FIT_SCAN).filter(|&(_, &len)| len >= n).take(most) {
         tries.push((run, run));
         if len > n {
             tries.push((run, run + len - n));
@@ -1682,7 +1688,7 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod placement_tests {
-    use super::{UNIT, chunk_of, fit_tries, give, held_fit_in, take_at, take_units};
+    use super::{FIT_SCAN, UNIT, chunk_of, fit_tries, give, held_fit_in, take_at, take_units};
     use std::collections::{BTreeMap, BTreeSet};
 
     /// A chunk of 1 MiB in units.
@@ -1704,6 +1710,7 @@ mod placement_tests {
         assert_eq!(chunk_of(None), 1 << 20);
         assert_eq!(chunk_of(Some("")), 1 << 20);
         assert_eq!(chunk_of(Some("not a number")), 1 << 20);
+        assert_eq!(chunk_of(Some("0")), 1 << 20, "0 is the default, not the least");
         assert_eq!(chunk_of(Some(" 4096 ")), 4 << 20, "the size before the switch");
         assert_eq!(chunk_of(Some("512")), 512 << 10);
         // Under a tile, over the old size, or between tiles: held and rounded up.
@@ -1729,6 +1736,17 @@ mod placement_tests {
         give(&mut free, 27, 3);
         assert_eq!(free, BTreeMap::from([(0, 4), (10, 20), (40, 2)]));
         assert_eq!(take_units(&mut free, 5), Some(10));
+    }
+
+    #[test]
+    fn the_look_goes_through_at_most_fit_scan_entries_of_the_free_list() {
+        // FIT_SCAN holes too short, then one long enough: not looked at.
+        let mut free: BTreeMap<u32, u32> = (0..FIT_SCAN as u32).map(|i| (i * 4, 2)).collect();
+        free.insert(FIT_SCAN as u32 * 4, 100);
+        assert!(fit_tries(&free, 8, 128).is_empty());
+        // One hole fewer: the long run is within the look.
+        free.remove(&0);
+        assert_eq!(fit_tries(&free, 8, 128).first(), Some(&(FIT_SCAN as u32 * 4, FIT_SCAN as u32 * 4)));
     }
 
     #[test]

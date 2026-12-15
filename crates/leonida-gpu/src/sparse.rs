@@ -239,13 +239,23 @@ struct Registry {
     to_map: BTreeSet<(u64, u32)>,
     idle: VecDeque<(u64, u64, u32)>,
     dead: Vec<u64>,
+    /// Chunks unmapped for idleness less than [`REMAP_SOON_US`] ago, with that time: one
+    /// taken again meanwhile is counted ([`REMAPS_SOON`]).
+    unmapped: BTreeMap<(u64, u32), u64>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Registry {}
 
 static SPARSE: Mutex<Registry> =
-    Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: VecDeque::new(), dead: Vec::new() });
+    Mutex::new(Registry {
+        buffers: BTreeMap::new(),
+        next: 0,
+        to_map: BTreeSet::new(),
+        idle: VecDeque::new(),
+        dead: Vec::new(),
+        unmapped: BTreeMap::new(),
+    });
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
@@ -279,6 +289,19 @@ static GIVEN_TIGHT: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static RANGES: AtomicU64 = AtomicU64::new(0);
 static MERGED: AtomicU64 = AtomicU64::new(0);
+/// A chunk mapped again less than this after it was unmapped for idleness goes back and forth
+/// (the idle time too short for its use, under pressure): counted, [`REMAPS_SOON`].
+const REMAP_SOON_US: u64 = 1_000_000;
+/// Since the last INFO line ([`summary`]): chunks mapped again within [`REMAP_SOON_US`] of
+/// their unmapping.
+static REMAPS_SOON: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a chunk taken at `now`, unmapped for idleness at `unmapped` (`None`: not lately),
+/// is mapped again soon after ([`REMAP_SOON_US`]).
+fn remapped_soon(unmapped: Option<u64>, now: u64) -> bool {
+    unmapped.is_some_and(|at| now.saturating_sub(at) < REMAP_SOON_US)
+}
+
 /// Per [`Class`]: chunks mapped and unmapped since the last INFO line ([`summary`]).
 static MAPS_SAID: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static UNMAPS_SAID: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
@@ -452,7 +475,7 @@ impl Sparse {
         let (first, last) = span_chunks(self.width, self.chunk, at, len)?;
         let host = crate::host::host()?;
         let mut r = registry();
-        let Registry { buffers, to_map, .. } = &mut *r;
+        let Registry { buffers, to_map, unmapped, .. } = &mut *r;
         let entry = buffers.get_mut(&self.id)?;
         for c in first..=last {
             if let Some(k) = entry.chunks.get_mut(&c) {
@@ -462,6 +485,9 @@ impl Sparse {
             }
             match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
                 Some(tiles) => {
+                    if !unmapped.is_empty() && remapped_soon(unmapped.remove(&(self.id, c)), crate::host::now_us()) {
+                        REMAPS_SOON.fetch_add(1, Ordering::Relaxed);
+                    }
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));
                     HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
@@ -590,7 +616,9 @@ pub(crate) fn send(host: &crate::host::Host) {
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
         let mut r = registry();
-        let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
+        let Registry { buffers, to_map, idle, dead, unmapped, .. } = &mut *r;
+        // Only the chunks unmapped less than a second ago are kept.
+        unmapped.retain(|_, at| remapped_soon(Some(*at), now));
         for (id, c) in std::mem::take(to_map) {
             let Some(e) = buffers.get_mut(&id) else { continue };
             let Some(k) = e.chunks.get_mut(&c) else { continue };
@@ -628,6 +656,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             UNMAPS_SAID[class].fetch_add(1, Ordering::Relaxed);
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
             GIVEN[class].fetch_add(e.chunk, Ordering::Relaxed);
+            unmapped.insert((id, c), now);
             if at.saturating_add(IDLE_US) > now {
                 GIVEN_TIGHT[class].fetch_add(e.chunk, Ordering::Relaxed);
             }
@@ -796,7 +825,7 @@ fn summary() {
     let get = |a: &[AtomicU64; CLASSES], c: Class| a[c as usize].load(Ordering::Relaxed);
     let class = |c: Class| {
         format!(
-            "mapped {} MB, used {} MB, given back {} MB ({} MB sooner under pressure)",
+            "mapped {} MB, used {} MB, tiles given back to the heaps {} MB ({} MB sooner under pressure)",
             mb(get(&HELD, c)),
             mb(get(&USED, c)),
             mb(get(&GIVEN, c)),
@@ -807,8 +836,10 @@ fn summary() {
     let [emptied, emptied_bytes] = crate::heaps::card_released();
     tracing::info!(
         "reserved buffers' memory: streamed geometry {} (chunks of {} KiB); ray tracing's structures {}; positions' \
-         pool {}; the card's heaps of placed buffers emptied and released since the start: {emptied} ({} MB); \
-         since the last line: {} chunks mapped, {} unmapped, {} mapping calls of {} ranges ({} neighbours merged)",
+         pool {}; (tiles given back free room in the heaps, not the card's memory: a heap of placed buffers goes \
+         back only once empty) the card's heaps of placed buffers emptied and released since the start: {emptied} \
+         ({} MB); since the last line: {} chunks mapped, {} unmapped, {} mapped again within a second of their \
+         unmapping, {} mapping calls of {} ranges ({} neighbours merged)",
         class(Class::Geometry),
         crate::pieces::chunk() >> 10,
         class(Class::Structures),
@@ -816,6 +847,7 @@ fn summary() {
         mb(emptied_bytes),
         MAPS_SAID.iter().map(swap).sum::<u64>(),
         UNMAPS_SAID.iter().map(swap).sum::<u64>(),
+        swap(&REMAPS_SOON),
         swap(&CALLS),
         swap(&RANGES),
         swap(&MERGED),
@@ -890,7 +922,7 @@ mod span_tests {
 
 #[cfg(test)]
 mod idle_tests {
-    use super::{IDLE_US, VecDeque, due, idle_tight_us_of, idle_us, merge};
+    use super::{IDLE_US, REMAP_SOON_US, VecDeque, due, idle_tight_us_of, idle_us, merge, remapped_soon};
     use std::collections::BTreeMap;
 
     const MS: u64 = 1000;
@@ -953,6 +985,14 @@ mod idle_tests {
         assert_eq!(due(&mut idle, 1_150 * MS, idle_us(true, tight), still(&chunks)), vec![(900 * MS, 3, 1)]);
         chunks.insert((3, 0), (1, None));
         assert!(due(&mut idle, 60_000 * MS, idle_us(true, tight), still(&chunks)).is_empty());
+    }
+
+    #[test]
+    fn a_chunk_mapped_again_within_a_second_of_its_unmapping_is_counted() {
+        assert!(!remapped_soon(None, 5 * REMAP_SOON_US));
+        assert!(remapped_soon(Some(1_000 * MS), 1_250 * MS), "back and forth under pressure");
+        assert!(remapped_soon(Some(1_000 * MS), 1_000 * MS + REMAP_SOON_US - 1));
+        assert!(!remapped_soon(Some(1_000 * MS), 1_000 * MS + REMAP_SOON_US));
     }
 
     #[test]
