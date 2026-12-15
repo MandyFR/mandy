@@ -70,16 +70,24 @@ fn layout(limit: usize) -> Option<Layout> {
 }
 
 #[cfg(windows)]
-pub(super) use host::{configure, patch};
+pub(super) use host::{configure, counts, patch};
 
 #[cfg(windows)]
 mod host {
     use super::super::insertq_thunk;
     use super::{SITE, SWITCH, layout};
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
     /// Whether sites are patched (read once, before the title runs).
     static ON: AtomicBool = AtomicBool::new(false);
+    /// Loops made calls, and left to emulation (diagnostics).
+    static PATCHED: AtomicU64 = AtomicU64::new(0);
+    static REFUSED: AtomicU64 = AtomicU64::new(0);
+
+    /// Loops made calls, and left to emulation.
+    pub(in super::super) fn counts() -> [u64; 2] {
+        [PATCHED.load(Relaxed), REFUSED.load(Relaxed)]
+    }
 
     /// Reads [`SWITCH`] once: on unless it says off.
     pub(in super::super) fn configure() {
@@ -102,7 +110,11 @@ mod host {
         unsafe { std::ptr::copy_nonoverlapping(at as *const u8, now.as_mut_ptr(), SITE.len()) };
         let slot = (now == SITE).then(|| layout(limit)).flatten();
         // SAFETY: forwarded from the caller.
-        unsafe { insertq_thunk::patch_site("clzero loop", at, SITE.len(), slot) };
+        match unsafe { insertq_thunk::patch_site("clzero loop", at, SITE.len(), slot) } {
+            Some(true) => PATCHED.fetch_add(1, Relaxed),
+            Some(false) => REFUSED.fetch_add(1, Relaxed),
+            None => 0,
+        };
     }
 }
 

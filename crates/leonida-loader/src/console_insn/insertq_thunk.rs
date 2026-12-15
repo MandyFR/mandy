@@ -179,7 +179,9 @@ fn span(at: u64, n: usize) -> Option<(u64, usize)> {
 }
 
 #[cfg(windows)]
-pub(super) use host::{configure, patch, patch_site, resumes, rewrite_site, room, tried};
+pub(super) use host::{
+    configure, counts, has_room_in, patch, patch_site, resumes, rewrite_site, room, tried, tried_in,
+};
 
 #[cfg(windows)]
 mod host {
@@ -294,6 +296,11 @@ mod host {
     /// The thunk page in use, and the bytes of it taken (only the thread
     /// holding `REPLACING` touches them).
     static POOL: Pool = Pool::new();
+    /// `TRIED` was found full (said once in the log).
+    static FULL: AtomicBool = AtomicBool::new(false);
+    /// `insertq` sites made calls, and left to emulation (diagnostics).
+    static PATCHED: AtomicU64 = AtomicU64::new(0);
+    static REFUSED: AtomicU64 = AtomicU64::new(0);
 
     /// Reads [`SWITCH`] once: on unless it says off.
     pub(in super::super) fn configure() {
@@ -301,15 +308,39 @@ mod host {
         ON.store(on, Relaxed);
     }
 
-    pub(super) fn tried_in(table: &[AtomicU64], at: u64) -> Option<bool> {
+    /// Whether the site at `at` of `table` was patched; None when it was
+    /// never tried. A table fills from its start and no slot is ever
+    /// emptied, so the search stops at the first free one.
+    pub(in super::super) fn tried_in(table: &[AtomicU64], at: u64) -> Option<bool> {
         if at == 0 {
             return None;
         }
         table
             .iter()
             .map(|s| s.load(Acquire))
-            .find(|&v| v != 0 && v >> 1 == at)
+            .take_while(|&v| v != 0)
+            .find(|&v| v >> 1 == at)
             .map(|v| v & 1 == 1)
+    }
+
+    /// Whether `table` has a free slot; the first time it has none, says
+    /// so once in the log (`full` remembers it): its new sites then stay
+    /// emulated.
+    pub(in super::super) fn has_room_in(
+        table: &[AtomicU64],
+        full: &AtomicBool,
+        what: &str,
+    ) -> bool {
+        if has_free_slot_in(table) {
+            return true;
+        }
+        if !full.swap(true, Relaxed) {
+            tracing::info!(
+                sites = table.len(),
+                "console instructions: the table of {what} sites is full; new ones stay emulated"
+            );
+        }
+        false
     }
 
     pub(super) fn has_free_slot_in(table: &[AtomicU64]) -> bool {
@@ -358,9 +389,15 @@ mod host {
         tried(at) == Some(true)
     }
 
-    /// Whether another site can be tried now.
+    /// Whether another `insertq` or zeroing loop site can be tried now.
     pub(in super::super) fn room() -> bool {
-        has_free_slot_in(&TRIED) && !super::super::REPLACING.load(Relaxed)
+        has_room_in(&TRIED, &FULL, "insertq and zeroing loop")
+            && !super::super::REPLACING.load(Relaxed)
+    }
+
+    /// `insertq` sites made calls, and left to emulation.
+    pub(in super::super) fn counts() -> [u64; 2] {
+        [PATCHED.load(Relaxed), REFUSED.load(Relaxed)]
     }
 
     /// Whether the site at `at` was patched; None when it was never tried.
@@ -370,57 +407,20 @@ mod host {
 
     /// Replaces the `n` bytes of `what` at `at` with a call to the thunk of
     /// `slot` (None: it has none, and is remembered as left to emulation).
-    /// Tried once per site.
+    /// Tried once per site: Some with whether it became a call, None when
+    /// it was not tried now (tried before, no slot left, another thread
+    /// replacing).
     ///
     /// # Safety
     /// `at` is the address of `n` bytes of code the processor ran or that
     /// were decoded after it, which no thread can stand inside of.
-    pub(in super::super) unsafe fn patch_site(what: &str, at: u64, n: usize, slot: Option<Layout>) {
-        if tried(at).is_some() || !has_free_slot_in(&TRIED) {
-            return;
-        }
-        if super::super::REPLACING.swap(true, Acquire) {
-            return;
-        }
-        if tried(at).is_none() && has_free_slot_in(&TRIED) {
-            let state = State {
-                pool: &POOL,
-                tried: &TRIED,
-            };
-            // SAFETY: forwarded from the caller; this thread holds `REPLACING`.
-            match unsafe { replace_with_slot(&state, at, n, slot.ok_or("it has no thunk")) } {
-                Ok(()) => tracing::debug!(
-                    at = format_args!("{at:#x}"),
-                    "console instruction: {what} calls a native thunk"
-                ),
-                Err(why) => {
-                    remember_in(&TRIED, at, false);
-                    tracing::debug!(
-                        at = format_args!("{at:#x}"),
-                        "console instruction: {what} left to emulation: {why}"
-                    );
-                }
-            }
-        }
-        super::super::REPLACING.store(false, Release);
-    }
-
-    /// Rewrites the instruction of bytes `old` at `at` as `new` (None: it has
-    /// no rewrite, and is remembered as left to emulation), in place, as
-    /// [`patch_site`] replaces one with a call. Tried once per site: Some
-    /// with whether the bytes changed, None when the site was not tried now
-    /// (tried before, no slot left, another thread replacing).
-    ///
-    /// # Safety
-    /// `at` is the address of the bytes `old`, an instruction the processor
-    /// ran, which no thread can stand inside of.
-    pub(in super::super) unsafe fn rewrite_site(
+    pub(in super::super) unsafe fn patch_site(
         what: &str,
         at: u64,
-        old: &[u8],
-        new: Option<&[u8]>,
+        n: usize,
+        slot: Option<Layout>,
     ) -> Option<bool> {
-        if tried(at).is_some() || !has_free_slot_in(&TRIED) {
+        if tried(at).is_some() || !has_room_in(&TRIED, &FULL, "insertq and zeroing loop") {
             return None;
         }
         if super::super::REPLACING.swap(true, Acquire) {
@@ -428,9 +428,63 @@ mod host {
         }
         let mut done = None;
         if tried(at).is_none() && has_free_slot_in(&TRIED) {
+            let state = State {
+                pool: &POOL,
+                tried: &TRIED,
+            };
+            // SAFETY: forwarded from the caller; this thread holds `REPLACING`.
+            match unsafe { replace_with_slot(&state, at, n, slot.ok_or("it has no thunk")) } {
+                Ok(()) => {
+                    tracing::debug!(
+                        at = format_args!("{at:#x}"),
+                        "console instruction: {what} calls a native thunk"
+                    );
+                    done = Some(true);
+                }
+                Err(why) => {
+                    remember_in(&TRIED, at, false);
+                    tracing::debug!(
+                        at = format_args!("{at:#x}"),
+                        "console instruction: {what} left to emulation: {why}"
+                    );
+                    done = Some(false);
+                }
+            }
+        }
+        super::super::REPLACING.store(false, Release);
+        done
+    }
+
+    /// Rewrites the instruction of bytes `old` at `at` as `new` (None: it has
+    /// no rewrite, and is remembered as left to emulation), in place, as
+    /// [`patch_site`] replaces one with a call; the site is remembered in
+    /// `table` (its own, not `TRIED`; `full` as [`has_room_in`] takes it).
+    /// Tried once per site: Some with whether the bytes changed, None when
+    /// the site was not tried now (tried before, no slot left, another
+    /// thread replacing).
+    ///
+    /// # Safety
+    /// `at` is the address of the bytes `old`, an instruction the processor
+    /// ran, which no thread can stand inside of.
+    pub(in super::super) unsafe fn rewrite_site(
+        what: &str,
+        table: &[AtomicU64],
+        full: &AtomicBool,
+        at: u64,
+        old: &[u8],
+        new: Option<&[u8]>,
+    ) -> Option<bool> {
+        if tried_in(table, at).is_some() || !has_room_in(table, full, what) {
+            return None;
+        }
+        if super::super::REPLACING.swap(true, Acquire) {
+            return None;
+        }
+        let mut done = None;
+        if tried_in(table, at).is_none() && has_free_slot_in(table) {
             let new = new.ok_or("an encoding not rewritten");
             // SAFETY: forwarded from the caller; this thread holds `REPLACING`.
-            match new.and_then(|new| unsafe { rewrite_in(&TRIED, at, old, new) }) {
+            match new.and_then(|new| unsafe { rewrite_in(table, at, old, new) }) {
                 Ok(()) => {
                     tracing::debug!(
                         at = format_args!("{at:#x}"),
@@ -439,7 +493,7 @@ mod host {
                     done = Some(true);
                 }
                 Err(why) => {
-                    remember_in(&TRIED, at, false);
+                    remember_in(table, at, false);
                     tracing::debug!(
                         at = format_args!("{at:#x}"),
                         "console instruction: {what} left to emulation: {why}"
@@ -508,7 +562,11 @@ mod host {
         }
         let n = next.wrapping_sub(at) as usize;
         // SAFETY: forwarded from the caller.
-        unsafe { patch_site("insertq", at, n, layout(dst, src, len, index)) };
+        match unsafe { patch_site("insertq", at, n, layout(dst, src, len, index)) } {
+            Some(true) => PATCHED.fetch_add(1, Relaxed),
+            Some(false) => REFUSED.fetch_add(1, Relaxed),
+            None => 0,
+        };
     }
 
     /// [`patch`]'s work against explicit pool/table state, `REPLACING` held.
@@ -1037,6 +1095,9 @@ mod tests {
                 super::super::emulate(&mut *(*info).ContextRecord)
             }
         }
+        let _serial = super::super::EMULATE_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let sse4a = std::arch::x86_64::__cpuid(0x8000_0001).ecx & 1 << 6 != 0;
         if sse4a {
             eprintln!("insertq cost: this host has SSE4a, nothing faults");

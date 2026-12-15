@@ -426,9 +426,9 @@ players who tested it and sent us their reports, and to the projects listed belo
   Its `11b82f72` (v1.4-rc.1, GPL-3.0-or-later, by aptenstudio) is the source of the title's `monitorx` and `mwaitx`
   rewritten in place where they first fault on a processor without them, `monitorx` as `nop dword [rax]` and
   `mwaitx` as `pause; nop` (`LEONIDA_MWAITX_PATCH`, on by default,
-  `crates/leonida-loader/src/console_insn/wait_patch.rs`). Written here: the rewrite done with the site table,
-  compare-exchange and resume of our `insertq` and zeroing loop patches, the address-size `monitorx`, the counts in
-  the log and the tests.
+  `crates/leonida-loader/src/console_insn/wait_patch.rs`). Written here: the rewrite done with the compare-exchange
+  and resume of our `insertq` and zeroing loop patches, in a site table of its own, the address-size forms, the
+  counts in the log and the tests.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a

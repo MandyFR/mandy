@@ -497,6 +497,18 @@ static LOGGED: AtomicU32 = AtomicU32::new(0);
 #[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
 
+/// Held by the tests that run [`emulate`] on this host: it shares its
+/// globals (the patch tables, `REPLACING`, the counts).
+#[cfg(test)]
+static EMULATE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Executions emulated of `insertq` and of `clzero` (alone or a loop)
+/// (diagnostics).
+#[cfg(windows)]
+static INSERTQ_EMULATED: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static ZERO_EMULATED: AtomicU64 = AtomicU64::new(0);
+
 /// Reads this module's switches; call once before running title code.
 #[cfg(windows)]
 pub(crate) fn configure() {
@@ -506,15 +518,23 @@ pub(crate) fn configure() {
 }
 
 /// The counts of [`emulate`]'s work, in the log at INFO: exceptions served,
-/// `monitorx` and `mwaitx` among them, their sites rewritten and left to
-/// emulation.
+/// `insertq`, `clzero`, `monitorx` and `mwaitx` among them, and their sites
+/// made native and left to emulation.
 #[cfg(windows)]
 pub(crate) fn report(when: &str) {
     let [monitorx, mwaitx, rewritten, refused] = wait_patch::counts();
+    let [insertq_patched, insertq_refused] = insertq_thunk::counts();
+    let [zero_patched, zero_refused] = zero_thunk::counts();
     tracing::info!(
         emulated = EMULATED.load(Relaxed),
+        insertq_emulated = INSERTQ_EMULATED.load(Relaxed),
+        clzero_emulated = ZERO_EMULATED.load(Relaxed),
         monitorx_emulated = monitorx,
         mwaitx_emulated = mwaitx,
+        insertq_sites_patched = insertq_patched,
+        insertq_sites_left_to_emulation = insertq_refused,
+        zero_loop_sites_patched = zero_patched,
+        zero_loop_sites_left_to_emulation = zero_refused,
         wait_sites_rewritten = rewritten,
         wait_sites_left_to_emulation = refused,
         memory_queries = QUERIES.load(Relaxed),
@@ -547,12 +567,13 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         decoded = classify(&bytes, rip);
     }
     let Some(op) = decoded.op else {
-        // What this thread faulted on became a call meanwhile: run it.
-        return if insertq_thunk::resumes(rip) { -1 } else { 0 };
+        // What this thread faulted on became a call or was rewritten
+        // meanwhile: run it.
+        return if resumes(rip) { -1 } else { 0 };
     };
-    // Its bytes are being replaced by a call, or were after they were read,
-    // which may have been read part old and part new: run what is there now.
-    if insertq_thunk::resumes(rip) {
+    // Its bytes are being replaced, or were after they were read, which may
+    // have been read part old and part new: run what is there now.
+    if resumes(rip) {
         return -1;
     }
     // SAFETY: forwarded from the caller.
@@ -566,11 +587,23 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             "console instruction: emulating {name}"
         );
     }
+    match op {
+        Op::Insertq { .. } => INSERTQ_EMULATED.fetch_add(1, Relaxed),
+        Op::Clzero { .. } | Op::ZeroLoop { .. } => ZERO_EMULATED.fetch_add(1, Relaxed),
+        _ => 0,
+    };
     let count = EMULATED.fetch_add(1, Relaxed) + 1;
     if count >= REPORT_FROM && count.is_power_of_two() {
         report("");
     }
     -1
+}
+
+/// Whether the instruction at `at` is a site patched meanwhile (a call or
+/// a rewrite), which a thread that faulted there runs by resuming.
+#[cfg(windows)]
+fn resumes(at: u64) -> bool {
+    insertq_thunk::resumes(at) || wait_patch::resumes(at)
 }
 
 /// Does `op`'s work on `ctx`, `next` the address after it. False when it
