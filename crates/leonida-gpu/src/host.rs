@@ -544,6 +544,60 @@ fn keep_copy(number: u64, (lease, list): Small) {
 /// queue goes behind them ([`Host::behind_copies`]).
 static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Submissions whose head sent copies to the copy queue
+/// (`LEONIDA_COPY_EARLY`, [`Host::copy_early`]), for the frame line.
+static COPY_EARLY_SENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The two sends of a submission's copies to the copy queue: at its head
+/// ([`Host::copy_early`]) and once its lists are prepared
+/// ([`Host::small_and_heap_send`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopySend {
+    Early,
+    Late,
+}
+
+/// What one send of [`CopySend`] takes from the queues of copies waiting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CopyTake {
+    /// The pieces' copies (`crate::pieces`).
+    pieces: bool,
+    /// The fed heap's (`crate::heapfeed`).
+    heap: bool,
+    /// Buffer objects' and taken buffers' bytes, readback objects' with
+    /// them (`crate::shadow::owned_sends`).
+    owned: bool,
+}
+
+/// What `send` takes, `early` telling whether `LEONIDA_COPY_EARLY` (with
+/// the copy batching) is on. The early send takes only copies whose bytes
+/// were written into upload memory when they were queued, before the
+/// submission began, and whose destinations no other class of the
+/// submission's copies writes: the pieces' buffers and the fed heap. The
+/// late send takes everything still waiting, so that a copy queued during
+/// the preparation goes behind those of the early send on the same queue,
+/// in the order queued.
+fn copy_take(send: CopySend, early: bool) -> CopyTake {
+    match send {
+        CopySend::Early => CopyTake { pieces: early, heap: early, owned: false },
+        CopySend::Late => CopyTake { pieces: true, heap: true, owned: true },
+    }
+}
+
+/// [`Host::behind_copies`]'s choice: the copy queue's fence value a host
+/// queue must be behind (`sent`, its latest signal, behind every copy sent
+/// so far), against the value it already waits for (`waited`) and the one
+/// the fence has reached (`completed`). `None`: nothing to put on the queue,
+/// it is behind them already; `Some(true)`: the copies are done, nothing to
+/// put on the queue but the value is the queue's from now; `Some(false)`: a
+/// wait for `sent` goes on the queue.
+fn copy_wait(sent: u64, waited: u64, completed: u64) -> Option<bool> {
+    if sent <= waited {
+        return None;
+    }
+    Some(completed >= sent)
+}
+
 /// Since the last frame line: host submissions whose queue was to go behind
 /// copies of the copy queue it was not behind yet ([`Host::behind_copies`]),
 /// and of them those for which the copy queue had not reached them (a wait
@@ -1208,6 +1262,7 @@ mod copy_runs_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let early = COPY_EARLY_SENDS.swap(0, Ordering::Relaxed);
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
     }
@@ -1224,7 +1279,8 @@ pub(crate) fn copy_line(frames: f64) {
     copy_say!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         signals ({:.1} at a submission's head, LEONIDA_COPY_EARLY); host submissions put behind it {:.1}, of \
+         them {:.1} it had not reached",
         h.0,
         h.1,
         o.0,
@@ -1235,6 +1291,7 @@ pub(crate) fn copy_line(frames: f64) {
         w.1,
         n(c[COPY_LIST_COUNT]),
         n(c[COPY_SIGNAL_COUNT]),
+        n(early),
         n(waits[0]),
         n(waits[1]),
     );
@@ -8477,8 +8534,9 @@ impl Host {
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
     fn small_and_heap_send(&self, number: u64) {
         let _zone = leonida_tracy::zone!("small_and_heap_send");
-        let pieces = crate::pieces::take();
-        let owned_all = if crate::shadow::owned_sends_waiting() {
+        let take = copy_take(CopySend::Late, false);
+        let pieces = if take.pieces { crate::pieces::take() } else { Vec::new() };
+        let owned_all = if take.owned && crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
         } else {
             Vec::new()
@@ -8486,11 +8544,72 @@ impl Host {
         let (owned, up): (Vec<_>, Vec<_>) = owned_all
             .into_iter()
             .partition(|send| send.copy.readback().is_some());
-        let heap = if crate::heapfeed::queued() {
+        let heap = if take.heap && crate::heapfeed::queued() {
             crate::heapfeed::take_for_send(number)
         } else {
             None
         };
+        self.copy_queue_batch(number, pieces, up, heap);
+        if owned.is_empty() {
+            return;
+        }
+        self.send_readback_owned(number, owned);
+    }
+
+    /// At the head of submission `number`, just after its uploads into
+    /// texture objects (`LEONIDA_COPY_EARLY`, [`copy_take`]): the pieces'
+    /// copies and the fed heap's queued before it began go to the copy
+    /// queue, and its fence is signalled behind them at once, so that the
+    /// copy queue moves their bytes while the CPU prepares the lists (the
+    /// write-watch asking, the deferred steps, the snapshots) instead of
+    /// after. What is queued during the preparation goes at
+    /// [`Host::small_and_heap_send`] as before, behind these on the same
+    /// queue. Buffer objects' and taken buffers' bytes
+    /// (`crate::shadow::owned_sends`) are not taken here: the submission's
+    /// own lock events queue them later. The order of the lists against the
+    /// copies is unchanged: every host submission still goes behind the
+    /// copy queue's latest signal ([`Host::behind_copies`]), which is behind
+    /// both sends. Adapted from a GPL-3.0 port (see docs/credits.md).
+    fn copy_early(&self, number: u64) {
+        let take = copy_take(
+            CopySend::Early,
+            crate::perf_flags::copy_early() && crate::perf_flags::opt_copy_batch(),
+        );
+        if !take.pieces && !take.heap {
+            return;
+        }
+        let _zone = leonida_tracy::zone!("copy_early");
+        let pieces = if take.pieces { crate::pieces::take() } else { Vec::new() };
+        let heap = if take.heap && crate::heapfeed::queued() {
+            crate::heapfeed::take_for_send(number)
+        } else {
+            None
+        };
+        if pieces.is_empty() && heap.is_none() {
+            return;
+        }
+        self.copy_queue_batch(number, pieces, Vec::new(), heap);
+        // The copy queue's fence behind them now, not at the end of the
+        // preparation: a host queue's wait for it ([`Host::behind_copies`])
+        // is then often found already met on the CPU.
+        self.signal_copies();
+        COPY_EARLY_SENDS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One send to the copy queue of the pieces' copies, taken buffers' and
+    /// buffer objects' bytes (`up`, no readback object's) and the fed heap's
+    /// copies, in that order ([`Host::copy_send_refs`]); then each upload
+    /// buffer of its own and each destination kept until submission
+    /// `number` has finished. The tile mappings of the pieces' buffers and
+    /// of the alias pool's reserved copies go to the graphics queue first,
+    /// and the copy queue behind them ([`Host::copies_behind_tiles`]).
+    fn copy_queue_batch(
+        &self,
+        number: u64,
+        pieces: Vec<CopyUp>,
+        up: Vec<crate::shadow::OwnedSend>,
+        heap: Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
+    ) {
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
             // The alias pool's reserved copies made since the head of this
@@ -8568,9 +8687,12 @@ impl Host {
                 retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
             }
         }
-        if owned.is_empty() {
-            return;
-        }
+    }
+
+    /// Readback objects' bytes up (`crate::copyback`), on the graphics
+    /// queue behind every compute flight that may still write them
+    /// ([`Host::small_and_heap_send`]).
+    fn send_readback_owned(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>) {
         self.graphics_send(crate::queues::SEND_READBACK, |t| {
             owned
                 .iter()
@@ -8910,10 +9032,11 @@ impl Host {
         if value <= waited[queue] {
             return;
         }
+        // SAFETY: a plain query.
+        let done = copy_wait(value, waited[queue], unsafe { self.copy_fence.GetCompletedValue() });
         waited[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-        // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+        if done != Some(false) {
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
@@ -11503,6 +11626,10 @@ impl Host {
         // and the queues").
         crate::poolheap::send(self);
         self.object_send(this_submission, &mut submitted);
+        // The copies queued before this submission began, to the copy queue
+        // now (`LEONIDA_COPY_EARLY`, off by default): its lists still go
+        // behind them where they are sent ([`Host::behind_copies`]).
+        self.copy_early(this_submission);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -20892,6 +21019,117 @@ fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource
     );
     if !unique.is_empty() {
         retire_release(bytes, unique);
+    }
+}
+
+#[cfg(test)]
+mod copy_early_tests {
+    use super::{CopySend, CopyTake, copy_take, copy_wait};
+
+    #[test]
+    fn the_early_send_takes_only_pieces_and_the_fed_heap_and_only_when_on() {
+        let none = CopyTake { pieces: false, heap: false, owned: false };
+        assert_eq!(copy_take(CopySend::Early, false), none, "off: the head of a submission sends nothing");
+        let early = copy_take(CopySend::Early, true);
+        assert!(early.pieces && early.heap);
+        assert!(!early.owned, "buffer objects' and readback objects' bytes wait for the late send");
+        for on in [false, true] {
+            assert_eq!(
+                copy_take(CopySend::Late, on),
+                CopyTake { pieces: true, heap: true, owned: true },
+                "the late send takes everything still waiting"
+            );
+        }
+    }
+
+    /// A model of one submission on the copy queue: what is sent there runs
+    /// in the order sent, a signal completes once everything before it has
+    /// run, and the host queue's lists go behind the latest signal
+    /// ([`copy_wait`] as `Host::behind_copies` uses it).
+    #[derive(Default)]
+    struct Model {
+        /// The copy queue's items: a copy (its name) or a signal (its value).
+        queue: Vec<Result<&'static str, u64>>,
+        sent: u64,
+        waited: u64,
+        unsignalled: bool,
+    }
+
+    impl Model {
+        fn copies(&mut self, names: &[&'static str]) {
+            if names.is_empty() {
+                return;
+            }
+            self.queue.extend(names.iter().map(|&n| Ok(n)));
+            self.unsignalled = true;
+        }
+        fn signal(&mut self) {
+            if std::mem::take(&mut self.unsignalled) {
+                self.sent += 1;
+                self.queue.push(Err(self.sent));
+            }
+        }
+        /// The copies that have run once the fence reached `value`.
+        fn done_at(&self, value: u64) -> Vec<&'static str> {
+            let end = self.queue.iter().position(|i| *i == Err(value)).unwrap_or(0);
+            self.queue[..end].iter().filter_map(|i| i.ok()).collect()
+        }
+        /// `Host::behind_copies`: the value the lists go behind, and whether
+        /// a wait went on the host queue for it.
+        fn lists_behind(&mut self, completed: u64) -> (u64, bool) {
+            self.signal();
+            let sent = self.sent;
+            let wait = copy_wait(sent, self.waited, completed);
+            self.waited = self.waited.max(sent);
+            (sent, wait == Some(false))
+        }
+    }
+
+    /// The submission as `Host::submit` makes it: the early send and its
+    /// signal at the head, the late send and its signal once the lists are
+    /// prepared, the lists behind the copy queue.
+    fn submission(early: bool, before: &[&'static str], during: &[&'static str], owned: &[&'static str]) -> Model {
+        let mut m = Model::default();
+        let mut waiting: Vec<&'static str> = before.to_vec();
+        if copy_take(CopySend::Early, early).pieces {
+            m.copies(&std::mem::take(&mut waiting));
+            m.signal();
+        }
+        waiting.extend_from_slice(during);
+        waiting.extend_from_slice(owned);
+        m.copies(&waiting);
+        m.signal();
+        m
+    }
+
+    #[test]
+    fn the_lists_go_behind_every_copy_of_both_sends_in_the_order_queued() {
+        let (before, during, owned) = (["piece a", "heap b"], ["heap c"], ["object d"]);
+        for early in [false, true] {
+            let mut m = submission(early, &before, &during, &owned);
+            let (value, waited) = m.lists_behind(0);
+            assert!(waited, "nothing has run: the host queue waits");
+            assert_eq!(m.done_at(value), ["piece a", "heap b", "heap c", "object d"], "early {early}");
+        }
+        // On: the early copies are behind a signal of their own, which the
+        // lists do not stop at.
+        let m = submission(true, &before, &during, &owned);
+        assert_eq!(m.sent, 2);
+        assert_eq!(m.done_at(1), ["piece a", "heap b"]);
+    }
+
+    #[test]
+    fn copies_done_during_the_preparation_spare_the_host_queue_its_wait() {
+        // Nothing queued during the preparation: the late send adds no
+        // signal, and the early one's may be reached when the lists go.
+        let mut m = submission(true, &["piece a"], &[], &[]);
+        assert_eq!(m.sent, 1);
+        assert_eq!(m.lists_behind(1), (1, false), "reached: no wait on the host queue");
+        // Copies queued during the preparation: the lists wait for them too.
+        let mut m = submission(true, &["piece a"], &["heap b"], &[]);
+        assert_eq!(m.lists_behind(1), (2, true));
+        // A value the queue already waits for puts nothing on it again.
+        assert_eq!(copy_wait(2, 2, 0), None);
     }
 }
 
