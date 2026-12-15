@@ -18,15 +18,29 @@ const EVERY_MS: u64 = 20_000;
 /// How long the same hold counts as use: a trigger held along a road does, a
 /// pad lying on its stick all night does not.
 const HELD_MS: u64 = 300_000;
+/// How far an axis moves to count: more than a held stick's noise.
+const MOVE: f32 = 0.15;
 
 /// What the pads did last.
 struct Use {
-    /// The pads' buttons, triggers and sticks in coarse steps, as last seen.
-    state: [Option<[i32; 7]>; PADS],
+    /// The pads as they were at the last change that counted.
+    state: [Option<PadState>; PADS],
     /// When that last changed, and when the timer may next be reset, in
     /// milliseconds since the start.
     changed: u64,
     next: u64,
+}
+
+/// Whether a pad changed for good: one came or went, a button, or a trigger or
+/// stick by more than its noise ([`MOVE`]).
+fn moved(now: &Option<PadState>, kept: &Option<PadState>) -> bool {
+    match (now, kept) {
+        (Some(a), Some(b)) => {
+            let axes = |p: &PadState| [p.left_trigger, p.right_trigger, p.left_x, p.left_y, p.right_x, p.right_y];
+            a.buttons != b.buttons || axes(a).iter().zip(axes(b)).any(|(x, y)| (x - y).abs() > MOVE)
+        }
+        (a, b) => a.is_some() != b.is_some(),
+    }
 }
 
 static USE: Mutex<Use> = Mutex::new(Use::new());
@@ -39,17 +53,8 @@ impl Use {
     /// Whether the timer is to be reset at `now`; then not again for
     /// [`EVERY_MS`].
     fn due(&mut self, pads: &[Option<PadState>; PADS], now: u64) -> bool {
-        // Quarters of an axis: a stick's noise at rest is no change.
-        let quarters = |v: f32| (v * 4.0) as i32;
-        let state = pads.map(|pad| {
-            pad.map(|p| {
-                let [lt, rt, lx, ly, rx, ry] =
-                    [p.left_trigger, p.right_trigger, p.left_x, p.left_y, p.right_x, p.right_y].map(quarters);
-                [p.buttons as i32, lt, rt, lx, ly, rx, ry]
-            })
-        });
-        if state != self.state {
-            (self.state, self.changed) = (state, now);
+        if pads.iter().zip(&self.state).any(|(now, kept)| moved(now, kept)) {
+            (self.state, self.changed) = (*pads, now);
         }
         let used = pads.iter().flatten().any(PadState::pressed) && now.saturating_sub(self.changed) < HELD_MS;
         if !used || now < self.next {
@@ -100,7 +105,8 @@ mod tests {
         let mut u = Use::new();
         assert!(u.due(&pad(1.0, 0.0), 1_000));
         assert!(u.due(&pad(1.0, 0.05), 1_000 + HELD_MS - 1));
-        assert!(!u.due(&pad(1.0, 0.0), 1_000 + HELD_MS + EVERY_MS));
+        // Noise about the hold is no change, wherever on the axis it is.
+        assert!(!u.due(&pad(0.9, 0.1), 1_000 + HELD_MS + EVERY_MS));
         assert!(u.due(&pad(1.0, 0.8), 1_000 + HELD_MS + EVERY_MS + 8));
     }
 }

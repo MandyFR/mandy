@@ -1619,10 +1619,11 @@ impl Runner {
                     fault.push(line.text.trim().trim_start_matches("leonida: ").to_owned());
                 }
                 if let Some(name) = loaded_mod(&line.text)
-                    && mods.len() < 5
+                    && mods.len() < 6
                     && !mods.iter().any(|m| m == name)
                 {
-                    mods.push(name.chars().take(40).collect());
+                    // Five names, then that there are more.
+                    mods.push(if mods.len() < 5 { name.chars().take(40).collect() } else { "…".to_owned() });
                 }
                 unknown_prepare |= unknown_prepare_line(&lower);
             }
