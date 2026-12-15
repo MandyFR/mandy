@@ -53,6 +53,7 @@ const FACTORY: Guid = Guid::new(
 );
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
@@ -834,6 +835,56 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// [`execute`], with a panic in decoding (inflate, BCPack, a copy) turned into
+/// a failed request: the worker goes on to [`Lanes::finish`], which reports
+/// the failure in the status entry, returns the staging and wakes the
+/// waiters, and then serves the next request. Without it the thread dies
+/// with the request still running: its status is never written and its
+/// staging never returned, and the title waits for it forever.
+fn serve(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+    // `AssertUnwindSafe`: `execute` takes the request and destination by
+    // shared reference and owns its buffers, which unwind with it; what it
+    // shares (the file's handle list, stats cells, the destination guard) is
+    // behind a lock or atomics, and a poisoned lock is read through
+    // (`unwrap_or_else(into_inner)`). The scheduler's lock is not held here.
+    let run = std::panic::AssertUnwindSafe(|| {
+        #[cfg(test)]
+        if request.tag == tests_support::PANIC_TAG {
+            panic!("injected decode panic");
+        }
+        execute(request, into)
+    });
+    match std::panic::catch_unwind(run) {
+        Ok(result) => result,
+        Err(payload) => {
+            // Once per site: a bad stream can repeat for every request.
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                let panic = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("non-text payload");
+                tracing::error!(
+                    options = format_args!("{:#x}", request.options),
+                    destination_size = request.destination_size,
+                    source_size = request.source_size,
+                    panic,
+                    "dstorage: decoding a request panicked: it fails with E_FAIL and the worker goes on (further \
+                     panics are not logged)"
+                );
+            });
+            Err(E_FAIL)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_support {
+    /// A request tag for which [`super::serve`] panics before decoding.
+    pub(super) const PANIC_TAG: u64 = 0x5041_4E49_4300_0001;
+}
+
 /// A worker: runs the next read of the most deserving queue. An overflow
 /// worker (`burst`) runs one only when [`Lanes::burst_needed`].
 fn work(scheduler: &'static Scheduler, burst: bool) {
@@ -859,7 +910,7 @@ fn work(scheduler: &'static Scheduler, burst: bool) {
             }
         }
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
+        let result = serve(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -1785,13 +1836,27 @@ fn into_destination(
     // SAFETY: the title's destination holds `destination_size` bytes, at
     // least `len`, and nothing else writes it until completion.
     let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-    let done = fill(out);
     // The GPU side is told the bytes changed once they are in: `fill` reads
     // the file and decodes, and told before it a submission or a texture
     // drain that began meanwhile took the destination half written, with
     // nothing to tell it again. (After a failure too: part may be written.)
-    leonida_gpu::kernel_wrote(request.destination as usize, len);
-    done.map(drop)
+    // The guard tells it on every way out, a panic in `fill` included.
+    let _wrote = WroteOnDrop { at: request.destination as usize, len, notify: leonida_gpu::kernel_wrote };
+    fill(out).map(drop)
+}
+
+/// Calls `notify(at, len)` when dropped: [`leonida_gpu::kernel_wrote`] after
+/// `fill`, on a normal return, an error or an unwind alike.
+struct WroteOnDrop<F: Fn(usize, usize)> {
+    at: usize,
+    len: usize,
+    notify: F,
+}
+
+impl<F: Fn(usize, usize)> Drop for WroteOnDrop<F> {
+    fn drop(&mut self) {
+        (self.notify)(self.at, self.len);
+    }
 }
 
 /// Slots by the 2020 order, which the argument shapes at
@@ -2307,6 +2372,72 @@ mod queue_tests {
     }
 
     include!("dstorage/submit_bench.rs");
+
+    /// A panic while decoding fails that request alone: it is reported as an
+    /// error, its staging and running slot come back, and the next request
+    /// is served as before.
+    #[test]
+    fn a_panic_while_decoding_fails_the_request_and_frees_its_staging() {
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 8));
+        let panicking = Request { tag: tests_support::PANIC_TAG, ..test_req(4096, 0) };
+        let lane = lanes.lanes.get_mut(&1).unwrap();
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(panicking), None));
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(4096, 0)), None));
+        lanes.submit(1);
+
+        let first = lanes.start().expect("first request starts");
+        assert!(lanes.staged > 0 && first.staging > 0);
+        let result = serve(&first.request, first.into.as_ref());
+        assert_eq!(result.err(), Some(E_FAIL));
+        lanes.finish(&first, result.map(drop));
+        assert_eq!(lanes.staged, 0);
+        let lane = &lanes.lanes[&1];
+        assert!(lane.running.is_empty());
+        assert_eq!(lane.failures.get(&first.seq), Some(&E_FAIL));
+
+        // The next one is still queued and starts and finishes normally
+        // (no source or destination: the plain error of `execute`).
+        let second = lanes.start().expect("the next request starts");
+        assert_eq!(second.seq, first.seq + 1);
+        let result = serve(&second.request, second.into.as_ref());
+        assert_eq!(result.err(), Some(E_INVALIDARG));
+        lanes.finish(&second, result.map(drop));
+        assert_eq!(lanes.staged, 0);
+        assert!(lanes.lanes[&1].running.is_empty());
+    }
+
+    /// Without a panic `serve` is `execute`: same result, no rewriting.
+    #[test]
+    fn serve_without_a_panic_returns_what_execute_returns() {
+        for options in [0, ZLIB, PAGE_DESTINATION, 1 << 40] {
+            let request = test_req(64, options);
+            assert_eq!(
+                serve(&request, None).err(),
+                execute(&request, None).err(),
+                "options {options:#x}"
+            );
+        }
+    }
+
+    /// The write notice goes out on a normal return, an error and a panic.
+    #[test]
+    fn the_write_notice_is_sent_even_when_the_fill_panics() {
+        let calls = std::cell::Cell::new(0);
+        let seen = std::cell::Cell::new((0, 0));
+        let notify = |at, len| {
+            calls.set(calls.get() + 1);
+            seen.set((at, len));
+        };
+        drop(WroteOnDrop { at: 0x1000, len: 64, notify });
+        assert_eq!((calls.get(), seen.get()), (1, (0x1000, 64)));
+        let run = std::panic::AssertUnwindSafe(|| {
+            let _guard = WroteOnDrop { at: 0x2000, len: 8, notify };
+            panic!("injected fill panic");
+        });
+        assert!(std::panic::catch_unwind(run).is_err());
+        assert_eq!((calls.get(), seen.get()), (2, (0x2000, 8)));
+    }
 
     fn push_read(lanes: &mut Lanes, id: u64, source_size: u32) {
         lanes
