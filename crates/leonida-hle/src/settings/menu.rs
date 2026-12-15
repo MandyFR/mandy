@@ -284,14 +284,30 @@ fn xefg_named(s: &State) -> bool {
 
 /// Whether option `o` offers `pick` in the menu: with XeSS frame generation
 /// on a card that is not Intel's, frame generation offers off and 2x only
-/// (Intel's SDK makes one frame between two there).
+/// (Intel's SDK makes one frame between two there); while Streamline generates,
+/// no more than it takes on this card.
 pub(super) fn offered(s: &State, o: usize, pick: Pick) -> bool {
     let def = s.opts[o].def;
     let Some(i) = pick else { return true };
-    if def.target != Target::FrameGeneration || !xefg_named(s) {
+    if def.target != Target::FrameGeneration {
+        return true;
+    }
+    // (Shown as what runs, and offered, where the next start has it.)
+    if !within_most(def.choices[i].value, leonida_gpu::slfg::most_times())
+        && !leonida_gpu::slfg::past_2x_next_start()
+    {
+        return false;
+    }
+    if !xefg_named(s) {
         return true;
     }
     offered_with_xefg(def.choices[i].value, leonida_gpu::xefg::two_times_only(leonida_gpu::xefg::host_vendor()))
+}
+
+/// Whether a frame generation choice of `value` (generated frames to each: 0
+/// off, 1 for 2x, ...) is within the multiplier `most` (3: 3x; none: not known).
+pub(super) fn within_most(value: f64, most: Option<u32>) -> bool {
+    most.is_none_or(|most| value + 1.0 <= f64::from(most) + 1e-4)
 }
 
 /// [`offered`]'s rule for a frame generation choice of `value` (generated
@@ -728,7 +744,17 @@ fn show(s: &State) {
 
 #[cfg(test)]
 mod xefg_tests {
-    use super::offered_with_xefg;
+    use super::{offered_with_xefg, within_most};
+
+    /// Streamline on an RTX 40 without the unlocker takes 2x: no 3x is offered
+    /// or shown as running.
+    #[test]
+    fn no_more_is_offered_than_streamline_takes() {
+        let within = |most| [0.0, 1.0, 2.0, 3.0, 5.0].map(|v| within_most(v, most));
+        assert_eq!(within(Some(2)), [true, true, false, false, false]);
+        assert_eq!(within(Some(4)), [true, true, true, true, false]);
+        assert_eq!(within(None), [true; 5]);
+    }
 
     /// XeSS frame generation off Intel cards: off and 2x offered, 3x and up
     /// not; on Intel cards, all of them.

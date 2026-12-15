@@ -189,6 +189,29 @@ export function dlssNrWithFrameGeneration(values: Values): boolean {
   return neuralRenderingOn(values) && !['default', 'off'].includes(settingValue(values, 'frame_generation'))
 }
 
+/** A GeForce RTX 40 or 50 card by its name: DLSS frame generation goes through NVIDIA Streamline there by itself. */
+export function isRtx40or50(hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
+  return !!hardware?.gpu && /\brtx\s*[45]0[5-9]0\b/i.test(hardware.gpu)
+}
+
+/**
+ * DLSS frame generation is on, on a card where the game would take NVIDIA Streamline for it, and Streamline is not
+ * installed (`packages` read and the package Missing): the game then shows the frames itself, less evenly. The
+ * generator left at its default is DLSS on these cards.
+ */
+export function streamlineWanting(
+  values: Values,
+  hardware: Pick<Hardware, 'gpu'> | null | undefined,
+  packages: readonly Package[],
+): boolean {
+  return (
+    isRtx40or50(hardware) &&
+    !['default', 'off'].includes(settingValue(values, 'frame_generation')) &&
+    ['default', 'dlss'].includes(settingValue(values, 'frame_generator')) &&
+    packages.some((p) => p.id === 'streamline' && p.status === 'Missing')
+  )
+}
+
 /** What turning the MFG Unlocker on or off writes: the option itself and the game settings that go with it. */
 export interface MfgUnlockerWrites {
   useMfgUnlocker: boolean

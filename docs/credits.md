@@ -12,7 +12,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
 - **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), by skuza: the desktop launcher in
   `launcher/` comes from its `v0.4.13` launcher, renamed and put in Mandy's look. Its Streamline path at `926b76c`
   is the model of leonida's Streamline backend (`crates/leonida-gpu/src/slfg.rs`, `LEONIDA_FG_BACKEND=streamline`):
-  the factory alone upgraded, two back buffers, the DLSS-G options, Reflex markers used to optimise, the tags valid
+  Streamline loaded at every start on a card that has it, the factory alone upgraded, two back buffers, the DLSS-G options, Reflex markers used to optimise, the tags valid
   only now with the HUD-less picture, the camera history on a reset, the off-and-on recovery and `LEONIDA_VSYNC`. Its fonts (Archivo) are under
   the SIL Open Font License, kept beside them (`launcher/src/assets/fonts/OFL.txt`). The launcher's monospace font,
   JetBrains Mono, is under the same license (`launcher/src/assets/fonts/OFL-JetBrainsMono.txt`). Its `v0.6.1`

@@ -131,7 +131,11 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "fg_backend",
         store: Store::Menu,
-        values: &[("ngx", "look.fg_backend.leonida"), ("streamline", "Streamline")],
+        // "auto" (kept nowhere, as every default) names no backend:
+        // `leonida_gpu::slfg::pick` chooses. leonida's own path chosen here is
+        // kept as "own": the "ngx" of a settings file shared by an older
+        // version was its default, never touched (`share::plan`).
+        values: &[("auto", "menu.choice.auto"), ("own", "look.fg_backend.leonida"), ("streamline", "Streamline")],
         first: Some("LEONIDA_FG_BACKEND"),
     },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LEONIDA_NO_ADVISOR") },
@@ -242,7 +246,13 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => return controls_value(o.key).map_or(0, |k| index_of(o.values, &k)),
     };
-    kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or(0)
+    kept.and_then(|k| o.values.iter().position(|(v, _)| *v == written_as(o.key, &k))).unwrap_or(0)
+}
+
+/// The value `kept` of the menu's file stands for: one written there by hand
+/// as `LEONIDA_FG_BACKEND` takes it, as the menu keeps it.
+fn written_as<'a>(key: &str, kept: &'a str) -> &'a str {
+    if key == "fg_backend" && kept == "ngx" { "own" } else { kept }
 }
 
 /// Whether what goes first (the environment, the command line) fixes the option.

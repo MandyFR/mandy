@@ -1170,6 +1170,7 @@
   "settings.upscaling.section.frame_generation": "Génération d’images",
   "settings.upscaling.section.frame_warp": "Frame Warp (Reflex 2)",
   "settings.upscaling.section.upscaling": "Upscaling",
+  "settings.upscaling.streamline.missing": "Sur cette carte, la génération d’images DLSS est plus fluide avec NVIDIA Streamline, qui n’est pas installé : ajoutez-le depuis la configuration PC.",
   "settings.upscaling.useMfgUnlocker.hint": "Génération d’images DLSS sur RTX 20 et 30",
   "settings.upscaling.useMfgUnlocker.label": "MFG Unlocker",
   "settings.upscaling.xefg.two_times": "La génération d’images Intel XeSS tourne en 2× sur les cartes NVIDIA et AMD (le 3× et le 4× demandent une Intel Arc).",

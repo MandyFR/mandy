@@ -185,7 +185,7 @@ impl Generating {
     pub(super) fn now() -> Generating {
         Generating {
             per: super::perf::generation(),
-            streamline: crate::slfg::live(),
+            streamline: crate::dlssfg::left_to_streamline(),
             xefg: crate::xefg::presents(),
             generator: crate::dlssfg::running(),
             asked: crate::dlssfg::asked_count(),

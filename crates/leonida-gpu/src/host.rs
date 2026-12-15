@@ -3367,8 +3367,8 @@ fn create() -> windows::core::Result<Host> {
         // generator at a time: with it, Streamline is not loaded.
         crate::xefg::latch();
         let xefg = crate::xefg::ready();
-        // Streamline, only on explicit opt-in (`LEONIDA_FG_BACKEND=streamline`):
-        // loaded before the device. Unset, nothing of it is loaded or run.
+        // Streamline, where `leonida run` picked it or `LEONIDA_FG_BACKEND` names
+        // it: loaded before the device. Else nothing of it is loaded or run.
         if crate::slfg::backend_streamline() {
             if xefg {
                 tracing::info!("frame generation: Streamline backend not loaded, XeSS frame generation was chosen (one generator at a time)");
@@ -18441,16 +18441,21 @@ impl Host {
         // present; leonida's own stays out.
         let streamline = crate::slfg::live();
         let xefg = crate::xefg::presents();
+        // On Streamline's swap chain too where the generator is one of ours
+        // (chosen in the menu, or once Streamline gave up), DLSS-G off first.
+        let by_ours = !xefg && (!streamline || crate::dlssfg::takes_presents());
+        if by_ours && streamline {
+            crate::slfg::stand_aside();
+        }
         // The frame's colour without the interface, for Intel's swap chain
         // (`crate::hudless`; `dlssfg::present` takes it on its own path).
         // (Under Streamline it also says whether Frame Warp finds the interface in the picture.)
-        let hudless_copy = if xefg || (streamline && crate::framewarp::runs()) {
+        let hudless_copy = if xefg || (streamline && !by_ours && crate::framewarp::runs()) {
             crate::hudless::presented(&shown.texture).filter(|_| xefg)
         } else {
             None
         };
-        if !streamline
-            && !xefg
+        if by_ours
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
             // Not warped on this path: counted for the log.
@@ -18500,7 +18505,7 @@ impl Host {
                 [own.0, own.1],
                 format,
                 streamline,
-                streamline && crate::dlssfg::asked_count() != 0,
+                crate::dlssfg::streamline_count() != 0,
                 whole,
                 xefg,
                 read_now,
@@ -18724,7 +18729,10 @@ impl Host {
                     // wait for its work inside this Present. With
                     // `LEONIDA_VSYNC=1` a Present that waits for a free buffer
                     // holds the lock, and the title's submissions, as long.
-                    let (interval, flags) = crate::slfg::present_params(vsync_requested(), present_flags());
+                    let (interval, flags) = crate::slfg::present_params(
+                        vsync_requested() && crate::dlssfg::streamline_count() != 0,
+                        present_flags(),
+                    );
                     let began = std::time::Instant::now();
                     let result = self.present_swap_chain_with(&p.swap_chain, interval, flags);
                     crate::slfg::present_took(began.elapsed());
@@ -18742,6 +18750,9 @@ impl Host {
                 crate::overlay::acknowledge(result, overlay_ack);
                 if streamline {
                     crate::slfg::after_present(p.hwnd);
+                    if crate::dlssfg::streamline_count() != 0 {
+                        crate::dlssfg::sample_displayed(&p.swap_chain);
+                    }
                 }
                 if xefg {
                     crate::xefg::after_present();

@@ -7,12 +7,14 @@ import {
   autoInstallIds,
   dlssFgStackState,
   runtimeNeeded,
+  streamlineWanting,
   getFieldDimState,
   isFieldModified,
   isIntelGpu,
   isLaunchModified,
   isNvidiaOrUnknown,
   isRtx20or30,
+  isRtx40or50,
   isTitleModified,
   f1Choice,
   mfgUnlockerMenuWrite,
@@ -141,6 +143,43 @@ describe('dlssFgStackState', () => {
     expect(result.streamlineReady).toBe(false)
     expect(result.mfgReady).toBe(true)
     expect(result.missingIds).toEqual(['dlss', 'streamline'])
+  })
+})
+
+describe('streamlineWanting', () => {
+  const gpu = (name: string) => ({ gpu: name })
+  const packages = (status: Package['status']): Package[] => [
+    { id: 'streamline', title: '', detail: '', folder: '', status, missing: [], mismatched: [] },
+  ]
+  const rtx40 = gpu('NVIDIA GeForce RTX 4070 Laptop GPU')
+
+  test('an RTX 40 or 50 with DLSS frame generation on and no Streamline', () => {
+    for (const card of [rtx40, gpu('NVIDIA GeForce RTX 5090'), gpu('NVIDIA GeForce RTX 4080 SUPER')]) {
+      expect(isRtx40or50(card)).toBe(true)
+      expect(streamlineWanting({ frame_generation: '2x' }, card, packages('Missing'))).toBe(true)
+    }
+    expect(streamlineWanting({ frame_generation: '3x', frame_generator: 'dlss' }, rtx40, packages('Missing'))).toBe(
+      true,
+    )
+  })
+
+  test('not once it is there, off, with another generator, or on another card', () => {
+    expect(streamlineWanting({ frame_generation: '2x' }, rtx40, packages('Verified'))).toBe(false)
+    expect(streamlineWanting({ frame_generation: '2x' }, rtx40, packages('Installed'))).toBe(false)
+    expect(streamlineWanting({ frame_generation: '2x' }, rtx40, [])).toBe(false)
+    expect(streamlineWanting({}, rtx40, packages('Missing'))).toBe(false)
+    expect(streamlineWanting({ frame_generation: 'off' }, rtx40, packages('Missing'))).toBe(false)
+    for (const frame_generator of ['fsr', 'xefg', 'mvfg', 'ditto']) {
+      expect(streamlineWanting({ frame_generation: '2x', frame_generator }, rtx40, packages('Missing'))).toBe(false)
+    }
+    for (const card of [
+      gpu('NVIDIA GeForce RTX 3080'),
+      gpu('AMD Radeon RX 7900 XTX'),
+      gpu('NVIDIA GeForce GTX 1650'),
+      null,
+    ]) {
+      expect(streamlineWanting({ frame_generation: '2x' }, card, packages('Missing'))).toBe(false)
+    }
   })
 })
 

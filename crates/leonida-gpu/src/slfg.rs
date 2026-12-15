@@ -5,7 +5,8 @@
 //!
 //! `LEONIDA_FG_BACKEND` picks the backend of DLSS frame generation:
 //!
-//! - `streamline` (opt-in, never the default): Streamline's `sl.interposer.dll`
+//! - `streamline` (picked by itself on an RTX 40 or 50 that has the files,
+//!   [`pick`]): Streamline's `sl.interposer.dll`
 //!   and its plugins (`sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`,
 //!   `sl.common.dll`, `nvngx_dlssg.dll`) are loaded from a folder
 //!   ([`dir`]) when the host device is made; the device and its queues stay
@@ -22,7 +23,7 @@
 //!   sleep and PCL markers ([`crate::reflex`]) go through Streamline (DLSS-G
 //!   needs them). This follows skuza-oss/vodka's Streamline path
 //!   (`streamline.rs`, `dlssfg::streamline_frame`), GPL-3.0-or-later.
-//! - `ngx` (the default, on Windows and under Wine alike): leonida's own path, NGX's frame generation
+//! - `ngx` (elsewhere, and wherever Streamline gives way): leonida's own path, NGX's frame generation
 //!   evaluated by the layer and paced by its own thread ([`crate::dlssfg`]).
 //!
 //! `LEONIDA_STREAMLINE_DIR` names the folder; without it the first of
@@ -35,7 +36,17 @@
 //!
 //! How many frames are generated follows the layer's frame generation
 //! setting (its menu: 2x to 6x), within what DLSS-G says this card gives.
-//! Anything missing leaves our plain present as it was, with a warning.
+//! Where Streamline does not start, or its swap chain is not ours, DLSS frame
+//! generation goes through leonida's own path in the same run; where it starts
+//! and shows no generated frame, with `LEONIDA_SL_GIVE_UP=1` ([`gives_up`]),
+//! from then on, on the same device and swap chain, and from the next start
+//! ([`choice`]).
+//!
+//! Picked by itself, it is loaded at the start even with frame generation off
+//! (`LEONIDA_SL_PRELOAD=0`: only where it is asked for then), since the swap
+//! chain has to be Streamline's before the menu turns it on. Another generator
+//! chosen in the menu presents through that swap chain with DLSS-G off
+//! ([`stand_aside`]).
 //!
 //! With MFG Unlocker asked for (`LEONIDA_MFG_UNLOCKER`), `LEONIDA_FG_BACKEND` not
 //! set and Streamline's files found ([`find_runtime`]), `leonida run` picks
@@ -43,13 +54,17 @@
 //! through only once Streamline has started (`slInit`, `slSetD3DDevice`),
 //! and refuses every creation on the `ngx` path (`0xBAD00001`).
 //!
-//! Without `LEONIDA_FG_BACKEND=streamline` (or that pick) nothing of this module runs:
+//! Without `LEONIDA_FG_BACKEND=streamline` (or one of those picks) nothing of this module runs:
 //! [`init`] is not called, nothing is loaded, and every hook in
 //! `crate::host`, `crate::dlssfg` and `crate::reflex` sees it as off.
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 pub(crate) mod abi;
+mod choice;
+
+pub use choice::{Choice, choose, facts, line, pick};
+pub(crate) use choice::{Fallback, Load, fell_back, loads, note, past_2x_is_own};
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
@@ -78,10 +93,10 @@ macro_rules! once {
     }};
 }
 
-/// Whether DLSS frame generation goes through Streamline: only with
-/// `LEONIDA_FG_BACKEND=streamline` (or `sl`), or when `leonida run` picked it for
-/// MFG Unlocker ([`prefer`]). Else leonida's own NGX path, on Windows and
-/// under Wine alike.
+/// Whether DLSS frame generation is meant to go through Streamline: with
+/// `LEONIDA_FG_BACKEND=streamline` (or `sl`), or when `leonida run` picked it
+/// ([`pick`], and [`prefer`] for MFG Unlocker and OptiScaler). Else leonida's
+/// own NGX path.
 pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -113,6 +128,10 @@ pub fn prefer() {
     PREFERRED.store(true, Release);
 }
 
+fn preferred() -> bool {
+    PREFERRED.load(Acquire)
+}
+
 struct Library(windows_sys::Win32::Foundation::HMODULE);
 
 impl Drop for Library {
@@ -130,6 +149,7 @@ unsafe impl Sync for Library {}
 struct Sl {
     _library: Library,
     init: abi::SlInit,
+    shutdown: abi::SlShutdown,
     is_feature_supported: abi::SlIsFeatureSupported,
     set_tag_for_frame: abi::SlSetTagForFrame,
     get_feature_requirements: abi::SlGetFeatureRequirements,
@@ -160,8 +180,12 @@ static FG_READY: AtomicBool = AtomicBool::new(false);
 static REFLEX_READY: AtomicBool = AtomicBool::new(false);
 /// Our swap chain is Streamline's proxy.
 static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
-/// Why Streamline is not in, for the menu's status.
-static WHY_NOT: OnceLock<String> = OnceLock::new();
+/// Streamline ran and showed no generated frame: leonida's own path has
+/// frame generation for the rest of the run ([`gives_up`]).
+static GAVE_UP: AtomicBool = AtomicBool::new(false);
+/// The most frames Streamline generates to each of the title's on this card,
+/// as it takes them (0: not known yet).
+static MOST: AtomicU32 = AtomicU32::new(0);
 /// The card Streamline's support was checked on ([`default_adapter`]).
 static CHECKED_ON: OnceLock<windows::Win32::Foundation::LUID> = OnceLock::new();
 
@@ -175,6 +199,24 @@ pub(crate) fn live() -> bool {
 /// is made through it when the presenter is made).
 pub(crate) fn ready() -> bool {
     FG_READY.load(Acquire)
+}
+
+/// [`GAVE_UP`].
+pub(crate) fn gave_up() -> bool {
+    GAVE_UP.load(Acquire)
+}
+
+/// The highest multiplier Streamline takes on this card (2: 2x), while it is
+/// what generates DLSS's frames; none where it is not or has not said.
+pub fn most_times() -> Option<u32> {
+    let most = MOST.load(Relaxed);
+    (most != 0 && crate::dlssfg::left_to_streamline()).then_some(most + 1)
+}
+
+/// 3x and up can be asked for though Streamline takes less in this run: from
+/// the next start leonida's own path has them ([`past_2x_is_own`]).
+pub fn past_2x_next_start() -> bool {
+    past_2x_is_own(2)
 }
 
 /// Reflex goes through Streamline ([`crate::reflex`]).
@@ -245,20 +287,42 @@ pub fn find_runtime() -> Result<PathBuf, MissingFile> {
 
 /// Loads Streamline and asks for DLSS-G, Reflex and PCL; call once, before
 /// the host device is made, and only with [`backend_streamline`] (the
-/// caller checks; this checks again). Fails soft: logged, and the plain
-/// present stays.
+/// caller checks; this checks again). Fails soft: logged, and leonida's own
+/// path has DLSS frame generation. Nothing in a process that does not run the
+/// title (as skuza-oss/vodka's `HostUse`, GPL-3.0-or-later): the ones that
+/// make pipelines would only lose the seconds it takes.
 pub(crate) fn init() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        if !backend_streamline() {
+        if !backend_streamline() || !choice::runs_the_title() {
             return;
         }
-        match load_and_init() {
-            Ok(()) => {}
-            Err(why) => {
-                tracing::warn!("Streamline frame generation (LEONIDA_FG_BACKEND=streamline): {why}; leonida's own present stays");
-                let _ = WHY_NOT.set(why);
+        match loads() {
+            Load::Now => {}
+            Load::OtherGenerator => {
+                tracing::info!("frame generation: Streamline not loaded, another generator than DLSS is chosen");
+                fell_back(Fallback::NextStart);
+                return;
             }
+            Load::Past2x => {
+                tracing::info!(
+                    "frame generation: Streamline not loaded, 3x or more is asked for on an RTX 40: leonida's own path has it"
+                );
+                fell_back(Fallback::NextStart);
+                return;
+            }
+            Load::NotAsked => {
+                tracing::info!(
+                    "frame generation: Streamline not loaded, none is asked for at the start (LEONIDA_SL_PRELOAD=0); turned on in the menu, DLSS goes through leonida's own path"
+                );
+                fell_back(Fallback::NextStart);
+                return;
+            }
+        }
+        let began = std::time::Instant::now();
+        match load_and_init() {
+            Ok(()) => tracing::info!(ms = began.elapsed().as_millis() as u64, "Streamline: started"),
+            Err(why) => fell_back(Fallback::Failed(why)),
         }
     });
 }
@@ -351,10 +415,20 @@ fn load_and_init() -> Result<(), String> {
         "Streamline loaded (manual hooking, no downloads)"
     );
     if !(framegen && reflex) {
+        shut_down(sl);
         return Err("DLSS Frame Generation or Reflex is not supported on this adapter (see above)".into());
     }
     SUPPORTED.store(true, Release);
     Ok(())
+}
+
+/// Streamline started and cannot be used: shut down again, so that nothing of
+/// it is left beside leonida's own path. As skuza-oss/vodka
+/// (`streamline::load`), GPL-3.0-or-later.
+fn shut_down(sl: &Sl) {
+    // SAFETY: Streamline's own shutdown after its init; no swap chain of its is made.
+    let code = unsafe { (sl.shutdown)() };
+    tracing::info!(result = abi::result_name(code), "Streamline: shut down");
 }
 
 fn requirements(sl: &Sl, feature: u32) -> String {
@@ -406,6 +480,18 @@ fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
         };
         let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
+    }
+}
+
+/// The version of that card's driver, as Windows counts it.
+fn driver() -> Option<u64> {
+    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+    let (_, luid) = default_adapter()?;
+    // SAFETY: plain factory and adapter queries.
+    unsafe {
+        let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let adapter = factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid).ok()?;
+        adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64)
     }
 }
 
@@ -567,6 +653,7 @@ fn load(path: &Path) -> Result<Sl, String> {
     }
     Ok(Sl {
         init: get!(c"slInit", abi::SlInit),
+        shutdown: get!(c"slShutdown", abi::SlShutdown),
         is_feature_supported: get!(c"slIsFeatureSupported", abi::SlIsFeatureSupported),
         set_tag_for_frame: get!(c"slSetTagForFrame", abi::SlSetTagForFrame),
         get_feature_requirements: get!(c"slGetFeatureRequirements", abi::SlGetFeatureRequirements),
@@ -668,15 +755,25 @@ pub(crate) fn device_made(device: &ID3D12Device) {
     let made = unsafe { device.GetAdapterLuid() };
     if let Some(why) = another_card(CHECKED_ON.get().copied(), made) {
         SUPPORTED.store(false, Release);
-        tracing::warn!("Streamline frame generation: {why}; leonida's own present stays");
-        let _ = WHY_NOT.set(why);
+        if let Some(sl) = SL.get() {
+            shut_down(sl);
+        }
+        fell_back(Fallback::Failed(why));
         return;
     }
     let Some(sl) = SL.get() else { return };
+    // Streamline reads the most frames the card generates inside the next
+    // call and refuses more ever after: raised before it (RTX 40, with the
+    // built-in MFG Unlocker on).
+    if choice::raises_most() {
+        let folders: Vec<PathBuf> = dir().into_iter().chain(crate::dlss::model_folder().map(PathBuf::from)).collect();
+        crate::mfg::raise_streamline_most(&folders);
+    }
     // SAFETY: the native device.
     let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
     if code != 0 {
-        tracing::warn!("Streamline: slSetD3DDevice failed: {} ({code}); frame generation through it stays off", abi::result_name(code));
+        shut_down(sl);
+        fell_back(Fallback::Failed(format!("slSetD3DDevice: {} ({code})", abi::result_name(code))));
         return;
     }
     let function = |feature: u32, name: &CStr| -> Option<*mut c_void> {
@@ -706,12 +803,15 @@ pub(crate) fn device_made(device: &ID3D12Device) {
     log_version(sl, abi::FEATURE_REFLEX, "Reflex");
     let reflex = functions.reflex_set_options.is_some() && functions.reflex_sleep.is_some() && functions.pcl_set_marker.is_some();
     let have = reflex && functions.dlssg_set_options.is_some() && functions.dlssg_get_state.is_some();
-    let _ = FUNCTIONS.set(functions);
-    REFLEX_READY.store(reflex, Release);
-    FG_READY.store(have, Release);
     if !have {
-        tracing::warn!("Streamline: DLSS Frame Generation stays off: the device hand-over did not complete");
+        // (Reflex too stays the driver's own.)
+        shut_down(sl);
+        fell_back(Fallback::Failed("the device hand-over did not complete, see above".to_owned()));
+        return;
     }
+    let _ = FUNCTIONS.set(functions);
+    REFLEX_READY.store(true, Release);
+    FG_READY.store(true, Release);
 }
 
 /// Streamline's proxy of `factory`, through which the swap chain is made
@@ -730,8 +830,8 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<IDXGIFactory
     // SAFETY: on success the proxy, else the factory, each with that reference.
     let upgraded = unsafe { IDXGIFactory2::from_raw(raw) };
     if code != 0 || upgraded.as_raw() == factory.as_raw() {
-        tracing::warn!("Streamline: the DXGI factory was not upgraded: {} ({code})", abi::result_name(code));
         FG_READY.store(false, Release);
+        fell_back(Fallback::Failed(format!("the DXGI factory was not upgraded: {} ({code})", abi::result_name(code))));
         return None;
     }
     Some(upgraded)
@@ -741,13 +841,40 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
     SWAP_CHAIN_PROXIED.store(proxied, Release);
     if proxied {
         tracing::info!(buffers = buffers(), "Streamline: our swap chain is Streamline's proxy; DLSS Frame Generation runs on its presents");
+        read_most();
     } else {
         FG_READY.store(false, Release);
-        tracing::warn!(
-            error = error.map(|e| e.to_string()).unwrap_or_default(),
-            "Streamline: the swap chain could not be made through the proxy; made as before, frame generation off"
-        );
+        let error = error.map(|e| e.to_string()).unwrap_or_default();
+        fell_back(Fallback::Failed(format!("the swap chain could not be made through its proxy: {error}")));
     }
+}
+
+/// Asks DLSS-G, before any frame is generated, for the most it generates, for
+/// the menu ([`most_times`]). As skuza-oss/vodka (`dlssfg::available`),
+/// GPL-3.0-or-later.
+fn read_most() {
+    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
+    let mut state = abi::DlssgState::default();
+    let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    // SAFETY: a structure to fill, no options.
+    let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+    if (code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM) && state.num_frames_to_generate_max != 0 {
+        let most = most_taken(state.num_frames_to_generate_max);
+        MOST.store(most, Relaxed);
+        tracing::info!(reported = state.num_frames_to_generate_max, most, "Streamline: most frames generated to each on this card");
+    }
+}
+
+/// The most frames generated to each that are asked of Streamline, where it
+/// reports `native`: no more than that, since it refuses them ("greater than
+/// DLSS-G supported numFramesToGenerateMax", an RTX 4070 with the built-in
+/// unlocker, 2026-12-15), unless an external MFG Unlocker answers for it.
+fn most_taken(native: u32) -> u32 {
+    most_taken_with(native, crate::mfg::effective_max_generated(native), crate::mfg::external_loaded())
+}
+
+fn most_taken_with(native: u32, effective: u32, external: bool) -> u32 {
+    if external { effective.clamp(1, 5) } else { effective.min(native).clamp(1, 5) }
 }
 
 fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
@@ -841,6 +968,11 @@ struct State {
     last_retry: Option<std::time::Instant>,
     /// The window did not have the focus at the last present.
     unfocused: bool,
+    /// A generated frame was shown in this run.
+    generated_once: bool,
+    /// DLSS-G is off with its resources freed: another generator has the
+    /// presents ([`stand_aside`]).
+    aside: bool,
     /// An off-and-on cycle is due ([`watch_stuck`]): the next present is
     /// made with DLSS-G off, the one after with it on again.
     rearm_pending: bool,
@@ -1000,9 +1132,12 @@ pub(crate) fn tag_on_list(
         return FieldTag::NotSent;
     }
     let Some(sl) = SL.get() else { return FieldTag::NotSent };
-    let wanted = crate::dlssfg::asked_count();
+    let wanted = crate::dlssfg::streamline_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
+    if idle(wanted, state) {
+        return FieldTag::NotSent;
+    }
     let mut answer = FieldTag::NotSent;
     let (tagged, sizes) = tag_frame(sl, state, Some(list), frame, size, wanted, hudless, field, plain, &mut answer);
     state.prepared = Some((frame, tagged, sizes));
@@ -1030,7 +1165,7 @@ pub(crate) fn wants_hudless(frame: u64) -> bool {
     live()
         && tags_now()
         && frame != 0
-        && crate::dlssfg::asked_count() != 0
+        && crate::dlssfg::streamline_count() != 0
         && !crate::hudless::switched_off()
         && crate::dlssfg::inputs_waiting()
         && !STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.rearm_pending)
@@ -1252,9 +1387,15 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], plain: bool) {
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
-    let wanted = crate::dlssfg::asked_count();
+    let wanted = crate::dlssfg::streamline_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
+    if idle(wanted, state) {
+        // (A frame's inputs left from when it was on are of no later frame.)
+        let _ = crate::dlssfg::for_streamline(false);
+        return;
+    }
+    state.aside = false;
     let (tagged, sizes) = match state.prepared.take() {
         Some((prepared, tagged, sizes)) if prepared == frame => (tagged, sizes),
         _ => tag_frame(sl, state, None, frame, size, wanted, None, None, plain, &mut FieldTag::NotSent),
@@ -1265,6 +1406,53 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], plain: bool) {
         // frame without tags) when frame generation was turned off.
         release_hudless();
     }
+}
+
+/// Frame generation is off and stays off at this present: Streamline is told
+/// nothing of the frame (its swap chain is there from the start for the menu
+/// to turn it on).
+fn idle(wanted: u32, state: &State) -> bool {
+    wanted == 0 && !state.on && state.prepared.is_none()
+}
+
+/// Another generator presents on Streamline's swap chain (FSR, MVFG or DittoSR
+/// chosen in the menu, or leonida's own DLSS path once Streamline gave up):
+/// DLSS-G goes off before its first present, its resources freed for it. As
+/// skuza-oss/vodka, whose FSR frames go through the same proxy
+/// (`dlssfg::present`, `streamline_off`), GPL-3.0-or-later.
+pub(crate) fn stand_aside() {
+    if !live() {
+        return;
+    }
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = guard.as_mut().filter(|s| !s.aside) else { return };
+    state.aside = true;
+    // (Never asked to be on: it holds nothing.)
+    if state.native_most != 0
+        && let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options)
+    {
+        let mut options = options(false, 1);
+        options.flags &= !abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+        // SAFETY: filled options for viewport 0, on the presenting thread.
+        let code = unsafe { set_options(&viewport, &options) };
+        if state.on {
+            SWITCHED_OFF.fetch_add(1, Relaxed);
+        }
+        tracing::info!(result = abi::result_name(code), "Streamline: DLSS Frame Generation off, its resources freed; another generator has the presents");
+    }
+    state.on = false;
+    state.generated = 0;
+    state.prepared = None;
+    state.previous_sizes = None;
+    state.rearm_pending = false;
+    for kept in state.kept.drain(..) {
+        crate::host::retire(kept);
+    }
+    FG_PER.store(1, Relaxed);
+    QUIET.store(0, Relaxed);
+    drop(guard);
+    release_hudless();
 }
 
 /// Frame generation switched for the coming present: on where the frame was
@@ -1315,12 +1503,14 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
         crate::mfg::try_unlock_loaded_providers();
         let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
         state.native_most = native_most;
-        state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
+        state.most = most_taken(native_most);
+        MOST.store(state.most, Relaxed);
         tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
     } else if on && state.native_most != 0 && !state.stepped_down {
-        let refreshed = crate::mfg::effective_max_generated(state.native_most).clamp(1, 5);
+        let refreshed = most_taken(state.native_most);
         if refreshed != state.most {
             state.most = refreshed;
+            MOST.store(refreshed, Relaxed);
         }
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
@@ -1349,9 +1539,10 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
         state.generated = generated;
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
-            let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
+            let unlocked = most_taken(state.native_most.max(1));
             if unlocked > state.most {
                 state.most = unlocked;
+                MOST.store(unlocked, Relaxed);
                 tracing::info!(most = state.most, "Streamline: DLSS Frame Generation: Ada MFG gate unlocked after provider load");
             }
         }
@@ -1387,6 +1578,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
                 state.on = true;
                 state.generated = fallback;
                 state.most = state.most.min(fallback);
+                MOST.store(state.most, Relaxed);
                 state.stepped_down = true;
                 return;
             }
@@ -1444,6 +1636,9 @@ pub(crate) fn after_present(hwnd: windows::Win32::Foundation::HWND) {
         );
     }
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+    if state.num_frames_actually_presented > 1 && !std::mem::replace(&mut own.generated_once, true) {
+        choice::forget();
+    }
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
         tracing::warn!(
@@ -1550,6 +1745,39 @@ fn stuck_step(state: &mut State, shown: u32, focused: bool, regained: bool, now:
     Stuck::Fine
 }
 
+/// `LEONIDA_SL_GIVE_UP=1`: a Streamline that shows no generated frame gives way
+/// to leonida's own path during the run, and that is kept for the next start
+/// ([`gives_up`]). Off: never seen at work in the game yet, where NGX makes its
+/// frame generation beside Streamline's and presents on its swap chain.
+fn give_up_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_SL_GIVE_UP").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// What [`gives_up`] goes by.
+#[derive(Clone, Copy, Debug)]
+struct GiveUp {
+    /// Streamline was picked by itself ([`pick`]), not named, and may give way
+    /// ([`give_up_asked`]).
+    automatic: bool,
+    /// It showed a generated frame in this run.
+    generated_once: bool,
+    /// OptiScaler or an external MFG Unlocker is there: the first one's frames
+    /// are not counted, the second one generates through Streamline alone.
+    helper: bool,
+    /// leonida's own path can generate.
+    own_path: bool,
+}
+
+/// Whether Streamline gives way to leonida's own path for the rest of the run:
+/// picked by itself, it showed no generated frame since the start, through
+/// [`STUCK_TRIES`] off-and-on cycles of [`STUCK_AFTER`] presents each and the
+/// cooldown after them (an RTX 4060, 2026-12-15: none in a whole run). One
+/// that generated before only stalls, and keeps its cycles.
+fn gives_up(step: &Stuck, facts: GiveUp) -> bool {
+    *step == Stuck::Rearm(0) && facts.automatic && !facts.generated_once && !facts.helper && facts.own_path
+}
+
 /// Whether the window `hwnd` has the focus (or no window has).
 fn has_focus(hwnd: windows::Win32::Foundation::HWND) -> bool {
     // SAFETY: a plain query.
@@ -1563,6 +1791,18 @@ fn watch_stuck(state: &mut State, shown: u32, status: u32, focused: bool, now: s
     let regained = focused && was_unfocused;
     let step = stuck_step(state, shown, focused, regained, now);
     if step == Stuck::Fine || (!rearm_allowed() && step != Stuck::Regained) {
+        return;
+    }
+    let facts = GiveUp {
+        automatic: choice::automatic() && give_up_asked(),
+        generated_once: state.generated_once,
+        helper: crate::mfg::optiscaler().is_some() || crate::mfg::external_loaded(),
+        own_path: crate::dlssfg::own_dlss_can(),
+    };
+    if gives_up(&step, facts) {
+        GAVE_UP.store(true, Release);
+        fell_back(Fallback::NoFrames);
+        choice::remember();
         return;
     }
     // Off at the next present, on at the one after ([`present_step`]).
@@ -1618,25 +1858,35 @@ pub fn shown_per_frame() -> u32 {
 
 /// For the layer's menu: what Streamline does, or why it does not.
 pub(crate) fn status() -> Option<String> {
-    if !backend_streamline() {
+    use leonida_core::i18n::{format, text};
+    if !crate::dlssfg::left_to_streamline() {
         return None;
-    }
-    if let Some(why) = WHY_NOT.get() {
-        return Some(format!("Streamline: {why}."));
-    }
-    if !live() {
-        return Some("Streamline: not in (see the log).".to_owned());
     }
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut said = match state.as_ref() {
-        Some(s) if s.on && refused(QUIET.load(Relaxed), crate::mfg::optiscaler().is_some()) => format!(
-            "DLSS-G through Streamline: {}x asked, but no generated frame is shown (the generator did not start: {REFUSED_ADVICE}).",
-            s.generated + 1
-        ),
-        Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
-        _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
+        Some(s) if s.on && refused(QUIET.load(Relaxed), crate::mfg::optiscaler().is_some()) => {
+            format("status.fg_sl_quiet", &[&(s.generated + 1)]) + " " + REFUSED_ADVICE + "."
+        }
+        // (What is shown, never only what was asked.)
+        Some(s) if s.on => format("status.fg_sl_active", &[&FG_PER.load(Relaxed)]),
+        _ => text("status.fg_sl_waiting").to_owned(),
     };
     drop(state);
+    let asked = crate::dlssfg::streamline_count() + 1;
+    if let Some(most) = most_times().filter(|&most| asked > most) {
+        said.push(' ');
+        said.push_str(&format("status.fg_sl_most", &[&asked, &most]));
+        if past_2x_is_own(asked - 1) {
+            said.push(' ');
+            said.push_str(text("status.fg_sl_past_2x"));
+            return Some(said);
+        }
+        if crate::mfg::arch() == crate::mfg::Arch::Ada && !crate::mfg::external_loaded() {
+            said.push(' ');
+            said.push_str(text(if crate::mfg::enabled() { "status.fg_sl_not_raised" } else { "status.fg_sl_needs_unlocker" }));
+            return Some(said);
+        }
+    }
     if let Some(note) = crate::mfg::status_note() {
         said.push(' ');
         said.push_str(&note);
@@ -1661,7 +1911,8 @@ pub(crate) fn report_line() {
     let (refused, switched_on, switched_off, rearms) =
         (take(&REFUSED_CALLS), take(&SWITCHED_ON), take(&SWITCHED_OFF), take(&REARMS));
     let (present_us, present_most_us) = (take(&PRESENT_US), take(&PRESENT_MOST_US));
-    if presents == 0 {
+    if presents == 0 || (on == 0 && crate::dlssfg::streamline_count() == 0) {
+        // (Nothing to say of a swap chain that only waits for the menu.)
         return;
     }
     let (generated, most) = STATE
@@ -1673,11 +1924,12 @@ pub(crate) fn report_line() {
         "  Streamline frame generation: {presents} presents of the title's, {on} with DLSS-G on ({generated} generated asked, {most} most), \
          {shown} frames shown by DLSS-G of which {} generated; {tagged} tagged, {untagged} untagged ({no_inputs} without inputs, {no_frame} without a Reflex frame), \
          {refused} calls refused, switched on {switched_on} and off {switched_off}, {rearms} off-and-on cycles; status {:#x}; \
-         Present {:.2} ms on average, the longest {:.1} ms",
+         Present {:.2} ms on average, the longest {:.1} ms; of those presents {}",
         shown.saturating_sub(on),
         FG_STATUS.load(Relaxed),
         present_us as f64 / 1e3 / presents as f64,
         present_most_us as f64 / 1e3,
+        crate::dlssfg::displayed_said(),
     );
 }
 
@@ -1841,6 +2093,53 @@ mod tests {
         present_step(&functions, &mut state, true, None, 1);
         present_step(&functions, &mut state, true, None, 1);
         assert_eq!(*ASKED.lock().unwrap(), [on, off, on, off, on]);
+    }
+
+    #[test]
+    fn it_gives_way_only_where_it_never_generated_and_picked_itself() {
+        let facts = GiveUp { automatic: true, generated_once: false, helper: false, own_path: true };
+        let t = std::time::Instant::now();
+        let mut state = State::default();
+        let mut gave_up_at = None;
+        // 20 presents a second.
+        for n in 0..STUCK_AFTER * 10 {
+            let now = t + std::time::Duration::from_millis(50) * n;
+            if gives_up(&stuck_step(&mut state, 1, true, false, now), facts) {
+                gave_up_at = Some(now - t);
+                break;
+            }
+        }
+        // Three cycles, then the cooldown.
+        let least = std::time::Duration::from_millis(50) * (STUCK_AFTER * STUCK_TRIES - 1) + STUCK_COOLDOWN;
+        assert_eq!(gave_up_at, Some(least));
+        assert!(!gives_up(&Stuck::Rearm(3), facts));
+        assert!(!gives_up(&Stuck::Regained, facts));
+        for other in [
+            GiveUp { automatic: false, ..facts },
+            GiveUp { generated_once: true, ..facts },
+            GiveUp { helper: true, ..facts },
+            GiveUp { own_path: false, ..facts },
+        ] {
+            assert!(!gives_up(&Stuck::Rearm(0), other), "{other:?}");
+        }
+    }
+
+    /// 2026-12-15, an RTX 4070 with the built-in unlocker: 3x was asked of a
+    /// Streamline that reported 2x, refused, and 2x ran.
+    #[test]
+    fn no_more_is_asked_of_streamline_than_it_reports_but_with_an_external_unlocker() {
+        assert_eq!(most_taken_with(1, 5, false), 1);
+        assert_eq!(most_taken_with(5, 5, false), 5);
+        assert_eq!(most_taken_with(5, 1, false), 1, "the gate of the model itself is shut");
+        assert_eq!(most_taken_with(1, 5, true), 5);
+        assert_eq!(most_taken_with(0, 0, false), 1);
+    }
+
+    #[test]
+    fn nothing_is_told_streamline_while_frame_generation_stays_off() {
+        assert!(idle(0, &State::default()));
+        assert!(!idle(1, &State::default()));
+        assert!(!idle(0, &State { on: true, ..Default::default() }), "it is turned off first");
     }
 
     #[test]

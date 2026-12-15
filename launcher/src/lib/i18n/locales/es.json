@@ -1170,6 +1170,7 @@
   "settings.upscaling.section.frame_generation": "Generación de fotogramas",
   "settings.upscaling.section.frame_warp": "Frame Warp (Reflex 2)",
   "settings.upscaling.section.upscaling": "Upscaling",
+  "settings.upscaling.streamline.missing": "En esta tarjeta, la generación de fotogramas DLSS es más fluida con NVIDIA Streamline, que no está instalado: añádelo en la configuración del PC.",
   "settings.upscaling.useMfgUnlocker.hint": "Generación de fotogramas DLSS en RTX 20 y 30",
   "settings.upscaling.useMfgUnlocker.label": "MFG Unlocker",
   "settings.upscaling.xefg.two_times": "La generación de fotogramas Intel XeSS va a 2× en tarjetas NVIDIA y AMD (3× y 4× requieren Intel Arc).",
