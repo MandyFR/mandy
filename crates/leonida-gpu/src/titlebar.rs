@@ -60,6 +60,9 @@ pub const SLACK: usize = 64 << 20;
 /// a release waits for that search to end (measured); [`Want::down_most`]
 /// keeps the holds out of a long one.
 pub const HOLD_MOST: Duration = Duration::from_secs(1);
+/// How long holds may stand before the probe line flags them: the target for
+/// a steering made in the game process.
+pub const HOLD_TARGET: Duration = Duration::from_secs(1);
 /// How far down from where searches start ([`search_start`]) the probe may
 /// steer by default: 64 GiB, under a second by the rates measured on one PC
 /// (a design figure). `LEONIDA_TITLE_REBAR=probe,slow` lifts it.
@@ -956,6 +959,9 @@ pub(crate) fn line(t: &Try, size: usize, threads: Option<usize>) -> String {
             match t.pieces {
                 Some(pieces) => {
                     let _ = write!(s, " ({pieces} reservations taken in {:.2} ms, stood {:.2} ms", t.take_ms, t.held_ms);
+                    if t.held_ms > ms(HOLD_TARGET) {
+                        s.push_str(", OVER THE 1 s TARGET");
+                    }
                     if t.cut {
                         s.push_str(", RELEASED AT THE LIMIT before the calls were done");
                     }
@@ -1429,6 +1435,14 @@ mod tests {
         let t = Try { calls_ms: [Some(2.0), None, None], refusal: Some(no), landed: 0, ..tried() };
         let said = line(&t, 64 * MIB, None);
         assert!(said.ends_with("; calls Heap 2.00 ms; refused at Heap (0x8007000e)"), "{said}");
+    }
+
+    #[test]
+    fn line_flags_holds_that_stood_over_the_target() {
+        let over = line(&Try { held_ms: 1200.0, ..tried() }, 64 * MIB, None);
+        assert!(over.contains("stood 1200.00 ms, OVER THE 1 s TARGET"), "{over}");
+        let under = line(&Try { held_ms: 300.0, ..tried() }, 64 * MIB, None);
+        assert!(!under.contains("OVER THE"), "{under}");
     }
 
     #[test]
