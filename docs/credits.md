@@ -10,7 +10,10 @@ What Mandy takes from each project, file by file. The short list is in the READM
   CPU's instructions and the emulation of those a PC's CPU lacks (`crates/leonida-loader/src/console_insn.rs`)
   are based on its work, and its Direct3D 12 work was read for how the title behaves under another layer.
 - **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), by skuza: the desktop launcher in
-  `launcher/` comes from its `v0.4.13` launcher, renamed and put in Mandy's look. Its fonts (Archivo) are under
+  `launcher/` comes from its `v0.4.13` launcher, renamed and put in Mandy's look. Its Streamline path at `926b76c`
+  is the model of leonida's Streamline backend (`crates/leonida-gpu/src/slfg.rs`, `LEONIDA_FG_BACKEND=streamline`):
+  the factory alone upgraded, two back buffers, the DLSS-G options, Reflex markers used to optimise, the tags valid
+  only now with the HUD-less picture, the camera history on a reset, the off-and-on recovery and `LEONIDA_VSYNC`. Its fonts (Archivo) are under
   the SIL Open Font License, kept beside them (`launcher/src/assets/fonts/OFL.txt`). The launcher's monospace font,
   JetBrains Mono, is under the same license (`launcher/src/assets/fonts/OFL-JetBrainsMono.txt`). Its `v0.6.1`
   (`a3afc7a`, itself adapting work by iPixzl, `ba78cbc` and `a0267cf`) is the source of four switches, adapted:

@@ -1116,6 +1116,12 @@ static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 /// The inputs of the dispatch last submitted, until a present takes them.
 static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 
+/// Whether a submitted frame's inputs wait for the next present (for
+/// Streamline's HUD-less copy, `crate::slfg::wants_hudless`).
+pub(crate) fn inputs_waiting() -> bool {
+    held(&SUBMITTED).is_some()
+}
+
 // Since the last report.
 /// By generator ([`Generator::index`]).
 static GENERATED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -1134,6 +1140,91 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// Since the start; by generator.
 static FEATURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// For the report's line of every build ([`report_line`]), since the last:
+/// NGX evaluations that made a generated frame and those that failed, our
+/// generated pictures and kept title pictures presented, generated pictures
+/// let go before their time (superseded by a later one or the title's next
+/// frame), title pictures shown late, presents that did not plainly succeed,
+/// title frames, and presents the swap chain's statistics say were shown
+/// (sampled at each of ours: a lower bound) or could not say.
+static RUN_EVALS: AtomicU64 = AtomicU64::new(0);
+static RUN_EVALS_FAILED: AtomicU64 = AtomicU64::new(0);
+static RUN_SHOWN_GENERATED: AtomicU64 = AtomicU64::new(0);
+static RUN_SHOWN_KEPT: AtomicU64 = AtomicU64::new(0);
+static RUN_LET_GO: AtomicU64 = AtomicU64::new(0);
+static RUN_LATE: AtomicU64 = AtomicU64::new(0);
+static RUN_PRESENT_FAILED: AtomicU64 = AtomicU64::new(0);
+static RUN_TITLE: AtomicU64 = AtomicU64::new(0);
+static RUN_DISPLAYED: AtomicU64 = AtomicU64::new(0);
+static RUN_NO_STATISTICS: AtomicU64 = AtomicU64::new(0);
+/// The last present the swap chain's statistics said was shown (0: none yet).
+static LAST_SHOWN_PRESENT: AtomicU32 = AtomicU32::new(0);
+
+/// Our presents between two samples of [`sample_displayed`].
+const SAMPLE_EVERY: u64 = 8;
+static PRESENTS_SEEN: AtomicU64 = AtomicU64::new(0);
+/// Samples taken since the last report line.
+static RUN_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+/// After one of our presents, one in [`SAMPLE_EVERY`] (the call costs on
+/// every present of the default path): whether the swap chain's statistics
+/// name a present shown since the last sample (`GetFrameStatistics`'s
+/// `PresentCount`). A sample that finds none means nothing was shown for
+/// [`SAMPLE_EVERY`] presents; PresentMon's `Displayed` is the measure.
+fn sample_displayed(swap_chain: &IDXGISwapChain3) {
+    if !PRESENTS_SEEN.fetch_add(1, Relaxed).is_multiple_of(SAMPLE_EVERY) {
+        return;
+    }
+    RUN_SAMPLES.fetch_add(1, Relaxed);
+    let mut stats = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
+    // SAFETY: our swap chain and a structure to fill.
+    match unsafe { swap_chain.GetFrameStatistics(&mut stats) } {
+        Ok(()) => {
+            if stats.PresentCount != 0 && LAST_SHOWN_PRESENT.swap(stats.PresentCount, Relaxed) != stats.PresentCount {
+                RUN_DISPLAYED.fetch_add(1, Relaxed);
+            }
+        }
+        Err(_) => {
+            RUN_NO_STATISTICS.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// The report's line (each frame-rate line of the log, release builds too)
+/// while leonida's own frame generation runs or ran since the last.
+pub(crate) fn report_line() {
+    let take = |v: &AtomicU64| v.swap(0, Relaxed);
+    // Every count taken first, so that a stretch with nothing to say leaves
+    // none to the next line.
+    let title = take(&RUN_TITLE);
+    let (generated, kept) = (take(&RUN_SHOWN_GENERATED), take(&RUN_SHOWN_KEPT));
+    let evaluations = take(&RUN_EVALS);
+    let (failed, late, let_go, present_failed) =
+        (take(&RUN_EVALS_FAILED), take(&RUN_LATE), take(&RUN_LET_GO), take(&RUN_PRESENT_FAILED));
+    let (displayed, unreadable, samples) = (take(&RUN_DISPLAYED), take(&RUN_NO_STATISTICS), take(&RUN_SAMPLES));
+    if title == 0 && generated == 0 && kept == 0 && evaluations == 0 {
+        return;
+    }
+    let shown = if unreadable != 0 && displayed == 0 {
+        "not readable from the swap chain".to_owned()
+    } else {
+        format!("{displayed} of {samples} samples (one present in {SAMPLE_EVERY}) found a newer one shown (swap chain statistics)")
+    };
+    tracing::info!(
+        "  frame generation {}: {title} title frames, {evaluations} evaluations ({} failed), presented {generated} generated \
+         and {kept} title pictures ({} late), {} generated let go before their time, {} presents not plainly succeeded; \
+         of those presents {shown}",
+        match (running(), generated_each()) {
+            (Some(generator), n) if n != 0 => format!("{} {}x", generator.name(), n + 1),
+            _ => "off".to_owned(),
+        },
+        failed,
+        late,
+        let_go,
+        present_failed,
+    );
+}
 
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
     // SAFETY: a live resource.
@@ -1777,6 +1868,11 @@ impl Presenting {
         });
         if ran {
             self.present(host, overlay_ack);
+            match shown {
+                Shown::Generated(_) => &RUN_SHOWN_GENERATED,
+                Shown::Kept => &RUN_SHOWN_KEPT,
+            }
+            .fetch_add(1, Relaxed);
         }
     }
 
@@ -1789,6 +1885,10 @@ impl Presenting {
         crate::host::presented(result);
         crate::overlay::acknowledge(result, ack);
         PRESENTED.fetch_add(1, Relaxed);
+        if result.0 != 0 {
+            RUN_PRESENT_FAILED.fetch_add(1, Relaxed);
+        }
+        sample_displayed(&self.swap_chain);
     }
 
     /// The title's next frame is here: of what still waits, the generated
@@ -1800,9 +1900,11 @@ impl Presenting {
             match shown {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
+                    RUN_LET_GO.fetch_add(1, Relaxed);
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
+                    RUN_LATE.fetch_add(1, Relaxed);
                     self.show(host, Shown::Kept);
                 }
             }
@@ -2664,6 +2766,19 @@ fn switch(
         generator.name(),
         wanted + 1
     );
+    if generator == Generator::Dlss && wanted >= 2 && crate::mfg::arch() == crate::mfg::Arch::Ada {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                gate_patched = crate::mfg::gate_patched(),
+                "DLSS frame generation: {}x on an RTX 40 through leonida's own presents: on an RTX 4060 (driver \
+                 621.47) PresentMon showed almost none of these presents displayed (Composed: Flip), where 2x \
+                 showed them all; the frame-rate lines say how many were presented and shown. To compare: \
+                 LEONIDA_FG_BACKEND=streamline (Streamline paces them itself), LEONIDA_SWAP_BUFFERS=3",
+                wanted + 1
+            );
+        }
+    }
     wanted
 }
 
@@ -2711,6 +2826,7 @@ pub(crate) fn present(
     p.catch_up(host);
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
+    RUN_TITLE.fetch_add(1, Relaxed);
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
@@ -2786,7 +2902,11 @@ pub(crate) fn present(
         return aside(p, failed);
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
-    let earlier = p.earlier.unwrap_or(view);
+    // On a reset (a camera cut the title flagged) both clip-to-clip
+    // transforms are of this frame's camera, not of a view a frame before the
+    // cut left behind. The idea is from skuza-oss/vodka (`View::set_history`),
+    // GPL-3.0-or-later.
+    let earlier = if reset { view } else { p.earlier.unwrap_or(view) };
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
     // Why the generation failed, if it did.
@@ -2859,9 +2979,11 @@ pub(crate) fn present(
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
                             if !succeeded(result) {
+                                RUN_EVALS_FAILED.fetch_add(1, Relaxed);
                                 failure = Some(evaluation_failure(result));
                                 break;
                             }
+                            RUN_EVALS.fetch_add(1, Relaxed);
                         }
                         // NGX may load the model only at its first evaluation.
                         if !EVALUATED.swap(true, Relaxed) {
@@ -3026,6 +3148,7 @@ pub(crate) fn before_resize() {
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
+    RUN_LET_GO.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.anchor = None;
     p.anew = true;
@@ -3107,7 +3230,10 @@ fn pacer() {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
                     {
-                        if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
+                        if skipped != 0 {
+                            DROPPED.fetch_add(skipped, Relaxed);
+                            RUN_LET_GO.fetch_add(skipped, Relaxed);
+                        }
                         let _zone = leonida_tracy::zone!("frame generation: show a waiting picture");
                         p.show(host, shown);
                     }
@@ -3500,7 +3626,12 @@ impl ForStreamline {
     pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
         use crate::slfg::abi;
         let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
-        let camera = StreamlineCameraConstants::of(self.camera.as_ref(), &self.projection);
+        // On a reset both clip-to-clip transforms are of this frame's camera,
+        // not of one an earlier present left behind. Adapted from
+        // skuza-oss/vodka (`View::set_history`), GPL-3.0-or-later.
+        let reset = self.reset || reset_history;
+        let camera = self.camera.map(|c| StreamlineCamera { earlier: c.earlier.filter(|_| !reset), ..c });
+        let camera = StreamlineCameraConstants::of(camera.as_ref(), &self.projection);
         let [right, up, forward, at] = camera.axes;
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
@@ -3520,11 +3651,14 @@ impl ForStreamline {
             camera_far: camera.far,
             camera_fov: camera.fov,
             camera_aspect_ratio: camera.aspect,
-            motion_vectors_invalid_value: 0.0,
+            // No vector value marks a pixel invalid (Streamline's default):
+            // with 0.0 every pixel at rest on screen was one. As
+            // skuza-oss/vodka (`streamline::Constants`), GPL-3.0-or-later.
+            motion_vectors_invalid_value: abi::INVALID_FLOAT,
             depth_inverted: abi::boolean(self.depth_inverted),
             camera_motion_included: abi::TRUE,
             motion_vectors_3d: abi::FALSE,
-            reset: abi::boolean(self.reset || reset_history),
+            reset: abi::boolean(reset),
             orthographic_projection: abi::FALSE,
             motion_vectors_dilated: abi::FALSE,
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),

@@ -984,7 +984,7 @@ mod graphics_queue_calls_tests {
     /// Every call that sends to, signals, waits on or maps tiles on the
     /// graphics queue goes through `Host::with_queue` (which holds the
     /// graphics queue's lock), as do its PIX markers and events, every
-    /// Present through `Host::present_swap_chain`, in host.rs and
+    /// Present through `Host::present_swap_chain_with`, in host.rs and
     /// dlssfg.rs: a new call outside them would race frame generation's
     /// Present in the driver. The only calls allowed outside are on queues
     /// that are not the graphics one (the copy queue, the compute queue by
@@ -999,7 +999,7 @@ mod graphics_queue_calls_tests {
         let methods: Vec<&str> = sends.into_iter().chain(pix).collect();
         let mut pix_locked = Vec::new();
         let not_graphics = ["self.copy_queue", "self.queues[crate::queues::COMPUTE]", "self.list"];
-        let present = fn_span(host, "present_swap_chain");
+        let present = fn_span(host, "present_swap_chain_with");
         let mut outside = Vec::new();
         for (file, source) in sources {
             let mut locked = call_spans(source, "with_queue(");
@@ -3409,15 +3409,14 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        // With Streamline's frame generation the direct queue is made through
-        // its device proxy (the native queue behind it is ours to submit on).
-        let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
-            Some(queue) => queue,
-            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                ..Default::default()
-            })?,
-        };
+        // With Streamline's frame generation the device is handed to it; the
+        // device and its queues stay the system's (only the DXGI factory is
+        // its proxy, for the swap chain: `crate::slfg::swap_chain_factory`).
+        crate::slfg::device_made(&device);
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })?;
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: crate::queues::COMPUTE_TYPE,
             ..Default::default()
@@ -11387,9 +11386,20 @@ impl Host {
     /// frame-generation pacer thread cannot race `IDXGISwapChain::Present`
     /// against concurrent `ExecuteCommandLists`/`Signal` on `queues[GRAPHICS]`.
     pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
+        self.present_swap_chain_with(swap_chain, 0, present_flags())
+    }
+
+    /// [`Self::present_swap_chain`] at `interval` with `flags` (Streamline's
+    /// swap chain with `LEONIDA_VSYNC`: `crate::slfg::present_params`).
+    pub(crate) fn present_swap_chain_with(
+        &self,
+        swap_chain: &IDXGISwapChain3,
+        interval: u32,
+        flags: DXGI_PRESENT,
+    ) -> windows::core::HRESULT {
         with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
-            unsafe { swap_chain.Present(0, present_flags()) }
+            unsafe { swap_chain.Present(interval, flags) }
         })
     }
 
@@ -15465,10 +15475,38 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
-/// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
+/// The swap chain's back buffers: [`BUFFERS`], or `LEONIDA_SWAP_BUFFERS`
+/// (2..8, for measuring: leonida's own frame generation presents two to six
+/// pictures a title frame on them), or more where Streamline's frame
+/// generation owns it (`crate::slfg::buffers`).
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() {
+        return crate::slfg::buffers();
+    }
+    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let asked = swap_buffers_asked(std::env::var("LEONIDA_SWAP_BUFFERS").ok().as_deref());
+        if asked != BUFFERS {
+            tracing::info!(buffers = asked, "swap chain: back buffers asked for (LEONIDA_SWAP_BUFFERS)");
+        }
+        asked
+    })
+}
+
+/// `LEONIDA_SWAP_BUFFERS`'s count: 2 to 8, else [`BUFFERS`].
+fn swap_buffers_asked(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (2..=8).contains(n)).unwrap_or(BUFFERS)
+}
+
+#[cfg(test)]
+#[test]
+fn swap_buffers_are_two_unless_a_count_from_two_to_eight_is_asked() {
+    assert_eq!(swap_buffers_asked(None), 2);
+    assert_eq!(swap_buffers_asked(Some("3")), 3);
+    assert_eq!(swap_buffers_asked(Some(" 8 ")), 8);
+    for v in ["", "1", "9", "x", "-3"] {
+        assert_eq!(swap_buffers_asked(Some(v)), 2, "{v:?}");
+    }
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -15589,6 +15627,19 @@ pub(crate) fn frames_generated() {
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
     if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+}
+
+/// `LEONIDA_VSYNC=1` (also `on`, `true`): Streamline's swap chain presents
+/// at the refresh where DLSS-G says it can (`crate::slfg::present_params`);
+/// leonida's own presents are not changed by it. As skuza-oss/vodka's VSync
+/// switch (`host::vsync_requested`), GPL-3.0-or-later.
+pub(crate) fn vsync_requested() -> bool {
+    static VSYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VSYNC.get_or_init(|| {
+        std::env::var("LEONIDA_VSYNC")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
 }
 
 /// The flags of a present at interval 0 ([`TEARING`]).
@@ -16176,6 +16227,8 @@ impl Meter {
                 tracing::info!("{line}");
             }
             crate::reflex::line();
+            crate::slfg::report_line();
+            crate::dlssfg::report_line();
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
@@ -18528,6 +18581,19 @@ impl Host {
                     copy.hold(keep);
                 }
             }
+            // Streamline's frame generation: the picture before the title's
+            // interface planes (the first plane, as the back buffer has it:
+            // scaled or with bars where it is), copied into a texture of
+            // ours and tagged below as the HUD-less colour. Adapted from
+            // skuza-oss/vodka (`dlssfg::streamline_frame`), GPL-3.0-or-later.
+            let sl_hudless = if streamline && !read_now && crate::slfg::wants_hudless(crate::reflex::presenting()) {
+                crate::slfg::hudless_target(&self.device, [width, height], format).inspect(|target| {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    list.CopyResource(target, &back);
+                })
+            } else {
+                None
+            };
             if drawn {
                 if state != D3D12_RESOURCE_STATE_RENDER_TARGET {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -18564,6 +18630,13 @@ impl Host {
             if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
+            // Streamline's frame generation: the frame's depth and motion
+            // vectors tagged on this list, which it copies them on, before
+            // the present (`crate::slfg::tag_on_list`).
+            if streamline {
+                let hudless = sl_hudless.as_ref().map(|t| (t, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32));
+                crate::slfg::tag_on_list(list, crate::reflex::presenting(), [width, height], hudless, read_now);
+            }
             crate::cardzones::layer_close(list);
             copy.close();
             let (flown, _copy_marks) = match slot {
@@ -18593,12 +18666,27 @@ impl Host {
                 let _zone = leonida_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], read_now);
                 }
                 if xefg {
                     crate::xefg::before_present();
                 }
-                let result = self.present_swap_chain(&p.swap_chain);
+                let result = if streamline {
+                    // Under the graphics queue's lock like every present:
+                    // the swap chain was made on that queue, DXGI queues its
+                    // flips there, and DLSS-G (`eBlockPresentingClientQueue`,
+                    // the mode `crate::slfg::options` keeps) makes that queue
+                    // wait for its work inside this Present. With
+                    // `LEONIDA_VSYNC=1` a Present that waits for a free buffer
+                    // holds the lock, and the title's submissions, as long.
+                    let (interval, flags) = crate::slfg::present_params(vsync_requested(), present_flags());
+                    let began = std::time::Instant::now();
+                    let result = self.present_swap_chain_with(&p.swap_chain, interval, flags);
+                    crate::slfg::present_took(began.elapsed());
+                    result
+                } else {
+                    self.present_swap_chain(&p.swap_chain)
+                };
                 #[cfg(feature = "diagnostics")]
                 if _copy_marks[0] != 0 && crate::texture_first_use::enabled() {
                     let cutoffs = _copy_marks;
@@ -18608,7 +18696,7 @@ impl Host {
                 presented(result);
                 crate::overlay::acknowledge(result, overlay_ack);
                 if streamline {
-                    crate::slfg::after_present();
+                    crate::slfg::after_present(p.hwnd);
                 }
                 if xefg {
                     crate::xefg::after_present();
@@ -18722,15 +18810,15 @@ impl Host {
                 &desc,
                 self.adapter_vendor_id(),
             );
-            // With Streamline's frame generation: through its factory proxy
-            // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = if intel.is_some() {
-                None
-            } else {
-                crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
-                    proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
-                })
-            };
+            // With Streamline's frame generation: through its factory proxy,
+            // on our own direct queue, so the swap chain is its proxy. Adapted
+            // from skuza-oss/vodka (`Host::presenter`), GPL-3.0-or-later.
+            let proxy = if intel.is_some() { None } else { crate::slfg::swap_chain_factory(&factory) };
+            let proxied = proxy.as_ref().map(|proxy| {
+                proxy
+                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)
+                    .and_then(|s| s.cast::<IDXGISwapChain3>())
+            });
             let swap_chain = match (intel, proxied) {
                 (Some(intel), _) => intel,
                 (None, Some(Ok(swap_chain))) => {
@@ -18759,6 +18847,16 @@ impl Host {
                 .and_then(|parent| parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER));
             if let Err(e) = associated {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
+            }
+            // Streamline's proxy may take the association without passing it
+            // on: told on the proxy and on the system's factory too. As
+            // skuza-oss/vodka (`Host::presenter`), GPL-3.0-or-later.
+            if let Some(proxy) = proxy.as_ref().filter(|_| crate::slfg::live()) {
+                for (factory, which) in [(proxy, "Streamline's factory"), (&factory, "the system's factory")] {
+                    if let Err(e) = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) {
+                        tracing::warn!(error = %e, "window: could not keep Alt+Enter from {which}");
+                    }
+                }
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             // Apply startup display mode (`LEONIDA_DISPLAY_MODE=borderless|fullscreen|windowed`,

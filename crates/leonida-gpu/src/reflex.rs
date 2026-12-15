@@ -515,8 +515,11 @@ pub(crate) fn presenting() -> u64 {
     if ACTIVE.load(Relaxed) { PRESENTING.load(Relaxed) } else { 0 }
 }
 
-/// The present [`present_begin`] opened has been made.
+/// The present [`present_begin`] opened has been made: no present carries
+/// its number any more (as skuza-oss/vodka's `reflex::present_end`,
+/// GPL-3.0-or-later).
 pub(crate) fn present_end(frame: u64) {
+    PRESENTING.store(0, Relaxed);
     if frame != 0
         && let Some(api) = api()
     {

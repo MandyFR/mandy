@@ -8,14 +8,20 @@
 //! - `streamline` (opt-in, never the default): Streamline's `sl.interposer.dll`
 //!   and its plugins (`sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`,
 //!   `sl.common.dll`, `nvngx_dlssg.dll`) are loaded from a folder
-//!   ([`dir`]) when the host device is made; the direct queue is made through
-//!   Streamline's device proxy and the swap chain through its DXGI factory
-//!   proxy, so the swap chain is Streamline's and DLSS-G generates and paces
-//!   the frames itself at each of our presents. Every present is tagged with
-//!   the copies of the frame's depth and motion vectors that
-//!   [`crate::dlssfg`] takes at the title's upscaler dispatch, and with
-//!   constants made from the same camera. Reflex's sleep and PCL markers
-//!   ([`crate::reflex`]) go through Streamline (DLSS-G needs them).
+//!   ([`dir`]) when the host device is made; the device and its queues stay
+//!   the system's and only the DXGI factory is Streamline's proxy
+//!   (`slUpgradeInterface`), so the swap chain made through it, on the host's
+//!   own direct queue, is Streamline's and DLSS-G generates and paces the
+//!   frames itself at each of our presents (2x to 6x: its
+//!   `numFramesToGenerate`, no pacing of ours). Every present is tagged, on
+//!   the list that fills its back buffer, with the copies of the frame's
+//!   depth and motion vectors that [`crate::dlssfg`] takes at the title's
+//!   upscaler dispatch and with its picture before the title's interface
+//!   planes (the HUD-less colour), each valid only then (Streamline copies
+//!   them there), and with constants made from the same camera. Reflex's
+//!   sleep and PCL markers ([`crate::reflex`]) go through Streamline (DLSS-G
+//!   needs them). This follows skuza-oss/vodka's Streamline path
+//!   (`streamline.rs`, `dlssfg::streamline_frame`), GPL-3.0-or-later.
 //! - `ngx` (the default, on Windows and under Wine alike): leonida's own path, NGX's frame generation
 //!   evaluated by the layer and paced by its own thread ([`crate::dlssfg`]).
 //!
@@ -23,8 +29,9 @@
 //! `<exe>\streamline` and `<exe>\dlss` that
 //! holds `sl.interposer.dll`. `LEONIDA_STREAMLINE_VERIFY=0` skips the
 //! signature check of the interposer. `LEONIDA_STREAMLINE_LOG=<folder>`:
-//! Streamline's own verbose log there. `LEONIDA_SL_BUFFERS` (2..8, default 4):
-//! back buffers of the swap chain while Streamline owns it.
+//! Streamline's own verbose log there. `LEONIDA_SL_BUFFERS` (2..8, default 2):
+//! back buffers of the swap chain while Streamline owns it. `LEONIDA_VSYNC=1`:
+//! its presents wait for the screen's refresh where DLSS-G says it can.
 //!
 //! How many frames are generated follows the layer's frame generation
 //! setting (its menu: 2x to 6x), within what DLSS-G says this card gives.
@@ -50,6 +57,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
@@ -128,7 +136,6 @@ struct Sl {
     get_feature_version: abi::SlGetFeatureVersion,
     upgrade_interface: abi::SlUpgradeInterface,
     set_constants: abi::SlSetConstants,
-    get_native_interface: abi::SlGetNativeInterface,
     get_feature_function: abi::SlGetFeatureFunction,
     get_new_frame_token: abi::SlGetNewFrameToken,
     set_d3d_device: abi::SlSetD3DDevice,
@@ -158,18 +165,6 @@ static WHY_NOT: OnceLock<String> = OnceLock::new();
 /// The card Streamline's support was checked on ([`default_adapter`]).
 static CHECKED_ON: OnceLock<windows::Win32::Foundation::LUID> = OnceLock::new();
 
-struct Proxies {
-    _device: ID3D12Device,
-    queue: ID3D12CommandQueue,
-}
-
-// SAFETY: D3D12 objects are free-threaded.
-unsafe impl Send for Proxies {}
-// SAFETY: as above.
-unsafe impl Sync for Proxies {}
-
-static PROXIES: OnceLock<Proxies> = OnceLock::new();
-
 /// Frame generation through Streamline can run: device and swap chain are
 /// its proxies.
 pub(crate) fn live() -> bool {
@@ -187,11 +182,13 @@ pub(crate) fn reflex_ready() -> bool {
     REFLEX_READY.load(Acquire)
 }
 
-/// The back buffers of a swap chain Streamline owns.
+/// The back buffers of a swap chain Streamline owns: 2, which engages
+/// DLSS-G's flip metering on RTX 50, or `LEONIDA_SL_BUFFERS` (2..8). Adapted
+/// from skuza-oss/vodka (`streamline::buffers`), GPL-3.0-or-later.
 pub(crate) fn buffers() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("LEONIDA_SL_BUFFERS").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (2..=8).contains(n)).unwrap_or(4)
+        std::env::var("LEONIDA_SL_BUFFERS").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (2..=8).contains(n)).unwrap_or(2)
     })
 }
 
@@ -299,11 +296,13 @@ fn load_and_init() -> Result<(), String> {
         allocate_callback: std::ptr::null(),
         release_callback: std::ptr::null(),
         log_message_callback: Some(log_message),
-        // No downloads (OTA): only what is in the folder runs.
+        // No downloads (OTA): only what is in the folder runs. Manual
+        // hooking without the DXGI factory proxy flag: the factory alone is
+        // upgraded, by `slUpgradeInterface` ([`swap_chain_factory`]). Adapted
+        // from skuza-oss/vodka (`streamline::load`), GPL-3.0-or-later.
         flags: abi::DISABLE_CL_STATE_TRACKING
             | abi::DISABLE_DEBUG_TEXT
             | abi::USE_MANUAL_HOOKING
-            | abi::USE_DXGI_FACTORY_PROXY
             | abi::USE_FRAME_BASED_RESOURCE_TAGGING,
         features_to_load: features.as_ptr(),
         num_features_to_load: features.len() as u32,
@@ -574,7 +573,6 @@ fn load(path: &Path) -> Result<Sl, String> {
         get_feature_version: get!(c"slGetFeatureVersion", abi::SlGetFeatureVersion),
         upgrade_interface: get!(c"slUpgradeInterface", abi::SlUpgradeInterface),
         set_constants: get!(c"slSetConstants", abi::SlSetConstants),
-        get_native_interface: get!(c"slGetNativeInterface", abi::SlGetNativeInterface),
         get_feature_function: get!(c"slGetFeatureFunction", abi::SlGetFeatureFunction),
         get_new_frame_token: get!(c"slGetNewFrameToken", abi::SlGetNewFrameToken),
         set_d3d_device: get!(c"slSetD3DDevice", abi::SlSetD3DDevice),
@@ -657,14 +655,14 @@ mod card_tests {
     }
 }
 
-/// The host device is made: it is handed to Streamline, and the direct
-/// queue is made through Streamline's device proxy. The native queue behind
-/// that proxy is returned for the host's own submissions (the swap chain is
-/// made on the proxy, [`swap_chain_factory`]); `None`: the host makes its
-/// queue as before.
-pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+/// The host device is made: it is handed to Streamline (`slSetD3DDevice`)
+/// and frame generation's functions are looked up. The device and its
+/// queues stay the system's (the host makes them as ever); only the DXGI
+/// factory is upgraded, for the swap chain ([`swap_chain_factory`]).
+/// Adapted from skuza-oss/vodka (`streamline::load`), GPL-3.0-or-later.
+pub(crate) fn device_made(device: &ID3D12Device) {
     if !SUPPORTED.load(Acquire) {
-        return None;
+        return;
     }
     // SAFETY: a plain query of the device.
     let made = unsafe { device.GetAdapterLuid() };
@@ -672,14 +670,14 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         SUPPORTED.store(false, Release);
         tracing::warn!("Streamline frame generation: {why}; leonida's own present stays");
         let _ = WHY_NOT.set(why);
-        return None;
+        return;
     }
-    let sl = SL.get()?;
+    let Some(sl) = SL.get() else { return };
     // SAFETY: the native device.
     let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
     if code != 0 {
         tracing::warn!("Streamline: slSetD3DDevice failed: {} ({code}); frame generation through it stays off", abi::result_name(code));
-        return None;
+        return;
     }
     let function = |feature: u32, name: &CStr| -> Option<*mut c_void> {
         let mut f = std::ptr::null_mut();
@@ -710,66 +708,33 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     let have = reflex && functions.dlssg_set_options.is_some() && functions.dlssg_get_state.is_some();
     let _ = FUNCTIONS.set(functions);
     REFLEX_READY.store(reflex, Release);
-    let queue = if have { proxied_queue(sl, device) } else { None };
-    FG_READY.store(queue.is_some(), Release);
-    if queue.is_none() {
+    FG_READY.store(have, Release);
+    if !have {
         tracing::warn!("Streamline: DLSS Frame Generation stays off: the device hand-over did not complete");
     }
-    queue
 }
 
-fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
-    let mut raw = device.as_raw();
-    // SAFETY: an owned reference of ours; on success `raw` is a new proxy
-    // that holds its own reference to the device.
-    let code = unsafe { (sl.upgrade_interface)(&mut raw) };
-    if code != 0 || raw.is_null() || raw == device.as_raw() {
-        tracing::warn!("Streamline: the device was not upgraded: {} ({code})", abi::result_name(code));
-        return None;
-    }
-    // SAFETY: the proxy's one reference, now ours.
-    let proxy_device = unsafe { ID3D12Device::from_raw(raw) };
-    let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
-    // SAFETY: plain queue creation through the proxy.
-    let proxy_queue: ID3D12CommandQueue = match unsafe { proxy_device.CreateCommandQueue(&desc) } {
-        Ok(q) => q,
-        Err(e) => {
-            tracing::warn!(error = %e, "Streamline: no queue from the device proxy");
-            return None;
-        }
-    };
-    let mut native = std::ptr::null_mut();
-    // SAFETY: a proxy queue; the native one comes back with a reference.
-    let code = unsafe { (sl.get_native_interface)(proxy_queue.as_raw(), &mut native) };
-    if code != 0 || native.is_null() {
-        tracing::warn!("Streamline: no native queue behind the proxy: {} ({code})", abi::result_name(code));
-        return None;
-    }
-    // SAFETY: the reference slGetNativeInterface added.
-    let native = unsafe { ID3D12CommandQueue::from_raw(native) };
-    tracing::info!("Streamline: the direct queue was made through the device proxy (frame generation)");
-    let _ = PROXIES.set(Proxies { _device: proxy_device, queue: proxy_queue });
-    Some(native)
-}
-
-/// Streamline's proxy of `factory` and its proxy of the direct queue, for
-/// the swap chain; `None` where frame generation through it is not ready.
-pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactory2, ID3D12CommandQueue)> {
+/// Streamline's proxy of `factory`, through which the swap chain is made
+/// on the host's own direct queue; `None` where frame generation through it
+/// is not ready or the factory was not upgraded. Adapted from
+/// skuza-oss/vodka (`streamline::upgrade_factory`), GPL-3.0-or-later.
+pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<IDXGIFactory2> {
     if !FG_READY.load(Acquire) {
         return None;
     }
     let sl = SL.get()?;
-    let queue = PROXIES.get()?.queue.clone();
-    let mut raw = factory.as_raw();
-    // SAFETY: as for the device: a new proxy with its own reference.
+    // The proxy takes over this reference.
+    let mut raw = factory.clone().into_raw();
+    // SAFETY: a DXGI factory's pointer with a reference of its own.
     let code = unsafe { (sl.upgrade_interface)(&mut raw) };
-    if code != 0 || raw.is_null() || raw == factory.as_raw() {
+    // SAFETY: on success the proxy, else the factory, each with that reference.
+    let upgraded = unsafe { IDXGIFactory2::from_raw(raw) };
+    if code != 0 || upgraded.as_raw() == factory.as_raw() {
         tracing::warn!("Streamline: the DXGI factory was not upgraded: {} ({code})", abi::result_name(code));
         FG_READY.store(false, Release);
         return None;
     }
-    // SAFETY: the proxy's reference, now ours.
-    Some((unsafe { IDXGIFactory2::from_raw(raw) }, queue))
+    Some(upgraded)
 }
 
 pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error>) {
@@ -800,14 +765,27 @@ fn index(frame: u64) -> u32 {
 // Reflex through Streamline, for `crate::reflex` (same frame numbers, same
 // marker kinds: SL's PCL markers are NVAPI's).
 
+/// `LEONIDA_SL_MARKERS_OPTIMIZE=0`: Reflex through Streamline does not use
+/// the markers to optimise (as before 2.0.6), for measuring what it costs.
+fn markers_optimize() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LEONIDA_SL_MARKERS_OPTIMIZE").is_ok_and(|v| v.trim() == "0");
+        tracing::info!(on, "Streamline: Reflex uses its markers to optimise (LEONIDA_SL_MARKERS_OPTIMIZE)");
+        on
+    })
+}
+
 /// `slReflexSetOptions`: 0 off, 1 low latency, 2 with boost. The SL result.
+/// The markers are used to optimise (DLSS-G paces with them). Adapted from
+/// skuza-oss/vodka (`streamline::reflex_mode`), GPL-3.0-or-later.
 pub(crate) fn reflex_set(mode: u32) -> i32 {
     let Some(set) = FUNCTIONS.get().and_then(|f| f.reflex_set_options) else { return -1 };
     let options = abi::ReflexOptions {
         base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
         mode,
         frame_limit_us: 0,
-        use_markers_to_optimize: false,
+        use_markers_to_optimize: markers_optimize(),
         virtual_key: 0,
         id_thread: 0,
     };
@@ -850,6 +828,20 @@ struct State {
     previous_sizes: Option<[[u32; 2]; 3]>,
     /// The picture rectangle was last sent as a barred one (see [`send_picture`]).
     barred: bool,
+    /// What [`tag_on_list`] did for the coming present: its Reflex frame,
+    /// whether the frame was tagged and its sizes. Taken by [`before_present`].
+    prepared: Option<(u64, bool, Option<[[u32; 2]; 3]>)>,
+    /// Consecutive presents on with one frame shown ([`watch_stuck`]).
+    stuck: u32,
+    /// Off and on cycles since a generated frame was last shown.
+    tries: u32,
+    /// When the last cycle was asked.
+    last_retry: Option<std::time::Instant>,
+    /// The window did not have the focus at the last present.
+    unfocused: bool,
+    /// An off-and-on cycle is due ([`watch_stuck`]): the next present is
+    /// made with DLSS-G off, the one after with it on again.
+    rearm_pending: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -859,6 +851,29 @@ static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+/// Since the last report line: presents with frame generation wanted and no
+/// Reflex frame number or token, with no frame inputs, Streamline calls that
+/// refused (constants, tags), `slDLSSGSetOptions` calls that turned it on and
+/// off, and off-and-on cycles of [`watch_stuck`].
+static NO_FRAME: AtomicU64 = AtomicU64::new(0);
+static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
+static REFUSED_CALLS: AtomicU64 = AtomicU64::new(0);
+static SWITCHED_ON: AtomicU64 = AtomicU64::new(0);
+static SWITCHED_OFF: AtomicU64 = AtomicU64::new(0);
+static REARMS: AtomicU64 = AtomicU64::new(0);
+/// Presents at which DLSS-G was on (frames shown counted by [`after_present`]).
+static ON_PRESENTS: AtomicU64 = AtomicU64::new(0);
+/// Since the last report line: the time spent in Streamline's Present (the
+/// graphics queue's lock held), in all and the longest, in microseconds.
+static PRESENT_US: AtomicU64 = AtomicU64::new(0);
+static PRESENT_MOST_US: AtomicU64 = AtomicU64::new(0);
+
+/// One Present on Streamline's swap chain took `took` (`crate::host`).
+pub(crate) fn present_took(took: std::time::Duration) {
+    let us = took.as_micros() as u64;
+    PRESENT_US.fetch_add(us, Relaxed);
+    PRESENT_MOST_US.fetch_max(us, Relaxed);
+}
 
 /// Where the picture is in a back buffer of `size`: the part `bars` (the
 /// window's aspect viewport) covers, or all of it where there are no bars.
@@ -924,46 +939,194 @@ fn refused(quiet: u32, optiscaler: bool) -> bool {
 /// What to do about [`refused`], for the log and the menu's status.
 const REFUSED_ADVICE: &str = "with MFG Unlocker on an RTX 20/30 card add OptiScaler (FGInput=dlssg, FGOutput=xefg), or pick the FSR frame generator and remove the unlocker: docs/frame-generation.md";
 
-/// Before the present of frame `frame` (its Reflex number) of a picture of
-/// `size` (the back buffer's): the frame's constants and tags, and frame
-/// generation switched as the layer's setting asks. Call only on a swap
-/// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
-    if !live() {
+/// Whether the frame's inputs are tagged valid only now, on the present's
+/// own list, which Streamline copies them on (the default), or valid until the
+/// present with no list (`LEONIDA_SL_TAGS=present`, as before). The input
+/// copies are one pair the title's next upscaler dispatch writes again, while
+/// DLSS-G reads what was tagged later, on its own thread: a copy taken at the
+/// tag is the frame's own. Adapted from skuza-oss/vodka (`streamline::tag`),
+/// GPL-3.0-or-later.
+fn tags_now() -> bool {
+    static NOW: OnceLock<bool> = OnceLock::new();
+    *NOW.get_or_init(|| {
+        let value = std::env::var("LEONIDA_SL_TAGS").unwrap_or_default();
+        let now = !value.trim().eq_ignore_ascii_case("present");
+        tracing::info!(
+            lifecycle = if now { "valid now, copied on the present's list" } else { "valid until the present" },
+            "Streamline: how the frame's depth and motion vectors are tagged (LEONIDA_SL_TAGS)"
+        );
+        now
+    })
+}
+
+/// `texture` in host state `state`, described as manual hooking asks: with
+/// it Streamline tracks no resource, so the host gives the size, format,
+/// levels and flags. Adapted from skuza-oss/vodka (`streamline::tag`),
+/// GPL-3.0-or-later.
+fn described(texture: &ID3D12Resource, state: u32) -> abi::Resource {
+    let mut resource = abi::Resource::texture(texture.as_raw(), state);
+    // SAFETY: a live texture of ours.
+    let desc = unsafe { texture.GetDesc() };
+    resource.width = desc.Width as u32;
+    resource.height = desc.Height;
+    resource.native_format = desc.Format.0 as u32;
+    resource.mip_levels = u32::from(desc.MipLevels);
+    resource.array_layers = u32::from(desc.DepthOrArraySize);
+    resource.flags = desc.Flags.0 as u32;
+    resource
+}
+
+/// On the present's own list, closed and run before the present of frame
+/// `frame` (its Reflex number) of a picture of `size`: the frame's constants,
+/// and its depth and motion vectors tagged valid now, so Streamline copies
+/// them on `list` ([`tags_now`]). [`before_present`] then switches frame
+/// generation. `hudless`: the picture before the title's interface planes,
+/// at the back buffer's size, in its state (Streamline copies it too).
+/// `plain`: a frame read back at once (a saved one), presented with frame
+/// generation off. Call only on a swap chain that is Streamline's ([`live`]).
+pub(crate) fn tag_on_list(
+    list: &ID3D12GraphicsCommandList,
+    frame: u64,
+    size: [u32; 2],
+    hudless: Option<(&ID3D12Resource, u32)>,
+    plain: bool,
+) {
+    if !live() || !tags_now() {
         return;
     }
-    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
-    PRESENTS.fetch_add(1, Relaxed);
+    let Some(sl) = SL.get() else { return };
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
-    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
+    let (tagged, sizes) = tag_frame(sl, state, Some(list), frame, size, wanted, hudless, plain);
+    state.prepared = Some((frame, tagged, sizes));
+}
+
+/// Whether the present's list should copy the HUD-less picture
+/// ([`hudless_target`]): Streamline generates, its tags go on that list and
+/// frame generation is asked for.
+/// Only for a present that will be tagged with DLSS-G on: a Reflex frame
+/// `frame`, the frame's inputs waiting, no off-and-on cycle due at it, and
+/// the colour without the interface not switched off (`LEONIDA_FG_HUDLESS=0`).
+pub(crate) fn wants_hudless(frame: u64) -> bool {
+    live()
+        && tags_now()
+        && frame != 0
+        && crate::dlssfg::asked_count() != 0
+        && !crate::hudless::switched_off()
+        && crate::dlssfg::inputs_waiting()
+        && !STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.rearm_pending)
+}
+
+/// The HUD-less picture of ours ([`hudless_target`]): the texture, its size
+/// and format.
+static HUDLESS: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
+
+/// Frame generation is no longer asked for, or the swap chain is made
+/// again: the HUD-less picture goes (retired: lists in flight may read it).
+fn release_hudless() {
+    if let Some((old, _, _)) = HUDLESS.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        crate::host::retire(Box::new(old));
+    }
+}
+
+/// The HUD-less picture for Streamline, at the back buffer's `size` and
+/// `format`: a texture of ours, in `D3D12_RESOURCE_STATE_COPY_DEST` between
+/// uses, made again when either changes (the one before retired). The host
+/// copies its back buffer into it once the title's picture is there and
+/// before the interface planes go over it. Adapted from skuza-oss/vodka
+/// (`dlssfg::sl_stretched`, the HUD-less colour), GPL-3.0-or-later.
+pub(crate) fn hudless_target(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+    let mut made = HUDLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((t, s, f)) = made.as_ref()
+        && *s == size
+        && *f == format.0
+    {
+        return Some(t.clone());
+    }
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size[0]),
+        Height: size[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut texture: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a texture.
+    let result = unsafe {
+        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture)
+    };
+    let Some(texture) = result.ok().and(texture) else {
+        once!(warn, width = size[0], height = size[1], "Streamline: no HUD-less picture of ours (no texture); frames are tagged without it");
+        return None;
+    };
+    tracing::info!(width = size[0], height = size[1], format = format.0, "Streamline: a HUD-less picture of ours made; it is tagged with each frame");
+    if let Some((old, _, _)) = made.replace((texture.clone(), size, format.0)) {
+        // Lists in flight may still read the one made before.
+        crate::host::retire(Box::new(old));
+    }
+    Some(texture)
+}
+
+/// The frame's constants and tags (on `list`, valid now, or with no list
+/// valid until the present), and the input copies kept; whether it was
+/// tagged, and its render, vector and output sizes.
+#[allow(clippy::too_many_arguments)]
+fn tag_frame(
+    sl: &Sl,
+    state: &mut State,
+    list: Option<&ID3D12GraphicsCommandList>,
+    frame: u64,
+    size: [u32; 2],
+    wanted: u32,
+    hudless: Option<(&ID3D12Resource, u32)>,
+    plain: bool,
+) -> (bool, Option<[[u32; 2]; 3]>) {
+    // (The inputs are taken whatever: each frame's are its own.)
+    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0 && !plain);
     let previous_sizes = state.previous_sizes.take();
+    if plain {
+        // As skuza-oss/vodka (`dlssfg::streamline_frame`): a frame read back
+        // at once is presented with frame generation off.
+        if wanted != 0 {
+            NO_INPUTS.fetch_add(1, Relaxed);
+        }
+        return (false, None);
+    }
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
         if wanted != 0 {
+            NO_FRAME.fetch_add(1, Relaxed);
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
-        switch(functions, state, false, wanted, size);
-        return;
+        return (false, None);
     }
     let Some(token) = frame_token(sl, index(frame)) else {
+        NO_FRAME.fetch_add(1, Relaxed);
         once!(warn, frame, "Streamline: no frame token");
-        switch(functions, state, false, wanted, size);
-        return;
+        return (false, None);
     };
+    if wanted != 0 && inputs.is_none() {
+        NO_INPUTS.fetch_add(1, Relaxed);
+    }
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
+    let lifecycle = if list.is_some() { abi::ONLY_VALID_NOW } else { abi::VALID_UNTIL_PRESENT };
     let tagged = inputs.as_ref().is_some_and(|f| {
         let constants = f.constants(previous_sizes != sizes);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
         if code != 0 {
+            REFUSED_CALLS.fetch_add(1, Relaxed);
             once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
             return false;
         }
-        let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
-        let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
+        let mut depth = described(&f.depth, INPUT_STATE);
+        let mut vectors = described(&f.vectors, INPUT_STATE);
         // Where the picture is in the back buffer: all of it, or the middle
         // with bars where the window's aspect differs (`planes::aspect_viewport`).
         // Untold, DLSS-G lays the depth and vectors over the whole buffer, the
@@ -973,17 +1136,28 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         let picture = picture_in(crate::planes::aspect_viewport(size), size);
         let (send, barred) = send_picture(state.barred, picture != abi::Extent::sized(size));
         state.barred = barred;
+        let mut hudless = hudless.filter(|_| list.is_some()).map(|(texture, state)| described(texture, state));
         let mut tags = vec![
-            abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
-            abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
+            abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, lifecycle, abi::Extent::sized(f.render)),
+            abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, lifecycle, abi::Extent::sized(f.vectors_size)),
         ];
+        // The picture before the interface, at the back buffer's size (on
+        // `list`, valid now: copied there). Adapted from skuza-oss/vodka
+        // (`streamline::tag`, its HUD-less tag), GPL-3.0-or-later.
+        if let Some(hudless) = hudless.as_mut() {
+            tags.push(abi::ResourceTag::new(hudless, abi::BUFFER_HUDLESS_COLOR, abi::ONLY_VALID_NOW, abi::Extent::sized(size)));
+        }
         if send {
+            // (No resource: valid until the present whatever the others are.)
             tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, picture));
         }
-        // SAFETY: tags of live textures of ours in their state of rest;
-        // the lists that wrote them were submitted before this present.
-        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        let raw_list = list.map_or(std::ptr::null_mut(), |l| l.as_raw());
+        // SAFETY: tags of live textures of ours in their state of rest (on
+        // `list` too, where nothing moves them); the lists that wrote them
+        // were submitted before this one, or before this present.
+        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, raw_list) };
         if code != 0 {
+            REFUSED_CALLS.fetch_add(1, Relaxed);
             once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
             return false;
         }
@@ -1000,13 +1174,15 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             jitter = ?constants.jitter_offset,
             mvec_scale = ?constants.mvec_scale,
             picture = ?picture,
+            on_list = list.is_some(),
+            hudless = hudless.is_some(),
             "Streamline: the first frame with depth and motion vectors tagged"
         );
         true
     });
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_BACKBUFFER]
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_BACKBUFFER]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -1020,8 +1196,42 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             crate::host::retire(old);
         }
     }
-    switch(functions, state, tagged, wanted, size);
-    if tagged && state.on {
+    (tagged, sizes)
+}
+
+/// Before the present of frame `frame` (its Reflex number) of a picture of
+/// `size` (the back buffer's): the frame's constants and tags, unless
+/// [`tag_on_list`] gave them on the present's list, and frame generation
+/// switched as the layer's setting asks. Call only on a swap chain that is
+/// Streamline's ([`live`]).
+pub(crate) fn before_present(frame: u64, size: [u32; 2], plain: bool) {
+    if !live() {
+        return;
+    }
+    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+    PRESENTS.fetch_add(1, Relaxed);
+    let wanted = crate::dlssfg::asked_count();
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = state.get_or_insert_with(State::default);
+    let (tagged, sizes) = match state.prepared.take() {
+        Some((prepared, tagged, sizes)) if prepared == frame => (tagged, sizes),
+        _ => tag_frame(sl, state, None, frame, size, wanted, None, plain),
+    };
+    present_step(functions, state, tagged, sizes, wanted);
+}
+
+/// Frame generation switched for the coming present: on where the frame was
+/// tagged and it is asked for, except at an off-and-on cycle that is due
+/// ([`watch_stuck`]), whose off is this present's (the on comes at the next:
+/// never off and on again before one present, as skuza-oss/vodka's
+/// `dlssg_rearm`, GPL-3.0-or-later).
+fn present_step(functions: &Functions, state: &mut State, tagged: bool, sizes: Option<[[u32; 2]; 3]>, wanted: u32) {
+    let rearm = std::mem::take(&mut state.rearm_pending);
+    switch(functions, state, tagged && !rearm, wanted);
+    if rearm {
+        // The frame after the cycle starts its history anew.
+        state.previous_sizes = None;
+    } else if tagged && state.on {
         state.previous_sizes = sizes;
     }
 }
@@ -1032,16 +1242,26 @@ fn kept_limit(swapchain_buffers: u32) -> usize {
     (swapchain_buffers as usize).saturating_add(2)
 }
 
-fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
+/// DLSS-G's options: on with `count` frames generated to each of the
+/// title's, or off, its resources kept while off (it comes back without a
+/// stall); the back buffers, sizes and formats left to DLSS-G, the
+/// presenting queue blocked while it works (no parallel queue), no error
+/// callback. Adapted from skuza-oss/vodka (`streamline::dlssg`),
+/// GPL-3.0-or-later.
+fn options(on: bool, count: u32) -> abi::DlssgOptions {
+    let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
+    options.num_frames_to_generate = count.max(1);
+    options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+    options
+}
+
+fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
     if on && state.native_most == 0 {
         crate::mfg::try_unlock_loaded_providers();
-        let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
-        options.num_back_buffers = buffers();
-        options.color_width = size[0];
-        options.color_height = size[1];
+        let options = options(true, 1);
         let mut s = abi::DlssgState::default();
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
@@ -1064,13 +1284,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         crate::mfg::try_unlock_loaded_providers();
     }
     let try_set = |enable: bool, gen_count: u32| -> i32 {
-        let mut options = abi::DlssgOptions::new(if enable { abi::DLSSG_ON } else { abi::DLSSG_OFF });
-        options.num_frames_to_generate = gen_count.max(1);
-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
-        options.num_back_buffers = buffers();
-        options.color_width = size[0];
-        options.color_height = size[1];
-        options.on_error_callback = Some(present_error);
+        let options = options(enable, gen_count);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }
     };
@@ -1078,6 +1292,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     let code = try_set(on, generated);
     tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
     if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+        if on != was_on {
+            if on { &SWITCHED_ON } else { &SWITCHED_OFF }.fetch_add(1, Relaxed);
+        }
         if on && !was_on {
             crate::mfg::try_unlock_loaded_providers();
         }
@@ -1094,6 +1311,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         if !on {
             FG_PER.store(1, Relaxed);
             QUIET.store(0, Relaxed);
+            if wanted == 0 {
+                release_hudless();
+            }
         }
         return;
     }
@@ -1117,6 +1337,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
                 "Streamline: slDLSSGSetOptions stepped down generated frames"
             );
             if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+                if !state.on {
+                    SWITCHED_ON.fetch_add(1, Relaxed);
+                }
                 state.on = true;
                 state.generated = fallback;
                 state.most = state.most.min(fallback);
@@ -1127,28 +1350,44 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     }
 }
 
-unsafe extern "C" fn present_error(error: *const i32) {
-    // SAFETY: the error for the call.
-    let code = unsafe { error.as_ref() }.copied().unwrap_or(0);
-    once!(warn, hresult = format_args!("{:#x}", code as u32), "Streamline: DLSS Frame Generation: a present failed");
-}
-
 /// After the present: what DLSS-G says it showed.
-pub(crate) fn after_present() {
+/// The present was made in window `hwnd`. Adapted in part from
+/// skuza-oss/vodka (`dlssfg::streamline_frame`: a state that cannot be read
+/// counts as one frame shown, and the focus), GPL-3.0-or-later.
+pub(crate) fn after_present(hwnd: windows::Win32::Foundation::HWND) {
     if !live() {
         return;
     }
-    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
-    let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
-    if !on {
+    let Some(functions) = FUNCTIONS.get() else { return };
+    let Some(get_state) = functions.dlssg_get_state else { return };
+    let focused = has_focus(hwnd);
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(own) = guard.as_mut() else { return };
+    if !own.on {
+        // Followed while off too: the focus coming back while it is off is
+        // not a return to make a cycle for.
+        own.unfocused = !focused;
         return;
     }
+    ON_PRESENTS.fetch_add(1, Relaxed);
     let mut state = abi::DlssgState::default();
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-    if code != 0 {
+    if code != 0 && code != abi::RESULT_WARN_OUT_OF_VRAM {
+        REFUSED_CALLS.fetch_add(1, Relaxed);
+        once!(warn, "Streamline: slDLSSGGetState: {} ({code})", abi::result_name(code));
+        // Still one present more that showed no generated frame.
+        watch_stuck(own, 1, u32::MAX, focused, std::time::Instant::now());
         return;
+    }
+    let vsync = if state.is_vsync_support_available != 0 { VSYNC_YES } else { VSYNC_NO };
+    if VSYNC_SUPPORT.swap(vsync, Relaxed) != vsync {
+        tracing::info!(
+            supported = vsync == VSYNC_YES,
+            asked = crate::host::vsync_requested(),
+            "Streamline: DLSS Frame Generation says whether its presents can wait for the refresh (LEONIDA_VSYNC)"
+        );
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
     let (quiet, say) = quiet_step(QUIET.load(Relaxed), state.num_frames_actually_presented);
@@ -1168,6 +1407,139 @@ pub(crate) fn after_present() {
             "Streamline: DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
         );
     }
+    watch_stuck(own, state.num_frames_actually_presented, state.status, focused, std::time::Instant::now());
+}
+
+/// What DLSS-G last said of presents that wait for the refresh: not asked
+/// yet, it cannot, it can.
+const VSYNC_UNKNOWN: u8 = 0;
+const VSYNC_NO: u8 = 1;
+const VSYNC_YES: u8 = 2;
+static VSYNC_SUPPORT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(VSYNC_UNKNOWN);
+
+/// The interval and flags of a present on Streamline's swap chain: with
+/// `LEONIDA_VSYNC=1` at the refresh (interval 1), unless DLSS-G said it
+/// cannot (interval 0, no tearing); else interval 0 and tearing where the
+/// system allows it, as every other present. Adapted from skuza-oss/vodka
+/// (`host::present_params`), GPL-3.0-or-later.
+pub(crate) fn present_params(vsync: bool, plain_flags: DXGI_PRESENT) -> (u32, DXGI_PRESENT) {
+    present_params_for(vsync, VSYNC_SUPPORT.load(Relaxed), plain_flags)
+}
+
+fn present_params_for(vsync: bool, support: u8, plain_flags: DXGI_PRESENT) -> (u32, DXGI_PRESENT) {
+    match (vsync, support) {
+        (false, _) => (0, plain_flags),
+        (true, VSYNC_NO) => {
+            once!(
+                warn,
+                "Streamline: DLSS Frame Generation says its presents cannot wait for the refresh here (LEONIDA_VSYNC=1): interval 0 without tearing"
+            );
+            (0, DXGI_PRESENT(0))
+        }
+        (true, _) => (1, DXGI_PRESENT(0)),
+    }
+}
+
+/// Presents in a row, frame generation on, with one frame shown each, before
+/// it is switched off for one present and on again at the next.
+const STUCK_AFTER: u32 = 90;
+/// Such cycles until a generated frame is shown again; then one more each
+/// [`STUCK_COOLDOWN`].
+const STUCK_TRIES: u32 = 3;
+const STUCK_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// `LEONIDA_SL_REARM=0`: no off-and-on cycle ([`watch_stuck`]).
+fn rearm_allowed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LEONIDA_SL_REARM").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// What [`watch_stuck`] does after a present: nothing, or frame generation
+/// off now (on again at the next present, by [`switch`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Stuck {
+    Fine,
+    /// The `n`th cycle since a generated frame was last shown (0: the one
+    /// after the cooldown).
+    Rearm(u32),
+    /// The window has the focus again.
+    Regained,
+}
+
+/// One present more with frame generation on and `shown` frames shown for
+/// the title's one, at `now`, the window `focused` (and `regained`: it was
+/// not at the present before): whether to switch it off for one present.
+/// A DLSS-G that took the options and shows nothing generated is turned off
+/// and on again (two presents, never twice on one), at most [`STUCK_TRIES`]
+/// times, then once each [`STUCK_COOLDOWN`]; once at once when the window
+/// has the focus again (DWM pauses DLSS-G's pacing while it has not), and
+/// no try is spent while it has not. Adapted from skuza-oss/vodka
+/// (`dlssfg::streamline_frame`, its stuck and focus recovery),
+/// GPL-3.0-or-later.
+fn stuck_step(state: &mut State, shown: u32, focused: bool, regained: bool, now: std::time::Instant) -> Stuck {
+    if regained || shown >= 2 {
+        state.stuck = 0;
+        state.tries = 0;
+        state.last_retry = None;
+        return if regained { Stuck::Regained } else { Stuck::Fine };
+    }
+    if !focused {
+        state.stuck = 0;
+        return Stuck::Fine;
+    }
+    if state.tries < STUCK_TRIES {
+        state.stuck += 1;
+        if state.stuck < STUCK_AFTER {
+            return Stuck::Fine;
+        }
+        state.stuck = 0;
+        state.tries += 1;
+        state.last_retry = Some(now);
+        return Stuck::Rearm(state.tries);
+    }
+    if state.last_retry.is_some_and(|t| now.duration_since(t) >= STUCK_COOLDOWN) {
+        state.stuck = 0;
+        state.tries = 0;
+        state.last_retry = Some(now);
+        return Stuck::Rearm(0);
+    }
+    Stuck::Fine
+}
+
+/// Whether the window `hwnd` has the focus (or no window has).
+fn has_focus(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    // SAFETY: a plain query.
+    let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    foreground.0.is_null() || foreground == hwnd
+}
+
+fn watch_stuck(state: &mut State, shown: u32, status: u32, focused: bool, now: std::time::Instant) {
+    // (Not short-circuited: the focus is noted at every present.)
+    let was_unfocused = std::mem::replace(&mut state.unfocused, !focused);
+    let regained = focused && was_unfocused;
+    let step = stuck_step(state, shown, focused, regained, now);
+    if step == Stuck::Fine || (!rearm_allowed() && step != Stuck::Regained) {
+        return;
+    }
+    // Off at the next present, on at the one after ([`present_step`]).
+    state.rearm_pending = true;
+    REARMS.fetch_add(1, Relaxed);
+    match step {
+        Stuck::Regained => tracing::info!(
+            "Streamline: the window has the focus again; DLSS Frame Generation off for the next present, on again at the one after"
+        ),
+        Stuck::Rearm(0) => tracing::info!(
+            status = format_args!("{status:#x}"),
+            "Streamline: cooldown elapsed after the off-and-on cycles; DLSS Frame Generation off for the next present, on again at the one after"
+        ),
+        Stuck::Rearm(tries) => tracing::warn!(
+            presents = STUCK_AFTER,
+            tries,
+            status = format_args!("{status:#x}"),
+            "Streamline: DLSS Frame Generation showed one frame a present; off for the next present, on again at the one after (LEONIDA_SL_REARM=0: never)"
+        ),
+        Stuck::Fine => {}
+    }
 }
 
 /// Before the swap chain's buffers are made again: frame generation off
@@ -1179,16 +1551,19 @@ pub(crate) fn resizing() {
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = state.as_mut().filter(|s| s.on) {
-        let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+        let options = options(false, 1);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         // SAFETY: filled options.
         unsafe { set_options(&viewport, &options) };
         s.on = false;
         s.generated = 0;
         s.previous_sizes = None;
+        s.rearm_pending = false;
         FG_PER.store(1, Relaxed);
         QUIET.store(0, Relaxed);
     }
+    drop(state);
+    release_hudless();
 }
 
 /// Frames shown for each of the title's, as DLSS-G last said (1: none
@@ -1225,23 +1600,40 @@ pub(crate) fn status() -> Option<String> {
     Some(said)
 }
 
-/// A line for the frame-rate report.
-#[allow(dead_code)]
-pub(crate) fn line(frames: f64) {
+/// The report's line (each frame-rate line of the log, release builds
+/// too) while Streamline's frame generation is in: what was counted since the
+/// last. Generated frames shown are what DLSS-G says it presented beyond the
+/// title's own (`numFramesActuallyPresented`, read after each present it was
+/// on); the display's own drops are not readable here (PresentMon).
+pub(crate) fn report_line() {
     if !live() {
         return;
     }
-    let presents = PRESENTS.swap(0, Relaxed);
+    // Every count taken, so that a stretch with no present leaves none to
+    // the next line.
+    let take = |v: &AtomicU64| v.swap(0, Relaxed);
+    let (presents, on, shown) = (take(&PRESENTS), take(&ON_PRESENTS), take(&SHOWN));
+    let (tagged, untagged, no_inputs, no_frame) = (take(&TAGGED), take(&UNTAGGED), take(&NO_INPUTS), take(&NO_FRAME));
+    let (refused, switched_on, switched_off, rearms) =
+        (take(&REFUSED_CALLS), take(&SWITCHED_ON), take(&SWITCHED_OFF), take(&REARMS));
+    let (present_us, present_most_us) = (take(&PRESENT_US), take(&PRESENT_MOST_US));
     if presents == 0 {
         return;
     }
-    tracing::debug!(
-        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged, {} without inputs, {} frames shown by DLSS-G, status {:#x}",
-        presents as f64 / frames.max(1.0),
-        TAGGED.swap(0, Relaxed),
-        UNTAGGED.swap(0, Relaxed),
-        SHOWN.swap(0, Relaxed),
+    let (generated, most) = STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or((0, 0), |s| (if s.on { s.generated } else { 0 }, s.most));
+    tracing::info!(
+        "  Streamline frame generation: {presents} presents of the title's, {on} with DLSS-G on ({generated} generated asked, {most} most), \
+         {shown} frames shown by DLSS-G of which {} generated; {tagged} tagged, {untagged} untagged ({no_inputs} without inputs, {no_frame} without a Reflex frame), \
+         {refused} calls refused, switched on {switched_on} and off {switched_off}, {rearms} off-and-on cycles; status {:#x}; \
+         Present {:.2} ms on average, the longest {:.1} ms",
+        shown.saturating_sub(on),
         FG_STATUS.load(Relaxed),
+        present_us as f64 / 1e3 / presents as f64,
+        present_most_us as f64 / 1e3,
     );
 }
 
@@ -1337,6 +1729,87 @@ mod tests {
         let sl_variant = Path::new(r"c:/leonida/bin/streamline/");
         assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
         assert_eq!(plugin_search_paths(sl, None).len(), 1);
+    }
+
+    /// DLSS-G took the options and shows one frame a present: off for one
+    /// present after STUCK_AFTER of them, three times, then once a cooldown.
+    #[test]
+    fn a_stuck_generator_is_cycled_three_times_then_after_a_cooldown() {
+        let t = std::time::Instant::now();
+        let mut state = State::default();
+        let mut cycles = Vec::new();
+        for n in 0..STUCK_AFTER * 5 {
+            if let Stuck::Rearm(tries) = stuck_step(&mut state, 1, true, false, t) {
+                cycles.push((n, tries));
+            }
+        }
+        let after = STUCK_AFTER - 1;
+        assert_eq!(cycles, [(after, 1), (after + STUCK_AFTER, 2), (after + 2 * STUCK_AFTER, 3)]);
+        // No more before the cooldown; at its end one at once, then the
+        // count starts again.
+        assert_eq!(stuck_step(&mut state, 1, true, false, t + STUCK_COOLDOWN / 2), Stuck::Fine);
+        assert_eq!(stuck_step(&mut state, 1, true, false, t + STUCK_COOLDOWN), Stuck::Rearm(0));
+        assert_eq!(state.tries, 0);
+        let rearmed = (0..STUCK_AFTER).filter(|_| stuck_step(&mut state, 1, true, false, t + STUCK_COOLDOWN) != Stuck::Fine).count();
+        assert_eq!(rearmed, 1);
+        // A generated frame shown resets everything.
+        assert_eq!(stuck_step(&mut state, 3, true, false, t), Stuck::Fine);
+        assert_eq!((state.stuck, state.tries, state.last_retry), (0, 0, None));
+    }
+
+    /// `slDLSSGSetOptions` as the tests see it: the modes asked, in order.
+    static ASKED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn record(_: *const abi::ViewportHandle, options: *const abi::DlssgOptions) -> i32 {
+        // SAFETY: the options of the call.
+        ASKED.lock().unwrap().push(unsafe { (*options).mode });
+        abi::RESULT_OK
+    }
+
+    /// An off-and-on cycle (stuck, or the focus back) asks for nothing after
+    /// the present that called for it: off at the next present, on at the
+    /// one after, never both before one present.
+    #[test]
+    fn a_cycle_is_off_for_one_whole_present_then_on_at_the_next() {
+        let functions = Functions { dlssg_set_options: Some(record), ..Default::default() };
+        let mut state = State { native_most: 1, most: 1, stepped_down: true, ..Default::default() };
+        let t = std::time::Instant::now();
+        let (on, off) = (abi::DLSSG_ON, abi::DLSSG_OFF);
+        ASKED.lock().unwrap().clear();
+        present_step(&functions, &mut state, true, None, 1);
+        assert_eq!(*ASKED.lock().unwrap(), [on]);
+        // Stuck: the cycle is only scheduled after a present.
+        for _ in 0..STUCK_AFTER {
+            watch_stuck(&mut state, 1, 0, true, t);
+        }
+        assert!(state.rearm_pending && state.on);
+        assert_eq!(*ASKED.lock().unwrap(), [on]);
+        present_step(&functions, &mut state, true, None, 1);
+        assert_eq!(*ASKED.lock().unwrap(), [on, off]);
+        assert!(!state.on && !state.rearm_pending);
+        present_step(&functions, &mut state, true, None, 1);
+        assert_eq!(*ASKED.lock().unwrap(), [on, off, on]);
+        // The focus goes and comes back: the same, one present off.
+        watch_stuck(&mut state, 3, 0, false, t);
+        assert!(!state.rearm_pending);
+        watch_stuck(&mut state, 3, 0, true, t);
+        assert!(state.rearm_pending);
+        present_step(&functions, &mut state, true, None, 1);
+        present_step(&functions, &mut state, true, None, 1);
+        assert_eq!(*ASKED.lock().unwrap(), [on, off, on, off, on]);
+    }
+
+    #[test]
+    fn no_try_is_spent_without_the_focus_and_its_return_rearms_at_once() {
+        let t = std::time::Instant::now();
+        let mut state = State::default();
+        for _ in 0..STUCK_AFTER * 3 {
+            assert_eq!(stuck_step(&mut state, 1, false, false, t), Stuck::Fine);
+        }
+        assert_eq!((state.stuck, state.tries), (0, 0));
+        state.tries = STUCK_TRIES;
+        assert_eq!(stuck_step(&mut state, 1, true, true, t), Stuck::Regained);
+        assert_eq!((state.stuck, state.tries, state.last_retry), (0, 0, None));
     }
 
     #[test]
