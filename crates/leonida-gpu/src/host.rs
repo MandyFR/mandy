@@ -5812,6 +5812,7 @@ mod nvidia_blackwell_tests {
             "NVIDIA GeForce RTX 5080",
             "NVIDIA GeForce RTX 5090",
             "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+            "RTX 5000 Blackwell",
         ] {
             assert!(is_nvidia_blackwell_description(blackwell), "{blackwell}");
         }
@@ -18452,6 +18453,8 @@ impl Host {
             && !xefg
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
+            // Not warped on this path: counted for the log.
+            crate::framewarp::present_done();
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -18494,7 +18497,7 @@ impl Host {
                 self,
                 list,
                 shown,
-                [width, height],
+                [own.0, own.1],
                 format,
                 streamline,
                 streamline && crate::dlssfg::asked_count() != 0,
@@ -18525,7 +18528,17 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    // The warped picture is scaled or letterboxed as the
+                    // title's would be; it goes back to its state of rest.
+                    let (rest, drawn_from) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                    if let Some(warped) = &warp.picture {
+                        list.ResourceBarrier(&[transition(warped, rest, drawn_from)]);
+                    }
+                    let picture = warp.picture.as_ref().unwrap_or(texture);
+                    crate::planes::record(self, list, &back, [width, height], format, picture, format, false);
+                    if let Some(warped) = &warp.picture {
+                        list.ResourceBarrier(&[transition(warped, drawn_from, rest)]);
+                    }
                 }
             }
             // Intel's swap chain: the frame's inputs and its picture without
@@ -18658,7 +18671,7 @@ impl Host {
             // the present (`crate::slfg::tag_on_list`).
             if streamline {
                 let hudless = sl_hudless.as_ref().map(|t| (t, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32));
-                let field = warp.field.as_ref().map(|(t, size)| (t, crate::framewarp::field::REST.0 as u32, *size));
+                let field = warp.field.as_ref().map(|f| (&f.texture, crate::framewarp::field::REST.0 as u32, f.size));
                 let field_tag = crate::slfg::tag_on_list(list, crate::reflex::presenting(), [width, height], hudless, field, read_now);
                 // Only Streamline refusing the tag pauses the warp under generation.
                 if field_tag == crate::slfg::FieldTag::Refused {
@@ -20373,6 +20386,8 @@ fn pump() {
     }
 }
 
+/// By the adapter's name. The launcher offers neural rendering by the same
+/// rule (`isRtx50` in `launcher/src/lib/settings/rules.ts`): change both together.
 pub(crate) fn is_nvidia_blackwell_description(description: &str) -> bool {
     let upper = description.to_ascii_uppercase();
     if upper.contains("BLACKWELL") {

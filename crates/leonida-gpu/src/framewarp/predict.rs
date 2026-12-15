@@ -13,7 +13,8 @@
 //!   (`0ede3b2`, GPL-3.0-or-later) by tomk134.
 //!
 //! Every estimate learnt from the camera is forgotten on a camera cut, a look
-//! lock, a menu, a view or seat change and a missed present.
+//! lock, a menu and a view or seat change. A present without a frame of the
+//! title's is only not warped: nothing learnt is forgotten.
 
 use std::collections::VecDeque;
 
@@ -294,6 +295,12 @@ impl Orbit {
 /// What [`PoseTracker::predict`] gives the warp.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Prediction {
+    /// The frame does not follow the one before it (a cut, a lock, the first
+    /// frame, a long one): nothing was predicted.
+    pub(super) cut: bool,
+    /// The player turned the camera, by the mouse or the stick, around or
+    /// after this frame's input: without, there is no turn to add.
+    pub(super) driven: bool,
     /// Right and up, radians, as applied.
     pub(super) turn: [f64; 2],
     pub(super) radius: f64,
@@ -694,9 +701,11 @@ impl PoseTracker {
         let prev = self.prev_view.zip(self.prev_consumed);
         self.prev_view = Some(*view);
         self.prev_consumed = Some(c);
-        let Some((v, p)) = prev else {
-            return Prediction::default();
+        let cut = Prediction {
+            cut: true,
+            ..Default::default()
         };
+        let Some((v, p)) = prev else { return cut };
         let (yaw, pitch, jump) = observed_camera_delta(&v, view);
         let dt = c.frame_ns.saturating_sub(p.frame_ns);
         if reset
@@ -709,7 +718,7 @@ impl PoseTracker {
             || dot3(axis(&v, 1), axis(view, 1)) < 0.9
         {
             self.reset_prediction();
-            return Prediction::default();
+            return cut;
         }
         let mouse = [
             (c.mouse_x - p.mouse_x) as f64,
@@ -880,6 +889,11 @@ impl PoseTracker {
                 .iter()
                 .any(|a| a.known && a.eased > 0.05);
         Prediction {
+            cut: false,
+            driven: newer.is_some()
+                || remaining != [0.0; 2]
+                || mouse != [0.0; 2]
+                || pad != [0.0; 2],
             turn: self.correction,
             radius: self.orbit.effective() * self.tuning.orbit,
             trusted,

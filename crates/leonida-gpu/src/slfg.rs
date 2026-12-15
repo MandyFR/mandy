@@ -1260,6 +1260,11 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], plain: bool) {
         _ => tag_frame(sl, state, None, frame, size, wanted, None, None, plain, &mut FieldTag::NotSent),
     };
     present_step(functions, state, tagged, sizes, wanted);
+    if wanted == 0 {
+        // Whatever [`switch`] did: DLSS-G may have been off already (a menu, a
+        // frame without tags) when frame generation was turned off.
+        release_hudless();
+    }
 }
 
 /// Frame generation switched for the coming present: on where the frame was
@@ -1353,9 +1358,6 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
         if !on {
             FG_PER.store(1, Relaxed);
             QUIET.store(0, Relaxed);
-            if wanted == 0 {
-                release_hudless();
-            }
         }
         return;
     }

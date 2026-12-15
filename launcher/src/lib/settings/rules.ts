@@ -128,19 +128,49 @@ export function isRtx20or30(hardware: Pick<Hardware, 'gpu'> | null | undefined):
 }
 
 /**
- * A GeForce RTX 50 card by its name (RTX 5050 to 5090, desktop or laptop): the only cards DLSS 5 (Neural Rendering) runs
- * on. No name yet is not one.
+ * A GeForce RTX 50 card, or a workstation one of its generation (Blackwell), by its name: DLSS 5 (Neural Rendering) runs
+ * there with NVIDIA's own DLL. The game's rule (`is_nvidia_blackwell_description` in crates/leonida-gpu/src/host.rs):
+ * change both together. No name yet is not one.
  */
 export function isRtx50(hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
-  return !!hardware?.gpu && /\brtx\s*50[5-9]0\b/i.test(hardware.gpu)
+  const name = hardware?.gpu?.toUpperCase() ?? ''
+  if (name.includes('BLACKWELL')) return true
+  // An RTX 5000 is a Turing (Quadro) or an Ada card.
+  if (name.includes('QUADRO') || name.includes('RTX 5000') || /\bADA\b/.test(name)) return false
+  return name.includes('RTX 50')
 }
 
+/** The workstation cards of the Ampere series (`RTX A4000`) and of the Ada one (`RTX 4000 Ada Generation`). */
+const AMPERE_WORKSTATION = /^A(?:400|500|1000|2000|3000|4000|4500|5000|5500|6000)$/
+const ADA_WORKSTATION = /^(?:2000|3000|3500|4000|5000|6000)$/
+
 /**
- * A GeForce RTX 20, 30 or 40 card by its name (RTX 2050 to 4090, Ti and D too): DLSS 5 (Neural Rendering) runs there only
- * through the unsigned, third-party compatibility build (`dlss-nr-compat`). No name yet is not one.
+ * A GeForce RTX 20, 30 or 40 card (RTX 2050 to 4090, Ti and D too), or a workstation RTX of the Ampere or Ada series, by
+ * its name: DLSS 5 (Neural Rendering) runs there only through the unsigned, third-party compatibility build
+ * (`dlss-nr-compat`). The game's rule (`earlier_rtx` in crates/leonida-gpu/src/dlssnr.rs): change both together. No name
+ * yet is not one.
  */
 export function isRtx20to40(hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
-  return !!hardware?.gpu && /\brtx\s*[234]0[5-9]0(?:ti|d)?\b/i.test(hardware.gpu)
+  const words = (hardware?.gpu ?? '').toUpperCase().split(/\s+/).filter(Boolean)
+  const at = words.indexOf('RTX')
+  const model = words[at + 1]
+  if (at < 0 || !model) return false
+  if (at > 0 && words[at - 1] === 'GEFORCE') return /^[234]0[1-9]\d(?:TI|D)?$/.test(model)
+  // Workstation cards: "RTX" first, or after "NVIDIA".
+  if (at > 0 && !(at === 1 && words[0] === 'NVIDIA')) return false
+  const rest = words
+    .slice(at + 2)
+    .join(' ')
+    .replace(/ ?\b(?:LAPTOP|MOBILE)(?: GPU)?$/, '')
+  return (
+    (AMPERE_WORKSTATION.test(model) && /^(?:(?:6|8|12)GB)?$/.test(rest)) ||
+    (ADA_WORKSTATION.test(model) && /^(?:SFF )?ADA(?: GENERATION)?$/.test(rest))
+  )
+}
+
+/** An RTX card Frame Warp (NVIDIA Reflex 2) is offered on: the GeForce RTX 20 to 50 and the workstation ones beside them. */
+export function isRtxCard(hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
+  return isRtx50(hardware) || isRtx20to40(hardware)
 }
 
 /**

@@ -69,7 +69,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   source of four memory changes, written here in our own code: a streamed block given back takes off the counts what it
   was charged and the title's count never wraps below zero (`LEONIDA_PAGER_CHARGED`, on,
   `crates/leonida-gpu/src/pager.rs`); the placed buffers' empty spare heaps given back under card or RAM pressure
-  (`LEONIDA_HEAP_SPARE_TRIM`, on for cards of 2 to 8.5 GiB, `crates/leonida-gpu/src/heaps.rs`); the textures' compaction listing a sparse heap
+  (`LEONIDA_HEAP_SPARE_TRIM`, the card's only and on cards of 2 to 8.5 GiB unless set to `1`, `crates/leonida-gpu/src/heaps.rs`); the textures' compaction listing a sparse heap
   only where its own pool has room, and passing over a texture refused lately (`d3d12ma/shim.cpp`,
   `LEONIDA_TEX_COMPACT_SKIP_REFUSED`, with `LEONIDA_TEX_COMPACT`); and the NVIDIA driver's shader cache views taken out
   of the working set (`LEONIDA_DRIVER_CACHE_TRIM`, off, `crates/leonida-gpu/src/drivercache.rs`).
@@ -85,7 +85,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   tests. All on by default since 2.0.5 except the ring's refusal.
   Its `0585b40` (v0.7.1, GPL-3.0-or-later) is the source of the guard and the bound a pass of the guarded texture
   heap compaction (`LEONIDA_TEX_COMPACT_GUARDED`, on by default since 2.0.5, `crates/leonida-gpu/src/mips.rs`): no pass under
-  three heaps' worth of free space in the pools textures move in, a quarter free asked for until the card is past its
+  192 MB of free space in the pools textures move in, a quarter free asked for until the card is past its
   target, at most 32 MB, 48 textures or 4 refusals a pass. Its v0.7.1 `mips/maintenance.rs` is the source of the
   compaction's three steps, for both switches: the textures chosen under the handles' lock (a group whose handles
   show it under different names left), their new places made out of it, and each move shown under the lock again
@@ -104,8 +104,8 @@ What Mandy takes from each project, file by file. The short list is in the READM
   Its `7e28100` (v0.7.1, work of VGLALALA): branches on a negated condition made plain (`emit/bitcode/opt.rs`).
   Its `926b76c` is the source of NVIDIA Reflex 2 Frame Warp (`crates/leonida-gpu/src/framewarp.rs` and
   `framewarp/`, `LEONIDA_FRAME_WARP`, off by default): the camera predictor and its tests, the NGX feature 15
-  evaluation, the mirrored margins, the distortion field for DLSS frame generation and the resets on a cut, a menu,
-  a vehicle or a missed present, adapted. VODKA credits the online axis calibrator to
+  evaluation, the mirrored margins, the distortion field for DLSS frame generation and the resets on a cut, a menu
+  or a vehicle, adapted. VODKA credits the online axis calibrator to
   `chasmlol/reflex2-framewarp-reshade` and the camera controls, margins, field, stick predictor and mouse smoother
   to tomk134's `vodka-fw` (`02792df`, `0ede3b2`, GPL-3.0-or-later). Written here: where the inputs are read in
   this layer, the pause where the interface is drawn into the picture, the F1 entry and its texts.

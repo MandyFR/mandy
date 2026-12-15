@@ -15,7 +15,7 @@
   import { useTouch } from './saveContext'
 
   /**
-   * DLSS 5 (Neural Rendering): offered on a GeForce RTX 50 only, off by default. The switch is settings.ini's
+   * DLSS 5 (Neural Rendering): offered on the cards the game runs it on (`isRtx50`, `isRtx20to40`), off by default. The switch is settings.ini's
    * `neural_rendering`, the key the game's F1 menu writes too: it shows what the file says at each read (Settings opened,
    * a game ended) and writes `on` or `off` there. PLAY never passes LEONIDA_DLSS_NR (it would lock F1), only the folder
    * of NVIDIA's nvngx_dlssnr.dll (the `dlss-nr` runtime) once installed, which the player downloads here with a click,
