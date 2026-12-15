@@ -31,6 +31,7 @@
 //! EXPRESS OR IMPLIED.
 
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -820,7 +821,7 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch)
+        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch, Bands::process())
     }
 
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
@@ -833,7 +834,7 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch)
+        self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch, Bands::process())
     }
 
     /// Copies contiguous runs in one direction between the two layouts.
@@ -846,6 +847,7 @@ impl Layout {
         slice: u32,
         row_pitch: usize,
         depth_pitch: usize,
+        bands: Bands<'_>,
     ) -> Result<(), Error> {
         let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
         let depth = m.depth;
@@ -987,7 +989,9 @@ impl Layout {
         let tile_rows = (m.height as usize).div_ceil(bh);
         let tile_cols = (m.width as usize).div_ceil(bw);
 
-        for z in 0..depth {
+        // One row of macro-tiles (`by`) of depth slice `z`, into or out of
+        // `dst`, whose first byte is linear offset `dst_at` (0: all of it).
+        let tile_row = |src: &[u8], dst: &mut [u8], dst_at: usize, z: u32, by: usize| {
             let (s, inner) = self.split(first + z);
             let base = if self.thick {
                 m.offset + u64::from(s) * slab
@@ -996,32 +1000,159 @@ impl Layout {
             } as usize;
             let z_off = table.axes[2][inner as usize] as usize;
             let linear_z = z as usize * depth_pitch;
+            let y0 = by * bh;
+            let tile_h = (m.height as usize - y0).min(bh);
+            let tile_row_base = base + ((by * blocks_per_row) << block_log2);
 
-            for by in 0..tile_rows {
-                let y0 = by * bh;
-                let tile_h = (m.height as usize - y0).min(bh);
-                let tile_row_base = base + ((by * blocks_per_row) << block_log2);
+            for bx in 0..tile_cols {
+                let x0 = bx * bw;
+                let tile_w = (m.width as usize - x0).min(bw);
+                let block_start = tile_row_base + (bx << block_log2);
+                let lin_base = linear_z + y0 * row_pitch + x0 * n - dst_at;
 
-                for bx in 0..tile_cols {
-                    let x0 = bx * bw;
-                    let tile_w = (m.width as usize - x0).min(bw);
-                    let block_start = tile_row_base + (bx << block_log2);
-                    let lin_base = linear_z + y0 * row_pitch + x0 * n;
+                let block = BlockCopy {
+                    block_start,
+                    block_bytes,
+                    lin_base,
+                    row_pitch,
+                    elem_bytes: n,
+                    z_off,
+                    table,
+                };
+                copy_block::<DETILE>(src, dst, &block, tile_w, tile_h, block_log2);
+            }
+        };
 
-                    let block = BlockCopy {
-                        block_start,
-                        block_bytes,
-                        lin_base,
-                        row_pitch,
-                        elem_bytes: n,
-                        z_off,
-                        table,
-                    };
-                    copy_block::<DETILE>(src, dst, &block, tile_w, tile_h, block_log2);
+        // A large detile is split into bands of macro-tile rows across all
+        // its depth slices, one band per thread: each band writes only its
+        // own rows of the linear copy, so the bytes are the ones the single
+        // thread writes. The caller runs the last band and helper threads
+        // the others, as many as the process-wide budget has free
+        // ([`Helpers`]). Small detiles, and tiling (which writes the tiled
+        // copy, where bands would interleave), stay on the calling thread.
+        let units = depth as usize * tile_rows;
+        let total = depth as usize * m.height as usize * bytes;
+        let wanted = if DETILE && units >= 2 && total >= bands.min_bytes {
+            bands.max.min(units)
+        } else {
+            1
+        };
+        let helpers = Helpers::take(bands.busy, wanted.saturating_sub(1));
+        let workers = 1 + helpers.0;
+        if workers <= 1 {
+            for u in 0..units {
+                tile_row(src, dst, 0, (u / tile_rows) as u32, u % tile_rows);
+            }
+            return Ok(());
+        }
+        // First linear byte of unit `u`. Units are in linear order: rows go
+        // down a slice and `depth_pitch` covers a slice's rows (checked
+        // above), so consecutive bands never overlap.
+        let unit_at = |u: usize| (u / tile_rows) * depth_pitch + (u % tile_rows) * bh * row_pitch;
+        let per_band = units.div_ceil(workers);
+        let tile_row = &tile_row;
+        std::thread::scope(|scope| {
+            let mut rest = &mut dst[..need];
+            let mut at = 0usize;
+            let mut u0 = 0usize;
+            while u0 < units {
+                let u1 = (u0 + per_band).min(units);
+                let band_end = if u1 < units { unit_at(u1) } else { need };
+                let (band, tail) = std::mem::take(&mut rest).split_at_mut(band_end - at);
+                rest = tail;
+                let band_start = at;
+                at = band_end;
+                let mut run = move || {
+                    for u in u0..u1 {
+                        tile_row(src, band, band_start, (u / tile_rows) as u32, u % tile_rows);
+                    }
+                };
+                if u1 < units {
+                    scope.spawn(run);
+                } else {
+                    run();
                 }
+                u0 = u1;
+            }
+        });
+        drop(helpers);
+        Ok(())
+    }
+}
+
+/// How a detile may be split into bands of rows on several threads.
+#[derive(Clone, Copy)]
+struct Bands<'a> {
+    /// Most threads, the caller's included (1: one thread).
+    max: usize,
+    /// Smallest detile, in linear bytes, that is split.
+    min_bytes: usize,
+    /// The helper budget the bands take their threads from.
+    busy: &'a AtomicUsize,
+}
+
+impl Bands<'static> {
+    /// Detiles of 8 MiB or more (a 4K BC1 or BC7 mip 0, a 2K RGBA8 one, a
+    /// 3D mip of many slices) on up to 4 threads, or `LEONIDA_DETILE_THREADS`
+    /// (0 or 1: one thread; at most 4), never more than the processor has.
+    fn process() -> Self {
+        static MAX: LazyLock<usize> = LazyLock::new(|| {
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let wanted = std::env::var("LEONIDA_DETILE_THREADS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(DETILE_THREADS);
+            wanted.clamp(1, DETILE_THREADS).min(cores)
+        });
+        Bands {
+            max: *MAX,
+            min_bytes: 8 << 20,
+            busy: &DETILE_HELPERS_BUSY,
+        }
+    }
+}
+
+/// Most threads one detile runs on, its caller's included.
+const DETILE_THREADS: usize = 4;
+
+/// Helper threads all detiles in the process may run at once. The threads
+/// that detile streamed textures can each be in a large detile at the same
+/// time: between them they start no more than this many threads beside their
+/// own.
+const DETILE_HELPERS: usize = DETILE_THREADS - 1;
+
+/// How many of [`DETILE_HELPERS`] are running now.
+static DETILE_HELPERS_BUSY: AtomicUsize = AtomicUsize::new(0);
+
+/// Helper threads one detile holds from a budget, given back on drop.
+struct Helpers<'a>(usize, &'a AtomicUsize);
+
+impl<'a> Helpers<'a> {
+    /// Up to `want` helpers, as many as are free now (none if none are): a
+    /// detile that finds the budget spent runs inline.
+    fn take(busy: &'a AtomicUsize, want: usize) -> Self {
+        if want == 0 {
+            return Helpers(0, busy);
+        }
+        let mut now = busy.load(Ordering::Relaxed);
+        loop {
+            let n = want.min(DETILE_HELPERS.saturating_sub(now));
+            if n == 0 {
+                return Helpers(0, busy);
+            }
+            match busy.compare_exchange_weak(now, now + n, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Helpers(n, busy),
+                Err(seen) => now = seen,
             }
         }
-        Ok(())
+    }
+}
+
+impl Drop for Helpers<'_> {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            self.1.fetch_sub(self.0, Ordering::AcqRel);
+        }
     }
 }
 
@@ -1967,6 +2098,198 @@ mod tests {
                 assert_eq!(&retiled[off..off + 4], &tiled[off..off + 4]);
             }
         }
+    }
+
+    /// Detiles `d` mip by mip and slice by slice on one thread and in 2, 3
+    /// and 4 bands (whatever the size), into linear buffers filled alike,
+    /// and checks that every byte, padding included, is the same.
+    fn verify_bands_match_one_thread(d: Desc, row_pad: usize, slice_pad: usize) {
+        let layout = Layout::new(&d).expect("valid layout");
+        let mut tiled = vec![0u8; layout.size as usize];
+        fill_pattern(&mut tiled, u64::from(d.width) << 32 | u64::from(d.height));
+        let slices = if d.dimension == Dimension::Tex3d {
+            1
+        } else {
+            layout.slices
+        };
+        let busy = AtomicUsize::new(0);
+        for mip in 0..d.mips {
+            let m = &layout.mips[mip as usize];
+            let row_pitch = m.width as usize * d.element_bytes as usize + row_pad;
+            let depth_pitch = row_pitch * m.height as usize + slice_pad;
+            let len = depth_pitch * m.depth as usize + 7;
+            for slice in 0..slices {
+                let one = Bands {
+                    max: 1,
+                    min_bytes: 0,
+                    busy: &busy,
+                };
+                let mut want = vec![0xC3u8; len];
+                layout
+                    .walk::<true>(&tiled, &mut want, mip, slice, row_pitch, depth_pitch, one)
+                    .unwrap();
+                for max in [2, 3, 4] {
+                    let bands = Bands {
+                        max,
+                        min_bytes: 0,
+                        busy: &busy,
+                    };
+                    let mut got = vec![0xC3u8; len];
+                    layout
+                        .walk::<true>(&tiled, &mut got, mip, slice, row_pitch, depth_pitch, bands)
+                        .unwrap();
+                    assert!(
+                        got == want,
+                        "{max} bands differ from one thread: {d:?} mip {mip} slice {slice} \
+                         row_pad {row_pad} slice_pad {slice_pad}"
+                    );
+                }
+            }
+        }
+        assert_eq!(busy.load(Ordering::SeqCst), 0, "every helper is given back");
+    }
+
+    #[test]
+    fn detile_in_bands_writes_the_one_thread_bytes() {
+        let swizzles = [
+            Swizzle::LINEAR,
+            Swizzle::SW_256B_S,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_D,
+        ];
+        // In elements: odd sizes, a partial last macro-tile row and column,
+        // array slices and mips down to the tail.
+        let shapes: &[(u32, u32, u32, u32)] = &[
+            (1, 1, 1, 1),
+            (65, 67, 1, 7),
+            (300, 204, 1, 4),
+            (517, 263, 3, 3),
+        ];
+        for swizzle in swizzles {
+            for bpe in [1u32, 2, 4, 8, 16] {
+                let blk = if bpe >= 8 { 4 } else { 1 };
+                for &(w, h, depth, mips) in shapes {
+                    let d = desc(Dimension::Tex2d, [w * blk, h * blk, depth], mips, bpe, blk, swizzle);
+                    verify_bands_match_one_thread(d, 0, 0);
+                    verify_bands_match_one_thread(d, 3, 0);
+                }
+            }
+        }
+        // 3D (thick and thin): bands run across depth slices, with gaps
+        // between rows and between slices.
+        for swizzle in [Swizzle::SW_4KB_S, Swizzle::SW_64KB_S] {
+            for bpe in [1u32, 4, 16] {
+                for (row_pad, slice_pad) in [(0, 0), (5, 0), (64, 131)] {
+                    let d = desc(Dimension::Tex3d, [131, 37, 19], 4, bpe, 1, swizzle);
+                    verify_bands_match_one_thread(d, row_pad, slice_pad);
+                }
+            }
+        }
+    }
+
+    /// Detiles of 8 MiB or more take the banded path through `detile`
+    /// itself and give the one-thread bytes.
+    #[test]
+    fn large_detile_matches_one_thread() {
+        let cases = [
+            // 2050x1030 RGBA8: 8.05 MiB, odd edges.
+            desc(Dimension::Tex2d, [2050, 1030, 1], 2, 4, 1, Swizzle::SW_64KB_S),
+            // 4K BC7: 16 MiB.
+            desc(Dimension::Tex2d, [4096, 4096, 1], 1, 16, 4, Swizzle::SW_64KB_D),
+            // 3D 256x256x40 RGBA8: 10 MiB over 40 slices.
+            desc(Dimension::Tex3d, [256, 256, 40], 1, 4, 1, Swizzle::SW_64KB_S),
+        ];
+        let busy = AtomicUsize::new(0);
+        for d in cases {
+            let layout = Layout::new(&d).unwrap();
+            let mut tiled = vec![0u8; layout.size as usize];
+            fill_pattern(&mut tiled, u64::from(d.width));
+            let m = &layout.mips[0];
+            let row_pitch = (m.width as usize * d.element_bytes as usize).next_multiple_of(256);
+            let depth_pitch = row_pitch * m.height as usize;
+            let len = depth_pitch * m.depth as usize;
+            assert!(len >= 8 << 20);
+            let one = Bands {
+                max: 1,
+                min_bytes: 0,
+                busy: &busy,
+            };
+            let mut want = vec![0x11u8; len];
+            layout
+                .walk::<true>(&tiled, &mut want, 0, 0, row_pitch, depth_pitch, one)
+                .unwrap();
+            let mut got = vec![0x11u8; len];
+            layout.detile(&tiled, 0, 0, &mut got, row_pitch, depth_pitch).unwrap();
+            assert!(got == want, "{d:?}");
+        }
+    }
+
+    /// The helper budget hands out at most `DETILE_HELPERS` at once, what
+    /// is left when less is free, none when it is spent, and takes them
+    /// back on drop.
+    #[test]
+    fn detile_helpers_are_bounded_across_callers() {
+        let busy = AtomicUsize::new(0);
+        let a = Helpers::take(&busy, 3);
+        assert_eq!(a.0, 3);
+        let b = Helpers::take(&busy, 3);
+        assert_eq!(b.0, 0, "a spent budget gives none: the detile runs inline");
+        drop(a);
+        let c = Helpers::take(&busy, 2);
+        let d = Helpers::take(&busy, 3);
+        assert_eq!((c.0, d.0), (2, 1), "only what is free");
+        drop((b, c, d));
+        assert_eq!(busy.load(Ordering::SeqCst), 0);
+
+        let peak = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..2000 {
+                        let h = Helpers::take(&busy, 3);
+                        peak.fetch_max(busy.load(Ordering::SeqCst), Ordering::SeqCst);
+                        drop(h);
+                    }
+                });
+            }
+        });
+        assert!(peak.load(Ordering::SeqCst) <= DETILE_HELPERS);
+        assert_eq!(busy.load(Ordering::SeqCst), 0);
+    }
+
+    /// Several large detiles at once share the helpers (some run inline
+    /// when the budget is spent) and each still writes its own bytes.
+    #[test]
+    fn large_detiles_at_once_match_one_thread() {
+        let d = desc(Dimension::Tex2d, [2048, 2048, 1], 1, 4, 1, Swizzle::SW_64KB_S);
+        let layout = Layout::new(&d).unwrap();
+        let mut tiled = vec![0u8; layout.size as usize];
+        fill_pattern(&mut tiled, 77);
+        let row_pitch = 2048 * 4;
+        let depth_pitch = row_pitch * 2048;
+        let busy = AtomicUsize::new(0);
+        let one = Bands {
+            max: 1,
+            min_bytes: 0,
+            busy: &busy,
+        };
+        let mut want = vec![0u8; depth_pitch];
+        layout
+            .walk::<true>(&tiled, &mut want, 0, 0, row_pitch, depth_pitch, one)
+            .unwrap();
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let mut got = vec![0u8; depth_pitch];
+                    start.wait();
+                    layout.detile(&tiled, 0, 0, &mut got, row_pitch, depth_pitch).unwrap();
+                    assert!(got == want);
+                });
+            }
+        });
     }
 
     #[test]
