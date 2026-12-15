@@ -88,6 +88,17 @@ pub(crate) fn opt_copy_batch() -> bool {
     env_bool(&ON, "LEONIDA_OPT_COPY_BATCH", "copy-upload batching & coalescing")
 }
 
+/// Whether the pieces' and the fed heap's copies queued before a submission
+/// began go to the copy queue at its head, its fence signalled behind them,
+/// instead of once the submission's lists are prepared
+/// (`LEONIDA_COPY_EARLY`, `Host::copy_early`; off by default until measured
+/// in game, `1` turns it on). Only with [`opt_copy_batch`]. Adapted from a
+/// GPL-3.0 port (see docs/credits.md).
+pub(crate) fn copy_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_COPY_EARLY", "copies queued before a submission sent at its head")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

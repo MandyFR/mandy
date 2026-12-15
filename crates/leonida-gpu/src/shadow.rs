@@ -4189,6 +4189,12 @@ fn owned_upload_held(mut sends: std::sync::MutexGuard<'static, Sends>, cut: Cut,
     let len = shadow.len;
     let Cut { piece, sent } = cut;
     debug_assert!(sent >= len, "an upload sends the copy's bytes at least");
+    // `Host::copy_early` sends the fed heap's and the pieces' copies ahead
+    // of these: none of these may go into them (`copy_take`).
+    debug_assert!(
+        !shadow.fed && !shadow.pieces,
+        "an owned upload into the fed heap's or a pieces' copy: the early copy send would reorder it"
+    );
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // A range placed before: the bytes past the object go up as zeros.
     if sent > len {
