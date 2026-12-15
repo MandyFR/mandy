@@ -107,6 +107,9 @@ What Mandy takes from each project, file by file. The short list is in the READM
   generation (XeFG with XeLL, `crates/leonida-gpu/src/xefg.rs`) is ported from its `crates/jaxe-gpu/src/xefg.rs`.
   Intel's XeSS SDK DLLs are not part of this repository: the launcher downloads them from Intel's release, under
   Intel's own licence.
+- **[a76374915-coder/smoothlarp](https://github.com/a76374915-coder/smoothlarp)** (GPL-3.0), a fork of
+  larpcity/larp: its `1cfbb4d` is the source of the fallback when a pipeline cache file cannot be renamed into place
+  (`crates/leonida-gpu/src/pipeline/blobs.rs`, `crates/leonida-gpu/src/pipeline/library.rs`).
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
   name replaced by this one's throughout the code.
 - Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this

@@ -514,11 +514,26 @@ pub(crate) fn compute_with(
 /// The pipeline named `name`: made by `create` from its blob if one is kept
 /// ([`super::blobs`]), else by `create(None)` and its blob kept. With no
 /// name, or no blob store yet (no host device), it is made by
-/// `create(None)` alone, kept nowhere.
+/// `create(None)` alone, kept nowhere. A creation that fails on `device`
+/// gone (`super::blobs::creation_failure`) fails with the removal's code,
+/// and is not tried again.
 pub(crate) fn pipeline(
+    device: &ID3D12Device,
     name: Option<&str>,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    // SAFETY: the status of the device the creation was asked of.
+    pipeline_on(name, || unsafe { device.GetDeviceRemovedReason() }, create)
+}
+
+/// [`pipeline`] with the device's removal reason asked by `removed_reason`
+/// (a device of its own for the tests).
+fn pipeline_on(
+    name: Option<&str>,
+    removed_reason: impl Fn() -> windows::core::Result<()>,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    let create = |blob: Option<&[u8]>| create(blob).map_err(|e| super::blobs::creation_failure(e, &removed_reason));
     if naming() {
         // Named only ([`name_only`]), or passed over ([`unless_kept`]): nothing is asked of the driver.
         return Err(windows::Win32::Foundation::E_ABORT.into());
@@ -741,7 +756,21 @@ fn save_with(now: bool, last_save: &Mutex<Option<std::time::Instant>>, save_ever
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
 /// `path`: a reader never sees a part. Serialised so concurrent worker and
 /// shutdown saves do not race on the same staging file or target rename.
+/// A rename refused while another process holds `path` (an antivirus, a
+/// second start reading the lists) is tried again a few times
+/// (`super::blobs::retried`); still refused, the temporary file goes and
+/// the list there stays as it was. Adapted from a GPL-3.0 port (see
+/// docs/credits.md).
 fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomically_waiting(path, bytes, std::thread::sleep)
+}
+
+/// [`write_atomically`] with `wait` for the pauses between tries.
+fn write_atomically_waiting(
+    path: &std::path::Path,
+    bytes: &[u8],
+    wait: impl FnMut(std::time::Duration),
+) -> std::io::Result<()> {
     use std::sync::atomic::AtomicU64;
     static WRITING: Mutex<()> = Mutex::new(());
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -750,7 +779,7 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".tmp-{}-{n}", std::process::id()));
     let tmp = path.with_file_name(name);
-    let res = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    let res = std::fs::write(&tmp, bytes).and_then(|()| super::blobs::retried(|| std::fs::rename(&tmp, path), wait));
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -894,7 +923,7 @@ mod tests {
     #[test]
     fn bypassing_the_library_calls_pipeline_creation() {
         let created = std::cell::Cell::new(false);
-        let result = pipeline(None, |blob| {
+        let result = pipeline_on(None, || Ok(()), |blob| {
             assert!(blob.is_none(), "a blob for a pipeline without a name");
             created.set(true);
             Err(windows::core::Error::empty())
@@ -987,6 +1016,31 @@ void main(uint3 i : SV_DispatchThreadID) { o.Store(4 * i.x, 7 * i.x + 3); }
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    /// A list held open without sharing by another process: tried again,
+    /// then given up with the list there kept whole and no temporary file
+    /// left; let go between tries, written.
+    #[test]
+    fn a_held_list_is_tried_again_then_kept_as_it_was() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = |path: &std::path::Path| {
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(EARLY_FILE);
+        std::fs::write(&target, b"kept").unwrap();
+        let holder = held(&target);
+        let mut waits = 0;
+        assert!(write_atomically_waiting(&target, b"new", |_| waits += 1).is_err());
+        assert_eq!(waits, 3, "tried again before giving up");
+        drop(holder);
+        assert_eq!(std::fs::read(&target).unwrap(), b"kept");
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, [std::ffi::OsString::from(EARLY_FILE)], "a temporary file is left");
+        let mut holder = Some(held(&target));
+        write_atomically_waiting(&target, b"new", |_| drop(holder.take())).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
     }
 
     /// The old pipeline library's files go once, with what they held counted; the blobs, their index and

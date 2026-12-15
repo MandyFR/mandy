@@ -453,13 +453,17 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| std::fs::write(&tmp, &bytes))
-        .and_then(|()| retried(|| std::fs::rename(&tmp, &path), std::thread::sleep));
+        .and_then(|()| place(&tmp, &path, replace, std::thread::sleep));
     STATS.write.add(began.elapsed());
     match written {
-        Ok(()) => {
+        Ok(Placed::Renamed) => {
             STATS.written.fetch_add(1, Ordering::Relaxed);
             STATS.written_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
             true
+        }
+        Ok(Placed::There) => {
+            STATS.there.fetch_add(1, Ordering::Relaxed);
+            false
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
@@ -471,10 +475,41 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
     }
 }
 
+/// How [`place`] put a written blob in place.
+#[derive(Debug, PartialEq, Eq)]
+enum Placed {
+    /// Renamed over its name.
+    Renamed,
+    /// Not renamed, the file held: another process (or another run's
+    /// writer) published the same name meanwhile and holds it open. That
+    /// file, whole (it was renamed into place), is kept.
+    There,
+}
+
+/// Renames the written `tmp` over `path`, tried again a few times while the
+/// file is held ([`retried`], `wait` for the pauses). Still held: `tmp` is
+/// removed and the file at `path` left as it is; when `path` now holds a
+/// blob and `replace` is not asked, that is the blob ([`Placed::There`]),
+/// else the error. Adapted from a GPL-3.0 port (see docs/credits.md).
+fn place(tmp: &Path, path: &Path, replace: bool, wait: impl FnMut(Duration)) -> std::io::Result<Placed> {
+    match retried(|| std::fs::rename(tmp, path), wait) {
+        Ok(()) => Ok(Placed::Renamed),
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp);
+            // A file renamed into place is whole; an empty one is not a blob.
+            if !replace && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+                Ok(Placed::There)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
 /// Leonida: `op` (a rename), tried again after 25, 50 then 100 ms while it fails with "access denied" or a sharing
 /// violation (`wait` for the pause): another process (an antivirus scanning the new file, a reader of the file it
 /// replaces) holds one of the two files for a moment. Any other error at once.
-fn retried(mut op: impl FnMut() -> std::io::Result<()>, mut wait: impl FnMut(Duration)) -> std::io::Result<()> {
+pub(super) fn retried(mut op: impl FnMut() -> std::io::Result<()>, mut wait: impl FnMut(Duration)) -> std::io::Result<()> {
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_SHARING_VIOLATION: i32 = 32;
     let mut pause = Duration::from_millis(25);
@@ -638,6 +673,57 @@ pub(super) fn summary() -> String {
     )
 }
 
+/// Whether `code` says the device is gone (removed, hung, reset, or its
+/// driver failed): a creation on it fails again whatever is asked, so
+/// nothing is tried a second time. A passing shortage of memory is not one.
+pub(super) fn device_lost(code: windows::core::HRESULT) -> bool {
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    };
+    matches!(
+        code,
+        DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
+/// The error of a failed creation, `error`, or the device's removal reason
+/// (`removed_reason`) when that says so: after a removal a creation can come
+/// back with a generic error (`E_INVALIDARG`, `E_FAIL`) that would
+/// otherwise be taken for a refused blob and tried again.
+/// `DXGI_ERROR_DEVICE_REMOVED` is taken as it is, the device not asked. A
+/// hung, reset or driver-failed code (the other [`device_lost`] codes) the
+/// creation itself returns says the device is gone only if `removed_reason`
+/// does not answer `S_OK`; with the device still there it is an ordinary
+/// refusal (code `E_FAIL`, the creation's code in its message), so the
+/// making without the blob and the one without the geometry stage are
+/// still tried.
+pub(super) fn creation_failure(
+    error: windows::core::Error,
+    removed_reason: impl FnOnce() -> windows::core::Result<()>,
+) -> windows::core::Error {
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+    let code = error.code();
+    if code == DXGI_ERROR_DEVICE_REMOVED {
+        return error;
+    }
+    match removed_reason() {
+        Ok(()) if device_lost(code) => {
+            tracing::debug!(creation_error = %error, "pipeline creation: a device-lost code with the device still there, taken as a refusal");
+            windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                format!("{error} ({:#010x}), the device still there: refused", code.0 as u32),
+            )
+        }
+        Ok(()) => error,
+        Err(reason) if device_lost(reason.code()) => reason,
+        // Not S_OK: a device-lost code of the creation's is kept as it is.
+        Err(reason) => {
+            tracing::debug!(creation_error = %error, removal_reason = %reason, "pipeline creation: an unknown removal reason, the creation's error kept");
+            error
+        }
+    }
+}
+
 /// How [`make`] got its pipeline.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Came {
@@ -650,7 +736,8 @@ pub(super) enum Came {
 }
 
 /// The pipeline named `name`: made by `create` from its blob if `store` has
-/// one, else (or if the driver refuses the blob) by `create(None)`, its blob
+/// one, else (or if the driver refuses the blob, the device not gone:
+/// [`device_lost`]) by `create(None)`, its blob
 /// (`blob_of`) then kept (`shape` for [`INDEX`]). Generic over the pipeline
 /// for the tests.
 pub(super) fn make<T>(
@@ -668,6 +755,8 @@ pub(super) fn make<T>(
                     STATS.with_blob.add(began.elapsed());
                     return Ok((made, Came::FromBlob));
                 }
+                // The device is gone: made without the blob, it fails as well.
+                Err(e) if device_lost(e.code()) => return Err(e),
                 Err(e) => {
                     if note_refused(e.code()) {
                         tracing::info!(error = %e, "pipeline blobs: the driver refused a blob (another driver or card, or another description): its pipeline is made without it and the blob replaced; the summary line counts them by code");
@@ -922,6 +1011,139 @@ mod tests {
     }
 
     #[test]
+    fn a_creation_failure_takes_the_removal_reason_only_when_the_device_is_gone() {
+        use windows::Win32::Foundation::E_FAIL;
+        use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED};
+        // A healthy device: the creation's own error.
+        let healthy = creation_failure(E_INVALIDARG.into(), || Ok(()));
+        assert_eq!(healthy.code(), E_INVALIDARG);
+        assert!(!device_lost(healthy.code()));
+        // A generic error from a hung device: the removal's code.
+        let hung = creation_failure(E_FAIL.into(), || Err(DXGI_ERROR_DEVICE_HUNG.into()));
+        assert_eq!(hung.code(), DXGI_ERROR_DEVICE_HUNG);
+        // An unknown answer to the question: the creation's error.
+        let unknown = creation_failure(E_INVALIDARG.into(), || Err(E_FAIL.into()));
+        assert_eq!(unknown.code(), E_INVALIDARG);
+        // Already the removal: the device is not asked.
+        let removed = creation_failure(DXGI_ERROR_DEVICE_REMOVED.into(), || panic!("asked after a removal"));
+        assert_eq!(removed.code(), DXGI_ERROR_DEVICE_REMOVED);
+    }
+
+    #[test]
+    fn a_device_lost_code_with_the_device_still_there_is_an_ordinary_refusal() {
+        use windows::Win32::Foundation::E_FAIL;
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        };
+        for code in [DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_RESET] {
+            // The device answers S_OK: a refusal, tried again without the blob.
+            let asked = std::cell::Cell::new(false);
+            let refused = creation_failure(code.into(), || {
+                asked.set(true);
+                Ok(())
+            });
+            assert!(asked.get(), "{code:?}: the device asked");
+            assert_eq!(refused.code(), E_FAIL, "{code:?}");
+            assert!(!device_lost(refused.code()), "{code:?}");
+            // The device is gone: its reason.
+            let gone = creation_failure(code.into(), || Err(DXGI_ERROR_DEVICE_REMOVED.into()));
+            assert_eq!(gone.code(), DXGI_ERROR_DEVICE_REMOVED, "{code:?}");
+            // An answer that is neither S_OK nor a removal: the creation's code.
+            let unknown = creation_failure(code.into(), || Err(E_FAIL.into()));
+            assert_eq!(unknown.code(), code, "{code:?}");
+        }
+        // Through `make`: the blob refused with the device there, made without it.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(Some(dir.path().to_owned()));
+        Driver(RefCell::new(Vec::new())).make(&store, b"driver A");
+        written(dir.path(), NAME, b"driver A");
+        let store = Store::new(Some(dir.path().to_owned()));
+        let calls = RefCell::new(Vec::new());
+        let (made, came) = make(
+            &store,
+            NAME,
+            None,
+            |blob| {
+                calls.borrow_mut().push(blob.is_some());
+                match blob {
+                    Some(_) => Err(creation_failure(DXGI_ERROR_DEVICE_HUNG.into(), || Ok(()))),
+                    None => Ok(7),
+                }
+            },
+            |_| Ok(b"driver B".to_vec()),
+        )
+        .unwrap();
+        assert_eq!(made, 7);
+        assert!(matches!(came, Came::Made { why: "its blob was refused", .. }), "{came:?}");
+        assert_eq!(calls.into_inner(), [true, false]);
+    }
+
+    #[test]
+    fn a_blob_refused_by_a_gone_device_is_not_tried_again_without_it() {
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(Some(dir.path().to_owned()));
+        Driver(RefCell::new(Vec::new())).make(&store, b"driver A");
+        written(dir.path(), NAME, b"driver A");
+        let path = file_of(dir.path(), NAME);
+        let bytes = std::fs::read(&path).unwrap();
+        for code in [
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DEVICE_HUNG,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        ] {
+            let store = Store::new(Some(dir.path().to_owned()));
+            let calls = RefCell::new(Vec::new());
+            let made = make(
+                &store,
+                NAME,
+                None,
+                |blob| -> windows::core::Result<()> {
+                    calls.borrow_mut().push(blob.is_some());
+                    Err(code.into())
+                },
+                |_| panic!("no pipeline, no blob"),
+            );
+            assert_eq!(made.unwrap_err().code(), code);
+            assert_eq!(calls.into_inner(), [true], "{code:?}: made once, from its blob");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{code:?}: the file kept");
+        }
+    }
+
+    #[test]
+    fn a_blob_refused_for_memory_on_a_healthy_device_is_tried_again_without_it() {
+        use windows::Win32::Foundation::E_OUTOFMEMORY;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(Some(dir.path().to_owned()));
+        Driver(RefCell::new(Vec::new())).make(&store, b"driver A");
+        written(dir.path(), NAME, b"driver A");
+        let store = Store::new(Some(dir.path().to_owned()));
+        let calls = RefCell::new(Vec::new());
+        let (made, came) = make(
+            &store,
+            NAME,
+            None,
+            |blob| {
+                calls.borrow_mut().push(blob.is_some());
+                match blob {
+                    Some(_) => Err(creation_failure(E_OUTOFMEMORY.into(), || Ok(()))),
+                    None => Ok(7),
+                }
+            },
+            |_| Ok(b"driver B".to_vec()),
+        )
+        .unwrap();
+        assert_eq!(made, 7);
+        assert!(matches!(came, Came::Made { why: "its blob was refused", .. }), "{came:?}");
+        assert_eq!(calls.into_inner(), [true, false]);
+    }
+
+    #[test]
     fn misses_kept_by_an_earlier_run_under_another_name_are_counted() {
         let shape = |n: u8| [n; 16];
         let text = format!(
@@ -1017,5 +1239,78 @@ mod tests {
         );
         assert_eq!(done.unwrap_err().kind(), ErrorKind::NotFound);
         assert_eq!(tries, 1);
+    }
+
+    /// A file held open without sharing, as by another process that has just
+    /// published it: a rename over it fails.
+    #[cfg(windows)]
+    fn held(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
+    }
+
+    /// A blob another process published under the same name and still holds
+    /// is taken as there: the temporary file goes, that blob stays whole.
+    #[cfg(windows)]
+    #[test]
+    fn a_blob_published_meanwhile_and_held_is_kept_as_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blob");
+        let tmp = dir.path().join("blob.tmp-1");
+        std::fs::write(&path, b"theirs").unwrap();
+        std::fs::write(&tmp, b"mine").unwrap();
+        let holder = held(&path);
+        let mut waits = 0;
+        assert_eq!(place(&tmp, &path, false, |_| waits += 1).unwrap(), Placed::There);
+        assert_eq!(waits, 3, "tried again before giving up");
+        drop(holder);
+        assert!(!tmp.exists(), "the temporary file is left");
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+    }
+
+    /// A refused blob (`replace`) that cannot be written over: the error,
+    /// the old file kept as it is and no temporary file left.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_blob_to_replace_is_an_error_and_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blob");
+        let tmp = dir.path().join("blob.tmp-1");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::write(&tmp, b"new").unwrap();
+        let holder = held(&path);
+        assert!(place(&tmp, &path, true, |_| ()).is_err());
+        drop(holder);
+        assert!(!tmp.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    }
+
+    /// Held for a moment only: the rename goes through at a later try.
+    #[cfg(windows)]
+    #[test]
+    fn a_blob_held_for_a_moment_is_renamed_at_a_later_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blob");
+        let tmp = dir.path().join("blob.tmp-1");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::write(&tmp, b"new").unwrap();
+        let mut holder = Some(held(&path));
+        assert_eq!(place(&tmp, &path, true, |_| drop(holder.take())).unwrap(), Placed::Renamed);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert!(!tmp.exists());
+    }
+
+    /// An empty file at the name is no blob: the error, not a blob there.
+    #[cfg(windows)]
+    #[test]
+    fn an_empty_file_held_at_the_name_is_not_taken_as_a_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blob");
+        let tmp = dir.path().join("blob.tmp-1");
+        std::fs::write(&path, b"").unwrap();
+        std::fs::write(&tmp, b"mine").unwrap();
+        let holder = held(&path);
+        assert!(place(&tmp, &path, false, |_| ()).is_err());
+        drop(holder);
     }
 }
