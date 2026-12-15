@@ -1033,12 +1033,16 @@ impl Layout {
         let units = depth as usize * tile_rows;
         let total = depth as usize * m.height as usize * bytes;
         let wanted = if DETILE && units >= 2 && total >= bands.min_bytes {
-            bands.max.min(units)
+            band_plan(units, bands.max).1
         } else {
             1
         };
-        let helpers = Helpers::take(bands.busy, wanted.saturating_sub(1));
-        let workers = 1 + helpers.0;
+        let mut helpers = Helpers::take(bands.busy, wanted.saturating_sub(1));
+        // Fewer helpers than asked can make fewer bands still (5 units on 3
+        // threads: 2 a band, 3 bands; on 2: 3 a band, 2 bands): keep one
+        // helper a band past the caller's, give the others back now.
+        let (per_band, workers) = band_plan(units, 1 + helpers.0);
+        helpers.keep(workers.saturating_sub(1));
         if workers <= 1 {
             for u in 0..units {
                 tile_row(src, dst, 0, (u / tile_rows) as u32, u % tile_rows);
@@ -1049,7 +1053,6 @@ impl Layout {
         // down a slice and `depth_pitch` covers a slice's rows (checked
         // above), so consecutive bands never overlap.
         let unit_at = |u: usize| (u / tile_rows) * depth_pitch + (u % tile_rows) * bh * row_pitch;
-        let per_band = units.div_ceil(workers);
         let tile_row = &tile_row;
         std::thread::scope(|scope| {
             let mut rest = &mut dst[..need];
@@ -1163,6 +1166,26 @@ impl<'a> Helpers<'a> {
             }
         }
     }
+}
+
+impl Helpers<'_> {
+    /// Keeps `n` of the helpers held (no more than held) and gives the
+    /// others back to the budget now.
+    fn keep(&mut self, n: usize) {
+        let surplus = self.0.saturating_sub(n);
+        if surplus > 0 {
+            self.1.fetch_sub(surplus, Ordering::AcqRel);
+            self.0 -= surplus;
+        }
+    }
+}
+
+/// `units` split over at most `threads` bands of equal length (the last
+/// shorter): the units a band and the bands made, which can be fewer than
+/// `threads` (5 units on 4 threads: 2 a band, 3 bands).
+fn band_plan(units: usize, threads: usize) -> (usize, usize) {
+    let per_band = units.div_ceil(threads.clamp(1, units.max(1)));
+    (per_band, units.div_ceil(per_band.max(1)))
 }
 
 impl Drop for Helpers<'_> {
@@ -2281,6 +2304,43 @@ mod tests {
         });
         assert!(peak.load(Ordering::SeqCst) <= DETILE_HELPERS);
         assert_eq!(busy.load(Ordering::SeqCst), 0);
+    }
+
+    /// Bands of equal length can be fewer than the threads: a detile holds
+    /// one helper a band past its own thread and gives the others back.
+    #[test]
+    fn a_detile_holds_only_the_helpers_its_bands_use() {
+        for (units, threads, want) in [
+            (5, 4, (2, 3)),
+            (5, 3, (2, 3)),
+            (5, 2, (3, 2)),
+            (8, 4, (2, 4)),
+            (7, 4, (2, 4)),
+            (3, 4, (1, 3)),
+            (1, 4, (1, 1)),
+            (6, 1, (6, 1)),
+        ] {
+            assert_eq!(band_plan(units, threads), want, "{units} units on {threads} threads");
+        }
+
+        let busy = AtomicUsize::new(0);
+        let mut h = Helpers::take(&busy, 3);
+        h.keep(2);
+        assert_eq!((h.0, busy.load(Ordering::SeqCst)), (2, 2), "the surplus goes back at once");
+        let other = Helpers::take(&busy, 3);
+        assert_eq!(other.0, 1, "another detile gets the helper given back");
+        h.keep(5);
+        assert_eq!(h.0, 2, "keeping more than held keeps what is held");
+        drop((h, other));
+        assert_eq!(busy.load(Ordering::SeqCst), 0);
+
+        // Five macro-tile rows (4 KiB blocks of 32x32 RGBA8 texels, 157
+        // rows) on 4 threads: 3 bands, the one-thread bytes.
+        verify_bands_match_one_thread(
+            desc(Dimension::Tex2d, [100, 157, 1], 1, 4, 1, Swizzle::SW_4KB_S),
+            0,
+            0,
+        );
     }
 
     /// Several large detiles at once share the helpers (some run inline

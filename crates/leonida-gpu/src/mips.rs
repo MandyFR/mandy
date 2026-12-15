@@ -4721,6 +4721,61 @@ mod stream_read_tests {
             }
         }
     }
+
+    /// Reads a 32 MiB level (2048 rows of 16 KiB, a 4K RGBA8 level 0) out of
+    /// write-combined pages, as upload memory is, with the plain copy and
+    /// with each streaming load width the processor has, and prints the
+    /// median time of each. `cargo test --release -p leonida-gpu --lib
+    /// stream_read_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn stream_read_bench() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, PAGE_WRITECOMBINE, VirtualAlloc, VirtualFree,
+        };
+        const ROW: usize = 16 << 10;
+        const ROWS: usize = 2048;
+        const LEN: usize = ROW * ROWS;
+        // SAFETY: a fresh private allocation, released below.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_WRITECOMBINE) };
+        assert!(!at.is_null(), "VirtualAlloc of write-combined pages refused");
+        let base = at.cast::<u8>();
+        for i in 0..LEN {
+            // SAFETY: inside the allocation.
+            unsafe { base.add(i).write((i.wrapping_mul(131) ^ (i >> 9)) as u8) };
+        }
+        let parts = [(
+            0,
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT { RowPitch: ROW as u32, Depth: 1, ..Default::default() },
+            },
+        )];
+        let mut widths = vec![0];
+        widths.extend([16, 32].into_iter().filter(|&w| stream_load_width() >= w));
+        // SAFETY: the footprint is the allocation.
+        let want = unsafe { tight(base, &parts, ROWS as u32, ROW as u32) };
+        for width in widths {
+            let mut times = Vec::new();
+            for _ in 0..9 {
+                let began = std::time::Instant::now();
+                // SAFETY: as above; the width is one this processor has.
+                let got = unsafe { tight_streamed(base, &parts, ROWS as u32, ROW as u32, width) };
+                times.push(began.elapsed().as_secs_f64() * 1e3);
+                assert!(got == want);
+            }
+            times.sort_by(f64::total_cmp);
+            let name = match width {
+                32 => "AVX2 streaming",
+                16 => "SSE4.1 streaming",
+                _ => "plain copy",
+            };
+            eprintln!("32 MiB from write-combined pages, {name:<16}: {:8.2} ms (min {:.2}, max {:.2})", times[4], times[0], times[8]);
+        }
+        // SAFETY: the allocation made above, no longer read.
+        unsafe { VirtualFree(at, 0, MEM_RELEASE) };
+    }
 }
 
 /// At the end of a place on this thread (`crate::streamed::placed`, with
