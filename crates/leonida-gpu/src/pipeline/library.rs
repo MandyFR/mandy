@@ -514,11 +514,26 @@ pub(crate) fn compute_with(
 /// The pipeline named `name`: made by `create` from its blob if one is kept
 /// ([`super::blobs`]), else by `create(None)` and its blob kept. With no
 /// name, or no blob store yet (no host device), it is made by
-/// `create(None)` alone, kept nowhere.
+/// `create(None)` alone, kept nowhere. A creation that fails on `device`
+/// gone (`super::blobs::creation_failure`) fails with the removal's code,
+/// and is not tried again.
 pub(crate) fn pipeline(
+    device: &ID3D12Device,
     name: Option<&str>,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    // SAFETY: the status of the device the creation was asked of.
+    pipeline_on(name, || unsafe { device.GetDeviceRemovedReason() }, create)
+}
+
+/// [`pipeline`] with the device's removal reason asked by `removed_reason`
+/// (a device of its own for the tests).
+fn pipeline_on(
+    name: Option<&str>,
+    removed_reason: impl Fn() -> windows::core::Result<()>,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    let create = |blob: Option<&[u8]>| create(blob).map_err(|e| super::blobs::creation_failure(e, &removed_reason));
     if naming() {
         // Named only ([`name_only`]), or passed over ([`unless_kept`]): nothing is asked of the driver.
         return Err(windows::Win32::Foundation::E_ABORT.into());
@@ -894,7 +909,7 @@ mod tests {
     #[test]
     fn bypassing_the_library_calls_pipeline_creation() {
         let created = std::cell::Cell::new(false);
-        let result = pipeline(None, |blob| {
+        let result = pipeline_on(None, || Ok(()), |blob| {
             assert!(blob.is_none(), "a blob for a pipeline without a name");
             created.set(true);
             Err(windows::core::Error::empty())

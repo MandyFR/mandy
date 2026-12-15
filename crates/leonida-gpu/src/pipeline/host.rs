@@ -666,7 +666,7 @@ enum Fallback<T> {
 
 /// A graphics pipeline by `make(with_gs)`: with the rectangle geometry
 /// stage if `gs`, once more without it (after `retrying`) if the host
-/// refused that. A creation `passed_over` says was passed over, the first
+/// refused that, the device not gone (`super::blobs::device_lost`). A creation `passed_over` says was passed over, the first
 /// or the one without the geometry stage, is neither tried again nor
 /// refused.
 fn with_rect_fallback<T>(
@@ -680,7 +680,8 @@ fn with_rect_fallback<T>(
         return Fallback::PassedOver;
     }
     let (made, gs) = match made {
-        Err(_) if gs => {
+        // Not after the device is gone: without the stage it fails as well.
+        Err(ref e) if gs && !super::blobs::device_lost(e.code()) => {
             retrying();
             (make(false), false)
         }
@@ -941,6 +942,7 @@ impl HostPipeline {
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
             let made = super::library::pipeline(
+                &host.device,
                 Some(&name),
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
@@ -1091,6 +1093,7 @@ impl HostPipeline {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
             }
             super::library::pipeline(
+                &host.device,
                 Some(name),
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
@@ -1248,7 +1251,7 @@ fn stream_pipeline<S>(
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
     let cast;
-    let device = match device2(device) {
+    let device2 = match device2(device) {
         Some(device) => device,
         None => {
             cast = device.cast::<ID3D12Device2>()?;
@@ -1256,10 +1259,11 @@ fn stream_pipeline<S>(
         }
     };
     super::library::pipeline(
+        device,
         Some(name),
         |cached| match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device.CreatePipelineState(&desc) },
+            None => unsafe { device2.CreatePipelineState(&desc) },
             Some(_) => {
                 let mut with = Cached {
                     // SAFETY: subobjects of plain data and borrowed
@@ -1272,7 +1276,7 @@ fn stream_pipeline<S>(
                     pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                 };
                 // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device.CreatePipelineState(&desc) }
+                unsafe { device2.CreatePipelineState(&desc) }
             }
         },
     )

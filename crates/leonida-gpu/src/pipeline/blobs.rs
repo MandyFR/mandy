@@ -638,6 +638,41 @@ pub(super) fn summary() -> String {
     )
 }
 
+/// Whether `code` says the device is gone (removed, hung, reset, or its
+/// driver failed): a creation on it fails again whatever is asked, so
+/// nothing is tried a second time. A passing shortage of memory is not one.
+pub(super) fn device_lost(code: windows::core::HRESULT) -> bool {
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    };
+    matches!(
+        code,
+        DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
+/// The error of a failed creation, `error`, or the device's removal reason
+/// (`removed_reason`, asked only when `error` does not already say the
+/// device is gone) when that says so: after a removal a creation can come
+/// back with a generic error (`E_INVALIDARG`, `E_FAIL`) that would
+/// otherwise be taken for a refused blob and tried again.
+pub(super) fn creation_failure(
+    error: windows::core::Error,
+    removed_reason: impl FnOnce() -> windows::core::Result<()>,
+) -> windows::core::Error {
+    if device_lost(error.code()) {
+        return error;
+    }
+    match removed_reason() {
+        Ok(()) => error,
+        Err(reason) if device_lost(reason.code()) => reason,
+        Err(reason) => {
+            tracing::debug!(creation_error = %error, removal_reason = %reason, "pipeline creation: an unknown removal reason, the creation's error kept");
+            error
+        }
+    }
+}
+
 /// How [`make`] got its pipeline.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Came {
@@ -650,7 +685,8 @@ pub(super) enum Came {
 }
 
 /// The pipeline named `name`: made by `create` from its blob if `store` has
-/// one, else (or if the driver refuses the blob) by `create(None)`, its blob
+/// one, else (or if the driver refuses the blob, the device not gone:
+/// [`device_lost`]) by `create(None)`, its blob
 /// (`blob_of`) then kept (`shape` for [`INDEX`]). Generic over the pipeline
 /// for the tests.
 pub(super) fn make<T>(
@@ -668,6 +704,8 @@ pub(super) fn make<T>(
                     STATS.with_blob.add(began.elapsed());
                     return Ok((made, Came::FromBlob));
                 }
+                // The device is gone: made without the blob, it fails as well.
+                Err(e) if device_lost(e.code()) => return Err(e),
                 Err(e) => {
                     if note_refused(e.code()) {
                         tracing::info!(error = %e, "pipeline blobs: the driver refused a blob (another driver or card, or another description): its pipeline is made without it and the blob replaced; the summary line counts them by code");
@@ -919,6 +957,89 @@ mod tests {
         written(dir.path(), NAME, b"driver B");
         let store = Store::new(Some(dir.path().to_owned()));
         assert_eq!(driver.make(&store, b"driver B"), Came::FromBlob);
+    }
+
+    #[test]
+    fn a_creation_failure_takes_the_removal_reason_only_when_the_device_is_gone() {
+        use windows::Win32::Foundation::E_FAIL;
+        use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED};
+        // A healthy device: the creation's own error.
+        let healthy = creation_failure(E_INVALIDARG.into(), || Ok(()));
+        assert_eq!(healthy.code(), E_INVALIDARG);
+        assert!(!device_lost(healthy.code()));
+        // A generic error from a hung device: the removal's code.
+        let hung = creation_failure(E_FAIL.into(), || Err(DXGI_ERROR_DEVICE_HUNG.into()));
+        assert_eq!(hung.code(), DXGI_ERROR_DEVICE_HUNG);
+        // An unknown answer to the question: the creation's error.
+        let unknown = creation_failure(E_INVALIDARG.into(), || Err(E_FAIL.into()));
+        assert_eq!(unknown.code(), E_INVALIDARG);
+        // Already the removal: the device is not asked.
+        let removed = creation_failure(DXGI_ERROR_DEVICE_REMOVED.into(), || panic!("asked after a removal"));
+        assert_eq!(removed.code(), DXGI_ERROR_DEVICE_REMOVED);
+    }
+
+    #[test]
+    fn a_blob_refused_by_a_gone_device_is_not_tried_again_without_it() {
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(Some(dir.path().to_owned()));
+        Driver(RefCell::new(Vec::new())).make(&store, b"driver A");
+        written(dir.path(), NAME, b"driver A");
+        let path = file_of(dir.path(), NAME);
+        let bytes = std::fs::read(&path).unwrap();
+        for code in [
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DEVICE_HUNG,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        ] {
+            let store = Store::new(Some(dir.path().to_owned()));
+            let calls = RefCell::new(Vec::new());
+            let made = make(
+                &store,
+                NAME,
+                None,
+                |blob| -> windows::core::Result<()> {
+                    calls.borrow_mut().push(blob.is_some());
+                    Err(code.into())
+                },
+                |_| panic!("no pipeline, no blob"),
+            );
+            assert_eq!(made.unwrap_err().code(), code);
+            assert_eq!(calls.into_inner(), [true], "{code:?}: made once, from its blob");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{code:?}: the file kept");
+        }
+    }
+
+    #[test]
+    fn a_blob_refused_for_memory_on_a_healthy_device_is_tried_again_without_it() {
+        use windows::Win32::Foundation::E_OUTOFMEMORY;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(Some(dir.path().to_owned()));
+        Driver(RefCell::new(Vec::new())).make(&store, b"driver A");
+        written(dir.path(), NAME, b"driver A");
+        let store = Store::new(Some(dir.path().to_owned()));
+        let calls = RefCell::new(Vec::new());
+        let (made, came) = make(
+            &store,
+            NAME,
+            None,
+            |blob| {
+                calls.borrow_mut().push(blob.is_some());
+                match blob {
+                    Some(_) => Err(creation_failure(E_OUTOFMEMORY.into(), || Ok(()))),
+                    None => Ok(7),
+                }
+            },
+            |_| Ok(b"driver B".to_vec()),
+        )
+        .unwrap();
+        assert_eq!(made, 7);
+        assert!(matches!(came, Came::Made { why: "its blob was refused", .. }), "{came:?}");
+        assert_eq!(calls.into_inner(), [true, false]);
     }
 
     #[test]
