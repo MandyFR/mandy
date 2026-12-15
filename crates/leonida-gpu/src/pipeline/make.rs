@@ -3930,33 +3930,30 @@ pub(super) fn release_line() {
 }
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
-/// shader compiler on RX 9060 XT / 9070 XT (RDNA 4). Left out on AMD GPUs but
-/// the RX 6000 and 7000 cards where it is known to compile
-/// ([`glass_known_good`]); `LEONIDA_AMD_GLASS_PREPASS` `1` keeps it, `0` leaves
-/// it out, on any AMD card.
+/// shader compiler on RX 9060 XT / 9070 XT (RDNA 4) and on RX 6000 (RDNA 2),
+/// where the precompile before the title stalls on it. Left out on AMD GPUs but
+/// the RX 7000 cards where it is known to compile ([`glass_known_good`]);
+/// `LEONIDA_AMD_GLASS_PREPASS` `1` keeps it, `0` leaves it out, on any AMD card.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
 /// Whether the AMD card with this PCI device id compiles [`AMD_GLASS_PREPASS`]:
-/// the RX 6000 (RDNA 2) and RX 7000 (RDNA 3) desktop cards on which players of
-/// other ports ran it, by the ids the public PCI id lists give them. Left out
-/// there, car glass can show black or flicker. An id not listed (RX 9000, an
-/// APU's graphics, a card not seen yet) keeps the workaround.
+/// the RX 7000 (RDNA 3) cards on which players of other ports ran it, by the ids
+/// the public PCI id lists give them. Left out there, car glass can show black or
+/// flicker. An id not listed (RX 9000, RX 6000, an APU's graphics, a card not
+/// seen yet) keeps the workaround.
+// Adapted from skuza-oss/vodka v0.7.1, GPL-3.0-or-later.
+// RDNA 2 (Navi 21 to 24: 0x73A5, 0x73AF, 0x73BF, 0x73DF, 0x73EF, 0x73FF, 0x7424,
+// 0x743F) is no longer listed: AMD's driver faults on this shader there and the
+// precompile before the title never ends. Navi 33 keeps 0x73F0 (RX 7600M XT),
+// which sits among the RDNA 2 ids.
 fn glass_known_good(device: u32) -> bool {
     matches!(
         device,
-        // Navi 21: RX 6950 XT, 6900 XT, 6800 / 6800 XT
-        0x73A5 | 0x73AF | 0x73BF
-        // Navi 22: RX 6700 / 6700 XT / 6750 XT
-        | 0x73DF
-        // Navi 23: RX 6600 / 6600 XT / 6650 XT
-        | 0x73EF | 0x73FF
-        // Navi 24: RX 6400 / 6500 XT
-        | 0x7424 | 0x743F
         // Navi 31: RX 7900 GRE / XT / XTX
-        | 0x744C
+        0x744C
         // Navi 32: RX 7700 XT / 7800 XT
         | 0x747E
-        // Navi 33: RX 7600 / 7600 XT and their mobile parts
+        // Navi 33: RX 7600 / 7600 XT and their mobile parts (0x73F0: RX 7600M XT)
         | 0x73F0 | 0x7480 | 0x7483 | 0x7499 | 0x749F
     )
 }
@@ -4044,17 +4041,19 @@ mod tests {
     /// The glass prepass is left out on an AMD card unless it is one known to compile it;
     /// the switch wins on any AMD card; another card always keeps it.
     #[test]
-    fn the_glass_prepass_is_kept_on_known_rx_6000_and_7000_cards() {
-        // RX 6800 XT, 6700 XT, 6600, 6500 XT, 7900 XTX, 7800 XT, 7600.
-        for id in [0x73BF, 0x73DF, 0x73FF, 0x743F, 0x744C, 0x747E, 0x7480] {
+    fn the_glass_prepass_is_kept_on_known_rx_7000_cards_only() {
+        // RX 7900 XTX, 7800 XT, 7600, 7600M XT and the other Navi 33 ids.
+        for id in [0x744C, 0x747E, 0x7480, 0x73F0, 0x7483, 0x7499, 0x749F] {
             assert!(glass_known_good(id), "{id:#06x}");
             assert!(!glass_left_out_on(true, glass_known_good(id), None), "{id:#06x}");
         }
-        // RX 9070 XT, RX 5700 XT, an APU's graphics, an unknown id.
-        for id in [0x7550, 0x731F, 0x164E, 0x0000] {
+        // Every RDNA 2 id (RX 6000), RX 9070 XT, RX 5700 XT, an APU's graphics, an unknown id.
+        for id in [0x73A5, 0x73AF, 0x73BF, 0x73DF, 0x73EF, 0x73FF, 0x7424, 0x743F, 0x7550, 0x731F, 0x164E, 0x0000] {
             assert!(!glass_known_good(id), "{id:#06x}");
             assert!(glass_left_out_on(true, glass_known_good(id), None), "{id:#06x}");
         }
+        // On RDNA 2, LEONIDA_AMD_GLASS_PREPASS=1 puts it back.
+        assert!(!glass_left_out_on(true, glass_known_good(0x73BF), Some(true)));
         for good in [false, true] {
             assert!(!glass_left_out_on(true, good, Some(true)));
             assert!(glass_left_out_on(true, good, Some(false)));

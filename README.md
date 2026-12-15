@@ -419,6 +419,10 @@ players who tested it and sent us their reports, and to the projects listed belo
   (`LEONIDA_PINGPONG_EXCHANGE`, on by default, `Module::ping_pong_exchanges` in
   `crates/leonida-shader/src/emit/bitcode.rs`). Written here: the second bank placed last within the host's 32 KiB,
   the bank of the lane read's exchange, no bank join past the last exchange, and the tests.
+  Its `48588e4` and `1261f8f` (v0.7.1, GPL-3.0-or-later, work of VGLALALA) are the source of the
+  breakable-glass prepass left out by default on RX 6000 (RDNA 2) cards, where AMD's driver faults on it and the
+  precompile never ends, Navi 33's `0x73F0` kept on the list (`glass_known_good`, `LEONIDA_AMD_GLASS_PREPASS=1`
+  puts it back, `crates/leonida-gpu/src/pipeline/make.rs`).
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
