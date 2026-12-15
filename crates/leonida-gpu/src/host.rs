@@ -573,10 +573,18 @@ struct CopyTake {
 /// the copy batching) is on. The early send takes only copies whose bytes
 /// were written into upload memory when they were queued, before the
 /// submission began, and whose destinations no other class of the
-/// submission's copies writes: the pieces' buffers and the fed heap. The
+/// submission's copies writes: the pieces' buffers and the fed heap. No
+/// `crate::shadow::owned_sends` copy goes into either: an upload is queued
+/// there only for a copy that is a buffer object's, a taken buffer's or a
+/// readback object's, and the fed heap's (`Shadow::fed_copy`) and the
+/// pieces' (`Shadow::pieces`) copies are none of these (checked in debug
+/// builds where it is queued, `crate::shadow::owned_upload_held`). The
 /// late send takes everything still waiting, so that a copy queued during
 /// the preparation goes behind those of the early send on the same queue,
-/// in the order queued.
+/// in the order queued. Both sends take the pieces (`crate::pieces::take`):
+/// its `settle` frees only rests whose submission has finished, each once,
+/// and hands nothing to `reap_now` when it freed nothing, so the second
+/// take does no work twice.
 fn copy_take(send: CopySend, early: bool) -> CopyTake {
     match send {
         CopySend::Early => CopyTake { pieces: early, heap: early, owned: false },
