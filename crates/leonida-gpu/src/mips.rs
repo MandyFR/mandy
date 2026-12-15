@@ -765,6 +765,29 @@ pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// The place in `list` of the entry for `key`, `list` kept in the order the
+/// keys were first found (`Host::mips_send`: the textures of one send, keyed
+/// by their `Arc`'s address, which `list` holds alive): `at` says where each
+/// key is, so a burst of thousands of ops finds each texture at once, not by
+/// a look through every one before it (the square of the textures). A key
+/// not there yet gets `make`'s entry at the end; one `make` has none for is
+/// not recorded, and is asked again at its next op, as the look through did.
+/// Adapted from a GPL-3.0 port (see docs/credits.md).
+pub(crate) fn first_seen<T>(
+    list: &mut Vec<T>,
+    at: &mut crate::host::FastMap<usize, usize>,
+    key: usize,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<usize> {
+    if let Some(&i) = at.get(&key) {
+        return Some(i);
+    }
+    let entry = make()?;
+    at.insert(key, list.len());
+    list.push(entry);
+    Some(list.len() - 1)
+}
+
 /// The record of `handle`, or the premise its use breaks: not of a
 /// handle's shape or never handed out ([`UNKNOWN`]), released ([`STALE`]).
 fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
@@ -5118,5 +5141,137 @@ mod read_pool_tests {
         assert_eq!(after[8..16], [0xBB; 8]);
         assert_eq!(after[16..], [0; 48]);
         drop(memory);
+    }
+}
+
+#[cfg(test)]
+mod first_seen_tests {
+    use super::first_seen;
+    use crate::host::FastMap;
+
+    /// A texture of the simulated send: its key and the state it is in.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Entry {
+        key: usize,
+        state: u32,
+    }
+
+    enum Op {
+        Upload(usize),
+        Copy(usize, usize),
+        Shows(usize),
+    }
+
+    /// The find `Host::mips_send` had before: a look through every entry.
+    fn linear(list: &mut Vec<Entry>, key: usize, make: impl FnOnce() -> Option<Entry>) -> Option<usize> {
+        if let Some(i) = list.iter().position(|e| e.key == key) {
+            return Some(i);
+        }
+        list.push(make()?);
+        Some(list.len() - 1)
+    }
+
+    /// A small fixed generator, so a failure is the same every run.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self, n: u64) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 33) % n) as usize
+        }
+    }
+
+    /// `Host::mips_send`'s walk over `ops` with `find`: every barrier (key,
+    /// from, to), copy and show in the order recorded, then each texture to
+    /// its resting state in first-seen order; and the entries at the end.
+    /// A key in `absent` has no texture its first `absent[key]` asks (the
+    /// host had no memory for it then), and is skipped like the send does.
+    type Make<'a> = &'a mut dyn FnMut() -> Option<Entry>;
+    type Find<'a> = &'a mut dyn FnMut(&mut Vec<Entry>, usize, Make<'_>) -> Option<usize>;
+
+    fn walk(
+        ops: &[Op],
+        absent: &[u32],
+        mut find: impl FnMut(&mut Vec<Entry>, usize, Make<'_>) -> Option<usize>,
+    ) -> (Vec<String>, Vec<Entry>) {
+        let mut asks = vec![0u32; absent.len()];
+        let mut seen: Vec<Entry> = Vec::new();
+        let mut trace = Vec::new();
+        let mut get = |seen: &mut Vec<Entry>, key: usize, find: Find<'_>| {
+            let mut make = || {
+                asks[key] += 1;
+                (asks[key] > absent[key]).then(|| Entry { key, state: (key % 3) as u32 })
+            };
+            find(seen, key, &mut make)
+        };
+        fn move_to(seen: &mut [Entry], i: usize, state: u32, trace: &mut Vec<String>) {
+            if seen[i].state != state {
+                trace.push(format!("barrier {} {}->{}", seen[i].key, seen[i].state, state));
+                seen[i].state = state;
+            }
+        }
+        for op in ops {
+            match *op {
+                Op::Upload(into) => {
+                    let Some(i) = get(&mut seen, into, &mut find) else { continue };
+                    move_to(&mut seen, i, 10, &mut trace);
+                    trace.push(format!("upload {into} at {i}"));
+                }
+                Op::Copy(from, into) => {
+                    let f = get(&mut seen, from, &mut find);
+                    let i = get(&mut seen, into, &mut find);
+                    let (Some(f), Some(i)) = (f, i) else { continue };
+                    move_to(&mut seen, f, 11, &mut trace);
+                    move_to(&mut seen, i, 10, &mut trace);
+                    trace.push(format!("copy {from}->{into} at {f}->{i}"));
+                }
+                Op::Shows(key) => {
+                    let _ = get(&mut seen, key, &mut find);
+                    trace.push(format!("shows {key}"));
+                }
+            }
+        }
+        for i in 0..seen.len() {
+            let rest = 20 + (seen[i].key % 2) as u32;
+            move_to(&mut seen, i, rest, &mut trace);
+        }
+        (trace, seen)
+    }
+
+    /// The map finds what the look through found, in the same order, over
+    /// generated sends: keys repeated, copies between them, keys with no
+    /// texture at first (asked again later, and then recorded), empty sends.
+    #[test]
+    fn the_map_finds_what_the_look_through_found() {
+        let mut rng = Lcg(0x5EED);
+        for round in 0..400 {
+            let keys = 1 + rng.next(if round % 4 == 0 { 3 } else { 60 });
+            let len = rng.next(300);
+            let absent: Vec<u32> = (0..keys).map(|_| if rng.next(5) == 0 { 1 + rng.next(3) as u32 } else { 0 }).collect();
+            let ops: Vec<Op> = (0..len)
+                .map(|_| match rng.next(4) {
+                    0 | 1 => Op::Upload(rng.next(keys as u64)),
+                    2 => Op::Copy(rng.next(keys as u64), rng.next(keys as u64)),
+                    _ => Op::Shows(rng.next(keys as u64)),
+                })
+                .collect();
+            let old = walk(&ops, &absent, |seen, key, make| linear(seen, key, make));
+            let mut at = FastMap::default();
+            let new = walk(&ops, &absent, |seen, key, make| first_seen(seen, &mut at, key, make));
+            assert_eq!(old, new, "round {round}: {keys} keys, {len} ops");
+            assert_eq!(at.len(), new.1.len(), "round {round}: one place per entry");
+        }
+    }
+
+    /// A key with no texture is not recorded: asked again at its next op,
+    /// it lands after the keys found in between.
+    #[test]
+    fn a_key_with_nothing_is_asked_again() {
+        let mut list = Vec::new();
+        let mut at = FastMap::default();
+        assert_eq!(first_seen(&mut list, &mut at, 7, || None::<u32>), None);
+        assert_eq!(first_seen(&mut list, &mut at, 3, || Some(3)), Some(0));
+        assert_eq!(first_seen(&mut list, &mut at, 7, || Some(7)), Some(1));
+        assert_eq!(first_seen(&mut list, &mut at, 3, || panic!("already there")), Some(0));
+        assert_eq!(list, [3, 7]);
     }
 }
