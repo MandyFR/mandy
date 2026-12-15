@@ -327,6 +327,25 @@ const PACKAGES: &[Package] = &[
         license: None,
         signer: Some("NVIDIA Corporation"),
     },
+    // The pins are those of skuza-oss/vodka's launcher (`launcher/src-tauri/src/runtimes.rs`, `926b76cb0`,
+    // GPL-3.0-or-later); the file is NVIDIA's, checked to be signed by NVIDIA before it is kept.
+    Package {
+        id: "dlss-latewarp",
+        title: "NVIDIA Reflex 2 Frame Warp 310.7",
+        detail: "NVIDIA's nvngx_latewarp.dll, used only by Frame Warp (off by default, F1 > Frames). Downloaded from a third-party repository (skuza-oss/vodka-runtimes), not from NVIDIA or Mandy; its SHA-256 and NVIDIA signature are checked. Downloaded only on request.",
+        folder: "dlss",
+        source: Source::Files {
+            base: "https://github.com/skuza-oss/vodka-runtimes/releases/download/latewarp-310.7",
+        },
+        members: &[Member::new(
+            "nvngx_latewarp.dll",
+            "",
+            "4cd075c1602458f731480db39c8c84965fb15c36e77c5ecc3304a6c199a893d2",
+        )],
+        on_request: true,
+        license: None,
+        signer: Some("NVIDIA Corporation"),
+    },
     Package {
         id: "streamline",
         title: "NVIDIA Streamline 2.14.16",
@@ -953,8 +972,9 @@ pub fn remove(root: &Path, id: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// The packages installed only on request: Intel's XeSS (XeFG) and NVIDIA's DLSS 5 (Neural Rendering).
-    const ON_REQUEST: [&str; 2] = ["xess", "dlss-nr"];
+    /// The packages installed only on request: Intel's XeSS (XeFG), NVIDIA's DLSS 5 (Neural Rendering) and Reflex 2
+    /// Frame Warp.
+    const ON_REQUEST: [&str; 3] = ["xess", "dlss-nr", "dlss-latewarp"];
 
     fn write_member(dir: &Path, name: &str, body: &[u8]) {
         fs::create_dir_all(dir).unwrap();
@@ -1135,10 +1155,30 @@ mod tests {
         assert_eq!(member.size, Some(266_424_944));
         // The pinned archive and DLL pass the usual limits.
         assert!(RTX_REMIX_SIZE > MAX_DOWNLOAD && DLSS_NR_SIZE > MAX_MEMBER);
-        // Only the DLSS 5 package needs a signer.
-        for package in PACKAGES.iter().filter(|p| p.id != "dlss-nr") {
+        // Only the packages of a lone NVIDIA DLL (DLSS 5, Frame Warp) need a signer.
+        for package in PACKAGES.iter().filter(|p| !matches!(p.id, "dlss-nr" | "dlss-latewarp")) {
             assert_eq!(package.signer, None, "{}", package.id);
         }
+    }
+
+    /// Frame Warp's DLL: optional, never in "Install All Missing", pinned, signed by NVIDIA, into `dlss\` (which PLAY
+    /// gives the game as LEONIDA_DLSS_PATH), and said to come from a third-party repository.
+    #[test]
+    fn latewarp_package_is_optional_pinned_and_signed_by_nvidia() {
+        let warp = lookup("dlss-latewarp").unwrap();
+        assert_eq!(warp.folder, "dlss");
+        assert!(warp.on_request);
+        assert_eq!(warp.signer, Some("NVIDIA Corporation"));
+        match warp.source {
+            Source::Files { base } => {
+                assert_eq!(base, "https://github.com/skuza-oss/vodka-runtimes/releases/download/latewarp-310.7")
+            }
+            Source::Archive { .. } => panic!("a lone file"),
+        }
+        let [member] = warp.members else { panic!("one DLL") };
+        assert_eq!(member.name, "nvngx_latewarp.dll");
+        assert_eq!(member.sha256, "4cd075c1602458f731480db39c8c84965fb15c36e77c5ecc3304a6c199a893d2");
+        assert!(warp.detail.contains("third-party") && warp.detail.contains("off by default"));
     }
 
     fn sha(body: &[u8]) -> String {
