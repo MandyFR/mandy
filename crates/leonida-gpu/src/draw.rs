@@ -9651,6 +9651,55 @@ mod table_lists_cache_tests {
 }
 
 #[cfg(test)]
+mod table_lists_reads_tests {
+    /// What the tables' epochs rest on ([`super::State::set_view`],
+    /// [`super::State::set_constants`]): a stage's table lists read the
+    /// title's root arguments only where [`super::State::stage_lists`] reads
+    /// a slot's table and the root constants that select entries, and
+    /// nowhere in what it calls. A change of the source that reads another
+    /// root argument there must move an epoch for it.
+    #[test]
+    fn the_table_lists_read_root_tables_and_selecting_constants_only() {
+        // (A checkout with `core.autocrlf` has CRLF lines.)
+        let whole = include_str!("draw.rs").replace("\r\n", "\n");
+        let source = whole.as_str();
+        let body = |head: &str, end: &str| {
+            let at = source.find(head).unwrap_or_else(|| panic!("{head}"));
+            let stop = source[at..].find(end).map_or(source.len(), |e| at + e);
+            &source[at..stop]
+        };
+        let roots = concat!("roots_", "ref(");
+        let user = concat!("user_", "value(");
+        let graphics = concat!("self.", "graphics");
+        let compute = concat!("self.", "compute");
+        let lists = body(concat!("    fn stage_", "lists(\n"), "\n    }\n");
+        let reads: Vec<&str> = lists.lines().filter(|l| l.contains(roots)).collect();
+        assert_eq!(reads.len(), 1, "stage_lists reads the roots once: {reads:?}");
+        assert!(reads[0].contains("Root::Table"), "stage_lists reads a slot's table: {reads:?}");
+        let users: Vec<&str> = lists.lines().filter(|l| l.contains(user)).collect();
+        assert_eq!(users.len(), 1, "stage_lists reads one user value: {users:?}");
+        assert!(users[0].contains("RootType::Constants"), "the constant that selects an entry: {users:?}");
+        assert!(!lists.contains(graphics) && !lists.contains(compute), "stage_lists reads no roots directly");
+        for (head, end) in [
+            (concat!("    fn st", "and(\n"), "\n    }\n"),
+            (concat!("    fn list_", "entry(\n"), "\n    }\n"),
+            (concat!("    fn read_", "entry(\n"), "\n    }\n"),
+            (concat!("    fn view_", "entry(\n"), "\n    }\n"),
+            (concat!("    fn twin_", "entry(\n"), "\n    }\n"),
+            (concat!("\nfn half_", "twins(\n"), "\n}\n"),
+            (concat!("    fn p", "ut(\n        &mut self,\n        list: &HostList,"), "\n    }\n"),
+            (concat!("    fn pl", "ace(\n"), "\n    }\n"),
+        ] {
+            let b = body(head, end);
+            assert!(b.len() > head.len() + 40, "{head:?} found whole");
+            for needle in [roots, user, graphics, compute] {
+                assert!(!b.contains(needle), "{head:?} reads {needle}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod table_lists_keepable_tests {
     use super::*;
 
