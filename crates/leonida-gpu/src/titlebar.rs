@@ -663,6 +663,97 @@ impl Drop for Held {
     }
 }
 
+/// The most free addresses a plug reserves: 8 GiB. More means the landing
+/// was low in the window, and a plug would take the title's own room.
+pub const PLUG_MOST: usize = 8 << 30;
+
+/// What to reserve for good after a landing at `from`: every free stretch
+/// part in `[from, to)` (`to`: the window's end). A steered landing leaves
+/// the process's base-less searches starting at the landing; with these
+/// reserved they go up past taken addresses only and land at or above `to`.
+/// `None`: more than `most` bytes or [`HOLDS_MOST`] parts.
+pub fn plug_plan(free: &[Stretch], from: usize, to: usize, most: usize) -> Option<Vec<Stretch>> {
+    let parts: Vec<Stretch> = free.iter().filter_map(|f| span(f.base.max(from), f.end().min(to))).collect();
+    (parts.len() <= HOLDS_MOST && parts.iter().map(|p| p.len).sum::<usize>() <= most).then_some(parts)
+}
+
+/// Reservations kept after a landing ([`plug_plan`]); released when dropped.
+/// Not counted with the holds ([`live_holds`]).
+pub struct Plug {
+    pieces: Vec<usize>,
+    bytes: usize,
+}
+
+static KEPT: std::sync::Mutex<Vec<Plug>> = std::sync::Mutex::new(Vec::new());
+
+impl Plug {
+    /// Reserves every part; `None`, with nothing left reserved, as
+    /// [`Held::take`].
+    pub fn take(parts: &[Stretch]) -> Option<Plug> {
+        let mut held = Held::take(parts)?;
+        let pieces = std::mem::take(&mut held.0);
+        LIVE.fetch_sub(pieces.len(), Relaxed);
+        Some(Plug { pieces, bytes: parts.iter().map(|p| p.len).sum() })
+    }
+
+    /// The bytes of the parts asked for.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// How many reservations it stands on.
+    pub fn pieces(&self) -> usize {
+        self.pieces.len()
+    }
+
+    /// Kept for the rest of the run.
+    pub fn keep(self) {
+        KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(self);
+    }
+}
+
+impl Drop for Plug {
+    fn drop(&mut self) {
+        for &at in &self.pieces {
+            // SAFETY: releases a reservation this value holds.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+}
+
+/// The plug's line: what was reserved (bytes, reservations; `None`: not
+/// plugged) and where base-less searches start now (`start`; 0: unknown),
+/// against the window `[lowest, end)`.
+pub(crate) fn plug_line(plugged: Option<(usize, usize)>, start: usize, lowest: usize, end: usize) -> String {
+    use std::fmt::Write;
+    let mut s = match plugged {
+        Some((bytes, pieces)) => format!(
+            "plugged {} MiB of free addresses up to the window's end in {pieces} reservations, kept for the run",
+            bytes >> 20
+        ),
+        None => "NOT PLUGGED (more free addresses up to the window's end than a plug takes, or they could not be \
+                 reserved)"
+            .to_owned(),
+    };
+    if start != 0 {
+        let _ = write!(s, "; base-less searches start at {start:#x} now, ");
+        s.push_str(if start >= lowest && start < end {
+            "INSIDE THE WINDOW: later reservations of the process land there"
+        } else {
+            "outside the window"
+        });
+    }
+    s
+}
+
+/// Plugs what is free from `from` to the window's end; the plug, and its line.
+pub(crate) fn plug_from(from: usize, want: &Want) -> (Option<Plug>, String) {
+    let from = from / GRAIN * GRAIN;
+    let plug = plug_plan(&free_stretches(user_top()), from, want.end, PLUG_MOST).and_then(|parts| Plug::take(&parts));
+    let said = plug_line(plug.as_ref().map(|p| (p.bytes(), p.pieces())), search_start(), want.lowest, want.end);
+    (plug, said)
+}
+
 /// The calls that make the mapping, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Call {
@@ -1673,6 +1764,34 @@ mod tests {
         // The same distance with 100 GiB of it taken, in the way: past the budget.
         let cut = [s(TOP - GIB, 201 * GIB), s(TOP + 300 * GIB, 1000 * GIB)];
         assert_eq!(walk_plan(&cut, start, TOP, WALK_CROSS_MOST), None);
+    }
+
+    #[test]
+    fn plug_plan_is_what_is_free_from_the_landing_to_the_windows_end() {
+        let free = [s(8 * GIB, GIB), s(TOP - 3 * GIB, GIB), s(TOP - GIB, 3 * GIB)];
+        assert_eq!(plug_plan(&free, TOP - 4 * GIB, TOP, 8 * GIB), Some(vec![s(TOP - 3 * GIB, GIB), s(TOP - GIB, GIB)]));
+        assert_eq!(
+            plug_plan(&free, TOP - 2 * GIB - 512 * MIB, TOP, 8 * GIB),
+            Some(vec![s(TOP - 2 * GIB - 512 * MIB, 512 * MIB), s(TOP - GIB, GIB)])
+        );
+        assert_eq!(plug_plan(&[], TOP - GIB, TOP, 8 * GIB), Some(vec![]));
+        // More than the most: no plug (the landing was low in the window).
+        assert_eq!(plug_plan(&free, 4 * GIB, TOP, GIB), None);
+    }
+
+    #[test]
+    fn plug_line_says_where_searches_start_after_it() {
+        assert_eq!(
+            plug_line(Some((4096 * MIB, 1)), TOP, 4 * GIB, TOP),
+            "plugged 4096 MiB of free addresses up to the window's end in 1 reservations, kept for the run; base-less \
+             searches start at 0x10000000000 now, outside the window"
+        );
+        let inside = plug_line(None, TOP - GIB, 4 * GIB, TOP);
+        assert!(
+            inside.starts_with("NOT PLUGGED")
+                && inside.ends_with("INSIDE THE WINDOW: later reservations of the process land there"),
+            "{inside}"
+        );
     }
 
     #[test]

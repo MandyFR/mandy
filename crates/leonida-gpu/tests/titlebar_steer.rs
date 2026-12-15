@@ -19,8 +19,8 @@ use std::io::Write;
 use std::time::Instant;
 
 use leonida_gpu::titlebar::{
-    GRAIN, Held, Landing, Mode, Stretch, WALK_CROSS_MOST, Walk, Want, crossing, free_stretches, landing, live_holds,
-    plan, search_start, user_top, walk_down, walk_plan,
+    GRAIN, Held, Landing, Mode, PLUG_MOST, Plug, Stretch, WALK_CROSS_MOST, Walk, Want, crossing, free_stretches,
+    landing, live_holds, plan, plug_plan, search_start, user_top, walk_down, walk_plan,
 };
 use windows_sys::Win32::System::Memory::{
     MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
@@ -41,6 +41,7 @@ const STEPS: &[(&str, fn())] = &[
     ("walking_the_start_down_is_quick", walking_the_start_down_is_quick),
     ("loose_steering_brings_a_plain_reservation_into_the_window", loose_steering_brings_a_plain_reservation_into_the_window),
     ("tight_steering_lands_a_plain_reservation_usable", tight_steering_lands_a_plain_reservation_usable),
+    ("the_plug_keeps_later_reservations_out_of_the_window", the_plug_keeps_later_reservations_out_of_the_window),
 ];
 
 /// The standard runner's options that take a value.
@@ -312,4 +313,41 @@ fn tight_steering_lands_a_plain_reservation_usable() {
     print!("[tight: {} holds, wanted {:#x}, landed {at:#x}: {verdict:x?}] ", steer.holds.len(), steer.at);
     let open = steer.open[0];
     assert!(matches!(verdict, Landing::Usable(a) if a >= open.base && a + w.size <= open.end()), "{verdict:x?}");
+}
+
+/// A steered landing moves the start into the window; with what is free from
+/// the landing to the window's end reserved, a later reservation with no
+/// base lands at or above the window's end again, also once the steered
+/// mapping itself is released.
+fn the_plug_keeps_later_reservations_out_of_the_window() {
+    let w = want();
+    let steer = plan(&free_stretches(user_top()), w, Mode::Loose).expect("a loose plan");
+    if !affordable(&steer) {
+        return;
+    }
+    let held = Held::take(&steer.holds).expect("the holds");
+    // SAFETY: reserves addresses only; the base is the system's choice.
+    let at = unsafe { VirtualAlloc(std::ptr::null(), w.size, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+    drop(held);
+    assert!(matches!(landing(at, w.size, &w), Landing::Usable(_) | Landing::Misaligned(_)), "{at:#x}");
+    let moved = search_start();
+    let plug = |from| {
+        Plug::take(&plug_plan(&free_stretches(user_top()), from, w.end, PLUG_MOST).expect("a plug plan"))
+            .expect("the plug")
+    };
+    let with_mapping = plug(at / GRAIN * GRAIN);
+    let after = search_start();
+    // SAFETY: releases the reservation made above.
+    unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    let over_hole = plug(at / GRAIN * GRAIN);
+    let released = search_start();
+    print!(
+        "[landed {at:#x}; searches then started at {moved:#x}; with {} MiB plugged at {after:#x}; mapping released \
+         and {} MiB more plugged at {released:#x}] ",
+        with_mapping.bytes() >> 20,
+        over_hole.bytes() >> 20
+    );
+    drop((with_mapping, over_hole));
+    assert!(after >= w.end, "a reservation landed in the window with the plug: {after:#x}");
+    assert!(released >= w.end, "a reservation landed in the window once the mapping was released: {released:#x}");
 }
