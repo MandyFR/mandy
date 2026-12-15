@@ -1157,6 +1157,7 @@
   "settings.upscaling.section.dlss_nr": "DLSS 5 (Neural Rendering)",
   "settings.upscaling.section.frame_generation": "Frame generation",
   "settings.upscaling.section.upscaling": "Upscaling",
+  "settings.upscaling.streamline.missing": "DLSS frame generation is smoother through NVIDIA Streamline on this card, and Streamline is not installed: get it from PC Setup.",
   "settings.upscaling.useMfgUnlocker.hint": "DLSS frame generation on RTX 20 and 30",
   "settings.upscaling.useMfgUnlocker.label": "MFG Unlocker",
   "settings.upscaling.xefg.two_times": "Intel XeSS frame generation runs at 2× on NVIDIA and AMD cards (3× and 4× need Intel Arc).",

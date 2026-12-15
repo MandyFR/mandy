@@ -12,7 +12,7 @@
   "Microsoft’s Direct3D 12 runtime.": "El runtime Direct3D 12 de Microsoft.",
   "NVIDIA": "NVIDIA",
   "NVIDIA's nvngx_dlssnr.dll for DLSS 5 (Neural Rendering) on GeForce RTX 50, taken from NVIDIA's RTX Remix 1.6.1 release (557 MB download, 254 MB kept) and not redistributed by the launcher. Downloaded only on request.": "NVIDIA's nvngx_dlssnr.dll for DLSS 5 (Neural Rendering) on GeForce RTX 50, taken from NVIDIA's RTX Remix 1.6.1 release (557 MB download, 254 MB kept) and not redistributed by the launcher. Downloaded only on request.",
-  "Native DLSS frame generation and Reflex (RTX 40/50 native; RTX 20/30 with MFG-Unlocker).": "Generación de fotogramas DLSS nativa y Reflex (nativo en RTX 40/50; RTX 20/30 con MFG-Unlocker).",
+  "NVIDIA Streamline: shows DLSS's generated frames evenly, with Reflex. What the game uses by itself for DLSS frame generation on RTX 40/50; RTX 20/30 need the MFG Unlocker too.": "NVIDIA Streamline: muestra los fotogramas generados por DLSS a intervalos regulares, con Reflex. Es lo que el juego usa por sí solo para la generación de fotogramas DLSS en RTX 40/50; las RTX 20/30 necesitan además el MFG Unlocker.",
   "None running": "Ninguno en ejecución",
   "None running. If buttons still feel swapped, turn off Steam Input for Mandy (when added to Steam) and the controller's own remap app (e.g. SCUF).": "Ninguno en ejecución. Si los botones siguen intercambiados, desactiva Steam Input para Mandy (si está en Steam) y la aplicación de reasignación del propio mando (p. ej. SCUF).",
   "Not checked: LEONIDA_SKIP_FILE_CHECK is set.": "Sin comprobar: LEONIDA_SKIP_FILE_CHECK está definido.",

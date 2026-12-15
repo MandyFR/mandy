@@ -788,12 +788,10 @@ pub(super) fn view(s: &State) -> View {
                     let opt = &s.opts[o];
                     let label = menu::setting_label(opt.def).to_owned();
                     match &opt.env {
-                        Some((text, _)) => Line::Row {
-                            label,
-                            value: text.clone(),
-                            values: vec![text.clone()],
-                            pending: false,
-                        },
+                        Some((text, v)) => {
+                            let text = with_most(opt, Some(*v), text.clone());
+                            Line::Row { label, value: text.clone(), values: vec![text], pending: false }
+                        }
                         None => {
                             let values: Vec<String> = std::iter::once(opt.display_text(None))
                                 .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
@@ -1010,9 +1008,23 @@ fn unused(s: &State, opt: &super::Opt) -> bool {
     }
 }
 
+/// A frame generation choice of `value` (frames generated to each, 1 for 2x),
+/// with what runs for it where Streamline takes less on this card: never 3x
+/// where it makes 2x.
+fn with_most(opt: &super::Opt, value: Option<f64>, text: String) -> String {
+    let most = (opt.def.key == "frame_generation").then(leonida_gpu::slfg::most_times).flatten();
+    match (value, most) {
+        (Some(v), Some(most)) if !menu::within_most(v, Some(most)) => {
+            leonida_core::i18n::format("look.fg.capped", &[&text, &most])
+        }
+        _ => text,
+    }
+}
+
 /// The render size of a value of the render scale or of the upscaler's mode,
 /// after its name: "2/3 · 1280 × 720".
 fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> String {
+    let text = with_most(opt, pick.map(|i| opt.def.choices[i].value), text);
     let (w, h) = output_size(s);
     let size = match opt.def.key {
         "scaling_mode" => {

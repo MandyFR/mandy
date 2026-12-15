@@ -980,6 +980,45 @@ describe('XeFG (Intel XeSS frame generation)', () => {
   })
 })
 
+describe('NVIDIA Streamline for DLSS frame generation', () => {
+  const streamline = (status: 'Missing' | 'Verified') => ({
+    id: 'streamline',
+    title: 'NVIDIA Streamline 2.14.16',
+    detail: '',
+    folder: 'streamline',
+    status,
+    missing: [],
+    mismatched: [],
+    // (Not installed by itself here, so that the callout is seen.)
+    onRequest: true,
+  })
+  const openWith = (values: Record<string, string>, gpu: string) =>
+    open({
+      tab: /^Upscaling/,
+      gpu,
+      values,
+      commands: {
+        runtimeStatus: async () => [streamline('Missing')],
+        installRuntimes: async () => [streamline('Verified')],
+      },
+    })
+
+  test('missing on an RTX 40 with frame generation on: it is said, and installed from there', async () => {
+    await openWith({ frame_generation: '2x' }, 'NVIDIA GeForce RTX 4070 Laptop GPU')
+    const callout = await screen.findByTestId('streamline-callout')
+    await userEvent.setup().click(within(callout).getByRole('button', { name: 'Install NVIDIA Streamline' }))
+    await waitFor(() => expect(handle.calls.installRuntimes).toHaveLength(1))
+    expect(handle.calls.installRuntimes![0]![1]).toBe('streamline')
+    await waitFor(() => expect(screen.queryByTestId('streamline-callout')).not.toBeInTheDocument())
+  })
+
+  test('nothing is said with frame generation off', async () => {
+    await openWith({ frame_generation: 'off' }, 'NVIDIA GeForce RTX 4070 Laptop GPU')
+    await waitFor(() => expect(stores.runtimes.checked).toBe(true))
+    expect(screen.queryByTestId('streamline-callout')).not.toBeInTheDocument()
+  })
+})
+
 describe('DLSS 5 (Neural Rendering)', () => {
   const nr = (status: 'Missing' | 'Installed' | 'Verified') => ({
     id: 'dlss-nr',
@@ -1040,7 +1079,9 @@ describe('DLSS 5 (Neural Rendering)', () => {
       const section = await screen.findByTestId('dlss-nr-section')
       expect(within(section).getByRole('switch', { name: 'DLSS 5 (Neural Rendering)' })).not.toBeChecked()
       expect(within(section).getByText(/unsigned, made by a third party and experimental/)).toBeInTheDocument()
-      expect(within(section).getByText(/^Unsigned, third-party, experimental: NVIDIA did not sign this build/)).toBeInTheDocument()
+      expect(
+        within(section).getByText(/^Unsigned, third-party, experimental: NVIDIA did not sign this build/),
+      ).toBeInTheDocument()
       expect(within(section).queryByTestId('dlss-nr-callout')).not.toBeInTheDocument()
       expect(within(section).queryByRole('button', { name: "NVIDIA's release" })).not.toBeInTheDocument()
       await waitFor(() => expect(stores.runtimes.checked).toBe(true))
@@ -1050,7 +1091,9 @@ describe('DLSS 5 (Neural Rendering)', () => {
       await waitFor(() => expect(handle.calls.installRuntimes).toHaveLength(1))
       expect(handle.calls.installRuntimes![0]![1]).toBe('dlss-nr-compat')
       await waitFor(() =>
-        expect(within(section).getByText('The compatibility build is installed and its SHA-256 verified.')).toBeInTheDocument(),
+        expect(
+          within(section).getByText('The compatibility build is installed and its SHA-256 verified.'),
+        ).toBeInTheDocument(),
       )
       await user.click(within(section).getByRole('button', { name: 'Remove' }))
       await waitFor(() => expect(handle.calls.removeRuntime).toEqual([[expect.any(String), 'dlss-nr-compat']]))

@@ -10,6 +10,12 @@
 //!   uniqueness, forward `disp32` (`0x10..=0x400`), branch target `cmp r8d, 1`, valid SEH unwind
 //!   entries in the image, and `PAGE_EXECUTE_READ` protection, and patches the 2-byte conditional
 //!   branch `[0x0f, 0x84]` to short jump `[0xeb, 0x04]`.
+//! - On `Ada` through Streamline, the most frames the card generates is a second number, which
+//!   `nvngx_dlssg.dll` gives as `DLSSG.MultiFrameCountMax` from the card's architecture alone (1 below
+//!   RTX 50) and `sl.dlss_g.dll` reads once, inside `slSetD3DDevice`: it refuses more ever after
+//!   ("numFramesToGenerate (2) greater than DLSS-G supported numFramesToGenerateMax (1)"). The gate above
+//!   does not change it, whenever it is patched. With the same switch, and only once the gate is open,
+//!   [`raise_streamline_most`] raises it in the loaded module before that call.
 //! - If a loaded `nvngx_dlssg*.dll` / OTA `.bin` on `Ada` lacks the gate check or validation rejects
 //!   the patch, holds the safe maximum at `1` (`2x`) so NGX does not freeze, and exposes a status
 //!   note for the UI.
@@ -61,6 +67,13 @@ const GATE_PATCHED_JMP: [u8; 2] = [0xeb, 0x04];
 const GATE_TARGET_CMP_R8D_1: [u8; 4] = [0x41, 0x83, 0xf8, 0x01];
 const GATE_DISP32_MIN: i32 = 0x10;
 const GATE_DISP32_MAX: i32 = 0x400;
+
+/// Where `nvngx_dlssg.dll` gives an architecture below RTX 50 its most generated frames:
+/// `mov edi, 1; mov rax, [r15]; mov r8d, edi; lea rdx, [rip+disp32]`, the last one
+/// [`MOST_NAME`] (the 310.9.16 of Streamline 2.14.16 and NVIDIA's two newest OTA models have it once each).
+const MOST_SIG_TAIL: [u8; 9] = [0x49, 0x8b, 0x07, 0x44, 0x8b, 0xc7, 0x48, 0x8d, 0x15];
+const MOST_SIG_LEN: usize = 5 + MOST_SIG_TAIL.len() + 4;
+const MOST_NAME: &[u8; 25] = b"DLSSG.MultiFrameCountMax\0";
 
 static ARCH: AtomicU8 = AtomicU8::new(ARCH_UNSET);
 static EXTERNAL_LOADED: AtomicBool = AtomicBool::new(false);
@@ -484,6 +497,52 @@ fn scan_and_validate_gate(
     })
 }
 
+/// The number `nvngx_dlssg.dll` gives as the most generated frames, and where it stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MostSite {
+    /// The RVA of the number (the immediate's first byte).
+    rva: u32,
+    value: u32,
+}
+
+/// The one place of [`MOST_SIG_TAIL`]'s instructions in `sections` that name [`MOST_NAME`], as strictly
+/// checked as the gate ([`scan_and_validate_gate`]): exactly one, its name read, in a function the
+/// image's unwind data has.
+fn scan_most(
+    sections: &[ExecSlice<'_>],
+    size_of_image: u32,
+    read_name: impl Fn(u32) -> Option<[u8; MOST_NAME.len()]>,
+    verify_seh: impl Fn(u32) -> bool,
+) -> Result<MostSite, &'static str> {
+    let mut found = None;
+    for sec in sections {
+        for (offset, win) in sec.bytes.windows(MOST_SIG_LEN).enumerate() {
+            if win[0] != 0xbf || win[5..5 + MOST_SIG_TAIL.len()] != MOST_SIG_TAIL {
+                continue;
+            }
+            let Some(rva) = u32::try_from(offset).ok().and_then(|o| sec.rva.checked_add(o)) else {
+                continue;
+            };
+            let word = |at: usize| [win[at], win[at + 1], win[at + 2], win[at + 3]];
+            let name = i64::from(rva) + MOST_SIG_LEN as i64 + i64::from(i32::from_le_bytes(word(MOST_SIG_LEN - 4)));
+            if name < 0 || name + MOST_NAME.len() as i64 > i64::from(size_of_image) || read_name(name as u32) != Some(*MOST_NAME) {
+                continue;
+            }
+            if found.replace((rva, u32::from_le_bytes(word(1)))).is_some() {
+                return Err("its most generated frames is given in more than one place");
+            }
+        }
+    }
+    let (rva, value) = found.ok_or("no known place of its most generated frames")?;
+    if !matches!(value, 1 | 3 | 5) {
+        return Err("its most generated frames is an unknown number");
+    }
+    if !verify_seh(rva) {
+        return Err("the place of its most generated frames is in no function of this image");
+    }
+    Ok(MostSite { rva: rva + 1, value })
+}
+
 fn is_readable_protect(protect: u32) -> bool {
     use windows_sys::Win32::System::Memory::{
         PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
@@ -538,18 +597,15 @@ enum PatchOutcome {
     Rejected(&'static str),
 }
 
-fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> PatchOutcome {
-    use std::sync::atomic::AtomicU16;
-    use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, RtlLookupFunctionEntry};
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, VirtualProtect, VirtualQuery,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+/// The layout and the readable executable sections of the module loaded at `base`.
+///
+/// # Safety
+/// The module stays loaded while the sections are used.
+unsafe fn loaded_sections<'a>(base: *const u8) -> Result<(PeLayout, Vec<ExecSlice<'a>>), &'static str> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
 
-    let base = module as *const u8;
     if base.is_null() {
-        return PatchOutcome::Rejected("null module handle");
+        return Err("null module handle");
     }
 
     let mut hdr_mbi = MEMORY_BASIC_INFORMATION::default();
@@ -558,19 +614,19 @@ fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> 
         || hdr_mbi.State != MEM_COMMIT
         || !is_readable_protect(hdr_mbi.Protect)
     {
-        return PatchOutcome::Rejected("module header is not readable");
+        return Err("module header is not readable");
     }
     let hdr_avail = (hdr_mbi.BaseAddress as usize)
         .saturating_add(hdr_mbi.RegionSize)
         .saturating_sub(base as usize)
         .min(0x10_000);
     if hdr_avail < 0x100 {
-        return PatchOutcome::Rejected("module header region too small");
+        return Err("module header region too small");
     }
     // SAFETY: `VirtualQuery` confirmed `hdr_avail` committed readable bytes starting at `base`.
     let header_bytes = unsafe { std::slice::from_raw_parts(base, hdr_avail) };
     let Some(layout) = parse_pe_layout(header_bytes) else {
-        return PatchOutcome::Rejected("invalid PE64 header");
+        return Err("invalid PE64 header");
     };
 
     let mut sections = Vec::with_capacity(layout.exec_sections.len());
@@ -584,6 +640,160 @@ fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> 
         let bytes = unsafe { std::slice::from_raw_parts(sec_ptr, sec.size as usize) };
         sections.push(ExecSlice { rva: sec.rva, bytes });
     }
+    Ok((layout, sections))
+}
+
+/// Writes two bytes of code of a loaded module at `at`, whose page has to be plain
+/// `PAGE_EXECUTE_READ`, and puts the page's protection back.
+///
+/// # Safety
+/// `at` lies inside an executable section of a module that stays loaded, and the two bytes are a whole
+/// part of an instruction no thread is halfway through.
+unsafe fn write_code(at: *const u8, bytes: [u8; 2]) -> Result<(), &'static str> {
+    use std::sync::atomic::AtomicU16;
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
+        VirtualProtect, VirtualQuery,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: `mbi` is valid stack storage for `VirtualQuery`.
+    if unsafe { VirtualQuery(at.cast(), &mut mbi, size_of_val(&mbi)) } == 0 || mbi.State != MEM_COMMIT {
+        return Err("patch page is not committed");
+    }
+    let remaining = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize).saturating_sub(at as usize);
+    if remaining < 2 {
+        return Err("patch crosses memory region");
+    }
+    if (mbi.Protect & 0xFF) != PAGE_EXECUTE_READ || (mbi.Protect & PAGE_GUARD) != 0 {
+        return Err("its page is not PAGE_EXECUTE_READ");
+    }
+    let mut old_protect = 0u32;
+    // SAFETY: `at` is within a committed `PAGE_EXECUTE_READ` region of at least 2 bytes.
+    if unsafe { VirtualProtect(at.cast(), 2, PAGE_EXECUTE_WRITECOPY, &mut old_protect) } == 0 {
+        return Err("VirtualProtect(PAGE_EXECUTE_WRITECOPY) failed");
+    }
+    // SAFETY: `at` is committed and writable for 2 bytes under `PAGE_EXECUTE_WRITECOPY`.
+    unsafe {
+        if (at as usize).is_multiple_of(2) {
+            (*(at as *const AtomicU16)).store(u16::from_le_bytes(bytes), Ordering::SeqCst);
+        } else {
+            std::ptr::write_unaligned(at.cast::<u16>().cast_mut(), u16::from_le_bytes(bytes));
+        }
+        FlushInstructionCache(GetCurrentProcess(), at.cast(), 2);
+    }
+    let mut restored = 0u32;
+    // SAFETY: restores `old_protect` on the 2 bytes written.
+    unsafe {
+        VirtualProtect(at.cast(), 2, old_protect, &mut restored);
+    }
+    Ok(())
+}
+
+/// Raises what `module` (an `nvngx_dlssg.dll`) gives as the most generated frames to `most`; what it
+/// gave before.
+fn raise_most(module: windows_sys::Win32::Foundation::HMODULE, most: u32) -> Result<u32, &'static str> {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry;
+
+    let base = module as *const u8;
+    // SAFETY: the caller holds a reference to the module.
+    let (layout, sections) = unsafe { loaded_sections(base) }?;
+    let site = scan_most(
+        &sections,
+        layout.size_of_image,
+        |name| {
+            // SAFETY: `scan_most` keeps the name inside the image.
+            let at = unsafe { base.add(name as usize) };
+            // SAFETY: readable bytes verified by `range_is_readable`.
+            range_is_readable(at, MOST_NAME.len()).then(|| unsafe { at.cast::<[u8; MOST_NAME.len()]>().read_unaligned() })
+        },
+        |rva| {
+            let mut image = 0u64;
+            // SAFETY: querying SEH unwind metadata for an address within the loaded module.
+            let entry = unsafe { RtlLookupFunctionEntry(base as u64 + u64::from(rva), &mut image, std::ptr::null_mut()) };
+            !entry.is_null() && image == base as u64
+        },
+    )?;
+    if site.value < most {
+        let [low, high, ..] = most.clamp(1, 5).to_le_bytes();
+        // SAFETY: the low half of the immediate of a `mov`, inside a validated executable section; no
+        // frame generation runs in the module yet.
+        unsafe { write_code(base.add(site.rva as usize), [low, high]) }?;
+    }
+    Ok(site.value)
+}
+
+/// Before Streamline is given the device, on an RTX 40 with the built-in unlocker on: the
+/// `nvngx_dlssg.dll` it is about to use (the first of `folders` that has one) is loaded, its gate opened as
+/// [`try_unlock_loaded_providers`] does, and the most generated frames it gives raised to what the gate
+/// lets through. `sl.dlss_g.dll` reads that number inside `slSetD3DDevice` and keeps it. Where any of it
+/// is not as known, nothing more is changed, and Streamline stays at 2x ([`crate::slfg::most_times`]).
+pub(crate) fn raise_streamline_most(folders: &[std::path::PathBuf]) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+
+    if !enabled() || external_loaded() || arch() != Arch::Ada {
+        return;
+    }
+    let stays = |why: &str| {
+        tracing::warn!("MFG Unlocker: Streamline's frame generation stays at 2x on this RTX 40, 3x and up are not taken: {why}");
+    };
+    let Some(path) = folders
+        .iter()
+        .filter_map(|dir| std::path::absolute(dir.join(crate::dlssfg::DLSSG_FILE)).ok())
+        .find(|path| path.is_file())
+    else {
+        return stays("no nvngx_dlssg.dll in its folder");
+    };
+    if let Err(code) = crate::slfg::authenticode(&path) {
+        return stays(&format!("{} is not validly signed ({code:#x})", path.display()));
+    }
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // Kept for the run: NGX, which loads the same file, then gets this module.
+    // SAFETY: a NUL-terminated full path; its own folder and System32 only.
+    let module = unsafe {
+        LoadLibraryExW(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
+    if module.is_null() {
+        return stays(&format!("{} did not load ({})", path.display(), std::io::Error::last_os_error()));
+    }
+    try_unlock_loaded_providers();
+    if !gate_patched() {
+        return stays("the gate of its nvngx_dlssg.dll was not opened");
+    }
+    let most = GATE_MAX_GENERATED.load(Ordering::Acquire);
+    match raise_most(module, most) {
+        Ok(before) => tracing::info!(
+            path = %path.display(),
+            from_x = before + 1,
+            to_x = before.max(most) + 1,
+            "MFG Unlocker: the most this nvngx_dlssg.dll tells Streamline on an RTX 40 is raised"
+        ),
+        Err(why) => stays(why),
+    }
+}
+
+fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> PatchOutcome {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, VirtualQuery,
+    };
+
+    let base = module as *const u8;
+    // SAFETY: a module the process has loaded, as this scan has always taken it.
+    let (layout, sections) = match unsafe { loaded_sections(base) } {
+        Ok(found) => found,
+        Err(why) => return PatchOutcome::Rejected(why),
+    };
 
     let scan = scan_and_validate_gate(
         &sections,
@@ -645,33 +855,9 @@ fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> 
         return PatchOutcome::Rejected("unexpected page protection on already-patched gate");
     }
 
-    if (mbi.Protect & 0xFF) != PAGE_EXECUTE_READ || (mbi.Protect & PAGE_GUARD) != 0 {
-        return PatchOutcome::Rejected("gate page is not PAGE_EXECUTE_READ");
-    }
-
-    let mut old_protect = 0u32;
-    // SAFETY: `patch_ptr` is within a committed `PAGE_EXECUTE_READ` region of at least 2 bytes.
-    if unsafe { VirtualProtect(patch_ptr.cast(), 2, PAGE_EXECUTE_WRITECOPY, &mut old_protect) } == 0 {
-        return PatchOutcome::Rejected("VirtualProtect(PAGE_EXECUTE_WRITECOPY) failed");
-    }
-
-    // SAFETY: `patch_ptr` is committed and writable for 2 bytes under `PAGE_EXECUTE_WRITECOPY`.
-    unsafe {
-        if (patch_ptr as usize).is_multiple_of(2) {
-            (*(patch_ptr as *const AtomicU16)).store(u16::from_le_bytes(GATE_PATCHED_JMP), Ordering::SeqCst);
-        } else {
-            std::ptr::write_unaligned(
-                patch_ptr.cast::<u16>().cast_mut(),
-                u16::from_le_bytes(GATE_PATCHED_JMP),
-            );
-        }
-        FlushInstructionCache(GetCurrentProcess(), patch_ptr.cast(), 2);
-    }
-
-    let mut restored = 0u32;
-    // SAFETY: restores `old_protect` on the patched 2-byte range.
-    unsafe {
-        VirtualProtect(patch_ptr.cast(), 2, old_protect, &mut restored);
+    // SAFETY: the two bytes of the gate's branch, in a validated executable section of the module.
+    if let Err(why) = unsafe { write_code(patch_ptr, GATE_PATCHED_JMP) } {
+        return PatchOutcome::Rejected(why);
     }
 
     PatchOutcome::Patched {
@@ -943,6 +1129,73 @@ mod tests {
             img[rva as usize..rva as usize + bytes.len()].copy_from_slice(bytes);
         }
         img
+    }
+
+    /// The instructions [`scan_most`] looks for at RVA 0x1010, giving `value`, and the name they point to.
+    fn image_with_most(value: u32, name: &[u8], copies: usize) -> Vec<u8> {
+        let mut code = vec![0x90u8; 0x200];
+        for copy in 0..copies {
+            let at = 0x10 + copy * 0x40;
+            let name_from_here = 0x2000i32 - (0x1000 + at as i32 + MOST_SIG_LEN as i32);
+            let mut site = vec![0xbf];
+            site.extend(value.to_le_bytes());
+            site.extend(MOST_SIG_TAIL);
+            site.extend(name_from_here.to_le_bytes());
+            code[at..at + site.len()].copy_from_slice(&site);
+        }
+        build_test_pe(&[(0x1000, IMAGE_SCN_MEM_EXECUTE, &code), (0x2000, 0, name)], 0x3000)
+    }
+
+    fn scan_most_in(image: &[u8], seh_ok: bool) -> Result<MostSite, &'static str> {
+        let layout = parse_pe_layout(image).expect("valid test PE");
+        let slices: Vec<ExecSlice<'_>> = layout
+            .exec_sections
+            .iter()
+            .map(|sec| ExecSlice { rva: sec.rva, bytes: &image[sec.rva as usize..(sec.rva + sec.size) as usize] })
+            .collect();
+        scan_most(
+            &slices,
+            layout.size_of_image,
+            |name| image.get(name as usize..name as usize + MOST_NAME.len())?.try_into().ok(),
+            |_| seh_ok,
+        )
+    }
+
+    #[test]
+    fn the_most_given_to_streamline_is_found_once_and_by_its_name() {
+        assert_eq!(scan_most_in(&image_with_most(1, MOST_NAME, 1), true), Ok(MostSite { rva: 0x1011, value: 1 }));
+        // Raised already: its number is read all the same.
+        assert_eq!(scan_most_in(&image_with_most(5, MOST_NAME, 1), true).map(|s| s.value), Ok(5));
+        for (image, seh) in [
+            (image_with_most(1, b"DLSSG.MultiFrameCount\0\0\0\0", 1), true),
+            (image_with_most(1, MOST_NAME, 0), true),
+            (image_with_most(1, MOST_NAME, 2), true),
+            (image_with_most(7, MOST_NAME, 1), true),
+            (image_with_most(1, MOST_NAME, 1), false),
+        ] {
+            assert!(scan_most_in(&image, seh).is_err());
+        }
+    }
+
+    /// On a PC with NVIDIA's file: `LEONIDA_TEST_DLSSG=<nvngx_dlssg.dll>` has the gate and the number
+    /// found in it (the file is read, not loaded).
+    #[test]
+    fn the_places_are_found_in_nvidias_file_where_one_is_named() {
+        let Some(path) = std::env::var_os("LEONIDA_TEST_DLSSG") else { return };
+        let file = std::fs::read(path).unwrap();
+        let layout = parse_pe_layout(&file).unwrap();
+        // Laid out as the loader would.
+        let nt = read_u32_le(&file, 0x3c).unwrap() as usize;
+        let table = nt + 24 + usize::from(read_u16_le(&file, nt + 20).unwrap());
+        let mut image = vec![0u8; layout.size_of_image as usize];
+        image[..0x400].copy_from_slice(&file[..0x400]);
+        for section in 0..usize::from(read_u16_le(&file, nt + 6).unwrap()) {
+            let field = |at: usize| read_u32_le(&file, table + section * 40 + at).unwrap() as usize;
+            let (rva, len, from) = (field(12), field(8).min(field(16)), field(20));
+            image[rva..rva + len].copy_from_slice(&file[from..from + len]);
+        }
+        assert!(matches!(scan_pe_bytes(&image, true), GateScanResult::Found(GateCandidate { max_gen: 5, .. })));
+        assert_eq!(scan_most_in(&image, true).map(|s| s.value), Ok(1));
     }
 
     fn scan_pe_bytes(image: &[u8], seh_ok: bool) -> GateScanResult {

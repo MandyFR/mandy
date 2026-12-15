@@ -392,7 +392,7 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "streamline",
         title: "NVIDIA Streamline 2.14.16",
-        detail: "Native DLSS frame generation and Reflex (RTX 40/50 native; RTX 20/30 with MFG-Unlocker).",
+        detail: "NVIDIA Streamline: shows DLSS's generated frames evenly, with Reflex. What the game uses by itself for DLSS frame generation on RTX 40/50; RTX 20/30 need the MFG Unlocker too.",
         folder: "streamline",
         source: Source::Archive {
             url: "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip",

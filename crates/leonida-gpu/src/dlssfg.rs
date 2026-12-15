@@ -380,11 +380,11 @@ pub fn status() -> String {
         said.push(' ');
         said.push_str(&leonida_core::i18n::format("status.fg_most", &[&(most + 1)]));
     }
-    if generator == Generator::Dlss
-        && let Some(note) = crate::mfg::status_note()
-    {
-        said.push(' ');
-        said.push_str(&note);
+    if generator == Generator::Dlss {
+        for note in [crate::slfg::note(), crate::mfg::status_note()].into_iter().flatten() {
+            said.push(' ');
+            said.push_str(&note);
+        }
     }
     said
 }
@@ -402,6 +402,37 @@ fn fsr_version() -> String {
 /// made (the F3 pill's badge); none before one was made.
 pub(crate) fn fsr_runs() -> Option<String> {
     held(&FSR_RUNS).clone()
+}
+
+/// DLSS's frames are Streamline's to generate (`crate::slfg`): its swap chain
+/// is in, it has not given up, and no other generator is named. Then none of
+/// the layer's generates.
+pub(crate) fn left_to_streamline() -> bool {
+    streamline_has(crate::slfg::live(), crate::slfg::gave_up(), ASKED_GENERATOR.load(Relaxed))
+}
+
+
+/// The rule of [`left_to_streamline`]; `named` as [`ASKED_GENERATOR`] (none
+/// named is DLSS there: Streamline said the card has it).
+fn streamline_has(live: bool, gave_up: bool, named: u32) -> bool {
+    live && !gave_up && named <= 1
+}
+
+/// The frames asked of Streamline to each of the title's: 0 where they are
+/// not its to generate.
+pub(crate) fn streamline_count() -> u32 {
+    if left_to_streamline() { asked() } else { 0 }
+}
+
+/// The present is the layer's own generators' to take, or one of them still
+/// has pictures to let go of before Streamline has it.
+pub(crate) fn takes_presents() -> bool {
+    !left_to_streamline() || generated_each() != 0
+}
+
+/// DLSS generates through leonida's own path in this run, if it is asked.
+pub(crate) fn own_dlss_can() -> bool {
+    can(Generator::Dlss)
 }
 
 /// What was asked for.
@@ -615,13 +646,13 @@ fn dlssg_version_said(loaded: Option<[u16; 4]>, in_folder: Option<[u16; 4]>) -> 
     }
 }
 
-const DLSSG_FILE: &str = "nvngx_dlssg.dll";
+pub(crate) const DLSSG_FILE: &str = "nvngx_dlssg.dll";
 
 /// The file version of the program file at `path`, read from its version
 /// resource alone (GetFileVersionInfoSizeW, GetFileVersionInfoW: a few KB,
 /// not the whole file) and found there by [`file_version`]. None where the
 /// file is missing or has no version resource.
-fn file_version_at(path: &std::path::Path) -> Option<[u16; 4]> {
+pub(crate) fn file_version_at(path: &std::path::Path) -> Option<[u16; 4]> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW};
     let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -1174,7 +1205,7 @@ static RUN_SAMPLES: AtomicU64 = AtomicU64::new(0);
 /// name a present shown since the last sample (`GetFrameStatistics`'s
 /// `PresentCount`). A sample that finds none means nothing was shown for
 /// [`SAMPLE_EVERY`] presents; PresentMon's `Displayed` is the measure.
-fn sample_displayed(swap_chain: &IDXGISwapChain3) {
+pub(crate) fn sample_displayed(swap_chain: &IDXGISwapChain3) {
     if !PRESENTS_SEEN.fetch_add(1, Relaxed).is_multiple_of(SAMPLE_EVERY) {
         return;
     }
@@ -1193,6 +1224,20 @@ fn sample_displayed(swap_chain: &IDXGISwapChain3) {
     }
 }
 
+/// What [`sample_displayed`] found since the last line, taken. It shows a swap
+/// chain of which nothing reaches the screen for many presents; not how many
+/// of them did (a present replaced before the refresh is not told apart), so
+/// nothing is decided by it.
+pub(crate) fn displayed_said() -> String {
+    let take = |v: &AtomicU64| v.swap(0, Relaxed);
+    let (displayed, unreadable, samples) = (take(&RUN_DISPLAYED), take(&RUN_NO_STATISTICS), take(&RUN_SAMPLES));
+    if unreadable != 0 && displayed == 0 {
+        "none is readable as shown from the swap chain".to_owned()
+    } else {
+        format!("{displayed} of {samples} samples (one present in {SAMPLE_EVERY}) found a newer one shown (swap chain statistics)")
+    }
+}
+
 /// The report's line (each frame-rate line of the log, release builds too)
 /// while leonida's own frame generation runs or ran since the last.
 pub(crate) fn report_line() {
@@ -1204,15 +1249,11 @@ pub(crate) fn report_line() {
     let evaluations = take(&RUN_EVALS);
     let (failed, late, let_go, present_failed) =
         (take(&RUN_EVALS_FAILED), take(&RUN_LATE), take(&RUN_LET_GO), take(&RUN_PRESENT_FAILED));
-    let (displayed, unreadable, samples) = (take(&RUN_DISPLAYED), take(&RUN_NO_STATISTICS), take(&RUN_SAMPLES));
     if title == 0 && generated == 0 && kept == 0 && evaluations == 0 {
+        // (Samples of Streamline's presents are its own line's to take.)
         return;
     }
-    let shown = if unreadable != 0 && displayed == 0 {
-        "not readable from the swap chain".to_owned()
-    } else {
-        format!("{displayed} of {samples} samples (one present in {SAMPLE_EVERY}) found a newer one shown (swap chain statistics)")
-    };
+    let shown = displayed_said();
     tracing::info!(
         "  frame generation {}: {title} title frames, {evaluations} evaluations ({} failed), presented {generated} generated \
          and {kept} title pictures ({} late), {} generated let go before their time, {} presents not plainly succeeded; \
@@ -1304,7 +1345,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // (`crate::xefg`) tag the same copies.
     // Frame Warp reads the same copies and camera ([`take_for_framewarp`]).
     if generated_each() == 0
-        && !((crate::slfg::live() || crate::xefg::presents()) && asked() != 0)
+        && streamline_count() == 0
+        && !(crate::xefg::presents() && asked() != 0)
         && !crate::framewarp::runs()
     {
         return;
@@ -2783,9 +2825,9 @@ fn switch(
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(
                 gate_patched = crate::mfg::gate_patched(),
-                "DLSS frame generation: {}x on an RTX 40 through leonida's own presents: on an RTX 4060 (driver \
-                 621.47) PresentMon showed almost none of these presents displayed (Composed: Flip), where 2x \
-                 showed them all; the frame-rate lines say how many were presented and shown. To compare: \
+                "DLSS frame generation: {}x on an RTX 40 through leonida's own presents: of two runs on an RTX 4060, \
+                 PresentMon showed almost none of these presents displayed in one (Composed: Flip) and all of them in \
+                 the other; the frame-rate lines say how many were presented. To compare: \
                  LEONIDA_FG_BACKEND=streamline (Streamline paces them itself), LEONIDA_SWAP_BUFFERS=3",
                 wanted + 1
             );
@@ -2816,7 +2858,8 @@ pub(crate) fn present(
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
-    let target = wanted();
+    // (Streamline's again: what one of ours still has goes first.)
+    let target = if left_to_streamline() { (Generator::Dlss, 0) } else { wanted() };
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
         return false;
@@ -3314,8 +3357,7 @@ pub(crate) fn report(frames: f64) {
 
 
 /// The frames asked to be generated to each of the title's (0 off, up to
-/// five), for Streamline's frame generation (`crate::slfg`), which says
-/// itself what the card gives.
+/// five), whatever generates them.
 pub(crate) fn asked_count() -> u32 {
     asked()
 }
@@ -3600,6 +3642,17 @@ fn streamline_projection_maps_depth_and_inverts_clip_space() {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn streamline_has_dlss_until_it_gives_up_or_another_generator_is_named() {
+    // Nobody named one, or DLSS is.
+    assert!(streamline_has(true, false, 0) && streamline_has(true, false, 1));
+    // Not in, or it gave up: leonida's own path.
+    assert!(!streamline_has(false, false, 1) && !streamline_has(true, true, 1));
+    // FSR, MVFG, DittoSR, XeSS.
+    assert!((2..=5).all(|named| !streamline_has(true, false, named)));
 }
 
 #[cfg(test)]

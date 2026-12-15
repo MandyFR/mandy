@@ -187,7 +187,7 @@ fn wanted_now() -> u8 {
         }
         return Mode::Off as u8;
     }
-    if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+    if wanted == Mode::Off as u8 && crate::dlssfg::streamline_count() != 0 { Mode::On as u8 } else { wanted }
 }
 
 /// Reflex asked for (`wanted` not off) is paused: Intel's XeSS frame

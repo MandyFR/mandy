@@ -1157,6 +1157,7 @@
   "settings.upscaling.section.dlss_nr": "DLSS 5 (Neural Rendering)",
   "settings.upscaling.section.frame_generation": "Geração de quadros",
   "settings.upscaling.section.upscaling": "Upscaling",
+  "settings.upscaling.streamline.missing": "Nesta placa, a geração de quadros DLSS é mais fluida com o NVIDIA Streamline, que não está instalado: adicione-o na configuração do PC.",
   "settings.upscaling.useMfgUnlocker.hint": "Geração de quadros DLSS em RTX 20 e 30",
   "settings.upscaling.useMfgUnlocker.label": "MFG Unlocker",
   "settings.upscaling.xefg.two_times": "A geração de quadros Intel XeSS roda em 2× nas placas NVIDIA e AMD (3× e 4× exigem Intel Arc).",
