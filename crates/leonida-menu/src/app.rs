@@ -32,6 +32,49 @@ pub fn set_trainer(on: bool) {
     TRAINER.store(on, Ordering::Relaxed);
 }
 
+/// The opens and closes the pad's chord asked for, counted ([`pad_toggle`]).
+static PAD_TOGGLES: AtomicU32 = AtomicU32::new(0);
+
+/// The pad's chord (LB + RB, then Menu held) asks the menu to open or close.
+/// The runtime reads it on every pad, whatever reads them (XInput, native
+/// PlayStation, SDL3; `leonida-hle`, `gameinput`), and keeps Menu from the
+/// title itself: the menu's thread does not look for it on the pads.
+pub fn pad_toggle() {
+    PAD_TOGGLES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// How many opens and closes the pad's chord has asked for so far.
+pub fn pad_toggles() -> u32 {
+    PAD_TOGGLES.load(Ordering::Relaxed)
+}
+
+/// Whether the pad's chord asked for an open or close since `seen`, which
+/// it brings up to date. Asks that came between two samples of the menu's
+/// thread are one: two opens or closes within 8 ms are no player's.
+fn pad_asked(seen: &mut u32) -> bool {
+    let asked = pad_toggles();
+    std::mem::replace(seen, asked) != asked
+}
+
+/// The host's pad buttons, every pad together, as XInput's bits, from the
+/// runtime's last read of them; [`PUBLISHED`] once it has read them.
+static HOST_PADS: AtomicU32 = AtomicU32::new(0);
+const PUBLISHED: u32 = 1 << 16;
+
+/// Told by the runtime at each read of the host's pads (`leonida-hle`,
+/// `gameinput`): what every pad presses (XInput, native PlayStation, SDL3,
+/// a script), as XInput's bits, before anything is kept from the title. The
+/// menu moves with those, not with XInput's pads alone.
+pub fn set_host_pad_buttons(buttons: u16) {
+    HOST_PADS.store(PUBLISHED | u32::from(buttons), Ordering::Relaxed);
+}
+
+/// The host's pad buttons the runtime told last; `None` until it has.
+pub fn host_pad_buttons() -> Option<u16> {
+    let v = HOST_PADS.load(Ordering::Relaxed);
+    (v & PUBLISHED != 0).then_some(v as u16)
+}
+
 /// What the environment fixes, over the option: `LEONIDA_MENU=0` (or `off`)
 /// turns the menu off whatever the option says, `LEONIDA_MENU=1` (or `on`)
 /// and `LEONIDA_MENU_OPEN=1` (a test with no keyboard) turn it on.
@@ -298,6 +341,7 @@ fn run() {
     let mut pads = crate::poll::Pads::default();
     let mut version = 0u64;
     let mut pad_kept = 0u16;
+    let mut pad_seen = pad_toggles();
     let mut settle = Settle::default();
     loop {
         let now = Instant::now();
@@ -310,7 +354,8 @@ fn run() {
         // all are let go of after it closed ([`Settle`]).
         let away = knobs::keyboard_elsewhere();
         let focused = crate::poll::focused() && !away;
-        let pad = pads.buttons();
+        // Every pad the runtime reads; XInput's alone until it has read them.
+        let pad = host_pad_buttons().unwrap_or_else(|| pads.buttons());
         let held = if crate::poll::focused() {
             Held::of_keys(crate::poll::held_keys())
         } else {
@@ -319,6 +364,12 @@ fn run() {
         let held = held.union(Held::of_pad(pad));
         let acts = settle.acts(away || !on, held);
         let mut changed = apply(&mut app, on, acts, keys.step(held, now));
+        // The pad's chord: the runtime asks only with F1 closed and has kept
+        // Menu from the title already, so it is not held back here while
+        // what F1 left down is let go ([`Settle`]).
+        if pad_asked(&mut pad_seen) {
+            changed |= apply(&mut app, on, true, [Input::Toggle]);
+        }
         // Letters, digits and space typed on the search page: each press once, while the window is ours.
         let typing = focused && acts && app.menu.typing();
         for vk in typed.step(typing, crate::poll::down) {
@@ -387,7 +438,7 @@ fn apply(app: &mut App, on: bool, acts: bool, inputs: impl IntoIterator<Item = I
 
 /// Whether the trainer acts on what is pressed: not while the F1 settings
 /// menu has the input, and after it closed not until every key and button
-/// is let go of. The press that closed F1 (B, Backspace, RB with Right) is
+/// is let go of. The press that closed F1 (B, Backspace, View + Menu) is
 /// read on its own thread and may reach this one's next sample with F1
 /// already gone; held on, it would also repeat here.
 #[derive(Default)]
@@ -560,23 +611,51 @@ mod tests {
             let now = self.t0 + Duration::from_millis(ms);
             apply(&mut self.app, on, acts, self.keys.step(held, now));
         }
+
+        /// A sample at `ms` of `held`, with the pad's chord told by the
+        /// runtime, as `run` acts on it.
+        fn pad_chord(&mut self, on: bool, held: Held, ms: u64) {
+            self.sample(on, held, ms);
+            apply(&mut self.app, on, true, [Input::Toggle]);
+        }
     }
 
     #[test]
     fn f4_opens_nothing_while_the_trainer_is_off_and_opens_it_once_on() {
         let f4 = Held::of_keys([crate::input::VK_F4]);
-        let rb_left = Held::of_pad(crate::input::PAD_RB | crate::input::PAD_LEFT);
         let none = Held::default();
-        // Off: F4 pressed and let go, and RB with Left on a pad: nothing opens.
+        // Off: F4 pressed and let go, and the pad's chord: nothing opens.
         let mut t = Thread::new();
-        for (held, ms) in [(f4, 0), (none, 100), (rb_left, 200), (none, 300)] {
+        for (held, ms) in [(f4, 0), (none, 100)] {
             t.sample(false, held, ms);
         }
+        t.pad_chord(false, none, 200);
         assert!(!t.app.menu.is_open(), "off: F4 opens nothing");
         // Turned on in F1 while the game runs: the next F4 opens it.
         t.sample(true, none, 400);
         t.sample(true, f4, 500);
         assert!(t.app.menu.is_open(), "on: F4 opens the menu");
+        // The pad's chord, as the runtime tells it, closes it and opens it
+        // again; RB with the d-pad (players reported it switches the
+        // character in game), and LB + RB + Menu on the pads here, do neither.
+        t.sample(true, none, 600);
+        t.pad_chord(true, none, 900);
+        assert!(!t.app.menu.is_open(), "the pad's chord closes it");
+        use crate::input::{PAD_LB, PAD_LEFT, PAD_RB, PAD_RIGHT, PAD_START};
+        for (buttons, ms) in [(PAD_RB | PAD_LEFT, 1300), (0, 1400), (PAD_RB | PAD_RIGHT, 1700), (0, 1800), (PAD_LB | PAD_RB | PAD_START, 2100), (0, 2700)] {
+            t.sample(true, Held::of_pad(buttons), ms);
+        }
+        assert!(!t.app.menu.is_open(), "nothing on the pads opens it here");
+        t.pad_chord(true, none, 2800);
+        assert!(t.app.menu.is_open(), "the pad's chord opens it");
+        // Right after F1 closed on B, still held: no press of B acts here
+        // until let go, but the pad's chord does (the runtime kept Menu).
+        let mut t = Thread::new();
+        let back = Held::of_pad(crate::input::PAD_B);
+        t.sample(true, none, 0);
+        t.settle.acts(true, none); // F1 has the input
+        t.pad_chord(true, back, 100);
+        assert!(t.app.menu.is_open(), "not lost to the settling");
         // F4 held while it is turned on is no press until let go.
         let mut t = Thread::new();
         t.sample(false, f4, 0);
@@ -585,6 +664,33 @@ mod tests {
         t.sample(true, none, 200);
         t.sample(true, f4, 300);
         assert!(t.app.menu.is_open(), "pressed again: open");
+    }
+
+    #[test]
+    fn the_pads_asks_are_read_once_and_merge_between_samples() {
+        let _one = knobs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = pad_toggles();
+        assert!(!pad_asked(&mut seen));
+        pad_toggle();
+        assert!(pad_asked(&mut seen), "asked");
+        assert!(!pad_asked(&mut seen), "once");
+        // Two asks before the thread samples again: one open or close.
+        pad_toggle();
+        pad_toggle();
+        assert!(pad_asked(&mut seen));
+        assert!(!pad_asked(&mut seen), "merged into one");
+    }
+
+    #[test]
+    fn the_menu_moves_with_the_pads_the_runtime_reads() {
+        let _one = knobs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::input::{PAD_A, PAD_DOWN};
+        set_host_pad_buttons(PAD_DOWN | PAD_A);
+        assert_eq!(host_pad_buttons(), Some(PAD_DOWN | PAD_A));
+        let held = Held::of_pad(host_pad_buttons().unwrap());
+        assert!(held.has(Input::Down) && held.has(Input::Select));
+        set_host_pad_buttons(0);
+        assert_eq!(host_pad_buttons(), Some(0), "told: nothing pressed, not XInput's");
     }
 
     #[test]

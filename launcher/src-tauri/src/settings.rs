@@ -319,9 +319,182 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
     Ok(parse(&after))
 }
 
+/// The game's F1 menu keeps some start options in a file of its own beside settings.ini (`leonida_hle::settings`
+/// `menu_path`): the display mode, the streaming and card budgets and the MFG Unlocker among them. The launcher has rows
+/// for these four; at their launcher default they pass nothing, and the game then takes the F1 choice
+/// (`leonida run`'s `menu_choices`). The window gets the file's values with the other values, each key after
+/// [`MENU_PREFIX`] ([`with_menu`]), to show the F1 choice on those rows; a change the launcher makes of one goes there
+/// too ([`save_menu`]).
+pub const MENU_PREFIX: &str = "menu_style.";
+
+/// The F1 menu's keys the launcher reads, each with the values the game takes from the file.
+const MENU_KEYS: [(&str, fn(&str) -> bool); 4] = [
+    ("display_mode", |v| matches!(v, "borderless" | "windowed")),
+    ("stream_budget", menu_budget),
+    ("card_budget", menu_budget),
+    ("mfg_unlocker", |v| matches!(v, "0" | "1")),
+];
+
+/// A budget as the game reads it (`parse_budget_mb`): a whole number of MB, 1 to 1,048,576.
+fn menu_budget(value: &str) -> bool {
+    value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u64>().is_ok_and(|mb| (1..=1_048_576).contains(&mb))
+}
+
+/// The F1 menu's own file, beside settings.ini.
+pub fn menu_path(data_dir: &Path) -> std::path::PathBuf {
+    path(data_dir).with_file_name("menu_style.ini")
+}
+
+/// A settings file's text as the game reads it (`leonida_hle::settings::read_text`): UTF-16 by its byte order mark,
+/// else UTF-8 with a byte that is not replaced, and without a leading byte order mark.
+fn decode(bytes: &[u8]) -> String {
+    let utf16 = |bytes: &[u8], little: bool| {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| if little { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, true),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, false),
+        _ => String::from_utf8_lossy(without_bom(bytes)).into_owned(),
+    }
+}
+
+/// The F1 menu's values of [`MENU_KEYS`] in `text`, as the game reads them (`menu_values`: `key = value` lines, the
+/// last one of a key counts, an empty value is none); a value the game would not take is left out.
+fn parse_menu(text: &str) -> Values {
+    let mut all = Values::new();
+    for line in text.lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            let (key, value) = (key.trim(), value.trim());
+            if !key.is_empty() && !value.is_empty() {
+                all.insert(key.to_owned(), value.to_owned());
+            }
+        }
+    }
+    MENU_KEYS
+        .iter()
+        .filter_map(|&(key, takes)| all.get(key).filter(|v| takes(v)).map(|v| (key.to_owned(), v.clone())))
+        .collect()
+}
+
+/// The F1 menu's values the launcher reads ([`MENU_KEYS`]); none where the file is not there or cannot be read.
+pub fn load_menu(data_dir: &Path) -> Values {
+    fs::read(menu_path(data_dir)).map(|bytes| parse_menu(&decode(&bytes))).unwrap_or_default()
+}
+
+/// `values` (settings.ini's) with the F1 menu's values the launcher reads, each key after [`MENU_PREFIX`].
+pub fn with_menu(data_dir: &Path, mut values: Values) -> Values {
+    for (key, value) in load_menu(data_dir) {
+        values.insert(format!("{MENU_PREFIX}{key}"), value);
+    }
+    values
+}
+
+/// `changes` parted: settings.ini's, and the F1 menu's ([`MENU_PREFIX`], the prefix taken off).
+pub fn split_menu(changes: &Values) -> (Values, Values) {
+    let mut settings = Values::new();
+    let mut menu = Values::new();
+    for (key, value) in changes {
+        match key.strip_prefix(MENU_PREFIX) {
+            Some(key) => menu.insert(key.to_owned(), value.clone()),
+            None => settings.insert(key.clone(), value.clone()),
+        };
+    }
+    (settings, menu)
+}
+
+/// `text` (the F1 menu's file) with `changes` made: a key's lines replaced by one `key = value`, or taken out for
+/// `default` (the game writes nothing for a start option at its default). Every other line stays as it is; the game
+/// writes the file anew from what it read, one `key = value` a line.
+fn rewrite_menu(text: &str, changes: &Values) -> Result<String> {
+    for (key, value) in changes {
+        let takes = MENU_KEYS
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|&(_, takes)| takes)
+            .with_context(|| format!("Unknown F1 menu option {key}"))?;
+        ensure!(value == DEFAULT || takes(value), "Invalid value for the F1 menu option {key}");
+    }
+    let mut out: Vec<String> = text
+        .lines()
+        .filter(|line| line.split_once('=').is_none_or(|(key, _)| !changes.contains_key(key.trim())))
+        .map(str::to_owned)
+        .collect();
+    out.extend(changes.iter().filter(|(_, value)| *value != DEFAULT).map(|(key, value)| format!("{key} = {value}")));
+    Ok(out.iter().map(|line| format!("{line}\n")).collect())
+}
+
+/// Makes `changes` of the F1 menu's options ([`MENU_KEYS`], without the prefix) in its file, written in UTF-8 (the game
+/// reads it as it reads its own).
+pub fn save_menu(data_dir: &Path, changes: &Values) -> Result<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let path = menu_path(data_dir);
+    let before = match fs::read(&path) {
+        Ok(bytes) => decode(&bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error).with_context(|| format!("Reading {}", path.display())),
+    };
+    let after = rewrite_menu(&before, changes)?;
+    if before != after {
+        atomic_write(&path, after.as_bytes())?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The F1 menu's file is read as the game reads it (UTF-8 or UTF-16, the last line of a key, an empty value none),
+    /// only the four options the launcher shows and values the game takes; a change of one replaces or takes out its
+    /// line and leaves every other line.
+    #[test]
+    fn the_f1_menus_own_options_are_read_and_kept_in_its_file() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(load_menu(temp.path()).is_empty(), "no file");
+        let text = "console = series-s\ndisplay_mode = windowed\nstream_budget = 3000\nstream_budget = 4000\n\
+                    card_budget =\nmfg_unlocker = 1\nsee = 30\n";
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        fs::create_dir_all(menu_path(temp.path()).parent().unwrap()).unwrap();
+        for bytes in [text.as_bytes().to_vec(), utf16] {
+            fs::write(menu_path(temp.path()), bytes).unwrap();
+            let read = load_menu(temp.path());
+            assert_eq!(
+                read,
+                Values::from([
+                    ("display_mode".into(), "windowed".into()),
+                    ("stream_budget".into(), "4000".into()),
+                    ("mfg_unlocker".into(), "1".into()),
+                ])
+            );
+        }
+        // Values the game would not take are left out.
+        assert!(parse_menu("display_mode = fullscreen\nstream_budget = 4000MB\ncard_budget = 0\nmfg_unlocker = on\n").is_empty());
+        // With settings.ini's, after the prefix.
+        let shown = with_menu(temp.path(), Values::from([("taa".into(), "on".into())]));
+        assert_eq!(shown["menu_style.display_mode"], "windowed");
+        assert_eq!(shown["taa"], "on");
+        // A change: the key's lines replaced or taken out, the others kept.
+        save_menu(temp.path(), &Values::from([("mfg_unlocker".into(), DEFAULT.into()), ("stream_budget".into(), "5000".into())])).unwrap();
+        let after = fs::read_to_string(menu_path(temp.path())).unwrap();
+        assert_eq!(after, "console = series-s\ndisplay_mode = windowed\ncard_budget =\nsee = 30\nstream_budget = 5000\n");
+        assert_eq!(load_menu(temp.path()).get("mfg_unlocker"), None);
+        assert!(save_menu(temp.path(), &Values::from([("console".into(), "series-x".into())])).is_err(), "not one of the four");
+        assert!(save_menu(temp.path(), &Values::from([("display_mode".into(), "exclusive".into())])).is_err());
+        // Changes parted from settings.ini's.
+        let (settings, menu) = split_menu(&Values::from([
+            ("taa".into(), "on".into()),
+            ("menu_style.mfg_unlocker".into(), "1".into()),
+        ]));
+        assert_eq!(settings, Values::from([("taa".into(), "on".into())]));
+        assert_eq!(menu, Values::from([("mfg_unlocker".into(), "1".into())]));
+    }
 
     #[test]
     fn round_trip_preserves_comments_sections_and_f10_edits() {

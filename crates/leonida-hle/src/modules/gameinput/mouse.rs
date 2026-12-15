@@ -3544,10 +3544,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    /// Also held by the tests elsewhere that set the settings menu open.
+    pub(crate) static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn a_wheel_turn_is_whole_notches_and_never_lost() {

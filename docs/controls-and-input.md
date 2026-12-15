@@ -35,7 +35,8 @@ Stock `leonida` only supported keyboard-as-gamepad buttons with no mouse input. 
 | **Phone / D-Pad** | `T` for phone, arrow keys for D-pad | D-Pad Up / Down / Left / Right |
 | **Map** | `M` or `V` | View |
 | **Pause** | `Esc` or `P` | Menu |
-| **Leonida Settings Menu** | **`F1`** | `RB` + D-Pad Right (or View + Menu) |
+| **Leonida Settings Menu** | **`F1`** | View + Menu, or `LB` + `RB` + View (PlayStation: Create + Options, or `L1` + `R1` + Create; Create is Share on a DualShock 4) |
+| **Leonida Trainer Menu** (when turned on) | **`F4`** | Hold `LB` + `RB`, then hold Menu for about 0.4 s (PlayStation: `L1` + `R1`, then hold Options); a short press of Menu still pauses the game |
 | **Leonida Performance Overlay** | **`F3`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 

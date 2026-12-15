@@ -137,7 +137,10 @@ export interface UpdateInfo {
   assetUrl: string | null
   assetSize: number | null
   checksumsUrl: string | null
+  /** The release host: "Mandy's Forgejo", or "GitHub (fallback)" when the Forgejo could not be reached. */
   source?: string
+  /** The release came from GitHub because Mandy's Forgejo could not be reached. */
+  fromFallback?: boolean
 }
 
 export interface UpdateProgress {
@@ -145,6 +148,14 @@ export interface UpdateProgress {
   message: string
   bytes: number
   total: number | null
+  /** The standalone launcher's own release was not found: the latest is installed instead (stage `fallback`). */
+  fallback?: SelfInstallFallback
+}
+
+/** The version a standalone launcher asked for, and the latest release it installs instead. */
+export interface SelfInstallFallback {
+  wanted: string
+  latest: string
 }
 
 export interface Hardware {

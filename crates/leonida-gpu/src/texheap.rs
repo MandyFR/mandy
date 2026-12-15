@@ -64,7 +64,7 @@ unsafe extern "C" {
         saved: *mut u64,
     ) -> HRESULT;
     fn leonida_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
-    fn leonida_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn leonida_d3d12ma_blocks(heaps: *mut c_void, mask: u32, count: *mut u64, bytes: *mut u64, taken: *mut u64);
     fn leonida_d3d12ma_info_counts(heaps: *mut c_void, hits: *mut u64, asked: *mut u64);
     #[cfg(test)]
     fn leonida_d3d12ma_info_key_equal(a: *const D3D12_RESOURCE_DESC, b: *const D3D12_RESOURCE_DESC) -> i32;
@@ -287,18 +287,40 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     Some([heaps, taken])
 }
 
+/// The pools, as bits of `leonida_d3d12ma_blocks`' mask: all three, and
+/// those of textures that are no targets ([0] and [2]), the only ones the
+/// compaction moves textures in (`leonida_d3d12ma_relocate`).
+const ALL_POOLS: u32 = 0b111;
+const NO_TARGET_POOLS: u32 = 0b101;
+
+/// The heaps of the pools of `mask`: their count, their bytes and the bytes
+/// taken in them (the pools' own statistics); `None` before the first
+/// texture. A pass over the heaps: for a line or a guard, not a texture.
+fn pool_blocks(mask: u32) -> Option<[u64; 3]> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let (mut count, mut bytes, mut taken) = (0u64, 0u64, 0u64);
+    // SAFETY: the allocator is live for the run; the out pointers are ours.
+    unsafe { leonida_d3d12ma_blocks(allocator.0, mask, &mut count, &mut bytes, &mut taken) };
+    Some([count, bytes, taken])
+}
+
 /// The pools' heaps, their count and bytes, and the bytes of all the
 /// allocator's heaps (the rest are heaps of one texture); `None` before
 /// the first texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
-    let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
-    // SAFETY: the allocator is live for the run; the out pointers are ours.
-    unsafe {
-        leonida_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
-        leonida_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
-    }
+    let [count, pooled, _] = pool_blocks(ALL_POOLS)?;
+    let [all, _] = bytes()?;
     Some([count, pooled, all])
+}
+
+/// The heaps of the pools the compaction moves textures in (no targets and
+/// on 4 KiB, not the targets' pool), for the guarded compaction
+/// (`crate::mips`, `LEONIDA_TEX_COMPACT_GUARDED`) and its line: their
+/// count, their bytes and the bytes taken in them; `None` before the first
+/// texture. [`blocks`]' pass, over those two pools.
+/// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later), its `block_usage`.
+pub(crate) fn pools_held() -> Option<[u64; 3]> {
+    pool_blocks(NO_TARGET_POOLS)
 }
 
 /// How full a heap is to count as thin, in thousandths of its size: the
@@ -361,7 +383,9 @@ pub(crate) fn heap_of(texture: &ID3D12Resource) -> u64 {
 /// The heaps of the pools of textures that are no targets holding at most
 /// [`THIN_MILLI`] of their size, the emptiest first, at most `cap`, and the
 /// free bytes of the other heaps of those pools; `None` before the first
-/// texture or with none.
+/// texture or with none. A sparse heap is listed only where the other heaps
+/// of its own pool have free space, since a texture moves only within its
+/// pool (`d3d12ma/shim.cpp`, `leonida_d3d12ma_sparse`).
 pub(crate) fn sparse(cap: usize) -> Option<(Vec<u64>, u64)> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
     let mut heaps = vec![0u64; cap];
@@ -634,8 +658,30 @@ mod tests {
         assert!(!on.add(0x3000, 1 << 20, -1), "a heap of its own is not counted");
         assert_eq!(on.sparse(), (vec![0x1000], 16 << 20));
         on.sub(0x1000, 16 << 20);
-        assert_eq!(on.sparse(), (vec![], 16 << 20), "an empty heap leaves the account");
+        assert_eq!(on.sparse(), (vec![], 0), "an empty heap leaves the account (and no pool is listed)");
         assert!(on.touches() >= 5);
+    }
+
+    /// A texture moves only within its own pool (`relocate`): a sparse heap
+    /// whose pool has no free space in its other heaps is not listed, even
+    /// where the other pool has some, and the room is its own pool's only.
+    /// Adapted from skuza-oss/vodka v0.7.2, GPL-3.0-or-later.
+    #[test]
+    fn a_sparse_heap_is_listed_only_where_its_own_pool_has_room() {
+        let on = TestHeaps::new(true);
+        // Pool 0: one heap a quarter full, none fuller. Pool 2: one heap
+        // three quarters full (16 MB free).
+        assert!(on.add(0x1000, 16 << 20, 0));
+        assert!(on.add(0x2000, 48 << 20, 2));
+        assert_eq!(on.sparse(), (vec![], 0), "pool 2's free space is no room for pool 0's textures");
+        // A fuller heap in pool 0 (8 MB free): pool 0's sparse heap is listed
+        // with that room only.
+        assert!(on.add(0x3000, 56 << 20, 0));
+        assert_eq!(on.sparse(), (vec![0x1000], 8 << 20));
+        // A sparse heap of pool 2 too: both listed, the emptiest first, with
+        // both pools' room.
+        assert!(on.add(0x4000, 4 << 20, 2));
+        assert_eq!(on.sparse(), (vec![0x4000, 0x1000], 24 << 20));
     }
 
     /// On a device (WARP or the card): an allocator made without the
@@ -708,6 +754,15 @@ mod tests {
                 // go here either (the shim has no call for it).
             }
         }
+    }
+
+    /// The guarded compaction reads the pools it moves textures in: no
+    /// targets ([0]) and on 4 KiB ([2]), not the targets' ([1]); the
+    /// budget's line reads all three.
+    #[test]
+    fn the_guard_reads_only_the_pools_the_compaction_moves_in() {
+        assert_eq!(NO_TARGET_POOLS, 1 << 0 | 1 << 2);
+        assert_eq!(ALL_POOLS, NO_TARGET_POOLS | 1 << 1);
     }
 
     #[test]

@@ -822,7 +822,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 6);
+        assert_eq!(aux.len(), 7);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -834,8 +834,10 @@ mod tests {
     }
 
     /// Each program's key takes the bits of `LEONIDA_CONSTANTS_CBV` its translation
-    /// takes: the default (7, bit 1 on), the earlier default (6) and none (0) give three
-    /// keys, so a translation kept under one setting is never served under another.
+    /// takes: the default (15, bits 1 and 8 on), the default before bit 8 (7), the one
+    /// before bit 1 (6) and none (0) give four keys, so a translation kept under one
+    /// setting (a cache made before the default took bit 8, say) is never served under
+    /// another.
     /// (A header-only container, built here: it parses and translates to nothing.)
     #[test]
     fn each_constants_cbv_setting_keys_a_program_apart() {
@@ -853,12 +855,14 @@ mod tests {
             CONSTANTS_CBV_TEST.set(None);
             key
         };
-        let (default, earlier, none) = (key(CONSTANTS_CBV_DEFAULT), key(6), key(0));
-        assert_eq!(CONSTANTS_CBV_DEFAULT, 7);
-        assert_ne!(default, earlier, "bit 1 on and off share a key");
-        assert_ne!(default, none);
-        assert_ne!(earlier, none);
-        assert_eq!(default, key(7), "the key is the same for the same bits");
+        let (default, before_8, earlier, none) = (key(CONSTANTS_CBV_DEFAULT), key(7), key(6), key(0));
+        assert_eq!(CONSTANTS_CBV_DEFAULT, 15);
+        assert_ne!(default, before_8, "the default and the one before bit 8 share a key");
+        assert_ne!(before_8, earlier, "bit 1 on and off share a key");
+        for (a, b) in [(default, earlier), (default, none), (before_8, none), (earlier, none)] {
+            assert_ne!(a, b);
+        }
+        assert_eq!(default, key(15), "the key is the same for the same bits");
     }
 
     fn cs_program(wave64: bool, threads: [u32; 3]) -> crate::native::NativeProgram {

@@ -1,5 +1,5 @@
 import type { Commands, Dialogs, Events } from '../backend'
-import type { SelfInstallDrive, SelfInstallStatus, UpdateProgress } from '../backend/types'
+import type { SelfInstallDrive, SelfInstallFallback, SelfInstallStatus, UpdateProgress } from '../backend/types'
 import { t } from '../i18n/index.svelte'
 import { messageOf } from '../util'
 import type { Notify } from './notify'
@@ -34,6 +34,8 @@ export class SelfInstallStore {
   dismissed = $state(false)
   error = $state<string | null>(null)
   progress = $state<UpdateProgress | null>(null)
+  /** The standalone exe's own release was not found: the latest one is being installed instead. */
+  fallback = $state<SelfInstallFallback | null>(null)
 
   constructor(
     deps: {
@@ -123,14 +125,19 @@ export class SelfInstallStore {
     this.installing = true
     this.error = null
     this.progress = null
+    this.fallback = null
     let off: (() => void) | null = null
     try {
-      off = await this.#events.onSelfInstallProgress((p) => (this.progress = p))
+      off = await this.#events.onSelfInstallProgress((p) => {
+        if (p.fallback) this.fallback = p.fallback
+        else this.progress = p
+      })
       await this.#commands.selfInstall(this.target)
     } catch (error) {
       this.error = messageOf(error)
       this.installing = false
       this.progress = null
+      this.fallback = null
     } finally {
       off?.()
     }

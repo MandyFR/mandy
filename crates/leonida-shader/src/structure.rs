@@ -778,10 +778,7 @@ thread_local! {
 /// lane-mask branch is taken ([`Atom::QuadLive`] not made): for a program whose form with
 /// them going on with their quad does not translate.
 pub fn without_live_quads<T>(f: impl FnOnce() -> T) -> T {
-    let was = LIVE_QUADS.replace(false);
-    let r = f();
-    LIVE_QUADS.set(was);
-    r
+    crate::ir::scoped(&LIVE_QUADS, false, f)
 }
 
 /// Builds the per-lane form of `program`.
@@ -2081,5 +2078,19 @@ mod tests {
         let (x, y) = (Bool(n - 1), Bool(n - 2));
         assert_eq!(b.xor(x, y), c.xor(x, y));
         assert_eq!(b.nodes, c.nodes);
+    }
+}
+
+/// [`without_live_quads`] on a translation that panics.
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    /// A translation that panics under it (a caller that catches it goes on with the next
+    /// program on the thread) leaves killed lanes going on with their quad again.
+    #[test]
+    fn live_quads_are_back_after_a_panic() {
+        assert!(std::panic::catch_unwind(|| without_live_quads(|| panic!("a translation panics"))).is_err());
+        assert!(LIVE_QUADS.get(), "live quads left off");
     }
 }

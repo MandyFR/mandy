@@ -128,6 +128,7 @@
         <div class="bar"><i style:transform="scaleX({view.fraction ?? 0})"></i></div>
       {:else}
         {#if known.assetSize !== null}<p>{t('update.size', { size: mb(known.assetSize) })}</p>{/if}
+        {#if known.fromFallback}<p data-testid="update-from-fallback">{t('update.from_fallback')}</p>{/if}
         <div class="acts">
           <Button variant="ghost" small onclick={() => (open = false)}>{t('update.later')}</Button>
           <Button variant="primary" small disabled={checking || installing} onclick={() => void install()}>

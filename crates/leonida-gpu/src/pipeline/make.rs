@@ -98,6 +98,8 @@ struct Skips {
     first: AtomicU64,
     last: AtomicU64,
     at_ms: AtomicU64,
+    /// When it was made after a draw first went without it (host ms, [`note_made`]); 0: not made since.
+    made_ms: AtomicU64,
     state: AtomicU8,
 }
 
@@ -108,6 +110,7 @@ impl Skips {
             // (Raised by each drop, `fetch_max`: from 0.)
             last: AtomicU64::new(0),
             at_ms: AtomicU64::new(0),
+            made_ms: AtomicU64::new(0),
             state: AtomicU8::new(SKIP_NONE),
         }
     }
@@ -302,7 +305,11 @@ impl Pending {
             if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
                 refresh_drawn_commit_guard();
             }
+            let shown = made.is_some();
             let _ = self.made.set(made);
+            if shown {
+                note_made(&self.skips, crate::host::now_ms());
+            }
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
@@ -1294,7 +1301,11 @@ static IN_PLAY_WAIT_ENDED_MS: AtomicU64 = AtomicU64::new(0);
 
 /// How long after its last tick in play, or the end of a full wait counted for play, the title still counts
 /// as in play: a loading screen, which does not tick, ends it. A loading that begins right after a tick is
-/// taken for play for as long: no detour tells its start (the title's table has none for it).
+/// taken for play for as long: no detour tells its start (the title's table has none for it). Full waits keep
+/// play for longer ([`in_play`]): one counted for play holds it however long it lasts, and the ends of waits
+/// one after the other carry it on until [`IN_PLAY_WAITS_AT_MOST_MS`] (30 s) after the last tick, then these
+/// 1.5 s; so a loading whose first wait began within 1.5 s of a tick can be taken for play for that long
+/// (said past [`HELD_SAID_PAST_MS`], [`held_without_tick`]).
 const IN_PLAY_WITHIN_MS: u64 = 1_500;
 
 /// The longest after its last tick that the ends of waits keep the title in play ([`in_play_since`]): waits
@@ -1323,9 +1334,64 @@ fn entered_play(last: u64, now: u64) {
             frame = crate::frame::current(),
             without_ticks_ms = if last == 0 { None } else { Some(now.saturating_sub(last)) },
             being_made = waiting(),
-            "pipelines: in play (the game ticks): geometry draws at the render size go without a pipeline being \
-             made, at most the in-game workers make the pipelines not asked for, below normal priority; until it \
-             stops ticking (a loading): every draw waits, every worker, normal priority"
+            "{}",
+            entered_play_said(wait_pipelines())
+        );
+    }
+}
+
+/// [`entered_play`]'s words, with `LEONIDA_WAIT_PIPELINES=1` (`wait`) or without: the draws go without
+/// their pipeline only without it ([`skips_draw`]).
+fn entered_play_said(wait: bool) -> &'static str {
+    if wait {
+        "pipelines: in play (the game ticks): geometry draws wait for a pipeline being made \
+         (LEONIDA_WAIT_PIPELINES=1), at most the in-game workers make the pipelines not asked for, below normal \
+         priority; until it stops ticking (a loading): every worker, normal priority"
+    } else {
+        "pipelines: in play (the game ticks): geometry draws at the render size go without a pipeline being \
+         made, at most the in-game workers make the pipelines not asked for, below normal priority; until it \
+         stops ticking (a loading): every draw waits, every worker, normal priority"
+    }
+}
+
+/// How long without a tick full waits may keep the title in play before it is said ([`held_without_tick`]).
+const HELD_SAID_PAST_MS: u64 = 5_000;
+
+/// How long full waits counted for play have kept the title in play without a tick, at `now` with the last
+/// tick at `last` (host ms), if past [`HELD_SAID_PAST_MS`]: a loading taken for play, or a frame held that
+/// long by pipelines being made. `None` under it, or before the first tick.
+fn held_without_tick(last: u64, now: u64) -> Option<u64> {
+    let held = now.saturating_sub(last);
+    (last != 0 && held > HELD_SAID_PAST_MS).then_some(held)
+}
+
+/// Whether a stretch without ticks since the tick at `last` is said: once a stretch (`said` keeps the last
+/// tick said for), and 32 stretches a run at most (`count`).
+fn held_is_said(said: &AtomicU64, count: &AtomicU64, last: u64) -> bool {
+    said.swap(last, Ordering::Relaxed) != last && count.fetch_add(1, Ordering::Relaxed) < 32
+}
+
+/// A full wait counted for play ends at `now` (host ms): if waits have kept the title in play for more than
+/// [`HELD_SAID_PAST_MS`] since its last tick, it is said, once a stretch.
+fn note_held(now: u64) {
+    static SAID_FOR: AtomicU64 = AtomicU64::new(0);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let last = LAST_TICK_MS.load(Ordering::Relaxed);
+    let Some(held) = held_without_tick(last, now) else { return };
+    if held_is_said(&SAID_FOR, &SAID, last) {
+        tracing::info!(
+            frame = crate::frame::current(),
+            without_ticks_ms = held,
+            waits = IN_PLAY_WAITS.load(Ordering::Relaxed),
+            being_made = waiting(),
+            "pipelines: full waits keep the title in play without a tick for more than {} s (a loading taken for \
+             play, or a frame held by pipelines being made): {}",
+            HELD_SAID_PAST_MS / 1000,
+            if wait_pipelines() {
+                "draws wait as in play"
+            } else {
+                "geometry draws at the render size go without a pipeline being made meanwhile"
+            }
         );
     }
 }
@@ -1390,8 +1456,10 @@ impl Drop for InPlayWait {
     fn drop(&mut self) {
         if self.0 {
             // The end first: a wait right after it on the same frame finds the grace ([`in_play_since`]).
-            IN_PLAY_WAIT_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
+            let now = crate::host::now_ms().max(1);
+            IN_PLAY_WAIT_ENDED_MS.store(now, Ordering::Relaxed);
             IN_PLAY_WAITS.fetch_sub(1, Ordering::Relaxed);
+            note_held(now);
         }
     }
 }
@@ -1423,11 +1491,23 @@ static ASYNC_SKIPS: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: Mutex<Vec<(std::sync::Weak<Pending>, Option<Instant>)>> = Mutex::new(Vec::new());
 
 /// What the skips came to in the window since the last line ([`report_skips`]): asks dropped, pipelines first
-/// dropped, and for each pipeline a draw has had again once made, how long its draws were missing (frames, ms).
+/// dropped, and for each pipeline a draw has had again once made ([`Shown`]).
 struct SkipWindow {
     asks: u64,
     first: u64,
-    shown: Vec<(u64, u64)>,
+    shown: Vec<Shown>,
+}
+
+/// A pipeline a draw has had again once made, after draws went without it: from the first draw that went
+/// without it, the frames and ms until a draw had it again (`redrawn_*`), and the ms until it was made
+/// (`made_ms`). The two part where the object is not asked for again at once once made (out of sight, a
+/// draw of some frames only): its draws are missing until it is, though its pipeline was made long before,
+/// and only a pipeline still asked for and not made after [`STARVED_MS`] is starved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shown {
+    redrawn_frames: u64,
+    redrawn_ms: u64,
+    made_ms: u64,
 }
 
 static WINDOW: Mutex<SkipWindow> = Mutex::new(SkipWindow { asks: 0, first: 0, shown: Vec::new() });
@@ -1555,8 +1635,39 @@ fn starved_by(dropped: bool, at: u64, now: u64) -> bool {
 /// leave it here): its worker may be raised.
 fn starved_turn(p: &Pending, order: &Mutex<VecDeque<std::sync::Weak<Pending>>>, cap: usize) -> bool {
     let mut order = order.lock().unwrap_or_else(|e| e.into_inner());
-    order.retain(|w| w.upgrade().is_some_and(|q| q.made.get().is_none()));
-    order.iter().take(cap).any(|w| std::ptr::eq(w.as_ptr(), p))
+    among_first(
+        &mut order,
+        cap,
+        |w| w.upgrade().is_some_and(|q| q.made.get().is_none()),
+        |w| std::ptr::eq(w.as_ptr(), p),
+    )
+}
+
+/// Whether an entry that is `mine` is among the first `cap` entries of `order` that are `live`; those not
+/// live before the `cap`-th live one leave `order` here. Asked at every skipped draw of a starved pipeline,
+/// under the order's lock: only the front is looked at, `cap` live entries and the ones gone before them,
+/// each of which leaves once. A whole pass over the order (as a `retain` was) made a burst of n starved
+/// pipelines cost n times n under the lock. One not live further back leaves once it comes to the front;
+/// until then it is a weak pointer kept (each pipeline starves once a run).
+fn among_first<T>(
+    order: &mut VecDeque<T>,
+    cap: usize,
+    mut live: impl FnMut(&T) -> bool,
+    mine: impl Fn(&T) -> bool,
+) -> bool {
+    let mut front = Vec::with_capacity(cap.min(order.len()));
+    while front.len() < cap
+        && let Some(entry) = order.pop_front()
+    {
+        if live(&entry) {
+            front.push(entry);
+        }
+    }
+    let found = front.iter().any(&mine);
+    for entry in front.into_iter().rev() {
+        order.push_front(entry);
+    }
+    found
 }
 
 /// A draw has `p` again in frame `frame`, made after draws went without it ([`note_skipped`]): how long they
@@ -1566,9 +1677,28 @@ fn note_shown(p: &Pending, frame: u64) {
     if p.skips.state.compare_exchange(SKIP_WAITING, SKIP_SHOWN, Ordering::Acquire, Ordering::Relaxed).is_err() {
         return;
     }
-    let frames = frame.saturating_sub(p.skips.first.load(Ordering::Relaxed));
-    let ms = crate::host::now_ms().saturating_sub(p.skips.at_ms.load(Ordering::Relaxed));
-    WINDOW.lock().unwrap_or_else(|e| e.into_inner()).shown.push((frames, ms));
+    let shown = shown_of(&p.skips, frame, crate::host::now_ms());
+    WINDOW.lock().unwrap_or_else(|e| e.into_inner()).shown.push(shown);
+}
+
+/// [`Shown`] of a pipeline whose skips are `skips`, drawn again in frame `frame` at host time `now` (ms). Made
+/// with no time noted ([`note_made`] ran before the first skip was: a draw and the worker at once), it counts
+/// as made at the first skip.
+fn shown_of(skips: &Skips, frame: u64, now: u64) -> Shown {
+    let at = skips.at_ms.load(Ordering::Relaxed);
+    Shown {
+        redrawn_frames: frame.saturating_sub(skips.first.load(Ordering::Relaxed)),
+        redrawn_ms: now.saturating_sub(at),
+        made_ms: skips.made_ms.load(Ordering::Relaxed).saturating_sub(at).min(now.saturating_sub(at)),
+    }
+}
+
+/// The pipeline whose skips are `skips` is made at host time `now` (ms): noted if a draw went without it
+/// before ([`Shown::made_ms`]).
+fn note_made(skips: &Skips, now: u64) {
+    if skips.first.load(Ordering::Relaxed) != u64::MAX {
+        let _ = skips.made_ms.compare_exchange(0, now.max(1), Ordering::Relaxed, Ordering::Relaxed);
+    }
 }
 
 /// What a pipeline a draw went without is now ([`judge_skipped`]).
@@ -1661,21 +1791,28 @@ fn report_skips() {
     if asks == 0 && shown.is_empty() && judged_one == 0 && judged_more == 0 {
         return;
     }
-    let mut frames: Vec<u64> = shown.iter().map(|s| s.0).collect();
+    let mut frames: Vec<u64> = shown.iter().map(|s| s.redrawn_frames).collect();
     let (frames_median, frames_max) = median_max(&mut frames);
-    let mut ms: Vec<u64> = shown.drain(..).map(|s| s.1).collect();
+    let mut ms: Vec<u64> = shown.iter().map(|s| s.redrawn_ms).collect();
     let (ms_median, ms_max) = median_max(&mut ms);
+    let mut made: Vec<u64> = shown.drain(..).map(|s| s.made_ms).collect();
+    let (made_median, made_max) = median_max(&mut made);
     tracing::info!(
         // Asks: each a draw dropped; a draw that asks twice (an indexed rectangle draw) counts twice.
         asks_dropped = asks,
         pipelines_first_dropped = first,
         pipelines_shown = ms.len(),
-        missing_frames_median = frames_median,
-        missing_frames_max = frames_max,
-        missing_ms_median = ms_median,
-        missing_ms_max = ms_max,
+        // From the first draw dropped: until a draw had it again (the object missing, out of sight included),
+        // and until it was made (the workers' part).
+        redrawn_frames_median = frames_median,
+        redrawn_frames_max = frames_max,
+        redrawn_ms_median = ms_median,
+        redrawn_ms_max = ms_max,
+        made_ms_median = made_median,
+        made_ms_max = made_max,
         still_being_made = not_made,
-        // Missing for 30 frames or more: those pipelines, and their workers raised as for a wait.
+        // Still asked for and not made 1 s after the first draw dropped (STARVED_MS): those pipelines, and
+        // their workers raised as for a wait.
         starved_total = STARVED.load(Ordering::Relaxed),
         starved_raised_total = STARVED_RAISES.load(Ordering::Relaxed),
         one_frame_unshown_total = one_total,
@@ -3793,33 +3930,30 @@ pub(super) fn release_line() {
 }
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
-/// shader compiler on RX 9060 XT / 9070 XT (RDNA 4). Left out on AMD GPUs but
-/// the RX 6000 and 7000 cards where it is known to compile
-/// ([`glass_known_good`]); `LEONIDA_AMD_GLASS_PREPASS` `1` keeps it, `0` leaves
-/// it out, on any AMD card.
+/// shader compiler on RX 9060 XT / 9070 XT (RDNA 4) and on RX 6000 (RDNA 2),
+/// where the precompile before the title stalls on it. Left out on AMD GPUs but
+/// the RX 7000 cards where it is known to compile ([`glass_known_good`]);
+/// `LEONIDA_AMD_GLASS_PREPASS` `1` keeps it, `0` leaves it out, on any AMD card.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
 /// Whether the AMD card with this PCI device id compiles [`AMD_GLASS_PREPASS`]:
-/// the RX 6000 (RDNA 2) and RX 7000 (RDNA 3) desktop cards on which players of
-/// other ports ran it, by the ids the public PCI id lists give them. Left out
-/// there, car glass can show black or flicker. An id not listed (RX 9000, an
-/// APU's graphics, a card not seen yet) keeps the workaround.
+/// the RX 7000 (RDNA 3) cards on which players of other ports ran it, by the ids
+/// the public PCI id lists give them. Left out there, car glass can show black or
+/// flicker. An id not listed (RX 9000, RX 6000, an APU's graphics, a card not
+/// seen yet) keeps the workaround.
+// Adapted from skuza-oss/vodka v0.7.1, GPL-3.0-or-later.
+// RDNA 2 (Navi 21 to 24: 0x73A5, 0x73AF, 0x73BF, 0x73DF, 0x73EF, 0x73FF, 0x7424,
+// 0x743F) is no longer listed: AMD's driver faults on this shader there and the
+// precompile before the title never ends. Navi 33 keeps 0x73F0 (RX 7600M XT),
+// which sits among the RDNA 2 ids.
 fn glass_known_good(device: u32) -> bool {
     matches!(
         device,
-        // Navi 21: RX 6950 XT, 6900 XT, 6800 / 6800 XT
-        0x73A5 | 0x73AF | 0x73BF
-        // Navi 22: RX 6700 / 6700 XT / 6750 XT
-        | 0x73DF
-        // Navi 23: RX 6600 / 6600 XT / 6650 XT
-        | 0x73EF | 0x73FF
-        // Navi 24: RX 6400 / 6500 XT
-        | 0x7424 | 0x743F
         // Navi 31: RX 7900 GRE / XT / XTX
-        | 0x744C
+        0x744C
         // Navi 32: RX 7700 XT / 7800 XT
         | 0x747E
-        // Navi 33: RX 7600 / 7600 XT and their mobile parts
+        // Navi 33: RX 7600 / 7600 XT and their mobile parts (0x73F0: RX 7600M XT)
         | 0x73F0 | 0x7480 | 0x7483 | 0x7499 | 0x749F
     )
 }
@@ -3907,17 +4041,19 @@ mod tests {
     /// The glass prepass is left out on an AMD card unless it is one known to compile it;
     /// the switch wins on any AMD card; another card always keeps it.
     #[test]
-    fn the_glass_prepass_is_kept_on_known_rx_6000_and_7000_cards() {
-        // RX 6800 XT, 6700 XT, 6600, 6500 XT, 7900 XTX, 7800 XT, 7600.
-        for id in [0x73BF, 0x73DF, 0x73FF, 0x743F, 0x744C, 0x747E, 0x7480] {
+    fn the_glass_prepass_is_kept_on_known_rx_7000_cards_only() {
+        // RX 7900 XTX, 7800 XT, 7600, 7600M XT and the other Navi 33 ids.
+        for id in [0x744C, 0x747E, 0x7480, 0x73F0, 0x7483, 0x7499, 0x749F] {
             assert!(glass_known_good(id), "{id:#06x}");
             assert!(!glass_left_out_on(true, glass_known_good(id), None), "{id:#06x}");
         }
-        // RX 9070 XT, RX 5700 XT, an APU's graphics, an unknown id.
-        for id in [0x7550, 0x731F, 0x164E, 0x0000] {
+        // Every RDNA 2 id (RX 6000), RX 9070 XT, RX 5700 XT, an APU's graphics, an unknown id.
+        for id in [0x73A5, 0x73AF, 0x73BF, 0x73DF, 0x73EF, 0x73FF, 0x7424, 0x743F, 0x7550, 0x731F, 0x164E, 0x0000] {
             assert!(!glass_known_good(id), "{id:#06x}");
             assert!(glass_left_out_on(true, glass_known_good(id), None), "{id:#06x}");
         }
+        // On RDNA 2, LEONIDA_AMD_GLASS_PREPASS=1 puts it back.
+        assert!(!glass_left_out_on(true, glass_known_good(0x73BF), Some(true)));
         for good in [false, true] {
             assert!(!glass_left_out_on(true, good, Some(true)));
             assert!(glass_left_out_on(true, good, Some(false)));
@@ -4261,6 +4397,8 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            unpacked: OnceLock::new(),
+            quad_unpacked: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -4291,6 +4429,8 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            unpacked: OnceLock::new(),
+            quad_unpacked: OnceLock::new(),
         })
     }
 
@@ -4519,6 +4659,8 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            unpacked: OnceLock::new(),
+            quad_unpacked: OnceLock::new(),
         });
         let waiting = WAITING.load(Ordering::Relaxed);
         let p = on_creation(Pending::new(vec![shader], None));
@@ -4537,6 +4679,8 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            unpacked: OnceLock::new(),
+            quad_unpacked: OnceLock::new(),
         });
         let waiting = WAITING.load(Ordering::Relaxed);
         let p = on_creation(Pending::new(vec![shader], None));
@@ -5334,6 +5478,36 @@ mod tests {
         assert!(in_play_from(tick, 0, 1, tick + 2_000), "while play lasts by a wait under way");
     }
 
+    /// The entry into play says what draws do by `LEONIDA_WAIT_PIPELINES`: with it they wait.
+    #[test]
+    fn the_entry_into_play_says_what_draws_do_by_the_switch() {
+        let without = entered_play_said(false);
+        assert!(without.contains("go without a pipeline"), "{without}");
+        let with = entered_play_said(true);
+        assert!(!with.contains("go without"), "{with}");
+        assert!(with.contains("geometry draws wait") && with.contains("LEONIDA_WAIT_PIPELINES=1"), "{with}");
+        assert!(!with.contains("  ") && !without.contains("  "), "one space between words");
+    }
+
+    /// r4 S1: waits that keep the title in play more than 5 s after its last tick are said, once a stretch
+    /// without ticks; never before the first tick.
+    #[test]
+    fn waits_holding_play_past_five_seconds_without_a_tick_are_said_once() {
+        let tick = 10_000;
+        assert_eq!(held_without_tick(0, 60_000), None, "no tick yet");
+        assert_eq!(held_without_tick(tick, tick + HELD_SAID_PAST_MS), None);
+        assert_eq!(held_without_tick(tick, tick + HELD_SAID_PAST_MS + 1), Some(HELD_SAID_PAST_MS + 1));
+        assert_eq!(held_without_tick(tick, tick - 5), None, "a clock read before the tick's store");
+        let (said, count) = (AtomicU64::new(0), AtomicU64::new(0));
+        assert!(held_is_said(&said, &count, tick));
+        assert!(!held_is_said(&said, &count, tick), "the same stretch");
+        assert!(held_is_said(&said, &count, tick + 40_000), "a stretch after a new tick");
+        for n in 2..32 {
+            assert!(held_is_said(&said, &count, tick + 40_000 + n));
+        }
+        assert!(!held_is_said(&said, &count, tick + 90_000), "32 a run at most");
+    }
+
     /// S2: a render size must look like one for the output: its sides' ratio within 5 % of the output's, and
     /// each side a third of the output's at least; an unknown output takes any.
     #[test]
@@ -5561,6 +5735,53 @@ mod tests {
         assert!(boost_on_pop(&locks[1], &marks[1], &ps[2], true, || true));
     }
 
+    /// The starved order's turn is the first `cap` live entries, as a pass over the whole order found it, and
+    /// is linear: each call looks at the front only (`cap` live entries and the gone ones before them, which
+    /// leave), so a burst of n starved pipelines asked about at every skip costs n times the cap, not n times n.
+    #[test]
+    fn the_starved_turn_looks_at_the_front_only() {
+        // The same answers as the whole pass (retain, then the first `cap`), entry by entry.
+        let made: Vec<bool> = (0..200u32).map(|i| i % 3 == 0 || i % 7 == 0).collect();
+        for cap in [0usize, 1, 2, 5, 16, 300] {
+            for p in 0..200u32 {
+                let mut order: VecDeque<u32> = (0..200).collect();
+                let whole: Vec<u32> = order.iter().copied().filter(|&i| !made[i as usize]).take(cap).collect();
+                let got = among_first(&mut order, cap, |&i| !made[i as usize], |&i| i == p);
+                assert_eq!(got, whole.contains(&p), "cap {cap}, entry {p}");
+                // The live order kept, in order; only gone entries left.
+                assert!(order.iter().all(|&i| i >= whole.last().copied().unwrap_or(0) || !made[i as usize]));
+                let live_after: Vec<u32> = order.iter().copied().filter(|&i| !made[i as usize]).collect();
+                let live_before: Vec<u32> = (0..200).filter(|&i| !made[i as usize]).collect();
+                assert_eq!(live_after, live_before);
+            }
+        }
+        // Linear: 20,000 starved, each asked about 50 times while the oldest are made one by one.
+        let n = 20_000usize;
+        let mut order: VecDeque<usize> = (0..n).collect();
+        let gone = std::cell::Cell::new(0usize);
+        let looks = std::cell::Cell::new(0usize);
+        let cap = 4;
+        for ask in 0..n * 50 {
+            let p = ask % n;
+            among_first(
+                &mut order,
+                cap,
+                |&i| {
+                    looks.set(looks.get() + 1);
+                    i >= gone.get()
+                },
+                |&i| i == p,
+            );
+            if ask % 50 == 49 {
+                gone.set(gone.get() + 1);
+            }
+        }
+        assert!(looks.get() <= n * 50 * cap + n, "{} looks for {} asks", looks.get(), n * 50);
+        // The last one was made after the last ask: the next ask finds the order empty.
+        assert!(!among_first(&mut order, cap, |&i| i >= gone.get(), |_| true));
+        assert_eq!(order.len(), 0, "every one made has left");
+    }
+
     /// The render size is the depth size most draws use; a draw at another size (a probe, a tile) is not at it,
     /// and none is while it is not known.
     #[test]
@@ -5603,6 +5824,36 @@ mod tests {
         let mut values = [9, 1, 5, 3, 7];
         assert_eq!(median_max(&mut values), (5, 9));
         assert_eq!(median_max(&mut []), (0, 0));
+    }
+
+    /// The neozz case (2.0.4, an RTX 3070): an object missing 5.5 s with nothing starved. Its pipeline was made
+    /// 200 ms after the first draw went without it, and the object was not asked for again until 5.5 s later:
+    /// the line now tells the two apart. Made with no time noted (before the skip was), it counts as made at once.
+    #[test]
+    fn made_and_redrawn_are_told_apart() {
+        let p = graphics("made then out of sight", state(true, true, 1));
+        note_skipped_at(&p, 1_000, 50_000);
+        note_made(&p.skips, 50_200);
+        // A second make (none comes, but a race) keeps the first time.
+        note_made(&p.skips, 52_000);
+        assert_eq!(
+            shown_of(&p.skips, 1_092, 55_459),
+            Shown { redrawn_frames: 92, redrawn_ms: 5_459, made_ms: 200 }
+        );
+        // Never starved: no draw asked for it 1 s after the first while it was not made.
+        assert_eq!(starving(&p, 50_150), Starving::Not);
+        // Made before its first skip was noted: no time, counted as made at the first skip.
+        let raced = graphics("made as it was dropped", state(true, true, 1));
+        note_made(&raced.skips, 60_000);
+        assert_eq!(raced.skips.made_ms.load(Ordering::Relaxed), 0, "not noted without a skip");
+        note_skipped_at(&raced, 2_000, 60_001);
+        assert_eq!(shown_of(&raced.skips, 2_001, 60_050).made_ms, 0);
+        // Not made, shown: never more than until shown.
+        let s = Skips::new();
+        s.first.store(10, Ordering::Relaxed);
+        s.at_ms.store(1_000, Ordering::Relaxed);
+        s.made_ms.store(9_000, Ordering::Relaxed);
+        assert_eq!(shown_of(&s, 12, 2_000).made_ms, 1_000);
     }
 
     /// In play, a sixth of the logical processors make the pipelines no draw asks for, 1 to 3; the variable

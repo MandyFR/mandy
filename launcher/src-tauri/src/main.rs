@@ -128,13 +128,20 @@ fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
 #[tauri::command]
 fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
-    reply(config::data_dir(&data_dir).and_then(|dir| settings::load(&dir)))
+    // With the F1 menu's own options the launcher shows (`settings::with_menu`).
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::load(&dir).map(|values| settings::with_menu(&dir, values))))
 }
 
 #[tauri::command]
 fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
-    reply(config::data_dir(&data_dir).and_then(|dir| settings::save(&dir, &changes)))
+    // The F1 menu's options go to its own file (`settings::save_menu`), the rest to settings.ini.
+    let (changes, menu) = settings::split_menu(&changes);
+    reply(config::data_dir(&data_dir).and_then(|dir| {
+        let values = settings::save(&dir, &changes)?;
+        settings::save_menu(&dir, &menu)?;
+        Ok(settings::with_menu(&dir, values))
+    }))
 }
 
 #[tauri::command]
@@ -581,7 +588,7 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
     let progress = |stage: &str, message: String, bytes: u64, total: Option<u64>| {
         let _ = app.emit(
             "selfinstall-progress",
-            updater::UpdateProgress { stage: stage.to_owned(), message, bytes, total },
+            updater::UpdateProgress { stage: stage.to_owned(), message, bytes, total, fallback: None },
         );
     };
     let leftover = match mode {
@@ -604,7 +611,27 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
                 let _ = fs::remove_file(&aside);
                 fs::rename(&places.exe, &aside).with_context(|| format!("Moving {} aside", places.exe.display()))?;
             }
-            if let Err(error) = selfinstall::download_release(&fetch, updater::CURRENT_VERSION, &target, &progress) {
+            // Its own release, or the latest when that one is gone: the box says so before the download.
+            let download = selfinstall::resolve_release(&fetch, updater::CURRENT_VERSION).and_then(|release| {
+                if let Some(fallback) = release.fallback() {
+                    let message = format!(
+                        "Version {} not found: installing the latest version, {}",
+                        fallback.wanted, fallback.latest
+                    );
+                    let _ = app.emit(
+                        "selfinstall-progress",
+                        updater::UpdateProgress {
+                            stage: "fallback".to_owned(),
+                            message,
+                            bytes: 0,
+                            total: None,
+                            fallback: Some(fallback),
+                        },
+                    );
+                }
+                selfinstall::install_release(&fetch, &release, &target, &progress)
+            });
+            if let Err(error) = download {
                 if is_installed_exe && !installed_exe.exists() {
                     let _ = fs::rename(&aside, &places.exe);
                 }

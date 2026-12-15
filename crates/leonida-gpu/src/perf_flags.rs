@@ -264,10 +264,61 @@ pub(crate) fn stream_budget_elastic() -> bool {
     env_default_on(&ON, "LEONIDA_STREAM_BUDGET_ELASTIC", "elastic streamed pool budget on a small card")
 }
 
+/// Whether a build is checked again when it is recorded against the bytes the
+/// call placed it in, in a committed block of the title's structure memory as
+/// in a reserved one (`crate::rt` `build_write_size`; on by default, `0` checks
+/// only in a reserved block, as before 2.0.5). Adapted from skuza-oss/vodka
+/// 0585b40 (GPL-3.0-or-later).
+pub(crate) fn rt_write_recheck() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_RT_WRITE_RECHECK", "ray tracing builds checked against their range when recorded")
+}
+
+/// Whether a heap of placed buffers refused for want of memory is tried
+/// again a second later (`crate::heaps` `Growth`; on by default, `0` commits
+/// that kind's buffers until the end of the game after the first refusal, as
+/// before 2.0.5). Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
+pub(crate) fn heap_retry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_HEAP_RETRY", "heaps of placed buffers tried again after a refusal for want of memory")
+}
+
+/// Whether a change of a texture's mip levels that would not hold every piece
+/// of its levels is dropped when the texture shown holds every piece of its
+/// own, which stays shown (`crate::mips` `keeps_shown`; on by default, `0`
+/// shows the incomplete one, as before 2.0.5). Adapted from skuza-oss/vodka
+/// 0585b40 (GPL-3.0-or-later).
+pub(crate) fn mips_keep_complete() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_MIPS_KEEP_COMPLETE", "an incomplete change of mip levels never replaces a complete texture")
+}
+
+/// Whether a submission that finds the mip store's lock held passes its turn
+/// to trim the store rather than wait for it (`crate::mips`
+/// `trim_store_for_submission`; on by default, `0` waits, as before 2.0.5).
+/// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
+pub(crate) fn mips_trim_try() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_MIPS_TRIM_TRY", "the submission does not wait for the mip store's lock to trim it")
+}
+
+/// Whether the `n`th time (from 1) a stability fix acts is worth a line in the
+/// log: the first eight, then each power of two, so that a fix acting every
+/// frame says so without filling the log.
+pub(crate) fn worth_saying(n: u64) -> bool {
+    n <= 8 || n.is_power_of_two()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{default_on_value, flag_asked, flag_on, source};
     use std::ffi::OsStr;
+
+    #[test]
+    fn a_fix_that_acts_often_is_said_less_and_less() {
+        let said: Vec<u64> = (1..=300).filter(|&n| super::worth_saying(n)).collect();
+        assert_eq!(said, [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128, 256]);
+    }
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {
@@ -309,7 +360,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 8] = [
+        let flags: [(&str, fn() -> bool); 12] = [
             ("LEONIDA_STREAM_BUDGET_ELASTIC", super::stream_budget_elastic),
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
@@ -318,6 +369,10 @@ mod tests {
             ("LEONIDA_SHADOW_SLABS", super::shadow_slabs),
             ("LEONIDA_SHADOW_SLAB_REUSE", super::shadow_slab_reuse),
             ("LEONIDA_DESCRIPTOR_READ_PARK", super::descriptor_read_park),
+            ("LEONIDA_RT_WRITE_RECHECK", super::rt_write_recheck),
+            ("LEONIDA_HEAP_RETRY", super::heap_retry),
+            ("LEONIDA_MIPS_KEEP_COMPLETE", super::mips_keep_complete),
+            ("LEONIDA_MIPS_TRIM_TRY", super::mips_trim_try),
         ];
         for (var, flag) in flags {
             let (on, _) = super::default_on(var);

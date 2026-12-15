@@ -16,40 +16,71 @@ use zip::ZipArchive;
 
 use crate::{config::Config, process};
 
-/// Where releases are published: Mandy's Forgejo, and nowhere else. There is no second host to fall back on: a
-/// repository of the same name on another forge is not ours, and the launcher would install what it serves.
-/// When the Forgejo cannot be reached, the check fails and nothing is installed.
+/// Where releases are published: Mandy's Forgejo first, and Mandy's GitHub repository ([`GITHUB_REPO`]) as a fallback
+/// used only when the Forgejo cannot be reached (a connection that fails, a timeout, or an HTTP 5xx answer: see
+/// [`is_unreachable`] and [`with_fallback`]). A Forgejo that answers, even with HTTP 404, is never second-guessed: its
+/// answer stands. Both serve the same files, `mandy-win64.zip` checked against the `SHA256SUMS.txt` of the same release,
+/// downloaded only from the hosts [`allowed_update_url`] names. No other forge serves Mandy's releases: a repository of
+/// the same name elsewhere is not ours, and the launcher would install what it serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Mirror,
+    GitHub,
 }
 
+/// Mandy's repository on GitHub, `owner/name`: the fallback's API and pages are built from it alone.
+pub(crate) const GITHUB_REPO: &str = "MandyFR/mandy";
+
 impl Source {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Source::Mirror => "Mandy's Forgejo",
+            Source::GitHub => "GitHub (fallback)",
         }
     }
 
-    fn latest_api(self) -> String {
+    /// The latest release: what the updater offers, and what a standalone launcher installs when its own release is gone.
+    pub(crate) fn latest_api(self) -> String {
         match self {
             Source::Mirror => "https://clearfieldswimming.com/api/v1/repos/leonida/mandy/releases/latest".to_owned(),
+            Source::GitHub => format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest"),
         }
     }
 
-    /// The release of one tag (`v2.0.0`), whatever the latest is: a standalone launcher installs its own version.
+    /// The release of one tag (`v2.0.0`), whatever the latest is: a standalone launcher installs its own version (the
+    /// latest only when that release is gone, see `selfinstall::resolve_release`).
     pub(crate) fn tag_api(self, version: &str) -> String {
         match self {
             Source::Mirror => format!("https://clearfieldswimming.com/api/v1/repos/leonida/mandy/releases/tags/v{version}"),
+            Source::GitHub => format!("https://api.github.com/repos/{GITHUB_REPO}/releases/tags/v{version}"),
         }
     }
 
     fn latest_page(self) -> String {
         match self {
             Source::Mirror => "https://clearfieldswimming.com/leonida/mandy/releases/latest".to_owned(),
+            Source::GitHub => format!("https://github.com/{GITHUB_REPO}/releases/latest"),
         }
     }
 }
+
+/// Reads through Mandy's Forgejo, and through GitHub only when the Forgejo cannot be reached ([`is_unreachable`]). Any
+/// other failure of the Forgejo (HTTP 404, a release it describes badly) is the answer: GitHub is not asked. When both
+/// fail, the error names both.
+pub(crate) fn with_fallback<T>(read: impl Fn(Source) -> Result<T>) -> Result<T> {
+    match read(Source::Mirror) {
+        Err(mirror) if is_unreachable(&mirror) => read(Source::GitHub).map_err(|github| {
+            anyhow!(
+                "{} cannot be reached ({mirror:#}), and {} failed too ({github:#})",
+                Source::Mirror.name(),
+                Source::GitHub.name()
+            )
+            .context(Unreachable(Source::Mirror.name().to_owned()))
+        }),
+        answer => answer,
+    }
+}
+
 pub const ASSET_NAME: &str = "mandy-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -69,8 +100,10 @@ pub struct UpdateInfo {
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
     pub checksums_url: Option<String>,
-    /// Which release host this came from (always "Mandy's Forgejo").
+    /// Which release host this came from: "Mandy's Forgejo", or "GitHub (fallback)" when the Forgejo could not be reached.
     pub source: String,
+    /// The release came from GitHub because Mandy's Forgejo could not be reached: the update card says so.
+    pub from_fallback: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -80,16 +113,73 @@ pub struct UpdateProgress {
     pub message: String,
     pub bytes: u64,
     pub total: Option<u64>,
+    /// The standalone launcher's own release was not found: the latest one is installed instead (`selfinstall.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<Fallback>,
 }
 
+/// The version a standalone launcher asked for, and the latest release it installs instead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Fallback {
+    pub wanted: String,
+    pub latest: String,
+}
+
+/// An answer of HTTP 404 from the forge: the release (or file) is not there. Told apart from a connection that fails.
+#[derive(Debug)]
+pub(crate) struct NotFound(pub(crate) String);
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} returned HTTP 404 Not Found", self.0)
+    }
+}
+
+impl std::error::Error for NotFound {}
+
+/// The error, or one it was made from, is an HTTP 404.
+pub(crate) fn is_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<NotFound>())
+}
+
+/// The host could not be reached: the connection failed or timed out, or it answered HTTP 5xx. What lets the updater
+/// try GitHub instead of Mandy's Forgejo; an HTTP 404 ([`NotFound`]) is not this.
+#[derive(Debug)]
+pub(crate) struct Unreachable(pub(crate) String);
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} cannot be reached", self.0)
+    }
+}
+
+impl std::error::Error for Unreachable {}
+
+/// The error, or one it was made from, says the host could not be reached: an [`Unreachable`] (a connection that failed
+/// or timed out, an HTTP 5xx), or an answer cut while it was read (a timeout in the middle of the body).
+pub(crate) fn is_unreachable(error: &anyhow::Error) -> bool {
+    // An `Unreachable` given as context is found by `downcast_ref` (it walks the context layers), one made as the
+    // error itself by the chain.
+    !is_not_found(error)
+        && (error.downcast_ref::<Unreachable>().is_some()
+            || error.chain().any(|cause| cause.is::<Unreachable>() || cause.is::<std::io::Error>()))
+}
+
+/// GitHub's API gives `null` for a release without a title or notes; Forgejo an empty string.
+fn null_as_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// A release as Forgejo's API and GitHub's both describe it (the same field names).
 #[derive(Deserialize)]
 struct GitHubRelease {
     tag_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     body: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     html_url: String,
     #[serde(default)]
     assets: Vec<GitHubAsset>,
@@ -185,22 +275,68 @@ fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
     None
 }
 
-fn allowed_update_url(url: &str) -> bool {
+/// The only addresses the updater opens, over https, the exact host name (no port number, no user part): every address
+/// it opens and every redirect it follows ([`http_client`]) is checked here. On GitHub, only Mandy's repository
+/// ([`GITHUB_REPO`]): its releases in the API, its release downloads and its latest release page. The two hosts GitHub's
+/// downloads redirect to are taken whole (their paths are signed and change).
+pub(crate) fn allowed_update_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
-    let host = rest.split('/').next().unwrap_or("");
-    matches!(
-        host,
-        // Mandy's Forgejo and its old name only: no other forge serves Mandy's releases.
-        "clearfieldswimming.com" | "git.leonida.now"
-    )
+    let (host, path) = match rest.find(['/', '?', '#']) {
+        Some(at) => (&rest[..at], &rest[at..]),
+        None => (rest, ""),
+    };
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    // No way out of the repository's folders: no dot segment, no encoded dot or slash, no backslash.
+    let lower = path.to_ascii_lowercase();
+    let plain_path = !path.contains("..") && !path.contains('\\') && !["%2e", "%2f", "%5c"].iter().any(|e| lower.contains(e));
+    match host {
+        // Mandy's Forgejo and its old name.
+        "clearfieldswimming.com" | "git.leonida.now" => true,
+        // The fallback (Source::GitHub). Nothing else of GitHub.
+        "api.github.com" => plain_path && path.starts_with(&format!("/repos/{GITHUB_REPO}/releases/")),
+        "github.com" => {
+            let latest = format!("/{GITHUB_REPO}/releases/latest");
+            plain_path
+                && (path.starts_with(&format!("/{GITHUB_REPO}/releases/download/"))
+                    || path == latest
+                    || path.starts_with(&format!("{latest}/")))
+        }
+        "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => true,
+        _ => false,
+    }
+}
+
+/// The most redirects one download follows (GitHub's release files take one).
+const MAX_REDIRECTS: usize = 5;
+
+/// Whether a redirect to `url` is followed, when `previous` addresses were asked before it (the start address
+/// included, as reqwest counts them: the first redirect comes with one, the fifth with five).
+fn may_redirect(previous: usize, url: &str) -> std::result::Result<(), String> {
+    if previous > MAX_REDIRECTS {
+        Err(format!("too many redirects (more than {MAX_REDIRECTS})"))
+    } else if allowed_update_url(url) {
+        Ok(())
+    } else {
+        Err(format!("Refusing a redirect to an unknown host: {url}"))
+    }
+}
+
+/// A redirect is followed only to an address [`allowed_update_url`] takes, and at most [`MAX_REDIRECTS`] times.
+fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| match may_redirect(attempt.previous().len(), attempt.url().as_str()) {
+        Ok(()) => attempt.follow(),
+        Err(refused) => attempt.error(refused),
+    })
 }
 
 pub(crate) fn http_client(timeout: Duration) -> Result<Client> {
     Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
+        .redirect(redirect_policy())
+        // GitHub's API refuses a request without one; no token is sent (its public API).
         .user_agent(format!("Mandy-Launcher/{CURRENT_VERSION}"))
         .build()
         .context("Creating HTTP client for updater")
@@ -227,18 +363,30 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// The latest release, from Mandy's Forgejo only (see [`Source`]).
+/// The latest release, from Mandy's Forgejo, or from GitHub when the Forgejo cannot be reached (see [`Source`]).
 pub fn check() -> Result<UpdateInfo> {
-    check_source(Source::Mirror)
-        .map_err(|mirror| anyhow!("Could not check for updates: Mandy's Forgejo cannot be reached ({mirror:#}). Try again later."))
+    let client = http_client(Duration::from_secs(20))?;
+    check_with(&HttpFetch(client))
 }
 
+/// [`check`] through `fetch`.
+pub(crate) fn check_with(fetch: &dyn Fetch) -> Result<UpdateInfo> {
+    with_fallback(|source| release_info(fetch, source, &source.latest_api())).map_err(|error| {
+        if is_unreachable(&error) {
+            anyhow!("Could not check for updates: {error:#}. Try again later.")
+        } else {
+            anyhow!("Could not check for updates on {}: {error:#}", Source::Mirror.name())
+        }
+    })
+}
+
+#[cfg(test)]
 fn check_source(source: Source) -> Result<UpdateInfo> {
     let client = http_client(Duration::from_secs(20))?;
     release_info(&HttpFetch(client), source, &source.latest_api())
 }
 
-/// What one release (the JSON of Forgejo's release API at `url`) offers, read through `fetch`.
+/// What one release (the JSON of Forgejo's or GitHub's release API at `url`) offers, read through `fetch`.
 pub(crate) fn release_info(fetch: &dyn Fetch, source: Source, url: &str) -> Result<UpdateInfo> {
     let name = source.name();
     let body = fetch
@@ -280,6 +428,7 @@ pub(crate) fn release_info(fetch: &dyn Fetch, source: Source, url: &str) -> Resu
         asset_size: asset.map(|a| a.size),
         checksums_url: checksums.map(|a| a.browser_download_url.clone()),
         source: name.to_owned(),
+        from_fallback: source == Source::GitHub,
     })
 }
 
@@ -291,26 +440,57 @@ pub(crate) trait Fetch {
     /// The body as text, at most `limit` bytes.
     fn text(&self, url: &str, limit: u64) -> Result<String> {
         let (reader, _) = self.open(url)?;
-        let mut bytes = Vec::new();
-        reader.take(limit + 1).read_to_end(&mut bytes).with_context(|| format!("Reading {url}"))?;
-        ensure!(bytes.len() as u64 <= limit, "The answer of {url} is too large");
-        String::from_utf8(bytes).with_context(|| format!("Reading {url}"))
+        read_text(reader, url, limit)
     }
+}
+
+fn read_text(reader: Box<dyn Read>, url: &str, limit: u64) -> Result<String> {
+    let mut bytes = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut bytes).with_context(|| format!("Reading {url}"))?;
+    ensure!(bytes.len() as u64 <= limit, "The answer of {url} is too large");
+    String::from_utf8(bytes).with_context(|| format!("Reading {url}"))
 }
 
 pub(crate) struct HttpFetch(pub(crate) Client);
 
-impl Fetch for HttpFetch {
-    fn open(&self, url: &str) -> Result<(Box<dyn Read>, Option<u64>)> {
-        let response = self
-            .0
-            .get(url)
-            .header("Accept", "application/json, application/octet-stream, */*")
-            .send()
-            .with_context(|| format!("Connecting to {url}"))?;
+/// The longest a small answer (a release's metadata, SHA256SUMS.txt) takes, whatever the client's own timeout (five
+/// minutes for the zip): a Forgejo that accepts the connection and then hangs gives way to GitHub after this.
+const SMALL_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+
+impl HttpFetch {
+    fn send(&self, url: &str, timeout: Option<Duration>) -> Result<(Box<dyn Read>, Option<u64>)> {
+        ensure!(allowed_update_url(url), "Refusing to connect to an unknown host: {url}");
+        let host = url.trim_start_matches("https://").split('/').next().unwrap_or(url).to_owned();
+        let mut request = self.0.get(url).header("Accept", "application/json, application/octet-stream, */*");
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
+        let response = match request.send() {
+            Ok(response) => response,
+            // A redirect refused (redirect_policy) is an answer, not a host that cannot be reached.
+            Err(error) if error.is_redirect() => return Err(error).with_context(|| format!("Connecting to {url}")),
+            Err(error) => return Err(anyhow!(error).context(Unreachable(host)).context(format!("Connecting to {url}"))),
+        };
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(NotFound(url.to_owned()).into());
+        }
+        if response.status().is_server_error() {
+            return Err(anyhow!("{url} returned HTTP {}", response.status()).context(Unreachable(host)));
+        }
         ensure!(response.status().is_success(), "{url} returned HTTP {}", response.status());
         let length = response.content_length();
         Ok((Box::new(response), length))
+    }
+}
+
+impl Fetch for HttpFetch {
+    fn open(&self, url: &str) -> Result<(Box<dyn Read>, Option<u64>)> {
+        self.send(url, None)
+    }
+
+    fn text(&self, url: &str, limit: u64) -> Result<String> {
+        let (reader, _) = self.send(url, Some(SMALL_ANSWER_TIMEOUT))?;
+        read_text(reader, url, limit)
     }
 }
 
@@ -325,6 +505,7 @@ fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes
             message: message.into(),
             bytes,
             total,
+            fallback: None,
         },
     );
 }
@@ -340,8 +521,9 @@ fn download_verified_zip(
     })
 }
 
-/// Downloads the release's mandy-win64.zip and SHA256SUMS.txt from Mandy's Forgejo only, within the size limits, and
-/// gives the zip only when its SHA-256 is the one SHA256SUMS.txt names; the temporary file goes otherwise. `dir` is
+/// Downloads the release's mandy-win64.zip and SHA256SUMS.txt (both from the hosts [`allowed_update_url`] takes: the
+/// release's own host, Mandy's Forgejo or the GitHub fallback), within the size limits, and gives the zip only when its
+/// SHA-256 is the one SHA256SUMS.txt names; the temporary file goes otherwise. `dir` is
 /// where the temporary file is made (the system's temporary folder when absent or not writable).
 pub(crate) fn download_verified_zip_with(
     fetch: &dyn Fetch,
@@ -369,7 +551,7 @@ pub(crate) fn download_verified_zip_with(
 
     progress(
         "checking",
-        format!("Fetching checksums for v{}…", info.latest_version),
+        format!("Fetching checksums for v{} from {}…", info.latest_version, info.source),
         0,
         info.asset_size,
     );
@@ -381,7 +563,7 @@ pub(crate) fn download_verified_zip_with(
 
     progress(
         "downloading",
-        format!("Downloading Mandy v{}…", info.latest_version),
+        format!("Downloading Mandy v{} from {}…", info.latest_version, info.source),
         0,
         info.asset_size,
     );
@@ -418,7 +600,7 @@ pub(crate) fn download_verified_zip_with(
         if last_emit.elapsed() >= Duration::from_millis(100) {
             progress(
                 "downloading",
-                format!("Downloading Mandy v{}…", info.latest_version),
+                format!("Downloading Mandy v{} from {}…", info.latest_version, info.source),
                 downloaded,
                 total,
             );
@@ -614,7 +796,8 @@ pub(crate) fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(O
     Ok((launcher, installed_mandy_exe))
 }
 
-/// Download, SHA-256 verify, extract, self-replace, and relaunch Mandy from the latest release on Mandy's Forgejo.
+/// Download, SHA-256 verify, extract, self-replace, and relaunch Mandy from the latest release on Mandy's Forgejo (or on
+/// GitHub when the Forgejo cannot be reached, see [`check`]).
 pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<UpdateInfo> {
     let info = check()?;
     if !info.update_available {
@@ -738,14 +921,173 @@ mod tests {
     }
 
     #[test]
-    fn releases_come_from_mandys_forgejo_only() {
-        // One host: a repository of the same name elsewhere is not ours, and the launcher would install it.
-        for url in [Source::Mirror.latest_api(), Source::Mirror.latest_page()] {
+    fn releases_come_from_mandys_forgejo_and_mandys_github_repository_only() {
+        for url in [Source::Mirror.latest_api(), Source::Mirror.tag_api("2.0.5"), Source::Mirror.latest_page()] {
             assert!(url.starts_with("https://clearfieldswimming.com/"), "{url}");
         }
-        let source = include_str!("updater.rs");
-        assert!(!source.contains(concat!("api.git", "hub.com")), "a second release host came back");
-        assert!(!source.contains(concat!("https://git", "hub.com/")), "a second release host came back");
+        assert_eq!(Source::GitHub.latest_api(), "https://api.github.com/repos/MandyFR/mandy/releases/latest");
+        assert_eq!(Source::GitHub.tag_api("2.0.5"), "https://api.github.com/repos/MandyFR/mandy/releases/tags/v2.0.5");
+        assert_eq!(Source::GitHub.latest_page(), "https://github.com/MandyFR/mandy/releases/latest");
+        for source in [Source::Mirror, Source::GitHub] {
+            for url in [source.latest_api(), source.tag_api("2.0.5"), source.latest_page()] {
+                assert!(allowed_update_url(&url), "{url}");
+            }
+        }
+        // The repository is named once: a renamed organisation is one line to change.
+        let code = include_str!("updater.rs");
+        assert_eq!(code.matches(concat!("\"Mandy", "FR/mandy\"")).count(), 1);
+    }
+
+    /// GitHub's API gives `null` for a release without a title or notes: it still reads.
+    #[test]
+    fn a_github_release_with_null_fields_is_read() {
+        let json = r#"{"tag_name": "v9.0.0", "name": null, "body": null, "html_url": "https://github.com/MandyFR/mandy/releases/tag/v9.0.0",
+            "draft": false, "prerelease": false, "assets": [
+            {"name": "mandy-win64.zip", "size": 123, "content_type": "application/zip",
+             "browser_download_url": "https://github.com/MandyFR/mandy/releases/download/v9.0.0/mandy-win64.zip"},
+            {"name": "SHA256SUMS.txt", "size": 82,
+             "browser_download_url": "https://github.com/MandyFR/mandy/releases/download/v9.0.0/SHA256SUMS.txt"}]}"#;
+        let fake = Table::new().with(&Source::GitHub.latest_api(), json.as_bytes());
+        let info = release_info(&fake, Source::GitHub, &Source::GitHub.latest_api()).unwrap();
+        assert_eq!((info.latest_version.as_str(), info.release_name.as_str(), info.notes.as_str()), ("9.0.0", "v9.0.0", ""));
+        assert_eq!(info.asset_size, Some(123));
+        assert!(info.update_available && info.from_fallback);
+        assert_eq!(info.source, "GitHub (fallback)");
+        assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
+    }
+
+    /// Answers from a table; an address in `down` fails as a host that cannot be reached, one in `broken` answers HTTP
+    /// 503. No network. Every address asked is noted.
+    #[derive(Default)]
+    struct Table {
+        answers: std::collections::HashMap<String, Vec<u8>>,
+        down: Vec<String>,
+        broken: Vec<String>,
+        asked: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl Table {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn with(mut self, url: &str, body: &[u8]) -> Self {
+            self.answers.insert(url.to_owned(), body.to_vec());
+            self
+        }
+
+        fn asked_github(&self) -> bool {
+            self.asked.borrow().iter().any(|url| url.contains("github"))
+        }
+    }
+
+    impl Fetch for Table {
+        fn open(&self, url: &str) -> Result<(Box<dyn Read>, Option<u64>)> {
+            self.asked.borrow_mut().push(url.to_owned());
+            ensure!(allowed_update_url(url), "Refusing to connect to an unknown host: {url}");
+            if self.down.iter().any(|d| d == url) {
+                return Err(anyhow!("connection timed out").context(Unreachable("host".to_owned())));
+            }
+            if self.broken.iter().any(|d| d == url) {
+                return Err(anyhow!("{url} returned HTTP 503 Service Unavailable").context(Unreachable("host".to_owned())));
+            }
+            let bytes = self.answers.get(url).ok_or_else(|| NotFound(url.to_owned()))?.clone();
+            let len = bytes.len() as u64;
+            Ok((Box::new(std::io::Cursor::new(bytes)), Some(len)))
+        }
+    }
+
+    fn release_json(tag: &str) -> Vec<u8> {
+        serde_json::json!({"tag_name": format!("v{tag}"), "assets": [
+            {"name": "mandy-win64.zip", "browser_download_url": "https://github.com/MandyFR/mandy/releases/download/x/mandy-win64.zip"},
+            {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/MandyFR/mandy/releases/download/x/SHA256SUMS.txt"},
+        ]})
+        .to_string()
+        .into_bytes()
+    }
+
+    /// The Forgejo answers: GitHub is never asked, even when it would offer a newer release.
+    #[test]
+    fn the_check_never_asks_github_when_the_forgejo_answers() {
+        let fake = Table::new()
+            .with(&Source::Mirror.latest_api(), &release_json("9.0.0"))
+            .with(&Source::GitHub.latest_api(), &release_json("9.9.9"));
+        let info = check_with(&fake).unwrap();
+        assert_eq!((info.latest_version.as_str(), info.source.as_str(), info.from_fallback), ("9.0.0", "Mandy's Forgejo", false));
+        assert!(!fake.asked_github(), "{:?}", fake.asked.borrow());
+    }
+
+    /// The Forgejo cannot be reached (a timeout, an HTTP 5xx): the release comes from GitHub, and says so.
+    #[test]
+    fn the_check_falls_back_to_github_when_the_forgejo_cannot_be_reached() {
+        for broken in [false, true] {
+            let mut fake = Table::new().with(&Source::GitHub.latest_api(), &release_json("9.0.0"));
+            if broken { fake.broken.push(Source::Mirror.latest_api()) } else { fake.down.push(Source::Mirror.latest_api()) }
+            let info = check_with(&fake).unwrap();
+            assert_eq!((info.latest_version.as_str(), info.source.as_str(), info.from_fallback), ("9.0.0", "GitHub (fallback)", true));
+        }
+    }
+
+    /// The Forgejo answers HTTP 404, or a release it describes badly: that is its answer, GitHub is not asked.
+    #[test]
+    fn the_check_does_not_fall_back_on_a_forgejo_answer() {
+        for forgejo in [None, Some(b"not json".as_slice())] {
+            let mut fake = Table::new().with(&Source::GitHub.latest_api(), &release_json("9.0.0"));
+            if let Some(body) = forgejo {
+                fake = fake.with(&Source::Mirror.latest_api(), body);
+            }
+            let error = check_with(&fake).unwrap_err().to_string();
+            assert!(error.contains("Mandy's Forgejo"), "{error}");
+            assert!(!fake.asked_github(), "{:?}", fake.asked.borrow());
+        }
+    }
+
+    /// Both down: the error names both.
+    #[test]
+    fn the_check_names_both_hosts_when_neither_answers() {
+        let mut fake = Table::new();
+        fake.down.push(Source::Mirror.latest_api());
+        fake.broken.push(Source::GitHub.latest_api());
+        let error = check_with(&fake).unwrap_err().to_string();
+        assert!(error.contains("Mandy's Forgejo cannot be reached") && error.contains("GitHub (fallback) failed too"), "{error}");
+        assert!(error.contains("503"), "{error}");
+    }
+
+    /// A body cut in the middle (a timeout while it is read) is a host that cannot be reached; a 404 never is.
+    #[test]
+    fn what_counts_as_unreachable() {
+        let cut: Result<()> = Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out")).context("Reading x");
+        assert!(is_unreachable(&cut.unwrap_err().context("Checking Mandy's Forgejo")));
+        let down = anyhow!("refused").context(Unreachable("h".to_owned())).context("Connecting to x");
+        assert!(is_unreachable(&down.context("Checking")));
+        let gone: anyhow::Error = NotFound("x".to_owned()).into();
+        assert!(!is_unreachable(&gone.context("Checking")));
+        assert!(!is_unreachable(&anyhow!("Parsing the release metadata")));
+    }
+
+    /// The release GitHub serves goes through the same checks: a zip whose SHA-256 is not SHA256SUMS.txt's is refused.
+    #[test]
+    fn a_github_zip_with_a_wrong_sum_is_refused() {
+        let zip = b"the zip GitHub serves".as_slice();
+        let sums = format!("{}  mandy-win64.zip\n", "0".repeat(64));
+        let fake = Table::new()
+            .with(&Source::GitHub.latest_api(), &release_json("9.0.0"))
+            .with("https://github.com/MandyFR/mandy/releases/download/x/mandy-win64.zip", zip)
+            .with("https://github.com/MandyFR/mandy/releases/download/x/SHA256SUMS.txt", sums.as_bytes());
+        let mut fake = fake;
+        fake.down.push(Source::Mirror.latest_api());
+        let info = check_with(&fake).unwrap();
+        assert!(info.from_fallback);
+        let error = download_verified_zip_with(&fake, &info, None, &|_, _, _, _| {}).unwrap_err().to_string();
+        assert!(error.contains("SHA-256 mismatch"), "{error}");
+        // The right sum is taken.
+        let good = format!("{:x}  mandy-win64.zip\n", Sha256::digest(zip));
+        let fake = Table { answers: fake.answers, ..Table::default() }
+            .with("https://github.com/MandyFR/mandy/releases/download/x/SHA256SUMS.txt", good.as_bytes());
+        let mut temp = download_verified_zip_with(&fake, &info, None, &|_, _, _, _| {}).unwrap();
+        let mut bytes = Vec::new();
+        temp.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, zip);
     }
 
     #[test]
@@ -791,20 +1133,132 @@ mod tests {
     }
 
     #[test]
-    fn allowed_hosts_are_mandys_forgejo_only() {
+    fn allowed_hosts_are_mandys_forgejo_and_githubs_release_hosts_only() {
         assert!(allowed_update_url(
             "https://git.leonida.now/leonida/mandy/releases/download/v0.2.0/mandy-win64.zip"
         ));
-        // Another forge's download hosts are refused, even over https.
-        assert!(!allowed_update_url(concat!("https://objects.git", "hubusercontent.com/abc/mandy-win64.zip")));
-        assert!(!allowed_update_url(concat!("https://git", "hub.com/leonida/mandy/releases/download/v1/mandy-win64.zip")));
-        assert!(!allowed_update_url(concat!("http://git", "hub.com/leonida/mandy")));
         assert!(allowed_update_url(
             "https://clearfieldswimming.com/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"
         ));
         assert!(!allowed_update_url("https://clearfieldswimming.com.evil.example/x.zip"));
         assert!(!allowed_update_url("https://git.gtahub.st/attachments/x"));
         assert!(!allowed_update_url("https://evil.example.com/mandy-win64.zip"));
+        // The GitHub fallback: its API, its release downloads and the two hosts they redirect to.
+        for url in [
+            "https://api.github.com/repos/MandyFR/mandy/releases/latest",
+            "https://github.com/MandyFR/mandy/releases/download/v2.0.5/mandy-win64.zip",
+            "https://objects.githubusercontent.com/github-production-release-asset/1/2?X-Amz-Signature=x",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1/2?sp=r&sig=x",
+        ] {
+            assert!(allowed_update_url(url), "{url}");
+        }
+        // Nothing else of GitHub, no look-alike, no http, no port number, no user part.
+        for url in [
+            "https://github.com.evil.example/MandyFR/mandy/releases/download/v1/mandy-win64.zip",
+            "https://evilgithub.com/MandyFR/mandy/releases/download/v1/mandy-win64.zip",
+            "https://api.github.com.evil.example/repos/x",
+            "https://evil.objects.githubusercontent.com/x",
+            "https://raw.githubusercontent.com/MandyFR/mandy/main/mandy-win64.zip",
+            "https://codeload.github.com/MandyFR/mandy/zip/refs/heads/main",
+            "https://gist.github.com/x",
+            "https://mandyfr.github.io/mandy-win64.zip",
+            "http://github.com/MandyFR/mandy",
+            "https://github.com:8443/MandyFR/mandy",
+            "https://github.com@evil.example/x.zip",
+            "https://evil.example?github.com/x",
+            "https://evil.example#github.com/x",
+            "https://GITHUB.COM.evil.example/x",
+        ] {
+            assert!(!allowed_update_url(url), "{url}");
+        }
+    }
+
+    /// On GitHub, only Mandy's repository: another repository's releases, Mandy's other pages and any way out of the
+    /// release folders are refused. The two download hosts are taken whole (signed paths).
+    #[test]
+    fn github_addresses_are_mandys_repository_only() {
+        for url in [
+            "https://github.com/MandyFR/mandy/releases/latest",
+            "https://github.com/MandyFR/mandy/releases/download/v2.0.5-rc.1/SHA256SUMS.txt",
+            "https://api.github.com/repos/MandyFR/mandy/releases/tags/v2.0.5",
+            "https://api.github.com/repos/MandyFR/mandy/releases/latest?per_page=1",
+        ] {
+            assert!(allowed_update_url(url), "{url}");
+        }
+        for url in [
+            // Another repository, of another owner or of the same one.
+            "https://github.com/someone/mandy/releases/download/v2.0.5/mandy-win64.zip",
+            "https://github.com/MandyFR/other/releases/download/v2.0.5/mandy-win64.zip",
+            "https://github.com/MandyFR/mandy-fork/releases/download/v2.0.5/mandy-win64.zip",
+            "https://github.com/MandyFR/mandyx/releases/latest",
+            "https://api.github.com/repos/someone/mandy/releases/latest",
+            "https://api.github.com/repos/MandyFR/mandy-fork/releases/latest",
+            // Mandy's repository, but not its releases.
+            "https://github.com/MandyFR/mandy",
+            "https://github.com/MandyFR/mandy/archive/refs/heads/main.zip",
+            "https://github.com/MandyFR/mandy/releases/tag/v2.0.5",
+            "https://github.com/MandyFR/mandy/releases/latestx",
+            "https://api.github.com/repos/MandyFR/mandy",
+            "https://api.github.com/repos/MandyFR/mandy/contents/x",
+            "https://api.github.com/user",
+            "https://github.com/?/MandyFR/mandy/releases/download/x",
+            // A way out of the release folders.
+            "https://github.com/MandyFR/mandy/releases/download/../../../someone/mandy/releases/download/v1/x.zip",
+            "https://github.com/MandyFR/mandy/releases/download/%2e%2e/%2E%2E/x.zip",
+            "https://github.com/MandyFR/mandy/releases/download/v1%2f..%2fx.zip",
+            "https://github.com/MandyFR/mandy/releases/download/v1\\..\\x.zip",
+            "https://api.github.com/repos/MandyFR/mandy/releases/../../someone/mandy/releases/latest",
+        ] {
+            assert!(!allowed_update_url(url), "{url}");
+        }
+        for url in [
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123/456?X-Amz-Signature=x",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/123/456?sp=r&sig=x",
+        ] {
+            assert!(allowed_update_url(url), "{url}");
+        }
+    }
+
+    /// reqwest counts the start address among the earlier ones: the n-th redirect comes with n. Five are followed, not a
+    /// sixth.
+    #[test]
+    fn five_redirects_are_followed_and_not_six() {
+        let to = "https://release-assets.githubusercontent.com/x";
+        for previous in 1..=MAX_REDIRECTS {
+            assert_eq!(may_redirect(previous, to), Ok(()), "redirect {previous}");
+        }
+        assert!(may_redirect(MAX_REDIRECTS + 1, to).unwrap_err().contains("too many redirects"));
+        assert!(may_redirect(1, "https://github.com/someone/mandy/releases/download/v1/x.zip").unwrap_err().contains("unknown host"));
+        assert_eq!(MAX_REDIRECTS, 5);
+    }
+
+    /// The real client: a redirect to a host [`allowed_update_url`] refuses is not followed, and the start address is
+    /// checked too. A local server stands for the release host (no Internet): it answers only with a redirect.
+    #[test]
+    fn the_client_follows_no_redirect_to_an_unknown_host() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: https://github.com.evil.example/x.zip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let client = Client::builder().redirect(redirect_policy()).build().unwrap();
+        let error = client.get(format!("http://127.0.0.1:{port}/start")).send().unwrap_err();
+        assert!(error.is_redirect(), "{error:?}");
+        let text = format!("{:#}", anyhow::Error::from(error));
+        assert!(text.contains("unknown host") && text.contains("github.com.evil.example"), "{text}");
+        server.join().unwrap();
+        // HttpFetch checks the address it starts from as well, before any connection.
+        let fetch = HttpFetch(http_client(Duration::from_secs(5)).unwrap());
+        let error = fetch.open(&format!("http://127.0.0.1:{port}/start")).err().unwrap();
+        assert!(error.to_string().contains("unknown host"), "{error}");
+        assert!(!is_unreachable(&error), "a refused address is not a host that cannot be reached");
     }
 
     /// The names launcher/scripts/make-release.ps1 puts in mandy-win64.zip (its release-entries block) are names this
@@ -889,5 +1343,16 @@ mod tests {
         assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
         assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
         println!("mirror latest v{} {:?}", info.latest_version, info.asset_url);
+    }
+
+    /// Network: `cargo test -- --ignored github_release_is_usable`.
+    #[test]
+    #[ignore]
+    fn github_release_is_usable() {
+        let info = check_source(Source::GitHub).expect("GitHub answers");
+        assert_eq!(info.source, "GitHub (fallback)");
+        assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
+        assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
+        println!("GitHub latest v{} {:?}", info.latest_version, info.asset_url);
     }
 }

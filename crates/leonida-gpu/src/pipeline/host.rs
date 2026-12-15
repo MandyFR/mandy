@@ -9,13 +9,14 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 
+use leonida_shader::emit::hpairs::Primitive;
 use leonida_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
-use super::{Shader, Translated};
+use super::{Form, Shader, Translated};
 use crate::host::host;
 
 #[cfg(test)]
@@ -399,8 +400,9 @@ pub(crate) struct Stage {
     /// (`crate::shader_replace::heap_structures`): each bind keeps what the
     /// heap's structure slots show (`crate::rt::heap_structures`).
     pub(crate) heap_structures: bool,
-    /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
-    pub(crate) quad: bool,
+    /// The translation of its program it runs: its quad mask variant (`Shader::quad_translated`),
+    /// either with the 16-bit pairs unpacked ([`stage_forms`]).
+    pub(crate) form: Form,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
@@ -551,10 +553,67 @@ impl Plan {
     }
 }
 
+/// [`stage_forms`] for a pipeline of the graphics state `g`, by its topology type ([`primitive`]).
+pub(crate) fn forms_for(
+    first: &Translated,
+    pixel: Option<&Translated>,
+    g: Option<&GraphicsState>,
+    quad: bool,
+) -> (Form, Option<Form>) {
+    stage_forms(first, pixel, quad, primitive(g))
+}
+
+/// What a pipeline of the graphics state `g` draws, by its topology type: points (1) and lines (2)
+/// as D3D12 names them, the console's rectangle lists (19, [`RECTANGLES`]); triangles otherwise
+/// (the console's quads, 32, are drawn as triangles; without a state, none is known). A mesh
+/// pipeline draws the triangles its mesh program declares (the translator makes no other kind:
+/// `leonida_shader` `lower.rs` `mesh_prologue`), whatever its stream names: a mesh pipeline whose
+/// state names lines or points runs both stages unpacked all the same, which costs and does not
+/// break.
+fn primitive(g: Option<&GraphicsState>) -> Primitive {
+    match g.map(|g| g.topology) {
+        Some(t) if t == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT => Primitive::Points,
+        Some(t) if t == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE => Primitive::Lines,
+        Some(t) if t.0 == RECTANGLES => Primitive::Rectangles,
+        _ => Primitive::Triangles,
+    }
+}
+
+/// The translation each stage of a graphics pipeline runs: (its first stage's form, its pixel
+/// stage's if it has a pixel program), from their programs' translations (the plain ones),
+/// whether the pipeline is a quad mask variant (`quad`) and what it draws (`primitive`). The
+/// 16-bit pairs run unpacked where packed ones would not hold
+/// (`leonida_shader::emit::hpairs::unpacked_stages`): the first stage's beside a pixel program
+/// replaced by hand-written code (`crate::shader_replace`, whose signature declares them
+/// unpacked); both stages' in a rectangle list (the geometry stage makes the fourth corner from
+/// three vertices' outputs), a line or a point list (a line's third vertex, a point's second and
+/// third, are not defined). A pipeline without a pixel program (the quad mask stage made for it
+/// reads only the position) runs its first stage's as it is.
+pub(crate) fn stage_forms(
+    first: &Translated,
+    pixel: Option<&Translated>,
+    quad: bool,
+    primitive: Primitive,
+) -> (Form, Option<Form>) {
+    let (first_unpacked, pixel_unpacked) = leonida_shader::emit::hpairs::unpacked_stages(
+        first.host.packed_outputs,
+        first.replaced,
+        pixel.map(|p| p.replaced),
+        primitive,
+    );
+    let first_form = if first_unpacked { Form::Unpacked } else { Form::Plain };
+    let pixel_form = match (quad, pixel_unpacked) {
+        (false, false) => Form::Plain,
+        (false, true) => Form::Unpacked,
+        (true, false) => Form::QuadMasked,
+        (true, true) => Form::QuadMaskedUnpacked,
+    };
+    (first_form, pixel.map(|_| pixel_form))
+}
+
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
-            .expect("host pipelines are made from translated shaders")
+        self.shader.translation(self.form).expect("host pipelines are made from translated shaders")
     }
 }
 
@@ -678,28 +737,38 @@ impl HostPipeline {
             (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
             _ => None,
         };
-        // Each stage, and whether it runs its program's quad mask variant.
-        let stages = if let Some(cs) = compute {
-            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
-        } else {
-            let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
-                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
-                (None, None) => return refuse("no vertex or mesh shader", shaders),
-            };
-            let mut stages = vec![first];
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad)));
-            stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
-            stages
-        };
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
-            if quad { s.quad_translated() } else { s.translated() }
+        // Each stage, and the translation of its program it runs (`stage_forms`: unpacked 16-bit
+        // pairs for a replaced pixel program, rectangle lists, lines or points).
+        let stages = if let Some(cs) = compute {
+            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, Form::Plain)]
+        } else {
+            let (first, visibility) = match (mesh, find("vertex")) {
+                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH),
+                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX),
+                (None, None) => return refuse("no vertex or mesh shader", shaders),
+            };
+            // (the first stage's translation first, as before the forms: a pipeline whose first stage
+            // does not translate does not translate its pixel program)
+            let first_translated = first.translated()?;
+            let pixel = find("pixel");
+            let pixel_translated = match pixel {
+                Some(ps) => Some(ps.translated()?),
+                None => None,
+            };
+            let (first_form, pixel_form) = forms_for(first_translated, pixel_translated, g, quad);
+            let mut stages = vec![(first, visibility, first_form)];
+            stages.extend(pixel.zip(pixel_form).map(|(ps, form)| (ps, D3D12_SHADER_VISIBILITY_PIXEL, form)));
+            stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, Form::Plain)));
+            stages
+        };
+        fn translation(s: &Shader, form: Form) -> Option<&Translated> {
+            s.translation(form)
         }
-        for &(s, _, quad) in &stages {
-            translation(s, quad)?;
+        for &(s, _, form) in &stages {
+            translation(s, form)?;
         }
         let host = host()?;
 
@@ -712,8 +781,8 @@ impl HostPipeline {
         let mut bound = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places = Vec::new();
-        for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad)?;
+        for &(shader, visibility, form) in &stages {
+            let translated = translation(shader, form)?;
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
@@ -724,7 +793,7 @@ impl HostPipeline {
                 walks_listed: !t.root_srvs.iter().any(|&s| leonida_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(leonida_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
-                quad,
+                form,
                 plan: Plan::of(translated),
             };
             let dwords = t.user_data_dwords();
@@ -849,7 +918,7 @@ impl HostPipeline {
         // Only names the cached blobs from here on.
         root_blob.extend(places);
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
+            stages.get(i).and_then(|&(s, _, form)| translation(s, form)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: t.host.dxil.as_ptr().cast(),
@@ -859,7 +928,7 @@ impl HostPipeline {
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
+        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, form)| translation(s, form)));
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -972,8 +1041,8 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
+            let ps = stages.get(1).and_then(|&(s, _, form)| translation(s, form));
+            let vs = &translation(stages[0].0, stages[0].2)?.host.dxil;
             match leonida_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),

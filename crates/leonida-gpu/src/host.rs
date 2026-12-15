@@ -3407,6 +3407,9 @@ fn create() -> windows::core::Result<Host> {
         if let Some(line) = leonida_shader::emit::lmul::summary() {
             tracing::info!("{line}");
         }
+        // (the 16-bit pairs' measured default leaves them off under Wine or Proton, not measured there)
+        leonida_shader::emit::hpairs::set_wine(on_wine());
+        say_half_pairs(leonida_shader::emit::hpairs::summary());
         say_card(adapter.as_ref());
         // `LEONIDA_ANTILAG2=1`: AMD Anti-Lag 2.0, asked of the driver with the device made
         // (its DLLs are loaded with it), on an AMD card only.
@@ -8391,16 +8394,24 @@ impl Host {
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
+        let mut dropped_leases = Vec::new();
         let kept = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
+            // Those whose submission has finished give their allocators back
+            // (dropped outside SMALL_LISTS, as in `copy_list`: the last lease
+            // of an allocator resets it, a driver call other submitting
+            // threads would wait behind). The same pattern as `copy_list`, ours.
             for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
+                if let Some(l) = lease.take() {
+                    dropped_leases.push(l);
+                }
             }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i))
         };
+        drop(dropped_leases);
+        // (The copies the kept list named are let go here too, not under the lock.)
         let list = match kept {
-            Some(list) => list,
+            Some((_, _, list, _held)) => list,
             None => self.closed_list(crate::allocators::DIRECT)?,
         };
         match crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, &list)) {
@@ -15014,6 +15025,17 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+/// Logs the 16-bit pairs' start line (`leonida_shader::emit::hpairs::summary`): a value of
+/// `LEONIDA_HALF_PAIRS` that is no setting at warn (it takes the default, which may not be what
+/// was meant), the others at info.
+fn say_half_pairs((warn, line): (bool, String)) {
+    if warn {
+        tracing::warn!("{line}");
+    } else {
+        tracing::info!("{line}");
+    }
+}
+
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
@@ -15823,6 +15845,7 @@ impl Meter {
             // The layer's allocator makes no such changes: its own line.
             crate::pager::line(frames);
             crate::mips::line(frames);
+            crate::rt::refusals_line();
             crate::slotfree::line(frames);
             #[cfg(feature = "diagnostics")]
             crate::shows::line();
@@ -16107,6 +16130,20 @@ mod meter_tests {
     struct Logged {
         level: tracing::Level,
         text: String,
+    }
+
+    /// The 16-bit pairs' start line is a warning for a value that is no setting (it takes the
+    /// default, which may not be what was meant) and info otherwise.
+    #[test]
+    fn the_half_pairs_line_warns_of_a_value_that_is_no_setting() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
+            say_half_pairs((true, "no setting".to_owned()));
+            say_half_pairs((false, "a setting".to_owned()));
+        });
+        let logged = lines.lock().unwrap();
+        assert_eq!(texts_at(&logged, tracing::Level::WARN), ["no setting"]);
+        assert_eq!(texts_at(&logged, tracing::Level::INFO), ["a setting"]);
     }
 
     /// The texts of `logged`, in order.

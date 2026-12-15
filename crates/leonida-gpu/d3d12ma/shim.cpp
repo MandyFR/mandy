@@ -41,6 +41,7 @@
 #include <cstring>
 #include <mutex>
 #include <shared_mutex>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -523,16 +524,21 @@ extern "C" void leonida_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) 
     *taken = own.Stats.AllocationBytes;
 }
 
-// The pools' heaps: their count and bytes (a pass over them, for a line said now and then). What
-// `leonida_d3d12ma_bytes` counts beyond these bytes is in heaps of one texture.
-extern "C" void leonida_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) {
+// The heaps of the pools in `mask` (bit i for pool i: [0] no targets, [1] targets, [2] on 4 KiB): their
+// count, their bytes and the bytes of their pieces taken (the pools' own statistics; a pass over their
+// heaps, for a line said now and then or the guarded compaction's guard). What `leonida_d3d12ma_bytes`
+// counts beyond the bytes of all three is in heaps of one texture.
+extern "C" void leonida_d3d12ma_blocks(Heaps* heaps, UINT32 mask, UINT64* count, UINT64* bytes, UINT64* taken) {
     *count = 0;
     *bytes = 0;
-    for (D3D12MA::Pool* pool : heaps->pools) {
+    *taken = 0;
+    for (int i = 0; i < 3; ++i) {
+        if ((mask & (1u << i)) == 0) continue;
         D3D12MA::Statistics s = {};
-        pool->GetStatistics(&s);
+        heaps->pools[i]->GetStatistics(&s);
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
+        *taken += s.AllocationBytes;
     }
 }
 
@@ -574,9 +580,16 @@ extern "C" void leonida_d3d12ma_pools(Heaps* heaps, UINT32 most, UINT64* out) no
 
 // The heaps of the pools of textures that are no targets ([0] and [2]) that hold at most `most`
 // thousandths of their size, those that hold least first, at most `cap` of them into `sparse`;
-// `count` is how many. `room` is the free bytes of the other heaps of those pools: what moving
-// the textures out of the sparse ones can take. Without the account, or where the list could not be
-// made, none.
+// `count` is how many. `room` is the free bytes of the other heaps of the pools listed: what moving
+// the textures out of the sparse ones can take. A texture moves only within its own pool
+// (`relocate`), so a sparse heap is listed only where the other heaps of its own pool have free
+// space: the free space of the other pool is no room for it, and a pass over it would only be
+// refused. Without the account, or where the list could not be made, none.
+// Changed by the same-pool rule: a pool whose heaps are all sparse (no fuller heap to move into) is
+// no longer listed, so where that is every pool the listing is empty and `crate::mips` reads it as
+// "nothing sparse" (`Listing::NoSparse`) where it read "sparse heaps, no room" (`Listing::NoRoom`)
+// before: the budget line's count of passes not made for no room no longer counts those.
+// The same-pool rule is adapted from skuza-oss/vodka v0.7.2, GPL-3.0-or-later.
 extern "C" void leonida_d3d12ma_sparse(Heaps* heaps, UINT32 most, UINT64* sparse, UINT64 cap, UINT64* count,
                                        UINT64* room) noexcept {
     *count = 0;
@@ -584,25 +597,31 @@ extern "C" void leonida_d3d12ma_sparse(Heaps* heaps, UINT32 most, UINT64* sparse
     if (!heaps->account) return;
     heaps->touches.fetch_add(1, std::memory_order_relaxed);
     try {
-        std::vector<std::pair<UINT64, ID3D12Heap*>> found;
-        UINT64 elsewhere = 0;
+        // (bytes held, pool, heap).
+        std::vector<std::tuple<UINT64, int, ID3D12Heap*>> found;
+        UINT64 elsewhere[3] = {0, 0, 0};
         {
             std::lock_guard<std::mutex> g(heaps->lock);
             for (const auto& [heap, t] : heaps->taken) {
                 if (t.pool != 0 && t.pool != 2) continue;
                 if (t.bytes * 1000 <= heaps->block * most) {
-                    found.emplace_back(t.bytes, heap);
+                    found.emplace_back(t.bytes, t.pool, heap);
                 } else {
-                    elsewhere += heaps->block - (std::min)(t.bytes, heaps->block);
+                    elsewhere[t.pool] += heaps->block - (std::min)(t.bytes, heaps->block);
                 }
             }
         }
         std::sort(found.begin(), found.end());
-        for (const auto& [bytes, heap] : found) {
+        bool listed[3] = {false, false, false};
+        for (const auto& [bytes, pool, heap] : found) {
             if (*count == cap) break;
+            if (elsewhere[pool] == 0) continue;
             sparse[(*count)++] = reinterpret_cast<UINT64>(heap);
+            listed[pool] = true;
         }
-        *room = elsewhere;
+        for (int pool = 0; pool < 3; ++pool) {
+            if (listed[pool]) *room += elsewhere[pool];
+        }
     } catch (...) {
         *count = 0;
         *room = 0;

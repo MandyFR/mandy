@@ -64,6 +64,11 @@
       {#if selfInstall.status.mode === 'download'}
         <p class="note">{t('selfinstall.download')}</p>
       {/if}
+      {#if selfInstall.fallback}
+        <p class="warn" role="status">
+          {t('selfinstall.fallback', { wanted: selfInstall.fallback.wanted, latest: selfInstall.fallback.latest })}
+        </p>
+      {/if}
       {#if selfInstall.installing}
         <p class="note" aria-live="polite">{selfInstall.progress?.message ?? t('selfinstall.installing')}</p>
         <div

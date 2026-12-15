@@ -2,10 +2,11 @@
   import type { Config } from '../../lib/backend/types'
   import { i18n, pickLanguage, t } from '../../lib/i18n/index.svelte'
   import { LAUNCH_FIELDS } from '../../lib/settings/fields'
-  import type { LayoutRow } from '../../lib/settings/layout'
+  import type { LayoutOption, LayoutRow } from '../../lib/settings/layout'
   import {
     advancedWrongParts,
     isNvidiaOrUnknown,
+    mfgUnlockerShown,
     pastTwoTimes,
     settingValue,
     xefgTwoTimesOnly,
@@ -17,6 +18,7 @@
   import {
     definitionOfRow,
     rowHint,
+    rowF1Choice,
     rowLabel,
     rowState,
     settingChoices,
@@ -91,6 +93,9 @@
               : '',
   )
   const text = $derived(String(current.value))
+  // The game's F1 menu choice of a launch option the launcher leaves at its default (display mode, budgets, MFG
+  // Unlocker): PLAY passes nothing over it, so the row shows it (`rowF1Choice`).
+  const f1 = $derived(rowF1Choice(row, ctx))
 
   /** The name of the language the system asks for, in the window's language ("Auto (English)"). */
   function systemLanguageName(): string {
@@ -109,14 +114,20 @@
       const why = t('settings.upscaling.xefg.two_times')
       return list.map((choice) => (pastTwoTimes(choice.value) ? { ...choice, disabled: true, title: why } : choice))
     }
-    return (row.options ?? []).map((option) => ({
-      value: option.value,
-      label: option.label
+    const named = (option: LayoutOption): string =>
+      option.label
         ? option.label === 'settings.paths.language.option.auto'
           ? t(option.label, { language: systemLanguageName() })
           : t(option.label)
-        : option.value,
-    }))
+        : option.value
+    return (row.options ?? []).map((option) => {
+      // "Game default" says which mode the game's F1 menu keeps.
+      const kept = f1 !== null && option.value === 'default' ? row.options?.find((o) => o.value === f1) : undefined
+      return {
+        value: option.value,
+        label: kept ? t('settings.f1.default_kept', { default: named(option), value: named(kept) }) : named(option),
+      }
+    })
   })
 
   function commit(input: RowInput): void {
@@ -153,7 +164,9 @@
     return field?.key === 'mipBias' ? t('settings.unit.levels') : ''
   })
   const placeholder = $derived(
-    field?.placeholder ?? (field?.key === 'mipBias' ? '0' : t('settings.number.placeholder')),
+    f1 !== null
+      ? t('settings.f1.number', { value: f1 })
+      : (field?.placeholder ?? (field?.key === 'mipBias' ? '0' : t('settings.number.placeholder'))),
   )
 
   function commitNumber(event: Event): void {
@@ -226,7 +239,13 @@
     {:else if row.control === 'select'}
       <Select {label} options={choices} value={text} onchange={(value) => commit(value)} />
     {:else if row.control === 'switch'}
-      <Switch {label} checked={Boolean(current.value)} onchange={(value) => commit(value)} />
+      <Switch
+        {label}
+        checked={row.source.kind === 'launch' && row.source.key === 'useMfgUnlocker'
+          ? mfgUnlockerShown(ctx.config.launch, ctx.values)
+          : Boolean(current.value)}
+        onchange={(value) => commit(value)}
+      />
     {:else if row.control === 'slider'}
       <span class="rng">
         <input

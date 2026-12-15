@@ -148,6 +148,29 @@ describe('the first start’s install in Mandy’s own folder', () => {
     await waitFor(() => expect(handle.calls.checkUpdate).toHaveLength(1))
   })
 
+  test('the standalone exe whose release is gone says the latest is installed instead, in every language', async () => {
+    let finish: () => void = () => {}
+    const handle = await start(status('offer', 'download'), {
+      commands: { selfInstall: () => new Promise<void>((resolve) => (finish = resolve)) },
+    })
+    await userEvent.setup().click(within(installBox()!).getByRole('button', { name: 'Install' }))
+    await waitFor(() => expect(handle.calls.selfInstall).toHaveLength(1))
+    expect(within(installBox()!).queryByRole('status')).toBeNull()
+    const fallback = { wanted: '2.0.5', latest: '2.0.6' }
+    handle.emit.selfInstallProgress({ stage: 'fallback', message: '', bytes: 0, total: null, fallback })
+    handle.emit.selfInstallProgress({ stage: 'downloading', message: 'Downloading Mandy v2.0.6…', bytes: 1, total: 4 })
+    const said = await within(installBox()!).findByRole('status')
+    expect(said).toHaveTextContent('Version 2.0.5 not found: installing the latest version, 2.0.6')
+    expect(installBox()).toHaveTextContent('Downloading Mandy v2.0.6…')
+    i18n.setLang('fr')
+    await waitFor(() =>
+      expect(said.textContent?.trim()).toBe(
+        'Version 2.0.5 introuvable\u00a0: installation de la dernière version, 2.0.6',
+      ),
+    )
+    finish()
+  })
+
   test('the standalone exe has Install only: no Later', async () => {
     await start(status('offer', 'download'))
     expect(within(installBox()!).getByRole('button', { name: 'Install' })).toBeInTheDocument()

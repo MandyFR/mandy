@@ -71,7 +71,7 @@ fn piece_len(size: u64) -> Option<u64> {
 const STEP: u64 = 64 << 10;
 
 /// Where a buffer's memory is and how it is reached.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
 pub(crate) enum Kind {
     /// The card's memory; shaders may write it.
@@ -95,6 +95,10 @@ impl Kind {
 struct Heap {
     heap: ID3D12Heap,
     free: Free,
+    /// When it was last left with every piece free (`crate::host::now_ms`);
+    /// `None` while a piece of it is taken. For the spare's release under
+    /// pressure ([`second`]).
+    empty_since: Option<u64>,
 }
 
 impl Heap {
@@ -168,18 +172,82 @@ impl Free {
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
-    /// Said once: no more heaps of this kind can be made.
-    refused: bool,
+    /// Whether a heap of this kind may be made now ([`Growth`]).
+    growth: Growth,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-]);
+/// Whether a pool may make a heap. A creation refused for want of memory
+/// (`E_OUTOFMEMORY`: the card or the system was full a moment) is tried again
+/// a second later ([`RETRY_MS`]), its buffers committed meanwhile, and after
+/// each refusal in a row twice as late, up to [`RETRY_MOST_MS`]; refused
+/// otherwise (the device is lost, the kind is not supported), or with
+/// `LEONIDA_HEAP_RETRY=0`, no heap of the kind is made again, as before 2.0.5.
+/// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum Growth {
+    #[default]
+    Ready,
+    /// Refused for want of memory `streak` times in a row (from 1): not
+    /// tried again before `at` (`crate::host::now_ms`).
+    RetryAfter { at: u64, streak: u32 },
+    /// Refused for good.
+    Unsupported,
+}
+
+/// How long a pool waits after a creation refused for want of memory, and
+/// the longest it waits after refusals in a row.
+const RETRY_MS: u64 = 1_000;
+const RETRY_MOST_MS: u64 = 30_000;
+
+/// The wait after the `streak`th refusal in a row (from 1): 1 s, 2 s, 4 s...
+/// up to [`RETRY_MOST_MS`].
+fn retry_delay(streak: u32) -> u64 {
+    RETRY_MS.checked_shl(streak.saturating_sub(1)).unwrap_or(u64::MAX).min(RETRY_MOST_MS)
+}
+
+impl Growth {
+    fn allowed(self, now: u64) -> bool {
+        match self {
+            Self::Ready => true,
+            Self::RetryAfter { at, .. } => now >= at,
+            Self::Unsupported => false,
+        }
+    }
+
+    /// The state after a creation refused with `error` at `now`; `retry`:
+    /// whether a refusal for want of memory is tried again
+    /// (`LEONIDA_HEAP_RETRY`).
+    fn failed(self, error: Option<HRESULT>, now: u64, retry: bool) -> Self {
+        if retry && self != Self::Unsupported && error == Some(HRESULT(crate::object::E_OUTOFMEMORY)) {
+            let streak = match self {
+                Self::RetryAfter { streak, .. } => streak.saturating_add(1),
+                _ => 1,
+            };
+            Self::RetryAfter { at: now.saturating_add(retry_delay(streak)), streak }
+        } else {
+            Self::Unsupported
+        }
+    }
+}
+
+static POOLS: Mutex<[Pool; 4]> = Mutex::new([const { Pool { heaps: Vec::new(), growth: Growth::Ready } }; 4]);
+
+/// Heaps made again after a creation refused for want of memory, creations
+/// tried again and refused again, and first refusals (a pool that was
+/// ready): since the start.
+static RETRIED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A heap's name for the debug layer and DRED: its kind, a number no other
+/// heap had (a released heap's slot is taken by the next one, and DRED can
+/// list released heaps beside live ones) and its size. Adapted from
+/// skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
+fn heap_name(kind: Kind, size: u64) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let generation = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("placed buffer heap {kind:?} gen={generation} bytes={size}")
+}
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
@@ -221,9 +289,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.free.take(at, n, len);
+            h.empty_since = None;
             return Some((h.heap.clone(), i, at));
         }
-        if pool.refused {
+        if !pool.growth.allowed(crate::host::now_ms()) {
             return None;
         }
     }
@@ -246,12 +315,46 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let error = made.as_ref().err().map(windows::core::Error::code);
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        let previous = pool.growth;
+        pool.growth = previous.failed(error, crate::host::now_ms(), crate::perf_flags::heap_retry());
+        let state = pool.growth;
+        drop(pools);
+        match (previous, state) {
+            (Growth::Ready, Growth::RetryAfter { .. }) => {
+                let n = RETRIED[2].fetch_add(1, Ordering::Relaxed) + 1;
+                if crate::perf_flags::worth_saying(n) {
+                    tracing::warn!(
+                        ?kind,
+                        ?error,
+                        refused = n,
+                        "no heap for placed buffers: buffers of this kind are committed, a heap is tried again in a \
+                         second (LEONIDA_HEAP_RETRY)"
+                    );
+                }
+            }
+            (Growth::RetryAfter { .. }, Growth::RetryAfter { streak, .. }) => {
+                let n = RETRIED[1].fetch_add(1, Ordering::Relaxed) + 1;
+                if crate::perf_flags::worth_saying(n) {
+                    tracing::info!(
+                        ?kind,
+                        ?error,
+                        refused_again = n,
+                        in_a_row = streak,
+                        wait_ms = retry_delay(streak),
+                        "no heap for placed buffers yet: tried again later"
+                    );
+                }
+            }
+            (previous, Growth::Unsupported) if previous != Growth::Unsupported => tracing::warn!(
+                ?kind,
+                ?error,
+                "no heap for placed buffers: buffers of this kind are committed from now on"
+            ),
+            _ => {}
         }
         return None;
     };
@@ -262,13 +365,21 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         &heap,
         if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
-    crate::host::name(&heap, || "a heap of placed buffers".into());
+    crate::host::name(&heap, || heap_name(kind, HEAP));
     let made = Heap {
         heap: heap.clone(),
         free: Free::first_taken(HEAP, len),
+        empty_since: None,
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
+    if matches!(pool.growth, Growth::RetryAfter { .. }) {
+        pool.growth = Growth::Ready;
+        let n = RETRIED[0].fetch_add(1, Ordering::Relaxed) + 1;
+        if crate::perf_flags::worth_saying(n) {
+            tracing::info!(?kind, made_again = n, "a heap for placed buffers made again after a refusal: buffers of this kind are placed again");
+        }
+    }
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -297,6 +408,9 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
+        if h.empty() {
+            h.empty_since = Some(crate::host::now_ms());
+        }
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
             pool.heaps[heap].take()
@@ -305,12 +419,178 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         }
     };
     // Dropped outside the lock: the host's release of the heap.
+    release(kind, released);
+}
+
+/// A heap taken out of its pool goes back to the system: counted, with the
+/// pool lock let go (the host's release of the heap may enter the driver).
+fn release(kind: usize, released: Option<Heap>) {
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
+        // Here, or on a thread of its own (`LEONIDA_HEAP_DEFER_RELEASE`).
+        crate::heapreap::release(h.heap, HEAP);
     }
+}
+
+// The spares under pressure (`LEONIDA_HEAP_SPARE_TRIM`, off by default).
+//
+// Each kind keeps one empty heap of 128 MB for the next buffers ([`put_back`]),
+// for the whole run. Under pressure that heap is memory nothing uses: the
+// card's spare while the card's use is past its target (128 MB of the card),
+// the upload, read-back and shared spares while Windows is short of RAM (up
+// to 384 MB of the PC's memory). With the switch on, once a second
+// ([`second`]) a spare that has stayed empty long enough goes back:
+//
+// - the card's, after [`CARD_OVER_IDLE_MS`] while the use is past the
+//   budget, after [`CARD_NEAR_IDLE_MS`] while it is past the target;
+// - the others, after [`RAM_IDLE_MS`] while the RAM is short: less than
+//   [`RAM_SHORT`] left to commit or physically free, until both are back
+//   above [`RAM_BACK`] (two lines, so a figure at one does not flicker).
+//
+// A pool that may not make a heap now (a creation refused a moment ago,
+// [`Growth`]) keeps its spare: its next buffer could not have another. What
+// a spare held is nothing (every piece free), so nothing drawn changes; the
+// next buffers that need room make a heap again, at most one a second per
+// kind while the pressure lasts.
+// Adapted from skuza-oss/vodka v0.7.2, GPL-3.0-or-later.
+
+const CARD_OVER_IDLE_MS: u64 = 1_000;
+const CARD_NEAR_IDLE_MS: u64 = 5_000;
+const RAM_IDLE_MS: u64 = 1_000;
+const RAM_SHORT: u64 = 2 << 30;
+const RAM_BACK: u64 = 3 << 30;
+
+/// `LEONIDA_HEAP_SPARE_TRIM`: the spares go back under pressure (comment
+/// above); off by default, read once.
+fn spare_trim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on("LEONIDA_HEAP_SPARE_TRIM");
+        if on {
+            tracing::info!(
+                "placed buffers: an empty spare heap goes back while the card is past its target (its own) or the \
+                 RAM is short (the others) (LEONIDA_HEAP_SPARE_TRIM)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether the RAM is short, with the last answer `before` and the bytes
+/// left to commit and physically free (none: the query failed, the answer
+/// stays).
+fn ram_short(before: bool, left: Option<(u64, u64)>) -> bool {
+    let Some((commit, physical)) = left else { return before };
+    commit.min(physical) < if before { RAM_BACK } else { RAM_SHORT }
+}
+
+/// How long the card's spare must have stayed empty to go back, by the
+/// card's figures: none while the use is below its target.
+fn card_idle_ms(f: Option<crate::cardmem::Figures>) -> Option<u64> {
+    let f = f?;
+    if f.over_budget() {
+        Some(CARD_OVER_IDLE_MS)
+    } else if f.budget != 0 && f.used >= f.target() {
+        Some(CARD_NEAR_IDLE_MS)
+    } else {
+        None
+    }
+}
+
+/// Whether an empty heap `empty_since` that long goes back at `now` after
+/// `idle_ms`, its pool's making of heaps `growth`.
+fn spare_goes(growth: Growth, empty_since: Option<u64>, now: u64, idle_ms: u64) -> bool {
+    growth.allowed(now) && empty_since.is_some_and(|since| now.saturating_sub(since) >= idle_ms)
+}
+
+/// Bytes left to commit and physically free, from Windows.
+fn ram_left() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some((m.ullAvailPageFile, m.ullAvailPhys))
+}
+
+/// Whether the RAM is short now, for a heap emptied with
+/// `LEONIDA_HEAP_DEFER_RELEASE` (`crate::heapreap`): asked of Windows at
+/// the call (a heap empties a few times a second at most), with the line
+/// [`second`] last kept (`LEONIDA_HEAP_SPARE_TRIM`; [`RAM_SHORT`] when it
+/// keeps none).
+pub(crate) fn ram_short_now() -> bool {
+    ram_short(RAM_SHORT_NOW.load(Ordering::Relaxed), ram_left())
+}
+
+/// The RAM's last answer ([`ram_short`]).
+static RAM_SHORT_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Since the start: spares released, of the card's and of the PC's memory;
+/// and the seconds the RAM was short.
+static SPARES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The spares' counts last said, and when.
+static SPARES_SAID: Mutex<([u64; 3], Option<std::time::Instant>)> = Mutex::new(([0; 3], None));
+/// The shortest time between two INFO lines of the spares.
+const SPARES_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Once a second (`crate::hostmem::second`): with `LEONIDA_HEAP_SPARE_TRIM`
+/// on, the spares that pressure makes useless go back (comment above).
+pub(crate) fn second() {
+    if !spare_trim() {
+        return;
+    }
+    let card = card_idle_ms(crate::cardmem::figures());
+    let short = ram_short(RAM_SHORT_NOW.load(Ordering::Relaxed), ram_left());
+    RAM_SHORT_NOW.store(short, Ordering::Relaxed);
+    if short {
+        SPARES[2].fetch_add(1, Ordering::Relaxed);
+    }
+    if card.is_some() || short {
+        let now = crate::host::now_ms();
+        let released: Vec<(usize, Heap)> = {
+            let mut pools = pools();
+            let mut out = Vec::new();
+            for (kind, pool) in pools.iter_mut().enumerate() {
+                let idle = if kind == Kind::Card as usize { card } else { short.then_some(RAM_IDLE_MS) };
+                let Some(idle) = idle else { continue };
+                let growth = pool.growth;
+                for slot in &mut pool.heaps {
+                    if slot.as_ref().is_some_and(|h| h.empty() && spare_goes(growth, h.empty_since, now, idle))
+                        && let Some(h) = slot.take()
+                    {
+                        out.push((kind, h));
+                    }
+                }
+            }
+            out
+        };
+        for (kind, h) in released {
+            SPARES[usize::from(kind != Kind::Card as usize)].fetch_add(1, Ordering::Relaxed);
+            release(kind, Some(h));
+        }
+    }
+    spares_line();
+}
+
+/// The INFO line of the spares released: where a count moved since the last
+/// one, at most every [`SPARES_EVERY`].
+fn spares_line() {
+    let now: [u64; 3] = std::array::from_fn(|i| SPARES[i].load(Ordering::Relaxed));
+    let mut said = SPARES_SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if now[..2] == said.0[..2] || said.1.is_some_and(|at| at.elapsed() < SPARES_EVERY) {
+        return;
+    }
+    tracing::info!(
+        "placed buffers, spares under pressure (LEONIDA_HEAP_SPARE_TRIM) since the start: {} of the card's ({} MB), \
+         {} of the PC's memory ({} MB) released; RAM short {} s",
+        now[0],
+        now[0] * (HEAP >> 20),
+        now[1],
+        now[1] * (HEAP >> 20),
+        now[2]
+    );
+    *said = (now, Some(std::time::Instant::now()));
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -513,6 +793,100 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Adapted from skuza-oss/vodka v0.7.2 (GPL-3.0-or-later).
+    #[test]
+    fn the_ram_is_short_under_two_gigabytes_until_both_figures_are_back_above_three() {
+        let gib = 1u64 << 30;
+        assert!(ram_short(false, Some((gib, 8 * gib))));
+        assert!(ram_short(false, Some((8 * gib, gib))));
+        assert!(!ram_short(false, Some((2 * gib, 2 * gib))));
+        assert!(ram_short(true, Some((3 * gib, 3 * gib - 1))));
+        assert!(!ram_short(true, Some((3 * gib, 3 * gib))));
+        for before in [false, true] {
+            assert_eq!(ram_short(before, None), before, "a failed query keeps the answer");
+        }
+    }
+
+    #[test]
+    fn the_cards_spare_goes_only_past_the_target_and_sooner_past_the_budget() {
+        use crate::cardmem::Figures;
+        let budget = 7u64 << 30;
+        let f = Figures { budget, unplanned: budget, system: budget, margin: 0, used: 0 };
+        assert_eq!(card_idle_ms(None), None);
+        assert_eq!(card_idle_ms(Some(Figures { used: f.target() - 1, ..f })), None);
+        assert_eq!(card_idle_ms(Some(Figures { used: f.target(), ..f })), Some(CARD_NEAR_IDLE_MS));
+        assert_eq!(card_idle_ms(Some(Figures { used: budget, ..f })), Some(CARD_NEAR_IDLE_MS));
+        assert_eq!(card_idle_ms(Some(Figures { used: budget + 1, ..f })), Some(CARD_OVER_IDLE_MS));
+    }
+
+    #[test]
+    fn a_spare_goes_only_once_idle_long_enough_and_while_its_pool_may_grow() {
+        let idle = CARD_NEAR_IDLE_MS;
+        assert!(!spare_goes(Growth::Ready, None, 50_000, idle), "a heap with a piece taken");
+        assert!(!spare_goes(Growth::Ready, Some(1_000), 1_000 + idle - 1, idle));
+        assert!(spare_goes(Growth::Ready, Some(1_000), 1_000 + idle, idle));
+        assert!(!spare_goes(Growth::Unsupported, Some(1_000), 1_000 + idle, idle));
+        let cooling = Growth::RetryAfter { at: 1_000 + idle + 1, streak: 1 };
+        assert!(!spare_goes(cooling, Some(1_000), 1_000 + idle, idle));
+        assert!(spare_goes(cooling, Some(1_000), 1_000 + idle + 1, idle));
+    }
+
+    // Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
+    #[test]
+    fn a_heap_refused_for_want_of_memory_is_tried_again_a_second_later() {
+        let oom = Some(HRESULT(crate::object::E_OUTOFMEMORY));
+        let cooling = Growth::Ready.failed(oom, 100, true);
+        assert_eq!(cooling, Growth::RetryAfter { at: 100 + RETRY_MS, streak: 1 });
+        assert!(!cooling.allowed(100 + RETRY_MS - 1));
+        assert!(cooling.allowed(100 + RETRY_MS));
+        // Refused again: twice as long.
+        assert_eq!(cooling.failed(oom, 1200, true), Growth::RetryAfter { at: 1200 + 2 * RETRY_MS, streak: 2 });
+        // Another error (a lost device), or the switch off: no heap of the kind again.
+        let lost = Some(HRESULT(0x887A_0005_u32 as i32));
+        assert_eq!(Growth::Ready.failed(lost, 100, true), Growth::Unsupported);
+        assert_eq!(cooling.failed(lost, 1200, true), Growth::Unsupported);
+        assert_eq!(Growth::Ready.failed(None, 100, true), Growth::Unsupported);
+        assert_eq!(Growth::Ready.failed(oom, 100, false), Growth::Unsupported);
+        assert_eq!(Growth::Unsupported.failed(oom, 100, true), Growth::Unsupported);
+        assert!(!Growth::Unsupported.allowed(u64::MAX));
+        assert!(Growth::Ready.allowed(0));
+    }
+
+    #[test]
+    fn refusals_in_a_row_wait_twice_as_long_up_to_thirty_seconds() {
+        let waits: Vec<u64> = (1..=8).map(retry_delay).collect();
+        assert_eq!(waits, [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]);
+        assert_eq!(retry_delay(u32::MAX), RETRY_MOST_MS);
+        // A streak kept through refusals, the wait capped.
+        let oom = Some(HRESULT(crate::object::E_OUTOFMEMORY));
+        let mut g = Growth::Ready;
+        for (i, now) in (0..10u64).map(|i| (i, i * 100_000)) {
+            g = g.failed(oom, now, true);
+            let streak = i as u32 + 1;
+            assert_eq!(g, Growth::RetryAfter { at: now + retry_delay(streak), streak });
+        }
+    }
+
+    // Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
+    #[test]
+    fn heap_names_tell_kinds_and_reused_slots_apart() {
+        let mut generations = std::collections::HashSet::new();
+        for (kind, label) in [
+            (Kind::Card, "Card"),
+            (Kind::Upload, "Upload"),
+            (Kind::ReadBack, "ReadBack"),
+            (Kind::Shared, "Shared"),
+            (Kind::Card, "Card"), // a heap made again in the same slot
+        ] {
+            let name = heap_name(kind, HEAP);
+            let (prefix, rest) = name.split_once(" gen=").unwrap();
+            assert_eq!(prefix, format!("placed buffer heap {label}"));
+            let (generation, bytes) = rest.split_once(" bytes=").unwrap();
+            assert_eq!(bytes.parse::<u64>().unwrap(), HEAP);
+            assert!(generations.insert(generation.parse::<u64>().unwrap()));
+        }
+    }
 
     #[test]
     fn a_piece_is_whole_steps_up_to_the_largest() {

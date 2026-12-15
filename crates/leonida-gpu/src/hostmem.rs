@@ -398,6 +398,10 @@ static PASS_UNSAID: AtomicBool = AtomicBool::new(false);
 /// when the frame already looked); the system's two counts the line shows
 /// are asked only when it is written.
 pub(crate) fn second() {
+    // The placed buffers' spares under pressure (`LEONIDA_HEAP_SPARE_TRIM`).
+    crate::heaps::second();
+    // The driver's shader cache out of the working set (`LEONIDA_DRIVER_CACHE_TRIM`).
+    crate::drivercache::start();
     let start = *START.get_or_init(Instant::now);
     let now = (start.elapsed().as_millis() as u64).max(1);
     let over = over_budget(crate::cardmem::figures());

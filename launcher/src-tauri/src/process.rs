@@ -251,6 +251,14 @@ fn resolve_mfg_unlocker(
     .find(|file| file.is_file()))
 }
 
+/// Whether PLAY says the MFG Unlocker is off (`LEONIDA_MFG_UNLOCKER=0`): it is off in the launcher, and the game's F1
+/// menu has no choice of its own in its file (`menu`, `settings::load_menu`). An F1 choice is the game's to take
+/// (`leonida run`'s `menu_choices`): the variable would win over it and lock the F1 row. The launcher's own switch
+/// writes the file too (`SettingsStore.setMfgUnlocker`), so its "off" takes the F1 line out and is said here.
+fn mfg_off_said(launch: &config::LaunchOptions, menu: &Values) -> bool {
+    !launch.use_mfg_unlocker && !menu.contains_key("mfg_unlocker")
+}
+
 /// The MFG Unlocker's overlay settings, beside the working directory.
 const MFG_UI_INI: &str = "RTX40MFG-UI.ini";
 
@@ -488,7 +496,7 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
         {
             eprintln!("could not write {}: {error}", ini.display());
         }
-    } else if !launch.use_mfg_unlocker {
+    } else if mfg_off_said(launch, &settings::load_menu(&data)) {
         // The player's "off" is said to the game: it finds an unlocker in `mfg\` by itself and would turn it on
         // for an RTX 20/30 otherwise. (Left unset when it is on but not found: the game reports that.)
         child.env("LEONIDA_MFG_UNLOCKER", "0");
@@ -3286,6 +3294,39 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         config.launch.use_mfg_unlocker = true;
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         assert_eq!(env_value(&child, "LEONIDA_MFG_UNLOCKER"), None);
+
+        // Off in the launcher, on in the game's F1 menu: the F1 choice stands, nothing is said over it.
+        config.launch.use_mfg_unlocker = false;
+        let data = config::data_dir(&config.paths.data_dir).unwrap();
+        settings::save_menu(&data, &Values::from([("mfg_unlocker".into(), "1".into())])).unwrap();
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(env_value(&child, "LEONIDA_MFG_UNLOCKER"), None);
+        // The launcher's switch turned off takes the F1 line out: said again.
+        settings::save_menu(&data, &Values::from([("mfg_unlocker".into(), DEFAULT.into())])).unwrap();
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(env_value(&child, "LEONIDA_MFG_UNLOCKER").as_deref(), Some("0"));
+    }
+
+    /// The display mode and the budgets the game's F1 menu keeps are not passed over it while the launcher leaves
+    /// them at their default (the window shows them, `settings::with_menu`).
+    #[test]
+    fn f1_menu_choices_are_not_passed_over_at_the_launchers_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _, _, config) = fixture(temp.path());
+        let data = config::data_dir(&config.paths.data_dir).unwrap();
+        settings::save_menu(
+            &data,
+            &Values::from([
+                ("display_mode".into(), "windowed".into()),
+                ("stream_budget".into(), "4000".into()),
+                ("card_budget".into(), "6144".into()),
+            ]),
+        )
+        .unwrap();
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(env_value(&child, "LEONIDA_DISPLAY_MODE"), None);
+        let args: Vec<String> = child.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(!args.iter().any(|a| a == "--stream-budget" || a == "--card-budget"), "{args:?}");
     }
 
     #[test]

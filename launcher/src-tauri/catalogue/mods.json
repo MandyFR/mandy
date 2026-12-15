@@ -293,11 +293,36 @@
       ]
     },
     {
+      "id": "viceradio",
+      "name": "ViceRadio",
+      "author": "Ember-ReD",
+      "kind": "scripts",
+      "version": "v2.0.0",
+      "repo": "https://github.com/Ember-ReD/ViceRadio",
+      "description": {
+        "en": "Adds your own stations to the radio wheel, playing your music files through the game's sound: by default one station with your Windows Music folder. A ViceHook plugin: it needs ViceHook.dll in the mods folder.",
+        "fr": "Ajoute vos propres stations à la roue des radios, qui jouent vos fichiers de musique par le son du jeu : par défaut une station avec votre dossier Musique de Windows. Un plugin ViceHook : il lui faut ViceHook.dll dans le dossier des mods.",
+        "de": "Fügt dem Radiorad eigene Sender hinzu, die deine Musikdateien über den Spielsound abspielen: standardmäßig ein Sender mit deinem Windows-Ordner Musik. Ein ViceHook-Plugin: es braucht ViceHook.dll im Mod-Ordner.",
+        "es": "Añade tus propias emisoras a la rueda de radios, que suenan con tus archivos de música a través del sonido del juego: por defecto una emisora con tu carpeta Música de Windows. Un plugin de ViceHook: necesita ViceHook.dll en la carpeta de mods.",
+        "pt": "Adiciona suas próprias estações à roda de rádios, tocando seus arquivos de música pelo som do jogo: por padrão uma estação com a sua pasta Músicas do Windows. Um plugin do ViceHook: precisa do ViceHook.dll na pasta de mods."
+      },
+      "needs": ["ViceHook.dll"],
+      "assets": [
+        {
+          "name": "viceradio-2.0.0.zip",
+          "url": "https://github.com/Ember-ReD/ViceRadio/releases/download/v2.0.0/viceradio-2.0.0.zip",
+          "size": 1209042,
+          "sha256": "14337c1012eef8f920e8e01e2dbbc835f87b205b806d62ad7299e5237113a3cd",
+          "files": [{ "from": "viceradio.asi", "to": "viceradio.asi" }]
+        }
+      ]
+    },
+    {
       "id": "sumonoir-achievements",
       "name": "SumoNoir Achievements",
       "author": "Sumo1433",
       "kind": "scripts",
-      "version": "v3.1.0",
+      "version": "v3.1.1",
       "repo": "https://github.com/Sumo1433/SumoNoir-Achievements",
       "description": {
         "en": "Achievements with a notice and a sound when you earn one, and a list on F11. Kept on this PC.",
@@ -310,9 +335,9 @@
       "assets": [
         {
           "name": "Achievements.dll",
-          "url": "https://github.com/Sumo1433/SumoNoir-Achievements/releases/download/v3.1.0/Achievements.dll",
-          "size": 2525696,
-          "sha256": "f26211c073f4ac34e452f640e9deab5024c06100c63424a7f7d1ad1ab87ba79a",
+          "url": "https://github.com/Sumo1433/SumoNoir-Achievements/releases/download/v3.1.1/Achievements.dll",
+          "size": 2529792,
+          "sha256": "ea5b36c716af125cf62c2328c4dce7a9b8b65ffb90ebd865756828fbf2a51958",
           "to": "Achievements.dll"
         }
       ]
@@ -338,6 +363,31 @@
           "url": "https://github.com/Kindeeer/local-achievements/releases/download/v1.0.0/local-achievements-1.0.0.zip",
           "size": 2627197,
           "sha256": "cb8025c6cc86d0162347ddd0cda51d48881430a00630efcd22c4f234f6550237",
+          "files": [{ "from": "mods/", "to": "" }]
+        }
+      ]
+    },
+    {
+      "id": "french-touch",
+      "name": "French Touch",
+      "author": "frenchievi",
+      "kind": "scripts",
+      "version": "v0.3.0",
+      "repo": "https://github.com/frenchievi/french-touch",
+      "description": {
+        "en": "A French fan dub of the story's scenes, with French subtitles for them, mixed in as the game reads its own files: nothing on disk is changed. It follows the story from the start, so it is heard in a new game.",
+        "fr": "Un doublage français fait par des fans pour les scènes de l’histoire, avec leurs sous-titres en français, glissé dans les fichiers du jeu au moment où il les lit : rien n’est modifié sur le disque. Il suit l’histoire depuis le début, donc il s’entend dans une nouvelle partie.",
+        "de": "Eine französische Fan-Synchronisation der Story-Szenen, mit französischen Untertiteln dazu, eingemischt, während das Spiel seine eigenen Dateien liest: auf der Festplatte wird nichts geändert. Sie folgt der Story von Anfang an und ist daher in einem neuen Spiel zu hören.",
+        "es": "Un doblaje francés hecho por fans para las escenas de la historia, con sus subtítulos en francés, mezclado mientras el juego lee sus propios archivos: no se cambia nada en el disco. Sigue la historia desde el principio, así que se oye en una partida nueva.",
+        "pt": "Uma dublagem francesa feita por fãs para as cenas da história, com legendas em francês, misturada enquanto o jogo lê os próprios arquivos: nada é alterado no disco. Ela segue a história desde o início, então é ouvida num jogo novo."
+      },
+      "needs": [],
+      "assets": [
+        {
+          "name": "french-touch-0.3.0.zip",
+          "url": "https://github.com/frenchievi/french-touch/releases/download/v0.3.0/french-touch-0.3.0.zip",
+          "size": 3691769,
+          "sha256": "ba39da16d362340ab3edfaf0282303c3b095d2b96b6a7c8f0cbc7548dfc27d47",
           "files": [{ "from": "mods/", "to": "" }]
         }
       ]

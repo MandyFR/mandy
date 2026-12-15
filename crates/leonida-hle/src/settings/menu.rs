@@ -1,5 +1,5 @@
-//! The settings menu over the game: toggled with F1 (or RB with the
-//! d-pad's Right on a pad), driven by a pad's
+//! The settings menu over the game: toggled with F1 (or View + Menu, or
+//! LB + RB + View, on a pad), driven by a pad's
 //! d-pad or left stick, A and B and the shoulders, or by the keyboard's
 //! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
 //! gives the buttons held at each of its polls). While it is open, and
@@ -500,15 +500,16 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             super::set_menu_open(true);
             s.menu.swallow = None;
             // The pad's chord and the menu's key that opened it act only
-            // once let go: RB with Right let go one before the other is
-            // then neither the next tab nor a change of the row. (Other
-            // buttons held then, A for a sprint, do not hold the menu up.)
+            // once let go: LB + RB + View let go one by one is then
+            // neither a page turned nor anything else. (Other buttons
+            // held then, A for a sprint or LB and RB to aim with View +
+            // Menu, do not hold the menu up.)
             let keys: Vec<u8> = raw_vks
                 .iter()
                 .copied()
                 .filter(|vk| MENU_KEYS.contains(vk))
                 .collect();
-            let chord = pad_buttons & crate::modules::gameinput::MENU_CHORD_BUTTONS;
+            let chord = crate::modules::gameinput::opening_chord(pad_buttons);
             s.menu.opened_with = Some(Swallow::start(TOGGLE, chord, &keys, now));
             s.menu.look.hover = None;
             s.menu.mouse.clear();
@@ -886,24 +887,28 @@ mod dialog_cap_tests {
         }
     }
 
-    /// Opened with RB and the d-pad's Right (a pad's chord), Right let go
-    /// first: RB still down is not the next tab, until both are let go.
+    /// Opened with LB + RB + View (a pad's chord), View and LB let go
+    /// first: RB still down is not the next tab, until all are let go.
     #[test]
     fn what_opened_the_menu_acts_only_once_let_go() {
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        const RB_RIGHT: u32 = 0x800 | 0x200;
+        const LB: u32 = 0x400;
+        const RB: u32 = 0x800;
+        const VIEW: u32 = 0x2;
+        const MENU: u32 = 0x1;
+        const BUMPERS_VIEW: u32 = LB | RB | VIEW;
         install(Menu::default());
-        input_with_state(TOGGLE, RB_RIGHT, &[]);
-        input_with_state(NEXT_PAGE, 0x800, &[]);
-        input_with_state(NEXT_PAGE, 0x800, &[]);
+        input_with_state(TOGGLE | PREV_PAGE | NEXT_PAGE, BUMPERS_VIEW, &[]);
+        input_with_state(NEXT_PAGE, RB, &[]);
+        input_with_state(NEXT_PAGE, RB, &[]);
         let s = take_state();
         assert!(s.menu.open, "opened");
         assert_eq!(s.menu.look.tab, 0, "RB let go last turned no page");
         assert!(s.menu.opened_with.is_some(), "RB still down");
-        // Both let go, then RB again: the next tab.
+        // All let go, then RB again: the next tab.
         install(s.menu);
         input_with_state(0, 0, &[]);
-        input_with_state(NEXT_PAGE, 0x800, &[]);
+        input_with_state(NEXT_PAGE, RB, &[]);
         let s = take_state();
         assert!(s.menu.opened_with.is_none());
         assert_eq!(s.menu.look.tab, 1, "a fresh RB turns the page");
@@ -916,12 +921,42 @@ mod dialog_cap_tests {
         // A held for a sprint while the chord opens it: once the chord is
         // let go, the menu answers though A is still down.
         install(Menu::default());
-        input_with_state(TOGGLE | CONFIRM, RB_RIGHT | 0x4, &[]);
+        input_with_state(TOGGLE | CONFIRM, VIEW | MENU | 0x4, &[]);
         input_with_state(CONFIRM, 0x4, &[]);
         let s = take_state();
         assert!(
             s.menu.open && s.menu.opened_with.is_none(),
             "A does not hold it up"
         );
+        // LB held (to aim) while View + Menu opens it: once View and Menu
+        // are let go, LB still down holds nothing up and is no press, and a
+        // fresh LB turns the page back.
+        install(Menu::default());
+        input_with_state(TOGGLE | PREV_PAGE, LB | VIEW | MENU, &[]);
+        input_with_state(PREV_PAGE, LB, &[]);
+        let s = take_state();
+        assert!(s.menu.open && s.menu.opened_with.is_none(), "LB does not hold it up");
+        assert_eq!(s.menu.look.tab, 0, "held from before: no page");
+        install(s.menu);
+        input_with_state(NEXT_PAGE, RB, &[]);
+        input_with_state(0, 0, &[]);
+        input_with_state(PREV_PAGE, LB, &[]);
+        let s = take_state();
+        assert_eq!(s.menu.look.tab, 0, "RB, then a fresh LB: there and back");
+    }
+
+    /// RB with the d-pad, in game: the title's (players reported it switches
+    /// the character). The menu stays closed and the title gets the poll.
+    #[test]
+    fn rb_with_the_d_pad_in_game_is_the_titles() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        const RB: u32 = 0x800;
+        install(Menu::default());
+        for (held, dpad) in [(RIGHT, 0x200), (LEFT, 0x100)] {
+            assert!(!input_with_state(NEXT_PAGE | held, RB | dpad, &[]), "the title gets it");
+            assert!(!input_with_state(0, 0, &[]));
+        }
+        let s = take_state();
+        assert!(!s.menu.open, "no menu");
     }
 }

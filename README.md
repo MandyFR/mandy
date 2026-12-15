@@ -177,13 +177,18 @@ Five pages, in the order of the top bar:
 
 ### In the game
 
-- **F1** (or RB with the d-pad's Right on a pad): the settings menu, over the game. Its *Keys* tab lists every key,
-  and a key is changed there.
+- **F1** (or on a pad View + Menu, or LB + RB + View; on a PlayStation pad Create + Options, or L1 + R1 + Create, Create
+  being Share on a DualShock 4): the settings menu, over the game. Its *Keys* tab lists every key, and a key is changed
+  there.
 - **F3**: the frame rate, then the full panel (frame times, memory, the upscaler and frame generation in use), then
   nothing.
-- **F4** (or RB with the d-pad's Left): the trainer menu, single player only ([docs/mod-menu.md](docs/mod-menu.md)).
-  It is off by default: turn on *Trainer menu (F4)* in F1 (*HUD and stats*) or in the launcher (*Game & Paths*).
+- **F4** (or on a pad LB + RB held, then Menu held about 0.4 s; L1 + R1, then Options held on a PlayStation pad):
+  the trainer menu, single player only ([docs/mod-menu.md](docs/mod-menu.md)). A short press of Menu stays the
+  game's pause. It is off by default: turn on *Trainer menu (F4)* in F1 (*HUD and stats*) or in the launcher
+  (*Game & Paths*).
 - **Alt+Enter**: borderless window on or off.
+
+None of these pad combinations uses RB with the d-pad: players reported that the game switches the character with it.
 
 The title first shows its idle screen, which can look like a plain grey screen: press **Enter** (keyboard) or
 **Start** / **A** (pad) to go on. Keyboard, mouse and pads: [docs/controls-and-input.md](docs/controls-and-input.md).
@@ -364,6 +369,60 @@ players who tested it and sent us their reports, and to the projects listed belo
   the 300 calm frames before a step down, the floor at the pool's use, the textures' heaps' room and the check again
   under the title's lock. Written here: the bounds (the automatic third up to the title's own budget), the step down
   while the card is past its target, the switch and the log line.
+  Its `0585b40` (v0.7.1, GPL-3.0-or-later) is also the source of stability fixes, on by default since 2.0.5, their
+  switches (`crates/leonida-gpu/src/perf_flags.rs`) and log lines written here:
+  the ray tracing build's bytes checked again against its range when recorded, in a committed block too
+  (`build_write_size`, `LEONIDA_RT_WRITE_RECHECK`, `crates/leonida-gpu/src/rt.rs`).
+  The heap of placed buffers tried again a second after a refusal for want of memory, and the heaps' names with a
+  number of their own for DRED (`Growth`, `heap_name`, `LEONIDA_HEAP_RETRY`, `crates/leonida-gpu/src/heaps.rs`).
+  An incomplete change of mip levels never replacing a complete texture, only that rule of its change of `complete`
+  (`keeps_shown`, `LEONIDA_MIPS_KEEP_COMPLETE`, `crates/leonida-gpu/src/mips.rs`).
+  The submission passing its turn to trim the kept mip textures while their lock is held, after its #947
+  (`trim_store_for_submission`, `LEONIDA_MIPS_TRIM_TRY`, `crates/leonida-gpu/src/mips.rs`).
+  Its `f66e98a` (v0.6.0), `ad61e45` (v0.7.0) and
+  `0585b40` (v0.7.1), GPL-3.0-or-later, are the source of the alias pool's formats kept apart (on by default since
+  2.0.5, `crates/leonida-gpu/src/poolheap.rs`): the shoreline's RGBA32F and R11G11B10 pair kept apart where it
+  overlaps in part (rison1337, its #443), the HDR textures of different formats kept apart in tiles (adwen-007, its
+  #729), and the formats kept on their own (`LEONIDA_ALIAS_OWN`, off by default here) with the layout made again
+  without them where that leaves no heap or no room (its `AliasPolicy`, after clancy-larp `adae0edb`). Written here:
+  the rules over our page spans and `shares`, the room check on what the list costs, the log line with each rule's
+  heap, and the tests.
+  Its `v0.7.2` (GPL-3.0-or-later, itself adapting work by borxR, JamesCicada, hodenbaer and HailLucifer666) is the
+  source of four memory changes, written here in our own code: a streamed block given back takes off the counts what it
+  was charged and the title's count never wraps below zero (`LEONIDA_PAGER_CHARGED`, on,
+  `crates/leonida-gpu/src/pager.rs`); the placed buffers' empty spare heaps given back under card or RAM pressure
+  (`LEONIDA_HEAP_SPARE_TRIM`, off, `crates/leonida-gpu/src/heaps.rs`); the textures' compaction listing a sparse heap
+  only where its own pool has room, and passing over a texture refused lately (`d3d12ma/shim.cpp`,
+  `LEONIDA_TEX_COMPACT_SKIP_REFUSED`, with `LEONIDA_TEX_COMPACT`); and the NVIDIA driver's shader cache views taken out
+  of the working set (`LEONIDA_DRIVER_CACHE_TRIM`, off, `crates/leonida-gpu/src/drivercache.rs`).
+  Its `8ae22b0` (v0.7.3, GPL-3.0-or-later, its #416) is the source of the audio fixes for processors with two
+  threads a core (`crates/leonida-hle/src/modules/audio.rs`): the context's fields merged by compare-exchange
+  (`LEONIDA_XMA_ATOMIC_CONTEXT`), the XMA bytes being read registered each on its own, here only the frame being
+  copied, against the coprocessor's notification words (`LEONIDA_AUDIO_NOTIFY_WAIT`; there such a word is refused,
+  here it waits up to 1 ms and is written), the APU heap's blocks zeroed without its lock
+  (`LEONIDA_APU_ALLOC_UNLOCKED`) and the output ring checked against its own allocation (`LEONIDA_XMA_RING_BOUNDS`,
+  counted only by default here). Its `0585b40` (v0.7.1) is the source of the DSP input read whole when it overlaps
+  its output (`LEONIDA_DSP_INPUT_COPY`, `crates/leonida-hle/src/modules/dsp.rs`). Written here: the wait, the frame's
+  extent (`xma::frame_end`), the cap reservation of `LEONIDA_AUDIO_LOCK`, the switches, the counted log lines and the
+  tests. All on by default since 2.0.5 except the ring's refusal.
+  Its `0585b40` (v0.7.1, GPL-3.0-or-later) is the source of the guard and the bound a pass of the guarded texture
+  heap compaction (`LEONIDA_TEX_COMPACT_GUARDED`, on by default since 2.0.5, `crates/leonida-gpu/src/mips.rs`): no pass under
+  three heaps' worth of free space in the pools textures move in, a quarter free asked for until the card is past its
+  target, at most 32 MB, 48 textures or 4 refusals a pass. Its v0.7.1 `mips/maintenance.rs` is the source of the
+  compaction's three steps, for both switches: the textures chosen under the handles' lock (a group whose handles
+  show it under different names left), their new places made out of it, and each move shown under the lock again
+  only where its handles are as chosen, let go otherwise (`choose`, `place_moves`, `publish_ready`). Written here: the
+  switch and its default, `LEONIDA_TEX_COMPACT=0` over it, the placing stopped once past 1 ms, the placements let go after 120 frames waiting, the size checked again once
+  placed, the 5 s log line and the tests.
+  Its `v0.7.2` (`60e4ffd`, GPL-3.0-or-later) is the source of the two banks of exchange dwords
+  of a console wave64 program in two host waves of 32, taken in turn with one group barrier an exchange
+  (`LEONIDA_PINGPONG_EXCHANGE`, on by default, `Module::ping_pong_exchanges` in
+  `crates/leonida-shader/src/emit/bitcode.rs`). Written here: the second bank placed last within the host's 32 KiB,
+  the bank of the lane read's exchange, no bank join past the last exchange, and the tests.
+  Its `48588e4` and `1261f8f` (v0.7.1, GPL-3.0-or-later, work of VGLALALA) are the source of the
+  breakable-glass prepass left out by default on RX 6000 (RDNA 2) cards, where AMD's driver faults on it and the
+  precompile never ends, Navi 33's `0x73F0` kept on the list (`glass_known_good`, `LEONIDA_AMD_GLASS_PREPASS=1`
+  puts it back, `crates/leonida-gpu/src/pipeline/make.rs`).
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a

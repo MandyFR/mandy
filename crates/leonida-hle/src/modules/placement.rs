@@ -305,6 +305,17 @@ fn worker_cores() -> Option<(usize, usize)> {
     })
 }
 
+/// The processors of a hybrid processor's efficiency cores ([`slower_cores`]) among the whole system's,
+/// whatever `LEONIDA_PIPELINE_ECORES` says; 0 on a processor with one kind of core, with fewer than 4 of
+/// either kind, or where the host does not describe its cores. Read once. For the DirectStorage overflow
+/// workers (`dstorage`, `LEONIDA_DSTORAGE_BURST`), which a hybrid processor does not get.
+pub(crate) fn efficiency_processors() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        classed_cores().ok().and_then(|cores| slower_cores(&cores, u64::MAX)).map_or(0, |slow| slow.count_ones() as usize)
+    })
+}
+
 /// `LEONIDA_PIPELINE_ECORES`: on unless `0`, `off` or `false`.
 fn ecores_on(value: Option<&str>) -> bool {
     !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false"))
@@ -350,6 +361,17 @@ fn place_worker(slow: bool) {
 fn bound_to() -> Option<usize> {
     static BOUND: OnceLock<Option<usize>> = OnceLock::new();
     *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+}
+
+/// The logical processors the title's threads and the layer's frame threads
+/// run on: those they are bound to ([`bound_to`], the better cores of a
+/// hybrid processor with `LEONIDA_CORES=fast`), else every one the host has.
+///
+/// Adapted from skuza-oss/vodka v0.7.3, GPL-3.0-or-later.
+pub fn effective_frame_threads() -> usize {
+    bound_to()
+        .map(|m| m.count_ones() as usize)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
 }
 
 fn chosen() -> Option<usize> {
