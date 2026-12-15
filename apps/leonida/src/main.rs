@@ -245,6 +245,9 @@ enum Command {
         /// (With --these: the process that puts them into the pipeline library.)
         #[arg(long, hide = true)]
         store: bool,
+        /// (With --these: the process that makes them from their blobs once, for the driver's own cache.)
+        #[arg(long, hide = true)]
+        present: bool,
         /// The player's shader archive (`shaders.rpf`) or game folder, where the containers of the pipeline
         /// recipes are found (`LEONIDA_PIPELINE_RECIPES`, off by default).
         /// (On this base: the pipelines folder is the one `run` takes for that game, else `LEONIDA_GAME_DIR`'s.)
@@ -444,8 +447,13 @@ fn main() -> Result<()> {
             used,
             these,
             store,
+            present,
             shaders,
         } => {
+            // Leonida: the driver-blobs step's process (`warm::driver_blobs`).
+            if present && let Some(these) = these.as_deref() {
+                return warm::present_these(these);
+            }
             // On this base: the game's folder given names the pipelines folder as `run` takes it for that
             // game (its processes inherit it).
             if these.is_none()

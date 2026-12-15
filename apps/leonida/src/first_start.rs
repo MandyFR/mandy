@@ -137,6 +137,9 @@ pub(crate) trait Steps {
     /// The shaders of `from` translated, then the pipelines made (`leonida warm`, which puts the shipped list into
     /// the book first: `LEONIDA_PIPELINE_RECIPES`, [`warm_env`]).
     fn make(&mut self, from: PathBuf) -> anyhow::Result<()>;
+    /// Leonida: with nothing to make, the precompile's driver-blobs step alone (`warm::driver_blobs`: the blobs given
+    /// to the driver once per executable and driver), before the title. Nothing by default (the tests' steps).
+    fn present(&mut self, _pipelines: &Path) {}
 }
 
 /// The first start's own steps.
@@ -168,6 +171,10 @@ impl Steps for Real {
     fn make(&mut self, from: PathBuf) -> anyhow::Result<()> {
         crate::translate::precompile(vec![from.clone()], None)
             .and_then(|()| crate::warm::run(None, None, false, false, None, false, &[from]))
+    }
+
+    fn present(&mut self, pipelines: &Path) {
+        crate::warm::driver_blobs(pipelines, None);
     }
 }
 
@@ -220,7 +227,12 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     };
     match (due, met) {
         (Due::Done, None) => {
-            say!("{NOTHING_DUE} ({} ms)", began.elapsed().as_millis());
+            // Leonida: a new executable (or driver) with the list made: its blobs given to the driver once, before the
+            // title (a precompile that runs does it at its end, `warm::run`).
+            // (The check's time is taken before it: the launcher reads it as the time checked.)
+            let checked = began.elapsed().as_millis();
+            steps.present(&pipelines);
+            say!("{NOTHING_DUE} ({checked} ms)");
             return;
         }
         (Due::GaveUp, _) => {
