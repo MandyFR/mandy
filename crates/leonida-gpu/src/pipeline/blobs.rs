@@ -453,13 +453,17 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| std::fs::write(&tmp, &bytes))
-        .and_then(|()| retried(|| std::fs::rename(&tmp, &path), std::thread::sleep));
+        .and_then(|()| place(&tmp, &path, replace, std::thread::sleep));
     STATS.write.add(began.elapsed());
     match written {
-        Ok(()) => {
+        Ok(Placed::Renamed) => {
             STATS.written.fetch_add(1, Ordering::Relaxed);
             STATS.written_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
             true
+        }
+        Ok(Placed::There) => {
+            STATS.there.fetch_add(1, Ordering::Relaxed);
+            false
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
@@ -471,10 +475,41 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
     }
 }
 
+/// How [`place`] put a written blob in place.
+#[derive(Debug, PartialEq, Eq)]
+enum Placed {
+    /// Renamed over its name.
+    Renamed,
+    /// Not renamed, the file held: another process (or another run's
+    /// writer) published the same name meanwhile and holds it open. That
+    /// file, whole (it was renamed into place), is kept.
+    There,
+}
+
+/// Renames the written `tmp` over `path`, tried again a few times while the
+/// file is held ([`retried`], `wait` for the pauses). Still held: `tmp` is
+/// removed and the file at `path` left as it is; when `path` now holds a
+/// blob and `replace` is not asked, that is the blob ([`Placed::There`]),
+/// else the error. Adapted from a GPL-3.0 port (see README.md, Credits).
+fn place(tmp: &Path, path: &Path, replace: bool, wait: impl FnMut(Duration)) -> std::io::Result<Placed> {
+    match retried(|| std::fs::rename(tmp, path), wait) {
+        Ok(()) => Ok(Placed::Renamed),
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp);
+            // A file renamed into place is whole; an empty one is not a blob.
+            if !replace && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+                Ok(Placed::There)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
 /// Leonida: `op` (a rename), tried again after 25, 50 then 100 ms while it fails with "access denied" or a sharing
 /// violation (`wait` for the pause): another process (an antivirus scanning the new file, a reader of the file it
 /// replaces) holds one of the two files for a moment. Any other error at once.
-fn retried(mut op: impl FnMut() -> std::io::Result<()>, mut wait: impl FnMut(Duration)) -> std::io::Result<()> {
+pub(super) fn retried(mut op: impl FnMut() -> std::io::Result<()>, mut wait: impl FnMut(Duration)) -> std::io::Result<()> {
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_SHARING_VIOLATION: i32 = 32;
     let mut pause = Duration::from_millis(25);
@@ -1138,5 +1173,78 @@ mod tests {
         );
         assert_eq!(done.unwrap_err().kind(), ErrorKind::NotFound);
         assert_eq!(tries, 1);
+    }
+
+    /// A file held open without sharing, as by another process that has just
+    /// published it: a rename over it fails.
+    #[cfg(windows)]
+    fn held(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
+    }
+
+    /// A blob another process published under the same name and still holds
+    /// is taken as there: the temporary file goes, that blob stays whole.
+    #[cfg(windows)]
+    #[test]
+    fn a_blob_published_meanwhile_and_held_is_kept_as_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blob");
+        let tmp = dir.path().join("blob.tmp-1");
+        std::fs::write(&path, b"theirs").unwrap();
+        std::fs::write(&tmp, b"mine").unwrap();
+        let holder = held(&path);
+        let mut waits = 0;
+        assert_eq!(place(&tmp, &path, false, |_| waits += 1).unwrap(), Placed::There);
+        assert_eq!(waits, 3, "tried again before giving up");
+        drop(holder);
+        assert!(!tmp.exists(), "the temporary file is left");
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+    }
+
+    /// A refused blob (`replace`) that cannot be written over: the error,
+    /// the old file kept as it is and no temporary file left.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_blob_to_replace_is_an_error_and_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blob");
+        let tmp = dir.path().join("blob.tmp-1");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::write(&tmp, b"new").unwrap();
+        let holder = held(&path);
+        assert!(place(&tmp, &path, true, |_| ()).is_err());
+        drop(holder);
+        assert!(!tmp.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    }
+
+    /// Held for a moment only: the rename goes through at a later try.
+    #[cfg(windows)]
+    #[test]
+    fn a_blob_held_for_a_moment_is_renamed_at_a_later_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blob");
+        let tmp = dir.path().join("blob.tmp-1");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::write(&tmp, b"new").unwrap();
+        let mut holder = Some(held(&path));
+        assert_eq!(place(&tmp, &path, true, |_| drop(holder.take())).unwrap(), Placed::Renamed);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert!(!tmp.exists());
+    }
+
+    /// An empty file at the name is no blob: the error, not a blob there.
+    #[cfg(windows)]
+    #[test]
+    fn an_empty_file_held_at_the_name_is_not_taken_as_a_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blob");
+        let tmp = dir.path().join("blob.tmp-1");
+        std::fs::write(&path, b"").unwrap();
+        std::fs::write(&tmp, b"mine").unwrap();
+        let holder = held(&path);
+        assert!(place(&tmp, &path, false, |_| ()).is_err());
+        drop(holder);
     }
 }
