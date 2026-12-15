@@ -330,132 +330,18 @@ players who tested it and sent us their reports, and to the projects listed belo
 
 ## Credits
 
-- **[larpcity/larp](https://github.com/larpcity/larp)** (formerly `gamingwithhomie/larp`, GPL-3.0-or-later), by
-  gamingwithhomie and the people its own credits name, itself based on CNF's original source (commit
-  `1c2a608`) and on [VIctory](https://github.com/Marvisak/VIctory): the whole layer of this branch comes from
-  its `v1.3.0` release (`f2d29fe`), renamed. Used with its maintainer's written agreement.
-- **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only), by ivall and the XCL team: the decoder of the console
-  CPU's instructions and the emulation of those a PC's CPU lacks (`crates/leonida-loader/src/console_insn.rs`)
-  are based on its work, and its Direct3D 12 work was read for how the title behaves under another layer.
-- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), by skuza: the desktop launcher in
-  `launcher/` comes from its `v0.4.13` launcher, renamed and put in Mandy's look. Its fonts (Archivo) are under
-  the SIL Open Font License, kept beside them (`launcher/src/assets/fonts/OFL.txt`). The launcher's monospace font,
-  JetBrains Mono, is under the same license (`launcher/src/assets/fonts/OFL-JetBrainsMono.txt`). Its `v0.6.1`
-  (`a3afc7a`, itself adapting work by iPixzl, `ba78cbc` and `a0267cf`) is the source of four switches, adapted:
-  the narrowed heap search and the allocation-info cache of the placed textures' allocator
-  (`LEONIDA_TEXHEAP_NARROW_SEARCH`, `LEONIDA_TEXHEAP_INFO_CACHE`), the asynchronous residency of read-only textures
-  (`LEONIDA_ASYNC_RESIDENT`, `crates/leonida-gpu/src/pagein.rs`) and the kept mip read buffers with their storage
-  queue change (`LEONIDA_MIPS_READ_POOL`); the first three are on by default since 2.0.3, the last is off. Its `v0.6.2` (`bc10254`, GPL-3.0-or-later, itself adapting work by
-  s3lverd and qwe4559999) is the source of three more, on by default since 2.0.3: the longer logs of ended views and copy
-  changes (`LEONIDA_STREAM_HISTORY`), the small host copies placed in shared heaps (`LEONIDA_SHADOW_SLABS`,
-  `crates/leonida-gpu/src/ownedslab.rs`) and the descriptor readers' 4,096 stripes with parking
-  (`LEONIDA_DESCRIPTOR_READ_PARK`). Taken nearly as written there: the logs' index window (`history_window`), the
-  bounded look back of one view (`met_in_long`, its `met_in`), the stripe constants and hashing, the last writer's
-  wake (`Writing::drop`), `wait_for_writer` and most of these switches' tests. Written here: the switch gate of
-  each, the three sets of shared heaps (one per kind of copy, with their bounds and residency priority), the
-  ranges of copies let go placed again (`LEONIDA_SHADOW_SLAB_REUSE`, on by default since 2.0.3) and the
-  CPU-time line (`crates/leonida-gpu/src/stallcost.rs`). Its `v0.2.1` (`6ac2444`, GPL-3.0-or-later) is the
-  source of the asynchronous geometry pipelines in play (`is_depth_tested_geometry`, `is_async_geometry`): a
-  draw of depth-tested geometry into colour targets whose pipeline is not made yet is dropped until a worker
-  has made it, not waited for (shadow, full-screen and compute passes still wait; `LEONIDA_WAIT_PIPELINES=1`
-  waits for all), and of the queueing of the title's creations (`created`, here in play only,
-  `LEONIDA_PIPELINE_QUEUE_IN_PLAY`). Written here: the colour write mask, the render-size test, the in-play
-  test by the game's tick and the counts of objects drawn late. Its `a89d025` (GPL-3.0-or-later) is the source of the
-  in-play cap on the pipeline workers, a sixth of the logical processors from 1 to 3
-  (`in_world_worker_cap`, `Work::for_worker`, `LEONIDA_IN_GAME_PIPELINE_WORKERS`; here the cap holds only for
-  the pipelines no draw asks for), and its `aa9281b` (GPL-3.0-or-later) of the workers' priority, normal while the game
-  loads and below normal in play, and of their placement on a hybrid processor's efficiency cores in play
-  (`sync_worker_priority`, `spare_cores`, `LEONIDA_PIPELINE_ECORES`) (`crates/leonida-gpu/src/pipeline/make.rs`,
-  `crates/leonida-hle/src/modules/placement.rs`). Its `3fa131b` (v0.6.0) and `0585b40` (v0.7.1), GPL-3.0-or-later, are
-  the source of the elastic streamed pool budget of small cards (`LEONIDA_STREAM_BUDGET_ELASTIC`, on by default since
-  2.0.3, `crates/leonida-gpu/src/pager.rs`): the 32 MB step a frame while loads are refused and the card has room,
-  the 300 calm frames before a step down, the floor at the pool's use, the textures' heaps' room and the check again
-  under the title's lock. Written here: the bounds (the automatic third up to the title's own budget), the step down
-  while the card is past its target, the switch and the log line.
-  Its `0585b40` (v0.7.1, GPL-3.0-or-later) is also the source of stability fixes, on by default since 2.0.5, their
-  switches (`crates/leonida-gpu/src/perf_flags.rs`) and log lines written here:
-  the ray tracing build's bytes checked again against its range when recorded, in a committed block too
-  (`build_write_size`, `LEONIDA_RT_WRITE_RECHECK`, `crates/leonida-gpu/src/rt.rs`).
-  The heap of placed buffers tried again a second after a refusal for want of memory, and the heaps' names with a
-  number of their own for DRED (`Growth`, `heap_name`, `LEONIDA_HEAP_RETRY`, `crates/leonida-gpu/src/heaps.rs`).
-  An incomplete change of mip levels never replacing a complete texture, only that rule of its change of `complete`
-  (`keeps_shown`, `LEONIDA_MIPS_KEEP_COMPLETE`, `crates/leonida-gpu/src/mips.rs`).
-  The submission passing its turn to trim the kept mip textures while their lock is held, after its #947
-  (`trim_store_for_submission`, `LEONIDA_MIPS_TRIM_TRY`, `crates/leonida-gpu/src/mips.rs`).
-  Its `f66e98a` (v0.6.0), `ad61e45` (v0.7.0) and
-  `0585b40` (v0.7.1), GPL-3.0-or-later, are the source of the alias pool's formats kept apart (on by default since
-  2.0.5, `crates/leonida-gpu/src/poolheap.rs`): the shoreline's RGBA32F and R11G11B10 pair kept apart where it
-  overlaps in part (rison1337, its #443), the HDR textures of different formats kept apart in tiles (adwen-007, its
-  #729), and the formats kept on their own (`LEONIDA_ALIAS_OWN`, off by default here) with the layout made again
-  without them where that leaves no heap or no room (its `AliasPolicy`, after clancy-larp `adae0edb`). Written here:
-  the rules over our page spans and `shares`, the room check on what the list costs, the log line with each rule's
-  heap, and the tests.
-  Its `v0.7.2` (GPL-3.0-or-later, itself adapting work by borxR, JamesCicada, hodenbaer and HailLucifer666) is the
-  source of four memory changes, written here in our own code: a streamed block given back takes off the counts what it
-  was charged and the title's count never wraps below zero (`LEONIDA_PAGER_CHARGED`, on,
-  `crates/leonida-gpu/src/pager.rs`); the placed buffers' empty spare heaps given back under card or RAM pressure
-  (`LEONIDA_HEAP_SPARE_TRIM`, off, `crates/leonida-gpu/src/heaps.rs`); the textures' compaction listing a sparse heap
-  only where its own pool has room, and passing over a texture refused lately (`d3d12ma/shim.cpp`,
-  `LEONIDA_TEX_COMPACT_SKIP_REFUSED`, with `LEONIDA_TEX_COMPACT`); and the NVIDIA driver's shader cache views taken out
-  of the working set (`LEONIDA_DRIVER_CACHE_TRIM`, off, `crates/leonida-gpu/src/drivercache.rs`).
-  Its `8ae22b0` (v0.7.3, GPL-3.0-or-later, its #416) is the source of the audio fixes for processors with two
-  threads a core (`crates/leonida-hle/src/modules/audio.rs`): the context's fields merged by compare-exchange
-  (`LEONIDA_XMA_ATOMIC_CONTEXT`), the XMA bytes being read registered each on its own, here only the frame being
-  copied, against the coprocessor's notification words (`LEONIDA_AUDIO_NOTIFY_WAIT`; there such a word is refused,
-  here it waits up to 1 ms and is written), the APU heap's blocks zeroed without its lock
-  (`LEONIDA_APU_ALLOC_UNLOCKED`) and the output ring checked against its own allocation (`LEONIDA_XMA_RING_BOUNDS`,
-  counted only by default here). Its `0585b40` (v0.7.1) is the source of the DSP input read whole when it overlaps
-  its output (`LEONIDA_DSP_INPUT_COPY`, `crates/leonida-hle/src/modules/dsp.rs`). Written here: the wait, the frame's
-  extent (`xma::frame_end`), the cap reservation of `LEONIDA_AUDIO_LOCK`, the switches, the counted log lines and the
-  tests. All on by default since 2.0.5 except the ring's refusal.
-  Its `0585b40` (v0.7.1, GPL-3.0-or-later) is the source of the guard and the bound a pass of the guarded texture
-  heap compaction (`LEONIDA_TEX_COMPACT_GUARDED`, on by default since 2.0.5, `crates/leonida-gpu/src/mips.rs`): no pass under
-  three heaps' worth of free space in the pools textures move in, a quarter free asked for until the card is past its
-  target, at most 32 MB, 48 textures or 4 refusals a pass. Its v0.7.1 `mips/maintenance.rs` is the source of the
-  compaction's three steps, for both switches: the textures chosen under the handles' lock (a group whose handles
-  show it under different names left), their new places made out of it, and each move shown under the lock again
-  only where its handles are as chosen, let go otherwise (`choose`, `place_moves`, `publish_ready`). Written here: the
-  switch and its default, `LEONIDA_TEX_COMPACT=0` over it, the placing stopped once past 1 ms, the placements let go after 120 frames waiting, the size checked again once
-  placed, the 5 s log line and the tests.
-  Its `v0.7.2` (`60e4ffd`, GPL-3.0-or-later) is the source of the two banks of exchange dwords
-  of a console wave64 program in two host waves of 32, taken in turn with one group barrier an exchange
-  (`LEONIDA_PINGPONG_EXCHANGE`, on by default, `Module::ping_pong_exchanges` in
-  `crates/leonida-shader/src/emit/bitcode.rs`). Written here: the second bank placed last within the host's 32 KiB,
-  the bank of the lane read's exchange, no bank join past the last exchange, and the tests.
-  Its `48588e4` and `1261f8f` (v0.7.1, GPL-3.0-or-later, work of VGLALALA) are the source of the
-  breakable-glass prepass left out by default on RX 6000 (RDNA 2) cards, where AMD's driver faults on it and the
-  precompile never ends, Navi 33's `0x73F0` kept on the list (`glass_known_good`, `LEONIDA_AMD_GLASS_PREPASS=1`
-  puts it back, `crates/leonida-gpu/src/pipeline/make.rs`).
-- **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
-  ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
-  the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
-  table; the weather names of the F4 menu come from its lists, and the natives it calls follow the forms its
-  trainer uses.
-- **[MrEikka/jaxe](https://github.com/MrEikka/jaxe)** (GPL-3.0), by MrEikka: the native Intel XeSS frame
-  generation (XeFG with XeLL, `crates/leonida-gpu/src/xefg.rs`) is ported from its `crates/jaxe-gpu/src/xefg.rs`.
-  Intel's XeSS SDK DLLs are not part of this repository: the launcher downloads them from Intel's release, under
-  Intel's own licence.
-- The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
-  name replaced by this one's throughout the code.
-- Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this
-  repository continues.
-- [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors, and the forks whose commits the
-  code names where it takes them: [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
-  [DexNom/VIctory](https://github.com/DexNom/VIctory),
-  [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD) and the cool_fox renderer.
-- [Darner](https://git.gtahub.st/TrustNo1/Darner) by TrustNo1 (GPL-3.0-or-later): among others the `nv-profile`
-  command (`crates/leonida-gpu/src/nvprofile.rs`) and the low-commit warning (`crates/leonida-gpu/src/low_commit.rs`);
-  the files name the Darner commits they follow.
-- [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (MIT): AMD's address library as Mesa ships it, followed by the
-  texture layouts (`crates/leonida-formats/src/texture.rs`), and the GFX10 opcode names
-  (`crates/leonida-shader/src/gfx10/opcodes.rs`, generated from ACO's `aco_opcodes.py`).
-- [D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator) (MIT) by AMD, vendored
-  in `crates/leonida-gpu/d3d12ma/` with its licence and notices.
-- The files the launcher downloads when a setting needs them come from their publishers' own releases, under their
-  own licences, and are not in this repository: Microsoft's Direct3D 12 Agility SDK, NVIDIA's DLSS, Streamline and
-  `nvngx_dlssnr.dll` (from NVIDIA's RTX Remix release), AMD's FidelityFX, Intel's XeSS and SDL3. Two community tools
-  come from their authors' own GitHub releases, not from NVIDIA: MFG Unlocker (`dashdogy/MFG-Unlocker`) and the DLSS
-  INT8 accelerator (`sdli1995/dlssg_for_sm86`).
+- **[larpcity/larp](https://github.com/larpcity/larp)** (GPL-3.0-or-later), by gamingwithhomie and contributors: the base of Mandy's layer, used with its maintainer's written agreement.
+- **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only), by ivall and the XCL team: the console CPU's instruction decoder and emulation, and its Direct3D 12 work.
+- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), by skuza: the launcher, and many fixes and improvements.
+- **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)** (CC BY 4.0), by modpapi: names and natives of the F4 menu.
+- **[MrEikka/jaxe](https://github.com/MrEikka/jaxe)** (GPL-3.0), by MrEikka: Intel XeSS frame generation.
+- Leonida (`ItsNotRexed/Leonida`) by NotRexed and contributors: the original project this repository continues.
+- [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors, and its forks.
+- [Darner](https://git.gtahub.st/TrustNo1/Darner) by TrustNo1 (GPL-3.0-or-later).
+- [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (MIT) and AMD's [D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator) (MIT).
+- The files the launcher downloads (Agility SDK, DLSS, Streamline, FidelityFX, XeSS, SDL3…) come from their publishers' own releases, under their own licences.
+
+The third-party notices inside the files are kept. What each project contributed, file by file: [docs/credits.md](docs/credits.md).
 
 Grand Theft Auto and all related names are trademarks of their owners. This project is not affiliated with or
 endorsed by them.
