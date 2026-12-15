@@ -749,21 +749,29 @@ pub fn save_library() {
 /// pipelines a precompile had just made, 116 were compiled again by the next process to ask for them
 /// (138 s; the other 284 in about 2 ms each), and a run of the game compiled some 1,700 in the world
 /// right after a precompile (run d287, 2026-12-01). The blobs are ours: what is kept stays.
-pub fn store(dir: &Path, which: &[usize], threads: usize, each: impl FnMut(usize, Option<(f64, bool)>) + Send) {
-    go_through(dir, which, threads, Through::Store, each);
+pub fn store(dir: &Path, which: &[usize], threads: usize, mut each: impl FnMut(usize, Option<(f64, bool)>) + Send) {
+    go_through(dir, which, threads, Through::Store, None, |n, came| each(n, came.map(|(ms, how)| (ms, how == 1))));
 }
 
 /// Leonida: the pipelines of `which` (numbers in the file) whose blob is kept, each made once from its blob and let go
 /// at once, on `threads` threads, as [`store`] goes through them: the driver sees the blob before the game, and keeps
 /// what it makes of it in its own cache for this executable. One without a blob kept is passed over, nothing
 /// compiled for it ([`super::library::only_if_kept`]). `each` is told the number before, and after it the
-/// milliseconds and whether the pipeline was made from its blob.
+/// milliseconds and how it came: 1 made from its blob, 2 made again without it (its blob refused by the driver or
+/// damaged: replaced, as the game does), 0 passed over (no blob kept, or not in the book). Past `until` no other
+/// pipeline is begun: those left are not told.
 ///
 /// Why: a blob the driver accepts is not always whole without its own cache. With that cache cold for a new
 /// executable, a pipeline made from its blob in the game took 1,687 ms of driver time where it took 96 (RTX 5090,
 /// 2026-12-15: "made from their blob" `longest`, none refused): a compile behind an accepted blob.
-pub fn present(dir: &Path, which: &[usize], threads: usize, each: impl FnMut(usize, Option<(f64, bool)>) + Send) {
-    go_through(dir, which, threads, Through::Present, each);
+pub fn present(
+    dir: &Path,
+    which: &[usize],
+    threads: usize,
+    until: Option<std::time::Instant>,
+    each: impl FnMut(usize, Option<(f64, u8)>) + Send,
+) {
+    go_through(dir, which, threads, Through::Present, until, each);
 }
 
 /// What [`go_through`] does with each pipeline.
@@ -775,8 +783,17 @@ enum Through {
     Present,
 }
 
-/// [`store`] and [`present`]: the pipelines of `which` on `threads` threads, as `how` says.
-fn go_through(dir: &Path, which: &[usize], threads: usize, how: Through, each: impl FnMut(usize, Option<(f64, bool)>) + Send) {
+/// [`store`] and [`present`]: the pipelines of `which` on `threads` threads, as `how` says, none begun past `until`.
+/// `each` is told 1 for a pipeline kept ([`store`]) or made from its blob ([`present`]), 2 for one [`present`] made
+/// again without its blob, 0 otherwise.
+fn go_through(
+    dir: &Path,
+    which: &[usize],
+    threads: usize,
+    how: Through,
+    until: Option<std::time::Instant>,
+    each: impl FnMut(usize, Option<(f64, u8)>) + Send,
+) {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
         let _ = places.insert(hash, (stage, at, len));
@@ -789,7 +806,7 @@ fn go_through(dir: &Path, which: &[usize], threads: usize, how: Through, each: i
         }
     });
     let each = Mutex::new(each);
-    let tell = |n: usize, came: Option<(f64, bool)>| (each.lock().unwrap_or_else(|e| e.into_inner()))(n, came);
+    let tell = |n: usize, came: Option<(f64, u8)>| (each.lock().unwrap_or_else(|e| e.into_inner()))(n, came);
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..threads.max(1) {
@@ -803,7 +820,18 @@ fn go_through(dir: &Path, which: &[usize], threads: usize, how: Through, each: i
                     Some(bytes)
                 };
                 while let Some(&n) = which.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    let Some(entry) = entries.get(&n) else { continue };
+                    if until.is_some_and(|until| std::time::Instant::now() >= until) {
+                        // (Every thread stops here: those left are not begun.)
+                        next.store(which.len(), std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                    let Some(entry) = entries.get(&n) else {
+                        // Not in the book: answered all the same, so that the driver-blobs step goes past it.
+                        if how == Through::Present {
+                            tell(n, Some((0.0, 0)));
+                        }
+                        continue;
+                    };
                     tell(n, None);
                     let began = std::time::Instant::now();
                     // Leonida (this base): with the quad mask variant's flag ([`parse`]). The host pipeline is let go
@@ -818,13 +846,17 @@ fn go_through(dir: &Path, which: &[usize], threads: usize, how: Through, each: i
                             let _ = super::library::take_last_kept();
                             // A pipeline whose blob is kept is passed over: not made again.
                             let (made, passed) = super::library::unless_kept(&mut make);
-                            (made || passed) && super::library::take_last_kept()
+                            u8::from((made || passed) && super::library::take_last_kept())
                         }
                         Through::Present => {
                             let _ = super::library::take_last_came();
                             let (made, _) = super::library::only_if_kept(&mut make);
-                            // Made from its blob (1), not made without one after a refused blob (2).
-                            made && super::library::take_last_came() == 1
+                            // Made from its blob (1), or made without it after its blob was refused or damaged (2).
+                            match (made, super::library::take_last_came()) {
+                                (true, 1) => 1,
+                                (true, 2) => 2,
+                                _ => 0,
+                            }
                         }
                     };
                     tell(n, Some((began.elapsed().as_secs_f64() * 1e3, told)));

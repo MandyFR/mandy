@@ -229,8 +229,10 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
         (Due::Done, None) => {
             // Leonida: a new executable (or driver) with the list made: its blobs given to the driver once, before the
             // title (a precompile that runs does it at its end, `warm::run`).
+            // (The check's time is taken before it: the launcher reads it as the time checked.)
+            let checked = began.elapsed().as_millis();
             steps.present(&pipelines);
-            say!("{NOTHING_DUE} ({} ms)", began.elapsed().as_millis());
+            say!("{NOTHING_DUE} ({checked} ms)");
             return;
         }
         (Due::GaveUp, _) => {
