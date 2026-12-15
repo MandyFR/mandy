@@ -15606,8 +15606,8 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
 
 /// `LEONIDA_VSYNC=1` (also `on`, `true`): Streamline's swap chain presents
 /// at the refresh where DLSS-G says it can (`crate::slfg::present_params`);
-/// leonida's own presents are not changed by it. As skuza-oss/vodka's
-/// `LARP_VSYNC` (`host::vsync_requested`), GPL-3.0-or-later.
+/// leonida's own presents are not changed by it. As skuza-oss/vodka's VSync
+/// switch (`host::vsync_requested`), GPL-3.0-or-later.
 pub(crate) fn vsync_requested() -> bool {
     static VSYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *VSYNC.get_or_init(|| {
