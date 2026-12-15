@@ -864,8 +864,9 @@ impl Device {
             // Low and high frequency, plus trigger motors when DualSense
             // adaptive triggers are not explicitly disabled (allows late-connected
             // PlayStation pads to receive trigger rumble fallback too). The
-            // stand-in's device has them for a pad that takes it over.
-            rumble_motors: if index <= FALLBACK {
+            // stand-in's device has them for a pad that takes it over
+            // (`takeover`; not with `LEONIDA_PAD_DROP_PAUSE=0`).
+            rumble_motors: if index < PADS || (index == FALLBACK && grace::switch_on()) {
                 if playstation::hooks_enabled() { 0xF } else { 0x3 }
             } else {
                 0
@@ -1232,7 +1233,7 @@ impl State {
         let on = self.grace.on();
         // While the pad in use is gone, no stand-in: the title shows its own
         // "controller disconnected" screen.
-        let held_back = on && self.drop_pause.poll(&pads, &keys, mouse::button_presses(), blocked);
+        let held_back = on && self.drop_pause.poll(&pads, &keys, mouse::activity(), blocked);
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
@@ -1321,6 +1322,7 @@ fn host() -> Box<dyn Source> {
         Ok(sdl) => sdl,
         Err(why) => {
             tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
+            grace::XINPUT_HOST.store(true, Ordering::Relaxed);
             Box::new(host::Host::default())
         }
     }
@@ -1749,10 +1751,13 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
     // The device's host slot: a pad's own, or for the stand-in's device the
-    // pad on it, and wherever the grace period moved either (`grace`).
-    let slot = {
+    // pad on it, and wherever the grace period moved either (`grace`). With
+    // `LEONIDA_PAD_DROP_PAUSE=0` neither moves a pad: no lock taken.
+    let slot = if grace::switch_on() {
         let state = device.hub().state();
         takeover::rumble_slot(device.index, FALLBACK, || state.takeover.slot()).map(|seat| state.grace.host(seat))
+    } else {
+        (device.index < PADS).then_some(device.index)
     };
     let Some(slot) = slot else {
         return;
@@ -2245,6 +2250,31 @@ fn hold_buttons(pads: &mut [Option<PadState>; PADS], held: u32) {
 
 #[cfg(test)]
 #[test]
+fn an_emptied_xinput_slot_is_asked_about_often_through_the_grace_period() {
+    use std::time::Duration;
+    let ms = Duration::from_millis;
+    assert_eq!(host::recheck_after(None), ms(1000), "no slot emptied: once a second");
+    for since in [0, 100, 1500, 2500, 2999] {
+        assert_eq!(host::recheck_after(Some(ms(since))), ms(100), "{since} ms after");
+    }
+    assert!(ms(2999) > grace::GRACE_XINPUT, "fast for the whole grace period");
+    assert_eq!(host::recheck_after(Some(ms(3000))), ms(1000));
+    // Four slots at XInput's worst 67 ms each plus the wait: a copy is
+    // seen well inside the grace period after a second of coming.
+    assert!(ms(1000) + ms(100) + 4 * ms(67) < grace::GRACE_XINPUT);
+}
+
+#[cfg(test)]
+#[test]
+fn switched_off_the_stand_in_device_has_no_motors() {
+    // As before the pad-drop handling: only a pad's own device has them.
+    assert_eq!(Device::new(FALLBACK).info.rumble_motors != 0, grace::switch_on());
+    assert_ne!(Device::new(0).info.rumble_motors, 0);
+    assert_eq!(Device::new(KEYBOARD).info.rumble_motors, 0);
+}
+
+#[cfg(test)]
+#[test]
 fn the_buttons_the_trainer_reads_are_kept_from_every_pad() {
     use leonida_menu::input::PAD_MENU;
     let all = PadState { buttons: host::our_buttons(u16::MAX), ..PadState::default() };
@@ -2287,6 +2317,32 @@ mod host {
     /// so a thread of its own does it, this often
     /// ([`empty_slots`]); the poll thread asks only about slots with a pad.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
+    /// For this long after a slot emptied, empty slots are asked about every
+    /// [`EMPTY_SLOT_FAST`]: an emulator making its virtual pad again is seen
+    /// inside the grace period (`grace::GRACE_XINPUT`), not a second late.
+    const EMPTY_SLOT_FAST_FOR: Duration = Duration::from_secs(3);
+    const EMPTY_SLOT_FAST: Duration = Duration::from_millis(100);
+    /// When a slot last emptied ([`now`] + 1), 0 if none has.
+    static EMPTIED_AT: AtomicU64 = AtomicU64::new(0);
+    /// The thread asking about empty slots, woken when one empties.
+    static EMPTY_SLOTS_THREAD: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+
+    /// How long the empty-slot thread waits before asking again, a slot
+    /// having emptied `since_emptied` ago (`None`: none has).
+    pub(super) fn recheck_after(since_emptied: Option<Duration>) -> Duration {
+        match since_emptied {
+            Some(since) if since < EMPTY_SLOT_FAST_FOR => EMPTY_SLOT_FAST,
+            _ => EMPTY_SLOT_RECHECK,
+        }
+    }
+
+    /// A slot emptied: ask about the empty slots now, then often.
+    fn slot_emptied() {
+        EMPTIED_AT.store(now().saturating_add(1), Ordering::Relaxed);
+        if let Some(thread) = EMPTY_SLOTS_THREAD.get() {
+            thread.unpark();
+        }
+    }
     /// Per host slot: a pad was there when it was last asked about.
     static CONNECTED: [std::sync::atomic::AtomicBool; PADS] = [const { std::sync::atomic::AtomicBool::new(false) }; PADS];
     /// A trigger pressed past this counts as down in the edge lines.
@@ -2376,8 +2432,13 @@ mod host {
                 empty_slots();
                 std::thread::spawn(|| {
                     leonida_tracy::thread_name("gameinput: empty slots");
+                    let _ = EMPTY_SLOTS_THREAD.set(std::thread::current());
                     loop {
-                        std::thread::sleep(EMPTY_SLOT_RECHECK);
+                        let emptied = EMPTIED_AT.load(Ordering::Relaxed);
+                        let since = (emptied != 0).then(|| Duration::from_micros(now().saturating_sub(emptied - 1)));
+                        // Woken early when a slot empties (a spurious wake
+                        // only asks once more).
+                        std::thread::park_timeout(recheck_after(since));
                         empty_slots();
                     }
                 });
@@ -2406,6 +2467,7 @@ mod host {
                 }
                 CONNECTED[slot].store(false, Ordering::Relaxed);
                 self.packets.gone(slot);
+                slot_emptied();
             }
             // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
             let empty_before = (0..slot)

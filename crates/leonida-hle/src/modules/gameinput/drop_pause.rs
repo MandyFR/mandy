@@ -10,9 +10,10 @@
 //! the title's screen takes their A), and a pad connecting again is the
 //! title's to take.
 //!
-//! "In use" means a pad was pressed after the keyboard and mouse last were:
-//! a pad left idle, say switching itself off while the keyboard plays,
-//! changes nothing. Nor does a drop while F10 or the pipeline hold owns
+//! "In use" means a pad was pressed after the keyboard and mouse last were
+//! (a key, a click, the wheel, or the mouse moved [`MOUSE_MOVED`] counts
+//! while captured: aiming with the mouse is using it): a pad left idle, say
+//! switching itself off while the keyboard plays, changes nothing. Nor does a drop while F10 or the pipeline hold owns
 //! input, and presses made while it does say nothing of the device in use.
 //!
 //! The pads seen here are the devices after [`super::grace`]: a pad is gone
@@ -22,6 +23,12 @@
 
 use super::{KeyState, PADS, PadState};
 
+/// Raw mouse travel (|dx| + |dy|, counts) since the last device used that
+/// counts as using the mouse: well under a millimetre of a slow aim at
+/// usual DPIs, above the odd count a mouse knocked by a vibrating pad on
+/// the desk sends.
+const MOUSE_MOVED: u32 = 16;
+
 /// The kind of device the player pressed something on last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Used {
@@ -30,14 +37,20 @@ enum Used {
 }
 
 /// Press edges between two polls: a key going down, a mouse button message
-/// on the window, a pad button going down or a pad leaving rest. Each part
-/// is compared and stored on every poll, whatever the others found.
+/// on the window, the mouse moving or its wheel turning, a pad button going
+/// down or a pad leaving rest. Each part is compared and stored on every
+/// poll, whatever the others found.
 #[derive(Default)]
 struct Presses {
+    /// Whether a poll was seen: the first only takes the counts.
+    primed: bool,
     /// Virtual keys held at the last poll, one bit each.
     keys: [u64; 4],
     /// The window's mouse button-down count at the last poll.
     mouse: u32,
+    /// The mouse's travel count ([`super::mouse::activity`]) when it last
+    /// counted as moved, or when a pad was last pressed.
+    travel: u32,
     /// Per host slot: buttons down, and whether anything was off rest.
     pad_buttons: [u32; PADS],
     pad_pressed: [bool; PADS],
@@ -46,7 +59,11 @@ struct Presses {
 impl Presses {
     /// (a pad pressed something, the keyboard or mouse did) since the last
     /// poll.
-    fn poll(&mut self, pads: &[Option<PadState>; PADS], keys: &[KeyState], mouse: u32) -> (bool, bool) {
+    fn poll(&mut self, pads: &[Option<PadState>; PADS], keys: &[KeyState], (mouse, travel): (u32, u32)) -> (bool, bool) {
+        if !std::mem::replace(&mut self.primed, true) {
+            self.mouse = mouse;
+            self.travel = travel;
+        }
         let mut held = [0u64; 4];
         for k in keys {
             held[usize::from(k.virtual_key >> 6)] |= 1 << (k.virtual_key & 63);
@@ -61,7 +78,11 @@ impl Presses {
             self.pad_buttons[slot] = buttons;
             self.pad_pressed[slot] = pressed;
         }
-        (pad, key || click)
+        let moved = travel.wrapping_sub(self.travel) >= MOUSE_MOVED;
+        if moved || pad {
+            self.travel = travel;
+        }
+        (pad, key || click || moved)
     }
 }
 
@@ -72,7 +93,7 @@ struct Seen {
     any_pad: bool,
     /// A pad pressed something since the last poll.
     pad: bool,
-    /// A key or mouse button did.
+    /// A key or the mouse (button, wheel, motion) did.
     keyboard_mouse: bool,
     /// F10 or the pipeline hold owns input.
     blocked: bool,
@@ -87,17 +108,18 @@ pub(super) struct DropPause {
 }
 
 impl DropPause {
-    /// One poll of the host's pads, keys and mouse button-down count (before
+    /// One poll of the host's pads, keys and mouse activity (button-down
+    /// count and travel, [`super::mouse::activity`]; before
     /// F10 or the pipeline hold blanks them): whether the keyboard's stand-in
     /// pad is held back.
     pub(super) fn poll(
         &mut self,
         pads: &[Option<PadState>; PADS],
         keys: &[KeyState],
-        mouse_presses: u32,
+        mouse: (u32, u32),
         blocked: bool,
     ) -> bool {
-        let (pad, keyboard_mouse) = self.presses.poll(pads, keys, mouse_presses);
+        let (pad, keyboard_mouse) = self.presses.poll(pads, keys, mouse);
         self.step(Seen {
             any_pad: pads.iter().any(Option::is_some),
             pad,
@@ -237,25 +259,61 @@ mod tests {
     fn every_key_click_and_pad_press_is_an_edge_of_its_own() {
         let mut p = Presses::default();
         let none = [None; PADS];
-        assert_eq!(p.poll(&none, &[key(b'W')], 0), (false, true));
-        assert_eq!(p.poll(&none, &[key(b'W')], 0), (false, false), "held is no new press");
+        assert_eq!(p.poll(&none, &[key(b'W')], (0, 0)), (false, true));
+        assert_eq!(p.poll(&none, &[key(b'W')], (0, 0)), (false, false), "held is no new press");
         // A second key over a held one, then up and down again.
-        assert_eq!(p.poll(&none, &[key(b'W'), key(b'A')], 0), (false, true));
-        assert_eq!(p.poll(&none, &[], 0), (false, false));
-        assert_eq!(p.poll(&none, &[key(b'W')], 0), (false, true));
+        assert_eq!(p.poll(&none, &[key(b'W'), key(b'A')], (0, 0)), (false, true));
+        assert_eq!(p.poll(&none, &[], (0, 0)), (false, false));
+        assert_eq!(p.poll(&none, &[key(b'W')], (0, 0)), (false, true));
         // A click while a key is held.
-        assert_eq!(p.poll(&none, &[key(b'W')], 1), (false, true));
-        assert_eq!(p.poll(&none, &[key(b'W')], 1), (false, false));
+        assert_eq!(p.poll(&none, &[key(b'W')], (1, 0)), (false, true));
+        assert_eq!(p.poll(&none, &[key(b'W')], (1, 0)), (false, false));
         // Pad: a button, a second button over it, a stick off rest, drift under the dead zone.
         let pads = |a, x| [None, pad(a, x), None, None];
-        assert_eq!(p.poll(&pads(0, 0.1), &[], 1), (false, false));
-        assert_eq!(p.poll(&pads(0x1000, 0.1), &[], 1), (true, false));
-        assert_eq!(p.poll(&pads(0x1000, 0.1), &[], 1), (false, false));
-        assert_eq!(p.poll(&pads(0x3000, 0.1), &[], 1), (true, false));
-        assert_eq!(p.poll(&pads(0, 0.1), &[], 1), (false, false));
-        assert_eq!(p.poll(&pads(0, 0.9), &[], 1), (true, false));
+        assert_eq!(p.poll(&pads(0, 0.1), &[], (1, 0)), (false, false));
+        assert_eq!(p.poll(&pads(0x1000, 0.1), &[], (1, 0)), (true, false));
+        assert_eq!(p.poll(&pads(0x1000, 0.1), &[], (1, 0)), (false, false));
+        assert_eq!(p.poll(&pads(0x3000, 0.1), &[], (1, 0)), (true, false));
+        assert_eq!(p.poll(&pads(0, 0.1), &[], (1, 0)), (false, false));
+        assert_eq!(p.poll(&pads(0, 0.9), &[], (1, 0)), (true, false));
         // Both in one poll.
-        assert_eq!(p.poll(&pads(0x1000, 0.9), &[key(b'E')], 2), (true, true));
+        assert_eq!(p.poll(&pads(0x1000, 0.9), &[key(b'E')], (2, 0)), (true, true));
+    }
+
+    #[test]
+    fn mouse_motion_and_the_wheel_count_as_using_the_mouse() {
+        let mut p = Presses::default();
+        let none = [None; PADS];
+        // The first poll only takes the counts, however large.
+        assert_eq!(p.poll(&none, &[], (7, 90_000)), (false, false));
+        // A few counts of jitter, even adding up over polls, are not a move...
+        assert_eq!(p.poll(&none, &[], (7, 90_005)), (false, false));
+        assert_eq!(p.poll(&none, &[], (7, 90_015)), (false, false));
+        // ...one more is: a slow aim gets there.
+        assert_eq!(p.poll(&none, &[], (7, 90_016)), (false, true));
+        assert_eq!(p.poll(&none, &[], (7, 90_016)), (false, false));
+        // A wheel message alone, across the counter wrapping.
+        let mut p = Presses::default();
+        p.poll(&none, &[], (0, u32::MAX - 3));
+        assert_eq!(p.poll(&none, &[], (0, (u32::MAX - 3).wrapping_add(super::super::mouse::WHEEL_TRAVEL))), (false, true));
+        // A pad press restarts the count: motion before it says nothing after.
+        let pads = |a| [Some(PadState { buttons: a, ..Default::default() }), None, None, None];
+        let mut p = Presses::default();
+        p.poll(&pads(0), &[], (0, 0));
+        assert_eq!(p.poll(&pads(0), &[], (0, 10)), (false, false));
+        assert_eq!(p.poll(&pads(0x1000), &[], (0, 12)), (true, false));
+        assert_eq!(p.poll(&pads(0x1000), &[], (0, 20)), (false, false));
+    }
+
+    #[test]
+    fn aiming_with_the_mouse_after_the_pad_then_losing_it_is_no_pause() {
+        let mut p = DropPause::default();
+        let pad = [Some(PadState { buttons: 0x1000, ..Default::default() }), None, None, None];
+        let idle = [Some(PadState::default()), None, None, None];
+        assert!(!p.poll(&idle, &[], (0, 0), false));
+        assert!(!p.poll(&pad, &[], (0, 0), false));
+        assert!(!p.poll(&idle, &[], (0, 400), false), "the mouse aims");
+        assert!(!p.poll(&[None; PADS], &[], (0, 400), false), "the pad goes: no hold");
     }
 
     #[test]

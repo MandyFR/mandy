@@ -70,9 +70,17 @@ static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 /// captures the mouse never reaches [`MOUSE_BUTTONS`].
 static BUTTON_PRESSES: AtomicU32 = AtomicU32::new(0);
 
-/// How many mouse button-down messages the window has had (wraps).
-pub(super) fn button_presses() -> u32 {
-    BUTTON_PRESSES.load(Ordering::Relaxed)
+/// Raw mouse travel while captured, |dx| + |dy| in counts, and
+/// [`WHEEL_TRAVEL`] per wheel message (wraps): aiming or scrolling is using
+/// the mouse as much as a click is.
+static MOUSE_TRAVEL: AtomicU32 = AtomicU32::new(0);
+/// The travel a wheel message counts for: enough on its own.
+pub(super) const WHEEL_TRAVEL: u32 = 1 << 10;
+
+/// How many mouse button-down messages the window has had, and the mouse's
+/// travel ([`MOUSE_TRAVEL`]); both wrap.
+pub(super) fn activity() -> (u32, u32) {
+    (BUTTON_PRESSES.load(Ordering::Relaxed), MOUSE_TRAVEL.load(Ordering::Relaxed))
 }
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
@@ -2910,6 +2918,7 @@ pub fn handle_window_message(
                     i32::from(delta)
                 };
                 WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
+                MOUSE_TRAVEL.fetch_add(WHEEL_TRAVEL, Ordering::Relaxed);
             }
             false
         }
@@ -2975,6 +2984,7 @@ pub fn handle_window_message(
                 RAW_DY.fetch_add(dy, Ordering::Relaxed);
                 if dx != 0 || dy != 0 {
                     crate::vehicle::note_mouse_motion();
+                    MOUSE_TRAVEL.fetch_add(dx.unsigned_abs().saturating_add(dy.unsigned_abs()), Ordering::Relaxed);
                 }
                 // The direct camera's share (LEONIDA_MOUSE_CAMERA=direct; nothing otherwise).
                 if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {

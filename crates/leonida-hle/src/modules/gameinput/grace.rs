@@ -20,6 +20,8 @@
 //! The devices the title sees are seats here; which host slot feeds each
 //! one is kept for rumble (`host`).
 
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{PADS, PadState};
@@ -31,6 +33,16 @@ use super::{PADS, PadState};
 /// pauses the game while the player still remembers what happened: a
 /// console itself takes a moment to call a wireless pad lost.
 pub(super) const GRACE: Duration = Duration::from_millis(1500);
+
+/// The grace period when the host's pads come from XInput (no SDL3): it
+/// asks about an empty slot on a thread of its own, every 100 ms after a
+/// slot emptied (`host::recheck_after`) but up to 67 ms a slot, so an
+/// emulator's copy can be seen some 400 ms after it came. A second more
+/// keeps a copy that took a second to come inside the grace period.
+pub(super) const GRACE_XINPUT: Duration = Duration::from_millis(2500);
+
+/// Set when the host's pads come from XInput, before the hub starts.
+pub(super) static XINPUT_HOST: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Seat {
@@ -128,17 +140,23 @@ pub(super) fn enabled_by(raw: Option<&str>) -> bool {
     })
 }
 
-/// The grace period the environment asks for: `None` when
-/// `LEONIDA_PAD_DROP_PAUSE` turns the pad-drop handling off.
+/// `LEONIDA_PAD_DROP_PAUSE`, read once: whether the pad-drop handling is on.
+pub(super) fn switch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled_by(std::env::var("LEONIDA_PAD_DROP_PAUSE").ok().as_deref()))
+}
+
+/// The grace period for the hub: `None` when `LEONIDA_PAD_DROP_PAUSE`
+/// turns the pad-drop handling off.
 pub(super) fn from_env() -> Option<Duration> {
-    let raw = std::env::var("LEONIDA_PAD_DROP_PAUSE").ok();
-    let on = enabled_by(raw.as_deref());
+    let on = switch_on();
+    let grace = if XINPUT_HOST.load(Ordering::Relaxed) { GRACE_XINPUT } else { GRACE };
     tracing::info!(
         on,
-        grace_ms = GRACE.as_millis() as u64,
+        grace_ms = grace.as_millis() as u64,
         "input: pad drop pause (LEONIDA_PAD_DROP_PAUSE)"
     );
-    on.then_some(GRACE)
+    on.then_some(grace)
 }
 
 #[cfg(test)]
@@ -233,6 +251,23 @@ mod tests {
         g.poll([pad(1), None, None, None], t);
         assert_eq!(g.poll([None, pad(1), None, None], ms(t, 8)), [None, pad(1), None, None]);
         assert_eq!(g.poll([None; PADS], ms(t, 16)), [None; PADS]);
+    }
+
+    #[test]
+    fn over_xinput_a_copy_seen_late_is_still_the_same_pad() {
+        let t = Instant::now();
+        let mut g = Grace::new(Some(GRACE_XINPUT));
+        g.poll([pad(1), None, None, None], t);
+        assert_eq!(g.poll([None; PADS], ms(t, 8)), [REST, None, None, None]);
+        // Its copy came after a second, XInput saw it 400 ms later.
+        assert_eq!(g.poll([None; PADS], ms(t, 1400)), [REST, None, None, None]);
+        assert_eq!(g.poll([None, pad(1), None, None], ms(t, 1408)), [pad(1), None, None, None]);
+        // A pad that really dropped out is gone after 2.5 s.
+        let mut g = Grace::new(Some(GRACE_XINPUT));
+        g.poll([pad(1), None, None, None], t);
+        g.poll([None; PADS], ms(t, 8));
+        assert_eq!(g.poll([None; PADS], ms(t, 2507)), [REST, None, None, None]);
+        assert_eq!(g.poll([None; PADS], ms(t, 2508)), [None; PADS]);
     }
 
     #[test]
