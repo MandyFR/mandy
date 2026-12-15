@@ -24,18 +24,26 @@ use leonida_shader::{HwStage, RootType};
 
 use crate::pipeline::Form;
 
-static CACHE: OnceLock<Cache> = OnceLock::new();
+static ROOT: OnceLock<PathBuf> = OnceLock::new();
+static CACHE: OnceLock<Option<Cache>> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
-/// Keeps translated shaders in `dir` from now on.
+pub use crate::cache_generations::set_source_time;
+
+/// Keeps translated shaders in `dir` from now on: in a folder of this translator's there
+/// (`crate::cache_generations`), opened at the first translation, when the translator's settings
+/// are known ([`build`]: they follow the host).
 pub fn use_shader_cache(dir: PathBuf) {
-    match Cache::open(dir) {
-        Ok(cache) => {
-            let _ = CACHE.set(cache);
-        }
-        Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
-    }
+    let _ = ROOT.set(dir);
+}
+
+/// The cache of this translator ([`use_shader_cache`]); `None` without one.
+fn cache() -> Option<&'static Cache> {
+    let root = ROOT.get()?;
+    // Before the cache's own lock: the translator's identity makes the host.
+    let build = build();
+    CACHE.get_or_init(|| crate::cache_generations::open(root, build)).as_ref()
 }
 
 /// Shaders found in the cache and translated since the start.
@@ -140,7 +148,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// one, in an entry of the form's own ([`converter`]).
 pub(crate) fn host_shader_as(form: Form, container: &[u8]) -> Result<HostShader, String> {
     let (id, translate) = converter(form);
-    match CACHE.get() {
+    match cache() {
         Some(cache) => in_cache(cache, build(), id, translate, container),
         None => translate(container).map_err(|e| e.to_string()),
     }
@@ -212,7 +220,7 @@ const KEYED: usize = 32 + 1 + 1 + 32;
 /// kept apart: every other translation is the same in both builds, which
 /// share them. `rules`: the digest of the rules by hash that apply to the
 /// container's program (`leonida_shader::emit::rules_for`).
-fn cached(
+pub(crate) fn cached(
     cache: &Cache,
     id: &'static str,
     build: &[u8; 32],
@@ -597,7 +605,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
 
 /// A stub vertex program's translation for the tests below, its code ending in `tag`.
 #[cfg(test)]
-fn stub_translation(tag: u8) -> HostShader {
+pub(crate) fn stub_translation(tag: u8) -> HostShader {
     HostShader {
         stage: HwStage::Vs,
         dxil: vec![0x44, 0x58, 0x42, 0x43, tag],

@@ -1,0 +1,251 @@
+//! The shader cache's folders per translator (`leonida_pipeline::generations`): the translations of
+//! one translator and its settings (`shader_cache::build`) are kept in `translator-<16 hex>` under the
+//! cache's `shaders` folder, so that those of a translator no build uses any more can be removed as a
+//! whole when a run starts, on a thread of its own below the others (the run does not wait for it).
+//!
+//! What is removed, and when (`LEONIDA_CACHE_CLEANUP=0` keeps everything):
+//! - a translator's folder made by an older source (the commit time `build.rs` puts in the program,
+//!   [`set_source_time`]; without one, the program file's own time) and not used for [`GRACE`];
+//! - the entries of builds before these folders (two hex digit folders right under `shaders`
+//!   holding entry files only), when none of those folders changed for [`GRACE`];
+//! - nothing while another process uses the folder (each holds its lock shared once it has opened
+//!   its translator's folder; an INFO line), nothing of a folder with a file open in it (a WARN
+//!   line), and nothing at all when `shaders` is a link or a junction (a WARN line).
+//!
+//! The precompile's processes (`leonida warm --these`) are started with `LEONIDA_CACHE_CLEANUP=0`:
+//! the process that starts them holds the folder, and has swept it.
+//!
+//! An older program sharing the folder never removes a newer one's translations, and the same
+//! program run with another translator setting (`leonida_shader::SWITCHES`, another card) keeps the
+//! folders of both. The wait keeps an A/B of two builds sharing one cache warm on both sides. The
+//! replacement shaders (`LEONIDA_SHADER_REPLACE`) have no part in it: the cache never holds a
+//! replacement (`shader_replace`), so changing them makes no new folder and removes none.
+
+use std::path::Path;
+use std::sync::OnceLock;
+
+use leonida_pipeline::Cache;
+use leonida_pipeline::generations::{self, Holder, Policy, Swept};
+
+/// The start of a translator's folder name.
+const PREFIX: &str = "translator-";
+/// How long an older translator's folder goes unused before it is removed: three days.
+pub(crate) const GRACE: u64 = 3 * 86_400;
+/// The switch: on unless set to an off word.
+const SWITCH: &str = "LEONIDA_CACHE_CLEANUP";
+
+static SOURCE_TIME: OnceLock<u64> = OnceLock::new();
+static HOLDER: OnceLock<Holder> = OnceLock::new();
+
+/// When the source of this program was made, seconds since 1970 (the program's `build.rs` reads the
+/// commit's time): what tells an older translator's folder from a newer one. Before the cache is
+/// first used.
+pub fn set_source_time(secs: u64) {
+    let _ = SOURCE_TIME.set(secs);
+}
+
+/// When this program's source was made ([`set_source_time`]), else when its file was written; 0
+/// (older than any other: removes nothing but the layout before these folders) if neither is known.
+fn made_at() -> u64 {
+    SOURCE_TIME.get().copied().unwrap_or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| std::fs::metadata(exe).ok())
+            .and_then(|m| m.modified().ok())
+            .map_or(0, secs)
+    })
+}
+
+fn secs(at: std::time::SystemTime) -> u64 {
+    at.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Whether the clean-up is on ([`SWITCH`]): unset or empty, on.
+fn cleanup_on() -> bool {
+    std::env::var_os(SWITCH).is_none_or(|v| v.to_string_lossy().trim().is_empty())
+        || leonida_core::switch::on(SWITCH)
+}
+
+/// The folder of the translator `build` under the cache's `shaders` folder.
+pub(crate) fn folder_name(build: &[u8; 32]) -> String {
+    let hex: String = build[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{PREFIX}{hex}")
+}
+
+/// The cache of the translator `build` under `root` (the cache's `shaders` folder), its mark written;
+/// the older translators' folders are removed on a thread of their own, which then holds the
+/// folder's lock for the rest of the run. `None` (with a WARN) when it cannot be opened: every shader
+/// is then translated afresh.
+pub(crate) fn open(root: &Path, build: &[u8; 32]) -> Option<Cache> {
+    let name = folder_name(build);
+    let made_at = made_at();
+    let opened = Cache::open(root)
+        .and_then(|_| {
+            Ok(generations::enter(
+                root,
+                &name,
+                made_at,
+                secs(std::time::SystemTime::now()),
+            )?)
+        })
+        .and_then(|dir| Cache::open(dir));
+    let cache = match opened {
+        Ok(cache) => cache,
+        Err(e) => {
+            tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh");
+            return None;
+        }
+    };
+    tracing::info!(folder = %root.join(&name).display(), "shader cache: this translator's translations are kept in their own folder");
+    let root = root.to_path_buf();
+    let spawned = std::thread::Builder::new()
+        .name("leonida-shader-cache-tidy".into())
+        .spawn(move || {
+            // Below the title's threads and the pipeline workers, its disk reads and writes too
+            // (background mode lowers the thread's I/O and memory priorities).
+            // SAFETY: plain calls on this thread.
+            unsafe {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+                    THREAD_PRIORITY_LOWEST,
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+            }
+            if cleanup_on() {
+                report(
+                    &root,
+                    tidy(&root, &name, made_at, secs(std::time::SystemTime::now())),
+                );
+            } else {
+                tracing::debug!(
+                    "shader cache: {SWITCH}=0, older translators' translations are kept"
+                );
+            }
+            match generations::hold(&root) {
+                Ok(holder) => {
+                    let _ = HOLDER.set(holder);
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "shader cache: the folder's lock is not held")
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "shader cache: no thread to remove older translators' translations");
+    }
+    Some(cache)
+}
+
+/// Removes under `root` what [`open`]'s thread removes, for the translator folder `current` of a
+/// source made at `made_at`, at `now`.
+pub(crate) fn tidy(root: &Path, current: &str, made_at: u64, now: u64) -> std::io::Result<Swept> {
+    generations::sweep(
+        root,
+        current,
+        &Policy {
+            prefix: PREFIX,
+            id_hex: 16,
+            made_at,
+            now,
+            grace: GRACE,
+        },
+    )
+}
+
+/// The log lines of a [`tidy`].
+fn report(root: &Path, swept: std::io::Result<Swept>) {
+    let swept = match swept {
+        Ok(swept) => swept,
+        Err(e) => {
+            tracing::warn!(error = %e, folder = %root.display(), "shader cache: older translators' translations not removed");
+            return;
+        }
+    };
+    if swept.busy {
+        tracing::info!(
+            folder = %root.display(),
+            "shader cache: another leonida uses this cache folder: older translators' translations are not removed this time"
+        );
+        return;
+    }
+    for (folder, error) in &swept.refused {
+        tracing::warn!(folder, error = %error, "shader cache: an older translator's folder is in use or locked: nothing of it was removed");
+    }
+    for (folder, error) in &swept.unfinished {
+        tracing::warn!(folder, error = %error, "shader cache: an older translator's folder was not deleted whole: the rest is removed at a later start");
+    }
+    if swept.freed > 0 || !swept.removed.is_empty() {
+        tracing::info!(
+            folders = swept.removed.len(),
+            freed_bytes = swept.freed,
+            freed_mb = swept.freed >> 20,
+            kept = swept.kept,
+            "shader cache: older translators' translations removed"
+        );
+    } else {
+        tracing::debug!(
+            kept = swept.kept,
+            "shader cache: no older translator's translations to remove"
+        );
+    }
+}
+
+/// Two translators' entries in the shader cache's folder, the older one's unused for longer than
+/// the wait: a run of the newer one removes the older one's folder, counts the bytes freed, and
+/// serves its own entries again without translating; a run of the older one (an older test build
+/// sharing the folder) removes nothing of the newer one's.
+#[cfg(test)]
+#[test]
+fn an_older_translators_entries_are_removed_and_the_current_ones_served() {
+    use crate::shader_cache::{cached, stub_translation};
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path();
+    let (old, new) = ([1u8; 32], [2u8; 32]);
+    let (old_made, new_made, now) = (1_700_000_000, 1_700_100_000, 1_700_200_000);
+    let fill =
+        |build: &[u8; 32], made_at: u64, used: u64, translate: &(dyn Fn(u8) -> u8 + Sync)| {
+            let cache =
+                Cache::open(generations::enter(root, &folder_name(build), made_at, used).unwrap())
+                    .unwrap();
+            (0..4u8)
+                .map(|n| {
+                    let container = [b'c', n];
+                    cached(
+                        &cache,
+                        "shader.dxil",
+                        build,
+                        true,
+                        false,
+                        &[0; 32],
+                        &container,
+                        |_| Ok(stub_translation(translate(n))),
+                    )
+                    .unwrap()
+                    .dxil[4]
+                })
+                .collect::<Vec<_>>()
+        };
+    assert_eq!(fill(&old, old_made, now - 2 * GRACE, &|n| n), [0, 1, 2, 3]);
+    assert_eq!(fill(&new, new_made, now, &|n| n + 10), [10, 11, 12, 13]);
+    let old_bytes = generations::folder_bytes(&root.join(folder_name(&old)));
+    assert!(old_bytes > 0);
+
+    // The older build, run again: the newer folder is kept.
+    let swept = tidy(root, &folder_name(&old), old_made, now).unwrap();
+    assert!(
+        swept.removed.is_empty() && root.join(folder_name(&new)).is_dir(),
+        "{:?}",
+        swept.removed
+    );
+
+    let swept = tidy(root, &folder_name(&new), new_made, now).unwrap();
+    assert_eq!(swept.removed, [folder_name(&old)]);
+    assert_eq!(swept.freed, old_bytes);
+    assert!(!root.join(folder_name(&old)).exists());
+    assert_eq!(
+        fill(&new, new_made, now, &|_| panic!("translated again")),
+        [10, 11, 12, 13]
+    );
+}

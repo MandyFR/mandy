@@ -1240,17 +1240,7 @@ fn child_of(
         None => these.iter().map(usize::to_string).collect::<Vec<_>>().join(","),
     };
     let spawned = exe.and_then(|exe| {
-        use std::os::windows::process::CommandExt;
-        const IDLE_PRIORITY_CLASS: u32 = 0x40;
-        let mut command = Command::new(exe);
-        command.args(["warm", "--these", &list]);
-        if store.is_some() {
-            command.arg("--store");
-        } else {
-            // (The store is one process the launcher waits for: not idle.)
-            command.creation_flags(IDLE_PRIORITY_CLASS);
-        }
-        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut command = child_command(exe, &list, store.is_some());
         // Leonida (this base): in the job that ends it with this process ([`Job`]).
         spawn_in_job(&mut command)
     });
@@ -1263,6 +1253,25 @@ fn child_of(
     let at = AtomicUsize::new(NO_PIPELINE);
     let (made, ended) = collect_child_at(process, these.len(), silence_limit(store.is_some()), &at, each);
     (made, ended, Some(at.load(Ordering::Relaxed)).filter(|&n| n != NO_PIPELINE))
+}
+
+/// The command of a [`child_of`] process making the pipelines `list` (`@<file>` with `store`). With
+/// `LEONIDA_CACHE_CLEANUP=0`: the process that starts it holds the shader cache's folder and has
+/// cleaned it (`leonida-gpu` `cache_generations`); each child would only find it in use.
+fn child_command(exe: PathBuf, list: &str, store: bool) -> Command {
+    use std::os::windows::process::CommandExt;
+    const IDLE_PRIORITY_CLASS: u32 = 0x40;
+    let mut command = Command::new(exe);
+    command.args(["warm", "--these", list]);
+    command.env("LEONIDA_CACHE_CLEANUP", "0");
+    if store {
+        command.arg("--store");
+    } else {
+        // (The store is one process the launcher waits for: not idle.)
+        command.creation_flags(IDLE_PRIORITY_CLASS);
+    }
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
 }
 
 /// `at` while the process has begun no pipeline it has not made.
@@ -2247,6 +2256,17 @@ d x
         // Simulate a process whose remaining threads stay alive after the diagnostic.
         loop {
             std::thread::park();
+        }
+    }
+
+    /// The precompile's processes do not clean the shader cache: the process that starts them holds
+    /// its folder (`LEONIDA_CACHE_CLEANUP=0` in their environment, store or not).
+    #[test]
+    fn the_precompile_processes_leave_the_shader_cache_alone() {
+        for store in [false, true] {
+            let command = child_command(PathBuf::from("leonida.exe"), "1,2", store);
+            let set: Vec<_> = command.get_envs().filter(|(name, _)| *name == "LEONIDA_CACHE_CLEANUP").collect();
+            assert_eq!(set, [(std::ffi::OsStr::new("LEONIDA_CACHE_CLEANUP"), Some(std::ffi::OsStr::new("0")))], "store {store}");
         }
     }
 

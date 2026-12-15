@@ -342,6 +342,10 @@ fn main() -> Result<()> {
     leonida_tracy::wait_for_profiler();
     let cli = Cli::parse();
     leonida_core::i18n::initialize(cli.lang.as_deref());
+    // The age of this source, for the shader cache's clean-up of older translators' folders.
+    if let Some(time) = header::commit_time() {
+        leonida_gpu::shader_cache::set_source_time(time);
+    }
     match cli.command {
         Command::Inspect {
             file,
