@@ -303,8 +303,9 @@ on any card, which is why the measured default leaves the switch off there.
   translation with the switch on (no pipeline is made). None of the book's programs fails to translate on.
 - A pixel program replaced by hand-written code (`shader_replace`) declares the pairs unpacked. Its pipeline's first
   stage then runs its program's translation unpacked (`translate_unpacked`, a cache entry of its own) where that
-  translation packs, so the two link and draw as off. A replaced vertex or mesh program beside a translated pixel that
-  packs is not handled (no such replacement exists).
+  translation packs, so the two link and draw as off. A translated pixel beside a replaced vertex or mesh program runs
+  unpacked the same way (its quad mask variant too), whether or not that program's translation packs: a translation more
+  where the pixel packs nothing. No such replacement ships.
 - Rectangle lists: the geometry stage that makes a rectangle's fourth corner (`rect_list_gs`) continues float outputs
   and copies the first vertex's integer ones, so a packed dword would carry the first vertex's two values into the
   rectangle's second triangle. A rectangle-list pipeline whose first stage packs therefore runs both stages unpacked

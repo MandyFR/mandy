@@ -50,7 +50,8 @@
 //! (`tests/half_pairs_book.rs`, the guard). A pixel program replaced by hand-written code
 //! (`leonida-gpu` `shader_replace`) declares the unpacked layout: its pipeline's first stage runs
 //! its program's translation unpacked where that translation packs (`emit::translate_unpacked`,
-//! [`with_level`]; its translation says so, `HostShader::packed_outputs`), so the two link. A
+//! [`with_level`]; its translation says so, `HostShader::packed_outputs`), so the two link; a
+//! translated pixel beside a replaced vertex or mesh program runs unpacked the same way. A
 //! pipeline of the console's rectangle lists, lines or points whose first stage packs runs both
 //! stages unpacked: the geometry stage that makes each rectangle's fourth corner (`rect_list_gs`)
 //! continues float outputs and copies integer ones, which a packed dword is, and a line or a point
@@ -215,15 +216,21 @@ pub enum Primitive {
 /// translation exports pairs packed (`HostShader::packed_outputs`), whether its code is a
 /// replacement's (which declares them unpacked), whether the pipeline has a pixel program and its
 /// code is a replacement's (`Some(replaced)`; `None` without one: nothing reads the pairs), and
-/// what it draws ([`Primitive`]). The first stage runs unpacked beside a replaced pixel; both run
-/// unpacked for rectangle lists, lines and points, where a packed half would not be its value.
+/// what it draws ([`Primitive`]). The first stage runs unpacked beside a replaced pixel; a
+/// translated pixel runs unpacked beside a replaced first stage, whatever that stage's translation
+/// says (a replacement made without a translation has none), which costs a translation more where
+/// the pixel packs nothing; both run unpacked for rectangle lists, lines and points, where a packed
+/// half would not be its value.
 pub fn unpacked_stages(
     first_packs: bool,
     first_replaced: bool,
     pixel: Option<bool>,
     primitive: Primitive,
 ) -> (bool, bool) {
-    if !first_packs || first_replaced {
+    if first_replaced {
+        return (false, pixel == Some(false));
+    }
+    if !first_packs {
         return (false, false);
     }
     match pixel {
@@ -945,16 +952,18 @@ mod tests {
         });
     }
 
-    /// Which stages of a pipeline run their program's translation with the pairs unpacked, for
-    /// each kind of primitive and each (first stage packs, first stage replaced, pixel program:
-    /// none, translated or replaced): none where the first stage packs nothing or is a replacement
-    /// (its code declares them unpacked); the first stage where the pixel program is a replacement,
-    /// whatever the primitive; both where the pixel is translated and the pipeline draws the
-    /// console's rectangle lists (a geometry stage makes the fourth corner from three vertices'
-    /// outputs: a packed dword copied from the first vertex is not continued as two 16-bit values),
-    /// lines (the third barycentric is 0 and `attributeAtVertex(2)` is not defined) or points
-    /// (vertices 1 and 2 are not defined); none for triangles with a translated pixel, and none for
-    /// a pipeline without a pixel program (nothing reads the pairs).
+    /// Which stages of a pipeline run their program's translation with the pairs unpacked, for each
+    /// kind of primitive and each (first stage packs, first stage replaced, pixel program: none,
+    /// translated or replaced): beside a first stage that is a replacement (its code declares them
+    /// unpacked), the pixel where it is translated, whatever the primitive and whether the first
+    /// stage's translation packs; none where the first stage packs nothing; the first stage where
+    /// the pixel program is a replacement, whatever the primitive; both where the pixel is
+    /// translated and the pipeline draws the console's rectangle lists (a geometry stage makes the
+    /// fourth corner from three vertices' outputs: a packed dword copied from the first vertex is
+    /// not continued as two 16-bit values), lines (the third barycentric is 0 and
+    /// `attributeAtVertex(2)` is not defined) or points (vertices 1 and 2 are not defined); none
+    /// for triangles with a translated pixel, and none for a pipeline without a pixel program
+    /// (nothing reads the pairs).
     #[test]
     fn stages_run_unpacked_where_packed_pairs_would_not_hold() {
         use Primitive::*;
@@ -969,9 +978,12 @@ mod tests {
                 ((false, false, Some(false)), (false, false)),
                 ((false, false, Some(true)), (false, false)),
                 ((false, false, None), (false, false)),
-                ((true, true, Some(false)), (false, false)),
+                ((true, true, Some(false)), (false, true)),
                 ((true, true, Some(true)), (false, false)),
                 ((true, true, None), (false, false)),
+                ((false, true, Some(false)), (false, true)),
+                ((false, true, Some(true)), (false, false)),
+                ((false, true, None), (false, false)),
             ];
             for ((packs, replaced, pixel), want) in cases {
                 assert_eq!(

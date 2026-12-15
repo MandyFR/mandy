@@ -1975,6 +1975,76 @@ mod gpu {
         }
     }
 
+    /// A vertex or mesh program replaced by hand-written code (`leonida-gpu` `shader_replace`)
+    /// declares the 16-bit pairs unpacked, as its translation with the switch off does (here that
+    /// translation stands for it). With the switch on, the pixel's translation (packed) does not
+    /// link with it; the pixel as `hpairs::unpacked_stages` picks it beside a replaced first stage
+    /// (the runtime's rule, `leonida-gpu` `stage_forms`: translated unpacked, as
+    /// `emit::translate_unpacked` asks for it) links and draws the picture drawn with the switch
+    /// off, pixel for pixel, through a vertex and a mesh program, on the hardware adapter and WARP.
+    #[test]
+    fn a_replaced_producer_links_with_its_pixel_unpacked_and_draws_as_off() {
+        for mesh in [false, true] {
+            let (first, ps) = (producer(mesh), console_ps());
+            let translate = |p: &Program| shader(&p.0, p.1.clone(), p.2.clone());
+            let (replacement, ps_off) = at(Level::Off, || (translate(&first), translate(&ps)));
+            let (first_on, packed, unpacked) = at(Level::On, || {
+                (
+                    translate(&first),
+                    translate(&ps),
+                    hpairs::with_level(Level::Off, || translate(&ps)),
+                )
+            });
+            assert!(
+                first_on.packed_outputs,
+                "mesh {mesh}: the producer packs on"
+            );
+            let (_, pixel) = hpairs::unpacked_stages(
+                first_on.packed_outputs,
+                true,
+                Some(false),
+                hpairs::Primitive::Triangles,
+            );
+            let ps_run = if pixel { &unpacked } else { &packed };
+            let _one = super::super::host::GPU_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut adapters = 0;
+            for (label, warp) in [("hardware", false), ("warp", true)] {
+                let host = match device(warp, mesh) {
+                    Ok(host) => host,
+                    Err(e) => {
+                        eprintln!("{label}: no device ({e}); skipped");
+                        continue;
+                    }
+                };
+                adapters += 1;
+                let off = draw(&host, &replacement, &ps_off, mesh, 8)
+                    .unwrap_or_else(|e| panic!("{label}, mesh {mesh}, off: {e}"));
+                let run = draw(&host, &replacement, ps_run, mesh, 8).unwrap_or_else(|e| {
+                    panic!("{label}, mesh {mesh}, the pixel as the rule picks it: {e}")
+                });
+                let same = off.iter().zip(&run).filter(|(o, p)| o == p).count();
+                eprintln!(
+                    "{label}, mesh {mesh}: {same} of {} pixels as off ({:08x?})",
+                    run.len(),
+                    run[36]
+                );
+                assert_eq!(same, off.len(), "{label}, mesh {mesh}");
+                let refused = draw(&host, &replacement, &packed, mesh, 8);
+                eprintln!(
+                    "{label}, mesh {mesh}: the pixel packed with it: {:?}",
+                    refused.as_ref().map(|_| "linked")
+                );
+                assert!(
+                    refused.is_err(),
+                    "{label}, mesh {mesh}: a packed pixel linked with the unpacked producer"
+                );
+            }
+            assert!(adapters > 0 || no_mesh_adapter(mesh), "no device");
+        }
+    }
+
     /// A rectangle list (three corners a rectangle; the rectangle geometry stage,
     /// `rect_list_gs`, makes the fourth from the vertex program's outputs) whose vertex program
     /// packs a parameter that the pixel interpolates, the fourth corner's values unlike the first

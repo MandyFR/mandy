@@ -176,7 +176,9 @@ fn translated(packed_outputs: bool, replaced: bool) -> super::Translated {
 /// rectangle lists, lines and points whose first stage packs (the geometry stage's fourth corner
 /// would copy a packed dword; a line's third vertex and a point's second and third are not
 /// defined); else each as it is. A pipeline without a pixel program (the quad mask stage made for
-/// it reads only the position) and a replaced first stage run theirs as they are.
+/// it reads only the position) runs its first stage's as it is; a replaced first stage runs its
+/// own code, and a translated pixel beside it runs unpacked (the quad mask variant too), whether
+/// the first stage's translation packs or not.
 #[test]
 fn each_stage_runs_the_form_its_pipeline_needs() {
     use super::super::Form::{Plain, QuadMasked, QuadMaskedUnpacked, Unpacked};
@@ -245,8 +247,21 @@ fn each_stage_runs_the_form_its_pipeline_needs() {
             ),
             (
                 (&both, Some(&plain), false, primitive),
+                (Plain, Some(Unpacked)),
+            ),
+            (
+                (&both, Some(&plain), true, primitive),
+                (Plain, Some(QuadMaskedUnpacked)),
+            ),
+            (
+                (&replaced, Some(&plain), false, primitive),
+                (Plain, Some(Unpacked)),
+            ),
+            (
+                (&replaced, Some(&replaced), false, primitive),
                 (Plain, Some(Plain)),
             ),
+            ((&replaced, None, false, primitive), (Plain, None)),
         ]);
     }
     for ((first, pixel, quad, primitive), want) in cases {
@@ -275,7 +290,8 @@ fn state_of(topology: i32) -> GraphicsState {
 /// (the quad mask variant's pixel too), and so does none of the others (undefined, triangles,
 /// patches, the console's quads, which the host draws as triangles) or one without a graphics
 /// state, which run as the quad flag alone says; beside a replaced pixel the first stage runs
-/// unpacked whatever the type; a first stage that packs nothing runs as it is.
+/// unpacked whatever the type, and beside a replaced first stage the pixel; a first stage that
+/// packs nothing runs as it is.
 #[test]
 fn each_topology_type_picks_the_forms_of_its_stages() {
     use super::super::Form::{Plain, QuadMasked, QuadMaskedUnpacked, Unpacked};
@@ -314,6 +330,11 @@ fn each_topology_type_picks_the_forms_of_its_stages() {
             forms_for(&packs, Some(&replaced), Some(&g), false),
             (Unpacked, Some(Plain)),
             "type {topology}, replaced pixel"
+        );
+        assert_eq!(
+            forms_for(&replaced, Some(&plain), Some(&g), false),
+            (Plain, Some(Unpacked)),
+            "type {topology}, replaced first stage"
         );
         assert_eq!(
             forms_for(&packs, None, Some(&g), false),
