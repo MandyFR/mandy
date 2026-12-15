@@ -66,7 +66,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   source of four memory changes, written here in our own code: a streamed block given back takes off the counts what it
   was charged and the title's count never wraps below zero (`LEONIDA_PAGER_CHARGED`, on,
   `crates/leonida-gpu/src/pager.rs`); the placed buffers' empty spare heaps given back under card or RAM pressure
-  (`LEONIDA_HEAP_SPARE_TRIM`, off, `crates/leonida-gpu/src/heaps.rs`); the textures' compaction listing a sparse heap
+  (`LEONIDA_HEAP_SPARE_TRIM`, on for cards of 2 to 8.5 GiB, `crates/leonida-gpu/src/heaps.rs`); the textures' compaction listing a sparse heap
   only where its own pool has room, and passing over a texture refused lately (`d3d12ma/shim.cpp`,
   `LEONIDA_TEX_COMPACT_SKIP_REFUSED`, with `LEONIDA_TEX_COMPACT`); and the NVIDIA driver's shader cache views taken out
   of the working set (`LEONIDA_DRIVER_CACHE_TRIM`, off, `crates/leonida-gpu/src/drivercache.rs`).
