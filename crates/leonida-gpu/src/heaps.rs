@@ -568,7 +568,8 @@ fn release(kind: usize, released: Option<Heap>) {
     }
 }
 
-// The spares under pressure (`LEONIDA_HEAP_SPARE_TRIM`, off by default).
+// The spares under pressure (`LEONIDA_HEAP_SPARE_TRIM`, on by default on cards
+// of 2 to 8.5 GiB only, `crate::cardmem::heap_defaults`).
 //
 // Each kind keeps one empty heap of 128 MB for the next buffers ([`put_back`]),
 // for the whole run. Under pressure that heap is memory nothing uses: the
@@ -597,11 +598,12 @@ const RAM_SHORT: u64 = 2 << 30;
 const RAM_BACK: u64 = 3 << 30;
 
 /// `LEONIDA_HEAP_SPARE_TRIM`: the spares go back under pressure (comment
-/// above); off by default, read once.
+/// above); unset, on for a card of 2 to 8.5 GiB and off for any other
+/// (`crate::cardmem::heap_defaults`, read once and said in the log).
 fn spare_trim() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = leonida_core::switch::on("LEONIDA_HEAP_SPARE_TRIM");
+        let on = crate::cardmem::heap_defaults().spare_trim;
         if on {
             tracing::info!(
                 "placed buffers: an empty spare heap goes back while the card is past its target (its own) or the \
