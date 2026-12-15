@@ -13453,6 +13453,11 @@ impl HostList {
     /// [`Self::card_constants`], as the buffer and the byte in it (on 256
     /// bytes) the copy is at: what a raw view of the bytes is made from (a
     /// table's constants, `crate::draw`).
+    ///
+    /// Called only under `State::bind` (`crate::draw`), which arms the
+    /// "wait due" flag its copy consumes (`LEONIDA_COPY_SOURCE_BARRIER`): a
+    /// caller outside a bind, after a pass of ours that writes the source,
+    /// would copy without waiting for it.
     pub(crate) fn card_constants_at(
         &self,
         shadow: &crate::shadow::Shadow,
