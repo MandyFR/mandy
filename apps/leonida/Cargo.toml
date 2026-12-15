@@ -44,6 +44,10 @@ diagnostics = [
 # thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
 # release and diag builds.
 tracy = ["leonida-tracy/tracy"]
+# Writes the profile of an exe built with `-Cprofile-generate` every 30 s
+# (`scripts/build_dist_pgo.ps1`): the bench ends the game by force, which
+# skips the profile runtime's write at exit. Only for that instrumented build.
+pgo-gen = []
 # NVIDIA's Aftermath on Windows (`leonida-gpu` `aftermath.rs`, `LEONIDA_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["leonida-hle/aftermath"]
