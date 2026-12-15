@@ -453,10 +453,12 @@ enum Lacks {
 }
 
 fn lacks() -> Option<Lacks> {
-    if dll().is_none() {
-        Some(Lacks::Dll)
-    } else if crate::dlss::ngx().is_none() {
+    // The card first: on one that cannot run it, the menu does not send to the
+    // launcher for a DLL its page there does not offer.
+    if crate::dlss::ngx().is_none() {
         Some(Lacks::Ngx)
+    } else if dll().is_none() {
+        Some(Lacks::Dll)
     } else {
         None
     }
