@@ -232,7 +232,7 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
             // (The check's time is taken before it: the launcher reads it as the time checked.)
             let checked = began.elapsed().as_millis();
             steps.present(&pipelines);
-            say!("{NOTHING_DUE} ({checked} ms)");
+            say!("{NOTHING_DUE} ({} ms)", checked);
             return;
         }
         (Due::GaveUp, _) => {
