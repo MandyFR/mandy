@@ -296,7 +296,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
-    let heap = make(device, kind)?;
+    let heap = make(device, kind, false)?;
     let made = Heap {
         heap: heap.clone(),
         free: Free::first_taken(HEAP, len),
@@ -326,7 +326,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 
 /// A heap of `kind`, made, counted, its residency and name set; `None`
 /// when the driver refuses it (the pool's [`Growth`] says what follows).
-fn make(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
+/// `ahead`: made ahead ([`ahead`]), with no take waiting for it: a refusal
+/// is counted and leaves the pool's [`Growth`] as it is, which only a real
+/// take decides (the next take short of room tries, and is refused or not
+/// by itself). `#[track_caller]`: `crate::made::at` names the taker.
+#[track_caller]
+fn make(device: &ID3D12Device, kind: Kind, ahead: bool) -> Option<ID3D12Heap> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
@@ -348,6 +353,19 @@ fn make(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let error = made.as_ref().err().map(windows::core::Error::code);
     let Some(heap) = made.ok().and(heap) else {
+        if ahead {
+            let n = AHEAD_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if crate::perf_flags::worth_saying(n) {
+                tracing::info!(
+                    ?kind,
+                    ?error,
+                    refused_ahead = n,
+                    "placed buffers: a heap made ahead was refused; the next take short of room tries by itself \
+                     (LEONIDA_HEAP_AHEAD)"
+                );
+            }
+            return None;
+        }
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let previous = pool.growth;
@@ -407,15 +425,28 @@ fn make(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
 // taker (the streaming threads, for the textures' upload memory) waits. On a
 // 5090 at 4K, 19 of 38 frames over 88 ms had streaming threads in it, two or
 // three at once (`LEONIDA_HITCH_MS` stacks). With the switch on, a take that
-// leaves an upload pool without an empty heap has one made on a thread of its
-// own, one at a time; the next take short of room finds it. It is the pool's
-// one spare (module comment, "Heaps go back"): no more memory than the pool
-// keeps once its buffers go back, held a little sooner.
+// leaves an upload pool with less than a quarter of a heap free in all
+// ([`AHEAD_BELOW`]) has one made on a thread of its own, one at a time; the
+// next take short of room finds it. It is the pool's one spare (module
+// comment, "Heaps go back"): no more memory than the pool keeps once its
+// buffers go back, held a little sooner.
+//
+// Not made while the pool still has room (a quarter of a heap or more free):
+// a pool that fills only now and then does not keep a second heap for good.
+// Not made while the RAM is short ([`ram_short_now`]): that is when
+// `LEONIDA_HEAP_SPARE_TRIM` lets the upload spare go, and a heap made ahead
+// then would be let go again a second later. A heap refused here leaves the
+// pool's [`Growth`] as it was ([`make`]): only a take decides it.
 
 /// Whether a heap of each kind is being made ahead.
 static AHEAD: [std::sync::atomic::AtomicBool; 4] = [const { std::sync::atomic::AtomicBool::new(false) }; 4];
-/// Heaps made ahead since the start, and of them the ones a take found.
+/// Heaps made ahead and put in their pool since the start (one let go at
+/// once, the pool having another empty heap by then, is not counted).
 static AHEAD_MADE: AtomicU64 = AtomicU64::new(0);
+/// Heaps made ahead that the driver refused, since the start.
+static AHEAD_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// A heap is made ahead once a pool has less than this free in all.
+const AHEAD_BELOW: u64 = HEAP / 4;
 
 /// `LEONIDA_HEAP_AHEAD`: read once.
 fn ahead_on() -> bool {
@@ -434,25 +465,33 @@ fn ahead_kind(kind: Kind) -> bool {
     kind == Kind::Upload
 }
 
-/// After a take of `kind`: a heap made ahead when the pool has no empty one,
-/// may grow, and none is being made.
+/// Whether a pool with `free` bytes free in all heaps, making heaps
+/// `growth`, has a heap made ahead, the RAM `ram_short` (asked only then).
+fn ahead_wanted(growth: Growth, free: u64, ram_short: impl FnOnce() -> bool) -> bool {
+    growth == Growth::Ready && free < AHEAD_BELOW && !ram_short()
+}
+
+/// After a take of `kind`: a heap made ahead when the pool has less than
+/// [`AHEAD_BELOW`] free, may grow, the RAM is not short and none is being
+/// made.
 fn ahead(device: &ID3D12Device, kind: Kind) {
-    if !ahead_kind(kind) || !ahead_on() {
+    if !ahead_kind(kind) || !ahead_on() || AHEAD[kind as usize].load(Ordering::Acquire) {
         return;
     }
-    {
+    let (growth, free) = {
         let pools = pools();
         let pool = &pools[kind as usize];
-        if pool.growth != Growth::Ready || pool.heaps.iter().flatten().any(Heap::empty) {
-            return;
-        }
+        (pool.growth, pool.heaps.iter().flatten().map(|h| h.free.bytes).sum::<u64>())
+    };
+    if !ahead_wanted(growth, free, ram_short_now) {
+        return;
     }
     if AHEAD[kind as usize].swap(true, Ordering::AcqRel) {
         return;
     }
     let device = device.clone();
     let made = std::thread::Builder::new().name("leonida-heap-ahead".into()).spawn(move || {
-        if let Some(heap) = make(&device, kind) {
+        if let Some(heap) = make(&device, kind, true) {
             install_empty(kind, heap);
         }
         AHEAD[kind as usize].store(false, Ordering::Release);
@@ -895,6 +934,30 @@ mod tests {
         let free = Free::first_taken(HEAP, 0);
         assert!(free.empty(HEAP));
         assert_eq!(free.fit(MOST), Some((0, HEAP)));
+    }
+
+    #[test]
+    fn a_heap_is_made_ahead_only_below_a_quarter_free_ready_and_the_ram_not_short() {
+        let asked = std::cell::Cell::new(0);
+        let short = |s: bool| {
+            let asked = &asked;
+            move || {
+                asked.set(asked.get() + 1);
+                s
+            }
+        };
+        assert!(ahead_wanted(Growth::Ready, 0, short(false)));
+        assert!(ahead_wanted(Growth::Ready, HEAP / 4 - STEP, short(false)));
+        // Room left: a quarter of a heap or more free in all.
+        assert!(!ahead_wanted(Growth::Ready, HEAP / 4, short(false)));
+        assert!(!ahead_wanted(Growth::Ready, HEAP, short(false)));
+        // The RAM short: the spare trim would let it go.
+        assert!(!ahead_wanted(Growth::Ready, 0, short(true)));
+        // A pool that may not grow now.
+        assert!(!ahead_wanted(Growth::RetryAfter { at: 1, streak: 1 }, 0, short(false)));
+        assert!(!ahead_wanted(Growth::Unsupported, 0, short(false)));
+        // Windows is asked only when the pool wants one.
+        assert_eq!(asked.get(), 3);
     }
 
     #[test]

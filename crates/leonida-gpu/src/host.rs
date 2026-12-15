@@ -11419,6 +11419,9 @@ impl Host {
         let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
+        // No cut of upload memory on this thread waits for an arena a
+        // streaming thread is making (`LEONIDA_UPLOAD_ARENA_ONE`).
+        let _no_arena_wait = crate::texevents::NoArenaWait::enter();
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         self.sweep(late);
         crate::submitzones::to(crate::submitzones::Place::Lock);

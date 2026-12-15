@@ -1393,14 +1393,14 @@ pub fn landed(into: Destination, ok: bool) {
     let (id, d, shape, new, origin) = match work {
         Work::Check(check, image) => {
             let image = shifted_image(image);
-            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true);
+            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, true);
             // (Its upload is not queued: the found texture stays as it is.)
             compare(&check, handle, &d.hashes);
             return;
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), true);
             (id, d, shape, new, origin)
         }
     };
@@ -1578,7 +1578,11 @@ fn relocated(
 /// `image`: the layout the range's bytes are in and the title level its
 /// level 0 is, where that is not the texture's own ([`Range::shifted`]).
 /// The bytes detiled are counted in `count`. With `hashes`, each piece
-/// detiled is hashed ([`Detiled::hashes`]).
+/// detiled is hashed ([`Detiled::hashes`]). `wait`: the caller is a
+/// streaming thread (a dstorage thread's read, [`landed`]), which may wait
+/// for an upload arena another thread is making
+/// (`crate::texevents::upload_memory`); a loaded handle handed out
+/// ([`hand_out_loaded`], the title's thread) does not.
 #[allow(clippy::too_many_arguments)]
 fn detile(
     shape: &Shape,
@@ -1590,6 +1594,7 @@ fn detile(
     image: Option<&(leonida_formats::texture::Layout, u32)>,
     count: usize,
     hashes: bool,
+    wait: bool,
 ) -> Detiled {
     let _zone = leonida_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
@@ -1652,7 +1657,7 @@ fn detile(
     if parts.is_empty() {
         return d;
     }
-    let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
+    let Some((buffer, at, data)) = crate::texevents::upload_memory(total, wait) else {
         add(NO_UPLOAD, 1);
         return d;
     };
@@ -4022,7 +4027,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false);
             let layout = shape.layout();
             let slices = if layout.desc.dimension == leonida_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
