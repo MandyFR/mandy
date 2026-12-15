@@ -22,6 +22,10 @@ use crate::{config::Config, process};
 /// answer stands. Both serve the same files, `mandy-win64.zip` checked against the `SHA256SUMS.txt` of the same release,
 /// downloaded only from the hosts [`allowed_update_url`] names. No other forge serves Mandy's releases: a repository of
 /// the same name elsewhere is not ours, and the launcher would install what it serves.
+///
+/// That is for the release's metadata (which version, and its SHA256SUMS.txt). The zip itself is downloaded from GitHub
+/// first, whichever host gave the metadata, and from Mandy's Forgejo when GitHub does not give it ([`FILE_SOURCES`],
+/// [`download_verified_zip_with`]): GitHub serves it some 35 times faster.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Mirror,
@@ -62,7 +66,19 @@ impl Source {
             Source::GitHub => format!("https://github.com/{GITHUB_REPO}/releases/latest"),
         }
     }
+
+    /// The host's plain name, for where a file comes from (GitHub is not the fallback there: it comes first).
+    pub(crate) fn host(self) -> &'static str {
+        match self {
+            Source::Mirror => "Mandy's Forgejo",
+            Source::GitHub => "GitHub",
+        }
+    }
 }
+
+/// Where the release's zip is downloaded from, in this order, whichever host gave the metadata: GitHub serves it at
+/// about 35 MB/s, Mandy's Forgejo at about 1 MB/s (measured 15/12/2026, the same release on both). Each is tried once.
+pub(crate) const FILE_SOURCES: [Source; 2] = [Source::GitHub, Source::Mirror];
 
 /// Reads through Mandy's Forgejo, and through GitHub only when the Forgejo cannot be reached ([`is_unreachable`]). Any
 /// other failure of the Forgejo (HTTP 404, a release it describes badly) is the answer: GitHub is not asked. When both
@@ -510,36 +526,160 @@ fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes
     );
 }
 
+/// The progress stage of a line that says where a file comes from, or that the download moves to the other host: it
+/// goes to launcher.log ([`log_line`]). The update card, which shows a translated text per stage, is not sent it; the
+/// install box shows its message as it shows the others.
+pub(crate) const SOURCE_STAGE: &str = "source";
+
+/// Appends `[updater] text` to `<base>\logs\launcher.log` (the launcher's log, see `process.rs`). Best effort.
+pub(crate) fn log_line(base: &Path, text: &str) {
+    let logs = base.join("logs");
+    let _ = fs::create_dir_all(&logs);
+    if let Ok(mut log) = fs::OpenOptions::new().create(true).append(true).open(logs.join("launcher.log")) {
+        let _ = writeln!(log, "[updater] {text}");
+    }
+}
+
 fn download_verified_zip(
     app: &AppHandle,
     client: &Client,
     info: &UpdateInfo,
     dir: &Path,
+    base: &Path,
 ) -> Result<NamedTempFile> {
     download_verified_zip_with(&HttpFetch(client.clone()), info, Some(dir), &|stage, message, bytes, total| {
-        emit_progress(app, stage, message, bytes, total)
+        if stage == SOURCE_STAGE {
+            log_line(base, &message);
+        } else {
+            emit_progress(app, stage, message, bytes, total)
+        }
     })
 }
 
-/// Downloads the release's mandy-win64.zip and SHA256SUMS.txt (both from the hosts [`allowed_update_url`] takes: the
-/// release's own host, Mandy's Forgejo or the GitHub fallback), within the size limits, and gives the zip only when its
-/// SHA-256 is the one SHA256SUMS.txt names; the temporary file goes otherwise. `dir` is
-/// where the temporary file is made (the system's temporary folder when absent or not writable).
+/// The host the release's metadata came from: Mandy's Forgejo, or GitHub when the Forgejo could not be reached.
+fn metadata_source(info: &UpdateInfo) -> Source {
+    if info.from_fallback { Source::GitHub } else { Source::Mirror }
+}
+
+/// A failure on this PC (the temporary file), not of the host: the other host is not tried for it.
+#[derive(Debug)]
+struct LocalFailure(&'static str);
+
+impl std::fmt::Display for LocalFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for LocalFailure {}
+
+fn local(what: &'static str) -> impl FnOnce(std::io::Error) -> anyhow::Error {
+    move |error| anyhow::Error::new(error).context(LocalFailure(what))
+}
+
+/// The address and size of mandy-win64.zip in the release of the same tag on `source`: the metadata's own when it came
+/// from that host, otherwise read from that host's release of tag `v{version}` (which must be that very tag).
+fn asset_on(fetch: &dyn Fetch, info: &UpdateInfo, source: Source) -> Result<(String, Option<u64>)> {
+    if source == metadata_source(info) {
+        let url = info.asset_url.clone().context("Release is missing mandy-win64.zip")?;
+        return Ok((url, info.asset_size));
+    }
+    let version = &info.latest_version;
+    let there = release_info(fetch, source, &source.tag_api(version))?;
+    ensure!(
+        there.latest_version == *version,
+        "{} answered with release v{} instead of v{version}",
+        source.host(),
+        there.latest_version
+    );
+    let url = there
+        .asset_url
+        .with_context(|| format!("Release v{version} on {} has no {ASSET_NAME}", source.host()))?;
+    Ok((url, there.asset_size.filter(|&size| size > 0)))
+}
+
+/// Downloads mandy-win64.zip from `source` into a temporary file, within the size limit, and gives it only when its
+/// SHA-256 is `expected`.
+fn download_zip_from(
+    fetch: &dyn Fetch,
+    info: &UpdateInfo,
+    source: Source,
+    expected_hash: &str,
+    dir: Option<&Path>,
+    progress: Progress<'_>,
+) -> Result<NamedTempFile> {
+    let host = source.host();
+    let (asset_url, asset_size) = asset_on(fetch, info, source)?;
+    ensure!(
+        allowed_update_url(&asset_url),
+        "Refusing download from an unknown host"
+    );
+    let downloading = format!("Downloading Mandy v{} from {host}…", info.latest_version);
+    progress("downloading", downloading.clone(), 0, asset_size);
+    let (mut response, length) = fetch.open(&asset_url).context("Downloading mandy-win64.zip")?;
+    let total = length.or(asset_size);
+    if let Some(len) = total {
+        ensure!(len <= MAX_RELEASE_ZIP, "Update archive exceeds size limit");
+    }
+
+    let mut temp = dir
+        .map(NamedTempFile::new_in)
+        .unwrap_or_else(NamedTempFile::new)
+        .or_else(|_| NamedTempFile::new())
+        .map_err(local("Creating temporary download file"))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut downloaded = 0u64;
+    let mut last_emit = Instant::now();
+    loop {
+        let n = response
+            .read(&mut buffer)
+            .context("Reading update archive")?;
+        if n == 0 {
+            break;
+        }
+        downloaded += n as u64;
+        ensure!(
+            downloaded <= MAX_RELEASE_ZIP,
+            "Update archive exceeded size limit"
+        );
+        hasher.update(&buffer[..n]);
+        temp.write_all(&buffer[..n]).map_err(local("Writing update archive"))?;
+        if last_emit.elapsed() >= Duration::from_millis(100) {
+            progress("downloading", downloading.clone(), downloaded, total);
+            last_emit = Instant::now();
+        }
+    }
+    temp.flush().map_err(local("Flushing update archive"))?;
+    temp.as_file_mut().seek(SeekFrom::Start(0)).map_err(local("Rewinding update archive"))?;
+
+    progress(
+        "verifying",
+        "Verifying SHA-256 checksum…".to_owned(),
+        downloaded,
+        total,
+    );
+    let actual_hash = format!("{:x}", hasher.finalize());
+    ensure!(
+        actual_hash.eq_ignore_ascii_case(expected_hash),
+        "SHA-256 mismatch for {ASSET_NAME} from {host}: expected {expected_hash}, got {actual_hash}"
+    );
+    Ok(temp)
+}
+
+/// Downloads the release's SHA256SUMS.txt from the host that gave the metadata, then its mandy-win64.zip from the
+/// release of the same tag on GitHub first and on Mandy's Forgejo second ([`FILE_SOURCES`]), each once: the second is
+/// tried when the first has no such release or file, cannot be reached (HTTP 5xx), cuts the download, or serves a zip
+/// whose SHA-256 is not the one SHA256SUMS.txt names. Every address is one [`allowed_update_url`] takes, within the size
+/// limits; the zip is given only with that SHA-256, and a temporary file goes otherwise. `dir` is where the temporary
+/// file is made (the system's temporary folder when absent or not writable). Where each file came from, and a switch of
+/// host, are told as [`SOURCE_STAGE`] progress lines.
 pub(crate) fn download_verified_zip_with(
     fetch: &dyn Fetch,
     info: &UpdateInfo,
     dir: Option<&Path>,
     progress: Progress<'_>,
 ) -> Result<NamedTempFile> {
-    let asset_url = info
-        .asset_url
-        .as_deref()
-        .context("Release is missing mandy-win64.zip")?;
-    ensure!(
-        allowed_update_url(asset_url),
-        "Refusing download from an unknown host"
-    );
-
     let checksums_url = info
         .checksums_url
         .as_deref()
@@ -562,67 +702,43 @@ pub(crate) fn download_verified_zip_with(
         .with_context(|| format!("SHA256SUMS.txt did not contain a SHA-256 entry for {ASSET_NAME}"))?;
 
     progress(
-        "downloading",
-        format!("Downloading Mandy v{} from {}…", info.latest_version, info.source),
+        SOURCE_STAGE,
+        format!("{CHECKSUMS_NAME} of v{} from {}", info.latest_version, metadata_source(info).host()),
         0,
-        info.asset_size,
+        None,
     );
-    let (mut response, length) = fetch.open(asset_url).context("Downloading mandy-win64.zip")?;
-    let total = length.or(info.asset_size);
-    if let Some(len) = total {
-        ensure!(len <= MAX_RELEASE_ZIP, "Update archive exceeds size limit");
-    }
 
-    let mut temp = dir
-        .map(NamedTempFile::new_in)
-        .unwrap_or_else(NamedTempFile::new)
-        .or_else(|_| NamedTempFile::new())
-        .context("Creating temporary download file")?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    let mut downloaded = 0u64;
-    let mut last_emit = Instant::now();
-    loop {
-        let n = response
-            .read(&mut buffer)
-            .context("Reading update archive")?;
-        if n == 0 {
-            break;
-        }
-        downloaded += n as u64;
-        ensure!(
-            downloaded <= MAX_RELEASE_ZIP,
-            "Update archive exceeded size limit"
-        );
-        hasher.update(&buffer[..n]);
-        temp.write_all(&buffer[..n])
-            .context("Writing update archive")?;
-        if last_emit.elapsed() >= Duration::from_millis(100) {
+    let mut failures: Vec<(Source, anyhow::Error)> = Vec::new();
+    for source in FILE_SOURCES {
+        if let Some((failed, error)) = failures.last() {
             progress(
-                "downloading",
-                format!("Downloading Mandy v{} from {}…", info.latest_version, info.source),
-                downloaded,
-                total,
+                SOURCE_STAGE,
+                format!("{} did not give {ASSET_NAME} ({error:#}): downloading it from {} instead", failed.host(), source.host()),
+                0,
+                None,
             );
-            last_emit = Instant::now();
+        }
+        match download_zip_from(fetch, info, source, &expected_hash, dir, progress) {
+            Ok(temp) => {
+                progress(
+                    SOURCE_STAGE,
+                    format!(
+                        "{ASSET_NAME} of v{} from {}, SHA-256 checked against the {CHECKSUMS_NAME} of {}",
+                        info.latest_version,
+                        source.host(),
+                        metadata_source(info).host()
+                    ),
+                    0,
+                    None,
+                );
+                return Ok(temp);
+            }
+            Err(error) if error.downcast_ref::<LocalFailure>().is_some() => return Err(error),
+            Err(error) => failures.push((source, error)),
         }
     }
-    temp.flush().context("Flushing update archive")?;
-    temp.as_file_mut().seek(SeekFrom::Start(0))?;
-
-    progress(
-        "verifying",
-        "Verifying SHA-256 checksum…".to_owned(),
-        downloaded,
-        total,
-    );
-    let actual_hash = format!("{:x}", hasher.finalize());
-    ensure!(
-        actual_hash.eq_ignore_ascii_case(&expected_hash),
-        "SHA-256 mismatch for {ASSET_NAME}: expected {expected_hash}, got {actual_hash}"
-    );
-
-    Ok(temp)
+    let tried: Vec<String> = failures.iter().map(|(source, error)| format!("from {} ({error:#})", source.host())).collect();
+    bail!("{ASSET_NAME} of v{} could not be downloaded {}", info.latest_version, tried.join(", nor "))
 }
 
 /// Relative path allowed to be extracted from a Mandy release archive.
@@ -819,7 +935,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
     };
 
     let client = http_client(Duration::from_secs(300))?;
-    let temp = download_verified_zip(app, &client, &info, &install_dir)?;
+    let temp = download_verified_zip(app, &client, &info, &install_dir, base)?;
 
     emit_progress(
         app,
@@ -957,13 +1073,26 @@ mod tests {
     }
 
     /// Answers from a table; an address in `down` fails as a host that cannot be reached, one in `broken` answers HTTP
-    /// 503. No network. Every address asked is noted.
+    /// 503, one in `cut` drops the connection halfway through its body. No network. Every address asked is noted.
     #[derive(Default)]
     struct Table {
         answers: std::collections::HashMap<String, Vec<u8>>,
         down: Vec<String>,
         broken: Vec<String>,
+        cut: Vec<String>,
         asked: std::cell::RefCell<Vec<String>>,
+    }
+
+    /// A body that stops with a reset connection once its bytes are read.
+    struct CutReader(std::io::Cursor<Vec<u8>>);
+
+    impl Read for CutReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.read(buf)? {
+                0 => Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "connection reset")),
+                n => Ok(n),
+            }
+        }
     }
 
     impl Table {
@@ -979,6 +1108,11 @@ mod tests {
         fn asked_github(&self) -> bool {
             self.asked.borrow().iter().any(|url| url.contains("github"))
         }
+
+        /// How many times `url` was asked.
+        fn times(&self, url: &str) -> usize {
+            self.asked.borrow().iter().filter(|asked| *asked == url).count()
+        }
     }
 
     impl Fetch for Table {
@@ -993,6 +1127,10 @@ mod tests {
             }
             let bytes = self.answers.get(url).ok_or_else(|| NotFound(url.to_owned()))?.clone();
             let len = bytes.len() as u64;
+            if self.cut.iter().any(|c| c == url) {
+                let half = bytes[..bytes.len() / 2].to_vec();
+                return Ok((Box::new(CutReader(std::io::Cursor::new(half))), Some(len)));
+            }
             Ok((Box::new(std::io::Cursor::new(bytes)), Some(len)))
         }
     }
@@ -1088,6 +1226,179 @@ mod tests {
         let mut bytes = Vec::new();
         temp.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, zip);
+    }
+
+    const FORGEJO_ZIP: &str = "https://clearfieldswimming.com/attachments/zip";
+    const FORGEJO_SUMS: &str = "https://clearfieldswimming.com/attachments/sums";
+
+    fn github_zip(tag: &str) -> String {
+        format!("https://github.com/MandyFR/mandy/releases/download/v{tag}/mandy-win64.zip")
+    }
+
+    fn github_sums(tag: &str) -> String {
+        format!("https://github.com/MandyFR/mandy/releases/download/v{tag}/SHA256SUMS.txt")
+    }
+
+    fn sums_of(zip: &[u8]) -> Vec<u8> {
+        format!("{:x}  mandy-win64.zip\n", Sha256::digest(zip)).into_bytes()
+    }
+
+    /// Mandy's Forgejo with release v9.0.0 (latest, and at its tag's address): `zip` and its SHA256SUMS.txt. GitHub
+    /// with the same tag when `github` is given: that zip, and a SHA256SUMS.txt of its own for it.
+    fn forgejo_and_github(zip: &[u8], github: Option<&[u8]>) -> Table {
+        let forgejo = serde_json::json!({"tag_name": "v9.0.0", "assets": [
+            {"name": "mandy-win64.zip", "browser_download_url": FORGEJO_ZIP, "size": zip.len()},
+            {"name": "SHA256SUMS.txt", "browser_download_url": FORGEJO_SUMS},
+        ]})
+        .to_string();
+        let mut table = Table::new()
+            .with(&Source::Mirror.latest_api(), forgejo.as_bytes())
+            .with(&Source::Mirror.tag_api("9.0.0"), forgejo.as_bytes())
+            .with(FORGEJO_ZIP, zip)
+            .with(FORGEJO_SUMS, &sums_of(zip));
+        if let Some(github) = github {
+            let release = serde_json::json!({"tag_name": "v9.0.0", "name": null, "body": null, "assets": [
+                {"name": "mandy-win64.zip", "browser_download_url": github_zip("9.0.0"), "size": github.len()},
+                {"name": "SHA256SUMS.txt", "browser_download_url": github_sums("9.0.0")},
+            ]})
+            .to_string();
+            table = table
+                .with(&Source::GitHub.tag_api("9.0.0"), release.as_bytes())
+                .with(&Source::GitHub.latest_api(), release.as_bytes())
+                .with(&github_zip("9.0.0"), github)
+                .with(&github_sums("9.0.0"), &sums_of(github));
+        }
+        table
+    }
+
+    /// The check, then the download: the zip's bytes (or the error) and the lines that say where the files came from.
+    fn update_through(fetch: &Table) -> (Result<Vec<u8>>, Vec<String>) {
+        let info = check_with(fetch).unwrap();
+        let lines = std::cell::RefCell::new(Vec::new());
+        let result = download_verified_zip_with(fetch, &info, None, &|stage, message, _, _| {
+            if stage == SOURCE_STAGE {
+                lines.borrow_mut().push(message);
+            }
+        })
+        .map(|mut temp| {
+            let mut bytes = Vec::new();
+            temp.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
+        (result, lines.into_inner())
+    }
+
+    /// The Forgejo gives the version and SHA256SUMS.txt; GitHub has the same release: the zip comes from GitHub alone,
+    /// checked against the Forgejo's SHA256SUMS.txt, and the log says so.
+    #[test]
+    fn the_zip_comes_from_github_when_it_has_the_same_release() {
+        let zip = b"release 9.0.0".as_slice();
+        let fake = forgejo_and_github(zip, Some(zip));
+        let (bytes, lines) = update_through(&fake);
+        assert_eq!(bytes.unwrap(), zip);
+        assert_eq!(fake.times(&github_zip("9.0.0")), 1);
+        assert_eq!(fake.times(FORGEJO_ZIP), 0, "{:?}", fake.asked.borrow());
+        // The version and the expected SHA-256 are the Forgejo's: GitHub's latest and its SHA256SUMS.txt are not read.
+        assert_eq!(fake.times(FORGEJO_SUMS), 1);
+        assert_eq!(fake.times(&github_sums("9.0.0")), 0);
+        assert_eq!(fake.times(&Source::GitHub.latest_api()), 0);
+        assert!(lines.iter().any(|l| l == "SHA256SUMS.txt of v9.0.0 from Mandy's Forgejo"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("mandy-win64.zip of v9.0.0 from GitHub,")), "{lines:?}");
+    }
+
+    /// GitHub cannot be reached (a timeout, an HTTP 5xx, at its API or at its file), or cuts the zip halfway: the zip
+    /// comes from the Forgejo, and the log says why.
+    #[test]
+    fn the_zip_comes_from_the_forgejo_when_github_fails() {
+        let zip = b"release 9.0.0".as_slice();
+        for failure in ["api down", "api 503", "file down", "file 503", "file cut"] {
+            let mut fake = forgejo_and_github(zip, Some(zip));
+            let (list, url) = match failure {
+                "api down" => (&mut fake.down, Source::GitHub.tag_api("9.0.0")),
+                "api 503" => (&mut fake.broken, Source::GitHub.tag_api("9.0.0")),
+                "file down" => (&mut fake.down, github_zip("9.0.0")),
+                "file 503" => (&mut fake.broken, github_zip("9.0.0")),
+                _ => (&mut fake.cut, github_zip("9.0.0")),
+            };
+            list.push(url);
+            let (bytes, lines) = update_through(&fake);
+            assert_eq!(bytes.unwrap(), zip, "{failure}");
+            assert_eq!(fake.times(FORGEJO_ZIP), 1, "{failure}");
+            assert!(
+                lines.iter().any(|l| l.starts_with("GitHub did not give mandy-win64.zip (")
+                    && l.ends_with("): downloading it from Mandy's Forgejo instead")),
+                "{failure}: {lines:?}"
+            );
+            assert!(lines.iter().any(|l| l.starts_with("mandy-win64.zip of v9.0.0 from Mandy's Forgejo,")), "{failure}: {lines:?}");
+            if failure == "file cut" {
+                assert!(lines.iter().any(|l| l.contains("connection reset")), "{lines:?}");
+            }
+        }
+    }
+
+    /// GitHub serves a zip whose SHA-256 is not the Forgejo's SHA256SUMS.txt's: the Forgejo's is taken. When the
+    /// Forgejo's is wrong too, the download is refused, each host tried once, and the error names both.
+    #[test]
+    fn a_wrong_sum_on_github_tries_the_forgejo_once_then_refuses() {
+        let zip = b"release 9.0.0".as_slice();
+        let fake = forgejo_and_github(zip, Some(b"another zip"));
+        let (bytes, lines) = update_through(&fake);
+        assert_eq!(bytes.unwrap(), zip);
+        assert!(lines.iter().any(|l| l.contains("SHA-256 mismatch for mandy-win64.zip from GitHub")), "{lines:?}");
+
+        let mut fake = forgejo_and_github(zip, Some(b"another zip"));
+        fake.answers.insert(FORGEJO_ZIP.to_owned(), b"a third zip".to_vec());
+        let (error, _) = update_through(&fake);
+        let error = error.unwrap_err().to_string();
+        assert!(
+            error.contains("SHA-256 mismatch for mandy-win64.zip from GitHub")
+                && error.contains("SHA-256 mismatch for mandy-win64.zip from Mandy's Forgejo"),
+            "{error}"
+        );
+        assert_eq!((fake.times(&github_zip("9.0.0")), fake.times(FORGEJO_ZIP)), (1, 1));
+    }
+
+    /// GitHub has no release of that tag, or one without the zip, or answers with another tag: the zip comes from the
+    /// Forgejo.
+    #[test]
+    fn a_tag_missing_on_github_takes_the_forgejo() {
+        let zip = b"release 9.0.0".as_slice();
+        let without_zip = serde_json::json!({"tag_name": "v9.0.0", "assets": [
+            {"name": "SHA256SUMS.txt", "browser_download_url": github_sums("9.0.0")}]})
+        .to_string();
+        let other_tag = String::from_utf8(release_json("8.0.0")).unwrap();
+        for github in [None, Some(without_zip), Some(other_tag)] {
+            let mut fake = forgejo_and_github(zip, None);
+            if let Some(release) = &github {
+                fake = fake.with(&Source::GitHub.tag_api("9.0.0"), release.as_bytes());
+            }
+            let (bytes, lines) = update_through(&fake);
+            assert_eq!(bytes.unwrap(), zip, "{github:?}");
+            assert_eq!(fake.times(&Source::GitHub.tag_api("9.0.0")), 1);
+            assert_eq!(fake.times(FORGEJO_ZIP), 1);
+            assert!(lines.iter().any(|l| l.starts_with("mandy-win64.zip of v9.0.0 from Mandy's Forgejo,")), "{lines:?}");
+        }
+    }
+
+    /// The metadata come from GitHub (the Forgejo cannot be reached): the zip still comes from GitHub, checked against
+    /// GitHub's SHA256SUMS.txt; when GitHub then fails, the Forgejo's release of that tag is tried.
+    #[test]
+    fn with_github_metadata_the_zip_still_comes_from_github_first() {
+        let zip = b"release 9.0.0".as_slice();
+        let mut fake = forgejo_and_github(zip, Some(zip));
+        fake.down.push(Source::Mirror.latest_api());
+        let (bytes, lines) = update_through(&fake);
+        assert_eq!(bytes.unwrap(), zip);
+        assert_eq!((fake.times(&github_sums("9.0.0")), fake.times(FORGEJO_SUMS), fake.times(FORGEJO_ZIP)), (1, 0, 0));
+        assert!(lines.iter().any(|l| l == "SHA256SUMS.txt of v9.0.0 from GitHub"), "{lines:?}");
+
+        let mut fake = forgejo_and_github(zip, Some(zip));
+        fake.down.push(Source::Mirror.latest_api());
+        fake.cut.push(github_zip("9.0.0"));
+        let (bytes, lines) = update_through(&fake);
+        assert_eq!(bytes.unwrap(), zip);
+        assert_eq!(fake.times(FORGEJO_ZIP), 1);
+        assert!(lines.iter().any(|l| l.starts_with("mandy-win64.zip of v9.0.0 from Mandy's Forgejo, SHA-256 checked against the SHA256SUMS.txt of GitHub")), "{lines:?}");
     }
 
     #[test]

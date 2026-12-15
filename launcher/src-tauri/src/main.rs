@@ -586,6 +586,10 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
     let target = selfinstall::resolve_target(chosen, &places, mode, &selfinstall::forbidden_of_this_pc())?;
     selfinstall::ensure_writable(&target)?;
     let progress = |stage: &str, message: String, bytes: u64, total: Option<u64>| {
+        // Where each file comes from, and a switch of host, also go to launcher.log.
+        if stage == updater::SOURCE_STAGE {
+            updater::log_line(&state.base, &message);
+        }
         let _ = app.emit(
             "selfinstall-progress",
             updater::UpdateProgress { stage: stage.to_owned(), message, bytes, total, fallback: None },
