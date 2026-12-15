@@ -2461,6 +2461,31 @@ pub(crate) fn compaction_on() -> bool {
     compact_mode() != Compact::Off
 }
 
+/// `LEONIDA_TEX_COMPACT_HALF`, off by default (to be measured), with the
+/// compaction on: the compaction between heaps at most half full. A pool
+/// whose heaps are all at most half full is listed too: the free space of
+/// every heap fuller than a sparse one counts as room for it (before, only
+/// that of the heaps more than half full did, so a pool with all its heaps
+/// at 40 % moved nothing), the emptiest heaps are the sources, as many as
+/// what they hold fits in the fuller heaps' free space, and a texture moves
+/// into any heap after the one it leaves in the shim's order (as full, a
+/// higher address). The guard, the pass's bounds, the copy byte for byte
+/// and the checks of what may move are the same (`crate::texheap`,
+/// `d3d12ma/shim.cpp`, `sparse_half`). Read once.
+pub(crate) fn compaction_half() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = compaction_on() && leonida_core::switch::on("LEONIDA_TEX_COMPACT_HALF");
+        if on {
+            tracing::info!(
+                "streamed textures: the compaction also empties heaps into fuller ones at most half full \
+                 (LEONIDA_TEX_COMPACT_HALF)"
+            );
+        }
+        on
+    })
+}
+
 /// The guard of the guarded compaction: whether the pools' heaps, of
 /// `pooled` bytes with `taken` of them in pieces, hold free space enough
 /// for a pass to be worth it. At least [`GUARD_FREE_BLOCKS`] heaps of
@@ -2577,11 +2602,14 @@ fn compaction_pass(mode: Compact) {
 
 /// What the 5 s line of the compaction says, since its last line: the
 /// counts of [`COMPACTED`] then, the pools' heaps then (`crate::texheap`
-/// `pools_held`), and the time [`compaction`] took on the submitting thread.
+/// `pools_held`), the shim's counts then (`crate::texheap`
+/// `compaction_counts`: heaps emptied, moves refused by reason), and the
+/// time [`compaction`] took on the submitting thread.
 struct Window {
     since: std::time::Instant,
     counts: [u64; 8],
     pools: Option<[u64; 3]>,
+    shim: [u64; 5],
     spent: std::time::Duration,
 }
 
@@ -2591,6 +2619,7 @@ impl Window {
             since: std::time::Instant::now(),
             counts: std::array::from_fn(|i| COMPACTED[i].load(Relaxed)),
             pools: crate::texheap::pools_held(),
+            shim: crate::texheap::compaction_counts().unwrap_or_default(),
             spent: std::time::Duration::ZERO,
         }
     }
@@ -2612,41 +2641,67 @@ fn window_tick(mode: Compact, spent: std::time::Duration) {
     }
     let next = Window::now();
     let delta: [u64; 8] = std::array::from_fn(|i| next.counts[i].saturating_sub(w.counts[i]));
-    if delta[1] != 0 || delta[3] != 0 || delta[7] != 0 {
-        tracing::info!("{}", window_text(mode, guarded(), w.since.elapsed(), &delta, w.pools, next.pools, w.spent));
+    let shim: [u64; 5] = std::array::from_fn(|i| next.shim[i].saturating_sub(w.shim[i]));
+    // Also a window where moves were only refused: the compaction stuck.
+    if delta[1] != 0 || delta[3] != 0 || delta[7] != 0 || delta[4] != 0 {
+        let how = Mode { mode, guarded: guarded(), half: compaction_half() };
+        tracing::info!("{}", window_text(how, w.since.elapsed(), &delta, &shim, w.pools, next.pools, w.spent));
     }
     *w = next;
 }
 
-/// The text of the compaction's 5 s line: the window's passes and what
-/// they moved (`delta`, as [`COMPACTED`]), the pools' heaps and their free
-/// space at its start and end (`[count, bytes, taken]`), and the time spent.
-fn window_text(
+/// The compaction's switches, as its 5 s line names them.
+#[derive(Clone, Copy)]
+struct Mode {
     mode: Compact,
     guarded: bool,
+    half: bool,
+}
+
+/// The text of the compaction's 5 s line: the window's passes and what
+/// they moved (`delta`, as [`COMPACTED`]), the moves refused by reason and
+/// the heaps emptied (`shim`, as `crate::texheap::compaction_counts`), the
+/// pools' heaps and their free space at its start and end (`[count, bytes,
+/// taken]`), the heaps and MB given back between the two, and the time
+/// spent.
+fn window_text(
+    how: Mode,
     over: std::time::Duration,
     delta: &[u64; 8],
+    shim: &[u64; 5],
     before: Option<[u64; 3]>,
     after: Option<[u64; 3]>,
     spent: std::time::Duration,
 ) -> String {
+    use crate::texheap::RefusedBy;
     let mb = |b: u64| b >> 20;
     let heaps = |p: Option<[u64; 3]>| p.map_or(0, |p| p[0]);
+    let bytes = |p: Option<[u64; 3]>| p.map_or(0, |p| p[1]);
     let free = |p: Option<[u64; 3]>| p.map_or(0, |p| mb(p[1].saturating_sub(p[2])));
     let given = heaps(before).saturating_sub(heaps(after));
+    let given_mb = mb(bytes(before).saturating_sub(bytes(after)));
     format!(
-        "streamed textures: the compaction ({mode:?}{}) over {:.1} s: {} passes, {} textures moved ({} MB), {} kept \
-         textures dropped, {} moves refused, {} placements let go, {} passes held by the guard; the pools' heaps {} \
-         to {} ({given} given back), {} MB free in them to {} MB; {:.2} ms spent per 5 s",
-        if guarded { ", guarded" } else { "" },
+        "streamed textures: the compaction ({:?}{}{}) over {:.1} s: {} passes, {} textures moved ({} MB), {} kept \
+         textures dropped, {} moves refused ({} no place in the pool's heaps, {} placed only in their own heap or \
+         one no fuller, {} not in a counted piece, {} not made), {} placements let go, {} passes held by the guard; \
+         {} heaps emptied; the pools' heaps {} to {} ({given} given back, {given_mb} MB), {} MB free in them to {} \
+         MB; {:.2} ms spent per 5 s",
+        how.mode,
+        if how.guarded { ", guarded" } else { "" },
+        if how.half { ", half" } else { "" },
         over.as_secs_f64(),
         delta[0],
         delta[1],
         mb(delta[2]),
         delta[3],
         delta[4],
+        shim[RefusedBy::NO_PLACE],
+        shim[RefusedBy::NOT_FULLER],
+        shim[RefusedBy::NOT_OURS],
+        shim[RefusedBy::NOT_MADE],
         delta[7],
         delta[6],
+        shim[0],
         heaps(before),
         heaps(after),
         free(before),
@@ -3253,8 +3308,8 @@ mod refused_tests {
 mod compact_tests {
     use super::{
         COMPACT_BYTES, COMPACT_REFUSED, COMPACT_TEXTURES, Compact, GUARDED_DEFAULT, GUARDED_REFUSED, GUARDED_TEXTURES,
-        Listing, Move, Name, PassBudget, READY_FRAMES, Seen, card_over, compact_pressed, drops_kept_of, guard_lets,
-        member_still, parse_compact, parse_guarded, publish_each, read_listing, ready_expired, run_moves,
+        Listing, Mode, Move, Name, PassBudget, READY_FRAMES, Seen, card_over, compact_pressed, drops_kept_of,
+        guard_lets, member_still, parse_compact, parse_guarded, publish_each, read_listing, ready_expired, run_moves,
         single_plane_subresources, slot_window, take_window, window_step, window_text, with_guard,
     };
     use windows::Win32::Graphics::Direct3D12::*;
@@ -3735,25 +3790,35 @@ mod compact_tests {
     fn the_window_line_says_what_moved_and_what_it_cost() {
         let mb = |n: u64| n << 20;
         let delta = [40, 412, mb(118), 96, 3, 0, 210, 5];
+        let shim = [6, 0, 2, 1, 0];
+        let guarded = Mode { mode: Compact::Near, guarded: true, half: false };
         let text = window_text(
-            Compact::Near,
-            true,
+            guarded,
             std::time::Duration::from_secs(10),
             &delta,
+            &shim,
             Some([21, mb(1344), mb(476)]),
             Some([17, mb(1088), mb(476)]),
             std::time::Duration::from_millis(8),
         );
         assert!(text.contains("(Near, guarded) over 10.0 s"), "{text}");
-        let moved = "40 passes, 412 textures moved (118 MB), 96 kept textures dropped, 3 moves refused, 5 placements \
-                     let go";
+        let moved = "40 passes, 412 textures moved (118 MB), 96 kept textures dropped, 3 moves refused (2 no place in \
+                     the pool's heaps, 1 placed only in their own heap or one no fuller, 0 not in a counted piece, 0 \
+                     not made), 5 placements let go";
         assert!(text.contains(moved), "{text}");
-        assert!(text.contains("210 passes held by the guard"), "{text}");
-        assert!(text.contains("the pools' heaps 21 to 17 (4 given back), 868 MB free in them to 612 MB"), "{text}");
+        assert!(text.contains("210 passes held by the guard; 6 heaps emptied;"), "{text}");
+        assert!(
+            text.contains("the pools' heaps 21 to 17 (4 given back, 256 MB), 868 MB free in them to 612 MB"),
+            "{text}"
+        );
         assert!(text.contains("4.00 ms spent per 5 s"), "{text}");
         let five = std::time::Duration::from_secs(5);
-        let none = window_text(Compact::Near, false, five, &delta, None, None, Default::default());
-        assert!(none.contains("(Near) over 5.0 s") && none.contains("0 given back"), "{none}");
+        let plain = Mode { mode: Compact::Near, guarded: false, half: false };
+        let none = window_text(plain, five, &delta, &[0; 5], None, None, Default::default());
+        assert!(none.contains("(Near) over 5.0 s") && none.contains("0 given back, 0 MB"), "{none}");
+        let half = Mode { mode: Compact::Near, guarded: true, half: true };
+        let named = window_text(half, five, &delta, &shim, None, None, Default::default());
+        assert!(named.contains("(Near, guarded, half) over 5.0 s"), "{named}");
     }
 }
 

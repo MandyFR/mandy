@@ -61,6 +61,24 @@ static const UINT32 INFO_CACHE = 1;
 static const UINT32 NARROW_SEARCH = 2;
 // The account of the bytes each heap holds (`Held`), for the compaction (`LEONIDA_TEX_COMPACT`).
 static const UINT32 ACCOUNT = 4;
+// The compaction between heaps at most half full (`LEONIDA_TEX_COMPACT_HALF`, with `ACCOUNT` only):
+// `leonida_d3d12ma_sparse` counts as room the free space of every heap fuller than the sparse ones
+// (`sparse_half`), and `relocate` takes a heap ranked after the one the texture leaves (`ranks_after`).
+static const UINT32 HALF = 8;
+
+// Why `relocate` refused a move (`Heaps::refused`, `leonida_d3d12ma_compaction_counts`).
+enum Refusal {
+    // The texture is not in a counted piece of a pool of textures that are no targets, or the device
+    // gave no size for it.
+    NOT_OURS = 0,
+    // No place for it in the heaps there are of its pool (none is made).
+    NO_PLACE = 1,
+    // The allocator's place was in the heap it leaves, or in one no fuller.
+    NOT_FULLER = 2,
+    // The texture could not be made in its new place.
+    NOT_MADE = 3,
+    REFUSALS = 4,
+};
 
 // A resource description as a key of the answers kept (`allocation_info`): each of its fields in
 // words of its own, so two descriptions are one key only when every field is the same.
@@ -124,6 +142,13 @@ struct Heaps {
     // Every use of the account (a piece counted or let go, a listing, a heap asked): 0 without it
     // (the layer's tests read it).
     std::atomic<UINT64> touches{0};
+    // With `HALF` (and the account): the compaction between heaps at most half full.
+    bool half = false;
+    // With the account: the heaps of the pools the compaction moves in ([0] and [2]) whose last
+    // counted piece was let go, and `relocate`'s refusals by reason (`Refusal`). Counts only: no
+    // decision reads them.
+    std::atomic<UINT64> emptied{0};
+    std::atomic<UINT64> refused[REFUSALS] = {};
 };
 
 // Adds a piece of `bytes` in `heap` (of pool `pool`) to the account: whether it is counted. Nothing
@@ -154,7 +179,11 @@ static void account_sub(Heaps* heaps, ID3D12Heap* heap, UINT64 bytes) noexcept {
         if (it != heaps->taken.end()) {
             it->second.bytes -= (std::min)(it->second.bytes, bytes);
             // Erased while the heap is still the allocator's: its address is not another's yet.
-            if (it->second.bytes == 0) heaps->taken.erase(it);
+            if (it->second.bytes == 0) {
+                const bool moved_in = it->second.pool == 0 || it->second.pool == 2;
+                if (moved_in) heaps->emptied.fetch_add(1, std::memory_order_relaxed);
+                heaps->taken.erase(it);
+            }
         }
     } catch (...) {
     }
@@ -248,6 +277,7 @@ extern "C" HRESULT leonida_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* ad
     }
     made->info.on = (flags & INFO_CACHE) != 0;
     made->account = (flags & ACCOUNT) != 0;
+    made->half = made->account && (flags & HALF) != 0;
     made->allocator = allocator;
     for (int i = 0; i < 3; ++i) made->pools[i] = pools[i];
     made->block = block;
@@ -590,12 +620,24 @@ extern "C" void leonida_d3d12ma_pools(Heaps* heaps, UINT32 most, UINT64* out) no
 // "nothing sparse" (`Listing::NoSparse`) where it read "sparse heaps, no room" (`Listing::NoRoom`)
 // before: the budget line's count of passes not made for no room no longer counts those.
 // The same-pool rule is adapted from skuza-oss/vodka v0.7.2, GPL-3.0-or-later.
+// With `HALF` the listing is `sparse_half`'s.
+static void sparse_half(Heaps* heaps, UINT32 most, UINT64* sparse, UINT64 cap, UINT64* count, UINT64* room);
+
 extern "C" void leonida_d3d12ma_sparse(Heaps* heaps, UINT32 most, UINT64* sparse, UINT64 cap, UINT64* count,
                                        UINT64* room) noexcept {
     *count = 0;
     *room = 0;
     if (!heaps->account) return;
     heaps->touches.fetch_add(1, std::memory_order_relaxed);
+    if (heaps->half) {
+        try {
+            sparse_half(heaps, most, sparse, cap, count, room);
+        } catch (...) {
+            *count = 0;
+            *room = 0;
+        }
+        return;
+    }
     try {
         // (bytes held, pool, heap).
         std::vector<std::tuple<UINT64, int, ID3D12Heap*>> found;
@@ -628,6 +670,79 @@ extern "C" void leonida_d3d12ma_sparse(Heaps* heaps, UINT32 most, UINT64* sparse
     }
 }
 
+// How full a heap is, for the compaction between heaps at most half full: its bytes taken, then its
+// address for heaps that hold as much, so that every two heaps are in one order. `relocate` with
+// `HALF` moves a texture only into a heap after the one it leaves in that order, so a move never
+// goes back: moving x bytes from a heap of s to one of t >= s adds 2x(t - s) + 2x^2 > 0 to the sum
+// of the squares of the heaps' bytes.
+static bool ranks_after(UINT64 bytes, ID3D12Heap* heap, UINT64 other_bytes, ID3D12Heap* other) {
+    const UINT64 a = reinterpret_cast<UINT64>(heap);
+    const UINT64 b = reinterpret_cast<UINT64>(other);
+    return bytes > other_bytes || (bytes == other_bytes && a > b);
+}
+
+// Whether `relocate` moves a texture out of `here` (holding `here_bytes`) into `there` (holding
+// `there_bytes`), another heap of its pool: a heap that holds more, or with `half` one after it in
+// `ranks_after`'s order.
+static bool moves_into(bool half, UINT64 there_bytes, ID3D12Heap* there, UINT64 here_bytes, ID3D12Heap* here) {
+    return half ? ranks_after(there_bytes, there, here_bytes, here) : there_bytes > here_bytes;
+}
+
+// `leonida_d3d12ma_sparse` with `HALF`: the free space of every heap fuller than a sparse one is room
+// for it, the heaps at most half full included (without `HALF`, only that of the heaps more than
+// half full: a pool whose heaps are all at most half full is never listed, and nothing of it moves).
+// Pool by pool, its heaps in the order of `ranks_after`, the emptiest first: the sparse heaps (at
+// most `most` thousandths of their size) are taken as sources from the emptiest while what they
+// hold, together, fits in the free space of the heaps after the last of them (the room), with at
+// least one heap left to move into. So a pool of three heaps at 40 % lists the emptiest (its 40 %
+// fits in the others' 120 %) and not the second (80 % in 60 %); a pool at 90/40/10 lists the 10 %
+// one, with the free space of both others as its room. The sources of all pools are listed the
+// emptiest first, at most `cap`; the room is that of the pools a heap is listed of. Throws only
+// `std::bad_alloc` (its caller's catch).
+static void sparse_half(Heaps* heaps, UINT32 most, UINT64* sparse, UINT64 cap, UINT64* count, UINT64* room) {
+    // (bytes held, heap) by pool: [0] no targets, [2] on 4 KiB.
+    std::vector<std::pair<UINT64, ID3D12Heap*>> by_pool[3];
+    {
+        std::lock_guard<std::mutex> g(heaps->lock);
+        for (const auto& [heap, t] : heaps->taken) {
+            if (t.pool != 0 && t.pool != 2) continue;
+            by_pool[t.pool].emplace_back((std::min)(t.bytes, heaps->block), heap);
+        }
+    }
+    // (bytes held, pool, heap) of the sources, and each pool's room.
+    std::vector<std::tuple<UINT64, int, ID3D12Heap*>> found;
+    UINT64 pool_room[3] = {0, 0, 0};
+    for (int pool : {0, 2}) {
+        auto& h = by_pool[pool];
+        std::sort(h.begin(), h.end(),
+                  [](const auto& x, const auto& y) { return ranks_after(y.first, y.second, x.first, x.second); });
+        const size_t n = h.size();
+        // after[i]: the free space of the heaps from i on.
+        std::vector<UINT64> after(n + 1, 0);
+        for (size_t i = n; i-- > 0;) after[i] = after[i + 1] + (heaps->block - h[i].first);
+        UINT64 held = 0;
+        size_t k = 0;
+        while (k + 1 < n && h[k].first * 1000 <= heaps->block * most && held + h[k].first <= after[k + 1]) {
+            held += h[k].first;
+            ++k;
+        }
+        for (size_t i = 0; i < k; ++i) found.emplace_back(h[i].first, pool, h[i].second);
+        pool_room[pool] = k > 0 ? after[k] : 0;
+    }
+    std::sort(found.begin(), found.end(), [](const auto& x, const auto& y) {
+        return ranks_after(std::get<0>(y), std::get<2>(y), std::get<0>(x), std::get<2>(x));
+    });
+    bool listed[3] = {false, false, false};
+    for (const auto& [bytes, pool, heap] : found) {
+        if (*count == cap) break;
+        sparse[(*count)++] = reinterpret_cast<UINT64>(heap);
+        listed[pool] = true;
+    }
+    for (int pool = 0; pool < 3; ++pool) {
+        if (listed[pool]) *room += pool_room[pool];
+    }
+}
+
 // The heap `texture`'s piece lies in, as a number: 0 for a texture not placed in a pool's heap here,
 // and for every texture without the account (`texture` is then not looked at).
 extern "C" UINT64 leonida_d3d12ma_heap_of(Heaps* heaps, ID3D12Resource* texture) noexcept {
@@ -650,13 +765,17 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
                         UINT64* bytes) {
     if (!heaps->account) return E_FAIL;
     heaps->touches.fetch_add(1, std::memory_order_relaxed);
+    auto refuse = [heaps](Refusal why, HRESULT hr) {
+        heaps->refused[why].fetch_add(1, std::memory_order_relaxed);
+        return hr;
+    };
     Held* from = held_by(old);
-    if (!from) return E_FAIL;
+    if (!from) return refuse(NOT_OURS, E_FAIL);
     const int pool = from->pool;
     ID3D12Heap* const old_heap = from->heap;
     const bool counted = from->counted;
     from->Release();
-    if ((pool != 0 && pool != 2) || !counted) return E_FAIL;
+    if ((pool != 0 && pool != 2) || !counted) return refuse(NOT_OURS, E_FAIL);
 #if defined(_MSC_VER) || !defined(_WIN32)
     const D3D12_RESOURCE_DESC desc = old->GetDesc();
 #else
@@ -664,32 +783,47 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
     old->GetDesc(&desc);
 #endif
     const D3D12_RESOURCE_ALLOCATION_INFO info = allocation_info(heaps, device, &desc);
-    if (info.SizeInBytes == UINT64_MAX || info.SizeInBytes == 0) return E_FAIL;
+    if (info.SizeInBytes == UINT64_MAX || info.SizeInBytes == 0) return refuse(NOT_OURS, E_FAIL);
     D3D12MA::ALLOCATION_DESC in = {};
     in.CustomPool = heaps->pools[pool];
     in.Flags = D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE | D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
     D3D12MA::Allocation* piece = nullptr;
     HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &piece);
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) return refuse(NO_PLACE, hr);
     // Only into a heap that held more than the one it leaves (before this piece), or the move frees
-    // nothing; where the account cannot be read, no move.
+    // nothing; with `HALF`, one after it in `ranks_after`'s order (as full, a higher address); where
+    // the account cannot be read, no move.
     bool denser = false;
     if (piece->GetHeap() != old_heap) {
         try {
             std::lock_guard<std::mutex> g(heaps->lock);
             auto there = heaps->taken.find(piece->GetHeap());
             auto here = heaps->taken.find(old_heap);
-            denser = there != heaps->taken.end() && here != heaps->taken.end() && there->second.bytes > here->second.bytes;
+            denser = there != heaps->taken.end() && here != heaps->taken.end() &&
+                     moves_into(heaps->half, there->second.bytes, there->first, here->second.bytes, here->first);
         } catch (...) {
             denser = false;
         }
     }
     if (!denser) {
         piece->Release();
-        return E_FAIL;
+        return refuse(NOT_FULLER, E_FAIL);
     }
     *bytes = piece->GetSize();
-    return made_in(heaps, device, piece, pool, &desc, D3D12_RESOURCE_STATE_COPY_DEST, texture);
+    hr = made_in(heaps, device, piece, pool, &desc, D3D12_RESOURCE_STATE_COPY_DEST, texture);
+    if (FAILED(hr)) return refuse(NOT_MADE, hr);
+    return hr;
+}
+
+// Whether `there` (holding `there_bytes`) is a heap `relocate` moves a texture of `here` (holding
+// `here_bytes`) into, with `half` or without, as the account says (for the layer's tests).
+extern "C" int leonida_d3d12ma_test_moves_into(int half, UINT64 there_bytes, UINT64 there, UINT64 here_bytes,
+                                               UINT64 here) {
+    if (there == here) return 0;
+    return moves_into(half != 0, there_bytes, reinterpret_cast<ID3D12Heap*>(there), here_bytes,
+                      reinterpret_cast<ID3D12Heap*>(here))
+               ? 1
+               : 0;
 }
 
 // `relocate` for the layer, from C: what it might throw (the allocation info cache's lock) ends
@@ -715,6 +849,15 @@ extern "C" UINT64 leonida_d3d12ma_account_touches(Heaps* heaps) noexcept {
     return heaps->touches.load(std::memory_order_relaxed);
 }
 
+// The compaction's counts since the start, five numbers: the heaps of the pools it moves in ([0] and
+// [2]) whose last counted piece was let go, then `relocate`'s refusals by reason (`Refusal`: not a
+// counted piece of those pools, no place in its pool's heaps, a place only in its own heap or one no
+// fuller, the texture not made). All 0 without the account. Not a use of the account.
+extern "C" void leonida_d3d12ma_compaction_counts(Heaps* heaps, UINT64* out) noexcept {
+    out[0] = heaps->emptied.load(std::memory_order_relaxed);
+    for (int i = 0; i < REFUSALS; ++i) out[1 + i] = heaps->refused[i].load(std::memory_order_relaxed);
+}
+
 // For the layer's tests (`texheap.rs`), with no device: a `Heaps` with no allocator nor pools, the
 // account on or off, for the account's own calls (`leonida_d3d12ma_sparse`, `_heap_of`, `_relocate`
 // and the two below, which count and let go a piece of `bytes` in the heap numbered `heap`).
@@ -728,6 +871,9 @@ extern "C" Heaps* leonida_d3d12ma_test_heaps_new(int account, UINT64 block) {
 }
 
 extern "C" void leonida_d3d12ma_test_heaps_free(Heaps* heaps) { delete heaps; }
+
+// With the account on: the compaction between heaps at most half full on or off (`HALF`).
+extern "C" void leonida_d3d12ma_test_heaps_half(Heaps* heaps, int half) { heaps->half = heaps->account && half != 0; }
 
 extern "C" int leonida_d3d12ma_test_account_add(Heaps* heaps, UINT64 heap, UINT64 bytes, int pool) {
     return account_add(heaps, reinterpret_cast<ID3D12Heap*>(heap), bytes, pool) ? 1 : 0;

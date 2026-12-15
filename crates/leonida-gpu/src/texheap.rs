@@ -104,6 +104,11 @@ unsafe extern "C" {
         texture: *mut *mut c_void,
         bytes: *mut u64,
     ) -> HRESULT;
+    fn leonida_d3d12ma_compaction_counts(heaps: *mut c_void, out: *mut u64);
+    #[cfg(test)]
+    fn leonida_d3d12ma_test_heaps_half(heaps: *mut c_void, half: i32);
+    #[cfg(test)]
+    fn leonida_d3d12ma_test_moves_into(half: i32, there_bytes: u64, there: u64, here_bytes: u64, here: u64) -> i32;
     #[cfg(test)]
     fn leonida_d3d12ma_account_touches(heaps: *mut c_void) -> u64;
     #[cfg(test)]
@@ -128,11 +133,20 @@ const NARROW_SEARCH: u32 = 2;
 /// it off a texture is placed and let go as before it (no account made,
 /// locked or read).
 const ACCOUNT: u32 = 4;
+/// The compaction between heaps at most half full
+/// (`LEONIDA_TEX_COMPACT_HALF`, `crate::mips::compaction_half`): the
+/// listing counts as room the free space of every heap fuller than a sparse
+/// one, and a move goes into any heap after the one it leaves in the
+/// shim's order (`d3d12ma/shim.cpp`, `sparse_half`, `ranks_after`). Asked
+/// only with the account; without it the listing and the moves are as
+/// before it.
+const HALF: u32 = 8;
 
 fn allocator_flags() -> u32 {
     (u32::from(crate::perf_flags::texheap_info_cache()) * INFO_CACHE)
         | (u32::from(crate::perf_flags::texheap_narrow_search()) * NARROW_SEARCH)
         | (u32::from(crate::mips::compaction_on()) * ACCOUNT)
+        | (u32::from(crate::mips::compaction_half()) * HALF)
 }
 
 /// The size of a heap of the pools' by default: textures of up to this are
@@ -477,7 +491,10 @@ pub(crate) fn heap_of(texture: &ID3D12Resource) -> u64 {
 /// free bytes of the other heaps of those pools; `None` before the first
 /// texture or with none. A sparse heap is listed only where the other heaps
 /// of its own pool have free space, since a texture moves only within its
-/// pool (`d3d12ma/shim.cpp`, `leonida_d3d12ma_sparse`).
+/// pool (`d3d12ma/shim.cpp`, `leonida_d3d12ma_sparse`). With [`HALF`]
+/// (`LEONIDA_TEX_COMPACT_HALF`) the room is the free space of every heap
+/// fuller than the sparse ones listed, and those are only the emptiest
+/// whose bytes fit in it (`sparse_half`).
 pub(crate) fn sparse(cap: usize) -> Option<(Vec<u64>, u64)> {
     let allocator = ALLOCATOR.get()?;
     let mut heaps = vec![0u64; cap];
@@ -503,6 +520,33 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
     crate::made::at("texture moved to a fuller heap", bytes);
     // SAFETY: a reference the call gave us.
     Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
+}
+
+/// The compaction's counts in the shim since the start: the heaps of the
+/// pools it moves in emptied (their last piece let go), then the moves
+/// refused by reason ([`RefusedBy`]); `None` before the first texture. All
+/// 0 with the compaction off (no account).
+pub(crate) fn compaction_counts() -> Option<[u64; 5]> {
+    let allocator = ALLOCATOR.get()?;
+    let mut out = [0u64; 5];
+    // SAFETY: the allocator is live for the run; `out` has the five numbers
+    // the call writes.
+    unsafe { leonida_d3d12ma_compaction_counts(allocator.0, out.as_mut_ptr()) };
+    Some(out)
+}
+
+/// The reasons of a refused move, in [`compaction_counts`]' order after
+/// its first number (the shim's `Refusal`).
+pub(crate) struct RefusedBy;
+impl RefusedBy {
+    /// Not a counted piece of a pool the compaction moves in, or no size.
+    pub(crate) const NOT_OURS: usize = 1;
+    /// No place in the heaps there are of its pool.
+    pub(crate) const NO_PLACE: usize = 2;
+    /// A place only in its own heap or in one no fuller.
+    pub(crate) const NOT_FULLER: usize = 3;
+    /// The texture not made in its new place.
+    pub(crate) const NOT_MADE: usize = 4;
 }
 
 #[cfg(test)]
@@ -763,6 +807,10 @@ mod tests {
         assert_eq!(allocator_flags() & INFO_CACHE != 0, info);
         assert_eq!(allocator_flags() & NARROW_SEARCH != 0, narrow);
         assert_eq!(allocator_flags() & ACCOUNT != 0, crate::mips::compaction_on());
+        assert_eq!(allocator_flags() & HALF != 0, crate::mips::compaction_half());
+        if std::env::var_os("LEONIDA_TEX_COMPACT_HALF").is_none() {
+            assert_eq!(allocator_flags() & HALF, 0, "off by default: the allocator as before it");
+        }
         if std::env::var_os("LEONIDA_TEXHEAP_INFO_CACHE").is_none()
             && std::env::var_os("LEONIDA_TEXHEAP_NARROW_SEARCH").is_none()
         {
@@ -794,14 +842,256 @@ mod tests {
             unsafe { leonida_d3d12ma_test_account_sub(self.0, heap, bytes) }
         }
         fn sparse(&self) -> (Vec<u64>, u64) {
-            let mut heaps = vec![0u64; 8];
+            self.sparse_at_most(8)
+        }
+        fn sparse_at_most(&self, cap: usize) -> (Vec<u64>, u64) {
+            let mut heaps = vec![0u64; cap];
             let (mut count, mut room) = (0u64, 0u64);
+            let out = heaps.as_mut_ptr();
             // SAFETY: a live `Heaps` with no pools (the listing reads only
-            // the account); `heaps` has 8 entries.
-            unsafe { leonida_d3d12ma_sparse(self.0, THIN_MILLI, heaps.as_mut_ptr(), 8, &mut count, &mut room) };
+            // the account); `out` has `cap` entries.
+            unsafe { leonida_d3d12ma_sparse(self.0, THIN_MILLI, out, cap as u64, &mut count, &mut room) };
             heaps.truncate(count as usize);
             (heaps, room)
         }
+        /// The compaction between heaps at most half full on or off (the
+        /// allocator's `HALF`).
+        fn half(&self, on: bool) {
+            // SAFETY: a live `Heaps`.
+            unsafe { leonida_d3d12ma_test_heaps_half(self.0, i32::from(on)) }
+        }
+        fn counts(&self) -> [u64; 5] {
+            let mut out = [0u64; 5];
+            // SAFETY: a live `Heaps`; `out` has the five numbers.
+            unsafe { leonida_d3d12ma_compaction_counts(self.0, out.as_mut_ptr()) };
+            out
+        }
+    }
+
+    /// Whether `relocate` moves a texture of `here` into `there` (heaps as
+    /// numbers, with the bytes they hold).
+    fn moves_into(half: bool, there: (u64, u64), here: (u64, u64)) -> bool {
+        // SAFETY: a plain call on numbers.
+        unsafe { leonida_d3d12ma_test_moves_into(i32::from(half), there.1, there.0, here.1, here.0) == 1 }
+    }
+
+    /// `pct` percent of a heap of 64 MB.
+    fn pct(p: u64) -> u64 {
+        (64u64 << 20) * p / 100
+    }
+
+    /// A seeded sequence of numbers (xorshift), for the listings below.
+    struct Seq(u64);
+    impl Seq {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    /// Heaps of random fill in random pools, at distinct addresses: some at
+    /// 40 % give or take a few, to have pools all at most half full.
+    fn random_heaps(seq: &mut Seq) -> Vec<(u64, u64, i32)> {
+        let n = seq.next() % 13;
+        (0..n)
+            .map(|i| {
+                let pool = [0, 1, 2][(seq.next() % 3) as usize];
+                let bytes = if seq.next() % 2 == 0 {
+                    pct(36) + seq.next() % pct(8)
+                } else {
+                    1 + seq.next() % (64 << 20)
+                };
+                (0x1000 * (i + 1), bytes, pool)
+            })
+            .collect()
+    }
+
+    /// The listing as it was before `LEONIDA_TEX_COMPACT_HALF` (the
+    /// same-pool rule), for the check that it is still that with the switch
+    /// off.
+    fn listing_before(heaps: &[(u64, u64, i32)], block: u64, cap: usize) -> (Vec<u64>, u64) {
+        let mut found = Vec::new();
+        let mut elsewhere = [0u64; 3];
+        for &(heap, bytes, pool) in heaps {
+            if pool != 0 && pool != 2 {
+                continue;
+            }
+            if bytes * 1000 <= block * u64::from(THIN_MILLI) {
+                found.push((bytes, pool, heap));
+            } else {
+                elsewhere[pool as usize] += block - bytes.min(block);
+            }
+        }
+        found.sort();
+        let (mut listed, mut out) = ([false; 3], Vec::new());
+        for (_, pool, heap) in found {
+            if out.len() == cap {
+                break;
+            }
+            if elsewhere[pool as usize] == 0 {
+                continue;
+            }
+            out.push(heap);
+            listed[pool as usize] = true;
+        }
+        let room = (0..3).filter(|&p| listed[p]).map(|p| elsewhere[p]).sum();
+        (out, room)
+    }
+
+    /// Pools whose heaps are all at most half full: without the switch
+    /// nothing is listed (no heap more than half full to count as room);
+    /// with it the emptiest heaps are, while what they hold fits in the
+    /// free space of the fuller ones, that free space being the room.
+    #[test]
+    fn the_half_listing_counts_the_room_of_every_fuller_heap() {
+        let on = TestHeaps::new(true);
+        // 40/40/40, equal: the lowest address is the emptiest by the
+        // shim's order. Its 40 % fits in the two others' 120 %; the second
+        // (80 % in 60 %) does not.
+        assert!(on.add(0x1000, pct(40), 0) && on.add(0x2000, pct(40), 0) && on.add(0x3000, pct(40), 0));
+        assert_eq!(on.sparse(), (vec![], 0), "without the switch: no room, nothing listed");
+        on.half(true);
+        assert_eq!(on.sparse(), (vec![0x1000], 2 * (pct(100) - pct(40))));
+        // 40/40/40 as they are in a run (a few MB apart): the emptiest.
+        on.sub(0x2000, 2 << 20);
+        assert_eq!(on.sparse(), (vec![0x2000], (pct(100) - pct(40)) * 2));
+        on.half(false);
+        assert_eq!(on.sparse(), (vec![], 0));
+    }
+
+    #[test]
+    fn the_half_listing_takes_the_emptiest_and_the_free_space_of_all_the_fuller() {
+        // 90/40/10: before, both sparse heaps listed with only the 90 %
+        // heap's free space; with the switch, the 10 % one (it fits in the
+        // others' 70 %, the 40 % one with it does not: 50 % in 10 %), with
+        // the free space of both.
+        let on = TestHeaps::new(true);
+        assert!(on.add(0x1000, pct(90), 0) && on.add(0x2000, pct(40), 0) && on.add(0x3000, pct(10), 0));
+        assert_eq!(on.sparse(), (vec![0x3000, 0x2000], pct(100) - pct(90)));
+        on.half(true);
+        assert_eq!(on.sparse(), (vec![0x3000], (pct(100) - pct(90)) + (pct(100) - pct(40))));
+
+        // 45 to 48 %: two of them (91 % in 105 %), not three (138 % in 52 %).
+        let four = TestHeaps::new(true);
+        four.half(true);
+        for (i, p) in [45, 46, 47, 48].into_iter().enumerate() {
+            assert!(four.add(0x1000 * (i as u64 + 1), pct(p), 2));
+        }
+        assert_eq!(four.sparse(), (vec![0x1000, 0x2000], (pct(100) - pct(47)) + (pct(100) - pct(48))));
+
+        // One heap alone, or heaps all more than half full: nothing to move
+        // into, or nothing sparse.
+        let one = TestHeaps::new(true);
+        one.half(true);
+        assert!(one.add(0x1000, pct(10), 0));
+        assert_eq!(one.sparse(), (vec![], 0));
+        let full = TestHeaps::new(true);
+        full.half(true);
+        for i in 1..=4 {
+            assert!(full.add(0x1000 * i, pct(60), 0));
+        }
+        assert_eq!(full.sparse(), (vec![], 0), "a source is at most half full, as before");
+
+        // The targets' pool is never listed nor counted, and the two pools'
+        // sources are listed the emptiest first, with both pools' room.
+        let two = TestHeaps::new(true);
+        two.half(true);
+        assert!(two.add(0x1000, pct(30), 0) && two.add(0x2000, pct(40), 0));
+        assert!(two.add(0x3000, pct(20), 2) && two.add(0x4000, pct(45), 2));
+        assert!(two.add(0x5000, pct(5), 1) && two.add(0x6000, pct(50), 1));
+        let room = (pct(100) - pct(40)) + (pct(100) - pct(45));
+        assert_eq!(two.sparse(), (vec![0x3000, 0x1000], room));
+        // At most `cap`: the room is that of the pools listed.
+        assert_eq!(two.sparse_at_most(1), (vec![0x3000], pct(100) - pct(45)));
+    }
+
+    /// A move goes into a heap that holds more than the one it leaves; with
+    /// the switch, into one after it in the shim's order: as full, a higher
+    /// address. Never into its own heap nor an emptier one.
+    #[test]
+    fn the_half_move_goes_only_after_the_heap_it_leaves() {
+        for half in [false, true] {
+            assert!(moves_into(half, (0x2000, pct(41)), (0x1000, pct(40))));
+            assert!(!moves_into(half, (0x2000, pct(39)), (0x1000, pct(40))));
+            assert!(!moves_into(half, (0x1000, pct(40)), (0x1000, pct(40))), "its own heap");
+            assert!(!moves_into(half, (0x1000, pct(40)), (0x2000, pct(40))), "as full, a lower address");
+        }
+        assert!(!moves_into(false, (0x2000, pct(40)), (0x1000, pct(40))), "as before: only a fuller heap");
+        assert!(moves_into(true, (0x2000, pct(40)), (0x1000, pct(40))));
+    }
+
+    /// With the switch off the listing and the moves are those of before
+    /// it, over random pools; with it on the listing keeps its rules: its
+    /// heaps at most half full, the emptiest first, the pool's fullest never
+    /// listed, what they hold within the room.
+    #[test]
+    fn without_the_switch_the_listing_and_the_moves_are_as_before() {
+        let block = 64u64 << 20;
+        let mut seq = Seq(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..2000 {
+            let heaps = random_heaps(&mut seq);
+            let cap = 1 + (seq.next() % 8) as usize;
+            let off = TestHeaps::new(true);
+            let on = TestHeaps::new(true);
+            on.half(true);
+            for &(heap, bytes, pool) in &heaps {
+                assert!(off.add(heap, bytes, pool) && on.add(heap, bytes, pool));
+            }
+            assert_eq!(off.sparse_at_most(cap), listing_before(&heaps, block, cap), "{heaps:?}");
+            // Switched on then off again: as before too.
+            off.half(true);
+            off.half(false);
+            assert_eq!(off.sparse_at_most(cap), listing_before(&heaps, block, cap), "{heaps:?}");
+
+            let (listed, room) = on.sparse_at_most(cap);
+            let of = |h: u64| heaps.iter().find(|x| x.0 == h).copied().unwrap();
+            let mut held = 0;
+            for (i, &h) in listed.iter().enumerate() {
+                let (_, bytes, pool) = of(h);
+                assert!(pool != 1 && bytes * 1000 <= block * u64::from(THIN_MILLI), "{heaps:?}");
+                held += bytes;
+                if i > 0 {
+                    let (prev, prev_bytes, _) = of(listed[i - 1]);
+                    assert!(bytes > prev_bytes || (bytes == prev_bytes && h > prev), "emptiest first: {heaps:?}");
+                }
+                assert!(
+                    heaps.iter().any(|&(o, b, p)| p == pool && o != h && (b > bytes || (b == bytes && o > h))),
+                    "a fuller heap to move into: {heaps:?}"
+                );
+            }
+            assert!(held <= room, "{heaps:?}");
+
+            for _ in 0..8 {
+                let (a, b) = (seq.next() % (block + 1), seq.next() % (block + 1));
+                let (x, y) = (0x1000 * (1 + seq.next() % 4), 0x1000 * (1 + seq.next() % 4));
+                assert_eq!(moves_into(false, (x, a), (y, b)), x != y && a > b);
+            }
+        }
+    }
+
+    /// The counts: a heap of the pools the compaction moves in emptied (its
+    /// last piece let go), not one of the targets'; none without the
+    /// account. A refusal is counted by its reason (here: a texture that is
+    /// no counted piece of the pools, refused before the device is read).
+    #[test]
+    fn the_counts_name_the_heaps_emptied() {
+        let on = TestHeaps::new(true);
+        assert!(on.add(0x1000, 1 << 20, 0) && on.add(0x2000, 1 << 20, 2) && on.add(0x3000, 1 << 20, 1));
+        on.sub(0x1000, 1 << 20);
+        on.sub(0x2000, 1 << 19);
+        on.sub(0x3000, 1 << 20);
+        assert_eq!(on.counts(), [1, 0, 0, 0, 0]);
+        on.sub(0x2000, 1 << 19);
+        assert_eq!(on.counts()[0], 2);
+        let off = TestHeaps::new(false);
+        off.half(true);
+        assert!(!off.add(0x1000, 1 << 20, 0));
+        off.sub(0x1000, 1 << 20);
+        assert_eq!(off.counts(), [0; 5]);
+        assert_eq!(off.sparse(), (vec![], 0), "the switch needs the account");
+        assert_eq!(off.touches(), 0);
     }
     impl Drop for TestHeaps {
         fn drop(&mut self) {
