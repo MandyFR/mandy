@@ -40,6 +40,12 @@ memchr = "2.8.3"
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# BCPack decoding of the dstorage threads, beside our own decoder
+# (`LEONIDA_FAST_BCPACK`; MIT or Apache-2.0).
+fast-bcpack = "0.2.0"
+# One-shot zlib inflate of the dstorage threads when the output bound is
+# known (`LEONIDA_LIBDEFLATE`; Apache-2.0, libdeflate built from C with `cc`).
+libdeflater = "1.27.1"
 # The Lua modding API (`crates/leonida-lua`): Lua 5.4 built from source (MIT).
 mlua = { version = "0.12.3", features = ["lua54", "vendored"] }
 tempfile = "3.27.0"

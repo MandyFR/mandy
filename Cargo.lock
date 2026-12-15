@@ -202,6 +202,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fast-bcpack"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36114b8e8d6cb7ce2321b4374279e3d2f4160b83ddd597f693a46bfa581bd75f"
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -304,6 +310,9 @@ dependencies = [
 [[package]]
 name = "leonida-formats"
 version = "2.0.5"
+dependencies = [
+ "fast-bcpack",
+]
 
 [[package]]
 name = "leonida-game"
@@ -353,6 +362,7 @@ dependencies = [
  "leonida-menu",
  "leonida-pe",
  "leonida-tracy",
+ "libdeflater",
  "opus-pure",
  "tracing",
  "windows",
@@ -439,6 +449,24 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libdeflate-sys"
+version = "1.27.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1be553e65dd566bc924b53a099b6ada959e724965b3599d4414f8e472ef393a0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "libdeflater"
+version = "1.27.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5820a4ffd7233da18345b0e2e3566baaf126e05ca6a373036dd21299427ef6c9"
+dependencies = [
+ "libdeflate-sys",
+]
 
 [[package]]
 name = "libmimalloc-sys"

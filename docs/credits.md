@@ -129,6 +129,8 @@ What Mandy takes from each project, file by file. The short list is in the READM
 - [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (MIT): AMD's address library as Mesa ships it, followed by the
   texture layouts (`crates/leonida-formats/src/texture.rs`), and the GFX10 opcode names
   (`crates/leonida-shader/src/gfx10/opcodes.rs`, generated from ACO's `aco_opcodes.py`).
+- [fast-bcpack](https://crates.io/crates/fast-bcpack) 0.2.0 (MIT OR Apache-2.0) by Sergey Aksenov, a fork of bcpack-rs by Ahmet Dedeler: the DirectStorage workers' BCPack decoding (`LEONIDA_FAST_BCPACK`, `crates/leonida-formats/src/bcpack_fast.rs`), with our decoder for the streams it refuses; its third-party notices ship in the crate.
+- [libdeflater](https://crates.io/crates/libdeflater) 1.27.1 (Apache-2.0), with `libdeflate-sys` and Eric Biggers' libdeflate (MIT) built from its C source: the DirectStorage workers' zlib inflate in one call (`LEONIDA_LIBDEFLATE`, `crates/leonida-hle/src/modules/dstorage.rs`), with zlib-rs for the streams it refuses.
 - [D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator) (MIT) by AMD, vendored
   in `crates/leonida-gpu/d3d12ma/` with its licence and notices.
 - The files the launcher downloads when a setting needs them come from their publishers' own releases, under their
