@@ -323,40 +323,46 @@ pub(crate) fn unless_kept<T>(f: impl FnOnce() -> T) -> (T, bool) {
 
 std::thread_local! {
     /// Leonida: whether [`pipeline`] makes on this thread only a pipeline whose blob is kept, from that blob
-    /// ([`only_if_kept`]). Plain data, no destructor.
-    static PRESENTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// ([`only_if_kept`]): 0 no, 1 yes, 2 yes and one with a blob kept was asked for. Plain data, no destructor.
+    static PRESENTING: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 /// Leonida: runs `f` with [`pipeline`] making only the pipelines whose blob is kept, from their blob: one without a
 /// blob kept (or without a name, or with no blob store) fails at once, quietly ([`naming`]), and nothing is
-/// compiled for it. Gives what `f` gave and whether a pipeline was passed over for want of a blob. For `leonida
+/// compiled for it. Gives what `f` gave, whether a pipeline was passed over for want of a blob, and whether one with
+/// a blob kept was asked for (made from it, or not made: its blob refused and the making without it failed too, or the
+/// device gone). For `leonida
 /// warm`'s driver-blobs step ([`super::known::present`]): the driver sees each blob once before the game, and keeps
 /// what it makes of it in its own cache for this executable.
-pub(crate) fn only_if_kept<T>(f: impl FnOnce() -> T) -> (T, bool) {
-    PRESENTING.with(|p| p.set(true));
+pub(crate) fn only_if_kept<T>(f: impl FnOnce() -> T) -> (T, bool, bool) {
+    PRESENTING.with(|p| p.set(1));
     PASSING.with(|p| p.set((false, false)));
     struct Back;
     impl Drop for Back {
         fn drop(&mut self) {
-            PRESENTING.with(|p| p.set(false));
+            PRESENTING.with(|p| p.set(0));
             PASSING.with(|p| p.set((false, false)));
         }
     }
     let back = Back;
     let made = f();
     let passed = PASSING.with(std::cell::Cell::get).1;
+    let asked = PRESENTING.with(std::cell::Cell::get) == 2;
     drop(back);
-    (made, passed)
+    (made, passed, asked)
 }
 
 /// Leonida: inside [`only_if_kept`], whether the pipeline named `name` is passed over: no name, no blob store, or no
-/// blob kept under it. The pass is noted ([`naming`] is true from then on, for the rest of `f`).
+/// blob kept under it. The pass is noted ([`naming`] is true from then on, for the rest of `f`); one with a blob kept
+/// is noted asked for.
 fn presenting_without_blob(name: Option<&str>) -> bool {
-    if !PRESENTING.with(std::cell::Cell::get) {
+    if PRESENTING.with(std::cell::Cell::get) == 0 {
         return false;
     }
     let kept = name.is_some_and(|name| kept().is_some_and(|Kept(store)| store.has(name)));
-    if !kept {
+    if kept {
+        PRESENTING.with(|p| p.set(2));
+    } else {
         PASSING.with(|p| p.set((p.get().0, true)));
     }
     !kept

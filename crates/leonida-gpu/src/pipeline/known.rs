@@ -758,8 +758,10 @@ pub fn store(dir: &Path, which: &[usize], threads: usize, mut each: impl FnMut(u
 /// what it makes of it in its own cache for this executable. One without a blob kept is passed over, nothing
 /// compiled for it ([`super::library::only_if_kept`]). `each` is told the number before, and after it the
 /// milliseconds and how it came: 1 made from its blob, 2 made again without it (its blob refused by the driver or
-/// damaged: replaced, as the game does), 0 passed over (no blob kept, or not in the book). Past `until` no other
-/// pipeline is begun: those left are not told.
+/// damaged: replaced, as the game does), 0 passed over (no blob kept, or not in the book), 3 not made though its blob
+/// is kept (refused, and the making without it failed too). Past `until` no other pipeline is begun: those left are
+/// not told. False when one was not made though its blob is kept (no other is begun after it) or the device is gone
+/// at the end: the step's process then ends in error, and nothing is marked done.
 ///
 /// Why: a blob the driver accepts is not always whole without its own cache. With that cache cold for a new
 /// executable, a pipeline made from its blob in the game took 1,687 ms of driver time where it took 96 (RTX 5090,
@@ -770,8 +772,14 @@ pub fn present(
     threads: usize,
     until: Option<std::time::Instant>,
     each: impl FnMut(usize, Option<(f64, u8)>) + Send,
-) {
-    go_through(dir, which, threads, Through::Present, until, each);
+) -> bool {
+    let well = go_through(dir, which, threads, Through::Present, until, each);
+    // SAFETY: a plain query on the host device.
+    let device_there = crate::host::host().is_none_or(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    if !device_there {
+        tracing::warn!("driver blobs: the device is gone");
+    }
+    well && device_there
 }
 
 /// What [`go_through`] does with each pipeline.
@@ -785,7 +793,8 @@ enum Through {
 
 /// [`store`] and [`present`]: the pipelines of `which` on `threads` threads, as `how` says, none begun past `until`.
 /// `each` is told 1 for a pipeline kept ([`store`]) or made from its blob ([`present`]), 2 for one [`present`] made
-/// again without its blob, 0 otherwise.
+/// again without its blob, 3 for one [`present`] did not make though its blob is kept (none begun after it: false),
+/// 0 otherwise.
 fn go_through(
     dir: &Path,
     which: &[usize],
@@ -793,7 +802,7 @@ fn go_through(
     how: Through,
     until: Option<std::time::Instant>,
     each: impl FnMut(usize, Option<(f64, u8)>) + Send,
-) {
+) -> bool {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
         let _ = places.insert(hash, (stage, at, len));
@@ -808,6 +817,7 @@ fn go_through(
     let each = Mutex::new(each);
     let tell = |n: usize, came: Option<(f64, u8)>| (each.lock().unwrap_or_else(|e| e.into_inner()))(n, came);
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|s| {
         for _ in 0..threads.max(1) {
             s.spawn(|| {
@@ -850,11 +860,17 @@ fn go_through(
                         }
                         Through::Present => {
                             let _ = super::library::take_last_came();
-                            let (made, _) = super::library::only_if_kept(&mut make);
-                            // Made from its blob (1), or made without it after its blob was refused or damaged (2).
+                            let (made, _, asked) = super::library::only_if_kept(&mut make);
+                            // Made from its blob (1), or made without it after its blob was refused or damaged (2);
+                            // not made with its blob kept (3): the device gone, or refused twice. No other is begun.
                             match (made, super::library::take_last_came()) {
                                 (true, 1) => 1,
                                 (true, 2) => 2,
+                                (false, _) if asked => {
+                                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    next.store(which.len(), std::sync::atomic::Ordering::Relaxed);
+                                    3
+                                }
                                 _ => 0,
                             }
                         }
@@ -864,6 +880,7 @@ fn go_through(
             });
         }
     });
+    !failed.into_inner()
 }
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and
