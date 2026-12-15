@@ -173,6 +173,9 @@ pub struct Swept {
     /// they hold an entry of a name it does not expect, a link or a junction,
     /// or one that could not be read.
     pub foreign: Vec<String>,
+    /// [`sweep_unused`]: an entry dated ahead of the clock by more than
+    /// [`AHEAD_MOST`] (its name): nothing was removed.
+    pub ahead: Option<String>,
 }
 
 /// Removes under `root` the `.trash-*` folders an earlier sweep left, the
@@ -268,18 +271,32 @@ pub struct ByUse<'a> {
     pub grace: u64,
 }
 
-/// Removes under `root` the `.trash-*` folders an earlier sweep left and the
-/// folders of a name `by` accepts, other than `current`, unused for the grace:
-/// a folder is last used at the later of its mark's `used` ([`MARK`], written
-/// by [`enter`] when a process starts on it) and the newest time a file or
-/// folder in it was changed (without a mark, that time alone). A folder that
-/// holds an entry `by` does not expect, a link or a junction, or one that
-/// cannot be read, is kept whole. The same protections as [`sweep`]: nothing
-/// if another process holds the root's lock ([`hold`]), an error if the root
-/// is a link or a junction, never a link or a junction under it, each folder
-/// moved into a bin before it is deleted (not moved: a file open in it, kept
-/// whole), its mark read again there and the folder put back if a process
-/// entered it meanwhile.
+/// How far ahead of now a time seen by [`sweep_unused`] may be (a clock a
+/// little off, a file system's rounding) before the sweep takes the clock as
+/// wrong and removes nothing: five minutes.
+pub const AHEAD_MOST: u64 = 300;
+
+/// Removes under `root` the bins an earlier [`sweep_unused`] left and the
+/// folders of a name `by` accepts, other than `current`, unused for the grace.
+///
+/// - A folder is last used at the later of its mark's `used` ([`MARK`],
+///   written by [`enter`] when a process starts on it) and the newest time a
+///   file or folder in it was changed (without a mark, that time alone). The
+///   mark is read first: used within the grace, the folder is kept without
+///   going through it.
+/// - A folder that holds an entry `by` does not expect, a link or a junction,
+///   or one that cannot be read, is kept whole ([`Swept::foreign`]).
+/// - A bin is emptied only if its name is exactly the one this sweep gives
+///   (`.trash-<process>-<n>`, digits) and every folder in it is a folder `by`
+///   accepts, by its name and all it holds; any other is kept whole.
+/// - A time ahead of `now` by more than [`AHEAD_MOST`] (an entry of the root,
+///   a mark, a file in a folder or a bin gone through) removes nothing at all
+///   ([`Swept::ahead`]): every decision is taken before anything is removed.
+/// - The same protections as [`sweep`]: nothing if another process holds the
+///   root's lock ([`hold`]), an error if the root is a link or a junction,
+///   never a link or a junction under it, each folder moved into a bin before
+///   it is deleted (not moved: a file open in it, kept whole), its mark read
+///   again there and the folder put back if a process entered it meanwhile.
 pub fn sweep_unused(root: &Path, current: &str, by: &ByUse<'_>) -> io::Result<Swept> {
     if is_link(&std::fs::symlink_metadata(root)?) {
         return Err(io::Error::other(
@@ -304,50 +321,105 @@ pub fn sweep_unused(root: &Path, current: &str, by: &ByUse<'_>) -> io::Result<Sw
         now: by.now,
         grace: by.grace,
     };
+    let ahead_of_now = |at: u64| at > by.now.saturating_add(AHEAD_MOST);
+    let ahead = |what: String| -> io::Result<Swept> {
+        Ok(Swept {
+            ahead: Some(what),
+            ..Swept::default()
+        })
+    };
     let mut swept = Swept::default();
-    let mut trash = Vec::new();
+    let mut bins = Vec::new();
     let mut candidates = Vec::new();
     for entry in std::fs::read_dir(root)?.flatten() {
-        // Only plain folders: never a link or a junction, nor what is behind one.
         let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
             continue;
         };
+        let name = entry.file_name();
+        // The clock: any entry of the root, a file too, changed ahead of now.
+        if meta.modified().ok().map(secs_of).is_some_and(ahead_of_now) {
+            return ahead(name.to_string_lossy().into_owned());
+        }
+        // Only plain folders: never a link or a junction, nor what is behind one.
         if !meta.is_dir() || is_link(&meta) {
             continue;
         }
-        let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         if name == current {
             continue;
         }
-        if name.starts_with(TRASH) {
-            trash.push(entry.path());
+        if is_our_bin(name) {
+            bins.push((name.to_owned(), entry.path()));
         } else if (by.folder)(name) {
             candidates.push((name.to_owned(), entry.path()));
         }
     }
-    for dir in trash {
-        let bytes = folder_bytes(&dir);
-        let _ = std::fs::remove_dir_all(&dir);
-        swept.freed += bytes.saturating_sub(folder_bytes(&dir));
-    }
-    for (name, dir) in candidates {
-        let Some(newest) = survey(&dir, &mut Vec::new(), by.entry) else {
-            swept.foreign.push(name);
-            continue;
-        };
-        let marked = std::fs::read_to_string(dir.join(MARK))
-            .ok()
-            .and_then(|t| Mark::parse(&t))
-            .map_or(0, |m| m.used);
-        if unused(marked.max(newest), &policy) {
-            remove_generation(root, &name, &dir, &policy, &mut swept);
-        } else {
-            swept.kept += 1;
+    // Every decision before anything is removed: a time ahead of now found on
+    // the way removes nothing.
+    let mut bins_to_empty = Vec::new();
+    for (name, bin) in bins {
+        match bin_survey(&bin, by) {
+            Some(newest) if ahead_of_now(newest) => return ahead(name),
+            Some(_) => bins_to_empty.push(bin),
+            None => swept.foreign.push(name),
         }
+    }
+    let mut to_remove = Vec::new();
+    for (name, dir) in candidates {
+        let mark = std::fs::read_to_string(dir.join(MARK))
+            .ok()
+            .and_then(|t| Mark::parse(&t));
+        let marked = mark.map_or(0, |m| m.used);
+        if ahead_of_now(marked) {
+            return ahead(format!("{name}/{MARK}"));
+        }
+        if mark.is_some() && !unused(marked, &policy) {
+            // Used within the grace by its mark: not gone through.
+            swept.kept += 1;
+            continue;
+        }
+        match survey(&dir, &mut Vec::new(), by.entry) {
+            None => swept.foreign.push(name),
+            Some(newest) if ahead_of_now(newest) => return ahead(name),
+            Some(newest) if unused(marked.max(newest), &policy) => to_remove.push((name, dir)),
+            Some(_) => swept.kept += 1,
+        }
+    }
+    for bin in bins_to_empty {
+        let bytes = folder_bytes(&bin);
+        let _ = std::fs::remove_dir_all(&bin);
+        swept.freed += bytes.saturating_sub(folder_bytes(&bin));
+    }
+    for (name, dir) in to_remove {
+        remove_generation(root, &name, &dir, &policy, &mut swept);
     }
     drop(lock);
     Ok(swept)
+}
+
+/// Whether `name` is exactly a bin's name as [`to_bin`] gives it:
+/// `.trash-<process>-<n>`, both in decimal digits.
+fn is_our_bin(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    name.strip_prefix(TRASH)
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(process, n)| digits(process) && digits(n))
+}
+
+/// The newest time in the bin `bin` if all it holds is folders `by` accepts,
+/// by their names and all they hold ([`survey`]); `None` otherwise (a file, a
+/// link or a junction, a folder of another name or holding another entry).
+fn bin_survey(bin: &Path, by: &ByUse<'_>) -> Option<u64> {
+    let mut newest = modified_no_follow(bin)?;
+    for e in std::fs::read_dir(bin).ok()? {
+        let e = e.ok()?;
+        let meta = std::fs::symlink_metadata(e.path()).ok()?;
+        if !meta.is_dir() || is_link(&meta) || !(by.folder)(e.file_name().to_str()?) {
+            return None;
+        }
+        newest = newest.max(survey(&e.path(), &mut Vec::new(), by.entry)?);
+    }
+    Some(newest)
 }
 
 /// The newest time (seconds since 1970) `dir` or anything in it was changed;

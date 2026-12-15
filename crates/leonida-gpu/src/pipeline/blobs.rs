@@ -291,57 +291,6 @@ fn remove_temporaries(dir: &Path) {
     }
 }
 
-/// Removes the blob folders beside `current` that the same card (same vendor and device in the name,
-/// [`BlobScope::folder`]) left under an earlier driver: the driver's version is in the folder's name, so after an
-/// update nothing reads them again (up to a gigabyte each). Another card's folders (another vendor or device) are
-/// left. One line `info` with what was freed, one `warn` per folder that could not be removed. Gives the bytes freed.
-fn remove_stale_folders(current: &Path) -> u64 {
-    let (Some(cache), Some(name)) = (current.parent(), current.file_name().and_then(|n| n.to_str())) else { return 0 };
-    let Some(mine) = folder_parts(name) else { return 0 };
-    let Ok(entries) = std::fs::read_dir(cache) else { return 0 };
-    let (mut freed, mut removed) = (0u64, 0usize);
-    for entry in entries.flatten() {
-        let other = entry.file_name();
-        let Some(other) = other.to_str() else { continue };
-        // Only a folder of the full form, of the same vendor and device, under another driver: Windows keeps one
-        // driver per vendor, so another driver's folder is an earlier one. A folder of the same driver with another
-        // hash is a second card of this model (another make, an external one): it is left.
-        let stale = folder_parts(other).is_some_and(|(vendor, device, driver)| {
-            vendor == mine.0 && device == mine.1 && driver != mine.2
-        });
-        if other == name || !stale || !entry.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let bytes = folder_bytes(&entry.path());
-        match std::fs::remove_dir_all(entry.path()) {
-            Ok(()) => {
-                freed += bytes;
-                removed += 1;
-            }
-            // Another instance started at the same time removed it first.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => tracing::warn!(error = %e, folder = other, mb = bytes >> 20, "pipeline blobs: an earlier driver's blob folder could not be removed (nothing reads it any more)"),
-        }
-    }
-    if removed > 0 {
-        tracing::info!(folders = removed, freed_mb = freed >> 20, "pipeline blobs: earlier drivers' blob folders of this card removed");
-    }
-    freed
-}
-
-/// The vendor, device and driver of a blob folder's name of the full form [`BlobScope::folder`] writes
-/// (`blobs-<4 hex>-<4 hex>-<16 hex>-<12 hex>`); `None` for any other name (a copy made by hand, a file).
-fn folder_parts(name: &str) -> Option<(&str, &str, &str)> {
-    let hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
-    let mut parts = name.split('-');
-    let (Some("blobs"), Some(vendor), Some(device), Some(driver), Some(hash), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return None;
-    };
-    (hex(vendor, 4) && hex(device, 4) && hex(driver, 16) && hex(hash, 12)).then_some((vendor, device, driver))
-}
-
 /// Leonida: the pipelines folder's lock, held shared by this process once its tidy thread is done with it
 /// ([`tidy_unused_folders`]): while it lives no other process removes a blob folder there.
 static HOLDER: OnceLock<generations::Holder> = OnceLock::new();
@@ -366,20 +315,22 @@ fn tidy_unused_folders(current: &Path) {
     }
 }
 
-/// How long a blob folder of another card or driver goes unused before it is removed: three days, as the shader
-/// cache's translators ([`crate::cache_generations::GRACE`]).
-const GRACE: u64 = crate::cache_generations::GRACE;
+/// How long a blob folder of another card or driver goes unused before it is removed: seven days (the shader cache's
+/// translators wait three). A folder removed costs a whole precompile when that card or driver comes back (an
+/// external card, a second system, a driver put back); one kept longer holds up to a gigabyte for nothing.
+const GRACE: u64 = 7 * 86_400;
 
 /// Leonida: removes under the pipelines folder `cache` the blob folders other than `current` (this process's card
 /// and driver) that no process used for [`GRACE`] at `now`: another card's (one taken out, an integrated GPU used
-/// once, `LEONIDA_ADAPTER`) or another driver's of the same model under another hash (an earlier driver's of this card
-/// are removed at once, [`remove_stale_folders`]). Used: the later of the folder's mark (`generation.txt`, written when
+/// once, `LEONIDA_ADAPTER`), another driver's of this card (an update, or a driver put back later, a second system
+/// on another driver) or of a second card of this model. Used: the later of the folder's mark (`generation.txt`, written when
 /// a process opens its store) and the newest time a file or folder in it was changed; a folder without a mark (made by
 /// a build before the marks) is judged by that time alone. Only a folder of the full name [`BlobScope::folder`] writes
 /// ([`is_blob_folder`]), holding nothing but what the store writes ([`is_blob_entry`]): one with any other file, a
 /// link or a junction is kept whole. With the protections of the shader cache's folders
 /// (`leonida_pipeline::generations::sweep_unused`): nothing while another process holds the folder's lock, nothing
-/// through a link or a junction, a folder with a file open in it kept whole, a folder entered meanwhile put back.
+/// through a link or a junction, a folder with a file open in it kept whole, a folder entered meanwhile put back,
+/// nothing at all when a time seen is ahead of the clock, and only bins of its own name holding blob folders alone.
 /// Inside the current folder nothing is removed: whether a blob there is of an earlier naming cannot be known from
 /// its name (a blob's name is the hash of its kind, root signature, code and state, the same under any build that
 /// names that pipeline alike).
@@ -447,6 +398,10 @@ fn report_unused(cache: &Path, swept: std::io::Result<generations::Swept>) {
         tracing::info!(folder = %cache.display(), "pipeline blobs: another leonida uses this pipelines folder: unused blob folders are not removed this time");
         return;
     }
+    if let Some(entry) = &swept.ahead {
+        tracing::info!(folder = %cache.display(), entry = %entry, "pipeline blobs: a file in the pipelines folder is dated ahead of the clock: nothing is removed (the clock may be wrong)");
+        return;
+    }
     for name in &swept.foreign {
         tracing::info!(folder = %name, "pipeline blobs: a blob folder holds files the store does not write: kept whole");
     }
@@ -463,26 +418,11 @@ fn report_unused(cache: &Path, swept: std::io::Result<generations::Swept>) {
             freed_mb = swept.freed >> 20,
             freed_bytes = swept.freed,
             kept = swept.kept,
-            "pipeline blobs: blob folders of other cards or drivers unused for three days removed"
+            "pipeline blobs: blob folders of other cards or drivers unused for seven days removed"
         );
     } else {
         tracing::debug!(kept = swept.kept, "pipeline blobs: no unused blob folder to remove");
     }
-}
-
-fn folder_bytes(dir: &Path) -> u64 {
-    std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|e| match e.file_type() {
-                    Ok(t) if t.is_dir() => folder_bytes(&e.path()),
-                    Ok(_) => e.metadata().map_or(0, |m| m.len()),
-                    Err(_) => 0,
-                })
-                .sum()
-        })
-        .unwrap_or(0)
 }
 
 /// This run's store: `None` while there is no host device.
@@ -521,7 +461,6 @@ pub(super) fn store() -> Option<&'static Store> {
                             let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
                         }
                         remove_temporaries(&dir);
-                        remove_stale_folders(&dir);
                         tidy_unused_folders(&dir);
                     });
                 }
@@ -985,8 +924,8 @@ mod tests {
         dir
     }
 
-    /// The folder of this card and driver is never removed, however old; one of another card used within three days
-    /// (its mark) is kept; one of another card unused for three days is removed whole, its megabytes counted.
+    /// The folder of this card and driver is never removed, however old; one of another card used within seven days
+    /// (its mark) is kept; one of another card unused for seven days is removed whole, its megabytes counted.
     #[test]
     fn unused_blob_folders_of_other_cards_are_removed_and_the_current_and_recent_ones_kept() {
         let cache = tempfile::tempdir().unwrap();
@@ -995,9 +934,9 @@ mod tests {
         // (an old mark: what decides is the newest of the mark and of the files' times)
         generations::enter(cache.path(), OLD, 1, 1).unwrap();
         let recent = blob_folder(cache.path(), RECENT);
-        let later = now_secs() + 10 * DAY;
-        generations::enter(cache.path(), RECENT, 1, later - DAY).unwrap();
-        let old_bytes = folder_bytes(&old);
+        let later = now_secs() + 30 * DAY;
+        generations::enter(cache.path(), RECENT, 1, later - 6 * DAY).unwrap();
+        let old_bytes = generations::folder_bytes(&old);
         let swept = remove_unused_folders(cache.path(), CURRENT, later).unwrap();
         assert_eq!(swept.removed, [OLD]);
         assert_eq!(swept.freed, old_bytes);
@@ -1010,15 +949,17 @@ mod tests {
     }
 
     /// A folder without a mark (a build before the marks) is judged by the newest time of what it holds: just
-    /// written, it is kept; three days later, removed.
+    /// written, it is kept, also six days later; eight days later, removed.
     #[test]
     fn a_blob_folder_without_a_mark_is_judged_by_its_newest_file() {
         let cache = tempfile::tempdir().unwrap();
         let old = blob_folder(cache.path(), OLD);
         assert!(!old.join(generations::MARK).exists());
-        let swept = remove_unused_folders(cache.path(), CURRENT, now_secs() + DAY).unwrap();
-        assert!(swept.removed.is_empty() && file_of(&old, NAME).is_file(), "{:?}", swept.removed);
-        let swept = remove_unused_folders(cache.path(), CURRENT, now_secs() + 4 * DAY).unwrap();
+        for later in [DAY, 6 * DAY] {
+            let swept = remove_unused_folders(cache.path(), CURRENT, now_secs() + later).unwrap();
+            assert!(swept.removed.is_empty() && file_of(&old, NAME).is_file(), "{:?}", swept.removed);
+        }
+        let swept = remove_unused_folders(cache.path(), CURRENT, now_secs() + 8 * DAY).unwrap();
         assert_eq!(swept.removed, [OLD]);
     }
 
@@ -1143,6 +1084,100 @@ mod tests {
         assert_eq!(remove_unused_folders(cache.path(), CURRENT, later).unwrap().removed, [OLD]);
     }
 
+    /// A folder whose mark says it was used within the wait is kept without being gone through: what it holds is not
+    /// read (a file the store does not write in it does not even make it foreign).
+    #[test]
+    fn a_blob_folder_used_by_its_mark_is_not_gone_through() {
+        let cache = tempfile::tempdir().unwrap();
+        let recent = blob_folder(cache.path(), RECENT);
+        std::fs::write(recent.join("photo.jpg"), b"mine").unwrap();
+        let later = now_secs() + 30 * DAY;
+        generations::enter(cache.path(), RECENT, 1, later - DAY).unwrap();
+        let swept = remove_unused_folders(cache.path(), CURRENT, later).unwrap();
+        assert!(swept.removed.is_empty() && swept.foreign.is_empty(), "{:?} {:?}", swept.removed, swept.foreign);
+        assert_eq!(swept.kept, 1);
+        assert!(file_of(&recent, NAME).is_file() && recent.join("photo.jpg").is_file());
+    }
+
+    /// Only a bin of the exact name the sweep gives (`.trash-<process>-<n>`) holding blob folders alone is emptied; a
+    /// bin of another name, or holding a file, a folder of another name or a blob folder with another file, is kept.
+    #[test]
+    fn only_a_bin_of_ours_holding_blob_folders_is_emptied() {
+        let cache = tempfile::tempdir().unwrap();
+        let ours = cache.path().join(".trash-123-0");
+        blob_folder(&ours, OLD);
+        let empty = cache.path().join(".trash-123-4");
+        std::fs::create_dir_all(&empty).unwrap();
+        let kept: Vec<PathBuf> = [".trash-abc", ".trash-123", ".trash-123-0-1", ".trash-12x-0", ".trash-7-1", ".trash-7-2", ".trash-7-3", ".trash-7-5"]
+            .iter()
+            .map(|name| cache.path().join(name))
+            .collect();
+        for bin in &kept[..4] {
+            blob_folder(bin, OLD);
+        }
+        std::fs::create_dir_all(&kept[4]).unwrap();
+        std::fs::write(kept[4].join("photo.jpg"), b"mine").unwrap();
+        std::fs::create_dir_all(kept[5].join("notes")).unwrap();
+        blob_folder(&kept[6], OLD);
+        std::fs::write(kept[6].join(OLD).join("photo.jpg"), b"mine").unwrap();
+        blob_folder(&kept[7], "blobs-10de-2786-002000000010080a-aaaaaaaaaaaa - Copy");
+        let swept = remove_unused_folders(cache.path(), CURRENT, now_secs()).unwrap();
+        assert!(!ours.exists() && !empty.exists());
+        assert!(swept.freed >= 4_096, "{}", swept.freed);
+        for bin in &kept {
+            assert!(bin.is_dir(), "{} must stay", bin.display());
+        }
+        assert!(kept[4].join("photo.jpg").is_file() && kept[6].join(OLD).join("photo.jpg").is_file());
+        let mut foreign = swept.foreign.clone();
+        foreign.sort();
+        assert_eq!(foreign, [".trash-7-1", ".trash-7-2", ".trash-7-3", ".trash-7-5"]);
+    }
+
+    /// A time ahead of the clock by more than a few minutes (a file of the pipelines folder, a mark, a file in a blob
+    /// folder): nothing is removed, an old folder and a bin of ours included.
+    #[test]
+    fn nothing_is_removed_when_a_time_is_ahead_of_the_clock() {
+        let ahead = |path: &Path, secs: u64| {
+            let at = std::time::UNIX_EPOCH + Duration::from_secs(secs);
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+        };
+        let later = now_secs() + 30 * DAY;
+        let check = |cache: &Path, what: &str| {
+            let swept = remove_unused_folders(cache, CURRENT, later).unwrap();
+            assert!(swept.ahead.is_some(), "{what}");
+            assert!(swept.removed.is_empty() && swept.freed == 0, "{what}: {:?}", swept.removed);
+            assert!(file_of(&cache.join(OLD), NAME).is_file(), "{what}");
+            assert!(cache.join(".trash-1-0").join(OLD).is_dir(), "{what}");
+        };
+        let fill = || {
+            let cache = tempfile::tempdir().unwrap();
+            blob_folder(cache.path(), OLD);
+            blob_folder(&cache.path().join(".trash-1-0"), OLD);
+            cache
+        };
+        // A file of the pipelines folder, ten days ahead.
+        let cache = fill();
+        std::fs::write(cache.path().join("warm-done.txt"), b"x").unwrap();
+        ahead(&cache.path().join("warm-done.txt"), later + 10 * DAY);
+        check(cache.path(), "a file of the pipelines folder");
+        // A mark ahead.
+        let cache = fill();
+        generations::enter(cache.path(), RECENT, 1, later + DAY).unwrap();
+        check(cache.path(), "a mark");
+        // A blob in another folder ahead.
+        let cache = fill();
+        let other = blob_folder(cache.path(), RECENT);
+        ahead(&file_of(&other, NAME), later + DAY);
+        check(cache.path(), "a blob");
+        // A minute ahead is a clock a little off: the old folder goes.
+        let cache = fill();
+        std::fs::write(cache.path().join("warm-done.txt"), b"x").unwrap();
+        ahead(&cache.path().join("warm-done.txt"), later + 60);
+        let swept = remove_unused_folders(cache.path(), CURRENT, later).unwrap();
+        assert!(swept.ahead.is_none());
+        assert_eq!(swept.removed, [OLD]);
+    }
+
     #[test]
     fn a_file_reads_back_as_its_blob() {
         let blob = b"a blob of the driver's".repeat(40);
@@ -1185,28 +1220,32 @@ mod tests {
         assert!(matches!(store.read(NAME), Found::Blob(b) if *b == blob[..]));
     }
 
+    /// An earlier driver's folder of this card (a driver put back later, a second system on it) is no longer removed
+    /// at once: like any other card's or driver's, after seven days unused; a second card of the same model and driver
+    /// and a copy made by hand stay as long.
     #[test]
-    fn an_earlier_drivers_folder_of_this_card_is_removed_and_others_stay() {
+    fn an_earlier_drivers_folder_of_this_card_waits_like_the_others() {
         let cache = tempfile::tempdir().unwrap();
-        let current = cache.path().join("blobs-10de-2820-002000000010085c-2167387de750");
-        let old = cache.path().join("blobs-10de-2820-002000000010080a-0123456789ab");
-        // A second card of the same model and driver (another make): its own live folder.
-        let twin = cache.path().join("blobs-10de-2820-002000000010085c-cccccccccccc");
-        let other_card = cache.path().join("blobs-10de-2786-002000000010080a-aaaaaaaaaaaa");
-        let other_vendor = cache.path().join("blobs-1002-2820-002000000010080a-bbbbbbbbbbbb");
-        let hand_copy = cache.path().join("blobs-10de-2820-002000000010080a-0123456789ab - Copy");
-        for dir in [&current, &old, &twin, &other_card, &other_vendor, &hand_copy] {
-            std::fs::create_dir_all(dir.join("0f")).unwrap();
-            std::fs::write(dir.join("0f").join("x.pso"), vec![1u8; 4_096]).unwrap();
+        let current = "blobs-10de-2820-002000000010085c-2167387de750";
+        let earlier = "blobs-10de-2820-002000000010080a-0123456789ab";
+        let twin = "blobs-10de-2820-002000000010085c-cccccccccccc";
+        let hand_copy = "blobs-10de-2820-002000000010080a-0123456789ab - Copy";
+        for name in [current, earlier, twin, hand_copy] {
+            blob_folder(cache.path(), name);
         }
-        assert_eq!(super::remove_stale_folders(&current), 4_096);
-        assert!(!old.exists());
-        for kept in [&current, &twin, &other_card, &other_vendor, &hand_copy] {
-            assert!(kept.join("0f").join("x.pso").exists(), "{} must stay", kept.display());
+        for later in [0, 6 * DAY] {
+            let swept = remove_unused_folders(cache.path(), current, now_secs() + later).unwrap();
+            assert!(swept.removed.is_empty(), "{later}: {:?}", swept.removed);
         }
-        assert_eq!(super::remove_stale_folders(&current), 0);
-        assert_eq!(super::folder_parts("names.txt"), None);
-        assert_eq!(super::folder_parts("blobs-10de-2820-not-hex"), None);
+        for name in [current, earlier, twin, hand_copy] {
+            assert!(file_of(&cache.path().join(name), NAME).is_file(), "{name}");
+        }
+        let swept = remove_unused_folders(cache.path(), current, now_secs() + 8 * DAY).unwrap();
+        let mut removed = swept.removed.clone();
+        removed.sort();
+        assert_eq!(removed, [earlier, twin]);
+        assert!(file_of(&cache.path().join(current), NAME).is_file());
+        assert!(file_of(&cache.path().join(hand_copy), NAME).is_file());
     }
 
     #[test]
