@@ -431,8 +431,11 @@ pub(crate) struct Hosted {
     /// The title's description it is made from ([`Shape`]'s).
     title: [u32; 14],
     /// The texture and its bytes on the card, once made; `None` inside:
-    /// the host had no memory for it.
+    /// the host had no memory for it, its allocator made. Unset after a
+    /// make that failed for want of the allocator: a later ask tries again.
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// Held by the one that makes it: one that asks meanwhile waits.
+    making: Mutex<()>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -518,6 +521,14 @@ pub(crate) enum Maker {
     Slot = 2,
 }
 
+/// Whether a host texture that could not be made is kept as never made
+/// ([`Hosted::unmade`]): only with the texture allocator made before and
+/// after the make. Before it is there (its make failed and rests, or another
+/// thread makes it), the miss is not the texture's own.
+fn settles_a_miss(allocator_was_ready: bool, allocator_is_ready: bool) -> bool {
+    allocator_was_ready && allocator_is_ready
+}
+
 impl Hosted {
     /// For the levels of `shape`: described, not made yet. `None`: the
     /// description is no texture's.
@@ -528,6 +539,7 @@ impl Hosted {
             desc,
             title: shape.desc,
             made: OnceLock::new(),
+            making: Mutex::new(()),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -586,54 +598,72 @@ impl Hosted {
 
     /// The texture, made now if none needed it before (`by`: who asks; one
     /// that asks while another makes it waits for that one's). `None`:
-    /// the host had no memory for it, and has none at any later ask.
+    /// the host had no memory for it, and has none at any later ask
+    /// ([`Hosted::unmade`]); or the texture allocator is not made yet
+    /// (`crate::texheap::allocator_ready`), and a later ask tries again.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
-        self.made
-            .get_or_init(|| {
-                let _zone = leonida_tracy::zone!("texture events: a host texture for the placement");
-                let host = crate::host::host()?;
-                let Some((texture, placed)) = crate::resource::placed_host_texture(&self.title) else {
-                    NOT_MADE.fetch_add(1, Relaxed);
-                    return None;
-                };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    // With `LEONIDA_TEXHEAP_INFO_CACHE`: the bytes of its piece,
-                    // the device's answer for the description it was placed
-                    // with (`made`), not asked again.
-                    let bytes = if crate::perf_flags::texheap_info_cache() && placed != 0 {
-                        placed
-                    } else {
-                        host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes
-                    };
-                    (made, bytes)
-                };
-                // What the footprints go by ([`footprints`]).
-                let d = &self.desc;
-                let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                    != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                    || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-                if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                    tracing::error!(
-                        ?made,
-                        described = ?d,
-                        "texture events: a host texture was made with another description than the one its levels' \
-                         footprints were worked out from (said once; counted)"
-                    );
-                }
-                // Only for the compaction: with it off nothing is asked of
-                // the texture.
-                if crate::mips::compaction_on() {
-                    self.heap.store(crate::texheap::heap_of(&texture), Relaxed);
-                }
-                self.alive(bytes);
-                MADE[self.kind].fetch_add(1, Relaxed);
-                MADE_BY[by as usize].fetch_add(1, Relaxed);
-                Some((texture, bytes))
-            })
-            .as_ref()
-            .map(|(texture, _)| texture)
+        if let Some(made) = self.made.get() {
+            return made.as_ref().map(|(texture, _)| texture);
+        }
+        let _making = self.making.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Made, or settled, while this one waited.
+        if let Some(made) = self.made.get() {
+            return made.as_ref().map(|(texture, _)| texture);
+        }
+        let allocator_was_ready = crate::texheap::allocator_ready();
+        let made = self.make_texture(by);
+        // A miss with the allocator there before and after the make is the
+        // host's want of memory: kept. Without it, the miss says nothing of
+        // this texture.
+        if made.is_some() || settles_a_miss(allocator_was_ready, crate::texheap::allocator_ready()) {
+            if made.is_none() {
+                NOT_MADE.fetch_add(1, Relaxed);
+            }
+            let _ = self.made.set(made);
+        }
+        self.made.get()?.as_ref().map(|(texture, _)| texture)
+    }
+
+    /// Its host texture, made now ([`Hosted::texture`]).
+    fn make_texture(&self, by: Maker) -> Option<(ID3D12Resource, u64)> {
+        let _zone = leonida_tracy::zone!("texture events: a host texture for the placement");
+        let host = crate::host::host()?;
+        let (texture, placed) = crate::resource::placed_host_texture(&self.title)?;
+        // SAFETY: plain queries on a live resource and device.
+        let (made, bytes) = unsafe {
+            let made = texture.GetDesc();
+            // With `LEONIDA_TEXHEAP_INFO_CACHE`: the bytes of its piece,
+            // the device's answer for the description it was placed
+            // with (`made`), not asked again.
+            let bytes = if crate::perf_flags::texheap_info_cache() && placed != 0 {
+                placed
+            } else {
+                host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes
+            };
+            (made, bytes)
+        };
+        // What the footprints go by ([`footprints`]).
+        let d = &self.desc;
+        let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+            != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+            || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+        if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+            tracing::error!(
+                ?made,
+                described = ?d,
+                "texture events: a host texture was made with another description than the one its levels' \
+                 footprints were worked out from (said once; counted)"
+            );
+        }
+        // Only for the compaction: with it off nothing is asked of
+        // the texture.
+        if crate::mips::compaction_on() {
+            self.heap.store(crate::texheap::heap_of(&texture), Relaxed);
+        }
+        self.alive(bytes);
+        MADE[self.kind].fetch_add(1, Relaxed);
+        MADE_BY[by as usize].fetch_add(1, Relaxed);
+        Some((texture, bytes))
     }
 
     /// Counts a texture of `bytes` of it made: alive, and by kind.
@@ -667,6 +697,7 @@ impl Hosted {
             desc: self.desc,
             title: self.title,
             made,
+            making: Mutex::new(()),
             kind: self.kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -5042,6 +5073,20 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod settles_a_miss_tests {
+    use super::settles_a_miss;
+
+    #[test]
+    fn a_miss_without_the_texture_allocator_is_not_kept() {
+        // Not made yet (resting after a failure, or made meanwhile by another).
+        assert!(!settles_a_miss(false, false));
+        assert!(!settles_a_miss(false, true));
+        // There before and after: the host had no memory for it.
+        assert!(settles_a_miss(true, true));
     }
 }
 
