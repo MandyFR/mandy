@@ -971,11 +971,10 @@ fn read_late(late: &Late, by_drain: bool) {
     }
     let footprints = late.shape.footprints(&late.hosted.desc);
     let memory = footprints.and_then(|f| {
-        // The texture thread may wait for an arena being made; a drain, on
-        // the submission thread, never does.
+        // Neither reader waits for an arena being made ([`late_waits`]).
         upload_then(
             f.total,
-            !by_drain,
+            late_waits(by_drain),
             |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
             |q, cut| {
                 if !by_drain {
@@ -1035,6 +1034,20 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
+/// Whether [`read_late`] waits for an upload arena another thread is making
+/// (`LEONIDA_UPLOAD_ARENA_ONE`): never, by either reader. A drain runs on the
+/// submission thread; and the submission waits for the texture thread's
+/// read too (a drain waits for an upload [`Bytes::Reading`], [`take`]), so a
+/// texture thread waiting on a turn held by a dstorage thread of lower
+/// priority would hold up the submission behind that thread. Only the
+/// dstorage threads' reads wait (`crate::mips::landed`).
+fn late_waits(_by_drain: bool) -> bool {
+    false
+}
+
+/// The texture thread's name ([`send_late`]).
+const TEXTURE_THREAD: &str = "leonida-textures";
+
 /// Hands `late` to the texture thread, started at the first one. Without
 /// the thread the drain reads it.
 fn send_late(late: &Arc<Late>) {
@@ -1047,7 +1060,7 @@ fn send_late(late: &Arc<Late>) {
                 read_late(&late, false);
             }
         };
-        match std::thread::Builder::new().name("leonida-textures".into()).spawn(work) {
+        match std::thread::Builder::new().name(TEXTURE_THREAD.into()).spawn(work) {
             Ok(_) => Some(Mutex::new(send)),
             Err(e) => {
                 tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
@@ -1153,10 +1166,10 @@ impl Queue {
 /// `len` bytes of upload memory cut under `QUEUE`, and `then` run on the
 /// queue with the cut in the same lock section. `may` decides under the
 /// lock whether to cut at all (`None` if not). `wait`: whether the caller
-/// is a streaming thread (the texture thread, a dstorage thread's read)
-/// that may wait for an arena another cut is making
-/// (`LEONIDA_UPLOAD_ARENA_ONE`, [`arena_step`]); a drain, the submission
-/// thread ([`NoArenaWait`]) and the title's threads never wait.
+/// is a dstorage thread's read (`crate::mips::landed`), which may wait for
+/// an arena another cut is making (`LEONIDA_UPLOAD_ARENA_ONE`,
+/// [`arena_step`]); the texture thread and a drain ([`late_waits`]), the
+/// submission thread ([`NoArenaWait`]) and the title's threads never wait.
 ///
 /// `QUEUE` protects the queue only: memory to be made (a new arena, or a
 /// buffer of its own over [`OWN_UPLOAD`]) is made with the lock let go
@@ -1164,11 +1177,13 @@ impl Queue {
 /// then the lock is taken again, `may` decided again, and the cut made
 /// with the new memory, which replaces the arena only if it still lacks
 /// room (another cut may have made one meanwhile; the spare is let go after
-/// the lock). A `may` that refuses then leaves the arena made installed all
-/// the same ([`Queue::install`]): the cuts that waited for it cut from it.
+/// the lock). With the switch on, a `may` that refuses then leaves the arena
+/// made installed all the same ([`Queue::install`]): the cuts that waited
+/// for it cut from it. A cut that takes the turn cuts once more first: the
+/// arena may have been installed between its cut and its turn.
 fn upload_then<R>(len: u64, wait: bool, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
     let mut waits = 0;
-    let (want, turn) = loop {
+    let (mut want, turn) = loop {
         let want = {
             let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let q = g.get_or_insert_with(Queue::default);
@@ -1190,6 +1205,24 @@ fn upload_then<R>(len: u64, wait: bool, may: impl Fn(&Queue) -> bool, then: impl
         }
         break (want, None);
     };
+    if turn.is_some() {
+        // An arena installed after the cut above and before the turn was
+        // taken may hold this cut: then the turn goes, nothing made.
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        if !may(q) {
+            return None;
+        }
+        match q.cut(len, None) {
+            Ok((cut, _)) => {
+                let r = then(q, cut);
+                drop(g);
+                drop(turn);
+                return Some(r);
+            }
+            Err(again) => want = again,
+        }
+    }
     let made = make_upload(want)?;
     if matches!(made, Made::Arena(_)) && arena_one() {
         ARENA_ONE[ONE_MADE].fetch_add(1, Relaxed);
@@ -1198,7 +1231,8 @@ fn upload_then<R>(len: u64, wait: bool, may: impl Fn(&Queue) -> bool, then: impl
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
-        let spare = q.install(len, made);
+        // Switch off: let go, as before.
+        let spare = if arena_one() { q.install(len, made) } else { Some(made) };
         drop(g);
         drop(turn);
         drop(spare);
@@ -1310,8 +1344,13 @@ fn arena_step(wait: bool, waits: &mut u32) -> Step {
         ARENA_ONE[ONE_EXEMPTED].fetch_add(1, Relaxed);
         return Step::Make(None);
     }
+    debug_assert!(
+        std::thread::current().name() != Some(TEXTURE_THREAD),
+        "the texture thread never waits for an arena (late_waits)"
+    );
     if *waits >= ARENA_WAITS {
         ARENA_ONE[ONE_RAN_OUT].fetch_add(1, Relaxed);
+        arena_line();
         return Step::Make(None);
     }
     if *waits == 0 {
@@ -1351,12 +1390,13 @@ thread_local! {
 /// While it lives, no cut on this thread waits for an arena
 /// ([`arena_step`]), whatever its caller said: held over a host
 /// submission (`Host::submit`), so that nothing it reaches (a drain, a host
-/// copy made and fed) waits for a streaming thread's creation.
-pub(crate) struct NoArenaWait(bool);
+/// copy made and fed) waits for a streaming thread's creation. Not `Send`:
+/// it restores its own thread's flag.
+pub(crate) struct NoArenaWait(bool, std::marker::PhantomData<*const ()>);
 
 impl NoArenaWait {
     pub(crate) fn enter() -> NoArenaWait {
-        NoArenaWait(SUBMITTING.with(|s| s.replace(true)))
+        NoArenaWait(SUBMITTING.with(|s| s.replace(true)), std::marker::PhantomData)
     }
 
     fn here() -> bool {
@@ -5287,7 +5327,7 @@ mod slots_showing_batch_tests {
 
 #[cfg(test)]
 mod arena_turn_tests {
-    use super::{ARENA_WAIT_MS, ARENA_WAITS, ArenaTurn, NoArenaWait, Step, arena_step};
+    use super::{ARENA_WAIT_MS, ARENA_WAITS, ArenaTurn, NoArenaWait, Step, arena_step, late_waits};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -5335,6 +5375,14 @@ mod arena_turn_tests {
         // With no arena being made, a cut that may not wait takes the turn.
         drop(held);
         assert!(matches!(arena_step(false, &mut waits), Step::Make(Some(_))));
+    }
+
+    #[test]
+    fn neither_the_texture_thread_nor_a_drain_waits_for_an_arena() {
+        // The submission waits for the texture thread's read (a drain waits
+        // for an upload being read): that read must not wait on a turn.
+        assert!(!late_waits(false));
+        assert!(!late_waits(true));
     }
 
     #[test]
