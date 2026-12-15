@@ -9,13 +9,11 @@
 //! RTX 3090 and 1.05 ms less on an RTX 5070 Ti at a 1080p render to 4K (DLSS Performance), on
 //! earlier builds of this change, not re-measured since (`docs/design.md` says how).
 //!
-//! Off by default on every host for now ([`NVIDIA_DEFAULT_ON`] holds the measured default off
-//! until the rare translator events seen at on are explained); `1`, `on`, `true` or `yes` turns it
-//! on and `0`, `off`, `false` or `no` off on any host, in any case; any other value is the
-//! default, with a warning at the start. The measured default, kept for when it is put in force:
-//! on where the host is NVIDIA's (measured there) and does not run under Wine or Proton (not
-//! measured there: vkd3d-proton gives the barycentrics and the vertices' values through its own
-//! path), off elsewhere until it is measured there ([`level`], [`default_on`]).
+//! On by default where the host's card is NVIDIA's (measured there) and it does not run under Wine
+//! or Proton (not measured there: vkd3d-proton gives the barycentrics and the vertices' values
+//! through its own path), off elsewhere until it is measured there ([`level`], [`default_on`],
+//! [`NVIDIA_DEFAULT_ON`]); `1`, `on`, `true` or `yes` turns it on and `0`, `off`, `false` or `no`
+//! off on any host, in any case; any other value is the default, with a warning at the start.
 //! On, such a parameter travels as it is: one u32 component per console dword, in one element
 //! named after the element at the parameter's first dword, at the parameter's first row, declared
 //! constant (nointerpolation); the other rows of the parameter are left out of the signature. The
@@ -163,14 +161,14 @@ fn host_facts() -> (bool, bool) {
 }
 
 /// Whether the measured default is in force: on where the host's card is NVIDIA's and it does not
-/// run under Wine or Proton ([`default_on_for`]); held off, off on every host. Held off: access
-/// violations and panics were seen over the title's book at on and not off (4 in 95 passes against
-/// 0 in 110 through 2026-12-15), and an access violation once in a tree without half-pairs code
-/// (`docs/design.md`, "Rare translator events"); whether packing changes their rate is not known.
-/// Off until they are explained, `1` turning it on. Putting it in force changes its tests
-/// (`off_by_default_on_every_host`, and `leonida`'s
+/// run under Wine or Proton ([`default_on_for`]); held off (`false`), off on every host. In force,
+/// by the maintainers' decision, although the rare translator events seen over the title's book at
+/// on and not off (access violations and panics, 4 in 95 passes against 0 in 110 through
+/// 2026-12-15) are not explained, nor an access violation once in a tree without half-pairs code
+/// (`docs/design.md`, "Rare translator events"); `0` turns it off. Holding it off again changes its
+/// tests (`on_by_default_on_an_nvidia_card_outside_wine_as_set`, and `leonida`'s
 /// `the_half_pairs_level_keys_the_fingerprint_on_this_host`) and the docs.
-const NVIDIA_DEFAULT_ON: bool = false;
+const NVIDIA_DEFAULT_ON: bool = true;
 
 #[cfg(test)]
 thread_local! {
@@ -189,7 +187,7 @@ fn rule_on() -> bool {
 
 /// The default: on where the host's card is NVIDIA's, where the gain was measured (an RTX 3090 and
 /// an RTX 5070 Ti, both under Windows); off on other cards, and under Wine or Proton whatever the
-/// card, until it is measured there; off on every host while [`NVIDIA_DEFAULT_ON`] is held off.
+/// card, until it is measured there; off on every host where [`NVIDIA_DEFAULT_ON`] is held off.
 fn default_on_for(nvidia: bool, wine: bool) -> bool {
     rule_on() && nvidia && !wine
 }
@@ -252,7 +250,7 @@ const OFF: &str =
 
 /// [`summary`] of the switch's value on a host that is NVIDIA's or not, under Wine or Proton or
 /// not: by the card's vendor, off under Wine or Proton on an NVIDIA card, and the line says why;
-/// while [`NVIDIA_DEFAULT_ON`] is held off, off on every card.
+/// where [`NVIDIA_DEFAULT_ON`] is held off, off on every card.
 fn summary_of_host(value: Option<&str>, nvidia: bool, wine: bool) -> (bool, String) {
     let value = value.map(str::trim);
     if asked(value).is_some() {
@@ -588,7 +586,7 @@ mod tests {
         }
     }
 
-    /// With the measured rule in force (here the test hook; [`NVIDIA_DEFAULT_ON`] holds it off):
+    /// With the measured rule in force (the test hook, as [`NVIDIA_DEFAULT_ON`] has it):
     /// on by default on an NVIDIA host, where the gain was measured; off under Wine or Proton on
     /// any card and on every other vendor's card; `0` off and `1` on on any host; a value that is
     /// no setting takes the default, with one warning. The start line says the level and why.
@@ -702,12 +700,60 @@ mod tests {
         );
     }
 
-    /// As the default is set ([`NVIDIA_DEFAULT_ON`], no test hook): the pairs are off by default
-    /// on every host, NVIDIA's too, under Wine or not: unset (or a value that is no setting) is
-    /// off, `1` on, `0` off, and the start line says so. Turning the measured default on changes
-    /// this test.
+    /// As the default is set ([`NVIDIA_DEFAULT_ON`], no test hook): on by default on an NVIDIA card
+    /// outside Wine or Proton; off under Wine or Proton, and on a card that is not NVIDIA's (AMD's,
+    /// Intel's); `1` on and `0` off on every host. The start line says the level and why.
     #[test]
-    fn off_by_default_on_every_host() {
+    fn on_by_default_on_an_nvidia_card_outside_wine_as_set() {
+        for ((nvidia, wine), on, what) in [
+            ((true, false), true, "NVIDIA"),
+            ((true, true), false, "NVIDIA under Wine or Proton"),
+            ((false, false), false, "AMD or Intel"),
+            ((false, true), false, "AMD or Intel under Wine or Proton"),
+        ] {
+            assert_eq!(default_on_for(nvidia, wine), on, "{what}");
+            let unset = if on {
+                "LEONIDA_HALF_PAIRS unset: on ("
+            } else {
+                "LEONIDA_HALF_PAIRS unset: off ("
+            };
+            let (warn, line) = summary_of_host(None, nvidia, wine);
+            assert!(
+                !warn && line.starts_with(unset) && !line.contains("for now"),
+                "{what}: {line}"
+            );
+            for (value, level) in [("1", Level::On), ("0", Level::Off)] {
+                assert_eq!(level_of(Some(value), on), level, "{what}: {value}");
+                let line = summary_of_host(Some(value), nvidia, wine).1;
+                let said = if level == Level::On { "on" } else { "off" };
+                assert!(
+                    line.starts_with(&format!("LEONIDA_HALF_PAIRS={value}: {said}:")),
+                    "{what}: {line}"
+                );
+            }
+        }
+        if std::env::var_os("LEONIDA_HALF_PAIRS").is_none() {
+            for (host, want) in [
+                ((true, false), Level::On),
+                ((true, true), Level::Off),
+                ((false, false), Level::Off),
+            ] {
+                let _host = Hook::set(&TEST_HOST, host);
+                assert_eq!(
+                    (level(), default_on()),
+                    (want, want == Level::On),
+                    "{host:?}"
+                );
+            }
+        }
+    }
+
+    /// Held off (the test hook; [`NVIDIA_DEFAULT_ON`] as it was until it was put in force): the
+    /// pairs are off by default on every host, NVIDIA's too, under Wine or not: unset (or a value
+    /// that is no setting) is off, `1` on, `0` off, and the start line says so.
+    #[test]
+    fn held_off_it_is_off_by_default_on_every_host() {
+        let _rule = Hook::set(&TEST_RULE, false);
         for (nvidia, wine) in [(true, false), (true, true), (false, false), (false, true)] {
             assert!(!default_on_for(nvidia, wine), "{:?}", (nvidia, wine));
             let (warn, line) = summary_of_host(None, nvidia, wine);

@@ -659,8 +659,8 @@ fn whether_the_outputs_are_packed_reads_back_from_an_entry() {
 /// The translator's switches as the translator's identity takes them ([`switches`]): each as it is
 /// set, but `LEONIDA_HALF_PAIRS` by the level it gives on the host (`leonida_shader::switch_key`):
 /// `1` on and `0` off on any host; unset, a value that is no setting and one that is no UTF-8 the
-/// host's default (`half_pairs_on`, `hpairs::default_on`: off on every host for now; the measured
-/// default, held off, is on for an NVIDIA card outside Wine), here taken on and off. So
+/// host's default (`half_pairs_on`, `hpairs::default_on`: on for an NVIDIA card outside Wine or
+/// Proton, off elsewhere), here taken on and off. So
 /// translations are shared by the settings that give one level, and never by two levels.
 #[cfg(test)]
 #[test]

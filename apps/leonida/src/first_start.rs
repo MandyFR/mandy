@@ -1410,11 +1410,11 @@ mod tests {
     }
 
     /// Leonida (this base): the 16-bit pairs' level is in the book's fingerprint as the translator's key takes it on the
-    /// host (`leonida_shader::switch_key`, `shader_cache::build`): off by default on every host for now
-    /// (`leonida_shader::emit::hpairs::default_on`; the measured default, on an NVIDIA card outside Wine, is held off),
-    /// so `LEONIDA_HALF_PAIRS=0` keeps the fingerprint the default gives and `1` changes it, whatever the card. Each
-    /// start is a process of its own, the host made first. (A key that took the host's default wrongly would give a
-    /// bisect with `0` the default's translations.)
+    /// host (`leonida_shader::switch_key`, `shader_cache::build`): on by default on an NVIDIA card outside Wine or
+    /// Proton, off elsewhere (`leonida_shader::emit::hpairs::default_on`), so unset gives the fingerprint of the level
+    /// that default gives (`1`'s on an NVIDIA card outside Wine or Proton, `0`'s elsewhere), and `1` and `0` give two.
+    /// Each start is a process of its own, the host made first. (A key that took the host's default wrongly would give
+    /// a bisect with `0` the default's translations.)
     #[test]
     #[ignore = "needs a D3D12 device: cargo test -p leonida the_half_pairs_level_keys_the_fingerprint_on_this_host -- --ignored"]
     fn the_half_pairs_level_keys_the_fingerprint_on_this_host() {
@@ -1432,9 +1432,13 @@ mod tests {
         let (on, off) = (start(Some("1")).0, start(Some("0")).0);
         let _ = std::fs::remove_dir_all(&root);
         eprintln!("this host: NVIDIA's card {nvidia}, Wine {wine}: on by default {default_on}");
-        assert!(!default_on, "off by default on every host: NVIDIA's card {nvidia}, Wine {wine}");
+        assert_eq!(default_on, nvidia && !wine, "on by default on an NVIDIA card outside Wine: NVIDIA's card {nvidia}, Wine {wine}");
         assert_ne!(on, off, "1 and 0 give one fingerprint");
-        assert!(off == unset && on != unset, "off by default: unset {unset}, 1 {on}, 0 {off}");
+        if default_on {
+            assert!(on == unset && off != unset, "on by default: unset {unset}, 1 {on}, 0 {off}");
+        } else {
+            assert!(off == unset && on != unset, "off by default: unset {unset}, 1 {on}, 0 {off}");
+        }
     }
 
     /// Leonida (this base): a precompile (`leonida warm`, as the first start runs it) that left planned pipelines
