@@ -1004,14 +1004,56 @@ describe('DLSS 5 (Neural Rendering)', () => {
       },
     })
 
-  test.each(['NVIDIA GeForce RTX 4090', 'NVIDIA GeForce RTX 3090', 'AMD Radeon RX 7900 XTX'])(
-    'hidden on a card that is not a GeForce RTX 50 (%s)',
+  test.each(['NVIDIA GeForce GTX 1080 Ti', 'AMD Radeon RX 7900 XTX'])(
+    'hidden on a card that is not a GeForce RTX 20 to 50 (%s)',
     async (gpu) => {
       await openNr(gpu)
       await waitFor(() => expect(stores.runtimes.checked).toBe(true))
       expect(screen.getByRole('heading', { name: 'Upscaling' })).toBeInTheDocument()
       expect(screen.queryByTestId('dlss-nr-section')).not.toBeInTheDocument()
       expect(screen.queryByRole('switch', { name: 'DLSS 5 (Neural Rendering)' })).not.toBeInTheDocument()
+    },
+  )
+
+  const compat = (status: 'Missing' | 'Installed' | 'Verified') => ({
+    ...nr(status),
+    id: 'dlss-nr-compat',
+    title: 'DLSS 5 Neural Rendering, compatibility build (unsigned, third-party, experimental, RTX 20/30/40)',
+    folder: 'dlss-nr-compat',
+  })
+  const openCompat = (gpu: string, status: 'Missing' | 'Installed' | 'Verified' = 'Missing') =>
+    open({
+      tab: /^Upscaling/,
+      gpu,
+      values: {},
+      commands: {
+        runtimeStatus: async () => [nr('Missing'), compat(status)],
+        installRuntimes: async () => [nr('Missing'), compat('Verified')],
+        removeRuntime: async () => [nr('Missing'), compat('Missing')],
+      },
+    })
+
+  test.each(['NVIDIA GeForce RTX 4070 Laptop GPU', 'NVIDIA GeForce RTX 3090', 'NVIDIA GeForce RTX 2080 Ti'])(
+    'on an RTX 20, 30 or 40 (%s): the compatibility build, said unsigned, third-party and experimental, on a click only',
+    async (gpu) => {
+      await openCompat(gpu)
+      const section = await screen.findByTestId('dlss-nr-section')
+      expect(within(section).getByRole('switch', { name: 'DLSS 5 (Neural Rendering)' })).not.toBeChecked()
+      expect(within(section).getByText(/unsigned, made by a third party and experimental/)).toBeInTheDocument()
+      expect(within(section).getByText(/^Unsigned, third-party, experimental: NVIDIA did not sign this build/)).toBeInTheDocument()
+      expect(within(section).queryByTestId('dlss-nr-callout')).not.toBeInTheDocument()
+      expect(within(section).queryByRole('button', { name: "NVIDIA's release" })).not.toBeInTheDocument()
+      await waitFor(() => expect(stores.runtimes.checked).toBe(true))
+      expect(handle.calls.installRuntimes ?? []).toHaveLength(0)
+      const user = userEvent.setup()
+      await user.click(within(section).getByRole('button', { name: 'Download the compatibility build (745 MB)' }))
+      await waitFor(() => expect(handle.calls.installRuntimes).toHaveLength(1))
+      expect(handle.calls.installRuntimes![0]![1]).toBe('dlss-nr-compat')
+      await waitFor(() =>
+        expect(within(section).getByText('The compatibility build is installed and its SHA-256 verified.')).toBeInTheDocument(),
+      )
+      await user.click(within(section).getByRole('button', { name: 'Remove' }))
+      await waitFor(() => expect(handle.calls.removeRuntime).toEqual([[expect.any(String), 'dlss-nr-compat']]))
     },
   )
 

@@ -6,13 +6,13 @@
 //! NGX feature 18, made and evaluated through the same core as super
 //! sampling (`crate::dlss`). NVIDIA publishes no header for it: the feature's
 //! number and the `DLSSNR.*` parameters were read from the DLL's own strings
-//! and from what a third-party ReShade add-on gives it. NGX loads a DLL that
+//! and from what a third-party add-on gives it. NGX loads a DLL that
 //! NVIDIA signed and no other. The DLL is NVIDIA's and is not distributed
 //! here: NGX looks for it in `LEONIDA_DLSS_NR_DIR`, else where it looks for
 //! `nvngx_dlss.dll`. NVIDIA made its network for GeForce RTX 50 cards.
 //!
 //! On a GeForce RTX 20, 30 or 40 card, a third-party build of the DLL that
-//! NVIDIA did not sign (openNR) is loaded by us instead, from its own folder,
+//! NVIDIA did not sign is loaded by us instead, from its own folder,
 //! when the launcher's experimental `dlss-nr-compat` runtime put it there
 //! ([`direct`]): the same feature, made through its own exports. On another
 //! card, or without the DLL its card takes, the feature is not asked for
@@ -195,6 +195,8 @@ enum Lacks {
     Compat,
     /// On an RTX 20, 30 or 40 card: a driver of 610.88 or newer.
     Driver,
+    /// On an RTX 20, 30 or 40 card: a driver whose version can be read.
+    DriverUnknown,
 }
 
 /// Which DLL makes the feature.
@@ -226,14 +228,15 @@ fn searched() -> Vec<std::path::PathBuf> {
 }
 
 /// The route, or what the run lacks: looked up once there is a host (the
-/// card, the driver and NGX's folders do not change in a run).
-fn route() -> Result<Route, Lacks> {
+/// card, the driver and NGX's folders do not change in a run); none before,
+/// while the card is not known.
+fn route() -> Option<Result<Route, Lacks>> {
     static ROUTE: OnceLock<Result<Route, Lacks>> = OnceLock::new();
     if let Some(known) = ROUTE.get() {
-        return *known;
+        return Some(*known);
     }
-    let Some(host) = crate::host::host() else { return Err(Lacks::Card) };
-    *ROUTE.get_or_init(|| {
+    let host = crate::host::host()?;
+    Some(*ROUTE.get_or_init(|| {
         let card = if host.is_nvidia_blackwell() {
             Card::Rtx50
         } else if host.adapter_vendor_id() == Some(0x10de)
@@ -266,13 +269,17 @@ fn route() -> Result<Route, Lacks> {
                 driver,
                 "DLSS NR: the compatibility DLL needs NVIDIA driver 610.88 or newer; it is not used"
             ),
+            Err(Lacks::DriverUnknown) => tracing::warn!(
+                "DLSS NR: the NVIDIA driver's version could not be read, so the compatibility DLL cannot be checked \
+                 against 610.88; it is not used"
+            ),
             Err(Lacks::Dll) if folder().is_some() => {
                 tracing::warn!("DLSS NR: no {DLL} in LEONIDA_DLSS_NR_DIR or where nvngx_dlss.dll is looked for")
             }
             _ => {}
         }
         route
-    })
+    }))
 }
 
 /// The route for `card`. `any`: `LEONIDA_DLSS_NR_ANY_CARD=1`; `compat`: the
@@ -292,7 +299,8 @@ fn route_of(
         // An unknown driver does not say the direct start is safe.
         Card::Earlier if compat => match driver {
             Some(v) if v >= direct::MIN_DRIVER => Ok(Route::Direct),
-            _ => Err(Lacks::Driver),
+            Some(_) => Err(Lacks::Driver),
+            None => Err(Lacks::DriverUnknown),
         },
         _ if any => ngx(signed()),
         Card::Earlier => Err(Lacks::Compat),
@@ -330,8 +338,9 @@ fn earlier_rtx(name: &str) -> bool {
     ampere || ada
 }
 
+/// What the run lacks; nothing while the card is not known.
 fn lacks() -> Option<Lacks> {
-    route().err()
+    route().and_then(Result::err)
 }
 
 /// `LEONIDA_DLSS_NR_ANY_CARD=1`: neural rendering is asked of NGX on any card,
@@ -354,6 +363,7 @@ pub fn missing() -> Option<&'static str> {
             Lacks::Dll => "status.neural_no_dll",
             Lacks::Compat => "status.neural_no_compat",
             Lacks::Driver => "status.neural_needs_driver",
+            Lacks::DriverUnknown => "status.neural_driver_unknown",
         })
     })
 }
@@ -599,29 +609,41 @@ impl Via {
 /// The compatibility DLL while neural rendering is on through it; its
 /// features hold it too.
 static SESSION: Mutex<Option<Arc<direct::Session>>> = Mutex::new(None);
+/// [`SESSION`] may hold one (read at each frame without its lock).
+static SESSION_HELD: AtomicBool = AtomicBool::new(false);
 
 /// The route's calls for a new feature: the compatibility DLL started on the
-/// device first where it is the route.
+/// device first where it is the route (the one still alive, if any).
 fn via(ngx: &Ngx, device: &ID3D12Device) -> Option<Via> {
-    if route() != Ok(Route::Direct) {
+    if route() != Some(Ok(Route::Direct)) {
         return Some(Via::Ngx);
     }
     let mut session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(open) = session.as_ref() {
         return Some(Via::Direct(open.clone()));
     }
-    let opened = direct::compat(&searched()).and_then(|compat| direct::Session::open(compat, device, ngx));
-    match opened {
+    match direct::compat(&searched()).and_then(|compat| direct::session(compat, device, ngx)) {
         Ok(open) => {
-            let open = Arc::new(open);
             *session = Some(open.clone());
+            SESSION_HELD.store(true, Relaxed);
             Some(Via::Direct(open))
         }
         Err(why) => {
-            give_up(format_args!("the compatibility DLL: {why}"));
+            // (Each reason names the compatibility DLL or the driver.)
+            give_up(format_args!("{why}"));
             None
         }
     }
+}
+
+/// Room on the card for our two pictures of `output` (a lower bound: the
+/// feature's own memory comes on top, and its making may still be refused).
+/// `memory`: the card's budget and use, as [`crate::host::Host::video_memory`]
+/// gives them; unknown is no room.
+fn fits_budget(memory: Option<[u64; 4]>, output: [u32; 2]) -> bool {
+    let Some([budget, used, ..]) = memory else { return false };
+    let pixels = u64::from(output[0]) * u64::from(output[1]);
+    budget.saturating_sub(used) >= pixels.saturating_mul(2 * 8)
 }
 
 // SAFETY: the core's objects are used under `crate::dlss::lock`; D3D12
@@ -753,12 +775,20 @@ pub(crate) struct Inputs {
 }
 
 /// Makes the feature for an output of `output`, on `list`.
-fn make(ngx: &Ngx, device: &ID3D12Device, list: &HostList, output: [u32; 2]) -> Option<Feature> {
+/// Makes the feature for an output of `output`, on a list of its own, run
+/// and waited for: it is evaluated from the next frame on.
+fn make(ngx: &Ngx, host: &crate::host::Host, output: [u32; 2]) -> Option<Feature> {
+    let device = &host.device;
+    let via = via(ngx, device)?;
+    if matches!(via, Via::Direct(_)) && !fits_budget(host.video_memory(), output) {
+        give_up(format_args!("too little card memory left for its pictures"));
+        return None;
+    }
     let pictures = picture(device, output).and_then(|shown| Ok((shown, picture(device, output)?)));
     let (shown, reworked) = pictures.map_err(|e| give_up(format_args!("its pictures ({e})"))).ok()?;
-    let via = via(ngx, device)?;
+    let list = host.new_list().map_err(|e| give_up(format_args!("a list for its making ({e})"))).ok()?;
     let calls = via.calls(ngx);
-    let _held = crate::dlss::lock();
+    let held = crate::dlss::lock();
     let mut params = std::ptr::null_mut();
     // SAFETY: the core's exports; they write the map's pointer. The
     // compatibility DLL is given a capability map, as it was tried with.
@@ -783,13 +813,28 @@ fn make(ngx: &Ngx, device: &ID3D12Device, list: &HostList, output: [u32; 2]) -> 
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
     // Max quality. The DLL takes 2, 4 and 5 only: another fails the making.
     map.set_i32(c"PerfQualityValue", 2);
+    // On, and no interface pictures: none is given.
+    map.set_u32(c"DLSSNR.Enabled", 1);
+    for name in [c"DLSSNR.ControlMask", c"DLSSNR.UI", c"DLSSNR.UIAlpha", c"DLSSNR.Backbuffer"] {
+        map.set_resource(name, std::ptr::null_mut());
+    }
+    for picture in ["UI", "UIAlpha", "Backbuffer"] {
+        for field in ["SubrectBaseX", "SubrectBaseY", "SubrectWidth", "SubrectHeight"] {
+            map.set_u32(&CString::new(format!("DLSSNR.{picture}{field}")).unwrap_or_default(), 0);
+        }
+    }
     let mut handle = std::ptr::null_mut();
     let own_used = || crate::host::host().and_then(|h| h.video_memory_groups()).map(|[own, _]| own[1]);
     let before = own_used();
     // SAFETY: an open host list, a map of the core's and its out pointer.
     let result =
         via.call(|| unsafe { (calls.create)(list.list.as_raw(), NGX_FEATURE_NEURAL_RENDERING, params, &mut handle) });
+    drop(held);
+    // Run before anything evaluates the feature (the next frame).
+    list.close();
+    host.execute(&[&list]);
     if !succeeded(result) || handle.is_null() {
+        let _held = crate::dlss::lock();
         // SAFETY: a map from the core.
         unsafe { (ngx.destroy)(params) };
         match via {
@@ -831,12 +876,15 @@ fn make(ngx: &Ngx, device: &ID3D12Device, list: &HostList, output: [u32; 2]) -> 
 /// Turned off, or given up: the feature goes, with its card memory, once the
 /// lists that evaluated it have run (each holds a share).
 fn let_go() {
-    if !HELD.swap(false, Relaxed) {
+    let feature = HELD.swap(false, Relaxed);
+    // Whether a feature was made or not (a failed making after its start).
+    let session = SESSION_HELD.swap(false, Relaxed);
+    if !feature && !session {
         return;
     }
     LIVE.store(0, Relaxed);
-    let old = FEATURE.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let session = SESSION.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let old = if feature { FEATURE.lock().unwrap_or_else(|e| e.into_inner()).take() } else { None };
+    let session = if session { SESSION.lock().unwrap_or_else(|e| e.into_inner()).take() } else { None };
     // Outside the locks: the last share releases the feature, then shuts the
     // compatibility DLL down.
     drop(old);
@@ -870,20 +918,17 @@ pub(crate) fn record(ngx: &Ngx, list: &HostList, state: &mut crate::draw::State,
         match slot.as_ref() {
             Some(f) if f.output == size && !REMAKE.load(Relaxed) => (Some(f.clone()), None),
             _ => {
-                let made = make(ngx, &host.device, list, size).map(Arc::new);
+                // Made on a list of its own: this frame stays as DLSS made it.
+                let made = make(ngx, host, size).map(Arc::new);
                 REMAKE.store(false, Relaxed);
                 HELD.store(made.is_some(), Relaxed);
-                (made.clone(), std::mem::replace(&mut *slot, made))
+                (None, std::mem::replace(&mut *slot, made))
             }
         }
     };
     // Goes outside the locks: the last share releases the feature.
     drop(old);
-    let Some(feature) = feature else {
-        // A failed making may have set heaps or a root signature of NGX's.
-        state.after_foreign(list);
-        return;
-    };
+    let Some(feature) = feature else { return };
     let l = &list.list;
     let pictures = [(output, typed(desc.Format)), (&feature.shown, PICTURE), (&feature.reworked, PICTURE)];
     writes_done(l);
@@ -1026,7 +1071,7 @@ mod tests {
         assert_eq!(route_of(Earlier, false, true, unused, Some(61088)), Ok(Direct));
         assert_eq!(route_of(Earlier, true, true, unused, new), Ok(Direct));
         assert_eq!(route_of(Earlier, false, true, unused, Some(61087)), Err(Lacks::Driver));
-        assert_eq!(route_of(Earlier, false, true, unused, None), Err(Lacks::Driver));
+        assert_eq!(route_of(Earlier, false, true, unused, None), Err(Lacks::DriverUnknown));
         // Without it: the launcher's runtime is missing, unless NGX is asked.
         assert_eq!(route_of(Earlier, false, false, unused, new), Err(Lacks::Compat));
         assert_eq!(route_of(Earlier, true, false, || true, new), Ok(Ngx));
@@ -1034,6 +1079,16 @@ mod tests {
         // Other cards: never the compatibility DLL.
         assert_eq!(route_of(Other, false, false, unused, new), Err(Lacks::Card));
         assert_eq!(route_of(Other, true, false, || true, None), Ok(Ngx));
+    }
+
+    #[test]
+    fn the_pictures_need_room_on_the_card_and_unknown_is_none() {
+        let output = [2560, 1440];
+        assert!(!super::fits_budget(None, output));
+        assert!(!super::fits_budget(Some([100 << 20, 90 << 20, 0, 0]), output));
+        assert!(super::fits_budget(Some([8 << 30, 6 << 30, 0, 0]), output));
+        // Past the budget already: no room, no wrap.
+        assert!(!super::fits_budget(Some([1 << 30, 2 << 30, 0, 0]), output));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The direct loader: DLSS 5 Neural Rendering on GeForce RTX 20, 30 and 40
-//! cards, through openNR, a third-party build of `nvngx_dlssnr.dll` that is
-//! not signed by NVIDIA (@clshortfuse's compatibility builds). NGX loads only
+//! cards, through a third-party build of `nvngx_dlssnr.dll` that is not
+//! signed by NVIDIA (the compatibility build). NGX loads only
 //! a DLL NVIDIA signed, so we load this one ourselves, with `LoadLibraryExW`,
 //! from its own folder ([`folder`], never one NGX searches), and start it on
 //! the host device with its own `NVSDK_NGX_D3D12_Init_Ext`. Its features are
@@ -15,9 +15,14 @@
 //! 610.88 is refused: without its support of the feature, the direct start
 //! may hang the card.
 //!
+//! One session at a time ([`session`]): turned off and on again while the
+//! lists that hold the old feature have not run, the session still alive is
+//! taken again; one being shut down is waited for. Opening and shutting down
+//! go under one lock.
+//!
 //! Adapted from skuza-oss/vodka (`dlss/nr/runtime/direct.rs` and
-//! `dlss/nr/runtime.rs` @ 926b76cb0, GPL-3.0-or-later), after the D3D12
-//! direct loader of @Git-Uzair and @morphberry.
+//! `dlss/nr/runtime.rs` @ 926b76cb0, GPL-3.0-or-later); who wrote what is in
+//! `docs/credits.md`.
 
 use std::ffi::{OsString, c_void};
 use std::fs::{File, OpenOptions};
@@ -25,7 +30,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::core::Interface;
@@ -161,6 +166,20 @@ fn resolved(file: &File) -> Result<PathBuf, &'static str> {
     Ok(OsString::from_wide(&path[..len]).into())
 }
 
+/// Where a folder really is, its links followed; none where it cannot be
+/// opened (not there).
+fn final_folder(path: &Path) -> Option<PathBuf> {
+    const FILE_SHARE_ALL: u32 = 7;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let open = OpenOptions::new()
+        .access_mode(0x80) // FILE_READ_ATTRIBUTES
+        .share_mode(FILE_SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    resolved(&open).ok()
+}
+
 /// The volume and file identifiers of an open file (`FILE_ID_INFO`).
 fn file_id(file: &File) -> Result<[u64; 3], &'static str> {
     use windows_sys::Win32::Storage::FileSystem::{FileIdInfo, GetFileInformationByHandleEx};
@@ -196,12 +215,12 @@ impl Compat {
         if !local(folder) {
             return Err(ELSEWHERE.into());
         }
+        let searched_here = || {
+            format!("the compatibility DLL's folder {} is one NGX looks in; it needs a folder of its own", folder.display())
+        };
         let key = |p: &Path| p.components().map(|c| c.as_os_str().to_ascii_lowercase()).collect::<Vec<_>>();
         if searched.iter().any(|s| key(s) == key(folder)) {
-            return Err(format!(
-                "the compatibility DLL's folder {} is one NGX looks in; it needs a folder of its own",
-                folder.display()
-            ));
+            return Err(searched_here());
         }
         // From the drive's root down: a link opened as it is never leads on.
         let mut folders = Vec::new();
@@ -210,6 +229,14 @@ impl Compat {
                 return Err(format!("no folder {}", folder.display()));
             };
             folders.push(open);
+        }
+        // Where the folder really is, against where NGX's folders really
+        // are (links followed): another spelling of the same folder (a
+        // `\\?\` prefix, a short name, a link) is refused as well.
+        let here = resolved(folders.last().ok_or(UNCHECKED)?)?;
+        let same = |a: &Path, b: &Path| a.as_os_str().to_ascii_lowercase() == b.as_os_str().to_ascii_lowercase();
+        if searched.iter().filter_map(|s| final_folder(s)).any(|s| same(&s, &here)) {
+            return Err(searched_here());
         }
         let path = folder.join(super::DLL);
         let dll = open_part(&path, false)?.ok_or_else(|| format!("no {} in {}", super::DLL, folder.display()))?;
@@ -297,17 +324,62 @@ impl Drop for Caps {
     }
 }
 
+/// What a started DLL holds until it is let go ([`Held::unload`]).
+struct Held {
+    /// The map its start was given.
+    caps: Caps,
+    imports: caller::Imports,
+    library: Library,
+}
+
+impl Held {
+    /// The map destroyed, the imports put back, then the DLL unloaded; kept
+    /// loaded where a page of its imports could not be protected again.
+    fn unload(self) {
+        let Held { caps, mut imports, library } = self;
+        drop(caps);
+        if imports.put_back() {
+            drop(library);
+        } else {
+            tracing::error!("DLSS NR: the compatibility DLL stays loaded: a page of its imports stays writable");
+            std::mem::forget(library);
+        }
+    }
+}
+
 /// The compatibility DLL started on the host device. Its features hold it
 /// (`super::Feature`): it is shut down after the last is released.
 pub(super) struct Session {
     pub(super) calls: Calls,
     shutdown: Shutdown,
     device: ID3D12Device,
-    // Dropped in this order, after the shutdown: the map the start was given,
-    // the imports put back, then the DLL unloaded.
-    _caps: Caps,
-    _imports: caller::Imports,
-    _library: Library,
+    held: Option<Held>,
+}
+
+/// The session alive, if any; its lock is held while one is opened or shut
+/// down, so that two never overlap.
+static SLOT: Mutex<Option<Weak<Session>>> = Mutex::new(None);
+
+/// The session alive (turned off and on again before the lists holding the
+/// old feature have run), else a new one. One being shut down is waited for
+/// first.
+pub(super) fn session(compat: &Compat, device: &ID3D12Device, ngx: &Ngx) -> Result<Arc<Session>, String> {
+    loop {
+        let mut slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_ref().map(Weak::upgrade) {
+            Some(Some(alive)) => return Ok(alive),
+            // Its last share went: its shutdown is about to take the lock.
+            Some(None) => {
+                drop(slot);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+            None => {}
+        }
+        let open = Arc::new(Session::open(compat, device, ngx)?);
+        *slot = Some(Arc::downgrade(&open));
+        return Ok(open);
+    }
 }
 
 // SAFETY: function pointers into the DLL, called under `crate::dlss::lock`;
@@ -318,14 +390,23 @@ unsafe impl Sync for Session {}
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _held = crate::dlss::lock();
-        // SAFETY: started on this device; every feature of it was released.
-        let result = caller::scoped(|| unsafe { (self.shutdown)(self.device.as_raw()) });
+        // No session opens while this one goes.
+        let mut slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        let result = {
+            let _held = crate::dlss::lock();
+            // SAFETY: started on this device; every feature of it was released.
+            caller::scoped(|| unsafe { (self.shutdown)(self.device.as_raw()) })
+        };
         if !succeeded(result) {
             tracing::warn!(result = %crate::dlss::result_text(result), "DLSS NR: the compatibility DLL's shutdown failed");
         } else {
             tracing::info!("DLSS NR: the compatibility DLL was shut down");
         }
+        if let Some(held) = self.held.take() {
+            held.unload();
+        }
+        // (Its own entry: no other session could open meanwhile.)
+        *slot = None;
     }
 }
 
@@ -339,6 +420,11 @@ impl Session {
             return Err(UPDATE.into());
         }
         compat.same_file(&compat.path)?;
+        // Loaded by its path, not by the handle we hold: Windows has no load
+        // from a handle. The DLL and every folder above it stay open without
+        // write, delete or rename sharing, so the path names the file we
+        // hashed; the checks after the load only find out, they could not
+        // prevent, a module loaded from elsewhere.
         let path: Vec<u16> = compat.path.as_os_str().encode_wide().chain(Some(0)).collect();
         // SAFETY: the absolute path of the checked DLL, still open; only the
         // system's folder is searched for what it imports (never its own
@@ -386,7 +472,17 @@ impl Session {
         };
         // SAFETY: the checked DLL, which `library` keeps loaded until after
         // the imports are put back (on every way out of here too).
-        let imports = unsafe { caller::Imports::install(module) }?;
+        let imports = match unsafe { caller::Imports::install(module) } {
+            Ok(imports) => imports,
+            Err(failed) => {
+                if failed.keep_loaded {
+                    tracing::error!("DLSS NR: the compatibility DLL stays loaded: a page of its imports stays writable");
+                    std::mem::forget(library);
+                }
+                return Err(failed.why.into());
+            }
+        };
+        let held = Held { caps, imports, library };
         // NGX writes its own files (logs) under this folder.
         let data: Vec<u16> = std::env::temp_dir().as_os_str().encode_wide().chain(Some(0)).collect();
         let result = {
@@ -394,17 +490,19 @@ impl Session {
             // SAFETY: the live host device, a terminated folder and a map
             // kept until after the shutdown.
             caller::scoped(|| unsafe {
-                init(APP_ID, data.as_ptr(), device.as_raw(), crate::dlss::NGX_VERSION_API, caps.map.params)
+                init(APP_ID, data.as_ptr(), device.as_raw(), crate::dlss::NGX_VERSION_API, held.caps.map.params)
             })
         };
-        if result == OUT_OF_DATE {
-            return Err(UPDATE.into());
-        }
         if !succeeded(result) {
-            return Err(format!("the compatibility DLL's start failed ({})", crate::dlss::result_text(result)));
+            held.unload();
+            return Err(if result == OUT_OF_DATE {
+                UPDATE.into()
+            } else {
+                format!("the compatibility DLL's start failed ({})", crate::dlss::result_text(result))
+            });
         }
         tracing::info!("DLSS NR: the compatibility DLL was started on the device (direct loader)");
-        Ok(Session { calls, shutdown, device: device.clone(), _caps: caps, _imports: imports, _library: library })
+        Ok(Session { calls, shutdown, device: device.clone(), held: Some(held) })
     }
 }
 

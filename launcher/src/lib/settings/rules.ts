@@ -136,6 +136,14 @@ export function isRtx50(hardware: Pick<Hardware, 'gpu'> | null | undefined): boo
 }
 
 /**
+ * A GeForce RTX 20, 30 or 40 card by its name (RTX 2050 to 4090, Ti and D too): DLSS 5 (Neural Rendering) runs there only
+ * through the unsigned, third-party compatibility build (`dlss-nr-compat`). No name yet is not one.
+ */
+export function isRtx20to40(hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
+  return !!hardware?.gpu && /\brtx\s*[234]0[5-9]0(?:ti|d)?\b/i.test(hardware.gpu)
+}
+
+/**
  * The settings.ini key of DLSS 5 (Neural Rendering): `off` or `on`, absent (`default`) reading as the game's default,
  * off. The game's F1 menu writes it while it runs, so SETTINGS shows what F1 left at the next read of settings.ini.
  */

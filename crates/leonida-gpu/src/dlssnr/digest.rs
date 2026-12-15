@@ -12,13 +12,13 @@ use windows_sys::Win32::Security::Cryptography::{
     BCryptHashData,
 };
 
-/// openNR 310.9.16.0, as the launcher's `dlss-nr-compat` package takes it
+/// The compatibility build 310.9.16.0, as the launcher's `dlss-nr-compat` package takes it
 /// out of its pinned archive (`launcher/src-tauri/src/runtimes.rs`).
-const OPENNR_310_9_16: &str = "CDFA6C1EC784867182164C7836F324F087B5C9F374D0C9FE46F54999FEABF3ED";
+const COMPAT_310_9_16: &str = "CDFA6C1EC784867182164C7836F324F087B5C9F374D0C9FE46F54999FEABF3ED";
 
 /// The fingerprint is one we load: upper-case hex, as [`sha256`] gives it.
 pub(super) fn known(digest: &str) -> bool {
-    digest == OPENNR_310_9_16
+    digest == COMPAT_310_9_16
 }
 
 struct Hash(BCRYPT_HASH_HANDLE);

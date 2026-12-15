@@ -79,10 +79,11 @@ const RTX_REMIX_SHA256: &str = "7dd1d44492a609050e44b0e3581cec31135d1ed88b4a9112
 const DLSS_NR_SIZE: u64 = 266_424_944;
 const DLSS_NR_SHA256: &str = "2bc19bc09a7b89dd44f73e2ac0108fcc586e2154bdd0830f242f4f040e28789f";
 
-/// The dlss-unlocked NR-v0.10.11 standalone archive (ShyVortex/dlss-unlocked), whose root carries openNR 310.9.16, a
-/// build of nvngx_dlssnr.dll NVIDIA did not sign, for GeForce RTX 20, 30 and 40 cards. Its URL, pin, size and the DLL's
-/// SHA-256 are those skuza-oss/vodka pins (`launcher/src-tauri/src/runtimes.rs` @ 926b76cb0, GPL-3.0-or-later); the
-/// archive's size is the release's own. Both pass the usual limits, for this package only.
+/// The standalone archive of a third-party release whose root carries the compatibility build 310.9.16 of
+/// nvngx_dlssnr.dll, which NVIDIA did not sign, for GeForce RTX 20, 30 and 40 cards. Its URL, pin, size bound and the
+/// DLL's SHA-256 are those skuza-oss/vodka pins (`launcher/src-tauri/src/runtimes.rs` @ 926b76cb0, GPL-3.0-or-later);
+/// the archive's size is the release's own. Both pass the usual limits, for this package only. Who made what:
+/// `docs/credits.md`.
 const DLSS_NR_COMPAT_URL: &str =
     "https://github.com/ShyVortex/dlss-unlocked/releases/download/NR-v0.10.11/dlss-unlocked-standalone-NR-v0.10.11.zip";
 const DLSS_NR_COMPAT_ARCHIVE_SIZE: u64 = 745_405_590;
@@ -354,7 +355,7 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "dlss-nr-compat",
         title: "DLSS 5 Neural Rendering, compatibility build (unsigned, third-party, experimental, RTX 20/30/40)",
-        detail: "openNR 310.9.16: a build of nvngx_dlssnr.dll that NVIDIA did not sign, made by third parties, for DLSS 5 (Neural Rendering) on GeForce RTX 20, 30 and 40 cards. Experimental. The game loads it itself, from its own folder, only if its SHA-256 is the one pinned here. Taken from the dlss-unlocked NR-v0.10.11 release (745 MB download; the archive is deleted) and not redistributed by the launcher. Downloaded only on request.",
+        detail: "A compatibility build (310.9.16) of nvngx_dlssnr.dll that NVIDIA did not sign, made by third parties, for DLSS 5 (Neural Rendering) on GeForce RTX 20, 30 and 40 cards. Experimental. The game loads it itself, from its own folder, only if its SHA-256 is the one pinned here. Taken from a third-party release (745 MB download; the archive is deleted) and not redistributed by the launcher. Downloaded only on request.",
         folder: "dlss-nr-compat",
         source: Source::Archive {
             url: DLSS_NR_COMPAT_URL,

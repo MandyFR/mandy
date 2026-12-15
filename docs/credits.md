@@ -103,11 +103,13 @@ What Mandy takes from each project, file by file. The short list is in the READM
   20, 30 and 40 cards, its own adaptation of the D3D12 direct loader by @Git-Uzair and @morphberry for
   @clshortfuse's openNR compatibility builds: the DLL loaded outside NGX with `LoadLibraryExW` and started with
   `Init_Ext` on the device, its folders opened and kept, its SHA-256 checked against the one known build, its
-  `GetModuleFileName` imports answered as NGX's core during our calls, and the 610.88 driver floor
-  (`crates/leonida-gpu/src/dlssnr/direct.rs`, `caller.rs`, `digest.rs`); and of the launcher's `dlss-nr-compat`
-  package, its archive, pins and size bounds (`launcher/src-tauri/src/runtimes.rs`). Written here: the route
-  beside our NGX path (`dlssnr.rs`), the card test by name, the F1 texts, `LEONIDA_DLSS_NR_COMPAT_DIR` and the
-  tests.
+  `GetModuleFileName` imports answered as NGX's core during our calls, one session at a time (a live one taken
+  again), the 610.88 driver floor, the creation's parameters, the making on a list of its own and the card memory
+  check (`crates/leonida-gpu/src/dlssnr/direct.rs`, `caller.rs`, `digest.rs`); and of the launcher's
+  `dlss-nr-compat` package, its archive, pins and size bounds (`launcher/src-tauri/src/runtimes.rs`). Written
+  here: the route beside our NGX path (`dlssnr.rs`), the card test by name, the resolved-path check against NGX's
+  folders, the DLL kept loaded instead of a stop when its imports cannot be protected again, the F1 texts, the
+  launcher's button and texts, `LEONIDA_DLSS_NR_COMPAT_DIR` and the tests.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a

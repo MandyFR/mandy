@@ -4,10 +4,11 @@
 //! thread only, its own imports of `GetModuleFileNameW` and `A` answer
 //! `nvngx.dll` for the executable's module; every other question goes to
 //! Windows as it is. Its imports are put back before it is unloaded
-//! ([`Imports`]).
+//! ([`Imports`]); where a page of them cannot be protected again, the DLL is
+//! left loaded rather than the process stopped.
 //!
 //! Adapted from skuza-oss/vodka (`dlss/nr/runtime/caller.rs` @ 926b76cb0,
-//! GPL-3.0-or-later), after the direct loader of @Git-Uzair and @morphberry.
+//! GPL-3.0-or-later); who wrote what is in `docs/credits.md`.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -125,28 +126,53 @@ impl Slot {
         if swapped && to == self.ours {
             swap(to, self.windows);
         }
-        if protect(before).is_none() {
-            // A writable import table must not stay so: another reference may
-            // keep the DLL mapped after ours goes.
-            tracing::error!("DLSS NR: {LOCKED_BACK}, twice; stopping");
-            std::process::abort();
+        if protect(before).is_some() {
+            return Err(UNREADABLE);
         }
+        // The page stays writable: said, and the DLL is then kept loaded
+        // ([`Imports::put_back`]).
+        tracing::error!("DLSS NR: {LOCKED_BACK}, twice");
         Err(LOCKED_BACK)
     }
 }
 
-/// The DLL's import slots we changed. Dropped before the DLL is unloaded,
-/// a failed open included: each goes back to Windows' function.
+/// The DLL's import slots we changed. Put back before the DLL is unloaded,
+/// a failed open included ([`Imports::put_back`]).
 pub(super) struct Imports(Vec<Slot>);
+
+impl Imports {
+    /// Each slot back to Windows' function. False where a page of the table
+    /// could not be protected again: the DLL must then stay loaded (another
+    /// reference to it would keep a writable table mapped).
+    pub(super) fn put_back(&mut self) -> bool {
+        let mut protected = true;
+        for slot in self.0.drain(..).rev() {
+            match slot.exchange(slot.ours, slot.windows) {
+                Ok(()) => {}
+                Err(why) => {
+                    tracing::warn!("DLSS NR: an import of the compatibility DLL could not be put back: {why}");
+                    protected &= why != LOCKED_BACK;
+                }
+            }
+        }
+        protected
+    }
+}
 
 impl Drop for Imports {
     fn drop(&mut self) {
-        for slot in self.0.drain(..).rev() {
-            if let Err(why) = slot.exchange(slot.ours, slot.windows) {
-                tracing::warn!("DLSS NR: an import of the compatibility DLL could not be put back: {why}");
-            }
+        if !self.0.is_empty() {
+            // Only where the owner did not put them back itself.
+            self.put_back();
         }
     }
+}
+
+/// Why the imports could not be changed, and whether the DLL must stay
+/// loaded for it (a page of its table left writable).
+pub(super) struct Failed {
+    pub(super) why: &'static str,
+    pub(super) keep_loaded: bool,
 }
 
 /// `GetModuleFileName`'s two entries, and ours.
@@ -158,8 +184,23 @@ impl Imports {
     /// Points the DLL's `GetModuleFileNameW` and `A` imports at ours.
     ///
     /// # Safety
-    /// `module` is a loaded PE32+ DLL, checked, kept loaded until this drops.
-    pub(super) unsafe fn install(module: HMODULE) -> Result<Imports, &'static str> {
+    /// `module` is a loaded PE32+ DLL, checked, kept loaded until they are
+    /// put back. On a failure, what was changed is put back already.
+    pub(super) unsafe fn install(module: HMODULE) -> Result<Imports, Failed> {
+        let mut imports = Imports(Vec::new());
+        // SAFETY: as the caller promises.
+        match unsafe { imports.change(module) } {
+            Ok(()) => Ok(imports),
+            Err(why) => {
+                let protected = imports.put_back() && why != LOCKED_BACK;
+                Err(Failed { why, keep_loaded: !protected })
+            }
+        }
+    }
+
+    /// # Safety
+    /// As [`Imports::install`].
+    unsafe fn change(&mut self, module: HMODULE) -> Result<(), &'static str> {
         let mut info = MODULEINFO { lpBaseOfDll: std::ptr::null_mut(), SizeOfImage: 0, EntryPoint: std::ptr::null_mut() };
         // SAFETY: our process, a loaded module and our structure.
         let read = unsafe { GetModuleInformation(GetCurrentProcess(), module, &mut info, size_of::<MODULEINFO>() as u32) };
@@ -200,7 +241,6 @@ impl Imports {
         if kernel.is_null() {
             return Err(UNREADABLE);
         }
-        let mut imports = Imports(Vec::new());
         for (name, ours) in entries() {
             // SAFETY: a loaded module and a terminated name.
             let windows = unsafe { GetProcAddress(kernel, name.as_ptr().cast()) }.ok_or(UNREADABLE)? as usize;
@@ -211,8 +251,12 @@ impl Imports {
                 // SAFETY: as above.
                 if unsafe { slot.read() } == windows {
                     let slot = Slot { at: slot as usize, windows, ours };
-                    slot.exchange(windows, ours)?;
-                    imports.0.push(slot);
+                    let changed = slot.exchange(windows, ours);
+                    // Kept to be put back even when its page stayed writable.
+                    if changed.is_ok() || changed == Err(LOCKED_BACK) {
+                        self.0.push(slot);
+                    }
+                    changed?;
                     found = true;
                 }
             }
@@ -220,7 +264,7 @@ impl Imports {
                 return Err(UNREADABLE);
             }
         }
-        Ok(imports)
+        Ok(())
     }
 }
 
@@ -255,28 +299,32 @@ mod tests {
     }
 
     #[test]
-    fn a_protection_that_cannot_be_put_back_takes_our_change_back() {
+    fn a_protection_that_cannot_be_put_back_takes_our_change_back_and_never_stops() {
         use windows_sys::Win32::System::Memory::PAGE_READONLY;
         // (held, from, to, after): installing, putting back, and a slot
-        // someone else changed meanwhile.
-        for (held, from, to, after) in [(1, 1, 2, 1), (2, 2, 1, 1), (3, 1, 2, 3)] {
-            let value = AtomicUsize::new(held);
-            let slot = Slot { at: value.as_ptr() as usize, windows: 1, ours: 2 };
-            let mut asked = Vec::new();
-            let result = slot.exchange_with(from, to, |flags| {
-                asked.push(flags);
-                match asked.len() {
-                    1 => Some(PAGE_READONLY),
-                    2 => None,
-                    _ => {
-                        assert_eq!(value.load(SeqCst), after);
-                        Some(PAGE_READWRITE)
+        // someone else changed meanwhile; the second try of the protection
+        // works, or fails too (the page then stays writable, said).
+        for second in [true, false] {
+            for (held, from, to, after) in [(1, 1, 2, 1), (2, 2, 1, 1), (3, 1, 2, 3)] {
+                let value = AtomicUsize::new(held);
+                let slot = Slot { at: value.as_ptr() as usize, windows: 1, ours: 2 };
+                let mut asked = Vec::new();
+                let result = slot.exchange_with(from, to, |flags| {
+                    asked.push(flags);
+                    match asked.len() {
+                        1 => Some(PAGE_READONLY),
+                        2 => None,
+                        _ => {
+                            assert_eq!(value.load(SeqCst), after);
+                            second.then_some(PAGE_READWRITE)
+                        }
                     }
-                }
-            });
-            assert_eq!(result, Err(LOCKED_BACK));
-            assert_eq!(asked, [PAGE_READWRITE, PAGE_READONLY, PAGE_READONLY]);
-            assert_eq!(value.load(SeqCst), after);
+                });
+                assert_eq!(result, Err(if second { UNREADABLE } else { LOCKED_BACK }));
+                assert_eq!(asked, [PAGE_READWRITE, PAGE_READONLY, PAGE_READONLY]);
+                assert_eq!(value.load(SeqCst), after);
+            }
         }
     }
+
 }

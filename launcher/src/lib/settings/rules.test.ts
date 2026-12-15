@@ -24,6 +24,7 @@ import {
   xefgWrites,
   type RuleState,
   dlssNrWithFrameGeneration,
+  isRtx20to40,
   isRtx50,
   neuralRenderingOn,
 } from './rules'
@@ -552,6 +553,22 @@ describe('DLSS 5 (Neural Rendering)', () => {
     [null, false],
   ])('%s is an RTX 50: %s', (name, want) => {
     expect(isRtx50(card(name))).toBe(want)
+  })
+
+  test.each([
+    ['NVIDIA GeForce RTX 4090', true],
+    ['NVIDIA GeForce RTX 4090D', true],
+    ['NVIDIA GeForce RTX 4070 Laptop GPU', true],
+    ['NVIDIA GeForce RTX 3060 Ti', true],
+    ['NVIDIA GeForce RTX 3050', true],
+    ['NVIDIA GeForce RTX 2080Ti', true],
+    ['NVIDIA GeForce RTX 2050', true],
+    ['NVIDIA GeForce RTX 5090', false],
+    ['NVIDIA GeForce GTX 1080 Ti', false],
+    ['AMD Radeon RX 9070 XT', false],
+    [null, false],
+  ])('%s is an RTX 20, 30 or 40: %s', (name, want) => {
+    expect(isRtx20to40(card(name))).toBe(want)
   })
 
   test('settings.ini says: off when absent (the game default), on only for on', () => {
