@@ -363,6 +363,52 @@ pub fn crossing(start: usize, steer: &Steer, want: &Want) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+/// The most reservations one walk makes.
+pub const WALK_STEPS: usize = 64;
+/// The most taken addresses a whole walk may cross downward: 64 GiB, under a
+/// second by the rates measured on one PC.
+pub const WALK_CROSS_MOST: usize = 64 << 30;
+
+/// The plan to move where base-less searches start from `start` down to
+/// `floor` without the slow search: the free stretches under the start, from
+/// the top down, each to be reserved whole with no base (a search that finds
+/// nothing above lands in the nearest fit under the start, and the start
+/// moves there), and what to hold meanwhile (everything free at or above the
+/// start). Stretches under [`LEAST`] are passed over. `None`: nothing free
+/// under the start, the walk would cross more than `cross_most` taken
+/// addresses in all, or more than [`WALK_STEPS`] steps or [`HOLDS_MOST`]
+/// holds.
+pub fn walk_plan(
+    free: &[Stretch],
+    start: usize,
+    floor: usize,
+    cross_most: usize,
+) -> Option<(Vec<Stretch>, Vec<Stretch>)> {
+    if start <= floor {
+        return Some((Vec::new(), Vec::new()));
+    }
+    let holds: Vec<Stretch> = free.iter().filter_map(|f| span(f.base.max(start), f.end())).collect();
+    let mut targets = Vec::new();
+    let mut at = start;
+    let mut crossed = 0usize;
+    for f in free.iter().rev() {
+        if at <= floor {
+            break;
+        }
+        let Some(part) = span(f.base.max(floor), f.end().min(at)) else { continue };
+        if part.len < LEAST {
+            continue;
+        }
+        crossed += at - part.end();
+        if crossed > cross_most {
+            return None;
+        }
+        at = part.base;
+        targets.push(part);
+    }
+    (!targets.is_empty() && targets.len() <= WALK_STEPS && holds.len() <= HOLDS_MOST).then_some((targets, holds))
+}
+
 /// Where a mapping landed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Landing {
@@ -1514,6 +1560,43 @@ mod tests {
         // No start known (the reservation was refused), or nothing open: no estimate holds.
         assert_eq!(crossing(0, &tight, &w), usize::MAX);
         assert_eq!(crossing(TOP, &Steer { open: vec![], ..tight }, &w), usize::MAX);
+    }
+
+    #[test]
+    fn walk_plan_steps_down_the_free_stretches_under_the_start_to_the_floor() {
+        let free = [s(8 * GIB, GIB), s(TOP - GIB, 3 * GIB), s(TOP + 4 * GIB, GIB), s(TOP + 6 * GIB, 4 * GIB), s(TOP + 20 * GIB, 100 * GIB)];
+        let (targets, holds) = walk_plan(&free, TOP + 8 * GIB, TOP, 8 * GIB).expect("a plan");
+        assert_eq!(targets, vec![s(TOP + 6 * GIB, 2 * GIB), s(TOP + 4 * GIB, GIB), s(TOP, 2 * GIB)]);
+        // Everything free at or above the start is held.
+        assert_eq!(holds, vec![s(TOP + 8 * GIB, 2 * GIB), s(TOP + 20 * GIB, 100 * GIB)]);
+    }
+
+    #[test]
+    fn walk_plan_refusals_and_edges() {
+        let free = [s(TOP + GIB, GIB), s(TOP + 20 * GIB, GIB)];
+        // A start at or under the floor: nothing to do.
+        assert_eq!(walk_plan(&free, TOP, TOP, 8 * GIB), Some((vec![], vec![])));
+        // A walk that would cross more taken addresses than allowed.
+        assert_eq!(walk_plan(&free, TOP + 20 * GIB, TOP, 8 * GIB), None);
+        // Nothing free under the start.
+        assert_eq!(walk_plan(&[s(TOP + 20 * GIB, GIB)], TOP + 20 * GIB, TOP, 64 * GIB), None);
+        // A stretch under the smallest size is passed over, not a step.
+        let slivers = [s(TOP + GIB, GIB), s(TOP + 3 * GIB, 16 * MIB), s(TOP + 4 * GIB, GIB)];
+        let (targets, _) = walk_plan(&slivers, TOP + 5 * GIB, TOP, 8 * GIB).expect("a plan");
+        assert_eq!(targets, vec![s(TOP + 4 * GIB, GIB), s(TOP + GIB, GIB)]);
+    }
+
+    #[test]
+    fn walk_plan_covers_a_start_hundreds_of_gib_above_the_window() {
+        // One free stretch from under the window's end to far above the start.
+        let free = [s(TOP - GIB, 2000 * GIB)];
+        let start = TOP + 577 * GIB;
+        let (targets, holds) = walk_plan(&free, start, TOP, WALK_CROSS_MOST).expect("a plan");
+        assert_eq!(targets, vec![s(TOP, 577 * GIB)]);
+        assert_eq!(holds, vec![s(start, 2000 * GIB - GIB - 577 * GIB)]);
+        // The same distance with 100 GiB of it taken, in the way: past the budget.
+        let cut = [s(TOP - GIB, 201 * GIB), s(TOP + 300 * GIB, 1000 * GIB)];
+        assert_eq!(walk_plan(&cut, start, TOP, WALK_CROSS_MOST), None);
     }
 
     #[test]
