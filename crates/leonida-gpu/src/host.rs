@@ -2759,6 +2759,12 @@ pub(crate) fn host() -> Option<&'static Host> {
             require_shader_caps(&host.device);
             require_ray_queries(&host.device);
             note_native_16bit(&host.device);
+            // The indirect-argument clamp is compiled with the system's
+            // compiler (`crate::indirect`), some hundreds of ms: made now on
+            // a thread of its own, not at the first indirect execution in play.
+            if let Err(e) = std::thread::Builder::new().name("leonida-clamp".into()).spawn(crate::indirect::warm) {
+                tracing::debug!(error = %e, "indirect execution: no thread to make the clamp ahead");
+            }
             Some(host)
         }
         Err(e) => {
