@@ -19,8 +19,8 @@ use std::io::Write;
 use std::time::Instant;
 
 use leonida_gpu::titlebar::{
-    GRAIN, Held, Landing, Mode, Stretch, Want, crossing, free_stretches, landing, live_holds, plan, search_start,
-    user_top,
+    GRAIN, Held, Landing, Mode, Stretch, WALK_CROSS_MOST, Walk, Want, crossing, free_stretches, landing, live_holds,
+    plan, search_start, user_top, walk_down, walk_plan,
 };
 use windows_sys::Win32::System::Memory::{
     MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
@@ -38,6 +38,7 @@ const STEPS: &[(&str, fn())] = &[
     ("a_hold_that_cannot_be_taken_releases_what_it_took", a_hold_that_cannot_be_taken_releases_what_it_took),
     ("the_stretch_above_the_window_can_be_held_and_released", the_stretch_above_the_window_can_be_held_and_released),
     ("a_plain_reservation_without_holds_is_recorded", a_plain_reservation_without_holds_is_recorded),
+    ("walking_the_start_down_is_quick", walking_the_start_down_is_quick),
     ("loose_steering_brings_a_plain_reservation_into_the_window", loose_steering_brings_a_plain_reservation_into_the_window),
     ("tight_steering_lands_a_plain_reservation_usable", tight_steering_lands_a_plain_reservation_usable),
 ];
@@ -247,6 +248,34 @@ fn a_plain_reservation_without_holds_is_recorded() {
     // SAFETY: releases the reservation made above.
     unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     print!("[not steered: landed {at:#x}: {:x?}; the system's search took {searched:.3?}] ", landing(at, w.size, &w));
+}
+
+/// The start is moved to the window's end by reservations that cross
+/// nothing taken: under a second, where the slow search takes seconds a TiB.
+/// The steering steps after this one then start from there. Where the
+/// system places the walk's reservation otherwise the walk gives up, which
+/// is recorded and not judged: the steering after it then searches slowly.
+fn walking_the_start_down_is_quick() {
+    let before = search_start();
+    // The plan the walk makes of the same address space, for the record.
+    let planned = walk_plan(&free_stretches(user_top()), before, TOP, WALK_CROSS_MOST);
+    let walked = walk_down(TOP, user_top(), WALK_CROSS_MOST);
+    let after = search_start();
+    print!("[searches started at {before:#x}, {walked:x?}, start at {after:#x} now] ");
+    if let Some((targets, holds)) = &planned {
+        print!("[planned {} steps under {} holds: {targets:x?}] ", targets.len(), holds.len());
+    }
+    assert_eq!(live_holds(), 0);
+    match walked {
+        Walk::NotNeeded(_) => assert!(before <= TOP, "{before:#x}"),
+        Walk::Moved { from, to, ms, .. } => {
+            assert_eq!(from, before);
+            assert!(to < from && after < before, "the start did not move down: {after:#x}");
+            assert!(after <= TOP + 64 * GIB, "the start is still far above the window: {after:#x}");
+            assert!(ms < 1000.0, "the walk took {ms} ms");
+        }
+        Walk::Not { why, .. } => print!("[passed over: {why:x?}] "),
+    }
 }
 
 /// Loose: only what lies outside the window is held, and the system's own

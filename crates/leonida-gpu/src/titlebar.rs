@@ -409,6 +409,82 @@ pub fn walk_plan(
     (!targets.is_empty() && targets.len() <= WALK_STEPS && holds.len() <= HOLDS_MOST).then_some((targets, holds))
 }
 
+/// Why a walk was not made, or was given up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoWalk {
+    /// No reservation with no base was given to find the start.
+    NoStart,
+    /// No plan ([`walk_plan`]).
+    NoPlan,
+    /// The holds could not be taken.
+    Holds,
+    /// A step's reservation landed here, not in its stretch (another thread
+    /// reserved beside it, or the system places it otherwise).
+    Elsewhere(usize),
+}
+
+/// What [`walk_down`] did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Walk {
+    /// Searches start at or under the floor already (where).
+    NotNeeded(usize),
+    /// The start was moved down from `from` to `to`, in `steps`
+    /// reservations and `ms` milliseconds, the holds' time counted in.
+    Moved { from: usize, to: usize, steps: usize, ms: f64 },
+    /// The start stays where it was (`from`), or where a step that landed
+    /// elsewhere left it.
+    Not { from: usize, why: NoWalk },
+}
+
+/// Moves where base-less searches of this process start down to `floor`
+/// ([`walk_plan`], over the free stretches under `top`), and releases
+/// everything it reserved. The start stays where the last reservation
+/// landed.
+///
+/// The placement this rests on is inferred, not a rule of the system. In a
+/// test process on one PC (`tests/titlebar_steer.rs`, four runs of four) the
+/// one reservation of the stretch under the start landed lower in that
+/// stretch, at once, and the start did not move: [`NoWalk::Elsewhere`].
+/// Callers must go on without the walk then.
+pub fn walk_down(floor: usize, top: usize, cross_most: usize) -> Walk {
+    let from = search_start();
+    if from == 0 {
+        return Walk::Not { from, why: NoWalk::NoStart };
+    }
+    if from <= floor {
+        return Walk::NotNeeded(from);
+    }
+    let Some((targets, holds)) = walk_plan(&free_stretches(top), from, floor, cross_most) else {
+        return Walk::Not { from, why: NoWalk::NoPlan };
+    };
+    let began = Instant::now();
+    let Some(held) = Held::take(&holds) else {
+        return Walk::Not { from, why: NoWalk::Holds };
+    };
+    let mut kept = Vec::new();
+    let mut why = None;
+    for t in &targets {
+        // SAFETY: reserves addresses only; the base is the system's choice.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), t.len, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        if at != 0 {
+            kept.push(at);
+        }
+        if at != t.base {
+            why = Some(NoWalk::Elsewhere(at));
+            break;
+        }
+    }
+    for at in kept {
+        // SAFETY: releases a reservation made above.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+    drop(held);
+    match why {
+        Some(why) => Walk::Not { from, why },
+        None => Walk::Moved { from, to: targets[targets.len() - 1].base, steps: targets.len(), ms: ms(began.elapsed()) },
+    }
+}
+
 /// Where a mapping landed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Landing {
