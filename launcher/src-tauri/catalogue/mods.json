@@ -115,38 +115,6 @@
       ]
     },
     {
-      "id": "vise",
-      "name": "VISE",
-      "author": "letilav0",
-      "kind": "menu",
-      "version": "v0.5.2",
-      "repo": "https://github.com/letilav0/VISE",
-      "description": {
-        "en": "A script extender with its own trainer on F4 or Insert (F4 is also the key of ViceMenu and of Mandy's trainer). It loads the .asi plugins of its plugins folder and the Luau scripts of its scripts folder, both in the mods folder. Several mods below run on it.",
-        "fr": "Un extenseur de scripts avec son propre trainer sur F4 ou Inser (F4 est aussi la touche de ViceMenu et du trainer de Mandy). Il charge les plugins .asi de son dossier plugins et les scripts Luau de son dossier scripts, tous deux dans le dossier des mods. Plusieurs mods plus bas tournent dessus.",
-        "de": "Ein Script-Extender mit eigenem Trainer auf F4 oder Einfg (F4 ist auch die Taste von ViceMenu und Mandys Trainer). Er lädt die .asi-Plugins seines Ordners plugins und die Luau-Skripte seines Ordners scripts, beide im Mod-Ordner. Mehrere Mods weiter unten laufen darauf.",
-        "es": "Un extensor de scripts con su propio trainer en F4 o Insert (F4 es también la tecla de ViceMenu y del trainer de Mandy). Carga los plugins .asi de su carpeta plugins y los scripts Luau de su carpeta scripts, ambas en la carpeta de mods. Varios mods de abajo funcionan sobre él.",
-        "pt": "Um extensor de scripts com trainer próprio no F4 ou Insert (o F4 também é a tecla do ViceMenu e do trainer do Mandy). Carrega os plugins .asi da pasta plugins e os scripts Luau da pasta scripts, ambas na pasta de mods. Vários mods abaixo rodam sobre ele."
-      },
-      "needs": [],
-      "assets": [
-        {
-          "name": "VISE-Runner-Bundle-0.5.2-windows-x64.zip",
-          "url": "https://github.com/letilav0/VISE/releases/download/v0.5.2/VISE-Runner-Bundle-0.5.2-windows-x64.zip",
-          "size": 5588438,
-          "sha256": "715c8f97e31bfd4db2ae50a44c9996ab4cdf128b8e2601503694243ea89fef4e",
-          "files": [
-            { "from": "xinput1_4.dll", "to": "xinput1_4.dll" },
-            { "from": "vise_core.dll", "to": "vise_core.dll" },
-            { "from": "vise.ini", "to": "vise.ini" },
-            { "from": "plugins/", "to": "plugins/" },
-            { "from": "profiles/", "to": "profiles/" },
-            { "from": "scripts/", "to": "scripts/" }
-          ]
-        }
-      ]
-    },
-    {
       "id": "fp-drivecam",
       "name": "First-person drive camera",
       "author": "reqlay",
@@ -296,62 +264,6 @@
           "size": 973980,
           "sha256": "48aa023dfa0616c81e50434a3be07076addce3c9ab5c260d0e6c7acd9d9df00f",
           "files": [{ "from": "mods/", "to": "" }]
-        }
-      ]
-    },
-    {
-      "id": "karma-control",
-      "name": "Karma Control",
-      "author": "fartcannon420",
-      "kind": "scripts",
-      "version": "v1.0.0",
-      "repo": "https://github.com/fartcannon420/karma-control",
-      "description": {
-        "en": "Shows the karma score the game keeps on you and lets you change it, lock it or pick how it counts, in VISE's menu under Extensions, Karma. A VISE plugin: it needs VISE in the mods folder. Back up your save first.",
-        "fr": "Affiche le score de karma que le jeu tient sur vous et permet de le changer, de le bloquer ou de choisir comment il compte, dans le menu de VISE sous Extensions, Karma. Un plugin VISE : il lui faut VISE dans le dossier des mods. Sauvegardez votre partie avant.",
-        "de": "Zeigt den Karma-Wert, den das Spiel über dich führt, und lässt ihn ändern, sperren oder anders zählen, im VISE-Menü unter Extensions, Karma. Ein VISE-Plugin: es braucht VISE im Mod-Ordner. Sichere vorher deinen Spielstand.",
-        "es": "Muestra la puntuación de karma que el juego lleva sobre ti y permite cambiarla, bloquearla o elegir cómo cuenta, en el menú de VISE en Extensions, Karma. Un plugin de VISE: necesita VISE en la carpeta de mods. Haz antes una copia de tu partida.",
-        "pt": "Mostra a pontuação de karma que o jogo mantém sobre você e permite alterá-la, travá-la ou escolher como ela conta, no menu do VISE em Extensions, Karma. Um plugin do VISE: precisa do VISE na pasta de mods. Faça antes um backup do seu save."
-      },
-      "needs": ["vise_core.dll"],
-      "assets": [
-        {
-          "name": "KarmaControl-1.0.0.zip",
-          "url": "https://github.com/fartcannon420/karma-control/releases/download/v1.0.0/KarmaControl-1.0.0.zip",
-          "size": 115687,
-          "sha256": "1a64d1c35468dab3816446a8d3221a0aab5356aecd1fd527f61b8efab284e8e0",
-          "files": [
-            { "from": "karma_control.asi", "to": "plugins/karma_control.asi" },
-            { "from": "karma_adjust.luau", "to": "scripts/karma_adjust.luau" }
-          ]
-        }
-      ]
-    },
-    {
-      "id": "extended-shops",
-      "name": "ExtendedShops",
-      "author": "iMex6K",
-      "kind": "scripts",
-      "version": "v1.0.22",
-      "repo": "https://github.com/iMex6K/ExtendedShops",
-      "description": {
-        "en": "Puts the clothes, hairstyles, tattoos and other looks of the game's passers-by, thousands of them, in the shops for Jason and Lucia, fitted to their bodies from your own copy of the game. A VISE plugin: it needs VISE in the mods folder. Back up your saves first.",
-        "fr": "Met dans les boutiques, pour Jason et Lucia, les vêtements, coiffures, tatouages et autres looks des passants du jeu, par milliers, ajustés à leur corps à partir de votre propre copie du jeu. Un plugin VISE : il lui faut VISE dans le dossier des mods. Sauvegardez vos parties avant.",
-        "de": "Bringt Kleidung, Frisuren, Tattoos und andere Looks der Passanten des Spiels, Tausende davon, für Jason und Lucia in die Läden, aus deiner eigenen Kopie des Spiels an ihren Körper angepasst. Ein VISE-Plugin: es braucht VISE im Mod-Ordner. Sichere vorher deine Spielstände.",
-        "es": "Lleva a las tiendas, para Jason y Lucia, la ropa, los peinados, los tatuajes y otros looks de los transeúntes del juego, miles de ellos, ajustados a su cuerpo a partir de tu propia copia del juego. Un plugin de VISE: necesita VISE en la carpeta de mods. Haz antes una copia de tus partidas.",
-        "pt": "Coloca nas lojas, para Jason e Lucia, as roupas, penteados, tatuagens e outros visuais dos pedestres do jogo, aos milhares, ajustados ao corpo deles a partir da sua própria cópia do jogo. Um plugin do VISE: precisa do VISE na pasta de mods. Faça antes um backup dos seus saves."
-      },
-      "needs": ["vise_core.dll"],
-      "assets": [
-        {
-          "name": "ExtendedShops-1.0.22.zip",
-          "url": "https://github.com/iMex6K/ExtendedShops/releases/download/v1.0.22/ExtendedShops-1.0.22.zip",
-          "size": 12924970,
-          "sha256": "ba94df062224684e612aa9c05bed46c7e3c82c59f337ea9b23fabec3571ceea0",
-          "files": [
-            { "from": "plugins/", "to": "plugins/" },
-            { "from": "scripts/", "to": "scripts/" }
-          ]
         }
       ]
     },
