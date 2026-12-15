@@ -1197,6 +1197,8 @@ struct RunReport {
     /// Mandy's own crash report lines (`leonida: unhandled exception …` and the
     /// `title said:` lines after it), when the run ended on a fault.
     fault: Vec<String>,
+    /// The mods the game said it loaded (`Mod <name> loaded (<path>).`).
+    mods: Vec<String>,
 }
 
 struct Output {
@@ -1572,6 +1574,7 @@ impl Runner {
         let mut unknown_prepare = false;
         let mut panic: Option<String> = None;
         let mut fault: Vec<String> = Vec::new();
+        let mut mods: Vec<String> = Vec::new();
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
@@ -1607,6 +1610,12 @@ impl Runner {
                     || (!fault.is_empty() && fault.len() < 4 && lower.trim_start().starts_with("title said:"))
                 {
                     fault.push(line.text.trim().trim_start_matches("leonida: ").to_owned());
+                }
+                if let Some(name) = loaded_mod(&line.text)
+                    && mods.len() < 20
+                    && !mods.iter().any(|m| m == name)
+                {
+                    mods.push(name.to_owned());
                 }
                 unknown_prepare |= unknown_prepare_line(&lower);
             }
@@ -1645,6 +1654,7 @@ impl Runner {
             compatibility_mode: false,
             panic,
             fault,
+            mods,
         })
     }
 }
@@ -1685,7 +1695,23 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
         tail.push('\n');
         tail.push_str(line);
     }
-    diagnose_exit_code(kind, report.exit.code(), &tail)
+    let message = diagnose_exit_code(kind, report.exit.code(), &tail);
+    if kind == Kind::Play { with_mods(message, &report.mods) } else { message }
+}
+
+/// The name in the game's line `Mod <name> loaded (<path>).`.
+fn loaded_mod(line: &str) -> Option<&str> {
+    let (name, _) = line.trim().strip_prefix("Mod ")?.split_once(" loaded (")?;
+    (!name.is_empty()).then_some(name)
+}
+
+/// What to try first when a game that stopped had mods in it: a mod is code in the game's own process, and its
+/// crash looks like the game's or the driver's.
+fn with_mods(message: String, mods: &[String]) -> String {
+    if mods.is_empty() {
+        return message;
+    }
+    format!("Mods were loaded ({}): try once without them first, a mod can cause this. {message}", mods.join(", "))
 }
 
 /// Mandy stopped on an internal error of its own (a Rust panic). Those also
@@ -1725,7 +1751,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
             }
         }
         0x887A_0005 | 0x887A_0006 => {
-            "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, raise the NVIDIA shader heap in Prepare the PC (PLAY asks for it once). On 8 GB GPUs, use Series S and close browsers/overlays. AMD Radeon cards are not supported by Mandy 2 yet.".into()
+            "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, raise the NVIDIA shader heap in Prepare the PC (PLAY asks for it once). On 8 GB GPUs, use Series S and close browsers/overlays. On AMD Radeon, support is still experimental: update your driver, and send us your logs if it keeps happening.".into()
         }
         0xC000_0409 => {
             "Fail-fast stop (0xC0000409): the game ended itself on a fatal error. Common causes: out of VRAM or of virtual memory (pagefile), or the integrated GPU selected. Set leonida.exe to High Performance GPU in Windows Graphics Settings, use Series S, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
@@ -1780,7 +1806,7 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     }
     message.push_str(". ");
     let hint = if lower.contains("887a0005") || lower.contains("887a0006") || lower.contains("887a0007") {
-        "The GPU driver reset: on NVIDIA, raise the NVIDIA shader heap in Prepare the PC; use Series S on 8 GB cards, and close browsers and overlays. AMD Radeon cards are not supported by Mandy 2 yet."
+        "The GPU driver reset: on NVIDIA, raise the NVIDIA shader heap in Prepare the PC; use Series S on 8 GB cards, and close browsers and overlays. On AMD Radeon, support is still experimental: update your driver, and send us your logs if it keeps happening."
     } else if lower.contains("8007000e") || lower.contains("bad_alloc") || lower.contains("out of memory") {
         "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps."
     } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {
@@ -1836,6 +1862,17 @@ mod tests {
         assert_eq!(r(0xC000_0409, true), CrashReason::InternalError);
         assert_eq!(r(0x8000_0003, false), CrashReason::Other);
         assert_eq!(crash_reason(None, false), CrashReason::Other);
+    }
+
+    #[test]
+    fn a_stopped_game_with_mods_says_to_try_without_them_first() {
+        assert_eq!(loaded_mod(r"Mod my-mod loaded (C:\Mandy\mods\my-mod.dll)."), Some("my-mod"));
+        for line in ["Mod my-mod did not load (Windows error 5): running without it.", "Mod  loaded (", "a Mod x loaded (y)"] {
+            assert_eq!(loaded_mod(line), None, "{line}");
+        }
+        assert_eq!(with_mods("The GPU reset.".into(), &[]), "The GPU reset.");
+        let said = with_mods("The GPU reset.".into(), &["one".into(), "two".into()]);
+        assert!(said.starts_with("Mods were loaded (one, two)") && said.ends_with("The GPU reset."), "{said}");
     }
 
     /// 0xC0000409 is a fail-fast: the process ended itself at once (`__fastfail`: a stack buffer check, `abort`, a
@@ -2528,7 +2565,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let exit = std::os::windows::process::ExitStatusExt::from_raw(code);
         #[cfg(unix)]
         let exit = std::os::unix::process::ExitStatusExt::from_raw((code as i32) << 8);
-        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, fault: Vec::new() }
+        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, fault: Vec::new(), mods: Vec::new() }
     }
 
     /// What a run of `kind` whose leonida.exe said `lines` then exited with code 0 says at its end (`cancelled`: the
@@ -3751,6 +3788,7 @@ mod run_end_and_precompile_lines {
             compatibility_mode: false,
             panic: panic.map(str::to_owned),
             fault: Vec::new(),
+            mods: Vec::new(),
         })
     }
 
