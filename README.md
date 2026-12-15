@@ -406,7 +406,7 @@ players who tested it and sent us their reports, and to the projects listed belo
   extent (`xma::frame_end`), the cap reservation of `LEONIDA_AUDIO_LOCK`, the switches, the counted log lines and the
   tests. All on by default since 2.0.5 except the ring's refusal.
   Its `0585b40` (v0.7.1, GPL-3.0-or-later) is the source of the guard and the bound a pass of the guarded texture
-  heap compaction (`LEONIDA_TEX_COMPACT_GUARDED`, off by default, `crates/leonida-gpu/src/mips.rs`): no pass under
+  heap compaction (`LEONIDA_TEX_COMPACT_GUARDED`, on by default since 2.0.5, `crates/leonida-gpu/src/mips.rs`): no pass under
   three heaps' worth of free space in the pools textures move in, a quarter free asked for until the card is past its
   target, at most 32 MB, 48 textures or 4 refusals a pass. Its v0.7.1 `mips/maintenance.rs` is the source of the
   compaction's three steps, for both switches: the textures chosen under the handles' lock (a group whose handles

@@ -2293,7 +2293,7 @@ pub(crate) fn submission() {
 // after [`READY_FRAMES`].
 // The caller still holds the host's submission lock through the three.
 //
-// Guarded (`LEONIDA_TEX_COMPACT_GUARDED=1`, off by default, [`GUARDED_DEFAULT`];
+// Guarded (`LEONIDA_TEX_COMPACT_GUARDED`, on by default, [`GUARDED_DEFAULT`];
 // it turns the compaction on as `LEONIDA_TEX_COMPACT=1` does where that is
 // unset, never where it is set to `0`): past the same pressure, a pass runs
 // only while the pools' heaps hold at least [`GUARD_FREE_BLOCKS`] heaps'
@@ -2331,11 +2331,13 @@ const GUARD_FREE_BLOCKS: u64 = 3;
 /// published.
 const COMPACT_TIME: std::time::Duration = std::time::Duration::from_millis(1);
 /// Whether the guarded compaction runs where `LEONIDA_TEX_COMPACT_GUARDED`
-/// is unset. Off until it is measured on a card of 8 GB with the frames'
-/// p99 (the unguarded one cost 4.5 % of the fps and 34 ms of p99 on an RTX
-/// 4060). Turning it on by default is this constant alone:
+/// is unset. On since 2.0.5: on an RTX 4070 Laptop (8 GB) at 4K output,
+/// DLSS Performance, ray tracing, 13.1/13.5 fps off and 18.3/18.6 on (ABBA),
+/// the card's use under its budget, the picture the same; at 1440p DLSS
+/// Quality 22.0 off and 21.9 on, the card 340 MB lower. Turning it off is
+/// `LEONIDA_TEX_COMPACT_GUARDED=0`, and
 /// `LEONIDA_TEX_COMPACT=0` keeps every compaction off ([`with_guard`]).
-const GUARDED_DEFAULT: bool = false;
+const GUARDED_DEFAULT: bool = true;
 /// The most sparse heaps a pass looks at.
 const COMPACT_HEAPS: usize = 64;
 /// The most handles' slots a pass looks at, under the handles' lock: the
