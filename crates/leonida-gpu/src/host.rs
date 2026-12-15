@@ -15440,10 +15440,38 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
-/// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
+/// The swap chain's back buffers: [`BUFFERS`], or `LEONIDA_SWAP_BUFFERS`
+/// (2..8, for measuring: leonida's own frame generation presents two to six
+/// pictures a title frame on them), or more where Streamline's frame
+/// generation owns it (`crate::slfg::buffers`).
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() {
+        return crate::slfg::buffers();
+    }
+    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let asked = swap_buffers_asked(std::env::var("LEONIDA_SWAP_BUFFERS").ok().as_deref());
+        if asked != BUFFERS {
+            tracing::info!(buffers = asked, "swap chain: back buffers asked for (LEONIDA_SWAP_BUFFERS)");
+        }
+        asked
+    })
+}
+
+/// `LEONIDA_SWAP_BUFFERS`'s count: 2 to 8, else [`BUFFERS`].
+fn swap_buffers_asked(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (2..=8).contains(n)).unwrap_or(BUFFERS)
+}
+
+#[cfg(test)]
+#[test]
+fn swap_buffers_are_two_unless_a_count_from_two_to_eight_is_asked() {
+    assert_eq!(swap_buffers_asked(None), 2);
+    assert_eq!(swap_buffers_asked(Some("3")), 3);
+    assert_eq!(swap_buffers_asked(Some(" 8 ")), 8);
+    for v in ["", "1", "9", "x", "-3"] {
+        assert_eq!(swap_buffers_asked(Some(v)), 2, "{v:?}");
+    }
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -16151,6 +16179,8 @@ impl Meter {
                 tracing::info!("{line}");
             }
             crate::reflex::line();
+            crate::slfg::report_line();
+            crate::dlssfg::report_line();
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
@@ -18538,6 +18568,12 @@ impl Host {
             crate::barriers::record_textures(list, &unread);
             if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
+            }
+            // Streamline's frame generation: the frame's depth and motion
+            // vectors tagged on this list, which it copies them on, before
+            // the present (`crate::slfg::tag_on_list`).
+            if streamline {
+                crate::slfg::tag_on_list(list, crate::reflex::presenting(), [width, height]);
             }
             crate::cardzones::layer_close(list);
             copy.close();
