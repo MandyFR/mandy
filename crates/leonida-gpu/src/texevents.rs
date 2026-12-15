@@ -1159,16 +1159,32 @@ impl Queue {
 /// room (another cut may have made one meanwhile; the spare is let go after
 /// the lock).
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
-    let want = {
-        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let q = g.get_or_insert_with(Queue::default);
-        if !may(q) {
-            return None;
+    let mut waits = 0;
+    let (want, turn) = loop {
+        let want = {
+            let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let q = g.get_or_insert_with(Queue::default);
+            if !may(q) {
+                return None;
+            }
+            match q.cut(len, None) {
+                Ok((cut, _)) => return Some(then(q, cut)),
+                Err(want) => want,
+            }
+        };
+        // One arena made at a time (`LEONIDA_UPLOAD_ARENA_ONE`): a cut that
+        // finds another being made waits for it and cuts again.
+        if matches!(want, Want::Arena) && waits < ARENA_WAITS && arena_one() {
+            match ArenaTurn::take() {
+                Some(turn) => break (want, Some(turn)),
+                None => {
+                    waits += 1;
+                    ArenaTurn::wait();
+                    continue;
+                }
+            }
         }
-        match q.cut(len, None) {
-            Ok((cut, _)) => return Some(then(q, cut)),
-            Err(want) => want,
-        }
+        break (want, None);
     };
     let made = make_upload(want)?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1181,8 +1197,72 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
     let r = then(q, cut);
     drop(g);
+    // The arena is in the queue: the cuts waiting for it go on.
+    drop(turn);
     drop(spare);
     Some(r)
+}
+
+// One arena at a time (`LEONIDA_UPLOAD_ARENA_ONE`, off by default).
+//
+// When the arena is full, every streaming thread whose cut does not fit
+// made an arena of its own (32 MiB of upload memory: a placed buffer, and a
+// heap of 128 MiB when its pool had no room), and all but one were let go
+// after the lock: on a 5090 at 4K, two or three dstorage threads were in
+// the same creation during one long frame (`LEONIDA_HITCH_MS` stacks).
+// With the switch, one cut makes the arena; the others wait for it (at most
+// [`ARENA_WAITS`] times [`ARENA_WAIT_MS`], then make their own as before)
+// and cut from it.
+
+/// How many times a cut waits for an arena being made, and how long each.
+const ARENA_WAITS: u32 = 4;
+const ARENA_WAIT_MS: u64 = 250;
+
+/// Whether an arena is being made.
+static ARENA_MAKING: Mutex<bool> = Mutex::new(false);
+static ARENA_MADE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// `LEONIDA_UPLOAD_ARENA_ONE`: read once.
+fn arena_one() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on("LEONIDA_UPLOAD_ARENA_ONE");
+        if on {
+            tracing::info!("texture events: one upload arena made at a time, the other cuts wait for it (LEONIDA_UPLOAD_ARENA_ONE)");
+        }
+        on
+    })
+}
+
+/// The turn to make the arena: the others wait until it is dropped.
+struct ArenaTurn;
+
+impl ArenaTurn {
+    /// The turn, unless another cut has it.
+    fn take() -> Option<ArenaTurn> {
+        let mut making = ARENA_MAKING.lock().unwrap_or_else(|e| e.into_inner());
+        if *making {
+            None
+        } else {
+            *making = true;
+            Some(ArenaTurn)
+        }
+    }
+
+    /// Until the arena being made is made, or [`ARENA_WAIT_MS`].
+    fn wait() {
+        let making = ARENA_MAKING.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = ARENA_MADE
+            .wait_timeout_while(making, std::time::Duration::from_millis(ARENA_WAIT_MS), |making| *making)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+impl Drop for ArenaTurn {
+    fn drop(&mut self) {
+        *ARENA_MAKING.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        ARENA_MADE.notify_all();
+    }
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
@@ -5063,5 +5143,24 @@ mod slots_showing_batch_tests {
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
         assert!(collect_slots_showing(&[], &by_address).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod arena_turn_tests {
+    use super::{ARENA_WAIT_MS, ArenaTurn};
+
+    #[test]
+    fn one_arena_turn_at_a_time_and_the_next_once_it_is_dropped() {
+        let turn = ArenaTurn::take().expect("the first turn");
+        assert!(ArenaTurn::take().is_none());
+        drop(turn);
+        let again = ArenaTurn::take();
+        assert!(again.is_some());
+        drop(again);
+        // No turn held: the wait returns at once.
+        let at = std::time::Instant::now();
+        ArenaTurn::wait();
+        assert!(at.elapsed() < std::time::Duration::from_millis(ARENA_WAIT_MS));
     }
 }

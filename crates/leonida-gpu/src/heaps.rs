@@ -296,6 +296,37 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    let heap = make(device, kind)?;
+    let made = Heap {
+        heap: heap.clone(),
+        free: Free::first_taken(HEAP, len),
+        empty_since: None,
+    };
+    let mut pools = pools();
+    let pool = &mut pools[kind as usize];
+    if matches!(pool.growth, Growth::RetryAfter { .. }) {
+        pool.growth = Growth::Ready;
+        let n = RETRIED[0].fetch_add(1, Ordering::Relaxed) + 1;
+        if crate::perf_flags::worth_saying(n) {
+            tracing::info!(?kind, made_again = n, "a heap for placed buffers made again after a refusal: buffers of this kind are placed again");
+        }
+    }
+    let number = match pool.heaps.iter().position(Option::is_none) {
+        Some(i) => {
+            pool.heaps[i] = Some(made);
+            i
+        }
+        None => {
+            pool.heaps.push(Some(made));
+            pool.heaps.len() - 1
+        }
+    };
+    Some((heap, number, 0))
+}
+
+/// A heap of `kind`, made, counted, its residency and name set; `None`
+/// when the driver refuses it (the pool's [`Growth`] says what follows).
+fn make(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
@@ -366,31 +397,95 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
     crate::host::name(&heap, || heap_name(kind, HEAP));
-    let made = Heap {
-        heap: heap.clone(),
-        free: Free::first_taken(HEAP, len),
-        empty_since: None,
-    };
-    let mut pools = pools();
-    let pool = &mut pools[kind as usize];
-    if matches!(pool.growth, Growth::RetryAfter { .. }) {
-        pool.growth = Growth::Ready;
-        let n = RETRIED[0].fetch_add(1, Ordering::Relaxed) + 1;
-        if crate::perf_flags::worth_saying(n) {
-            tracing::info!(?kind, made_again = n, "a heap for placed buffers made again after a refusal: buffers of this kind are placed again");
+    Some(heap)
+}
+
+// Heaps made ahead (`LEONIDA_HEAP_AHEAD`, off by default).
+//
+// A take short of room makes its heap on the taker's thread: a driver call
+// of 128 MiB that commits and clears the memory, tens of ms in which the
+// taker (the streaming threads, for the textures' upload memory) waits. On a
+// 5090 at 4K, 19 of 38 frames over 88 ms had streaming threads in it, two or
+// three at once (`LEONIDA_HITCH_MS` stacks). With the switch on, a take that
+// leaves an upload pool without an empty heap has one made on a thread of its
+// own, one at a time; the next take short of room finds it. It is the pool's
+// one spare (module comment, "Heaps go back"): no more memory than the pool
+// keeps once its buffers go back, held a little sooner.
+
+/// Whether a heap of each kind is being made ahead.
+static AHEAD: [std::sync::atomic::AtomicBool; 4] = [const { std::sync::atomic::AtomicBool::new(false) }; 4];
+/// Heaps made ahead since the start, and of them the ones a take found.
+static AHEAD_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// `LEONIDA_HEAP_AHEAD`: read once.
+fn ahead_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on("LEONIDA_HEAP_AHEAD");
+        if on {
+            tracing::info!("placed buffers: an upload pool left without an empty heap has one made ahead on a thread of its own (LEONIDA_HEAP_AHEAD)");
+        }
+        on
+    })
+}
+
+/// Which kinds are made ahead: the upload memory the streaming threads take.
+fn ahead_kind(kind: Kind) -> bool {
+    kind == Kind::Upload
+}
+
+/// After a take of `kind`: a heap made ahead when the pool has no empty one,
+/// may grow, and none is being made.
+fn ahead(device: &ID3D12Device, kind: Kind) {
+    if !ahead_kind(kind) || !ahead_on() {
+        return;
+    }
+    {
+        let pools = pools();
+        let pool = &pools[kind as usize];
+        if pool.growth != Growth::Ready || pool.heaps.iter().flatten().any(Heap::empty) {
+            return;
         }
     }
-    let number = match pool.heaps.iter().position(Option::is_none) {
-        Some(i) => {
-            pool.heaps[i] = Some(made);
-            i
+    if AHEAD[kind as usize].swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let device = device.clone();
+    let made = std::thread::Builder::new().name("leonida-heap-ahead".into()).spawn(move || {
+        if let Some(heap) = make(&device, kind) {
+            install_empty(kind, heap);
         }
-        None => {
-            pool.heaps.push(Some(made));
-            pool.heaps.len() - 1
+        AHEAD[kind as usize].store(false, Ordering::Release);
+    });
+    if made.is_err() {
+        AHEAD[kind as usize].store(false, Ordering::Release);
+    }
+}
+
+/// A heap made ahead, put in its pool with every piece free: the pool's
+/// spare. Released at once if the pool found another empty one meanwhile.
+fn install_empty(kind: Kind, heap: ID3D12Heap) {
+    let spare = Heap { heap, free: Free::first_taken(HEAP, 0), empty_since: Some(crate::host::now_ms()) };
+    let extra = {
+        let mut pools = pools();
+        let pool = &mut pools[kind as usize];
+        if pool.heaps.iter().flatten().any(Heap::empty) {
+            Some(spare)
+        } else {
+            match pool.heaps.iter().position(Option::is_none) {
+                Some(i) => pool.heaps[i] = Some(spare),
+                None => pool.heaps.push(Some(spare)),
+            }
+            None
         }
     };
-    Some((heap, number, 0))
+    if extra.is_none() {
+        let n = AHEAD_MADE.fetch_add(1, Ordering::Relaxed) + 1;
+        if crate::perf_flags::worth_saying(n) {
+            tracing::info!(?kind, made_ahead = n, "placed buffers: a heap made ahead (LEONIDA_HEAP_AHEAD)");
+        }
+    }
+    release(kind as usize, extra);
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -670,6 +765,7 @@ pub(crate) fn buffer(
 ) -> Option<ID3D12Resource> {
     let len = piece_len(size)?;
     let (heap, number, at) = take(device, kind, len)?;
+    ahead(device, kind);
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -793,6 +889,19 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_heap_made_ahead_is_empty_and_holds_its_largest_piece_from_the_start() {
+        let free = Free::first_taken(HEAP, 0);
+        assert!(free.empty(HEAP));
+        assert_eq!(free.fit(MOST), Some((0, HEAP)));
+    }
+
+    #[test]
+    fn only_upload_heaps_are_made_ahead() {
+        assert!(ahead_kind(Kind::Upload));
+        assert!(!ahead_kind(Kind::Card) && !ahead_kind(Kind::ReadBack) && !ahead_kind(Kind::Shared));
+    }
 
     // Adapted from skuza-oss/vodka v0.7.2 (GPL-3.0-or-later).
     #[test]
