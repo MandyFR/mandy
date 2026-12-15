@@ -51,6 +51,8 @@ struct Status {
     reason: Option<CrashReason>,
     /// PLAY only, set at every end: seconds from the end of the precompile (or from the start when there was none).
     played_secs: Option<u64>,
+    /// PLAY only, set when it failed: the mods the game had loaded, for the interface to say to try without them.
+    mods: Vec<String>,
 }
 
 /// The cause of a failed run, as a code the interface words itself (the English message stays in `message`).
@@ -1172,6 +1174,7 @@ fn run_end(
             if kind != Kind::Profile {
                 status.reason = Some(crash_reason(report.exit.code(), report.panic.is_some()));
             }
+            status.mods = blamed_mods(kind, &report);
             if kind == Kind::Profile && report.exit.code() == Some(2) {
                 "NVIDIA shader profile requires administrator rights".into()
             } else {
@@ -1438,6 +1441,7 @@ impl Runner {
                 diagnostic,
                 reason: None,
                 played_secs: None,
+                mods: Vec::new(),
             },
             taken: Taken::new(kind, base, Instant::now()),
         };
@@ -1479,6 +1483,9 @@ impl Runner {
             );
             output.status.played_secs = output.taken.played_secs(Instant::now());
             output.note(&message);
+            if let Some(note) = mods_note(&output.status.mods) {
+                output.note(&note);
+            }
             output.record_time(false);
             output.message(message);
             *active = Active::default();
@@ -1612,10 +1619,10 @@ impl Runner {
                     fault.push(line.text.trim().trim_start_matches("leonida: ").to_owned());
                 }
                 if let Some(name) = loaded_mod(&line.text)
-                    && mods.len() < 20
+                    && mods.len() < 5
                     && !mods.iter().any(|m| m == name)
                 {
-                    mods.push(name.to_owned());
+                    mods.push(name.chars().take(40).collect());
                 }
                 unknown_prepare |= unknown_prepare_line(&lower);
             }
@@ -1695,8 +1702,7 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
         tail.push('\n');
         tail.push_str(line);
     }
-    let message = diagnose_exit_code(kind, report.exit.code(), &tail);
-    if kind == Kind::Play { with_mods(message, &report.mods) } else { message }
+    diagnose_exit_code(kind, report.exit.code(), &tail)
 }
 
 /// The name in the game's line `Mod <name> loaded (<path>).`.
@@ -1705,13 +1711,16 @@ fn loaded_mod(line: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
-/// What to try first when a game that stopped had mods in it: a mod is code in the game's own process, and its
-/// crash looks like the game's or the driver's.
-fn with_mods(message: String, mods: &[String]) -> String {
-    if mods.is_empty() {
-        return message;
-    }
-    format!("Mods were loaded ({}): try once without them first, a mod can cause this. {message}", mods.join(", "))
+/// The Console's line on a stopped game that had mods in it: a mod is code in the game's own process, and its crash
+/// looks like the game's or the driver's. The interface words its own from [`Status::mods`].
+fn mods_note(mods: &[String]) -> Option<String> {
+    (!mods.is_empty())
+        .then(|| format!("Mods were loaded ({}): try once without them first, a mod can cause this.", mods.join(", ")))
+}
+
+/// The mods to name for a failed run: PLAY's, unless the card cannot run the game at all.
+fn blamed_mods(kind: Kind, report: &RunReport) -> Vec<String> {
+    if kind != Kind::Play || report.exit.code() == Some(78) { Vec::new() } else { report.mods.clone() }
 }
 
 /// Mandy stopped on an internal error of its own (a Rust panic). Those also
@@ -1870,9 +1879,9 @@ mod tests {
         for line in ["Mod my-mod did not load (Windows error 5): running without it.", "Mod  loaded (", "a Mod x loaded (y)"] {
             assert_eq!(loaded_mod(line), None, "{line}");
         }
-        assert_eq!(with_mods("The GPU reset.".into(), &[]), "The GPU reset.");
-        let said = with_mods("The GPU reset.".into(), &["one".into(), "two".into()]);
-        assert!(said.starts_with("Mods were loaded (one, two)") && said.ends_with("The GPU reset."), "{said}");
+        assert_eq!(mods_note(&[]), None);
+        let said = mods_note(&["one".into(), "two".into()]).unwrap();
+        assert!(said.starts_with("Mods were loaded (one, two)"), "{said}");
     }
 
     /// 0xC0000409 is a fail-fast: the process ended itself at once (`__fastfail`: a stack buffer check, `abort`, a
@@ -1904,6 +1913,7 @@ mod tests {
             diagnostic: false,
             reason: None,
             played_secs: None,
+            mods: Vec::new(),
         };
         let fresh = serde_json::to_value(&status).unwrap();
         assert!(fresh["reason"].is_null());
@@ -2159,6 +2169,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 diagnostic: false,
                 reason: None,
                 played_secs: None,
+                mods: Vec::new(),
             };
             let failure = Err(anyhow::anyhow!("Starting leonida.exe"));
             let message = run_end(kind, false, failure, None, &mut status, temp.path(), temp.path());
@@ -2183,6 +2194,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             diagnostic: false,
             reason: None,
             played_secs: None,
+            mods: Vec::new(),
         }
     }
 
@@ -3804,6 +3816,7 @@ mod run_end_and_precompile_lines {
             diagnostic: false,
             reason: None,
             played_secs: None,
+            mods: Vec::new(),
         }
     }
 

@@ -299,7 +299,9 @@ fn styled(
     let lang = leonida_menu::i18n::current();
     let up = pill::upscaler();
     let fg = pill::frame_generation(&generating);
-    let badges = look::badges(Some(&up), &fg, lang);
+    // The same badges as the pill's, "DLSS 5" included.
+    let mut badges = look::badges(Some(&up), &fg, lang);
+    pill::with_neural(&mut badges, &up, pill::neural(&up), lang);
     let name = up.name(false, lang);
     // DLSS's sizes, mode and preset, of the feature it made last.
     let feature = matches!(up, look::Up::Dlss(..))

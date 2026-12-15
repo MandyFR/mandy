@@ -341,6 +341,16 @@ fn check_gpu(facts: &Facts) -> Check {
         ),
         _ => Check::new("gpu", title, Status::Warn, format!("{vram}. Mandy is tuned and tested on NVIDIA only.")),
     };
+    if facts.vendor == 0x1002 {
+        // The row shows what was measured, not the check's detail: the note goes there, and nothing is "expected".
+        let gb = format!("{:.0}", facts.vram_gb);
+        let mut check = check;
+        check.measured = Some(fact(
+            "{gpu} · {gb} GB · AMD support is experimental: the game can start, and your logs help us",
+            [("gpu", facts.gpu.clone()), ("gb", gb)],
+        ));
+        return check;
+    }
     check.facts(Some(measured), fact("NVIDIA", []))
 }
 

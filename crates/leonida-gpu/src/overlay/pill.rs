@@ -147,7 +147,7 @@ pub(super) fn neural(up: &Up) -> Neural {
 /// Neural Rendering in the pill's badges: while it runs, the upscaler's own
 /// (`DLSS 4`, `DLSS 4.5 · FG 2x`) says `DLSS 5`, the name players know it by;
 /// otherwise [`neural_badge`] after the others.
-fn with_neural(badges: &mut Vec<(String, Chip)>, up: &Up, now: Neural, lang: Lang) {
+pub(super) fn with_neural(badges: &mut Vec<(String, Chip)>, up: &Up, now: Neural, lang: Lang) {
     if now == Neural::Running
         && let Some((text, chip)) = badges.first_mut()
         && let Some(rest) = text.strip_prefix(up.name(true, lang).as_str())
@@ -367,6 +367,11 @@ mod tests {
             [("DLSS 5 \u{b7} FG 2x".to_owned(), Chip::Fg)]
         );
         assert_eq!(shown(Neural::Off, &name), [(name.clone(), Chip::Plain)]);
+        // DLSS 4.5's model leaves nothing of its number behind.
+        let newer = Up::Dlss(tech("DLSS", [310, 9, 16, 0]), true);
+        let mut badges = vec![("DLSS 4.5 \u{b7} FG 2x".to_owned(), Chip::Fg)];
+        with_neural(&mut badges, &newer, Neural::Running, Lang::En);
+        assert_eq!(badges, [("DLSS 5 \u{b7} FG 2x".to_owned(), Chip::Fg)]);
         assert_eq!(
             shown(Neural::Failed, &name),
             [(name.clone(), Chip::Plain), ("NR off".to_owned(), Chip::Warn)]

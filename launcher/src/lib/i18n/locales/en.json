@@ -145,6 +145,7 @@
   "play.headline.welcome": "Welcome",
   "play.notice.after_minutes.one": "It closed after {n} minute of play.",
   "play.notice.after_minutes.other": "It closed after {n} minutes of play.",
+  "play.notice.mods_loaded": "Mods were loaded ({mods}): try once without them first, a mod can cause this.",
   "play.notice.compile_refused": "Could not start the compile",
   "play.notice.crashed": "The game closed unexpectedly",
   "play.notice.export_logs": "Export logs",

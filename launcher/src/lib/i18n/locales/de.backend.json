@@ -41,6 +41,7 @@
   "{free} GB free": "{free} GB frei",
   "{gb} GB": "{gb} GB",
   "{gpu} · {gb} GB": "{gpu} · {gb} GB",
+  "{gpu} · {gb} GB · AMD support is experimental: the game can start, and your logs help us": "{gpu} · {gb} GB · AMD-Unterstützung ist experimentell: Das Spiel kann starten, und deine Logs helfen uns",
   "{mb} MiB": "{mb} MiB",
   "{mb} MiB (driver default)": "{mb} MiB (Treiberstandard)",
   "{ram} GB RAM": "{ram} GB RAM",
