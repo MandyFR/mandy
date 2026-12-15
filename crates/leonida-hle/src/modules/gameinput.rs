@@ -2,8 +2,12 @@
 //! come from SDL3 when its DLL is there and starts (`sdl`: XInput's pads
 //! and the DualShock 4 and DualSense too), else from XInput (`host`);
 //! while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
+//! stand-in gamepad (`FALLBACK_BUTTONS`), held back while the pad in use is
+//! gone (`drop_pause`); a pad that connects beside it goes on its device
+//! (`takeover`). A pad that goes is gone for the title only after a grace
+//! period (`grace`); `LEONIDA_PAD_DROP_PAUSE=0` turns these three off. The
+//! keyboard is a device of its own too. A poll thread turns host state into
+//! readings (a new one per change)
 //! and runs device callbacks on connect and disconnect. `LEONIDA_INPUT_SCRIPT`
 //! plays a script of presses on host slot 0 (`script`).
 #![allow(non_snake_case)]
@@ -25,7 +29,10 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+mod drop_pause;
+mod grace;
 mod haptics;
+mod takeover;
 mod taps;
 mod playstation;
 mod ps5_trigger;
@@ -856,8 +863,9 @@ impl Device {
             supported_input: kind(index),
             // Low and high frequency, plus trigger motors when DualSense
             // adaptive triggers are not explicitly disabled (allows late-connected
-            // PlayStation pads to receive trigger rumble fallback too).
-            rumble_motors: if index < PADS {
+            // PlayStation pads to receive trigger rumble fallback too). The
+            // stand-in's device has them for a pad that takes it over.
+            rumble_motors: if index <= FALLBACK {
                 if playstation::hooks_enabled() { 0xF } else { 0x3 }
             } else {
                 0
@@ -979,6 +987,9 @@ struct Slot {
 
 struct State {
     mapped: bool,
+    grace: grace::Grace,
+    drop_pause: drop_pause::DropPause,
+    takeover: takeover::Takeover,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -1044,6 +1055,9 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
+                grace: grace::Grace::new(grace::from_env()),
+                drop_pause: Default::default(),
+                takeover: Default::default(),
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1194,12 +1208,31 @@ impl State {
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
-        mut pads: [Option<PadState>; PADS],
+        pads: [Option<PadState>; PADS],
+        keys: Vec<KeyState>,
+        blocked: bool,
+    ) -> Vec<Event> {
+        self.poll_at(devices, pads, keys, blocked, Instant::now())
+    }
+
+    /// [`State::poll`] at `at`, the time the grace period counts in.
+    fn poll_at(
+        &mut self,
+        devices: &[Device; DEVICES],
+        pads: [Option<PadState>; PADS],
         mut keys: Vec<KeyState>,
         blocked: bool,
+        at: Instant,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        // A host pad gone for less than the grace period is still there, at
+        // rest: an emulator making its virtual pad again is no disconnect.
+        let mut pads = self.grace.poll(pads, at);
+        let on = self.grace.on();
+        // While the pad in use is gone, no stand-in: the title shows its own
+        // "controller disconnected" screen.
+        let held_back = on && self.drop_pause.poll(&pads, &keys, mouse::button_presses(), blocked);
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
@@ -1213,7 +1246,11 @@ impl State {
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
-        let fallback = (!any_pad).then(PadState::default);
+        // A pad connecting beside the stand-in goes on its device: the
+        // gamepad the title took stays connected.
+        let own = std::array::from_fn(|slot| self.slots[slot].connected);
+        let taken_over = if on { self.takeover.poll(&mut pads, own, self.slots[FALLBACK].connected) } else { None };
+        let fallback = taken_over.or_else(|| (!any_pad && !held_back).then(PadState::default));
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -1711,9 +1748,15 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
-    if device.index >= PADS {
+    // The device's host slot: a pad's own, or for the stand-in's device the
+    // pad on it, and wherever the grace period moved either (`grace`).
+    let slot = {
+        let state = device.hub().state();
+        takeover::rumble_slot(device.index, FALLBACK, || state.takeover.slot()).map(|seat| state.grace.host(seat))
+    };
+    let Some(slot) = slot else {
         return;
-    }
+    };
     let [low, high, left_trigger, right_trigger] = if params.is_null() {
         [0.0; 4]
     } else {
@@ -1730,7 +1773,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // source's lock it held up the readings as well.
     let asked = Instant::now();
     let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
-    device.hub().rumble[device.index].store(wanted, Ordering::Relaxed);
+    device.hub().rumble[slot].store(wanted, Ordering::Relaxed);
     stats::rumble(asked.elapsed());
 }
 

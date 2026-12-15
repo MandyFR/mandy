@@ -66,6 +66,14 @@ static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
+/// Mouse button-down messages on the window, every one: the click that
+/// captures the mouse never reaches [`MOUSE_BUTTONS`].
+static BUTTON_PRESSES: AtomicU32 = AtomicU32::new(0);
+
+/// How many mouse button-down messages the window has had (wraps).
+pub(super) fn button_presses() -> u32 {
+    BUTTON_PRESSES.load(Ordering::Relaxed)
+}
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
 static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -2654,6 +2662,12 @@ pub fn handle_window_message(
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
     reconcile_thread_cursor();
+    if matches!(
+        message,
+        wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN
+    ) {
+        BUTTON_PRESSES.fetch_add(1, Ordering::Relaxed);
+    }
 
     let target = hwnd as usize;
     let cleared_raw_target = if matches!(message, wm::WM_DESTROY | wm::WM_NCDESTROY) {
