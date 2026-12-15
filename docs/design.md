@@ -219,28 +219,28 @@ Two controls, 25 runs each, without the validator, the host taken as NVIDIA's, 4
 | | 3 | off | 24 | 0 |
 
 Over every whole-book pass of this branch through 2026-12-15 (producers-unpacked passes left out), the access violations
-and panics came 4 in 95 passes at on and 0 in 110 off (one-sided Fisher p about 0.045); after each process's first pass,
-4 in 68 at on and 0 in 65 off (p about 0.07); without the validator, 2 in 77 at on and 0 in 92 off (p about 0.2). The
-hang is an event of the other kind: 1 in 169 off passes with main's 74 counted. Two things confound the level: the
+and panics came 4 in 100 passes at on and 0 in 114 off (one-sided Fisher p about 0.046); after each process's first
+pass, 4 in 71 at on and 0 in 68 off (p about 0.07); without the validator, 2 in 82 at on and 0 in 96 off (p about 0.2).
+The hang is an event of the other kind: 1 in 169 off passes with main's 74 counted. Two things confound the level: the
 validator (two of the four came with it loaded) and the pass position, or how long the process had translated (none came
-in a first pass of this branch's or main's book processes, 0 of 97). An
+in a first pass of this branch's or main's book processes, 0 of 100). An
 access violation (exit code only, no fault report; where it happened is not recorded) was also seen once in a book
 run of another local tree without half-pairs code (other unpublished translator changes, the validator loaded, in a
 first pass, after about 1.5 minutes). The two programs at the first control's access violation and at the
 `meet_in` panic translate to the same code on and off. The program of the `meet_in` panic, translated at on 200 times
 alone and 200 rounds among its 64 neighbours each side on 4 threads (25,800 translations more), gave the same code
 every time, the book's. Whether packing changes the rate is not known: one event against one in the matched second
-passes cannot show it, and the default is off until they are explained. The events are reported in the pull request
-that adds this; the repro tests are below.
+passes cannot show it. The default is nonetheless on with NVIDIA cards outside Wine or Proton, by the maintainers'
+decision; `0` turns it off. The events are reported in the pull request that adds this; the repro tests are below.
 
 On a second machine, as the maintainer's agent reported them (OreoFR's RTX 4070 Laptop, with its own capture of the
 book: 16,397 programs): main's translator at 109ab0267, without half-pairs code, met no event in 300 book passes (150
 without the validator, 150 with it); this branch at cdaa1c72d with `LEONIDA_HALF_PAIRS=1`, the host taken as NVIDIA's
 and `dxil.dll` loaded (2 processes of 4 threads) met no access violation, panic or hang in 46 runs, 138 passes (the run
-stopped at 46 of the 50 planned, at OreoFR's request). At the RTX 3090's rate after a first pass (4 in 68 through
+stopped at 46 of the 50 planned, at OreoFR's request). At the RTX 3090's rate after a first pass (4 in 71 through
 2026-12-15), about 5 were expected over its 92 passes after a first pass, about 8 over all 138; the report, from the
 rate then (4 in 59) taken as exact, put the chance of none at about 0.1 %. Between the two machines, at on after a first
-pass (4 in 68 against 0 in 92), a one-sided Fisher test gives p about 0.031.
+pass (4 in 71 against 0 in 92), a one-sided Fisher test gives p about 0.034.
 
 How the controls were run. The first is the book test with `LEONIDA_HALF_PAIRS=0`, `LEONIDA_TEST_NVIDIA=1` and
 `LEONIDA_TEST_ON_FIRST=1` (its as-set pass is then off). The second ran a copy of the pass loop and fault report of
@@ -286,7 +286,7 @@ on any card, which is why the measured default leaves the switch off there.
   translator refuses any other (`lower.rs` `mesh_prologue`, "a mesh shader not drawing triangles"). The book has no
   line or point pipeline (the book test counts them).
 - Wine and Proton are told apart from Windows by ntdll's `wine_get_version`: a Wine setup that hides it reads as
-  Windows and would take the NVIDIA default once it is in force.
+  Windows and takes the NVIDIA default (on).
 - MSAA: DXIL takes one perspective and one noperspective barycentrics element, so with the switch on a second mode of
   the same kind (centroid, sample) reads the first one's element. That is the same at one sample a pixel, not under
   MSAA, where a sample read folded into a center element no longer makes the program run per sample. Off, the
@@ -317,11 +317,12 @@ on any card, which is why the measured default leaves the switch off there.
 its compute programs are not translated there): 16,377 programs, none fails to translate either way, and all 85,149
 pipelines of a producer and a pixel link either way (the signatures' link; the translations are not validated
 there). 6,997 programs translate otherwise packed (189 vertex, 3,166 mesh and 3,642 pixel programs), held by 11,124
-of the book's 94,123 pipelines. Off (unset, or forced off), the translations are byte-identical to the parent
-626890a0b's, all 16,377, with the host taken as NVIDIA's and not; with `1` (the host taken as NVIDIA's) they are
-those on. Each of the 7,851 vertex and mesh programs translates unpacked (`translate_unpacked`) to its translation
-off (3,355 of them pack on). It has no line or point pipeline. Of its 414 rectangle-list pipelines, 411 have a
-vertex and a pixel program, and in none of them does the vertex program pack.
+of the book's 94,123 pipelines. Off (`0`, or unset with the host taken as not NVIDIA's), the translations are
+byte-identical to the parent dcbd3c911's, all 16,377, forced off with the host taken as NVIDIA's and not; unset with the
+host taken as NVIDIA's (the default on there), and with `1`, they are those on. Each of the 7,851 vertex and mesh
+programs translates unpacked (`translate_unpacked`) to its translation off (3,355 of them pack on). It has no line or
+point pipeline. Of its 414 rectangle-list pipelines, 411 have a vertex and a pixel program, and in none of them does the
+vertex program pack.
 
 **The first start after the update** translates every program again, as after any change of the translator.
 Pipelines are named by their code. Off (the default on AMD and Intel cards and under Wine or Proton, and with `0`) the

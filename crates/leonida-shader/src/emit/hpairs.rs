@@ -60,8 +60,8 @@
 //!
 //! The setting is one of the translator's switches (`crate::SWITCHES`): the level it gives on the
 //! host is part of the key of every kept translation (`crate::switch_key`), so the values that
-//! give one level share their translations. Plan: on by default on NVIDIA cards once the rare
-//! events are explained, on AMD and Intel cards once measured there; then the switch goes.
+//! give one level share their translations. Plan: on AMD and Intel cards once measured there; the
+//! switch goes once the rare events are explained.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -163,7 +163,7 @@ fn host_facts() -> (bool, bool) {
 /// Whether the measured default is in force: on where the host's card is NVIDIA's and it does not
 /// run under Wine or Proton ([`default_on_for`]); held off (`false`), off on every host. In force,
 /// by the maintainers' decision, although the rare translator events seen over the title's book at
-/// on and not off (access violations and panics, 4 in 95 passes against 0 in 110 through
+/// on and not off (access violations and panics, 4 in 100 passes against 0 in 114 through
 /// 2026-12-15) are not explained, nor an access violation once in a tree without half-pairs code
 /// (`docs/design.md`, "Rare translator events"); `0` turns it off. Holding it off again changes its
 /// tests (`on_by_default_on_an_nvidia_card_outside_wine_as_set`, and `leonida`'s
