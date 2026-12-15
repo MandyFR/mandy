@@ -164,7 +164,8 @@ programs, for measurements only.
    route each (the same save and drive in every run; each arm with its own warm translations and pipelines).
    That form read a shifted view through a compare and select, not `UMax`, and did not join a view's byte 0
    (the clean-up folded its `0 + shift` to the shift, which that matcher did not take); this code was not
-   measured itself.
+   measured itself. On the whole book of one RTX 3090 run, translated as an NVIDIA host, this code removes
+   719,651 loads and that form 696,918: fewer in no translation, more in 10,409 (the byte-0 joins).
    - RTX 3090 (driver 621.40), the 2.0.4 tree with bit `8`, one counted A B B A, A = the switch unset (then
      `7`), B = `15`; 1920x1088 rendered to 3840x2160, DLSS Performance preset K, ray tracing on, no frame
      generation, frame cap 60: 25.3 / 26.0 / 25.75 / 24.95 fps, +0.75 fps (+3.0 %); graphics queue median
