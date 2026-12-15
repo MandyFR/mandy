@@ -1301,7 +1301,10 @@ fn tag_frame(
         // `list`, valid now: copied there). Adapted from skuza-oss/vodka
         // (`streamline::tag`, its HUD-less tag), GPL-3.0-or-later.
         if let Some(hudless) = hudless.as_mut() {
-            tags.push(abi::ResourceTag::new(hudless, abi::BUFFER_HUDLESS_COLOR, abi::ONLY_VALID_NOW, abi::Extent::sized(size)));
+            // Its rectangle is the back buffer's: over the whole buffer DLSS-G
+            // read the bars as picture, and a row of dashes ran along them in
+            // the generated frames while the camera turned (a 16:10 screen).
+            tags.push(abi::ResourceTag::new(hudless, abi::BUFFER_HUDLESS_COLOR, abi::ONLY_VALID_NOW, picture));
         }
         // Frame Warp's distortion field (on `list`, valid now). Adapted from
         // skuza-oss/vodka (`streamline::tag`), GPL-3.0-or-later.
