@@ -58,6 +58,16 @@ fn source_commit() {
     let commit = commit.unwrap_or_else(|| "unknown".to_owned());
     let commit: String = commit.trim().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')).collect();
     println!("cargo:rustc-env=LEONIDA_COMMIT_BUILT={commit}");
+    // And when that commit was made (seconds since 1970), which tells the shader cache's generations
+    // of an older source from a newer one (`leonida_gpu::shader_cache::set_source_time`). `LEONIDA_COMMIT_TIME`
+    // where the build sets it, else git's; empty without either (the program's own file time is then taken).
+    println!("cargo:rerun-if-env-changed=LEONIDA_COMMIT_TIME");
+    let time = std::env::var("LEONIDA_COMMIT_TIME")
+        .ok()
+        .filter(|t| t.trim().parse::<u64>().is_ok())
+        .or_else(|| git(&["log", "-1", "--format=%ct", "HEAD"]).filter(|t| t.parse::<u64>().is_ok()))
+        .unwrap_or_default();
+    println!("cargo:rustc-env=LEONIDA_COMMIT_TIME_BUILT={}", time.trim());
 }
 
 #[path = "build_support/shader_sources.rs"]
