@@ -275,37 +275,59 @@ fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
     None
 }
 
-/// The only hosts the updater talks to, over https, the exact host name (no port number, no user part): every address it
-/// opens and every redirect it follows ([`http_client`]) is checked here.
+/// The only addresses the updater opens, over https, the exact host name (no port number, no user part): every address
+/// it opens and every redirect it follows ([`http_client`]) is checked here. On GitHub, only Mandy's repository
+/// ([`GITHUB_REPO`]): its releases in the API, its release downloads and its latest release page. The two hosts GitHub's
+/// downloads redirect to are taken whole (their paths are signed and change).
 pub(crate) fn allowed_update_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    matches!(
-        host,
+    let (host, path) = match rest.find(['/', '?', '#']) {
+        Some(at) => (&rest[..at], &rest[at..]),
+        None => (rest, ""),
+    };
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    // No way out of the repository's folders: no dot segment, no encoded dot or slash, no backslash.
+    let lower = path.to_ascii_lowercase();
+    let plain_path = !path.contains("..") && !path.contains('\\') && !["%2e", "%2f", "%5c"].iter().any(|e| lower.contains(e));
+    match host {
         // Mandy's Forgejo and its old name.
-        "clearfieldswimming.com" | "git.leonida.now"
-        // The fallback (Source::GitHub): its API, its release pages, and the two hosts its release downloads
-        // redirect to. Nothing else of GitHub.
-        | "api.github.com" | "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
-    )
+        "clearfieldswimming.com" | "git.leonida.now" => true,
+        // The fallback (Source::GitHub). Nothing else of GitHub.
+        "api.github.com" => plain_path && path.starts_with(&format!("/repos/{GITHUB_REPO}/releases/")),
+        "github.com" => {
+            let latest = format!("/{GITHUB_REPO}/releases/latest");
+            plain_path
+                && (path.starts_with(&format!("/{GITHUB_REPO}/releases/download/"))
+                    || path == latest
+                    || path.starts_with(&format!("{latest}/")))
+        }
+        "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => true,
+        _ => false,
+    }
 }
 
 /// The most redirects one download follows (GitHub's release files take one).
 const MAX_REDIRECTS: usize = 5;
 
-/// A redirect is followed only to an address [`allowed_update_url`] takes, and only so many times.
+/// Whether a redirect to `url` is followed, when `previous` addresses were asked before it (the start address
+/// included, as reqwest counts them: the first redirect comes with one, the fifth with five).
+fn may_redirect(previous: usize, url: &str) -> std::result::Result<(), String> {
+    if previous > MAX_REDIRECTS {
+        Err(format!("too many redirects (more than {MAX_REDIRECTS})"))
+    } else if allowed_update_url(url) {
+        Ok(())
+    } else {
+        Err(format!("Refusing a redirect to an unknown host: {url}"))
+    }
+}
+
+/// A redirect is followed only to an address [`allowed_update_url`] takes, and at most [`MAX_REDIRECTS`] times.
 fn redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= MAX_REDIRECTS {
-            attempt.error("too many redirects")
-        } else if allowed_update_url(attempt.url().as_str()) {
-            attempt.follow()
-        } else {
-            let refused = format!("Refusing a redirect to an unknown host: {}", attempt.url());
-            attempt.error(refused)
-        }
+    reqwest::redirect::Policy::custom(|attempt| match may_redirect(attempt.previous().len(), attempt.url().as_str()) {
+        Ok(()) => attempt.follow(),
+        Err(refused) => attempt.error(refused),
     })
 }
 
@@ -1149,6 +1171,65 @@ mod tests {
         ] {
             assert!(!allowed_update_url(url), "{url}");
         }
+    }
+
+    /// On GitHub, only Mandy's repository: another repository's releases, Mandy's other pages and any way out of the
+    /// release folders are refused. The two download hosts are taken whole (signed paths).
+    #[test]
+    fn github_addresses_are_mandys_repository_only() {
+        for url in [
+            "https://github.com/MandyFR/mandy/releases/latest",
+            "https://github.com/MandyFR/mandy/releases/download/v2.0.5-rc.1/SHA256SUMS.txt",
+            "https://api.github.com/repos/MandyFR/mandy/releases/tags/v2.0.5",
+            "https://api.github.com/repos/MandyFR/mandy/releases/latest?per_page=1",
+        ] {
+            assert!(allowed_update_url(url), "{url}");
+        }
+        for url in [
+            // Another repository, of another owner or of the same one.
+            "https://github.com/someone/mandy/releases/download/v2.0.5/mandy-win64.zip",
+            "https://github.com/MandyFR/other/releases/download/v2.0.5/mandy-win64.zip",
+            "https://github.com/MandyFR/mandy-fork/releases/download/v2.0.5/mandy-win64.zip",
+            "https://github.com/MandyFR/mandyx/releases/latest",
+            "https://api.github.com/repos/someone/mandy/releases/latest",
+            "https://api.github.com/repos/MandyFR/mandy-fork/releases/latest",
+            // Mandy's repository, but not its releases.
+            "https://github.com/MandyFR/mandy",
+            "https://github.com/MandyFR/mandy/archive/refs/heads/main.zip",
+            "https://github.com/MandyFR/mandy/releases/tag/v2.0.5",
+            "https://github.com/MandyFR/mandy/releases/latestx",
+            "https://api.github.com/repos/MandyFR/mandy",
+            "https://api.github.com/repos/MandyFR/mandy/contents/x",
+            "https://api.github.com/user",
+            "https://github.com/?/MandyFR/mandy/releases/download/x",
+            // A way out of the release folders.
+            "https://github.com/MandyFR/mandy/releases/download/../../../someone/mandy/releases/download/v1/x.zip",
+            "https://github.com/MandyFR/mandy/releases/download/%2e%2e/%2E%2E/x.zip",
+            "https://github.com/MandyFR/mandy/releases/download/v1%2f..%2fx.zip",
+            "https://github.com/MandyFR/mandy/releases/download/v1\\..\\x.zip",
+            "https://api.github.com/repos/MandyFR/mandy/releases/../../someone/mandy/releases/latest",
+        ] {
+            assert!(!allowed_update_url(url), "{url}");
+        }
+        for url in [
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123/456?X-Amz-Signature=x",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/123/456?sp=r&sig=x",
+        ] {
+            assert!(allowed_update_url(url), "{url}");
+        }
+    }
+
+    /// reqwest counts the start address among the earlier ones: the n-th redirect comes with n. Five are followed, not a
+    /// sixth.
+    #[test]
+    fn five_redirects_are_followed_and_not_six() {
+        let to = "https://release-assets.githubusercontent.com/x";
+        for previous in 1..=MAX_REDIRECTS {
+            assert_eq!(may_redirect(previous, to), Ok(()), "redirect {previous}");
+        }
+        assert!(may_redirect(MAX_REDIRECTS + 1, to).unwrap_err().contains("too many redirects"));
+        assert!(may_redirect(1, "https://github.com/someone/mandy/releases/download/v1/x.zip").unwrap_err().contains("unknown host"));
+        assert_eq!(MAX_REDIRECTS, 5);
     }
 
     /// The real client: a redirect to a host [`allowed_update_url`] refuses is not followed, and the start address is

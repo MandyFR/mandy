@@ -475,7 +475,8 @@ fn has_release_files(info: &UpdateInfo) -> bool {
 }
 
 /// The release the standalone exe of `version` installs from Mandy's Forgejo: the one of its own tag (`v{version}`),
-/// or, when that release is gone (HTTP 404) or lacks mandy-win64.zip or SHA256SUMS.txt, the latest release. A
+/// or, when that release is gone (HTTP 404) or lacks mandy-win64.zip or SHA256SUMS.txt, the latest release, as long as
+/// it is not older than `version` (the same version or a newer one: never a downgrade). A
 /// connection that fails is not a missing release: the latest is not asked for, and a release of another tag at its
 /// own tag's address is an error. Only when the Forgejo cannot be reached (a connection that fails or times out, an
 /// HTTP 5xx) is the same done on GitHub ([`updater::with_fallback`]). [`install_release`] then applies every check,
@@ -519,6 +520,13 @@ fn resolve_release_on(fetch: &dyn Fetch, source: Source, version: &str) -> Resul
         info.latest_version,
         updater::ASSET_NAME,
         updater::CHECKSUMS_NAME
+    );
+    // Never an older Mandy than this launcher: the latest may only stand in for a release of the same version or newer.
+    ensure!(
+        !updater::is_newer(&info.latest_version, version),
+        "{name} has no release v{version}, and its latest release, v{}, is older than this launcher (v{version}): \
+         Mandy is not installed from an older release. Download Mandy v{version} or newer from its release page.",
+        info.latest_version
     );
     Ok(Release { info, wanted: version.to_owned() })
 }
@@ -1261,6 +1269,37 @@ mod tests {
         bare.answers.insert(Source::Mirror.latest_api(), br#"{"tag_name": "v2.0.6", "assets": []}"#.to_vec());
         let error = resolve_release(&bare, "2.0.5").err().unwrap().to_string();
         assert!(error.contains("v2.0.5") && error.contains("v2.0.6") && error.contains("mandy-win64.zip"), "{error}");
+    }
+
+    /// Its own release gone and the latest older than the launcher: refused (no downgrade), on the Forgejo and on GitHub
+    /// alike, and nothing is written.
+    #[test]
+    fn an_older_latest_is_never_installed() {
+        // The Forgejo: no v2.0.5, its latest is v2.0.4.
+        let forgejo = with_latest(FakeForge { answers: HashMap::new() }, "2.0.4", &zip_of("2.0.4"));
+        let fetch = Watched::new(forgejo, Outage::None);
+        let error = format!("{:#}", resolve_release(&fetch, "2.0.5").err().unwrap());
+        assert!(error.contains("Mandy's Forgejo") && error.contains("v2.0.4, is older than this launcher (v2.0.5)"), "{error}");
+        assert!(!fetch.asked_github());
+        // GitHub (the Forgejo cannot be reached): no v2.0.5, its latest is v2.0.4.
+        let mut github = FakeForge { answers: HashMap::new() };
+        let latest = serde_json::json!({
+            "tag_name": "v2.0.4",
+            "assets": [
+                {"name": "mandy-win64.zip", "browser_download_url": github_zip_url("2.0.4")},
+                {"name": "SHA256SUMS.txt", "browser_download_url": github_sums_url("2.0.4")},
+            ],
+        });
+        github.answers.insert(Source::GitHub.latest_api(), latest.to_string().into_bytes());
+        let fetch = Watched::new(github, Outage::Timeout);
+        let error = format!("{:#}", resolve_release(&fetch, "2.0.5").err().unwrap());
+        assert!(error.contains("GitHub (fallback)") && error.contains("v2.0.4, is older than this launcher (v2.0.5)"), "{error}");
+        assert!(!fetch.asked(&github_zip_url("2.0.4")), "nothing downloaded");
+        // The same version or a newer one stands in.
+        for latest in ["2.0.5", "2.1.0"] {
+            let forgejo = with_latest(FakeForge { answers: HashMap::new() }, latest, &zip_of(latest));
+            assert_eq!(resolve_release(&forgejo, "2.0.5").unwrap().info.latest_version, latest);
+        }
     }
 
     /// A connection that fails is not a missing release: the Forgejo's latest is never asked for. GitHub is (it has
