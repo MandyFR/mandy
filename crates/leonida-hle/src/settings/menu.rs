@@ -531,6 +531,12 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         return block;
     }
     let mut act = pressed;
+    // LB and RB pressed in the same poll (LB + RB + View, to close it):
+    // no page either way. One after the other, the second turns the first
+    // back (the tabs wrap around).
+    if pressed & (PREV_PAGE | NEXT_PAGE) == PREV_PAGE | NEXT_PAGE {
+        act &= !(PREV_PAGE | NEXT_PAGE);
+    }
     match s.menu.repeat {
         _ if pressed & DIRECTIONS != 0 => {
             let d = pressed & DIRECTIONS;
@@ -943,6 +949,19 @@ mod dialog_cap_tests {
         input_with_state(PREV_PAGE, LB, &[]);
         let s = take_state();
         assert_eq!(s.menu.look.tab, 0, "RB, then a fresh LB: there and back");
+        // LB + RB + View to close it: LB and RB in the same poll turn no
+        // page; one after the other, back where it was.
+        install(s.menu);
+        input_with_state(0, 0, &[]);
+        input_with_state(PREV_PAGE | NEXT_PAGE, LB | RB, &[]);
+        let s = take_state();
+        assert_eq!(s.menu.look.tab, 0, "LB and RB together: no page");
+        install(s.menu);
+        input_with_state(0, 0, &[]);
+        input_with_state(PREV_PAGE, LB, &[]);
+        input_with_state(PREV_PAGE | NEXT_PAGE, LB | RB, &[]);
+        let s = take_state();
+        assert_eq!(s.menu.look.tab, 0, "LB, then RB: back where it was");
     }
 
     /// RB with the d-pad, in game: the title's (players reported it switches
