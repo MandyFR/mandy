@@ -66,12 +66,13 @@ pub const HOLD_MOST: Duration = Duration::from_secs(1);
 pub const DOWN_MOST: usize = 64 << 30;
 
 /// Which of the three calls that make the mapping the holds stand around.
-/// Which call assigns the address is not known for any driver yet (the
-/// device probe test reports it); until then, all three.
+/// The 3090's driver takes the address space at the heap's creation (the
+/// device probe test); holding around that call alone lands the same and
+/// stands shorter. `hold-all` keeps the holds around all three.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Around {
-    #[default]
     All,
+    #[default]
     Heap,
     Buffer,
     Map,
@@ -102,8 +103,9 @@ pub struct Classes {
     pub wc: bool,
     /// `windows`: loose windows as views. Read, not built.
     pub windows: bool,
-    /// `hold-heap`, `hold-buffer`, `hold-map`: the probe's holds stand
-    /// around that call only.
+    /// The calls the probe's holds stand around: the heap's creation unless
+    /// `hold-all` (all three), `hold-buffer` or `hold-map` (that call only)
+    /// says otherwise; `hold-heap` names the default.
     pub around: Around,
     /// `slow`: the probe steers however far down from where searches start
     /// its landing lies ([`DOWN_MOST`] otherwise).
@@ -124,6 +126,7 @@ pub fn parse_words(value: Option<&str>) -> Result<Classes, String> {
             "probe" => classes.probe = true,
             "wc" => classes.wc = true,
             "windows" => classes.windows = true,
+            "hold-all" => classes.around = Around::All,
             "hold-heap" => classes.around = Around::Heap,
             "hold-buffer" => classes.around = Around::Buffer,
             "hold-map" => classes.around = Around::Map,
@@ -1151,7 +1154,14 @@ mod tests {
         );
         assert_eq!(parse(Some("probe,hold-heap")).around, Around::Heap);
         assert_eq!(parse(Some("probe,hold-buffer")).around, Around::Buffer);
-        assert_eq!(parse(Some("probe")).around, Around::All);
+        assert_eq!(parse(Some("probe")).around, Around::Heap);
+    }
+
+    #[test]
+    fn the_holds_stand_around_the_heap_call_unless_asked_otherwise() {
+        assert_eq!(Around::default(), Around::Heap);
+        assert_eq!(parse(Some("probe")).around, Around::Heap);
+        assert_eq!(parse(Some("probe,hold-all")).around, Around::All);
     }
 
     #[test]
@@ -1661,6 +1671,14 @@ mod tests {
         assert!(t.cut);
         assert!((50.0..550.0).contains(&t.held_ms), "stood {} ms", t.held_ms);
         assert_eq!(live_holds(), 0);
+    }
+
+    #[test]
+    fn holds_around_the_heap_call_do_not_stand_through_a_slow_later_call() {
+        let _one = one();
+        // The last call takes 300 ms; the holds ended with the heap call.
+        let (t, _) = attempt_slow(Around::default(), Call::Map, 300, HOLD_MOST);
+        assert!(!t.cut && t.held_ms < 150.0, "stood {} ms", t.held_ms);
     }
 
     #[test]
