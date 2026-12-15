@@ -1945,8 +1945,6 @@ mod tests {
         }
     }
 
-    /// A shader whose entry block ends on a condition `c` read from an input, with two
-    /// blocks `a` and `b` that return: `(shader, c, a, b)`. The entry is not terminated.
     /// A block's conditional branch: `(condition, way if true, way if false)`.
     fn cond_br(m: &Module, block: usize) -> Option<(V, usize, usize)> {
         match m.term(block) {
@@ -1955,6 +1953,8 @@ mod tests {
         }
     }
 
+    /// A shader whose entry block ends on a condition `c` read from an input, with two
+    /// blocks `a` and `b` that return: `(shader, c, a, b)`. The entry is not terminated.
     fn two_ways() -> (crate::emit::shader::Shader, V, usize, usize) {
         let mut s = crate::emit::shader::Shader::new(false);
         let (e, i32t) = (s.entry, s.t.i32);

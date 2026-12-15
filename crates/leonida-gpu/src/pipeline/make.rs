@@ -3937,7 +3937,7 @@ pub(super) fn release_line() {
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
 /// Whether the AMD card with this PCI device id compiles [`AMD_GLASS_PREPASS`]:
-/// the RX 7000 (RDNA 3) cards on which players of other ports ran it, by the ids
+/// the RX 7000 (RDNA 3) cards on which players reported it compiling, by the ids
 /// the public PCI id lists give them. Left out there, car glass can show black or
 /// flicker. An id not listed (RX 9000, RX 6000, an APU's graphics, a card not
 /// seen yet) keeps the workaround.
