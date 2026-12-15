@@ -10200,7 +10200,8 @@ impl<'a> Lower<'a> {
     /// [`super::shader::BYTES_IN_HEAP`]); the heap slot of the raw view to
     /// read them through, the heap view's then and else the word; and the
     /// byte at which they begin in the heap view (the low 28 bits, in units
-    /// of 16 bytes), which means nothing otherwise.
+    /// of 16 bytes; the low 26 with `CBV_RAW_GROUPS`, which hold every offset
+    /// the host names), which means nothing otherwise.
     fn in_heap(&mut self, entry: V) -> (V, V, V) {
         let c = self.cur;
         let zero = self.s.m.i32(0);
@@ -10209,9 +10210,17 @@ impl<'a> Lower<'a> {
         let in_heap = self.s.m.cmp(c, pred::NE, flag, zero);
         let heap_view = self.s.m.i32(super::shader::heap_view_slot());
         let slot = self.s.m.select(c, in_heap, heap_view, entry);
-        // (The shift drops the flag: offsets are below 2^32 bytes.)
+        // (The shift drops the flag: offsets are below 2^32 bytes.) With `CBV_RAW_GROUPS`, the
+        // host's bound on the units stated in the code ([`super::shader::IN_HEAP_UNITS`]: every
+        // offset the host names keeps its bits), so that offsets past it are proven below 2^32.
         let four = self.s.m.i32(4);
-        let offset = self.s.m.bin(c, Bin::Shl, entry, four);
+        let units = if super::shader::program_cbv() & super::shader::CBV_RAW_GROUPS != 0 {
+            let keep = self.s.m.i32(super::shader::IN_HEAP_UNITS);
+            self.s.m.bin(c, Bin::And, entry, keep)
+        } else {
+            entry
+        };
+        let offset = self.s.m.bin(c, Bin::Shl, units, four);
         (in_heap, slot, offset)
     }
 
@@ -10257,7 +10266,8 @@ impl<'a> Lower<'a> {
     /// its bytes lie. With the top bit set
     /// ([`super::shader::CONSTANTS_IN_HEAP`]) they are in title memory the
     /// card reads in place: the low 28 bits are their offset, in units of 16
-    /// bytes, in the raw view of that memory at view-heap slot
+    /// bytes (the low 26 with `CBV_RAW_GROUPS`: [`Self::in_heap`]), in the raw
+    /// view of that memory at view-heap slot
     /// [`super::shader::heap_view_slot`]. Otherwise the dword is the heap
     /// slot of a raw view that begins at the constants.
     fn table_constants(&mut self, src: &Source) -> Result<Option<TableConstants>, Why> {
@@ -10662,7 +10672,15 @@ impl<'a> Lower<'a> {
             &[h, byte, iu, mask, align],
         );
         let f = self.s.m.extract(c, r, 0);
-        self.as_int(f)
+        let shift = self.as_int(f);
+        // With `CBV_RAW_GROUPS`, the host's bound on its shifts stated in the code
+        // ([`super::shader::SHIFT_MASK`]: every value the host writes keeps its bits), so that
+        // offsets through the view are proven below 2^32 and on four bytes.
+        if super::shader::program_cbv() & super::shader::CBV_RAW_GROUPS != 0 {
+            let keep = self.s.m.i32(super::shader::SHIFT_MASK);
+            return self.s.m.bin(c, Bin::And, shift, keep);
+        }
+        shift
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes

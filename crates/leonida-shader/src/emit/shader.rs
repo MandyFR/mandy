@@ -132,7 +132,7 @@ pub fn heap_view_slot() -> u32 {
 }
 
 /// `LEONIDA_CONSTANTS_CBV` (a bitmask: [`CBV_VIEWS`], [`CBV_UNGUARDED`],
-/// [`CBV_HEAP_UNGUARDED`]); [`CONSTANTS_CBV_DEFAULT`] when unset, empty or not a
+/// [`CBV_HEAP_UNGUARDED`], [`CBV_RAW_GROUPS`]); [`CONSTANTS_CBV_DEFAULT`] when unset, empty or not a
 /// number, `0` for none. One of [`crate::SWITCHES`]; each program's cache key
 /// also takes the bits its own translation takes ([`constants_cbv_for`]).
 pub fn constants_cbv() -> u32 {
@@ -144,16 +144,21 @@ pub fn constants_cbv() -> u32 {
     *BITS.get_or_init(|| parse_constants_cbv(std::env::var("LEONIDA_CONSTANTS_CBV").ok().as_deref()))
 }
 
-/// The bits of [`constants_cbv`] when the switch does not say: all three.
+/// The bits of [`constants_cbv`] when the switch does not say: all four.
 /// [`CBV_UNGUARDED`] and [`CBV_HEAP_UNGUARDED`] change no bit a program reads
 /// or writes (`docs/design.md`). [`CBV_VIEWS`] reads the same bytes through
 /// another view (`docs/design.md`, the constant buffer views' row), and was
 /// measured on four cards with the picture identical to the bit's absence:
 /// +13 % fps on an RTX 4070 at 4K, a gain on an RTX 3090, an RTX 5070 Ti and
-/// an RTX 5090, a loss on none. `0` (or `6`, the earlier default) translates
-/// without it, the player's way back: the host then makes no constant buffer
-/// views either.
-pub const CONSTANTS_CBV_DEFAULT: u32 = CBV_VIEWS | CBV_UNGUARDED | CBV_HEAP_UNGUARDED;
+/// an RTX 5090, a loss on none. [`CBV_RAW_GROUPS`] reads the same bits with
+/// fewer loads (`docs/design.md`, "Bit 8"), and was measured on earlier trees
+/// with the same pass: +3.0 % fps on an RTX 3090 (1920x1088 rendered to
+/// 3840x2160, DLSS Performance), +1.1 % on an RTX 5070 Ti, +3.4 % on an RTX
+/// 4070 Laptop in one pair (point 6 there). `7` (the
+/// default before bit 8) translates without it; `0` (or `6`, the default
+/// before bit 1) without bit 1 too, the player's way back: the host then
+/// makes no constant buffer views either.
+pub const CONSTANTS_CBV_DEFAULT: u32 = CBV_VIEWS | CBV_UNGUARDED | CBV_HEAP_UNGUARDED | CBV_RAW_GROUPS;
 
 /// [`constants_cbv`] of the switch's value `v`.
 fn parse_constants_cbv(v: Option<&str>) -> u32 {
@@ -209,6 +214,30 @@ pub const CBV_UNGUARDED: u32 = 2;
 /// card writes the view's first dwords, WARP removes the device), and this
 /// rule leaves them bounded. `docs/design.md` has the rule and its proof.
 pub const CBV_HEAP_UNGUARDED: u32 = 4;
+
+/// [`constants_cbv`] bit: adjacent one-dword raw loads read as one load of two to four dwords
+/// (`bitcode::groups`), where the code proves the first dword's byte on four bytes and its last
+/// below 2^32; and the host's bounds on the bytes a view's offsets take ([`SHIFT_MASK`],
+/// [`IN_HEAP_UNITS`]) stated in the code, which such a proof needs. On by default
+/// ([`CONSTANTS_CBV_DEFAULT`]) on every host: D3D gives 0 for each 32-bit component of a raw load
+/// out of bounds on its own, and the group's load keeps the one-dword loads' alignment
+/// (`docs/design.md`, "Bit 8"). `LEONIDA_CONSTANTS_CBV=7` turns it off alone.
+pub const CBV_RAW_GROUPS: u32 = 8;
+
+/// With [`CBV_RAW_GROUPS`]: the bits of a dword of the host's table of view shifts
+/// ([`SLOT_SHIFTS`]) a program keeps. The host writes 0, 4, 8 or 12 there (`leonida-gpu`
+/// `descriptor/host.rs` `raw_window`: a raw view's start below the title's on 16 bytes, from a
+/// start on 4), [`SHIFT_STRUCTURE`] for a ray-tracing structure, and nothing else
+/// (`write_shift` is the table's one writer, over a table made of zeros): every one of them
+/// keeps its bits, and the program then knows a shift below 256 and on four bytes.
+pub const SHIFT_MASK: u32 = 0xfc;
+
+/// With [`CBV_RAW_GROUPS`]: the bits of a table list's dword a program keeps as the 16-byte units
+/// of its bytes' offset in the heap view ([`BYTES_IN_HEAP`], [`CONSTANTS_IN_HEAP`]). The host names
+/// only bytes inside that view (`leonida-gpu` `HostHeap::heap_view`), which shows at most 2^29
+/// bytes (`heap_view_bytes`: a raw view has at most 2^27 elements), so the units are at most 2^25:
+/// they keep their bits, and the program then knows an offset below 2^30.
+pub const IN_HEAP_UNITS: u32 = 0x03ff_ffff;
 
 /// Whether [`CBV_VIEWS`] is set: the host makes the views (whatever
 /// `LEONIDA_CONSTANTS_CBV_ONLY` names, [`constants_cbv_for`]).
@@ -1034,6 +1063,16 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+        }
+        // One raw load for adjacent dwords (`CBV_RAW_GROUPS`), after the clean-up has made one
+        // value of each handle and offset term; the loads and terms it leaves unread go after.
+        if program_cbv() & CBV_RAW_GROUPS != 0
+            && self.m.group_raw_loads() > 0
+            && passes & super::bitcode::opt::DEAD != 0
+        {
+            self.m.optimise(super::bitcode::opt::DEAD);
+        }
+        if passes != 0 {
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
@@ -1361,6 +1400,12 @@ impl Shader {
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
+        #[cfg(test)]
+        FINISHED.with(|r| {
+            if let Some(all) = r.borrow_mut().as_mut() {
+                all.push(self.m.raw_loads());
+            }
+        });
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
@@ -1567,14 +1612,18 @@ mod tests {
     }
 
     #[test]
-    fn constants_cbv_is_bits_1_2_and_4_unless_the_switch_says() {
-        assert_eq!(CONSTANTS_CBV_DEFAULT, CBV_VIEWS | CBV_UNGUARDED | CBV_HEAP_UNGUARDED);
-        assert_eq!(parse_constants_cbv(None), 7);
-        assert_eq!(parse_constants_cbv(Some("")), 7);
-        assert_eq!(parse_constants_cbv(Some("on")), 7);
-        assert_eq!(parse_constants_cbv(Some(" 7 ")), 7);
-        // The way back: none of the rules, or the earlier default (no
-        // constant buffer views, so the host makes none either).
+    fn constants_cbv_is_bits_1_2_4_and_8_unless_the_switch_says() {
+        assert_eq!(CONSTANTS_CBV_DEFAULT, CBV_VIEWS | CBV_UNGUARDED | CBV_HEAP_UNGUARDED | CBV_RAW_GROUPS);
+        assert_eq!(parse_constants_cbv(None), 15);
+        assert_eq!(parse_constants_cbv(Some("")), 15);
+        assert_eq!(parse_constants_cbv(Some("on")), 15);
+        assert_eq!(parse_constants_cbv(Some(" 15 ")), 15);
+        // The way back: the default before bit 8 (one-dword raw loads, and
+        // no host bounds stated in the code), none of the rules, or the
+        // default before bit 1 (no constant buffer views, so the host makes
+        // none either).
+        assert_eq!(parse_constants_cbv(Some("7")), 7);
+        assert_eq!(parse_constants_cbv(Some("7")) & CBV_RAW_GROUPS, 0);
         assert_eq!(parse_constants_cbv(Some("0")), 0);
         assert_eq!(parse_constants_cbv(Some("6")), 6);
         assert_eq!(parse_constants_cbv(Some("0x6")), 6);
@@ -1700,6 +1749,43 @@ mod tests {
         assert_eq!(build(CBV_UNGUARDED), [load, bound, load, bound, load, load, bound]);
         assert_eq!(build(CBV_HEAP_UNGUARDED), [load, load, bound, load, load, bound]);
     }
+
+    /// Four dwords at fixed offsets of a root view: the code proves them without the host's
+    /// bounds, so only bit 8 itself (`CBV_RAW_GROUPS`) decides whether they are one load. Without
+    /// it the module keeps its four loads.
+    #[test]
+    fn adjacent_dwords_are_one_load_only_with_bit_8() {
+        let loads = |bits: u32| {
+            CONSTANTS_CBV_TEST.set(Some(bits));
+            let (_, mut all) = finishing(|| {
+                let mut s = Shader::new(false);
+                s.threads = Some([64, 1, 1]);
+                let b = s.entry;
+                let (h_srv, h_uav) = (s.root_srv_handle(0), s.root_uav_handle(1));
+                let (iu, fu) = (s.m.undef(s.t.i32), s.m.undef(s.t.f32));
+                let (one, four) = (s.m.i8(1), s.m.i32(4));
+                let (res_ret, voidt) = (s.t.res_ret, s.t.void);
+                let read: Vec<V> = (0..4u32)
+                    .map(|k| {
+                        let off = s.m.i32(16 + 4 * k);
+                        let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, iu, one, four]);
+                        s.m.extract(b, r, 0)
+                    })
+                    .collect();
+                for (k, x) in (0u32..).zip(read) {
+                    let at = s.m.i32(4 * k);
+                    s.op(b, "rawBufferStore.f32", Attr::NoUnwind, voidt, 140, &[h_uav, at, iu, x, fu, fu, fu, one, four]);
+                }
+                s.m.terminate(b, Term::Ret);
+                s.finish()
+            });
+            CONSTANTS_CBV_TEST.set(None);
+            all.pop().expect("a finished module")
+        };
+        let masks = |bits| loads(bits).iter().map(|l| l.0).collect::<Vec<_>>();
+        assert_eq!(masks(CONSTANTS_CBV_DEFAULT & !CBV_RAW_GROUPS), [1, 1, 1, 1]);
+        assert_eq!(masks(CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS), [15]);
+    }
 }
 
 #[cfg(test)]
@@ -1716,6 +1802,22 @@ fn record(what: impl FnOnce() -> String) {
             all.push(what());
         }
     });
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While set ([`finishing`]): of each module finished on this thread, its raw loads as written
+    /// ([`super::bitcode::Module::raw_loads`]).
+    static FINISHED: std::cell::RefCell<Option<Vec<Vec<(u8, u32, i64)>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f`, and gives the raw loads of each module it finished ([`FINISHED`]) with its result.
+#[cfg(test)]
+pub(crate) fn finishing<T>(f: impl FnOnce() -> T) -> (T, Vec<Vec<(u8, u32, i64)>>) {
+    FINISHED.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    let out = f();
+    let all = FINISHED.with(|r| r.borrow_mut().take()).unwrap_or_default();
+    (out, all)
 }
 
 /// Runs `f`, and gives what it emitted ([`RECORDED`]) with its result.

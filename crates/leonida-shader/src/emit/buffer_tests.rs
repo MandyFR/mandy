@@ -3220,5 +3220,361 @@ mod gpu {
         assert_eq!(dropped_on, None, "a second bank around an exchange in a loop's own test");
         assert_eq!(on.dxil, off.dxil);
     }
+
+    // `LEONIDA_CONSTANTS_CBV` bit 8 (`CBV_RAW_GROUPS`): adjacent one-dword raw loads read as one.
+
+    /// Where [`groups_cs`] reads its table's raw view: eight dwords at byte `GROUP_AT`, four at
+    /// byte `GROUP_END`, three at `GROUP_THREE` (two loads), two at `GROUP_TWO`, and four at byte 0.
+    const GROUP_AT: u32 = 0x20;
+    const GROUP_END: u32 = 0x1F8;
+    const GROUP_THREE: u32 = 0x40;
+    const GROUP_TWO: u32 = 0x60;
+    /// The scalar registers [`groups_cs`] stores, in order.
+    const GROUP_REGS: [u16; 23] = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 38, 39, 40, 41, 42, 43];
+    /// The dwords [`groups_cs`] stores.
+    const GROUP_DWORDS: usize = GROUP_REGS.len();
+
+    /// A one-group program that reads its table's raw view (an SRV at table byte 0, descriptor in
+    /// `s[8:11]`): eight dwords at byte [`GROUP_AT`] (`s_buffer_load_dwordx8`), four at byte
+    /// [`GROUP_END`] (`s_buffer_load_dwordx4`), two at byte `s0` (a root constant), three at
+    /// [`GROUP_THREE`] (`s_buffer_load_dwordx2` and `s_buffer_load_dword`), two at [`GROUP_TWO`]
+    /// and four at byte 0 (the view's shift itself, as the translator reads byte 0), stored in
+    /// that order from byte 0 of the raw view at table byte 32; translated with
+    /// `LEONIDA_CONSTANTS_CBV=bits`.
+    fn groups_cs(bits: u32) -> HostShader {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend(s_load_dwordx4(8, 4));
+        words.extend([s_load_dwordx4(16, 4)[0], 125 << 25 | 0x20]);
+        words.extend(s_buffer_load(11, 20, 8, GROUP_AT, 125));
+        words.extend(s_buffer_load(10, 28, 8, GROUP_END, 125));
+        words.extend(s_buffer_load(9, 32, 8, 0, 0));
+        words.extend(s_buffer_load(9, 34, 8, GROUP_THREE, 125));
+        words.extend(s_buffer_load(8, 36, 8, GROUP_THREE + 8, 125));
+        words.extend(s_buffer_load(9, 38, 8, GROUP_TWO, 125));
+        words.extend(s_buffer_load(10, 40, 8, 0, 125));
+        for (k, reg) in (0u16..).zip(GROUP_REGS) {
+            words.push(vop1(0x001, 0, reg));
+            words.extend(buffer_store_dword(0, 16, 4 * k));
+        }
+        words.push(S_ENDPGM);
+        let used = |kind, at: u32| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: at / 8,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![used(ResourceType::Srv, 0), used(ResourceType::Uav, 8)],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        super::super::shader::CONSTANTS_CBV_TEST.set(Some(bits));
+        let shader = super::super::emit(&c, &native, &p, &st, &io, &res);
+        super::super::shader::CONSTANTS_CBV_TEST.set(None);
+        let shader = shader.expect("emit");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    }
+
+    /// The raw loads of the last module `f` finished (component mask, the bound of the offset,
+    /// alignment), in block order.
+    fn finished_loads<T>(f: impl FnOnce() -> T) -> Vec<(u8, u32, i64)> {
+        let (_, mut all) = super::super::shader::finishing(f);
+        all.pop().expect("a finished module")
+    }
+
+    /// The loads of more than one dword of `loads`.
+    fn wide(loads: &[(u8, u32, i64)]) -> Vec<(u8, u32, i64)> {
+        loads.iter().filter(|l| l.0 != 1).copied().collect()
+    }
+
+    /// With bit 8, the table view's eight dwords at a fixed byte are two loads of four, its four at
+    /// another one load, its three (read by two instructions) one load of three, its two one load
+    /// of two and its four at byte 0 one load of four, each at the first dword's byte plus the
+    /// view's place: a list entry's offset in the heap view, which the program reads as below
+    /// 2^30 ([`IN_HEAP_UNITS`]), or the view's shift, at most 0xfc ([`SHIFT_MASK`]). The two dwords
+    /// at a byte the code computes (a root constant, any value) stay one load each. Without the
+    /// bit every dword is a load of its own.
+    #[test]
+    fn a_table_view_s_fixed_dwords_are_read_in_fours_with_bit_8() {
+        use super::super::shader::{CBV_RAW_GROUPS, CONSTANTS_CBV_DEFAULT, IN_HEAP_UNITS, SHIFT_MASK};
+        let place = (IN_HEAP_UNITS << 4).max(SHIFT_MASK);
+        let off = finished_loads(|| groups_cs(CONSTANTS_CBV_DEFAULT & !CBV_RAW_GROUPS));
+        assert!(wide(&off).is_empty(), "no group without the bit: {off:x?}");
+        let on = finished_loads(|| groups_cs(CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS));
+        assert_eq!(
+            wide(&on),
+            [
+                (15, GROUP_AT + place, 4),
+                (15, GROUP_AT + 16 + place, 4),
+                (15, GROUP_END + place, 4),
+                (7, GROUP_THREE + place, 4),
+                (3, GROUP_TWO + place, 4),
+                (15, place, 4),
+            ],
+            "{on:x?}"
+        );
+        assert_eq!(on.len() + 15, off.len(), "fifteen one-dword loads fewer: {on:x?} of {off:x?}");
+    }
+
+    /// With bit 8, four dwords read through a view the program picks from the heap are one load
+    /// at the first dword's byte plus the view's shift, which the program reads as at most 0xfc
+    /// ([`SHIFT_MASK`]), from a byte inside the view as from its byte 0 (the shift itself); without
+    /// it, four.
+    #[test]
+    fn a_heap_view_s_dwords_are_read_as_one_past_its_shift_with_bit_8() {
+        use super::super::shader::{CBV_RAW_GROUPS, CONSTANTS_CBV_DEFAULT, CONSTANTS_CBV_TEST, SHIFT_MASK};
+        for at in [GROUP_AT, 0] {
+            // s7 = 0 (the heap's high dword); the descriptor at the heap byte in root constant 3.
+            let mut body = vec![s_mov_b32(7, 0x80)];
+            body.extend(s_load_dwordx4_at(12, 6, 3));
+            body.extend(s_buffer_load(10, 20, 12, at, 125));
+            // (Every dword stored, to the table's raw view in `s[8:11]`.)
+            for k in 0..4 {
+                body.push(vop1(0x001, 0, sgpr(20 + k)));
+                body.extend(buffer_store_dword(0, 8, 4 * u16::from(k)));
+            }
+            let loads = |bits| {
+                CONSTANTS_CBV_TEST.set(Some(bits));
+                let l = finished_loads(|| build_cs(&body, true));
+                CONSTANTS_CBV_TEST.set(None);
+                l
+            };
+            let off = loads(CONSTANTS_CBV_DEFAULT & !CBV_RAW_GROUPS);
+            assert!(wide(&off).is_empty(), "no group without the bit: {off:x?}");
+            let on = loads(CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS);
+            assert_eq!(wide(&on), [(15, at + SHIFT_MASK, 4)], "byte {at:#x}: {on:x?}");
+            assert_eq!(on.len() + 3, off.len(), "byte {at:#x}: three one-dword loads fewer: {on:x?} of {off:x?}");
+        }
+    }
+
+    /// The bytes of the memory [`run_raw_groups`] reads.
+    const GROUP_MEMORY: u32 = 1 << 16;
+
+    /// Runs `shader` ([`groups_cs`]) with its table's list dword `entry` and root constant `s0`;
+    /// the raw view at slot [`PAIR`] begins `shift` bytes before byte `first` of the memory and
+    /// shows `bytes` bytes from there, as the host makes a view that begins on 4 bytes
+    /// (`leonida-gpu` `raw_window`), and the host's table of shifts says `shift` at that slot.
+    /// The memory ([`GROUP_MEMORY`] bytes, dword `i` [`constant_at`]`(i)`) is raw at
+    /// [`heap_view_slot`] too, whole. The dwords it stores.
+    fn run_raw_groups(host: &Host, shader: &HostShader, entry: u32, (first, shift, bytes): (u32, u32, u32), s0: u32) -> Result<Vec<u32>, String> {
+        use super::super::heap_view_slot;
+        let err = |e: windows::core::Error| e.message().to_string();
+        let (root, pso) = host.compute_pipeline(shader)?;
+        let device = &host.device;
+        // SAFETY: D3D12 calls on live objects with valid descriptions; what the list uses
+        // outlives its execution (waited for below).
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .map_err(err)?;
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err)?;
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(err)?;
+            let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let zeros = buffer(device, 1 << 18, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let back = buffer(device, 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let memory = buffer(device, u64::from(GROUP_MEMORY), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let lists = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            // (As the host's, a dword for every slot the program may name: an in-heap entry names
+            // the last, and a root view has no bounds; WARP removes its device on a read past it.)
+            let shift_bytes = 4 * super::super::SLOT_STRIDES_COUNT;
+            let shifts = buffer(device, u64::from(shift_bytes), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            for (b, len) in [(&memory, GROUP_MEMORY), (&lists, 256), (&shifts, shift_bytes)] {
+                let mut p = std::ptr::null_mut();
+                b.Map(0, None, Some(&mut p)).map_err(err)?;
+                std::ptr::write_bytes(p.cast::<u8>(), 0, len as usize);
+                let words = p.cast::<u32>();
+                if std::ptr::eq(b, &memory) {
+                    (0..len / 4).for_each(|i| words.add(i as usize).write(constant_at(i)));
+                } else if std::ptr::eq(b, &lists) {
+                    words.write(entry);
+                } else {
+                    words.add(PAIR as usize).write(shift);
+                }
+                b.Unmap(0, None);
+            }
+            let heap = device
+                .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: PAIR + 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(err)?;
+            let samplers = device
+                .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(err)?;
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let at = |slot: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + slot as usize * step };
+            let raw = |slot: u32, from: u32, len: u32| {
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: u64::from(from / 4),
+                            NumElements: len / 4,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                };
+                device.CreateShaderResourceView(&memory, Some(&desc), at(slot));
+            };
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV { NumElements: 64, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+                },
+            };
+            device.CreateUnorderedAccessView(&target, None, Some(&uav), at(0));
+            raw(heap_view_slot(), 0, GROUP_MEMORY);
+            raw(PAIR, first - shift, shift + bytes);
+            list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            let mut views: Vec<(u8, u8)> = shader
+                .root_cbvs
+                .iter()
+                .map(|&r| (r, 0))
+                .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                .collect();
+            views.sort_unstable();
+            views.dedup();
+            for (k, &(slot, kind)) in views.iter().enumerate() {
+                let param = 1 + k as u32;
+                let va = match slot {
+                    s if s == super::super::SLOT_TABLES => lists.GetGPUVirtualAddress(),
+                    s if s == super::super::SLOT_SHIFTS => shifts.GetGPUVirtualAddress(),
+                    _ => zeros.GetGPUVirtualAddress(),
+                };
+                match kind {
+                    0 => list.SetComputeRootConstantBufferView(param, va),
+                    1 => list.SetComputeRootShaderResourceView(param, va),
+                    _ => return Err("a root UAV".to_owned()),
+                }
+            }
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                if let (RootType::Constants, 0, 0) = (u.root, u.slot, u.dword) {
+                    ud[u.index as usize] = s0;
+                }
+            }
+            list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&back, 0, &target, 0, 256);
+            list.Close().map_err(err)?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+            queue.Signal(&fence, 1).map_err(err)?;
+            let since = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                device.GetDeviceRemovedReason().map_err(err)?;
+                if since.elapsed().as_secs() > 60 {
+                    return Err("the dispatch did not complete".to_owned());
+                }
+                std::thread::yield_now();
+            }
+            let mut p = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).map_err(err)?;
+            let out = std::slice::from_raw_parts(p.cast::<u32>(), GROUP_DWORDS).to_vec();
+            back.Unmap(0, None);
+            Ok(out)
+        }
+    }
+
+    /// A load of several dwords (`LEONIDA_CONSTANTS_CBV` bit 8) reads what the one-dword loads it
+    /// replaces read, on the device and on WARP: through a table's view at a slot of its own whose
+    /// raw view begins 0, 4, 8 or 12 bytes early, with the view ending before, inside (two dwords
+    /// in, two past it) and after the group at [`GROUP_END`], and before the second group at
+    /// [`GROUP_AT`]; and through the heap view, at its start and where the group straddles its
+    /// end. The group at byte 0 reads at the view's shift itself. Dwords past a view's end read
+    /// zero in both forms.
+    #[test]
+    fn groups_read_what_their_dwords_read_including_across_a_view_s_end() {
+        use super::super::shader::{CBV_RAW_GROUPS, CONSTANTS_CBV_DEFAULT};
+        let heap = super::super::BYTES_IN_HEAP;
+        // (list dword, the memory's byte the view's byte 0 is, the view's bytes, its shift)
+        let mut cases: Vec<(u32, u32, u32, u32)> = Vec::new();
+        // (The group at `GROUP_END` with 0 to 4 of its dwords in the view; the second group at
+        // `GROUP_AT` and those after it past the view; the group of three with 1 or 2 dwords in, the
+        // group of two with 1.)
+        let ends = [0, 4, 8, 12, 16].map(|k| GROUP_END + k);
+        for shift in [0, 4, 8, 12] {
+            for bytes in ends.into_iter().chain([GROUP_AT + 16, GROUP_THREE + 4, GROUP_THREE + 8, GROUP_TWO + 4]) {
+                cases.push((PAIR, 0x100 + shift, bytes, shift));
+            }
+        }
+        for byte in [0, GROUP_MEMORY - GROUP_END - 8] {
+            cases.push((heap | byte >> 4, byte, GROUP_MEMORY - byte, 0));
+        }
+        let forms = [CONSTANTS_CBV_DEFAULT & !CBV_RAW_GROUPS, CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS].map(groups_cs);
+        // (The second form has its groups: six loads of several dwords, the first none.)
+        let wide_of = |bits| wide(&finished_loads(|| groups_cs(bits))).iter().map(|l| l.0).collect::<Vec<_>>();
+        assert!(wide_of(CONSTANTS_CBV_DEFAULT & !CBV_RAW_GROUPS).is_empty());
+        assert_eq!(wide_of(CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS), [15, 15, 15, 7, 3, 15]);
+        let mut ran = 0;
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(host) = device(warp) else {
+                eprintln!("{backend}: no device");
+                continue;
+            };
+            // (Which adapter answered: the default one may not be the card meant.)
+            eprintln!("{backend}: {}", adapter_of(&host));
+            if forms.iter().any(|f| host.compute_pipeline(f).is_err()) {
+                eprintln!("{backend}: no pipeline");
+                continue;
+            }
+            for &(entry, base, bytes, shift) in &cases {
+                for s0 in [0x40, bytes - 4] {
+                    let at = |o: u32| if o < bytes { constant_at((base + o) / 4) } else { 0 };
+                    let mut want: Vec<u32> = (0..8).map(|k| at(GROUP_AT + 4 * k)).collect();
+                    want.extend((0..4).map(|k| at(GROUP_END + 4 * k)));
+                    want.extend([at(s0), at(s0 + 4)]);
+                    want.extend((0..3).map(|k| at(GROUP_THREE + 4 * k)));
+                    want.extend((0..2).map(|k| at(GROUP_TWO + 4 * k)));
+                    want.extend((0..4).map(|k| at(4 * k)));
+                    for (form, what) in forms.iter().zip(["one-dword loads", "groups"]) {
+                        let got = run_raw_groups(&host, form, entry, (base, shift, bytes), s0)
+                            .unwrap_or_else(|e| panic!("{backend}, {what}: {e} (list dword {entry:#x}, view {base:#x}+{bytes:#x} shift {shift}, s0 {s0:#x})"));
+                        assert_eq!(got, want, "{backend}, {what}: list dword {entry:#x}, view {base:#x}+{bytes:#x} shift {shift}, s0 {s0:#x}");
+                    }
+                }
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 device");
+    }
 }
 

@@ -135,7 +135,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANT_WINDOW, CONSTANT_WINDOWS, CONSTANTS_IN_HEAP, SINGLE_SLOTS, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, constant_window_slot, heap_view_slot, set_view_heap_limit, set_view_title_limit, CBV_HEAP_UNGUARDED, CBV_UNGUARDED, CBV_VIEWS, CONSTANTS_CBV_DEFAULT, constants_cbv, constants_cbv_for, constants_cbv_views, view_heap_limit, view_title_limit, null_constants_slot,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, constant_window_slot, heap_view_slot, set_view_heap_limit, set_view_title_limit, CBV_HEAP_UNGUARDED, CBV_RAW_GROUPS, CBV_UNGUARDED, CBV_VIEWS, CONSTANTS_CBV_DEFAULT, IN_HEAP_UNITS, SHIFT_MASK, constants_cbv, constants_cbv_for, constants_cbv_views, view_heap_limit, view_title_limit, null_constants_slot,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
