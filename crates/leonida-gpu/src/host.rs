@@ -18561,7 +18561,7 @@ impl Host {
             // scaled or with bars where it is), copied into a texture of
             // ours and tagged below as the HUD-less colour. Adapted from
             // skuza-oss/vodka (`dlssfg::streamline_frame`), GPL-3.0-or-later.
-            let sl_hudless = if streamline && !read_now && crate::slfg::wants_hudless() {
+            let sl_hudless = if streamline && !read_now && crate::slfg::wants_hudless(crate::reflex::presenting()) {
                 crate::slfg::hudless_target(&self.device, [width, height], format).inspect(|target| {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                     list.CopyResource(target, &back);
@@ -18647,8 +18647,18 @@ impl Host {
                     crate::xefg::before_present();
                 }
                 let result = if streamline {
+                    // Under the graphics queue's lock like every present:
+                    // the swap chain was made on that queue, DXGI queues its
+                    // flips there, and DLSS-G (`eBlockPresentingClientQueue`,
+                    // the mode `crate::slfg::options` keeps) makes that queue
+                    // wait for its work inside this Present. With
+                    // `LEONIDA_VSYNC=1` a Present that waits for a free buffer
+                    // holds the lock, and the title's submissions, as long.
                     let (interval, flags) = crate::slfg::present_params(vsync_requested(), present_flags());
-                    self.present_swap_chain_with(&p.swap_chain, interval, flags)
+                    let began = std::time::Instant::now();
+                    let result = self.present_swap_chain_with(&p.swap_chain, interval, flags);
+                    crate::slfg::present_took(began.elapsed());
+                    result
                 } else {
                     self.present_swap_chain(&p.swap_chain)
                 };

@@ -45,6 +45,13 @@ pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088f
 /// exactly as it did before this capture existed).
 #[inline]
 pub(crate) fn wanted() -> bool {
+    !switched_off() && (crate::dlssfg::generated_each() != 0 || crate::xefg::presents())
+}
+
+/// `LEONIDA_FG_HUDLESS=0`: no colour without the interface is given to any
+/// frame generator (also Streamline's, `crate::slfg::wants_hudless`).
+#[inline]
+pub(crate) fn switched_off() -> bool {
     static OFF: AtomicBool = AtomicBool::new(false);
     static CHECKED: AtomicBool = AtomicBool::new(false);
     if !CHECKED.load(Ordering::Relaxed) {
@@ -56,7 +63,7 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: LEONIDA_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && (crate::dlssfg::generated_each() != 0 || crate::xefg::presents())
+    OFF.load(Ordering::Relaxed)
 }
 
 /// The host textures of the last presents (their addresses): the textures

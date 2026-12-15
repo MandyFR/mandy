@@ -765,6 +765,17 @@ fn index(frame: u64) -> u32 {
 // Reflex through Streamline, for `crate::reflex` (same frame numbers, same
 // marker kinds: SL's PCL markers are NVAPI's).
 
+/// `LEONIDA_SL_MARKERS_OPTIMIZE=0`: Reflex through Streamline does not use
+/// the markers to optimise (as before 2.0.6), for measuring what it costs.
+fn markers_optimize() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LEONIDA_SL_MARKERS_OPTIMIZE").is_ok_and(|v| v.trim() == "0");
+        tracing::info!(on, "Streamline: Reflex uses its markers to optimise (LEONIDA_SL_MARKERS_OPTIMIZE)");
+        on
+    })
+}
+
 /// `slReflexSetOptions`: 0 off, 1 low latency, 2 with boost. The SL result.
 /// The markers are used to optimise (DLSS-G paces with them). Adapted from
 /// skuza-oss/vodka (`streamline::reflex_mode`), GPL-3.0-or-later.
@@ -774,7 +785,7 @@ pub(crate) fn reflex_set(mode: u32) -> i32 {
         base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
         mode,
         frame_limit_us: 0,
-        use_markers_to_optimize: true,
+        use_markers_to_optimize: markers_optimize(),
         virtual_key: 0,
         id_thread: 0,
     };
@@ -828,6 +839,9 @@ struct State {
     last_retry: Option<std::time::Instant>,
     /// The window did not have the focus at the last present.
     unfocused: bool,
+    /// An off-and-on cycle is due ([`watch_stuck`]): the next present is
+    /// made with DLSS-G off, the one after with it on again.
+    rearm_pending: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -849,6 +863,17 @@ static SWITCHED_OFF: AtomicU64 = AtomicU64::new(0);
 static REARMS: AtomicU64 = AtomicU64::new(0);
 /// Presents at which DLSS-G was on (frames shown counted by [`after_present`]).
 static ON_PRESENTS: AtomicU64 = AtomicU64::new(0);
+/// Since the last report line: the time spent in Streamline's Present (the
+/// graphics queue's lock held), in all and the longest, in microseconds.
+static PRESENT_US: AtomicU64 = AtomicU64::new(0);
+static PRESENT_MOST_US: AtomicU64 = AtomicU64::new(0);
+
+/// One Present on Streamline's swap chain took `took` (`crate::host`).
+pub(crate) fn present_took(took: std::time::Duration) {
+    let us = took.as_micros() as u64;
+    PRESENT_US.fetch_add(us, Relaxed);
+    PRESENT_MOST_US.fetch_max(us, Relaxed);
+}
 
 /// Where the picture is in a back buffer of `size`: the part `bars` (the
 /// window's aspect viewport) covers, or all of it where there are no bars.
@@ -980,8 +1005,29 @@ pub(crate) fn tag_on_list(
 /// Whether the present's list should copy the HUD-less picture
 /// ([`hudless_target`]): Streamline generates, its tags go on that list and
 /// frame generation is asked for.
-pub(crate) fn wants_hudless() -> bool {
-    live() && tags_now() && crate::dlssfg::asked_count() != 0
+/// Only for a present that will be tagged with DLSS-G on: a Reflex frame
+/// `frame`, the frame's inputs waiting, no off-and-on cycle due at it, and
+/// the colour without the interface not switched off (`LEONIDA_FG_HUDLESS=0`).
+pub(crate) fn wants_hudless(frame: u64) -> bool {
+    live()
+        && tags_now()
+        && frame != 0
+        && crate::dlssfg::asked_count() != 0
+        && !crate::hudless::switched_off()
+        && crate::dlssfg::inputs_waiting()
+        && !STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.rearm_pending)
+}
+
+/// The HUD-less picture of ours ([`hudless_target`]): the texture, its size
+/// and format.
+static HUDLESS: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
+
+/// Frame generation is no longer asked for, or the swap chain is made
+/// again: the HUD-less picture goes (retired: lists in flight may read it).
+fn release_hudless() {
+    if let Some((old, _, _)) = HUDLESS.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        crate::host::retire(Box::new(old));
+    }
 }
 
 /// The HUD-less picture for Streamline, at the back buffer's `size` and
@@ -991,8 +1037,7 @@ pub(crate) fn wants_hudless() -> bool {
 /// before the interface planes go over it. Adapted from skuza-oss/vodka
 /// (`dlssfg::sl_stretched`, the HUD-less colour), GPL-3.0-or-later.
 pub(crate) fn hudless_target(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
-    static MADE: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
-    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut made = HUDLESS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((t, s, f)) = made.as_ref()
         && *s == size
         && *f == format.0
@@ -1019,7 +1064,7 @@ pub(crate) fn hudless_target(device: &ID3D12Device, size: [u32; 2], format: DXGI
         once!(warn, width = size[0], height = size[1], "Streamline: no HUD-less picture of ours (no texture); frames are tagged without it");
         return None;
     };
-    once!(info, width = size[0], height = size[1], format = format.0, "Streamline: the HUD-less picture is tagged with each frame");
+    tracing::info!(width = size[0], height = size[1], format = format.0, "Streamline: a HUD-less picture of ours made; it is tagged with each frame");
     if let Some((old, _, _)) = made.replace((texture.clone(), size, format.0)) {
         // Lists in flight may still read the one made before.
         crate::host::retire(Box::new(old));
@@ -1172,8 +1217,21 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], plain: bool) {
         Some((prepared, tagged, sizes)) if prepared == frame => (tagged, sizes),
         _ => tag_frame(sl, state, None, frame, size, wanted, None, plain),
     };
-    switch(functions, state, tagged, wanted);
-    if tagged && state.on {
+    present_step(functions, state, tagged, sizes, wanted);
+}
+
+/// Frame generation switched for the coming present: on where the frame was
+/// tagged and it is asked for, except at an off-and-on cycle that is due
+/// ([`watch_stuck`]), whose off is this present's (the on comes at the next:
+/// never off and on again before one present, as skuza-oss/vodka's
+/// `dlssg_rearm`, GPL-3.0-or-later).
+fn present_step(functions: &Functions, state: &mut State, tagged: bool, sizes: Option<[[u32; 2]; 3]>, wanted: u32) {
+    let rearm = std::mem::take(&mut state.rearm_pending);
+    switch(functions, state, tagged && !rearm, wanted);
+    if rearm {
+        // The frame after the cycle starts its history anew.
+        state.previous_sizes = None;
+    } else if tagged && state.on {
         state.previous_sizes = sizes;
     }
 }
@@ -1253,6 +1311,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
         if !on {
             FG_PER.store(1, Relaxed);
             QUIET.store(0, Relaxed);
+            if wanted == 0 {
+                release_hudless();
+            }
         }
         return;
     }
@@ -1299,24 +1360,25 @@ pub(crate) fn after_present(hwnd: windows::Win32::Foundation::HWND) {
     }
     let Some(functions) = FUNCTIONS.get() else { return };
     let Some(get_state) = functions.dlssg_get_state else { return };
+    let focused = has_focus(hwnd);
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(own) = guard.as_mut().filter(|s| s.on) else { return };
+    let Some(own) = guard.as_mut() else { return };
+    if !own.on {
+        // Followed while off too: the focus coming back while it is off is
+        // not a return to make a cycle for.
+        own.unfocused = !focused;
+        return;
+    }
     ON_PRESENTS.fetch_add(1, Relaxed);
     let mut state = abi::DlssgState::default();
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let focused = has_focus(hwnd);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
     if code != 0 && code != abi::RESULT_WARN_OUT_OF_VRAM {
         REFUSED_CALLS.fetch_add(1, Relaxed);
         once!(warn, "Streamline: slDLSSGGetState: {} ({code})", abi::result_name(code));
         // Still one present more that showed no generated frame.
-        if let Some(set_options) = functions.dlssg_set_options {
-            watch_stuck(own, 1, u32::MAX, focused, std::time::Instant::now(), |options| {
-                // SAFETY: filled options for viewport 0, on the presenting thread.
-                unsafe { set_options(&viewport, options) }
-            });
-        }
+        watch_stuck(own, 1, u32::MAX, focused, std::time::Instant::now());
         return;
     }
     let vsync = if state.is_vsync_support_available != 0 { VSYNC_YES } else { VSYNC_NO };
@@ -1345,12 +1407,7 @@ pub(crate) fn after_present(hwnd: windows::Win32::Foundation::HWND) {
             "Streamline: DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
         );
     }
-    if let Some(set_options) = functions.dlssg_set_options {
-        watch_stuck(own, state.num_frames_actually_presented, state.status, focused, std::time::Instant::now(), |options| {
-            // SAFETY: filled options for viewport 0, on the presenting thread.
-            unsafe { set_options(&viewport, options) }
-        });
-    }
+    watch_stuck(own, state.num_frames_actually_presented, state.status, focused, std::time::Instant::now());
 }
 
 /// What DLSS-G last said of presents that wait for the refresh: not asked
@@ -1456,43 +1513,30 @@ fn has_focus(hwnd: windows::Win32::Foundation::HWND) -> bool {
     foreground.0.is_null() || foreground == hwnd
 }
 
-fn watch_stuck(
-    state: &mut State,
-    shown: u32,
-    status: u32,
-    focused: bool,
-    now: std::time::Instant,
-    set_options: impl FnOnce(&abi::DlssgOptions) -> i32,
-) {
-    let regained = focused && std::mem::replace(&mut state.unfocused, !focused);
+fn watch_stuck(state: &mut State, shown: u32, status: u32, focused: bool, now: std::time::Instant) {
+    // (Not short-circuited: the focus is noted at every present.)
+    let was_unfocused = std::mem::replace(&mut state.unfocused, !focused);
+    let regained = focused && was_unfocused;
     let step = stuck_step(state, shown, focused, regained, now);
     if step == Stuck::Fine || (!rearm_allowed() && step != Stuck::Regained) {
         return;
     }
-    let code = set_options(&options(false, 1));
+    // Off at the next present, on at the one after ([`present_step`]).
+    state.rearm_pending = true;
     REARMS.fetch_add(1, Relaxed);
-    if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
-        state.on = false;
-        state.generated = 0;
-        state.previous_sizes = None;
-        SWITCHED_OFF.fetch_add(1, Relaxed);
-    }
     match step {
         Stuck::Regained => tracing::info!(
-            code,
-            "Streamline: the window has the focus again; DLSS Frame Generation switched off for one present, on again at the next"
+            "Streamline: the window has the focus again; DLSS Frame Generation off for the next present, on again at the one after"
         ),
         Stuck::Rearm(0) => tracing::info!(
             status = format_args!("{status:#x}"),
-            code,
-            "Streamline: cooldown elapsed after the off-and-on cycles; DLSS Frame Generation switched off for one present, on again at the next"
+            "Streamline: cooldown elapsed after the off-and-on cycles; DLSS Frame Generation off for the next present, on again at the one after"
         ),
         Stuck::Rearm(tries) => tracing::warn!(
             presents = STUCK_AFTER,
             tries,
             status = format_args!("{status:#x}"),
-            code,
-            "Streamline: DLSS Frame Generation showed one frame a present; switched off for one present, on again at the next (LEONIDA_SL_REARM=0: never)"
+            "Streamline: DLSS Frame Generation showed one frame a present; off for the next present, on again at the one after (LEONIDA_SL_REARM=0: never)"
         ),
         Stuck::Fine => {}
     }
@@ -1514,9 +1558,12 @@ pub(crate) fn resizing() {
         s.on = false;
         s.generated = 0;
         s.previous_sizes = None;
+        s.rearm_pending = false;
         FG_PER.store(1, Relaxed);
         QUIET.store(0, Relaxed);
     }
+    drop(state);
+    release_hudless();
 }
 
 /// Frames shown for each of the title's, as DLSS-G last said (1: none
@@ -1562,9 +1609,14 @@ pub(crate) fn report_line() {
     if !live() {
         return;
     }
-    let presents = PRESENTS.swap(0, Relaxed);
-    let on = ON_PRESENTS.swap(0, Relaxed);
-    let shown = SHOWN.swap(0, Relaxed);
+    // Every count taken, so that a stretch with no present leaves none to
+    // the next line.
+    let take = |v: &AtomicU64| v.swap(0, Relaxed);
+    let (presents, on, shown) = (take(&PRESENTS), take(&ON_PRESENTS), take(&SHOWN));
+    let (tagged, untagged, no_inputs, no_frame) = (take(&TAGGED), take(&UNTAGGED), take(&NO_INPUTS), take(&NO_FRAME));
+    let (refused, switched_on, switched_off, rearms) =
+        (take(&REFUSED_CALLS), take(&SWITCHED_ON), take(&SWITCHED_OFF), take(&REARMS));
+    let (present_us, present_most_us) = (take(&PRESENT_US), take(&PRESENT_MOST_US));
     if presents == 0 {
         return;
     }
@@ -1575,18 +1627,13 @@ pub(crate) fn report_line() {
         .map_or((0, 0), |s| (if s.on { s.generated } else { 0 }, s.most));
     tracing::info!(
         "  Streamline frame generation: {presents} presents of the title's, {on} with DLSS-G on ({generated} generated asked, {most} most), \
-         {shown} frames shown by DLSS-G of which {} generated; {} tagged, {} untagged ({} without inputs, {} without a Reflex frame), \
-         {} calls refused, switched on {} and off {}, {} off-and-on cycles; status {:#x}",
+         {shown} frames shown by DLSS-G of which {} generated; {tagged} tagged, {untagged} untagged ({no_inputs} without inputs, {no_frame} without a Reflex frame), \
+         {refused} calls refused, switched on {switched_on} and off {switched_off}, {rearms} off-and-on cycles; status {:#x}; \
+         Present {:.2} ms on average, the longest {:.1} ms",
         shown.saturating_sub(on),
-        TAGGED.swap(0, Relaxed),
-        UNTAGGED.swap(0, Relaxed),
-        NO_INPUTS.swap(0, Relaxed),
-        NO_FRAME.swap(0, Relaxed),
-        REFUSED_CALLS.swap(0, Relaxed),
-        SWITCHED_ON.swap(0, Relaxed),
-        SWITCHED_OFF.swap(0, Relaxed),
-        REARMS.swap(0, Relaxed),
         FG_STATUS.load(Relaxed),
+        present_us as f64 / 1e3 / presents as f64,
+        present_most_us as f64 / 1e3,
     );
 }
 
@@ -1708,6 +1755,48 @@ mod tests {
         // A generated frame shown resets everything.
         assert_eq!(stuck_step(&mut state, 3, true, false, t), Stuck::Fine);
         assert_eq!((state.stuck, state.tries, state.last_retry), (0, 0, None));
+    }
+
+    /// `slDLSSGSetOptions` as the tests see it: the modes asked, in order.
+    static ASKED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn record(_: *const abi::ViewportHandle, options: *const abi::DlssgOptions) -> i32 {
+        // SAFETY: the options of the call.
+        ASKED.lock().unwrap().push(unsafe { (*options).mode });
+        abi::RESULT_OK
+    }
+
+    /// An off-and-on cycle (stuck, or the focus back) asks for nothing after
+    /// the present that called for it: off at the next present, on at the
+    /// one after, never both before one present.
+    #[test]
+    fn a_cycle_is_off_for_one_whole_present_then_on_at_the_next() {
+        let functions = Functions { dlssg_set_options: Some(record), ..Default::default() };
+        let mut state = State { native_most: 1, most: 1, stepped_down: true, ..Default::default() };
+        let t = std::time::Instant::now();
+        let (on, off) = (abi::DLSSG_ON, abi::DLSSG_OFF);
+        ASKED.lock().unwrap().clear();
+        present_step(&functions, &mut state, true, None, 1);
+        assert_eq!(*ASKED.lock().unwrap(), [on]);
+        // Stuck: the cycle is only scheduled after a present.
+        for _ in 0..STUCK_AFTER {
+            watch_stuck(&mut state, 1, 0, true, t);
+        }
+        assert!(state.rearm_pending && state.on);
+        assert_eq!(*ASKED.lock().unwrap(), [on]);
+        present_step(&functions, &mut state, true, None, 1);
+        assert_eq!(*ASKED.lock().unwrap(), [on, off]);
+        assert!(!state.on && !state.rearm_pending);
+        present_step(&functions, &mut state, true, None, 1);
+        assert_eq!(*ASKED.lock().unwrap(), [on, off, on]);
+        // The focus goes and comes back: the same, one present off.
+        watch_stuck(&mut state, 3, 0, false, t);
+        assert!(!state.rearm_pending);
+        watch_stuck(&mut state, 3, 0, true, t);
+        assert!(state.rearm_pending);
+        present_step(&functions, &mut state, true, None, 1);
+        present_step(&functions, &mut state, true, None, 1);
+        assert_eq!(*ASKED.lock().unwrap(), [on, off, on, off, on]);
     }
 
     #[test]

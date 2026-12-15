@@ -1116,6 +1116,12 @@ static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 /// The inputs of the dispatch last submitted, until a present takes them.
 static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 
+/// Whether a submitted frame's inputs wait for the next present (for
+/// Streamline's HUD-less copy, `crate::slfg::wants_hudless`).
+pub(crate) fn inputs_waiting() -> bool {
+    held(&SUBMITTED).is_some()
+}
+
 // Since the last report.
 /// By generator ([`Generator::index`]).
 static GENERATED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -1155,12 +1161,22 @@ static RUN_NO_STATISTICS: AtomicU64 = AtomicU64::new(0);
 /// The last present the swap chain's statistics said was shown (0: none yet).
 static LAST_SHOWN_PRESENT: AtomicU32 = AtomicU32::new(0);
 
-/// After one of our presents: whether the swap chain's statistics name a
-/// present shown since the last sample (`GetFrameStatistics`'s
-/// `PresentCount`). Sampled at each present, so two shown between two of ours
-/// count once: a lower bound of what the screen showed, next to what was
-/// presented; PresentMon's `Displayed` is the measure.
+/// Our presents between two samples of [`sample_displayed`].
+const SAMPLE_EVERY: u64 = 8;
+static PRESENTS_SEEN: AtomicU64 = AtomicU64::new(0);
+/// Samples taken since the last report line.
+static RUN_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+/// After one of our presents, one in [`SAMPLE_EVERY`] (the call costs on
+/// every present of the default path): whether the swap chain's statistics
+/// name a present shown since the last sample (`GetFrameStatistics`'s
+/// `PresentCount`). A sample that finds none means nothing was shown for
+/// [`SAMPLE_EVERY`] presents; PresentMon's `Displayed` is the measure.
 fn sample_displayed(swap_chain: &IDXGISwapChain3) {
+    if !PRESENTS_SEEN.fetch_add(1, Relaxed).is_multiple_of(SAMPLE_EVERY) {
+        return;
+    }
+    RUN_SAMPLES.fetch_add(1, Relaxed);
     let mut stats = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
     // SAFETY: our swap chain and a structure to fill.
     match unsafe { swap_chain.GetFrameStatistics(&mut stats) } {
@@ -1179,17 +1195,21 @@ fn sample_displayed(swap_chain: &IDXGISwapChain3) {
 /// while leonida's own frame generation runs or ran since the last.
 pub(crate) fn report_line() {
     let take = |v: &AtomicU64| v.swap(0, Relaxed);
+    // Every count taken first, so that a stretch with nothing to say leaves
+    // none to the next line.
     let title = take(&RUN_TITLE);
     let (generated, kept) = (take(&RUN_SHOWN_GENERATED), take(&RUN_SHOWN_KEPT));
     let evaluations = take(&RUN_EVALS);
+    let (failed, late, let_go, present_failed) =
+        (take(&RUN_EVALS_FAILED), take(&RUN_LATE), take(&RUN_LET_GO), take(&RUN_PRESENT_FAILED));
+    let (displayed, unreadable, samples) = (take(&RUN_DISPLAYED), take(&RUN_NO_STATISTICS), take(&RUN_SAMPLES));
     if title == 0 && generated == 0 && kept == 0 && evaluations == 0 {
         return;
     }
-    let (displayed, unreadable) = (take(&RUN_DISPLAYED), take(&RUN_NO_STATISTICS));
     let shown = if unreadable != 0 && displayed == 0 {
         "not readable from the swap chain".to_owned()
     } else {
-        format!("at least {displayed} shown (swap chain statistics, sampled)")
+        format!("{displayed} of {samples} samples (one present in {SAMPLE_EVERY}) found a newer one shown (swap chain statistics)")
     };
     tracing::info!(
         "  frame generation {}: {title} title frames, {evaluations} evaluations ({} failed), presented {generated} generated \
@@ -1199,10 +1219,10 @@ pub(crate) fn report_line() {
             (Some(generator), n) if n != 0 => format!("{} {}x", generator.name(), n + 1),
             _ => "off".to_owned(),
         },
-        take(&RUN_EVALS_FAILED),
-        take(&RUN_LATE),
-        take(&RUN_LET_GO),
-        take(&RUN_PRESENT_FAILED),
+        failed,
+        late,
+        let_go,
+        present_failed,
     );
 }
 
