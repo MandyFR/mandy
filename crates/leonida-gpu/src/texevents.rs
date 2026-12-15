@@ -1315,7 +1315,9 @@ const ARENA_ONE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 fn arena_one() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = leonida_core::switch::on("LEONIDA_UPLOAD_ARENA_ONE");
+        // On by default: measured on an RTX 5090, a 4070 Laptop and a 4060,
+        // frames over 100 ms down 40 to 65 % at the same fps. `0` turns it off.
+        let on = std::env::var_os("LEONIDA_UPLOAD_ARENA_ONE").is_none() || leonida_core::switch::on("LEONIDA_UPLOAD_ARENA_ONE");
         if on {
             tracing::info!("texture events: one upload arena made at a time, the other cuts wait for it (LEONIDA_UPLOAD_ARENA_ONE)");
         }
