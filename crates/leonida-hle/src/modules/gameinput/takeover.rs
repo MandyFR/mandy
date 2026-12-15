@@ -337,6 +337,8 @@ mod connection_tests {
         assert_eq!(told_at(&mut s, &devices, [None, IDLE, None, None], &[], ms(t, 400)), []);
         assert_eq!(told_at(&mut s, &devices, [None, PRESS_A, None, None], &[], ms(t, 5000)), []);
         assert_eq!(s.grace.host(0), 1);
+        // What the poll publishes for set_rumble.
+        assert_eq!(s.rumble_hosts(), [Some(1), Some(1), Some(2), Some(3), None]);
     }
 
     #[test]
@@ -363,5 +365,51 @@ mod connection_tests {
         assert_eq!(told_at(&mut s, &devices, [None; PADS], &[], ms(t, 16)), [(0, false), (FALLBACK, true)]);
         // A pad switched on beside the stand-in: a device of its own, the stand-in goes.
         assert_eq!(told_at(&mut s, &devices, [None, IDLE, None, None], &[], ms(t, 32)), [(1, true), (FALLBACK, false)]);
+    }
+
+    /// A replayed tape of the keyboard's pad (slot 4) with 2 s gaps between
+    /// presses: slot 0 has no pad in each gap.
+    #[test]
+    fn a_replayed_tape_with_gaps_gives_the_devices_of_before_the_handling() {
+        let _guard = lock();
+        let devices: [Device; DEVICES] = std::array::from_fn(Device::new);
+        let tape = [
+            tape::text(0, FALLBACK, PRESS_A),
+            tape::text(100, FALLBACK, None),
+            tape::text(2100, FALLBACK, PRESS_A),
+            tape::text(2200, FALLBACK, None),
+            tape::text(4200, FALLBACK, PRESS_A),
+        ]
+        .join("\n");
+        let times = [0, 50, 100, 150, 1000, 2000, 2100, 2150, 2200, 3000, 4100, 4200, 4250];
+        let pads = tape::replayed_pads(&tape, &times);
+        assert_eq!(pads[1][0], PRESS_A, "the taped keys press slot 0");
+        assert_eq!(pads[2][0], None, "and leave it empty in a gap");
+        let t = Instant::now();
+        let run = |grace: Option<Duration>| {
+            let mut s = state_with(grace);
+            let mut told = Vec::new();
+            let mut no_gamepad = false;
+            for (&ms, &p) in times.iter().zip(&pads) {
+                told.push(told_at(&mut s, &devices, p, &[], t + Duration::from_millis(ms)));
+                no_gamepad |= !s.slots[..=FALLBACK].iter().any(|slot| slot.connected);
+            }
+            (told, no_gamepad)
+        };
+        // Before the handling: slot 0 goes and the stand-in comes in the same
+        // poll, and back, at each gap.
+        let (before, before_without) = run(None);
+        assert!(!before_without);
+        assert_eq!(before[2], [(0, false), (FALLBACK, true)]);
+        assert_eq!(before[6], [(0, true), (FALLBACK, false)]);
+        // A replay turns the handling off: the very same devices.
+        let replayed = grace::period(true, true, false);
+        assert_eq!(replayed, None);
+        assert_eq!(run(replayed), (before.clone(), false));
+        // What it avoids: on, the taped presses made slot 0 the pad in use,
+        // and a gap past the grace period left the title without a gamepad.
+        let (on, on_without) = run(grace::period(true, false, false));
+        assert!(on_without);
+        assert_ne!(on, before);
     }
 }

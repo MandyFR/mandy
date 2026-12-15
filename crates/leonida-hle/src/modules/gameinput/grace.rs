@@ -140,23 +140,34 @@ pub(super) fn enabled_by(raw: Option<&str>) -> bool {
     })
 }
 
-/// `LEONIDA_PAD_DROP_PAUSE`, read once: whether the pad-drop handling is on.
+/// Whether the pad-drop handling is on: `LEONIDA_PAD_DROP_PAUSE` (read
+/// once) and no tape replayed (`LEONIDA_INPUT_REPLAY`, [`period`]).
 pub(super) fn switch_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| enabled_by(std::env::var("LEONIDA_PAD_DROP_PAUSE").ok().as_deref()))
+    let asked = *ON.get_or_init(|| enabled_by(std::env::var("LEONIDA_PAD_DROP_PAUSE").ok().as_deref()));
+    asked && !super::tape::REPLAYING.load(Ordering::Relaxed)
 }
 
-/// The grace period for the hub: `None` when `LEONIDA_PAD_DROP_PAUSE`
-/// turns the pad-drop handling off.
+/// The grace period: `None` (the handling off) when the switch turns it
+/// off or a tape is replayed. A replay hands slot 0 the taped keys' pad,
+/// gone at each release of every key: held back or kept in a grace period,
+/// the run would part from the one taped and from the other arm of an A/B,
+/// so a replay keeps the devices exactly as before the handling.
+pub(super) fn period(asked: bool, replaying: bool, xinput: bool) -> Option<Duration> {
+    (asked && !replaying).then_some(if xinput { GRACE_XINPUT } else { GRACE })
+}
+
+/// The grace period for the hub (after the host and the tape are set up).
 pub(super) fn from_env() -> Option<Duration> {
-    let on = switch_on();
-    let grace = if XINPUT_HOST.load(Ordering::Relaxed) { GRACE_XINPUT } else { GRACE };
+    let replaying = super::tape::REPLAYING.load(Ordering::Relaxed);
+    let grace = period(switch_on() || replaying, replaying, XINPUT_HOST.load(Ordering::Relaxed));
     tracing::info!(
-        on,
-        grace_ms = grace.as_millis() as u64,
-        "input: pad drop pause (LEONIDA_PAD_DROP_PAUSE)"
+        on = grace.is_some(),
+        replaying,
+        grace_ms = grace.map(|g| g.as_millis() as u64),
+        "input: pad drop pause (LEONIDA_PAD_DROP_PAUSE; off while a tape is replayed)"
     );
-    on.then_some(grace)
+    grace
 }
 
 #[cfg(test)]
@@ -268,6 +279,15 @@ mod tests {
         g.poll([None; PADS], ms(t, 8));
         assert_eq!(g.poll([None; PADS], ms(t, 2507)), [REST, None, None, None]);
         assert_eq!(g.poll([None; PADS], ms(t, 2508)), [None; PADS]);
+    }
+
+    #[test]
+    fn a_replay_or_the_switch_turns_it_off() {
+        assert_eq!(period(true, false, false), Some(GRACE));
+        assert_eq!(period(true, false, true), Some(GRACE_XINPUT));
+        assert_eq!(period(true, true, false), None);
+        assert_eq!(period(true, true, true), None);
+        assert_eq!(period(false, false, false), None);
     }
 
     #[test]

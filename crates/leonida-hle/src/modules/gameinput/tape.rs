@@ -245,7 +245,7 @@ fn bits(pad: Option<PadState>) -> Option<[u32; 7]> {
 }
 
 /// One line of a tape.
-fn text(ms: u64, slot: usize, pad: Option<PadState>) -> String {
+pub(super) fn text(ms: u64, slot: usize, pad: Option<PadState>) -> String {
     match bits(pad) {
         None => format!("{ms:x} {slot:x} -"),
         Some([b, lt, rt, lx, ly, rx, ry]) => {
@@ -314,14 +314,56 @@ fn step(line: &str) -> Option<Step> {
 /// the host's alone when neither is set or the file cannot be used.
 pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
     match Tape::from_env() {
-        Some(tape) => Box::new(Taped {
+        Some(tape) => {
+            REPLAYING.store(matches!(tape, Tape::Replay(_)), std::sync::atomic::Ordering::Relaxed);
+            Box::new(Taped {
             host,
             tape,
             start: Instant::now(),
             seen: [None; PADS + 1],
-        }),
+            })
+        }
         None => host,
     }
+}
+
+/// Set when a tape is replayed: the pad-drop handling is off (`grace::period`).
+pub(super) static REPLAYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The pads a replay of `text` hands the hub at each of `times` (ms from the
+/// start of input), over a host with no pad.
+#[cfg(test)]
+pub(super) fn replayed_pads(text: &str, times: &[u64]) -> Vec<[Option<PadState>; PADS]> {
+    struct NoPad;
+    impl Source for NoPad {
+        fn pad(&mut self, _: usize) -> Option<PadState> {
+            None
+        }
+        fn keys(&mut self) -> Vec<KeyState> {
+            Vec::new()
+        }
+        fn rumbler(&self) -> Rumbler {
+            Box::new(|_, _, _| {})
+        }
+    }
+    let (steps, bad) = steps(text);
+    assert!(bad.is_empty());
+    let go = std::env::temp_dir().join(format!("leonida_tape_missing_{}", std::process::id()));
+    let mut taped = Taped {
+        host: Box::new(NoPad),
+        tape: Tape::Replay(Replay::new(steps, go)),
+        start: Instant::now(),
+        seen: [None; PADS + 1],
+    };
+    times
+        .iter()
+        .map(|&ms| {
+            taped.start = Instant::now() - std::time::Duration::from_millis(ms);
+            let pads = std::array::from_fn(|slot| taped.pad(slot));
+            taped.keys();
+            pads
+        })
+        .collect()
 }
 
 /// `keys` pressed into `pad`: their buttons added, a stick or trigger they hold off its rest taking their value.
