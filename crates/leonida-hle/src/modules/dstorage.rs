@@ -594,6 +594,51 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
+/// Cards with this much dedicated memory or less (8.5 GiB, in MiB) get
+/// [`SMALL_CARD_WORKERS`] by default.
+const SMALL_CARD_MB: u64 = 8704;
+
+/// Default decompression workers on a card of [`SMALL_CARD_MB`] or less.
+/// With 16 workers, RTX 4070 Laptop (4K) and RTX 4060 (1440p) runs mostly
+/// stayed in a slow state about 30 % below their usual frame rate for the
+/// whole run; with 4 they mostly did not, and loading took no longer on 6
+/// or 24 cores.
+const SMALL_CARD_WORKERS: usize = 4;
+
+/// Why [`workers_choice`] gave its count (the start-up INFO line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkersWhy {
+    /// `LEONIDA_DSTORAGE_WORKERS` / `DARNER_DSTORAGE_WORKERS` set.
+    Explicit,
+    /// No explicit count, a card of [`SMALL_CARD_MB`] or less.
+    SmallCard,
+    /// No explicit count, a bigger card or its memory not known.
+    Default,
+}
+
+impl WorkersWhy {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::SmallCard => "8 GB card",
+            Self::Default => "default",
+        }
+    }
+}
+
+/// Decompression workers: an `explicit` count wins (clamped to 1..=64);
+/// otherwise a card of `vram_mb` at most [`SMALL_CARD_MB`] gets
+/// [`SMALL_CARD_WORKERS`] (never more than `default`), and a bigger card or
+/// one whose memory is not known (`None`) keeps `default`
+/// ([`dstorage_workers_for`]).
+fn workers_choice(explicit: Option<usize>, vram_mb: Option<u64>, default: usize) -> (usize, WorkersWhy) {
+    match (explicit, vram_mb) {
+        (Some(n), _) => (n.clamp(1, 64), WorkersWhy::Explicit),
+        (None, Some(mb)) if mb <= SMALL_CARD_MB => (default.min(SMALL_CARD_WORKERS), WorkersWhy::SmallCard),
+        (None, _) => (default, WorkersWhy::Default),
+    }
+}
+
 // Overflow workers (`LEONIDA_DSTORAGE_BURST`, off by default).
 //
 // On a CPU of 12 threads or fewer with one kind of core, a burst of ordinary
@@ -685,11 +730,18 @@ fn scheduler() -> Option<&'static Scheduler> {
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok());
         let asked_burst = explicit.is_none() && burst_on();
-        let (workers, burst) = match explicit {
-            Some(n) => (n.clamp(1, 64), 0),
-            None => {
+        // The card the D3D12 layer would take, read by DXGI without a device
+        // (the scheduler can start before it); 0 MiB is "not known".
+        let vram_mb = explicit
+            .is_none()
+            .then(|| crate::settings::recommend::hardware().vram_mb)
+            .filter(|&mb| mb > 0);
+        let (chosen, why) = workers_choice(explicit, vram_mb, default_workers);
+        let (workers, burst) = match why {
+            WorkersWhy::Explicit => (chosen, 0),
+            WorkersWhy::SmallCard | WorkersWhy::Default => {
                 let ecores = if asked_burst { crate::modules::placement::efficiency_processors() } else { 0 };
-                burst_workers_for(default_workers, parallelism, ecores, asked_burst)
+                burst_workers_for(chosen, parallelism, ecores, asked_burst)
             }
         };
         let (started, burst_started) = spawn_workers(workers, burst, |i, overflow| {
@@ -706,7 +758,13 @@ fn scheduler() -> Option<&'static Scheduler> {
             lanes.burst_threshold = (burst_started > 0).then_some((started * 2).max(4));
         }
         scheduler.workers_started.store(started + burst_started, Ordering::Release);
-        tracing::debug!(workers = started, burst = burst_started, "dstorage: workers");
+        tracing::info!(
+            workers = started,
+            burst = burst_started,
+            reason = why.name(),
+            card_mb = vram_mb.unwrap_or(0),
+            "dstorage: decompression workers"
+        );
         if asked_burst {
             tracing::info!(
                 primary = started,
@@ -1961,6 +2019,31 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(None, 12), 8);
         assert_eq!(dstorage_workers_for(Some(32), 4), 4);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
+    }
+
+    #[test]
+    fn small_cards_default_to_four_workers_and_an_explicit_count_wins() {
+        use WorkersWhy::{Default, Explicit, SmallCard};
+        // DXGI's DedicatedVideoMemory in MiB, as cards report it.
+        let (gb6, gb8, gb8_5, gb10, gb12, gb24) = (6_144, 8_188, 8_704, 10_240, 12_282, 24_564);
+        assert_eq!(workers_choice(None, Some(gb6), 16), (4, SmallCard));
+        assert_eq!(workers_choice(None, Some(gb8), 16), (4, SmallCard));
+        assert_eq!(workers_choice(None, Some(gb8_5), 16), (4, SmallCard));
+        assert_eq!(workers_choice(None, Some(gb8_5 + 1), 16), (16, Default));
+        assert_eq!(workers_choice(None, Some(gb10), 16), (16, Default));
+        assert_eq!(workers_choice(None, Some(gb12), 12), (12, Default));
+        assert_eq!(workers_choice(None, Some(gb24), 24), (24, Default));
+        // Never more than the current default (a 2-thread CPU keeps 2).
+        assert_eq!(workers_choice(None, Some(gb8), 2), (2, SmallCard));
+        // An explicit count wins both ways.
+        assert_eq!(workers_choice(Some(16), Some(gb8), 16), (16, Explicit));
+        assert_eq!(workers_choice(Some(4), Some(gb24), 24), (4, Explicit));
+        assert_eq!(workers_choice(Some(0), None, 8), (1, Explicit));
+        assert_eq!(workers_choice(Some(100), None, 8), (64, Explicit));
+        // Memory not known: the current behaviour.
+        assert_eq!(workers_choice(None, None, 16), (16, Default));
+        assert_eq!(workers_choice(None, None, 8), (8, Default));
+        assert_eq!(WorkersWhy::SmallCard.name(), "8 GB card");
     }
 
     #[test]
