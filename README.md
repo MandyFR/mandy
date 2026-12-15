@@ -423,6 +423,10 @@ players who tested it and sent us their reports, and to the projects listed belo
   breakable-glass prepass left out by default on RX 6000 (RDNA 2) cards, where AMD's driver faults on it and the
   precompile never ends, Navi 33's `0x73F0` kept on the list (`glass_known_good`, `LEONIDA_AMD_GLASS_PREPASS=1`
   puts it back, `crates/leonida-gpu/src/pipeline/make.rs`).
+  Its `7e28100` (v0.7.1, GPL-3.0-or-later, work of VGLALALA) is the source of the branch on the negation of a
+  condition made a branch on the condition, its two ways exchanged, a form AMD's compiler was measured to keep
+  right where the negated one lost the sun's direct light in shadowed tiles (`branch_on_plain_conditions`,
+  `crates/leonida-shader/src/emit/bitcode/opt.rs`). Written here: the negation's test (`negation_of`) and the tests.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
