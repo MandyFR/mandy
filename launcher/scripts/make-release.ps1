@@ -87,6 +87,9 @@ foreach ($file in $shaderFiles) {
   $entries["shader-replace/$relative"] = Get-InputFile $file.FullName "-ShaderReplace $relative"
 }
 $entries['LICENSE'] = Get-InputFile $License '-License'
+# The notices of the third-party code built into leonida.exe (libraries under MIT, Apache-2.0, BSD and the like),
+# under licenses/ where the updater takes any file.
+$entries['licenses/THIRD-PARTY-NOTICES.txt'] = Get-InputFile (Join-Path $PSScriptRoot '..\..\THIRD-PARTY-NOTICES.txt') 'THIRD-PARTY-NOTICES.txt'
 
 # Two different inputs, never one file under two names (a launcher given as -Leonida, say).
 $sources = @($entries.Values | ForEach-Object { $_.ToLowerInvariant() })
