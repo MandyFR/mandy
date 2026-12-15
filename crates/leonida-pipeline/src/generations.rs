@@ -169,6 +169,10 @@ pub struct Swept {
     /// everything: their bytes freed are counted, the rest is left in the bin
     /// for the next sweep.
     pub unfinished: Vec<(String, io::Error)>,
+    /// [`sweep_unused`]: the folders of an accepted name kept whole because
+    /// they hold an entry of a name it does not expect, a link or a junction,
+    /// or one that could not be read.
+    pub foreign: Vec<String>,
 }
 
 /// Removes under `root` the `.trash-*` folders an earlier sweep left, the
@@ -248,6 +252,144 @@ pub fn sweep(root: &Path, current: &str, policy: &Policy) -> io::Result<Swept> {
     }
     drop(lock);
     Ok(swept)
+}
+
+/// What [`sweep_unused`] may remove under a root.
+pub struct ByUse<'a> {
+    /// Whether a folder right under the root, of this name, may be removed.
+    pub folder: &'a dyn Fn(&str) -> bool,
+    /// Whether an entry of such a folder is one its owner writes: the path
+    /// inside the folder (its parts), whether it is a folder. A folder that
+    /// holds any other entry is kept whole ([`Swept::foreign`]).
+    pub entry: &'a dyn Fn(&[&str], bool) -> bool,
+    /// Now, seconds since 1970.
+    pub now: u64,
+    /// How long a folder goes unused before it may be removed, in seconds.
+    pub grace: u64,
+}
+
+/// Removes under `root` the `.trash-*` folders an earlier sweep left and the
+/// folders of a name `by` accepts, other than `current`, unused for the grace:
+/// a folder is last used at the later of its mark's `used` ([`MARK`], written
+/// by [`enter`] when a process starts on it) and the newest time a file or
+/// folder in it was changed (without a mark, that time alone). A folder that
+/// holds an entry `by` does not expect, a link or a junction, or one that
+/// cannot be read, is kept whole. The same protections as [`sweep`]: nothing
+/// if another process holds the root's lock ([`hold`]), an error if the root
+/// is a link or a junction, never a link or a junction under it, each folder
+/// moved into a bin before it is deleted (not moved: a file open in it, kept
+/// whole), its mark read again there and the folder put back if a process
+/// entered it meanwhile.
+pub fn sweep_unused(root: &Path, current: &str, by: &ByUse<'_>) -> io::Result<Swept> {
+    if is_link(&std::fs::symlink_metadata(root)?) {
+        return Err(io::Error::other(
+            "the cache folder is a link or a junction: nothing is removed through it",
+        ));
+    }
+    let lock = lock_file(root)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Ok(Swept {
+                busy: true,
+                ..Swept::default()
+            });
+        }
+        Err(std::fs::TryLockError::Error(e)) => return Err(e),
+    }
+    let policy = Policy {
+        prefix: "",
+        id_hex: 0,
+        made_at: 0,
+        now: by.now,
+        grace: by.grace,
+    };
+    let mut swept = Swept::default();
+    let mut trash = Vec::new();
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(root)?.flatten() {
+        // Only plain folders: never a link or a junction, nor what is behind one.
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.is_dir() || is_link(&meta) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name == current {
+            continue;
+        }
+        if name.starts_with(TRASH) {
+            trash.push(entry.path());
+        } else if (by.folder)(name) {
+            candidates.push((name.to_owned(), entry.path()));
+        }
+    }
+    for dir in trash {
+        let bytes = folder_bytes(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        swept.freed += bytes.saturating_sub(folder_bytes(&dir));
+    }
+    for (name, dir) in candidates {
+        let Some(newest) = survey(&dir, &mut Vec::new(), by.entry) else {
+            swept.foreign.push(name);
+            continue;
+        };
+        let marked = std::fs::read_to_string(dir.join(MARK))
+            .ok()
+            .and_then(|t| Mark::parse(&t))
+            .map_or(0, |m| m.used);
+        if unused(marked.max(newest), &policy) {
+            remove_generation(root, &name, &dir, &policy, &mut swept);
+        } else {
+            swept.kept += 1;
+        }
+    }
+    drop(lock);
+    Ok(swept)
+}
+
+/// The newest time (seconds since 1970) `dir` or anything in it was changed;
+/// `None` when it holds an entry `entry` does not expect (`inside`: the path
+/// to `dir` from the swept folder), a link or a junction, or cannot be read.
+fn survey(dir: &Path, inside: &mut Vec<String>, entry: &dyn Fn(&[&str], bool) -> bool) -> Option<u64> {
+    let mut newest = modified_no_follow(dir)?;
+    for e in std::fs::read_dir(dir).ok()? {
+        let e = e.ok()?;
+        let meta = std::fs::symlink_metadata(e.path()).ok()?;
+        if is_link(&meta) {
+            return None;
+        }
+        let name = e.file_name().to_str()?.to_owned();
+        inside.push(name);
+        let parts: Vec<&str> = inside.iter().map(String::as_str).collect();
+        let expected = entry(&parts, meta.is_dir());
+        let below = if !expected {
+            None
+        } else if meta.is_dir() {
+            survey(&e.path(), inside, entry)
+        } else {
+            meta.modified().ok().map(secs_of)
+        };
+        inside.pop();
+        newest = newest.max(below?);
+    }
+    Some(newest)
+}
+
+fn secs_of(at: std::time::SystemTime) -> u64 {
+    at.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// When `path` itself (a link not followed) was last changed; `None` if not
+/// known.
+fn modified_no_follow(path: &Path) -> Option<u64> {
+    std::fs::symlink_metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .map(secs_of)
 }
 
 /// Removes the generation folder `dir` (named `name`): into the bin, its mark
