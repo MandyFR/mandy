@@ -25,9 +25,11 @@
 //!
 //! `insertq` with immediates is not emulated past its first execution at a
 //! site: it becomes a call to native code ([`insertq_thunk`]), and so does
-//! the zeroing loop ([`zero_thunk`]).
+//! the zeroing loop ([`zero_thunk`]); `monitorx` and `mwaitx` are rewritten
+//! in place as a NOP and a `pause` ([`wait_patch`]).
 
 mod insertq_thunk;
+mod wait_patch;
 mod zero_thunk;
 
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
@@ -490,7 +492,8 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static LOGGED: AtomicU32 = AtomicU32::new(0);
 /// A thread is replacing a `clwb` (see [`jump_over`]), an `insertq`
-/// ([`insertq_thunk`]) or a zeroing loop ([`zero_thunk`]).
+/// ([`insertq_thunk`]), a zeroing loop ([`zero_thunk`]) or a `monitorx` or
+/// `mwaitx` ([`wait_patch`]).
 #[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
 
@@ -499,6 +502,25 @@ static REPLACING: AtomicBool = AtomicBool::new(false);
 pub(crate) fn configure() {
     insertq_thunk::configure();
     zero_thunk::configure();
+    wait_patch::configure();
+}
+
+/// The counts of [`emulate`]'s work, in the log at INFO: exceptions served,
+/// `monitorx` and `mwaitx` among them, their sites rewritten and left to
+/// emulation.
+#[cfg(windows)]
+pub(crate) fn report(when: &str) {
+    let [monitorx, mwaitx, rewritten, refused] = wait_patch::counts();
+    tracing::info!(
+        emulated = EMULATED.load(Relaxed),
+        monitorx_emulated = monitorx,
+        mwaitx_emulated = mwaitx,
+        wait_sites_rewritten = rewritten,
+        wait_sites_left_to_emulation = refused,
+        memory_queries = QUERIES.load(Relaxed),
+        zeroed_mib = ZEROED.load(Relaxed) >> 20,
+        "console instructions{when}"
+    );
 }
 
 /// Does the work of the instruction at `ctx.Rip` if it is one the console's
@@ -546,12 +568,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     }
     let count = EMULATED.fetch_add(1, Relaxed) + 1;
     if count >= REPORT_FROM && count.is_power_of_two() {
-        tracing::debug!(
-            emulated = count,
-            memory_queries = QUERIES.load(Relaxed),
-            zeroed_mib = ZEROED.load(Relaxed) >> 20,
-            "console instructions"
-        );
+        report("");
     }
     -1
 }
@@ -614,8 +631,16 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             let Some(r) = gpr(ctx, reg) else { return false };
             *r = u64::from(processor);
         }
-        Op::Monitorx => {}
-        Op::Mwaitx => std::hint::spin_loop(),
+        Op::Monitorx | Op::Mwaitx => {
+            let mwaitx = op == Op::Mwaitx;
+            // SAFETY: the instruction the processor ran, ending at `next`;
+            // this execution is still done here, the next run the rewrite.
+            unsafe { wait_patch::patch(ctx.Rip, next, mwaitx) };
+            wait_patch::emulated(mwaitx);
+            if mwaitx {
+                std::hint::spin_loop();
+            }
+        }
         Op::Clwb { plain } => {
             let len = next.saturating_sub(ctx.Rip) as usize;
             // SAFETY: the instruction's bytes, which the processor fetched.

@@ -179,7 +179,7 @@ fn span(at: u64, n: usize) -> Option<(u64, usize)> {
 }
 
 #[cfg(windows)]
-pub(super) use host::{configure, patch, patch_site, resumes, room, tried};
+pub(super) use host::{configure, patch, patch_site, resumes, rewrite_site, room, tried};
 
 #[cfg(windows)]
 mod host {
@@ -403,6 +403,90 @@ mod host {
             }
         }
         super::super::REPLACING.store(false, Release);
+    }
+
+    /// Rewrites the instruction of bytes `old` at `at` as `new` (None: it has
+    /// no rewrite, and is remembered as left to emulation), in place, as
+    /// [`patch_site`] replaces one with a call. Tried once per site: Some
+    /// with whether the bytes changed, None when the site was not tried now
+    /// (tried before, no slot left, another thread replacing).
+    ///
+    /// # Safety
+    /// `at` is the address of the bytes `old`, an instruction the processor
+    /// ran, which no thread can stand inside of.
+    pub(in super::super) unsafe fn rewrite_site(
+        what: &str,
+        at: u64,
+        old: &[u8],
+        new: Option<&[u8]>,
+    ) -> Option<bool> {
+        if tried(at).is_some() || !has_free_slot_in(&TRIED) {
+            return None;
+        }
+        if super::super::REPLACING.swap(true, Acquire) {
+            return None;
+        }
+        let mut done = None;
+        if tried(at).is_none() && has_free_slot_in(&TRIED) {
+            let new = new.ok_or("an encoding not rewritten");
+            // SAFETY: forwarded from the caller; this thread holds `REPLACING`.
+            match new.and_then(|new| unsafe { rewrite_in(&TRIED, at, old, new) }) {
+                Ok(()) => {
+                    tracing::debug!(
+                        at = format_args!("{at:#x}"),
+                        "console instruction: {what} rewritten in place"
+                    );
+                    done = Some(true);
+                }
+                Err(why) => {
+                    remember_in(&TRIED, at, false);
+                    tracing::debug!(
+                        at = format_args!("{at:#x}"),
+                        "console instruction: {what} left to emulation: {why}"
+                    );
+                    done = Some(false);
+                }
+            }
+        }
+        super::super::REPLACING.store(false, Release);
+        done
+    }
+
+    /// [`rewrite_site`]'s work against an explicit table, `REPLACING` held:
+    /// `old` becomes `new`, as long, in one compare-exchange of the aligned
+    /// 8 or 16 bytes holding them, in a mapped image's code; the site is
+    /// remembered as patched before they change, and forgotten again if
+    /// they do not.
+    ///
+    /// # Safety
+    /// As [`rewrite_site`].
+    pub(super) unsafe fn rewrite_in(
+        tried: &[AtomicU64],
+        at: u64,
+        old: &[u8],
+        new: &[u8],
+    ) -> Result<(), &'static str> {
+        if new.len() != old.len() || new.is_empty() || new.len() > 8 {
+            return Err("not as long as the instruction");
+        }
+        let (start, width) = span(at, new.len()).ok_or("its bytes cross a 16-byte boundary")?;
+        if width == 16 && !std::arch::is_x86_feature_detected!("cmpxchg16b") {
+            return Err("no 16-byte compare-exchange");
+        }
+        if !in_image_code(at) {
+            return Err("not code of a mapped image");
+        }
+        // Remembered before the bytes change, so that a thread reading them
+        // after resumes ([`resumes`]).
+        if !remember_in(tried, at, true) {
+            return Err("no slot left to remember it");
+        }
+        // SAFETY: `start..start + width` holds the site, in an image's code.
+        let written = unsafe { exchange(start, width, (at - start) as usize, old, new) };
+        if written.is_err() {
+            forget_patch_in(tried, at);
+        }
+        written
     }
 
     /// Replaces the `insertq xmm<dst>, xmm<src>, len, index` at `at`, ending
