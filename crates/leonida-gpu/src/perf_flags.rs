@@ -76,6 +76,28 @@ fn flag_asked(value: Option<&std::ffi::OsStr>) -> bool {
     })
 }
 
+/// Whether a draw state gives again the answer of `crate::memory::ready`
+/// while nothing it rests on moved (`LEONIDA_BIND_READY_CACHE`; on unless
+/// `0`, `off`, `false` or `no`).
+#[inline]
+pub(crate) fn bind_ready_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_BIND_READY_CACHE", "bind: memory ready answer kept while nothing moved")
+}
+
+/// Whether a draw state gives again a stage's table lists while nothing
+/// they rest on moved (`LEONIDA_BIND_TABLES_CACHE`; on unless `0`, `off`,
+/// `false` or `no`). Never in a diagnostics build: its checks run at every
+/// bind.
+#[inline]
+pub(crate) fn bind_tables_cache() -> bool {
+    if cfg!(feature = "diagnostics") {
+        return false;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_BIND_TABLES_CACHE", "bind: table lists kept while nothing moved")
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

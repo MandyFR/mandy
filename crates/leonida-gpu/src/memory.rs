@@ -213,6 +213,7 @@ unsafe impl Send for Memory {}
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
 /// What a draw binds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Ready {
     pub(crate) directory: u64,
     pub(crate) faults: u64,
@@ -288,7 +289,7 @@ impl Memory {
         let page = address / PAGE;
         // The last entry stays empty: addresses past the directory read it.
         if page >= u64::from(MEMORY_PAGES) - 1 {
-            return Err("past the directory");
+            return Err(PAST_DIRECTORY);
         }
         let n = self.copy_number(page);
         if n != 0 {
@@ -301,12 +302,12 @@ impl Memory {
         // A shader's pointer, or a constant taken for an address, may be
         // anything: only memory the title has.
         if self.refused.contains(&page) {
-            return Err("not the title's memory");
+            return Err(NOT_TITLE);
         }
         // A piece's address is no memory of the process's (`crate::pieces`).
         if !crate::pieces::holds(start, PAGE) && !crate::texture::committed(start as *const u8, PAGE as usize) {
             self.refused.insert(page);
-            return Err("not the title's memory");
+            return Err(NOT_TITLE);
         }
         // The copy a root view at that address would get; a buffer that
         // ends inside the page is passed over for what holds all of it.
@@ -344,7 +345,7 @@ impl Memory {
                     });
                     return Err("no number left for another copy");
                 };
-                self.handed += 1;
+                bump_handed(&mut self.handed);
                 self.by_shadow.insert(
                     key,
                     CopyNumber::try_from(n).expect("copy index is bounded by COPIES"),
@@ -407,6 +408,7 @@ impl Memory {
     /// keeps the order for a directory in the card's memory, whose mapping
     /// combines writes).
     fn fill(&mut self, page: u64, n: CopyNumber, offset: u32) {
+        memory_moved();
         let page = page as usize;
         let at = page * 2;
         self.copy_numbers[page] = n;
@@ -422,6 +424,7 @@ impl Memory {
     /// Empties directory entry `page`: the number first, so that a shader
     /// that sees no number reads no offset.
     fn empty(&mut self, page: u64) {
+        memory_moved();
         let page = page as usize;
         let at = page * 2;
         self.copy_numbers[page] = 0;
@@ -469,6 +472,7 @@ impl Memory {
     /// [`Memory::give_back`], with the copy that had the number.
     fn take_back(&mut self, n: usize) -> Option<Numbered> {
         let c = self.copies.get_mut(n).and_then(Option::take)?;
+        memory_moved();
         let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
         for &page in &c.pages {
             if self.copy_number(u64::from(page)) == number {
@@ -503,7 +507,7 @@ impl Memory {
             // No number was handed out, but the view heaps' slots of these
             // show the null view from their next look on (`ready`): a slot
             // keeps the buffer it views.
-            self.handed += 1;
+            bump_handed(&mut self.handed);
             ORPHANS[0].fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
             ORPHANS[1].fetch_add(gone.iter().map(|s| s.span().1).sum::<u64>(), std::sync::atomic::Ordering::Relaxed);
         }
@@ -543,11 +547,49 @@ impl Memory {
     }
 
     /// What a dispatch names: the copy around `address` and the 4 MiB
-    /// after it.
-    fn name(&mut self, address: u64) {
-        let _ = self.map(address);
-        let _ = self.map((address & !(CELL - 1)) + CELL);
+    /// after it. Whether both looks are [`settled`].
+    fn name(&mut self, address: u64) -> bool {
+        let at = settled(self.map(address));
+        let after = settled(self.map((address & !(CELL - 1)) + CELL));
+        at && after
     }
+}
+
+/// [`Memory::map`]'s answer for a page past the directory.
+const PAST_DIRECTORY: &str = "past the directory";
+/// [`Memory::map`]'s answer for a page that is not the title's memory.
+const NOT_TITLE: &str = "not the title's memory";
+
+/// Whether [`Memory::map`]'s answer is the one it gives again for the same
+/// address until [`MEMORY_GEN`] or the frame moves: the page has its copy
+/// (a page loses it only where the directory changes), it is past the
+/// directory, or it is not the title's memory (refused pages are kept until
+/// the next frame). Not the others: whether a copy holds the page, can be
+/// written or can be numbered depends on title buffers made since.
+fn settled(answer: Result<(), &'static str>) -> bool {
+    match answer {
+        Ok(()) => true,
+        Err(why) => why == PAST_DIRECTORY || why == NOT_TITLE,
+    }
+}
+
+/// Moves at every change of what [`ready`] answers or does for a list it
+/// already answered: a directory entry filled or emptied, a copy number
+/// handed out or given back, the copies let go ([`Memory::orphans`]), a new
+/// frame's fault notes taken, a view heap's run forgotten. [`ready_cached`]
+/// gives an answer again only while this has not moved.
+static MEMORY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Something [`ready`] rests on changed ([`MEMORY_GEN`]).
+fn memory_moved() {
+    MEMORY_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// One hand-out of a copy number, or the copies let go: `handed` and
+/// [`MEMORY_GEN`] move together.
+fn bump_handed(handed: &mut u64) {
+    *handed += 1;
+    memory_moved();
 }
 
 /// Notes copy `c` named in frame `now`.
@@ -566,6 +608,8 @@ pub(crate) fn forget_heap(host: &HostHeap) {
     let gone = memory()
         .as_mut()
         .and_then(|m| m.heaps.remove(&(std::ptr::from_ref(host) as usize)));
+    // A later heap at that address gets a run of its own.
+    memory_moved();
     drop(gone);
 }
 
@@ -678,6 +722,19 @@ pub(crate) fn ready(
     constants: &[u32],
     writes: bool,
 ) -> Option<Ready> {
+    ready_settled(list, heap, addresses, constants, writes).map(|(ready, _)| ready)
+}
+
+/// [`ready`], and whether every page it looked at is [`settled`]: asked
+/// again for the same list, heap, frame, root arguments and `writes` while
+/// [`MEMORY_GEN`] stays, it gives the same answer and does nothing more.
+fn ready_settled(
+    list: &HostList,
+    heap: &HostHeap,
+    addresses: &[u64],
+    constants: &[u32],
+    writes: bool,
+) -> Option<(Ready, bool)> {
     // Declared before the table's guard: dropped after it.
     let mut let_go = LetGo(Vec::new());
     let mut guard = memory();
@@ -690,13 +747,15 @@ pub(crate) fn ready(
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
+        memory_moved();
         m.take_faults();
         if orphans_let_go() {
             let_go.0.extend(m.orphans());
         }
     }
+    let mut settled = true;
     for &address in addresses {
-        m.name(address);
+        settled &= m.name(address);
     }
     // A title address in two constants (low dword, then bits 32 to 39), or
     // in one in 256-byte units. A constant that only looks like one names
@@ -706,10 +765,10 @@ pub(crate) fn ready(
             && (1..=0xFF).contains(&high)
             && c >= 0x1_0000
         {
-            m.name(u64::from(c) | u64::from(high) << 32);
+            settled &= m.name(u64::from(c) | u64::from(high) << 32);
         }
         if c >= 0x0100_0000 {
-            m.name(u64::from(c) << 8);
+            settled &= m.name(u64::from(c) << 8);
         }
     }
     let key = std::ptr::from_ref(heap) as usize;
@@ -808,7 +867,112 @@ pub(crate) fn ready(
         list.keep(&m.directory.0);
         list.keep(&m.faults.0);
     }
-    Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+    Some((Ready { directory: m.directory.2, faults: m.faults.2, base }, settled))
+}
+
+/// What [`ready_cached`]'s answer was given for, besides the root
+/// arguments: the list (its number since its last reset, `HostList::id`),
+/// the view heap's host heap (by address), the frame, [`MEMORY_GEN`] and
+/// whether the shader stores by address.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReadyKey {
+    pub(crate) list: u64,
+    pub(crate) heap: usize,
+    pub(crate) frame: u64,
+    pub(crate) generation: u64,
+    pub(crate) writes: bool,
+}
+
+/// A draw state's last answer of [`ready`] ([`ready_cached`]), with all it
+/// was given for: the root views' addresses and the root constants are kept
+/// whole and compared word for word, not by a hash.
+#[derive(Default)]
+pub(crate) struct ReadyCache {
+    key: ReadyKey,
+    addresses: Vec<u64>,
+    constants: Vec<u32>,
+    /// None: nothing kept.
+    answer: Option<Ready>,
+}
+
+impl ReadyCache {
+    /// Nothing kept (the room of the vectors is).
+    pub(crate) fn clear(&mut self) {
+        self.answer = None;
+        self.addresses.clear();
+        self.constants.clear();
+    }
+
+    /// The answer kept for exactly these, if any.
+    fn find(&self, key: &ReadyKey, addresses: &[u64], constants: &[u32]) -> Option<Ready> {
+        self.answer.filter(|_| self.key == *key && self.addresses == addresses && self.constants == constants)
+    }
+
+    fn keep(&mut self, key: ReadyKey, addresses: &[u64], constants: &[u32], answer: Ready) {
+        self.key = key;
+        self.addresses.clear();
+        self.addresses.extend_from_slice(addresses);
+        self.constants.clear();
+        self.constants.extend_from_slice(constants);
+        self.answer = Some(answer);
+    }
+}
+
+/// [`ready`], with the answer `cache` kept given again without the table's
+/// lock where it was given for the same list, heap, frame, root arguments
+/// and `writes`, and [`MEMORY_GEN`] has not moved since
+/// (`LEONIDA_BIND_READY_CACHE`). Such a call of [`ready`] would give the
+/// same answer and do nothing: the list already brought up to date and
+/// declared what the numbers handed out so far ask (each once per list and
+/// hand-out), the pages it names have their copies or are refused for the
+/// frame, the heap's run shows every number. An answer that looked at a
+/// page whose look may change without the table changing ([`settled`]) is
+/// not kept. [`MEMORY_GEN`] is read before [`ready`] runs: a change made
+/// meanwhile leaves the answer kept already behind.
+pub(crate) fn ready_cached(
+    list: &HostList,
+    heap: &HostHeap,
+    addresses: &[u64],
+    constants: &[u32],
+    writes: bool,
+    cache: &mut ReadyCache,
+) -> Option<Ready> {
+    if !crate::perf_flags::bind_ready_cache() {
+        return ready(list, heap, addresses, constants, writes);
+    }
+    let key = ReadyKey {
+        list: list.id(),
+        heap: std::ptr::from_ref(heap) as usize,
+        frame: crate::frame::current(),
+        generation: MEMORY_GEN.load(std::sync::atomic::Ordering::Acquire),
+        writes,
+    };
+    cached_with(cache, key, addresses, constants, || ready_settled(list, heap, addresses, constants, writes))
+}
+
+/// [`ready_cached`] around any `work` that answers as [`ready_settled`].
+fn cached_with(
+    cache: &mut ReadyCache,
+    key: ReadyKey,
+    addresses: &[u64],
+    constants: &[u32],
+    work: impl FnOnce() -> Option<(Ready, bool)>,
+) -> Option<Ready> {
+    if let Some(answer) = cache.find(&key, addresses, constants) {
+        crate::bindcache::count(crate::bindcache::Kept::Ready, true);
+        return Some(answer);
+    }
+    crate::bindcache::count(crate::bindcache::Kept::Ready, false);
+    match work() {
+        Some((answer, true)) => {
+            cache.keep(key, addresses, constants, answer);
+            Some(answer)
+        }
+        other => {
+            cache.clear();
+            other.map(|(answer, _)| answer)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -841,5 +1005,240 @@ mod tests {
         // Named in a frame after the one asked about (another thread moved
         // the frame on): not idle.
         assert!(!orphaned(1, used, used - 1));
+    }
+}
+
+#[cfg(test)]
+mod ready_cache_tests {
+    use std::cell::Cell;
+    use std::collections::{HashMap, HashSet};
+
+    use super::*;
+
+    /// The tests that move or read [`MEMORY_GEN`], one at a time: a move
+    /// by another test would make an answer expected kept worked out.
+    static GENERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A model of what [`ready`] reads and does, changed only through the
+    /// functions the table's own changes go through ([`bump_handed`],
+    /// [`memory_moved`]), so that [`MEMORY_GEN`] moves as it does in a run.
+    #[derive(Clone, Default)]
+    struct World {
+        frame: u64,
+        /// The frame whose fault notes were taken.
+        faults_taken: u64,
+        handed: u64,
+        /// Directory page -> the hand-out id of its copy.
+        directory: HashMap<u64, u64>,
+        /// Pages a title buffer covers (one made later is a change the
+        /// table does not see: no [`MEMORY_GEN`] move).
+        covered: HashSet<u64>,
+        /// Pages past the directory or not the title's memory.
+        refused: HashSet<u64>,
+        /// Heap -> its run's base and the `handed` it shows.
+        runs: HashMap<usize, (u32, u64)>,
+        next_base: u32,
+        /// List -> the hand-outs it brought up to date, and declared written.
+        refreshed: HashMap<u64, HashSet<u64>>,
+        declared: HashMap<u64, HashSet<u64>>,
+    }
+
+    struct Answer {
+        ready: Ready,
+        settled: bool,
+        /// Whether the call changed anything.
+        worked: bool,
+    }
+
+    impl World {
+        fn ready(&mut self, list: u64, heap: usize, addresses: &[u64], writes: bool) -> Answer {
+            let mut worked = false;
+            if self.faults_taken != self.frame {
+                self.faults_taken = self.frame;
+                memory_moved();
+                worked = true;
+            }
+            let mut settled = true;
+            for &a in addresses {
+                let page = a / PAGE;
+                if self.directory.contains_key(&page) || self.refused.contains(&page) {
+                    continue;
+                }
+                if self.covered.contains(&page) {
+                    bump_handed(&mut self.handed);
+                    memory_moved();
+                    self.directory.insert(page, self.handed);
+                    worked = true;
+                } else {
+                    settled = false;
+                }
+            }
+            if !self.runs.contains_key(&heap) {
+                self.next_base += 1024;
+                self.runs.insert(heap, (self.next_base, 0));
+                worked = true;
+            }
+            let run = self.runs.get_mut(&heap).unwrap();
+            if run.1 != self.handed {
+                run.1 = self.handed;
+                worked = true;
+            }
+            let base = run.0;
+            let ids: Vec<u64> = self.directory.values().copied().collect();
+            for id in ids {
+                worked |= self.refreshed.entry(list).or_default().insert(id);
+                if writes {
+                    worked |= self.declared.entry(list).or_default().insert(id);
+                }
+            }
+            Answer { ready: Ready { directory: 0x10_0000, faults: 0x20_0000, base }, settled, worked }
+        }
+
+        fn give_back(&mut self, page: u64) {
+            if self.directory.remove(&page).is_some() {
+                memory_moved();
+            }
+        }
+
+        fn forget_heap(&mut self, heap: usize) {
+            self.runs.remove(&heap);
+            memory_moved();
+        }
+    }
+
+    /// Parity of [`cached_with`] with the work it stands for, through every
+    /// change [`ready`]'s answer or work rests on: whenever the kept answer
+    /// is given, a call of the work instead gives the same answer and
+    /// changes nothing; and the answer is kept again once nothing moved.
+    #[test]
+    fn a_kept_answer_is_the_one_ready_gives_through_every_change() {
+        let _one = GENERATION.lock().unwrap_or_else(|e| e.into_inner());
+        let mut world = World { frame: 1, ..World::default() };
+        world.covered.extend([0x10, 0x11, 0x12, 0x40]);
+        world.refused.insert(0x7777);
+        let mut cache = ReadyCache::default();
+        let (mut list, mut heap, mut writes) = (1u64, 0x1000usize, false);
+        let mut addresses = vec![0x10 * PAGE];
+        let mut constants = vec![5u32];
+        let mut kept = 0;
+        #[allow(clippy::too_many_arguments)]
+        fn ask(
+            world: &mut World,
+            cache: &mut ReadyCache,
+            kept: &mut u32,
+            (list, heap, writes): (u64, usize, bool),
+            addresses: &[u64],
+            constants: &[u32],
+            want_kept: bool,
+        ) {
+            let key = ReadyKey {
+                list,
+                heap,
+                frame: world.frame,
+                generation: MEMORY_GEN.load(std::sync::atomic::Ordering::Acquire),
+                writes,
+            };
+            let fresh = world.clone().ready(list, heap, addresses, writes);
+            let worked = Cell::new(false);
+            let got = cached_with(cache, key, addresses, constants, || {
+                worked.set(true);
+                let a = world.ready(list, heap, addresses, writes);
+                Some((a.ready, a.settled))
+            });
+            assert_eq!(got, Some(fresh.ready), "the answer given is the one ready gives");
+            if !worked.get() {
+                assert!(!fresh.worked, "a kept answer was given where ready had work to do");
+                *kept += 1;
+            }
+            assert_eq!(!worked.get(), want_kept, "kept or worked out, as expected");
+        }
+        // Worked out (again while the work itself moved the generation: the
+        // answer was kept under the count read before it), then kept.
+        macro_rules! both {
+            () => {
+                for _ in 0..3 {
+                    let before = MEMORY_GEN.load(std::sync::atomic::Ordering::Acquire);
+                    ask(&mut world, &mut cache, &mut kept, (list, heap, writes), &addresses, &constants, false);
+                    if MEMORY_GEN.load(std::sync::atomic::Ordering::Acquire) == before {
+                        break;
+                    }
+                }
+                ask(&mut world, &mut cache, &mut kept, (list, heap, writes), &addresses, &constants, true);
+            };
+        }
+        both!();
+        // Another list hands out a number: this list owes its refresh.
+        world.ready(2, heap, &[0x11 * PAGE], false);
+        both!();
+        // A number given back (its pages emptied).
+        world.give_back(0x11);
+        both!();
+        // The copies let go ([`Memory::orphans`]).
+        bump_handed(&mut world.handed);
+        both!();
+        // A new frame.
+        world.frame += 1;
+        both!();
+        // The heap's run forgotten (a heap made again at its address).
+        world.forget_heap(heap);
+        both!();
+        // Another heap.
+        heap = 0x2000;
+        both!();
+        // The list reset: another number, nothing brought up to date.
+        list = 3;
+        both!();
+        // Other root views, other constants, a shader that stores.
+        addresses.push(0x12 * PAGE);
+        both!();
+        constants.push(9);
+        both!();
+        writes = true;
+        both!();
+        // A page refused for the frame: settled, kept.
+        addresses.push(0x7777 * PAGE);
+        both!();
+        // A page no buffer covers yet: not kept, however often asked.
+        addresses.push(0x40 * PAGE + PAGE * 0x100);
+        world.covered.remove(&(0x40 + 0x100));
+        ask(&mut world, &mut cache, &mut kept, (list, heap, writes), &addresses, &constants, false);
+        ask(&mut world, &mut cache, &mut kept, (list, heap, writes), &addresses, &constants, false);
+        // A buffer made there (the table sees no change): worked out, and
+        // then the page has its copy.
+        world.covered.insert(0x40 + 0x100);
+        both!();
+        assert_eq!(kept, 13);
+    }
+
+    /// The changes of the table that [`ready`]'s answer or work rests on all
+    /// move [`MEMORY_GEN`]: the directory's entries, the hand-outs (`handed`),
+    /// the numbers given back, a heap's run forgotten, a new frame. A change
+    /// of the source that adds another must keep this.
+    #[test]
+    fn every_change_ready_rests_on_moves_the_generation() {
+        let _one = GENERATION.lock().unwrap_or_else(|e| e.into_inner());
+        let source = include_str!("memory.rs");
+        let source = &source[..source.find("#[cfg(test)]\nmod tests").expect("the tests")];
+        let body = |head: &str| {
+            let at = source.find(head).unwrap_or_else(|| panic!("{head}"));
+            let end = source[at..].find("\n    }\n").map(|e| at + e).unwrap_or(source.len());
+            let end = end.min(source[at..].find("\n}\n").map_or(usize::MAX, |e| at + e));
+            &source[at..end]
+        };
+        for head in ["fn fill(", "fn empty(", "fn take_back(", "pub(crate) fn forget_heap("] {
+            assert!(body(head).contains("memory_moved();"), "{head} moves the generation");
+        }
+        assert!(source.contains("m.refused.clear();\n        memory_moved();"), "a new frame moves it");
+        assert_eq!(source.matches("handed += 1").count(), 1, "`handed` moves only in bump_handed");
+        assert_eq!(source.matches("bump_handed(&mut self.handed)").count(), 2, "hand-outs and orphans");
+        assert_eq!(source.matches("self.copy_numbers[page] =").count(), 2, "the directory changes only in fill and empty");
+        assert_eq!(source.matches(".heaps.remove(").count(), 1, "a run goes only in forget_heap");
+
+        let mut handed = 7;
+        let before = MEMORY_GEN.load(std::sync::atomic::Ordering::Acquire);
+        bump_handed(&mut handed);
+        memory_moved();
+        assert_eq!(handed, 8);
+        assert!(MEMORY_GEN.load(std::sync::atomic::Ordering::Acquire) >= before + 2);
     }
 }

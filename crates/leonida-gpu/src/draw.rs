@@ -506,7 +506,55 @@ pub(crate) struct State {
     /// True only right after [`State::clear_for_recycle`], so [`State::reset`]
     /// on an untouched spare state can skip a redundant [`State::clear`].
     recycled_clean: bool,
+    /// The last answer of `crate::memory::ready` for this state's draws
+    /// (`crate::memory::ready_cached`).
+    memory_ready_cache: crate::memory::ReadyCache,
+    /// Moves at every change of the title's root arguments, bound heaps
+    /// and tables' descriptions, and wherever a table's list is put
+    /// elsewhere in scratch memory ([`State::tables_moved`]): a stage's
+    /// table lists kept under another count are worked out again.
+    tables_epoch: u64,
+    /// Stages' table lists kept ([`State::table_lists`]), the newest last.
+    table_lists_cache: Vec<TableListsCache>,
+    /// Whether the last [`State::stage_lists`] gave lists that a bind under
+    /// the same [`ListsKey`] gives again with nothing to do.
+    lists_cacheable: bool,
 }
+
+/// What a stage's table lists rest on beside the state's tables' lists
+/// themselves ([`State::table_lists`]): the stage (graphics or compute, the
+/// host pipeline, its plan), the host list (its number since its reset) and
+/// the part of the title's list, the state's live serial, the bound view
+/// heap and the heaps let go so far ([`HEAPS_FORGOTTEN`]), the state's
+/// [`State::tables_epoch`] and the counts the lists stand under.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ListsKey {
+    compute: bool,
+    pipeline: usize,
+    plan: usize,
+    list: u64,
+    part: u64,
+    live: u64,
+    heap: usize,
+    heaps_forgotten: u64,
+    epoch: u64,
+    counts: Counts,
+}
+
+/// A stage's table lists kept: the handle of the raw view they are read
+/// through and the user-data dwords [`State::table_lists`] puts in `made`.
+struct TableListsCache {
+    key: ListsKey,
+    handle: D3D12_GPU_DESCRIPTOR_HANDLE,
+    made: Vec<(u8, u32)>,
+}
+
+/// Stages' table lists a state keeps at most.
+const TABLE_LISTS_KEPT: usize = 8;
+
+/// Title descriptor heaps let go so far ([`forget_heap`]): a heap made at a
+/// freed one's address is another heap to the kept table lists.
+static HEAPS_FORGOTTEN: AtomicU64 = AtomicU64::new(0);
 
 /// What a recording of the vertex buffers or the index buffer on a host list
 /// rests on, beside the title's own set calls (which empty the note): the
@@ -840,6 +888,8 @@ impl State {
         self.input_copies.clear();
         // The staged slots its lists named may be given back.
         self.live.end();
+        self.tables_moved();
+        self.table_lists_cache.clear();
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -995,7 +1045,7 @@ struct Built {
 /// The counts a list's entries were walked under ([`Built`]):
 /// `stage::moved`, and [`Seen`]'s of the bits of buffer views, of texture
 /// views and of buffer objects' views emptied.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Counts {
     moved: u64,
     buffers: u64,
@@ -1839,6 +1889,7 @@ pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
 
 /// [`forget_heap`] by the address `heap_buffers` keys `Picks` by.
 fn forget_heap_at(host_ptr: usize) {
+    HEAPS_FORGOTTEN.fetch_add(1, Ordering::Release);
     // Take the entry out under the lock and drop it after: a large view
     // heap's `Picks` holds tens of thousands of entries and `Arc<Shadow>`s,
     // and every recording thread passes through this mutex.
@@ -2616,6 +2667,10 @@ impl State {
             input_index,
             input_copies,
             recycled_clean,
+            memory_ready_cache,
+            tables_epoch,
+            table_lists_cache,
+            lists_cacheable,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2687,6 +2742,10 @@ impl State {
         *input_index = None;
         input_copies.reuse();
         *recycled_clean = false;
+        memory_ready_cache.clear();
+        *tables_epoch = tables_epoch.wrapping_add(1);
+        table_lists_cache.clear();
+        *lists_cacheable = false;
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -2867,6 +2926,7 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        self.tables_moved();
         self.heaps = [0; 2];
         self.heap_tables = Default::default();
         for &h in heaps {
@@ -2875,6 +2935,11 @@ impl State {
                 self.heaps[usize::from(samplers)] = h as usize;
             }
         }
+    }
+
+    /// Something a stage's table lists rest on changed ([`ListsKey`]).
+    fn tables_moved(&mut self) {
+        self.tables_epoch = self.tables_epoch.wrapping_add(1);
     }
 
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
@@ -2895,6 +2960,7 @@ impl State {
     /// and a slot nothing described asks again at its next bind (the
     /// persistent tables are read once the title has made them).
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        self.tables_moved();
         let slots = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
         if slots.len() <= s {
@@ -2912,10 +2978,12 @@ impl State {
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
+        self.tables_moved();
         set(self.roots(compute), slot, Root::View(address, size));
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
+        self.tables_moved();
         let roots = self.roots(compute);
         let s = slot as usize;
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
@@ -3149,6 +3217,7 @@ impl State {
         self.mark_used();
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
+        self.tables_moved();
         for block in &mut self.upload_blocks {
             block.copy = None;
         }
@@ -3330,7 +3399,7 @@ impl State {
                 _ => {}
             }
         }
-        let ready = crate::memory::ready(list, heap, &addresses, &constants, writes);
+        let ready = crate::memory::ready_cached(list, heap, &addresses, &constants, writes, &mut self.memory_ready_cache);
         self.scratch.addresses = addresses;
         self.scratch.constants = constants;
         ready
@@ -5552,21 +5621,127 @@ impl State {
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
+        let key = self.lists_key_now(list, plan, compute);
+        if let Some(key) = &key {
+            let kept = self.kept_lists(key);
+            crate::bindcache::count(crate::bindcache::Kept::Tables, kept.is_some());
+            if let Some((handle, kept_made)) = kept {
+                made.extend_from_slice(kept_made);
+                return Some(handle);
+            }
+        }
+        let made_from = made.len();
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
         words.clear();
         starts.clear();
         let lists = (&mut words, &mut starts, &mut selected);
+        self.lists_cacheable = false;
         let handle = self.stage_lists(list, t, plan, compute, made, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
+        if let (Some(key), Some(handle)) = (key, handle)
+            && std::mem::take(&mut self.lists_cacheable)
+            && !self.tables_gone
+        {
+            // Under the epoch the lists stand under now: one moved by this
+            // bind (put elsewhere) moved it.
+            self.keep_lists(ListsKey { epoch: self.tables_epoch, ..key }, handle, &made[made_from..]);
+        }
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
         }
         handle
+    }
+
+    /// The [`ListsKey`] of a bind of `plan`'s tables now
+    /// (`LEONIDA_BIND_TABLES_CACHE`), with what [`State::stage_lists`] does
+    /// before it reads a table done as it does it: the state made live, its
+    /// [`Seen`] begun for `list`, the counts read. None (nothing kept nor
+    /// looked for) with the switch off, the list's slots given back, no view
+    /// heap bound or none on the host: [`State::stage_lists`] then makes no
+    /// state live.
+    fn lists_key_now(
+        &mut self,
+        list: &HostList,
+        plan: &crate::pipeline::host::Plan,
+        compute: bool,
+    ) -> Option<ListsKey> {
+        if !crate::perf_flags::bind_tables_cache() || self.tables_gone || self.heaps[0] == 0 {
+            return None;
+        }
+        crate::descriptor::heap(self.heaps[0] as This).host()?;
+        let live = self.live.begin();
+        self.seen.begin(list, live);
+        let moved = crate::descriptor::stage::moved();
+        self.seen.refreshes_now(list);
+        self.seen.textures_now(list);
+        self.seen.objects_now();
+        let counts = Counts {
+            moved,
+            buffers: self.seen.buffers_emptied,
+            textures: self.seen.textures_emptied,
+            objects: self.seen.objects_emptied,
+        };
+        Some(self.lists_key(compute, std::ptr::from_ref(plan) as usize, list.id(), counts))
+    }
+
+    /// The [`ListsKey`] of the state as it is, for a stage of `plan` (its
+    /// address) in host list `list` (its number) under `counts`. The host
+    /// pipeline is the one `bind` set just before (`host_pipeline`): the
+    /// list keeps it, so another pipeline has another address while the
+    /// list is the same, and a plan's address taken by another pipeline's
+    /// plan is told apart by it.
+    fn lists_key(&self, compute: bool, plan: usize, list: u64, counts: Counts) -> ListsKey {
+        ListsKey {
+            compute,
+            pipeline: self.host_pipeline,
+            plan,
+            list,
+            part: self.part,
+            live: self.live.serial(),
+            heap: self.heaps[0],
+            heaps_forgotten: HEAPS_FORGOTTEN.load(Ordering::Acquire),
+            epoch: self.tables_epoch,
+            counts,
+        }
+    }
+
+    /// The lists kept under `key`: their view's handle and the user-data
+    /// dwords to add to `made`.
+    fn kept_lists(&self, key: &ListsKey) -> Option<(D3D12_GPU_DESCRIPTOR_HANDLE, &[(u8, u32)])> {
+        if key.live == 0 {
+            return None;
+        }
+        self.table_lists_cache.iter().find(|c| c.key == *key).map(|c| (c.handle, &c.made[..]))
+    }
+
+    /// Keeps a stage's lists under `key`, in place of what was kept for the
+    /// same stage, else of the oldest past [`TABLE_LISTS_KEPT`].
+    fn keep_lists(&mut self, key: ListsKey, handle: D3D12_GPU_DESCRIPTOR_HANDLE, made: &[(u8, u32)]) {
+        if key.live == 0 {
+            return;
+        }
+        let same = |c: &TableListsCache| (c.key.compute, c.key.pipeline, c.key.plan) == (key.compute, key.pipeline, key.plan);
+        let at = match self.table_lists_cache.iter().position(same) {
+            Some(at) => at,
+            None if self.table_lists_cache.len() < TABLE_LISTS_KEPT => {
+                self.table_lists_cache.push(TableListsCache { key, handle, made: Vec::new() });
+                self.table_lists_cache.len() - 1
+            }
+            None => {
+                let oldest = self.table_lists_cache.remove(0);
+                self.table_lists_cache.push(oldest);
+                self.table_lists_cache.len() - 1
+            }
+        };
+        let c = &mut self.table_lists_cache[at];
+        (c.key, c.handle) = (key, handle);
+        c.made.clear();
+        c.made.extend_from_slice(made);
     }
 
     /// [`State::table_lists`], with the bind's vectors: the words of the
@@ -5629,6 +5804,14 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
+        // Whether a bind under the same key ([`ListsKey`]) gives these lists
+        // again with nothing to do ([`State::table_lists`]): every table of
+        // the view heap and transient (a persistent one stands while
+        // nothing wrote into it, which the key does not follow), each read
+        // through its own list as it stands (no twin, no view made at this
+        // bind: those read the heap's records at every bind), and no work
+        // owed for an entry the stage reads (it would be done at the next).
+        let mut cacheable = true;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -5640,6 +5823,7 @@ impl State {
             // is a sampler heap: the table is of the view heap exactly
             // when it lies in it.)
             let Some(first) = heap.index(table) else {
+                cacheable = false;
                 for u in &table_plan.used {
                     if !self.past_host(u, compute) {
                         self.table_entry(list, u, compute);
@@ -5665,7 +5849,10 @@ impl State {
                     return None;
                 }
                 Described::Transient(_) => At::Slot(slot),
-                Described::Persistent(i) => At::Persistent(i),
+                Described::Persistent(i) => {
+                    cacheable = false;
+                    At::Persistent(i)
+                }
             };
             // The entries the stage reads beside those it names: those it
             // selects by a root constant, those it moves halves through (a
@@ -5694,6 +5881,9 @@ impl State {
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
+            if !table_plan.half_dwords.is_empty() || self.built_ref(compute, at).owes_read(&reads) {
+                cacheable = false;
+            }
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
@@ -5719,6 +5909,7 @@ impl State {
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
+                cacheable = false;
                 if reach > built.count {
                     once!(
                         slot,
@@ -5784,6 +5975,7 @@ impl State {
         // A stage that reads no view table here still reads its view.
         let lone = starts.is_empty();
         if lone {
+            cacheable = false;
             words.push(host.title_null());
             starts.push(Placed { slot: 0, source: Source::Own(0), len: 1, chunk: 0, offset: 0 });
         }
@@ -5826,6 +6018,8 @@ impl State {
                     let built = self.built_mut(compute, table);
                     (built.chunk, built.offset) = (p.chunk, p.offset);
                     crate::tablefill::add(crate::tablefill::N::Copied, 1);
+                    // Lists kept for other stages name this one where it lay.
+                    self.tables_moved();
                 }
                 at += p.len;
             }
@@ -5853,6 +6047,7 @@ impl State {
         if !lone {
             made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
         }
+        self.lists_cacheable = cacheable;
         Some(host.gpu_handle(view))
     }
 
@@ -6023,6 +6218,7 @@ impl State {
             }
             built.owe();
             if changed {
+                self.tables_moved();
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
@@ -6070,6 +6266,7 @@ impl State {
             }
             built.owe();
             if changed {
+                self.tables_moved();
                 let Some(place) = self.put(list, heap_key, host, &built.words) else {
                     built.made = false;
                     return None;
@@ -7667,6 +7864,14 @@ impl Built {
     fn owes(&self, k: u32) -> bool {
         self.owing.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0)
     }
+
+    /// Whether an entry a stage that reads `reads` reads is owed work: what
+    /// [`State::stand`] does for a standing list at that stage's bind.
+    fn owes_read(&self, reads: &Reads<'_>) -> bool {
+        self.owed != 0
+            && (self.owing.iter().zip(reads.bits).any(|(owing, bits)| owing & bits != 0)
+                || reads.picks.iter().any(|&k| self.owes(k)))
+    }
 }
 
 /// How long the work of `readable`'s answer stands; with none, it is owed
@@ -9005,5 +9210,202 @@ mod single_pair_tests {
         assert_eq!(source.matches("self.singles.1.pop()").count(), 1, "one place pops a single");
         let pop = source.find("self.singles.1.pop()").expect("the pop");
         assert!(take < pop && pop < take_end, "the pop is take_single's");
+    }
+}
+
+#[cfg(test)]
+mod table_lists_cache_tests {
+    use super::*;
+
+    /// What [`State::stage_lists`] reads of the state for a stage, beside
+    /// the lists' own words: the stage's root arguments, its tables' slots
+    /// (address, description, whether their lists are made), the bound
+    /// heaps, the part, the live serial and the host pipeline.
+    fn inputs(state: &State, compute: bool) -> String {
+        let slots: Vec<_> = state.table_slots[usize::from(compute)]
+            .iter()
+            .map(|s| (s.table, s.described, s.built.made))
+            .collect();
+        format!(
+            "{:?} {:?} {:?} {} {} {}",
+            state.roots_ref(compute),
+            slots,
+            state.heaps,
+            state.part,
+            state.live.serial(),
+            state.host_pipeline
+        )
+    }
+
+    /// The lists a bind would give: a stand-in that changes with every
+    /// input of [`inputs`], the plan, the host list and the counts.
+    fn work(state: &State, compute: bool, plan: usize, list: u64, counts: Counts) -> (D3D12_GPU_DESCRIPTOR_HANDLE, Vec<(u8, u32)>) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (inputs(state, compute), compute, plan, list, counts.moved, counts.buffers, counts.textures, counts.objects).hash(&mut h);
+        let v = h.finish();
+        (D3D12_GPU_DESCRIPTOR_HANDLE { ptr: v }, vec![(0, v as u32), (1, (v >> 32) as u32)])
+    }
+
+    struct Bind {
+        compute: bool,
+        plan: usize,
+        list: u64,
+        counts: Counts,
+    }
+
+    /// One bind of the stage through the kept lists: whenever lists are
+    /// given again, they are the ones the bind works out now. `want_kept`:
+    /// given again (unless a heap was let go meanwhile by another test).
+    fn bind(state: &mut State, b: &Bind, want_kept: bool) {
+        state.live.begin();
+        let key = state.lists_key(b.compute, b.plan, b.list, b.counts);
+        let fresh = work(state, b.compute, b.plan, b.list, b.counts);
+        match state.kept_lists(&key) {
+            Some((handle, made)) => {
+                assert_eq!((handle, made.to_vec()), fresh, "kept lists are the ones worked out now");
+                assert!(want_kept, "lists were given again where something they rest on changed");
+            }
+            None => {
+                // (Another test may let a heap go meanwhile.)
+                let let_go = state
+                    .table_lists_cache
+                    .iter()
+                    .any(|c| c.key == ListsKey { heaps_forgotten: c.key.heaps_forgotten, ..key } && c.key.heaps_forgotten != key.heaps_forgotten);
+                assert!(!want_kept || let_go, "lists worked out again with nothing changed");
+                state.keep_lists(key, fresh.0, &fresh.1);
+            }
+        }
+    }
+
+    /// Parity of the kept table lists with the lists worked out, through
+    /// every change they rest on: the title's root tables, views and
+    /// constants, the bound heaps, the state's reset, its lists' slots given
+    /// back, the part of the title's list (a cut), the host list's reset,
+    /// each count, a heap let go, the host pipeline, the plan, graphics or
+    /// compute, and a list put elsewhere.
+    #[test]
+    fn kept_table_lists_are_the_ones_worked_out_through_every_change() {
+        let mut state = Box::<State>::default();
+        state.heaps = [0x5000, 0];
+        state.host_pipeline = 0x7000;
+        state.set_table(false, 0, 0x5000_0040);
+        state.set_constants(false, 1, &[1, 2, 3], 0);
+        let mut b = Bind { compute: false, plan: 0x9000, list: 1, counts: Counts::default() };
+        macro_rules! both {
+            () => {
+                bind(&mut state, &b, false);
+                bind(&mut state, &b, true);
+            };
+        }
+        both!();
+        state.set_table(false, 0, 0x5000_0080);
+        both!();
+        // The same table again, no fill: nothing changes, worked out anyway.
+        state.set_table(false, 0, 0x5000_0080);
+        both!();
+        state.set_table(false, 2, 0x5000_0100);
+        both!();
+        state.set_view(false, 3, 0x1_0000, 256);
+        both!();
+        state.set_view(false, 3, 0x1_0100, 256);
+        both!();
+        state.set_constants(false, 1, &[7], 2);
+        both!();
+        state.set_constants(false, 4, &[9, 9], 0);
+        both!();
+        // A cut of the title's list: the part alone tells it apart.
+        state.part += 1;
+        both!();
+        state.replay_part_for_test();
+        both!();
+        // The host list reset.
+        b.list = 2;
+        both!();
+        // Each count.
+        b.counts.moved += 1;
+        both!();
+        b.counts.buffers += 1;
+        both!();
+        b.counts.textures += 1;
+        both!();
+        b.counts.objects += 1;
+        both!();
+        // A heap let go somewhere.
+        forget_heap_at(0xdead_0000);
+        both!();
+        // Another host pipeline, another plan, the compute side.
+        state.host_pipeline = 0x7100;
+        both!();
+        b.plan = 0x9100;
+        both!();
+        b.compute = true;
+        state.set_table(true, 0, 0x5000_0200);
+        both!();
+        // A list put elsewhere in scratch memory by another stage's bind.
+        state.tables_moved();
+        both!();
+        // The heaps bound again (none here).
+        state.set_heaps(&[]);
+        both!();
+        state.heaps = [0x5000, 0];
+        state.tables_moved();
+        both!();
+        // Its lists' slots given back: the state is not live, nothing kept.
+        state.tables_done();
+        assert_eq!(state.live.serial(), 0);
+        assert!(state.table_lists_cache.is_empty());
+        let key = state.lists_key(b.compute, b.plan, b.list, b.counts);
+        assert!(state.kept_lists(&key).is_none());
+        // Reset.
+        state.clear();
+        assert!(state.table_lists_cache.is_empty());
+        state.heaps = [0x5000, 0];
+        state.host_pipeline = 0x7100;
+        both!();
+    }
+
+    /// Every place that changes the title's root arguments, the bound heaps
+    /// or the part moves the epoch. A change of the source that adds one
+    /// must keep this.
+    #[test]
+    fn every_change_the_lists_rest_on_moves_the_epoch() {
+        let source = include_str!("draw.rs");
+        let body = |head: &str| {
+            let at = source.find(head).unwrap_or_else(|| panic!("{head}"));
+            let end = source[at..].find("\n    }\n").map_or(source.len(), |e| at + e);
+            &source[at..end]
+        };
+        let moved = concat!("self.", "tables_moved();");
+        for head in [
+            "pub(crate) fn set_heaps(",
+            "pub(crate) fn set_table(",
+            "pub(crate) fn set_view(",
+            "pub(crate) fn set_constants(",
+            "pub(crate) fn replay(",
+            "pub(crate) fn tables_done(",
+        ] {
+            assert!(body(head).contains(moved), "{head} moves the epoch");
+        }
+        assert!(body("pub(crate) fn clear(&mut self)").contains("*tables_epoch = tables_epoch.wrapping_add(1);"));
+        // The title's roots are written only by the three setters.
+        assert_eq!(source.matches(concat!("self.", "roots(compute)")).count(), 3);
+        assert_eq!(source.matches(concat!("&mut self.", "graphics")).count(), 1);
+        assert_eq!(source.matches(concat!("&mut self.", "compute\n")).count(), 1);
+        assert_eq!(source.matches(concat!("self.heaps = ", "[0; 2];")).count(), 1, "only set_heaps binds heaps");
+        assert_eq!(source.matches(concat!("self.part ", "+= 1;")).count(), 1, "only replay moves the part");
+        let mut state = Box::<State>::default();
+        let before = state.tables_epoch;
+        state.set_view(false, 0, 1, 1);
+        assert_ne!(state.tables_epoch, before);
+    }
+}
+
+#[cfg(test)]
+impl State {
+    /// What [`State::replay`] does to the tables' key, without a host list.
+    fn replay_part_for_test(&mut self) {
+        self.part = self.part.wrapping_add(1);
+        self.tables_moved();
     }
 }

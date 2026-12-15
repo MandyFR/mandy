@@ -28,6 +28,7 @@ mod antilag;
 mod askwhy;
 mod texheap;
 mod barriers;
+mod bindcache;
 mod byteviews;
 mod pix;
 mod made;
