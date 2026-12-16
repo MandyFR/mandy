@@ -514,12 +514,7 @@ fn mapped_host_copy_capped(
             let committed = if enhanced {
                 host.owned_title_buffer_mapped(size)
             } else {
-                // The host maps what it makes here and hands a bare address,
-                // which is not kept: the buffer is mapped once more for a
-                // mapping that holds it (D3D12 counts a buffer's maps and
-                // answers the same bytes).
-                host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
-                    .and_then(|(buffer, _)| crate::cardwrite::map_whole(&buffer).map(|card| (buffer, card)))
+                host.uav_buffer_mapped(crate::hostmem::Pool::Copies, size)
             };
             committed.map(|(buffer, card)| (buffer, card, None))
         })
@@ -6068,10 +6063,17 @@ mod tests {
             (2 << 20, MappedCopy::Object { reuse: false, first: 0 }),
         ] {
             let alive = HOSTCOPY_LIVE.bytes();
+            let card_buffers = || [4, 5].map(|i| crate::host::MADE[i].load(Ordering::Relaxed));
+            let [count, bytes] = card_buffers();
             let made = mapped_host_copy(true, size, kind);
             assert_eq!(made.is_some(), possible, "{size} bytes: {}", HOSTCOPY_INPLACE.words());
             let Some((buffer, card, placed)) = made else { continue };
             made_here += 1;
+            // A buffer of its own is counted among the card buffers made, as
+            // it is outside card memory the CPU maps (the memory line); one
+            // placed in a shared heap is not, there as here.
+            let own = if placed.is_some() { [count, bytes] } else { [count + 1, bytes + size] };
+            assert_eq!(card_buffers(), own, "{size} bytes, placed {}: the card buffers made", placed.is_some());
             assert_eq!(HOSTCOPY_LIVE.bytes(), alive + size, "its bytes are counted alive");
             assert_eq!(card.len() as u64, size);
             assert_eq!(placed.is_some(), size <= 1 << 20 && crate::perf_flags::shadow_slabs(), "small copies share a heap");
