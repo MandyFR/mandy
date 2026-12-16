@@ -1625,6 +1625,8 @@ pub(crate) fn report(frames: f64) {
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let taken = |i: usize| (0..EVENTS).map(|e| c[2 * e + i]).sum::<u64>();
+    crate::copyshare::fed_second([taken(0), taken(1), c[HELD_US]]);
     if !made() {
         return;
     }

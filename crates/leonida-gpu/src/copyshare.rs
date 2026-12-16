@@ -10,9 +10,6 @@
 //! `crate::host`'s `copy_line` and of `crate::heapfeed`'s `line` and says
 //! them at INFO once a minute, in every build and with no switch.
 
-// Not wired yet: the host calls in from the next change on.
-#![allow(dead_code)]
-
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
