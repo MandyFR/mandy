@@ -1185,6 +1185,25 @@ mod graphics_queue_calls_tests {
         assert!(fed < line.find("if !made() {").expect("the return for no heap made"));
     }
 
+    /// Written in place, the fed heap queues no copy, so no send of a
+    /// submission meets its writes: the submission asks for those in
+    /// flight itself, on either branch of its sends, whether or not
+    /// copies were queued, after the sends and before the copy fence is
+    /// signalled and the lists are prepared further.
+    #[test]
+    fn the_submission_settles_in_place_writes_after_its_small_sends_and_before_the_signal() {
+        let host = include_str!("host.rs").replace("\r\n", "\n");
+        let from = host.find("\n    fn submit<'a>(").expect("the submission");
+        let body = &host[from..from + host[from..].find("\n    }\n").expect("its end")];
+        let settle = once(body, &format!("\n        crate::heapfeed::{}();\n", "before_lists"));
+        let sends = once(body, "crate::submitzones::to(crate::submitzones::Place::SmallSend);");
+        let heap_send = once(body, "crate::heapfeed::send(self, this_submission);");
+        let signal = once(body, "\n        self.signal_copies();\n");
+        assert!(sends < heap_send && heap_send < settle && settle < signal, "after the sends, before the signal");
+        assert!(body[heap_send..settle].contains("\n            }\n        }\n"), "outside the branch that sends the fed heap's copies");
+        assert_eq!(host_fn("copy_early").matches("before_lists").count(), 0, "not at the submission's head");
+    }
+
     /// The text of `fn name` in `source`.
     fn fn_text<'a>(source: &'a str, name: &str) -> &'a str {
         let (from, to) = fn_span(source, name);
@@ -12363,6 +12382,11 @@ impl Host {
                 crate::heapfeed::send(self, this_submission);
             }
         }
+        // Written in place the fed heap queued nothing for the sends
+        // above: its writes in flight are met here
+        // (`crate::heapfeed::before_lists`; one load where it is fed by
+        // copies).
+        crate::heapfeed::before_lists();
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.
