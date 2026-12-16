@@ -1031,6 +1031,62 @@ impl Module {
         live
     }
 
+    // amd-only: begin
+    /// [`super::amd::JOIN_EDGES`]: leaves out the blocks with no instruction that only branch
+    /// on (the lowering gives every forward edge into a join a block of its own, for what it
+    /// computes on that edge; most compute nothing). The block before goes straight on, and
+    /// the joins after name it. No instruction moves, so every lane computes what it did. A
+    /// block stays where the one before reaches the target already (one block cannot give a
+    /// join two values), and so does the entry. A block left out has no way in, and
+    /// [`Self::write`] leaves such blocks out.
+    // Adapted: see docs/credits.md.
+    pub fn skip_empty_edges(&mut self) {
+        let n = self.blocks.len();
+        let mut reached = vec![false; n];
+        let mut work = if n > 0 { vec![0usize] } else { Vec::new() };
+        while let Some(b) = work.pop() {
+            if !std::mem::replace(&mut reached[b], true) {
+                work.extend(successors(self.blocks[b].term).iter().copied());
+            }
+        }
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for b in (0..n).filter(|&b| reached[b]) {
+            for &s in successors(self.blocks[b].term).iter() {
+                preds[s].push(b);
+            }
+        }
+        for empty in 1..n {
+            let blk = &self.blocks[empty];
+            let (true, Some(Term::Br(target))) = (reached[empty] && blk.phis.is_empty() && blk.body.is_empty(), blk.term)
+            else {
+                continue;
+            };
+            let [before] = preds[empty][..] else { continue };
+            if target == empty || before == empty || successors(self.blocks[before].term).contains(&target) {
+                continue;
+            }
+            let on = |b: usize| if b == empty { target } else { b };
+            self.blocks[before].term = match self.blocks[before].term {
+                Some(Term::Br(t)) => Some(Term::Br(on(t))),
+                Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, on(t), on(f))),
+                other => other,
+            };
+            for &phi in &self.blocks[target].phis {
+                if let Op::Phi(incoming) = &mut self.insts[phi as usize].op {
+                    for (_, from) in incoming.iter_mut().filter(|(_, from)| *from == empty) {
+                        *from = before;
+                    }
+                }
+            }
+            preds[empty].clear();
+            for from in preds[target].iter_mut().filter(|from| **from == empty) {
+                *from = before;
+            }
+            self.blocks[empty].term = Some(Term::Ret);
+        }
+    }
+
+    // amd-only: end
     /// Gives every loop one latch ([`Self::split_shared_latches`],
     /// [`Self::unify_latches`]) and changes nothing else: no value is
     /// rerouted or left undefined. dxil-spirv's structurizer (vkd3d-proton
@@ -1882,6 +1938,48 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // amd-only: begin
+
+    /// Empty blocks that only branch on go, and the joins after name the block before; one
+    /// beside an edge straight into its target stays, as that block cannot give the join two
+    /// values.
+    #[test]
+    fn empty_edges_into_a_join_are_left_out() {
+        let mut m = Module::default();
+        let (i32t, void) = (m.int(32), m.void());
+        let f_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let f = m.function("dx.op.synthetic", f_ty, Some(Attr::ReadNone), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, empty, full, after, join, beside, end] = std::array::from_fn(|_| m.new_block());
+        let (zero, one) = (m.i32(0), m.i32(1));
+        let c = m.cmp(entry, pred::EQ, zero, one);
+        m.terminate(entry, Term::CondBr(c, empty, full));
+        m.terminate(empty, Term::Br(join));
+        let x = m.call(full, f, vec![zero, one]);
+        m.terminate(full, Term::Br(after));
+        m.terminate(after, Term::Br(join));
+        let first = m.phi(join, i32t);
+        m.set_phi(first, vec![(zero, empty), (x, after)]);
+        m.terminate(join, Term::CondBr(c, beside, end));
+        m.terminate(beside, Term::Br(end));
+        let second = m.phi(end, i32t);
+        m.set_phi(second, vec![(first, beside), (one, join)]);
+        m.call(end, f, vec![second, first]);
+        m.terminate(end, Term::Ret);
+        m.skip_empty_edges();
+        let to = |m: &Module, b: usize| successors(m.blocks[b].term).to_vec();
+        assert_eq!([to(&m, entry), to(&m, full)], [vec![join, full], vec![join]]);
+        assert_eq!([to(&m, join), to(&m, beside)], [vec![beside, end], vec![end]]);
+        let from = |m: &Module, phi: V| -> Vec<usize> {
+            let V::Inst(i) = phi else { panic!("a join is an instruction") };
+            let Op::Phi(incoming) = &m.insts[i as usize].op else { panic!("a join") };
+            incoming.iter().map(|&(_, b)| b).collect()
+        };
+        assert_eq!([from(&m, first), from(&m, second)], [vec![entry, full], vec![beside, join]]);
+        let _ = m.write();
+    }
+    // amd-only: end
 
     #[test]
     fn writer_record_bytes_and_finish_match_reference() {

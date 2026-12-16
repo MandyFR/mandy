@@ -202,8 +202,16 @@ pub static HELPER_HANDLES: AmdForm = AmdForm::new("LEONIDA_HELPER_HANDLES");
 // Adapted: see docs/credits.md.
 pub static DWORD_COMPARES: AmdForm = AmdForm::new("LEONIDA_DWORD_COMPARES");
 
+/// `LEONIDA_JOIN_EDGES`: the blocks with no instruction that only branch on are left out of
+/// the module (`bitcode.rs` `Module::skip_empty_edges`), so that a loop whose exits all lead
+/// to one join has one exit, as DXC writes it. AMD's compiler joined the lanes of each empty
+/// exit behind flags of their own and kept more values live: 144 vector registers against 72
+/// in one compute program and 96 against 45 in another on an RX 7900 XT, another port
+/// measured; a program with fewer runs more waves at once. No instruction moves.
+pub static JOIN_EDGES: AmdForm = AmdForm::new("LEONIDA_JOIN_EDGES");
+
 /// Every form of this module ([`forms`]).
-static FORMS: [&AmdForm; 9] = [
+static FORMS: [&AmdForm; 10] = [
     &COHERENT_VIEWS,
     &HEAP_FIRST_LANE,
     &BVH_FENCES,
@@ -213,6 +221,7 @@ static FORMS: [&AmdForm; 9] = [
     &HEAP_INDICES_APART,
     &HELPER_HANDLES,
     &DWORD_COMPARES,
+    &JOIN_EDGES,
 ];
 
 /// The forms of this module, for the translation cache's key and the log.

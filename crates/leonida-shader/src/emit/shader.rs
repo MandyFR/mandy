@@ -1397,6 +1397,11 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        // amd-only: begin
+        if super::amd::JOIN_EDGES.on() {
+            self.m.skip_empty_edges();
+        }
+        // amd-only: end
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
