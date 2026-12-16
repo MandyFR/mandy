@@ -6,6 +6,18 @@ What Mandy takes from each project, file by file. The short list is in the READM
   gamingwithhomie and the people its own credits name, itself based on CNF's original source (commit
   `1c2a608`) and on [VIctory](https://github.com/Marvisak/VIctory): the whole layer of this branch comes from
   its `v1.3.0` release (`f2d29fe`), renamed. Used with its maintainer's written agreement.
+  For AMD cards, from its later commits (GPL-3.0-or-later): `1759379` and `c17045a` (SnakeD, gamingwithhomie), the
+  index of a size query's non-uniform heap handle kept apart by the clean-up passes (`LEONIDA_HEAP_INDICES_APART`,
+  `crates/leonida-shader/src/emit/bitcode/opt.rs`; VODKA has it too); `ca64b8f` (ambrosia-works, after cool_fox's
+  `1e316ad` and `6becc5f`), the empty blocks between a loop's exits and their join left out (`LEONIDA_JOIN_EDGES`,
+  `emit/bitcode.rs`) and the iteration limit met in a loop's own exit (`LEONIDA_LOOP_EXIT`, `Lower::latch_behind` in
+  `emit/lower.rs`); `4f8d396` (SnakeD), every stage's root constants ahead of the root
+  views and root access denied to the stages a pipeline has not (`LEONIDA_AMD_ROOT`,
+  `crates/leonida-gpu/src/pipeline/host.rs`); `cf59e51` (mynzjerko), no global barrier on the copy queue
+  (`LEONIDA_COPY_QUEUE_BARRIER`, `host.rs`), found also by larp-more-better and by dilih's fork after LarpCeption; and
+  `2447376` (Juliano Laranjeira), the readback items' copies between layout barriers (`LEONIDA_COPY_LAYOUTS`,
+  `list.rs`). Written here: the sets that keep the indices' kinds, the layout of one subresource at a point of a list,
+  the switches, the parts of the translation's key only AMD hosts take, and the tests.
 - **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only), by ivall and the XCL team: the decoder of the console
   CPU's instructions and the emulation of those a PC's CPU lacks (`crates/leonida-loader/src/console_insn.rs`)
   are based on its work, and its Direct3D 12 work was read for how the title behaves under another layer.
@@ -102,6 +114,16 @@ What Mandy takes from each project, file by file. The short list is in the READM
   precompile never ends, Navi 33's `0x73F0` kept on the list (`glass_known_good`, `LEONIDA_AMD_GLASS_PREPASS=1`
   puts it back, `crates/leonida-gpu/src/pipeline/make.rs`).
   Its `7e28100` (v0.7.1, work of VGLALALA): branches on a negated condition made plain (`emit/bitcode/opt.rs`).
+  Its `0585b40` (v0.7.1), adapting ka1qux's clancy-larp `d2050385`: the view handles of one compute program marked
+  non-uniform on RX 6000 cards (`LEONIDA_JOINED_INDEX`, `emit/amd.rs`); and, in its `v0.7.6` form (hodenbaer, its
+  #1489, after LeagueRaINi and VGLALALA), the repeated test after a search in people's skinning
+  (`LEONIDA_REPEATED_TEST`, `Module::fold_repeated_test` in `emit/bitcode/opt.rs`, written again on our dominator tree).
+  The same version, after lemonteaau's `larp-amd` #209 and VGLALALA's `vodka-rdna` `1d86ea3`: buffer reads by heap index
+  only where the slot holds that kind of view (`LEONIDA_HEAP_KINDS`, `heap_load_kind` and `raw_heap_load_guard` in
+  `emit/lower.rs`, `stride_word` in `crates/leonida-gpu/src/descriptor/host.rs`) and the freed buffer views held for the
+  lists in flight (`LEONIDA_HOLD_FREED_BUFFERS`, `Holds` in `crates/leonida-gpu/src/slotfree.rs`), with their tests; our
+  heap pass leaves a held slot as it is (`crates/leonida-gpu/src/draw.rs`).
+  The same version's RX 7600M XT (`0x73F0`) not taken for an RX 6000 card (`rdna2_device`).
   Its `0f331e0` (v0.7.6, GPL-3.0-or-later) is the source of the long render phases started first
   (`LEONIDA_PHASES_LONG_FIRST`, on by default since 2.0.8, `apps/leonida/src/subrender/longfirst.rs`): the choice of the
   longest ready task at the moment a recording thread takes one (its `lpt_worker_lock_and_pick`), the phases' moving
@@ -175,3 +197,13 @@ What Mandy takes from each project, file by file. The short list is in the READM
   come from their authors' own GitHub releases, not from NVIDIA: MFG Unlocker (`dashdogy/MFG-Unlocker`), the DLSS
   INT8 accelerator (`sdli1995/dlssg_for_sm86`) and, only on request, the unsigned openNR build of `nvngx_dlssnr.dll`
   for RTX 20/30/40 cards, from the `NR-v0.10.11` release of `ShyVortex/dlss-unlocked`.
+- **[TrustNo1/Darner](https://github.com/TrustNo1/Darner)** (GPL-3.0-or-later): its `f5456b63` is the source of the
+  non-uniform handles of views picked by a first-lane read that helper lanes have their own value of
+  (`LEONIDA_HELPER_HANDLES`, `Lower::helper_address` in `crates/leonida-shader/src/emit/lower.rs`) and of its test.
+- **dilih's fork of larpcity/larp** (GPL-3.0-or-later), version 1.4.2 (`3cce948`): 64-bit integer compares and the
+  carry of `v_mad_u64_u32` made dword by dword (`LEONIDA_DWORD_COMPARES`, `Lower::compare64`), which it credits to Tom
+  Stefanou (`1c7f13e89`) and DILIH (`79c0c93f9`). Written here: one function for both, and the test over every compare.
+- **larp-more-better** (GPL-3.0-or-later), version 0.6.2 (`a712fff`): read for what it does on AMD cards; its copy
+  queue without a global barrier on them is the same rule as `LEONIDA_COPY_QUEUE_BARRIER`. The card's own maximum,
+  minimum and conversion to 16 bits there (`LEONIDA_OWN_FLOATS`, `max_min_in` and `f16_bits` in
+  `crates/leonida-shader/src/emit/lower.rs`) are its `max_min` and `f16_bits`.
