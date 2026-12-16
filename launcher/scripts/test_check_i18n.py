@@ -15,8 +15,8 @@ import check_i18n as ci
 
 NB = "\u00a0"
 NNB = "\u202f"
-LANGS = ("en", "fr", "de", "es", "pt")
-TRANSLATED = ("fr", "de", "es", "pt")
+LANGS = ("en", "fr", "de", "es", "pt", "ru")
+TRANSLATED = ("fr", "de", "es", "pt", "ru")
 
 SETTINGS_RS = """
 const fn c(text: &'static str, value: f64) -> Choice {
@@ -205,9 +205,13 @@ class Tree:
         self.write("launcher/src-tauri/src/process.rs", PROCESS_RS)
 
     def all_locales(self, ids, fr=None):
-        """Every language gets the same ids (text '<lang>:<id>'); fr can be given its own table."""
+        """Every language gets the same ids (text '<lang>:<id>'), and Russian the two more forms of each plural; fr can
+        be given its own table."""
         for lang in LANGS:
-            self.locale(lang, {i: lang + ":" + i for i in ids})
+            own = list(ids)
+            if lang == "ru":
+                own += [i[: -len("one")] + form for i in ids if i.endswith(".one") for form in ("few", "many")]
+            self.locale(lang, {i: lang + ":" + i for i in own})
         if fr is not None:
             self.locale("fr", fr)
 
@@ -399,6 +403,7 @@ class Languages(unittest.TestCase):
         tree.locale("es", {"a": "{n} de {totl}", "b": "Hola {x}", "c.one": "Uno", "c.other": "{n} cosas"})
         tree.locale("fr", {"a": "{n} sur {total}", "b": "Salut", "c.one": "{n} élément", "c.other": "Rien"})
         tree.locale("pt", {"a": "{n} de {total}", "b": "Olá", "c.one": "Um", "c.other": "{n} itens"})
+        tree.locale("ru", {"a": "{n} из {total}", "b": "Привет", "c.one": "{n} пункт", "c.other": "{n} пункта"})
         problems = ci.check_placeholders(tree.launcher)
         self.assertTrue(has(problems, "es", "'a'"))
         self.assertTrue(has(problems, "es", "'b'"))
@@ -406,6 +411,33 @@ class Languages(unittest.TestCase):
         self.assertFalse(has(problems, "de.json"))  # {n} may come and go on a singular form
         self.assertFalse(has(problems, "'c.one'"))
         self.assertEqual(len(problems), 3)
+
+    def test_russian_needs_few_and_many(self):
+        tree = Tree(self)
+        tree.all_locales(["a", "c.one", "c.other"])
+        self.assertFalse(has(ci.check_languages_share_keys(tree.launcher), "'"))  # no key is missing or unknown
+        tree.locale("ru", {"a": "x", "c.one": "x", "c.few": "x", "c.other": "x", "a.few": "x"})
+        tree.locale("de", {"a": "x", "c.one": "x", "c.few": "x", "c.other": "x"})
+        problems = [p for p in ci.check_languages_share_keys(tree.launcher) if "file not found" not in p]
+        self.assertTrue(has(problems, "ru.json", "missing", "'c.many'"))
+        self.assertTrue(has(problems, "ru.json", "not in en", "'a.few'"))
+        self.assertTrue(has(problems, "de.json", "not in en", "'c.few'"))  # only where the language has the form
+        self.assertEqual(len(problems), 3)
+
+    def test_russian_plural_forms_all_carry_the_count(self):
+        tree = Tree(self)
+        tree.all_locales(["c.one", "c.other"])
+        tree.locale("en", {"c.one": "One line", "c.other": "{n} lines"})
+        for lang in ("fr", "de", "es", "pt"):
+            tree.locale(lang, {"c.one": "x", "c.other": "{n} x"})
+        good = {"c.one": "{n} строка", "c.few": "{n} строки", "c.many": "{n} строк", "c.other": "{n} строки"}
+        tree.locale("ru", good)
+        self.assertEqual(ci.check_placeholders(tree.launcher), [])
+        tree.locale("ru", dict(good, **{"c.one": "Одна строка", "c.many": "{m} строк"}))
+        problems = ci.check_placeholders(tree.launcher)
+        self.assertTrue(has(problems, "ru.json", "'c.one'"))  # 21 is "one" too
+        self.assertTrue(has(problems, "ru.json", "'c.many'"))
+        self.assertEqual(len(problems), 2)
 
     def test_plural_needs_other(self):
         tree = Tree(self)
@@ -542,7 +574,7 @@ class Main(unittest.TestCase):
         tree = self.good_tree()
         code, out = self.run_main(tree)
         self.assertEqual(code, 0, out)
-        self.assertEqual(out.strip(), "i18n ok: %d ids, 5 languages" % (3 + len(DYNAMIC)))
+        self.assertEqual(out.strip(), "i18n ok: %d ids, 6 languages" % (3 + len(DYNAMIC)))
 
     def test_problems_are_printed_sorted_and_exit_1(self):
         tree = self.good_tree()

@@ -15,7 +15,7 @@ function mod(id: string, over: Partial<ModStatus> = {}): ModStatus {
     kind: 'menu',
     version: 'v1',
     repo: `https://github.com/someone/${id}`,
-    description: { en: text, fr: text, de: text, es: text, pt: text },
+    description: { en: text, fr: text, de: text, es: text, pt: text, ru: text },
     needs: [],
     missingNeeds: [],
     size: 10,

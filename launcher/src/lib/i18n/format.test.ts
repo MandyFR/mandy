@@ -48,6 +48,14 @@ describe('formatBytes', () => {
     i18n.setLang('de')
     expect(formatBytes(1.5 * 1024 ** 2)).toBe('1,5 MiB')
   })
+
+  test('Russian writes the units in Cyrillic', () => {
+    i18n.setLang('ru')
+    expect(formatBytes(12)).toBe('12 Б')
+    expect(formatBytes(2048)).toBe('2 КиБ')
+    expect(formatBytes(1.5 * 1024 ** 2)).toBe('1,5 МиБ')
+    expect(formatBytes(3 * 1024 ** 3)).toBe('3 ГиБ')
+  })
 })
 
 describe('formatSpan', () => {

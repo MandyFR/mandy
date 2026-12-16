@@ -108,7 +108,7 @@ impl Default for Theme {
 
 /// The languages the launcher's window is translated into (launcher/src/lib/i18n/locales/<code>.json; English is the
 /// source text). The game takes each of them as LEONIDA_LANGUAGE too (pt as its pt-BR).
-pub const LANGUAGES: &[&str] = &["en", "fr", "es", "pt", "de"];
+pub const LANGUAGES: &[&str] = &["en", "fr", "es", "pt", "de", "ru"];
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
@@ -757,7 +757,7 @@ mod tests {
         let path = dir.path().join("launcher-config.json");
         let text = fs::read_to_string(&path)
             .unwrap()
-            .replace("\"language\": \"de\"", "\"language\": \"xx\"");
+            .replace("\"language\": \"ru\"", "\"language\": \"xx\"");
         fs::write(&path, text).unwrap();
         assert_eq!(Config::load(dir.path()).unwrap().language, "");
     }

@@ -3,23 +3,32 @@ import en from './locales/en.json'
 import es from './locales/es.json'
 import fr from './locales/fr.json'
 import pt from './locales/pt.json'
+import ru from './locales/ru.json'
 import deBackend from './locales/de.backend.json'
 import esBackend from './locales/es.backend.json'
 import frBackend from './locales/fr.backend.json'
 import ptBackend from './locales/pt.backend.json'
+import ruBackend from './locales/ru.backend.json'
 
 /** A language of the launcher's window; English is the source of the message ids. */
-export type Lang = 'en' | 'fr' | 'de' | 'es' | 'pt'
+export type Lang = 'en' | 'fr' | 'de' | 'es' | 'pt' | 'ru'
 
-export const LANGS: readonly Lang[] = ['en', 'fr', 'de', 'es', 'pt']
+export const LANGS: readonly Lang[] = ['en', 'fr', 'de', 'es', 'pt', 'ru']
 
 /** The locale numbers, plurals and dates are written in, per language. */
-export const LOCALES: Record<Lang, string> = { en: 'en-US', fr: 'fr-FR', es: 'es-ES', pt: 'pt-BR', de: 'de-DE' }
+export const LOCALES: Record<Lang, string> = {
+  en: 'en-US',
+  fr: 'fr-FR',
+  es: 'es-ES',
+  pt: 'pt-BR',
+  de: 'de-DE',
+  ru: 'ru-RU',
+}
 
 /** The ids of the interface texts: en.json is their source. */
 export type MessageId = keyof typeof en
 
-/** The base of a plural family: `x` for `x.one` / `x.other`. */
+/** The base of a plural family: `x` for `x.one` / `x.other` (and `x.few` / `x.many` where a language has them: Russian). */
 export type PluralBase = { [K in MessageId]: K extends `${infer B}.other` ? B : never }[MessageId]
 
 export type Values = Record<string, string | number>
@@ -132,6 +141,6 @@ export function createI18n<Id extends string = string, Base extends string = str
 }
 
 export const { i18n, t, tn, tId, tBackend } = createI18n<MessageId, PluralBase>(
-  { en, fr, de, es, pt },
-  { fr: frBackend, de: deBackend, es: esBackend, pt: ptBackend },
+  { en, fr, de, es, pt, ru },
+  { fr: frBackend, de: deBackend, es: esBackend, pt: ptBackend, ru: ruBackend },
 )

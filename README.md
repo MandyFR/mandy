@@ -159,9 +159,9 @@ Five pages, in the order of the top bar:
     which the launcher downloads only when you click *Download*, from NVIDIA's RTX Remix 1.6.1 release (557 MB
     downloaded, 254 MB kept), and checks by size, SHA-256 and NVIDIA's signature. It has not been tested with frame
     generation yet;
-  - graphics, display and ray tracing options, the language (English, French, Spanish, Portuguese, German), the
-    folders (game, `leonida.exe`, data, cache), *Skip intro movies*, the look of the launcher, and *Clear
-    shader cache*.
+  - graphics, display and ray tracing options, the language (English, French, Spanish, Portuguese, German,
+    Russian), the folders (game, `leonida.exe`, data, cache), *Skip intro movies*, the look of the launcher, and
+    *Clear shader cache*.
 
   The NVIDIA, AMD and Intel files these options need (DLSS, FidelityFX, XeSS, Streamline...) are not in the
   repository: the launcher downloads each from its publisher's own release when it is needed, and checks every file

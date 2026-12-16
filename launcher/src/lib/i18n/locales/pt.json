@@ -1061,6 +1061,7 @@
   "settings.paths.language.option.es": "Español",
   "settings.paths.language.option.fr": "Français",
   "settings.paths.language.option.pt": "Português",
+  "settings.paths.language.option.ru": "Русский",
   "settings.paths.nvProfile.hint": "Tamanho do cache de shaders e multithreading para o jogo",
   "settings.paths.nvProfile.label": "Perfil de driver da NVIDIA",
   "settings.paths.nvProfile.not_nvidia": "Somente para placas de vídeo NVIDIA",
