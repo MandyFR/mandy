@@ -342,6 +342,42 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
+/// What a copy of a subresource of a title texture (`crate::list::copy_into_block`) needs from
+/// the barriers, by the layout the subresource has at that point of the list (`None` where the
+/// texture has no such subresource).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyBracket {
+    /// No subresource of the texture: no copy is recorded.
+    Invalid,
+    /// Its layout already holds the copy's read: no layout barrier.
+    Unbracketed,
+    /// Its layout must be taken to COPY_SOURCE (from this one) and back.
+    Around(u32),
+}
+
+pub(crate) fn copy_bracket(layout: Option<u32>) -> CopyBracket {
+    match layout {
+        None => CopyBracket::Invalid,
+        Some(layout) if holds(layout, ACCESS_COPY_SOURCE) => CopyBracket::Unbracketed,
+        Some(layout) => CopyBracket::Around(layout),
+    }
+}
+
+/// `LEONIDA_COPY_LAYOUTS`: a readback item's copy of a texture (the phone's photographs) takes
+/// the level to a layout the copy may read it in, and back ([`copy_bracket`]). The title
+/// records the copy as one of memory, with no such barrier, which the console does not need.
+/// On by default on an AMD card, whose targets are compressed until a barrier says otherwise:
+/// the copy read black there, another port found. NVIDIA's driver reads them in any layout.
+pub(crate) fn copy_layouts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        leonida_shader::emit::amd::form_on(
+            leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_COPY_LAYOUTS").ok().as_deref()),
+            leonida_shader::emit::host_amd(),
+        )
+    })
+}
+
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
@@ -2108,6 +2144,17 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_bracket_separates_held_and_unheld_layouts_from_invalid() {
+        assert_eq!(copy_bracket(None), CopyBracket::Invalid);
+        for layout in [LAYOUT_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_GENERIC_READ] {
+            assert_eq!(copy_bracket(Some(layout)), CopyBracket::Unbracketed, "{layout}");
+        }
+        for layout in [LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS, LAYOUT_COPY_DEST, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED] {
+            assert_eq!(copy_bracket(Some(layout)), CopyBracket::Around(layout), "{layout}");
+        }
+    }
 
     #[test]
     fn sync_none_is_kept_only_with_no_access() {

@@ -13142,6 +13142,14 @@ impl HostList {
         Some(layout)
     }
 
+    /// The host layout subresource `index` of `copy` is in at this point of the list's
+    /// recording, as [`HostList::layout_now`] for a texture of any shape.
+    pub(crate) fn layout_of_now(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, index: u32) -> Option<u32> {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let own = entries.iter().filter(|e| std::sync::Arc::ptr_eq(&e.0, copy)).map(|&(_, sub, layout)| (sub, layout));
+        copy.layout_after(own, index)
+    }
+
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
     /// is about to be used in this list in a way that needs legacy state
     /// `wanted`: moved there from the state the list has it in, its resting
