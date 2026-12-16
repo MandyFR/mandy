@@ -9,6 +9,22 @@
 //! copies. The heap's live and peak bytes, the card's memory, readback
 //! objects, buffer-object uploads and open locks already have lines of their
 //! own (`crate::hostmem`, `crate::host`, `crate::copyback`, `crate::bufobj`).
+//!
+//! Further counters, each for a question of that later stage:
+//!
+//! - buffer creations that allocate, by the kind predicted at the allocation,
+//!   and how many were registered as predicted ([`creation`]);
+//! - texture reads of the heap, by reader ([`texture_read`]);
+//! - the textures uploaded at events, by shape ([`upload`]);
+//! - taken buffers: uses by lists under an open write lock, write locks
+//!   opened while work using the buffer had not finished on the card, and
+//!   lock-close uploads by ring members and others ([`taken_used`],
+//!   [`taken_lock_opened`], [`taken_lock_closed`]);
+//! - texture events at an address whose previous upload's submission had
+//!   not finished on the card ([`texture_event`]);
+//! - the release path, since the start: the frees of a buffer's memory
+//!   inside its release, and what the heap's free function returns
+//!   ([`release_began`], [`release_ended`], [`heap_freed`]).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
