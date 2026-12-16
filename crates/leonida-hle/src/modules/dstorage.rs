@@ -2141,6 +2141,14 @@ mod queue_tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// Held by each test that uses the program's one scheduler: a test that
+    /// takes a read from it by hand would take another test's, which then
+    /// waits for a read nobody makes.
+    fn alone_on_the_scheduler() -> std::sync::MutexGuard<'static, ()> {
+        static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ALONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn queue_for_test() -> *mut Instance<Queue> {
         let desc = QueueDesc { source_type: 0, capacity: 8, priority: 0, name: std::ptr::null(), unknown: 1 };
         let mut raw = std::ptr::null_mut();
@@ -2150,6 +2158,7 @@ mod queue_tests {
 
     #[test]
     fn cancelling_a_queue_leaves_an_overlapping_running_read_protected() {
+        let _alone = alone_on_the_scheduler();
         let (a, b) = (queue_for_test(), queue_for_test());
         let mut bytes = [0u8; 96];
         let source = [1u8; 32];
@@ -2454,6 +2463,7 @@ mod queue_tests {
 
     #[test]
     fn closing_unsubmitted_status_releases_ownership_without_completing_it() {
+        let _alone = alone_on_the_scheduler();
         let queue = queue_for_test();
         let array = status_array_for_test(1);
         enqueue_status(queue, array, 0);
@@ -2807,6 +2817,7 @@ mod queue_tests {
 
     #[test]
     fn close_lane_releases_unsubmitted_mip_destinations() {
+        let _alone = alone_on_the_scheduler();
         let _one = mip_buffers();
         let q = queue_for_test();
         let (handle, ptr) = mip_handle_with_buffer(64);
@@ -2839,6 +2850,7 @@ mod queue_tests {
 
     #[test]
     fn close_lane_releases_submitted_unstarted_mip_destinations() {
+        let _alone = alone_on_the_scheduler();
         let _one = mip_buffers();
         let q = queue_for_test();
         let (handle, ptr) = mip_handle_with_buffer(64);
@@ -2895,6 +2907,7 @@ mod queue_tests {
 
     #[test]
     fn enqueue_on_closed_queue_releases_mip_destination() {
+        let _alone = alone_on_the_scheduler();
         let _one = mip_buffers();
         let q = queue_for_test();
         close(q);
@@ -2936,6 +2949,7 @@ mod queue_tests {
 
     #[test]
     fn file_read_completes_after_title_releases_file_handle() {
+        let _alone = alone_on_the_scheduler();
         let path = std::env::temp_dir().join(format!("leonida-dstorage-file-addref-{}", std::process::id()));
         let expected: Vec<u8> = (0..64u8).map(|b| b.wrapping_mul(3).wrapping_add(7)).collect();
         std::fs::write(&path, &expected).unwrap();
@@ -2988,6 +3002,7 @@ mod queue_tests {
 
     #[test]
     fn closing_queue_and_closed_enqueue_release_file_reference() {
+        let _alone = alone_on_the_scheduler();
         let path = std::env::temp_dir().join(format!("leonida-dstorage-file-close-{}", std::process::id()));
         std::fs::write(&path, [0x5Au8; 64]).unwrap();
         let file = open_file_for_test(&path);
