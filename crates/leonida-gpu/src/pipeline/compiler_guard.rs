@@ -61,7 +61,7 @@ pub(super) fn take_fault() -> bool {
 /// (`apps/leonida` `warm.rs`), far over what the slowest takes.
 const STUCK: Duration = Duration::from_secs(180);
 
-/// The guarded creations running now, with when they began, and when the
+/// The makings and guarded creations running now, with when they began, and when the
 /// first fault was caught.
 struct Running {
     began: Vec<(u64, Instant)>,
@@ -83,8 +83,17 @@ fn running() -> std::sync::MutexGuard<'static, Running> {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A creation in [`RUNNING`] while it lives.
-struct Entry(u64);
+/// A pipeline's whole making about to start on this thread, held while it
+/// runs where the guard is on: its root signature and its blob are asked of
+/// the same driver, and can wait on the same lock as the creation. A fault of
+/// an earlier creation here is not this pipeline's.
+pub(super) fn making() -> Option<Entry> {
+    take_fault();
+    on().then(Entry::new)
+}
+
+/// A making or a creation in [`RUNNING`] while it lives.
+pub(super) struct Entry(u64);
 
 impl Entry {
     fn new() -> Entry {

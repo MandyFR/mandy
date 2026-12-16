@@ -221,6 +221,7 @@ impl Pending {
             // Leonida (Mandy's `Pending::make`): the misses met are this title pipeline's
             // (`super::library::making_title`), and a long making is noted (`slow-pipelines.txt`).
             let began = Instant::now();
+            let _running = super::compiler_guard::making();
             let made = super::library::making_title(&self.key, || match &self.base {
                 None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
                 Some(base) => {
