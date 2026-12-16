@@ -523,6 +523,16 @@ fn no_upload_memory() {
     SAID.call_once(|| tracing::warn!("the fed graphics heap: no upload memory; a range did not go up (said once)"));
 }
 
+/// How the heap is fed, for the line said when its card buffer is made.
+fn fed_words(in_place: bool) -> &'static str {
+    if in_place {
+        "one buffer in card memory the CPU maps, written in place from title memory at the title's announcements \
+         (LEONIDA_FED_INPLACE): no upload memory, no copy, no wait for the copy queue on its account"
+    } else {
+        "one buffer in the card's memory, fed from title memory at the title's announcements through the copy queue"
+    }
+}
+
 /// The fed heap `shadow` (`Shadow::fed`) is made: it is registered, and its
 /// whole range goes up from title memory, under the feed's lock (an
 /// announcement is then either before it, and inside it, or after it, and
@@ -581,8 +591,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         drop(feed);
         drop(made);
         tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+            "the title's graphics heap {start:#x}+{len:#x}: {}; nothing compared, nothing fetched back, no guards",
+            fed_words(shadow.inplace().is_some())
         );
         return true;
     }
@@ -1738,7 +1748,9 @@ pub(crate) fn report(frames: f64) {
 /// the submissions put behind it: `crate::host` `copy_line`.)
 pub(crate) fn line(frames: f64) {
     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
-    crate::copyshare::fed_second(fed_counts(&c));
+    let wrote = WROTE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let [ranges, bytes, held_ns] = fed_counts(&c);
+    crate::copyshare::fed_second([ranges, bytes, held_ns, wrote[0], wrote[1], wrote[2]]);
     if !made() {
         return;
     }
@@ -2334,5 +2346,13 @@ mod tests {
         assert!(card_memory[..100].iter().chain(&card_memory[4196..6000]).chain(&card_memory[6016..]).all(|&b| b == 0xAA));
         drop(Held(LOCK.lock().unwrap()));
         assert_eq!(fences(), before + 1, "a lock section that wrote nothing is not fenced");
+    }
+
+    #[test]
+    fn the_start_line_says_how_the_heap_is_fed() {
+        assert!(fed_words(false).contains("through the copy queue"));
+        let in_place = fed_words(true);
+        assert!(in_place.contains("written in place") && in_place.contains("LEONIDA_FED_INPLACE"), "{in_place}");
+        assert!(!in_place.contains("through the copy queue"), "{in_place}");
     }
 }

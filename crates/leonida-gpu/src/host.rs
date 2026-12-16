@@ -1180,7 +1180,8 @@ mod graphics_queue_calls_tests {
         assert!(feed < copies);
         let heapfeed = include_str!("heapfeed.rs");
         let line = &heapfeed[once(heapfeed, "pub(crate) fn line(frames: f64) {")..];
-        let fed = line.find(&format!("crate::copyshare::{}(fed_counts(&c));", "fed_second")).expect("the feed's counts handed over");
+        let fed = line
+            .find(&format!("crate::copyshare::{}([ranges, bytes, held_ns, wrote[0], wrote[1], wrote[2]]);", "fed_second")).expect("the feed's counts handed over");
         assert!(fed < line.find("if !made() {").expect("the return for no heap made"));
     }
 }
