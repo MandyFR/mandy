@@ -11404,6 +11404,14 @@ impl Host {
         })
     }
 
+    /// Signals `fence` with `value` on the graphics queue, behind the
+    /// presents made so far (`LEONIDA_PACER_TIMES`'s read-out,
+    /// `crate::pacertimes`).
+    pub(crate) fn signal_after_present(&self, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        // SAFETY: our queue and the caller's fence.
+        self.with_queue(crate::queues::GRAPHICS, |queue| unsafe { queue.Signal(fence, value) })
+    }
+
     /// Runs `list`, a closed list of frame generation's
     /// (`crate::dlssfg`), on the graphics queue, behind everything sent to
     /// it so far, and signals `fence` with `value` behind it. The list

@@ -57,6 +57,7 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+mod pacertimes;
 /// DLSS Neural Rendering (DLSS 5) over the upscaled picture, where asked for.
 pub mod dlssnr;
 /// NVIDIA Reflex 2 Frame Warp, experimental, off by default.

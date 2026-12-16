@@ -1751,6 +1751,8 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
+    /// Follows our presents (`LEONIDA_PACER_TIMES`); none when it is off.
+    times: Option<crate::pacertimes::Tracker>,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1788,6 +1790,7 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            times: crate::pacertimes::on().then(|| crate::pacertimes::Tracker::new(host)).flatten(),
         })
     }
 
@@ -1944,7 +1947,14 @@ impl Presenting {
             recorded.ack
         });
         if ran {
-            self.present(host, overlay_ack);
+            self.present(
+                host,
+                overlay_ack,
+                match shown {
+                    Shown::Generated(_) => crate::pacertimes::Kind::Generated,
+                    Shown::Kept => crate::pacertimes::Kind::Kept,
+                },
+            );
             match shown {
                 Shown::Generated(_) => &RUN_SHOWN_GENERATED,
                 Shown::Kept => &RUN_SHOWN_KEPT,
@@ -1953,12 +1963,16 @@ impl Presenting {
         }
     }
 
-    fn present(&self, host: &Host, ack: Option<crate::overlay::PresentAck>) {
+    fn present(&self, host: &Host, ack: Option<crate::overlay::PresentAck>, kind: crate::pacertimes::Kind) {
         let _zone = leonida_tracy::zone!("frame generation: swap chain Present");
         // Under the graphics queue's lock (`Host::present_swap_chain`): the
         // submit thread's ExecuteCommandLists/Signal on that queue must not
         // run inside the driver at the same time as this Present.
+        let called = self.times.as_ref().map(|_| Instant::now());
         let result = host.present_swap_chain(&self.swap_chain);
+        if let (Some(times), Some(called)) = (&self.times, called) {
+            times.presented(host, kind, called, Instant::now());
+        }
         crate::host::presented(result);
         crate::overlay::acknowledge(result, ack);
         PRESENTED.fetch_add(1, Relaxed);
@@ -3293,10 +3307,15 @@ fn pacer() {
                     *at += shift;
                 }
             } else {
-                presenting = WAITING
-                    .wait_timeout(presenting, Duration::from_micros(500))
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
+                let wanted = crate::pacertimes::on().then(|| Instant::now() + Duration::from_micros(500));
+                let (guard, waited) =
+                    WAITING.wait_timeout(presenting, Duration::from_micros(500)).unwrap_or_else(|e| e.into_inner());
+                presenting = guard;
+                if let Some(wanted) = wanted
+                    && waited.timed_out()
+                {
+                    crate::pacertimes::polled(wanted, Instant::now());
+                }
                 continue;
             }
         }
@@ -3306,7 +3325,12 @@ fn pacer() {
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    let (guard, waited) =
+                        WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner());
+                    if waited.timed_out() && crate::pacertimes::on() {
+                        crate::pacertimes::woke(at, Instant::now());
+                    }
+                    guard
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
