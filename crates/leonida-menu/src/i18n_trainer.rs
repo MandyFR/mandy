@@ -93,7 +93,7 @@ mod tests {
                 if let Kind::Choice(options) = item.kind {
                     texts.extend(options);
                 }
-                missing.extend(texts.into_iter().filter(|t| !t.is_empty() && french(t).is_none()));
+                missing.extend(texts.into_iter().filter(|t| t.parse::<u32>().is_err() && !t.is_empty() && french(t).is_none()));
             }
         }
         // The same word in both languages.

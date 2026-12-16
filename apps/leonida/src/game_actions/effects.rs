@@ -70,12 +70,11 @@ const EXPLODE_VEHICLE: u64 = 0x13A8_9628_8A23_1261;
 /// SET_VEHICLE_TYRE_BURST (Vehicle, int tyre, BOOL on the rim, float) and SET_VEHICLE_DOOR_BROKEN (Vehicle, int, BOOL).
 const SET_VEHICLE_TYRE_BURST: u64 = 0x7EBE_F0D1_E7E8_8C8D;
 const SET_VEHICLE_DOOR_BROKEN: u64 = 0x5E39_287F_6999_30DF;
-/// SET_VEHICLE_FORWARD_SPEED (Vehicle, float, BOOL), SET_VEHICLE_GRAVITY, SET_VEHICLE_FULLBEAM and
-/// SET_VEHICLE_INTERIORLIGHT (Vehicle, BOOL).
+/// SET_VEHICLE_FORWARD_SPEED (Vehicle, float, BOOL), SET_VEHICLE_GRAVITY and SET_VEHICLE_FULLBEAM
+/// (Vehicle, BOOL).
 const SET_VEHICLE_FORWARD_SPEED: u64 = 0x60ED_0918_0606_D50B;
 const SET_VEHICLE_GRAVITY: u64 = 0x588A_DBCC_60B3_3179;
 const SET_VEHICLE_FULLBEAM: u64 = 0x9408_EC23_8C9C_66B2;
-const SET_VEHICLE_INTERIORLIGHT: u64 = 0x0A0E_B658_A091_99B2;
 const SET_VEHICLE_DOORS_LOCKED: u64 = 0xF8A2_AA26_6908_7595;
 const GET_VEHICLE_ENGINE_HEALTH: u64 = 0xBC4D_DF7E_6F24_0053;
 const GET_VEHICLE_BODY_HEALTH: u64 = 0x81CC_3E91_BDEE_C47A;
@@ -573,7 +572,7 @@ impl Game {
     ///
     /// # Safety
     /// On the title's thread, from the deferred call, with the arguments that native takes after a ped.
-    unsafe fn on_player(&self, hash: u64, rest: &[u64]) -> Result<(), String> {
+    pub(super) unsafe fn on_player(&self, hash: u64, rest: &[u64]) -> Result<(), String> {
         // SAFETY: forwarded from this function's contract.
         let [p0, p1] = unsafe { self.player_ref() }?;
         let args: Vec<u64> = [p0, p1].into_iter().chain(rest.iter().copied()).collect();
