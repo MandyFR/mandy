@@ -233,6 +233,10 @@ impl Pending {
                     made
                 }
             });
+            // The AMD driver's compiler faulted on it and was caught: listed, not made again.
+            if super::compiler_guard::take_fault() {
+                super::guard::note_faulted(&self.key);
+            }
             // (A pipeline passed over makes nothing: no time to note.)
             if !super::library::naming() {
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);

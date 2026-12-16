@@ -5,14 +5,20 @@
 //! `LEONIDA_COMPILER_GUARD=0`: as without it. Only a native AMD card; every
 //! other card calls the driver as before. Not tried on an AMD card yet.
 //!
-//! The interrupted compiler may keep a lock: the pipeline is not asked again
-//! in other forms ([`faulted`]), and the processes that only make pipelines
-//! run without the guard (`apps/leonida` `warm.rs`): there a fault ends the
-//! process, which names its pipeline and starts with a driver afresh.
+//! The interrupted compiler may keep a lock, on which a later creation would
+//! wait for ever, the game frozen without a word. So the pipeline is not asked
+//! again in other forms ([`faulted`]) nor at the next starts (`warm-bad.txt`,
+//! [`take_fault`]), and after a fault a creation still running after [`STUCK`]
+//! ends the game as the fault would have, with the reason in the log
+//! ([`watch`]). The processes that only make pipelines run without the guard
+//! (`apps/leonida` `warm.rs`): there a fault ends the process, which names its
+//! pipeline and starts with a driver afresh.
 //! Adapted from skuza-oss/vodka, GPL-3.0-or-later (see docs/credits.md).
 
+use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_PIPELINE_STATE_STREAM_DESC,
@@ -37,6 +43,96 @@ const FAULTED: HRESULT = HRESULT(0xA04C_0001_u32 as i32);
 /// not tried again without its blob or its geometry stage.
 pub(super) fn faulted(code: HRESULT) -> bool {
     code == FAULTED
+}
+
+thread_local! {
+    /// A fault was caught on this thread since [`take_fault`] last asked.
+    static FAULT_HERE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether a creation on this thread faulted since this was last asked: the
+/// caller, who knows the pipeline, has it left out of the next starts.
+pub(super) fn take_fault() -> bool {
+    FAULT_HERE.replace(false)
+}
+
+/// How long a creation may take after a fault before it is held to wait on
+/// what the fault left behind: as long as a precompile gives one
+/// (`apps/leonida` `warm.rs`), far over what the slowest takes.
+const STUCK: Duration = Duration::from_secs(180);
+
+/// The guarded creations running now, with when they began, and when the
+/// first fault was caught.
+struct Running {
+    began: Vec<(u64, Instant)>,
+    next: u64,
+    fault: Option<Instant>,
+}
+
+static RUNNING: Mutex<Running> = Mutex::new(Running { began: Vec::new(), next: 0, fault: None });
+
+impl Running {
+    /// Whether a creation has run for [`STUCK`] since the fault, at `now`.
+    fn stuck(&self, now: Instant) -> bool {
+        let Some(fault) = self.fault else { return false };
+        self.began.iter().any(|&(_, began)| now.saturating_duration_since(began.max(fault)) >= STUCK)
+    }
+}
+
+fn running() -> std::sync::MutexGuard<'static, Running> {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A creation in [`RUNNING`] while it lives.
+struct Entry(u64);
+
+impl Entry {
+    fn new() -> Entry {
+        let mut r = running();
+        let id = r.next;
+        r.next += 1;
+        r.began.push((id, Instant::now()));
+        Entry(id)
+    }
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        running().began.retain(|&(id, _)| id != self.0);
+    }
+}
+
+/// From the first fault on: a thread that ends the game once a creation is
+/// [`Running::stuck`].
+fn watch() {
+    {
+        let mut r = running();
+        if r.fault.is_some() {
+            return;
+        }
+        r.fault = Some(Instant::now());
+    }
+    let started = std::thread::Builder::new().name("leonida-compiler-guard".into()).spawn(|| loop {
+        std::thread::sleep(Duration::from_secs(5));
+        if running().stuck(Instant::now()) {
+            tracing::error!(
+                "host pipeline: a creation has waited {} s since the AMD driver's shader compiler faulted: the driver is taken to be stuck, the game ends here (LEONIDA_COMPILER_GUARD=0: it ends at the fault)",
+                STUCK.as_secs()
+            );
+            // The log's writer and the console get their time.
+            std::thread::sleep(Duration::from_millis(500));
+            // SAFETY: this process. Not a normal exit, whose handlers could wait on the same driver.
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(
+                    windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                    windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION as u32,
+                );
+            }
+        }
+    });
+    if let Err(e) = started {
+        tracing::warn!(error = %e, "host pipeline: the watch after a compiler fault did not start");
+    }
 }
 
 type Guarded<D> = unsafe extern "C" fn(*mut c_void, *const D, *const GUID, *mut *mut c_void, *mut Fault) -> HRESULT;
@@ -128,9 +224,14 @@ pub(crate) unsafe fn stream(device: &ID3D12Device2, desc: &D3D12_PIPELINE_STATE_
 unsafe fn guarded<D>(create: Guarded<D>, device: *mut c_void, desc: &D) -> Result<ID3D12PipelineState> {
     let mut fault = Fault::default();
     let mut out = std::ptr::null_mut();
-    // SAFETY: the caller's; one call, which never comes back into Rust.
-    let code = unsafe { create(device, desc, &ID3D12PipelineState::IID, &mut out, &mut fault) };
+    let code = {
+        let _running = Entry::new();
+        // SAFETY: the caller's; one call, which never comes back into Rust.
+        unsafe { create(device, desc, &ID3D12PipelineState::IID, &mut out, &mut fault) }
+    };
     if fault.module_base != 0 {
+        FAULT_HERE.set(true);
+        watch();
         tracing::error!(
             at = format_args!("amdxc64.dll+{:#x}", fault.instruction - fault.module_base),
             read = format_args!("{:#x}", fault.read_address),
@@ -152,7 +253,7 @@ mod tests {
     use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
-    use super::{Fault, guards};
+    use super::{Fault, Running, STUCK, guards};
 
     #[test]
     fn only_a_native_amd_card_is_guarded_and_the_switch_turns_it_off() {
@@ -160,6 +261,24 @@ mod tests {
         assert!(!guards(true, false, true));
         assert!(!guards(true, true, false));
         assert!(!guards(false, false, false));
+    }
+
+    /// Nothing is stuck before a fault, nor for the time a creation ran before
+    /// it; one still running [`STUCK`] after it is.
+    #[test]
+    fn a_creation_is_stuck_only_long_after_a_fault() {
+        let start = std::time::Instant::now();
+        let later = |s: u64| start + std::time::Duration::from_secs(s);
+        let mut r = Running { began: vec![(0, start)], next: 1, fault: None };
+        assert!(!r.stuck(later(10_000)), "no fault");
+        r.fault = Some(later(1_000));
+        assert!(!r.stuck(later(1_000) + STUCK / 2), "the time before the fault does not count");
+        assert!(r.stuck(later(1_000) + STUCK));
+        r.began = vec![(1, later(2_000))];
+        assert!(!r.stuck(later(2_010)), "begun after the fault, just now");
+        assert!(r.stuck(later(2_000) + STUCK));
+        r.began.clear();
+        assert!(!r.stuck(later(90_000)), "none running");
     }
 
     /// A real fault under the guard: a device whose creation reads address 8,

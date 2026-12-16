@@ -1891,14 +1891,14 @@ fn child_command(exe: PathBuf, list: &str, store: bool) -> Command {
     let mut command = Command::new(exe);
     command.args(["warm", "--these", list]);
     command.env("LEONIDA_CACHE_CLEANUP", "0");
+    // A fault of the driver's compiler ends this process, which is how its pipeline is found and left out
+    // (`leonida-gpu` `pipeline::compiler_guard`); the game itself keeps the guard.
+    command.env("LEONIDA_COMPILER_GUARD", "0");
     if store {
         command.arg("--store");
     } else {
         // (The store is one process the launcher waits for: not idle.)
         command.creation_flags(IDLE_PRIORITY_CLASS);
-        // A fault of the driver's compiler ends this process, which is how its pipeline is found and left out
-        // (`leonida-gpu` `pipeline::compiler_guard`); the game itself keeps the guard.
-        command.env("LEONIDA_COMPILER_GUARD", "0");
     }
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     command
@@ -2948,9 +2948,9 @@ d x
             let command = child_command(PathBuf::from("leonida.exe"), "1,2", store);
             let set: Vec<_> = command.get_envs().filter(|(name, _)| *name == "LEONIDA_CACHE_CLEANUP").collect();
             assert_eq!(set, [(std::ffi::OsStr::new("LEONIDA_CACHE_CLEANUP"), Some(std::ffi::OsStr::new("0")))], "store {store}");
-            // A compiler fault ends a process that makes pipelines; the store's only reads what is kept.
+            // A compiler fault ends the process, and so names its pipeline.
             let unguarded = command.get_envs().any(|(name, value)| name == "LEONIDA_COMPILER_GUARD" && value == Some("0".as_ref()));
-            assert_eq!(unguarded, !store, "store {store}");
+            assert!(unguarded, "store {store}");
         }
     }
 
