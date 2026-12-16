@@ -14661,6 +14661,7 @@ impl HostList {
                     {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
+                        crate::titlecensus::title_copy(dst, src, len);
                     }
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
@@ -15548,6 +15549,7 @@ pub(crate) fn constant_preview(at: usize) -> Option<[f32; 4]> {
 /// [`read_into`] with no count of reads inside buffers the GPU owns: for
 /// the one reader that is meant to read them, the upload of a taken
 /// buffer's bytes to its copy on the card (`crate::shadow`).
+#[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
     // SAFETY: a slice is valid for writes of its length.
     unsafe { read_title_to(src, dst.as_mut_ptr(), dst.len()) }
@@ -19816,6 +19818,29 @@ impl Host {
     /// Starts in the common state. Counted in `pool` (`crate::hostmem`).
     pub(crate) fn card_mapped_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         self.card_mapped_buffer_as(pool, size, false)
+    }
+
+    /// A heap in the card's memory that the CPU maps, with one buffer over
+    /// all of it, mapped: what a range of title memory would be made of
+    /// (`crate::titlebar`). `GPU_UPLOAD` only, and made directly, not through
+    /// the allocator library, so that the mapping is one heap's. Not counted
+    /// in a pool: only `LEONIDA_TITLE_REBAR=probe` makes one, and releases it
+    /// at once. `each` is told before and after each of the three calls.
+    pub(crate) fn title_mapped_heap(
+        &self,
+        size: u64,
+        each: &mut dyn FnMut(crate::titlebar::Call, bool),
+    ) -> Result<crate::titlebar::Mapped, crate::titlebar::NoMap> {
+        if !self.gpu_upload() {
+            return Err(crate::titlebar::NoMap { call: None, hresult: 0, removed: None });
+        }
+        crate::titlebar::mapped_heap(&self.device, size, each)
+    }
+
+    /// Whether the device has heaps in the card's memory that the CPU maps
+    /// (`crate::titlebar::gpu_upload_supported`).
+    pub(crate) fn gpu_upload(&self) -> bool {
+        crate::titlebar::gpu_upload_supported(&self.device)
     }
 
     /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write

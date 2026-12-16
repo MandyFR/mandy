@@ -177,6 +177,11 @@ pub fn run(
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.
     leonida_hle::modules::xmem::reserve_low4g_cushion();
+    // `LEONIDA_TITLE_REBAR=probe` only (nothing otherwise): one mapping of card
+    // memory of the write-combined heap's size, steered into the title's address
+    // window, reported and released. Here, before the title runs: where a later
+    // stage would make the mapping for real. It creates the host device.
+    leonida_gpu::titlebar::probe_at_start(crate::hooks::WC_HEAP);
     // Release DualSense adaptive triggers and stop pad rumble if `run` returns
     // normally or unwinds after startup.
     struct PadReleaseGuard;

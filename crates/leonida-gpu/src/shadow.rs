@@ -310,27 +310,39 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     let host = host()?;
+    #[cfg(feature = "diagnostics")]
+    use crate::titlecensus::{K, card_refused};
     if !host.card_ready() {
+        #[cfg(feature = "diagnostics")]
+        card_refused(K::RefusedNotReady);
         return None;
     }
     // Below the host RAM floor (Kelvaroq 0091/0099, ported) a new card
     // copy is not made either: the copy stays on the host. Uploads that
     // return host memory are never gated on this.
     if !crate::host::host_ram_ok() {
+        #[cfg(feature = "diagnostics")]
+        card_refused(K::RefusedPcMemory);
         return None;
     }
     // Only while the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
     if !crate::cardmem::may_place(size) {
+        #[cfg(feature = "diagnostics")]
+        card_refused(K::RefusedBudget);
         return None;
     }
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        card_refused(K::RefusedMost);
         return None;
     }
     let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        card_refused(K::RefusedNotMade);
     }
     buffer
 }
@@ -2078,6 +2090,8 @@ impl Shadow {
     pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
         let len = asked.min(self.start + self.len - address);
         let first = list.hold_copy(self);
+        #[cfg(feature = "diagnostics")]
+        crate::titlecensus::taken_used(self.taken, self.readback.is_some(), self.start);
         // A buffer object's copy: its truth is title memory, which is not
         // the GPU's. A list that uses it while a write lock on it is open is
         // noted (the open-lock count), and the first use of each list said
@@ -5338,6 +5352,17 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             (key, Seen::of(entry), plan)
         };
         let bytes = seen.end - key.0;
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::titlecensus::K;
+            let (made, made_bytes) = match plan {
+                Plan::Uploaded(_) => (K::MadeUploaded, K::MadeUploadedBytes),
+                Plan::Owned => (K::MadeOwned, K::MadeOwnedBytes),
+                Plan::Fed(..) => (K::MadeFed, K::MadeFedBytes),
+                Plan::Mirrored => (K::MadeMirrored, K::MadeMirroredBytes),
+            };
+            crate::titlecensus::copy_made(made, made_bytes, key.0 as usize, bytes as usize);
+        }
         // Made with no lock held.
         let mut copy = match plan {
             Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object, true)?),

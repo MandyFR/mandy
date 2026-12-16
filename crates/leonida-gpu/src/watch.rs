@@ -400,6 +400,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         add(C::Watches, 1);
         add(C::WatchUs, started.elapsed().as_micros() as u64);
         slow(started.elapsed().as_micros() as u64);
+        crate::titlecensus::watch_asked(first * PAGE, last * PAGE, count, started.elapsed().as_micros() as u64);
     }
     let now = j.ahead_asked;
     let Journal { found, written, .. } = j;
@@ -508,6 +509,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
         add(C::Watches, 1);
         add(C::WatchUs, started.elapsed().as_micros() as u64);
         slow(started.elapsed().as_micros() as u64);
+        crate::titlecensus::watch_asked(first * PAGE, last * PAGE, count, started.elapsed().as_micros() as u64);
     }
     j.asked += 1;
     let now = j.asked;
@@ -1381,6 +1383,8 @@ pub fn kernel_write_begins(at: usize, len: usize) {
 /// After [`kernel_write_begins`]: the runtime's write into title memory
 /// `[at, at + len)` is done, whole or in part.
 pub fn kernel_wrote(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::titlecensus::kernel_wrote(at, len);
     write_told(at, len);
 }
 

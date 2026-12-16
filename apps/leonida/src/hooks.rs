@@ -536,7 +536,7 @@ mod alias_pool_tests {
 /// The write-combined heap's size given to the title in place of the
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.
-const WC_HEAP: u64 = 0xF000_0000;
+pub(crate) const WC_HEAP: u64 = 0xF000_0000;
 /// The alias pool's pages given to the title in place of the console's:
 /// the most the title's count holds, since its page allocation turns the
 /// count into bytes with a 32-bit `shl 16` (4 GiB less one page). The
@@ -600,7 +600,8 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
     // SAFETY: the function as it was, with its arguments; its `rax` is passed back.
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(WC_HEAP_FREE.load(Ordering::Acquire)) };
-    original(allocator, at)
+    // (The census of the release path, in diagnostics builds, keeps what it left in `rax`, as information only.)
+    leonida_hle::wcheap::heap_free_followed(at as usize, || original(allocator, at))
 }
 
 /// Gives the title's write-combined heap and its alias pool room past the
@@ -1970,7 +1971,8 @@ extern "system" fn buffer_parts_released(parts: *const u8) -> u64 {
     let (memory, cpu_kind) =
         unsafe { (parts.add(0x18).cast::<u64>().read_unaligned() as usize, parts.add(0x10).read()) };
     leonida_hle::wcheap::released(memory, cpu_kind);
-    original(parts)
+    // (The census of the release path, in diagnostics builds, counts the frees of that memory meanwhile.)
+    leonida_hle::wcheap::parts_release_followed(memory, cpu_kind, || original(parts))
 }
 
 /// Detours the write-combined heap's write windows (`gbuf_ring_lock_write`,

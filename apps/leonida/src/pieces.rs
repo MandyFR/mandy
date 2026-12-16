@@ -170,6 +170,10 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
         desc[48..52].copy_from_slice(&flags.to_le_bytes());
         let memory = if init == 0 || get::<u64>(init + 0x10) == 0 {
             let mem_flags = get::<u8>(buf + 0x10);
+            // The creation's predicted kind, noted with the size for the
+            // census of diagnostics builds (`leonida_gpu::wcheap`).
+            #[cfg(feature = "diagnostics")]
+            let _kind = leonida_hle::wcheap::allocating(size as usize);
             // SAFETY: the title's allocator, four integer arguments.
             let alloc: extern "system" fn(u64, u64, u64, u64) -> u64 = std::mem::transmute(a.f(c.alloc_gpu_memory));
             let memory = alloc(u64::from(mem_flags >> 3 & 3), u64::from(mem_flags & 3), u64::from(size), 16);

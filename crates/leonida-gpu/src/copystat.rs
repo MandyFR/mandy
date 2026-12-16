@@ -1602,6 +1602,7 @@ pub(crate) fn log(frames: f64) {
     crate::finals::report(frames);
     crate::shadow::padded_report(frames);
     crate::askwhy::report(frames);
+    crate::titlecensus::report(frames);
 }
 
 thread_local! {
