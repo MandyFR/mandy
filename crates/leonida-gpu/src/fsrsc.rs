@@ -130,7 +130,8 @@ const BARS: &str = "the picture lies between black bars, the window's shape not 
 
 /// Whether a back buffer of `size` has the picture between black bars in a window of client size `window`. The generation maps the depth and the motion
 /// vectors on the picture from its top left corner, and takes none that lies inside a larger one (the runtime's
-/// documentation, "Letterboxing or pillarboxing"): ghosts follow what moves.
+/// documentation, "Letterboxing or pillarboxing"). (The ghost FSR draws under a moving car is stronger with bars, but is
+/// there without them and through leonida's own pacer too: they are not its one cause.)
 fn barred(size: [u32; 2], window: Option<[u32; 2]>) -> bool {
     window.is_some_and(|window| crate::planes::aspect_viewport_in(size, window).is_some())
 }
