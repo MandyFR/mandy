@@ -32,6 +32,9 @@ pub(crate) struct Queued {
     pub(crate) offset: u64,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    /// Its number among the copies of all lanes: that of its last
+    /// announcement, where it joins several.
+    pub(super) seq: u64,
 }
 
 impl Queued {
@@ -118,28 +121,63 @@ impl<B: PartialEq> Queue<B> {
         piece
     }
 
-    /// Queues the copy of `len` bytes at `place` to `at`: more of the copy
-    /// queued last where it lies right behind it at both ends.
-    pub(super) fn push(&mut self, place: &Place, at: u64, len: u64) {
-        let next = Queued { piece: place.piece, offset: place.offset, at, len };
-        if let Some(last) = self.copies.last_mut() {
+    /// Queues the copy of `len` bytes at `place` to `at`, numbered `seq`: more
+    /// of the copy queued last where it lies right behind it at both ends and
+    /// no other lane queued one between them, which might write bytes of
+    /// either.
+    pub(super) fn push(&mut self, place: &Place, at: u64, len: u64, seq: u64) {
+        let next = Queued { piece: place.piece, offset: place.offset, at, len, seq };
+        if let Some(last) = self.copies.last_mut()
+            && last.seq + 1 == seq
+        {
             let pieces = &self.pieces;
             let same = last.piece == next.piece
                 || pieces[last.piece as usize].buffer == pieces[next.piece as usize].buffer;
             if let Some(len) = last.joined(&next, same) {
-                last.len = len;
+                (last.len, last.seq) = (len, seq);
                 return;
             }
         }
         self.copies.push(next);
     }
 
-    /// Everything queued since the last drain. The shared piece goes with
-    /// it: the next announcement cuts another, since this one is given back
-    /// by the submission that takes it.
-    pub(super) fn take(&mut self) -> (Vec<Queued>, Vec<Cut<B>>) {
+    /// Everything queued since the last drain goes into `all`. The shared
+    /// piece goes with it: the next announcement cuts another, since this
+    /// one is given back by the submission that takes it.
+    pub(super) fn take_into(&mut self, all: &mut Gathered<B>) {
         self.shared = None;
-        (std::mem::take(&mut self.copies), std::mem::take(&mut self.pieces))
+        all.in_shared += std::mem::take(&mut self.in_shared);
+        if self.copies.is_empty() {
+            return;
+        }
+        let before = all.pieces.len() as u32;
+        all.pieces.append(&mut self.pieces);
+        all.copies.extend(self.copies.drain(..).map(|q| Queued { piece: before + q.piece, ..q }));
+        all.lanes += 1;
+        // The room stays for the next drain's, but for a burst's.
+        self.copies.shrink_to(1 << 14);
+    }
+}
+
+/// What a drain takes from the lanes.
+pub(super) struct Gathered<B> {
+    pub(super) copies: Vec<Queued>,
+    pub(super) pieces: Vec<Cut<B>>,
+    pub(super) in_shared: u64,
+    /// Lanes that had copies.
+    lanes: u32,
+}
+
+impl<B> Gathered<B> {
+    pub(super) fn with_room(copies: usize) -> Self {
+        Gathered { copies: Vec::with_capacity(copies), pieces: Vec::new(), in_shared: 0, lanes: 0 }
+    }
+
+    /// The copies in the order of their numbers, as one lane's are.
+    pub(super) fn in_order(&mut self) {
+        if self.lanes > 1 {
+            self.copies.sort_unstable_by_key(|q| q.seq);
+        }
     }
 }
 
@@ -193,7 +231,7 @@ mod tests {
 
     #[test]
     fn copies_join_only_where_both_ends_touch() {
-        let q = |offset, at, len| Queued { piece: 0, offset, at, len };
+        let q = |offset, at, len| Queued { piece: 0, offset, at, len, seq: 0 };
         assert_eq!(q(0, 1024, 256).joined(&q(256, 1280, 512), true), Some(768));
         // The upload memory is padded to 16 bytes: no join across the pad.
         assert_eq!(q(0, 1024, 20).joined(&q(32, 1044, 16), true), None);
@@ -227,15 +265,19 @@ mod tests {
             for share in [false, true] {
                 let (mut arenas, mut queue) = (Arenas::new(), Queue::<usize>::new());
                 let mut card = vec![0u8; HEAP];
+                let mut seq = 0;
                 for chunk in writes.chunks(97) {
                     for &(at, len, value) in chunk {
                         let fresh = value % 50 == 49;
                         let place = queue.room(len, share, fresh, |n| arenas.cut(n)).unwrap();
                         // SAFETY: `len` bytes cut for this write alone.
                         unsafe { std::ptr::write_bytes(place.data, value, len as usize) };
-                        queue.push(&place, at, len);
+                        queue.push(&place, at, len, seq);
+                        seq += 1;
                     }
-                    let (copies, pieces) = queue.take();
+                    let mut all = Gathered::with_room(0);
+                    queue.take_into(&mut all);
+                    let Gathered { copies, pieces, .. } = all;
                     for c in &copies {
                         let from = &arenas.memory[pieces[c.piece as usize].buffer];
                         card[c.at as usize..(c.at + c.len) as usize]
@@ -261,5 +303,31 @@ mod tests {
             assert!(queue.room(len, true, false, |_| Err(())).is_err());
             assert!(queue.pieces.is_empty() && queue.shared.is_none() && queue.in_shared == 0);
         }
+    }
+
+    /// Two lanes: copies join only when numbered one behind the other, and a
+    /// drain puts them in the order of their numbers, so bytes announced again
+    /// on another lane are written last by the last announcement.
+    #[test]
+    fn a_copy_of_another_lane_between_two_keeps_them_apart() {
+        let mut arenas = Arenas::new();
+        let mut lanes = [Queue::<usize>::new(), Queue::new()];
+        let mut write = |lane: usize, at: u64, seq: u64| {
+            let place = lanes[lane].room(16, true, false, |n| arenas.cut(n)).unwrap();
+            lanes[lane].push(&place, at, 16, seq);
+        };
+        write(0, 0, 0);
+        write(0, 16, 1); // joins 0
+        write(1, 24, 2); // over a part of 1 and of 3
+        write(0, 32, 3); // touches 1 at both ends, numbered past 2: apart
+        write(1, 40, 4);
+        let mut all = Gathered::with_room(0);
+        for lane in &mut lanes {
+            lane.take_into(&mut all);
+        }
+        all.in_order();
+        let got: Vec<_> = all.copies.iter().map(|q| (q.at, q.len, q.seq, q.piece)).collect();
+        assert_eq!(got, [(0, 32, 1, 0), (24, 16, 2, 1), (32, 16, 3, 0), (40, 16, 4, 1)]);
+        assert_eq!((all.pieces.len(), all.in_shared), (2, 5));
     }
 }

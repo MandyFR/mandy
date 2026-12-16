@@ -108,6 +108,14 @@ pub(crate) fn feed_shared_upload() -> bool {
     env_default_on(&ON, "LEONIDA_FEED_SHARED_UPLOAD", "the fed heap's small writes in shared upload pieces")
 }
 
+/// Whether the fed heap's announcements are queued on several lanes, each
+/// with a lock of its own (`LEONIDA_FEED_LANES`, `crate::heapfeed`; on by
+/// default, `0` turns it off: one lane).
+pub(crate) fn feed_lanes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_FEED_LANES", "the fed heap's writes queued on lanes of their own")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -410,7 +418,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 15] = [
+        let flags: [(&str, fn() -> bool); 16] = [
             ("LEONIDA_STREAM_BUDGET_ELASTIC", super::stream_budget_elastic),
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
@@ -424,6 +432,7 @@ mod tests {
             ("LEONIDA_RT_WRITE_RECHECK", super::rt_write_recheck),
             ("LEONIDA_HEAP_RETRY", super::heap_retry),
             ("LEONIDA_FEED_SHARED_UPLOAD", super::feed_shared_upload),
+            ("LEONIDA_FEED_LANES", super::feed_lanes),
             ("LEONIDA_MIPS_KEEP_COMPLETE", super::mips_keep_complete),
             ("LEONIDA_MIPS_TRIM_TRY", super::mips_trim_try),
         ];

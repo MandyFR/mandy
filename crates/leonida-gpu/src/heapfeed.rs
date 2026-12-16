@@ -19,8 +19,14 @@
 //! The feed knows nothing of the title's structures: the hooks turn the
 //! title's calls into byte ranges.
 //!
-//! The feed's lock protects what the feed holds; upload memory is made with
-//! no lock held, since every submission takes the lock, and the range it
+//! The title's threads announce thousands of ranges a frame, many at once, so
+//! the feed is in lanes ([`FEEDS`]), each with its lock and its queue, and a
+//! thread announces on a lane of its own choosing. The lanes' copies are put
+//! back in one order, the one their announcements came in, when a submission
+//! takes them all ([`drain`]; why that order holds: [`Feed`]).
+//!
+//! A lane's lock protects what the lane holds; upload memory is made with
+//! no lock held, since every submission takes the locks, and the range it
 //! was made for is worked out again under the lock before it is cut
 //! (`Feed`).
 //!
@@ -62,7 +68,7 @@ use crate::staging::{Made, Piece, Staging, Want};
 
 mod queue;
 pub(crate) use queue::{Cut, Queued};
-use queue::{Place, Queue};
+use queue::{Gathered, Place, Queue};
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,37 +225,59 @@ impl Drained {
 
 /// The card buffer and what it is of.
 struct Heap {
-    /// Title memory `[start, end)`: the heap's title buffer.
+    /// Title memory `[start, end)`: the heap's title buffer ([`RANGE`], for
+    /// the check's reading).
+    #[cfg(feature = "diagnostics")]
     start: usize,
+    #[cfg(feature = "diagnostics")]
     end: usize,
     /// Its copy, the fed heap (`Shadow::fed`), which holds the card buffer.
     shadow: Arc<Shadow>,
 }
 
-/// What the feed holds, under one lock: an announcement queues its copy
-/// under it, and takes its bytes once it has let it go ([`Taking`]). So the
-/// copies are queued in the order their announcements came, and each holds
-/// bytes read after its own: what an announcement states written is in its
-/// copy and in every one queued behind it, whatever threads announce. A
-/// submission that takes the queue waits for the bytes of the copies in it
-/// once it has let the lock go ([`Readers`], [`readers_done`]).
+/// One lane of the feed, under its lock: an announcement queues its copy
+/// under the lock of its thread's lane ([`my_lane`]), and takes its bytes once
+/// it has let it go ([`Taking`]).
 ///
-/// The lock protects what the feed holds; the host's calls that make memory
+/// The order of the copies. Each gets a number under the lane's lock, before
+/// any of its bytes is read ([`next_seq`], one counter for all lanes). A drain
+/// holds every lane's lock at once ([`all_lanes`]), so it takes every copy
+/// numbered so far and no later one, and puts them in the order of their
+/// numbers. Where the title wrote bytes again after an announcement of them
+/// (A, then the write, then B), B is numbered after A whatever lanes the two
+/// came on, and B's bytes are read after its number was given, so after the
+/// write: the last copy of a byte holds what its last announcement stated,
+/// and a drain that takes B has taken A, so that A's copy never goes up in a
+/// later send than B's. Announcements of the same bytes at the same moment
+/// have no order of their own; each of their copies holds bytes read after
+/// its own number, as they did with one lock.
+///
+/// A submission that takes the queue waits for the bytes of the copies in it
+/// once it has let the locks go ([`Readers`], [`readers_done`]).
+///
+/// The locks protect what the lanes hold; the host's calls that make memory
 /// (upload memory, `crate::staging`) are made with no lock held, since every
-/// submission takes this lock ([`send`]). Where a range needs upload memory
+/// submission takes these locks ([`send`]). Where a range needs upload memory
 /// not yet made, the announcement lets the lock go, has it made, takes the
 /// lock again and goes on from that range ([`written`], [`fill`]).
+///
+/// Locks are taken in one order: lanes by their index, then [`STAGING`].
 struct Feed {
+    /// Set on the first lane only.
     heap: Option<Heap>,
     queue: Queue<ID3D12Resource>,
-    staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
-    /// ([`cards_own`]).
+    /// ([`cards_own`]): each lane has them all.
     cards_own: Vec<(usize, usize)>,
     /// The readers of the copies queued since the last drain ([`Readers`]),
     /// once one is queued with its bytes taken after the lock.
     readers: Option<Arc<Readers>>,
-    /// The heap's named parts ([`regions`]), for the check's report.
+    /// Since the last frame line: per [`Event`], copies queued and their
+    /// bytes ([`COUNTS`]).
+    counts: [u64; 2 * EVENTS],
+    /// The heap's named parts ([`regions`]), for the check's report. This
+    /// and what follows on the first lane only, the one lane there is with
+    /// the check.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
     /// With the check ([`check_on`]): the heap's bytes as the feed queued
@@ -262,19 +290,79 @@ struct Feed {
     follow: Follow,
 }
 
-static FEED: Mutex<Feed> = Mutex::new(Feed {
-    heap: None,
-    queue: Queue::new(),
-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
-    cards_own: Vec::new(),
-    readers: None,
-    #[cfg(feature = "diagnostics")]
-    regions: Vec::new(),
-    #[cfg(feature = "diagnostics")]
-    model: None,
-    #[cfg(feature = "diagnostics")]
-    follow: Follow::new(),
-});
+impl Feed {
+    const fn new() -> Feed {
+        Feed {
+            heap: None,
+            queue: Queue::new(),
+            cards_own: Vec::new(),
+            readers: None,
+            counts: [0; 2 * EVENTS],
+            #[cfg(feature = "diagnostics")]
+            regions: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            model: None,
+            #[cfg(feature = "diagnostics")]
+            follow: Follow::new(),
+        }
+    }
+}
+
+/// How many lanes there are ([`lanes`]: how many are used).
+const LANES: usize = 8;
+
+/// A lane on cache lines of its own.
+#[repr(align(128))]
+struct Lane(Mutex<Feed>);
+
+static FEEDS: [Lane; LANES] = [const { Lane(Mutex::new(Feed::new())) }; LANES];
+
+/// The upload memory all lanes cut from: a small announcement only where its
+/// lane's shared piece is full ([`Queue::room`]).
+static STAGING: Mutex<Staging> = Mutex::new(Staging::new("upload memory of the fed graphics heap", uploads_made));
+
+fn staging() -> std::sync::MutexGuard<'static, Staging> {
+    STAGING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The lanes used: all, or the first alone with `LEONIDA_FEED_LANES=0`, and
+/// with the check, whose model is changed and compared under one lock.
+fn lanes() -> usize {
+    static USED: OnceLock<usize> = OnceLock::new();
+    *USED.get_or_init(|| {
+        #[cfg(feature = "diagnostics")]
+        if check_on() {
+            return 1;
+        }
+        if crate::perf_flags::feed_lanes() { LANES } else { 1 }
+    })
+}
+
+/// The lane this thread announces on: given in turn at its first
+/// announcement.
+// Adapted from skuza-oss/vodka (v0.7.6, the fed heap's eight queues: a queue
+// for each thread in turn, one number across them, all held at a
+// submission), GPL-3.0-or-later.
+fn my_lane() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static MINE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+    if MINE.get() == usize::MAX {
+        MINE.set(NEXT.fetch_add(1, Ordering::Relaxed) % LANES);
+    }
+    MINE.get() % lanes()
+}
+
+/// The number of the next copy queued, under its lane's lock ([`Feed`]).
+fn next_seq() -> u64 {
+    #[repr(align(128))]
+    struct Seq(AtomicU64);
+    static SEQ: Seq = Seq(AtomicU64::new(0));
+    // Not relaxed: a copy numbered after another is queued by a thread that
+    // sees what came before that number.
+    SEQ.0.fetch_add(1, Ordering::AcqRel)
+}
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -294,11 +382,43 @@ pub(crate) fn check_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_HEAP_CHECK").is_some_and(|v| v == "1"))
 }
 
+/// The first lane: what only it holds.
+#[cfg(feature = "diagnostics")]
 fn feed() -> Held<'static, Feed> {
-    Held::new(FEED.lock().unwrap_or_else(|e| e.into_inner()))
+    lane(0)
 }
 
-/// The feed's lock held (or, in the tests, a lock standing for it): in
+/// Lane `i`, its lock taken.
+fn lane(i: usize) -> Held<'static, Feed> {
+    let lane = &FEEDS[i].0;
+    if stats_on() {
+        match lane.try_lock() {
+            Ok(held) => return Held::new(held),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Held::new(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let since = std::time::Instant::now();
+                let held = lane.lock().unwrap_or_else(|e| e.into_inner());
+                LOCK[LOCK_WAITS].fetch_add(1, Ordering::Relaxed);
+                LOCK[LOCK_WAIT_US].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+                return Held::new(held);
+            }
+        }
+    }
+    Held::new(lane.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Every lane used, all held at once, taken by their index.
+fn all_lanes() -> Vec<Held<'static, Feed>> {
+    (0..lanes()).map(lane).collect()
+}
+
+/// With [`stats_on`], since the last frame line: a lane's lock found taken,
+/// and the microseconds waited for it.
+static LOCK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+const LOCK_WAITS: usize = 0;
+const LOCK_WAIT_US: usize = 1;
+
+/// A lane's lock held (or, in the tests, a lock standing for it): in
 /// tests, counted on its thread, so that a drain that would wait for its
 /// readers with it held fails ([`readers_done`]).
 struct Held<'a, T>(std::sync::MutexGuard<'a, T>);
@@ -332,8 +452,8 @@ impl<T> std::ops::DerefMut for Held<'_, T> {
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let released = match FEED.try_lock() {
-        Ok(mut feed) => feed.staging.trim(finished, now),
+    let released = match STAGING.try_lock() {
+        Ok(mut staging) => staging.trim(finished, now),
         Err(_) => return,
     };
     if !released.is_empty() {
@@ -342,22 +462,29 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
 }
 
 /// The heap's title range `[start, end)` once its card buffer is made (0, 0
-/// before): asked with no lock. Set once, under the feed's lock.
+/// before): asked with no lock. Set once, with every lane's lock held.
 static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
-/// Since the last frame line: per [`Event`], copies queued and their bytes;
+/// Since the last frame line: per [`Event`], copies queued and their bytes
+/// (each lane counts its own, [`Feed::counts`]: none here);
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
-/// memory that faulted and went through the kernel; microseconds the
-/// feed's lock was held by announcements.
+/// memory that faulted and went through the kernel; nanoseconds the
+/// lanes' locks were held by announcements ([`timed`]).
 static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * EVENTS + 6];
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
-const HELD_US: usize = 2 * EVENTS + 5;
+const HELD_NS: usize = 2 * EVENTS + 5;
+
+/// Whether the time announcements hold their lane's lock is taken (two reads
+/// of the clock for each): where the lines that say it are.
+fn timed() -> bool {
+    cfg!(feature = "diagnostics") || stats_on()
+}
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
@@ -534,23 +661,28 @@ const LONGEST_US: usize = 3;
 const PAST_SPIN: usize = 4;
 const TAKEN_US: usize = 5;
 
-/// A drain's end of [`Readers`]: lets go of `held` (the feed's lock), then
-/// waits until every reader of the copies it took has written their bytes.
+/// A drain's end of [`Readers`], of each lane it took from: lets go of `held`
+/// (the lanes' locks), then waits until every reader of the copies it took has
+/// written their bytes.
 /// Called by every drain, between taking the queue and giving it to the
 /// card ([`take_for_send`], [`send`]: `Host::submit`, the thread that
 /// submits).
-fn readers_done<G>(held: G, readers: Option<Arc<Readers>>) {
+fn readers_done<G>(held: G, readers: impl IntoIterator<Item = Arc<Readers>>) {
     drop(held);
-    let Some(readers) = readers else { return };
+    let readers: Vec<Arc<Readers>> = readers.into_iter().collect();
+    if readers.is_empty() {
+        return;
+    }
     DRAIN[DRAINS].fetch_add(1, Ordering::Relaxed);
-    if readers.0.load(Ordering::Acquire) == 0 {
+    let busy = || readers.iter().any(|r| r.0.load(Ordering::Acquire) != 0);
+    if !busy() {
         return;
     }
     #[cfg(test)]
     tests::hook::waiting();
     let since = std::time::Instant::now();
     let mut turns = 0u32;
-    while readers.0.load(Ordering::Acquire) != 0 {
+    while busy() {
         turns += 1;
         if turns < 256 {
             std::hint::spin_loop();
@@ -586,20 +718,27 @@ fn sent(copies: &[Queued], pieces: &[Cut<ID3D12Resource>], in_shared: u64) {
 }
 
 /// Behind [`line`], with [`stats_on`]: what the drains took.
-fn sent_line(frames: f64) {
+fn sent_line(frames: f64, held_ns: u64) {
+    let l = LOCK.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     let c = SENT.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     if !stats_on() {
         return;
     }
     tracing::info!(
         "the fed graphics heap's drains per frame: {:.1} drains of {:.1} copies ({:.2} MB); {:.1} upload pieces cut for \
-         them ({:.2} MB), {:.1} announcements in shared ones (LEONIDA_FEED_SHARED_UPLOAD)",
+         them ({:.2} MB), {:.1} announcements in shared ones (LEONIDA_FEED_SHARED_UPLOAD); {} lanes \
+         (LEONIDA_FEED_LANES), their locks held by announcements for {:.0} microseconds, found taken {:.1} times and \
+         waited for {:.0} microseconds, all threads together",
         c[0],
         c[1],
         c[2] / 1e6,
         c[3],
         c[4] / 1e6,
         c[5],
+        lanes(),
+        held_ns as f64 / 1e3 / frames,
+        l[LOCK_WAITS],
+        l[LOCK_WAIT_US],
     );
 }
 
@@ -625,9 +764,9 @@ fn drain_line(frames: f64) {
 
 impl Feed {
     /// Queues a copy ([`Queue::push`]) and says so ([`queued`]).
-    fn push_queued(&mut self, place: &Place, at: u64, len: u64) {
+    fn push_queued(&mut self, place: &Place, at: u64, len: u64, seq: u64) {
         let was_empty = self.queue.copies.is_empty();
-        self.queue.push(place, at, len);
+        self.queue.push(place, at, len, seq);
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -644,10 +783,12 @@ impl Feed {
         let len = (to - from) as u64;
         let share = crate::perf_flags::feed_shared_upload();
         let place = self.queue.room(len, share, made.is_some(), |bytes| {
-            let Piece { buffer, offset, data, arena } = self.staging.cut_from(bytes, made)?;
+            let Piece { buffer, offset, data, arena } = staging().cut_from(bytes, made)?;
             Ok((Cut { buffer, arena, bytes }, offset, data))
         })?;
         let data = place.data;
+        // Before the bytes are read ([`Feed`]).
+        let seq = next_seq();
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -657,13 +798,13 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.push_queued(&place, (from - start) as u64, len);
+            self.push_queued(&place, (from - start) as u64, len, seq);
             return Ok(());
         }
         if !later.is_some_and(|t| t.later(&mut self.readers, from, data, to - from)) {
             take(from, data, to - from);
         }
-        self.push_queued(&place, (from - start) as u64, len);
+        self.push_queued(&place, (from - start) as u64, len, seq);
         Ok(())
     }
 }
@@ -676,7 +817,7 @@ fn no_upload_memory() {
 }
 
 /// The fed heap `shadow` (`Shadow::fed`) is made: it is registered, and its
-/// whole range goes up from title memory, under the feed's lock (an
+/// whole range goes up from title memory, with every lane's lock held (an
 /// announcement is then either before it, and inside it, or after it, and
 /// queued). Its upload memory is made first with no lock held
 /// ([`Feed`]); the lock is then taken again, and if another fill came first
@@ -688,9 +829,10 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, end) = (start as usize, (start + len) as usize);
     let mut made: Option<Made> = None;
     loop {
-        let mut feed = feed();
+        let mut held = all_lanes();
+        let feed = &mut *held[0];
         if feed.heap.is_some() {
-            drop(feed);
+            drop(held);
             drop(made);
             return false;
         }
@@ -703,7 +845,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             {
                 feed.model = None;
             }
-            drop(feed);
+            drop(held);
             drop(made.take());
             match want.make() {
                 Some(m) => {
@@ -723,12 +865,18 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
-        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        feed.heap = Some(Heap {
+            #[cfg(feature = "diagnostics")]
+            start,
+            #[cfg(feature = "diagnostics")]
+            end,
+            shadow: shadow.clone(),
+        });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
-        drop(feed);
+        drop(held);
         drop(made);
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
@@ -781,7 +929,7 @@ const OUTSIDE_INLINE: usize = 4;
 
 /// Stack-first storage for the disjoint pieces returned by [`outside`].
 /// `cards_own` holds only frame heaps 4 and 5 (typically 2–4 ranges), so
-/// announcements never heap-allocate under `FEED`.
+/// announcements never heap-allocate under their lane's lock.
 struct OutsidePieces {
     inline: [(usize, usize); OUTSIDE_INLINE],
     inline_len: usize,
@@ -908,19 +1056,23 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut at = address;
     let mut made: Option<Made> = None;
     let mut taking = Taking::new();
+    let mine = my_lane();
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     loop {
-        let mut feed = feed();
-        let held = std::time::Instant::now();
-        let Some(heap) = &feed.heap else {
+        let mut feed = lane(mine);
+        let held = timed().then(std::time::Instant::now);
+        // As it is under the lock: not made yet, and then this range is in
+        // the first fill; or made, and then this copy is numbered behind it.
+        let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+        if stop == 0 {
             drop(feed);
             drop(made);
             count(DROPPED, 1);
             count(DROPPED + 1, len as u64);
             return;
-        };
-        let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
+        }
+        let (from, to) = (at.max(start), end.min(stop));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
@@ -930,8 +1082,8 @@ pub fn written(address: usize, len: usize, event: Event) {
                 match feed.queue(start, a, b, &mut made, (!take_locked()).then_some(&mut taking)) {
                     Ok(()) => {
                         kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
+                        feed.counts[2 * event as usize] += 1;
+                        feed.counts[2 * event as usize + 1] += (b - a) as u64;
                         // With the check: the differing runs this covers are stated.
                         #[cfg(feature = "diagnostics")]
                         if let Feed { follow, model: Some(model), .. } = &mut *feed {
@@ -955,7 +1107,9 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some(held) = held {
+            count(HELD_NS, held.elapsed().as_nanos() as u64);
+        }
         taking.now();
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
@@ -997,7 +1151,9 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    for i in 0..lanes() {
+        lane(i).cards_own.clone_from(&joined);
+    }
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -1888,7 +2044,13 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let mut c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    for i in 0..lanes() {
+        let counts = std::mem::replace(&mut lane(i).counts, [0; 2 * EVENTS]);
+        for (sum, n) in c.iter_mut().zip(counts) {
+            *sum += n;
+        }
+    }
     if !made() {
         return;
     }
@@ -1937,10 +2099,10 @@ pub(crate) fn line(frames: f64) {
         mb(c[REFUSED + 1]),
         n(c[DROPPED]),
         mb(c[DROPPED + 1]),
-        n(c[HELD_US]),
+        n(c[HELD_NS]) / 1e3,
         n(c[FAULTED]),
     );
-    sent_line(frames);
+    sent_line(frames, c[HELD_NS]);
     drain_line(frames);
     lie_line(frames);
 }
@@ -2019,28 +2181,38 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Every copy queued so far, its staging pieces taken by submission
-/// `number`, and the card buffer, under the feed's lock; then, with the
-/// lock let go, the wait for the copies' bytes ([`readers_done`]). With the
-/// readers' ([`Readers`]) whatever comes out, so that no piece cut is given
-/// back while one is written.
+/// Every copy queued so far, on every lane, in the order of their numbers
+/// ([`Feed`]), their staging pieces taken by submission `number`, and the card
+/// buffer; then, with the locks let go, the wait for the copies' bytes
+/// ([`readers_done`]). With the readers' ([`Readers`]) whatever comes out, so
+/// that no piece cut is given back while one is written.
 fn drain(number: u64) -> Option<Drained> {
-    let mut feed = feed();
+    // Room for as many as the last drain took, made before the locks.
+    static LAST: AtomicUsize = AtomicUsize::new(0);
+    let mut all = Gathered::with_room(LAST.load(Ordering::Relaxed));
+    let mut held = all_lanes();
     QUEUED.store(false, Ordering::Release);
-    let readers = feed.readers.take();
-    let drained = if feed.queue.copies.is_empty() {
-        None
-    } else {
-        let in_shared = std::mem::take(&mut feed.queue.in_shared);
-        let (copies, pieces) = feed.queue.take();
-        for piece in &pieces {
-            feed.staging.taken(piece.arena, number);
+    let mut readers = Vec::with_capacity(held.len());
+    for feed in &mut held {
+        readers.extend(feed.readers.take());
+        feed.queue.take_into(&mut all);
+    }
+    let to = held[0].heap.as_ref().map(|heap| heap.shadow.buffer.clone());
+    readers_done(held, readers);
+    if all.copies.is_empty() {
+        return None;
+    }
+    LAST.store(all.copies.len(), Ordering::Relaxed);
+    {
+        let mut staging = staging();
+        for piece in &all.pieces {
+            staging.taken(piece.arena, number);
         }
-        sent(&copies, &pieces, in_shared);
-        feed.heap.as_ref().map(|heap| Drained { copies, pieces, to: heap.shadow.buffer.clone() })
-    };
-    readers_done(feed, readers);
-    drained
+    }
+    all.in_order();
+    let Gathered { copies, pieces, in_shared, .. } = all;
+    sent(&copies, &pieces, in_shared);
+    Some(Drained { copies, pieces, to: to? })
 }
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
@@ -2139,7 +2311,7 @@ mod tests {
     fn queued_mirror_concurrent_append_and_drain_never_hides_nonempty_queue() {
         use std::sync::atomic::AtomicUsize;
 
-        // Mirrors the exact `FEED` + `QUEUED` protocol:
+        // Mirrors the exact `FEEDS` + `QUEUED` protocol, one lane of it:
         // - Producers hold mutex, either coalesce into `last_mut()` or push and
         //   set `flag.store(true, Release)` only when transitioning empty -> non-empty.
         // - Drainers gate on `flag.load(Acquire)`, take mutex, store `flag.store(false, Release)`,
@@ -2455,6 +2627,129 @@ mod tests {
         assert_eq!(drained, announced.load(Ordering::Relaxed));
         assert!(mock().readers.as_ref().is_none_or(|r| r.0.load(Ordering::Relaxed) == 0));
         assert!(DRAIN[WAITS].load(Ordering::Relaxed) > waits_before, "no drain found a reader at work");
+    }
+
+    /// Threads write title memory and announce it on lanes of their own, over
+    /// one another's bytes and across one another's ranges, and take the
+    /// bytes after the title has let others write them again; a drainer takes
+    /// every lane as [`drain`] does, meanwhile too. Each time all have
+    /// announced, the card holds title memory byte for byte: an older copy
+    /// never lands on a newer one, in a drain or between two.
+    #[test]
+    fn lanes_leave_the_last_bytes_announced() {
+        const THREADS: usize = 6;
+        const ROUNDS: usize = 600;
+        const WRITES: usize = 8;
+        const BLOCK: usize = 64;
+        const BLOCKS: usize = 24;
+        struct TestLane {
+            queue: Queue<usize>,
+            readers: Option<Arc<Readers>>,
+        }
+        let lanes: Arc<Vec<Mutex<TestLane>>> = Arc::new(
+            (0..4).map(|_| Mutex::new(TestLane { queue: Queue::new(), readers: None })).collect(),
+        );
+        // Title memory, reached through raw pointers only; the title's own
+        // locks say who writes a block.
+        let title = Box::leak(vec![0u8; BLOCKS * BLOCK].into_boxed_slice()).as_mut_ptr() as usize;
+        let owned: Arc<Vec<Mutex<()>>> = Arc::new((0..BLOCKS).map(|_| Mutex::new(())).collect());
+        // A round's start, and its end, met by every thread and the drainer.
+        let round = Arc::new(std::sync::Barrier::new(THREADS + 1));
+        let threads: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let (lanes, owned, round) = (Arc::clone(&lanes), Arc::clone(&owned), Arc::clone(&round));
+                std::thread::spawn(move || {
+                    let mut seed = 0x1234_5678_9ABC_DEF1u64.wrapping_mul(2 * t as u64 + 1);
+                    let mut below = |n: usize| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        (seed % n as u64) as usize
+                    };
+                    for w in 0..ROUNDS * WRITES {
+                        if w % WRITES == 0 {
+                            round.wait();
+                        }
+                        let from = below(BLOCKS * BLOCK - 1);
+                        let len = 1 + below((BLOCKS * BLOCK - from).min(5 * BLOCK));
+                        let blocks: Vec<_> =
+                            (from / BLOCK..=(from + len - 1) / BLOCK).map(|b| owned[b].lock().unwrap()).collect();
+                        for i in from..from + len {
+                            // SAFETY: in title memory, written by the holder
+                            // of its block alone; a copy that reads it
+                            // meanwhile is behind by this very announcement.
+                            unsafe { ((title + i) as *mut u8).write_volatile((t * 41 + w * 7 + i) as u8) };
+                        }
+                        let mut taking = Taking::new();
+                        {
+                            let mut lane = Held::new(lanes[t % 4].lock().unwrap());
+                            let lane = &mut *lane;
+                            let place = lane
+                                .queue
+                                .room(len as u64, w % 3 != 0, false, |n| {
+                                    let memory = Box::leak(vec![0u8; n as usize].into_boxed_slice());
+                                    let data = memory.as_mut_ptr();
+                                    Ok::<_, ()>((Cut { buffer: data as usize, arena: None, bytes: n }, 0, data))
+                                })
+                                .unwrap();
+                            let seq = next_seq();
+                            assert!(taking.later(&mut lane.readers, title + from, place.data, len));
+                            lane.queue.push(&place, from as u64, len as u64, seq);
+                        }
+                        drop(blocks);
+                        if w % 5 == 0 {
+                            std::thread::yield_now();
+                        }
+                        taking.now();
+                        if w % WRITES == WRITES - 1 {
+                            round.wait();
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        let mut card = vec![0u8; BLOCKS * BLOCK];
+        let mut mixed = 0;
+        // Three drains a round: two beside the threads, one behind them.
+        for drain in 0..3 * ROUNDS {
+            match drain % 3 {
+                0 => drop(round.wait()),
+                2 => drop(round.wait()),
+                _ => std::thread::yield_now(),
+            }
+            let mut all = Gathered::with_room(0);
+            let mut held: Vec<_> = lanes.iter().map(|l| Held::new(l.lock().unwrap())).collect();
+            let mut readers = Vec::new();
+            for lane in &mut held {
+                readers.extend(lane.readers.take());
+                lane.queue.take_into(&mut all);
+            }
+            readers_done(held, readers);
+            mixed += usize::from(!all.copies.is_sorted_by_key(|q| q.seq));
+            all.in_order();
+            for q in &all.copies {
+                let from = all.pieces[q.piece as usize].buffer + q.offset as usize;
+                // SAFETY: in the piece, whose readers are done.
+                let bytes = unsafe { std::slice::from_raw_parts(from as *const u8, q.len as usize) };
+                card[q.at as usize..(q.at + q.len) as usize].copy_from_slice(bytes);
+            }
+            for p in &all.pieces {
+                // SAFETY: leaked for this piece, and nothing reads it again.
+                drop(unsafe {
+                    Box::from_raw(std::ptr::slice_from_raw_parts_mut(p.buffer as *mut u8, p.bytes as usize))
+                });
+            }
+            if drain % 3 == 2 {
+                // SAFETY: every thread waits for the next round, or is done.
+                let title = unsafe { std::slice::from_raw_parts(title as *const u8, BLOCKS * BLOCK) };
+                assert!(card == title, "the card holds bytes the title wrote over (round {})", drain / 3);
+            }
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(mixed > 0, "no drain took lanes out of order");
     }
 
     /// The hook fails a drain that would wait for readers with a feed lock

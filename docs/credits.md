@@ -109,6 +109,11 @@ What Mandy takes from each project, file by file. The short list is in the READM
   `chasmlol/reflex2-framewarp-reshade` and the camera controls, margins, field, stick predictor and mouse smoother
   to tomk134's `vodka-fw` (`02792df`, `0ede3b2`, GPL-3.0-or-later). Written here: where the inputs are read in
   this layer, the pause where the interface is drawn into the picture, the F1 entry and its texts.
+  Its `v0.7.6` (GPL-3.0-or-later) is the source of the fed graphics heap's announcements on eight queues, one for each
+  title thread in turn, numbered across them and all taken at once by a submission (`LEONIDA_FEED_LANES`,
+  `crates/leonida-gpu/src/heapfeed.rs`). Written here: the readers of each lane a submission waits for, the one
+  staging behind all lanes, the upload pieces small writes share (`LEONIDA_FEED_SHARED_UPLOAD`), the switches, the log
+  line and the tests.
   Its `926b76cb0` (GPL-3.0-or-later) is the source of the direct loader of DLSS 5 Neural Rendering on GeForce RTX
   20, 30 and 40 cards, its own adaptation of the D3D12 direct loader by @Git-Uzair and @morphberry for
   @clshortfuse's openNR compatibility builds: the DLL loaded outside NGX with `LoadLibraryExW` and started with
