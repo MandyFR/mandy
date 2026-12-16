@@ -823,6 +823,11 @@ struct Lower<'a> {
     /// those taken as true there.
     quad_live: HashMap<Value, V>,
     quad_live_on: HashSet<Value>,
+    // amd-only: begin
+    /// The scalars a helper lane has its own value of ([`Self::helper_reads_own`]): a host
+    /// wave's lanes may hold different ones, where the console wave has one.
+    helper_own: HashSet<Value>,
+    // amd-only: end
     /// [`quad_blocks`], made at the first kill.
     quad_whole: Option<Option<Vec<bool>>>,
     /// A pixel lane's position in its quad, once asked ([`Self::quad_position`]).
@@ -3684,6 +3689,9 @@ impl<'a> Lower<'a> {
             every: &fixed.every,
             quad_live: HashMap::new(),
             quad_live_on: HashSet::new(),
+            // amd-only: begin
+            helper_own: HashSet::new(),
+            // amd-only: end
             quad_whole: None,
             quad_pos: None,
             quad_every: None,
@@ -7395,6 +7403,46 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, helper, own, first)
     }
 
+    // amd-only: begin
+    /// Whether the descriptor load at `load` reads at an address made, through scalar
+    /// instructions and joins, of a scalar helper lanes have their own value of (`helper_own`),
+    /// with [`super::amd::HELPER_HANDLES`]: its descriptor may then differ between the lanes
+    /// of a host wave. A first-lane read lowered after the load (reached around a loop's back
+    /// edge) is not seen: the handle stays as it was.
+    fn helper_address(&self, load: Site) -> bool {
+        if self.helper_own.is_empty() || !super::amd::HELPER_HANDLES.on() {
+            return false;
+        }
+        let p = self.x.p;
+        let scalar = |reads: &[(Reg, Value)]| -> Vec<Value> {
+            reads.iter().filter(|r| !matches!(r.0, Reg::V(_))).map(|r| r.1).collect()
+        };
+        let mut todo = scalar(&p.blocks[load.0].insts[load.1].reads);
+        let mut seen: HashSet<Value> = HashSet::default();
+        while let Some(v) = todo.pop() {
+            if self.helper_own.contains(&v) {
+                return true;
+            }
+            if !seen.insert(v) {
+                continue;
+            }
+            if seen.len() > 4096 {
+                // (too far to follow: taken as each lane's own, which is never wrong)
+                return true;
+            }
+            if let Some(&(b, i)) = self.phi_at.get(&v) {
+                todo.extend(p.blocks[b].phis[i].args.iter().copied());
+            } else if let Some(&b) = self.def_block.get(&v)
+                && let Some(made) = p.blocks[b].insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v))
+                && made.name().starts_with("s_")
+            {
+                todo.extend(scalar(&made.reads));
+            }
+        }
+        false
+    }
+
+    // amd-only: end
     /// `x` in the first lane of this host wave where `guard` holds, and whether it has such a
     /// lane: the console reads the first lane of EXEC, and a lane that got here with EXEC clear
     /// (a guard, not a branch) is not one. With none, `x` of the wave's first lane here.
@@ -9976,7 +10024,10 @@ impl<'a> Lower<'a> {
                 let index = self.listed(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
-                let per_lane = self.x.res.waterfall.loads.contains(load);
+                // amd-only: begin
+                let per_lane = self.x.res.waterfall.loads.contains(load) || self.helper_address(*load);
+                // amd-only: end
+                // amd-key: let per_lane = self.x.res.waterfall.loads.contains(load);
                 let h = self
                     .s
                     .heap_handle(self.cur, index, sampler, per_lane, props);
@@ -10331,7 +10382,10 @@ impl<'a> Lower<'a> {
                 let entry = self.heap_index(*load, *first, false)?;
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
-                (entry, self.x.res.waterfall.loads.contains(load))
+                // amd-only: begin
+                (entry, self.x.res.waterfall.loads.contains(load) || self.helper_address(*load))
+                // amd-only: end
+                // amd-key: (entry, self.x.res.waterfall.loads.contains(load))
             }
             Source::Phi { block, args } => {
                 let per_lane = self.split_join(src)?;
@@ -12045,6 +12099,11 @@ impl<'a> Lower<'a> {
                     mine
                 };
                 let r = self.helper_reads_own(a, r);
+                // amd-only: begin
+                if self.s.pixel {
+                    self.helper_own.extend(inst.writes.first().map(|w| w.1));
+                }
+                // amd-only: end
                 int(self, r)
             }
             _ => {
@@ -17477,6 +17536,91 @@ pub(super) mod int_image_load_tests {
         lowered.expect("lower")
     }
 
+    // amd-only: begin
+    /// The view-heap handles of a pixel program that reads a texture whose descriptor is at
+    /// `s0 + s2` of the heap, `s2` set by the instruction `set_s2`, beside a first-lane read of
+    /// the lane's number into `s3` that nothing reads: whether each is non-uniform.
+    fn heap_handles_of_ps(set_s2: u32, amd: bool) -> Vec<bool> {
+        // v_mbcnt_lo_u32_b32 v4, -1, 0; v_mov_b32 v5, v4; v_readfirstlane_b32 s3, v4; set_s2;
+        // s_add_u32 s4, s0, s2; s_mov_b32 s5, 0; s_load_dwordx8 s[8:15], s[4:5];
+        // image_load v[0:3], v[4:5], s[8:15]; exp mrt0 v0, v1, v2, v3 done vm
+        let mut words = vop3(0x365, 4, 193, 128, 128).to_vec();
+        words.extend([vop1(0x001, 5, 256 + 4), vop1(0x002, 3, 256 + 4), set_s2]);
+        words.extend([0x8000_0000 | 4 << 16 | 2 << 8, s_mov_b32(5, 0x80)]);
+        words.extend_from_slice(&s_load_dwordx8(8, 4));
+        words.extend_from_slice(&image_load_2d(0, 4, 8, 0xF));
+        words.extend_from_slice(&[0xF800_180F, 0x0302_0100, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                cb_shader_mask: 0xf,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let target = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        crate::emit::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+        crate::emit::amd::TEST_HOST_AMD.set(Some(amd));
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![target],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        });
+        crate::emit::amd::TEST_HOST_AMD.set(None);
+        lowered.expect("lower");
+        let handles = crate::emit::shader::HEAP_HANDLES.with(|h| h.take());
+        handles.into_iter().filter(|&(sampler, _)| !sampler).map(|(_, nonuniform)| nonuniform).collect()
+    }
+
+    #[test]
+    fn a_view_at_an_address_helper_lanes_have_their_own_of_is_non_uniform_on_an_amd_host() {
+        // `s2` from a first-lane read, of which a helper lane has its own value.
+        let first_lane = vop1(0x002, 2, 256 + 4);
+        let on_amd = heap_handles_of_ps(first_lane, true);
+        assert!(!on_amd.is_empty() && on_amd.iter().all(|&n| n), "{on_amd:?}");
+        let elsewhere = heap_handles_of_ps(first_lane, false);
+        assert!(!elsewhere.is_empty() && elsewhere.iter().all(|&n| !n), "{elsewhere:?}");
+        // `s2` a constant: one view for the wave, whatever `s3` is.
+        let constant = heap_handles_of_ps(s_mov_b32(2, 0x80 + 32), true);
+        assert!(!constant.is_empty() && constant.iter().all(|&n| !n), "{constant:?}");
+    }
+
+    // amd-only: end
     /// The user-data reads of `l` (its loads but the zero's own), as (row, whether the row is
     /// `row + USER_ZERO`), checking that every added value is the same one (the zero, loaded
     /// once, at a constant row).

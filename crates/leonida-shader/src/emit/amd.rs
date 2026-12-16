@@ -184,8 +184,17 @@ pub static KILLS_GO_ON: AmdForm = AmdForm::beside_rdna2("LEONIDA_KILLS_GO_ON");
 // Adapted: see docs/credits.md.
 pub static HEAP_INDICES_APART: AmdForm = AmdForm::new("LEONIDA_HEAP_INDICES_APART");
 
+/// `LEONIDA_HELPER_HANDLES`: in a pixel program, the handle of a view whose descriptor address
+/// is made of a first-lane read that helper lanes take their own value of
+/// (`lower.rs` `Lower::helper_reads_own`) is marked non-uniform, as its index may differ
+/// between lanes; nor is the index read from the wave's first lane then ([`HEAP_FIRST_LANE`]).
+/// Taken for one lane's view by AMD's compiler, the device was lost on an RX 9070 XT, another
+/// port found. NVIDIA's compiler reads each lane's own index either way.
+// Adapted: see docs/credits.md.
+pub static HELPER_HANDLES: AmdForm = AmdForm::new("LEONIDA_HELPER_HANDLES");
+
 /// Every form of this module ([`forms`]).
-static FORMS: [&AmdForm; 7] = [
+static FORMS: [&AmdForm; 8] = [
     &COHERENT_VIEWS,
     &HEAP_FIRST_LANE,
     &BVH_FENCES,
@@ -193,6 +202,7 @@ static FORMS: [&AmdForm; 7] = [
     &NO_LIVE_QUADS,
     &KILLS_GO_ON,
     &HEAP_INDICES_APART,
+    &HELPER_HANDLES,
 ];
 
 /// The forms of this module, for the translation cache's key and the log.
