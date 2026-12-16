@@ -150,7 +150,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   `crates/leonida-gpu/src/barriers/recorder.rs` and `crates/leonida-gpu/src/rt.rs`: ray-tracing builds and structure
   copies beside each other, with the wait behind them put off (`LEONIDA_RT_PARALLEL_BLAS`); one wait between
   buffer copies in a row (`LEONIDA_COPY_BATCH_BARRIERS`); the title's barriers
-  joined and narrowed (`LEONIDA_DEEP_BARRIERS`). Its flush ahead of each
+  joined and narrowed (`LEONIDA_DEEP_BARRIERS`, `LEONIDA_DISPATCH_SCOPES`). Its flush ahead of each
   place that records a command is made here by the list itself (`Recorder`), and the stages, the tests and the device
   tests are written here.
 - **Kestrel** (GPL-3.0), version 0.15: the early send of the copies queued before a submission to the copy queue

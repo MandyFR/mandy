@@ -25,7 +25,9 @@
 //!   call (`LEONIDA_DEEP_BARRIERS`: [`Recorder::owe`]);
 //! - the wait behind a buffer copy of the layer's, which the next command
 //!   records, or the next such copy makes one with its own
-//!   (`LEONIDA_COPY_BATCH_BARRIERS`: [`Recorder::owe_copy`]).
+//!   (`LEONIDA_COPY_BATCH_BARRIERS`: [`Recorder::owe_copy`]);
+//! - ahead of a dispatch, the draws' part of a wait for a dispatch's writes
+//!   (`LEONIDA_DISPATCH_SCOPES`: [`Pending::settle_for_dispatch`]).
 
 #![allow(non_snake_case)] // the D3D12 methods passed on keep their names
 
@@ -40,10 +42,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Param;
 
 use super::{
-    ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_INDEX_BUFFER, ACCESS_INDIRECT_ARGUMENT,
+    ACCESS_COMMON, ACCESS_CONSTANT_BUFFER, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_INDEX_BUFFER, ACCESS_INDIRECT_ARGUMENT,
     ACCESS_NO_ACCESS, ACCESS_RTAS_READ, ACCESS_RTAS_WRITE, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS,
     Global, LAYOUT_UNDEFINED, SYNC_ALL, SYNC_ALL_SHADING, SYNC_BUILD_RTAS, SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
-    SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_COPY_RTAS, SYNC_NONE, Texture, record, stages,
+    SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_COPY_RTAS, SYNC_NON_PIXEL_SHADING, SYNC_NONE, SYNC_PIXEL_SHADING,
+    SYNC_VERTEX_SHADING, Texture, record, stages,
 };
 #[allow(unused_imports)] // named in the documentation
 use crate::host::HostList;
@@ -162,6 +165,36 @@ pub(super) fn plain(t: &Texture) -> bool {
         && t.sync.iter().all(|&s| s != SYNC_NONE && s & SPLIT == 0)
 }
 
+/// The graphics stages of ALL_SHADING, and the aggregates that hold them.
+const DRAW_SHADERS: u32 = SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING;
+
+/// The wait `sync` / `access` after a dispatch's writes (`before`: the stages
+/// and accesses before), ahead of a dispatch: its compute part, with the
+/// copies' kept, and the accesses put off for the draws' shaders. None where
+/// it is another wait (other work before, a stage that is neither shader nor
+/// copy after, any access after, or no shader but the dispatches').
+fn dispatch_part(before: (u32, u32), sync: u32, access: u32) -> Option<(u32, u32)> {
+    const SHADERS: u32 = SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING | DRAW_SHADERS | SYNC_COMPUTE_SHADING;
+    const READS: u32 = ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS | ACCESS_CONSTANT_BUFFER;
+    let put_off = access & !ACCESS_COPY_SOURCE;
+    (before == (SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS)
+        && sync & !(SHADERS | SYNC_COPY) == 0
+        && stages(sync) & SYNC_COMPUTE_SHADING != 0
+        && stages(sync) & DRAW_SHADERS != 0
+        && put_off != ACCESS_COMMON
+        && put_off & !READS == 0
+        && (access & ACCESS_COPY_SOURCE == 0 || sync & SYNC_COPY != 0))
+        .then_some((SYNC_COMPUTE_SHADING | (sync & SYNC_COPY), put_off))
+}
+
+/// Whether a barrier with `sync` before stands behind the draws' shaders and
+/// not behind the dispatches: it is then in turn behind a wait put off for
+/// the draws, which must be recorded ahead of it. One that waits for the
+/// dispatches too is behind the compute part of that wait, recorded already.
+fn behind_draws(sync: u32) -> bool {
+    stages(sync) & DRAW_SHADERS != 0 && stages(sync) & SYNC_COMPUTE_SHADING == 0
+}
+
 /// Adds `g` to `globals` unless one of them covers it; those it covers go.
 fn add(globals: &mut Vec<Global>, g: Global) {
     if !globals.iter().any(|&had| covers(had, g)) {
@@ -209,6 +242,10 @@ pub(super) struct Pending {
     textures: Vec<Texture>,
     /// The wait behind a buffer copy, the last command.
     copied: Option<Global>,
+    /// What the draws' shaders may read of dispatches' writes whose wait was
+    /// recorded for dispatches alone ([`Pending::settle_for_dispatch`]):
+    /// accesses, 0 for none. Older than everything else owed.
+    draws: u32,
     /// [`RT_AFTER`], behind batches of one level (true: top levels) since
     /// the last barrier.
     rt: Option<bool>,
@@ -223,6 +260,7 @@ impl Pending {
         self.globals.clear();
         self.textures.clear();
         self.copied = None;
+        self.draws = 0;
         self.rt = None;
         self.rt_ranges.clear();
     }
@@ -230,7 +268,7 @@ impl Pending {
     /// Takes the wait behind a copy where it is all that is owed: the next
     /// copy waits for the last one alone ([`COPY_NEXT`]).
     fn next_copy(&mut self) -> bool {
-        self.rt.is_none() && self.globals.is_empty() && self.textures.is_empty() && self.copied.take().is_some()
+        self.rt.is_none() && self.draws == 0 && self.globals.is_empty() && self.textures.is_empty() && self.copied.take().is_some()
     }
 
     /// Whether the barriers of a title call may join what is owed, in one
@@ -240,6 +278,11 @@ impl Pending {
     fn joins(&self, globals: &[Global], textures: &[Texture]) -> bool {
         let owed = || self.rt.map(|_| RT_AFTER).into_iter().chain(self.copied).chain(self.globals.iter().copied());
         let full = |g: Global| g.sync[0] & g.sync[1] & SYNC_ALL != 0;
+        if self.draws != 0
+            && (globals.iter().any(|g| behind_draws(g.sync[0])) || textures.iter().any(|t| behind_draws(t.sync[0])))
+        {
+            return false;
+        }
         owed().all(|first| {
             globals.iter().filter_map(|&then| chained(first, then)).all(|both| {
                 owed().chain(globals.iter().copied()).any(|one| covers(one, both))
@@ -261,6 +304,7 @@ impl Pending {
     fn rt_joins(&mut self, ranges: &[(u64, u64)], top: bool) -> bool {
         if self.rt != Some(top)
             || self.copied.is_some()
+            || self.draws != 0
             || !(self.globals.is_empty() && self.textures.is_empty())
             || ranges_meet(&self.rt_ranges, ranges)
         {
@@ -283,6 +327,57 @@ impl Pending {
     /// Gives everything owed to `emit`, a call of it for each `Barrier`
     /// call, in order.
     fn settle(&mut self, emit: &mut dyn FnMut(&[Global], &[Texture])) {
+        self.gather();
+        let draws = std::mem::take(&mut self.draws);
+        if draws != 0 {
+            add(
+                &mut self.globals,
+                Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, draws] },
+            );
+        }
+        if !(self.globals.is_empty() && self.textures.is_empty()) {
+            emit(&self.globals, &self.textures);
+        }
+        self.globals.clear();
+        self.textures.clear();
+    }
+
+    /// [`Pending::settle`] ahead of a dispatch: a wait for a dispatch's
+    /// writes is recorded for dispatches (and copies) alone, and the part for
+    /// the draws' shaders stays owed ([`Pending::draws`]), to be recorded
+    /// once, behind the dispatches in a row, ahead of the first command that
+    /// is none.
+    ///
+    /// Nothing is lost on the way: the part put off has the dispatches'
+    /// writes before, as the whole had, so a draw waits for all of them;
+    /// a texture's change of layout ends before the dispatches' stage, which
+    /// the part put off waits for in turn; and a barrier that stands behind
+    /// the draws' shaders alone has the part recorded ahead of it
+    /// ([`behind_draws`]). Whether anything is still owed.
+    fn settle_for_dispatch(&mut self, emit: &mut dyn FnMut(&[Global], &[Texture])) -> bool {
+        self.gather();
+        for g in &mut self.globals {
+            if let Some((sync, put_off)) = dispatch_part((g.sync[0], g.access[0]), g.sync[1], g.access[1]) {
+                g.sync[1] = sync;
+                self.draws |= put_off;
+            }
+        }
+        for t in &mut self.textures {
+            if let Some((sync, put_off)) = dispatch_part((t.sync[0], t.access[0]), t.sync[1], t.access[1]) {
+                t.sync[1] = sync;
+                self.draws |= put_off;
+            }
+        }
+        if !(self.globals.is_empty() && self.textures.is_empty()) {
+            emit(&self.globals, &self.textures);
+        }
+        self.globals.clear();
+        self.textures.clear();
+        self.draws != 0
+    }
+
+    /// Makes the waits behind builds and behind a copy part of the call owed.
+    fn gather(&mut self) {
         if self.rt.take().is_some() {
             self.rt_ranges.clear();
             add(&mut self.globals, RT_AFTER);
@@ -290,11 +385,6 @@ impl Pending {
         if let Some(copied) = self.copied.take() {
             add(&mut self.globals, copied);
         }
-        if !(self.globals.is_empty() && self.textures.is_empty()) {
-            emit(&self.globals, &self.textures);
-        }
-        self.globals.clear();
-        self.textures.clear();
     }
 }
 
@@ -409,6 +499,30 @@ impl Recorder {
     fn settle_now(&self) {
         self.armed.store(false, Ordering::Relaxed);
         self.pending().settle(&mut |globals, textures| record(&self.list7, globals, textures));
+    }
+
+    #[cold]
+    fn settle_for_dispatch(&self) {
+        let owes = self
+            .pending()
+            .settle_for_dispatch(&mut |globals, textures| record(&self.list7, globals, textures));
+        self.armed.store(owes, Ordering::Relaxed);
+    }
+
+    /// A dispatch, with what is owed recorded first; with
+    /// `LEONIDA_DISPATCH_SCOPES`, for dispatches alone
+    /// ([`Pending::settle_for_dispatch`]).
+    #[inline]
+    pub(crate) unsafe fn Dispatch(&self, x: u32, y: u32, z: u32) {
+        if self.armed.load(Ordering::Relaxed) {
+            if crate::perf_flags::dispatch_scopes() {
+                self.settle_for_dispatch();
+            } else {
+                self.settle_now();
+            }
+        }
+        // SAFETY: the caller's.
+        unsafe { self.raw.Dispatch(x, y, z) }
     }
 
     /// Records one `Barrier` call of `globals` and `textures` (not both
@@ -785,6 +899,76 @@ mod tests {
         }
     }
 
+    /// The `Barrier` calls ahead of a dispatch, and whether something stays
+    /// owed.
+    fn for_dispatch(pending: &mut Pending) -> (Vec<(Vec<Global>, Vec<[u32; 2]>)>, bool) {
+        let mut calls = Vec::new();
+        let owes = pending.settle_for_dispatch(&mut |globals, textures| {
+            calls.push((globals.to_vec(), textures.iter().map(|t| t.sync).collect()));
+        });
+        (calls, owes)
+    }
+
+    #[test]
+    fn a_dispatch_waits_for_dispatches_and_the_next_draw_for_all_of_them() {
+        let mut p = Pending::default();
+        let written = Texture {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING | SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+            ..texture(1, [3, 1])
+        };
+        p.join(&[SRV_BEHIND_COMPUTE], &[written, texture(2, [2, 1])]);
+        let narrow = Global { sync: [SYNC_COMPUTE_SHADING; 2], ..SRV_BEHIND_COMPUTE };
+        // The copies' part stays with the dispatch's, and a target's wait is whole.
+        let textures = vec![[SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_COPY], [0x40, 0x10]];
+        assert_eq!(for_dispatch(&mut p), (vec![(vec![narrow], textures)], true));
+        // The second dispatch records nothing; what is owed adds up.
+        assert_eq!(for_dispatch(&mut p), (vec![], true));
+        p.join(&[Global { access: [ACCESS_UNORDERED_ACCESS; 2], ..SRV_BEHIND_COMPUTE }], &[]);
+        assert!(for_dispatch(&mut p).1);
+        let draws = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS],
+        };
+        assert_eq!(settled(&mut p), [(vec![draws], 0)]);
+        assert!(settled(&mut p).is_empty());
+    }
+
+    #[test]
+    fn only_waits_for_dispatches_writes_are_split() {
+        let compute = (SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS);
+        let srv = ACCESS_SHADER_RESOURCE;
+        assert_eq!(dispatch_part(compute, SYNC_ALL_SHADING, srv), Some((SYNC_COMPUTE_SHADING, srv)));
+        for (before, sync, access) in [
+            // Draws' writes, or writes of all shaders, before.
+            ((0x10, ACCESS_UNORDERED_ACCESS), SYNC_ALL_SHADING, srv),
+            ((SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS), SYNC_ALL_SHADING, srv),
+            // Nothing for draws after; nothing for dispatches; indirect arguments, vertices; any access.
+            (compute, SYNC_COMPUTE_SHADING, srv),
+            (compute, 0x10, srv),
+            (compute, SYNC_ALL_SHADING | 0x800, srv | ACCESS_INDIRECT_ARGUMENT),
+            (compute, SYNC_ALL_SHADING, srv | 0x1),
+            (compute, SYNC_ALL_SHADING, ACCESS_COMMON),
+            (compute, SYNC_ALL, ACCESS_COMMON),
+        ] {
+            assert_eq!(dispatch_part(before, sync, access), None, "{before:x?} {sync:#x} {access:#x}");
+        }
+    }
+
+    /// A barrier behind the draws' shaders alone is behind the wait put off.
+    #[test]
+    fn a_barrier_behind_the_draws_has_their_wait_recorded_first() {
+        let mut p = Pending::default();
+        p.join(&[SRV_BEHIND_COMPUTE], &[]);
+        assert!(for_dispatch(&mut p).1);
+        let behind = |sync| Texture { sync: [sync, 0x40], access: [ACCESS_SHADER_RESOURCE, 0x8], ..texture(1, [1, 2]) };
+        assert!(!p.joins(&[], &[behind(0x10)]), "PIXEL_SHADING alone");
+        assert!(p.joins(&[], &[behind(SYNC_ALL_SHADING)]), "behind the dispatches too");
+        assert!(p.joins(&[], &[behind(0x40)]), "behind neither");
+        assert!(!p.joins(&[Global { sync: [0x10, 0x10], ..SRV_BEHIND_COMPUTE }], &[]));
+        assert!(!p.next_copy() && !p.rt_joins(&[(0, 1)], false));
+    }
+
     #[test]
     fn a_list_started_anew_owes_nothing() {
         let mut p = Pending::default();
@@ -1107,5 +1291,92 @@ mod device_tests {
             judged += 1;
         }
         assert!(judged > 0, "no device with ray tracing");
+    }
+}
+
+/// The draws' part of a wait put off behind a dispatch, on a device (ignored: a device test).
+#[cfg(test)]
+mod device_dispatch_tests {
+    use super::super::device_copy_source_tests::{
+        EXPECTED, GROUPS, buffer, compute_pipeline, devices, raster_pipeline_of, run, shader, wrong_dwords,
+    };
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+
+    const PAIRS: u32 = 1024;
+    const LISTS: u32 = 8;
+
+    const WRITER: &str = "RWByteAddressBuffer counters : register(u0);\n\
+        cbuffer Pair : register(b0) { uint slot; };\n\
+        [numthreads(64, 1, 1)] void main() { uint before; counters.InterlockedAdd(slot * 4, 1, before); }\n";
+    /// Pixels that store the counter of their pair, as they find it.
+    const READER: &str = "ByteAddressBuffer counters : register(t0);\n\
+        RWByteAddressBuffer found : register(u0);\n\
+        cbuffer Pair : register(b0) { uint slot; };\n\
+        void main(float4 at : SV_Position) { found.InterlockedMax(slot * 4, 0xffffffff - counters.Load(slot * 4)); }\n";
+
+    /// `LISTS` lists of `PAIRS` times: a dispatch adds to counter `n`, the title's barrier for
+    /// every shader is owed ([`Recorder::owe`]), another dispatch is recorded with that wait
+    /// split ([`Recorder::settle_for_dispatch`]), and a draw's pixels read counter `n`, behind
+    /// what is owed, or with it forgotten (`whole` false: the witness). How many draws saw a
+    /// counter not yet full.
+    fn wrong_draws(device: &ID3D12Device, root: &ID3D12RootSignature, whole: bool) -> u32 {
+        let n = u64::from(PAIRS * LISTS);
+        let common = || buffer(device, D3D12_HEAP_TYPE_DEFAULT, n * 4, D3D12_RESOURCE_STATE_COMMON);
+        let (counters, found, other) = (common(), common(), common());
+        let write = compute_pipeline(device, root, &shader(WRITER, windows::core::s!("cs_5_1")));
+        let read = raster_pipeline_of(device, root, READER);
+        // SAFETY: live buffers.
+        let [counters_at, found_at, other_at] = [&counters, &found, &other].map(|b| unsafe { b.GetGPUVirtualAddress() });
+        run(device, LISTS, |l, list, list7| {
+            let recorder = Recorder::new(list.clone(), list7.clone());
+            // SAFETY: an open list; live objects, held through the run.
+            unsafe {
+                recorder.SetComputeRootSignature(root);
+                recorder.SetGraphicsRootSignature(root);
+                recorder.SetGraphicsRootUnorderedAccessView(1, found_at);
+                recorder.SetGraphicsRootShaderResourceView(2, counters_at);
+                recorder.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                recorder.RSSetViewports(&[D3D12_VIEWPORT { Width: 8.0, Height: 8.0, MaxDepth: 1.0, ..Default::default() }]);
+                recorder.RSSetScissorRects(&[RECT { left: 0, top: 0, right: 8, bottom: 8 }]);
+                for p in 0..PAIRS {
+                    let slot = l * PAIRS + p;
+                    recorder.SetPipelineState(&write);
+                    recorder.SetComputeRoot32BitConstant(0, slot, 0);
+                    recorder.SetComputeRootUnorderedAccessView(1, counters_at);
+                    recorder.raw().Dispatch(GROUPS, 1, 1);
+                    let shaders = Global {
+                        sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+                        access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                    };
+                    recorder.owe(&[shaders], &[]);
+                    recorder.settle_for_dispatch();
+                    if !whole {
+                        recorder.forget();
+                    }
+                    recorder.SetComputeRootUnorderedAccessView(1, other_at);
+                    recorder.raw().Dispatch(1, 1, 1);
+                    recorder.SetPipelineState(&read);
+                    recorder.SetGraphicsRoot32BitConstants(0, 1, (&raw const slot).cast(), 0);
+                    // (through the recorder: the draws' part is recorded here)
+                    recorder.DrawInstanced(3, 1, 0, 0);
+                }
+            }
+        });
+        wrong_dwords(device, &found, n, 0xffff_ffff - EXPECTED)
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 (device test)"]
+    fn draws_behind_dispatches_in_a_row_read_what_the_first_one_wrote() {
+        for (name, _, device, root) in devices() {
+            let (early, wrong) = (wrong_draws(&device, &root, false), wrong_draws(&device, &root, true));
+            eprintln!(
+                "{name}: of {} draws, {wrong} read a counter early behind the wait put off, {early} with that part \
+                 forgotten (the witness, said and not judged)",
+                PAIRS * LISTS
+            );
+            assert_eq!(wrong, 0, "{name}");
+        }
     }
 }

@@ -2788,8 +2788,8 @@ mod device_copy_source_tests {
 
     /// Groups of 64 threads a dispatch adds 1 to its counter with, and pixels of the draw's
     /// 64 x 64 viewport: what each copy must read.
-    const GROUPS: u32 = 64;
-    const EXPECTED: u32 = 64 * GROUPS;
+    pub(super) const GROUPS: u32 = 64;
+    pub(super) const EXPECTED: u32 = 64 * GROUPS;
     /// Write-then-copy pairs a list, and lists a case: a counter of its own for each pair.
     const PAIRS: u32 = 1024;
     const LISTS: u32 = 16;
@@ -2904,7 +2904,12 @@ mod device_copy_source_tests {
     /// A pipeline that draws a triangle over the viewport with no target, its pixels adding to
     /// a counter (raster writes, as a title's pixel shader writes an unordered access view).
     fn raster_pipeline(device: &ID3D12Device, root: &ID3D12RootSignature) -> ID3D12PipelineState {
-        let (vs, ps) = (shader(RASTER_VERTICES, windows::core::s!("vs_5_1")), shader(RASTER_PIXELS, windows::core::s!("ps_5_1")));
+        raster_pipeline_of(device, root, RASTER_PIXELS)
+    }
+
+    /// [`raster_pipeline`] with the pixels of `pixels`.
+    pub(super) fn raster_pipeline_of(device: &ID3D12Device, root: &ID3D12RootSignature, pixels: &str) -> ID3D12PipelineState {
+        let (vs, ps) = (shader(RASTER_VERTICES, windows::core::s!("vs_5_1")), shader(pixels, windows::core::s!("ps_5_1")));
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer, the root signature outlives the call.
             pRootSignature: unsafe { std::mem::transmute_copy(root) },
@@ -2964,7 +2969,7 @@ mod device_copy_source_tests {
     }
 
     /// The dwords of `buffer` (`n`) other than `expected`, read back behind [`FULL`].
-    fn wrong_dwords(device: &ID3D12Device, buffer: &ID3D12Resource, n: u64, expected: u32) -> u32 {
+    pub(super) fn wrong_dwords(device: &ID3D12Device, buffer: &ID3D12Resource, n: u64, expected: u32) -> u32 {
         let back = self::buffer(device, D3D12_HEAP_TYPE_READBACK, n * 4, D3D12_RESOURCE_STATE_COPY_DEST);
         run(device, 1, |_, list, list7| {
             super::record(list7, &[FULL], &[]);

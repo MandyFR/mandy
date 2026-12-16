@@ -324,6 +324,16 @@ pub(crate) fn copy_batch_barriers() -> bool {
     env_asked(&ON, "LEONIDA_COPY_BATCH_BARRIERS", "one wait between buffer copies in a row")
 }
 
+/// Whether a dispatch behind a barrier that ends a dispatch's writes waits
+/// for them alone, the draws' wait put off to the next command that is no
+/// dispatch (`LEONIDA_DISPATCH_SCOPES`; off unless asked for; acts on the
+/// barriers `LEONIDA_DEEP_BARRIERS` puts off). From another port
+/// (docs/credits.md).
+pub(crate) fn dispatch_scopes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_DISPATCH_SCOPES", "dispatches wait for dispatches, the draws' wait put off")
+}
+
 /// How far the waits of the title's barriers and of the layer's buffer
 /// copies are narrowed (`LEONIDA_DEEP_BARRIERS`; off unless asked for). `1`:
 /// what the DirectX specification shows to order the same work
