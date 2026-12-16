@@ -1287,7 +1287,12 @@ mod graphics_queue_calls_tests {
             fn_text(shadow, "uploaded_copy"),
             "Shadow::uploaded_copy_asked(object, reuse, crate::perf_flags::hostcopy_inplace())",
         );
-        once(fn_text(shadow, "uploaded_copy_asked"), "mapped_host_copy(inplace, size, MappedCopy::Object { reuse })?");
+        let object = fn_text(shadow, "uploaded_copy_asked");
+        // One timed call a copy, mapped or not: the `zoom stalls` line's count of copy buffers made stays a copy each.
+        let timed = once(object, "crate::stallcost::timed(crate::stallcost::Kind::CopyBuffer, || {");
+        let mapped = once(object, "mapped_host_copy(inplace, size, MappedCopy::Object { reuse })");
+        let as_before = once(object, "crate::ownedslab::card_copy(size, reuse)");
+        assert!(timed < mapped && mapped < as_before, "mapped when asked and possible, else as before");
         let owned = fn_text(shadow, "owned_copy");
         let alias = once(owned, "crate::poolheap::buffer(start as usize, size)");
         let asked = once(owned, "if !taken_in_place(taken, readback.is_some()) {");

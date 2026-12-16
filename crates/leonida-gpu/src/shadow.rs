@@ -2467,33 +2467,32 @@ impl Shadow {
     fn uploaded_copy_asked(object: Arc<crate::bufobj::Object>, reuse: bool, inplace: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        // In card memory the CPU maps when asked and possible
-        // (`LEONIDA_HOSTCOPY_INPLACE`; timed and counted as the others).
-        let mapped = crate::stallcost::timed(crate::stallcost::Kind::CopyBuffer, || {
-            let made = mapped_host_copy(inplace, size, MappedCopy::Object { reuse })?;
-            crate::stallcost::count(if made.2.is_some() { crate::stallcost::Count::Placed } else { crate::stallcost::Count::Committed });
-            Some(made)
-        });
-        let (buffer, slab, card) = match mapped {
-            Some((buffer, card, placed)) => (buffer, placed, Some(card)),
-            None => {
-                // Placed with other copies with `LEONIDA_SHADOW_SLABS`, else
-                // committed (`crate::ownedslab::card_copy`; timed, `crate::stallcost`).
-                let (buffer, slab) = crate::stallcost::timed(crate::stallcost::Kind::CopyBuffer, || {
-                    match crate::ownedslab::card_copy(size, reuse) {
-                        Some((buffer, placed)) => {
-                            crate::stallcost::count(crate::stallcost::Count::Placed);
-                            Some((buffer, Some(placed)))
-                        }
-                        None => {
-                            crate::stallcost::count(crate::stallcost::Count::Committed);
-                            Some((host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None))
-                        }
-                    }
-                })?;
-                (buffer, slab, None)
+        // Timed and counted once a copy (`crate::stallcost`), wherever it
+        // is made.
+        let (buffer, slab, card) = crate::stallcost::timed(crate::stallcost::Kind::CopyBuffer, || {
+            // In card memory the CPU maps when asked and possible
+            // (`LEONIDA_HOSTCOPY_INPLACE`).
+            if let Some((buffer, card, placed)) = mapped_host_copy(inplace, size, MappedCopy::Object { reuse }) {
+                crate::stallcost::count(if placed.is_some() {
+                    crate::stallcost::Count::Placed
+                } else {
+                    crate::stallcost::Count::Committed
+                });
+                return Some((buffer, placed, Some(card)));
             }
-        };
+            // Placed with other copies with `LEONIDA_SHADOW_SLABS`, else
+            // committed (`crate::ownedslab::card_copy`).
+            match crate::ownedslab::card_copy(size, reuse) {
+                Some((buffer, placed)) => {
+                    crate::stallcost::count(crate::stallcost::Count::Placed);
+                    Some((buffer, Some(placed), None))
+                }
+                None => {
+                    crate::stallcost::count(crate::stallcost::Count::Committed);
+                    Some((host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None))
+                }
+            }
+        })?;
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
