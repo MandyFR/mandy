@@ -1882,37 +1882,77 @@ fn give_up_facts(state: &State) -> GiveUp {
     }
 }
 
-fn watch_stuck(state: &mut State, shown: u32, status: u32, focused: bool, now: std::time::Instant) {
+/// What [`watch_stuck`] does after a present.
+#[derive(Debug, PartialEq, Eq)]
+enum Act {
+    Nothing,
+    /// Off for one present, on again at the next.
+    Cycle(Stuck),
+    /// Another generator has the frames until the focus is back.
+    Lend,
+    /// Another generator has them for the rest of the run; `keep`: and the
+    /// next start goes by it.
+    GiveUp { keep: bool },
+}
+
+/// The rule of [`watch_stuck`], one present more: `facts` and `automatic`
+/// ([`choice::automatic`]) of the run, `rearm` ([`rearm_allowed`]).
+#[allow(clippy::too_many_arguments)] // one present's figures
+fn act(
+    state: &mut State,
+    shown: u32,
+    status: u32,
+    focused: bool,
+    now: std::time::Instant,
+    facts: GiveUp,
+    automatic: bool,
+    rearm: bool,
+) -> Act {
     // (Not short-circuited: the focus is noted at every present.)
     let was_unfocused = std::mem::replace(&mut state.unfocused, !focused);
     let regained = focused && was_unfocused;
     let away = out_of_sight(state, shown, focused, now);
     let step = stuck_step(state, shown, focused, regained, now);
-    if !away && (step == Stuck::Fine || (!rearm_allowed() && step != Stuck::Regained)) {
-        return;
-    }
-    let facts = give_up_facts(state);
-    if gives_up(&step, facts) {
-        GAVE_UP.store(true, Release);
-        fell_back(Fallback::NoFrames);
-        // (Only [`pick`] goes by it: for MFG Unlocker, Streamline is asked
-        // again at each start. A status says what refused it, such as an HDR
-        // format: a setting, not this PC.)
-        if choice::automatic() && status == 0 {
-            choice::remember();
-        }
-        return;
-    }
     if away {
-        if lends(facts) {
-            state.unfocused_since = None;
+        if !lends(facts) {
+            return Act::Nothing;
+        }
+        state.unfocused_since = None;
+        return Act::Lend;
+    }
+    if step == Stuck::Fine || (!rearm && step != Stuck::Regained) {
+        return Act::Nothing;
+    }
+    if gives_up(&step, facts) {
+        // (Only [`pick`] goes by what is kept: for MFG Unlocker, Streamline is
+        // asked again at each start. A status says what refused it, such as
+        // an HDR format: a setting, not this PC.)
+        return Act::GiveUp { keep: automatic && status == 0 };
+    }
+    Act::Cycle(step)
+}
+
+fn watch_stuck(state: &mut State, shown: u32, status: u32, focused: bool, now: std::time::Instant) {
+    let facts = give_up_facts(state);
+    let step = match act(state, shown, status, focused, now, facts, choice::automatic(), rearm_allowed()) {
+        Act::Nothing => return,
+        Act::Lend => {
             LENT.store(true, Release);
             tracing::info!(
                 "frame generation: the window is without the focus, where Streamline generates nothing; another generator has the frames until it is back"
             );
+            return;
         }
-        return;
-    }
+        Act::GiveUp { keep } => {
+            GAVE_UP.store(true, Release);
+            fell_back(Fallback::NoFrames);
+            if keep {
+                choice::remember();
+            }
+            return;
+        }
+        Act::Cycle(step) => step,
+    };
     // Off at the next present, on at the one after ([`present_step`]).
     state.rearm_pending = true;
     REARMS.fetch_add(1, Relaxed);
@@ -2238,6 +2278,48 @@ mod tests {
         ] {
             assert!(!gives_up(&Stuck::Rearm(0), other), "{other:?}");
         }
+    }
+
+    /// Runs of presents through the whole rule: what is done, and how often.
+    #[test]
+    fn a_run_of_presents_ends_in_the_right_hands() {
+        let facts = GiveUp { automatic: true, generated_once: false, helper: false, own_path: true };
+        let t = std::time::Instant::now();
+        // `n` presents at 20 a second from second `from` on.
+        let run = |state: &mut State, from: u32, n: u32, shown: u32, status: u32, focused: bool, facts: GiveUp, automatic: bool, rearm: bool| {
+            (0..n)
+                .map(|i| act(state, shown, status, focused, t + std::time::Duration::from_millis(u64::from(from) * 1000 + u64::from(i) * 50), facts, automatic, rearm))
+                .filter(|a| *a != Act::Nothing)
+                .collect::<Vec<_>>()
+        };
+        let cycles = || (1..=STUCK_TRIES).map(|n| Act::Cycle(Stuck::Rearm(n))).collect::<Vec<_>>();
+        // Mute with the focus: three cycles, then given up, kept only where
+        // Streamline was picked for the card and said nothing was wrong.
+        for (status, automatic, keep) in [(0, true, true), (0, false, false), (4, true, false)] {
+            let mut state = State::default();
+            let done = run(&mut state, 0, 600, 1, status, true, facts, automatic, true);
+            assert_eq!(done[..4], cycles().into_iter().chain([Act::GiveUp { keep }]).collect::<Vec<_>>()[..], "{status} {automatic}");
+        }
+        // A backend that was named, or no other generator: cycles for ever.
+        for other in [GiveUp { automatic: false, ..facts }, GiveUp { own_path: false, ..facts }] {
+            let done = run(&mut State::default(), 0, 2000, 1, 0, true, other, true, true);
+            assert!(done.len() > 4 && done.iter().all(|a| matches!(a, Act::Cycle(_))), "{done:?}");
+        }
+        // Cycles turned off (LEONIDA_SL_REARM=0): nothing is done with the focus.
+        assert_eq!(run(&mut State::default(), 0, 2000, 1, 0, true, facts, true, false), []);
+        // Without the focus: lent once after its time, cycles allowed or not,
+        // though it generated before; nothing where none can take them.
+        let before = GiveUp { generated_once: true, ..facts };
+        for (f, rearm) in [(facts, true), (before, true), (before, false)] {
+            let mut state = State::default();
+            assert_eq!(run(&mut state, 0, 100, 1, 0, false, f, true, rearm), []);
+            assert_eq!(run(&mut state, 5, 1, 1, 0, false, f, true, rearm), [Act::Lend]);
+            // Back: one cycle to wake it, whatever LEONIDA_SL_REARM says.
+            assert_eq!(run(&mut state, 6, 1, 1, 0, true, f, true, rearm), [Act::Cycle(Stuck::Regained)]);
+        }
+        assert_eq!(run(&mut State::default(), 0, 400, 1, 0, false, GiveUp { own_path: false, ..facts }, true, true), []);
+        // Generating: nothing, ever.
+        assert_eq!(run(&mut State::default(), 0, 2000, 2, 0, true, before, true, true), []);
     }
 
     #[test]
