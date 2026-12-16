@@ -17,6 +17,7 @@ mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod join_wake;
 #[cfg(test)]
 mod launcher_contract;
 mod mips;
