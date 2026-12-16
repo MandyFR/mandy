@@ -19853,6 +19853,50 @@ impl Host {
         }
     }
 
+    /// [`Host::uav_buffer`]'s committed buffer in card memory the CPU maps
+    /// (`GPU_UPLOAD`), mapped whole, with its mapping (written, never read:
+    /// `crate::cardwrite`): made by the same call in the common state, so
+    /// that a buffer object's copy keeps its barrier model there, counted
+    /// as `uav_buffer` counts its own, and mapped once, with no range the
+    /// CPU is said to load. For a host with such heaps: the caller asks
+    /// `crate::cardwrite::route` first.
+    #[track_caller]
+    pub(crate) fn uav_buffer_mapped(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, crate::cardwrite::CardBytes)> {
+        crate::made::at("card buffer", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a buffer in card memory the CPU maps.
+        let made = unsafe {
+            self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+        };
+        if let Err(error) = made {
+            tracing::warn!(%error, size, "host buffers: no unordered-access buffer in card memory the CPU maps");
+            return None;
+        }
+        let buffer = buffer?;
+        let Some(card) = crate::cardwrite::map_whole(&buffer) else {
+            tracing::warn!(size, "host buffers: an unordered-access buffer in card memory the CPU maps could not be mapped");
+            return None;
+        };
+        crate::hostmem::committed(pool, &heap, &buffer);
+        crate::residency::set_resource(&self.device, &buffer, crate::residency::Priority::Elevated);
+        note_buffer("unordered access, mapped", &buffer, size);
+        Some((buffer, card))
+    }
+
     /// Title memory synchronized with enhanced barriers. Creating the buffer
     /// with an initial layout keeps copies and shader accesses in the same
     /// barrier model, including when a copy destination becomes a source in
