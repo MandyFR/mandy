@@ -164,7 +164,7 @@ pub(crate) fn look_in_order<T: Sync, P: Send>(
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// The passes' counts since the last line ([`line`]), at these indices.
-static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 /// Passes, and those shared out to threads.
 const PASSES: usize = 0;
 const SHARED: usize = 1;
@@ -187,6 +187,28 @@ const SAME: usize = 8;
 /// Of the slots the pass is named, those named only by a making of our own
 /// pass at the pass before.
 const ECHOES: usize = 9;
+/// Of the echoes `LEONIDA_VIEW_PASS_ECHO_CHECK` looked at, those whose view
+/// changed (what a skip would have missed).
+const GAPS: usize = 10;
+
+/// Whether the slots only the pass's own making named are left out of its
+/// next look (`LEONIDA_VIEW_PASS_ECHO_SKIP=1`), read once.
+pub(crate) fn echo_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_VIEW_PASS_ECHO_SKIP"))
+}
+
+/// Whether the echoes are looked at all the same, and those whose view
+/// changed counted (`LEONIDA_VIEW_PASS_ECHO_CHECK=1`), read once.
+pub(crate) fn echo_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_VIEW_PASS_ECHO_CHECK"))
+}
+
+/// Counts an echo whose view changed (`LEONIDA_VIEW_PASS_ECHO_CHECK`).
+pub(crate) fn tally_gap() {
+    COUNTS[GAPS].fetch_add(1, Relaxed);
+}
 
 /// Counts `n` slots named only by our own making (`HostHeap::buffer_changes`).
 pub(crate) fn tally_echoes(n: usize) {
@@ -206,7 +228,7 @@ pub(crate) fn tally_changed(changed: bool) {
 /// copy table's read lock); the slots looked at again, what stays on the
 /// pass's thread.
 pub(crate) fn line(frames: f64) {
-    let [passes, shared, look_us, spread_us, answered, again, alone, changed, same, echoes] =
+    let [passes, shared, look_us, spread_us, answered, again, alone, changed, same, echoes, gaps] =
         std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     if passes == 0 || frames <= 0.0 {
         return;
@@ -214,7 +236,7 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "heap buffer views pass per frame ({} threads): {:.1} passes ({:.1} shared out), {:.2} ms looking ({:.2} ms \
          the threads' part); slots {:.0} answered on the threads, {:.0} looked at again on the pass's thread, {:.0} \
-         in passes on one thread, of those {:.0} changed, {:.0} the same, {:.0} echoes of our own pass",
+         in passes on one thread, of those {:.0} changed, {:.0} the same, {:.0} echoes of our own pass{}",
         threads(),
         passes as f64 / frames,
         shared as f64 / frames,
@@ -226,6 +248,11 @@ pub(crate) fn line(frames: f64) {
         changed as f64 / frames,
         same as f64 / frames,
         echoes as f64 / frames,
+        if echo_check() {
+            format!(" ({:.2} of them with a changed view)", gaps as f64 / frames)
+        } else {
+            String::new()
+        },
     );
 }
 

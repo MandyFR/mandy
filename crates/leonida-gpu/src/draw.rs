@@ -4188,8 +4188,14 @@ impl State {
         let ended = crate::descriptor::ended_count();
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
-        let (mut slots, echoes) = host.buffer_changes();
+        // `LEONIDA_VIEW_PASS_ECHO_SKIP`: the slots only the pass's own making
+        // named are left out; `..._CHECK` looks at them all the same and
+        // counts those whose view changed.
+        let (skip, check) = (crate::viewpass::echo_skip(), crate::viewpass::echo_check());
+        let crate::descriptor::host::Changes { mut slots, echoes, echo_slots } =
+            host.buffer_changes(skip && !check, check);
         crate::viewpass::tally_echoes(echoes);
+        let mut echo_only = echo_slots;
         let mut why = [0u64; 5];
         // A pass after the first that looks at everything: a log lost what
         // it was asked for (`crate::stallcost`).
@@ -4209,12 +4215,19 @@ impl State {
                         }
                     }
                 }
+                // An echo something else names too would be looked at
+                // anyway: not one a skip would have left out.
+                if !echo_only.is_empty() {
+                    let others: std::collections::HashSet<u32> = slots[written..].iter().copied().collect();
+                    echo_only.retain(|slot| !others.contains(slot));
+                }
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
                 why[2] = (slots.len() - released) as u64;
                 false
             }
             _ => {
+                echo_only.clear();
                 slots.extend(host.buffer_slots());
                 slots.extend(picks.slots.keys().copied());
                 true
@@ -4297,7 +4310,10 @@ impl State {
             let (view, looked) = match looked {
                 Some(Some((view, copy, entry))) => (Some(view), Some((copy, entry))),
                 Some(None) => (None, None),
-                None => (handle.and_then(|handle| host.mirror(index, handle, true)), None),
+                None => (
+                    handle.and_then(|handle| host.mirror_by(index, handle, crate::descriptor::host::By::Pass)),
+                    None,
+                ),
             };
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
@@ -4387,6 +4403,9 @@ impl State {
                 }
             }
             let changed = picks.update_with(index, now, cached_spans);
+            if changed && echo_only.binary_search(&index).is_ok() {
+                crate::viewpass::tally_gap();
+            }
             if on_this_thread {
                 crate::viewpass::tally_changed(changed);
             }

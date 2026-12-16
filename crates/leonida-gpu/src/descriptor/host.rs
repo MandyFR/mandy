@@ -154,8 +154,13 @@ pub(crate) enum By {
     /// The title's write of the slot's record (a device call that makes or
     /// copies a view), on the thread that writes.
     Write,
-    /// A draw that reads the slot through a table, or a pass for one.
+    /// A draw that reads the slot through a table.
     Draw,
+    /// The pass over the buffer views shaders pick by index
+    /// (`crate::viewpass`, `State::heap_buffers`): made as a draw's is, but
+    /// named apart, so that the pass can leave out of its next look the
+    /// slots only its own making named ([`Named::echoes`]).
+    Pass,
     /// A submission's drain, after the fills it sends ahead of its lists
     /// (`super::mirror_now`).
     Drain,
@@ -405,19 +410,30 @@ pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
 const SAMPLERS: u32 = 2048;
 
 /// The title slots [`HostHeap::buffer_changes`] gives next, and those among
-/// them that a making of our own named alone.
+/// them that a making of the pass named alone.
 #[derive(Default)]
 struct Named {
     changed: std::collections::HashSet<u32>,
-    /// Named by our own making (the pass's, or a draw's) and by nothing the
-    /// title wrote since: the pass finds them changed only because it
-    /// remade them at the pass before. A title write takes a slot out.
+    /// Named by the pass's own making ([`By::Pass`]) and by nothing else
+    /// since: the pass finds them changed only because it remade them at the
+    /// pass before. Anything else that names a slot (the title's write, a
+    /// draw, a drain, a release) takes it out, whichever came first.
     echoes: std::collections::HashSet<u32>,
 }
 
+/// What [`HostHeap::buffer_changes`] gives.
+pub(crate) struct Changes {
+    /// The slots to look at.
+    pub slots: Vec<u32>,
+    /// How many slots the pass named alone ([`Named::echoes`]).
+    pub echoes: usize,
+    /// Those slots, sorted, when the caller asked for them (`keep`).
+    pub echo_slots: Vec<u32>,
+}
+
 impl Named {
-    fn name(&mut self, index: u32, ours: bool) {
-        if ours {
+    fn name(&mut self, index: u32, by: By) {
+        if by == By::Pass {
             if self.changed.insert(index) {
                 self.echoes.insert(index);
             }
@@ -425,6 +441,25 @@ impl Named {
             self.changed.insert(index);
             self.echoes.remove(&index);
         }
+    }
+
+    /// Takes the slots: all of them, or, with `skip`, without the echoes.
+    /// `keep`: gives the echoes too.
+    fn take(self, skip: bool, keep: bool) -> Changes {
+        let echoes = self.echoes.len();
+        let echo_slots = if keep {
+            let mut slots: Vec<u32> = self.echoes.iter().copied().collect();
+            slots.sort_unstable();
+            slots
+        } else {
+            Vec::new()
+        };
+        let slots = if skip && echoes > 0 {
+            self.changed.into_iter().filter(|index| !self.echoes.contains(index)).collect()
+        } else {
+            self.changed.into_iter().collect()
+        };
+        Changes { slots, echoes, echo_slots }
     }
 }
 
@@ -1405,13 +1440,12 @@ impl HostHeap {
 
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
-    /// With them, how many are named only by a making of our own
-    /// ([`Named::echoes`]).
-    pub(crate) fn buffer_changes(&self) -> (Vec<u32>, usize) {
-        let mut named = self.changed.lock().unwrap_or_else(|e| e.into_inner());
-        let named = std::mem::take(&mut *named);
-        let echoes = named.echoes.len();
-        (named.changed.into_iter().collect(), echoes)
+    /// With them, how many are named only by a making of the pass
+    /// ([`Named::echoes`]); `skip` leaves those out of the slots, `keep`
+    /// gives them apart ([`Changes`]).
+    pub(crate) fn buffer_changes(&self, skip: bool, keep: bool) -> Changes {
+        let named = std::mem::take(&mut *self.changed.lock().unwrap_or_else(|e| e.into_inner()));
+        named.take(skip, keep)
     }
 
     /// Whether title slot `index` is among those the next
@@ -1431,16 +1465,16 @@ impl HostHeap {
         FREED_SLOTS[0].fetch_add(1, Relaxed);
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
-            self.changed.lock().unwrap_or_else(|e| e.into_inner()).name(index, false);
+            self.changed.lock().unwrap_or_else(|e| e.into_inner()).name(index, By::Write);
         }
     }
 
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all.
-    /// `ours`: made by a draw or the pass (`By::Draw`), not the title's
-    /// write.
-    fn note_buffer(&self, index: u32, view: Option<&View>, ours: bool) {
+    /// `by`: who made it ([`Named::name`] tells the pass's making from the
+    /// rest).
+    fn note_buffer(&self, index: u32, view: Option<&View>, by: By) {
         if self.sampler {
             return;
         }
@@ -1506,7 +1540,7 @@ impl HostHeap {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .name(index, ours);
+                .name(index, by);
         }
     }
 
@@ -1835,7 +1869,7 @@ impl HostHeap {
     /// makes it null.
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
         let _zone = leonida_tracy::zone_fine!("views: mirror a title slot");
-        let for_draw = by == By::Draw;
+        let for_draw = matches!(by, By::Draw | By::Pass);
         // Diagnostics: the title slots device calls write (they must lie
         // below the host's own regions).
         #[cfg(feature = "diagnostics")]
@@ -1976,11 +2010,11 @@ impl HostHeap {
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 self.make_null(index);
-                self.note_buffer(index, None, for_draw);
+                self.note_buffer(index, None, by);
                 crate::texevents::not_shown(handle);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                self.note_buffer(index, None, for_draw);
+                self.note_buffer(index, None, by);
             } else {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
@@ -2033,7 +2067,7 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
-            self.note_buffer(index, Some(&view), for_draw);
+            self.note_buffer(index, Some(&view), by);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -4580,19 +4614,102 @@ mod tests {
     #[test]
     fn named_tells_an_echo_from_the_titles_write() {
         let mut named = super::Named::default();
-        // Named by our own making alone: an echo.
-        named.name(1, true);
+        // Named by the pass's making alone: an echo.
+        named.name(1, By::Pass);
         // Named by the title: not.
-        named.name(2, false);
-        // Our making first, then the title's write: the title named it.
-        named.name(3, true);
-        named.name(3, false);
-        // The title first, then our making: still the title's.
-        named.name(4, false);
-        named.name(4, true);
+        named.name(2, By::Write);
+        // The pass's making first, then the title's write: the title named it.
+        named.name(3, By::Pass);
+        named.name(3, By::Write);
+        // The title first, then the pass's making: still the title's.
+        named.name(4, By::Write);
+        named.name(4, By::Pass);
         assert_eq!(named.changed.len(), 4);
         assert_eq!(named.echoes.len(), 1);
         assert!(named.echoes.contains(&1));
+    }
+
+    /// A draw outside the pass names a slot as the title does, in either
+    /// order with the pass's making; so does a drain.
+    #[test]
+    fn named_takes_a_draw_outside_the_pass_for_no_echo() {
+        let mut named = super::Named::default();
+        named.name(1, By::Draw);
+        named.name(2, By::Pass);
+        named.name(2, By::Draw);
+        named.name(3, By::Draw);
+        named.name(3, By::Pass);
+        named.name(4, By::Pass);
+        named.name(4, By::Drain);
+        let taken = named.take(true, true);
+        assert_eq!(taken.echoes, 0);
+        assert!(taken.echo_slots.is_empty());
+        let mut slots = taken.slots;
+        slots.sort_unstable();
+        assert_eq!(slots, [1, 2, 3, 4]);
+    }
+
+    fn sorted(mut slots: Vec<u32>) -> Vec<u32> {
+        slots.sort_unstable();
+        slots
+    }
+
+    #[test]
+    fn echo_skip_leaves_out_a_slot_the_pass_alone_made() {
+        let mut named = super::Named::default();
+        named.name(7, By::Pass);
+        named.name(9, By::Write);
+        let taken = named.take(true, false);
+        assert_eq!(sorted(taken.slots), [9]);
+        assert_eq!(taken.echoes, 1);
+    }
+
+    #[test]
+    fn echo_skip_still_gives_a_slot_the_title_wrote_after_the_pass() {
+        let mut named = super::Named::default();
+        named.name(7, By::Pass);
+        named.name(7, By::Write);
+        assert_eq!(sorted(named.take(true, false).slots), [7]);
+    }
+
+    #[test]
+    fn echo_skip_still_gives_a_slot_the_title_wrote_before_the_pass() {
+        let mut named = super::Named::default();
+        named.name(7, By::Write);
+        named.name(7, By::Pass);
+        assert_eq!(sorted(named.take(true, false).slots), [7]);
+    }
+
+    #[test]
+    fn echo_skip_still_gives_a_slot_a_draw_outside_the_pass_made() {
+        let mut named = super::Named::default();
+        named.name(7, By::Draw);
+        named.name(8, By::Pass);
+        named.name(8, By::Draw);
+        assert_eq!(sorted(named.take(true, false).slots), [7, 8]);
+    }
+
+    #[test]
+    fn echo_skip_off_gives_the_slots_as_before() {
+        let mut named = super::Named::default();
+        named.name(7, By::Pass);
+        named.name(9, By::Write);
+        named.name(3, By::Pass);
+        let taken = named.take(false, false);
+        assert_eq!(sorted(taken.slots), [3, 7, 9]);
+        assert_eq!(taken.echoes, 2);
+        assert!(taken.echo_slots.is_empty());
+    }
+
+    #[test]
+    fn echo_check_gives_the_echoes_apart_and_skips_nothing_it_is_asked_to_look_at() {
+        let mut named = super::Named::default();
+        named.name(7, By::Pass);
+        named.name(3, By::Pass);
+        named.name(9, By::Write);
+        let taken = named.take(false, true);
+        assert_eq!(taken.echo_slots, [3, 7]);
+        assert_eq!(sorted(taken.slots), [3, 7, 9]);
     }
 
     use super::*;
