@@ -20,13 +20,15 @@
 //! What may be put off now:
 //! - the wait behind ray-tracing builds and structure copies, between calls
 //!   of one level that touch different memory
-//!   (`LEONIDA_RT_PARALLEL_BLAS`: [`Recorder::rt_batch`]).
+//!   (`LEONIDA_RT_PARALLEL_BLAS`: [`Recorder::rt_batch`]);
+//! - the title's barrier calls, until the next command, as one `Barrier`
+//!   call (`LEONIDA_DEEP_BARRIERS`: [`Recorder::owe`]).
 
 #![allow(non_snake_case)] // the D3D12 methods passed on keep their names
 
 use std::ffi::c_void;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use windows::Win32::Foundation::RECT;
@@ -35,9 +37,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Param;
 
 use super::{
-    ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_RTAS_READ, ACCESS_RTAS_WRITE, ACCESS_SHADER_RESOURCE,
-    ACCESS_UNORDERED_ACCESS, Global, SYNC_ALL_SHADING, SYNC_BUILD_RTAS, SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
-    SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_COPY_RTAS, Texture, record,
+    ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_INDEX_BUFFER, ACCESS_INDIRECT_ARGUMENT,
+    ACCESS_NO_ACCESS, ACCESS_RTAS_READ, ACCESS_RTAS_WRITE, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS,
+    Global, LAYOUT_UNDEFINED, SYNC_ALL, SYNC_ALL_SHADING, SYNC_BUILD_RTAS, SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+    SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_COPY_RTAS, SYNC_NONE, Texture, record, stages,
 };
 #[allow(unused_imports)] // named in the documentation
 use crate::host::HostList;
@@ -99,9 +102,100 @@ pub(super) const RT_AFTER: Global = Global {
     ],
 };
 
+#[cfg(test)]
+pub(super) const RT_WAITS: [Global; 3] = [RT_BEFORE, RT_BETWEEN, RT_AFTER];
+
+/// Whether `a` in a `Barrier` call makes `b` in the same call needless:
+/// every stage and access `b` orders, `a` orders.
+///
+/// Any access (COMMON) holds a named one only where its side's stages are
+/// ALL: with fewer, NVIDIA's driver takes COMMON as no access (measured,
+/// `Wait::global`). And never INDIRECT_ARGUMENT or INDEX_BUFFER, as
+/// [`Global::subsumes`].
+fn covers(a: Global, b: Global) -> bool {
+    [0, 1].into_iter().all(|i| {
+        stages(b.sync[i]) & !stages(a.sync[i]) == 0
+            && match (a.access[i], b.access[i]) {
+                (ACCESS_COMMON, ACCESS_COMMON) => true,
+                (ACCESS_COMMON, named) => {
+                    a.sync[i] & SYNC_ALL != 0 && named & (ACCESS_INDIRECT_ARGUMENT | ACCESS_INDEX_BUFFER) == 0
+                }
+                (_, ACCESS_COMMON) => false,
+                (had, named) => named & !had == 0,
+            }
+    })
+}
+
+/// Whether `then`, recorded behind `first` in a `Barrier` call of its own,
+/// orders more than the two do in one call: the barriers of one call are not
+/// ordered among themselves, so where a stage that waits in `first` is
+/// waited for in `then`, what is before `first` is before what follows
+/// `then` only in two calls. None where no stage is in both.
+fn chained(first: Global, then: Global) -> Option<Global> {
+    (stages(first.sync[1]) & stages(then.sync[0]) != 0)
+        .then_some(Global { sync: [first.sync[0], then.sync[1]], access: [first.access[0], then.access[1]] })
+}
+
+/// Whether a title's texture barrier may wait for the next command, beside
+/// others: it keeps the texture's bytes and the texture in use. One out of
+/// or into the undefined layout, with no access on a side or with the
+/// discard flag takes a texture into or out of memory it may share with
+/// another (the title's alias pool): its order with the barrier of the other
+/// texture, which it does not name, is that of the calls.
+pub(super) fn plain(t: &Texture) -> bool {
+    /// D3D12_BARRIER_SYNC_SPLIT.
+    const SPLIT: u32 = 0x8000_0000;
+    t.flags == 0
+        && !t.layout.contains(&LAYOUT_UNDEFINED)
+        && !t.access.contains(&ACCESS_NO_ACCESS)
+        && t.sync.iter().all(|&s| s != SYNC_NONE && s & SPLIT == 0)
+}
+
+/// Adds `g` to `globals` unless one of them covers it; those it covers go.
+fn add(globals: &mut Vec<Global>, g: Global) {
+    if !globals.iter().any(|&had| covers(had, g)) {
+        globals.retain(|&had| !covers(g, had));
+        globals.push(g);
+    }
+}
+
+/// With `LEONIDA_DEEP_BARRIERS`, since the start: the title's barrier calls,
+/// those made one with the call before, the texture barriers left out, and
+/// those given one stage before ([`super::refine`]).
+static TITLE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const CALLS: usize = 0;
+const JOINED: usize = 1;
+const LEFT_OUT: usize = 2;
+const NARROWED: usize = 3;
+
+/// Counts a title call of which `refine` left out and narrowed that many
+/// texture barriers, and says the counts now and then.
+pub(super) fn title_call([left_out, narrowed]: [u32; 2]) {
+    let calls = TITLE[CALLS].fetch_add(1, Ordering::Relaxed) + 1;
+    for (what, n) in [(LEFT_OUT, left_out), (NARROWED, narrowed)] {
+        if n > 0 {
+            TITLE[what].fetch_add(u64::from(n), Ordering::Relaxed);
+        }
+    }
+    if calls.is_power_of_two() && calls >= 1 << 12 {
+        let [joined, left_out, narrowed] = [JOINED, LEFT_OUT, NARROWED].map(|w| TITLE[w].load(Ordering::Relaxed));
+        tracing::info!(
+            calls,
+            joined,
+            left_out,
+            narrowed,
+            "barriers: title calls, those made one with the call before, and texture barriers left out or narrowed \
+             (LEONIDA_DEEP_BARRIERS)"
+        );
+    }
+}
+
 /// The barriers a list owes.
 #[derive(Default)]
 pub(super) struct Pending {
+    /// The title's barriers since the last command, as one call.
+    globals: Vec<Global>,
+    textures: Vec<Texture>,
     /// [`RT_AFTER`], behind batches of one level (true: top levels) since
     /// the last barrier.
     rt: Option<bool>,
@@ -113,14 +207,42 @@ pub(super) struct Pending {
 impl Pending {
     /// Forgets everything owed (the list starts anew).
     fn clear(&mut self) {
+        self.globals.clear();
+        self.textures.clear();
         self.rt = None;
         self.rt_ranges.clear();
+    }
+
+    /// Whether the barriers of a title call may join what is owed, in one
+    /// `Barrier` call, and order all the two calls would: each order that
+    /// only the two in turn give ([`chained`]) is one of the joined call's
+    /// too, and no texture is named twice.
+    fn joins(&self, globals: &[Global], textures: &[Texture]) -> bool {
+        let owed = || self.rt.map(|_| RT_AFTER).into_iter().chain(self.globals.iter().copied());
+        let full = |g: Global| g.sync[0] & g.sync[1] & SYNC_ALL != 0;
+        owed().all(|first| {
+            globals.iter().filter_map(|&then| chained(first, then)).all(|both| {
+                owed().chain(globals.iter().copied()).any(|one| covers(one, both))
+            }) && (textures.is_empty() || !full(first))
+        }) && !textures.iter().any(|t| self.textures.iter().any(|had| had.resource == t.resource))
+    }
+
+    /// Adds a title call to what is owed (behind [`Pending::joins`], or with
+    /// nothing owed).
+    fn join(&mut self, globals: &[Global], textures: &[Texture]) {
+        for &g in globals {
+            add(&mut self.globals, g);
+        }
+        self.textures.extend_from_slice(textures);
     }
 
     /// Whether a batch of level `top` over `ranges` may run beside those
     /// before it, with no wait; its ranges are then added to theirs.
     fn rt_joins(&mut self, ranges: &[(u64, u64)], top: bool) -> bool {
-        if self.rt != Some(top) || ranges_meet(&self.rt_ranges, ranges) {
+        if self.rt != Some(top)
+            || !(self.globals.is_empty() && self.textures.is_empty())
+            || ranges_meet(&self.rt_ranges, ranges)
+        {
             return false;
         }
         merge_ranges(&mut self.rt_ranges, ranges);
@@ -142,8 +264,13 @@ impl Pending {
     fn settle(&mut self, emit: &mut dyn FnMut(&[Global], &[Texture])) {
         if self.rt.take().is_some() {
             self.rt_ranges.clear();
-            emit(&[RT_AFTER], &[]);
+            add(&mut self.globals, RT_AFTER);
         }
+        if !(self.globals.is_empty() && self.textures.is_empty()) {
+            emit(&self.globals, &self.textures);
+        }
+        self.globals.clear();
+        self.textures.clear();
     }
 }
 
@@ -216,6 +343,11 @@ macro_rules! state {
     };
 }
 
+// SAFETY: the textures `pending` borrows are held by the list that owes the
+// barriers until it is reset (`HostList::stated`), and it owes none by then;
+// nothing else in it is tied to a thread.
+unsafe impl Send for Pending {}
+
 impl Recorder {
     pub(crate) fn new(raw: ID3D12GraphicsCommandList, list7: ID3D12GraphicsCommandList7) -> Recorder {
         Recorder { raw, list7, armed: AtomicBool::new(false), pending: Mutex::default() }
@@ -260,6 +392,27 @@ impl Recorder {
     pub(super) fn barrier(&self, globals: &[Global], textures: &[Texture]) {
         self.settle();
         record(&self.list7, globals, textures);
+    }
+
+    /// A title's barrier call of `globals` and `textures` (not both empty):
+    /// put off until the next command, to be one `Barrier` call with the
+    /// others put off by then. Recorded behind what is owed where the two
+    /// may not be one call ([`Pending::joins`]), and at once where a texture
+    /// barrier is not [`plain`].
+    pub(super) fn owe(&self, globals: &[Global], textures: &[Texture]) {
+        if !textures.iter().all(plain) {
+            self.barrier(globals, textures);
+            return;
+        }
+        if self.armed.load(Ordering::Relaxed) {
+            if self.pending().joins(globals, textures) {
+                TITLE[JOINED].fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.settle();
+            }
+        }
+        self.pending().join(globals, textures);
+        self.armed.store(true, Ordering::Relaxed);
     }
 
     /// Ahead of a batch of builds or structure copies of one level (`top`:
@@ -454,6 +607,111 @@ mod tests {
             assert!(!p.rt_joins(&[(20, 30)], !first));
             assert!(p.rt_joins(&[(20, 30)], first));
         }
+    }
+
+    const SRV_BEHIND_COMPUTE: Global = Global {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+    };
+    const UAV_BEHIND_COMPUTE: Global = Global {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+    };
+    const COPY_BEHIND_COMPUTE: Global = Global {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+    };
+    const PIXELS_BEHIND_COPY: Global = Global {
+        sync: [SYNC_COPY, 0x10],
+        access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+    };
+
+    fn texture(resource: usize, layout: [u32; 2]) -> Texture {
+        Texture {
+            sync: [0x40, 0x10],
+            access: [0x8, ACCESS_SHADER_RESOURCE],
+            layout,
+            resource: resource as *mut c_void,
+            sub: super::super::WHOLE,
+            flags: 0,
+        }
+    }
+
+    /// Two calls that order nothing more in turn become one.
+    #[test]
+    fn title_calls_with_no_command_between_become_one() {
+        let mut p = Pending::default();
+        p.join(&[SRV_BEHIND_COMPUTE], &[texture(1, [2, 1])]);
+        assert!(p.joins(&[SRV_BEHIND_COMPUTE], &[texture(2, [2, 1])]));
+        p.join(&[SRV_BEHIND_COMPUTE], &[texture(2, [2, 1])]);
+        assert_eq!(settled(&mut p), [(vec![SRV_BEHIND_COMPUTE], 2)]);
+    }
+
+    /// What a chain of two calls orders and one call of both does not (a
+    /// dispatch ahead of the pixels that follow the copies) keeps them two.
+    #[test]
+    fn title_calls_that_chain_stay_two() {
+        let mut p = Pending::default();
+        p.join(&[COPY_BEHIND_COMPUTE], &[]);
+        assert!(!p.joins(&[PIXELS_BEHIND_COPY], &[]), "compute, then copies, then pixels");
+        // With the order compute to pixels in the call too, one call orders all of it.
+        assert!(p.joins(&[PIXELS_BEHIND_COPY, SRV_BEHIND_COMPUTE], &[]));
+        // Compute to compute, then compute to every stage: the second holds the chain.
+        let mut p = Pending::default();
+        p.join(&[UAV_BEHIND_COMPUTE], &[]);
+        assert!(p.joins(&[SRV_BEHIND_COMPUTE], &[]));
+        // And the other way round: every stage reading, then writing again.
+        let mut p = Pending::default();
+        p.join(&[SRV_BEHIND_COMPUTE], &[]);
+        assert!(p.joins(&[UAV_BEHIND_COMPUTE], &[]));
+    }
+
+    #[test]
+    fn a_texture_named_twice_and_a_wait_for_everything_stay_in_turn() {
+        let mut p = Pending::default();
+        p.join(&[], &[texture(1, [2, 1])]);
+        assert!(!p.joins(&[], &[texture(1, [1, 2])]), "two layouts of one texture");
+        let mut p = Pending::default();
+        p.join(&[super::super::FULL], &[]);
+        assert!(!p.joins(&[], &[texture(1, [2, 1])]));
+        assert!(p.joins(&[super::super::FULL, SRV_BEHIND_COMPUTE], &[]));
+    }
+
+    #[test]
+    fn barriers_that_share_or_drop_memory_are_not_put_off() {
+        assert!(plain(&texture(1, [2, 1])));
+        assert!(!plain(&texture(1, [LAYOUT_UNDEFINED, 2])));
+        assert!(!plain(&texture(1, [2, LAYOUT_UNDEFINED])));
+        assert!(!plain(&Texture { flags: 1, ..texture(1, [2, 2]) }));
+        assert!(!plain(&Texture { access: [ACCESS_NO_ACCESS, 0x8], ..texture(1, [0, 2]) }));
+        assert!(!plain(&Texture { sync: [SYNC_NONE, 0x40], ..texture(1, [0, 2]) }));
+        assert!(!plain(&Texture { sync: [0x40, 0x8000_0000], ..texture(1, [2, 1]) }));
+    }
+
+    /// Any access stands for a named one only with every stage.
+    #[test]
+    fn any_access_covers_a_named_one_only_behind_every_stage() {
+        let any = |sync: u32| Global { sync: [SYNC_ALL, sync], access: [ACCESS_COMMON, ACCESS_COMMON] };
+        assert!(covers(any(SYNC_ALL), COPY_BEHIND_COMPUTE));
+        assert!(!covers(any(SYNC_COPY), COPY_BEHIND_COMPUTE), "COPY / COMMON orders nothing on NVIDIA");
+        assert!(!covers(COPY_BEHIND_COMPUTE, any(SYNC_COPY)));
+        let indirect = Global { access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT], sync: [0x80, 0x800] };
+        assert!(!covers(any(SYNC_ALL), indirect));
+        // A stage inside a wider one.
+        assert!(covers(SRV_BEHIND_COMPUTE, Global { sync: [0x80, 0x10], ..SRV_BEHIND_COMPUTE }));
+        assert!(!covers(SRV_BEHIND_COMPUTE, Global { sync: [0x80, 0x100], ..SRV_BEHIND_COMPUTE }), "not RAYTRACING");
+    }
+
+    /// A title barrier behind builds joins their wait; builds behind it wait.
+    #[test]
+    fn a_title_barrier_behind_builds_joins_their_wait_and_ends_the_batch() {
+        let mut p = Pending::default();
+        p.rt_owes(&[(0, 10)], false);
+        assert!(p.joins(&[SRV_BEHIND_COMPUTE], &[texture(1, [2, 1])]));
+        p.join(&[SRV_BEHIND_COMPUTE], &[texture(1, [2, 1])]);
+        assert!(!p.rt_joins(&[(20, 30)], false));
+        // (the builds' wait holds the dispatch's)
+        assert_eq!(settled(&mut p), [(vec![RT_AFTER], 1)]);
     }
 
     #[test]
