@@ -455,6 +455,37 @@ fn a_list_that_is_not_as_expected_is_left_alone() {
 }
 
 #[test]
+fn the_nested_scene_is_seen_in_the_record_the_title_looks_at() {
+    // The title's two records and their index, with the image around them left out.
+    const FROM: usize = 0x84D_0000;
+    let mut data = vec![0u64; 0x6_0000 / 8];
+    let at = data.as_mut_ptr() as usize;
+    let base = at.wrapping_sub(FROM);
+    let set = |index: i32, record: usize, byte: u8| {
+        // SAFETY: inside `data`.
+        unsafe {
+            ((at + 0x852_7A90 - FROM) as *mut i32).write(index);
+            ((at + 0x84D_C9C0 + 0x61B0 + record * 0x3360 - FROM) as *mut u8).write(byte);
+        }
+    };
+    // SAFETY: as above.
+    let nested = || unsafe { nested_scene(base) };
+    assert!(!nested());
+    // The other record than the index names, and its lowest bit.
+    set(0, 1, 1);
+    assert!(nested());
+    set(1, 1, 1);
+    assert!(!nested());
+    set(0, 1, 0xFE);
+    assert!(!nested());
+    set(1, 0, 3);
+    assert!(nested());
+    // An index that is none of the two: as if it had it.
+    set(7, 0, 0);
+    assert!(nested());
+}
+
+#[test]
 fn a_piece_is_behind_until_the_ones_it_waits_for_have_begun() {
     let _one = nothing_in_flight();
     let of = |entry: extern "system" fn(usize, u32) -> u64| entry as *const () as usize;
@@ -566,7 +597,7 @@ fn a_piece_that_ends_by_any_path_lets_the_others_go() {
     });
     assert!(unwound.is_err());
     assert_eq!(TLS_LIGHT_ROLE.get(), 0);
-    LIGHT_SYNC.wait(LIGHT_SYNC.epoch.load(Ordering::Acquire), Turns::A_DONE);
+    assert_ne!(LIGHT_SYNC.flags.load(Ordering::Acquire) & Turns::A_DONE, 0, "who waits for it goes on");
     assert_eq!(LIGHT_IN_FLIGHT.load(Ordering::Acquire), LIGHT_PART_B | LIGHT_PART_C);
     drop(begin(PART_B_PHASE.addr(), 0));
     drop(begin(PART_C_PHASE.addr(), 0));
