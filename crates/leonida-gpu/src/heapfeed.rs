@@ -230,9 +230,13 @@ struct Feed {
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
-    /// The card buffer's bytes in card memory the CPU maps
-    /// (`Shadow::inplace`), set at the first fill: ranges are written there
-    /// and no copy is queued ([`Feed::queue`]).
+    /// The card buffer's bytes in card memory the CPU maps, set at the
+    /// first fill: ranges are written there and no copy is queued
+    /// ([`Feed::queue`]). A clone of the fed copy's (`Shadow::inplace`),
+    /// taken by [`fill`] alone ([`FirstFill`]): the feed is the mapping's
+    /// one writer, under its lock. The fed copy `heap.shadow` holds the
+    /// card buffer for the run ([`FED`]), and the clone holds the buffer
+    /// itself, so the bytes are mapped for as long as the feed writes.
     inplace: Option<crate::cardwrite::CardBytes>,
     /// Whether this section of the lock wrote in place and has not run its
     /// store fence yet ([`Held`]).
@@ -468,8 +472,8 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         #[cfg(feature = "diagnostics")]
         self.note_rewrite(start, from, to);
-        if let Some(card) = self.inplace {
-            self.write_in_place(card, start, from, to);
+        if self.inplace.is_some() {
+            self.write_in_place(start, from, to);
             return Ok(());
         }
         let len = (to - from) as u64;
@@ -518,9 +522,11 @@ impl Feed {
     /// Title bytes `[from, to)` of the heap straight into the card buffer's
     /// mapping, in this section of the feed's lock: no upload memory, no
     /// copy queued. With the check they go through the model, as they go
-    /// through it into upload memory: the mapping is never read.
-    fn write_in_place(&mut self, card: crate::cardwrite::CardBytes, start: usize, from: usize, to: usize) {
+    /// through it into upload memory: the mapping is never read. Nothing
+    /// without a mapping ([`Feed::inplace`]).
+    fn write_in_place(&mut self, start: usize, from: usize, to: usize) {
         use crate::cardwrite::Wrote;
+        let Some(card) = &self.inplace else { return };
         let (at, len) = (from - start, to - from);
         self.unfenced = true;
         #[cfg(feature = "diagnostics")]
@@ -564,6 +570,11 @@ fn fed_words(in_place: bool) -> &'static str {
     }
 }
 
+/// What `Shadow::inplace` asks for: made by the first fill and nowhere
+/// else (the field is private to this file), so that the fed copy's
+/// mapping has one writer, the feed.
+pub(crate) struct FirstFill(());
+
 /// The fed heap `shadow` (`Shadow::fed`) is made: it is registered, and its
 /// whole range goes up from title memory, under the feed's lock (an
 /// announcement is then either before it, and inside it, or after it, and
@@ -588,7 +599,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             feed.model = Some(vec![0; end - start]);
         }
         // In card memory the CPU maps: the first fill is written there too.
-        feed.inplace = shadow.inplace();
+        feed.inplace = shadow.inplace(&FirstFill(())).cloned();
+        let in_place = feed.inplace.is_some();
         if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
@@ -623,7 +635,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         drop(made);
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: {}; nothing compared, nothing fetched back, no guards",
-            fed_words(shadow.inplace().is_some())
+            fed_words(in_place)
         );
         return true;
     }
@@ -2497,6 +2509,30 @@ mod tests {
         assert!(card_memory[..100].iter().chain(&card_memory[4196..6000]).chain(&card_memory[6016..]).all(|&b| b == 0xAA));
         drop(Held(LOCK.lock().unwrap()));
         assert_eq!(fences(), before + 1, "a lock section that wrote nothing is not fenced");
+    }
+
+    /// The fed copy's mapping is given to the first fill and to nobody
+    /// else: `Shadow::inplace` asks for a `FirstFill`, which only this
+    /// file can make (its field is private) and makes once, in `fill`.
+    /// Whoever else holds the fed copy (`holding`, `copy_holding`) cannot
+    /// get a second writer out of it.
+    #[test]
+    fn the_fed_copys_mapping_goes_to_the_first_fill_alone() {
+        let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+        assert!(code.len() < source.len(), "the tests were not found");
+        assert!(code.contains("\npub(crate) struct FirstFill(());\n"), "a private field: made in this file only");
+        assert_eq!(code.matches("FirstFill(())").count(), 2, "the type and one place that makes it");
+        let from = code.find("\npub(crate) fn fill(").expect("fill");
+        let fill = &code[from..from + code[from..].find("\n}\n").expect("its end")];
+        assert_eq!(fill.matches("feed.inplace = shadow.inplace(&FirstFill(())).cloned();").count(), 1, "{fill}");
+        let shadow = include_str!("shadow.rs").replace("\r\n", "\n");
+        assert!(
+            shadow.contains(
+                "    pub(crate) fn inplace(&self, _: &crate::heapfeed::FirstFill) -> Option<&crate::cardwrite::CardBytes> {\n"
+            ),
+            "the accessor asks for the first fill's token and lends the mapping"
+        );
     }
 
     #[test]

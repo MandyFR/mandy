@@ -2265,9 +2265,13 @@ impl Shadow {
     }
 
     /// The copy's bytes in card memory the CPU maps, if it was made there:
-    /// its writer writes them in place instead of queueing a copy.
-    pub(crate) fn inplace(&self) -> Option<crate::cardwrite::CardBytes> {
-        self.inplace
+    /// lent to the fed heap's first fill, which keeps a clone for the feed
+    /// to write in place instead of queueing copies. Asked with the token
+    /// only that fill can make (`crate::heapfeed::FirstFill`): the fed copy
+    /// is held by many (`crate::heapfeed::holding`, `copy_holding`), and
+    /// none of them gets a writer out of it.
+    pub(crate) fn inplace(&self, _: &crate::heapfeed::FirstFill) -> Option<&crate::cardwrite::CardBytes> {
+        self.inplace.as_ref()
     }
 
     /// Whether what shaders write stays in the host buffer with nothing to
@@ -5620,12 +5624,12 @@ mod tests {
         let made = || tallied(&crate::heapfeed::INPLACE.words(), "made");
         let before = made();
         let plain = Shadow::fed_copy(start, len, false).expect("the fed copy");
-        assert!(plain.inplace().is_none());
+        assert!(plain.inplace.is_none());
         assert_eq!(made(), before, "not asked: nothing is counted");
         let asked = Shadow::fed_copy(start, len, true).expect("the fed copy, in place asked");
-        assert_eq!(asked.inplace().is_some(), possible, "{}", crate::heapfeed::INPLACE.words());
+        assert_eq!(asked.inplace.is_some(), possible, "{}", crate::heapfeed::INPLACE.words());
         assert_eq!(made() - before, u64::from(possible), "what was made is counted: {}", crate::heapfeed::INPLACE.words());
-        if let Some(card) = asked.inplace() {
+        if let Some(card) = &asked.inplace {
             assert_eq!(card.len() as u64, len.next_multiple_of(1 << 16));
         }
         for copy in [&plain, &asked] {
@@ -5686,7 +5690,7 @@ mod tests {
         // An address of no meaning: the copy's memory is never touched here.
         let (start, len) = (0x40_0000_0000u64, (3u64 << 20) + 100);
         let copy = Shadow::fed_copy_capped(start, len, true, 0).expect("the fed copy, made as before");
-        assert!(copy.inplace().is_none(), "past its cap: not in card memory the CPU maps");
+        assert!(copy.inplace.is_none(), "past its cap: not in card memory the CPU maps");
         assert!(copy.fed() && copy.has_grids() && copy.data.is_null());
         let after = crate::heapfeed::INPLACE.words();
         assert_eq!(tallied(&after, "made"), tallied(&before, "made"), "{after}");
