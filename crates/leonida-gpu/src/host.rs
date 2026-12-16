@@ -11398,6 +11398,18 @@ impl Host {
         interval: u32,
         flags: DXGI_PRESENT,
     ) -> windows::core::HRESULT {
+        // On a queue of its own: behind all the graphics queue was sent.
+        if crate::show_queue::presents() {
+            return crate::show_queue::present_behind(
+                swap_chain,
+                interval,
+                flags,
+                // SAFETY: our queue and the module's fence.
+                |fence, value| self.with_queue(crate::queues::GRAPHICS, |queue| unsafe { queue.Signal(fence, value) }),
+                // SAFETY: as above.
+                |fence, value| self.with_queue(crate::queues::GRAPHICS, |queue| unsafe { queue.Wait(fence, value) }),
+            );
+        }
         with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
             unsafe { swap_chain.Present(interval, flags) }
@@ -15487,6 +15499,8 @@ fn buffers() -> u32 {
     static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
         let asked = swap_buffers_asked(std::env::var("LEONIDA_SWAP_BUFFERS").ok().as_deref());
+        // (On a queue of its own one is shown and one is sent while the graphics queue draws the next.)
+        let asked = if crate::show_queue::asked() { asked.max(3) } else { asked };
         if asked != BUFFERS {
             tracing::info!(buffers = asked, "swap chain: back buffers asked for (LEONIDA_SWAP_BUFFERS)");
         }
@@ -18369,6 +18383,7 @@ impl Host {
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
             crate::framewarp::resized();
+            crate::show_queue::idle();
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
@@ -18390,6 +18405,7 @@ impl Host {
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
             crate::framewarp::resized();
+            crate::show_queue::idle();
             // Not under the graphics queue's lock: `before_resize` above holds
             // frame generation's Present and has emptied its queue, so no
             // other thread presents now. Taking the lock here could instead
@@ -18474,6 +18490,9 @@ impl Host {
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
             };
+            // On the presents' own queue this one may not write it: the
+            // picture is drawn into a stand-in, copied there at the present.
+            let back = if crate::show_queue::presents() { crate::show_queue::stand_in(&back)? } else { back };
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
@@ -18883,6 +18902,15 @@ impl Host {
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)
                     .and_then(|s| s.cast::<IDXGISwapChain3>())
             });
+            // Ours, on the graphics queue or the presents' own.
+            let own = || -> windows::core::Result<IDXGISwapChain3> {
+                let queue = crate::show_queue::for_swap_chain(&self.device);
+                let made = factory
+                    .CreateSwapChainForHwnd(queue.unwrap_or(&self.queues[crate::queues::GRAPHICS]), hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?;
+                crate::show_queue::swap_chain_made(queue.is_some());
+                Ok(made)
+            };
             let swap_chain = match (intel, proxied) {
                 (Some(intel), _) => intel,
                 (None, Some(Ok(swap_chain))) => {
@@ -18891,13 +18919,9 @@ impl Host {
                 }
                 (None, Some(Err(e))) => {
                     crate::slfg::swap_chain_made(false, Some(&e));
-                    factory
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?
+                    own()?
                 }
-                (None, None) => factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?,
+                (None, None) => own()?,
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
