@@ -32,7 +32,7 @@ Leonida\
     ├── launch.ps1
     ├── SDL3.dll          (optional — not in the package; for Switch Pro, 8BitDo and generic pads, see docs/controls-and-input.md §3)
     ├── dlss\               (DLSS; can also hold the Streamline DLLs)
-    ├── streamline\         (optional — NVIDIA Streamline: sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll; needed by MFG Unlocker, also used when LEONIDA_FG_BACKEND=streamline)
+    ├── streamline\         (optional — NVIDIA Streamline: sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll; needed by MFG Unlocker, also what DLSS frame generation uses by default on RTX 40/50)
     ├── fsr\
     ├── mfg\                (optional — MFG Unlocker winmm.dll, alternative to Leonida\mfg\)
     └── shader-replace\
@@ -151,7 +151,7 @@ Leonida does not require an external launcher, but if you want to build and laun
 
 ## 6. MFG Unlocker and Streamline DLSS Frame Generation
 
-Use this when you want DLSS Frame Generation / Multi-Frame Generation through [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) (typically on RTX 30-series cards), or the built-in unlocker on RTX 40/50. An external unlocker hooks NVIDIA Streamline, not leonida's default NGX path. The Streamline backend was merged in #133; from v1.1.7 it is picked automatically for the unlocker when the files are there (#492, #438, #473).
+Use this when you want DLSS Frame Generation / Multi-Frame Generation through [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) (typically on RTX 30-series cards), or the built-in unlocker on RTX 40/50. An external unlocker hooks NVIDIA Streamline, not leonida's own NGX path. (On RTX 40/50, Streamline is the default path of DLSS frame generation, unlocker or not: [frame-generation.md](frame-generation.md).) The Streamline backend was merged in #133; from v1.1.7 it is picked automatically for the unlocker when the files are there (#492, #438, #473).
 
 Set this in `Leonida\bin\launch.ps1` (or in the shell before `leonida.exe run`), or turn on **Frames → MFG Unlocker** in the `F1` menu:
 
@@ -159,9 +159,9 @@ Set this in `Leonida\bin\launch.ps1` (or in the shell before `leonida.exe run`),
 $env:LEONIDA_MFG_UNLOCKER = '1'
 ```
 
-You do not also have to set `LEONIDA_FG_BACKEND=streamline`. If that variable is unset, and the Streamline DLLs plus an external unlocker DLL are found, leonida picks the Streamline backend itself and logs `frame generation: Streamline backend picked for MFG Unlocker`. If a file is missing, the log names it and the folders searched, and the backend stays as it is (the default NGX path, which the unlocker does not hook). When Streamline is missing, the external unlocker DLL is also not loaded, so NGX does not fail with `0xBAD00001`. Setting `LEONIDA_FG_BACKEND` yourself, including to `ngx`, always wins over that pick.
+You do not also have to set `LEONIDA_FG_BACKEND=streamline`. If that variable is unset, and the Streamline DLLs plus an external unlocker DLL are found, leonida picks the Streamline backend itself and logs `frame generation: Streamline backend picked for MFG Unlocker`. If a file is missing, the log names it and the folders searched, and the backend stays as it is (the NGX path, which the unlocker does not hook). When Streamline is missing, the external unlocker DLL is also not loaded, so NGX does not fail with `0xBAD00001`. Setting `LEONIDA_FG_BACKEND` yourself, including to `ngx`, always wins over that pick.
 
-On RTX 40 Ada and RTX 50 Blackwell, `LEONIDA_MFG_UNLOCKER=1` enables leonida's built-in unlocker (`2x`–`6x`) when no external DLL is present; no `winmm.dll` is required then.
+On RTX 40 Ada and RTX 50 Blackwell, `LEONIDA_MFG_UNLOCKER=1` enables leonida's built-in unlocker (`2x`–`6x`) when no external DLL is present; no `winmm.dll` is required then. Turn it on before starting the game: through Streamline, the most frames an RTX 40 generates is fixed when the device is made.
 
 1. **Unlocker DLL (external).** With `LEONIDA_MFG_UNLOCKER=1`, leonida loads the first of these that exists, before the D3D12 device or Streamline starts. In each folder it looks for `winmm.dll`, then `MFGUnlocker.dll`:
    - `<exe dir>\mfg\` (for example `Leonida\bin\mfg\`)
@@ -177,11 +177,11 @@ On RTX 40 Ada and RTX 50 Blackwell, `LEONIDA_MFG_UNLOCKER=1` enables leonida's b
 2. **Streamline DLLs (NVIDIA-signed).** Put all of these in one folder:
    `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, and `nvngx_dlssg.dll`.
 
-   The folder is `LEONIDA_STREAMLINE_DIR` if that is set; otherwise the first of `<exe dir>\streamline`, `<exe dir>\dlss`, and `LEONIDA_DLSS_PATH` that holds `sl.interposer.dll`. leonida checks the Authenticode signature of `sl.interposer.dll` before loading it (`LEONIDA_STREAMLINE_VERIFY=0` skips the check). Anything missing: a warning, and leonida's plain present stays (the unlocker then typically stays on "Waiting for an active DLSS-G wrapper").
+   The folder is `LEONIDA_STREAMLINE_DIR` if that is set; otherwise the first of `<exe dir>\streamline`, `<exe dir>\dlss`, and `LEONIDA_DLSS_PATH` that holds `sl.interposer.dll`. leonida checks the Authenticode signature of `sl.interposer.dll` before loading it (`LEONIDA_STREAMLINE_VERIFY=0` skips the check). Anything missing: a warning, and leonida's own NGX path generates instead (the unlocker then typically stays on "Waiting for an active DLSS-G wrapper").
 
    The DLSS Super Resolution model (`nvngx_dlss.dll`) can stay in the usual `bin\dlss` folder even if Streamline is in `bin\streamline`: Streamline is also given that model folder as a plugin search path (#1080, #1250).
 
-   With the default `ngx` backend (no Streamline), `nvngx_dlssg.dll` must be in `bin\dlss\` (`LEONIDA_DLSS_PATH`) as well, beside `nvngx_dlss.dll`. Otherwise NGX loads the driver's own copy (310.2.1) and DLSS frame generation fails with `0xbad00005` (InvalidParameter); the launcher's DLSS runtime installs the package's (310.9.16).
+   With the `ngx` backend (no Streamline), `nvngx_dlssg.dll` must be in `bin\dlss\` (`LEONIDA_DLSS_PATH`) as well, beside `nvngx_dlss.dll`. Otherwise NGX loads the driver's own copy (310.2.1) and DLSS frame generation fails with `0xbad00005` (InvalidParameter); the launcher's DLSS runtime installs the package's (310.9.16).
 
 3. **In game.** In the `F1` menu, set the frame generator to DLSS and turn frame generation on. Then choose the multiplier in the **MFG Unlocker menu** (Backspace by default), not only in `F1`.
 

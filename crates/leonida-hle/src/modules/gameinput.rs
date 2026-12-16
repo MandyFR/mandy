@@ -2,8 +2,12 @@
 //! come from SDL3 when its DLL is there and starts (`sdl`: XInput's pads
 //! and the DualShock 4 and DualSense too), else from XInput (`host`);
 //! while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
+//! stand-in gamepad (`FALLBACK_BUTTONS`), held back while the pad in use is
+//! gone (`drop_pause`); a pad that connects beside it goes on its device
+//! (`takeover`). A pad that goes is gone for the title only after a grace
+//! period (`grace`); `LEONIDA_PAD_DROP_PAUSE=0` turns these three off. The
+//! keyboard is a device of its own too. A poll thread turns host state into
+//! readings (a new one per change)
 //! and runs device callbacks on connect and disconnect. `LEONIDA_INPUT_SCRIPT`
 //! plays a script of presses on host slot 0 (`script`).
 #![allow(non_snake_case)]
@@ -15,7 +19,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -24,8 +28,12 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod awake;
 pub mod mouse;
+mod drop_pause;
+mod grace;
 mod haptics;
+mod takeover;
 mod taps;
 mod playstation;
 mod ps5_trigger;
@@ -598,6 +606,31 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
     (held, pad_buttons, raw_vks)
 }
 
+/// What Frame Warp's predictor reads at each poll (`leonida_gpu::framewarp`):
+/// whether our menu takes the input, the seat, the view, whether the title
+/// takes camera input at all, and the right stick of the pad that turns it
+/// most. Adapted from skuza-oss/vodka (`modules/gameinput.rs`),
+/// GPL-3.0-or-later.
+fn frame_warp_input(pads: &[Option<PadState>; PADS], blocked: bool) {
+    use leonida_gpu::framewarp;
+    framewarp::set_menu_locked(blocked);
+    if !framewarp::active() {
+        return;
+    }
+    framewarp::set_vehicle(!matches!(crate::vehicle::seat(), crate::vehicle::Seat::None));
+    framewarp::set_first_person(crate::firstperson::on());
+    if crate::mousehook::active() {
+        framewarp::set_look_locked(!crate::mousehook::camera_asked_lately());
+    }
+    let stick = pads
+        .iter()
+        .flatten()
+        .map(|p| (p.right_x, p.right_y))
+        .max_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)))
+        .unwrap_or_default();
+    framewarp::record_stick(stick.0, stick.1);
+}
+
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads and keyboard. While the menu takes the input
 /// the title gets pads at rest and no keys.
@@ -856,8 +889,10 @@ impl Device {
             supported_input: kind(index),
             // Low and high frequency, plus trigger motors when DualSense
             // adaptive triggers are not explicitly disabled (allows late-connected
-            // PlayStation pads to receive trigger rumble fallback too).
-            rumble_motors: if index < PADS {
+            // PlayStation pads to receive trigger rumble fallback too). The
+            // stand-in's device has them for a pad that takes it over
+            // (`takeover`; not with `LEONIDA_PAD_DROP_PAUSE=0`).
+            rumble_motors: if index < PADS || (index == FALLBACK && grace::switch_on()) {
                 if playstation::hooks_enabled() { 0xF } else { 0x3 }
             } else {
                 0
@@ -979,6 +1014,9 @@ struct Slot {
 
 struct State {
     mapped: bool,
+    grace: grace::Grace,
+    drop_pause: drop_pause::DropPause,
+    takeover: takeover::Takeover,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -1000,11 +1038,16 @@ pub struct Hub {
     /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
     /// the high's.
     rumble: [AtomicU64; PADS],
+    /// Per pad device and the stand-in's: the host slot its rumble goes to,
+    /// plus one (0: none), published by each poll ([`State::rumble_hosts`])
+    /// so that `set_rumble` never waits on the state's lock.
+    rumble_to: [AtomicU8; FALLBACK + 1],
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
-    /// The trainer menu's pad chord, per host pad ([`TrainerChord`]).
-    chords: Mutex<[TrainerChord; PADS]>,
+    /// The trainer menu's and the settings menu's pad chords, per host pad
+    /// ([`TrainerChord`], [`ViewChord`]).
+    chords: Mutex<[PadChords; PADS]>,
     /// Whether the trainer menu takes its chord now ([`trainer_takes_its_chord`]).
     trainer_on: fn() -> bool,
 }
@@ -1041,9 +1084,13 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
+            rumble_to: std::array::from_fn(|index| AtomicU8::new(if index < PADS { index as u8 + 1 } else { 0 })),
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
+                grace: grace::Grace::new(grace::from_env()),
+                drop_pause: Default::default(),
+                takeover: Default::default(),
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1051,7 +1098,7 @@ impl Hub {
                 running: Vec::new(),
             }),
             returned: Condvar::new(),
-            chords: Mutex::new([TrainerChord::default(); PADS]),
+            chords: Mutex::new([PadChords::default(); PADS]),
             trainer_on,
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
@@ -1106,21 +1153,31 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys) = self.read_host(Instant::now());
+        let (pads, keys, for_menu) = self.read_host(Instant::now());
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay owns input.
-        let blocked = menu_input(&pads, &keys);
-        let events = self.state().poll(&self.devices, pads, keys, blocked);
+        let blocked = menu_input(&for_menu, &keys);
+        frame_warp_input(&pads, blocked);
+        awake::poll(&for_menu, now() / 1000);
+        let (events, rumble_to) = {
+            let mut state = self.state();
+            let events = state.poll(&self.devices, pads, keys, blocked);
+            (events, state.rumble_hosts())
+        };
+        for (to, host) in self.rumble_to.iter().zip(rumble_to) {
+            to.store(host.map_or(0, |slot| slot as u8 + 1), Ordering::Relaxed);
+        }
         stats::polled();
         self.deliver(events);
     }
 
-    /// The host's pads, as the title is to get them, and its keys, read at
-    /// `now`.
-    fn read_host(&self, now: Instant) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+    /// The host's pads, as the title is to get them, its keys, and its pads
+    /// as the settings menu reads them (View as pressed, not as kept from
+    /// the title or handed back: [`ViewChord`]), read at `now`.
+    fn read_host(&self, now: Instant) -> ([Option<PadState>; PADS], Vec<KeyState>, [Option<PadState>; PADS]) {
         let asked = Instant::now();
         let mut source = lock(&self.source);
         let wait = asked.elapsed();
@@ -1132,27 +1189,33 @@ impl Hub {
         leonida_menu::set_host_pad_buttons(host::xinput_buttons(all_buttons));
         // Leonida's trainer menu (F4): its pad chord, read here alone, on every pad whatever reads it
         // (XInput, native PlayStation, SDL3 or a script); the menu is told, and Menu kept or handed back.
+        // The settings menu's chords (F1): View kept from the title a little
+        // while, so the title gets no View before a chord's Menu.
         let on = (self.trainer_on)();
         let mut toggle = false;
-        for (pad, chord) in pads.iter_mut().zip(lock(&self.chords).iter_mut()) {
-            match pad {
-                Some(pad) => {
-                    let (buttons, toggled) = chord.step(pad.buttons, on, now);
-                    pad.buttons = buttons;
+        let mut for_menu = pads;
+        for ((pad, seen), chords) in pads.iter_mut().zip(for_menu.iter_mut()).zip(lock(&self.chords).iter_mut()) {
+            match (pad, seen) {
+                (Some(pad), Some(seen)) => {
+                    let (buttons, toggled) = chords.trainer.step(pad.buttons, on, now);
+                    seen.buttons = buttons;
+                    pad.buttons = chords.view.step(pad.buttons, buttons, now);
                     toggle |= toggled;
                 }
-                None => *chord = TrainerChord::default(),
+                _ => *chords = PadChords::default(),
             }
         }
         if toggle {
             leonida_menu::pad_toggle();
         }
         // And the buttons the trainer menu reads while it is open.
-        hold_buttons(&mut pads, held_by_trainer | host::our_buttons(leonida_menu::withheld_pad()));
+        let held = held_by_trainer | host::our_buttons(leonida_menu::withheld_pad());
+        hold_buttons(&mut pads, held);
+        hold_buttons(&mut for_menu, held);
         let typed = Instant::now();
         let keys = source.keys();
         stats::poll_host(wait, typed.elapsed());
-        (pads, keys)
+        (pads, keys, for_menu)
     }
 
     /// Runs callbacks, never under our lock: they call back into us. One
@@ -1194,12 +1257,31 @@ impl State {
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
-        mut pads: [Option<PadState>; PADS],
+        pads: [Option<PadState>; PADS],
+        keys: Vec<KeyState>,
+        blocked: bool,
+    ) -> Vec<Event> {
+        self.poll_at(devices, pads, keys, blocked, Instant::now())
+    }
+
+    /// [`State::poll`] at `at`, the time the grace period counts in.
+    fn poll_at(
+        &mut self,
+        devices: &[Device; DEVICES],
+        pads: [Option<PadState>; PADS],
         mut keys: Vec<KeyState>,
         blocked: bool,
+        at: Instant,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        // A host pad gone for less than the grace period is still there, at
+        // rest: an emulator making its virtual pad again is no disconnect.
+        let mut pads = self.grace.poll(pads, at);
+        let on = self.grace.on();
+        // While the pad in use is gone, no stand-in: the title shows its own
+        // "controller disconnected" screen.
+        let held_back = on && self.drop_pause.poll(&pads, &keys, mouse::activity(), blocked, at);
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
@@ -1213,7 +1295,11 @@ impl State {
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
-        let fallback = (!any_pad).then(PadState::default);
+        // A pad connecting beside the stand-in goes on its device: the
+        // gamepad the title took stays connected.
+        let own = std::array::from_fn(|slot| self.slots[slot].connected);
+        let taken_over = if on { self.takeover.poll(&mut pads, own, self.slots[FALLBACK].connected) } else { None };
+        let fallback = taken_over.or_else(|| (!any_pad && !held_back).then(PadState::default));
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -1226,6 +1312,15 @@ impl State {
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
+    }
+
+    /// Per pad device and the stand-in's: the host slot its rumble goes to.
+    /// A pad's own, or for the stand-in's device the pad on it (`takeover`),
+    /// wherever the grace period moved either (`grace`).
+    fn rumble_hosts(&self) -> [Option<usize>; FALLBACK + 1] {
+        std::array::from_fn(|index| {
+            takeover::rumble_slot(index, FALLBACK, || self.takeover.slot()).map(|seat| self.grace.host(seat))
+        })
     }
 
     /// Records a device's state: a reading when it changed, callbacks when
@@ -1284,6 +1379,7 @@ fn host() -> Box<dyn Source> {
         Ok(sdl) => sdl,
         Err(why) => {
             tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
+            grace::XINPUT_HOST.store(true, Ordering::Relaxed);
             Box::new(host::Host::default())
         }
     }
@@ -1711,9 +1807,22 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
-    if device.index >= PADS {
+    // The device's host slot: a pad's own, or for the stand-in's device the
+    // pad on it, and wherever the grace period moved either, as the last
+    // poll published it (no wait on the state's lock). With
+    // `LEONIDA_PAD_DROP_PAUSE=0` neither moves a pad.
+    let slot = if grace::switch_on() {
+        device
+            .hub()
+            .rumble_to
+            .get(device.index)
+            .and_then(|to| usize::from(to.load(Ordering::Relaxed)).checked_sub(1))
+    } else {
+        (device.index < PADS).then_some(device.index)
+    };
+    let Some(slot) = slot else {
         return;
-    }
+    };
     let [low, high, left_trigger, right_trigger] = if params.is_null() {
         [0.0; 4]
     } else {
@@ -1730,7 +1839,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // source's lock it held up the readings as well.
     let asked = Instant::now();
     let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
-    device.hub().rumble[device.index].store(wanted, Ordering::Relaxed);
+    device.hub().rumble[slot].store(wanted, Ordering::Relaxed);
     stats::rumble(asked.elapsed());
 }
 
@@ -1884,36 +1993,86 @@ fn trainer_takes_its_chord() -> bool {
 /// Held this long with LB and RB, Menu opens or closes the trainer menu;
 /// let go sooner, it is the title's press (its pause menu).
 const TRAINER_HOLD: Duration = Duration::from_millis(400);
-/// A short press of Menu handed back to the title: held this long, so a
-/// frame that takes long (a hitch) still sees it.
-const MENU_REPLAY: Duration = Duration::from_millis(150);
+/// A short press of Menu or View handed back to the title: held this long,
+/// so a frame that takes long (a hitch) still sees it.
+const REPLAY: Duration = Duration::from_millis(150);
 /// Short presses handed back at most, one after the other.
 const REPLAYS_QUEUED: u8 = 3;
+/// View pressed alone waits this long for the rest of a settings-menu chord
+/// (Menu, or LB and RB) before it is the title's.
+const VIEW_WAIT: Duration = Duration::from_millis(100);
+
+/// Short presses of one button kept from the title and handed back to it
+/// after all: each pressed for [`REPLAY`], apart from any other by a poll
+/// with the button up, so two never merge into one.
+#[derive(Clone, Copy, Debug, Default)]
+struct HandBack {
+    /// A short press handed back: the button down for the title until then.
+    replay: Option<Instant>,
+    /// Short presses waiting to be handed back.
+    queued: u8,
+    /// A handed-back press just ended: the button up for the title this poll.
+    rest: bool,
+    /// The button as the title got it at the last poll.
+    title_down: bool,
+}
+
+impl HandBack {
+    /// A short press to hand back.
+    fn queue(&mut self) {
+        self.queued = (self.queued + 1).min(REPLAYS_QUEUED);
+    }
+
+    /// Whether a handed-back press is down for the title now.
+    fn replaying(&self) -> bool {
+        self.replay.is_some()
+    }
+
+    /// The button the title has had down since `from`, let go: kept down
+    /// for the title until [`REPLAY`] after `from`, so it is no shorter
+    /// than a handed-back press.
+    fn hold_from(&mut self, from: Instant, now: Instant) {
+        if now < from + REPLAY {
+            self.replay = Some(from + REPLAY);
+        }
+    }
+
+    /// `out` with `bit` as the title is to get it at `now`.
+    fn apply(&mut self, mut out: u32, bit: u32, now: Instant) -> u32 {
+        if self.replay.is_some_and(|until| now >= until) {
+            self.replay = None;
+            self.rest = true;
+        }
+        if self.replay.is_some() {
+            out |= bit;
+        } else if std::mem::take(&mut self.rest) {
+            out &= !bit;
+        } else if self.queued > 0 && !self.title_down && out & bit == 0 {
+            self.queued -= 1;
+            self.replay = Some(now + REPLAY);
+            out |= bit;
+        }
+        self.title_down = out & bit != 0;
+        out
+    }
+}
 
 /// The trainer menu's chord on one pad: LB + RB held, then Menu held for
 /// [`TRAINER_HOLD`]. Only Menu is kept from the title, from its press until
 /// let go: LB and RB stay the title's (no false release under a weapon
-/// wheel). Menu let go sooner is the title's after all: pressed again for
-/// it ([`MENU_REPLAY`]), each such press apart from any other by a poll
-/// with Menu up, so two never merge into one. LB or RB let go first, the
-/// trainer turned off, or Menu pressed before LB and RB: Menu is the
-/// title's at once. No d-pad: players reported that RB with the d-pad
-/// switches the character in game, and opened our menus while it was one
-/// of ours.
+/// wheel). Menu let go sooner is the title's after all ([`HandBack`]). LB
+/// or RB let go first, the trainer turned off, or Menu pressed before LB
+/// and RB: Menu is the title's at once. No d-pad: players reported that RB
+/// with the d-pad switches the character in game, and opened our menus
+/// while it was one of ours.
 #[derive(Clone, Copy, Debug, Default)]
 struct TrainerChord {
     /// Menu went down with LB and RB held and the trainer on: when.
     since: Option<Instant>,
     /// The hold opened or closed the trainer menu.
     toggled: bool,
-    /// A short press handed back: Menu down for the title until then.
-    replay: Option<Instant>,
-    /// Short presses waiting to be handed back.
-    queued: u8,
-    /// A handed-back press just ended: Menu up for the title this poll.
-    rest: bool,
-    /// Menu as the title got it at the last poll.
-    title_menu: bool,
+    /// Short presses of Menu handed back.
+    hand_back: HandBack,
     /// Menu down at the last poll.
     menu_was: bool,
 }
@@ -1933,7 +2092,7 @@ impl TrainerChord {
                 // Let go: a short press is the title's after all.
                 self.since = None;
                 if !self.toggled {
-                    self.queued = (self.queued + 1).min(REPLAYS_QUEUED);
+                    self.hand_back.queue();
                 }
             } else if !self.toggled && (!on || !bumpers) {
                 // LB or RB let go first (or the trainer gone): Menu, still
@@ -1948,26 +2107,99 @@ impl TrainerChord {
             self.since = Some(now);
             self.toggled = false;
         }
-        if self.replay.is_some_and(|until| now >= until) {
-            self.replay = None;
-            self.rest = true;
-        }
         let mut out = buttons;
         if self.since.is_some() {
             out &= !MENU;
         }
-        if self.replay.is_some() {
-            out |= MENU;
-        } else if std::mem::take(&mut self.rest) {
-            out &= !MENU;
-        } else if self.queued > 0 && !self.title_menu && out & MENU == 0 {
-            self.queued -= 1;
-            self.replay = Some(now + MENU_REPLAY);
-            out |= MENU;
-        }
-        self.title_menu = out & MENU != 0;
-        (out, toggle)
+        (self.hand_back.apply(out, MENU, now), toggle)
     }
+}
+
+/// View on one pad, as the settings menu's chords (View + Menu, LB + RB +
+/// View) need it: pressed alone, it is kept from the title for
+/// [`VIEW_WAIT`], so that Menu (or LB and RB) pressed a little after it
+/// make the chord without the title seeing View first (its map, behind the
+/// menu). The chord made, View and Menu are kept from the title until View
+/// is let go (LB and RB stay the title's). No chord by then: View is the
+/// title's, down for as long as it is held, and at least [`REPLAY`]; let
+/// go sooner, it is handed back ([`HandBack`]), after any press handed
+/// back before it and a poll with View up. Menu pressed first is the
+/// trainer's business ([`TrainerChord`]); View joining it is the chord at
+/// once.
+#[derive(Clone, Copy, Debug, Default)]
+struct ViewChord {
+    /// View went down without the rest of a chord: when.
+    since: Option<Instant>,
+    /// View is part of a settings-menu chord: kept until let go.
+    chord: bool,
+    /// The wait is over without a chord: View held is the title's press.
+    waited: bool,
+    /// That press reached the title on its own (no press handed back
+    /// down then): when.
+    seen: Option<Instant>,
+    /// Short presses of View handed back.
+    hand_back: HandBack,
+    /// View down at the last poll.
+    view_was: bool,
+}
+
+impl ViewChord {
+    /// `title`, the pad's buttons as the title is to get them so far, with
+    /// View (and Menu, in a chord) as it is to get them at `now`; `buttons`,
+    /// the pad's own.
+    fn step(&mut self, buttons: u32, title: u32, now: Instant) -> u32 {
+        let view = buttons & VIEW != 0;
+        let was = std::mem::replace(&mut self.view_was, view);
+        let chord = opening_chord(buttons) & VIEW != 0;
+        if !view {
+            if self.since.take().is_some() {
+                // Let go before the wait was over and no chord: the title's press.
+                self.hand_back.queue();
+            } else if self.waited {
+                match self.seen {
+                    // Seen a moment only: kept down for the title a while.
+                    Some(from) => self.hand_back.hold_from(from, now),
+                    // Hidden by a press handed back: a press of its own after it.
+                    None => self.hand_back.queue(),
+                }
+            }
+            self.chord = false;
+            self.waited = false;
+            self.seen = None;
+        } else if chord {
+            // Pressed with the rest of a chord, or the rest came while it
+            // waited. View held long as the title's stays the title's.
+            if !was || self.since.is_some() {
+                self.chord = true;
+            }
+            self.since = None;
+        } else if !was {
+            self.since = Some(now);
+        } else if self.since.is_some_and(|since| now.duration_since(since) >= VIEW_WAIT) {
+            // No chord: the title's from now on, held as long as it is.
+            self.since = None;
+            self.waited = true;
+        }
+        let mut out = title;
+        if self.since.is_some() {
+            out &= !VIEW;
+        }
+        if self.chord {
+            out &= !(VIEW | MENU);
+        }
+        let out = self.hand_back.apply(out, VIEW, now);
+        if self.waited && self.seen.is_none() && out & VIEW != 0 && !self.hand_back.replaying() {
+            self.seen = Some(now);
+        }
+        out
+    }
+}
+
+/// The settings-menu and trainer chords of one pad.
+#[derive(Clone, Copy, Debug, Default)]
+struct PadChords {
+    trainer: TrainerChord,
+    view: ViewChord,
 }
 
 #[cfg(test)]
@@ -2092,11 +2324,17 @@ mod trainer_chord_tests {
         let (got, toggles) = run(&[(0, BUMPERS), (8, CHORD), (600, CHORD), (700, 0)]);
         assert_eq!(got, [BUMPERS, CHORD, CHORD, 0]);
         assert_eq!(toggles, 0);
-        // RB with the d-pad (a player's report: the character switch) or the settings menu's chords: the title's.
+        // RB with the d-pad (a player's report: the character switch): the title's.
         TRAINER.store(true, Ordering::Relaxed);
-        for buttons in [RIGHT_SHOULDER | RIGHT, RIGHT_SHOULDER | LEFT, VIEW | MENU, BUMPERS | VIEW] {
+        for buttons in [RIGHT_SHOULDER | RIGHT, RIGHT_SHOULDER | LEFT] {
             let (got, toggles) = run(&[(0, buttons), (600, buttons), (700, 0)]);
             assert_eq!((got, toggles), (vec![buttons, buttons, 0], 0), "{buttons:#x}");
+        }
+        // The settings menu's chords: not the trainer's; View and Menu are
+        // kept from the title (F1 has them), LB and RB are not.
+        for (buttons, title) in [(VIEW | MENU, 0), (BUMPERS | VIEW, BUMPERS)] {
+            let (got, toggles) = run(&[(0, buttons), (600, buttons), (700, 0)]);
+            assert_eq!((got, toggles), (vec![title, title, 0], 0), "{buttons:#x}");
         }
         TRAINER.store(false, Ordering::Relaxed);
     }
@@ -2167,6 +2405,171 @@ mod trainer_chord_tests {
         TRAINER.store(false, Ordering::Relaxed);
     }
 
+    /// [`run`], with whether the settings menu (F1) reads its toggle at
+    /// each poll, from the pads as [`Hub::read_host`] gives them to it.
+    fn run_f1(polls: &[(u64, u32)]) -> (Vec<u32>, Vec<bool>, u32) {
+        let slots = Arc::new([AtomicU64::new(GONE), AtomicU64::new(GONE)]);
+        let hub = Hub::with_trainer(Box::new(Pads(slots.clone())), trainer);
+        let t0 = Instant::now();
+        let asked = leonida_menu::pad_toggles();
+        let (mut title, mut f1) = (Vec::new(), Vec::new());
+        for &(ms, buttons) in polls {
+            slots[0].store(u64::from(buttons), Ordering::Relaxed);
+            let (pads, _, for_menu) = hub.read_host(t0 + Duration::from_millis(ms));
+            title.push(pads[0].unwrap().buttons);
+            f1.push(menu_poll_state(&for_menu, &[]).0 & crate::settings::TOGGLE != 0);
+        }
+        (title, f1, leonida_menu::pad_toggles().wrapping_sub(asked))
+    }
+
+    /// A player's tape: View a little before Menu (30 ms) opened F1 and,
+    /// behind it, the title's map. View waits for the chord: the title gets
+    /// neither button, F1 opens, nothing is handed back after.
+    #[test]
+    fn view_then_menu_is_f1_alone() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (title, f1, toggles) = run_f1(&[
+            (0, VIEW),
+            (8, VIEW),
+            (30, VIEW | MENU),
+            (100, VIEW | MENU),
+            (500, VIEW | MENU),
+            (600, 0),
+            (700, 0),
+            (900, 0),
+        ]);
+        assert_eq!(title, [0; 8], "no View, no Menu for the title");
+        assert_eq!(f1, [false, false, true, true, true, false, false, false], "F1 reads the chord at 30 ms");
+        assert_eq!(toggles, 0, "not the trainer's");
+        // Menu let go first: View, still down, stays kept until let go, and is no press.
+        let (title, f1, _) = run_f1(&[(0, VIEW), (30, VIEW | MENU), (200, VIEW), (300, VIEW), (400, 0), (600, 0)]);
+        assert_eq!(title, [0; 6]);
+        assert_eq!(f1, [false, true, false, false, false, false]);
+        // View, then LB and RB one after the other: the other chord.
+        let (title, f1, _) = run_f1(&[(0, VIEW), (20, LEFT_SHOULDER | VIEW), (40, BUMPERS | VIEW), (300, BUMPERS | VIEW), (400, 0), (600, 0)]);
+        assert_eq!(title, [0, LEFT_SHOULDER, BUMPERS, BUMPERS, 0, 0], "LB and RB stay the title's, View does not reach it");
+        assert_eq!(f1, [false, false, true, true, false, false]);
+    }
+
+    #[test]
+    fn view_alone_reaches_the_title() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // A short press: let go before the wait is over, handed back for 150 ms.
+        let (title, f1, _) = run_f1(&[(0, VIEW), (8, VIEW), (50, 0), (100, 0), (199, 0), (200, 0), (208, 0)]);
+        assert_eq!(title, [0, 0, VIEW, VIEW, VIEW, 0, 0]);
+        assert_eq!(f1, [false; 7]);
+        // Held a second: the title's from 100 ms, held for as long as it is.
+        let (title, f1, _) = run_f1(&[(0, VIEW), (50, VIEW), (99, VIEW), (100, VIEW), (500, VIEW), (1000, VIEW), (1008, 0), (1100, 0)]);
+        assert_eq!(title, [0, 0, 0, VIEW, VIEW, VIEW, 0, 0]);
+        assert_eq!(f1, [false; 8]);
+        // Menu pressed once View is the title's: F1 as before (it reads both), View stays the title's.
+        let (title, f1, _) = run_f1(&[(0, VIEW), (100, VIEW), (200, VIEW | MENU), (300, 0)]);
+        assert_eq!(title, [0, VIEW, VIEW | MENU, 0]);
+        assert_eq!(f1, [false, false, true, false]);
+        // With LB alone (no chord): View waits, then is the title's; LB is the title's throughout.
+        let (title, _, _) = run_f1(&[(0, LEFT_SHOULDER | VIEW), (100, LEFT_SHOULDER | VIEW), (300, 0)]);
+        assert_eq!(title, [LEFT_SHOULDER, LEFT_SHOULDER | VIEW, 0]);
+        // Two short presses: two presses for the title, apart.
+        let (title, _, _) = run_f1(&[(0, VIEW), (30, 0), (60, VIEW), (90, 0), (180, 0), (188, 0), (300, 0), (338, 0), (346, 0)]);
+        assert_eq!(title, [0, VIEW, VIEW, VIEW, 0, VIEW, VIEW, 0, 0]);
+        // Let go just after the wait (108 ms): seen at 100 ms, kept down
+        // for the title until 250 ms (150 ms, a frame at 15 fps sees it).
+        let (title, _, _) = run_f1(&[(0, VIEW), (100, VIEW), (108, 0), (200, 0), (249, 0), (250, 0), (258, 0)]);
+        assert_eq!(title, [0, VIEW, VIEW, VIEW, VIEW, 0, 0]);
+        // Held 140 ms: down for the title from 100 to 250 ms too.
+        let (title, _, _) = run_f1(&[(0, VIEW), (100, VIEW), (140, 0), (249, 0), (250, 0)]);
+        assert_eq!(title, [0, VIEW, VIEW, VIEW, 0]);
+        // A tap (0-30 ms), then a press from 60 to 170 ms whose wait ends
+        // while the tap is handed back (30-180 ms): two presses for the
+        // title, a poll with View up between them, the second 150 ms.
+        let (title, _, _) = run_f1(&[
+            (0, VIEW),
+            (30, 0),
+            (60, VIEW),
+            (100, VIEW),
+            (160, VIEW),
+            (170, 0),
+            (180, 0),
+            (188, 0),
+            (300, 0),
+            (338, 0),
+            (346, 0),
+        ]);
+        assert_eq!(title, [0, VIEW, VIEW, VIEW, VIEW, VIEW, 0, VIEW, VIEW, 0, 0]);
+        // The same second press held on past the hand-back: up for a poll,
+        // then the title's, kept down 150 ms from when it shows.
+        let (title, _, _) = run_f1(&[(0, VIEW), (30, 0), (60, VIEW), (160, VIEW), (180, VIEW), (188, VIEW), (200, 0), (337, 0), (338, 0)]);
+        assert_eq!(title, [0, VIEW, VIEW, VIEW, 0, VIEW, VIEW, VIEW, 0]);
+    }
+
+    #[test]
+    fn a_pad_gone_or_a_chord_during_a_hand_back() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // The pad gone while View waits: nothing handed back when it comes
+        // back; View held then is a fresh press that waits again.
+        let (got, _, _) = run2(&[(0, Some(VIEW), None), (30, None, None), (60, Some(0), None), (300, Some(0), None)]);
+        assert_eq!(got.iter().map(|g| g[0]).collect::<Vec<_>>(), [Some(0), None, Some(0), Some(0)]);
+        let (got, _, _) = run2(&[(0, Some(VIEW), None), (30, None, None), (60, Some(VIEW), None), (140, Some(VIEW), None), (160, Some(VIEW), None)]);
+        assert_eq!(got.iter().map(|g| g[0]).collect::<Vec<_>>(), [Some(0), None, Some(0), Some(0), Some(VIEW)]);
+        // A tap handed back (30-180 ms), then View + Menu during it: F1
+        // reads the chord; the title keeps the tap it was given, gets no
+        // Menu, and nothing more once the chord is let go.
+        let (title, f1, _) = run_f1(&[(0, VIEW), (30, 0), (60, VIEW), (80, VIEW | MENU), (180, VIEW | MENU), (188, VIEW | MENU), (400, 0), (500, 0)]);
+        assert_eq!(title, [0, VIEW, VIEW, VIEW, 0, 0, 0, 0]);
+        assert_eq!(f1, [false, false, false, true, true, true, false, false]);
+    }
+
+    #[test]
+    fn menu_then_view_is_unchanged() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // Menu first is the title's at once, as before; View joining it is
+        // the chord: F1 reads it, the title gets neither from then on.
+        let (title, f1, toggles) = run_f1(&[(0, MENU), (30, MENU | VIEW), (200, MENU | VIEW), (300, 0), (500, 0)]);
+        assert_eq!(title, [MENU, 0, 0, 0, 0]);
+        assert_eq!(f1, [false, true, true, false, false]);
+        assert_eq!(toggles, 0);
+        // LB + RB held, then View: the chord at once.
+        let (title, f1, _) = run_f1(&[(0, BUMPERS), (30, BUMPERS | VIEW), (200, BUMPERS | VIEW), (300, 0)]);
+        assert_eq!(title, [BUMPERS, BUMPERS, BUMPERS, 0]);
+        assert_eq!(f1, [false, true, true, false]);
+    }
+
+    /// A DualSense (USB) and a DualShock 4: Create (Share) before Options,
+    /// Create alone, as their reports read.
+    #[test]
+    fn create_waits_for_options_on_a_playstation_pad() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        use playstation::{Sony, parse};
+        // Report 0x01, sticks centred; the second button byte has Create (0x10) and Options (0x20).
+        let dualsense = |second: u8| {
+            let mut r = vec![0u8; 64];
+            r[0] = 0x01;
+            r[1..5].copy_from_slice(&[128; 4]);
+            r[8] = 0x08; // d-pad at rest
+            r[9] = second;
+            parse(Sony::DualSense, &r, false).unwrap().buttons
+        };
+        let dualshock = |second: u8| {
+            let mut r = vec![0u8; 64];
+            r[0] = 0x01;
+            r[1..5].copy_from_slice(&[128; 4]);
+            r[5] = 0x08;
+            r[6] = second;
+            parse(Sony::DualShock4, &r, false).unwrap().buttons
+        };
+        for read in [&dualsense as &dyn Fn(u8) -> u32, &dualshock] {
+            let (create, both, none) = (read(0x10), read(0x30), read(0));
+            assert_eq!((create, both, none), (VIEW, VIEW | MENU, 0));
+            let (title, f1, _) = run_f1(&[(0, create), (30, both), (300, both), (400, none), (600, none)]);
+            assert_eq!(title, [0; 5], "Create + Options: neither reaches the title");
+            assert_eq!(f1, [false, true, true, false, false]);
+            let (title, _, _) = run_f1(&[(0, create), (50, none), (200, none), (208, none)]);
+            assert_eq!(title, [0, VIEW, 0, 0], "a short Create: handed back");
+            let (title, _, _) = run_f1(&[(0, create), (100, create), (1000, create), (1008, none)]);
+            assert_eq!(title, [0, VIEW, VIEW, 0], "Create held: the title's, held");
+        }
+    }
+
     /// The real switch: off while the settings menu (F1) is open, whatever the trainer says.
     #[test]
     fn the_trainer_takes_no_chord_while_f1_is_open() {
@@ -2198,6 +2601,31 @@ fn hold_buttons(pads: &mut [Option<PadState>; PADS], held: u32) {
             pad.buttons &= !held;
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn an_emptied_xinput_slot_is_asked_about_often_through_the_grace_period() {
+    use std::time::Duration;
+    let ms = Duration::from_millis;
+    assert_eq!(host::recheck_after(None), ms(1000), "no slot emptied: once a second");
+    for since in [0, 100, 1500, 2500, 2999] {
+        assert_eq!(host::recheck_after(Some(ms(since))), ms(100), "{since} ms after");
+    }
+    assert!(ms(2999) > grace::GRACE_XINPUT, "fast for the whole grace period");
+    assert_eq!(host::recheck_after(Some(ms(3000))), ms(1000));
+    // Four slots at XInput's worst 67 ms each plus the wait: a copy is
+    // seen well inside the grace period after a second of coming.
+    assert!(ms(1000) + ms(100) + 4 * ms(67) < grace::GRACE_XINPUT);
+}
+
+#[cfg(test)]
+#[test]
+fn switched_off_the_stand_in_device_has_no_motors() {
+    // As before the pad-drop handling: only a pad's own device has them.
+    assert_eq!(Device::new(FALLBACK).info.rumble_motors != 0, grace::switch_on());
+    assert_ne!(Device::new(0).info.rumble_motors, 0);
+    assert_eq!(Device::new(KEYBOARD).info.rumble_motors, 0);
 }
 
 #[cfg(test)]
@@ -2244,6 +2672,35 @@ mod host {
     /// so a thread of its own does it, this often
     /// ([`empty_slots`]); the poll thread asks only about slots with a pad.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
+    /// For this long after a slot emptied, empty slots are asked about every
+    /// [`EMPTY_SLOT_FAST`]: an emulator making its virtual pad again is seen
+    /// inside the grace period (`grace::GRACE_XINPUT`), not a second late.
+    const EMPTY_SLOT_FAST_FOR: Duration = Duration::from_secs(3);
+    const EMPTY_SLOT_FAST: Duration = Duration::from_millis(100);
+    /// When a slot last emptied ([`now`] + 1), 0 if none has.
+    static EMPTIED_AT: AtomicU64 = AtomicU64::new(0);
+    /// The thread asking about empty slots, woken when one empties.
+    static EMPTY_SLOTS_THREAD: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+
+    /// How long the empty-slot thread waits before asking again, a slot
+    /// having emptied `since_emptied` ago (`None`: none has).
+    pub(super) fn recheck_after(since_emptied: Option<Duration>) -> Duration {
+        match since_emptied {
+            Some(since) if since < EMPTY_SLOT_FAST_FOR => EMPTY_SLOT_FAST,
+            _ => EMPTY_SLOT_RECHECK,
+        }
+    }
+
+    /// A slot emptied: ask about the empty slots now, then often.
+    fn slot_emptied() {
+        if !grace::switch_on() {
+            return;
+        }
+        EMPTIED_AT.store(now().saturating_add(1), Ordering::Relaxed);
+        if let Some(thread) = EMPTY_SLOTS_THREAD.get() {
+            thread.unpark();
+        }
+    }
     /// Per host slot: a pad was there when it was last asked about.
     static CONNECTED: [std::sync::atomic::AtomicBool; PADS] = [const { std::sync::atomic::AtomicBool::new(false) }; PADS];
     /// A trigger pressed past this counts as down in the edge lines.
@@ -2333,8 +2790,18 @@ mod host {
                 empty_slots();
                 std::thread::spawn(|| {
                     leonida_tracy::thread_name("gameinput: empty slots");
+                    let _ = EMPTY_SLOTS_THREAD.set(std::thread::current());
                     loop {
-                        std::thread::sleep(EMPTY_SLOT_RECHECK);
+                        if grace::switch_on() {
+                            let emptied = EMPTIED_AT.load(Ordering::Relaxed);
+                            let since = (emptied != 0).then(|| Duration::from_micros(now().saturating_sub(emptied - 1)));
+                            // Woken early when a slot empties (a spurious wake
+                            // only asks once more).
+                            std::thread::park_timeout(recheck_after(since));
+                        } else {
+                            // `LEONIDA_PAD_DROP_PAUSE=0`: once a second, as before.
+                            std::thread::sleep(EMPTY_SLOT_RECHECK);
+                        }
                         empty_slots();
                     }
                 });
@@ -2363,6 +2830,7 @@ mod host {
                 }
                 CONNECTED[slot].store(false, Ordering::Relaxed);
                 self.packets.gone(slot);
+                slot_emptied();
             }
             // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
             let empty_before = (0..slot)

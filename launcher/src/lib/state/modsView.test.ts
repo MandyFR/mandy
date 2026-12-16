@@ -63,6 +63,10 @@ describe('modRow', () => {
       soon: true,
     })
     expect(modRow(mod({ state: 'installed', pending: true }))).toMatchObject({ primary: null, soon: false })
+    // One no longer offered can only be removed.
+    for (const state of ['installed', 'update', 'changed'] as const) {
+      expect(modRow(mod({ state, withdrawn: true }))).toMatchObject({ primary: null, removable: true, tone: 'warn' })
+    }
   })
 
   test('files put there by hand are neither installed over nor removed by the launcher', () => {

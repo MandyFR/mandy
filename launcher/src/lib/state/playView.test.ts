@@ -259,6 +259,14 @@ describe('the crash notice text', () => {
     expect(crashBody(failed(), false)).toBe('The graphics driver reset (0x887A0005).')
   })
 
+  test('the mods the game had loaded are named, after any reason', () => {
+    const mods = ['one', 'two']
+    const advice = 'Mods were loaded (one, two): try once without them first, a mod can cause this.'
+    expect(crashBody(failed({ mods }), false)).toBe(`The graphics driver reset (0x887A0005). ${advice}`)
+    expect(crashBody(failed({ mods, reason: 'other' }), false)).toBe(`The backend says so. ${advice}`)
+    expect(crashBody(failed({ mods: [] }), false)).toBe('The graphics driver reset (0x887A0005).')
+  })
+
   test('in French the minutes keep a no-break space', () => {
     i18n.setLang('fr')
     expect(crashBody(failed(), true)).toBe(

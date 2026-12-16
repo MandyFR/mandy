@@ -1,7 +1,13 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { t } from '../../lib/i18n/index.svelte'
-  import { NEURAL_RENDERING, dlssNrWithFrameGeneration, isRtx50, neuralRenderingOn } from '../../lib/settings/rules'
+  import {
+    NEURAL_RENDERING,
+    dlssNrWithFrameGeneration,
+    isRtx20to40,
+    isRtx50,
+    neuralRenderingOn,
+  } from '../../lib/settings/rules'
   import { messageOf } from '../../lib/util'
   import { useStores } from '../../lib/state/context'
   import Button from '../../lib/ui/Button.svelte'
@@ -9,18 +15,25 @@
   import { useTouch } from './saveContext'
 
   /**
-   * DLSS 5 (Neural Rendering): offered on a GeForce RTX 50 only, off by default. The switch is settings.ini's
+   * DLSS 5 (Neural Rendering): offered on the cards the game runs it on (`isRtx50`, `isRtx20to40`), off by default. The switch is settings.ini's
    * `neural_rendering`, the key the game's F1 menu writes too: it shows what the file says at each read (Settings opened,
    * a game ended) and writes `on` or `off` there. PLAY never passes LEONIDA_DLSS_NR (it would lock F1), only the folder
    * of NVIDIA's nvngx_dlssnr.dll (the `dlss-nr` runtime) once installed, which the player downloads here with a click,
    * from NVIDIA's RTX Remix release; never by itself. No strength choice: the game's own defaults stay.
+   *
+   * On a GeForce RTX 20, 30 or 40 the same switch, with the `dlss-nr-compat` runtime instead: a build of the DLL that
+   * NVIDIA did not sign, made by a third party, experimental, which the game loads itself from its own folder after
+   * checking its SHA-256. Downloaded here with a click too, never by itself.
    */
   const { hardware, runtimes, settings, commands, notices } = useStores()
   const touch = useTouch()
 
-  const shown = $derived(isRtx50(hardware.current))
+  const rtx50 = $derived(isRtx50(hardware.current))
+  const compat = $derived(!rtx50 && isRtx20to40(hardware.current))
+  const shown = $derived(rtx50 || compat)
   const on = $derived(neuralRenderingOn(settings.values))
-  const pkg = $derived(runtimes.packages.find((p) => p.id === 'dlss-nr'))
+  const pkgId = $derived(compat ? 'dlss-nr-compat' : 'dlss-nr')
+  const pkg = $derived(runtimes.packages.find((p) => p.id === pkgId))
   const withFrameGeneration = $derived(dlssNrWithFrameGeneration(settings.values))
 
   onMount(() => {
@@ -47,7 +60,7 @@
     <div class="row" class:mod={on} data-row="dlssNr">
       <div class="l">
         <b>{t('settings.upscaling.dlssNr.label')}</b>
-        <span>{t('settings.upscaling.dlssNr.hint')}</span>
+        <span>{compat ? t('settings.upscaling.dlssNr.compat_hint') : t('settings.upscaling.dlssNr.hint')}</span>
         <span>{t('settings.upscaling.dlssNr.in_game')}</span>
       </div>
       <div class="ctl">
@@ -58,30 +71,46 @@
       <p class="warn" role="note" data-testid="dlss-nr-fg-warning">{t('settings.upscaling.dlssNr.fg_warning')}</p>
     {/if}
     {#if pkg}
-      <div class="callout" role="note" data-testid="dlss-nr-callout">
+      <div class="callout" role="note" data-testid={compat ? 'dlss-nr-compat-callout' : 'dlss-nr-callout'}>
         <span>
-          {#if pkg.status === 'Verified'}
-            <b>{t('settings.upscaling.dlssNr.installed')}</b>
-          {:else if pkg.status === 'Installed'}
-            <b>{t('settings.upscaling.dlssNr.mismatched')}</b>
+          {#if compat}
+            {#if pkg.status === 'Verified'}
+              <b>{t('settings.upscaling.dlssNr.compat_installed')}</b>
+            {:else if pkg.status === 'Installed'}
+              <b>{t('settings.upscaling.dlssNr.compat_mismatched')}</b>
+            {:else}
+              <b>{on ? t('settings.upscaling.dlssNr.compat_needed') : t('settings.upscaling.dlssNr.compat_missing')}</b>
+            {/if}
+            <span>{t('settings.upscaling.dlssNr.compat_source')}</span>
+            {#if pkg.status !== 'Verified'}
+              <span>{t('settings.upscaling.dlssNr.compat_size')}</span>
+            {/if}
           {:else}
-            <b>{on ? t('settings.upscaling.dlssNr.needed') : t('settings.upscaling.dlssNr.missing')}</b>
-          {/if}
-          <span>{t('settings.upscaling.dlssNr.source')}</span>
-          {#if pkg.status !== 'Verified'}
-            <span>{t('settings.upscaling.dlssNr.size')}</span>
+            {#if pkg.status === 'Verified'}
+              <b>{t('settings.upscaling.dlssNr.installed')}</b>
+            {:else if pkg.status === 'Installed'}
+              <b>{t('settings.upscaling.dlssNr.mismatched')}</b>
+            {:else}
+              <b>{on ? t('settings.upscaling.dlssNr.needed') : t('settings.upscaling.dlssNr.missing')}</b>
+            {/if}
+            <span>{t('settings.upscaling.dlssNr.source')}</span>
+            {#if pkg.status !== 'Verified'}
+              <span>{t('settings.upscaling.dlssNr.size')}</span>
+            {/if}
           {/if}
         </span>
         <span class="acts">
-          <Button variant="ghost" small onclick={() => void openSource()}>
-            {t('settings.upscaling.dlssNr.source_link')}
-          </Button>
+          {#if !compat}
+            <Button variant="ghost" small onclick={() => void openSource()}>
+              {t('settings.upscaling.dlssNr.source_link')}
+            </Button>
+          {/if}
           {#if pkg.status !== 'Missing'}
             <Button
               variant="ghost"
               small
               disabled={runtimes.busy || !settings.config.paths.leonidaExe}
-              onclick={() => void runtimes.remove('dlss-nr')}
+              onclick={() => void runtimes.remove(pkgId)}
             >
               {t('settings.upscaling.dlssNr.remove')}
             </Button>
@@ -91,9 +120,9 @@
               variant="primary"
               small
               disabled={runtimes.busy || !settings.config.paths.leonidaExe}
-              onclick={() => void runtimes.install('dlss-nr')}
+              onclick={() => void runtimes.install(pkgId)}
             >
-              {t('settings.upscaling.dlssNr.download')}
+              {compat ? t('settings.upscaling.dlssNr.compat_download') : t('settings.upscaling.dlssNr.download')}
             </Button>
           {/if}
         </span>

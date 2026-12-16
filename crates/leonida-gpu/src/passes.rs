@@ -222,7 +222,7 @@ pub(crate) fn by(site: usize) {
         sites::SITE_TITLE => TITLE,
         sites::SITE_SYNC => SYNC,
         sites::SITE_CLAMP_AFTER => WAIT_CLAMP_AFTER,
-        sites::SITE_COPY_BEFORE => WAIT_COPY_BEFORE,
+        sites::SITE_COPY_BEFORE | sites::SITE_CARD_COPY_BEFORE => WAIT_COPY_BEFORE,
         sites::SITE_COPY_BETWEEN => WAIT_COPY_BETWEEN,
         sites::SITE_COPY_AFTER => WAIT_COPY_AFTER,
         sites::SITE_DUMP => WAIT_DUMP,

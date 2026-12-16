@@ -1,12 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { t } from '../../lib/i18n/index.svelte'
-  import { getFieldDimState, settingValue } from '../../lib/settings/rules'
+  import { getFieldDimState, settingValue, streamlineWanting } from '../../lib/settings/rules'
   import { messageOf } from '../../lib/util'
   import { useStores } from '../../lib/state/context'
   import Button from '../../lib/ui/Button.svelte'
 
-  const { runtimes, settings, commands, notices } = useStores()
+  const { runtimes, settings, hardware, commands, notices } = useStores()
 
   // The legacy "runtime callout": a setting that needs a package which is not installed says so, with the way to get it.
   onMount(() => {
@@ -17,6 +17,11 @@
       settings.config.launch.dlssInt8 !== 'off' &&
       !getFieldDimState('dlssInt8', settings.values).disabled &&
       runtimes.packages.some((pkg) => pkg.id === 'dlss-int8' && pkg.status === 'Missing'),
+  )
+
+  // DLSS frame generation on an RTX 40 or 50: the game takes NVIDIA Streamline for it by itself, if it is there.
+  const streamlineMissing = $derived(
+    runtimes.checked && streamlineWanting(settings.values, hardware.current, runtimes.packages),
   )
 
   // XeFG (Intel XeSS frame generation) needs Intel's DLLs, which nothing installs by itself: picked with frame
@@ -51,6 +56,22 @@
         onclick={() => void runtimes.install('dlss-int8')}
       >
         {t('settings.upscaling.runtime.install', { name })}
+      </Button>
+    </span>
+  </div>
+{/if}
+
+{#if streamlineMissing}
+  <div class="callout" role="note" data-testid="streamline-callout">
+    <span>{t('settings.upscaling.streamline.missing')}</span>
+    <span class="acts">
+      <Button
+        variant="primary"
+        small
+        disabled={runtimes.busy || !settings.config.paths.leonidaExe}
+        onclick={() => void runtimes.install('streamline')}
+      >
+        {t('settings.upscaling.runtime.install', { name: 'NVIDIA Streamline' })}
       </Button>
     </span>
   </div>

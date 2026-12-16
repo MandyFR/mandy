@@ -641,7 +641,10 @@ pub enum BackendChoice {
     ForOptiScaler,
     /// Streamline, picked for MFG Unlocker (`mods::fg_choice`).
     ForUnlocker,
-    /// Leonida's own ngx path, as without the tools.
+    /// Streamline, the default of an RTX 40/50 that has its files
+    /// (`leonida_hle::slfg::pick`).
+    ForCard,
+    /// Leonida's own ngx path.
     Default,
 }
 
@@ -659,6 +662,7 @@ fn backend_said(choice: BackendChoice, named: Option<&str>) -> (String, &'static
         }
         BackendChoice::ForOptiScaler => ("streamline".to_owned(), "optiscaler"),
         BackendChoice::ForUnlocker => ("streamline".to_owned(), "mfg_unlocker"),
+        BackendChoice::ForCard => ("streamline".to_owned(), "rtx_40_50"),
         BackendChoice::Default => ("ngx".to_owned(), "default"),
     }
 }

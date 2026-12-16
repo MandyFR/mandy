@@ -23,7 +23,7 @@
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File launcher\scripts\make-release.ps1 `
     -Launcher D:\leonida-targets\target-launcher\release\Mandy.exe -Leonida <bin>\leonida.exe `
-    -Recipes <bin>\pipeline-recipes.bin -ShaderReplace <repo>\target\shader-replace -Out D:\mandy-release-2.0.5
+    -Recipes <bin>\pipeline-recipes.bin -ShaderReplace <repo>\target\shader-replace -Out D:\mandy-release-2.0.6
 #>
 [CmdletBinding()]
 param(
@@ -38,7 +38,7 @@ param(
   [string] $License,
   # A folder holding vcruntime140.dll, vcruntime140_1.dll and msvcp140.dll; without it the DLLs are left out.
   [string] $Runtime,
-  [string] $Version = '2.0.5'
+  [string] $Version = '2.0.6'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -87,6 +87,9 @@ foreach ($file in $shaderFiles) {
   $entries["shader-replace/$relative"] = Get-InputFile $file.FullName "-ShaderReplace $relative"
 }
 $entries['LICENSE'] = Get-InputFile $License '-License'
+# The notices of the third-party code built into leonida.exe (libraries under MIT, Apache-2.0, BSD and the like),
+# under licenses/ where the updater takes any file.
+$entries['licenses/THIRD-PARTY-NOTICES.txt'] = Get-InputFile (Join-Path $PSScriptRoot '..\..\THIRD-PARTY-NOTICES.txt') 'THIRD-PARTY-NOTICES.txt'
 
 # Two different inputs, never one file under two names (a launcher given as -Leonida, say).
 $sources = @($entries.Values | ForEach-Object { $_.ToLowerInvariant() })

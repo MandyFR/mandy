@@ -245,6 +245,9 @@ enum Command {
         /// (With --these: the process that puts them into the pipeline library.)
         #[arg(long, hide = true)]
         store: bool,
+        /// (With --these: the process that makes them from their blobs once, for the driver's own cache.)
+        #[arg(long, hide = true)]
+        present: bool,
         /// The player's shader archive (`shaders.rpf`) or game folder, where the containers of the pipeline
         /// recipes are found (`LEONIDA_PIPELINE_RECIPES`, off by default).
         /// (On this base: the pipelines folder is the one `run` takes for that game, else `LEONIDA_GAME_DIR`'s.)
@@ -338,6 +341,8 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 fn main() -> Result<()> {
     agility::choose();
     leonida_core::logging::init();
+    #[cfg(feature = "pgo-gen")]
+    pgo_dump::start();
     leonida_tracy::thread_name("leonida-main");
     leonida_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -444,8 +449,13 @@ fn main() -> Result<()> {
             used,
             these,
             store,
+            present,
             shaders,
         } => {
+            // Leonida: the driver-blobs step's process (`warm::driver_blobs`).
+            if present && let Some(these) = these.as_deref() {
+                return warm::present_these(these);
+            }
             // On this base: the game's folder given names the pipelines folder as `run` takes it for that
             // game (its processes inherit it).
             if these.is_none()
@@ -1063,5 +1073,25 @@ mod view_limit_tests {
         for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
             assert_eq!(view_limit_from_env(value), None, "{value:?}");
         }
+    }
+}
+
+/// The instrumented build of `scripts/build_dist_pgo.ps1`: the profile
+/// runtime writes its counters only at a normal exit, and the bench ends the
+/// game by force, so a thread writes them every 30 s (each write replaces the
+/// file with the counts so far; `LLVM_PROFILE_FILE` names it).
+#[cfg(feature = "pgo-gen")]
+mod pgo_dump {
+    unsafe extern "C" {
+        fn __llvm_profile_write_file() -> i32;
+    }
+
+    pub(crate) fn start() {
+        let _ = std::thread::Builder::new().name("leonida-pgo".into()).spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            // SAFETY: provided by the profile runtime that `-Cprofile-generate` links.
+            let written = unsafe { __llvm_profile_write_file() };
+            tracing::info!(written, "pgo: profile counters written");
+        });
     }
 }

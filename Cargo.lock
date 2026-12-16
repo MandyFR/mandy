@@ -202,6 +202,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fast-bcpack"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36114b8e8d6cb7ce2321b4374279e3d2f4160b83ddd597f693a46bfa581bd75f"
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -268,7 +274,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "leonida"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "anyhow",
  "blake3",
@@ -293,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-core"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -303,11 +309,14 @@ dependencies = [
 
 [[package]]
 name = "leonida-formats"
-version = "2.0.5"
+version = "2.0.6"
+dependencies = [
+ "fast-bcpack",
+]
 
 [[package]]
 name = "leonida-game"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "leonida-core",
  "leonida-formats",
@@ -321,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-gpu"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "anyhow",
  "blake3",
@@ -342,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-hle"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "blake3",
  "leonida-core",
@@ -353,6 +362,7 @@ dependencies = [
  "leonida-menu",
  "leonida-pe",
  "leonida-tracy",
+ "libdeflater",
  "opus-pure",
  "tracing",
  "windows",
@@ -362,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-loader"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "anyhow",
  "blake3",
@@ -377,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-lua"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "leonida-menu",
  "mlua",
@@ -388,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-menu"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "windows-sys",
  "zlib-rs",
@@ -396,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-pe"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "object",
  "thiserror",
@@ -404,7 +414,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-pipeline"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "anyhow",
  "blake3",
@@ -415,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-shader"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "blake3",
  "leonida-tracy",
@@ -427,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-tracy"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
@@ -439,6 +449,24 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libdeflate-sys"
+version = "1.27.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1be553e65dd566bc924b53a099b6ada959e724965b3599d4414f8e472ef393a0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "libdeflater"
+version = "1.27.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5820a4ffd7233da18345b0e2e3566baaf126e05ca6a373036dd21299427ef6c9"
+dependencies = [
+ "libdeflate-sys",
+]
 
 [[package]]
 name = "libmimalloc-sys"

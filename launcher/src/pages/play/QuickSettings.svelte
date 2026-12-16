@@ -1,7 +1,14 @@
 <script lang="ts">
   import { t, tBackend } from '../../lib/i18n/index.svelte'
   import { useStores } from '../../lib/state/context'
-  import { isRtx20or30, mfgUnlockerShown, pastTwoTimes, xefgTwoTimesOnly, xefgWrites } from '../../lib/settings/rules'
+  import {
+    isRtx20or30,
+    mfgUnlockerShown,
+    pastTwoTimes,
+    streamlineWanting,
+    xefgTwoTimesOnly,
+    xefgWrites,
+  } from '../../lib/settings/rules'
   import Button from '../../lib/ui/Button.svelte'
   import Drawer from '../../lib/ui/Drawer.svelte'
   import Segmented from '../../lib/ui/Segmented.svelte'
@@ -21,7 +28,7 @@
     onsettings: () => void
   } = $props()
 
-  const { settings, hardware, fgTools } = useStores()
+  const { settings, hardware, fgTools, runtimes } = useStores()
 
   const config = $derived(settings.config)
   const values = $derived(settings.values)
@@ -64,6 +71,9 @@
   const series = $derived(
     isRtx20or30(hardware.current) ? (/rtx\s*(20|30)\d0/i.exec(hardware.current?.gpu ?? '')?.[1] ?? null) : null,
   )
+
+  /** DLSS frame generation on, on a card that has it through Streamline, and Streamline is not installed. */
+  const noStreamline = $derived(streamlineWanting(values, hardware.current, runtimes.packages))
 
   const tools = $derived(fgTools.tools)
   const found = $derived.by(() => {
@@ -108,6 +118,11 @@
           checked={mfgUnlockerShown(config.launch, settings.values)}
           onchange={(on) => settings.setMfgUnlocker(on, hardware.current)}
         />
+      </div>
+    {/if}
+    {#if noStreamline}
+      <div class="card fg warn" data-testid="streamline-missing">
+        <div>{t('settings.upscaling.streamline.missing')}</div>
       </div>
     {/if}
     {#if found}

@@ -380,11 +380,11 @@ pub fn status() -> String {
         said.push(' ');
         said.push_str(&leonida_core::i18n::format("status.fg_most", &[&(most + 1)]));
     }
-    if generator == Generator::Dlss
-        && let Some(note) = crate::mfg::status_note()
-    {
-        said.push(' ');
-        said.push_str(&note);
+    if generator == Generator::Dlss {
+        for note in [crate::slfg::note(), crate::mfg::status_note()].into_iter().flatten() {
+            said.push(' ');
+            said.push_str(&note);
+        }
     }
     said
 }
@@ -402,6 +402,37 @@ fn fsr_version() -> String {
 /// made (the F3 pill's badge); none before one was made.
 pub(crate) fn fsr_runs() -> Option<String> {
     held(&FSR_RUNS).clone()
+}
+
+/// DLSS's frames are Streamline's to generate (`crate::slfg`): its swap chain
+/// is in, it has not given up, and no other generator is named. Then none of
+/// the layer's generates.
+pub(crate) fn left_to_streamline() -> bool {
+    streamline_has(crate::slfg::live(), crate::slfg::gave_up(), ASKED_GENERATOR.load(Relaxed))
+}
+
+
+/// The rule of [`left_to_streamline`]; `named` as [`ASKED_GENERATOR`] (none
+/// named is DLSS there: Streamline said the card has it).
+fn streamline_has(live: bool, gave_up: bool, named: u32) -> bool {
+    live && !gave_up && named <= 1
+}
+
+/// The frames asked of Streamline to each of the title's: 0 where they are
+/// not its to generate.
+pub(crate) fn streamline_count() -> u32 {
+    if left_to_streamline() { asked() } else { 0 }
+}
+
+/// The present is the layer's own generators' to take, or one of them still
+/// has pictures to let go of before Streamline has it.
+pub(crate) fn takes_presents() -> bool {
+    !left_to_streamline() || generated_each() != 0
+}
+
+/// DLSS generates through leonida's own path in this run, if it is asked.
+pub(crate) fn own_dlss_can() -> bool {
+    can(Generator::Dlss)
 }
 
 /// What was asked for.
@@ -615,13 +646,13 @@ fn dlssg_version_said(loaded: Option<[u16; 4]>, in_folder: Option<[u16; 4]>) -> 
     }
 }
 
-const DLSSG_FILE: &str = "nvngx_dlssg.dll";
+pub(crate) const DLSSG_FILE: &str = "nvngx_dlssg.dll";
 
 /// The file version of the program file at `path`, read from its version
 /// resource alone (GetFileVersionInfoSizeW, GetFileVersionInfoW: a few KB,
 /// not the whole file) and found there by [`file_version`]. None where the
 /// file is missing or has no version resource.
-fn file_version_at(path: &std::path::Path) -> Option<[u16; 4]> {
+pub(crate) fn file_version_at(path: &std::path::Path) -> Option<[u16; 4]> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW};
     let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -1104,6 +1135,8 @@ struct Inputs {
     vectors_jittered: bool,
     vectors_at_output: bool,
     camera: Option<Camera>,
+    /// The input the frame's camera was made from, for Frame Warp.
+    consumed: crate::framewarp::ConsumedInput,
 }
 
 static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
@@ -1115,6 +1148,12 @@ static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 
 /// The inputs of the dispatch last submitted, until a present takes them.
 static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
+
+/// Whether a submitted frame's inputs wait for the next present (for
+/// Streamline's HUD-less copy, `crate::slfg::wants_hudless`).
+pub(crate) fn inputs_waiting() -> bool {
+    held(&SUBMITTED).is_some()
+}
 
 // Since the last report.
 /// By generator ([`Generator::index`]).
@@ -1134,6 +1173,101 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// Since the start; by generator.
 static FEATURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// For the report's line of every build ([`report_line`]), since the last:
+/// NGX evaluations that made a generated frame and those that failed, our
+/// generated pictures and kept title pictures presented, generated pictures
+/// let go before their time (superseded by a later one or the title's next
+/// frame), title pictures shown late, presents that did not plainly succeed,
+/// title frames, and presents the swap chain's statistics say were shown
+/// (sampled at each of ours: a lower bound) or could not say.
+static RUN_EVALS: AtomicU64 = AtomicU64::new(0);
+static RUN_EVALS_FAILED: AtomicU64 = AtomicU64::new(0);
+static RUN_SHOWN_GENERATED: AtomicU64 = AtomicU64::new(0);
+static RUN_SHOWN_KEPT: AtomicU64 = AtomicU64::new(0);
+static RUN_LET_GO: AtomicU64 = AtomicU64::new(0);
+static RUN_LATE: AtomicU64 = AtomicU64::new(0);
+static RUN_PRESENT_FAILED: AtomicU64 = AtomicU64::new(0);
+static RUN_TITLE: AtomicU64 = AtomicU64::new(0);
+static RUN_DISPLAYED: AtomicU64 = AtomicU64::new(0);
+static RUN_NO_STATISTICS: AtomicU64 = AtomicU64::new(0);
+/// The last present the swap chain's statistics said was shown (0: none yet).
+static LAST_SHOWN_PRESENT: AtomicU32 = AtomicU32::new(0);
+
+/// Our presents between two samples of [`sample_displayed`].
+const SAMPLE_EVERY: u64 = 8;
+static PRESENTS_SEEN: AtomicU64 = AtomicU64::new(0);
+/// Samples taken since the last report line.
+static RUN_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+/// After one of our presents, one in [`SAMPLE_EVERY`] (the call costs on
+/// every present of the default path): whether the swap chain's statistics
+/// name a present shown since the last sample (`GetFrameStatistics`'s
+/// `PresentCount`). A sample that finds none means nothing was shown for
+/// [`SAMPLE_EVERY`] presents; PresentMon's `Displayed` is the measure.
+pub(crate) fn sample_displayed(swap_chain: &IDXGISwapChain3) {
+    if !PRESENTS_SEEN.fetch_add(1, Relaxed).is_multiple_of(SAMPLE_EVERY) {
+        return;
+    }
+    RUN_SAMPLES.fetch_add(1, Relaxed);
+    let mut stats = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
+    // SAFETY: our swap chain and a structure to fill.
+    match unsafe { swap_chain.GetFrameStatistics(&mut stats) } {
+        Ok(()) => {
+            if stats.PresentCount != 0 && LAST_SHOWN_PRESENT.swap(stats.PresentCount, Relaxed) != stats.PresentCount {
+                RUN_DISPLAYED.fetch_add(1, Relaxed);
+            }
+        }
+        Err(_) => {
+            RUN_NO_STATISTICS.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// What [`sample_displayed`] found since the last line, taken. It shows a swap
+/// chain of which nothing reaches the screen for many presents; not how many
+/// of them did (a present replaced before the refresh is not told apart), so
+/// nothing is decided by it.
+pub(crate) fn displayed_said() -> String {
+    let take = |v: &AtomicU64| v.swap(0, Relaxed);
+    let (displayed, unreadable, samples) = (take(&RUN_DISPLAYED), take(&RUN_NO_STATISTICS), take(&RUN_SAMPLES));
+    if unreadable != 0 && displayed == 0 {
+        "none is readable as shown from the swap chain".to_owned()
+    } else {
+        format!("{displayed} of {samples} samples (one present in {SAMPLE_EVERY}) found a newer one shown (swap chain statistics)")
+    }
+}
+
+/// The report's line (each frame-rate line of the log, release builds too)
+/// while leonida's own frame generation runs or ran since the last.
+pub(crate) fn report_line() {
+    let take = |v: &AtomicU64| v.swap(0, Relaxed);
+    // Every count taken first, so that a stretch with nothing to say leaves
+    // none to the next line.
+    let title = take(&RUN_TITLE);
+    let (generated, kept) = (take(&RUN_SHOWN_GENERATED), take(&RUN_SHOWN_KEPT));
+    let evaluations = take(&RUN_EVALS);
+    let (failed, late, let_go, present_failed) =
+        (take(&RUN_EVALS_FAILED), take(&RUN_LATE), take(&RUN_LET_GO), take(&RUN_PRESENT_FAILED));
+    if title == 0 && generated == 0 && kept == 0 && evaluations == 0 {
+        // (Samples of Streamline's presents are its own line's to take.)
+        return;
+    }
+    let shown = displayed_said();
+    tracing::info!(
+        "  frame generation {}: {title} title frames, {evaluations} evaluations ({} failed), presented {generated} generated \
+         and {kept} title pictures ({} late), {} generated let go before their time, {} presents not plainly succeeded; \
+         of those presents {shown}",
+        match (running(), generated_each()) {
+            (Some(generator), n) if n != 0 => format!("{} {}x", generator.name(), n + 1),
+            _ => "off".to_owned(),
+        },
+        failed,
+        late,
+        let_go,
+        present_failed,
+    );
+}
 
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
     // SAFETY: a live resource.
@@ -1209,7 +1343,12 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg`) and Intel's
     // (`crate::xefg`) tag the same copies.
-    if generated_each() == 0 && !((crate::slfg::live() || crate::xefg::presents()) && asked() != 0) {
+    // Frame Warp reads the same copies and camera ([`take_for_framewarp`]).
+    if generated_each() == 0
+        && streamline_count() == 0
+        && !(crate::xefg::presents() && asked() != 0)
+        && !crate::framewarp::runs()
+    {
         return;
     }
     let _zone = leonida_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1252,7 +1391,13 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        consumed: crate::framewarp::snapshot_consumed(),
     };
+    if crate::framewarp::runs() {
+        // The newest camera the render thread made, for a warp of an older frame.
+        let view = inputs.camera.as_ref().filter(|_| !inputs.reset).and_then(|c| View::of(c, &inputs));
+        crate::framewarp::publish_view(view, inputs.consumed);
+    }
     let key = title_list as usize;
     let mut pending = held(&PENDING);
     // A list may record another upscaler dispatch before it is submitted.
@@ -1327,19 +1472,19 @@ fn single(m: &M4) -> [[f32; 4]; 4] {
 
 /// A camera as the feature wants it. Vectors are rows and a matrix stands
 /// to their right, as in the title: translation in the fourth row.
-#[derive(Clone, Copy)]
-struct View {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct View {
     /// Camera space to the world, and back.
-    to_world: M4,
-    from_world: M4,
+    pub(crate) to_world: M4,
+    pub(crate) from_world: M4,
     /// Camera space to clip space without jitter, and back.
-    to_clip: M4,
-    from_clip: M4,
-    near: f32,
-    far: f32,
+    pub(crate) to_clip: M4,
+    pub(crate) from_clip: M4,
+    pub(crate) near: f32,
+    pub(crate) far: f32,
     /// Radians.
-    fov: f32,
-    aspect: f32,
+    pub(crate) fov: f32,
+    pub(crate) aspect: f32,
 }
 
 impl View {
@@ -1407,7 +1552,7 @@ impl View {
     }
 
     /// This camera's clip space to `other`'s.
-    fn clip_to_clip_of(&self, other: &View) -> M4 {
+    pub(crate) fn clip_to_clip_of(&self, other: &View) -> M4 {
         mul(&mul(&mul(&self.from_clip, &self.to_world), &other.from_world), &other.to_clip)
     }
 
@@ -1777,6 +1922,11 @@ impl Presenting {
         });
         if ran {
             self.present(host, overlay_ack);
+            match shown {
+                Shown::Generated(_) => &RUN_SHOWN_GENERATED,
+                Shown::Kept => &RUN_SHOWN_KEPT,
+            }
+            .fetch_add(1, Relaxed);
         }
     }
 
@@ -1789,6 +1939,10 @@ impl Presenting {
         crate::host::presented(result);
         crate::overlay::acknowledge(result, ack);
         PRESENTED.fetch_add(1, Relaxed);
+        if result.0 != 0 {
+            RUN_PRESENT_FAILED.fetch_add(1, Relaxed);
+        }
+        sample_displayed(&self.swap_chain);
     }
 
     /// The title's next frame is here: of what still waits, the generated
@@ -1800,9 +1954,11 @@ impl Presenting {
             match shown {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
+                    RUN_LET_GO.fetch_add(1, Relaxed);
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
+                    RUN_LATE.fetch_add(1, Relaxed);
                     self.show(host, Shown::Kept);
                 }
             }
@@ -2664,6 +2820,19 @@ fn switch(
         generator.name(),
         wanted + 1
     );
+    if generator == Generator::Dlss && wanted >= 2 && crate::mfg::arch() == crate::mfg::Arch::Ada {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                gate_patched = crate::mfg::gate_patched(),
+                "DLSS frame generation: {}x on an RTX 40 through leonida's own presents: of two runs on an RTX 4060, \
+                 PresentMon showed almost none of these presents displayed in one (Composed: Flip) and all of them in \
+                 the other; the frame-rate lines say how many were presented. To compare: \
+                 LEONIDA_FG_BACKEND=streamline (Streamline paces them itself), LEONIDA_SWAP_BUFFERS=3",
+                wanted + 1
+            );
+        }
+    }
     wanted
 }
 
@@ -2689,7 +2858,8 @@ pub(crate) fn present(
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
-    let target = wanted();
+    // (Streamline's again: what one of ours still has goes first.)
+    let target = if left_to_streamline() { (Generator::Dlss, 0) } else { wanted() };
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
         return false;
@@ -2701,6 +2871,9 @@ pub(crate) fn present(
         return false;
     }
     let generator = target.0;
+    // Leonida's own frame generation takes no distortion field: Frame Warp
+    // pauses under it (it runs under DLSS's through Streamline only).
+    crate::framewarp::note(crate::framewarp::State::BlockedByFg);
     let Some(p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
@@ -2711,6 +2884,7 @@ pub(crate) fn present(
     p.catch_up(host);
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
+    RUN_TITLE.fetch_add(1, Relaxed);
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
@@ -2786,7 +2960,11 @@ pub(crate) fn present(
         return aside(p, failed);
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
-    let earlier = p.earlier.unwrap_or(view);
+    // On a reset (a camera cut the title flagged) both clip-to-clip
+    // transforms are of this frame's camera, not of a view a frame before the
+    // cut left behind. The idea is from skuza-oss/vodka (`View::set_history`),
+    // GPL-3.0-or-later.
+    let earlier = if reset { view } else { p.earlier.unwrap_or(view) };
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
     // Why the generation failed, if it did.
@@ -2859,9 +3037,11 @@ pub(crate) fn present(
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
                             if !succeeded(result) {
+                                RUN_EVALS_FAILED.fetch_add(1, Relaxed);
                                 failure = Some(evaluation_failure(result));
                                 break;
                             }
+                            RUN_EVALS.fetch_add(1, Relaxed);
                         }
                         // NGX may load the model only at its first evaluation.
                         if !EVALUATED.swap(true, Relaxed) {
@@ -3026,6 +3206,7 @@ pub(crate) fn before_resize() {
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
+    RUN_LET_GO.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.anchor = None;
     p.anew = true;
@@ -3107,7 +3288,10 @@ fn pacer() {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
                     {
-                        if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
+                        if skipped != 0 {
+                            DROPPED.fetch_add(skipped, Relaxed);
+                            RUN_LET_GO.fetch_add(skipped, Relaxed);
+                        }
                         let _zone = leonida_tracy::zone!("frame generation: show a waiting picture");
                         p.show(host, shown);
                     }
@@ -3173,8 +3357,7 @@ pub(crate) fn report(frames: f64) {
 
 
 /// The frames asked to be generated to each of the title's (0 off, up to
-/// five), for Streamline's frame generation (`crate::slfg`), which says
-/// itself what the card gives.
+/// five), whatever generates them.
 pub(crate) fn asked_count() -> u32 {
     asked()
 }
@@ -3226,6 +3409,37 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
         vectors_at_output: inputs.vectors_at_output,
         camera,
         keep: Box::new(inputs.copies.clone()),
+    })
+}
+
+/// The last submitted frame's depth and camera, for Frame Warp at a present
+/// without frame generation: taken. None (no frame, or no usable camera):
+/// this present is not warped, and the predictor keeps what it learnt.
+pub(crate) fn take_for_framewarp() -> Option<crate::framewarp::WarpFrameInputs> {
+    held(&SUBMITTED).take().and_then(|inputs| framewarp_inputs(&inputs))
+}
+
+/// The same for a present under Streamline's frame generation, left for its
+/// tags ([`for_streamline`]) to take after the warp.
+pub(crate) fn peek_for_framewarp() -> Option<crate::framewarp::WarpFrameInputs> {
+    held(&SUBMITTED).as_ref().and_then(framewarp_inputs)
+}
+
+fn framewarp_inputs(inputs: &Inputs) -> Option<crate::framewarp::WarpFrameInputs> {
+    let view = inputs.camera.as_ref().and_then(|c| View::of(c, inputs))?;
+    let (width, height, _) = inputs.copies.made_for[0];
+    if inputs.render.contains(&0) || u64::from(inputs.render[0]) > width || inputs.render[1] > height {
+        return None;
+    }
+    Some(crate::framewarp::WarpFrameInputs {
+        depth: inputs.copies.depth.clone(),
+        depth_size: inputs.render,
+        depth_inverted: inputs.depth_inverted,
+        reset: inputs.reset,
+        view,
+        consumed: inputs.consumed,
+        vectors_scale: inputs.vectors_scale,
+        _keep: Box::new(inputs.copies.clone()),
     })
 }
 
@@ -3432,6 +3646,17 @@ fn streamline_projection_maps_depth_and_inverts_clip_space() {
 
 #[cfg(test)]
 #[test]
+fn streamline_has_dlss_until_it_gives_up_or_another_generator_is_named() {
+    // Nobody named one, or DLSS is.
+    assert!(streamline_has(true, false, 0) && streamline_has(true, false, 1));
+    // Not in, or it gave up: leonida's own path.
+    assert!(!streamline_has(false, false, 1) && !streamline_has(true, true, 1));
+    // FSR, MVFG, DittoSR, XeSS.
+    assert!((2..=5).all(|named| !streamline_has(true, false, named)));
+}
+
+#[cfg(test)]
+#[test]
 fn streamline_projection_rejects_invalid_inputs() {
     for planes in [[f32::NAN, 20.0], [1.0, f32::NAN], [1.0, 1.0], [0.0, 20.0], [f32::INFINITY; 2]] {
         assert!(StreamlineProjection::new(planes, 1.0, [1280, 720], true).is_none());
@@ -3500,7 +3725,12 @@ impl ForStreamline {
     pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
         use crate::slfg::abi;
         let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
-        let camera = StreamlineCameraConstants::of(self.camera.as_ref(), &self.projection);
+        // On a reset both clip-to-clip transforms are of this frame's camera,
+        // not of one an earlier present left behind. Adapted from
+        // skuza-oss/vodka (`View::set_history`), GPL-3.0-or-later.
+        let reset = self.reset || reset_history;
+        let camera = self.camera.map(|c| StreamlineCamera { earlier: c.earlier.filter(|_| !reset), ..c });
+        let camera = StreamlineCameraConstants::of(camera.as_ref(), &self.projection);
         let [right, up, forward, at] = camera.axes;
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
@@ -3520,11 +3750,14 @@ impl ForStreamline {
             camera_far: camera.far,
             camera_fov: camera.fov,
             camera_aspect_ratio: camera.aspect,
-            motion_vectors_invalid_value: 0.0,
+            // No vector value marks a pixel invalid (Streamline's default):
+            // with 0.0 every pixel at rest on screen was one. As
+            // skuza-oss/vodka (`streamline::Constants`), GPL-3.0-or-later.
+            motion_vectors_invalid_value: abi::INVALID_FLOAT,
             depth_inverted: abi::boolean(self.depth_inverted),
             camera_motion_included: abi::TRUE,
             motion_vectors_3d: abi::FALSE,
-            reset: abi::boolean(self.reset || reset_history),
+            reset: abi::boolean(reset),
             orthographic_projection: abi::FALSE,
             motion_vectors_dilated: abi::FALSE,
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),

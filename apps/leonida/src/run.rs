@@ -1061,6 +1061,29 @@ mod display_mode_var_tests {
     }
 }
 
+/// What `LEONIDA_FG_BACKEND` is given for the frame generation path kept by the
+/// menu: "own" is leonida's own (NGX), as "ngx" written there by hand;
+/// nothing for a menu never touched or on "auto", so that
+/// `leonida_hle::slfg::pick` chooses.
+fn fg_backend_var(kept: &str) -> Option<&'static str> {
+    match kept {
+        "streamline" => Some("streamline"),
+        "own" | "ngx" => Some("ngx"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_frame_generation_path_chosen_in_the_menu_is_named() {
+    assert_eq!(fg_backend_var("own"), Some("ngx"));
+    assert_eq!(fg_backend_var("ngx"), Some("ngx"));
+    assert_eq!(fg_backend_var("streamline"), Some("streamline"));
+    for untouched in ["", "auto", "Streamline "] {
+        assert_eq!(fg_backend_var(untouched), None, "{untouched:?}");
+    }
+}
+
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `leonida_hle::settings`): each variable the
 /// environment does not set is set from it, each budget the command line
@@ -1126,12 +1149,8 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "0" => Some("0"),
             _ => None,
         }),
-        // Leonida's own path chosen in the menu stands against the Streamline pick for OptiScaler.
-        ("fg_backend", "LEONIDA_FG_BACKEND", |v| match v {
-            "streamline" => Some("streamline"),
-            "ngx" => Some("ngx"),
-            _ => None,
-        }),
+        // A path chosen in the menu stands against every Streamline pick; its "auto" is no choice.
+        ("fg_backend", "LEONIDA_FG_BACKEND", fg_backend_var),
         ("advisor", "LEONIDA_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LEONIDA_STRETCH", |v| (v == "1").then_some("1")),
         ("display_mode", "LEONIDA_DISPLAY_MODE", display_mode_var),

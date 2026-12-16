@@ -7,12 +7,14 @@ import {
   autoInstallIds,
   dlssFgStackState,
   runtimeNeeded,
+  streamlineWanting,
   getFieldDimState,
   isFieldModified,
   isIntelGpu,
   isLaunchModified,
   isNvidiaOrUnknown,
   isRtx20or30,
+  isRtx40or50,
   isTitleModified,
   f1Choice,
   mfgUnlockerMenuWrite,
@@ -24,7 +26,9 @@ import {
   xefgWrites,
   type RuleState,
   dlssNrWithFrameGeneration,
+  isRtx20to40,
   isRtx50,
+  isRtxCard,
   neuralRenderingOn,
 } from './rules'
 
@@ -139,6 +143,43 @@ describe('dlssFgStackState', () => {
     expect(result.streamlineReady).toBe(false)
     expect(result.mfgReady).toBe(true)
     expect(result.missingIds).toEqual(['dlss', 'streamline'])
+  })
+})
+
+describe('streamlineWanting', () => {
+  const gpu = (name: string) => ({ gpu: name })
+  const packages = (status: Package['status']): Package[] => [
+    { id: 'streamline', title: '', detail: '', folder: '', status, missing: [], mismatched: [] },
+  ]
+  const rtx40 = gpu('NVIDIA GeForce RTX 4070 Laptop GPU')
+
+  test('an RTX 40 or 50 with DLSS frame generation on and no Streamline', () => {
+    for (const card of [rtx40, gpu('NVIDIA GeForce RTX 5090'), gpu('NVIDIA GeForce RTX 4080 SUPER')]) {
+      expect(isRtx40or50(card)).toBe(true)
+      expect(streamlineWanting({ frame_generation: '2x' }, card, packages('Missing'))).toBe(true)
+    }
+    expect(streamlineWanting({ frame_generation: '3x', frame_generator: 'dlss' }, rtx40, packages('Missing'))).toBe(
+      true,
+    )
+  })
+
+  test('not once it is there, off, with another generator, or on another card', () => {
+    expect(streamlineWanting({ frame_generation: '2x' }, rtx40, packages('Verified'))).toBe(false)
+    expect(streamlineWanting({ frame_generation: '2x' }, rtx40, packages('Installed'))).toBe(false)
+    expect(streamlineWanting({ frame_generation: '2x' }, rtx40, [])).toBe(false)
+    expect(streamlineWanting({}, rtx40, packages('Missing'))).toBe(false)
+    expect(streamlineWanting({ frame_generation: 'off' }, rtx40, packages('Missing'))).toBe(false)
+    for (const frame_generator of ['fsr', 'xefg', 'mvfg', 'ditto']) {
+      expect(streamlineWanting({ frame_generation: '2x', frame_generator }, rtx40, packages('Missing'))).toBe(false)
+    }
+    for (const card of [
+      gpu('NVIDIA GeForce RTX 3080'),
+      gpu('AMD Radeon RX 7900 XTX'),
+      gpu('NVIDIA GeForce GTX 1650'),
+      null,
+    ]) {
+      expect(streamlineWanting({ frame_generation: '2x' }, card, packages('Missing'))).toBe(false)
+    }
   })
 })
 
@@ -552,6 +593,66 @@ describe('DLSS 5 (Neural Rendering)', () => {
     [null, false],
   ])('%s is an RTX 50: %s', (name, want) => {
     expect(isRtx50(card(name))).toBe(want)
+  })
+
+  test.each([
+    ['NVIDIA GeForce RTX 4090', true],
+    ['NVIDIA GeForce RTX 4090D', true],
+    ['NVIDIA GeForce RTX 4070 Laptop GPU', true],
+    ['NVIDIA GeForce RTX 3060 Ti', true],
+    ['NVIDIA GeForce RTX 3050', true],
+    ['NVIDIA GeForce RTX 2080Ti', true],
+    ['NVIDIA GeForce RTX 2050', true],
+    ['NVIDIA GeForce RTX 5090', false],
+    ['NVIDIA GeForce GTX 1080 Ti', false],
+    ['AMD Radeon RX 9070 XT', false],
+    [null, false],
+  ])('%s is an RTX 20, 30 or 40: %s', (name, want) => {
+    expect(isRtx20to40(card(name))).toBe(want)
+  })
+
+  // The names of the game's own tests (crates/leonida-gpu: `rtx_20_30_and_40_cards_are_told_by_name` in dlssnr.rs and
+  // `nvidia_blackwell_tests` in host.rs): the launcher must offer DLSS 5 on the cards the game runs it on.
+  test.each([
+    'NVIDIA GeForce RTX 2050 Laptop GPU',
+    'GeForce RTX 2080Ti',
+    'nvidia geforce rtx 3060',
+    'NVIDIA GeForce RTX 3070 Ti Laptop GPU',
+    'NVIDIA GeForce RTX 4070 Laptop GPU',
+    'NVIDIA GeForce RTX 4080 SUPER',
+    'NVIDIA GeForce RTX 4090D',
+    'NVIDIA RTX A4500',
+    'RTX A2000 12GB',
+    'RTX A5500 Laptop GPU',
+    'RTX 2000 Ada Generation',
+    'NVIDIA RTX 4000 SFF Ada Generation',
+    'NVIDIA RTX 5000 Ada Generation',
+    'RTX 3500 Ada Laptop GPU',
+  ])('%s takes the compatibility build, as in the game', (name) => {
+    expect([isRtx50(card(name)), isRtx20to40(card(name)), isRtxCard(card(name))]).toEqual([false, true, true])
+  })
+
+  test.each([
+    'NVIDIA GeForce RTX 5060 Laptop GPU',
+    'NVIDIA RTX PRO 6000 Blackwell Workstation Edition',
+    'RTX 5000 Blackwell',
+  ])("%s takes NVIDIA's DLL, as in the game", (name) => {
+    expect([isRtx50(card(name)), isRtx20to40(card(name)), isRtxCard(card(name))]).toEqual([true, false, true])
+  })
+
+  test.each([
+    'NVIDIA GeForce GTX 1080 Ti',
+    'GeForce GTX 1660 SUPER',
+    'GeForce RTX 2000',
+    'GeForce RTX 4090fake',
+    'Quadro RTX 5000',
+    'NVIDIA Quadro RTX 5000',
+    'RTX A9999',
+    'RTX 9000 Ada Generation',
+    'AMD Radeon RX 7900 XTX',
+    '',
+  ])('%s takes neither, as in the game', (name) => {
+    expect([isRtx50(card(name)), isRtx20to40(card(name)), isRtxCard(card(name))]).toEqual([false, false, false])
   })
 
   test('settings.ini says: off when absent (the game default), on only for on', () => {

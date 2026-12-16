@@ -6,7 +6,54 @@ NVIDIA's DLSS frame generation does not run, players can add two third-party too
 community method was worked out by maraciuca and ProcyonVan.
 
 leonida ships neither tool and never downloads them: each comes from its own release under its own licence. This
-page says what leonida does when it finds them.
+page says what leonida does when it finds them, and which path its own DLSS frame generation takes.
+
+## DLSS frame generation: NVIDIA Streamline, then leonida's own path
+
+On an RTX 40 or 50, DLSS's generated frames go through **NVIDIA Streamline** by default: DLSS-G presents and spaces
+them itself. leonida's own path (NGX) is the fallback. On an RTX 4070 Laptop at 1440p, 2x, PresentMon gives an
+average jump from one shown interval to the next of 3.0 ms through Streamline against 24.3 ms on the own path, whose
+frames arrive in pairs, for 20.8 title frames a second against 22.1 (2026-12-15 and 16, one run each).
+An RTX 4060 (1080p, an older build, a virtual display adapter active) showed the opposite the same day: 15.6 frames a
+second shown through Streamline at 2x, 32.0 on the own path. The default of each family is one constant of
+`crates/leonida-gpu/src/slfg/choice.rs` (`RTX_40`, `RTX_50`).
+
+| | Path |
+|---|---|
+| `LEONIDA_FG_BACKEND` set, or a path picked in the menu (**Frame generation pacing**) | that one, always |
+| RTX 40/50, Windows, Streamline's files complete | Streamline (RTX 40: 3x and up with the MFG Unlocker, below) |
+| RTX 40/50, a file missing | own path; the log, the menu and the launcher name the file |
+| RTX 40/50, Streamline showed nothing at an earlier start (kept with `LEONIDA_SL_GIVE_UP=1` only) | own path, until the driver, Streamline or Mandy changes |
+| RTX 20/30, other cards, Wine, OptiScaler next to `leonida.exe` | as in "What is chosen" below |
+
+The menu's row is on **auto** until it is touched, and auto is written nowhere (`menu_style.ini` has no `fg_backend`
+line); leonida's own path picked there is kept as `fg_backend = own`. An `ngx` in a settings file shared from an older
+version was that version's default and is read as auto.
+
+- **Loaded where frame generation is on at the start.** The swap chain has to be Streamline's before frame generation
+  is turned on. Turned on later in the menu, DLSS goes through the own path until the next start, and the menu says so.
+  `LEONIDA_SL_PRELOAD=1` loads it at every start, DLSS-G off until it is asked for: off by default, since the start is
+  then some four seconds longer (an RTX 4070 Laptop) and every present goes through its proxy for nothing. With another
+  generator chosen at the start (FSR, MVFG, DittoSR, XeFG) nothing of it is loaded. Only the game's process loads it,
+  not the ones that make pipelines.
+- **Another generator picked in the menu** presents through Streamline's swap chain, DLSS-G off and its resources
+  freed; picking DLSS again gives it back.
+- **When it does not start** (a file or its signature refused, DLSS-G not supported, the swap chain not its proxy),
+  the own path generates in the same run: `frame generation: Streamline is not used in this run (<why>)`.
+- **When it starts and shows nothing**, DLSS-G is switched off and on again, as before. With `LEONIDA_SL_GIVE_UP=1`
+  (off by default, not tried in the game yet), after three such cycles and a cooldown (about 30 s of play at 20
+  frames a second) without one generated frame since the start, the own path takes over on the same device, and
+  `streamline\no-frames.txt` in the data folder keeps it for the next starts, for one driver, one Streamline and one
+  build of Mandy; it is deleted once Streamline generates again. Only for the automatic pick, never with an external
+  MFG Unlocker or OptiScaler.
+- **3x and up on an RTX 40**, with the built-in MFG Unlocker, go through Streamline too. DLSS-G refuses more frames
+  than `nvngx_dlssg.dll` gives as its most when Streamline takes the device: one, below RTX 50. The gate the built-in
+  MFG Unlocker opens is another check and does not change that number, however early it is opened. With the unlocker on
+  before the start, leonida then raises the number too, in the loaded file and before Streamline reads it; with a file
+  it does not know, or the unlocker turned on during the run, Streamline stays at 2x. The menu never shows a 3x that
+  does not run. On an RTX 4070 Laptop at 1440p, 3x: 61.2 frames a second shown and a jump of 1.7 ms, against 59.5 and
+  14.2 ms on the own path, which had fewer of the title's frames over 100 ms (10 against 18; 2026-12-16, one run
+  each). `RTX_40_PAST_2X` in `choice.rs` gives 3x and up back to the own path.
 
 ## What is detected, and how
 
@@ -46,8 +93,8 @@ With nothing set, by card family:
 | Card | MFG Unlocker found | OptiScaler with `FGInput=dlssg` (or `nukems`) |
 |---|---|---|
 | RTX 20/30 | used, as with `LEONIDA_MFG_UNLOCKER=1` | Streamline backend picked |
-| RTX 40 | **not used** (DLSS-G 2x of its own; reported in the log) | Streamline backend picked |
-| RTX 50 | **not used** (multi frame generation of its own; reported) | Streamline backend picked |
+| RTX 40 | **not used** (DLSS-G 2x of its own; reported in the log) | Streamline backend picked (it is by default too) |
+| RTX 50 | **not used** (multi frame generation of its own; reported) | Streamline backend picked (it is by default too) |
 | other (GTX, AMD, Intel) | not used | Streamline backend picked if Streamline's files are there |
 
 OptiScaler generating from other inputs (`FGInput=upscaler`, `fsrfg`, ...) changes no backend: leonida says to keep its
@@ -104,8 +151,8 @@ The port follows a GPL-3.0 project, credited in the README.
 ## How to check
 
 - The log (`play.log`) and the console have one line starting `frame generation tools:` with the card family, each
-  tool found (path, version, `FGInput`/`FGOutput`), what was chosen and why, and the backend. A stock folder prints
-  nothing.
+  tool found (path, version, `FGInput`/`FGOutput`), what was chosen and why, and the backend. A folder with neither
+  tool has no such line; on an RTX 40/50 it has the one that says whether Streamline was picked, and why not.
 - `leonida fg-tools` prints the same line without starting the game; `leonida fg-tools --json` prints one line of
   JSON for the launcher:
 
@@ -118,6 +165,6 @@ The port follows a GPL-3.0 project, credited in the README.
   ```
 
   `card`: `rtx50`, `rtx40`, `rtx20_30`, `other`. `mfg_unlocker_why`: `asked`, `said_off`, `auto`,
-  `not_for_this_card`, `none`. `backend_why`: `named`, `optiscaler`, `mfg_unlocker`, `default`. `route`: `off`,
+  `not_for_this_card`, `none`. `backend_why`: `named`, `optiscaler`, `mfg_unlocker`, `rtx_40_50`, `default`. `route`: `off`,
   `through_streamline`, `its_own`. `mfg_unlocker` / `optiscaler` are `null` when not found, `ini` when there is no
   `OptiScaler.ini`. Run it with the same environment the game gets (`LEONIDA_MFG_UNLOCKER`, `LEONIDA_FG_BACKEND`).

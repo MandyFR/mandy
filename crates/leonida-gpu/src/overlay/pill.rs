@@ -80,7 +80,7 @@ pub(super) fn frame() {
     let generating = Generating::now();
     let up = upscaler();
     let mut badges = hud::badges(Some(&up), &frame_generation(&generating), lang);
-    badges.extend(neural_badge(neural(&up), lang));
+    with_neural(&mut badges, &up, neural(&up), lang);
     let data = PillData {
         fps,
         per: generating.per.max(1),
@@ -144,6 +144,21 @@ pub(super) fn neural(up: &Up) -> Neural {
     crate::dlssnr::now(matches!(up, Up::Dlss(..)))
 }
 
+/// Neural Rendering in the pill's badges: while it runs, the upscaler's own
+/// (`DLSS 4`, `DLSS 4.5 · FG 2x`) says `DLSS 5`, the name players know it by;
+/// otherwise [`neural_badge`] after the others.
+pub(super) fn with_neural(badges: &mut Vec<(String, Chip)>, up: &Up, now: Neural, lang: Lang) {
+    if now == Neural::Running
+        && let Some((text, chip)) = badges.first_mut()
+        && let Some(rest) = text.strip_prefix(up.name(true, lang).as_str())
+    {
+        *text = format!("DLSS 5{rest}");
+        *chip = Chip::Fg;
+        return;
+    }
+    badges.extend(neural_badge(now, lang));
+}
+
 /// Its badge: `NR` while it runs, that it is off where it was asked for and
 /// does not run, none where it is not asked for.
 pub(super) fn neural_badge(now: Neural, lang: Lang) -> Option<(String, Chip)> {
@@ -170,7 +185,7 @@ impl Generating {
     pub(super) fn now() -> Generating {
         Generating {
             per: super::perf::generation(),
-            streamline: crate::slfg::live(),
+            streamline: crate::dlssfg::left_to_streamline(),
             xefg: crate::xefg::presents(),
             generator: crate::dlssfg::running(),
             asked: crate::dlssfg::asked_count(),
@@ -334,6 +349,32 @@ mod tests {
         assert_eq!(
             upscaler_of(crate::dlss::OWN, never, false, || None),
             Up::Own
+        );
+    }
+
+    #[test]
+    fn the_pill_says_dlss_5_while_neural_rendering_runs() {
+        let up = Up::Dlss(tech("DLSS", [310, 9, 16, 0]), false);
+        let name = up.name(true, Lang::En);
+        let shown = |now, first: &str| {
+            let mut badges = vec![(first.to_owned(), Chip::Plain)];
+            with_neural(&mut badges, &up, now, Lang::En);
+            badges
+        };
+        assert_eq!(shown(Neural::Running, &name), [("DLSS 5".to_owned(), Chip::Fg)]);
+        assert_eq!(
+            shown(Neural::Running, &format!("{name} \u{b7} FG 2x")),
+            [("DLSS 5 \u{b7} FG 2x".to_owned(), Chip::Fg)]
+        );
+        assert_eq!(shown(Neural::Off, &name), [(name.clone(), Chip::Plain)]);
+        // DLSS 4.5's model leaves nothing of its number behind.
+        let newer = Up::Dlss(tech("DLSS", [310, 9, 16, 0]), true);
+        let mut badges = vec![("DLSS 4.5 \u{b7} FG 2x".to_owned(), Chip::Fg)];
+        with_neural(&mut badges, &newer, Neural::Running, Lang::En);
+        assert_eq!(badges, [("DLSS 5 \u{b7} FG 2x".to_owned(), Chip::Fg)]);
+        assert_eq!(
+            shown(Neural::Failed, &name),
+            [(name.clone(), Chip::Plain), ("NR off".to_owned(), Chip::Warn)]
         );
     }
 

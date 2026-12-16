@@ -345,7 +345,7 @@ const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
 
 // NGX constants (`nvsdk_ngx_defs.h`).
-const NGX_VERSION_API: u32 = 0x15;
+pub(crate) const NGX_VERSION_API: u32 = 0x15;
 const NGX_ENGINE_CUSTOM: i32 = 0;
 const NGX_FEATURE_SUPER_SAMPLING: i32 = 1;
 const DLSS_IS_HDR: i32 = 1 << 0;
@@ -981,12 +981,15 @@ pub fn prepare() -> Result<String, String> {
     // The model's folder, searched after the program's own (or `dlss\` beside `leonida.exe`).
     let model = model_folder();
     let neural = crate::dlssnr::folder();
+    // Frame Warp's DLL, where `LEONIDA_LATEWARP_DIR` names a folder of its own.
+    let latewarp = crate::framewarp::folder();
     // Kept for the run: NGX may look in the folders after init returns.
     let paths: &'static [*const u16] = Box::leak(
         model
             .as_deref()
             .into_iter()
             .chain(neural.as_deref())
+            .chain(latewarp.as_deref())
             .map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr())
             .collect(),
     );

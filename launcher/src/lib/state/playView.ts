@@ -154,7 +154,7 @@ export function crashMinutes(run: Failed, reachedPlaying: boolean): number | nul
 }
 
 /**
- * The body of the crash notice: the reason in the language (by its id), then the minutes played. The reason "other"
+ * The body of the crash notice: the reason in the language (by its id), then the minutes played, then the mods to try without. The reason "other"
  * is what the backend said in its own words (an assertion's advice, a refused start), so that text wins over the id's
  * general one; it is in the language when the backend's table has it (`tBackend`). A refused start the backend gave no
  * words for says so: the game never ran, so no crash sentence fits it.
@@ -165,7 +165,10 @@ export function crashBody(run: Failed, reachedPlaying: boolean): string {
   const own = run.reason === 'other' && said
   const reason = own ? tBackend(run.message) : tId(crashMessageId(run.processKind, run.reason), run.message)
   const minutes = crashMinutes(run, reachedPlaying)
-  return minutes === null ? reason : `${reason} ${tn('play.notice.after_minutes', minutes)}`
+  const parts = [reason]
+  if (minutes !== null) parts.push(tn('play.notice.after_minutes', minutes))
+  if (run.mods?.length) parts.push(t('play.notice.mods_loaded', { mods: run.mods.join(', ') }))
+  return parts.join(' ')
 }
 
 /**

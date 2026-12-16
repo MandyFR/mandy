@@ -59,6 +59,8 @@ pub mod dlss;
 pub mod dlssfg;
 /// DLSS Neural Rendering (DLSS 5) over the upscaled picture, where asked for.
 pub mod dlssnr;
+/// NVIDIA Reflex 2 Frame Warp, experimental, off by default.
+pub mod framewarp;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
 pub mod mfg;

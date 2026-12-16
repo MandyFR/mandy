@@ -267,6 +267,13 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                     "series-x" => plan.menu.push(MenuSet::Console { series_s: false }),
                     _ => bad(&mut plan),
                 },
+                // The frame generation path was "ngx" in a file of an older version
+                // whether or not it was chosen: its default, as "auto" is now.
+                "fg_backend" if l.value.eq_ignore_ascii_case("ngx") => {
+                    if let Some(i) = extra::start("fg_backend") {
+                        plan.starts.push((i, 0));
+                    }
+                }
                 key => match STARTS.iter().position(|st| st.key == key && st.store == Store::Menu && !not_kept(key)) {
                     None => plan.ignored.push(name),
                     Some(i) => match STARTS[i].values.iter().position(|v| v.0.eq_ignore_ascii_case(&l.value)) {
@@ -835,6 +842,19 @@ mod tests {
         for bad in ["pipeline_cache_dir", "keep_graphics_pipelines", "stream_budget", "card_budget", ":\\", "dll"] {
             assert!(!text.to_ascii_lowercase().contains(bad), "{bad} in {text}");
         }
+    }
+
+    /// "ngx" was the default an older version wrote whether it was chosen or not.
+    #[test]
+    fn an_older_files_default_frame_generation_path_is_not_taken_for_a_choice() {
+        let of = |value: &str| {
+            let plan = plan(&parse(&format!("[leonida-settings]\nversion = 1\n[menu]\nfg_backend = {value}\n")).unwrap());
+            plan.starts.iter().map(|&(i, v)| STARTS[i].values[v].0).collect::<Vec<_>>()
+        };
+        assert_eq!(of("ngx"), ["auto"]);
+        assert_eq!(of("auto"), ["auto"]);
+        assert_eq!(of("own"), ["own"]);
+        assert_eq!(of("streamline"), ["streamline"]);
     }
 
     #[test]

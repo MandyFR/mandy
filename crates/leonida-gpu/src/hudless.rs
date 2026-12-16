@@ -45,6 +45,16 @@ pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088f
 /// exactly as it did before this capture existed).
 #[inline]
 pub(crate) fn wanted() -> bool {
+    // Frame Warp looks for the composite too: a frame whose interface is
+    // drawn into its picture is not warped ([`interface_in_picture`]).
+    !switched_off()
+        && (crate::dlssfg::generated_each() != 0 || crate::xefg::presents() || crate::framewarp::runs())
+}
+
+/// `LEONIDA_FG_HUDLESS=0`: no colour without the interface is given to any
+/// frame generator (also Streamline's, `crate::slfg::wants_hudless`).
+#[inline]
+pub(crate) fn switched_off() -> bool {
     static OFF: AtomicBool = AtomicBool::new(false);
     static CHECKED: AtomicBool = AtomicBool::new(false);
     if !CHECKED.load(Ordering::Relaxed) {
@@ -56,7 +66,19 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: LEONIDA_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && (crate::dlssfg::generated_each() != 0 || crate::xefg::presents())
+    OFF.load(Ordering::Relaxed)
+}
+
+/// The last present's picture had the title's interface drawn into it (its
+/// composite was seen, copied or not): Frame Warp leaves it alone.
+static LAST_HAD_INTERFACE: AtomicBool = AtomicBool::new(false);
+
+/// The presented textures (their addresses) the interface composite drew
+/// into since their last present, whether or not a copy was taken.
+static COMPOSITED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+pub(crate) fn interface_in_picture() -> bool {
+    LAST_HAD_INTERFACE.load(Ordering::Relaxed)
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -151,6 +173,15 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         return;
     }
     HUD_COUNTS[HUD_COMPOSITES].fetch_add(1, Ordering::Relaxed);
+    {
+        let mut seen = lock(&COMPOSITED);
+        if !seen.contains(&shown) {
+            if seen.len() >= SHOWN.len() {
+                seen.remove(0);
+            }
+            seen.push(shown);
+        }
+    }
     if list.hudless() != 0 {
         HUD_COUNTS[HUD_AGAIN].fetch_add(1, Ordering::Relaxed);
         return;
@@ -297,6 +328,13 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     let mut submitted = lock(&HUD_SUBMITTED);
     let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
     submitted.retain(|c| c.target != shown_addr);
+    let composited = {
+        let mut seen = lock(&COMPOSITED);
+        let before = seen.len();
+        seen.retain(|&t| t != shown_addr);
+        seen.len() != before
+    };
+    LAST_HAD_INTERFACE.store(first.is_some() || composited, Ordering::Relaxed);
     if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
     } else if wanted() {

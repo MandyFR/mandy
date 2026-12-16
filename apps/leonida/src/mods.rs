@@ -307,8 +307,9 @@ fn named_backend() -> Option<String> {
     std::env::var("LEONIDA_FG_BACKEND").ok().filter(|v| !v.trim().is_empty())
 }
 
-/// Where the frame generation backend of this start comes from.
-fn backend_choice(named: bool, for_optiscaler: bool, for_unlocker: bool) -> crate::fgtools::BackendChoice {
+/// Where the frame generation backend of this start comes from (`for_card`:
+/// `leonida_hle::slfg::pick` took Streamline).
+fn backend_choice(named: bool, for_optiscaler: bool, for_unlocker: bool, for_card: bool) -> crate::fgtools::BackendChoice {
     use crate::fgtools::BackendChoice;
     if named {
         BackendChoice::Named
@@ -316,6 +317,8 @@ fn backend_choice(named: bool, for_optiscaler: bool, for_unlocker: bool) -> crat
         BackendChoice::ForOptiScaler
     } else if for_unlocker {
         BackendChoice::ForUnlocker
+    } else if for_card {
+        BackendChoice::ForCard
     } else {
         BackendChoice::Default
     }
@@ -368,6 +371,16 @@ fn note_fg_tools() {
             leonida_hle::mfg::set_optiscaler(note);
         }
     }
+    // Nothing named and no tool's pick: Streamline on an RTX 40/50 that has it.
+    let picked = leonida_hle::slfg::pick(backend.is_some(), found.optiscaler.is_some());
+    if let Some(line) = leonida_hle::slfg::line(picked) {
+        if picked == leonida_hle::slfg::Choice::Streamline {
+            tracing::info!("{line}");
+        } else {
+            tracing::warn!("{line}");
+        }
+        println!("mods           {line}");
+    }
     if found.unlocker.is_none() && found.optiscaler.is_none() && !unlocker {
         // A stock folder: nothing found, nothing changed, nothing to say.
         return;
@@ -377,6 +390,7 @@ fn note_fg_tools() {
         backend.is_some(),
         plan.streamline,
         SL_FOR_UNLOCKER.load(std::sync::atomic::Ordering::Acquire),
+        picked == leonida_hle::slfg::Choice::Streamline,
     );
     let line = crate::fgtools::summary(found, arch, choice, backend_from, backend.as_deref());
     tracing::info!("{line}");
@@ -395,7 +409,7 @@ pub fn fg_tools_report(json: bool) -> anyhow::Result<()> {
     let has_dll = choice.wanted() && mfg_candidates().iter().any(|p| p.is_file());
     // The external unlocker is loaded where the built-in one does not stand in (RTX 40/50 without a DLL).
     let external = has_dll && !should_use_builtin_unlocker(has_dll, explicit_dll, arch);
-    let plan = crate::fgtools::plan(
+    let mut plan = crate::fgtools::plan(
         found.optiscaler.as_ref().map(|o| o.ini.as_ref()),
         crate::fgtools::Run {
             unlocker: external,
@@ -405,7 +419,17 @@ pub fn fg_tools_report(json: bool) -> anyhow::Result<()> {
         },
     );
     let for_unlocker = fg_choice(external, backend.is_some(), streamline.is_ok(), has_dll).streamline;
-    let backend_from = backend_choice(backend.is_some(), plan.streamline, for_unlocker);
+    let picked = if plan.streamline || for_unlocker {
+        leonida_hle::slfg::Choice::AsBefore
+    } else {
+        leonida_hle::slfg::choose(leonida_hle::slfg::facts(backend.is_some(), found.optiscaler.is_some()))
+    };
+    let for_card = picked == leonida_hle::slfg::Choice::Streamline;
+    if let Some(line) = leonida_hle::slfg::line(picked) {
+        let level = if for_card { crate::fgtools::Level::Info } else { crate::fgtools::Level::Warn };
+        plan.lines.push((level, line));
+    }
+    let backend_from = backend_choice(backend.is_some(), plan.streamline, for_unlocker, for_card);
     if json {
         println!("{}", crate::fgtools::report_json(found, arch, choice, backend_from, backend.as_deref(), &plan));
     } else {
@@ -930,12 +954,13 @@ mod fg_choice_tests {
         use crate::fgtools::BackendChoice;
         for opti in [false, true] {
             for unlocker in [false, true] {
-                assert_eq!(backend_choice(true, opti, unlocker), BackendChoice::Named, "{opti} {unlocker}");
+                assert_eq!(backend_choice(true, opti, unlocker, true), BackendChoice::Named, "{opti} {unlocker}");
             }
         }
-        assert_eq!(backend_choice(false, true, true), BackendChoice::ForOptiScaler);
-        assert_eq!(backend_choice(false, false, true), BackendChoice::ForUnlocker);
-        assert_eq!(backend_choice(false, false, false), BackendChoice::Default);
+        assert_eq!(backend_choice(false, true, true, true), BackendChoice::ForOptiScaler);
+        assert_eq!(backend_choice(false, false, true, true), BackendChoice::ForUnlocker);
+        assert_eq!(backend_choice(false, false, false, true), BackendChoice::ForCard);
+        assert_eq!(backend_choice(false, false, false, false), BackendChoice::Default);
     }
 
     #[test]
