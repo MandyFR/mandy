@@ -6720,14 +6720,16 @@ impl State {
 
     /// Diagnostics builds, at an entry of record `r` skipped as a placed
     /// texture's that is settled for the list ([`Steady::Kept`], slot `n`): a
-    /// walk of it now settles it the same way, having done nothing.
+    /// walk of it now settles it the same way, having done nothing. The walk
+    /// counts as one (the read counters of these builds do not show what the
+    /// skip saves), and where it does differ it also does the work missed.
     #[cfg(feature = "diagnostics")]
     fn kept_checked(&self, list: &HostList, r: &crate::descriptor::Record, n: usize, kind: ResourceType, texture: bool) {
         use crate::descriptor::host::drawstat;
         if !texture || kind != ResourceType::Srv || !self.seen.kept_texture.test(n) {
             return;
         }
-        drawstat::add(drawstat::REPEAT_COMPARED, 1);
+        drawstat::add(drawstat::KEPT_COMPARED, 1);
         let same = crate::descriptor::stage::find(r, &self.live)
             .is_some_and(|taken| matches!(readable(list, kind, taken.view(), Some(&taken)), Some(Steady::Kept)));
         if !same {
@@ -8429,8 +8431,6 @@ mod fixed_state_tests {
 mod tests {
     use super::*;
 
-    /// Leonida: a draw or dispatch dropped because a list keeps its pipeline out is counted apart, and only then;
-    /// the per-frame line says the count when there is one, and nothing more when there is none.
     /// A placed texture's slot settled in a list stands for its reads there
     /// alone: not through a texture written in it (nothing of the list's is
     /// behind it), but at another host list, and at another serial.
@@ -8463,6 +8463,8 @@ mod tests {
         assert_eq!(lasts(&mut seen, &other, 70, srv, true), None);
     }
 
+    /// Leonida: a draw or dispatch dropped because a list keeps its pipeline out is counted apart, and only then;
+    /// the per-frame line says the count when there is one, and nothing more when there is none.
     #[test]
     fn a_drop_for_a_listed_pipeline_is_counted_and_said() {
         let counter = AtomicU64::new(0);
