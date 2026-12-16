@@ -102,21 +102,12 @@ pub(crate) const SITES_MOST: usize = 32;
 /// The site the reads past [`SITES_MOST`] places are kept under.
 pub(crate) const OTHER: &str = "other places";
 
-/// Whether `value` turns the census on: `1` or `on`, spaces and case ignored.
-pub(crate) fn parse(value: Option<&str>) -> bool {
-    matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on"))
-}
-
-/// `LEONIDA_TITLE_REBAR_CENSUS`, read once. (A test turns it on or off for
-/// its own thread: [`forced`].)
+/// `LEONIDA_TITLE_REBAR_CENSUS`, read once (`crate::censuson`, which every
+/// build has for the timer of texture events). (A test turns it on or off
+/// for its own thread: [`forced`].)
 #[cfg(feature = "diagnostics")]
 pub(crate) fn on() -> bool {
-    #[cfg(test)]
-    if let Some(on) = forced::get() {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse(std::env::var("LEONIDA_TITLE_REBAR_CENSUS").ok().as_deref()))
+    crate::censuson::on()
 }
 
 /// Counters and the layer's reads of the heap by call site.
@@ -856,30 +847,17 @@ fn release_path_now() -> ReleasePath {
 /// The census on or off for the tests' threads, whatever the environment says.
 #[cfg(all(test, feature = "diagnostics"))]
 pub(crate) mod forced {
-    use std::cell::Cell;
     use std::sync::{Mutex, MutexGuard};
 
     use super::*;
 
-    thread_local! {
-        static FORCED: Cell<Option<bool>> = const { Cell::new(None) };
-    }
     /// One test at a time counts in the process's census.
     static ONE: Mutex<()> = Mutex::new(());
 
-    pub(crate) fn get() -> Option<bool> {
-        FORCED.with(Cell::get)
-    }
-
     /// Until dropped: the census as forced for this thread.
     pub(crate) struct Held {
+        _forced: crate::censuson::forced::Held,
         _one: Option<MutexGuard<'static, ()>>,
-    }
-
-    impl Drop for Held {
-        fn drop(&mut self) {
-            FORCED.with(|f| f.set(None));
-        }
     }
 
     /// The census on (or off) for this thread until the answer is dropped,
@@ -888,18 +866,17 @@ pub(crate) mod forced {
     /// unset in tests), so the counts are this test's alone.
     pub(crate) fn hold(on: bool) -> Held {
         let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-        FORCED.with(|f| f.set(Some(on)));
+        let forced = crate::censuson::forced::hold(on);
         let _ = seen();
         for part in &FLIGHTS {
             part.lock().unwrap_or_else(|e| e.into_inner()).by.clear();
         }
-        Held { _one: Some(one) }
+        Held { _forced: forced, _one: Some(one) }
     }
 
     /// The census on for a thread the holder of [`hold`] started.
     pub(crate) fn within() -> Held {
-        FORCED.with(|f| f.set(Some(true)));
-        Held { _one: None }
+        Held { _forced: crate::censuson::forced::hold(true), _one: None }
     }
 
     /// The process's census, taken: the counters, the later counters, the
@@ -1030,16 +1007,6 @@ pub(crate) struct Site {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parse_on_only_for_one_or_on() {
-        for on in ["1", "on", " ON ", "On"] {
-            assert!(parse(Some(on)), "{on:?}");
-        }
-        for off in [None, Some(""), Some("0"), Some("off"), Some("yes"), Some("2")] {
-            assert!(!parse(off), "{off:?}");
-        }
-    }
 
     #[test]
     fn take_returns_the_counts_since_the_last_take() {

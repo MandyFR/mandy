@@ -122,6 +122,7 @@ pub mod queue;
 mod queues;
 pub mod reflex;
 pub mod regions;
+mod censuson;
 #[cfg(any(feature = "diagnostics", test))]
 mod titlecensus;
 pub mod titlebar;

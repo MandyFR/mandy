@@ -81,12 +81,15 @@
 //! the title fills, and a host copy made after it is filled from it
 //! ([`lock_written`]). The texture stays the host's otherwise.
 //!
-//! A timer runs around each event of textures the title fills
-//! ([`feed_made`]), in every build, from the read of title memory to the
-//! last upload queued (the read, the detile, and with them the upload
-//! buffer's taking, the copies' list and the queue's lock; in census
-//! builds the census's own notes too): the events, their time and the
-//! tiled bytes read are said in one INFO line at most once a minute.
+//! With `LEONIDA_TITLE_REBAR_CENSUS=1` (read once, `crate::censuson`), in
+//! every build, a timer runs around each event of textures the title fills
+//! ([`feed_made`]), from the read of title memory to the last upload queued
+//! (the read, the detile, and with them the upload buffer's taking, the
+//! copies' list and the queue's lock; in diagnostics builds the census's
+//! own notes too): the events, their time and the tiled bytes read are said
+//! in one INFO line at most once a minute. With the switch unset an event
+//! pays one load of its cached answer and nothing else: no clock is read,
+//! nothing is summed or counted, and no line is said.
 //!
 //! The registry's host textures are made in the copy state and leave each
 //! drain in their resting state ([`Hosted::rest`]: shader read; for a
@@ -3625,11 +3628,22 @@ const UNMAP_COUNTS: Counts =
 const MADE_COUNTS: Counts = Counts { textures: MADE_TEXTURES, bytes: MADE_BYTES, left: MADE_LEFT, host_wrote: false };
 const LOCK_COUNTS: Counts = Counts { textures: LOCK_TEXTURES, bytes: LOCK_BYTES, left: LOCK_LEFT, host_wrote: true };
 
-/// Since the timer's last line: events timed in [`feed_made`], their
-/// nanoseconds, the tiled bytes they read.
-static FEED_TIMED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-/// When the timer's interval began (its first event, then each line), and the frame then.
-static FEED_SAID: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+/// The timer of [`feed_made`]'s events.
+struct FeedTimer {
+    /// Since the timer's last line: events timed, their nanoseconds, the
+    /// tiled bytes they read.
+    totals: [AtomicU64; 3],
+    /// When the timer's interval began (its first event, then each line), and the frame then.
+    said: Mutex<Option<(std::time::Instant, u64)>>,
+}
+
+impl FeedTimer {
+    const fn new() -> Self {
+        Self { totals: [const { AtomicU64::new(0) }; 3], said: Mutex::new(None) }
+    }
+}
+
+static FEED: FeedTimer = FeedTimer::new();
 /// The shortest time between two lines of the timer.
 const FEED_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -3643,9 +3657,8 @@ fn feed_timer_line(events: u64, ns: u64, tiled: u64, frames: u64) -> String {
     let ms = ns as f64 / 1e6;
     let mb = tiled as f64 / 1e6;
     format!(
-        "texture events: textures the title fills, from the read of title memory to their uploads queued, over the \
-         last {frames} frames: {events} events, {mb:.2} MB of tiled bytes read, {ms:.2} ms in all ({:.3} ms a frame, \
-         {:.2} ms a MB)",
+        "texture events: textures the title fills, from the read of title memory to their uploads queued, last \
+         {frames} frames: {events} events, {mb:.2} MB of tiled bytes read, {ms:.2} ms ({:.3} ms a frame, {:.2} ms a MB)",
         if frames == 0 { 0.0 } else { ms / frames as f64 },
         if tiled == 0 { 0.0 } else { ms / mb },
     )
@@ -3680,13 +3693,49 @@ fn feed_step(
     Some(feed_timer_line(events, ns, bytes, frame.saturating_sub(then)))
 }
 
-/// An event of [`feed_made`] took `took` (see the module's words on the
-/// timer for what that holds) and read `tiled` bytes: counted, and said at
-/// INFO at most every [`FEED_EVERY`]. Never waits for another thread.
-fn feed_timed(took: std::time::Duration, tiled: u64) {
-    feed_count(&FEED_TIMED, took, tiled);
-    let Ok(mut said) = FEED_SAID.try_lock() else { return };
-    if let Some(line) = feed_step(&mut said, &FEED_TIMED, std::time::Instant::now(), crate::frame::current(), FEED_EVERY) {
+/// What the timer takes at the start of an event that reads `runs`
+/// (offset, length) of title memory: the clock and the runs' bytes, with
+/// `LEONIDA_TITLE_REBAR_CENSUS` on. With it off, nothing: one load of the
+/// switch's cached answer, no sum and no clock.
+fn feed_began(runs: &[(u64, u64)]) -> Option<(std::time::Instant, u64)> {
+    crate::censuson::on().then(|| (std::time::Instant::now(), runs.iter().map(|r| r.1).sum()))
+}
+
+/// The event that began at `began` ([`feed_began`]) ended: counted in
+/// `timer`, with the line if one is due (`now`: the clock, read once;
+/// `frame`: the frame's number). With no `began` (the switch is off)
+/// nothing is read or counted. Never waits for another thread: while one
+/// holds the interval the event is counted and the step left to it. The
+/// interval's lock is let go before the caller logs, and a thread that
+/// panicked under it does not stop the lines.
+///
+/// The totals are added with no lock, so an event that ends on another
+/// thread while a line is made can have its count in that line and its time
+/// or bytes in the next. Nothing is lost or counted twice.
+fn feed_ended(
+    timer: &FeedTimer,
+    began: Option<(std::time::Instant, u64)>,
+    now: impl FnOnce() -> std::time::Instant,
+    frame: impl FnOnce() -> u64,
+    every: std::time::Duration,
+) -> Option<String> {
+    let (began, tiled) = began?;
+    let now = now();
+    feed_count(&timer.totals, now.saturating_duration_since(began), tiled);
+    let mut said = match timer.said.try_lock() {
+        Ok(said) => said,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    feed_step(&mut said, &timer.totals, now, frame(), every)
+}
+
+/// An event of [`feed_made`] that began at `began` ended (see the module's
+/// words on the timer for what the time between holds): counted, and said
+/// at INFO at most every [`FEED_EVERY`], with `LEONIDA_TITLE_REBAR_CENSUS`
+/// on only.
+fn feed_timed(began: Option<(std::time::Instant, u64)>) {
+    if let Some(line) = feed_ended(&FEED, began, std::time::Instant::now, crate::frame::current, FEED_EVERY) {
         tracing::info!("{line}");
     }
 }
@@ -3812,8 +3861,9 @@ fn feed_made(
         };
         crate::titlecensus::texture_read(reader, address, &runs);
     }
-    let tiled_read: u64 = runs.iter().map(|r| r.1).sum();
-    let began = std::time::Instant::now();
+    let began = feed_began(&runs);
+    #[cfg(feature = "diagnostics")]
+    let tiled_read = began.map_or(0, |(_, tiled)| tiled);
     let ((), _missing) = with_runs_checked(address, size, &runs, Reader::Object, |tiled, checked| {
         if check_on() {
             hash = Some(hash_runs(tiled, &runs));
@@ -3883,7 +3933,7 @@ fn feed_made(
             fed.push((resource, host));
         }
     });
-    feed_timed(began.elapsed(), tiled_read);
+    feed_timed(began);
     let uploaded = fed.len();
     if uploaded == 0 {
         stated(address, fill, from);
@@ -5596,13 +5646,92 @@ mod feed_timer_tests {
 
     #[test]
     fn feed_timer_line_gives_the_totals_and_the_rates() {
+        let line = feed_timer_line(1080, 36_000_000, 61_800_000, 60);
         assert_eq!(
-            feed_timer_line(1080, 36_000_000, 61_800_000, 60),
-            "texture events: textures the title fills, from the read of title memory to their uploads queued, over the \
-             last 60 frames: 1080 events, 61.80 MB of tiled bytes read, 36.00 ms in all (0.600 ms a frame, 0.58 ms a MB)"
+            line,
+            "texture events: textures the title fills, from the read of title memory to their uploads queued, last 60 \
+             frames: 1080 events, 61.80 MB of tiled bytes read, 36.00 ms (0.600 ms a frame, 0.58 ms a MB)"
         );
+        assert!(line.len() <= 200, "{} characters", line.len());
         // No frame, no byte: no division by zero.
-        assert!(feed_timer_line(0, 0, 0, 0).ends_with("0.00 ms in all (0.000 ms a frame, 0.00 ms a MB)"));
+        assert!(feed_timer_line(0, 0, 0, 0).ends_with("0.00 ms (0.000 ms a frame, 0.00 ms a MB)"));
+    }
+
+    /// With the switch off an event's start takes nothing (no sum of the runs, no clock) and its end
+    /// does nothing: no clock, no frame, no count, no interval started, no line.
+    #[test]
+    fn the_timer_does_nothing_with_the_switch_off() {
+        use std::time::Duration;
+        let _off = crate::censuson::forced::hold(false);
+        let began = feed_began(&[(0, 100), (200, 50)]);
+        assert_eq!(began, None);
+        let timer = FeedTimer::new();
+        let line = feed_ended(&timer, began, || panic!("the clock was read"), || panic!("the frame was read"), Duration::ZERO);
+        assert_eq!(line, None);
+        assert_eq!(timer.totals.each_ref().map(|t| t.load(Relaxed)), [0; 3]);
+        assert_eq!(*timer.said.lock().unwrap(), None);
+    }
+
+    /// With the switch on: the start takes the clock and the runs' bytes, the end reads the clock once,
+    /// and a line comes an interval after the first event with the totals and the frames since.
+    #[test]
+    fn the_timer_says_its_line_with_the_switch_on() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let _on = crate::censuson::forced::hold(true);
+        let every = Duration::from_secs(60);
+        let timer = FeedTimer::new();
+        let (t0, tiled) = feed_began(&[(0, 1_000_000), (2_000_000, 500_000)]).expect("the switch is on");
+        assert_eq!(tiled, 1_500_000);
+        let reads = Cell::new(0);
+        let at = |after: Duration| {
+            let reads = &reads;
+            move || {
+                reads.set(reads.get() + 1);
+                t0 + after
+            }
+        };
+        // The first event, 2 ms long: it starts the interval.
+        assert_eq!(feed_ended(&timer, Some((t0, tiled)), at(Duration::from_millis(2)), || 100, every), None);
+        assert_eq!(reads.get(), 1, "one read of the clock at an event's end");
+        assert_eq!(timer.totals.each_ref().map(|t| t.load(Relaxed)), [1, 2_000_000, 1_500_000]);
+        // An event that ends an interval after the first one's end, 1 ms long: the line holds both.
+        let began = Some((t0 + every + Duration::from_millis(1), 500_000));
+        let line = feed_ended(&timer, began, at(every + Duration::from_millis(2)), || 160, every);
+        assert_eq!(line, Some(feed_timer_line(2, 3_000_000, 2_000_000, 60)));
+        assert_eq!(reads.get(), 2);
+        assert_eq!(timer.totals.each_ref().map(|t| t.load(Relaxed)), [0; 3]);
+    }
+
+    /// A thread that panicked while it held the interval does not silence the line for the rest of the run.
+    #[test]
+    fn the_timer_still_says_its_line_after_a_panic_under_its_lock() {
+        use std::time::{Duration, Instant};
+        let every = Duration::from_secs(60);
+        let timer = FeedTimer::new();
+        let t0 = Instant::now();
+        assert_eq!(feed_ended(&timer, Some((t0, 10)), || t0, || 1, every), None);
+        std::thread::scope(|s| {
+            let _ = s
+                .spawn(|| {
+                    let _held = timer.said.lock().unwrap();
+                    panic!("a panic under the timer's lock (the test's own)");
+                })
+                .join();
+        });
+        assert!(timer.said.is_poisoned());
+        assert!(feed_ended(&timer, Some((t0 + every, 10)), || t0 + every, || 61, every).is_some());
+    }
+
+    /// While another thread holds the interval, an event counts and does not wait.
+    #[test]
+    fn the_timer_never_waits_for_another_thread() {
+        use std::time::{Duration, Instant};
+        let timer = FeedTimer::new();
+        let t0 = Instant::now();
+        let _held = timer.said.lock().unwrap();
+        assert_eq!(feed_ended(&timer, Some((t0, 10)), || t0, || panic!("no step without the lock"), Duration::ZERO), None);
+        assert_eq!(timer.totals[0].load(Relaxed), 1);
     }
 
     /// The timer's steps with the clock and the frame given: the first event starts the interval, a line
