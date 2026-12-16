@@ -35,6 +35,7 @@ mod heaps;
 mod heapreap;
 mod sparse;
 pub mod cardmem;
+mod cardwrite;
 mod hostmem;
 mod copyshare;
 mod poolheap;
