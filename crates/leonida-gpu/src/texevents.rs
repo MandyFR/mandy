@@ -3769,6 +3769,24 @@ fn feed_made(
             let full = checked && host.first_use_full_copy(f.subresources.iter().copied());
             add(counts.textures + kind, 1);
             add(counts.bytes + kind, f.total);
+            #[cfg(feature = "diagnostics")]
+            if crate::titlecensus::on() {
+                use leonida_formats::texture::Dimension;
+                // SAFETY: a live resource.
+                let format = unsafe { host.texture.GetDesc() }.Format.0;
+                let dimension = match layout.desc.dimension {
+                    Dimension::Tex1d => "1D",
+                    Dimension::Tex2d => "2D",
+                    Dimension::Tex3d => "3D",
+                };
+                let shape = crate::titlecensus::UploadShape {
+                    format,
+                    swizzle: layout.desc.swizzle.0,
+                    dimension,
+                    element_bytes: layout.desc.element_bytes,
+                };
+                crate::titlecensus::upload(shape, layout.size, f.total);
+            }
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
             with_queue(|q| {

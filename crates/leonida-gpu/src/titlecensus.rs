@@ -70,7 +70,22 @@ pub(crate) struct Census {
     not_agreed: [AtomicU64; 2],
     /// By reader: texture reads of the heap, their bytes.
     tex: [[AtomicU64; 2]; TEX_READERS],
+    /// By shape: textures uploaded at events, their tiled bytes, their uploaded bytes.
+    shapes: Mutex<Vec<(UploadShape, [u64; 3])>>,
 }
+
+/// The shape of a texture uploaded at an event: the host copy's format number,
+/// the console swizzle mode's number, the dimension, the element's bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UploadShape {
+    pub(crate) format: i32,
+    pub(crate) swizzle: u32,
+    pub(crate) dimension: &'static str,
+    pub(crate) element_bytes: u32,
+}
+
+/// Shapes kept apart; uploads of more shapes are not kept.
+pub(crate) const SHAPES_MOST: usize = 32;
 
 /// Who reads texture memory of the heap for detiling or hashing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +127,8 @@ pub(crate) struct More {
     pub(crate) other_kind: u64,
     /// By reader ([`TexReader`]): texture reads of the heap, their bytes.
     pub(crate) tex: [[u64; 2]; TEX_READERS],
+    /// By shape, most tiled bytes first: uploads at events, tiled bytes, uploaded bytes.
+    pub(crate) shapes: Vec<(UploadShape, [u64; 3])>,
 }
 
 impl Census {
@@ -122,7 +139,24 @@ impl Census {
             created: [const { [const { AtomicU64::new(0) }; 3] }; crate::wcheap::KINDS],
             not_agreed: [const { AtomicU64::new(0) }; 2],
             tex: [const { [const { AtomicU64::new(0) }; 2] }; TEX_READERS],
+            shapes: Mutex::new(Vec::new()),
         }
+    }
+
+    /// An upload of `shape`: `tiled` bytes of title memory, `uploaded` bytes of footprints.
+    pub(crate) fn upload(&self, shape: UploadShape, tiled: u64, uploaded: u64) {
+        let mut shapes = self.shapes.lock().unwrap_or_else(|e| e.into_inner());
+        let at = match shapes.iter().position(|(s, _)| *s == shape) {
+            Some(at) => at,
+            None if shapes.len() < SHAPES_MOST => {
+                shapes.push((shape, [0; 3]));
+                shapes.len() - 1
+            }
+            None => return,
+        };
+        shapes[at].1[0] += 1;
+        shapes[at].1[1] += tiled;
+        shapes[at].1[2] += uploaded;
     }
 
     /// `reader` made `reads` reads of texture memory of the heap, of `bytes` in all.
@@ -151,6 +185,11 @@ impl Census {
             no_resource: self.not_agreed[0].swap(0, Relaxed),
             other_kind: self.not_agreed[1].swap(0, Relaxed),
             tex: std::array::from_fn(|r| std::array::from_fn(|i| self.tex[r][i].swap(0, Relaxed))),
+            shapes: {
+                let mut s = std::mem::take(&mut *self.shapes.lock().unwrap_or_else(|e| e.into_inner()));
+                s.sort_by(|a, b| b.1[1].cmp(&a.1[1]));
+                s
+            },
         }
     }
 
@@ -288,6 +327,19 @@ pub(crate) fn more_lines(more: &More, frames: f64) -> Vec<String> {
         tex(TexReader::Made),
         tex(TexReader::Check),
     ));
+    for (s, [n, tiled, uploaded]) in &more.shapes {
+        out.push(format!(
+            "  texture uploads at events per frame, format {} swizzle {} {} {}-byte elements: {:.1} ({:.2} MB tiled, {:.2} \
+             MB uploaded)",
+            s.format,
+            s.swizzle,
+            s.dimension,
+            s.element_bytes,
+            *n as f64 / frames,
+            *tiled as f64 / 1e6 / frames,
+            *uploaded as f64 / 1e6 / frames
+        ));
+    }
     out
 }
 
@@ -310,6 +362,14 @@ pub(crate) fn texture_read(reader: TexReader, address: u64, runs: &[(u64, u64)])
         if reads > 0 {
             CENSUS.texture_read(reader, reads, bytes);
         }
+    }
+}
+
+/// A texture of `shape` was uploaded at an event ([`Census::upload`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn upload(shape: UploadShape, tiled: u64, uploaded: u64) {
+    if on() {
+        CENSUS.upload(shape, tiled, uploaded);
     }
 }
 
@@ -560,6 +620,29 @@ mod tests {
              event 14.0 (0.77 MB), lock event 0.0 (0.00 MB), video write-back 0.0 (0.00 MB), host copy made 0.0 (0.00 MB), \
              check 60.0 (0.40 MB)"
         );
+    }
+
+    #[test]
+    fn uploads_are_kept_by_shape_most_bytes_first() {
+        let census = Census::new();
+        let small = UploadShape { format: 71, swizzle: 5, dimension: "2D", element_bytes: 8 };
+        let thick = UploadShape { format: 42, swizzle: 5, dimension: "3D", element_bytes: 4 };
+        census.upload(small, 65_536, 55_000);
+        census.upload(small, 65_536, 55_000);
+        census.upload(thick, 147_456, 147_456);
+        let more = census.take_more();
+        assert_eq!(more.shapes.len(), 2);
+        assert_eq!(more.shapes[0], (thick, [1, 147_456, 147_456]));
+        let lines = more_lines(&more, 1.0);
+        assert_eq!(
+            lines[2],
+            "  texture uploads at events per frame, format 42 swizzle 5 3D 4-byte elements: 1.0 (0.15 MB tiled, 0.15 MB uploaded)"
+        );
+        assert_eq!(
+            lines[3],
+            "  texture uploads at events per frame, format 71 swizzle 5 2D 8-byte elements: 2.0 (0.13 MB tiled, 0.11 MB uploaded)"
+        );
+        assert!(census.take_more().shapes.is_empty());
     }
 
     #[test]
