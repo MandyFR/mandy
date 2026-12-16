@@ -147,6 +147,12 @@ What Mandy takes from each project, file by file. The short list is in the READM
   the parity test and the time on the frame-rate line are written here.
 - **Kestrel** (GPL-3.0), version 0.15: the early send of the copies queued before a submission to the copy queue
   (`LEONIDA_COPY_EARLY`, `crates/leonida-gpu/src/host.rs` `Host::copy_early`), reimplemented on our submission path.
+- **[larp-more-better/larp-more-better](https://github.com/larp-more-better/larp-more-better)** (GPL-3.0-or-later),
+  v0.6.2 (`a712fff`): its `W4_GUEST_READ_FAST` is the source of the AVX2 copy of title memory read in place
+  (`LEONIDA_GUEST_READ_FAST`, off by default, `crates/leonida-gpu/src/safecopy.rs`): the routine for every length
+  (heads of 1, 2, 4, 8 and 16 bytes to a 32 byte boundary, 4 x 32 bytes a turn, the tail), the range of its copy
+  instructions in the fault handler and the tests of its bytes and of its faults, adapted. Written here: the switch,
+  the counts and the minute's INFO line, and the test that the plain and the fast copy agree.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
   name replaced by this one's throughout the code.
 - Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this
