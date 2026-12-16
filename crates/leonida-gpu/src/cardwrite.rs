@@ -303,6 +303,43 @@ impl Tally {
     }
 }
 
+/// Bytes alive in card memory the CPU maps, kept under a cap.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct Live(AtomicU64);
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl Live {
+    pub(crate) const fn new() -> Live {
+        Live(AtomicU64::new(0))
+    }
+
+    /// Whether `bytes` more stay within `most`: counted if so.
+    pub(crate) fn reserve(&self, bytes: u64, most: u64) -> bool {
+        let mut now = self.0.load(Relaxed);
+        loop {
+            if now.saturating_add(bytes) > most {
+                return false;
+            }
+            match self
+                .0
+                .compare_exchange_weak(now, now + bytes, Relaxed, Relaxed)
+            {
+                Ok(_) => return true,
+                Err(seen) => now = seen,
+            }
+        }
+    }
+
+    /// `bytes` counted by [`Live::reserve`] are gone.
+    pub(crate) fn release(&self, bytes: u64) {
+        self.0.fetch_sub(bytes, Relaxed);
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.0.load(Relaxed)
+    }
+}
+
 /// `buffer`, a buffer in card memory the CPU maps: mapped whole, with an
 /// empty range of bytes the CPU will load (none). The length is the
 /// buffer's own, and the value keeps a reference to the buffer, which is
@@ -487,6 +524,18 @@ pub(crate) mod tests {
         assert_eq!(card.write_title(0, 16, 64), Wrote::Zeros);
         assert_eq!(&memory[..64], &[0; 64]);
         assert_eq!(memory[64], 0xAA);
+    }
+
+    #[test]
+    fn bytes_alive_stay_under_the_cap_and_come_back() {
+        let live = Live::new();
+        assert!(live.reserve(600, 1000));
+        assert!(!live.reserve(500, 1000), "600 + 500 is past the cap");
+        assert_eq!(live.bytes(), 600, "a refusal counts nothing");
+        assert!(live.reserve(400, 1000), "up to the cap itself");
+        live.release(600);
+        assert_eq!(live.bytes(), 400);
+        assert!(!live.reserve(u64::MAX, 1000), "no overflow");
     }
 
     #[test]
