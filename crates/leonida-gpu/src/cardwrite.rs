@@ -15,9 +15,6 @@
 //! before it lets go of the lock that orders its bytes, so that a list
 //! submitted after the lock was free finds every byte on the card.
 
-// Until the feed writes through it (and, for `zero`, `write_title`: the host copies).
-#![allow(dead_code)]
-
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -67,6 +64,7 @@ impl CardBytes {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn len(&self) -> usize {
         self.len
     }
@@ -82,6 +80,7 @@ impl CardBytes {
 
     /// `bytes` to offset `at`; false, and nothing written, if they do not
     /// lie in the mapping.
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub(crate) fn write(&self, at: usize, bytes: &[u8]) -> bool {
         let Some(to) = self.at(at, bytes.len()) else {
             return false;
@@ -92,6 +91,7 @@ impl CardBytes {
     }
 
     /// `len` zeros at offset `at`; false as [`CardBytes::write`].
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn zero(&self, at: usize, len: usize) -> bool {
         let Some(to) = self.at(at, len) else {
             return false;
@@ -120,6 +120,7 @@ impl CardBytes {
     /// `len` bytes of any title memory at `src` to offset `at`, through the
     /// layer's reader (`crate::host::read_title`); zeros if it cannot be
     /// read.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn write_title(&self, at: usize, src: usize, len: usize) -> Wrote {
         let Some(to) = self.at(at, len) else {
             return Wrote::Outside;
