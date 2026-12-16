@@ -114,7 +114,7 @@ pub(crate) const EVERY: f64 = 60.0;
 /// How many counts of the feed a frame line hands over ([`fed_second`],
 /// `crate::heapfeed::line`): the six first as `Minute::fed` says, then
 /// those at the places below.
-pub(crate) const FED: usize = 21;
+pub(crate) const FED: usize = 25;
 /// Sends to the copy queue and host submissions that asked for the fed
 /// heap's writes in flight, those that found one, nanoseconds they waited.
 pub(crate) const FED_MET: usize = 6;
@@ -132,6 +132,10 @@ pub(crate) const FED_ENQUEUE: usize = 15;
 pub(crate) const FED_STAGED: usize = 17;
 /// Writes that overlapped another in flight, and the bytes they shared.
 pub(crate) const FED_OVERLAP: usize = 19;
+/// An enqueue's batches (`LEONIDA_FED_INPLACE_HELPERS`): those shared with
+/// the helper threads and their bytes, those written by their own thread
+/// and theirs.
+pub(crate) const FED_BATCHES: usize = 21;
 
 /// The sums since the last line.
 #[derive(Clone, Debug, PartialEq)]
@@ -252,6 +256,7 @@ impl Minute {
         let (met, waited) = (&self.fed[FED_MET..FED_MET + 3], &self.fed[FED_WAITED..FED_WAITED + 4]);
         let (timed, staged) = (&self.fed[FED_TIMED..FED_TIMED + 2], &self.fed[FED_STAGED..FED_STAGED + 2]);
         let (enqueue, overlap) = (&self.fed[FED_ENQUEUE..FED_ENQUEUE + 2], &self.fed[FED_OVERLAP..FED_OVERLAP + 2]);
+        let batches = &self.fed[FED_BATCHES..FED_BATCHES + 4];
         let timed_share = if self.fed[4] == 0 {
             0.0
         } else {
@@ -268,6 +273,8 @@ impl Minute {
              ms); overlapping another in flight {:.2} ({:.3} MB, LEONIDA_CARD_TIMES)\n  \
              writes of 4096 bytes or more, timed: into upload memory outside the lock {:.2} MB at {:.0} MB/s; in \
              place {:.2} MB at {:.0} MB/s ({:.0} % of the bytes written in place)\n  \
+             the enqueue's batches (LEONIDA_FED_INPLACE_HELPERS): shared with helper threads {:.2} ({:.2} MB), \
+             written by their own thread {:.2} ({:.2} MB)\n  \
              others sent: buffer objects {:.1} copies ({:.2} MB), taken buffers {:.1} ({:.2} MB), pieces {:.1} \
              ({:.2} MB)\n  \
              {:.1} lists, {:.1} fence signals ({:.1} at a submission's head, LEONIDA_COPY_EARLY)\n  \
@@ -300,6 +307,10 @@ impl Minute {
             mb(timed[0]),
             rate(timed[0], timed[1]),
             timed_share,
+            n(batches[0]),
+            mb(batches[1]),
+            n(batches[2]),
+            mb(batches[3]),
             o.0,
             o.1,
             t.0,
@@ -677,6 +688,7 @@ mod tests {
         enqueue: [u64; 2],
         staged: [u64; 2],
         overlap: [u64; 2],
+        batches: [u64; 4],
     ) -> [u64; FED] {
         let mut fed = [0; FED];
         fed[..6].copy_from_slice(&first);
@@ -686,12 +698,13 @@ mod tests {
         fed[FED_ENQUEUE..FED_ENQUEUE + 2].copy_from_slice(&enqueue);
         fed[FED_STAGED..FED_STAGED + 2].copy_from_slice(&staged);
         fed[FED_OVERLAP..FED_OVERLAP + 2].copy_from_slice(&overlap);
+        fed[FED_BATCHES..FED_BATCHES + 4].copy_from_slice(&batches);
         fed
     }
 
     /// The six first counts alone.
     fn fed6(first: [u64; 6]) -> [u64; FED] {
-        fed_of(first, [0; 3], [0; 4], [0; 2], [0; 2], [0; 2], [0; 2])
+        fed_of(first, [0; 3], [0; 4], [0; 2], [0; 2], [0; 2], [0; 2], [0; 4])
     }
 
     /// Every figure differs from every other, so that two of them changing
@@ -742,6 +755,8 @@ mod tests {
                 [400_000_000, 50_000_000],
                 // 12 writes overlapped another in flight, over 3 KB.
                 [6, 1_500],
+                // 130 batches shared (910 MB), 44 written by their own thread (11 MB).
+                [65, 455_000_000, 22, 5_500_000],
             ));
         }
         // Uploads written in place: buffer objects 6,100 of 1,410 MB, taken buffers 1,050 of 810 MB, 300 outside.
@@ -766,6 +781,8 @@ mod tests {
                  21.000 ms); overlapping another in flight 0.12 (0.000 MB, LEONIDA_CARD_TIMES)\n  \
                  writes of 4096 bytes or more, timed: into upload memory outside the lock 8.00 MB at 8000 MB/s; in \
                  place 6.10 MB at 2400 MB/s (20 % of the bytes written in place)\n  \
+                 the enqueue's batches (LEONIDA_FED_INPLACE_HELPERS): shared with helper threads 1.30 (9.10 MB), \
+                 written by their own thread 0.44 (0.11 MB)\n  \
                  others sent: buffer objects 60.0 copies (14.00 MB), taken buffers 10.0 (8.25 MB), pieces 2.5 \
                  (0.12 MB)\n  \
                  9.5 lists, 8.5 fence signals (0.5 at a submission's head, LEONIDA_COPY_EARLY)\n  \
@@ -976,7 +993,9 @@ mod tests {
                  writes in flight: sends to the copy queue and submissions that found one 0.00 of 0.0 (waited 0.000 \
                  ms); overlapping another in flight 0.00 (0.000 MB, LEONIDA_CARD_TIMES)\n  \
                  writes of 4096 bytes or more, timed: into upload memory outside the lock 0.00 MB at 0 MB/s; in place \
-                 0.00 MB at 0 MB/s (0 % of the bytes written in place)\n"
+                 0.00 MB at 0 MB/s (0 % of the bytes written in place)\n  \
+                 the enqueue's batches (LEONIDA_FED_INPLACE_HELPERS): shared with helper threads 0.00 (0.00 MB), \
+                 written by their own thread 0.00 (0.00 MB)\n"
             ),
             "{line}"
         );

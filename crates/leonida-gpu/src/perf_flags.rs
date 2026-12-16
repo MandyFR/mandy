@@ -136,6 +136,21 @@ pub(crate) fn fed_inplace_unlocked() -> bool {
     env_asked(&ON, "LEONIDA_FED_INPLACE_UNLOCKED", "the fed heap's writes in place made outside the feed's lock")
 }
 
+/// Whether, where the fed graphics heap is written in place, the ranges an
+/// enqueue of the title's lists announces are written as one batch shared
+/// between the enqueueing thread and helper threads, all landed and
+/// fenced before the enqueue goes on (`LEONIDA_FED_INPLACE_HELPERS`,
+/// `crate::heapfeed::written_all`; `LEONIDA_FED_INPLACE_HELPER_THREADS`
+/// helpers, 2 unless set, 8 at most; off by default until measured in
+/// game, `1` turns it on). Only with [`fed_inplace`] in force and without
+/// the heap check; it brings [`fed_inplace_unlocked`] and
+/// [`fed_inplace_wait`] with it. Adapted from a GPL-3.0-or-later port (see
+/// docs/credits.md).
+pub(crate) fn fed_inplace_helpers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_FED_INPLACE_HELPERS", "the enqueue's in-place writes of the fed heap shared with helper threads")
+}
+
 /// Whether the fed graphics heap's card buffer is made in card memory the
 /// CPU maps and written in place at the title's announcements, with no
 /// upload memory, no copy-queue copy and no wait for one
@@ -426,6 +441,25 @@ mod tests {
     fn the_fed_heaps_unlocked_writes_are_off_unless_asked_for() {
         if std::env::var_os("LEONIDA_FED_INPLACE_UNLOCKED").is_none() {
             assert!(!super::fed_inplace_unlocked(), "LEONIDA_FED_INPLACE_UNLOCKED is off by default");
+        }
+    }
+
+    #[test]
+    fn the_fed_heaps_helpers_are_off_unless_asked_for() {
+        if std::env::var_os("LEONIDA_FED_INPLACE_HELPERS").is_none() {
+            assert!(!super::fed_inplace_helpers(), "LEONIDA_FED_INPLACE_HELPERS is off by default");
+        }
+    }
+
+    /// (The values the other port's switch test holds, against ours.)
+    #[test]
+    fn flag_parsing_defaults_off_and_accepts_case_insensitive_opt_in() {
+        assert!(!flag_asked(None));
+        for on in ["1", "true", "on", "yes", "TRUE", "ON", "YES"] {
+            assert!(flag_asked(Some(OsStr::new(on))), "value={on:?}");
+        }
+        for off in ["0", "false", "off", "no", "FALSE", "OFF", "NO", "", "bogus"] {
+            assert!(!flag_asked(Some(OsStr::new(off))), "value={off:?}");
         }
     }
 
