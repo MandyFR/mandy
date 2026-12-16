@@ -3724,6 +3724,49 @@ fn tiles_after_copies() -> bool {
     })
 }
 
+/// Whether copies of one submission that overlap earlier ones are sent on one copy-queue
+/// list with a global barrier between them ([`Host::copy_send_refs`]). Not on an AMD card by
+/// default: there a global enhanced barrier on the copy queue hung the copy engine and
+/// removed the device (`0x887A0006`), three other ports found; each run of copies then goes in
+/// an `ExecuteCommandLists` of its own, in the same order, as `LEONIDA_OPT_COPY_BATCH=0` sends
+/// them. `LEONIDA_COPY_QUEUE_BARRIER` `0` or `1` says otherwise on any card. Under Wine the
+/// one list stays (vkd3d-proton makes its own barrier of it).
+fn copy_queue_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("LEONIDA_COPY_QUEUE_BARRIER").ok();
+        let on = copy_queue_barriers_for(asked.as_deref(), leonida_shader::emit::host_amd(), on_wine());
+        if !on {
+            tracing::info!(
+                "copy queue: copies that overlap go in submissions of their own, with no barrier \
+                 (LEONIDA_COPY_QUEUE_BARRIER)"
+            );
+        }
+        on
+    })
+}
+
+/// [`copy_queue_barriers`] with the switch saying `asked`, on an AMD card (`amd`) or another,
+/// under Wine (`wine`) or not.
+fn copy_queue_barriers_for(asked: Option<&str>, amd: bool, wine: bool) -> bool {
+    leonida_shader::emit::amd::switch_word(asked).unwrap_or(!amd || wine)
+}
+
+#[cfg(test)]
+#[test]
+fn the_copy_queue_takes_no_barrier_on_a_native_amd_card_only() {
+    for unset in [None, Some(""), Some("auto")] {
+        assert!(!copy_queue_barriers_for(unset, true, false));
+        assert!(copy_queue_barriers_for(unset, true, true));
+        assert!(copy_queue_barriers_for(unset, false, false));
+        assert!(copy_queue_barriers_for(unset, false, true));
+    }
+    for (amd, wine) in [(false, false), (false, true), (true, false), (true, true)] {
+        assert!(copy_queue_barriers_for(Some("1"), amd, wine));
+        assert!(!copy_queue_barriers_for(Some("0"), amd, wine));
+    }
+}
+
 /// Places of a list's `held_lately`. In a profile of two drives 8 places
 /// sent 18 % of the asks to the lock, 88 % of those for a copy already held.
 const HELD_LATELY: usize = 128;
@@ -8969,7 +9012,7 @@ impl Host {
             });
         };
         let mut first_list: Option<Small> = None;
-        if opt && count > 1 {
+        if opt && count > 1 && copy_queue_barriers() {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
