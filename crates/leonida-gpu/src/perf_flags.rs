@@ -99,6 +99,32 @@ pub(crate) fn copy_early() -> bool {
     env_asked(&ON, "LEONIDA_COPY_EARLY", "copies queued before a submission sent at its head")
 }
 
+/// Whether the fed heap's small announcements share upload pieces
+/// (`LEONIDA_FEED_SHARED_UPLOAD`, `crate::heapfeed`; on by default, `0` turns
+/// it off: a piece cut, referenced and given back for each).
+#[inline]
+pub(crate) fn feed_shared_upload() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_FEED_SHARED_UPLOAD", "the fed heap's small writes in shared upload pieces")
+}
+
+/// Whether the fed heap's announcements are queued on several lanes, each
+/// with a lock of its own (`LEONIDA_FEED_LANES`, `crate::heapfeed`; on by
+/// default, `0` turns it off: one lane).
+pub(crate) fn feed_lanes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_FEED_LANES", "the fed heap's writes queued on lanes of their own")
+}
+
+/// Whether a drain of the fed heap sends each byte once, its copies in the
+/// order they lie in the card buffer (`LEONIDA_FEED_GROUP`, `crate::heapfeed`;
+/// on by default, `0` turns it off: in the order they were queued, those over
+/// others in runs of their own).
+pub(crate) fn feed_group() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_FEED_GROUP", "the fed heap's copies grouped at each drain")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -401,7 +427,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 14] = [
+        let flags: [(&str, fn() -> bool); 17] = [
             ("LEONIDA_STREAM_BUDGET_ELASTIC", super::stream_budget_elastic),
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
@@ -414,6 +440,9 @@ mod tests {
             ("LEONIDA_DESCRIPTOR_READ_PARK", super::descriptor_read_park),
             ("LEONIDA_RT_WRITE_RECHECK", super::rt_write_recheck),
             ("LEONIDA_HEAP_RETRY", super::heap_retry),
+            ("LEONIDA_FEED_SHARED_UPLOAD", super::feed_shared_upload),
+            ("LEONIDA_FEED_LANES", super::feed_lanes),
+            ("LEONIDA_FEED_GROUP", super::feed_group),
             ("LEONIDA_MIPS_KEEP_COMPLETE", super::mips_keep_complete),
             ("LEONIDA_MIPS_TRIM_TRY", super::mips_trim_try),
         ];
