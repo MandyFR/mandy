@@ -19342,10 +19342,16 @@ impl Host {
         size: u64,
         each: &mut dyn FnMut(crate::titlebar::Call, bool),
     ) -> Result<crate::titlebar::Mapped, crate::titlebar::NoMap> {
-        if !crate::titlebar::gpu_upload_supported(&self.device) {
+        if !self.gpu_upload() {
             return Err(crate::titlebar::NoMap { call: None, hresult: 0, removed: None });
         }
         crate::titlebar::mapped_heap(&self.device, size, each)
+    }
+
+    /// Whether the device has heaps in the card's memory that the CPU maps
+    /// (`crate::titlebar::gpu_upload_supported`).
+    pub(crate) fn gpu_upload(&self) -> bool {
+        crate::titlebar::gpu_upload_supported(&self.device)
     }
 
     /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write

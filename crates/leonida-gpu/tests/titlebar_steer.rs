@@ -396,10 +396,13 @@ fn tight_steering_lands_a_plain_reservation_usable() {
     assert!(matches!(verdict, Landing::Usable(a) if a >= open.base && a + w.size <= open.end()), "{verdict:x?}");
 }
 
-/// A steered landing moves the start into the window; with what is free from
+/// A steered landing leaves the start in the window; with what is free from
 /// the landing to the window's end reserved, a later reservation with no
-/// base lands at or above the window's end again, also once the steered
-/// mapping itself is released.
+/// base lands at or above the window's end. Once the steered mapping itself
+/// is released its addresses draw the searches back into the window, and
+/// with them reserved too, a reservation lands at or above the window's end
+/// again. (The plug moves the start to the window's end, not back to where
+/// it was before the steering.)
 fn the_plug_keeps_later_reservations_out_of_the_window() {
     let w = want();
     let steer = plan(&free_stretches(user_top()), w, Mode::Loose).expect("a loose plan");
@@ -412,6 +415,8 @@ fn the_plug_keeps_later_reservations_out_of_the_window() {
     drop(held);
     assert!(matches!(landing(at, w.size, &w), Landing::Usable(_) | Landing::Misaligned(_)), "{at:#x}");
     let moved = search_start();
+    // What the plug is for: without it, searches start in the window now.
+    assert!(moved >= w.lowest && moved < w.end, "the landing did not leave the start in the window: {moved:#x}");
     let plug = |from| {
         Plug::take(&plug_plan(&free_stretches(user_top()), from, w.end, PLUG_MOST).expect("a plug plan"))
             .expect("the plug")
@@ -420,15 +425,19 @@ fn the_plug_keeps_later_reservations_out_of_the_window() {
     let after = search_start();
     // SAFETY: releases the reservation made above.
     unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    let hole = search_start();
     let over_hole = plug(at / GRAIN * GRAIN);
     let released = search_start();
     print!(
-        "[landed {at:#x}; searches then started at {moved:#x}; with {} MiB plugged at {after:#x}; mapping released \
-         and {} MiB more plugged at {released:#x}] ",
+        "[landed {at:#x}; searches then started at {moved:#x}; with {} MiB plugged at {after:#x}; mapping released, \
+         at {hole:#x}; with {} MiB more plugged at {released:#x}] ",
         with_mapping.bytes() >> 20,
         over_hole.bytes() >> 20
     );
+    let second = over_hole.bytes();
     drop((with_mapping, over_hole));
     assert!(after >= w.end, "a reservation landed in the window with the plug: {after:#x}");
+    assert!(hole >= at && hole < at + w.size, "the released mapping's addresses did not draw the searches back: {hole:#x}");
+    assert_eq!(second, w.size, "the second plug is the released mapping's own addresses");
     assert!(released >= w.end, "a reservation landed in the window once the mapping was released: {released:#x}");
 }

@@ -837,12 +837,27 @@ impl Drop for Plug {
     }
 }
 
+/// Where base-less searches start now (`start`; 0: unknown, nothing said)
+/// against the window `[lowest, end)`, as the tail of a plug's line.
+fn start_words(start: usize, lowest: usize, end: usize) -> String {
+    if start == 0 {
+        return String::new();
+    }
+    let verdict = if start >= end {
+        "outside the window"
+    } else if start >= lowest {
+        "INSIDE THE WINDOW: later reservations of the process land there"
+    } else {
+        "UNDER THE WINDOW: later reservations of the process land under it, then in it"
+    };
+    format!("; base-less searches start at {start:#x} now, {verdict}")
+}
+
 /// The plug's line: what was reserved (bytes, reservations; `None`: not
 /// plugged) and where base-less searches start now (`start`; 0: unknown),
 /// against the window `[lowest, end)`.
 pub(crate) fn plug_line(plugged: Option<(usize, usize)>, start: usize, lowest: usize, end: usize) -> String {
-    use std::fmt::Write;
-    let mut s = match plugged {
+    let head = match plugged {
         Some((bytes, pieces)) => format!(
             "plugged {} MiB of free addresses up to the window's end in {pieces} reservations, kept for the run",
             bytes >> 20
@@ -851,15 +866,7 @@ pub(crate) fn plug_line(plugged: Option<(usize, usize)>, start: usize, lowest: u
                  reserved)"
             .to_owned(),
     };
-    if start != 0 {
-        let _ = write!(s, "; base-less searches start at {start:#x} now, ");
-        s.push_str(if start >= lowest && start < end {
-            "INSIDE THE WINDOW: later reservations of the process land there"
-        } else {
-            "outside the window"
-        });
-    }
-    s
+    head + &start_words(start, lowest, end)
 }
 
 /// Plugs what is free from `from` to the window's end; the plug, and its line.
@@ -868,6 +875,167 @@ pub(crate) fn plug_from(from: usize, want: &Want) -> (Option<Plug>, String) {
     let plug = plug_plan(&free_stretches(user_top()), from, want.end, PLUG_MOST).and_then(|parts| Plug::take(&parts));
     let said = plug_line(plug.as_ref().map(|p| (p.bytes(), p.pieces())), search_start(), want.lowest, want.end);
     (plug, said)
+}
+
+/// Where the plug after a steering must start: the lowest address in the
+/// window that the process's search start can have reached. That is the
+/// lowest of the places its mappings landed (`landed`, whatever their
+/// verdicts: a landing that came by the downward search moved the start
+/// there, and a tight landing above an earlier loose one did not move it
+/// back up) and of where searches start now (`start`). 0 is no address:
+/// unknown, or no mapping. `None`:
+/// none of them is in the window, and there is nothing to plug.
+pub(crate) fn plug_start(landed: &[usize], start: usize, want: &Want) -> Option<usize> {
+    landed.iter().copied().chain([start]).filter(|&at| at != 0 && at >= want.lowest && at < want.end).min()
+}
+
+/// How long a plug waits for the addresses of a released mapping to read
+/// free before it goes on without them. Measured on one card (the 3090's
+/// driver, test processes): heaps of 1 GiB and of 3,840 MiB read free when
+/// the release returns (3 tries of 3 each); a heap of 64 MiB read free about
+/// 3 s after it in two tries of three, and not within 6 s in the third.
+pub const FREE_WAIT: Duration = Duration::from_millis(250);
+/// How long a thread of its own goes on looking at addresses that were not
+/// free by then ([`plug_after`]).
+pub const FREE_LATE: Duration = Duration::from_secs(30);
+/// How often it looks.
+const FREE_EVERY: Duration = Duration::from_millis(20);
+
+/// Whether every address of `range` is free now.
+fn free_now(range: Stretch) -> bool {
+    let mut at = range.base;
+    while at < range.end() {
+        match query(at) {
+            Some(info) if info.State == MEM_FREE => {
+                at = (info.BaseAddress as usize).saturating_add(info.RegionSize).max(at + 1);
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Waits until `range` reads free, `most` at the longest, looking every
+/// `every`: how long it took; `None` if it did not in time.
+fn wait_free(range: Stretch, most: Duration, every: Duration) -> Option<Duration> {
+    let began = Instant::now();
+    loop {
+        if free_now(range) {
+            return Some(began.elapsed());
+        }
+        let left = most.saturating_sub(began.elapsed());
+        if left.is_zero() {
+            return None;
+        }
+        std::thread::sleep(every.min(left));
+    }
+}
+
+/// Waits for the addresses `range` of a released mapping to read free
+/// (`most` at the longest, looking every `every`) and reserves them: the
+/// plug, and what to say of it.
+fn late_plug(range: Stretch, most: Duration, every: Duration) -> (Option<Plug>, String) {
+    let Some(after) = wait_free(range, most, every) else {
+        let said = format!(
+            "the released mapping's addresses {:#x}+{:#x} were NOT FREE {:.0} ms after they were first looked at: not \
+             plugged; a reservation with no base may land there once they are",
+            range.base,
+            range.len,
+            ms(most)
+        );
+        return (None, said);
+    };
+    let plug = Plug::take(&[range]);
+    let said = format!(
+        "the released mapping's addresses {:#x}+{:#x} read free {:.0} ms after they were first looked at: {}",
+        range.base,
+        range.len,
+        ms(after),
+        match &plug {
+            Some(plug) => format!("plugged {} MiB, kept for the run", plug.bytes() >> 20),
+            None => "they COULD NOT BE RESERVED: not plugged".to_owned(),
+        }
+    );
+    (plug, said)
+}
+
+/// The plug after a steering, kept for the run: what is free from the lowest
+/// place the search start can have reached ([`plug_start`], of `landed`: the
+/// landings of every mapping made) to the window's end. Without it every
+/// later reservation with no base of the process lands in the window.
+///
+/// `released` is the address space of mappings made and released since: a
+/// driver may free it later than the release returns ([`FREE_WAIT`]), and a
+/// hole that opens in the window after the plug draws the searches back. So
+/// each is waited for, [`FREE_WAIT`] at the longest, before the plug is
+/// taken; one that is not free by then is said, and a thread of its own
+/// plugs it when it reads free, for [`FREE_LATE`] at the longest, and says
+/// what it did. Each line goes to `say`.
+pub(crate) fn plug_after(landed: &[usize], released: &[Stretch], want: &Want, say: &mut dyn FnMut(String)) {
+    plug_after_within(landed, released, want, FREE_WAIT, FREE_LATE, say);
+}
+
+/// [`plug_after`], waiting `wait` for released addresses and looking at
+/// them for `later` after that.
+fn plug_after_within(
+    landed: &[usize],
+    released: &[Stretch],
+    want: &Want,
+    wait: Duration,
+    later: Duration,
+    say: &mut dyn FnMut(String),
+) {
+    let mut late = Vec::new();
+    for range in released {
+        // What of it lies in the window, on the lines a reservation takes.
+        let (from, to) = (range.base.max(want.lowest) / GRAIN * GRAIN, range.end().min(want.end));
+        let Some(range) = span(from, to.checked_next_multiple_of(GRAIN).map_or(to, |to| to.min(want.end))) else {
+            continue;
+        };
+        if wait_free(range, wait, Duration::from_millis(1)).is_none() {
+            say(format!(
+                "the released mapping's addresses {:#x}+{:#x} are not free {} ms after its release: plugged without \
+                 them; looked at again for {} s",
+                range.base,
+                range.len,
+                wait.as_millis(),
+                later.as_secs()
+            ));
+            late.push(range);
+        }
+    }
+    let start = search_start();
+    match plug_start(landed, start, want) {
+        Some(from) => {
+            let (plug, said) = plug_from(from, want);
+            say(said);
+            if let Some(plug) = plug {
+                plug.keep();
+            }
+        }
+        None => say(format!(
+            "nothing to plug: no mapping landed in the window{}",
+            start_words(start, want.lowest, want.end)
+        )),
+    }
+    if late.is_empty() {
+        return;
+    }
+    let watch = std::thread::Builder::new().name("title rebar late plug".to_owned()).stack_size(256 << 10);
+    let spawned = watch.spawn(move || {
+        let began = Instant::now();
+        for range in late {
+            let (plug, said) = late_plug(range, later.saturating_sub(began.elapsed()), FREE_EVERY);
+            println!("title rebar    {said}");
+            tracing::info!("title rebar: {said}");
+            if let Some(plug) = plug {
+                plug.keep();
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(%e, "title rebar: no thread to plug the released mapping's addresses later");
+    }
 }
 
 /// The calls that make the mapping, in order.
@@ -891,6 +1059,19 @@ impl Drop for Mapped {
     fn drop(&mut self) {
         // SAFETY: the buffer was mapped once, by `mapped_heap`.
         unsafe { self.buffer.Unmap(0, None) };
+    }
+}
+
+/// What [`attempt`] asks of a mapping: where it is. ([`Mapped`], or a plain
+/// reservation in the tests that run without a device.)
+pub(crate) trait Lands {
+    /// Its first address.
+    fn at(&self) -> usize;
+}
+
+impl Lands for Mapped {
+    fn at(&self) -> usize {
+        self.data as usize
     }
 }
 
@@ -1023,7 +1204,7 @@ fn thread_count() -> Option<usize> {
 }
 
 /// One mapping made under a plan, and what was seen of it.
-pub(crate) struct Try {
+pub(crate) struct Try<M = Mapped> {
     /// `None`: no steering.
     pub(crate) mode: Option<Mode>,
     /// The plan's address and holds; `None` under a mode: no plan, and
@@ -1059,7 +1240,7 @@ pub(crate) struct Try {
     pub(crate) took: [Vec<Stretch>; 3],
     /// The mapping, alive until this is dropped.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) mapped: Option<Mapped>,
+    pub(crate) mapped: Option<M>,
 }
 
 fn ms(d: Duration) -> f64 {
@@ -1156,15 +1337,15 @@ impl Stand {
 /// it a thread of its own releases the holds while the call under them
 /// still runs. `trace` walks the free stretches before and after each call
 /// (slower: the holds stand longer).
-pub(crate) fn attempt(
+pub(crate) fn attempt<M: Lands>(
     want: &Want,
     mode: Option<Mode>,
     around: Around,
     most: Duration,
     trace: bool,
     local: &dyn Fn() -> Option<u64>,
-    map: &dyn Fn(&mut dyn FnMut(Call, bool)) -> Result<Mapped, NoMap>,
-) -> Try {
+    map: &dyn Fn(&mut dyn FnMut(Call, bool)) -> Result<M, NoMap>,
+) -> Try<M> {
     let top = user_top();
     let steer = mode.and_then(|mode| plan(&free_stretches(top), *want, mode));
     let mut t = Try {
@@ -1253,7 +1434,7 @@ pub(crate) fn attempt(
     (t.calls_ms, t.took) = (calls_ms, took);
     match made {
         Ok(mapped) => {
-            t.landed = mapped.data as usize;
+            t.landed = mapped.at();
             t.extent = extent(t.landed);
             let len = t.extent.map_or(want.size, |e| e.end().saturating_sub(t.landed).max(want.size));
             t.verdict = landing(t.landed, len, want);
@@ -1266,7 +1447,7 @@ pub(crate) fn attempt(
 }
 
 /// A [`Try`] in one line.
-pub(crate) fn line(t: &Try, size: usize, threads: Option<usize>) -> String {
+pub(crate) fn line<M>(t: &Try<M>, size: usize, threads: Option<usize>) -> String {
     use std::fmt::Write;
     let mut s = match t.mode {
         None => "not steered".to_owned(),
@@ -1300,7 +1481,7 @@ pub(crate) fn line(t: &Try, size: usize, threads: Option<usize>) -> String {
                 Some(pieces) => {
                     let _ = write!(s, " ({pieces} reservations taken in {:.2} ms, stood {:.2} ms", t.take_ms, t.held_ms);
                     if t.held_ms > ms(HOLD_TARGET) {
-                        s.push_str(", OVER THE 1 s TARGET");
+                        let _ = write!(s, ", OVER THE {} s TARGET", HOLD_TARGET.as_secs());
                     }
                     if t.cut {
                         s.push_str(", RELEASED AT THE LIMIT before the calls were done");
@@ -1371,45 +1552,167 @@ pub(crate) fn walk_line(walk: Walk) -> String {
     }
 }
 
+/// What [`steer`] made.
+pub(crate) struct Steered<M = Mapped> {
+    /// The try whose mapping landed usable, alive in it; `None` with nothing
+    /// left mapped.
+    pub(crate) usable: Option<Try<M>>,
+    /// Where every mapping made landed, in the order made, whatever its
+    /// verdict: each can have moved the process's search start there
+    /// ([`plug_start`]).
+    pub(crate) landed: Vec<usize>,
+    /// The address space of the mappings made and released since (a loose
+    /// one off the line, a last one that is not usable): a driver may free
+    /// it later than the release ([`plug_after`]).
+    pub(crate) released: Vec<Stretch>,
+}
+
+/// The address space the mapping of `t` takes: what the system says of it,
+/// or its size from where it landed. `None`: no mapping.
+pub(crate) fn taken<M>(t: &Try<M>, want: &Want) -> Option<Stretch> {
+    (t.landed != 0).then(|| t.extent.unwrap_or(Stretch { base: t.landed, len: want.size }))
+}
+
 /// One steered mapping for `want`: the start walked down first (`walk`),
 /// loose, then tight if the loose landing is off the line. When the walk
 /// fails the downward search is allowed up to [`DOWN_COLD_MOST`]
-/// ([`limit_after`]). Each step's line goes to `say`. The try whose mapping
-/// landed usable, alive in it; `None` with nothing left mapped otherwise.
-pub(crate) fn steer(
+/// ([`limit_after`]). Each step's line goes to `say`.
+///
+/// A steering leaves the process's searches starting in the window: the
+/// caller plugs it with what this returns ([`plug_after`], while the usable
+/// mapping lives, and again over a usable mapping it releases).
+pub(crate) fn steer<M: Lands>(
     want: &Want,
     around: Around,
     walk: bool,
     say: &mut dyn FnMut(String),
     local: &dyn Fn() -> Option<u64>,
-    map: &dyn Fn(&mut dyn FnMut(Call, bool)) -> Result<Mapped, NoMap>,
-) -> Option<Try> {
+    map: &dyn Fn(&mut dyn FnMut(Call, bool)) -> Result<M, NoMap>,
+) -> Steered<M> {
+    let down = || walk_down(want.end, user_top(), WALK_CROSS_MOST);
+    steer_with(want, around, if walk { Some(&down) } else { None }, say, local, map)
+}
+
+/// [`steer`], with the walk the caller's (`None`: none asked).
+fn steer_with<M: Lands>(
+    want: &Want,
+    around: Around,
+    walk: Option<&dyn Fn() -> Walk>,
+    say: &mut dyn FnMut(String),
+    local: &dyn Fn() -> Option<u64>,
+    map: &dyn Fn(&mut dyn FnMut(Call, bool)) -> Result<M, NoMap>,
+) -> Steered<M> {
     let threads = thread_count();
-    let walked = walk.then(|| walk_down(want.end, user_top(), WALK_CROSS_MOST));
+    let walked = walk.map(|walk| walk());
     if let Some(walked) = walked {
         say(walk_line(walked));
     }
     let want = &Want { down_most: limit_after(walked, want.down_most), ..*want };
+    let (mut landed, mut released) = (Vec::new(), Vec::new());
     let mut t = attempt(want, Some(Mode::Loose), around, HOLD_MOST, false, local, map);
     say(line(&t, want.size, threads));
+    landed.extend((t.landed != 0).then_some(t.landed));
     if matches!(t.verdict, Landing::Misaligned(_)) {
         // Released first: the card holds one such heap at a time.
+        released.extend(taken(&t, want));
         drop(t);
         t = attempt(want, Some(Mode::Tight), around, HOLD_MOST, false, local, map);
         say(line(&t, want.size, threads));
+        landed.extend((t.landed != 0).then_some(t.landed));
     }
-    matches!(t.verdict, Landing::Usable(_)).then_some(t)
+    if matches!(t.verdict, Landing::Usable(_)) {
+        return Steered { usable: Some(t), landed, released };
+    }
+    released.extend(taken(&t, want));
+    drop(t);
+    Steered { usable: None, landed, released }
+}
+
+/// Why no steered mapping of `size` bytes is made on this host, the reasons
+/// in the order they are looked at: under Wine, a card with no memory of its
+/// own (`card_memory`), no `GPU_UPLOAD` heaps, no figures for the card's
+/// memory (`figures`: its budget and what is in use), or no room under the
+/// layer's four-fifths line (`may_place`: the layer's own count agrees).
+/// Nothing is asked of the host after the first reason found.
+pub(crate) fn gate(
+    wine: bool,
+    card_memory: u64,
+    gpu_upload: bool,
+    figures: &dyn Fn() -> Option<[u64; 2]>,
+    size: u64,
+    may_place: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    if wine {
+        return Err("not probed under Wine".to_owned());
+    }
+    if card_memory == 0 {
+        return Err("the card has no memory of its own".to_owned());
+    }
+    if !gpu_upload {
+        return Err("the host has no GPU_UPLOAD heaps".to_owned());
+    }
+    let Some([budget, used]) = figures() else {
+        return Err("the system gives no figures for the card's memory".to_owned());
+    };
+    // The line the layer holds its own card copies to (`cardmem::may_place`),
+    // which also counts the heap with what the layer has placed.
+    if !room(budget, used, size, budget - budget / 10 * 8) || !may_place() {
+        return Err(format!("no room: {} MiB wanted with {} of {} MiB in use", size >> 20, used >> 20, budget >> 20));
+    }
+    Ok(())
+}
+
+/// The probe's mapping: `size` bytes in the title's window, on a 2 MiB line.
+pub(crate) fn probe_want(classes: Classes, size: usize) -> Want {
+    Want {
+        size,
+        align: 2 << 20,
+        lowest: 1 << 32,
+        end: 1 << 40,
+        most: size,
+        slack: SLACK,
+        hold_low: true,
+        // `slow`: the first steering of the process measured, whatever it costs.
+        down_most: if classes.slow { usize::MAX } else { DOWN_MOST },
+    }
+}
+
+/// The probe, past the host's gates: one steered mapping for `want` made
+/// with `map`, the walk first unless `no-walk`; the window plugged while the
+/// mapping lives; the mapping released; its own addresses plugged too.
+pub(crate) fn probe_with<M: Lands>(
+    classes: Classes,
+    want: &Want,
+    say: &mut dyn FnMut(String),
+    local: &dyn Fn() -> Option<u64>,
+    map: &dyn Fn(&mut dyn FnMut(Call, bool)) -> Result<M, NoMap>,
+) {
+    let before = search_start();
+    let mut steered = steer(want, classes.around, !classes.no_walk, say, local, map);
+    // The landings left the process's searches starting in the window: what
+    // is free from there to the window's end is reserved for the rest of
+    // the run.
+    plug_after(&steered.landed, &steered.released, want, say);
+    let made = steered.usable.take().and_then(|t| taken(&t, want));
+    say(released_line(live_holds(), [before, search_start()]));
+    // The probe's own mapping is released now, and the start is at or under
+    // it: its addresses are plugged as well.
+    if let Some(made) = made {
+        plug_after(&steered.landed, &[made], want, say);
+    }
 }
 
 /// `LEONIDA_TITLE_REBAR=probe`: one steered mapping of `size` bytes (the
 /// write-combined heap's, the only size a later stage would map) made
-/// now, reported and released. Nothing unless the switch says `probe`.
+/// now, reported and released; the free addresses its steering left the
+/// process's searches under stay reserved ([`plug_after`]). Nothing unless
+/// the switch says `probe`.
 ///
 /// Call it where the real mapping would be made: at the start, before the
 /// title runs and before the upscaler's libraries load. It creates the
-/// host device. Refused before anything is created unless the host has
-/// `GPU_UPLOAD` heaps on a card with memory of its own and the heap
-/// leaves the layer's fifth of the budget free.
+/// host device. Refused before anything else is made, with one line,
+/// unless the host has `GPU_UPLOAD` heaps on a card with memory of its own
+/// and the heap leaves the layer's fifth of the budget free ([`gate`]).
 ///
 /// If a thread of the process fails an allocation while tight holds
 /// stand, the process ends there and the last line is never written:
@@ -1419,59 +1722,24 @@ pub fn probe_at_start(size: u64) {
     if !classes.probe {
         return;
     }
-    let say = |text: String| {
+    let mut say = |text: String| {
         println!("title rebar    {text}");
         tracing::info!("title rebar probe: {text}");
     };
     let Some(host) = crate::host::host() else {
         return say("no host device: nothing mapped".to_owned());
     };
-    if crate::host::on_wine() {
-        return say("not probed under Wine: nothing mapped".to_owned());
+    let figures = || host.video_memory().map(|[budget, used, ..]| [budget, used]);
+    let gated = gate(crate::host::on_wine(), host.adapter_memory(), host.gpu_upload(), &figures, size, &|| {
+        crate::cardmem::may_place(size)
+    });
+    if let Err(why) = gated {
+        return say(format!("{why}: nothing mapped"));
     }
-    if host.adapter_memory() == 0 {
-        return say("the card has no memory of its own: nothing mapped".to_owned());
-    }
-    let Some([budget, used, ..]) = host.video_memory() else {
-        return say("the system gives no figures for the card's memory: nothing mapped".to_owned());
-    };
-    // The line the layer holds its own card copies to (`cardmem::may_place`),
-    // which also counts the heap with what the layer has placed.
-    if !room(budget, used, size, budget - budget / 10 * 8) || !crate::cardmem::may_place(size) {
-        return say(format!(
-            "no room: {} MiB wanted with {} of {} MiB in use: nothing mapped",
-            size >> 20,
-            used >> 20,
-            budget >> 20
-        ));
-    }
-    let want = Want {
-        size: size as usize,
-        align: 2 << 20,
-        lowest: 1 << 32,
-        end: 1 << 40,
-        most: size as usize,
-        slack: SLACK,
-        hold_low: true,
-        // `slow`: the first steering of the process measured, whatever it costs.
-        down_most: if classes.slow { usize::MAX } else { DOWN_MOST },
-    };
+    let want = probe_want(classes, size as usize);
     let local = || host.video_memory().map(|[_, used, ..]| used);
     let map = |each: &mut dyn FnMut(Call, bool)| host.title_mapped_heap(size, each);
-    let before = search_start();
-    let t = steer(&want, classes.around, !classes.no_walk, &mut |text| say(text), &local, &map);
-    let landed = t.as_ref().map(|t| t.landed);
-    drop(t);
-    say(released_line(live_holds(), [before, search_start()]));
-    // The landing left the process's searches starting in the window: what is
-    // free from there to the window's end is reserved for the rest of the run.
-    if let Some(landed) = landed {
-        let (plug, text) = plug_from(landed, &want);
-        say(text);
-        if let Some(plug) = plug {
-            plug.keep();
-        }
-    }
+    probe_with(classes, &want, &mut say, &local, &map);
 }
 
 /// The probe's last line, once everything it made is released, with where
@@ -2155,6 +2423,314 @@ mod tests {
                 && inside.ends_with("INSIDE THE WINDOW: later reservations of the process land there"),
             "{inside}"
         );
+        // The window's own edges, and a start under the window: reservations
+        // go up from there, through what the title takes its low memory from.
+        assert!(plug_line(None, 4 * GIB, 4 * GIB, TOP).ends_with("land there"));
+        assert!(plug_line(None, TOP - GRAIN, 4 * GIB, TOP).ends_with("land there"));
+        assert!(plug_line(None, TOP + GRAIN, 4 * GIB, TOP).ends_with("outside the window"));
+        let under = plug_line(Some((0, 0)), 4 * GIB - GRAIN, 4 * GIB, TOP);
+        assert!(under.ends_with("UNDER THE WINDOW: later reservations of the process land under it, then in it"), "{under}");
+        // No start known: nothing is said of it.
+        assert_eq!(plug_line(Some((MIB, 1)), 0, 4 * GIB, TOP), "plugged 1 MiB of free addresses up to the window's end in 1 reservations, kept for the run");
+    }
+
+    #[test]
+    fn plug_start_is_the_lowest_place_in_the_window_the_start_can_have_reached() {
+        let w = want(64 * MIB);
+        let (l, t) = (TOP - 4 * GIB + GRAIN, TOP - 2 * GIB);
+        // Tight landed above loose: the loose landing is where searches start.
+        assert_eq!(plug_start(&[l, t], TOP + 300 * GIB, &w), Some(l));
+        assert_eq!(plug_start(&[t, l], 0, &w), Some(l));
+        // Where searches start now, when that is in the window and lower, or no landing is known.
+        assert_eq!(plug_start(&[t], l, &w), Some(l));
+        assert_eq!(plug_start(&[], l, &w), Some(l));
+        // What lies outside the window is not a place to plug from.
+        assert_eq!(plug_start(&[GIB, TOP + GIB, t], 2 * GIB, &w), Some(t));
+        assert_eq!(plug_start(&[TOP, 4 * GIB - GRAIN], TOP, &w), None);
+        assert_eq!(plug_start(&[4 * GIB], TOP - GRAIN, &w), Some(4 * GIB));
+        assert_eq!(plug_start(&[], 0, &w), None);
+        // No address is known as 0, also where the window starts at 0.
+        assert_eq!(plug_start(&[0, t], 0, &Want { lowest: 0, ..w }), Some(t));
+    }
+
+    #[test]
+    fn gate_refuses_in_order_before_anything_is_made() {
+        let figures = || Some([24_000 << 20, 4_000 << 20]);
+        let ok = || gate(false, 24 << 30, true, &figures, 64 << 20, &|| true);
+        assert_eq!(ok(), Ok(()));
+        let asked = || -> Option<[u64; 2]> { panic!("figures asked of a host already refused") };
+        assert_eq!(gate(true, 24 << 30, true, &asked, 64 << 20, &|| true), Err("not probed under Wine".to_owned()));
+        assert_eq!(gate(false, 0, true, &asked, 64 << 20, &|| true), Err("the card has no memory of its own".to_owned()));
+        // No GPU_UPLOAD heaps: said here, not after a walk and a try.
+        assert_eq!(gate(false, 24 << 30, false, &asked, 64 << 20, &|| true), Err("the host has no GPU_UPLOAD heaps".to_owned()));
+        assert_eq!(
+            gate(false, 24 << 30, true, &|| None, 64 << 20, &|| true),
+            Err("the system gives no figures for the card's memory".to_owned())
+        );
+        let no_room = Err("no room: 3840 MiB wanted with 4000 of 24000 MiB in use".to_owned());
+        assert_eq!(gate(false, 24 << 30, true, &figures, 3840 << 20, &|| false), no_room);
+        assert_eq!(gate(false, 24 << 30, true, &|| Some([24_000 << 20, 4_000 << 20]), 3840 << 20, &|| true), Ok(()));
+        assert_eq!(
+            gate(false, 24 << 30, true, &|| Some([24_000 << 20, 20_000 << 20]), 3840 << 20, &|| true),
+            Err("no room: 3840 MiB wanted with 20000 of 24000 MiB in use".to_owned())
+        );
+    }
+
+    #[test]
+    fn probe_want_is_the_titles_window_and_slow_lifts_the_limit() {
+        let w = probe_want(parse(Some("probe")), 0xF000_0000);
+        let window = Want { size: 0xF000_0000, align: 2 * MIB, lowest: 4 * GIB, end: TOP, most: 0xF000_0000, slack: SLACK, hold_low: true, down_most: DOWN_MOST };
+        assert_eq!(w, window);
+        assert_eq!(probe_want(parse(Some("probe,slow")), 0xF000_0000), Want { down_most: usize::MAX, ..window });
+    }
+
+    /// A stand-in for a mapping: a plain reservation at an address of the
+    /// test's choosing, released when dropped.
+    #[derive(Debug)]
+    struct Res(usize);
+
+    impl Lands for Res {
+        fn at(&self) -> usize {
+            self.0
+        }
+    }
+
+    impl Drop for Res {
+        fn drop(&mut self) {
+            // SAFETY: releases the reservation `res` made.
+            unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// The three calls told in order, the reservation of `len` at `at` made as the heap's.
+    fn res(each: &mut dyn FnMut(Call, bool), at: usize, len: usize) -> Result<Res, NoMap> {
+        each(Call::Heap, false);
+        let got = reserve_at(at, len);
+        each(Call::Heap, true);
+        for call in [Call::Buffer, Call::Map] {
+            each(call, false);
+            each(call, true);
+        }
+        if got == at { Ok(Res(at)) } else { Err(NoMap { call: Some(Call::Heap), hresult: -1, removed: None }) }
+    }
+
+    /// A window that ends 64 GiB under where searches start, with its last
+    /// GiB free, and no downward search allowed: a steering there is made
+    /// only if the limit is raised. `None` (said) where the process has no
+    /// such place.
+    fn under_the_start() -> Option<Want> {
+        let start = search_start();
+        let end = start.saturating_sub(64 * GIB) / (2 * MIB) * (2 * MIB);
+        if start < 128 * GIB || !free_now(s(end - GIB, GIB)) {
+            println!("searches start at {start:#x}: no free window 64 GiB under it to test with");
+            return None;
+        }
+        Some(Want { lowest: 0, end, down_most: 0, ..want(64 * MIB) })
+    }
+
+    #[test]
+    fn steer_still_steers_when_the_walk_failed_and_only_then_past_the_callers_limit() {
+        let _one = one();
+        let Some(w) = under_the_start() else { return };
+        let at = w.end - 256 * MIB;
+        let failed = || Walk::Not { from: search_start(), why: NoWalk::Stayed(search_start()) };
+        let mut said = Vec::new();
+        let steered: Steered<Res> =
+            steer_with(&w, Around::Heap, Some(&failed), &mut |s| said.push(s), &|| None, &|each| res(each, at, w.size));
+        assert!(said[0].contains("NOT MOVED (Stayed("), "{said:?}");
+        assert!(said[1].starts_with("loose") && said[1].contains(": usable") && !said[1].contains("NOT STEERED"), "{said:?}");
+        assert_eq!(steered.usable.as_ref().map(|t| t.landed), Some(at));
+        assert_eq!((steered.landed.clone(), steered.released.clone()), (vec![at], vec![]));
+        assert_eq!(state(at), MEM_RESERVE, "the usable mapping is alive in what steer gives");
+        drop(steered);
+        assert_eq!(state(at), MEM_FREE);
+        // No walk asked, or a walk that says it moved the start: the caller's limit stands.
+        let moved = || Walk::Moved { from: search_start(), to: w.end, steps: 1, ms: 0.1 };
+        for walk in [None, Some(&moved as &dyn Fn() -> Walk)] {
+            let mut said = Vec::new();
+            let steered: Steered<Res> =
+                steer_with(&w, Around::Heap, walk, &mut |s| said.push(s), &|| None, &|_| panic!("steered past the limit"));
+            assert!(said.last().is_some_and(|s| s.contains("NOT STEERED")), "{said:?}");
+            assert!(steered.usable.is_none() && steered.landed.is_empty());
+        }
+        assert_eq!(live_holds(), 0);
+    }
+
+    #[test]
+    fn steer_tells_every_landing_and_what_it_released_when_tight_lands_above_loose() {
+        let _one = one();
+        let Some(w) = under_the_start() else { return };
+        let w = Want { down_most: usize::MAX, ..w };
+        // Loose lands off the line; tight where its plan says, higher.
+        let loose = w.end - 512 * MIB + GRAIN;
+        let calls = std::cell::Cell::new(0);
+        let mut said = Vec::new();
+        let steered: Steered<Res> = steer_with(&w, Around::Heap, None, &mut |s| said.push(s), &|| None, &|each| {
+            calls.set(calls.get() + 1);
+            let at = if calls.get() == 1 { loose } else { plan(&free_stretches(user_top()), w, Mode::Tight).expect("a tight plan").at };
+            res(each, at, w.size)
+        });
+        let tight = w.end - w.size - w.slack;
+        assert!(said[0].starts_with("loose") && said[0].contains("OFF THE LINE"), "{said:?}");
+        assert!(said[1].starts_with("tight") && said[1].contains(": usable"), "{said:?}");
+        assert_eq!(steered.usable.as_ref().map(|t| t.landed), Some(tight));
+        assert_eq!(steered.landed, vec![loose, tight]);
+        assert_eq!(steered.released, vec![s(loose, w.size)]);
+        assert_eq!((state(loose), state(tight)), (MEM_FREE, MEM_RESERVE));
+        // The plug starts at the loose landing, not at the mapping that is kept.
+        assert_eq!(plug_start(&steered.landed, 0, &w), Some(loose));
+        drop(steered);
+        // Off the line both times: nothing usable, nothing left mapped, both told.
+        let (calls, mut said) = (std::cell::Cell::new(0), Vec::new());
+        let steered: Steered<Res> = steer_with(&w, Around::Heap, None, &mut |s| said.push(s), &|| None, &|each| {
+            calls.set(calls.get() + 1);
+            res(each, if calls.get() == 1 { loose } else { tight + GRAIN }, w.size)
+        });
+        assert!(steered.usable.is_none(), "{said:?}");
+        assert_eq!(steered.landed, vec![loose, tight + GRAIN]);
+        assert_eq!(steered.released, vec![s(loose, w.size), s(tight + GRAIN, w.size)]);
+        assert_eq!((state(loose), state(tight + GRAIN)), (MEM_FREE, MEM_FREE));
+        assert_eq!(live_holds(), 0);
+    }
+
+    #[test]
+    fn wait_free_waits_for_a_range_to_be_released_and_no_longer() {
+        let _one = one();
+        let f = far();
+        let range = s(f.base, 64 * MIB);
+        let spot = range.base + 32 * MIB;
+        assert!(free_now(range));
+        assert_eq!(reserve_at(spot, GRAIN), spot);
+        assert!(!free_now(range) && free_now(s(range.base, 32 * MIB)) && !free_now(s(spot, GRAIN)));
+        let began = Instant::now();
+        assert_eq!(wait_free(range, Duration::from_millis(30), Duration::from_millis(1)), None);
+        assert!(began.elapsed() >= Duration::from_millis(30) && began.elapsed() < Duration::from_secs(2));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(40));
+                // SAFETY: releases the reservation made above.
+                unsafe { VirtualFree(spot as *mut _, 0, MEM_RELEASE) };
+            });
+            let waited = wait_free(range, Duration::from_secs(20), Duration::from_millis(1)).expect("released in time");
+            assert!(waited >= Duration::from_millis(20), "{waited:?}");
+        });
+        assert!(free_now(range));
+    }
+
+    #[test]
+    fn late_plug_reserves_a_released_mappings_addresses_once_they_read_free() {
+        let _one = one();
+        let f = far();
+        let range = s(f.base + 128 * MIB, 64 * MIB);
+        assert_eq!(reserve_at(range.base, range.len), range.base);
+        let (plug, said) = late_plug(range, Duration::from_millis(30), Duration::from_millis(1));
+        assert!(plug.is_none() && said.contains("NOT FREE") && said.ends_with("not plugged; a reservation with no base may land there once they are"), "{said}");
+        let (plug, said) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(40));
+                // SAFETY: releases the reservation made above.
+                unsafe { VirtualFree(range.base as *mut _, 0, MEM_RELEASE) };
+            });
+            late_plug(range, Duration::from_secs(20), Duration::from_millis(1))
+        });
+        let plug = plug.expect("the late plug");
+        assert!(said.contains("read free") && said.ends_with("plugged 64 MiB, kept for the run"), "{said}");
+        assert_eq!((plug.bytes(), state(range.base), state(range.end() - GRAIN)), (range.len, MEM_RESERVE, MEM_RESERVE));
+        drop(plug);
+        assert!(free_now(range));
+    }
+
+    /// What the probe keeps for the run, released: a test's plugs are its own.
+    fn unkeep() {
+        KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+
+    #[test]
+    fn plug_after_plugs_from_the_lowest_landing_and_keeps_it_for_the_run() {
+        let _one = one();
+        let Some(w) = under_the_start() else { return };
+        let (loose, tight) = (w.end - 512 * MIB + GRAIN, w.end - 128 * MIB);
+        let kept = Res(reserve_at(tight, w.size));
+        assert_eq!(kept.0, tight);
+        let mut said = Vec::new();
+        plug_after(&[loose, tight], &[s(loose, w.size)], &w, &mut |s| said.push(s));
+        assert_eq!(said.len(), 1, "{said:?}");
+        // From the loose landing to the window's end, but for the mapping: a grain under 512 - 64 MiB.
+        assert!(said[0].starts_with("plugged 447 MiB of free addresses up to the window's end in 2 reservations, kept"), "{said:?}");
+        for at in [loose, tight - GRAIN, tight + w.size, w.end - GRAIN] {
+            assert_eq!(state(at), MEM_RESERVE, "{at:#x} is not plugged");
+        }
+        assert_eq!((state(loose - GRAIN), state(w.end)), (MEM_FREE, MEM_FREE), "plugged outside its range");
+        // Nothing landed in the window and searches do not start there: nothing is reserved.
+        let mut said = Vec::new();
+        plug_after(&[], &[], &Want { end: w.end - GIB, ..w }, &mut |s| said.push(s));
+        assert!(said.len() == 1 && said[0].starts_with("nothing to plug"), "{said:?}");
+        assert_eq!(state(w.end - GIB - GRAIN), MEM_FREE);
+        unkeep();
+        assert_eq!(state(loose), MEM_FREE);
+        assert_eq!(live_holds(), 0);
+    }
+
+    #[test]
+    fn plug_after_plugs_a_released_mapping_whose_addresses_are_freed_late() {
+        let _one = one();
+        let Some(w) = under_the_start() else { return };
+        // A released mapping the "driver" still holds, a grain off the 64 KiB lines' start and end.
+        let range = s(w.end - 256 * MIB, 64 * MIB);
+        assert_eq!(reserve_at(range.base, range.len), range.base);
+        let kept = || KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
+        let before = kept();
+        let mut said = Vec::new();
+        let asked = [s(range.base + 4096, range.len - 8192)];
+        plug_after_within(&[range.base], &asked, &w, Duration::from_millis(20), Duration::from_secs(20), &mut |s| said.push(s));
+        assert!(said[0].contains("are not free 20 ms after its release: plugged without them; looked at again for 20 s"), "{said:?}");
+        // Plugged around it meanwhile: 256 MiB less the mapping's 64.
+        assert!(said[1].starts_with("plugged 192 MiB"), "{said:?}");
+        assert_eq!((said.len(), kept()), (2, before + 1));
+        // The driver frees it: the thread plugs its whole 64 KiB lines and keeps them.
+        // SAFETY: releases the reservation made above.
+        unsafe { VirtualFree(range.base as *mut _, 0, MEM_RELEASE) };
+        let began = Instant::now();
+        while kept() < before + 2 && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(kept(), before + 2, "the late plug was not taken and kept");
+        assert_eq!((state(range.base), state(range.end() - GRAIN)), (MEM_RESERVE, MEM_RESERVE));
+        unkeep();
+        assert!(free_now(s(range.base, 256 * MIB)));
+        // A released mapping outside the window is not waited for.
+        let mut said = Vec::new();
+        let held = Res(reserve_at(w.end + GIB, 64 * MIB));
+        plug_after_within(&[], &[s(held.0, 64 * MIB)], &w, Duration::from_secs(20), Duration::from_secs(20), &mut |s| said.push(s));
+        assert!(said.len() == 1 && said[0].starts_with("nothing to plug"), "{said:?}");
+    }
+
+    #[test]
+    fn the_probe_walks_unless_told_not_to_and_keeps_its_plugs_over_the_released_mapping() {
+        let _one = one();
+        let Some(w) = under_the_start() else { return };
+        let at = w.end - 256 * MIB;
+        let mut said = Vec::new();
+        probe_with(parse(Some("probe")), &w, &mut |s| said.push(s), &|| None, &|each| res(each, at, w.size));
+        // The walk is tried first; whatever it did, the steering is made (the limit is 0 here).
+        assert!(said[0].starts_with("base-less searches start"), "{said:?}");
+        assert!(said[1].starts_with("loose") && said[1].contains(": usable"), "{said:?}");
+        // Plugged while the mapping lived, then over its own addresses once it was released.
+        assert!(said[2].starts_with("plugged 192 MiB"), "{said:?}");
+        assert!(said[3].starts_with("released; 0 holds left standing"), "{said:?}");
+        assert!(said[4].starts_with("plugged 64 MiB"), "{said:?}");
+        assert_eq!(said.len(), 5, "{said:?}");
+        for at in [at, at + w.size, w.end - GRAIN] {
+            assert_eq!(state(at), MEM_RESERVE, "{at:#x} is not kept plugged after the probe");
+        }
+        unkeep();
+        assert!(free_now(s(at, 256 * MIB)));
+        // `no-walk`: no walk line, and the caller's limit stands.
+        let mut said = Vec::new();
+        probe_with::<Res>(parse(Some("probe,no-walk")), &w, &mut |s| said.push(s), &|| None, &|_| panic!("steered past the limit"));
+        assert!(said[0].starts_with("loose") && said[0].contains("NOT STEERED"), "{said:?}");
+        assert!(said.iter().all(|s| !s.starts_with("base-less searches start")), "{said:?}");
+        assert_eq!(live_holds(), 0);
     }
 
     #[test]
@@ -2200,8 +2776,9 @@ mod tests {
         let _one = one();
         let w = Want { size: 32 * MIB, ..want(64 * MIB) }; // under the least: no plan
         let mut said = Vec::new();
-        let t = steer(&w, Around::Heap, false, &mut |s| said.push(s), &|| None, &|_| panic!("mapped with no plan"));
-        assert!(t.is_none());
+        let t: Steered =
+            steer(&w, Around::Heap, false, &mut |s| said.push(s), &|| None, &|_| panic!("mapped with no plan"));
+        assert!(t.usable.is_none() && t.landed.is_empty() && t.released.is_empty());
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].contains("no plan"), "{said:?}");
     }
@@ -2224,7 +2801,7 @@ mod tests {
         // and no downward crossing allowed.
         let end = (start - 64 * GIB) / (2 * MIB) * (2 * MIB);
         let w = Want { end, down_most: 0, ..want(64 * MIB) };
-        let t = attempt(&w, Some(Mode::Loose), Around::All, HOLD_MOST, false, &|| None, &|_| {
+        let t: Try = attempt(&w, Some(Mode::Loose), Around::All, HOLD_MOST, false, &|| None, &|_| {
             panic!("mapped though not to be steered")
         });
         let (from, down, most) = t.slow.expect("not steered for the downward search");
@@ -2354,7 +2931,7 @@ mod tests {
     fn attempt_without_a_plan_maps_nothing() {
         // No free stretch takes a size no address space has.
         let w = Want { size: usize::MAX / 2, most: usize::MAX, ..want(64 * MIB) };
-        let t = attempt(&w, Some(Mode::Loose), Around::All, HOLD_MOST, false, &|| None, &|_| {
+        let t: Try = attempt(&w, Some(Mode::Loose), Around::All, HOLD_MOST, false, &|| None, &|_| {
             panic!("mapped without a plan")
         });
         assert_eq!((t.planned, t.verdict), (None, Landing::Refused));
@@ -2409,7 +2986,7 @@ mod tests {
         std::thread::spawn(move || {
             let w = Want { lowest: 0, end: user_top() - 64 * GIB, ..want(64 * MIB) };
             let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                attempt(&w, Some(Mode::Loose), Around::All, HOLD_MOST, false, &|| None, &|each| {
+                attempt::<Mapped>(&w, Some(Mode::Loose), Around::All, HOLD_MOST, false, &|| None, &|each| {
                     each(Call::Heap, false);
                     panic!("a call that panics under the holds");
                 })
@@ -2446,7 +3023,7 @@ mod tests {
         let (t, _) = attempt_slow(Around::All, Call::Map, 0, HOLD_MOST);
         assert!(t.calls_ms.iter().all(Option::is_some));
         let w = Want { lowest: 0, end: user_top() - 64 * GIB, ..want(64 * MIB) };
-        let t = attempt(&w, Some(Mode::Loose), Around::All, HOLD_MOST, false, &|| None, &|each| {
+        let t: Try = attempt(&w, Some(Mode::Loose), Around::All, HOLD_MOST, false, &|| None, &|each| {
             each(Call::Heap, false);
             each(Call::Heap, true);
             Err(NoMap { call: Some(Call::Heap), hresult: -1, removed: None })
@@ -2784,18 +3361,9 @@ mod tests {
         assert!(smallest_usable, "64 MiB did not land usable under any steered row");
     }
 
-    /// On a device: the first steering of a process, with the walk, stands under
-    /// a second; the mapping lands usable; with the plug, base-less searches
-    /// start outside the window, also after the mapping is released. Run alone,
-    /// by its exact name: it moves the process's search start.
-    ///
-    /// The plug is judged first and whatever the walk did: the walk and the
-    /// time the holds stood are judged last, so a walk the system does not
-    /// follow still leaves the plug's lines.
-    #[test]
-    #[ignore = "GPU: needs a D3D12 device with GPU_UPLOAD; run alone, only when no game is running"]
-    fn steering_after_the_walk_stands_under_a_second_and_the_plug_restores_the_start() {
-        let _one = one();
+    /// The high-performance card's device, its vendor and device numbers
+    /// said; `None` (said) if it has no `GPU_UPLOAD` heaps.
+    fn upload_device() -> Option<ID3D12Device> {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Dxgi::{
             CreateDXGIFactory1, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter3, IDXGIFactory6,
@@ -2813,44 +3381,114 @@ mod tests {
         let device = device.expect("a device");
         if !gpu_upload_supported(&device) {
             println!("skipped: this device has no GPU_UPLOAD heaps");
-            return;
+            return None;
         }
-        let size = 64 * MIB;
-        let w = Want {
-            size,
-            align: 2 * MIB,
-            lowest: 4 * GIB,
-            end: TOP,
-            most: size,
-            slack: SLACK,
-            hold_low: true,
-            down_most: DOWN_MOST,
-        };
+        Some(device)
+    }
+
+    /// On a device, the first steering of a process, as the probe makes it:
+    /// the walk is tried and, whatever it did, the mapping lands usable. The
+    /// landing leaves base-less searches starting in the window; with the
+    /// plug they start at or above the window's end. Then the mapping is
+    /// released: once its addresses read free they draw the searches back
+    /// into the window, and plugged too, searches start at or above the
+    /// window's end again. (The plug moves the start to the window's end;
+    /// it does not put it back where it was before the steering.)
+    ///
+    /// 1 GiB: a size whose addresses the one driver measured frees at the
+    /// release ([`FREE_WAIT`]), so the released case can be judged. Run
+    /// alone, by its exact name: it moves the process's search start, and
+    /// its first steering can stand for many seconds.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device with GPU_UPLOAD; run alone, only when no game is running"]
+    fn a_steered_mapping_lands_usable_and_the_plug_moves_the_search_start_to_the_windows_end() {
+        let _one = one();
+        let Some(device) = upload_device() else { return };
+        let size = GIB;
+        let w = Want { size, align: 2 * MIB, lowest: 4 * GIB, end: TOP, most: size, slack: SLACK, hold_low: true, down_most: DOWN_MOST };
         let before = search_start();
         let mut said = Vec::new();
         let map = |each: &mut dyn FnMut(Call, bool)| mapped_heap(&device, size as u64, each);
-        let t = steer(&w, Around::default(), true, &mut |s| said.push(s), &|| None, &map);
-        for line in &said {
+        let mut tell = |line: String| {
             println!("{line}");
-        }
-        let t = t.expect("a usable landing");
-        let walked = said[0].contains("moved to") || said[0].contains("already");
-        let (stood, cut) = (t.held_ms, t.cut);
-        let landed = t.landed;
-        let (with_mapping, text) = plug_from(landed, &w);
-        println!("{text}");
-        let after = search_start();
-        drop(t);
-        let (over_hole, text) = plug_from(landed, &w);
-        println!("{text}");
-        let released = search_start();
+            said.push(line);
+        };
+        let mut steered = steer(&w, Around::default(), true, &mut tell, &|| None, &map);
+        let t = steered.usable.take().expect("a usable landing");
+        assert!(said[0].starts_with("base-less searches start"), "no walk line first: {}", said[0]);
+        assert!(said.iter().all(|line| !line.contains("NOT STEERED")), "the steering was refused");
+        // The control: without a plug, searches start in the window now.
+        let with_mapping = search_start();
         println!(
-            "searches started at {before:#x} before; {after:#x} with the mapping and the plug; {released:#x} once released"
+            "searches started at {before:#x} before the steering; at {with_mapping:#x} after it, the mapping alive at {:#x}",
+            t.landed
         );
-        drop((with_mapping, over_hole));
+        assert!(
+            with_mapping >= w.lowest && with_mapping < w.end,
+            "the steering did not leave the start in the window: nothing here for a plug to show"
+        );
+        plug_after(&steered.landed, &steered.released, &w, &mut |line| println!("{line}"));
+        let plugged = search_start();
+        println!("searches start at {plugged:#x} with the mapping alive and the plug");
+        assert!(plugged >= w.end, "a reservation landed in the window with the plug: {plugged:#x}");
+        // Released: judged only once the driver has given the addresses back.
+        let made = taken(&t, &w).expect("the mapping's addresses");
+        drop(t);
+        let freed = wait_free(made, Duration::from_secs(10), Duration::from_micros(200));
+        match freed {
+            Some(after) => println!(
+                "the released mapping's addresses {:#x}+{:#x} read free {:.2} ms after the release",
+                made.base,
+                made.len,
+                ms(after)
+            ),
+            None => println!("the released mapping's addresses {:#x}+{:#x} are NOT FREE 10 s after the release", made.base, made.len),
+        }
+        assert!(freed.is_some(), "the driver kept the mapping's addresses: the released case cannot be judged");
+        let hole = search_start();
+        println!("searches start at {hole:#x} with the mapping released and its addresses not plugged yet");
+        assert!(hole >= made.base && hole < made.end(), "the freed addresses did not draw the searches back: {hole:#x}");
+        plug_after(&steered.landed, &[made], &w, &mut |line| println!("{line}"));
+        let released = search_start();
+        println!("searches start at {released:#x} with the mapping released and its addresses plugged");
+        for at in [made.base, made.base + made.len / 2, made.end() - GRAIN] {
+            assert_eq!(state(at), MEM_RESERVE, "{at:#x} of the released mapping is not plugged");
+        }
+        assert!(released >= w.end, "a reservation landed in the window once the mapping was released: {released:#x}");
         assert_eq!(live_holds(), 0);
-        assert!(after >= w.end && released >= w.end, "{after:#x} {released:#x}");
+        unkeep();
+    }
+
+    /// The target for a steering made in the game process, not what was
+    /// measured: the walk moves the start down first, and the holds of the
+    /// first steering then stand under a second. On the one PC tried
+    /// (Windows 11, the 3090) the walk never moves the start and the first
+    /// steering stands for seconds, so this fails there: it is kept to say
+    /// what is missing and to show the day a system or a driver changes it.
+    /// Run alone, by its exact name.
+    #[test]
+    #[ignore = "GPU: a target that the one PC measured does not meet; needs a D3D12 device with GPU_UPLOAD; run alone"]
+    fn target_the_walk_moves_the_start_and_the_first_steering_stands_under_a_second() {
+        let _one = one();
+        let Some(device) = upload_device() else { return };
+        let size = 64 * MIB;
+        let w = Want { size, align: 2 * MIB, lowest: 4 * GIB, end: TOP, most: size, slack: SLACK, hold_low: true, down_most: DOWN_MOST };
+        let mut said = Vec::new();
+        let map = |each: &mut dyn FnMut(Call, bool)| mapped_heap(&device, size as u64, each);
+        let mut tell = |line: String| {
+            println!("{line}");
+            said.push(line);
+        };
+        let steered = steer(&w, Around::default(), true, &mut tell, &|| None, &map);
+        let outcome = steered.usable.as_ref().map(|t| (t.held_ms, t.cut));
+        plug_after(&steered.landed, &steered.released, &w, &mut |line| println!("{line}"));
+        drop(steered);
+        unkeep();
+        assert_eq!(live_holds(), 0);
+        let walked = said[0].contains("moved to") || said[0].contains("already");
+        let (stood, cut) = outcome.expect("a usable landing");
+        println!("the walk moved the start: {walked}; the holds stood {stood:.2} ms{}", if cut { ", cut at the limit" } else { "" });
         assert!(walked, "the start was not walked down: {}", said[0]);
-        assert!(stood < 1000.0 && !cut, "the holds stood {stood} ms");
+        assert!(stood < ms(HOLD_TARGET) && !cut, "the holds stood {stood} ms");
     }
 }
