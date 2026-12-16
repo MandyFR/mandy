@@ -5979,6 +5979,17 @@ mod tests {
         assert!(!taken_in_place(false, true));
     }
 
+    /// The cap of host copies alive in card memory the CPU maps is 1 GiB, as
+    /// the switch's row and its text say (docs/environment-variables.md,
+    /// `crate::perf_flags::hostcopy_inplace`): 1 GiB is counted, one byte
+    /// more is not.
+    #[test]
+    fn at_most_one_gib_of_host_copies_is_alive_in_card_memory_the_cpu_maps() {
+        assert_eq!(HOSTCOPY_INPLACE_MOST, 1 << 30);
+        let live = crate::cardwrite::Live::new();
+        assert!(live.reserve(1 << 30, HOSTCOPY_INPLACE_MOST) && !live.reserve(1, HOSTCOPY_INPLACE_MOST));
+    }
+
     /// Without the switch no host copy is made in card memory the CPU maps
     /// and nothing is counted (no host is asked for either).
     #[test]

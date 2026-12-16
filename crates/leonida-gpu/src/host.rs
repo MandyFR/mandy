@@ -1346,6 +1346,92 @@ mod graphics_queue_calls_tests {
         once(fn_text(include_str!("ownedslab.rs"), "mapped_counts"), "[MAPPED_COUNTS.live.load(Relaxed), MAPPED_COUNTS.kept.load(Relaxed)]");
     }
 
+    /// `text` with every white space taken out: what a source test compares
+    /// when the lines' cut is not the point.
+    fn tight(text: &str) -> String {
+        text.split_whitespace().collect()
+    }
+
+    /// What `the_host_copy_switch_reaches_..` does not hold of the copies
+    /// made in card memory the CPU maps, and no run on a PC without the
+    /// D3D12 debug layer shows:
+    /// - an upload in place stores, then fences, then lets the sends' lock
+    ///   go, in a diagnostics build too;
+    /// - each kind keeps the creation call it has elsewhere, placed and
+    ///   committed (its barrier model): a taken buffer's copy with no
+    ///   initial layout, a buffer object's by the legacy call in the
+    ///   common state;
+    /// - a buffer object's mapped copy is counted on the stalls line as
+    ///   placed or committed, inside the one timed call;
+    /// - the committed makers count their buffer among the card buffers
+    ///   made and in the copies' pool, at the residency priority the
+    ///   copies have outside such memory, and so do the mapped set's heaps.
+    #[test]
+    fn host_copies_in_card_memory_the_cpu_maps_keep_their_order_their_creation_calls_and_their_counts() {
+        let shadow = include_str!("shadow.rs");
+        // The store, then the fence.
+        let in_place = fn_text(shadow, "in_place");
+        let stored = once(in_place, "card.write_title(0, src, len)");
+        assert!(stored < once(in_place, "crate::cardwrite::fence();"), "the fence after the store it is for");
+        let upload = fn_text(shadow, "upload_in_place");
+        let beside = once(upload, "let wrote = card.write(0, &beside);");
+        let fenced = once(upload, "crate::cardwrite::fence();");
+        assert!(beside < fenced && fenced < upload.rfind("drop(sends);").expect("the lock let go"), "a diagnostics build: store, fence, then the lock");
+        // The kinds and their creation calls.
+        let capped = tight(fn_text(shadow, "mapped_host_copy_capped"));
+        once(
+            &capped,
+            &tight("let (reuse, written, enhanced) = match kind { MappedCopy::Object { reuse, first } => (reuse, first, false), MappedCopy::Taken => (false, 0, true), };"),
+        );
+        once(&capped, "crate::ownedslab::mapped_copy(size,reuse,written,enhanced)");
+        once(
+            &capped,
+            &tight("let committed = if enhanced { host.owned_title_buffer_mapped(size) } else { host.uav_buffer_mapped(crate::hostmem::Pool::Copies, size) };"),
+        );
+        let ownedslab = include_str!("ownedslab.rs");
+        once(
+            &tight(fn_text(ownedslab, "mapped_copy")),
+            &tight("if enhanced { host.owned_title_buffer(size, Some((&heap, at))) } else { host.uav_buffer_from(&heap, at, size) }"),
+        );
+        let taken = tight(host_fn("owned_title_buffer_mapped"));
+        let object = tight(host_fn("uav_buffer_mapped"));
+        once(&taken, &tight("device.CreateCommittedResource3( &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED,"));
+        once(&object, &tight("self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)"));
+        assert!(!object.contains("CreateCommittedResource3") && !object.contains("BARRIER_LAYOUT"), "the legacy call, as `uav_buffer`'s");
+        let placed_taken = tight(host_fn("owned_title_buffer"));
+        once(&placed_taken, "device.CreatePlacedResource2(heap,offset,&desc,D3D12_BARRIER_LAYOUT_UNDEFINED,");
+        let placed_object = tight(host_fn("uav_buffer_from"));
+        once(&placed_object, "self.device.CreatePlacedResource(heap,from,&desc,D3D12_RESOURCE_STATE_COMMON,None,&mutbuffer)");
+        // Counted, pooled and at the copies' priority: both committed makers, and the set's heaps.
+        for (made, pool) in [(&taken, "Pool::Copies"), (&object, "pool")] {
+            once(made, &tight("let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };"));
+            once(made, &tight("crate::made::at(\"card buffer\", size); MADE[4].fetch_add(1, Ordering::Relaxed); MADE[5].fetch_add(size, Ordering::Relaxed);"));
+            let mapped = once(made, "crate::cardwrite::map_whole(&buffer)");
+            let pooled = once(made, &format!("crate::hostmem::committed({pool},&heap,&buffer);"));
+            let priority = once(made, "crate::residency::set_resource(&self.device,&buffer,crate::residency::Priority::Elevated);");
+            assert!(mapped < pooled && pooled < priority, "what could not be mapped is not counted in the pool");
+        }
+        let make = tight(fn_text(ownedslab, "make"));
+        once(&make, "Set::Mapped=>&MAPPED_COUNTS,");
+        once(&make, "crate::hostmem::heap(crate::hostmem::Pool::Copies,&heap);");
+        once(
+            &make,
+            &tight("Set::Card | Set::Mapped => { crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated); }"),
+        );
+        // The stalls line's counts of a buffer object's mapped copy, inside the one timed call.
+        let asked = tight(fn_text(shadow, "uploaded_copy_asked"));
+        let timed = once(&asked, "crate::stallcost::timed(crate::stallcost::Kind::CopyBuffer,||{");
+        let counted = once(
+            &asked,
+            &tight(
+                "if let Some((buffer, card, placed)) = mapped_host_copy(inplace, size, MappedCopy::Object { reuse, first: len }) { \
+                 crate::stallcost::count(if placed.is_some() { crate::stallcost::Count::Placed } else { crate::stallcost::Count::Committed }); \
+                 return Some((buffer, placed, Some(card))); }",
+            ),
+        );
+        assert!(timed < counted && counted < once(&asked, "crate::ownedslab::card_copy(size,reuse)"));
+    }
+
     /// A buffer in a mapped heap of its own is asked of the route with the
     /// host's own answers (which card memory the CPU maps, Wine, the
     /// caller's cap, the card's room), each refusal is counted, and so is
