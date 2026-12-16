@@ -11399,6 +11399,7 @@ impl Host {
         flags: DXGI_PRESENT,
     ) -> windows::core::HRESULT {
         with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
+            let _presenting = crate::fsrsc::Presenting::new();
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
             unsafe { swap_chain.Present(interval, flags) }
         })
@@ -21480,7 +21481,7 @@ mod mips_retire_batch_tests {
 #[inline]
 fn with_graphics_lock_for<R>(lock: &Mutex<()>, queue: usize, f: impl FnOnce() -> R) -> R {
     if queue == crate::queues::GRAPHICS {
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = if crate::fsrsc::presents() { crate::fsrsc::held_up(lock) } else { lock.lock().unwrap_or_else(|e| e.into_inner()) };
         f()
     } else {
         f()

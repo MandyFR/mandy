@@ -38,7 +38,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU32,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::Instant;
 
 use windows::Win32::Foundation::HWND;
@@ -419,8 +419,9 @@ impl Meter {
         if secs < 5.0 {
             return;
         }
+        let (waits, waited_ms, waited_longest_ms) = HELD_UP.take();
         tracing::info!(
-            "FSR frame generation, AMD's swap chain: {:.1} presents a second, {:.1} pictures shown (its own count); {} generated, {} refused, {} without inputs, {} with a HUD-less picture; between presents longest {:.1} ms; in its Present {:.1} ms each, longest {:.1}",
+            "FSR frame generation, AMD's swap chain: {:.1} presents a second, {:.1} pictures shown (its own count); {} generated, {} refused, {} without inputs, {} with a HUD-less picture; between presents longest {:.1} ms; in its Present {:.1} ms each, longest {:.1}; other threads held up by it {:.1} times a present, {:.2} ms a present, longest {:.1}",
             f64::from(self.presents) / secs,
             self.shown as f64 / secs,
             self.generated,
@@ -430,8 +431,74 @@ impl Meter {
             self.longest_ms,
             self.in_present_ms / f64::from(self.presents.max(1)),
             self.in_present_longest_ms,
+            f64::from(waits) / f64::from(self.presents.max(1)),
+            waited_ms / f64::from(self.presents.max(1)),
+            waited_longest_ms,
         );
         *self = Meter { last: self.last, count: self.count, ..Meter::new() };
+    }
+}
+
+/// What other threads waited for the graphics queue's lock while AMD's swap chain was in its `Present`, which spins
+/// under it: since the last line.
+struct HeldUp {
+    presenting: AtomicBool,
+    times: AtomicU32,
+    us: AtomicU32,
+    longest_us: AtomicU32,
+}
+
+impl HeldUp {
+    const fn new() -> HeldUp {
+        HeldUp { presenting: AtomicBool::new(false), times: AtomicU32::new(0), us: AtomicU32::new(0), longest_us: AtomicU32::new(0) }
+    }
+
+    /// `lock`, with the time it was waited for counted where the present had it as the wait began.
+    fn lock<'a>(&self, lock: &'a Mutex<()>) -> MutexGuard<'a, ()> {
+        match lock.try_lock() {
+            Ok(guard) => return guard,
+            Err(TryLockError::Poisoned(e)) => return e.into_inner(),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        let by_present = self.presenting.load(Relaxed);
+        let from = Instant::now();
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if by_present {
+            let us = u32::try_from(from.elapsed().as_micros()).unwrap_or(u32::MAX);
+            self.times.fetch_add(1, Relaxed);
+            self.us.fetch_add(us, Relaxed);
+            self.longest_us.fetch_max(us, Relaxed);
+        }
+        guard
+    }
+
+    /// How often, how long in all and the longest, in ms; counted anew from here.
+    fn take(&self) -> (u32, f64, f64) {
+        let ms = |us: &AtomicU32| f64::from(us.swap(0, Relaxed)) / 1000.0;
+        (self.times.swap(0, Relaxed), ms(&self.us), ms(&self.longest_us))
+    }
+}
+
+static HELD_UP: HeldUp = HeldUp::new();
+
+/// The graphics queue's lock, where AMD's swap chain presents ([`HeldUp`]).
+pub(crate) fn held_up(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
+    HELD_UP.lock(lock)
+}
+
+/// A present under the graphics queue's lock, for [`HeldUp`].
+pub(crate) struct Presenting;
+
+impl Presenting {
+    pub(crate) fn new() -> Presenting {
+        HELD_UP.presenting.store(true, Relaxed);
+        Presenting
+    }
+}
+
+impl Drop for Presenting {
+    fn drop(&mut self) {
+        HELD_UP.presenting.store(false, Relaxed);
     }
 }
 
@@ -902,6 +969,38 @@ mod tests {
             frames: Ok(1),
             tearing_off: false,
         }
+    }
+
+    /// A thread's wait for the lock while this one holds it for 200 ms, as a present or not.
+    fn waited(presenting: bool) -> (u32, f64, f64) {
+        let (held_up, lock) = (HeldUp::new(), Mutex::new(()));
+        drop(held_up.lock(&lock));
+        assert_eq!(held_up.take(), (0, 0.0, 0.0), "a free lock is no wait");
+        std::thread::scope(|s| {
+            let guard = lock.lock().unwrap();
+            held_up.presenting.store(presenting, Relaxed);
+            let (asks, asked) = std::sync::mpsc::channel();
+            let (held_up, lock) = (&held_up, &lock);
+            let other = s.spawn(move || {
+                asks.send(()).unwrap();
+                drop(held_up.lock(lock));
+            });
+            asked.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(guard);
+            other.join().unwrap();
+        });
+        let first = held_up.take();
+        assert_eq!(held_up.take(), (0, 0.0, 0.0), "counted anew");
+        first
+    }
+
+    #[test]
+    fn a_wait_behind_the_present_is_counted_and_one_behind_another_list_is_not() {
+        let (times, ms, longest) = waited(true);
+        assert_eq!(times, 1);
+        assert!(ms > 0.0 && ms == longest, "{ms} {longest}");
+        assert_eq!(waited(false), (0, 0.0, 0.0));
     }
 
     #[test]
