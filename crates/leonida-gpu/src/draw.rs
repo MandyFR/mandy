@@ -8,7 +8,6 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use leonida_shader::{ResourceType, RootType, UsedResource};
@@ -317,6 +316,28 @@ impl crate::host::Reuse for Views {
         self.indirect = false;
         self.keys.reuse();
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12; a real shader-visible heap, no title"]
+fn a_list_of_an_earlier_task_takes_the_heap_pass_again() {
+    let heap = crate::descriptor::test_view_heap();
+    // Whether task `number`'s list took the pass.
+    let takes = |number: u32| {
+        let recording = crate::phaseorder::recording(number);
+        let list = crate::host::host().unwrap().new_list().unwrap();
+        let mut state = Box::<State>::default();
+        state.set_heaps(&[std::ptr::from_ref(heap.as_ref()).cast()]);
+        let before = HEAP_BUFFER_PASSES.load(Ordering::Relaxed);
+        assert_eq!(state.heap_buffers(&list), heap.host().unwrap().strides_gpu());
+        assert!(recording.noted().asked);
+        list.close();
+        list.release();
+        HEAP_BUFFER_PASSES.load(Ordering::Relaxed) != before
+    };
+    crate::phaseorder::run_started();
+    assert_eq!([40, 50, 3, 9, 1].map(takes), [true, false, true, false, true]);
 }
 
 #[cfg(test)]
@@ -1830,18 +1851,9 @@ struct Span<T = crate::shadow::Shadow> {
 /// (`11, 10, 11`) cannot regress the gate and re-admit a frame.
 /// `saturating_add(1)` gives both `u64::MAX - 1` and `u64::MAX` the stamp
 /// `u64::MAX`, which is admitted once.
-fn admit_heap_pass_frame(last_stamp: &AtomicU64, frame: u64) -> bool {
+pub(crate) fn admit_heap_pass_frame(last_stamp: &AtomicU64, frame: u64) -> bool {
     let stamp = frame.saturating_add(1);
     last_stamp.fetch_max(stamp, Ordering::AcqRel) < stamp
-}
-
-/// The last frame whose pass over the heap's buffer views was taken, as
-/// [`admit_heap_pass_frame`] stamps it.
-static HEAP_PASS_FRAME: AtomicU64 = AtomicU64::new(0);
-
-/// Whether a list took the pass over the heap's buffer views for `frame`.
-pub(crate) fn heap_pass_taken(frame: u64) -> bool {
-    HEAP_PASS_FRAME.load(Ordering::Acquire) >= frame.saturating_add(1)
 }
 
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
@@ -4171,23 +4183,13 @@ impl State {
         // Once per frame, but again for a list of a render phase that is
         // submitted before every one that took it: with phases recorded out
         // of the title's order the first list recorded is not the first
-        // submitted (`crate::phaseorder`).
-        static WHOLE_PASS: Mutex<()> = Mutex::new(());
-        crate::phaseorder::asks();
+        // submitted. Admitted passes go one by one through refresh, so a
+        // later frame cannot overtake an earlier frame's copies
+        // (`crate::phaseorder`).
         let frame = crate::frame::current();
-        if heap_pass_taken(frame) && !crate::phaseorder::before_the_carrier() {
+        let Some(pass) = crate::phaseorder::PASS.take(frame) else {
             return Some(gpu);
-        }
-        // Serialize admitted passes through refresh so a later frame cannot
-        // overtake an earlier frame's copies.
-        let _pass = crate::phasestats::lock(&WHOLE_PASS);
-        let again = heap_pass_taken(frame);
-        if again && !crate::phaseorder::before_the_carrier() {
-            return Some(gpu);
-        }
-        // The carrier first: who finds the frame's pass taken finds by whom.
-        crate::phaseorder::carries(again);
-        admit_heap_pass_frame(&HEAP_PASS_FRAME, frame);
+        };
         crate::phasestats::pass_taken();
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
@@ -4421,13 +4423,12 @@ impl State {
         // copy is refreshed at most once per strictly newer frame without
         // keeping a map of past copy IDs.
         for (shadow, from, to) in spans.iter() {
-            // (Taken again for a list submitted earlier: that one needs it.)
-            if shadow.unwatched() && !shadow.whole_due(frame) && !again {
+            if pass.leaves_out(shadow.unwatched(), || shadow.whole_due(frame)) {
                 continue;
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
-        drop(_pass);
+        drop(pass);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
