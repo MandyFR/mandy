@@ -134,6 +134,10 @@ What Mandy takes from each project, file by file. The short list is in the READM
   (`crates/leonida-gpu/src/pipeline/blobs.rs`, `crates/leonida-gpu/src/pipeline/library.rs`).
 - **[Kosko4578/yotikz](https://github.com/Kosko4578/yotikz)** (GPL-3.0): its `10f0735e7` is the source of the heap buffer
   views pass shared out to scoped threads (`crates/leonida-gpu/src/viewpass.rs`, `LEONIDA_VIEW_PASS_THREADS`).
+- **[ka1qux/clancy-larp](https://github.com/ka1qux/clancy-larp)** (GPL-3.0-or-later): its `71d13b05b0` is the source
+  of the mip handles' send finding each texture of a burst through a map of their addresses, in place of a look
+  through every one before it (`crate::mips::first_seen`, `Host::mips_send` in `crates/leonida-gpu/src/host.rs`);
+  the parity test and the time on the frame-rate line are written here.
 - **Kestrel** (GPL-3.0), version 0.15: the early send of the copies queued before a submission to the copy queue
   (`LEONIDA_COPY_EARLY`, `crates/leonida-gpu/src/host.rs` `Host::copy_early`), reimplemented on our submission path.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own

@@ -2531,6 +2531,11 @@ fn busy_text(busy: Option<f64>) -> String {
     }
 }
 
+/// The mip handles' sends ahead of submissions (`Host::mips_send`), since
+/// the last frame-rate line: microseconds on the submitting thread, and the
+/// ops they sent.
+pub(crate) static MIPS_SEND: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Of the preparing: title memory copies (microseconds, bytes), since the
 /// last frame-rate line.
 pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 2] = [
@@ -9292,20 +9297,35 @@ impl Host {
             return;
         }
         let _zone = leonida_tracy::zone!("mips: the handles' copies");
+        // The send's time and ops, for the frame-rate line, on every way out.
+        struct Timed(std::time::Instant, u64);
+        impl Drop for Timed {
+            fn drop(&mut self) {
+                MIPS_SEND[0].fetch_add(self.0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                MIPS_SEND[1].fetch_add(self.1, Ordering::Relaxed);
+            }
+        }
+        let _timed = Timed(std::time::Instant::now(), ops.len() as u64);
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
             texture: ID3D12Resource,
             state: D3D12_RESOURCE_STATES,
         }
         // (A texture the host had no memory for has no copy and no state.)
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
+        // Found through `at`, by the `Arc`'s address (`crate::mips::first_seen`,
+        // adapted from a GPL-3.0 port (see docs/credits.md)): a look through
+        // `seen` for each op grew with the square of a burst's textures.
+        fn find(seen: &mut Vec<Seen>, at: &mut FastMap<usize, usize>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
+            if !crate::mips::send_hashed()
+                && let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted))
+            {
                 return Some(i);
             }
-            let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
-            let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
-            seen.push(Seen { hosted: hosted.clone(), texture, state });
-            Some(seen.len() - 1)
+            crate::mips::first_seen(seen, at, std::sync::Arc::as_ptr(hosted) as usize, || {
+                let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+                let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
+                Some(Seen { hosted: hosted.clone(), texture, state })
+            })
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
@@ -9319,6 +9339,7 @@ impl Host {
         };
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
+        let mut at: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
@@ -9331,7 +9352,7 @@ impl Host {
                     match op {
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
-                            let Some(i) = find(&mut seen, into) else { continue };
+                            let Some(i) = find(&mut seen, &mut at, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
@@ -9351,7 +9372,7 @@ impl Host {
                             }
                         }
                         Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                            let (Some(f), Some(i)) = (find(&mut seen, &mut at, from), find(&mut seen, &mut at, into)) else {
                                 continue;
                             };
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
@@ -9374,7 +9395,7 @@ impl Host {
                             }
                         }
                         Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, hosted);
+                            let _ = find(&mut seen, &mut at, hosted);
                             shows.push((*handle, hosted.clone()));
                         }
                     }
@@ -16263,13 +16284,16 @@ impl Meter {
             // Of every second since the last line, not the last one alone.
             let (fps, ms, [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect], busy) =
                 std::mem::take(&mut self.headline).figures();
+            let [mips_us, mips_ops] = MIPS_SEND.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / line_frames.max(1.0));
             tracing::info!(
-                "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
-                 on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made){listed}, {indirect:.0} indirect executions; {busy}",
+                "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; mip \
+                 handles' sends {mips_ms:.3} ms {mips_ops:.1} ops; {gpu:.1} ms on the GPU; {back_ms:.1} ms copying back \
+                 {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: {dropped:.0} without a host pipeline \
+                 ({making} being made){listed}, {indirect:.0} indirect executions; {busy}",
                 making = crate::pipeline::making(),
                 listed = crate::draw::listed_text(crate::draw::take_listed()),
                 busy = busy_text(busy),
+                mips_ms = mips_us / 1e3,
             );
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
                 let line = card_memory_line(groups);
