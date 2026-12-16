@@ -2169,6 +2169,19 @@ fn keep_unecho(unechoed: &mut std::collections::HashSet<u32>, index: u32, was_ec
     }
 }
 
+/// The loop's step for a look that found no copy: takes the echo from the
+/// slot (`unecho`, [`crate::descriptor::host::HostHeap::unecho`]) and keeps
+/// what the check needs of it ([`keep_unecho`]).
+fn note_unecho(
+    index: u32,
+    mut unecho: impl FnMut(u32) -> bool,
+    unechoed: &mut std::collections::HashSet<u32>,
+    check: bool,
+) {
+    let was_echo = unecho(index);
+    keep_unecho(unechoed, index, was_echo, check);
+}
+
 /// One pass's word on the watches: `now` what each slot's pick holds after
 /// the pass's looks, `in_normal` whether the pass's normal naming (not an
 /// echo's) lists it. Returns how many were put right (lost then fixed) and
@@ -2181,12 +2194,13 @@ fn settle_lost(
     watches: &mut Vec<LostWatch>,
     now: impl Fn(u32) -> Option<Stamp>,
     in_normal: impl Fn(u32) -> bool,
-) -> (u64, u64) {
-    let (mut fixed, mut still) = (0, 0);
+) -> (u64, u64, u64) {
+    let (mut fixed, mut still, mut written) = (0, 0, 0);
     watches.retain_mut(|watch| {
         watch.age += 1;
         let normal = in_normal(watch.slot);
         if normal && now(watch.slot) != watch.found {
+            written += 1;
             false
         } else if normal {
             fixed += 1;
@@ -2198,7 +2212,36 @@ fn settle_lost(
             true
         }
     });
-    (fixed, still)
+    (fixed, still, written)
+}
+
+/// The most lost echoes watched at once.
+const LOST_WATCHES: usize = 4096;
+
+/// What one pass did to the watches: the lost echoes it added, those put
+/// right by the normal path, those still wrong for good, and those written
+/// again and looked at (a normal delay). Over passes, what was added is
+/// what was fixed, still wrong or written, plus the watches left.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LostStep {
+    added: u64,
+    fixed: u64,
+    still: u64,
+    written: u64,
+}
+
+/// A pass over the watches ([`settle_lost`]), then the `new` lost echoes
+/// of the pass join them, as many as the room left allows.
+fn lost_step(
+    watches: &mut Vec<LostWatch>,
+    new: &[(u32, Option<Stamp>)],
+    now: impl Fn(u32) -> Option<Stamp>,
+    in_normal: impl Fn(u32) -> bool,
+) -> LostStep {
+    let (fixed, still, written) = settle_lost(watches, now, in_normal);
+    let take = new.len().min(LOST_WATCHES.saturating_sub(watches.len()));
+    watches.extend(new[..take].iter().map(|&(slot, found)| LostWatch { slot, found, age: 0 }));
+    LostStep { added: take as u64, fixed, still, written }
 }
 
 /// What the check makes of its echoes.
@@ -4636,7 +4679,7 @@ impl State {
             if tracked && now.as_ref().is_none_or(|picked| picked.copy.is_none()) {
                 // No copy found: the first copy kept for a buffer is told
                 // to no one, so the slot must be looked at again.
-                keep_unecho(&mut unechoed, index, host.unecho(index), check);
+                note_unecho(index, |slot| host.unecho(slot), &mut unechoed, check);
             }
             if let Some((named, seq_then, ended_then)) = echo_before {
                 let was = picks.slots.get(&index);
@@ -4675,14 +4718,14 @@ impl State {
             // The lost ones of the passes before: put right by the normal
             // path, or not. Then this pass's own join them.
             let mut watches = std::mem::take(&mut picks.lost);
-            let (fixed, still) = settle_lost(
+            let step = lost_step(
                 &mut watches,
+                &outcome.lost_slots,
                 |slot| stamp(picks.slots.get(&slot)),
                 |slot| slots.binary_search(&slot).is_ok() && echo_only.binary_search(&slot).is_err(),
             );
-            crate::viewpass::tally_lost_fates(fixed, still);
-            watches.extend(outcome.lost_slots.iter().map(|&(slot, found)| LostWatch { slot, found, age: 0 }));
-            watches.truncate(4096);
+            crate::viewpass::tally_lost_fates(step.fixed, step.still);
+            crate::viewpass::tally_lost_totals(step.added, step.fixed, step.still, step.written, watches.len());
             picks.lost = watches;
             break;
         }
@@ -9012,7 +9055,7 @@ mod picks_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{Picked, Picks, admit_heap_pass_frame, joined, late_echoes, check_outcome, EchoLook, LostWatch, keep_unecho, settle_lost, Stamp};
+    use super::{Picked, Picks, admit_heap_pass_frame, joined, late_echoes, check_outcome, EchoLook, LostWatch, LostStep, keep_unecho, lost_step, note_unecho, settle_lost, Stamp};
 
     fn snap_sorted(picks: &mut Picks<u32>) -> Vec<(u32, u64, u64)> {
         let mut out: Vec<(u32, u64, u64)> =
@@ -9217,18 +9260,18 @@ mod picks_tests {
     #[test]
     fn a_lost_echo_the_normal_path_puts_right_next_pass_counts_fixed() {
         let mut watches = vec![lost(1, SEEN)];
-        let (fixed, still) = settle_lost(&mut watches, |_| SEEN, |_| true);
-        assert_eq!((fixed, still, watches.len()), (1, 0, 0));
+        let (fixed, still, written) = settle_lost(&mut watches, |_| SEEN, |_| true);
+        assert_eq!((fixed, still, written, watches.len()), (1, 0, 0, 0));
     }
 
     #[test]
     fn a_lost_echo_still_wrong_after_three_passes_counts_lost_for_good() {
         let mut watches = vec![lost(1, SEEN)];
         for _ in 0..2 {
-            assert_eq!(settle_lost(&mut watches, |_| SEEN, |_| false), (0, 0));
+            assert_eq!(settle_lost(&mut watches, |_| SEEN, |_| false), (0, 0, 0));
             assert_eq!(watches.len(), 1);
         }
-        assert_eq!(settle_lost(&mut watches, |_| SEEN, |_| false), (0, 1));
+        assert_eq!(settle_lost(&mut watches, |_| SEEN, |_| false), (0, 1, 0));
         assert!(watches.is_empty());
     }
 
@@ -9239,13 +9282,52 @@ mod picks_tests {
         // skip would have looked at it.
         let mut watches = vec![lost(1, SEEN), lost(2, SEEN)];
         let now = |slot| if slot == 1 { MOVED } else { SEEN };
-        assert_eq!(settle_lost(&mut watches, now, |slot| slot == 1), (0, 0));
+        assert_eq!(settle_lost(&mut watches, now, |slot| slot == 1), (0, 0, 1));
         assert_eq!(watches.len(), 1);
         // One nothing looked at is counted as before, moved or not.
         let mut watches = vec![lost(1, SEEN)];
-        assert_eq!(settle_lost(&mut watches, |_| MOVED, |_| false), (0, 0));
-        assert_eq!(settle_lost(&mut watches, |_| MOVED, |_| false), (0, 0));
-        assert_eq!(settle_lost(&mut watches, |_| MOVED, |_| false), (0, 1));
+        assert_eq!(settle_lost(&mut watches, |_| MOVED, |_| false), (0, 0, 0));
+        assert_eq!(settle_lost(&mut watches, |_| MOVED, |_| false), (0, 0, 0));
+        assert_eq!(settle_lost(&mut watches, |_| MOVED, |_| false), (0, 1, 0));
+    }
+
+    #[test]
+    fn note_unecho_keeps_what_the_closure_says() {
+        let mut unechoed = std::collections::HashSet::new();
+        let mut answers = [true, false].into_iter();
+        note_unecho(7, |_| answers.next().unwrap(), &mut unechoed, true);
+        note_unecho(8, |_| answers.next().unwrap(), &mut unechoed, true);
+        assert!(unechoed.contains(&7));
+        assert!(!unechoed.contains(&8));
+    }
+
+    /// Over passes, what was lost is what was fixed, still wrong, written
+    /// again, or still watched.
+    #[test]
+    fn the_lost_totals_add_up_over_passes() {
+        let mut watches = Vec::new();
+        let mut total = LostStep::default();
+        let mut add = |step: LostStep| {
+            total.added += step.added;
+            total.fixed += step.fixed;
+            total.still += step.still;
+            total.written += step.written;
+        };
+        // What each slot's pick reads: slot 3 moves after pass 3.
+        let reads = std::cell::Cell::new(SEEN);
+        let now = |slot: u32| if slot == 3 { reads.get() } else { SEEN };
+        // Pass 1: slots 1, 2 and 3 lost.
+        add(lost_step(&mut watches, &[(1, SEEN), (2, SEEN), (3, SEEN)], now, |_| false));
+        // Pass 2: the normal path looks at slot 1 (fixed).
+        add(lost_step(&mut watches, &[], now, |slot| slot == 1));
+        // Pass 3: slot 4 lost; slot 3 written again and looked at; 2 waits.
+        reads.set(MOVED);
+        add(lost_step(&mut watches, &[(4, SEEN)], now, |slot| slot == 3));
+        // Pass 4: slot 2 has waited three passes (still wrong); 4 waits.
+        add(lost_step(&mut watches, &[], now, |_| false));
+        assert_eq!((total.fixed, total.still, total.written), (1, 1, 1));
+        assert_eq!(total.added, total.fixed + total.still + total.written + watches.len() as u64);
+        assert_eq!((total.added, watches.len()), (4, 1));
     }
 
     /// The real sequence: the pass's making names the slot (an echo), its

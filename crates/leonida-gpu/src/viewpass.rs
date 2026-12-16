@@ -200,6 +200,10 @@ const LOST: usize = 12;
 /// (lost then fixed) and those still wrong after a few passes.
 const FIXED: usize = 15;
 const STILL: usize = 16;
+/// Since the game began (never taken back): the lost echoes watched, those
+/// put right by the normal path, those still wrong for good, those written
+/// again and looked at, and those still watched.
+static TOTALS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// How many causes of a lost echo ([`LOST`] and the two after it).
 pub(crate) const LOST_CAUSES: usize = 3;
 
@@ -237,6 +241,15 @@ pub(crate) fn tally_echo_changes(delayed: u64, lost: [u64; LOST_CAUSES]) {
 pub(crate) fn tally_lost_fates(fixed: u64, still: u64) {
     COUNTS[FIXED].fetch_add(fixed, Relaxed);
     COUNTS[STILL].fetch_add(still, Relaxed);
+}
+
+/// Adds a pass's lost echoes to the totals ([`TOTALS`]), `pending` being
+/// those still watched now.
+pub(crate) fn tally_lost_totals(added: u64, fixed: u64, still: u64, written: u64, pending: usize) {
+    for (total, n) in TOTALS.iter().zip([added, fixed, still, written]) {
+        total.fetch_add(n, Relaxed);
+    }
+    TOTALS[4].store(pending as u64, Relaxed);
 }
 
 /// Counts `n` echoes looked at again late (or, in the check, that would be).
@@ -286,7 +299,7 @@ pub(crate) fn line(frames: f64) {
             format!(
                 " ({:.2} with a changed view: {:.2} delayed, {:.2} lost, of those {:.2} with no copy yet, {:.2} with \
                  another copy, {:.2} other; {:.2} looked at again late; lost then fixed by a later pass {:.2}, lost and still \
-                 wrong {:.2})",
+                 wrong {:.2}; totals since the start: lost {} = fixed {} + still {} + written again {} + pending {})",
                 (delayed + lost0 + lost1 + lost2) as f64 / frames,
                 delayed as f64 / frames,
                 (lost0 + lost1 + lost2) as f64 / frames,
@@ -296,6 +309,11 @@ pub(crate) fn line(frames: f64) {
                 redone as f64 / frames,
                 fixed as f64 / frames,
                 still as f64 / frames,
+                TOTALS[0].load(Relaxed),
+                TOTALS[1].load(Relaxed),
+                TOTALS[2].load(Relaxed),
+                TOTALS[3].load(Relaxed),
+                TOTALS[4].load(Relaxed),
             )
         } else if echo_skip() {
             format!(" ({:.2} looked at again late)", redone as f64 / frames)
