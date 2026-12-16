@@ -544,6 +544,60 @@ fn feed() -> Held {
     Held(FEED.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// Since the last frame line: the lock sections of announcements that
+/// found the feed's lock held and waited for it, and the nanoseconds they
+/// waited; then those among them that were writes of the layer's own
+/// ([`Event::Layer`], made on the submitting thread), and theirs. Apart
+/// from [`COUNTS`], whose lines every announcement writes.
+static WAITED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The locks a [`feed_waited`] found held, as it goes to block on one: a
+/// test sees its caller blocked by it.
+#[cfg(test)]
+static BLOCKED_ON: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// `lock` taken, and the time waited for it if it was held: tried first,
+/// and when it is free no clock is read.
+fn feed_waited(lock: &'static Mutex<Feed>) -> (Held, Option<std::time::Duration>) {
+    match lock.try_lock() {
+        Ok(feed) => return (Held(feed), None),
+        Err(std::sync::TryLockError::Poisoned(e)) => return (Held(e.into_inner()), None),
+        Err(std::sync::TryLockError::WouldBlock) => {}
+    }
+    #[cfg(test)]
+    BLOCKED_ON.lock().unwrap_or_else(|e| e.into_inner()).push(lock as *const Mutex<Feed> as usize);
+    let began = std::time::Instant::now();
+    let feed = Held(lock.lock().unwrap_or_else(|e| e.into_inner()));
+    (feed, Some(began.elapsed()))
+}
+
+/// An announcement of `event` waited `waited` for the feed's lock
+/// ([`WAITED`]).
+fn lock_waited(event: Event, waited: std::time::Duration) {
+    let ns = waited.as_nanos() as u64;
+    WAITED[0].fetch_add(1, Ordering::Relaxed);
+    WAITED[1].fetch_add(ns, Ordering::Relaxed);
+    if event == Event::Layer {
+        WAITED[2].fetch_add(1, Ordering::Relaxed);
+        WAITED[3].fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
+/// Since the last frame line: the nanoseconds the title's enqueues spent
+/// in their announcements, on the thread that enqueues, and the bytes they
+/// announced ([`enqueue_took`]).
+static ENQUEUE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// One enqueue of the title's lists spent `ns` nanoseconds announcing
+/// `bytes` bytes (its released and retired transient pages), on the thread
+/// that enqueues: what the feed costs the thread the frame waits for,
+/// fed by copies or written in place. The hooks tell it once per enqueue
+/// that announced a range.
+pub fn enqueue_took(ns: u64, bytes: u64) {
+    ENQUEUE[0].fetch_add(ns, Ordering::Relaxed);
+    ENQUEUE[1].fetch_add(bytes, Ordering::Relaxed);
+}
+
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
     let released = match FEED.try_lock() {
         Ok(mut feed) => feed.staging.trim(finished, now),
@@ -589,6 +643,21 @@ fn fed_counts(c: &[u64; 2 * EVENTS + 6]) -> [u64; 3] {
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
+}
+
+/// One frame line's counts of the feed as `crate::copyshare`'s line takes
+/// them (`Minute::fed`): the ranges taken, their bytes and the lock's time
+/// ([`fed_counts`]), what was written in place ([`WROTE`]), the waits for
+/// the lock ([`WAITED`]) and the enqueues' time ([`ENQUEUE`]), each at its
+/// place; 0 where nothing counts yet.
+fn fed_minute(counts: [u64; 3], wrote: [u64; 3], waited: [u64; 4], enqueue: [u64; 2]) -> [u64; crate::copyshare::FED] {
+    use crate::copyshare::{FED_ENQUEUE, FED_WAITED};
+    let mut fed = [0; crate::copyshare::FED];
+    fed[..3].copy_from_slice(&counts);
+    fed[3..6].copy_from_slice(&wrote);
+    fed[FED_WAITED..FED_WAITED + 4].copy_from_slice(&waited);
+    fed[FED_ENQUEUE..FED_ENQUEUE + 2].copy_from_slice(&enqueue);
+    fed
 }
 
 /// Since the last frame line: ranges taken at announcements that were
@@ -1060,7 +1129,10 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     loop {
-        let mut feed = feed();
+        let (mut feed, waited) = feed_waited(&FEED);
+        if let Some(waited) = waited {
+            lock_waited(event, waited);
+        }
         let held = std::time::Instant::now();
         let Some(heap) = &feed.heap else {
             drop(feed);
@@ -2161,8 +2233,10 @@ pub(crate) fn report(frames: f64) {
 pub(crate) fn line(frames: f64) {
     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     let wrote = WROTE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    let [ranges, bytes, held_ns] = fed_counts(&c);
-    crate::copyshare::fed_second([ranges, bytes, held_ns, wrote[0], wrote[1], wrote[2]]);
+    let waited = WAITED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let enqueue = ENQUEUE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let fed = fed_minute(fed_counts(&c), wrote, waited, enqueue);
+    crate::copyshare::fed_second(fed);
     if !made() {
         return;
     }
@@ -3015,6 +3089,55 @@ mod tests {
         let from = code.find("\n    fn enter(&'static self) -> InFlightGuard {\n").expect("the lock-free entry");
         let body = &code[from..from + code[from..].find("\n    }\n").expect("its end")];
         assert_eq!(body.matches("self.epoch.load(").count(), 2, "the lock-free entry looks again after its add: {body}");
+    }
+
+    /// An announcement that finds the feed's lock free takes it and is not
+    /// timed; one that finds it held is timed from before it blocks until
+    /// it has the lock. The waits are counted, those of the layer's own
+    /// writes among them and apart.
+    #[test]
+    fn an_announcement_that_found_the_lock_free_reads_no_clock_and_one_that_waited_is_timed() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        let (held, waited) = feed_waited(&LOCK);
+        assert_eq!(waited, None, "the lock was free");
+        let caller = std::thread::spawn(|| feed_waited(&LOCK).1);
+        let lock = &LOCK as *const Mutex<Feed> as usize;
+        let blocked = || BLOCKED_ON.lock().unwrap_or_else(|e| e.into_inner()).contains(&lock);
+        assert!(until(blocked), "the caller did not go to block on the lock held");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        drop(held);
+        let waited = caller.join().expect("the caller").expect("a wait for a lock held is timed");
+        assert!(waited > std::time::Duration::ZERO);
+        let (_, again) = feed_waited(&LOCK);
+        assert_eq!(again, None, "free again");
+
+        let _counted = counted();
+        let before = WAITED.each_ref().map(|c| c.load(Ordering::Relaxed));
+        lock_waited(Event::WriteBack, std::time::Duration::from_nanos(300));
+        lock_waited(Event::Layer, std::time::Duration::from_nanos(500));
+        let now = WAITED.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let since: Vec<u64> = now.iter().zip(before).map(|(n, b)| n - b).collect();
+        assert_eq!(since, [2, 800, 1, 500], "every wait, and the layer's own among them");
+    }
+
+    /// The enqueue's time and bytes are summed for the frame line, and
+    /// each of the feed's counts reaches the minute line at its place.
+    #[test]
+    fn the_enqueues_time_and_the_waits_reach_the_minute_line_at_their_places() {
+        use crate::copyshare::{FED, FED_ENQUEUE, FED_WAITED};
+        let _counted = counted();
+        let before = ENQUEUE.each_ref().map(|c| c.load(Ordering::Relaxed));
+        enqueue_took(1_500, 4096);
+        enqueue_took(500, 64);
+        let now = ENQUEUE.each_ref().map(|c| c.load(Ordering::Relaxed));
+        assert_eq!([now[0] - before[0], now[1] - before[1]], [2_000, 4_160]);
+        let fed = fed_minute([1, 2, 3], [4, 5, 6], [7, 8, 9, 10], [11, 12]);
+        assert_eq!(fed.len(), FED);
+        assert_eq!(fed[..6], [1, 2, 3, 4, 5, 6]);
+        assert_eq!(fed[FED_WAITED..FED_WAITED + 4], [7, 8, 9, 10]);
+        assert_eq!(fed[FED_ENQUEUE..FED_ENQUEUE + 2], [11, 12]);
+        let told: u64 = fed.iter().sum();
+        assert_eq!(told, (1..=12).sum::<u64>(), "nothing else counts yet: {fed:?}");
     }
 
     /// One at a time for the tests that read the feed's counts ([`WROTE`],

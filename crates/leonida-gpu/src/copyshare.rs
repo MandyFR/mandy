@@ -111,6 +111,28 @@ pub(crate) fn kind(classes: Option<u8>) -> Behind {
 /// How often the line is said, in seconds.
 pub(crate) const EVERY: f64 = 60.0;
 
+/// How many counts of the feed a frame line hands over ([`fed_second`],
+/// `crate::heapfeed::line`): the six first as `Minute::fed` says, then
+/// those at the places below.
+pub(crate) const FED: usize = 21;
+/// Sends to the copy queue and host submissions that asked for the fed
+/// heap's writes in flight, those that found one, nanoseconds they waited.
+pub(crate) const FED_MET: usize = 6;
+/// Lock sections of announcements that waited for the feed's lock and
+/// their nanoseconds; those of the layer's own writes among them and
+/// theirs.
+pub(crate) const FED_WAITED: usize = 9;
+/// In-place writes that were timed: their bytes and nanoseconds.
+pub(crate) const FED_TIMED: usize = 13;
+/// The enqueues' announcements on the enqueueing thread: nanoseconds, and
+/// the bytes announced.
+pub(crate) const FED_ENQUEUE: usize = 15;
+/// Writes into upload memory outside the feed's lock that were timed:
+/// their bytes and nanoseconds.
+pub(crate) const FED_STAGED: usize = 17;
+/// Writes that overlapped another in flight, and the bytes they shared.
+pub(crate) const FED_OVERLAP: usize = 19;
+
 /// The sums since the last line.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Minute {
@@ -131,8 +153,8 @@ pub(crate) struct Minute {
     by: [[u64; 2]; 4],
     /// The feed: ranges taken at announcements, their bytes, nanoseconds
     /// its lock was held; ranges written in place, their bytes, ranges
-    /// outside the mapping.
-    fed: [u64; 6],
+    /// outside the mapping; then what the `FED_` places below name.
+    fed: [u64; FED],
     /// Uploads written in place (`crate::shadow::in_place_taken`): of
     /// buffer objects and their bytes, of taken buffers and their bytes,
     /// and those outside their mapping.
@@ -148,7 +170,7 @@ impl Minute {
             early: 0,
             waits: [0; 2],
             by: [[0; 2]; 4],
-            fed: [0; 6],
+            fed: [0; FED],
             owned: [0; 5],
         }
     }
@@ -181,7 +203,7 @@ impl Minute {
     }
 
     /// One frame line's counts of the feed.
-    pub(crate) fn add_fed(&mut self, fed: [u64; 6]) {
+    pub(crate) fn add_fed(&mut self, fed: [u64; FED]) {
         for (sum, n) in self.fed.iter_mut().zip(fed) {
             *sum += n;
         }
@@ -201,7 +223,7 @@ impl Minute {
     pub(crate) fn line(&self, state: &str) -> Option<String> {
         let nothing = self.counts.iter().all(|&v| v == 0)
             && self.waits == [0, 0]
-            && self.fed == [0; 6]
+            && self.fed == [0; FED]
             && self.owned == [0; 5];
         if self.frames <= 0.0 || nothing {
             return None;
@@ -218,11 +240,34 @@ impl Minute {
             Behind::NotKept,
         ]
         .map(by);
+        let ms = |ns: u64| ns as f64 / 1e6 / self.frames;
+        // Megabytes a second over what was timed; 0 with nothing timed.
+        let rate = |bytes: u64, ns: u64| {
+            if ns == 0 {
+                0.0
+            } else {
+                bytes as f64 / 1e6 / (ns as f64 / 1e9)
+            }
+        };
+        let (met, waited) = (&self.fed[FED_MET..FED_MET + 3], &self.fed[FED_WAITED..FED_WAITED + 4]);
+        let (timed, staged) = (&self.fed[FED_TIMED..FED_TIMED + 2], &self.fed[FED_STAGED..FED_STAGED + 2]);
+        let (enqueue, overlap) = (&self.fed[FED_ENQUEUE..FED_ENQUEUE + 2], &self.fed[FED_OVERLAP..FED_OVERLAP + 2]);
+        let timed_share = if self.fed[4] == 0 {
+            0.0
+        } else {
+            100.0 * timed[0] as f64 / self.fed[4] as f64
+        };
         let mut line = format!(
             "copy queue: over the last {:.0} s, per frame over {:.0} frames\n  \
              the fed graphics heap: {:.0} ranges taken at announcements ({:.2} MB), the feed's lock held {:.1} \
              microseconds; sent as {:.1} copies ({:.2} MB)\n  \
              written in place: {:.0} of the ranges taken ({:.2} MB), {:.2} outside the mapping\n  \
+             the feed's lock: announcements that waited for it {:.1} ({:.3} ms), writes of ours among them {:.1} \
+             ({:.3} ms); the enqueue's announcements {:.3} ms for {:.2} MB\n  \
+             writes in flight: sends to the copy queue and submissions that found one {:.2} of {:.1} (waited {:.3} \
+             ms); overlapping another in flight {:.2} ({:.3} MB, LEONIDA_CARD_TIMES)\n  \
+             writes of 4096 bytes or more, timed: into upload memory outside the lock {:.2} MB at {:.0} MB/s; in \
+             place {:.2} MB at {:.0} MB/s ({:.0} % of the bytes written in place)\n  \
              others sent: buffer objects {:.1} copies ({:.2} MB), taken buffers {:.1} ({:.2} MB), pieces {:.1} \
              ({:.2} MB)\n  \
              {:.1} lists, {:.1} fence signals ({:.1} at a submission's head, LEONIDA_COPY_EARLY)\n  \
@@ -239,6 +284,22 @@ impl Minute {
             n(self.fed[3]),
             mb(self.fed[4]),
             n(self.fed[5]),
+            n(waited[0]),
+            ms(waited[1]),
+            n(waited[2]),
+            ms(waited[3]),
+            ms(enqueue[0]),
+            mb(enqueue[1]),
+            n(met[1]),
+            n(met[0]),
+            ms(met[2]),
+            n(overlap[0]),
+            mb(overlap[1]),
+            mb(staged[0]),
+            rate(staged[0], staged[1]),
+            mb(timed[0]),
+            rate(timed[0], timed[1]),
+            timed_share,
             o.0,
             o.1,
             t.0,
@@ -333,7 +394,7 @@ fn drained() -> [[u64; 2]; 4] {
 
 /// One frame line's counts of the feed (`crate::heapfeed::line`, called
 /// before [`second`]).
-pub(crate) fn fed_second(fed: [u64; 6]) {
+pub(crate) fn fed_second(fed: [u64; FED]) {
     MINUTE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -593,6 +654,32 @@ mod tests {
         assert_eq!(minute, Minute::new());
     }
 
+    /// A frame line's counts of the feed, each group at its place.
+    fn fed_of(
+        first: [u64; 6],
+        met: [u64; 3],
+        waited: [u64; 4],
+        timed: [u64; 2],
+        enqueue: [u64; 2],
+        staged: [u64; 2],
+        overlap: [u64; 2],
+    ) -> [u64; FED] {
+        let mut fed = [0; FED];
+        fed[..6].copy_from_slice(&first);
+        fed[FED_MET..FED_MET + 3].copy_from_slice(&met);
+        fed[FED_WAITED..FED_WAITED + 4].copy_from_slice(&waited);
+        fed[FED_TIMED..FED_TIMED + 2].copy_from_slice(&timed);
+        fed[FED_ENQUEUE..FED_ENQUEUE + 2].copy_from_slice(&enqueue);
+        fed[FED_STAGED..FED_STAGED + 2].copy_from_slice(&staged);
+        fed[FED_OVERLAP..FED_OVERLAP + 2].copy_from_slice(&overlap);
+        fed
+    }
+
+    /// The six first counts alone.
+    fn fed6(first: [u64; 6]) -> [u64; FED] {
+        fed_of(first, [0; 3], [0; 4], [0; 2], [0; 2], [0; 2], [0; 2])
+    }
+
     /// Every figure differs from every other, so that two of them changing
     /// places shows.
     fn a_minute() -> Minute {
@@ -620,14 +707,28 @@ mod tests {
                 [395, 370],
                 [[100, 90], [250, 245], [35, 30], [10, 5]],
             );
-            minute.add_fed([
-                450_000,
-                1_550_000_000,
-                60_000_000,
-                440_000,
-                1_525_000_000,
-                50,
-            ]);
+            minute.add_fed(fed_of(
+                [
+                    450_000,
+                    1_550_000_000,
+                    60_000_000,
+                    440_000,
+                    1_525_000_000,
+                    50,
+                ],
+                // 460 sends and submissions asked, 115 found a write and waited 21 ms in all.
+                [23_000, 5_750, 1_050_000_000],
+                // 2,000 lock sections waited 44 ms, 150 of them writes of ours, 2.5 ms.
+                [100_000, 2_200_000_000, 7_500, 125_000_000],
+                // 610 MB timed in place in 0.254 s: 2,400 MB/s; 20 % of the 3,050 MB written.
+                [305_000_000, 127_083_333],
+                // The enqueues: 1.9 ms a frame for 12.6 MB.
+                [95_000_000, 630_000_000],
+                // 800 MB timed into upload memory in 0.1 s: 8,000 MB/s.
+                [400_000_000, 50_000_000],
+                // 12 writes overlapped another in flight, over 3 KB.
+                [6, 1_500],
+            ));
         }
         // Uploads written in place: buffer objects 6,100 of 1,410 MB, taken buffers 1,050 of 810 MB, 300 outside.
         minute.add_owned([6_100, 1_410_000_000, 1_050, 810_000_000, 300]);
@@ -645,6 +746,12 @@ mod tests {
                  the fed graphics heap: 9000 ranges taken at announcements (31.00 MB), the feed's lock held 1200.0 \
                  microseconds; sent as 7000.0 copies (30.00 MB)\n  \
                  written in place: 8800 of the ranges taken (30.50 MB), 1.00 outside the mapping\n  \
+                 the feed's lock: announcements that waited for it 2000.0 (44.000 ms), writes of ours among them \
+                 150.0 (2.500 ms); the enqueue's announcements 1.900 ms for 12.60 MB\n  \
+                 writes in flight: sends to the copy queue and submissions that found one 115.00 of 460.0 (waited \
+                 21.000 ms); overlapping another in flight 0.12 (0.000 MB, LEONIDA_CARD_TIMES)\n  \
+                 writes of 4096 bytes or more, timed: into upload memory outside the lock 8.00 MB at 8000 MB/s; in \
+                 place 6.10 MB at 2400 MB/s (20 % of the bytes written in place)\n  \
                  others sent: buffer objects 60.0 copies (14.00 MB), taken buffers 10.0 (8.25 MB), pieces 2.5 \
                  (0.12 MB)\n  \
                  9.5 lists, 8.5 fence signals (0.5 at a submission's head, LEONIDA_COPY_EARLY)\n  \
@@ -803,7 +910,7 @@ mod tests {
             None,
             "frames and no copy, no wait, no range"
         );
-        minute.add_fed([1, 64, 2, 0, 0, 0]);
+        minute.add_fed(fed6([1, 64, 2, 0, 0, 0]));
         assert!(
             minute.line("").is_some(),
             "a range taken is something to say"
@@ -815,8 +922,8 @@ mod tests {
         let mut minute = Minute::new();
         minute.add(1.0, 1.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
         // Two lock sections of 600 nanoseconds each, in one frame.
-        minute.add_fed([1, 64, 600, 0, 0, 0]);
-        minute.add_fed([1, 64, 600, 0, 0, 0]);
+        minute.add_fed(fed6([1, 64, 600, 0, 0, 0]));
+        minute.add_fed(fed6([1, 64, 600, 0, 0, 0]));
         let line = minute.line("").expect("a line");
         assert!(
             line.contains("the feed's lock held 1.2 microseconds"),
@@ -827,10 +934,23 @@ mod tests {
     #[test]
     fn the_minute_line_leaves_the_in_place_state_out_when_there_is_none() {
         let mut minute = Minute::new();
-        minute.add_fed([10, 640, 2, 0, 0, 0]);
+        minute.add_fed(fed6([10, 640, 2, 0, 0, 0]));
         minute.add(1.0, 10.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
         let line = minute.line("").expect("a line");
         assert!(!line.contains("in place since the start"), "{line}");
+        // With nothing counted, the feed's new rows are said with zeros
+        // (no division by no time, no share of no byte).
+        assert!(
+            line.contains(
+                "\n  the feed's lock: announcements that waited for it 0.0 (0.000 ms), writes of ours among them 0.0 \
+                 (0.000 ms); the enqueue's announcements 0.000 ms for 0.00 MB\n  \
+                 writes in flight: sends to the copy queue and submissions that found one 0.00 of 0.0 (waited 0.000 \
+                 ms); overlapping another in flight 0.00 (0.000 MB, LEONIDA_CARD_TIMES)\n  \
+                 writes of 4096 bytes or more, timed: into upload memory outside the lock 0.00 MB at 0 MB/s; in place \
+                 0.00 MB at 0 MB/s (0 % of the bytes written in place)\n"
+            ),
+            "{line}"
+        );
         assert!(
             line.contains("written in place: 0 of the ranges taken"),
             "{line}"
