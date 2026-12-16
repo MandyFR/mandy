@@ -940,6 +940,14 @@ impl Shader {
         props: (u32, u32),
     ) -> V {
         // amd-only: begin
+        // (an RX 6000 card: one program's indices are each lane's own, `super::amd::JOINED_INDEX`)
+        let nonuniform = nonuniform
+            || super::amd::joined_index(
+                super::by_hash::current_hash(),
+                self.m.int_value(index).is_some(),
+                super::amd::host_rdna2(),
+                &super::amd::JOINED_INDEX,
+            );
         // a pixel program's index alike in every lane, not a constant: read from the first
         // lane, on an AMD host (`super::amd::HEAP_FIRST_LANE`)
         let index = if super::amd::first_lane_index(

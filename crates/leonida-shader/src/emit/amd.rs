@@ -210,6 +210,23 @@ pub static DWORD_COMPARES: AmdForm = AmdForm::new("LEONIDA_DWORD_COMPARES");
 /// measured; a program with fewer runs more waves at once. No instruction moves.
 pub static JOIN_EDGES: AmdForm = AmdForm::new("LEONIDA_JOIN_EDGES");
 
+/// `LEONIDA_JOINED_INDEX`: on an RX 6000 card, every view handle of the compute program
+/// [`JOINED_INDEX_PROGRAM`] whose index is not a constant is marked non-uniform. It picks its
+/// views behind a per-lane branch whose sides meet again; two other ports mark its indices so
+/// on RDNA 2, where the driver's compiler otherwise gave every lane one lane's view. Marking
+/// an index that is alike in every lane changes no result. `1` asks it on any card.
+// Adapted: see docs/credits.md.
+pub static JOINED_INDEX: AmdForm = AmdForm::new("LEONIDA_JOINED_INDEX");
+
+/// The program [`JOINED_INDEX`] is for.
+const JOINED_INDEX_PROGRAM: u64 = 0x3e28_ebd6_128b_d351;
+
+/// Whether an index of the program `hash`, a `constant` or not, is marked non-uniform by
+/// `form` ([`JOINED_INDEX`]) on a host that is an RX 6000 card (`rdna2`) or not.
+pub(super) fn joined_index(hash: u64, constant: bool, rdna2: bool, form: &AmdForm) -> bool {
+    hash == JOINED_INDEX_PROGRAM && !constant && (form.asked() == Some(true) || rdna2 && form.on())
+}
+
 /// `LEONIDA_LOOP_EXIT`: a loop whose last block only jumps back meets its iteration limit
 /// (`lower.rs` `LOOP_LIMIT`) in the branch before that block and leaves through the loop's own
 /// exit (`Lower::latch_behind`), where its latch had a way out of the program. For that way
@@ -220,7 +237,7 @@ pub static JOIN_EDGES: AmdForm = AmdForm::new("LEONIDA_JOIN_EDGES");
 pub static LOOP_EXIT: AmdForm = AmdForm::new("LEONIDA_LOOP_EXIT");
 
 /// Every form of this module ([`forms`]).
-static FORMS: [&AmdForm; 11] = [
+static FORMS: [&AmdForm; 12] = [
     &COHERENT_VIEWS,
     &HEAP_FIRST_LANE,
     &BVH_FENCES,
@@ -231,6 +248,7 @@ static FORMS: [&AmdForm; 11] = [
     &HELPER_HANDLES,
     &DWORD_COMPARES,
     &JOIN_EDGES,
+    &JOINED_INDEX,
     &LOOP_EXIT,
 ];
 
@@ -388,6 +406,19 @@ mod tests {
         assert!(!first_lane_index(true, true, false, false, true));
         assert!(!first_lane_index(true, false, true, false, true));
         assert!(!first_lane_index(true, false, false, true, true));
+    }
+
+    #[test]
+    fn only_one_programs_variable_indices_are_marked_and_on_rx_6000_cards_only() {
+        static FORM: AmdForm = AmdForm::new("LEONIDA_TEST_JOINED_INDEX_UNSET");
+        TEST_HOST_AMD.set(Some(true));
+        assert!(joined_index(JOINED_INDEX_PROGRAM, false, true, &FORM));
+        assert!(!joined_index(JOINED_INDEX_PROGRAM, true, true, &FORM), "a constant index");
+        assert!(!joined_index(JOINED_INDEX_PROGRAM, false, false, &FORM), "another AMD card");
+        assert!(!joined_index(JOINED_INDEX_PROGRAM + 1, false, true, &FORM), "another program");
+        TEST_HOST_AMD.set(Some(false));
+        assert!(!joined_index(JOINED_INDEX_PROGRAM, false, false, &FORM), "another host");
+        TEST_HOST_AMD.set(None);
     }
 
     /// The marks: a part goes, a key line comes back with its indentation, the rest stays as
