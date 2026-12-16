@@ -18442,6 +18442,9 @@ impl Host {
         // (`crate::xefg`): the swap chain is theirs and generates at our
         // present; leonida's own stays out.
         let streamline = crate::slfg::live();
+        if streamline {
+            crate::slfg::focus_back(p.hwnd);
+        }
         let xefg = crate::xefg::presents();
         // On Streamline's swap chain too where the generator is one of ours
         // (chosen in the menu, or once Streamline gave up), DLSS-G off first.
@@ -18781,6 +18784,9 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
+        // Once a run: the presenter is made again for another size.
+        static ASKED: std::sync::Once = std::sync::Once::new();
+        ASKED.call_once(|| to_the_front(hwnd));
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -19807,9 +19813,6 @@ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
         .spawn(move || {
             let made = make_window(width, height);
             let ok = made.is_ok();
-            if let Ok(hwnd) = &made {
-                to_the_front(*hwnd);
-            }
             let _ = sender.send(made.map(|h| h.0 as usize));
             if ok {
                 pump();
@@ -20391,19 +20394,20 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     }
 }
 
-/// The game's window asks for the focus once, as it is made: after a long
-/// start it may open behind another, where Streamline generates nothing. Where
+/// The game's window asks for the focus once, as its first swap chain is
+/// made: after a long start it may open behind another, where Streamline
+/// generates nothing. Where
 /// the player is busy in another window Windows refuses it and flashes the
 /// game's button in the taskbar instead; it is never asked again.
 fn to_the_front(hwnd: HWND) {
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
-    // SAFETY: plain calls on this thread's window.
+    // SAFETY: plain calls on a live window of this process.
     unsafe {
         if GetForegroundWindow() == hwnd {
             return;
         }
         let taken = SetForegroundWindow(hwnd).as_bool();
-        tracing::info!(taken, "window: opened without the focus, which was asked for");
+        tracing::info!(taken, "window: opened without the focus, which was asked for once");
     }
 }
 

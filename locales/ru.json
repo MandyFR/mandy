@@ -551,7 +551,6 @@
     "status.fg_sl_past_2x": "На RTX 40 режимы 3x и выше выводит сам leonida, а 2x — NVIDIA Streamline. Переход между ними действует со следующего запуска.",
     "status.fg_sl_quiet": "От NVIDIA Streamline запрошено {0}x, но созданных кадров на экране нет:",
     "status.fg_sl_remembered": "NVIDIA Streamline при одном из прошлых запусков не показал ни одного созданного кадра, поэтому их создаёт сам leonida, пока не сменится драйвер, Streamline или Mandy. Выберите Streamline ниже, чтобы попробовать снова.",
-    "status.fg_sl_unfocused": "Игра была не на переднем плане, где NVIDIA Streamline ничего не генерирует: до следующего запуска leonida генерирует кадры сама.",
     "status.fg_sl_waiting": "NVIDIA Streamline готов: он начнёт со следующего кадра с данными апскейлера.",
     "status.frame_warp_active": "Включено: ввод {0} мс назад, поворот на {1} градусов.",
     "status.frame_warp_blocked_fg": "Пауза: работает без генерации кадров или с генерацией DLSS через Streamline.",

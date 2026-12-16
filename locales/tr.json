@@ -554,7 +554,6 @@
         "status.fg_sl_past_2x": "RTX 40’ta 3x ve üstünü leonida’nın kendisi, 2x’i NVIDIA Streamline üstlenir. İkisi arasındaki geçiş bir sonraki başlatmada geçerli olur.",
         "status.fg_sl_quiet": "NVIDIA Streamline’dan {0}x istendi, ama üretilmiş kare görünmüyor:",
         "status.fg_sl_remembered": "NVIDIA Streamline önceki bir başlatmada üretilmiş hiçbir kare göstermedi; sürücü, Streamline veya Mandy değişene kadar kareleri leonida üretiyor. Yeniden denemek için aşağıda Streamline’ı seçin.",
-        "status.fg_sl_unfocused": "Oyun ön planda değildi ve NVIDIA Streamline orada kare üretmez: sonraki başlatmaya kadar kareleri leonida kendisi üretir.",
         "status.fg_sl_waiting": "NVIDIA Streamline hazır: yükselticinin verileri olan ilk kareden itibaren üretir.",
         "status.frame_warp_active": "Etkin: girdi {0} ms önce, {1} derece döndürüldü.",
         "status.frame_warp_blocked_fg": "Duraklatıldı: kare üretimi olmadan ya da Streamline üzerinden DLSS kare üretimiyle çalışır.",

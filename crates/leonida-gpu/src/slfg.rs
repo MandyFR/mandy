@@ -202,9 +202,23 @@ pub(crate) fn ready() -> bool {
     FG_READY.load(Acquire)
 }
 
-/// [`GAVE_UP`].
+/// Another generator has the presents: [`GAVE_UP`], or [`LENT`].
 pub(crate) fn gave_up() -> bool {
-    GAVE_UP.load(Acquire)
+    GAVE_UP.load(Acquire) || LENT.load(Acquire)
+}
+
+/// Streamline lent its presents to another generator while the window is
+/// without the focus, where it generates nothing ([`out_of_sight`]); it has
+/// them back with the focus ([`focus_back`]).
+static LENT: AtomicBool = AtomicBool::new(false);
+
+/// Before a present in window `hwnd`: Streamline takes the presents it lent
+/// back once the window has the focus.
+pub(crate) fn focus_back(hwnd: windows::Win32::Foundation::HWND) {
+    if LENT.load(Acquire) && has_focus(hwnd) {
+        LENT.store(false, Release);
+        tracing::info!("frame generation: the window has the focus again; Streamline generates DLSS's frames again");
+    }
 }
 
 /// The highest multiplier Streamline takes on this card (2: 2x), while it is
@@ -1829,8 +1843,9 @@ fn never_on(state: &mut State, wanted: u32, cycle: bool) -> bool {
 }
 
 /// Presents without the focus and without a generated frame, this long in a
-/// row, before Streamline gives way ([`out_of_sight`]).
-const UNFOCUSED_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+/// row, before Streamline lends them ([`out_of_sight`]): a glance at another
+/// window changes nothing.
+const UNFOCUSED_FOR: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether the window has been without the focus for [`UNFOCUSED_FOR`] with
 /// frame generation on and one frame shown a present: Streamline generates
@@ -1844,11 +1859,18 @@ fn out_of_sight(state: &mut State, shown: u32, focused: bool, now: std::time::In
     now.duration_since(*state.unfocused_since.get_or_insert(now)) >= UNFOCUSED_FOR
 }
 
-/// Whether the window `hwnd` has the focus (or no window has).
+/// Whether Streamline lends its presents while the window is without the
+/// focus: as [`gives_up`], and though it generated before.
+fn lends(facts: GiveUp) -> bool {
+    facts.automatic && !facts.helper && facts.own_path
+}
+
+/// Whether the window `hwnd` has the focus. (No window has it while the
+/// screen is locked: not a Streamline that fails.)
 fn has_focus(hwnd: windows::Win32::Foundation::HWND) -> bool {
     // SAFETY: a plain query.
     let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-    foreground.0.is_null() || foreground == hwnd
+    foreground == hwnd
 }
 
 fn give_up_facts(state: &State) -> GiveUp {
@@ -1874,17 +1896,20 @@ fn watch_stuck(state: &mut State, shown: u32, status: u32, focused: bool, now: s
         GAVE_UP.store(true, Release);
         fell_back(Fallback::NoFrames);
         // (Only [`pick`] goes by it: for MFG Unlocker, Streamline is asked
-        // again at each start.)
-        if choice::automatic() {
+        // again at each start. A status says what refused it, such as an HDR
+        // format: a setting, not this PC.)
+        if choice::automatic() && status == 0 {
             choice::remember();
         }
         return;
     }
     if away {
-        // Not kept for the next start: with the focus it may well generate.
-        if gives_up(&Stuck::Rearm(0), facts) {
-            GAVE_UP.store(true, Release);
-            fell_back(Fallback::Unfocused);
+        if lends(facts) {
+            state.unfocused_since = None;
+            LENT.store(true, Release);
+            tracing::info!(
+                "frame generation: the window is without the focus, where Streamline generates nothing; another generator has the frames until it is back"
+            );
         }
         return;
     }
@@ -2243,15 +2268,25 @@ mod tests {
         let at = |s: u64| t + std::time::Duration::from_secs(s);
         let mut state = State::default();
         assert!(!out_of_sight(&mut state, 1, false, at(0)));
-        assert!(!out_of_sight(&mut state, 1, false, at(29)));
-        assert!(out_of_sight(&mut state, 1, false, at(30)));
+        assert!(!out_of_sight(&mut state, 1, false, at(4)));
+        assert!(out_of_sight(&mut state, 1, false, at(5)));
         // The focus, or a generated frame, starts it anew.
         for (n, (shown, focused)) in [(1, true), (2, false)].into_iter().enumerate() {
             let at = |s: u64| at(100 * n as u64 + s);
             assert!(!out_of_sight(&mut state, shown, focused, at(31)));
             assert!(!out_of_sight(&mut state, 1, false, at(32)));
-            assert!(!out_of_sight(&mut state, 1, false, at(61)));
-            assert!(out_of_sight(&mut state, 1, false, at(62)));
+            assert!(!out_of_sight(&mut state, 1, false, at(36)));
+            assert!(out_of_sight(&mut state, 1, false, at(37)));
+        }
+        // One that generated before lends too, and gives up never.
+        let facts = GiveUp { automatic: true, generated_once: true, helper: false, own_path: true };
+        assert!(lends(facts) && !gives_up(&Stuck::Rearm(0), facts));
+        for other in [
+            GiveUp { automatic: false, ..facts },
+            GiveUp { helper: true, ..facts },
+            GiveUp { own_path: false, ..facts },
+        ] {
+            assert!(!lends(other), "{other:?}");
         }
     }
 

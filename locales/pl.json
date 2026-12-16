@@ -553,7 +553,6 @@
         "status.fg_sl_past_2x": "Na RTX 40 tryby 3x i wyższe obsługuje sam leonida, a 2x NVIDIA Streamline. Przejście między nimi działa od następnego uruchomienia.",
         "status.fg_sl_quiet": "Zażądano {0}x od NVIDIA Streamline, ale nie widać żadnej wygenerowanej klatki:",
         "status.fg_sl_remembered": "NVIDIA Streamline nie pokazało żadnej wygenerowanej klatki przy wcześniejszym uruchomieniu, więc generuje je leonida do zmiany sterownika, Streamline lub Mandy. Wybierz Streamline poniżej, aby spróbować ponownie.",
-        "status.fg_sl_unfocused": "Gra nie była na pierwszym planie, a wtedy NVIDIA Streamline nic nie generuje: do następnego uruchomienia leonida generuje klatki sama.",
         "status.fg_sl_waiting": "NVIDIA Streamline jest gotowe: generuje od następnej klatki z danymi upscalera.",
         "status.frame_warp_active": "Aktywne: wejście sprzed {0} ms, obrót o {1} stopni.",
         "status.frame_warp_blocked_fg": "Wstrzymane: działa bez generowania klatek lub z generowaniem DLSS przez Streamline.",

@@ -553,7 +553,6 @@
         "status.fg_sl_past_2x": "Em uma RTX 40, 3x ou mais passam pelo próprio leonida; 2x passa pelo NVIDIA Streamline. A troca entre os dois vale a partir do próximo início.",
         "status.fg_sl_quiet": "{0}x pedido ao NVIDIA Streamline, mas nenhum quadro gerado aparece:",
         "status.fg_sl_remembered": "O NVIDIA Streamline não exibiu nenhum quadro gerado em um início anterior, então o leonida os gera por conta própria até o driver, o Streamline ou o Mandy mudar. Escolha Streamline abaixo para tentar de novo.",
-        "status.fg_sl_unfocused": "O jogo não estava em primeiro plano, onde o NVIDIA Streamline não gera nada: a leonida gera os quadros por conta própria até o próximo início.",
         "status.fg_sl_waiting": "O NVIDIA Streamline está pronto: gera a partir do próximo quadro com os dados do upscaler.",
         "status.frame_warp_active": "Ativo: entrada de {0} ms, girado {1} graus.",
         "status.frame_warp_blocked_fg": "Pausado: funciona sem geração de quadros ou com a do DLSS via Streamline.",
