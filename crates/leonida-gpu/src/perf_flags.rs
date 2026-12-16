@@ -343,6 +343,14 @@ pub(crate) fn mips_trim_try() -> bool {
     env_default_on(&ON, "LEONIDA_MIPS_TRIM_TRY", "the submission does not wait for the mip store's lock to trim it")
 }
 
+/// Whether a mip handle that shows another texture leaves the count of
+/// changes the kept answers for *memory* go by as it is
+/// (`crate::descriptor::stage::memory_seq`; off by default).
+pub(crate) fn mips_seq_apart() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_MIPS_SEQ_APART", "a mip handle that shows another texture leaves the kept buffer copies alone")
+}
+
 /// Whether the `n`th time (from 1) a stability fix acts is worth a line in the
 /// log: the first eight, then each power of two, so that a fix acting every
 /// frame says so without filling the log.

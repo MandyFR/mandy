@@ -641,7 +641,7 @@ impl Memo {
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_FED, 1);
-                let stamp = crate::descriptor::stage::seq();
+                let stamp = crate::descriptor::stage::memory_seq();
                 let fresh = crate::shadow::find(address, len);
                 resolved_check::compare(
                     asker.words(),
@@ -657,7 +657,7 @@ impl Memo {
             return Some(fed.clone());
         }
         // Before the find: a change it does not see moves the count after.
-        let seq = crate::descriptor::stage::seq();
+        let seq = crate::descriptor::stage::memory_seq();
         let frame = crate::frame::current();
         if seq != self.seq || frame != self.frame {
             self.clear();
@@ -750,7 +750,7 @@ mod resolved_check {
         // kept answer may be one a change on another thread replaced
         // meanwhile. None: a change of the answer was not told (the
         // premise of the kept answers).
-        let now = crate::descriptor::stage::seq();
+        let now = if range.is_some() { crate::descriptor::stage::seq() } else { crate::descriptor::stage::memory_seq() };
         let told = match range {
             Some(range) => crate::descriptor::stage::met_since(stamp, range),
             None => now != stamp,
@@ -1972,7 +1972,7 @@ pub(crate) fn look_ahead(stop: &dyn Fn() -> bool) -> Option<usize> {
     // The counts first, as the pass reads them.
     let seq = crate::descriptor::stage::seq();
     let ended = crate::descriptor::ended_count();
-    let changes = crate::descriptor::stage::changes_in(picks.seq, seq)?;
+    let changes = crate::descriptor::stage::memory_changes_in(picks.seq, seq)?;
     let entries = crate::descriptor::ended_in(picks.ended, ended)?;
     if crate::viewahead::checks() && picks.early.beside.is_none() {
         picks.early.beside = Some(Box::new(Beside { picks: Picks::default(), written: Vec::new() }));
@@ -3780,7 +3780,7 @@ impl State {
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
-        let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
+        let at = (list.refresh_key(), crate::descriptor::stage::memory_seq(), crate::frame::current());
         let vertex_key = (at.0, at.1, at.2, slots);
         let index_key = (at.0, at.1, at.2, 0);
         let vertex_stands = self.input_vertex == Some(vertex_key);
@@ -4519,7 +4519,7 @@ impl State {
         // its slots at the next pass.
         let seq = crate::descriptor::stage::seq();
         let ended = crate::descriptor::ended_count();
-        let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
+        let changes = crate::descriptor::stage::memory_changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
         if let Some(beside) = &mut picks.early.beside {

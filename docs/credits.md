@@ -151,6 +151,8 @@ What Mandy takes from each project, file by file. The short list is in the READM
   held as one set: the idea of doing the heap buffer views pass's work at the present, on a thread of its own, and of
   handing its copies to the list together (`LEONIDA_VIEW_PASS_AHEAD`, `crates/leonida-gpu/src/viewahead.rs`). No code
   is taken: there the pass goes into a list of its own sent ahead; here it stays in the list that takes it.
+  larp-more-better v0.6.2 is also where the idea comes from that a mip handle's change of texture is no change for the
+  buffers' kept copies (its `stage::mips_changed`; `LEONIDA_MIPS_SEQ_APART`), reimplemented as a count of its own.
 - **Kestrel** (GPL-3.0), version 0.15: the early send of the copies queued before a submission to the copy queue
   (`LEONIDA_COPY_EARLY`, `crates/leonida-gpu/src/host.rs` `Host::copy_early`), reimplemented on our submission path.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
