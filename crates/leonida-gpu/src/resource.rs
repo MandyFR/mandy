@@ -2105,7 +2105,7 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
 }
 
 impl HostTexture {
-    #[cfg(all(test, feature = "diagnostics"))]
+    #[cfg(test)]
     pub(crate) fn first_use_fixture(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self::new(texture, crate::barriers::LAYOUT_COMMON))
     }
