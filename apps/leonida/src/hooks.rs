@@ -600,7 +600,11 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
     // SAFETY: the function as it was, with its arguments; its `rax` is passed back.
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(WC_HEAP_FREE.load(Ordering::Acquire)) };
-    original(allocator, at)
+    let returned = original(allocator, at);
+    // The census of the release path: what the function returned, and for which address.
+    #[cfg(feature = "diagnostics")]
+    leonida_hle::wcheap::heap_freed(at as usize, returned);
+    returned
 }
 
 /// Gives the title's write-combined heap and its alias pool room past the
@@ -1970,7 +1974,13 @@ extern "system" fn buffer_parts_released(parts: *const u8) -> u64 {
     let (memory, cpu_kind) =
         unsafe { (parts.add(0x18).cast::<u64>().read_unaligned() as usize, parts.add(0x10).read()) };
     leonida_hle::wcheap::released(memory, cpu_kind);
-    original(parts)
+    // The census of the release path: the frees of that memory while the function runs.
+    #[cfg(feature = "diagnostics")]
+    leonida_hle::wcheap::parts_releasing(memory, cpu_kind);
+    let returned = original(parts);
+    #[cfg(feature = "diagnostics")]
+    leonida_hle::wcheap::parts_released();
+    returned
 }
 
 /// Detours the write-combined heap's write windows (`gbuf_ring_lock_write`,

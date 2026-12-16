@@ -382,6 +382,145 @@ pub(crate) fn race_line(counts: &[u64; KINDS], frames: f64) -> String {
     )
 }
 
+/// Distinct return values kept apart ([`Returns`]); more count together.
+pub(crate) const RETURNS_MOST: usize = 8;
+
+/// What a function returned, by value: the first [`RETURNS_MOST`] distinct
+/// values with their counts, the rest counted together.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Returns {
+    pub(crate) kept: Vec<(u64, u64)>,
+    pub(crate) other: u64,
+}
+
+impl Returns {
+    pub(crate) fn note(&mut self, value: u64) {
+        match self.kept.iter().position(|(v, _)| *v == value) {
+            Some(at) => self.kept[at].1 += 1,
+            None if self.kept.len() < RETURNS_MOST => self.kept.push((value, 1)),
+            None => self.other += 1,
+        }
+    }
+
+    /// The values, most often first, each with its count.
+    pub(crate) fn words(&self) -> String {
+        let mut kept = self.kept.clone();
+        kept.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut words: Vec<String> = kept.iter().map(|(v, n)| format!("{v:#x} x {n}")).collect();
+        if self.other > 0 {
+            words.push(format!("other values x {}", self.other));
+        }
+        if words.is_empty() { "nothing".to_owned() } else { words.join(", ") }
+    }
+}
+
+/// The releases of buffer memory under way on one thread, innermost last:
+/// each record's memory (0: not followed) and the frees of it seen so far.
+#[derive(Debug, Default)]
+pub(crate) struct Releasing {
+    open: Vec<(usize, u32)>,
+}
+
+impl Releasing {
+    /// The title's release of a parts record begins; `memory`: the record's
+    /// memory as read on entry, 0 for a release that is not followed.
+    pub(crate) fn begin(&mut self, memory: usize) {
+        self.open.push((memory, 0));
+    }
+
+    /// A free of `at` on the thread: whether it is of the memory of a
+    /// release under way (the innermost such). `None` with no followed
+    /// release under way.
+    pub(crate) fn freed(&mut self, at: usize) -> Option<bool> {
+        if let Some((_, frees)) = self.open.iter_mut().rev().find(|(memory, _)| *memory != 0 && *memory == at) {
+            *frees += 1;
+            return Some(true);
+        }
+        self.open.last().filter(|(memory, _)| *memory != 0).map(|_| false)
+    }
+
+    /// The innermost release returned: its memory and the frees of it seen.
+    pub(crate) fn end(&mut self) -> Option<(usize, u32)> {
+        self.open.pop()
+    }
+}
+
+/// The release path's census, since the start: how the title's release of a
+/// buffer's parts record and the heap's free function go together.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReleasePath {
+    /// Releases followed, and those with exactly one free of the record's
+    /// memory inside, with none, with more than one.
+    pub(crate) releases: u64,
+    pub(crate) one: u64,
+    pub(crate) none: u64,
+    pub(crate) many: u64,
+    /// Frees of other addresses inside a followed release.
+    pub(crate) other_frees: u64,
+    /// Releases not followed.
+    pub(crate) apart: u64,
+    /// Frees of heap addresses, and of addresses outside the heap.
+    pub(crate) frees: u64,
+    pub(crate) frees_elsewhere: u64,
+    /// What the free function as it was returned: for heap addresses, and
+    /// for the frees of a release's memory.
+    pub(crate) returns: Returns,
+    pub(crate) matching: Returns,
+}
+
+impl ReleasePath {
+    /// The free function as it was returned `value` for an address in the
+    /// heap or not (`in_heap`); `during`: [`Releasing::freed`]'s answer.
+    pub(crate) fn freed(&mut self, value: u64, in_heap: bool, during: Option<bool>) {
+        match during {
+            Some(true) => self.matching.note(value),
+            Some(false) => self.other_frees += 1,
+            None => {}
+        }
+        if in_heap {
+            self.frees += 1;
+            self.returns.note(value);
+        } else {
+            self.frees_elsewhere += 1;
+        }
+    }
+
+    /// A release returned ([`Releasing::end`]).
+    pub(crate) fn released(&mut self, ended: Option<(usize, u32)>) {
+        let Some((memory, frees)) = ended else { return };
+        if memory == 0 {
+            self.apart += 1;
+            return;
+        }
+        self.releases += 1;
+        match frees {
+            0 => self.none += 1,
+            1 => self.one += 1,
+            _ => self.many += 1,
+        }
+    }
+}
+
+/// The release path's lines.
+pub(crate) fn release_lines(p: &ReleasePath) -> Vec<String> {
+    vec![
+        format!(
+            "  release path since the start, buffer memory of the heap's kinds: {} releases seen, {} with exactly one free \
+             of the record's memory inside, {} with none, {} with more than one; {} frees of other addresses inside a \
+             release; {} releases of other records (no memory, or another heap's kind) not followed",
+            p.releases, p.one, p.none, p.many, p.other_frees, p.apart
+        ),
+        format!(
+            "  release path since the start, the free function as it was: {} frees of heap addresses returned {}; those \
+             of a release's memory returned {}; {} frees of addresses outside the heap",
+            p.frees,
+            p.returns.words(),
+            p.matching.words(),
+            p.frees_elsewhere
+        ),
+    ]
+}
+
 /// The lines of the later counters over `frames` frames.
 pub(crate) fn more_lines(more: &More, frames: f64) -> Vec<String> {
     use crate::wcheap::Kind;
@@ -514,6 +653,58 @@ pub(crate) fn texture_event(carried_by: u64, bytes: u64) -> u64 {
     crate::host::started() + 1
 }
 
+#[cfg(feature = "diagnostics")]
+static RELEASE_PATH: Mutex<ReleasePath> = Mutex::new(ReleasePath {
+    releases: 0,
+    one: 0,
+    none: 0,
+    many: 0,
+    other_frees: 0,
+    apart: 0,
+    frees: 0,
+    frees_elsewhere: 0,
+    returns: Returns { kept: Vec::new(), other: 0 },
+    matching: Returns { kept: Vec::new(), other: 0 },
+});
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    static RELEASING: std::cell::RefCell<Releasing> = const { std::cell::RefCell::new(Releasing { open: Vec::new() }) };
+}
+
+#[cfg(feature = "diagnostics")]
+fn release_path() -> std::sync::MutexGuard<'static, ReleasePath> {
+    RELEASE_PATH.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The title's release of a buffer's parts record begins on this thread;
+/// `memory`: the record's memory field as read on entry; `followed`: memory
+/// of the heap's kinds.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn release_began(memory: usize, followed: bool) {
+    if on() {
+        RELEASING.with(|r| r.borrow_mut().begin(if followed { memory } else { 0 }));
+    }
+}
+
+/// That release returned.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn release_ended() {
+    if on() {
+        let ended = RELEASING.with(|r| r.borrow_mut().end());
+        release_path().released(ended);
+    }
+}
+
+/// The heap's free function as it was returned `returned` for `at`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn heap_freed(at: usize, returned: u64) {
+    if on() {
+        let during = RELEASING.with(|r| r.borrow_mut().freed(at));
+        release_path().freed(returned, crate::regions::in_wc_heap(at, 1), during);
+    }
+}
+
 /// A texture of `shape` was uploaded at an event ([`Census::upload`]).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn upload(shape: UploadShape, tiled: u64, uploaded: u64) {
@@ -534,6 +725,10 @@ pub(crate) fn report(frames: f64) {
     }
     tracing::debug!("{}", taken_line(&counts, frames));
     tracing::debug!("{}", race_line(&counts, frames));
+    let path = release_path().clone();
+    for line in release_lines(&path) {
+        tracing::debug!("{line}");
+    }
     for line in more_lines(&CENSUS.take_more(), frames) {
         tracing::debug!("{line}");
     }
@@ -842,6 +1037,72 @@ mod tests {
             "  texture events per frame at an address whose previous upload's submission had not finished on the card: \
              3.00 (0.17 MB)"
         );
+    }
+
+    #[test]
+    fn release_path_counts_the_frees_of_each_release_and_what_the_free_returned() {
+        let mut open = Releasing::default();
+        let mut path = ReleasePath::default();
+        // A free of heap memory with no release open on the thread, and one of memory elsewhere.
+        path.freed(1, true, open.freed(0x5000));
+        path.freed(7, false, open.freed(0x9000));
+        // A release with exactly one free of its record's memory, and a free of another address inside.
+        open.begin(0x1000);
+        path.freed(1, true, open.freed(0x1000));
+        path.freed(1, true, open.freed(0x2000));
+        path.released(open.end());
+        // One with none.
+        open.begin(0x3000);
+        path.released(open.end());
+        // One with two, the first returning another value.
+        open.begin(0x4000);
+        path.freed(0, true, open.freed(0x4000));
+        path.freed(1, true, open.freed(0x4000));
+        path.released(open.end());
+        // One not followed (no memory, or another heap's kind): its frees are not counted as inside a release.
+        open.begin(0);
+        path.freed(1, true, open.freed(0x6000));
+        path.released(open.end());
+        // A release inside a release: a free of the outer one's memory is the outer one's.
+        open.begin(0x7000);
+        open.begin(0x8000);
+        path.freed(1, true, open.freed(0x7000));
+        path.released(open.end());
+        path.released(open.end());
+        // An end with no beginning counts nothing.
+        assert_eq!(open.end(), None);
+        path.released(None);
+        assert_eq!((path.releases, path.one, path.none, path.many), (5, 2, 2, 1));
+        assert_eq!((path.other_frees, path.apart, path.frees, path.frees_elsewhere), (1, 1, 7, 1));
+        assert_eq!(path.returns.kept, vec![(1, 6), (0, 1)]);
+        assert_eq!(path.matching.kept, vec![(1, 3), (0, 1)]);
+        assert_eq!(
+            release_lines(&path),
+            vec![
+                "  release path since the start, buffer memory of the heap's kinds: 5 releases seen, 2 with exactly one free \
+                 of the record's memory inside, 2 with none, 1 with more than one; 1 frees of other addresses inside a \
+                 release; 1 releases of other records (no memory, or another heap's kind) not followed"
+                    .to_owned(),
+                "  release path since the start, the free function as it was: 7 frees of heap addresses returned 0x1 x 6, \
+                 0x0 x 1; those of a release's memory returned 0x1 x 3, 0x0 x 1; 1 frees of addresses outside the heap"
+                    .to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn return_values_past_the_table_are_counted_as_other() {
+        let mut r = Returns::default();
+        assert_eq!(r.words(), "nothing");
+        for value in 0..RETURNS_MOST as u64 + 3 {
+            r.note(value);
+        }
+        r.note(3);
+        assert_eq!(r.kept.len(), RETURNS_MOST);
+        assert_eq!((r.kept[3], r.other), ((3, 2), 3));
+        // Most often first; the values past the table together.
+        assert!(r.words().starts_with("0x3 x 2, 0x0 x 1, "), "{}", r.words());
+        assert!(r.words().ends_with(", 0x7 x 1, other values x 3"), "{}", r.words());
     }
 
     #[test]

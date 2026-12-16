@@ -1082,6 +1082,28 @@ pub fn released(memory: usize, cpu_kind: u8) {
     crate::finals::end_origin(Class::WcHeap, memory, Ended::BufferReleased);
 }
 
+/// The census of the release path (`LEONIDA_TITLE_REBAR_CENSUS`, diagnostics
+/// builds): `gbuf_release_parts` is about to run on this thread for a parts
+/// record whose memory field reads `memory` (cpu_kind `cpu_kind`). The frees
+/// of that memory until [`parts_released`] are counted.
+#[cfg(feature = "diagnostics")]
+pub fn parts_releasing(memory: usize, cpu_kind: u8) {
+    crate::titlecensus::release_began(memory, memory != 0 && cpu_kind <= 1);
+}
+
+/// The `gbuf_release_parts` call [`parts_releasing`] was told of returned.
+#[cfg(feature = "diagnostics")]
+pub fn parts_released() {
+    crate::titlecensus::release_ended();
+}
+
+/// The census of the release path: the heap's free function as it was
+/// returned `returned` for the allocation at `at`.
+#[cfg(feature = "diagnostics")]
+pub fn heap_freed(at: usize, returned: u64) {
+    crate::titlecensus::heap_freed(at, returned);
+}
+
 /// At the return of a creation that allocated `resource`'s memory (mem_flags
 /// bit 2: `gbuf_create_resource` sets it only when it allocates),
 /// in either heap: the take this
