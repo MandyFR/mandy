@@ -16,7 +16,7 @@
 //! submitted after the lock was free finds every byte on the card.
 
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
@@ -131,15 +131,19 @@ impl CardBytes {
 
     /// `len` bytes at `src` to `to` by the layer's reader, which stores
     /// into its destination and does not load from it; zeros if it cannot
-    /// read the source.
+    /// read the source. The reader is given the first byte and no slice
+    /// is made over the mapping: a slice could be read by whoever is
+    /// handed it, here or further on, with nothing to stop it.
     fn through_reader(to: NonNull<u8>, src: usize, len: usize) -> Wrote {
-        // SAFETY: `to` is valid for `len` writes; the slice goes to the
-        // reader and to `fill` alone, which only store into it.
-        let to = unsafe { std::slice::from_raw_parts_mut(to.as_ptr(), len) };
-        if crate::host::read_title(src as *const u8, to) {
+        // SAFETY: `to` is valid for `len` writes. The reader only stores
+        // there (`crate::host::read_title_to`: the copy in place of
+        // `crate::safecopy::read`, one string-move instruction, else the
+        // kernel's read into it).
+        if unsafe { crate::host::read_title_to(src as *const u8, to.as_ptr(), len) } {
             Wrote::Whole
         } else {
-            to.fill(0);
+            // SAFETY: as above.
+            unsafe { std::ptr::write_bytes(to.as_ptr(), 0, len) };
             Wrote::Zeros
         }
     }
@@ -243,6 +247,8 @@ pub(crate) struct Tally {
     made: AtomicU64,
     bytes: AtomicU64,
     refused: [AtomicU64; REFUSALS],
+    /// Whether a refusal was said already ([`Tally::refused`]).
+    said: AtomicBool,
 }
 
 impl Tally {
@@ -251,6 +257,7 @@ impl Tally {
             made: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             refused: [const { AtomicU64::new(0) }; REFUSALS],
+            said: AtomicBool::new(false),
         }
     }
 
@@ -260,11 +267,11 @@ impl Tally {
     }
 
     /// Counts `why`; true the first time anything is refused (the caller
-    /// says it once).
+    /// says it once), to one caller only when several threads refuse at
+    /// once.
     pub(crate) fn refused(&self, why: Refused) -> bool {
-        let before: u64 = self.refused.iter().map(|n| n.load(Relaxed)).sum();
         self.refused[why as usize].fetch_add(1, Relaxed);
-        before == 0
+        !self.said.swap(true, Relaxed)
     }
 
     /// What was made and what was not, by reason, since the start.
@@ -505,6 +512,7 @@ pub(crate) mod tests {
         );
         for forbidden in [
             "from_raw_parts(",
+            "from_raw_parts_mut(",
             "ptr::read",
             ".read()",
             ".read_volatile(",
@@ -671,6 +679,52 @@ pub(crate) mod tests {
         );
     }
 
+    /// Two threads that both meet the first refusal: one of them says it.
+    #[test]
+    fn the_first_refusal_is_said_once_whatever_threads_refuse() {
+        for round in 0..4000 {
+            let tally = Tally::new();
+            let together = std::sync::Barrier::new(4);
+            let said = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            together.wait();
+                            tally.refused(Refused::Host)
+                        })
+                    })
+                    .collect();
+                threads
+                    .into_iter()
+                    .map(|thread| thread.join().expect("the thread"))
+                    .filter(|&first| first)
+                    .count()
+            });
+            assert_eq!(said, 1, "round {round}: the first refusal is said once");
+            assert!(tally.words().ends_with("4 refused by the host"));
+        }
+    }
+
+    /// The D3D12 debug layer is turned on in one place of this crate's
+    /// tests ([`debug_layer_before_device`]): turned on with a device
+    /// alive, it removes that device.
+    #[test]
+    fn the_tests_turn_the_debug_layer_on_in_one_place() {
+        let call = format!("{}{}", ".EnableDebug", "Layer()");
+        let here = include_str!("cardwrite.rs");
+        assert_eq!(here.matches(&call).count(), 1, "cardwrite.rs");
+        let from = here
+            .find(&format!("{} fn debug_layer_before_device(", "pub(crate)"))
+            .expect("the one place");
+        let body = &here[from..from + here[from..].find("\n    }\n").expect("its end")];
+        assert_eq!(body.matches(&call).count(), 1, "{body}");
+        assert_eq!(
+            include_str!("barriers.rs").matches(&call).count(),
+            0,
+            "barriers.rs"
+        );
+    }
+
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::{
@@ -678,20 +732,125 @@ pub(crate) mod tests {
     };
     use windows::core::Interface as _;
 
+    /// What this process's tests know of the D3D12 debug layer. Turning
+    /// the layer on removes every device made before without it, so it is
+    /// turned on at most once, and only before the first device.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Layer {
+        /// No test made a device yet.
+        Fresh,
+        /// Turned on here: every device made since has it.
+        On,
+        /// Devices were made without it, or the system does not have it:
+        /// it stays off for the rest of the process.
+        Without,
+    }
+
+    impl Layer {
+        /// A test is about to make a device. `ask`: it wants the layer.
+        /// `host`: the layer's host exists already, with a device of its
+        /// own (it turns the layer on itself when asked). `enable` turns
+        /// the layer on and says whether the system has it; it is called
+        /// at most once in a process, and never once a device exists.
+        /// True if the test's device will have the layer, turned on here.
+        pub(crate) fn before_device(
+            &mut self,
+            ask: bool,
+            host: bool,
+            enable: impl FnOnce() -> bool,
+        ) -> bool {
+            if *self == Layer::Fresh {
+                *self = if ask && !host && enable() {
+                    Layer::On
+                } else {
+                    Layer::Without
+                };
+            }
+            *self == Layer::On
+        }
+    }
+
+    #[test]
+    fn the_debug_layer_is_turned_on_once_and_only_before_the_first_device() {
+        let calls = std::cell::Cell::new(0);
+        let has = |there: bool| {
+            let calls = &calls;
+            move || {
+                calls.set(calls.get() + 1);
+                there
+            }
+        };
+        let mut layer = Layer::Fresh;
+        assert!(layer.before_device(true, false, has(true)));
+        assert!(layer.before_device(true, false, has(true)));
+        assert!(
+            layer.before_device(false, true, has(true)),
+            "on for the process: a later device has it, asked or not"
+        );
+        assert_eq!(calls.get(), 1, "turned on once");
+        // A device made without it: not turned on under that device.
+        calls.set(0);
+        let mut layer = Layer::Fresh;
+        assert!(!layer.before_device(false, false, has(true)));
+        assert!(!layer.before_device(true, false, has(true)));
+        assert_eq!(
+            calls.get(),
+            0,
+            "a device exists: turning it on would remove it"
+        );
+        // The host's device exists: the same.
+        let mut layer = Layer::Fresh;
+        assert!(!layer.before_device(true, true, has(true)));
+        assert!(!layer.before_device(true, false, has(true)));
+        assert_eq!(calls.get(), 0, "the host has a device");
+        // A system without the layer is asked once.
+        let mut layer = Layer::Fresh;
+        assert!(!layer.before_device(true, false, has(false)));
+        assert!(!layer.before_device(true, false, has(false)));
+        assert_eq!(calls.get(), 1);
+    }
+
+    /// [`Layer::before_device`] for this process, with the real layer:
+    /// called by a test before it makes a device of its own. True if the
+    /// device will have the D3D12 debug layer, turned on here. What it
+    /// does not see: a device another test made without calling it, and a
+    /// host made later (which turns the layer on itself when
+    /// `LEONIDA_D3D12_DEBUG=1` asks, as it does in the game).
+    pub(crate) fn debug_layer_before_device(ask: bool) -> bool {
+        static LAYER: std::sync::Mutex<Layer> = std::sync::Mutex::new(Layer::Fresh);
+        let mut layer = LAYER.lock().unwrap_or_else(|e| e.into_inner());
+        let host = crate::host::host_if_initialized().is_some();
+        layer.before_device(ask, host, || {
+            let mut debug: Option<ID3D12Debug> = None;
+            // SAFETY: a plain query; the layer is turned on before any device of the tests'.
+            match unsafe { D3D12GetDebugInterface(&mut debug) }
+                .ok()
+                .and(debug)
+            {
+                Some(debug) => {
+                    // SAFETY: as above.
+                    unsafe { debug.EnableDebugLayer() };
+                    true
+                }
+                None => false,
+            }
+        })
+    }
+
     /// The hardware adapter and WARP, each with its vendor id and a device, where there is one.
     /// Prints each adapter's vendor and device ids. With `LEONIDA_D3D12_DEBUG=1` the devices
-    /// are made with the D3D12 debug layer on, where the system has it ([`debug_layer_said`]).
+    /// are made with the D3D12 debug layer on, where the system has it and no device was made
+    /// before without it ([`debug_layer_before_device`], [`debug_layer_said`]).
     pub(crate) unsafe fn devices() -> Vec<(&'static str, u32, ID3D12Device)> {
         let mut out = Vec::new();
+        let asked = crate::host::d3d12_debug_on();
+        if !debug_layer_before_device(asked) && asked {
+            println!(
+                "D3D12 debug layer: asked for and not turned on here (the system does not have it, or a device was made before without it)"
+            );
+        }
         // SAFETY: plain DXGI and D3D12 calls on objects made here.
         unsafe {
-            if crate::host::d3d12_debug_on() {
-                let mut layer: Option<ID3D12Debug> = None;
-                match D3D12GetDebugInterface(&mut layer) {
-                    Ok(()) => layer.expect("the debug interface").EnableDebugLayer(),
-                    Err(e) => println!("D3D12 debug layer: asked for and not available ({e})"),
-                }
-            }
             let dxgi: IDXGIFactory4 =
                 CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("DXGI");
             let adapters: [(&str, Option<IDXGIAdapter>); 2] = [
