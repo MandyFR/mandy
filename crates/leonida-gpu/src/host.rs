@@ -1261,12 +1261,66 @@ mod graphics_queue_calls_tests {
         once(fill, "let in_place = feed.inplace.is_some();");
         once(fill, "fed_words(in_place)");
         let copyshare = include_str!("copyshare.rs");
-        once(fn_text(copyshare, "in_place_state"), "in_place_state_of(crate::perf_flags::fed_inplace())");
+        let state = fn_text(copyshare, "in_place_state");
+        let of = once(state, "in_place_state_of(");
+        let fed = once(state, "crate::perf_flags::fed_inplace(),");
+        let hostcopy = once(state, "crate::perf_flags::hostcopy_inplace(),");
+        assert!(of < fed && fed < hostcopy, "each switch read, in the order the state takes them");
         let second = fn_text(copyshare, "second");
         let state = once(second, "let state = in_place_state();");
         let locked = once(second, "MINUTE.lock()");
         let handed = once(second, "&state,");
         assert!(state < locked && locked < handed);
+    }
+
+    /// `LEONIDA_HOSTCOPY_INPLACE` is read in one place and reaches the two
+    /// makers of host copies, each of which asks for its copy in card
+    /// memory the CPU maps with the switch and nothing else; a copy made
+    /// there is what the uploads write in place; the minute line takes the
+    /// uploads' counts each second and says the switch's state.
+    #[test]
+    fn the_host_copy_switch_reaches_the_copies_their_uploads_and_the_line_that_says_it() {
+        let perf = include_str!("perf_flags.rs");
+        once(fn_text(perf, "hostcopy_inplace"), "env_asked(&ON, \"LEONIDA_HOSTCOPY_INPLACE\", ");
+        let shadow = include_str!("shadow.rs");
+        once(
+            fn_text(shadow, "uploaded_copy"),
+            "Shadow::uploaded_copy_asked(object, reuse, crate::perf_flags::hostcopy_inplace())",
+        );
+        once(fn_text(shadow, "uploaded_copy_asked"), "mapped_host_copy(inplace, size, MappedCopy::Object { reuse })?");
+        let owned = fn_text(shadow, "owned_copy");
+        let alias = once(owned, "crate::poolheap::buffer(start as usize, size)");
+        let asked = once(owned, "if !taken_in_place(taken, readback.is_some()) {");
+        let mapped = once(owned, "mapped_host_copy(crate::perf_flags::hostcopy_inplace(), size, MappedCopy::Taken)?");
+        let placed = once(owned, "crate::ownedslab::place(size)?");
+        assert!(alias < asked && asked < mapped && mapped < placed, "the alias pool first, then mapped, then as before");
+        once(owned, "let taken = !window && crate::regions::in_taken(start as usize, len as usize);");
+        once(fn_text(shadow, "mapped_host_copy"), "mapped_host_copy_capped(asked, size, kind, HOSTCOPY_INPLACE_MOST)");
+        let capped = fn_text(shadow, "mapped_host_copy_capped");
+        let off = once(capped, "if !asked {");
+        assert!(off < once(capped, "let host = host()?;"), "without the switch nothing is asked of the host");
+        // The uploads: a copy made there is written in place, first use and close alike.
+        once(fn_text(shadow, "host_copy_in_place"), "self.inplace.is_some() && !self.fed");
+        let upload = fn_text(shadow, "owned_upload");
+        let head = once(upload, "if shadow.host_copy_in_place() {");
+        assert!(head < once(upload, "sends.staging.cut_from(shadow.len, &mut made)"), "before any upload memory is cut");
+        let held = fn_text(shadow, "owned_upload_held");
+        let none = once(held, "let Some(piece) = piece else {");
+        let written = once(held, "upload_in_place(sends, shadow, why);");
+        assert!(none < written && written < once(held, "sends.sends.push("), "nothing is queued for it");
+        let in_place = fn_text(shadow, "upload_in_place");
+        let last = in_place.rfind("in_place(&sends, card, src, len)").expect("the write under the sends' lock");
+        let free = in_place.rfind("drop(sends);").expect("the lock let go");
+        assert!(last < free, "the lock is let go after the last write and its fence");
+        // The line.
+        let copyshare = include_str!("copyshare.rs");
+        let second = fn_text(copyshare, "second_into");
+        let summed = once(second, "minute.add(seconds, frames, counts, early, waits, drained());");
+        let owned = once(second, "minute.add_owned(crate::shadow::in_place_taken());");
+        assert!(summed < owned && owned < once(second, "minute.said(state)"));
+        let state = fn_text(copyshare, "in_place_state_of");
+        once(state, "crate::shadow::HOSTCOPY_INPLACE.words()");
+        once(state, "crate::shadow::HOSTCOPY_LIVE.bytes() >> 20");
     }
 
     /// A buffer in a mapped heap of its own is asked of the route with the
