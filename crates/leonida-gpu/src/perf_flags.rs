@@ -151,6 +151,18 @@ pub(crate) fn fed_inplace_helpers() -> bool {
     env_asked(&ON, "LEONIDA_FED_INPLACE_HELPERS", "the enqueue's in-place writes of the fed heap shared with helper threads")
 }
 
+/// Whether, where the fed graphics heap is written in place, its bytes go
+/// into the card buffer by a copy of 32-byte moves, 128 bytes a turn, the
+/// destination on a 32-byte line, instead of one string-move instruction
+/// (`LEONIDA_FED_INPLACE_AVX2`, `crate::safecopy::copy_known_wide`; off by
+/// default until measured in game, `1` turns it on). Only with
+/// [`fed_inplace`] in force and a processor with AVX2. Adapted from a
+/// GPL-3.0-or-later port (see docs/credits.md).
+pub(crate) fn fed_inplace_avx2() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_FED_INPLACE_AVX2", "the fed heap's writes in place by the wide AVX2 copy")
+}
+
 /// Whether the fed graphics heap's card buffer is made in card memory the
 /// CPU maps and written in place at the title's announcements, with no
 /// upload memory, no copy-queue copy and no wait for one
@@ -460,6 +472,13 @@ mod tests {
         }
         for off in ["0", "false", "off", "no", "FALSE", "OFF", "NO", "", "bogus"] {
             assert!(!flag_asked(Some(OsStr::new(off))), "value={off:?}");
+        }
+    }
+
+    #[test]
+    fn the_fed_heaps_wide_copy_is_off_unless_asked_for() {
+        if std::env::var_os("LEONIDA_FED_INPLACE_AVX2").is_none() {
+            assert!(!super::fed_inplace_avx2(), "LEONIDA_FED_INPLACE_AVX2 is off by default");
         }
     }
 

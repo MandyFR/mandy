@@ -35,7 +35,8 @@
 //!   every reader ([`read`] says why such a view is readable).
 //!
 //! A vectored handler stays as a backstop: an access violation or in-page
-//! error at the routine's one copy instruction sends the thread to the
+//! error at the routine's one copy instruction (or anywhere in the wide
+//! copy, [`copy_known_wide`]) sends the thread to the
 //! failure return, and the kernel then reads the range. The reads above
 //! expect none; one reader relies on it ([`copy_known`] of memory that
 //! may be gone). Guard pages and stack overflows are not taken.
@@ -70,6 +71,138 @@ std::arch::global_asm!(
     "pop rdi",
     "ret",
     ".seh_endproc",
+    // The wide copy ([`copy_known_wide`]): a leaf, no stack use. `rcx`
+    // destination, `rdx` source, `r8` length.
+    ".p2align 4",
+    ".globl leonida_copy_wide",
+    ".def leonida_copy_wide; .scl 2; .type 32; .endef",
+    ".seh_proc leonida_copy_wide",
+    "leonida_copy_wide:",
+    ".seh_endprologue",
+    "mov rax, r8",
+    ".globl leonida_copy_wide_at",
+    "leonida_copy_wide_at:",
+    "cmp rax, 256",
+    "jb 30f",
+    "mov r10, rcx",
+    "neg r10",
+    "and r10, 31",
+    "jz 40f",
+    "sub rax, r10",
+    "test r10b, 1",
+    "jz 22f",
+    "movzx r9d, byte ptr [rdx]",
+    "mov byte ptr [rcx], r9b",
+    "add rdx, 1",
+    "add rcx, 1",
+    "22:",
+    "test r10b, 2",
+    "jz 23f",
+    "movzx r9d, word ptr [rdx]",
+    "mov word ptr [rcx], r9w",
+    "add rdx, 2",
+    "add rcx, 2",
+    "23:",
+    "test r10b, 4",
+    "jz 24f",
+    "mov r9d, dword ptr [rdx]",
+    "mov dword ptr [rcx], r9d",
+    "add rdx, 4",
+    "add rcx, 4",
+    "24:",
+    "test r10b, 8",
+    "jz 25f",
+    "mov r9, qword ptr [rdx]",
+    "mov qword ptr [rcx], r9",
+    "add rdx, 8",
+    "add rcx, 8",
+    "25:",
+    "test r10b, 16",
+    "jz 40f",
+    "vmovdqu xmm0, xmmword ptr [rdx]",
+    "vmovdqu xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "jmp 40f",
+    "30:",
+    "cmp rax, 128",
+    "jb 50f",
+    ".p2align 4",
+    "40:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
+    "vmovdqu ymmword ptr [rcx + 64], ymm2",
+    "vmovdqu ymmword ptr [rcx + 96], ymm3",
+    "add rdx, 128",
+    "add rcx, 128",
+    "sub rax, 128",
+    "cmp rax, 128",
+    "jae 40b",
+    "50:",
+    "test al, 64",
+    "jz 52f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
+    "add rdx, 64",
+    "add rcx, 64",
+    "52:",
+    "test al, 32",
+    "jz 53f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "53:",
+    "test al, 16",
+    "jz 54f",
+    "vmovdqu xmm0, xmmword ptr [rdx]",
+    "vmovdqu xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "54:",
+    "test al, 8",
+    "jz 55f",
+    "mov r9, qword ptr [rdx]",
+    "mov qword ptr [rcx], r9",
+    "add rdx, 8",
+    "add rcx, 8",
+    "55:",
+    "test al, 4",
+    "jz 56f",
+    "mov r9d, dword ptr [rdx]",
+    "mov dword ptr [rcx], r9d",
+    "add rdx, 4",
+    "add rcx, 4",
+    "56:",
+    "test al, 2",
+    "jz 57f",
+    "movzx r9d, word ptr [rdx]",
+    "mov word ptr [rcx], r9w",
+    "add rdx, 2",
+    "add rcx, 2",
+    "57:",
+    "test al, 1",
+    "jz 58f",
+    "movzx r9d, byte ptr [rdx]",
+    "mov byte ptr [rcx], r9b",
+    "58:",
+    ".globl leonida_copy_wide_end",
+    "leonida_copy_wide_end:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    ".globl leonida_copy_wide_fault",
+    "leonida_copy_wide_fault:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    ".seh_endproc",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -80,6 +213,16 @@ unsafe extern "C" {
     /// The copy instruction, and where a fault in it goes on.
     static leonida_read_in_place_at: u8;
     static leonida_read_in_place_fault: u8;
+    /// As [`leonida_read_in_place`], with 32-byte moves in a loop of 128
+    /// bytes, the destination brought to a 32-byte line first from 256
+    /// bytes on. Needs AVX2. `[src, src + len)` and `[dst, dst + len)` do
+    /// not overlap.
+    fn leonida_copy_wide(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    /// Its instructions that touch memory, `[at, end)`, and where a fault
+    /// in them goes on.
+    static leonida_copy_wide_at: u8;
+    static leonida_copy_wide_end: u8;
+    static leonida_copy_wide_fault: u8;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -98,7 +241,13 @@ fn install() {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let context = &mut *(*info).ContextRecord;
-            if context.Rip as usize != std::ptr::addr_of!(leonida_read_in_place_at) as usize {
+            let rip = context.Rip as usize;
+            // The wide copy: any of its instructions that touch memory.
+            if rip >= std::ptr::addr_of!(leonida_copy_wide_at) as usize && rip < std::ptr::addr_of!(leonida_copy_wide_end) as usize {
+                context.Rip = std::ptr::addr_of!(leonida_copy_wide_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            if rip != std::ptr::addr_of!(leonida_read_in_place_at) as usize {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             // Not expected (the source is known readable, the destination
@@ -285,6 +434,35 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`copy_known_wide`]s made on this thread.
+    pub(crate) static WIDE_COPIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`copy_known`] by the wide routine: 32-byte moves, 128 bytes a turn,
+/// the destination on a 32-byte line from 256 bytes on, for writes into
+/// write-combined card memory (plain stores: that memory combines them
+/// itself). The caller has asked that the processor has AVX2
+/// (`crate::heapfeed`, at the first fill). It never loads from `dst`.
+/// Adapted from a GPL-3.0-or-later port (see docs/credits.md).
+pub(crate) fn copy_known_wide(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    #[cfg(test)]
+    WIDE_COPIES.set(WIDE_COPIES.get() + 1);
+    #[cfg(target_arch = "x86_64")]
+    {
+        install();
+        // SAFETY: as `copy_known`; a fault inside the routine, reading or
+        // writing, goes to its failure return.
+        unsafe { leonida_copy_wide(dst, src, len) == 0 }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (src, dst, len);
+        false
+    }
+}
+
 /// Copies `len` bytes of title memory at `src` to `dst` in place; false if
 /// it did not (the source is not known readable, the runtime is changing
 /// the range's mapping, or reads in place are off): the caller then reads
@@ -364,5 +542,139 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    const PAGE: usize = 4096;
+
+    /// Whole pages of the test's own, the page after them not accessible.
+    struct Fenced {
+        base: *mut u8,
+        pages: usize,
+    }
+
+    impl Fenced {
+        fn new(pages: usize) -> Self {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
+            let all = (pages + 1) * PAGE;
+            // SAFETY: new memory of the test's own.
+            let base = unsafe { VirtualAlloc(std::ptr::null(), all, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+            assert!(!base.is_null());
+            let mut old = 0;
+            // SAFETY: the last page of the memory just made.
+            assert!(unsafe { VirtualProtect(base.add(pages * PAGE).cast(), PAGE, PAGE_NOACCESS, &mut old) } != 0);
+            Self { base, pages }
+        }
+
+        /// Where `len` bytes that end at the page not accessible begin.
+        fn ending(&self, len: usize) -> *mut u8 {
+            // SAFETY: inside the pages.
+            unsafe { self.base.add(self.pages * PAGE - len) }
+        }
+
+        fn open(&mut self) -> &mut [u8] {
+            // SAFETY: the accessible pages, the test's own.
+            unsafe { std::slice::from_raw_parts_mut(self.base, self.pages * PAGE) }
+        }
+    }
+
+    impl Drop for Fenced {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: the memory `new` made.
+            unsafe { VirtualFree(self.base.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    fn pattern(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i.wrapping_mul(131) >> 3) as u8 ^ 0x5C).collect()
+    }
+
+    fn has_avx2() -> bool {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+
+    #[test]
+    fn the_fast_copy_writes_each_byte_asked_and_no_other() {
+        if !has_avx2() {
+            return;
+        }
+        let source = pattern(8192);
+        let lens = (0..=700).chain([1023, 1024, 1025, 4095, 4096, 4097, 6000]);
+        for len in lens {
+            for dst_at in (0..40).step_by(if len > 700 { 7 } else { 1 }) {
+                let src_at = (dst_at * 5 + len) % 37;
+                let mut got = vec![0xEEu8; len + 96];
+                let mut want = got.clone();
+                want[dst_at..dst_at + len].copy_from_slice(&source[src_at..src_at + len]);
+                // SAFETY: both ranges lie in the test's own vectors.
+                let failed = unsafe { leonida_copy_wide(got.as_mut_ptr().add(dst_at), source.as_ptr().add(src_at), len) };
+                assert_eq!(failed, 0);
+                assert!(got == want, "len {len} dst {dst_at} src {src_at}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_fast_copy_touches_nothing_past_its_ranges_and_fails_cleanly_past_them() {
+        if !has_avx2() {
+            return;
+        }
+        install();
+        let mut from = Fenced::new(2);
+        let mut to = Fenced::new(2);
+        let bytes = pattern(2 * PAGE);
+        from.open().copy_from_slice(&bytes);
+        let mut ours = vec![0u8; 2 * PAGE + 64];
+        for len in (1..=600).chain([1024, 4096, 4097, 8000]) {
+            let src = from.ending(len);
+            ours.fill(0xEE);
+            // SAFETY: the source ends at the page not accessible; a fault goes to the failure return.
+            assert_eq!(unsafe { leonida_copy_wide(ours.as_mut_ptr().add(3), src, len) }, 0, "len {len}");
+            assert!(ours[3..3 + len] == bytes[2 * PAGE - len..], "len {len}");
+            assert!(ours[..3].iter().chain(&ours[3 + len..]).all(|&b| b == 0xEE), "len {len}");
+            to.open().fill(0xEE);
+            let dst = to.ending(len);
+            // SAFETY: the destination ends at the page not accessible.
+            assert_eq!(unsafe { leonida_copy_wide(dst, bytes.as_ptr().add(1), len) }, 0, "len {len}");
+            let written = to.open();
+            assert!(written[2 * PAGE - len..] == bytes[1..1 + len], "len {len}");
+            assert!(written[..2 * PAGE - len].iter().all(|&b| b == 0xEE), "len {len}");
+            for over in [1, 9, 40] {
+                // SAFETY: a read or a write past the pages faults, and the fault goes to the failure return.
+                let read_over = unsafe { leonida_copy_wide(ours.as_mut_ptr(), from.ending(len).add(over), len) };
+                assert_eq!(read_over, 1, "a read {over} past the source, len {len}");
+                // SAFETY: as above.
+                let write_over = unsafe { leonida_copy_wide(to.ending(len).add(over), bytes.as_ptr(), len) };
+                assert_eq!(write_over, 1, "a write {over} past the destination, len {len}");
+            }
+        }
+        assert!(copy_known_wide(bytes.as_ptr(), ours.as_mut_ptr(), 300) && ours[..300] == bytes[..300]);
+        assert!(!copy_known_wide(from.ending(300).wrapping_add(8), ours.as_mut_ptr(), 300), "a fault is the answer false");
+    }
+
+    /// The wide copy only stores into its destination (`rcx`): the
+    /// destination is card memory the CPU maps, written and never read
+    /// (`crate::cardwrite`).
+    #[test]
+    fn the_wide_copy_never_loads_from_its_destination() {
+        let source = include_str!("safecopy.rs").replace("\r\n", "\n");
+        let from = source.find("\"leonida_copy_wide_at:\",").expect("the routine's first instruction");
+        let to = source.find("\"leonida_copy_wide_end:\",").expect("its last");
+        let body = &source[from..to];
+        let lines: Vec<&str> = body.lines().map(str::trim).filter(|l| l.contains("[rcx")).collect();
+        assert_eq!(lines.len(), 17, "the routine's stores: {lines:?}");
+        for line in lines {
+            let text = line.trim_start_matches('"');
+            let operands = text.split_once(' ').expect("an instruction and its operands").1;
+            let first = operands.split(',').next().expect("a first operand");
+            assert!(first.contains("[rcx"), "the destination is not the first operand, so it is loaded from: {line}");
+            assert!(!operands.split_once(',').expect("two operands").1.contains("[rcx"), "{line}");
+        }
+        assert_eq!(body.matches("[rdx").count(), 17, "a load from the source for each store");
     }
 }
