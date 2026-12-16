@@ -4188,7 +4188,8 @@ impl State {
         let ended = crate::descriptor::ended_count();
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
-        let mut slots = host.buffer_changes();
+        let (mut slots, echoes) = host.buffer_changes();
+        crate::viewpass::tally_echoes(echoes);
         let mut why = [0u64; 5];
         // A pass after the first that looks at everything: a log lost what
         // it was asked for (`crate::stallcost`).

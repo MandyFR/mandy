@@ -133,7 +133,7 @@ pub(crate) struct HostHeap {
     is_buffer: Box<[std::sync::atomic::AtomicU64]>,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<std::collections::HashSet<u32>>,
+    changed: Mutex<Named>,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -403,6 +403,30 @@ pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
 /// The most samplers a host sampler heap takes, and what shaders clamp a
 /// computed sampler index to.
 const SAMPLERS: u32 = 2048;
+
+/// The title slots [`HostHeap::buffer_changes`] gives next, and those among
+/// them that a making of our own named alone.
+#[derive(Default)]
+struct Named {
+    changed: std::collections::HashSet<u32>,
+    /// Named by our own making (the pass's, or a draw's) and by nothing the
+    /// title wrote since: the pass finds them changed only because it
+    /// remade them at the pass before. A title write takes a slot out.
+    echoes: std::collections::HashSet<u32>,
+}
+
+impl Named {
+    fn name(&mut self, index: u32, ours: bool) {
+        if ours {
+            if self.changed.insert(index) {
+                self.echoes.insert(index);
+            }
+        } else {
+            self.changed.insert(index);
+            self.echoes.remove(&index);
+        }
+    }
+}
 
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
@@ -1381,16 +1405,20 @@ impl HostHeap {
 
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
-    pub(crate) fn buffer_changes(&self) -> Vec<u32> {
-        let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *changed).into_iter().collect()
+    /// With them, how many are named only by a making of our own
+    /// ([`Named::echoes`]).
+    pub(crate) fn buffer_changes(&self) -> (Vec<u32>, usize) {
+        let mut named = self.changed.lock().unwrap_or_else(|e| e.into_inner());
+        let named = std::mem::take(&mut *named);
+        let echoes = named.echoes.len();
+        (named.changed.into_iter().collect(), echoes)
     }
 
     /// Whether title slot `index` is among those the next
     /// [`HostHeap::buffer_changes`] gives.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_changed(&self, index: u32) -> bool {
-        self.changed.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
+        self.changed.lock().unwrap_or_else(|e| e.into_inner()).changed.contains(&index)
     }
 
     /// The title gave title slot `index` back to its view pool
@@ -1403,14 +1431,16 @@ impl HostHeap {
         FREED_SLOTS[0].fetch_add(1, Relaxed);
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
-            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+            self.changed.lock().unwrap_or_else(|e| e.into_inner()).name(index, false);
         }
     }
 
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all.
-    fn note_buffer(&self, index: u32, view: Option<&View>) {
+    /// `ours`: made by a draw or the pass (`By::Draw`), not the title's
+    /// write.
+    fn note_buffer(&self, index: u32, view: Option<&View>, ours: bool) {
         if self.sampler {
             return;
         }
@@ -1476,7 +1506,7 @@ impl HostHeap {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(index);
+                .name(index, ours);
         }
     }
 
@@ -1946,11 +1976,11 @@ impl HostHeap {
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 self.make_null(index);
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, for_draw);
                 crate::texevents::not_shown(handle);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, for_draw);
             } else {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
@@ -2003,7 +2033,7 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
-            self.note_buffer(index, Some(&view));
+            self.note_buffer(index, Some(&view), for_draw);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -4547,6 +4577,24 @@ fn give_back<T>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn named_tells_an_echo_from_the_titles_write() {
+        let mut named = super::Named::default();
+        // Named by our own making alone: an echo.
+        named.name(1, true);
+        // Named by the title: not.
+        named.name(2, false);
+        // Our making first, then the title's write: the title named it.
+        named.name(3, true);
+        named.name(3, false);
+        // The title first, then our making: still the title's.
+        named.name(4, false);
+        named.name(4, true);
+        assert_eq!(named.changed.len(), 4);
+        assert_eq!(named.echoes.len(), 1);
+        assert!(named.echoes.contains(&1));
+    }
+
     use super::*;
 
     /// The translator states the host's view shifts in the code as at most
