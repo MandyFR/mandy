@@ -218,16 +218,21 @@ export interface MfgUnlockerWrites {
   settings: { key: string; value: string }[]
 }
 
+const NVIDIA_VENDOR = 0x10de
+
 /**
- * The one NVIDIA rule (the runtime packages, the driver profile row, the upscaling preset): an NVIDIA card by its name, or
- * a card whose name is not known yet (legacy `isNvidiaGpu`).
+ * The one NVIDIA rule (the runtime packages, the driver profile row, the upscaling preset): an NVIDIA card by its PCI
+ * vendor, or by its name where the vendor is not known, or a card whose name is not known yet (legacy `isNvidiaGpu`).
+ * The vendor first: an RTX 3060 Ti whose name a tool had scrambled was taken for another maker's, and got neither DLSS
+ * nor Streamline.
  */
-export function isNvidiaOrUnknown(hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
+export function isNvidiaOrUnknown(hardware: Pick<Hardware, 'gpu' | 'vendor'> | null | undefined): boolean {
+  if (hardware?.vendor) return hardware.vendor === NVIDIA_VENDOR
   return !hardware?.gpu || /nvidia|geforce|\b(rtx|gtx)|\bquadro\b|\btitan\b/i.test(hardware.gpu)
 }
 
 /** A card named and not an NVIDIA one (AMD, Intel...): no DLSS there. No name yet is not "known". */
-function isKnownNonNvidia(hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
+function isKnownNonNvidia(hardware: Pick<Hardware, 'gpu' | 'vendor'> | null | undefined): boolean {
   return !isNvidiaOrUnknown(hardware)
 }
 
@@ -240,7 +245,7 @@ const NVIDIA_PACKAGES = /^(dlss|streamline|mfg)/
  * (Agility SDK, SDL, FSR) everywhere. What the card does not use is neither installed by itself nor counted as a
  * problem.
  */
-export function runtimeNeeded(id: string, hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
+export function runtimeNeeded(id: string, hardware: Pick<Hardware, 'gpu' | 'vendor'> | null | undefined): boolean {
   return (!NVIDIA_PACKAGES.test(id) || !isKnownNonNvidia(hardware)) && (id !== 'mfg' || isRtx20or30(hardware))
 }
 
@@ -248,7 +253,10 @@ export function runtimeNeeded(id: string, hardware: Pick<Hardware, 'gpu'> | null
  * The missing runtime packages that install themselves (legacy `autoInstallRuntimes`): the Missing ones this card
  * uses (`runtimeNeeded`). A package on disk (Verified, or Installed with other files) is not touched.
  */
-export function autoInstallIds(packages: Package[], hardware: Pick<Hardware, 'gpu'> | null | undefined): string[] {
+export function autoInstallIds(
+  packages: Package[],
+  hardware: Pick<Hardware, 'gpu' | 'vendor'> | null | undefined,
+): string[] {
   return packages
     .filter((p) => p.status === 'Missing' && !p.onRequest && runtimeNeeded(p.id, hardware))
     .map((p) => p.id)

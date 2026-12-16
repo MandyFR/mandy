@@ -515,6 +515,19 @@ describe('isNvidiaOrUnknown (the one NVIDIA rule: runtime packages, driver profi
     expect(isNvidiaOrUnknown(undefined)).toBe(true)
     expect(isNvidiaOrUnknown({ gpu: '' })).toBe(true)
   })
+
+  test('goes by the PCI vendor before the name, which can be anything', () => {
+    const scrambled = { gpu: '1wtIRo5E UdiDAR', vendor: 0x10de }
+    expect(isNvidiaOrUnknown(scrambled)).toBe(true)
+    expect(isNvidiaOrUnknown({ gpu: 'NVIDIA GeForce RTX 4070', vendor: 0x1002 })).toBe(false)
+    expect(isNvidiaOrUnknown({ gpu: 'AMD Radeon RX 7800 XT', vendor: null })).toBe(false)
+    const missing = (id: string) => ({ id, status: 'Missing' }) as Package
+    expect(autoInstallIds([missing('dlss'), missing('streamline'), missing('fsr')], scrambled)).toEqual([
+      'dlss',
+      'streamline',
+      'fsr',
+    ])
+  })
 })
 
 describe('XeFG (Intel XeSS frame generation)', () => {

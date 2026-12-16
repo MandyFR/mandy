@@ -4,6 +4,8 @@ use serde::Serialize;
 #[serde(rename_all = "camelCase")]
 pub struct Hardware {
     pub gpu: Option<String>,
+    /// The card's PCI vendor (0x10de: NVIDIA): what the interface goes by, as a name can be anything.
+    vendor: Option<u32>,
     vram_bytes: Option<usize>,
     logical_cores: usize,
     os: String,
@@ -120,6 +122,7 @@ pub fn detect() -> Hardware {
                 .trim_end_matches('\0')
                 .to_owned()
         }),
+        vendor: adapter.as_ref().map(|desc| desc.VendorId),
         vram_bytes: adapter.map(|desc| desc.DedicatedVideoMemory),
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os,
@@ -132,6 +135,7 @@ pub fn detect() -> Hardware {
 pub fn detect() -> Hardware {
     Hardware {
         gpu: None,
+        vendor: None,
         vram_bytes: None,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os: std::env::consts::OS.to_owned(),
