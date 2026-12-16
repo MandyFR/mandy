@@ -6,6 +6,10 @@ What Mandy takes from each project, file by file. The short list is in the READM
   gamingwithhomie and the people its own credits name, itself based on CNF's original source (commit
   `1c2a608`) and on [VIctory](https://github.com/Marvisak/VIctory): the whole layer of this branch comes from
   its `v1.3.0` release (`f2d29fe`), renamed. Used with its maintainer's written agreement.
+- **larp-more-better** v0.6.2 (GPL-3.0-or-later), a fork of larpcity/larp: its write-combined heap commit on demand
+  with a bounded LRU of kept pages and the commit made outside the lock is the source of `LEONIDA_WC_KEEP` and
+  `LEONIDA_WC_DEMAND_FAST` (`crates/leonida-gpu/src/wcdemand.rs`), with its tests, adapted: both switches are off
+  by default here, and the span arithmetic is checked against overflow.
 - **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only), by ivall and the XCL team: the decoder of the console
   CPU's instructions and the emulation of those a PC's CPU lacks (`crates/leonida-loader/src/console_insn.rs`)
   are based on its work, and its Direct3D 12 work was read for how the title behaves under another layer.
