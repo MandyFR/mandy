@@ -207,11 +207,13 @@ pub(crate) fn gave_up() -> bool {
     GAVE_UP.load(Acquire) || LENT.load(Acquire)
 }
 
-/// Streamline has its presents back: what it was stuck at before it lent them
-/// says nothing of now. (Its frame generation is turned on anew: no cycle is
-/// needed.)
-fn woken(state: &mut State) {
-    (state.stuck, state.tries, state.last_retry, state.unfocused_since) = (0, 0, None, None);
+/// Streamline has its presents back, at `now`: its frame generation is turned
+/// on anew, so no cycle is needed. The cycles it was through before it lent
+/// them stay counted, or a player who looks away every few seconds would keep
+/// one that never generates; but it has its cooldown to show a frame first.
+fn woken(state: &mut State, now: std::time::Instant) {
+    (state.stuck, state.unfocused_since) = (0, None);
+    state.last_retry = state.last_retry.map(|_| now);
     QUIET.store(0, Relaxed);
 }
 
@@ -226,7 +228,7 @@ pub(crate) fn focus_back(hwnd: windows::Win32::Foundation::HWND) {
     if LENT.load(Acquire) && has_focus(hwnd) {
         LENT.store(false, Release);
         if let Some(state) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            woken(state);
+            woken(state, std::time::Instant::now());
         }
         tracing::info!("frame generation: the window has the focus again; Streamline generates DLSS's frames again");
     }
@@ -433,6 +435,8 @@ fn load_and_init() -> Result<(), String> {
     };
     let framegen = supported(abi::FEATURE_DLSS_G, "DLSS Frame Generation");
     let reflex = supported(abi::FEATURE_REFLEX, "Reflex");
+    // (Here, not once the device is in: what fails there is when it helps.)
+    log_plugins();
     tracing::info!(
         library = %path.display(),
         adapter = adapter.as_ref().map_or("?", |a| a.0.as_str()),
@@ -710,11 +714,12 @@ fn log_version(sl: &Sl, feature: u32, name: &str) {
 /// Streamline takes NVIDIA's own copies (`ProgramData\NVIDIA\NGX\models`,
 /// put there by the driver's updates) over those of its folder.
 fn log_plugins() {
-    let ours = dir();
+    let dlss = crate::dlss::model_folder().map(PathBuf::from);
+    let ours = plugin_search_paths(&dir().unwrap_or_default(), dlss.as_deref());
     for name in PLUGINS {
         let Some(path) = crate::dlssfg::loaded_from(name) else { continue };
         let version = crate::dlssfg::file_version_at(&path).map(|[a, b, c, d]| format!("{a}.{b}.{c}.{d}"));
-        let own = ours.as_ref().is_some_and(|dir| path.starts_with(dir));
+        let own = path.parent().is_some_and(|from| ours.iter().any(|dir| same_path(dir, from)));
         tracing::info!(path = %path.display(), version = version.as_deref().unwrap_or("?"), own, "Streamline: {name}");
     }
 }
@@ -840,7 +845,6 @@ pub(crate) fn device_made(device: &ID3D12Device) {
     };
     log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
     log_version(sl, abi::FEATURE_REFLEX, "Reflex");
-    log_plugins();
     let reflex = functions.reflex_set_options.is_some() && functions.reflex_sleep.is_some() && functions.pcl_set_marker.is_some();
     let have = reflex && functions.dlssg_set_options.is_some() && functions.dlssg_get_state.is_some();
     if !have {
@@ -1886,7 +1890,7 @@ fn never_on(state: &mut State, wanted: u32, cycle: bool) -> bool {
 /// Presents without the focus and without a generated frame, this long in a
 /// row, before Streamline lends them ([`out_of_sight`]): a glance at another
 /// window changes nothing.
-const UNFOCUSED_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const UNFOCUSED_FOR: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether the window has been without the focus for [`UNFOCUSED_FOR`] with
 /// frame generation on and one frame shown a present: Streamline generates
@@ -2363,10 +2367,10 @@ mod tests {
         assert_eq!(run(&mut State::default(), 0, 2000, 2, 0, true, before, true, true), []);
     }
 
-    /// Cycled out before it lent its presents, Streamline starts anew when it
-    /// has them back: not given up at its first present.
+    /// Cycled out before it lent its presents, Streamline is not given up at
+    /// the first one it has back, nor kept for ever.
     #[test]
-    fn what_it_was_stuck_at_before_it_lent_is_forgotten() {
+    fn back_from_lending_it_has_its_cooldown_to_show_a_frame() {
         let facts = GiveUp { automatic: true, generated_once: false, helper: false, own_path: true };
         let t = std::time::Instant::now();
         let at = |ms: u64| t + std::time::Duration::from_millis(ms);
@@ -2379,10 +2383,20 @@ mod tests {
         assert_eq!(act(&mut state, 1, 0, false, at(from + 5000), facts, true, true), Act::Lend);
         // Half a minute lent, with DLSS-G off: the focus seen back there.
         state.unfocused = false;
-        woken(&mut state);
-        for i in 0..u64::from(STUCK_AFTER) - 1 {
-            assert_eq!(act(&mut state, 1, 0, true, at(from + 35_000 + i * 50), facts, true, true), Act::Nothing, "{i}");
+        let back = from + 35_000;
+        woken(&mut state, at(back));
+        let mut given_up = None;
+        for i in 0..2000 {
+            match act(&mut state, 1, 0, true, at(back + i * 50), facts, true, true) {
+                Act::Nothing => {}
+                done => {
+                    given_up = Some((i * 50, done));
+                    break;
+                }
+            }
         }
+        // Its cooldown to show one frame, and no more.
+        assert_eq!(given_up, Some((STUCK_COOLDOWN.as_millis() as u64, Act::GiveUp { keep: true })));
     }
 
     #[test]

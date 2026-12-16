@@ -170,6 +170,11 @@ mod tests {
         assert_eq!(run(Some(Why::GaveWay), 60), []);
     }
 
+    #[test]
+    fn the_focus_is_asked_for_only_after_streamline_would_have_lent_its_frames() {
+        assert!(u64::from(Why::NoFocus.after()) > crate::slfg::UNFOCUSED_FOR.as_secs() + 1);
+    }
+
     /// Each line is in the menu's table (French, Spanish, Portuguese, German)
     /// and fits the box beside a 4:3 picture.
     #[test]
