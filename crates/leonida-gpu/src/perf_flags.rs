@@ -121,6 +121,16 @@ pub(crate) fn desc_fast() -> bool {
     env_asked(&ON, "LEONIDA_DESC_FAST", "descriptor change log and dynamic slots without a lock")
 }
 
+/// Whether the reads of title memory in place (`crate::safecopy`) use an
+/// AVX2 copy for every length in place of `rep movsb`
+/// (`LEONIDA_GUEST_READ_FAST`; off by default until measured in game, `1`
+/// turns it on). Read once. Ported from a GPL-3.0 port (see
+/// docs/credits.md).
+pub(crate) fn guest_read_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_GUEST_READ_FAST", "title memory read in place by an AVX2 copy")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

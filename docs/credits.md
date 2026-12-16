@@ -187,6 +187,11 @@ What Mandy takes from each project, file by file. The short list is in the READM
   view heap's dynamic slots (`host.rs`) and their tests, adapted. Written here: the switch, the counts and the minute's
   INFO line, the bound on how far back one view's check looks with `LEONIDA_STREAM_HISTORY`, and the test of a slot
   given back and taken again.
+  v0.6.2 (`a712fff`): its `W4_GUEST_READ_FAST` is the source of the AVX2 copy of title memory read in place
+  (`LEONIDA_GUEST_READ_FAST`, off by default, `crates/leonida-gpu/src/safecopy.rs`): the routine for every length
+  (heads of 1, 2, 4, 8 and 16 bytes to a 32 byte boundary, 4 x 32 bytes a turn, the tail), the range of its copy
+  instructions in the fault handler and the tests of its bytes and of its faults, adapted. Written here: the switch,
+  the counts and the minute's INFO line, and the test that the plain and the fast copy agree.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
   name replaced by this one's throughout the code.
 - Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this
