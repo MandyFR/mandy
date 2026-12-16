@@ -137,9 +137,10 @@ What Mandy takes from each project, file by file. The short list is in the READM
   Intel's XeSS SDK DLLs are not part of this repository: the launcher downloads them from Intel's release, under
   Intel's own licence.
 - **[larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better)** (GPL-3.0-or-later): its v0.6.2 is the
-  source of the workers woken as the title's main thread waits (`LEONIDA_JOIN_WAKE`, off by default,
-  `apps/leonida/src/join_wake.rs`): the idea, the places in the title and the layout of its job pools, adapted. Written
-  here: the count of the waits and of their time, and the wakes without the pool a full one spills into.
+  source of the workers woken as the title's main thread waits (`LEONIDA_JOIN_WAKE`) and of that
+  thread's raised priority (`LEONIDA_MAIN_PRIORITY`), both off by default (`apps/leonida/src/join_wake.rs`): the idea,
+  the places in the title, the layout of its job pools and the spill into the linked one, adapted. Written here: the
+  count of the waits and of their time.
 - **[a76374915-coder/smoothlarp](https://github.com/a76374915-coder/smoothlarp)** (GPL-3.0), a fork of
   larpcity/larp: its `1cfbb4d` is the source of the fallback when a pipeline cache file cannot be renamed into place
   (`crates/leonida-gpu/src/pipeline/blobs.rs`, `crates/leonida-gpu/src/pipeline/library.rs`).

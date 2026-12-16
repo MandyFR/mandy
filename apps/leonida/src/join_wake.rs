@@ -17,9 +17,14 @@
 //! world's update, once a frame): the wait for a graph of tasks, and the wait for a descriptor
 //! another thread is making. Only in the build whose code is compared here, and all of it or nothing.
 //!
-//! The idea and the places in the title are adapted from another port (`docs/credits.md`). Written
-//! here: the count per wait with its time, the line per frame, and the pools read without the one
-//! they spill into.
+//! With more jobs than the first pool has workers, the rest is asked of the pool it is linked to, as
+//! the title's own workers take jobs from there ([`plan`]).
+//!
+//! `LEONIDA_MAIN_PRIORITY` (off; `1`, or `2`): the main thread, once known, runs that many steps
+//! above normal. Alone or with the above.
+//!
+//! Adapted from another port (`docs/credits.md`). Written here: the count per wait with its time and
+//! the line per frame.
 
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -78,6 +83,9 @@ const EVENT_WAIT_BYTES: [u8; 12] = [0xBA, 0xFF, 0xFF, 0xFF, 0xFF, 0x48, 0xFF, 0x
 
 /// The pools, side by side; the first two are those the frame's jobs go to.
 const POOLS: usize = 0x071B_FD00;
+const POOL_COUNT: usize = 4;
+/// In a pool, the pool its workers also take jobs for, or 0.
+const POOL_LINK: usize = 0x28;
 const POOL_STRIDE: usize = 0x40;
 const WORKER_STRIDE: usize = 0x40;
 const WORKER_AWAKE: usize = 0x10;
@@ -100,6 +108,16 @@ fn parse(value: Option<&str>) -> Option<Mode> {
         None | Some("" | "0" | "off" | "false" | "no") => Mode::Off,
         Some("count") => Mode::Count,
         Some("1" | "on" | "true" | "yes") => Mode::Wake,
+        Some(_) => return None,
+    })
+}
+
+/// `LEONIDA_MAIN_PRIORITY`'s value: the steps above normal, 1 or 2; 0: as the title leaves it.
+fn parse_priority(value: Option<&str>) -> Option<i32> {
+    Some(match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "0" | "off" | "false" | "no") => 0,
+        Some("1" | "on" | "true" | "yes") => 1,
+        Some("2") => 2,
         Some(_) => return None,
     })
 }
@@ -150,6 +168,28 @@ unsafe fn pool(at: usize, index: usize) -> Option<Pool> {
     }
 }
 
+/// What to ask the title's wake for, as (pool, workers awake in all): the first two pools each for
+/// its own jobs, and `linked` (the number and state of the pool the first is linked to) for the jobs
+/// the first has no worker left for.
+fn plan(pools: [Option<Pool>; 2], linked: Option<(usize, Pool)>) -> [Option<(usize, u32)>; 3] {
+    let mut plan = [None; 3];
+    for (index, pool) in pools.into_iter().enumerate() {
+        plan[index] = pool.filter(|p| p.forgotten() > 0).map(|p| (index, p.wanted()));
+    }
+    let Some(first) = pools[0] else { return plan };
+    let rest = first.awake.saturating_add(first.queued).saturating_sub(first.workers);
+    if let Some((index, pool)) = linked.filter(|&(index, _)| index != 0 && rest > 0) {
+        let wanted = pool.awake.saturating_add(rest).min(pool.workers);
+        if wanted > pool.awake {
+            match &mut plan[1] {
+                Some((_, own)) if index == 1 => *own = wanted.max(*own),
+                _ => plan[2] = Some((index, wanted)),
+            }
+        }
+    }
+    plan
+}
+
 // ---- what is counted ----
 
 /// One kind of wait: how many, their time, and the same of those that began with a job forgotten.
@@ -191,7 +231,9 @@ impl Waits {
 
 struct Placed {
     base: usize,
-    wakes: bool,
+    mode: Mode,
+    /// Steps above normal for the main thread, or 0.
+    priority: i32,
     /// The main thread's id, 0 until its first wait for the world.
     main: AtomicU32,
     /// Waits for the world: one a frame.
@@ -199,6 +241,8 @@ struct Placed {
     tasks: Waits,
     descriptors: Waits,
     unread: AtomicU64,
+    /// Calls of the title's wake.
+    calls: AtomicU64,
 }
 
 static PLACED: OnceLock<Placed> = OnceLock::new();
@@ -214,27 +258,54 @@ fn thread_id() -> u32 {
 }
 
 impl Placed {
-    /// The sleepers forgotten in both pools, woken with `1`.
+    fn pool(&self, index: usize) -> Option<Pool> {
+        // SAFETY: the title's pools, found through the code compared in `install`.
+        unsafe { pool(self.base + POOLS + index * POOL_STRIDE, index) }
+    }
+
+    /// The pool the first one is linked to.
+    fn linked(&self) -> Option<(usize, Pool)> {
+        // SAFETY: as in `pool`; a word the title writes whole.
+        let link = unsafe { (*((self.base + POOLS + POOL_LINK) as *const AtomicUsize)).load(Relaxed) };
+        let index = (1..POOL_COUNT).find(|i| self.base + POOLS + i * POOL_STRIDE == link)?;
+        Some((index, self.pool(index)?))
+    }
+
+    /// The sleepers forgotten in the first two pools; with `1`, what [`plan`] asks for is woken.
     fn look(&self) -> u32 {
-        let mut sleepers = 0;
-        for index in 0..2 {
-            let at = self.base + POOLS + index * POOL_STRIDE;
-            // SAFETY: the title's pools, found through the code compared in `install`.
-            let Some(pool) = (unsafe { pool(at, index) }) else {
-                self.unread.fetch_add(1, Relaxed);
-                continue;
-            };
-            let forgotten = pool.forgotten();
-            sleepers += forgotten;
-            if self.wakes && forgotten > 0 {
+        let pools = [self.pool(0), self.pool(1)];
+        self.unread.fetch_add(pools.iter().filter(|p| p.is_none()).count() as u64, Relaxed);
+        if self.mode == Mode::Wake {
+            let linked = if pools[0].is_some_and(|p| p.awake.saturating_add(p.queued) > p.workers) { self.linked() } else { None };
+            for (index, wanted) in plan(pools, linked).into_iter().flatten() {
                 // SAFETY: the title's function, compared whole in `install`, with its own pool.
                 unsafe {
                     let wake: unsafe extern "C" fn(usize, u32) = std::mem::transmute(self.base + WAKE);
-                    wake(at, pool.wanted());
+                    wake(self.base + POOLS + index * POOL_STRIDE, wanted);
                 }
+                self.calls.fetch_add(1, Relaxed);
             }
         }
-        sleepers
+        pools.into_iter().flatten().map(Pool::forgotten).sum()
+    }
+
+    /// On the main thread, as it is known: `LEONIDA_MAIN_PRIORITY`.
+    #[cold]
+    fn raise(&self) {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
+        if self.priority == 0 {
+            return;
+        }
+        // SAFETY (the two): this thread's own handle.
+        let before = unsafe { GetThreadPriority(GetCurrentThread()) };
+        // Only ever raised; what cannot be read (`i32::MAX`) is left too.
+        if before >= self.priority {
+            tracing::info!("LEONIDA_MAIN_PRIORITY: the main thread left at {before}");
+        } else if unsafe { SetThreadPriority(GetCurrentThread(), self.priority) } != 0 {
+            tracing::info!("the main thread's priority from {before} to {} (LEONIDA_MAIN_PRIORITY)", self.priority);
+        } else {
+            tracing::warn!("LEONIDA_MAIN_PRIORITY: not raised ({})", std::io::Error::last_os_error());
+        }
     }
 
     /// Every 30 seconds, one line.
@@ -248,11 +319,12 @@ impl Placed {
         *last = Some(Instant::now());
         let frames = self.frames.swap(0, Relaxed).max(1) as f64;
         tracing::info!(
-            "join wake ({}), the main thread per frame over {frames:.0} frames: for tasks, {}; for descriptors, {}; a pool \
-             not read {} times",
-            if self.wakes { "those sleepers woken" } else { "counted, nothing woken" },
+            "join wake ({}), the main thread per frame over {frames:.0} frames: for tasks, {}; for descriptors, {}; the \
+             title's wake called {:.2} times; a pool not read {} times",
+            if self.mode == Mode::Wake { "those sleepers woken" } else { "counted, nothing woken" },
             self.tasks.take(frames),
             self.descriptors.take(frames),
+            self.calls.swap(0, Relaxed) as f64 / frames,
             self.unread.swap(0, Relaxed),
         );
     }
@@ -265,9 +337,15 @@ unsafe extern "C" fn wait_begins(regs: *mut Regs) {
     let world = back == placed.base + WORLD_WAIT_RETURN;
     let me = thread_id();
     match placed.main.load(Relaxed) {
-        0 if world => placed.main.store(me, Relaxed),
+        0 if world => {
+            placed.main.store(me, Relaxed);
+            placed.raise();
+        }
         main if main == me => {}
         _ => return,
+    }
+    if placed.mode == Mode::Off {
+        return;
     }
     if world {
         placed.frames.fetch_add(1, Relaxed);
@@ -320,11 +398,16 @@ pub fn install(hash: &str, base: usize) {
         tracing::warn!("LEONIDA_JOIN_WAKE={}: not 0, count or 1; off", value.as_deref().unwrap_or_default());
         Mode::Off
     });
-    if mode == Mode::Off {
+    let value = std::env::var("LEONIDA_MAIN_PRIORITY").ok();
+    let priority = parse_priority(value.as_deref()).unwrap_or_else(|| {
+        tracing::warn!("LEONIDA_MAIN_PRIORITY={}: not 0, 1 or 2; off", value.as_deref().unwrap_or_default());
+        0
+    });
+    if mode == Mode::Off && priority == 0 {
         return;
     }
     if hash != BUILD {
-        tracing::warn!("LEONIDA_JOIN_WAKE: another build of the title; off");
+        tracing::warn!("LEONIDA_JOIN_WAKE, LEONIDA_MAIN_PRIORITY: another build of the title; off");
         return;
     }
     let code: [(usize, &[u8]); 9] = [
@@ -341,31 +424,37 @@ pub fn install(hash: &str, base: usize) {
     for (at, bytes) in code {
         // SAFETY: code of the image of that build, mapped.
         if unsafe { std::slice::from_raw_parts((base + at) as *const u8, bytes.len()) } != bytes {
-            tracing::warn!("LEONIDA_JOIN_WAKE: other code at {at:#x}; off");
+            tracing::warn!("LEONIDA_JOIN_WAKE, LEONIDA_MAIN_PRIORITY: other code at {at:#x}; off");
             return;
         }
     }
     let placed = Placed {
         base,
-        wakes: mode == Mode::Wake,
+        mode,
+        priority,
         main: AtomicU32::new(0),
         frames: AtomicU64::new(0),
         tasks: Waits::default(),
         descriptors: Waits::default(),
         unread: AtomicU64::new(0),
+        calls: AtomicU64::new(0),
     };
     if PLACED.set(placed).is_err() {
         return;
     }
-    // Each is whole by itself: one that fails leaves the others counting what they count.
     // SAFETY (the three): the code compared above, before the title runs; nothing jumps inside the bytes replaced
     // (an entry's, one instruction's, one call's).
-    if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_END, &WAIT_END_BYTES, wait_ends) } {
+    if mode != Mode::Off
+        && let Err(e) = unsafe { callhook::hook_entry(base + WAIT_END, &WAIT_END_BYTES, wait_ends) }
+    {
         tracing::warn!("LEONIDA_JOIN_WAKE: the wait's end not placed ({e:#}); off");
         return;
     }
     if let Err(e) = unsafe { callhook::hook_entry(base + WAIT, &WAIT_BYTES, wait_begins) } {
-        tracing::warn!("LEONIDA_JOIN_WAKE: the wait's start not placed ({e:#}); off");
+        tracing::warn!("LEONIDA_JOIN_WAKE, LEONIDA_MAIN_PRIORITY: the wait's start not placed ({e:#}); off");
+        return;
+    }
+    if mode == Mode::Off {
         return;
     }
     if let Err(e) =
@@ -402,6 +491,37 @@ mod tests {
         // More jobs than sleepers: the sleepers there are; none asleep: none.
         assert_eq!(pool(6, 40).forgotten(), 2);
         assert_eq!(pool(8, 40).forgotten(), 0);
+    }
+
+    #[test]
+    fn the_main_thread_is_raised_only_when_asked() {
+        for off in [None, Some(""), Some("0"), Some("off")] {
+            assert_eq!(parse_priority(off), Some(0));
+        }
+        assert_eq!(parse_priority(Some(" on ")), Some(1));
+        assert_eq!(parse_priority(Some("2")), Some(2));
+        for not in ["-1", "3", "15", "typo"] {
+            assert_eq!(parse_priority(Some(not)), None, "{not}");
+        }
+    }
+
+    #[test]
+    fn jobs_the_first_pool_has_no_worker_for_are_asked_of_the_one_it_is_linked_to() {
+        let pool = |awake, queued| Pool { workers: 8, awake, queued };
+        // Room in the first: nothing for the linked one.
+        assert_eq!(plan([Some(pool(3, 2)), None], Some((2, pool(0, 0)))), [Some((0, 5)), None, None]);
+        // 5 sleepers for 9 jobs: 4 for the linked one.
+        assert_eq!(plan([Some(pool(3, 9)), None], Some((2, pool(1, 0)))), [Some((0, 8)), None, Some((2, 5))]);
+        // Linked to the second, which has jobs of its own: one call, for the larger number.
+        assert_eq!(plan([Some(pool(8, 4)), Some(pool(1, 1))], Some((1, pool(1, 1)))), [None, Some((1, 5)), None]);
+        assert_eq!(plan([Some(pool(8, 1)), Some(pool(1, 6))], Some((1, pool(1, 6)))), [None, Some((1, 7)), None]);
+        // Linked to the second, which has none.
+        assert_eq!(plan([Some(pool(8, 4)), Some(pool(1, 0))], Some((1, pool(1, 0)))), [None, None, Some((1, 5))]);
+        // All awake, not linked, or linked to itself: nothing more.
+        assert_eq!(plan([Some(pool(8, 4)), None], Some((2, pool(8, 0)))), [None; 3]);
+        assert_eq!(plan([Some(pool(8, 4)), None], None), [None; 3]);
+        assert_eq!(plan([Some(pool(8, 4)), None], Some((0, pool(8, 4)))), [None; 3]);
+        assert_eq!(plan([None, None], Some((2, pool(0, 0)))), [None; 3]);
     }
 
     /// A pool as the title lays it out: 3 workers, 2 levels.
