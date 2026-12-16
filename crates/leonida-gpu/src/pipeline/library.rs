@@ -1015,7 +1015,7 @@ void main(uint3 i : SV_DispatchThreadID) { o.Store(4 * i.x, 7 * i.x + 3); }
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             ..Default::default()
         }];
-        let (root, root_blob) = super::super::host::root_signature(&host.device, &params, &[], true).expect("a root signature");
+        let (root, root_blob) = super::super::host::root_signature(&host.device, &params, &[], true, Default::default()).expect("a root signature");
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
