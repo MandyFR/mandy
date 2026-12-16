@@ -104,6 +104,11 @@ static AUTOMATIC: AtomicBool = AtomicBool::new(false);
 /// (not by the processes that only make pipelines).
 static TITLE: AtomicBool = AtomicBool::new(false);
 
+/// `LEONIDA_FG_BACKEND` names a backend: the player's choice stands.
+pub(super) fn named() -> bool {
+    std::env::var("LEONIDA_FG_BACKEND").is_ok_and(|v| !v.trim().is_empty())
+}
+
 pub(super) fn automatic() -> bool {
     AUTOMATIC.load(Acquire)
 }
@@ -243,6 +248,10 @@ pub(crate) enum Fallback {
     Failed(String),
     /// It ran and showed no generated frame.
     NoFrames,
+    /// It ran without the focus and showed no generated frame.
+    Unfocused,
+    /// It ran and its frame generation was never on: a call refused.
+    NeverOn,
 }
 
 static FALLBACK: Mutex<Option<Fallback>> = Mutex::new(None);
@@ -257,10 +266,28 @@ pub(crate) fn fell_back(why: Fallback) {
         Fallback::NoFrames => tracing::warn!(
             "frame generation: Streamline showed no generated frame, off-and-on cycles included; DLSS frame generation goes through leonida's own path (NGX) from here on"
         ),
+        Fallback::Unfocused => tracing::warn!(
+            "frame generation: the window is without the focus and Streamline shows no generated frame there; DLSS frame generation goes through leonida's own path (NGX) until the next start"
+        ),
+        Fallback::NeverOn => tracing::warn!(
+            "frame generation: Streamline's never turned on though the frames had its inputs (its lines above say why); DLSS frame generation goes through leonida's own path (NGX) until the next start"
+        ),
         // Their lines are [`line`]'s and the host's.
         Fallback::Missing(_) | Fallback::Remembered | Fallback::NextStart => {}
     }
     *FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
+}
+
+/// For the player's notice (`crate::fg_notice`): Streamline was meant for
+/// DLSS's frames and does not make them in this run.
+pub(crate) fn gave_way() -> Option<crate::fg_notice::Why> {
+    use crate::fg_notice::Why;
+    match FALLBACK.lock().unwrap_or_else(|e| e.into_inner()).as_ref()? {
+        Fallback::Missing(_) => Some(Why::NoFiles),
+        Fallback::Failed(_) | Fallback::NoFrames | Fallback::Unfocused | Fallback::NeverOn => Some(Why::GaveWay),
+        // Nothing is wrong: said in the menu alone.
+        Fallback::Remembered | Fallback::NextStart => None,
+    }
 }
 
 /// For the menu's status: why Streamline does not make DLSS's frames, where
@@ -277,6 +304,8 @@ pub(crate) fn note() -> Option<String> {
         Fallback::NextStart => text("status.fg_sl_next_start").to_owned(),
         Fallback::Failed(reason) => format("status.fg_sl_failed", &[&reason]),
         Fallback::NoFrames => text("status.fg_sl_no_frames").to_owned(),
+        Fallback::Unfocused => text("status.fg_sl_unfocused").to_owned(),
+        Fallback::NeverOn => format("status.fg_sl_failed", &[&"its frame generation never turned on"]),
     })
 }
 

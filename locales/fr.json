@@ -557,6 +557,7 @@
         "status.fg_sl_past_2x": "Sur une RTX 40, le 3x et plus passent par leonida lui-même ; le 2x passe par NVIDIA Streamline. Passer de l’un à l’autre prend effet au prochain démarrage.",
         "status.fg_sl_quiet": "{0}x demandé à NVIDIA Streamline, mais aucune image générée ne s’affiche :",
         "status.fg_sl_remembered": "NVIDIA Streamline n’a affiché aucune image générée à un démarrage précédent : leonida les génère lui-même jusqu’à un changement de pilote, de Streamline ou de Mandy. Choisissez Streamline ci-dessous pour réessayer.",
+        "status.fg_sl_unfocused": "Le jeu n'était pas au premier plan, où NVIDIA Streamline ne génère rien : leonida génère les images lui-même jusqu'au prochain démarrage.",
         "status.fg_sl_waiting": "NVIDIA Streamline est prêt : il génère dès la prochaine image qui a les données de l’upscaler.",
         "status.frame_warp_active": "Actif : entrée de {0} ms, tourné de {1} degrés.",
         "status.frame_warp_blocked_fg": "En pause : il marche sans génération d'images, ou avec celle du DLSS par Streamline.",

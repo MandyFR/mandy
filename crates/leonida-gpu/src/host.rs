@@ -16030,6 +16030,8 @@ impl Meter {
         crate::hostmem::second();
         // The player's warning when Windows is almost out of commit (one query a second).
         crate::low_commit::second();
+        // Why frame generation, asked for, shows nothing.
+        crate::fg_notice::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
@@ -19805,6 +19807,9 @@ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
         .spawn(move || {
             let made = make_window(width, height);
             let ok = made.is_ok();
+            if let Ok(hwnd) = &made {
+                to_the_front(*hwnd);
+            }
             let _ = sender.send(made.map(|h| h.0 as usize));
             if ok {
                 pump();
@@ -20383,6 +20388,22 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             Some(instance.into()),
             None,
         )
+    }
+}
+
+/// The game's window asks for the focus once, as it is made: after a long
+/// start it may open behind another, where Streamline generates nothing. Where
+/// the player is busy in another window Windows refuses it and flashes the
+/// game's button in the taskbar instead; it is never asked again.
+fn to_the_front(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
+    // SAFETY: plain calls on this thread's window.
+    unsafe {
+        if GetForegroundWindow() == hwnd {
+            return;
+        }
+        let taken = SetForegroundWindow(hwnd).as_bool();
+        tracing::info!(taken, "window: opened without the focus, which was asked for");
     }
 }
 
