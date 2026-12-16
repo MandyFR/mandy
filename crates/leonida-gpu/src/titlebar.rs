@@ -244,7 +244,7 @@ pub fn classes() -> Classes {
             }
         };
         if classes.wc || classes.windows {
-            tracing::warn!("LEONIDA_TITLE_REBAR: `wc` and `windows` are not built; only `probe` does anything");
+            tracing::warn!("LEONIDA_TITLE_REBAR: `wc` and `windows` are not built");
         }
         classes
     })
@@ -1111,7 +1111,14 @@ pub(crate) struct Mapped {
     pub(crate) data: *mut u8,
     // In this order: the buffer goes before the heap it is placed in.
     buffer: ID3D12Resource,
-    _heap: ID3D12Heap,
+    heap: ID3D12Heap,
+}
+
+impl Mapped {
+    /// The heap the mapping is of.
+    pub(crate) fn heap(&self) -> &ID3D12Heap {
+        &self.heap
+    }
 }
 
 impl Drop for Mapped {
@@ -1215,7 +1222,7 @@ pub(crate) fn mapped_heap(
     let made = unsafe { buffer.Map(0, None, Some(&mut data)) };
     each(Call::Map, true);
     match made {
-        Ok(()) if !data.is_null() => Ok(Mapped { data: data.cast(), buffer, _heap: heap }),
+        Ok(()) if !data.is_null() => Ok(Mapped { data: data.cast(), buffer, heap }),
         made => Err(refused(Call::Map, made.err().unwrap_or_else(windows::core::Error::empty))),
     }
 }
@@ -1298,7 +1305,6 @@ pub(crate) struct Try<M = Mapped> {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) took: [Vec<Stretch>; 3],
     /// The mapping, alive until this is dropped.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) mapped: Option<M>,
 }
 
@@ -1702,7 +1708,7 @@ pub(crate) fn gate(
     may_place: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     if wine {
-        return Err("not probed under Wine".to_owned());
+        return Err("not made under Wine".to_owned());
     }
     if card_memory == 0 {
         return Err("the card has no memory of its own".to_owned());
@@ -1719,6 +1725,17 @@ pub(crate) fn gate(
         return Err(format!("no room: {} MiB wanted with {} of {} MiB in use", size >> 20, used >> 20, budget >> 20));
     }
     Ok(())
+}
+
+/// The host, past [`gate`] for a steered mapping of `size` bytes, or why none
+/// is made (no host device first). It creates the host device.
+pub(crate) fn gates(size: u64) -> Result<&'static crate::host::Host, String> {
+    let Some(host) = crate::host::host() else { return Err("no host device".to_owned()) };
+    let figures = || host.video_memory().map(|[budget, used, ..]| [budget, used]);
+    gate(crate::host::on_wine(), host.adapter_memory(), host.gpu_upload(), &figures, size, &|| {
+        crate::cardmem::may_place(size)
+    })?;
+    Ok(host)
 }
 
 /// The probe's mapping: `size` bytes in the title's window, on a 2 MiB line.
@@ -1785,16 +1802,10 @@ pub fn probe_at_start(size: u64) {
         println!("title rebar    {text}");
         tracing::info!("title rebar probe: {text}");
     };
-    let Some(host) = crate::host::host() else {
-        return say("no host device: nothing mapped".to_owned());
+    let host = match gates(size) {
+        Ok(host) => host,
+        Err(why) => return say(format!("{why}: nothing mapped")),
     };
-    let figures = || host.video_memory().map(|[budget, used, ..]| [budget, used]);
-    let gated = gate(crate::host::on_wine(), host.adapter_memory(), host.gpu_upload(), &figures, size, &|| {
-        crate::cardmem::may_place(size)
-    });
-    if let Err(why) = gated {
-        return say(format!("{why}: nothing mapped"));
-    }
     let want = probe_want(classes, size as usize);
     let local = || host.video_memory().map(|[_, used, ..]| used);
     let map = |each: &mut dyn FnMut(Call, bool)| host.title_mapped_heap(size, each);
@@ -1816,12 +1827,13 @@ pub(crate) fn released_line(live: usize, [before, after]: [usize; 2]) -> String 
     s
 }
 
+// (`pub(crate)`: `crate::titleregion`'s tests steer with the stand-ins below.)
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    const MIB: usize = 1 << 20;
-    const GIB: usize = 1 << 30;
+    pub(crate) const MIB: usize = 1 << 20;
+    pub(crate) const GIB: usize = 1 << 30;
     const TOP: usize = 1 << 40;
 
     fn want(size: usize) -> Want {
@@ -2348,12 +2360,12 @@ mod tests {
         s((largest.base + largest.len / 2) / GIB * GIB, GIB)
     }
 
-    fn reserve_at(at: usize, len: usize) -> usize {
+    pub(crate) fn reserve_at(at: usize, len: usize) -> usize {
         // SAFETY: reserves addresses only.
         unsafe { VirtualAlloc(at as *const _, len, MEM_RESERVE, PAGE_NOACCESS) as usize }
     }
 
-    fn state(at: usize) -> u32 {
+    pub(crate) fn state(at: usize) -> u32 {
         query(at).expect("a query").State
     }
 
@@ -2518,7 +2530,7 @@ mod tests {
         let ok = || gate(false, 24 << 30, true, &figures, 64 << 20, &|| true);
         assert_eq!(ok(), Ok(()));
         let asked = || -> Option<[u64; 2]> { panic!("figures asked of a host already refused") };
-        assert_eq!(gate(true, 24 << 30, true, &asked, 64 << 20, &|| true), Err("not probed under Wine".to_owned()));
+        assert_eq!(gate(true, 24 << 30, true, &asked, 64 << 20, &|| true), Err("not made under Wine".to_owned()));
         assert_eq!(gate(false, 0, true, &asked, 64 << 20, &|| true), Err("the card has no memory of its own".to_owned()));
         // No GPU_UPLOAD heaps: said here, not after a walk and a try.
         assert_eq!(gate(false, 24 << 30, false, &asked, 64 << 20, &|| true), Err("the host has no GPU_UPLOAD heaps".to_owned()));
@@ -2546,7 +2558,7 @@ mod tests {
     /// A stand-in for a mapping: a plain reservation at an address of the
     /// test's choosing, released when dropped.
     #[derive(Debug)]
-    struct Res(usize);
+    pub(crate) struct Res(pub(crate) usize);
 
     impl Lands for Res {
         fn at(&self) -> usize {
@@ -2562,7 +2574,7 @@ mod tests {
     }
 
     /// The three calls told in order, the reservation of `len` at `at` made as the heap's.
-    fn res(each: &mut dyn FnMut(Call, bool), at: usize, len: usize) -> Result<Res, NoMap> {
+    pub(crate) fn res(each: &mut dyn FnMut(Call, bool), at: usize, len: usize) -> Result<Res, NoMap> {
         each(Call::Heap, false);
         let got = reserve_at(at, len);
         each(Call::Heap, true);
@@ -2577,7 +2589,7 @@ mod tests {
     /// GiB free, and no downward search allowed: a steering there is made
     /// only if the limit is raised. `None` (said) where the process has no
     /// such place.
-    fn under_the_start() -> Option<Want> {
+    pub(crate) fn under_the_start() -> Option<Want> {
         let start = search_start();
         let end = start.saturating_sub(64 * GIB) / (2 * MIB) * (2 * MIB);
         if start < 128 * GIB || !free_now(s(end - GIB, GIB)) {
@@ -2700,7 +2712,7 @@ mod tests {
     }
 
     /// What the probe keeps for the run, released: a test's plugs are its own.
-    fn unkeep() {
+    pub(crate) fn unkeep() {
         KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 
@@ -2963,7 +2975,7 @@ mod tests {
     }
 
     /// The count of standing holds is the process's: one test with holds at a time.
-    fn one() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn one() -> std::sync::MutexGuard<'static, ()> {
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }

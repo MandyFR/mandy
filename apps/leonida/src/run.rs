@@ -182,6 +182,10 @@ pub fn run(
     // window, reported and released. Here, before the title runs: where a later
     // stage would make the mapping for real. It creates the host device.
     leonida_gpu::titlebar::probe_at_start(crate::hooks::WC_HEAP);
+    // `LEONIDA_TITLE_REBAR=taken` only (nothing otherwise): where the card
+    // region taken buffers are to be made in is made. For now one line says
+    // that it waits for the release-path census, and nothing is made.
+    leonida_gpu::titleregion::start();
     // Release DualSense adaptive triggers and stop pad rumble if `run` returns
     // normally or unwinds after startup.
     struct PadReleaseGuard;

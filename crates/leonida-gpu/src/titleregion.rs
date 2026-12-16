@@ -17,13 +17,27 @@
 //!   [`Region::give_back`] a release by its address. The title's allocator
 //!   never sees a region address: each block carries a small allocation of
 //!   the title's own (its token), which is what the title frees.
+//! - [`allocate`], [`give_back`], [`stray_free`], [`place`]: the same on the
+//!   process's region, and nothing where there is none.
+//! - [`start`]: where the region is made, once, before the title runs.
+//!
+//! **Not routed yet.** How the title's release path gives a buffer's memory
+//! back is being measured (the release-path lines of
+//! `LEONIDA_TITLE_REBAR_CENSUS`), and the creation and the release are wired
+//! to the region only once that is decided. Until then [`start`] says so in
+//! one line and makes no region: `taken` and `taken-all` parse and change
+//! nothing, and what is here runs in tests only.
 //!
 //! The region's memory is written here (a block is zeroed when it is handed
 //! out) and never read: a read of it crosses the bus.
+//!
+//! With the switch unset nothing here runs but the parse.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+
+use crate::titlebar::{Call, Classes, Lands, Mapped, NoMap, Route, Want};
 
 /// A block's line and size unit: a placed buffer's alignment.
 pub const GRANULE: usize = 64 << 10;
@@ -156,13 +170,13 @@ pub struct Counts {
 pub struct Region {
     base: usize,
     len: usize,
-    route: crate::titlebar::Route,
+    route: Route,
     blocks: Mutex<Blocks>,
     counts: [AtomicU64; 6],
 }
 
 impl Region {
-    pub fn new(base: usize, len: usize, route: crate::titlebar::Route) -> Region {
+    pub fn new(base: usize, len: usize, route: Route) -> Region {
         Region { base, len, route, blocks: Mutex::new(Blocks::new(len)), counts: [const { AtomicU64::new(0) }; 6] }
     }
 
@@ -245,6 +259,14 @@ impl Region {
         self.blocks().block(offset).map(|(len, _)| (offset, len))
     }
 
+    /// Where in the region's heap a buffer of `size` bytes over the memory
+    /// at `start` is placed: the offset of the live block that starts there,
+    /// if it holds `size` bytes.
+    pub fn place(&self, start: usize, size: usize) -> Option<u64> {
+        let (offset, len) = self.block(start)?;
+        (len >= size).then_some(offset as u64)
+    }
+
     pub fn figures(&self) -> Figures {
         self.blocks().figures()
     }
@@ -253,6 +275,193 @@ impl Region {
         let c: [u64; 6] = std::array::from_fn(|i| self.counts[i].load(Relaxed));
         Counts { routed: c[0], routed_bytes: c[1], released: c[2], full: c[3], no_token: c[4], stray: c[5] }
     }
+}
+
+/// The process's region, once made.
+static REGION: OnceLock<Region> = OnceLock::new();
+
+/// The region's mapping: kept for the run.
+struct Card(Mapped);
+// SAFETY: D3D12 heaps and resources are free-threaded; the mapping's address
+// is plain data, and nothing here reads or writes through it but
+// `Region::allocate`, under the blocks' lock.
+unsafe impl Send for Card {}
+// SAFETY: as above.
+unsafe impl Sync for Card {}
+static CARD: OnceLock<Card> = OnceLock::new();
+
+/// Routed creations that found no region (the switch says `taken`; the region was not made).
+static NO_REGION: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the region is made.
+pub fn ready() -> bool {
+    REGION.get().is_some()
+}
+
+fn now() -> Stamp {
+    Stamp { started: crate::host::started(), frame: crate::frame::current() }
+}
+
+/// [`Region::allocate`] on the process's region. `None`: the title's allocator makes it.
+pub fn allocate(
+    kind: Option<crate::wcheap::Kind>,
+    size: usize,
+    title_alloc: &dyn Fn(u64) -> u64,
+    title_free: &dyn Fn(u64),
+) -> Option<usize> {
+    let Some(region) = REGION.get() else {
+        if size > 0
+            && let (Some(route), Some(kind)) = (crate::titlebar::classes().taken, kind)
+            && route.routes(kind)
+        {
+            NO_REGION.fetch_add(1, Relaxed);
+        }
+        return None;
+    };
+    let rested = |stamp| rested(stamp, crate::host::finished(), crate::frame::current());
+    region.allocate(kind, size, &rested, title_alloc, title_free)
+}
+
+/// [`Region::give_back`] on the process's region; `memory` itself with none.
+pub fn give_back(memory: usize) -> Option<u64> {
+    match REGION.get() {
+        Some(region) => region.give_back(memory, now()),
+        None => Some(memory as u64),
+    }
+}
+
+/// [`Region::stray_free`] on the process's region.
+pub fn stray_free(at: usize) -> bool {
+    REGION.get().is_some_and(|region| region.stray_free(at))
+}
+
+/// Where the host copy of the taken buffer at `start` (`size` bytes on
+/// 64 KiB) is placed, if its memory is a live block of the region that holds
+/// it ([`Region::place`]): the region's heap and the block's offset in it.
+pub(crate) fn place(start: usize, size: usize) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)> {
+    let offset = REGION.get()?.place(start, size)?;
+    CARD.get().map(|card| (card.0.heap().clone(), offset))
+}
+
+/// The line of the region's making: its address and bytes, or why there is none.
+pub(crate) fn start_line(made: Result<(usize, usize), String>) -> String {
+    match made {
+        Ok((at, len)) => format!(
+            "taken: region of {} MiB at {at:#x}: taken buffers routed there are card memory the CPU maps",
+            len >> 20
+        ),
+        Err(why) => format!("taken: no region ({why}): taken buffers stay in the title's heap"),
+    }
+}
+
+/// What [`start`] says while the creation and the release are not wired to
+/// the region.
+pub(crate) const WAITS: &str = "the title rebar region waits for the release-path census; nothing is routed";
+
+/// The region's mapping wanted: `size` bytes in the title's window, as the
+/// probe's (`crate::titlebar::probe_want`), but on a 64 KiB line. The region
+/// is no page of the title's heap: its blocks are on 64 KiB lines of it,
+/// which is all a placed buffer asks. A mapping always starts on such a
+/// line, so the first landing in the window is usable and no second, tight
+/// steering is made: a driver can give a small heap made just after one was
+/// released the same addresses again (seen at 64 MiB on one card), and the
+/// second try would then land where the first did.
+pub(crate) fn region_want(classes: Classes, size: usize) -> Want {
+    Want { align: GRANULE, ..crate::titlebar::probe_want(classes, size) }
+}
+
+/// The region's mapping for `want`, made with `map` and steered as the
+/// probe's (the walk first unless `no-walk`), and where it landed; or why
+/// there is none. Either way the window is plugged from the lowest landing
+/// (`crate::titlebar::plug_after`): a landing leaves the process's searches
+/// starting there. A mapping the card's memory in use does not show is
+/// released, and its addresses plugged too.
+pub(crate) fn mapped_with<M: Lands>(
+    classes: Classes,
+    want: &Want,
+    say: &mut dyn FnMut(String),
+    local: &dyn Fn() -> Option<u64>,
+    map: &dyn Fn(&mut dyn FnMut(Call, bool)) -> Result<M, NoMap>,
+) -> Result<(M, usize), String> {
+    use crate::titlebar::{off_card, plug_after, steer, taken};
+    let mut steered = steer(want, classes.around, !classes.no_walk, say, local, map);
+    plug_after(&steered.landed, &steered.released, want, say);
+    let Some(mut t) = steered.usable.take() else {
+        return Err("no usable landing in the title's address window".to_owned());
+    };
+    let off = matches!(t.local, [Some(before), Some(after)] if off_card(before, after, want.size as u64));
+    let base = t.landed;
+    match t.mapped.take() {
+        Some(mapped) if !off => Ok((mapped, base)),
+        mapped => {
+            let made = taken(&t, want);
+            // Released before its addresses are plugged.
+            drop(mapped);
+            drop(t);
+            if let Some(made) = made {
+                plug_after(&steered.landed, &[made], want, say);
+            }
+            Err(if off {
+                "the card's memory in use did not grow by the heap: likely in the PC's memory".to_owned()
+            } else {
+                "no mapping".to_owned()
+            })
+        }
+    }
+}
+
+/// The region's mapping on the host for `route`, past the host's gates
+/// (`crate::titlebar::gates`), and where it landed; or why there is none.
+/// It creates the host device.
+// (Reached by `start_made` and by the device test: see the module's "Not routed yet".)
+#[allow(dead_code)]
+pub(crate) fn made(route: Route, classes: Classes, say: &mut dyn FnMut(String)) -> Result<(Mapped, usize), String> {
+    let size = route.region_bytes();
+    let host = crate::titlebar::gates(size as u64)?;
+    let want = region_want(classes, size);
+    let local = || host.video_memory().map(|[_, used, ..]| used);
+    let map = |each: &mut dyn FnMut(Call, bool)| host.title_mapped_heap(size as u64, each);
+    mapped_with(classes, &want, say, &local, &map)
+}
+
+/// The region made for `route` and installed as the process's, with its
+/// line: what [`start`] does once the creation and the release are wired to
+/// the region. Without a region everything stays in the title's heap, as
+/// with the switch unset.
+// (Not called yet: see the module's "Not routed yet".)
+#[allow(dead_code)]
+pub(crate) fn start_made(route: Route, classes: Classes, say: &mut dyn FnMut(String)) {
+    let size = route.region_bytes();
+    let (mapped, base) = match made(route, classes, say) {
+        Ok(made) => made,
+        Err(why) => return say(start_line(Err(why))),
+    };
+    crate::hostmem::heap(crate::hostmem::Pool::Copies, mapped.heap());
+    crate::regions::card_region(base, size);
+    let _ = CARD.set(Card(mapped));
+    let _ = REGION.set(Region::new(base, size, route));
+    say(start_line(Ok((base, size))));
+}
+
+/// [`start`] for what the switch asks (`taken`), its line going to `say`:
+/// nothing with no route asked; with one, the line that the region is not
+/// made yet ([`WAITS`]). No region is made and no host device created.
+pub(crate) fn start_with(taken: Option<Route>, say: &mut dyn FnMut(String)) {
+    if taken.is_some() {
+        say(WAITS.to_owned());
+    }
+}
+
+/// `LEONIDA_TITLE_REBAR=taken` or `taken-all`, at the start, before the
+/// title runs: where the card region is made (nothing unless the switch
+/// says so). For now it says in one line that the region waits for the
+/// release-path census, and makes none: every buffer stays in the title's
+/// heap, as with the switch unset.
+pub fn start() {
+    start_with(crate::titlebar::classes().taken, &mut |text| {
+        println!("title rebar    {text}");
+        tracing::info!("title rebar: {text}");
+    });
 }
 
 /// The region's figures in one line.
@@ -349,7 +558,6 @@ mod tests {
         assert!(rested(s, 7, 102));
     }
 
-    use crate::titlebar::Route;
     use crate::wcheap::Kind;
     use std::cell::RefCell;
 
@@ -450,6 +658,117 @@ mod tests {
         // The safety net at the title's own free.
         assert!(f.region.stray_free(at + GRANULE) && !f.region.stray_free(0x1234_0000));
         assert_eq!(f.region.counts().stray, 3);
+    }
+
+    #[test]
+    fn with_no_region_everything_is_the_titles() {
+        // (No test of this binary installs the process's region.)
+        assert!(!ready());
+        assert_eq!(allocate(Some(Kind::TakenRing), 4096, &|_| panic!("no token asked"), &|_| panic!()), None);
+        assert_eq!(give_back(0x1234_0000), Some(0x1234_0000));
+        assert!(!stray_free(0x1234_0000));
+        assert!(place(0x1234_0000, GRANULE).is_none());
+        assert_eq!(
+            start_line(Err("the host has no GPU_UPLOAD heaps".to_owned())),
+            "taken: no region (the host has no GPU_UPLOAD heaps): taken buffers stay in the title's heap"
+        );
+        assert_eq!(
+            start_line(Ok((0xff_fc00_0000, 64 << 20))),
+            "taken: region of 64 MiB at 0xfffc000000: taken buffers routed there are card memory the CPU maps"
+        );
+    }
+
+    #[test]
+    fn the_start_refuses_taken_until_the_release_path_is_decided() {
+        let mut said = Vec::new();
+        start_with(None, &mut |text| said.push(text));
+        assert!(said.is_empty(), "nothing with the switch unset: {said:?}");
+        for route in [Route::Rings, Route::All] {
+            let mut said = Vec::new();
+            start_with(Some(route), &mut |text| said.push(text));
+            assert_eq!(said, ["the title rebar region waits for the release-path census; nothing is routed"]);
+        }
+        assert!(!ready(), "no region is made");
+    }
+
+    #[test]
+    fn a_copy_is_placed_at_a_live_block_that_starts_there_and_holds_it() {
+        let f = fixture(Route::Rings, 4);
+        let first = f.allocate(Kind::TakenRing, 100).expect("routed");
+        let second = f.allocate(Kind::TakenRing, GRANULE + 1).expect("routed");
+        assert_eq!(f.region.place(first, GRANULE), Some(0));
+        assert_eq!(f.region.place(second, 2 * GRANULE), Some(GRANULE as u64));
+        assert_eq!(f.region.place(first, GRANULE + 1), None, "a copy larger than the block");
+        assert_eq!(f.region.place(first + 16, 4096), None, "not a block's first address");
+        assert_eq!(f.region.place(0x1234_0000, 4096), None, "not the region's");
+        f.region.give_back(first, Stamp { started: 1, frame: 1 });
+        assert_eq!(f.region.place(first, GRANULE), None, "a block freed");
+    }
+
+    #[test]
+    fn the_regions_mapping_is_wanted_in_the_titles_window_on_a_64_kib_line() {
+        use crate::titlebar::{DOWN_MOST, SLACK, Want, parse};
+        let w = region_want(parse(Some("taken")), Route::Rings.region_bytes());
+        let window = Want {
+            size: 64 << 20,
+            align: GRANULE,
+            lowest: 1 << 32,
+            end: 1 << 40,
+            most: 64 << 20,
+            slack: SLACK,
+            hold_low: true,
+            down_most: DOWN_MOST,
+        };
+        assert_eq!(w, window);
+        assert_eq!(region_want(parse(Some("taken,slow")), 64 << 20), Want { down_most: usize::MAX, ..window });
+        assert_eq!(region_want(parse(Some("taken-all")), Route::All.region_bytes()).size, 1 << 30);
+    }
+
+    #[test]
+    fn the_regions_mapping_is_steered_once_plugged_and_given_with_where_it_landed() {
+        use crate::titlebar::tests::{MIB, Res, one, res, state, under_the_start, unkeep};
+        use crate::titlebar::{Lands as _, Want, live_holds, parse};
+        use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_RESERVE};
+        let _one = one();
+        let Some(w) = under_the_start() else { return };
+        let w = Want { align: GRANULE, down_most: usize::MAX, ..w };
+        let classes = parse(Some("taken,no-walk"));
+        // On a 64 KiB line and off the 2 MiB lines: usable as it lands, with one mapping made.
+        let at = w.end - 512 * MIB + GRANULE;
+        let calls = std::cell::Cell::new(0);
+        let mut said = Vec::new();
+        let made = mapped_with(classes, &w, &mut |text| said.push(text), &|| None, &|each| {
+            calls.set(calls.get() + 1);
+            res(each, at, w.size)
+        });
+        let (mapped, base): (Res, usize) = made.expect("a mapping");
+        assert_eq!((base, mapped.at(), calls.get()), (at, at, 1));
+        assert!(said[0].starts_with("loose") && said[0].contains(": usable"), "{said:?}");
+        assert!(said[1].starts_with("plugged 447 MiB"), "{said:?}");
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert_eq!((state(at), state(at + w.size), state(w.end - GRANULE)), (MEM_RESERVE, MEM_RESERVE, MEM_RESERVE));
+        drop(mapped);
+        unkeep();
+        // A landing outside the window: no mapping is left, and the reason is given.
+        let outside = w.end + (1 << 30);
+        let mut said = Vec::new();
+        let made = mapped_with(classes, &w, &mut |text| said.push(text), &|| None, &|each| res(each, outside, w.size));
+        assert_eq!(made.err().as_deref(), Some("no usable landing in the title's address window"), "{said:?}");
+        assert_eq!(state(outside), MEM_FREE);
+        unkeep();
+        // A heap the card's memory in use does not show: released, and its addresses plugged too.
+        let mut said = Vec::new();
+        let made =
+            mapped_with(classes, &w, &mut |text| said.push(text), &|| Some(1000 << 20), &|each| res(each, at, w.size));
+        assert_eq!(
+            made.err().as_deref(),
+            Some("the card's memory in use did not grow by the heap: likely in the PC's memory"),
+            "{said:?}"
+        );
+        assert_eq!(said.iter().filter(|text| text.starts_with("plugged")).count(), 2, "{said:?}");
+        assert_eq!(state(at), MEM_RESERVE, "the released mapping's addresses are plugged");
+        unkeep();
+        assert_eq!((state(at), live_holds()), (MEM_FREE, 0));
     }
 
     #[test]
