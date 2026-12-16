@@ -111,6 +111,16 @@ pub(crate) fn copy_early() -> bool {
     env_asked(&ON, "LEONIDA_COPY_EARLY", "copies queued before a submission sent at its head")
 }
 
+/// Whether the log of host copy changes is a ring read without a lock and a
+/// view heap's dynamic slots are taken from an atomic bitmap, instead of a
+/// mutex each (`LEONIDA_DESC_FAST`, `descriptor::desc_fast`; off by default
+/// until measured in game, `1` turns it on). Read once: the choice holds for
+/// the run. Ported from a GPL-3.0 port (see docs/credits.md).
+pub(crate) fn desc_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_DESC_FAST", "descriptor change log and dynamic slots without a lock")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

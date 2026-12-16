@@ -126,7 +126,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -596,6 +596,11 @@ impl Drop for Live {
 /// the last [`LOG`] of them as (count after it, start, end).
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
+/// With `LEONIDA_DESC_FAST`, the same log as a ring read without a lock
+/// ([`super::desc_fast::AtomicChangeRing`]) in place of [`CHANGES`]; its
+/// sequence is published to [`SEQ`] under the ring's writer lock.
+static RING: LazyLock<super::desc_fast::AtomicChangeRing> =
+    LazyLock::new(|| super::desc_fast::AtomicChangeRing::with_capacity(log_len()));
 
 /// The host copy that answers for addresses in `[start, end)` may be
 /// another from now on (`crate::shadow`): the staged buffer views there
@@ -607,7 +612,10 @@ pub(crate) fn changed(start: u64, end: u64) {
     if end <= start {
         return;
     }
-    {
+    if super::desc_fast::env_enabled() {
+        // Under the ring's writer lock: the counts are in order.
+        RING.push_with_seq(start, end, &SEQ);
+    } else {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
@@ -725,6 +733,9 @@ pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
     if upto <= after {
         return Some(Vec::new());
     }
+    if super::desc_fast::env_enabled() {
+        return RING.changes_in(after, upto);
+    }
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
     if crate::perf_flags::stream_history() {
         // The same changes, newest first, found by index.
@@ -750,6 +761,12 @@ pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (
 /// Whether a change told after `stamp` met `[start, end)`; true too if the
 /// log no longer has them all.
 pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
+    if super::desc_fast::env_enabled() {
+        // As the long log below: a view whose stamp is more than
+        // [`MET_LOOK`] changes old counts as met.
+        return (crate::perf_flags::stream_history() && RING.seq().saturating_sub(stamp) > MET_LOOK)
+            || RING.met_since(stamp, (start, end));
+    }
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
     if crate::perf_flags::stream_history() {
         return met_in_long(&log, stamp, (start, end));
@@ -2689,6 +2706,22 @@ mod tests {
             texture: None,
             used: AtomicU64::new(0),
         })
+    }
+
+    /// The changes told are found again by the log or the ring alike
+    /// (`LEONIDA_DESC_FAST`): by their counts, and by the range they meet.
+    #[test]
+    fn a_change_told_is_met_and_listed_by_the_log_or_the_ring() {
+        let (start, end) = (0x7E57_0000_0000_0100, 0x7E57_0000_0000_0108);
+        let before = seq();
+        changed(start, end);
+        let after = seq();
+        assert!(after > before);
+        assert!(met_since(before, (start + 4, start + 5)));
+        assert!(met_since(before, (start - 4, start + 1)));
+        let listed = changes_in(before, after).expect("a change just told is in the history");
+        assert!(listed.contains(&(start, end)));
+        assert_eq!(changes_in(after, after), Some(Vec::new()));
     }
 
     #[cfg(feature = "diagnostics")]

@@ -180,6 +180,13 @@ What Mandy takes from each project, file by file. The short list is in the READM
   is taken: there the pass goes into a list of its own sent ahead; here it stays in the list that takes it.
 - **Kestrel** (GPL-3.0), version 0.15: the early send of the copies queued before a submission to the copy queue
   (`LEONIDA_COPY_EARLY`, `crates/leonida-gpu/src/host.rs` `Host::copy_early`), reimplemented on our submission path.
+- **[larp-more-better/larp-more-better](https://github.com/larp-more-better/larp-more-better)** (GPL-3.0-or-later),
+  v0.6.2 (`a712fff`): its `V2_DESC_FAST` is the source of the descriptor paths without a lock
+  (`LEONIDA_DESC_FAST`, off by default, `crates/leonida-gpu/src/descriptor/desc_fast.rs`): the ring of host copy
+  changes read by sequence numbers in place of the mutex-guarded log (`stage.rs`), the atomic bitmap that hands out a
+  view heap's dynamic slots (`host.rs`) and their tests, adapted. Written here: the switch, the counts and the minute's
+  INFO line, the bound on how far back one view's check looks with `LEONIDA_STREAM_HISTORY`, and the test of a slot
+  given back and taken again.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
   name replaced by this one's throughout the code.
 - Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this
