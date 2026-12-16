@@ -120,19 +120,45 @@ in pairs. AMD's swap chain presents from a queue and threads of its own and pace
   (`LEONIDA_FRAME_GENERATOR=fsr`, the menu's or the launcher's **FSR**), or the default where DLSS cannot generate; with
   frame generation on; not under Wine or Proton, beside OptiScaler, with Streamline or with XeFG. Otherwise one line says
   why (`AMD's swap chain asked for (LEONIDA_FSR_FG_SWAPCHAIN) and not used (...)`) and everything is as without it.
-- **Presents without tearing.** AMD's swap chain always presents with tearing where Windows has it, so it is not used
-  with `LEONIDA_NO_TEARING=1` or with an output larger than the monitor.
+- **Needs presents with tearing.** AMD's swap chain always presents with tearing where Windows has it, so it is not used
+  with `LEONIDA_NO_TEARING=1` or with an output larger than the monitor. That is looked at again each time AMD's swap
+  chain would be made again in the run (for a window made again, or back from the plain one as below): where it holds
+  by then, AMD's swap chain is given up for the run, with a line. Where the plain one is made anyway it is not looked
+  at.
 - **Not with black bars.** Where the window's shape is not the output's (a 16:9 output on a 16:10 or 21:9 screen) the
   picture lies between black bars in the swap chain's buffer, which AMD's documentation says the generation does not
   take. AMD's swap chain is then not used, or given up for the run when the bars come later, and leonida's pacer, which
   generates before the bars, shows FSR's frames.
-- **In the menu.** Frame generation can be turned off and on while the game runs. With another of leonida's generators
-  picked, AMD's generation goes off and leonida's pacer presents through its swap chain; back on FSR it has the frames
-  again.
+- **Only while it generates.** A present through AMD's swap chain does work when it generates nothing too: a copy on
+  its queue, the graphics queue made to wait for it, and its wait for the frame before. That is what AMD's source of it
+  does; what it costs in the game has not been measured yet. So it is there only while FSR's
+  frames are asked of it. Frame generation can be turned off and on in the menu, and another of leonida's generators
+  picked, while the game runs: once that has lasted 120 presents in a row, AMD's swap chain is let go between two
+  presents and leonida's plain swap chain is made for the window, the one a run without the switch has. Until then
+  AMD's generation is off and the presents (leonida's pacer's too) still go through it. Back on FSR with frame
+  generation on, for 120 presents in a row, the plain one is let go and AMD's made again; meanwhile leonida's pacer
+  shows FSR's frames. Off and on again sooner than that makes no swap chain. A change waits for the presents sent
+  ahead and for the graphics queue to run empty, starts the generator in use anew, and leaves the swap chain in the
+  same window, in the display mode it is in, with its frame counter going on. The pictures of frame generation that
+  still waited are not shown: the log's `frame generation: let go with the swap chain it presented on (...)` line
+  gives their number, and the generated ones are in the count of pictures let go. Where the graphics queue does not
+  run empty within 2 s nothing is let go, and the change is asked again 120 presents later, then twice as long each
+  time (up to 3840), with a line.
 - **The interface** stays in the picture: the runtime is given the picture without it (before the interface composite, or
   before the interface planes) and keeps it still in the generated frame.
-- **When it fails** (eight generations refused in a row, or 120 presents that ask for none) it is given up for the run
-  and leonida's own pacer shows FSR's frames.
+- **When it fails** (eight generations refused in a row, or 120 presents that ask for none) it is given up for the run:
+  at the next present its swap chain is let go, and leonida's own pacer shows FSR's frames on a plain swap chain, as
+  without the switch. Where its generation could not be turned off it is given up too, but its swap chain stays while
+  its window does and leonida's pacer presents through it: AMD's documentation wants the generation off before the
+  swap chain is destroyed, so it is not destroyed under a generation that may still run.
+- **Baselines for a comparison.** Take the sides without AMD's swap chain (frame generation off, leonida's pacer,
+  another generator) with the switch unset. In a run with the switch, such a side is the plain swap chain only from the
+  log's `AMD's swap chain is let go (...)` line on. Before it (the 120 presents above), and in frames without inputs
+  while FSR's frames are still asked for (a menu of the title's, the title's own upscaler), the presents go through
+  AMD's swap chain, which by AMD's source does more at each present than a plain one (above): take their times as not
+  comparable with a run without the switch until that is measured. A change of swap chain itself stalls the frames
+  around it and adds to the count of generated pictures let go. With frame generation off at the start AMD's swap
+  chain is never made in the run.
 - `LEONIDA_FSR_FG_ASYNC=1` runs the generation on the compute queue, beside the next frame, instead of the graphics
   queue.
 - Its `Present` waits for the frame before to be shown, as AMD's documentation says: where the card is the limit the
@@ -142,6 +168,12 @@ Log lines that show it works: `FSR frame generation: AMD's swap chain presents, 
 generation: context made for AMD's swap chain`, `FSR frame generation: first frame given to AMD's swap chain`, `FSR frame
 generation: generating through AMD's swap chain`, then every 5 s `FSR frame generation, AMD's swap chain: ...` with the
 presents and the pictures shown a second (about twice the presents), the frames generated, refused and without inputs.
+A change of swap chain: `FSR frame generation: AMD's swap chain is let go (no frames are asked of FSR | another
+generator has the frames | given up for the run); a plain swap chain presents from this present`, and `FSR frame
+generation: FSR's frames are asked for again; the plain swap chain is let go for AMD's`, each followed by `display mode:
+kept, the swap chain alone was made again for the window` and `swap chain: presenting to a window`. A change put off:
+`FSR frame generation: the swap chain could not be let go for the other one (...); it stays, and is asked again in N
+presents`.
 
 ## Native XeSS frame generation (XeFG), without OptiScaler
 
