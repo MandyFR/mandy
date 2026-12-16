@@ -116,6 +116,23 @@ fn few(text: Option<&str>) -> usize {
     }
 }
 
+/// The largest card, in MiB of its own memory, the long phases go first on by default.
+///
+/// Measured on 16 December 2026: an RTX 4060, an RTX 4070 Laptop (8 GB) and an RTX 5070 Ti (16 GB) gain 4 to 9 % in
+/// 1080p, where the recording is the limit, and lose no frame rate in 1440p. An RTX 5090 (32 GB) in 4K gains nothing
+/// and its frames come less evenly: the change from one to the next has a 95th percentile of 7 to 8 ms for 4 ms.
+const LARGEST_CARD_MB: u64 = 17_000;
+
+/// Whether the default stands on a card with `mb` MiB of its own memory.
+fn stands_on(mb: u64) -> bool {
+    mb <= LARGEST_CARD_MB
+}
+
+/// Whether `LEONIDA_PHASES_LONG_FIRST` (`text`) says nothing, so that the card decides ([`stands_on`]).
+fn by_card(text: Option<&str>) -> bool {
+    text.is_none_or(|t| t.trim().is_empty())
+}
+
 /// How many of `threads` recording threads may run a task ahead of its turn
 /// at once: two always take the oldest.
 fn most_ahead(few: usize, threads: usize) -> usize {
@@ -582,6 +599,11 @@ struct Live {
     exec: usize,
     /// Tasks ahead of their turn at most (0: the order is the title's).
     most: u32,
+    /// [`Live::most`], or 0 until the card says the default stands on it
+    /// ([`Live::ask_card`]) and where it does not.
+    now: AtomicU32,
+    /// The card is still to be asked.
+    asks_card: AtomicBool,
     priority: bool,
     /// All phases but the two longest may run on the efficiency cores too.
     cores: bool,
@@ -631,7 +653,7 @@ extern "system" fn lock_and_choose(mutex: usize) -> usize {
     let lock: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(live.lock) };
     let locked = lock(mutex);
     // SAFETY: this thread holds the ring's lock and takes its head next.
-    let taken = unsafe { live.order.choose(live.most, leonida_gpu::phaseorder::pass_due, || live.few_pages()) };
+    let taken = unsafe { live.order.choose(live.now.load(Ordering::Relaxed), leonida_gpu::phaseorder::pass_due, || live.few_pages()) };
     if live.order.ahead.load(Ordering::Relaxed) != 0 {
         live.see_pages();
     }
@@ -654,7 +676,7 @@ extern "system" fn exec(task: usize, context: usize, compute: usize) -> u64 {
     let key = phase.map(|p| key(p.function.wrapping_sub(order.base), p.id));
     // Told only where the order changes: else the layer's once a frame work
     // stays as it was.
-    let recording = (live.most > 0).then(|| leonida_gpu::phaseorder::recording(number));
+    let recording = (live.now.load(Ordering::Relaxed) > 0).then(|| leonida_gpu::phaseorder::recording(number));
     let longest = live.longest.each_ref().map(|l| l.load(Ordering::Relaxed));
     let long = live.priority && key.is_some_and(|key| longest.contains(&key));
     if live.cores {
@@ -692,7 +714,8 @@ extern "system" fn exec(task: usize, context: usize, compute: usize) -> u64 {
 pub(super) fn run_started() {
     let Some(live) = LIVE.get() else { return };
     let frame = live.order.frame.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    if live.most > 0 {
+    live.ask_card(leonida_gpu::cardmem::card_mb);
+    if live.now.load(Ordering::Relaxed) > 0 {
         leonida_gpu::phaseorder::run_started();
     }
     if live.priority || live.cores {
@@ -717,6 +740,8 @@ impl Live {
             lock: named(&q.lock_to_take),
             exec: named(&q.exec),
             most: most_ahead(few, threads) as u32,
+            now: AtomicU32::new(most_ahead(few, threads) as u32),
+            asks_card: AtomicBool::new(false),
             priority,
             cores: false,
             reserve: (base + q.reserve) as *const u32,
@@ -726,6 +751,29 @@ impl Live {
             fewest_pages: AtomicU32::new(u32::MAX),
             moved: AtomicU64::new(0),
         }
+    }
+
+    /// The title's order until the card is known, then the long phases first
+    /// only where that stands by default: for a switch that says nothing.
+    fn left_to_the_card(self) -> Self {
+        Self { now: AtomicU32::new(0), asks_card: AtomicBool::new(self.most > 0), ..self }
+    }
+
+    /// Between two runs of the render phases, on the render thread: `card`
+    /// (the card's memory in MiB) is asked until it is known, once.
+    fn ask_card(&self, card: impl FnOnce() -> Option<u64>) {
+        if !self.asks_card.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(mb) = card() else { return };
+        self.asks_card.store(false, Ordering::Relaxed);
+        let on = stands_on(mb);
+        self.now.store(if on { self.most } else { 0 }, Ordering::Relaxed);
+        tracing::info!(
+            card_mb = mb,
+            "long phases first: {} by default on this card (on up to {LARGEST_CARD_MB} MB; LEONIDA_PHASES_LONG_FIRST=1 or 0 chooses)",
+            if on { "on" } else { "off" },
+        );
     }
 
     /// Whether too few transient pages are left for all to move a task.
@@ -780,7 +828,8 @@ impl Live {
 /// `base` where `threads` of them run. Before the title runs, and with
 /// `frame_run_render_phases` detoured ([`run_started`]).
 pub(super) fn install(s: &Subrender, base: usize, threads: usize) {
-    let few = few(std::env::var("LEONIDA_PHASES_LONG_FIRST").ok().as_deref());
+    let text = std::env::var("LEONIDA_PHASES_LONG_FIRST").ok();
+    let few = few(text.as_deref());
     let priority = leonida_core::switch::on("LEONIDA_PHASE_PRIORITY");
     let cores = leonida_core::switch::on("LEONIDA_PHASE_CORES") && leonida_hle::modules::placement::spreads();
     if few == 0 && !priority && !cores {
@@ -788,6 +837,7 @@ pub(super) fn install(s: &Subrender, base: usize, threads: usize) {
     }
     let q = &s.phase_queue;
     let live = Live { cores, ..Live::new(q, base, few, threads, priority) };
+    let live = if by_card(text.as_deref()) { live.left_to_the_card() } else { live };
     let most = live.most;
     // Both calls are looked at before one is replaced: a task moved and not
     // counted when done would be ahead of its turn for good.

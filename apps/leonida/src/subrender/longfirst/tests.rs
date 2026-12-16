@@ -24,6 +24,28 @@ fn the_switch_is_on_unless_turned_off() {
 }
 
 #[test]
+fn by_default_the_card_decides_once_it_is_known() {
+    assert!(by_card(None) && by_card(Some(" ")));
+    assert!(!by_card(Some("1")) && !by_card(Some("0")) && !by_card(Some("4")));
+    // 8, 12, 16 GB; 24 and 32.
+    assert!([8_188, 12_282, 16_303].into_iter().all(stands_on));
+    assert!(![24_564, 32_607].into_iter().any(stands_on));
+    let now = |live: &Live| live.now.load(Ordering::Relaxed);
+    for (mb, most) in [(8_188, 4), (16_303, 4), (32_607, 0)] {
+        let live = Live::new(&QUEUE, 0x1_4000_0000, FEW, 8, false).left_to_the_card();
+        live.ask_card(|| None);
+        assert_eq!(now(&live), 0, "the title's order until the card is known");
+        live.ask_card(|| Some(mb));
+        assert_eq!(now(&live), most, "{mb}");
+        live.ask_card(|| panic!("asked once it is known"));
+    }
+    // A switch that says so does not ask.
+    let said = Live::new(&QUEUE, 0x1_4000_0000, FEW, 8, false);
+    said.ask_card(|| panic!("asked"));
+    assert_eq!(now(&said), 4);
+}
+
+#[test]
 fn two_threads_always_take_the_oldest() {
     assert_eq!(most_ahead(4, 8), 4);
     assert_eq!(most_ahead(6, 7), 5);

@@ -789,6 +789,12 @@ fn host_card() -> Option<CardMemory> {
     (mb != 0).then_some(CardMemory { mb, uma })
 }
 
+/// The card's own memory in MiB, for a default that goes by the card; `None` before the host is made, or where it is
+/// not known.
+pub fn card_mb() -> Option<u64> {
+    host_card().map(|c| c.mb)
+}
+
 /// The heaps' settings for the run, read once at their first use (the first
 /// placed texture's allocator, the first second's spares, both after the
 /// host is made) and said in one INFO line.
