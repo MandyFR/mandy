@@ -259,6 +259,11 @@ struct Feed {
     /// With the check: the pages lists in flight read ([`InFlight`]).
     #[cfg(feature = "diagnostics")]
     inflight: InFlight,
+    /// With the check: where [`Feed::note_rewrite`] takes an announced
+    /// range's title bytes to compare them, kept from one announcement to
+    /// the next (it is as long as the longest range compared so far).
+    #[cfg(feature = "diagnostics")]
+    census: Vec<u8>,
 }
 
 impl Feed {
@@ -279,6 +284,8 @@ impl Feed {
             follow: Follow::new(),
             #[cfg(feature = "diagnostics")]
             inflight: InFlight::new(),
+            #[cfg(feature = "diagnostics")]
+            census: Vec::new(),
         }
     }
 }
@@ -522,18 +529,25 @@ impl Feed {
 
     /// With the check, before `[from, to)` goes up: the bytes about to go
     /// up against the model (what the card holds), over the pages lists in
-    /// flight read ([`InFlight`]).
+    /// flight read ([`InFlight`]). The title's bytes are taken into a
+    /// buffer the feed keeps (`Feed::census`): this runs under the feed's
+    /// lock at every announced range while a read is noted, and a buffer
+    /// made each time would add its making to the lock's time, which a
+    /// release build does not have.
     #[cfg(feature = "diagnostics")]
     fn note_rewrite(&mut self, start: usize, from: usize, to: usize) {
-        let Feed { model: Some(model), inflight, .. } = self else { return };
+        let Feed { model: Some(model), inflight, census, .. } = self else { return };
         inflight.landed(crate::host::finished());
         REWRITTEN[2].fetch_add(std::mem::take(&mut inflight.full), Ordering::Relaxed);
         if inflight.noted.is_empty() {
             return;
         }
-        let mut now = vec![0u8; to - from];
+        if census.len() < to - from {
+            census.resize(to - from, 0);
+        }
+        let now = &mut census[..to - from];
         if !crate::safecopy::copy_known(from as *const u8, now.as_mut_ptr(), to - from)
-            && !crate::host::read_title(from as *const u8, &mut now)
+            && !crate::host::read_title(from as *const u8, now)
         {
             return;
         }
@@ -2768,6 +2782,33 @@ mod tests {
         assert!(line.contains("0.00 reads not noted"), "{line}");
         let again = rewritten_line(1.0);
         assert!(again.contains("0.00 announced ranges changed 0 bytes"), "the counts begin anew at each line: {again}");
+    }
+
+    /// The census takes an announced range's title bytes into one buffer
+    /// the feed keeps, not into one made at each range (under the feed's
+    /// lock).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_census_takes_title_bytes_into_a_buffer_the_feed_keeps() {
+        let _counted = counted();
+        let title: Vec<u8> = (0..8192u32).map(|i| (i * 7 + 3) as u8).collect();
+        let start = title.as_ptr() as usize;
+        let mut card_memory = vec![0u8; 8192];
+        let mut feed = Feed::empty();
+        feed.inplace = Some(over(&mut card_memory));
+        feed.model = Some(title.clone());
+        let mut made: Option<Made> = None;
+        assert!(feed.queue(start, start, start + 8192, &mut made).is_ok());
+        assert_eq!(feed.census.capacity(), 0, "no read is noted: nothing is taken to compare");
+        let sent = Sent { queue: usize::MAX, held: false, number: u64::MAX, recorded: 0 };
+        compare_in(&mut feed, (start, start + title.len()), &[((start + 4196) as u64, 100, ("a test's read", None))], sent);
+        assert!(feed.queue(start, start, start + 8192, &mut made).is_ok());
+        let kept = feed.census.capacity();
+        assert!(kept >= 8192);
+        assert!(feed.queue(start, start + 16, start + 32, &mut made).is_ok());
+        assert_eq!(feed.census.capacity(), kept, "the same buffer for a shorter range");
+        let line = rewritten_line(1.0);
+        assert!(line.contains("0.00 announced ranges changed 0 bytes"), "nothing changed under the read: {line}");
     }
 
     /// The census's line says what it bounds and what it does not see.
