@@ -1336,8 +1336,14 @@ mod graphics_queue_calls_tests {
         let owned = once(second, "minute.add_owned(crate::shadow::in_place_taken());");
         assert!(summed < owned && owned < once(second, "minute.said(state)"));
         let state = fn_text(copyshare, "in_place_state_of");
-        once(state, "crate::shadow::HOSTCOPY_INPLACE.words()");
-        once(state, "crate::shadow::HOSTCOPY_LIVE.bytes() >> 20");
+        // The copies' own counts: what is alive, what their shared heaps take, what was made and what was not.
+        let heaps = once(state, "let [placed, kept] = crate::ownedslab::mapped_counts();");
+        let alive = once(state, "let alive = host_copies_alive(crate::shadow::HOSTCOPY_LIVE.bytes(), placed, kept);");
+        let said = once(state, "&crate::shadow::HOSTCOPY_INPLACE,");
+        assert!(heaps < alive && alive < once(state, "\"host copies\",") && alive < said);
+        assert_eq!(state.matches("lines.extend(state_lines(").count(), 2, "a switch's state by the one function");
+        once(state, "lines.extend(state_lines(\"the fed heap\", \"\", &crate::heapfeed::INPLACE));");
+        once(fn_text(include_str!("ownedslab.rs"), "mapped_counts"), "[MAPPED_COUNTS.live.load(Relaxed), MAPPED_COUNTS.kept.load(Relaxed)]");
     }
 
     /// A buffer in a mapped heap of its own is asked of the route with the

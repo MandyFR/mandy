@@ -196,8 +196,8 @@ impl Minute {
 
     /// The report over what was summed; `None` when there is nothing to
     /// say. `state`: what was made in card memory the CPU maps since the
-    /// start ([`in_place_state`]), a line a switch, said last; left out
-    /// when empty.
+    /// start and what was not ([`in_place_state`]), each of its lines a
+    /// line here, said last; left out when empty.
     pub(crate) fn line(&self, state: &str) -> Option<String> {
         let nothing = self.counts.iter().all(|&v| v == 0)
             && self.waits == [0, 0]
@@ -268,9 +268,9 @@ impl Minute {
             mb(self.owned[3]),
             n(self.owned[4]),
         ));
-        for switch in state.lines() {
-            line.push_str("\n  in place since the start: ");
-            line.push_str(switch);
+        for said in state.lines() {
+            line.push_str("\n  ");
+            line.push_str(said);
         }
         Some(line)
     }
@@ -355,8 +355,9 @@ fn second_into(
     minute.said(state)
 }
 
-/// What was made in card memory the CPU maps since the start, for the
-/// switches that were asked, a line each; empty with none.
+/// What was made in card memory the CPU maps since the start and what was
+/// not, for the switches that were asked, two lines each ([`state_lines`]);
+/// empty with none.
 fn in_place_state() -> String {
     in_place_state_of(
         crate::perf_flags::fed_inplace(),
@@ -367,18 +368,53 @@ fn in_place_state() -> String {
 /// [`in_place_state`] with `fed` and `hostcopy`: whether the fed heap's
 /// switch and the host copies' were asked.
 fn in_place_state_of(fed: bool, hostcopy: bool) -> String {
-    let mut parts: Vec<String> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
     if fed {
-        parts.push(format!("the fed heap {}", crate::heapfeed::INPLACE.words()));
+        lines.extend(state_lines("the fed heap", "", &crate::heapfeed::INPLACE));
     }
     if hostcopy {
-        parts.push(format!(
-            "host copies {}, {} MiB alive",
-            crate::shadow::HOSTCOPY_INPLACE.words(),
-            crate::shadow::HOSTCOPY_LIVE.bytes() >> 20
+        let [placed, kept] = crate::ownedslab::mapped_counts();
+        let alive = host_copies_alive(crate::shadow::HOSTCOPY_LIVE.bytes(), placed, kept);
+        lines.extend(state_lines(
+            "host copies",
+            &alive,
+            &crate::shadow::HOSTCOPY_INPLACE,
         ));
     }
-    parts.join("\n")
+    lines.join("\n")
+}
+
+/// The state of one switch, of `what` it makes in card memory the CPU maps:
+/// what was made since the start, after `alive` (what is alive now, where
+/// that is counted: [`host_copies_alive`]; else empty), then on a line of
+/// its own what was not made, by reason. Two lines, so that neither passes
+/// the 200 characters of a log line, whatever the counts.
+fn state_lines(what: &str, alive: &str, tally: &crate::cardwrite::Tally) -> [String; 2] {
+    [
+        format!(
+            "in place since the start: {what} {alive}{}",
+            tally.made_words()
+        ),
+        format!("{what} not made in place: {}", tally.refused_words()),
+    ]
+}
+
+/// For [`state_lines`]: the host copies alive in card memory the CPU maps,
+/// `alive` bytes of them (each on 64 KiB: the figure the cap of 1 GiB is
+/// held against), and what the heaps they share take: `kept` bytes of
+/// heaps for `placed` bytes of ranges placed in them (copies of 1 MiB or
+/// less, and ranges let go that wait for the card). A copy over 1 MiB is a
+/// buffer of its own, of its size. So the card memory the copies take is
+/// about `alive - placed + kept`: the heaps may hold up to twice what is
+/// placed in them and 64 MiB more (`crate::ownedslab`). Card memory in all
+/// is on the card memory lines.
+fn host_copies_alive(alive: u64, placed: u64, kept: u64) -> String {
+    format!(
+        "{} MiB alive (shared heaps of {} MiB hold {} MiB of ranges placed), ",
+        alive >> 20,
+        kept >> 20,
+        placed >> 20
+    )
 }
 
 /// One frame line's counts of the copy queue, which covered `seconds` and
@@ -601,7 +637,9 @@ mod tests {
     #[test]
     fn the_minute_line_says_each_figure_per_frame() {
         assert_eq!(
-            a_minute().line("the fed heap 1 made (174 MiB)").as_deref(),
+            a_minute()
+                .line("in place since the start: the fed heap 1 made (174 MiB)")
+                .as_deref(),
             Some(
                 "copy queue: over the last 62 s, per frame over 100 frames\n  \
                  the fed graphics heap: 9000 ranges taken at announcements (31.00 MB), the feed's lock held 1200.0 \
@@ -620,18 +658,46 @@ mod tests {
         );
     }
 
-    /// Each switch's state has a line of its own.
+    /// Each line of the state is a line of the report, indented as the
+    /// others.
     #[test]
-    fn the_minute_line_says_each_switchs_state_on_a_line_of_its_own() {
+    fn the_minute_line_says_each_line_of_the_state_on_a_line_of_its_own() {
         let line = a_minute()
-            .line("the fed heap 1 made (174 MiB)\nhost copies 9 made (3 MiB), 3 MiB alive")
+            .line("in place since the start: the fed heap 1 made (174 MiB)\nthe fed heap not made in place: none")
             .expect("a line");
         assert!(
             line.ends_with(
-                "\n  in place since the start: the fed heap 1 made (174 MiB)\n  in place since the start: host \
-                 copies 9 made (3 MiB), 3 MiB alive"
+                "\n  in place since the start: the fed heap 1 made (174 MiB)\n  the fed heap not made in place: none"
             ),
             "{line}"
+        );
+    }
+
+    /// A switch's state: what was made on one line, with what is alive
+    /// said first where there is such a count, and the refusals by reason
+    /// on a line of their own.
+    #[test]
+    fn a_switchs_state_says_what_was_made_and_what_was_not_on_a_line_each() {
+        use crate::cardwrite::Tally;
+        let tally = Tally::of(8, 4 << 20, [0, 0, 0, 2, 1, 0]);
+        assert_eq!(
+            state_lines("the fed heap", "", &tally),
+            [
+                "in place since the start: the fed heap 8 made (4 MiB)",
+                "the fed heap not made in place: 0 no card memory the CPU maps, 0 the NVAPI route only, 0 under Wine, 2 \
+                 past the cap, 1 no room on the card, 0 refused by the host"
+            ]
+        );
+        // 3 MiB of copies alive; 2 MiB of ranges placed in shared heaps of 16 MiB (the rest are committed).
+        let alive = host_copies_alive(3 << 20, 2 << 20, 16 << 20);
+        assert_eq!(
+            alive,
+            "3 MiB alive (shared heaps of 16 MiB hold 2 MiB of ranges placed), "
+        );
+        assert_eq!(
+            state_lines("host copies", &alive, &tally)[0],
+            "in place since the start: host copies 3 MiB alive (shared heaps of 16 MiB hold 2 MiB of ranges placed), 8 \
+             made (4 MiB)"
         );
     }
 
@@ -661,9 +727,27 @@ mod tests {
     /// lines indented two spaces, none much past 200 characters.
     #[test]
     fn the_minute_line_has_the_logs_form() {
-        let line = a_minute()
-            .line("the fed heap 1 made (174 MiB)")
-            .expect("a line");
+        // The state as the game says it, both switches asked: the real
+        // words, then the same words with the figures of a long session (2.5
+        // million copies made, six digits of each refusal, the cap reached
+        // and its heaps at their limit).
+        let now = in_place_state_of(true, true);
+        assert_eq!(now.lines().count(), 4, "two lines a switch: {now}");
+        let long = crate::cardwrite::Tally::of(
+            2_500_000,
+            99_999 << 20,
+            [123_456; crate::cardwrite::REFUSALS],
+        );
+        let alive = host_copies_alive(1 << 30, 1 << 30, (2 << 30) + (64 << 20));
+        let mut state: Vec<String> = now.lines().map(str::to_owned).collect();
+        state.extend(state_lines("the fed heap", "", &long));
+        state.extend(state_lines("host copies", &alive, &long));
+        let line = a_minute().line(&state.join("\n")).expect("a line");
+        assert!(
+            line.contains("2500000 made (99999 MiB)")
+                && line.contains("123456 refused by the host"),
+            "{line}"
+        );
         let mut lines = line.split('\n');
         assert!(
             lines
@@ -761,29 +845,44 @@ mod tests {
     fn the_in_place_state_is_said_only_for_a_switch_that_was_asked() {
         assert_eq!(in_place_state_of(false, false), "");
         let hostcopy = in_place_state_of(false, true);
+        let lines: Vec<&str> = hostcopy.lines().collect();
+        assert_eq!(lines.len(), 2, "{hostcopy}");
         assert!(
-            hostcopy.starts_with("host copies ")
-                && hostcopy.contains(" made (")
-                && hostcopy.ends_with(" MiB alive")
-                && !hostcopy.contains('\n')
-                && !hostcopy.contains("the fed heap"),
+            lines[0].starts_with("in place since the start: host copies ")
+                && lines[0].contains(" MiB alive (shared heaps of ")
+                && lines[0].contains(" made (")
+                && lines[0].ends_with(" MiB)"),
+            "{hostcopy}"
+        );
+        assert!(
+            lines[1].starts_with("host copies not made in place: 0 no card memory the CPU maps, ")
+                || lines[1].starts_with("host copies not made in place: "),
+            "{hostcopy}"
+        );
+        assert!(
+            lines[1].ends_with(" refused by the host") && !hostcopy.contains("the fed heap"),
             "{hostcopy}"
         );
         let both = in_place_state_of(true, true);
-        let (first, second) = both.split_once('\n').expect("a line each");
+        let lines: Vec<&str> = both.lines().collect();
+        assert_eq!(lines.len(), 4, "{both}");
         assert!(
-            first.starts_with("the fed heap ") && second.starts_with("host copies "),
+            lines[0].starts_with("in place since the start: the fed heap ")
+                && lines[1].starts_with("the fed heap not made in place: ")
+                && lines[2].starts_with("in place since the start: host copies ")
+                && lines[3].starts_with("host copies not made in place: "),
             "{both}"
         );
         let state = in_place_state_of(true, false);
         assert!(!state.contains("host copies"), "{state}");
         assert!(
-            state.starts_with("the fed heap ") && state.contains(" made ("),
+            state.starts_with("in place since the start: the fed heap ")
+                && state.contains(" made ("),
             "{state}"
         );
         assert!(
-            !state.contains(';') || state.contains("; not made: "),
-            "{state}"
+            !state.contains(" alive"),
+            "the fed heap has no count of bytes alive: {state}"
         );
     }
 }

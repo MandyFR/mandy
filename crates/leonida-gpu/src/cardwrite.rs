@@ -273,6 +273,20 @@ impl Tally {
 
     /// What was made and what was not, by reason, since the start.
     pub(crate) fn words(&self) -> String {
+        format!("{}; not made: {}", self.made_words(), self.refused_words())
+    }
+
+    /// What was made since the start: how many, and their bytes.
+    pub(crate) fn made_words(&self) -> String {
+        format!(
+            "{} made ({} MiB)",
+            self.made.load(Relaxed),
+            self.bytes.load(Relaxed) >> 20
+        )
+    }
+
+    /// What was not made since the start, by reason.
+    pub(crate) fn refused_words(&self) -> String {
         let all = [
             Refused::NoMappedHeaps,
             Refused::Cvv,
@@ -291,12 +305,18 @@ impl Tally {
                 )
             })
             .collect();
-        format!(
-            "{} made ({} MiB); not made: {}",
-            self.made.load(Relaxed),
-            self.bytes.load(Relaxed) >> 20,
-            refused.join(", ")
-        )
+        refused.join(", ")
+    }
+
+    /// For the tests: a tally that holds these counts.
+    #[cfg(test)]
+    pub(crate) fn of(made: u64, bytes: u64, refused: [u64; REFUSALS]) -> Tally {
+        Tally {
+            made: AtomicU64::new(made),
+            bytes: AtomicU64::new(bytes),
+            refused: refused.map(AtomicU64::new),
+            said: AtomicBool::new(false),
+        }
     }
 }
 
@@ -720,6 +740,19 @@ pub(crate) mod tests {
             tally.words(),
             "1 made (174 MiB); not made: 0 no card memory the CPU maps, 0 the NVAPI route only, 0 under Wine, 0 past the \
              cap, 2 no room on the card, 1 refused by the host"
+        );
+        // The two halves, which the minute line says on a line each.
+        assert_eq!(tally.made_words(), "1 made (174 MiB)");
+        assert_eq!(
+            tally.refused_words(),
+            "0 no card memory the CPU maps, 0 the NVAPI route only, 0 under Wine, 0 past the cap, 2 no room on the \
+             card, 1 refused by the host"
+        );
+        let set = Tally::of(7, 3 << 20, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            set.words(),
+            "7 made (3 MiB); not made: 1 no card memory the CPU maps, 2 the NVAPI route only, 3 under Wine, 4 past the \
+             cap, 5 no room on the card, 6 refused by the host"
         );
     }
 

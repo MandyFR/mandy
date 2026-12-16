@@ -554,8 +554,8 @@ static MAPPED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&MAPPED_COUNTS, 
 
 /// Of the mapped set: the bytes of the ranges placed and not yet back in
 /// their heaps (copies alive, and ranges waiting for the card to be done
-/// with a buffer let go), and the bytes of the heaps kept for them.
-#[cfg_attr(not(test), allow(dead_code))]
+/// with a buffer let go), and the bytes of the heaps kept for them
+/// (`crate::copyshare`'s minute line).
 pub(crate) fn mapped_counts() -> [u64; 2] {
     [MAPPED_COUNTS.live.load(Relaxed), MAPPED_COUNTS.kept.load(Relaxed)]
 }
