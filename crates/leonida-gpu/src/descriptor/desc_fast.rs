@@ -33,37 +33,6 @@ pub(crate) fn enabled() -> bool {
 pub(crate) static TEST_DESC_FAST_OVERRIDE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
 
-#[cfg(test)]
-pub(crate) struct DescFastOverride {
-    previous: u8,
-    _guard: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(test)]
-impl DescFastOverride {
-    pub(crate) fn new(enabled: bool) -> Self {
-        Self::set(if enabled { 2 } else { 1 })
-    }
-
-    pub(crate) fn use_env() -> Self {
-        Self::set(0)
-    }
-
-    fn set(mode: u8) -> Self {
-        static LOCK: Mutex<()> = Mutex::new(());
-        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let previous = TEST_DESC_FAST_OVERRIDE.swap(mode, Relaxed);
-        Self { previous, _guard: guard }
-    }
-}
-
-#[cfg(test)]
-impl Drop for DescFastOverride {
-    fn drop(&mut self) {
-        TEST_DESC_FAST_OVERRIDE.store(self.previous, Relaxed);
-    }
-}
-
 /// What the lock-free paths did, counted for the INFO line a minute.
 #[derive(Clone, Copy)]
 enum Stat {
