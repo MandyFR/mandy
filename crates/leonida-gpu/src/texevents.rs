@@ -81,9 +81,12 @@
 //! the title fills, and a host copy made after it is filled from it
 //! ([`lock_written`]). The texture stays the host's otherwise.
 //!
-//! A timer runs around the read and detile of each texture the title fills
-//! ([`feed_made`]), in every build: the events, their time and the tiled
-//! bytes read are said in one INFO line at most once a minute.
+//! A timer runs around each event of textures the title fills
+//! ([`feed_made`]), in every build, from the read of title memory to the
+//! last upload queued (the read, the detile, and with them the upload
+//! buffer's taking, the copies' list and the queue's lock; in census
+//! builds the census's own notes too): the events, their time and the
+//! tiled bytes read are said in one INFO line at most once a minute.
 //!
 //! The registry's host textures are made in the copy state and leave each
 //! drain in their resting state ([`Hosted::rest`]: shader read; for a
@@ -3622,6 +3625,72 @@ const UNMAP_COUNTS: Counts =
 const MADE_COUNTS: Counts = Counts { textures: MADE_TEXTURES, bytes: MADE_BYTES, left: MADE_LEFT, host_wrote: false };
 const LOCK_COUNTS: Counts = Counts { textures: LOCK_TEXTURES, bytes: LOCK_BYTES, left: LOCK_LEFT, host_wrote: true };
 
+/// Since the timer's last line: events timed in [`feed_made`], their
+/// nanoseconds, the tiled bytes they read.
+static FEED_TIMED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// When the timer's interval began (its first event, then each line), and the frame then.
+static FEED_SAID: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+/// The shortest time between two lines of the timer.
+const FEED_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether a line is due: an interval after the last one; the first event only starts it.
+fn feed_due(said: Option<std::time::Instant>, now: std::time::Instant, every: std::time::Duration) -> bool {
+    said.is_some_and(|at| now.saturating_duration_since(at) >= every)
+}
+
+/// The timer's line: `events` events took `ns` and read `tiled` bytes over `frames` frames.
+fn feed_timer_line(events: u64, ns: u64, tiled: u64, frames: u64) -> String {
+    let ms = ns as f64 / 1e6;
+    let mb = tiled as f64 / 1e6;
+    format!(
+        "texture events: textures the title fills, from the read of title memory to their uploads queued, over the \
+         last {frames} frames: {events} events, {mb:.2} MB of tiled bytes read, {ms:.2} ms in all ({:.3} ms a frame, \
+         {:.2} ms a MB)",
+        if frames == 0 { 0.0 } else { ms / frames as f64 },
+        if tiled == 0 { 0.0 } else { ms / mb },
+    )
+}
+
+/// An event took `took` and read `tiled` bytes: added to `totals` (events, nanoseconds, tiled bytes).
+fn feed_count(totals: &[AtomicU64; 3], took: std::time::Duration, tiled: u64) {
+    totals[0].fetch_add(1, Relaxed);
+    totals[1].fetch_add(took.as_nanos() as u64, Relaxed);
+    totals[2].fetch_add(tiled, Relaxed);
+}
+
+/// The timer's step at an event, at `now` in `frame`: the first one starts
+/// the interval; one `every` or more after the interval's start gives the
+/// line of `totals` over the frames since, and starts both again.
+fn feed_step(
+    said: &mut Option<(std::time::Instant, u64)>,
+    totals: &[AtomicU64; 3],
+    now: std::time::Instant,
+    frame: u64,
+    every: std::time::Duration,
+) -> Option<String> {
+    let Some((at, then)) = *said else {
+        *said = Some((now, frame));
+        return None;
+    };
+    if !feed_due(Some(at), now, every) {
+        return None;
+    }
+    let [events, ns, bytes] = std::array::from_fn(|i| totals[i].swap(0, Relaxed));
+    *said = Some((now, frame));
+    Some(feed_timer_line(events, ns, bytes, frame.saturating_sub(then)))
+}
+
+/// An event of [`feed_made`] took `took` (see the module's words on the
+/// timer for what that holds) and read `tiled` bytes: counted, and said at
+/// INFO at most every [`FEED_EVERY`]. Never waits for another thread.
+fn feed_timed(took: std::time::Duration, tiled: u64) {
+    feed_count(&FEED_TIMED, took, tiled);
+    let Ok(mut said) = FEED_SAID.try_lock() else { return };
+    if let Some(line) = feed_step(&mut said, &FEED_TIMED, std::time::Instant::now(), crate::frame::current(), FEED_EVERY) {
+        tracing::info!("{line}");
+    }
+}
+
 /// The texture memory at `address` (window B) goes up whole, read once,
 /// into the host copy of every texture of `found` (textures the title fills
 /// whose memory starts there, each detiled in its own layout), ahead of the
@@ -3636,51 +3705,6 @@ const LOCK_COUNTS: Counts = Counts { textures: LOCK_TEXTURES, bytes: LOCK_BYTES,
 /// only their runs of the memory are read ([`runs`]; a texture whose slices
 /// are not the title's goes whole). The textures uploaded.
 ///
-/// Since the last line: events timed in [`feed_made`], their nanoseconds
-/// (the read of title memory and the detile), the tiled bytes they read.
-static FEED_TIMED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-/// When the last line was said, and the frame then.
-static FEED_SAID: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
-/// The shortest time between two lines.
-const FEED_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Whether a line is due: an interval after the last one; the first event only starts it.
-fn feed_due(said: Option<std::time::Instant>, now: std::time::Instant, every: std::time::Duration) -> bool {
-    said.is_some_and(|at| now.saturating_duration_since(at) >= every)
-}
-
-/// The timer's line: `events` events took `ns` and read `tiled` bytes over `frames` frames.
-fn feed_timer_line(events: u64, ns: u64, tiled: u64, frames: u64) -> String {
-    let ms = ns as f64 / 1e6;
-    let mb = tiled as f64 / 1e6;
-    format!(
-        "texture events: textures the title fills, read and detiled at their events over the last {frames} frames: \
-         {events} events, {mb:.2} MB of tiled bytes read, {ms:.2} ms in all ({:.3} ms a frame, {:.2} ms a MB)",
-        if frames == 0 { 0.0 } else { ms / frames as f64 },
-        if tiled == 0 { 0.0 } else { ms / mb },
-    )
-}
-
-/// An event's read and detile took `took` for `tiled` bytes: counted, and
-/// said at INFO at most every [`FEED_EVERY`]. Never waits for another thread.
-fn feed_timed(took: std::time::Duration, tiled: u64) {
-    FEED_TIMED[0].fetch_add(1, Relaxed);
-    FEED_TIMED[1].fetch_add(took.as_nanos() as u64, Relaxed);
-    FEED_TIMED[2].fetch_add(tiled, Relaxed);
-    let Ok(mut said) = FEED_SAID.try_lock() else { return };
-    let (now, frame) = (std::time::Instant::now(), crate::frame::current());
-    let Some((at, then)) = *said else {
-        *said = Some((now, frame));
-        return;
-    };
-    if !feed_due(Some(at), now, FEED_EVERY) {
-        return;
-    }
-    let [events, ns, bytes] = std::array::from_fn(|i| FEED_TIMED[i].swap(0, Relaxed));
-    tracing::info!("{}", feed_timer_line(events, ns, bytes, frame.saturating_sub(then)));
-    *said = Some((now, frame));
-}
-
 /// A texture of `found` with no host copy and slots waiting for one
 /// (`crate::descriptor` `WAITING`) gets its copy here, once the statement is
 /// recorded and with no lock of the objects' held: its making fills it from
@@ -3794,7 +3818,9 @@ fn feed_made(
         if check_on() {
             hash = Some(hash_runs(tiled, &runs));
         }
-        for (resource, kind, host, layout, f, _) in jobs {
+        for (resource, kind, host, layout, f, job_runs) in jobs {
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = job_runs;
             // A host copy fed already that misses an event keeps the last
             // one's contents: counted apart.
             // (The title's threads and the submission thread: no wait.)
@@ -3840,7 +3866,8 @@ fn feed_made(
                     dimension,
                     element_bytes: layout.desc.element_bytes,
                 };
-                crate::titlecensus::upload(shape, layout.size, f.total);
+                // The tiled bytes read for this texture: its runs (all of it, or the levels from `from`).
+                crate::titlecensus::upload(shape, job_runs.iter().map(|r| r.1).sum(), f.total);
             }
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
@@ -5571,11 +5598,41 @@ mod feed_timer_tests {
     fn feed_timer_line_gives_the_totals_and_the_rates() {
         assert_eq!(
             feed_timer_line(1080, 36_000_000, 61_800_000, 60),
-            "texture events: textures the title fills, read and detiled at their events over the last 60 frames: 1080 \
-             events, 61.80 MB of tiled bytes read, 36.00 ms in all (0.600 ms a frame, 0.58 ms a MB)"
+            "texture events: textures the title fills, from the read of title memory to their uploads queued, over the \
+             last 60 frames: 1080 events, 61.80 MB of tiled bytes read, 36.00 ms in all (0.600 ms a frame, 0.58 ms a MB)"
         );
         // No frame, no byte: no division by zero.
         assert!(feed_timer_line(0, 0, 0, 0).ends_with("0.00 ms in all (0.000 ms a frame, 0.00 ms a MB)"));
+    }
+
+    /// The timer's steps with the clock and the frame given: the first event starts the interval, a line
+    /// comes an interval later with the totals since and the frames since, and both start again from there.
+    #[test]
+    fn feed_timer_says_each_interval_s_totals_once() {
+        use std::time::{Duration, Instant};
+        let every = Duration::from_secs(60);
+        let totals = [const { AtomicU64::new(0) }; 3];
+        let held = || -> [u64; 3] { std::array::from_fn(|i| totals[i].load(Relaxed)) };
+        let mut said = None;
+        let t0 = Instant::now();
+        feed_count(&totals, Duration::from_millis(1), 1_000_000);
+        assert_eq!(feed_step(&mut said, &totals, t0, 100, every), None, "the first event starts the interval");
+        assert_eq!(said, Some((t0, 100)));
+        feed_count(&totals, Duration::from_millis(1), 1_000_000);
+        feed_count(&totals, Duration::from_millis(1), 1_000_000);
+        assert_eq!(feed_step(&mut said, &totals, t0 + Duration::from_secs(59), 150, every), None);
+        assert_eq!(held(), [3, 3_000_000, 3_000_000], "kept until a line says them");
+        assert_eq!(said, Some((t0, 100)), "no line: the interval goes on");
+        let line = feed_step(&mut said, &totals, t0 + every, 160, every).expect("a line an interval later");
+        assert_eq!(line, feed_timer_line(3, 3_000_000, 3_000_000, 60));
+        assert_eq!(held(), [0; 3], "said: the totals start again");
+        assert_eq!(said, Some((t0 + every, 160)), "said: the interval starts again");
+        // The next event, a second later: no line of its own.
+        feed_count(&totals, Duration::from_millis(2), 500_000);
+        assert_eq!(feed_step(&mut said, &totals, t0 + Duration::from_secs(61), 170, every), None);
+        // The next interval's line holds that interval's event and frames only.
+        let line = feed_step(&mut said, &totals, t0 + 2 * every, 220, every).expect("the next interval's line");
+        assert_eq!(line, feed_timer_line(1, 2_000_000, 500_000, 60));
     }
 
     #[test]

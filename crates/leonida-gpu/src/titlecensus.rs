@@ -12,19 +12,43 @@
 //!
 //! Further counters, each for a question of that later stage:
 //!
-//! - buffer creations that allocate, by the kind predicted at the allocation,
-//!   and how many were registered as predicted ([`creation`]);
-//! - texture reads of the heap, by reader ([`texture_read`]);
+//! - buffer creations that allocate, by the kind predicted at the allocation:
+//!   how many were registered as predicted, how many had no resource
+//!   registered, how many one of another kind ([`creation`]);
+//! - the runs of texture memory of the heap read, by reader
+//!   ([`texture_read`]);
 //! - the textures uploaded at events, by shape ([`upload`]);
-//! - taken buffers: uses by lists under an open write lock, write locks
-//!   opened while work using the buffer had not finished on the card, and
-//!   lock-close uploads by ring members and others ([`taken_used`],
-//!   [`taken_lock_opened`], [`taken_lock_closed`]);
-//! - texture events at an address whose previous upload's submission had
-//!   not finished on the card ([`texture_event`]);
+//! - taken buffers ([`taken_used`], [`taken_lock_opened`],
+//!   [`taken_lock_closed`]): the lists' asks for their copies (one list may
+//!   ask many times) and those made under an open write lock; the write
+//!   locks opened, on ring members and on others, and how many of each were
+//!   on a buffer a list had asked for (the control of the two counts that
+//!   follow: with no ask seen for the locked buffers they cannot count);
+//!   of those locks, how many opened while work using the buffer had not
+//!   finished on the card, and how many in the frame of an ask or the one
+//!   after; and the lock-close uploads by ring members and others;
+//! - texture events at an address whose previous upload's submission may
+//!   not have finished on the card ([`texture_event`]);
 //! - the release path, since the start: the frees of a buffer's memory
-//!   inside its release, and what the heap's free function returns
-//!   ([`release_began`], [`release_ended`], [`heap_freed`]).
+//!   inside its release, the heap's frees with no followed release under
+//!   way, and what the heap's free function returns ([`release_began`],
+//!   [`release_ended`], [`heap_freed`]).
+//!
+//! **The in-flight count is a lower bound.** An ask is noted when a list
+//! records its use, and the list is submitted later, by a submission the ask
+//! cannot know. The count holds the ask to the first submission that could
+//! carry it (the one after the last started): a lock opened before that one
+//! finished is counted, and one opened after it finished and before the
+//! list's own submission finished is missed. It never counts a lock whose
+//! buffer's work had finished. So a steady count above 0 shows a race, and a
+//! count of 0 does not rule one out: read it with the count of locks opened
+//! in the frame of an ask or the one after, which is what must be near 0
+//! before live writes to card memory are taken as safe (that count is a
+//! window of frames, not a bound either: the card may lag further).
+//!
+//! The texture count has the same lower bound, and its submission number is
+//! read after the upload was queued, so it can also be one too high when a
+//! submission starts between the two.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -56,7 +80,12 @@ pub(crate) enum K {
     RefusedBudget,
     RefusedMost,
     RefusedNotMade,
+    TakenUses,
     TakenUsedOpen,
+    TakenLocksRing,
+    TakenLocksRingAsked,
+    TakenLocksOther,
+    TakenLocksOtherAsked,
     TakenLockInFlight,
     TakenLockRecent,
     TakenCloseRing,
@@ -78,9 +107,14 @@ pub(crate) fn parse(value: Option<&str>) -> bool {
     matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on"))
 }
 
-/// `LEONIDA_TITLE_REBAR_CENSUS`, read once.
+/// `LEONIDA_TITLE_REBAR_CENSUS`, read once. (A test turns it on or off for
+/// its own thread: [`forced`].)
 #[cfg(feature = "diagnostics")]
 pub(crate) fn on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = forced::get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| parse(std::env::var("LEONIDA_TITLE_REBAR_CENSUS").ok().as_deref()))
 }
@@ -91,11 +125,12 @@ pub(crate) struct Census {
     sites: Mutex<Vec<Site>>,
     /// By predicted kind: creations, bytes, creations registered as predicted.
     created: [[AtomicU64; 3]; crate::wcheap::KINDS],
-    /// Creations not registered as predicted: with no resource registered, with one of another kind.
-    not_agreed: [AtomicU64; 2],
-    /// By reader: texture reads of the heap, their bytes.
+    /// By predicted kind, creations not registered as predicted: with no resource registered, with one
+    /// of another kind.
+    not_agreed: [[AtomicU64; 2]; crate::wcheap::KINDS],
+    /// By reader: runs of texture memory of the heap read, their bytes.
     tex: [[AtomicU64; 2]; TEX_READERS],
-    /// By shape: textures uploaded at events, their tiled bytes, their uploaded bytes.
+    /// By shape: textures uploaded at events, the tiled bytes read for them, their uploaded bytes.
     shapes: Mutex<Vec<(UploadShape, [u64; 3])>>,
 }
 
@@ -147,12 +182,11 @@ pub(crate) fn runs_in(address: usize, runs: &[(u64, u64)], inside: impl Fn(usize
 pub(crate) struct More {
     /// By predicted kind: creations, bytes, creations registered as predicted.
     pub(crate) created: [[u64; 3]; crate::wcheap::KINDS],
-    /// Not agreed: no resource was registered inside the creation; one was, as another kind.
-    pub(crate) no_resource: u64,
-    pub(crate) other_kind: u64,
-    /// By reader ([`TexReader`]): texture reads of the heap, their bytes.
+    /// By predicted kind, not agreed: no resource was registered inside the creation; one was, as another kind.
+    pub(crate) not_agreed: [[u64; 2]; crate::wcheap::KINDS],
+    /// By reader ([`TexReader`]): runs of texture memory of the heap read, their bytes.
     pub(crate) tex: [[u64; 2]; TEX_READERS],
-    /// By shape, most tiled bytes first: uploads at events, tiled bytes, uploaded bytes.
+    /// By shape, most tiled bytes first: uploads at events, tiled bytes read, uploaded bytes.
     pub(crate) shapes: Vec<(UploadShape, [u64; 3])>,
 }
 
@@ -162,13 +196,13 @@ impl Census {
             counts: [const { AtomicU64::new(0) }; KINDS],
             sites: Mutex::new(Vec::new()),
             created: [const { [const { AtomicU64::new(0) }; 3] }; crate::wcheap::KINDS],
-            not_agreed: [const { AtomicU64::new(0) }; 2],
+            not_agreed: [const { [const { AtomicU64::new(0) }; 2] }; crate::wcheap::KINDS],
             tex: [const { [const { AtomicU64::new(0) }; 2] }; TEX_READERS],
             shapes: Mutex::new(Vec::new()),
         }
     }
 
-    /// An upload of `shape`: `tiled` bytes of title memory, `uploaded` bytes of footprints.
+    /// An upload of `shape`: `tiled` bytes of title memory read for it, `uploaded` bytes of footprints.
     pub(crate) fn upload(&self, shape: UploadShape, tiled: u64, uploaded: u64) {
         let mut shapes = self.shapes.lock().unwrap_or_else(|e| e.into_inner());
         let at = match shapes.iter().position(|(s, _)| *s == shape) {
@@ -184,7 +218,7 @@ impl Census {
         shapes[at].1[2] += uploaded;
     }
 
-    /// `reader` made `reads` reads of texture memory of the heap, of `bytes` in all.
+    /// `reader` read `reads` runs of texture memory of the heap, of `bytes` in all.
     pub(crate) fn texture_read(&self, reader: TexReader, reads: u64, bytes: u64) {
         self.tex[reader as usize][0].fetch_add(reads, Relaxed);
         self.tex[reader as usize][1].fetch_add(bytes, Relaxed);
@@ -199,7 +233,7 @@ impl Census {
         if predicted == made {
             c[2].fetch_add(1, Relaxed);
         } else {
-            self.not_agreed[usize::from(registered)].fetch_add(1, Relaxed);
+            self.not_agreed[predicted as usize][usize::from(registered)].fetch_add(1, Relaxed);
         }
     }
 
@@ -207,8 +241,7 @@ impl Census {
     pub(crate) fn take_more(&self) -> More {
         More {
             created: std::array::from_fn(|k| std::array::from_fn(|i| self.created[k][i].swap(0, Relaxed))),
-            no_resource: self.not_agreed[0].swap(0, Relaxed),
-            other_kind: self.not_agreed[1].swap(0, Relaxed),
+            not_agreed: std::array::from_fn(|k| std::array::from_fn(|i| self.not_agreed[k][i].swap(0, Relaxed))),
             tex: std::array::from_fn(|r| std::array::from_fn(|i| self.tex[r][i].swap(0, Relaxed))),
             shapes: {
                 let mut s = std::mem::take(&mut *self.shapes.lock().unwrap_or_else(|e| e.into_inner()));
@@ -327,10 +360,25 @@ pub(crate) fn in_flight(carried_by: u64, finished: u64) -> bool {
 struct Flight {
     /// Write locks open on the buffer.
     open: u32,
-    /// The earliest submission that carries the last list that used it.
+    /// The earliest submission that can carry the list that asked for it
+    /// last (0: no list has): the one after the last started at the ask.
+    /// The list's own submission is that one or a later one.
     carried_by: u64,
-    /// The frame of that use.
+    /// The frame of that ask.
     frame: u64,
+}
+
+/// What [`Flights::opened`] says of a write lock that opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Opened {
+    /// A list has asked for the buffer's copy since the buffer was made.
+    pub(crate) asked: bool,
+    /// The first submission that could carry the last ask had not finished:
+    /// the work using the buffer had not finished on the card. (False does
+    /// not say it had: the list's own submission may be a later one.)
+    pub(crate) flying: bool,
+    /// The last ask was in this frame or the one before.
+    pub(crate) recent: bool,
 }
 
 /// Taken buffers' uses by lists and their write locks, by start.
@@ -348,13 +396,12 @@ impl Flights {
         f.open > 0
     }
 
-    /// A write lock opens, with `finished` the last submission finished, in
-    /// `frame`: whether work that used the buffer may not have finished on
-    /// the card, and whether a list used it in this frame or the one before.
-    pub(crate) fn opened(&mut self, start: usize, finished: u64, frame: u64) -> (bool, bool) {
+    /// A write lock opens, with `finished` the last submission finished, in `frame`.
+    pub(crate) fn opened(&mut self, start: usize, finished: u64, frame: u64) -> Opened {
         let f = self.by.entry(start).or_default();
         f.open += 1;
-        (in_flight(f.carried_by, finished), f.carried_by != 0 && frame <= f.frame + 1)
+        let asked = f.carried_by != 0;
+        Opened { asked, flying: in_flight(f.carried_by, finished), recent: asked && frame <= f.frame + 1 }
     }
 
     /// A write lock on the buffer closes.
@@ -370,15 +417,65 @@ impl Flights {
     }
 }
 
+/// A list asked for the copy of the taken buffer at `start`, with `started`
+/// the last submission started, in `frame`.
+pub(crate) fn note_used(census: &Census, flights: &mut Flights, start: usize, started: u64, frame: u64) {
+    census.add(K::TakenUses, 1);
+    if flights.used(start, started, frame) {
+        census.add(K::TakenUsedOpen, 1);
+    }
+}
+
+/// A write lock opened on the taken buffer at `start` (`ring`: a ring
+/// member), with `finished` the last submission finished, in `frame`.
+pub(crate) fn note_lock_opened(census: &Census, flights: &mut Flights, start: usize, ring: bool, finished: u64, frame: u64) {
+    let opened = flights.opened(start, finished, frame);
+    let (locks, asked) =
+        if ring { (K::TakenLocksRing, K::TakenLocksRingAsked) } else { (K::TakenLocksOther, K::TakenLocksOtherAsked) };
+    census.add(locks, 1);
+    census.add(asked, u64::from(opened.asked));
+    census.add(K::TakenLockInFlight, u64::from(opened.flying));
+    census.add(K::TakenLockRecent, u64::from(opened.recent));
+}
+
+/// A write lock closed on the taken buffer at `start` (`len` bytes sent up; `ring`: a ring member).
+pub(crate) fn note_lock_closed(census: &Census, flights: &mut Flights, start: usize, len: usize, ring: bool) {
+    flights.closed(start);
+    let (n, bytes) =
+        if ring { (K::TakenCloseRing, K::TakenCloseRingBytes) } else { (K::TakenCloseOther, K::TakenCloseOtherBytes) };
+    census.add(n, 1);
+    census.add(bytes, len as u64);
+}
+
+/// A texture event of `bytes` tiled bytes at an address whose previous
+/// upload was carried by submission `carried_by` at the earliest (0: none),
+/// with `started` and `finished` the last submissions started and finished:
+/// counted if that one had not finished. Returns the earliest submission
+/// that can carry this event's upload.
+pub(crate) fn note_texture_event(census: &Census, carried_by: u64, bytes: u64, started: u64, finished: u64) -> u64 {
+    if in_flight(carried_by, finished) {
+        census.add(K::TexRace, 1);
+        census.add(K::TexRaceBytes, bytes);
+    }
+    started + 1
+}
+
 /// The taken buffers' line.
 pub(crate) fn taken_line(counts: &[u64; KINDS], frames: f64) -> String {
     let n = |k: K| counts[k as usize] as f64 / frames;
     let mb = |k: K| counts[k as usize] as f64 / 1e6 / frames;
     format!(
-        "  taken buffers per frame: uses by lists under an open write lock {:.2}; write locks opened while work using \
-         the buffer had not finished on the card {:.2}, opened within a frame of a use {:.2}; sent up at a write lock's \
-         close: ring members {:.1} ({:.2} MB), others {:.1} ({:.2} MB)",
+        "  taken buffers per frame: asks by lists for their copies {:.1}, {:.2} of them under an open write lock; write \
+         locks opened on ring members {:.1} ({:.1} on a buffer a list had asked for), on others {:.1} ({:.1}); of those, \
+         at least {:.2} opened while work using the buffer had not finished on the card (a lower bound), {:.2} opened in \
+         the frame of an ask or the one after; sent up at a write lock's close: ring members {:.1} ({:.2} MB), others \
+         {:.1} ({:.2} MB)",
+        n(K::TakenUses),
         n(K::TakenUsedOpen),
+        n(K::TakenLocksRing),
+        n(K::TakenLocksRingAsked),
+        n(K::TakenLocksOther),
+        n(K::TakenLocksOtherAsked),
         n(K::TakenLockInFlight),
         n(K::TakenLockRecent),
         n(K::TakenCloseRing),
@@ -391,8 +488,8 @@ pub(crate) fn taken_line(counts: &[u64; KINDS], frames: f64) -> String {
 /// The texture events' race line.
 pub(crate) fn race_line(counts: &[u64; KINDS], frames: f64) -> String {
     format!(
-        "  texture events per frame at an address whose previous upload's submission had not finished on the card: \
-         {:.2} ({:.2} MB)",
+        "  texture events per frame at an address whose previous upload's submission may not have finished on the \
+         card: {:.2} ({:.2} MB)",
         counts[K::TexRace as usize] as f64 / frames,
         counts[K::TexRaceBytes as usize] as f64 / 1e6 / frames
     )
@@ -478,6 +575,9 @@ pub(crate) struct ReleasePath {
     /// Frees of heap addresses, and of addresses outside the heap.
     pub(crate) frees: u64,
     pub(crate) frees_elsewhere: u64,
+    /// Of the frees of heap addresses, those made with no followed release
+    /// under way on the thread.
+    pub(crate) frees_outside: u64,
     /// What the free function as it was returned: for heap addresses, and
     /// for the frees of a release's memory.
     pub(crate) returns: Returns,
@@ -495,6 +595,7 @@ impl ReleasePath {
         }
         if in_heap {
             self.frees += 1;
+            self.frees_outside += u64::from(during.is_none());
             self.returns.note(value);
         } else {
             self.frees_elsewhere += 1;
@@ -527,10 +628,12 @@ pub(crate) fn release_lines(p: &ReleasePath) -> Vec<String> {
             p.releases, p.one, p.none, p.many, p.other_frees, p.apart
         ),
         format!(
-            "  release path since the start, the free function as it was: {} frees of heap addresses returned {}; those \
-             of a release's memory returned {}; {} frees of addresses outside the heap",
+            "  release path since the start, the free function as it was: {} frees of heap addresses returned {}, {} of \
+             them with no followed release under way on the thread; those of a release's memory returned {}; {} frees of \
+             addresses outside the heap",
             p.frees,
             p.returns.words(),
+            p.frees_outside,
             p.matching.words(),
             p.frees_elsewhere
         ),
@@ -542,28 +645,34 @@ pub(crate) fn more_lines(more: &More, frames: f64) -> Vec<String> {
     use crate::wcheap::Kind;
     let created = |k: Kind| {
         let [n, bytes, agreed] = more.created[k as usize];
-        format!("{:.2} ({:.2} MB; {:.2})", n as f64 / frames, bytes as f64 / 1e6 / frames, agreed as f64 / frames)
+        let [no_resource, other_kind] = more.not_agreed[k as usize];
+        format!(
+            "{:.2} ({:.2} MB; {:.2}, {:.2}, {:.2})",
+            n as f64 / frames,
+            bytes as f64 / 1e6 / frames,
+            agreed as f64 / frames,
+            no_resource as f64 / frames,
+            other_kind as f64 / frames
+        )
     };
     let mut out = vec![format!(
-        "  buffer creations that allocate, per frame, predicted at the allocation (bytes; agreed with what was \
-         registered): taken ring members {}, other taken buffers {}, readback objects {}, buffer objects {}, mirrored \
-         {}, textures {}; not agreed: no resource registered {:.2}, registered as another kind {:.2}",
+        "  buffer creations that allocate, per frame, by the kind predicted at the allocation (bytes; registered as \
+         predicted, with no resource registered, registered as another kind): taken ring members {}, other taken \
+         buffers {}, readback objects {}, buffer objects {}, mirrored {}, textures {}",
         created(Kind::TakenRing),
         created(Kind::Taken),
         created(Kind::ReadbackObject),
         created(Kind::Object),
         created(Kind::Mirrored),
         created(Kind::Texture),
-        more.no_resource as f64 / frames,
-        more.other_kind as f64 / frames,
     )];
     let tex = |r: TexReader| {
         let [n, bytes] = more.tex[r as usize];
         format!("{:.1} ({:.2} MB)", n as f64 / frames, bytes as f64 / 1e6 / frames)
     };
     out.push(format!(
-        "  texture reads of the heap per frame, by reader: texture thread {}, drain {}, unmap event {}, lock event {}, \
-         video write-back {}, host copy made {}, check {}",
+        "  runs of texture memory of the heap read per frame, by reader: texture thread {}, drain {}, unmap event {}, \
+         lock event {}, video write-back {}, host copy made {}, check {}",
         tex(TexReader::Thread),
         tex(TexReader::Drain),
         tex(TexReader::Unmap),
@@ -574,8 +683,8 @@ pub(crate) fn more_lines(more: &More, frames: f64) -> Vec<String> {
     ));
     for (s, [n, tiled, uploaded]) in &more.shapes {
         out.push(format!(
-            "  texture uploads at events per frame, format {} swizzle {} {} {}-byte elements: {:.1} ({:.2} MB tiled, {:.2} \
-             MB uploaded)",
+            "  texture uploads at events per frame, format {} swizzle {} {} {}-byte elements: {:.1} ({:.2} MB of tiled \
+             bytes read, {:.2} MB uploaded)",
             s.format,
             s.swizzle,
             s.dimension,
@@ -610,29 +719,36 @@ pub(crate) fn texture_read(reader: TexReader, address: u64, runs: &[(u64, u64)])
     }
 }
 
+/// The taken buffers' flights, in parts by start so that the lists' asks on
+/// several threads seldom wait for one another.
 #[cfg(feature = "diagnostics")]
-static FLIGHTS: Mutex<Flights> = Mutex::new(Flights { by: std::collections::BTreeMap::new() });
+const FLIGHT_PARTS: usize = 16;
 
 #[cfg(feature = "diagnostics")]
-fn flights() -> std::sync::MutexGuard<'static, Flights> {
-    FLIGHTS.lock().unwrap_or_else(|e| e.into_inner())
+static FLIGHTS: [Mutex<Flights>; FLIGHT_PARTS] =
+    [const { Mutex::new(Flights { by: std::collections::BTreeMap::new() }) }; FLIGHT_PARTS];
+
+/// The part that holds the buffer at `start` (buffers start on 4 KiB lines at least).
+#[cfg(feature = "diagnostics")]
+fn flights(start: usize) -> std::sync::MutexGuard<'static, Flights> {
+    let part = ((start as u64 >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as usize;
+    FLIGHTS[part % FLIGHT_PARTS].lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A list used the copy of the taken buffer at `start`.
+/// A list asked for the copy of the buffer at `start` (`taken`: a taken buffer's; others are not noted).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn taken_used(start: usize) {
-    if on() && flights().used(start, crate::host::started(), crate::frame::current()) {
-        CENSUS.add(K::TakenUsedOpen, 1);
+pub(crate) fn taken_used(taken: bool, start: u64) {
+    if taken && on() {
+        let start = start as usize;
+        note_used(&CENSUS, &mut flights(start), start, crate::host::started(), crate::frame::current());
     }
 }
 
-/// A write lock opened on the taken buffer at `start`.
+/// A write lock opened on the taken buffer at `start` (`ring`: a ring member).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn taken_lock_opened(start: usize) {
+pub(crate) fn taken_lock_opened(start: usize, ring: bool) {
     if on() {
-        let (flying, recent) = flights().opened(start, crate::host::finished(), crate::frame::current());
-        CENSUS.add(K::TakenLockInFlight, u64::from(flying));
-        CENSUS.add(K::TakenLockRecent, u64::from(recent));
+        note_lock_opened(&CENSUS, &mut flights(start), start, ring, crate::host::finished(), crate::frame::current());
     }
 }
 
@@ -640,11 +756,7 @@ pub(crate) fn taken_lock_opened(start: usize) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn taken_lock_closed(start: usize, len: usize, ring: bool) {
     if on() {
-        flights().closed(start);
-        let (n, bytes) =
-            if ring { (K::TakenCloseRing, K::TakenCloseRingBytes) } else { (K::TakenCloseOther, K::TakenCloseOtherBytes) };
-        CENSUS.add(n, 1);
-        CENSUS.add(bytes, len as u64);
+        note_lock_closed(&CENSUS, &mut flights(start), start, len, ring);
     }
 }
 
@@ -652,21 +764,19 @@ pub(crate) fn taken_lock_closed(start: usize, len: usize, ring: bool) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn taken_gone(start: usize) {
     if on() {
-        flights().gone(start);
+        flights(start).gone(start);
     }
 }
 
 /// A texture event at an address whose previous upload was carried by
 /// submission `carried_by` at the earliest: counted if that may not have
 /// finished (`bytes`: the event's tiled bytes). Returns the earliest
-/// submission that carries this event's upload.
+/// submission that can carry this event's upload (asked after the upload
+/// was queued: one too high if a submission started between the two).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn texture_event(carried_by: u64, bytes: u64) -> u64 {
-    if on() && in_flight(carried_by, crate::host::finished()) {
-        CENSUS.add(K::TexRace, 1);
-        CENSUS.add(K::TexRaceBytes, bytes);
-    }
-    crate::host::started() + 1
+    let (started, finished) = (crate::host::started(), crate::host::finished());
+    if on() { note_texture_event(&CENSUS, carried_by, bytes, started, finished) } else { started + 1 }
 }
 
 #[cfg(feature = "diagnostics")]
@@ -679,9 +789,16 @@ static RELEASE_PATH: Mutex<ReleasePath> = Mutex::new(ReleasePath {
     apart: 0,
     frees: 0,
     frees_elsewhere: 0,
+    frees_outside: 0,
     returns: Returns { kept: Vec::new(), other: 0 },
     matching: Returns { kept: Vec::new(), other: 0 },
 });
+
+/// Frees of addresses outside the heap with no followed release under way
+/// on the thread (the function is shared with other allocators): counted
+/// here, without the lock of [`RELEASE_PATH`].
+#[cfg(feature = "diagnostics")]
+static FREES_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(feature = "diagnostics")]
 thread_local! {
@@ -699,7 +816,8 @@ fn release_path() -> std::sync::MutexGuard<'static, ReleasePath> {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn release_began(memory: usize, followed: bool) {
     if on() {
-        RELEASING.with(|r| r.borrow_mut().begin(if followed { memory } else { 0 }));
+        // (A thread whose locals are gone already follows nothing.)
+        let _ = RELEASING.try_with(|r| r.borrow_mut().begin(if followed { memory } else { 0 }));
     }
 }
 
@@ -707,7 +825,7 @@ pub(crate) fn release_began(memory: usize, followed: bool) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn release_ended() {
     if on() {
-        let ended = RELEASING.with(|r| r.borrow_mut().end());
+        let ended = RELEASING.try_with(|r| r.borrow_mut().end()).ok().flatten();
         release_path().released(ended);
     }
 }
@@ -716,8 +834,81 @@ pub(crate) fn release_ended() {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn heap_freed(at: usize, returned: u64) {
     if on() {
-        let during = RELEASING.with(|r| r.borrow_mut().freed(at));
-        release_path().freed(returned, crate::regions::in_wc_heap(at, 1), during);
+        // (A free while the thread's locals are being dropped: one with no release under way.)
+        let during = RELEASING.try_with(|r| r.borrow_mut().freed(at)).ok().flatten();
+        let in_heap = crate::regions::in_wc_heap(at, 1);
+        if !in_heap && during.is_none() {
+            FREES_ELSEWHERE.fetch_add(1, Relaxed);
+            return;
+        }
+        release_path().freed(returned, in_heap, during);
+    }
+}
+
+/// The release path's census as it stands.
+#[cfg(feature = "diagnostics")]
+fn release_path_now() -> ReleasePath {
+    let mut path = release_path().clone();
+    path.frees_elsewhere += FREES_ELSEWHERE.load(Relaxed);
+    path
+}
+
+/// The census on or off for the tests' threads, whatever the environment says.
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) mod forced {
+    use std::cell::Cell;
+    use std::sync::{Mutex, MutexGuard};
+
+    use super::*;
+
+    thread_local! {
+        static FORCED: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+    /// One test at a time counts in the process's census.
+    static ONE: Mutex<()> = Mutex::new(());
+
+    pub(crate) fn get() -> Option<bool> {
+        FORCED.with(Cell::get)
+    }
+
+    /// Until dropped: the census as forced for this thread.
+    pub(crate) struct Held {
+        _one: Option<MutexGuard<'static, ()>>,
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            FORCED.with(|f| f.set(None));
+        }
+    }
+
+    /// The census on (or off) for this thread until the answer is dropped,
+    /// with every count of the process's census started again. One holder
+    /// at a time: the others' threads have it off (the environment's word,
+    /// unset in tests), so the counts are this test's alone.
+    pub(crate) fn hold(on: bool) -> Held {
+        let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        FORCED.with(|f| f.set(Some(on)));
+        let _ = seen();
+        for part in &FLIGHTS {
+            part.lock().unwrap_or_else(|e| e.into_inner()).by.clear();
+        }
+        Held { _one: Some(one) }
+    }
+
+    /// The census on for a thread the holder of [`hold`] started.
+    pub(crate) fn within() -> Held {
+        FORCED.with(|f| f.set(Some(true)));
+        Held { _one: None }
+    }
+
+    /// The process's census, taken: the counters, the later counters, the
+    /// release path (started again too).
+    pub(crate) fn seen() -> ([u64; KINDS], More, ReleasePath) {
+        let path = release_path_now();
+        *release_path() = ReleasePath::default();
+        FREES_ELSEWHERE.store(0, Relaxed);
+        (CENSUS.take().0, CENSUS.take_more(), path)
     }
 }
 
@@ -741,8 +932,7 @@ pub(crate) fn report(frames: f64) {
     }
     tracing::debug!("{}", taken_line(&counts, frames));
     tracing::debug!("{}", race_line(&counts, frames));
-    let path = release_path().clone();
-    for line in release_lines(&path) {
+    for line in release_lines(&release_path_now()) {
         tracing::debug!("{line}");
     }
     for line in more_lines(&CENSUS.take_more(), frames) {
@@ -949,21 +1139,28 @@ mod tests {
         use crate::wcheap::Kind;
         let census = Census::new();
         census.creation(Kind::TakenRing, Kind::TakenRing, 2 << 20, true);
+        // Not as predicted: twice with no resource registered, once with one of another kind.
         census.creation(Kind::TakenRing, Kind::Mirrored, 1 << 20, false);
+        census.creation(Kind::TakenRing, Kind::Mirrored, 0, false);
+        census.creation(Kind::TakenRing, Kind::Taken, 0, true);
         census.creation(Kind::Object, Kind::Mirrored, 4096, true);
         let more = census.take_more();
-        assert_eq!(more.created[Kind::TakenRing as usize], [2, 3 << 20, 1]);
+        assert_eq!(more.created[Kind::TakenRing as usize], [4, 3 << 20, 1]);
+        assert_eq!(more.not_agreed[Kind::TakenRing as usize], [2, 1]);
         assert_eq!(more.created[Kind::Object as usize], [1, 4096, 0]);
-        assert_eq!((more.no_resource, more.other_kind), (1, 1));
+        assert_eq!(more.not_agreed[Kind::Object as usize], [0, 1]);
         let lines = more_lines(&more, 1.0);
         assert_eq!(
             lines[0],
-            "  buffer creations that allocate, per frame, predicted at the allocation (bytes; agreed with what was \
-             registered): taken ring members 2.00 (3.15 MB; 1.00), other taken buffers 0.00 (0.00 MB; 0.00), readback \
-             objects 0.00 (0.00 MB; 0.00), buffer objects 1.00 (0.00 MB; 0.00), mirrored 0.00 (0.00 MB; 0.00), textures \
-             0.00 (0.00 MB; 0.00); not agreed: no resource registered 1.00, registered as another kind 1.00"
+            "  buffer creations that allocate, per frame, by the kind predicted at the allocation (bytes; registered as \
+             predicted, with no resource registered, registered as another kind): taken ring members 4.00 (3.15 MB; 1.00, \
+             2.00, 1.00), other taken buffers 0.00 (0.00 MB; 0.00, 0.00, 0.00), readback objects 0.00 (0.00 MB; 0.00, 0.00, \
+             0.00), buffer objects 1.00 (0.00 MB; 0.00, 0.00, 1.00), mirrored 0.00 (0.00 MB; 0.00, 0.00, 0.00), textures \
+             0.00 (0.00 MB; 0.00, 0.00, 0.00)"
         );
-        assert_eq!(census.take_more().created, [[0; 3]; crate::wcheap::KINDS]);
+        let again = census.take_more();
+        assert_eq!(again.created, [[0; 3]; crate::wcheap::KINDS]);
+        assert_eq!(again.not_agreed, [[0; 2]; crate::wcheap::KINDS]);
     }
 
     #[test]
@@ -978,9 +1175,9 @@ mod tests {
         assert_eq!(more.tex[TexReader::Unmap as usize], [14, 770_000]);
         assert_eq!(
             more_lines(&more, 1.0)[1],
-            "  texture reads of the heap per frame, by reader: texture thread 0.0 (0.00 MB), drain 0.0 (0.00 MB), unmap \
-             event 14.0 (0.77 MB), lock event 0.0 (0.00 MB), video write-back 0.0 (0.00 MB), host copy made 0.0 (0.00 MB), \
-             check 60.0 (0.40 MB)"
+            "  runs of texture memory of the heap read per frame, by reader: texture thread 0.0 (0.00 MB), drain 0.0 \
+             (0.00 MB), unmap event 14.0 (0.77 MB), lock event 0.0 (0.00 MB), video write-back 0.0 (0.00 MB), host copy \
+             made 0.0 (0.00 MB), check 60.0 (0.40 MB)"
         );
     }
 
@@ -998,13 +1195,30 @@ mod tests {
         let lines = more_lines(&more, 1.0);
         assert_eq!(
             lines[2],
-            "  texture uploads at events per frame, format 42 swizzle 5 3D 4-byte elements: 1.0 (0.15 MB tiled, 0.15 MB uploaded)"
+            "  texture uploads at events per frame, format 42 swizzle 5 3D 4-byte elements: 1.0 (0.15 MB of tiled bytes read, \
+             0.15 MB uploaded)"
         );
         assert_eq!(
             lines[3],
-            "  texture uploads at events per frame, format 71 swizzle 5 2D 8-byte elements: 2.0 (0.13 MB tiled, 0.11 MB uploaded)"
+            "  texture uploads at events per frame, format 71 swizzle 5 2D 8-byte elements: 2.0 (0.13 MB of tiled bytes read, \
+             0.11 MB uploaded)"
         );
         assert!(census.take_more().shapes.is_empty());
+    }
+
+    #[test]
+    fn uploads_of_shapes_past_the_table_are_not_kept() {
+        let census = Census::new();
+        let shape = |format: i32| UploadShape { format, swizzle: 5, dimension: "2D", element_bytes: 4 };
+        for format in 0..SHAPES_MOST as i32 + 2 {
+            census.upload(shape(format), 100, 100);
+        }
+        // A shape kept already still counts.
+        census.upload(shape(0), 100, 100);
+        let more = census.take_more();
+        assert_eq!(more.shapes.len(), SHAPES_MOST);
+        assert_eq!(more.shapes[0], (shape(0), [2, 200, 200]));
+        assert!(more.shapes.iter().all(|(s, _)| s.format < SHAPES_MOST as i32), "{:?}", more.shapes);
     }
 
     #[test]
@@ -1017,29 +1231,96 @@ mod tests {
         // Used by a list while no lock is open, with submission 7 the last started.
         assert!(!f.used(0x1000, 7, 100));
         // A write lock opens while submission 8 has not finished, in the same frame.
-        assert_eq!(f.opened(0x1000, 7, 100), (true, true));
+        assert_eq!(f.opened(0x1000, 7, 100), Opened { asked: true, flying: true, recent: true });
         // A list uses it while that lock is open.
         assert!(f.used(0x1000, 8, 100));
         f.closed(0x1000);
         assert!(!f.used(0x1000, 9, 101));
-        // Submission 10 finished, three frames later: neither in flight nor recent.
-        assert_eq!(f.opened(0x1000, 10, 104), (false, false));
+        // Submission 10 finished: not in flight. The frame after the ask is recent, the one after that is not.
+        assert_eq!(f.opened(0x1000, 10, 102), Opened { asked: true, flying: false, recent: true });
+        f.closed(0x1000);
+        assert_eq!(f.opened(0x1000, 10, 103), Opened { asked: true, flying: false, recent: false });
+        f.closed(0x1000);
+        // Submission 9 has not finished, three frames later: in flight, not recent.
+        assert_eq!(f.opened(0x1000, 9, 104), Opened { asked: true, flying: true, recent: false });
         f.closed(0x1000);
         f.gone(0x1000);
-        assert_eq!(f.opened(0x1000, 0, 104), (false, false), "a new buffer at the address");
+        assert_eq!(f.opened(0x1000, 0, 104), Opened::default(), "a new buffer at the address: no list asked for it");
+    }
+
+    /// What the hooks do once the census is on, with the clocks given: each event reaches its own counter.
+    #[test]
+    fn taken_buffer_events_reach_their_counters() {
         let census = Census::new();
+        let mut f = Flights::default();
+        // A ring member: asked for with submission 7 the last started (carried by 8 at the earliest).
+        note_used(&census, &mut f, 0x1000, 7, 100);
+        // Its write lock opens the frame after, submission 8 finished: recent, not in flight.
+        note_lock_opened(&census, &mut f, 0x1000, true, 8, 101);
+        // Asked for under that lock (carried by 9 at the earliest).
+        note_used(&census, &mut f, 0x1000, 8, 101);
+        note_lock_closed(&census, &mut f, 0x1000, 4096, true);
+        // Another taken buffer no list asked for: its lock is neither.
+        note_lock_opened(&census, &mut f, 0x2000, false, 8, 101);
+        note_lock_closed(&census, &mut f, 0x2000, 100, false);
+        // The ring member again, two frames after its ask, submission 9 not finished: in flight, not recent.
+        note_lock_opened(&census, &mut f, 0x1000, true, 8, 103);
+        // The other one asked for, then locked the frame after with its work finished: recent only.
+        note_used(&census, &mut f, 0x2000, 20, 103);
+        note_lock_opened(&census, &mut f, 0x2000, false, 30, 104);
+        let (counts, _) = census.take();
+        let n = |k: K| counts[k as usize];
+        assert_eq!((n(K::TakenUses), n(K::TakenUsedOpen)), (3, 1));
+        assert_eq!((n(K::TakenLocksRing), n(K::TakenLocksRingAsked)), (2, 2));
+        assert_eq!((n(K::TakenLocksOther), n(K::TakenLocksOtherAsked)), (2, 1));
+        assert_eq!((n(K::TakenLockInFlight), n(K::TakenLockRecent)), (1, 2));
+        assert_eq!((n(K::TakenCloseRing), n(K::TakenCloseRingBytes)), (1, 4096));
+        assert_eq!((n(K::TakenCloseOther), n(K::TakenCloseOtherBytes)), (1, 100));
+        // The lock closed: an ask after it is not under an open lock.
+        note_used(&census, &mut f, 0x2000, 30, 104);
+        note_used(&census, &mut f, 0x2000, 30, 104);
+        note_lock_closed(&census, &mut f, 0x2000, 100, false);
+        note_used(&census, &mut f, 0x2000, 30, 104);
+        let (counts, _) = census.take();
+        assert_eq!((counts[K::TakenUses as usize], counts[K::TakenUsedOpen as usize]), (3, 2));
+    }
+
+    #[test]
+    fn taken_buffers_line() {
+        let census = Census::new();
+        census.add(K::TakenUses, 900);
         census.add(K::TakenUsedOpen, 1);
+        census.add(K::TakenLocksRing, 8);
+        census.add(K::TakenLocksRingAsked, 7);
+        census.add(K::TakenLocksOther, 4);
+        census.add(K::TakenLocksOtherAsked, 3);
         census.add(K::TakenLockInFlight, 2);
-        census.add(K::TakenLockRecent, 3);
+        census.add(K::TakenLockRecent, 5);
         census.add(K::TakenCloseRing, 8);
         census.add(K::TakenCloseRingBytes, 7_790_000);
         let (counts, _) = census.take();
         assert_eq!(
             taken_line(&counts, 1.0),
-            "  taken buffers per frame: uses by lists under an open write lock 1.00; write locks opened while work using \
-             the buffer had not finished on the card 2.00, opened within a frame of a use 3.00; sent up at a write lock's \
-             close: ring members 8.0 (7.79 MB), others 0.0 (0.00 MB)"
+            "  taken buffers per frame: asks by lists for their copies 900.0, 1.00 of them under an open write lock; write \
+             locks opened on ring members 8.0 (7.0 on a buffer a list had asked for), on others 4.0 (3.0); of those, at \
+             least 2.00 opened while work using the buffer had not finished on the card (a lower bound), 5.00 opened in \
+             the frame of an ask or the one after; sent up at a write lock's close: ring members 8.0 (7.79 MB), others \
+             0.0 (0.00 MB)"
         );
+    }
+
+    #[test]
+    fn a_texture_event_is_counted_while_the_previous_upload_may_not_have_finished() {
+        let census = Census::new();
+        // The previous upload carried by submission 8 at the earliest, 7 finished: counted. With 11 the last
+        // started, this event's upload is carried by 12 at the earliest.
+        assert_eq!(note_texture_event(&census, 8, 1000, 11, 7), 12);
+        // Submission 8 finished: not counted.
+        assert_eq!(note_texture_event(&census, 8, 500, 11, 8), 12);
+        // The address's first event.
+        assert_eq!(note_texture_event(&census, 0, 500, 0, 0), 1);
+        let (counts, _) = census.take();
+        assert_eq!((counts[K::TexRace as usize], counts[K::TexRaceBytes as usize]), (1, 1000));
     }
 
     #[test]
@@ -1050,8 +1331,8 @@ mod tests {
         let (counts, _) = census.take();
         assert_eq!(
             race_line(&counts, 1.0),
-            "  texture events per frame at an address whose previous upload's submission had not finished on the card: \
-             3.00 (0.17 MB)"
+            "  texture events per frame at an address whose previous upload's submission may not have finished on the \
+             card: 3.00 (0.17 MB)"
         );
     }
 
@@ -1090,6 +1371,8 @@ mod tests {
         path.released(None);
         assert_eq!((path.releases, path.one, path.none, path.many), (5, 2, 2, 1));
         assert_eq!((path.other_frees, path.apart, path.frees, path.frees_elsewhere), (1, 1, 7, 1));
+        // Of the 7 frees of heap addresses: the first one, and the one inside the release not followed.
+        assert_eq!(path.frees_outside, 2);
         assert_eq!(path.returns.kept, vec![(1, 6), (0, 1)]);
         assert_eq!(path.matching.kept, vec![(1, 3), (0, 1)]);
         assert_eq!(
@@ -1100,7 +1383,8 @@ mod tests {
                  release; 1 releases of other records (no memory, or another heap's kind) not followed"
                     .to_owned(),
                 "  release path since the start, the free function as it was: 7 frees of heap addresses returned 0x1 x 6, \
-                 0x0 x 1; those of a release's memory returned 0x1 x 3, 0x0 x 1; 1 frees of addresses outside the heap"
+                 0x0 x 1, 2 of them with no followed release under way on the thread; those of a release's memory returned \
+                 0x1 x 3, 0x0 x 1; 1 frees of addresses outside the heap"
                     .to_owned(),
             ]
         );
@@ -1119,6 +1403,100 @@ mod tests {
         // Most often first; the values past the table together.
         assert!(r.words().starts_with("0x3 x 2, 0x0 x 1, "), "{}", r.words());
         assert!(r.words().ends_with(", 0x7 x 1, other values x 3"), "{}", r.words());
+    }
+
+    /// Each hook counts with the census on and counts nothing with it off.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn hooks_count_only_with_the_census_on() {
+        use crate::wcheap::Kind;
+        const BASE: usize = 0x7000_4000_0000;
+        crate::regions::reserved(BASE, 0x1_0000, 0x2000_3000, 0x283, 0x2404, false);
+        let shape = UploadShape { format: 1, swizzle: 5, dimension: "2D", element_bytes: 4 };
+        let all = || {
+            creation(Kind::Taken, Kind::Taken, 100, true);
+            texture_read(TexReader::Unmap, BASE as u64, &[(0, 0x100)]);
+            upload(shape, 100, 100);
+            taken_used(true, 0x1000);
+            taken_lock_opened(0x1000, true);
+            taken_lock_closed(0x1000, 100, true);
+            taken_gone(0x1000);
+            // An event whose address's previous upload cannot have finished (no submission has).
+            texture_event(u64::MAX, 100);
+            release_began(BASE, true);
+            heap_freed(BASE, 1);
+            release_ended();
+        };
+        {
+            let _off = forced::hold(false);
+            all();
+            let seen = forced::seen();
+            assert_eq!(seen.0, [0; KINDS]);
+            assert_eq!(seen.1, More::default());
+            assert_eq!(seen.2, ReleasePath::default());
+        }
+        let _on = forced::hold(true);
+        all();
+        let (counts, more, path) = forced::seen();
+        let n = |k: K| counts[k as usize];
+        assert_eq!(more.created[Kind::Taken as usize], [1, 100, 1]);
+        assert_eq!(more.tex[TexReader::Unmap as usize], [1, 0x100]);
+        assert_eq!(more.shapes, vec![(shape, [1, 100, 100])]);
+        assert_eq!((n(K::TakenUses), n(K::TakenLocksRing), n(K::TakenLocksRingAsked), n(K::TakenCloseRing)), (1, 1, 1, 1));
+        assert_eq!((n(K::TexRace), n(K::TexRaceBytes)), (1, 100));
+        assert_eq!((path.releases, path.one, path.frees), (1, 1, 1));
+    }
+
+    /// A list's ask is noted for a taken buffer only, by the buffer's start.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn an_ask_is_noted_for_a_taken_buffer_only() {
+        let _on = forced::hold(true);
+        taken_used(false, 0x5000);
+        assert_eq!(forced::seen().0[K::TakenUses as usize], 0);
+        taken_used(true, 0x5000);
+        taken_lock_opened(0x5000, false);
+        let counts = forced::seen().0;
+        assert_eq!(
+            (counts[K::TakenUses as usize], counts[K::TakenLocksOther as usize], counts[K::TakenLocksOtherAsked as usize]),
+            (1, 1, 1)
+        );
+    }
+
+    /// The release path through the hooks: the releases are followed per thread, the frees of each one's
+    /// memory are its own, and what the free function returned is kept as given.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn release_path_hooks_follow_each_thread_s_releases() {
+        const BASE: usize = 0x7000_5000_0000;
+        crate::regions::reserved(BASE, 0x1_0000, 0x2000_3000, 0x283, 0x2404, false);
+        let _on = forced::hold(true);
+        // A followed release with one free of its memory and one of another address.
+        release_began(BASE, true);
+        heap_freed(BASE, 0x11);
+        heap_freed(BASE + 0x1000, 0x22);
+        release_ended();
+        // A release not followed: its free is one with no followed release under way.
+        release_began(BASE + 0x2000, false);
+        heap_freed(BASE + 0x2000, 0x33);
+        release_ended();
+        // A free of the memory of a release under way here, made by another thread: not this release's.
+        release_began(BASE + 0x3000, true);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _on = forced::within();
+                heap_freed(BASE + 0x3000, 0x44);
+            });
+        });
+        release_ended();
+        // Frees outside the heap with no release under way.
+        heap_freed(0x9000, 0x55);
+        heap_freed(0x9000, 0x55);
+        let path = forced::seen().2;
+        assert_eq!((path.releases, path.one, path.none, path.many, path.apart), (2, 1, 1, 0, 1));
+        assert_eq!((path.other_frees, path.frees, path.frees_outside, path.frees_elsewhere), (1, 4, 2, 2));
+        assert_eq!(path.matching.kept, vec![(0x11, 1)]);
+        assert_eq!(path.returns.kept, vec![(0x11, 1), (0x22, 1), (0x33, 1), (0x44, 1)]);
     }
 
     #[test]

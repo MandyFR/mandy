@@ -264,7 +264,7 @@ pub fn allocating(size: usize) -> Option<Kind> {
 }
 
 /// What was registered for the creation `c`, as a [`Kind`].
-#[cfg(feature = "diagnostics")]
+#[cfg(any(feature = "diagnostics", test))]
 fn made(c: &Creating) -> Kind {
     match c.registered {
         Some((_, _, true)) if c.readback => Kind::ReadbackObject,
@@ -274,6 +274,15 @@ fn made(c: &Creating) -> Kind {
         _ if !buffer(c) => Kind::Texture,
         _ => Kind::Mirrored,
     }
+}
+
+/// What the census is told of the creation `c` at its end (`ok`: it
+/// succeeded): nothing for one that failed or that allocated nothing; else
+/// its predicted kind, the kind made, the bytes noted at the allocation and
+/// whether a resource was registered inside it.
+#[cfg(any(feature = "diagnostics", test))]
+fn census_of(ok: bool, c: &Creating) -> Option<(Kind, Kind, usize, bool)> {
+    (ok && c.allocates).then(|| (predicted(c), made(c), c.size, c.registered.is_some()))
 }
 
 /// `gbuf_create_resource` is about to run for a buffer with these bind
@@ -448,8 +457,10 @@ pub fn create_ended(ok: bool) {
     OBJECT.with(|o| o.borrow_mut().take());
     let Some(c) = CREATING.with(Cell::take) else { return };
     #[cfg(feature = "diagnostics")]
-    if ok && c.allocates {
-        crate::titlecensus::creation(predicted(&c), made(&c), c.size, c.registered.is_some());
+    if crate::titlecensus::on()
+        && let Some((predicted, made, bytes, registered)) = census_of(ok, &c)
+    {
+        crate::titlecensus::creation(predicted, made, bytes, registered);
     }
     if ok && let Some(Err(why)) = c.decided {
         crate::bufobj::left_out(why);
@@ -735,6 +746,12 @@ pub struct Lock {
     pub resource: Option<Resource>,
 }
 
+/// Whether the registry holds the buffer at `memory` as a ring member (the census).
+#[cfg(feature = "diagnostics")]
+fn ring_member(memory: usize) -> bool {
+    registry().get(&memory).is_some_and(|b| b.ring)
+}
+
 /// A write lock seen open, by its pointer.
 struct Open {
     end: usize,
@@ -799,10 +816,11 @@ pub fn locked(lock: Lock) {
         return;
     }
     #[cfg(feature = "diagnostics")]
-    if let Some(resource) = lock.resource
+    if crate::titlecensus::on()
+        && let Some(resource) = lock.resource
         && is_taken(&resource)
     {
-        crate::titlecensus::taken_lock_opened(resource.memory);
+        crate::titlecensus::taken_lock_opened(resource.memory, ring_member(resource.memory));
     }
     crate::finals::end(lock.ptr, end, Ended::LockOpened);
     #[cfg(feature = "diagnostics")]
@@ -916,9 +934,8 @@ pub fn unlocking(lock: Lock) {
             b.lock_uploads += 1;
         }
         #[cfg(feature = "diagnostics")]
-        {
-            let ring = registry().get(&resource.memory).is_some_and(|b| b.ring);
-            crate::titlecensus::taken_lock_closed(resource.memory, resource.len, ring);
+        if crate::titlecensus::on() {
+            crate::titlecensus::taken_lock_closed(resource.memory, resource.len, ring_member(resource.memory));
         }
         // The member's bytes as the close leaves them (diagnostics).
         #[cfg(feature = "diagnostics")]
@@ -1082,26 +1099,42 @@ pub fn released(memory: usize, cpu_kind: u8) {
     crate::finals::end_origin(Class::WcHeap, memory, Ended::BufferReleased);
 }
 
-/// The census of the release path (`LEONIDA_TITLE_REBAR_CENSUS`, diagnostics
-/// builds): `gbuf_release_parts` is about to run on this thread for a parts
-/// record whose memory field reads `memory` (cpu_kind `cpu_kind`). The frees
-/// of that memory until [`parts_released`] are counted.
-#[cfg(feature = "diagnostics")]
-pub fn parts_releasing(memory: usize, cpu_kind: u8) {
-    crate::titlecensus::release_began(memory, memory != 0 && cpu_kind <= 1);
+/// Whether the census of the release path follows the release of a parts
+/// record whose memory field reads `memory`, of cpu_kind `cpu_kind`: memory
+/// of the heap's kinds (0 or 1), as [`released`] tests.
+#[cfg_attr(not(any(feature = "diagnostics", test)), allow(dead_code))]
+fn release_followed(memory: usize, cpu_kind: u8) -> bool {
+    memory != 0 && cpu_kind <= 1
 }
 
-/// The `gbuf_release_parts` call [`parts_releasing`] was told of returned.
-#[cfg(feature = "diagnostics")]
-pub fn parts_released() {
+/// Runs `original`, the title's `gbuf_release_parts` as it was, for a parts
+/// record whose memory field reads `memory` (cpu_kind `cpu_kind`), and gives
+/// back what it returned. In diagnostics builds the census of the release
+/// path (`LEONIDA_TITLE_REBAR_CENSUS`) counts the frees of that memory made
+/// on this thread while it runs ([`heap_free_followed`]).
+#[inline]
+pub fn parts_release_followed(memory: usize, cpu_kind: u8, original: impl FnOnce() -> u64) -> u64 {
+    #[cfg(feature = "diagnostics")]
+    crate::titlecensus::release_began(memory, release_followed(memory, cpu_kind));
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (memory, cpu_kind);
+    let returned = original();
+    #[cfg(feature = "diagnostics")]
     crate::titlecensus::release_ended();
+    returned
 }
 
-/// The census of the release path: the heap's free function as it was
-/// returned `returned` for the allocation at `at`.
-#[cfg(feature = "diagnostics")]
-pub fn heap_freed(at: usize, returned: u64) {
+/// Runs `original`, the heap's free function as it was, for the allocation
+/// at `at`, and gives back what it returned. In diagnostics builds the
+/// census of the release path keeps that value and the address.
+#[inline]
+pub fn heap_free_followed(at: usize, original: impl FnOnce() -> u64) -> u64 {
+    let returned = original();
+    #[cfg(feature = "diagnostics")]
     crate::titlecensus::heap_freed(at, returned);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = at;
+    returned
 }
 
 /// At the return of a creation that allocated `resource`'s memory (mem_flags
@@ -1858,5 +1891,174 @@ mod tests {
             ring_filling(false);
             assert_eq!(made, kind, "bind {bind:#x} mem_flags {mem_flags:#x} rings {rings}");
         }
+    }
+
+    /// What was registered for a creation, as a kind: the readback object first, then a taken ring member
+    /// before any other taken buffer, then the object the class decided, a texture, and the rest mirrored.
+    #[test]
+    fn made_kind_by_what_was_registered() {
+        use crate::bufobj::{Heap, Out};
+        type Row = (u16, bool, Option<(usize, usize, bool)>, bool, Option<Result<Heap, Out>>, Kind);
+        let taken = Some((0x1000, 0x100, true));
+        let plain = Some((0x1000, 0x100, false));
+        let rows: &[Row] = &[
+            // mem_flags, ring, registered, readback, decided
+            (0x10, false, taken, true, None, Kind::ReadbackObject),
+            (0x10, true, taken, true, None, Kind::ReadbackObject), // a readback object made inside a ring's fill
+            (0, true, taken, false, Some(Err(Out::GpuWrite)), Kind::TakenRing),
+            (0, false, taken, false, Some(Err(Out::GpuWrite)), Kind::Taken),
+            (0, false, plain, false, Some(Ok(Heap::WcHeap)), Kind::Object),
+            (0, false, None, false, Some(Ok(Heap::WcHeap)), Kind::Object), // decided at the return, no resource
+            (0, true, plain, false, Some(Ok(Heap::WcHeap)), Kind::Object), // a ring member in the class
+            (0x980, false, plain, false, None, Kind::Texture),
+            (0x980, false, None, false, None, Kind::Texture),
+            (0, false, plain, false, Some(Err(Out::Readback)), Kind::Mirrored),
+            (0, true, plain, false, None, Kind::Mirrored), // a ring member registered, not taken
+            (0, false, None, false, None, Kind::Mirrored),
+        ];
+        for &(mem_flags, ring, registered, readback, decided, kind) in rows {
+            let c = Creating { registered, readback, decided, ..creation(0x88, mem_flags, true, (ring, false, false)) };
+            assert_eq!(made(&c), kind, "mem_flags {mem_flags:#x} ring {ring} {registered:?} readback {readback} {decided:?}");
+        }
+    }
+
+    /// What the census is told at a creation's end: nothing for one that failed or allocated nothing; else
+    /// the predicted kind, the kind made, the bytes noted at the allocation and whether a resource was registered.
+    #[test]
+    fn census_of_a_creation_that_ended() {
+        let ring = Creating {
+            registered: Some((0x1000, 0x3000, true)),
+            decided: Some(Err(crate::bufobj::Out::GpuWrite)),
+            size: 0x3000,
+            ..creation(0x88, 0, true, TAKEN_RING)
+        };
+        assert_eq!(census_of(true, &ring), Some((Kind::TakenRing, Kind::TakenRing, 0x3000, true)));
+        assert_eq!(census_of(false, &ring), None, "a creation that failed");
+        // Predicted a taken ring member, with no resource registered: not agreed, and said so.
+        let unregistered = Creating { size: 0x2000, ..creation(0x88, 0, true, TAKEN_RING) };
+        assert_eq!(census_of(true, &unregistered), Some((Kind::TakenRing, Kind::Mirrored, 0x2000, false)));
+        // Registered as another kind than predicted (a range there was taken already).
+        let other = Creating { registered: Some((0x1000, 0x100, false)), size: 0x100, ..creation(0x80, 0, true, NO) };
+        assert_eq!(census_of(true, &other), Some((Kind::Taken, Kind::Mirrored, 0x100, true)));
+        // On memory the caller gave: nothing allocated, nothing told (its kind made would never agree).
+        let borrowed = Creating { registered: Some((0x1000, 0x100, false)), ..creation(0x08, 0, false, NO) };
+        assert_eq!(census_of(true, &borrowed), None);
+    }
+
+    #[test]
+    fn allocating_notes_the_size_on_the_creation_under_way() {
+        create_ended(false);
+        assert_eq!(allocating(0x3000), None, "no creation under way");
+        creating(0x80, 0, true, false);
+        assert_eq!(allocating(0x3000), Some(Kind::Taken));
+        assert_eq!(CREATING.with(Cell::get).map(|c| c.size), Some(0x3000));
+        create_ended(false);
+    }
+
+    /// The releases the census follows: memory of the heap's kinds (cpu_kind 0 or 1), as [`released`] tests.
+    #[test]
+    fn releases_followed_are_those_of_the_heap_s_kinds_with_memory() {
+        assert!(release_followed(0x1000, 0));
+        assert!(release_followed(0x1000, 1));
+        assert!(!release_followed(0x1000, 2));
+        assert!(!release_followed(0x1000, 3));
+        assert!(!release_followed(0, 0));
+        assert!(!release_followed(0, 1));
+    }
+
+    /// The two wrappers the title's hooks run their originals in: the original's value comes back as it
+    /// was, the frees made while the release's original runs are that release's, and the free's own value
+    /// is what the census keeps.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn release_path_wrappers_pass_the_originals_values_and_follow_the_frees() {
+        use crate::titlecensus::forced;
+        const BASE: usize = 0x7000_6000_0000;
+        crate::regions::reserved(BASE, 0x1_0000, 0x2000_3000, 0x283, 0x2404, false);
+        let _on = forced::hold(true);
+        // cpu_kind 1: followed. The free inside returns 0x11, the release 0x77.
+        let returned = parts_release_followed(BASE, 1, || {
+            assert_eq!(heap_free_followed(BASE, || 0x11), 0x11);
+            0x77u64
+        });
+        assert_eq!(returned, 0x77);
+        // cpu_kind 2: not followed, though its memory is freed inside.
+        assert_eq!(parts_release_followed(BASE + 0x1000, 2, || heap_free_followed(BASE + 0x1000, || 0x22)), 0x22);
+        // A free before its release began and one after it returned are not the release's.
+        heap_free_followed(BASE + 0x2000, || 0x33);
+        parts_release_followed(BASE + 0x2000, 0, || 0u64);
+        heap_free_followed(BASE + 0x2000, || 0x33);
+        let path = forced::seen().2;
+        assert_eq!((path.releases, path.one, path.none, path.many, path.apart), (2, 1, 1, 0, 1));
+        assert_eq!(path.matching.kept, vec![(0x11, 1)]);
+        assert_eq!(path.returns.kept, vec![(0x11, 1), (0x22, 1), (0x33, 2)]);
+        assert_eq!(path.frees_outside, 3);
+    }
+
+    /// A taken ring member and another taken buffer, from creation to release, through the functions the
+    /// title's hooks call: the census gets each creation with its bytes and agreement, each write lock by
+    /// ring membership, and each lock-close upload by ring membership.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_census_follows_taken_buffers_from_creation_to_release() {
+        use crate::shadow::Registered;
+        use crate::titlecensus::{forced, K};
+        // Real memory, so the diagnostics' hash of a ring member's bytes reads it.
+        let heap: &'static mut [u8] = Box::leak(vec![0u8; 0x4_0000].into_boxed_slice());
+        let base = (heap.as_ptr() as usize + 0xFFFF) & !0xFFFF;
+        let (member, other) = (base, base + 0x1_0000);
+        crate::regions::reserved(base, 0x2_0000, 0x2000_3000, 0x283, 0x2404, false);
+        let _on = forced::hold(true);
+        // The ring member: 0x3000 bytes allocated, 0x2000 registered.
+        ring_filling(true);
+        taken_rings_making(true);
+        creating(0x88, 0, true, false);
+        assert_eq!(allocating(0x3000), Some(Kind::TakenRing));
+        assert!(matches!(registering(member, 0x2000), Registered::Taken(_)));
+        create_ended(true);
+        taken_rings_making(false);
+        ring_filling(false);
+        // Another taken buffer, no ring member.
+        creating(0x80, 0, true, false);
+        assert_eq!(allocating(0x1000), Some(Kind::Taken));
+        assert!(matches!(registering(other, 0x1000), Registered::Taken(_)));
+        create_ended(true);
+        // A creation predicted taken for which nothing is registered.
+        creating(0x80, 0, true, false);
+        assert_eq!(allocating(0x500), Some(Kind::Taken));
+        create_ended(true);
+        let buf = |len: usize, ring: bool| Buf {
+            len,
+            bind: 0x88,
+            initial_data: false,
+            write_locks: 0,
+            taken: true,
+            lock_uploads: 0,
+            ring,
+            chain: [0; crate::writers::DEPTH],
+            check: None,
+        };
+        registry().insert(member, buf(0x2000, true));
+        registry().insert(other, buf(0x1000, false));
+        let resource = |memory: usize, len: usize| Resource { mem_flags: 4, bind: 0x88, memory, len };
+        let write = |memory: usize, len: usize| Lock { ptr: memory, size: len, mode: 2, resource: Some(resource(memory, len)) };
+        // Two write locks on the member, one on the other buffer.
+        for _ in 0..2 {
+            locked(write(member, 0x2000));
+            unlocking(write(member, 0x2000));
+        }
+        locked(write(other, 0x1000));
+        unlocking(write(other, 0x1000));
+        let (counts, more, _) = forced::seen();
+        let n = |k: K| counts[k as usize];
+        assert_eq!(more.created[Kind::TakenRing as usize], [1, 0x3000, 1]);
+        assert_eq!(more.created[Kind::Taken as usize], [2, 0x1500, 1]);
+        assert_eq!(more.not_agreed[Kind::Taken as usize], [1, 0]);
+        assert_eq!((n(K::TakenLocksRing), n(K::TakenLocksOther)), (2, 1));
+        assert_eq!((n(K::TakenCloseRing), n(K::TakenCloseRingBytes)), (2, 0x4000));
+        assert_eq!((n(K::TakenCloseOther), n(K::TakenCloseOtherBytes)), (1, 0x1000));
+        released(member, 0);
+        released(other, 1);
+        assert!(!crate::regions::touches_taken(base, 0x2_0000));
     }
 }
