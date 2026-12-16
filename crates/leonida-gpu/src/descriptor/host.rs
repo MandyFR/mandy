@@ -114,6 +114,10 @@ pub(crate) struct HostHeap {
     /// Shadow copy of `strides` in normal RAM so no-op writes skip touching
     /// write-combined GPU memory (avoiding PCIe WC buffer flushes on subsequent locks).
     strides_held: Box<[std::sync::atomic::AtomicU32]>,
+    /// Whether `strides` marks the slots of constant buffers ([`stride_word`]).
+    kinds: bool,
+    /// Whether a freed slot's buffer view is held (`crate::slotfree::holds_buffers`).
+    holds: bool,
     /// View heaps: the bytes (0, 4, 8 or 12) by which the raw buffer view
     /// at each host slot begins before the console's view it was made from
     /// (`leonida_shader::emit::SLOT_SHIFTS`; 0 for any other view), written
@@ -207,6 +211,18 @@ fn view_stride(view: &View) -> Option<u32> {
     } else {
         crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
     })
+}
+
+/// The table of strides' word of a slot: the bytes per element of its buffer view (`stride`)
+/// and its `kind` ([`view_kind`]); 0 for any other view, but for a `constant` buffer's where
+/// the translation tells them apart (`leonida_shader::emit::amd::HEAP_KINDS`, `kinds`).
+// Adapted: see docs/credits.md.
+fn stride_word(stride: Option<u32>, kind: u32, constant: bool, kinds: bool) -> u32 {
+    match stride {
+        Some(bytes) => bytes | kind,
+        None if kinds && constant => leonida_shader::emit::SLOT_STRIDE_CBV,
+        None => 0,
+    }
 }
 
 /// What else the table of strides says of a typed buffer view of an integer
@@ -605,6 +621,8 @@ impl HostHeap {
                 Box::new([])
             },
             strides,
+            kinds: leonida_shader::emit::amd::HEAP_KINDS.on(),
+            holds: crate::slotfree::holds_buffers(),
             shifts,
             buffers: Mutex::default(),
             is_buffer: (0..(count as usize).div_ceil(64))
@@ -1403,12 +1421,16 @@ impl HostHeap {
     /// (`super::view_slot_freed`): if the slot is among those holding
     /// buffer views, the next [`HostHeap::buffer_changes`] gives it, as it
     /// does a slot written, and whatever looks at it then finds no view
-    /// there. Counted.
-    pub(crate) fn buffer_slot_freed(&self, index: u32) {
+    /// there. Counted. Not given while the slot is `held` for the lists in
+    /// flight: the slot's return makes it null, and gives it then.
+    pub(crate) fn buffer_slot_freed(&self, index: u32, held: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
+            if held {
+                return;
+            }
             self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
         }
     }
@@ -1437,7 +1459,7 @@ impl HostHeap {
         // view is a typed one of an integer format (its d16 accesses move
         // bits); readers of the stride mask them off.
         let kind = view.map_or(0, view_kind);
-        let stride_val = stride.unwrap_or(0) | kind;
+        let stride_val = stride_word(stride, kind, matches!(view, Some(View::Constant(..))), self.kinds);
         if let Some((_, _, data)) = &self.strides
             && index < leonida_shader::emit::SLOT_STRIDES_COUNT
         {
@@ -1869,6 +1891,11 @@ impl HostHeap {
         if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
             return view;
         }
+        // So does one that showed a buffer, where those are held
+        // (`crate::slotfree::holds_buffers`): nothing is written of it.
+        if self.holds && view.is_none() && crate::slotfree::waits(handle) {
+            return None;
+        }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
@@ -1951,6 +1978,10 @@ impl HostHeap {
                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
                     std::sync::atomic::Ordering::Relaxed,
                 );
+                if self.holds {
+                    // (the stride goes before the descriptor it is of)
+                    self.note_buffer(index, None);
+                }
                 self.make_null(index);
                 self.note_buffer(index, None);
                 crate::texevents::not_shown(handle);
@@ -1958,6 +1989,11 @@ impl HostHeap {
                 // Left for later and stale since: out of the sets and the stride table.
                 self.note_buffer(index, None);
             } else {
+                if by == By::Drain && self.holds {
+                    // A view left for later has a stride in the table though its
+                    // slot was never made, and goes back to the pool now.
+                    self.note_buffer(index, None);
+                }
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
                 crate::texevents::not_held(handle);
@@ -2009,7 +2045,12 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
-            self.note_buffer(index, Some(&view));
+            // Where a Radeon may read the slot by its stride, a live stride is given only once
+            // the descriptor is there (below); an old one is cleared before a texture's.
+            let stride_late = (self.kinds || self.holds) && (matches!(view, View::Constant(..)) || view_stride(&view).is_some());
+            if !stride_late {
+                self.note_buffer(index, Some(&view));
+            }
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -2129,6 +2170,12 @@ impl HostHeap {
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
             if !skip_keep_none {
                 self.keep(index, kept.flatten());
+            }
+            if stride_late {
+                // (The order of this thread's writes alone: the hold on a freed slot is what
+                // keeps the card from a slot written again.)
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::Release);
+                self.note_buffer(index, Some(&view));
             }
         }
         Some(view)
@@ -5568,6 +5615,25 @@ mod tests {
         assert_eq!((count, old), (1, vec![5]));
         let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
+    }
+
+    #[test]
+    fn stride_word_distinguishes_amd_constants_from_null_without_losing_flags() {
+        use leonida_shader::emit::{SLOT_STRIDE_CBV, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
+        for kinds in [false, true] {
+            assert_eq!(stride_word(None, 0, false, kinds), 0);
+            for bytes in [1, 4, 16, 2048] {
+                for flags in [0, VIEW_INTEGER, VIEW_INTEGER | VIEW_SIGNED] {
+                    let word = stride_word(Some(bytes), flags, false, kinds);
+                    assert_eq!(word & VIEW_STRIDE_BITS, bytes);
+                    assert_eq!(word & !VIEW_STRIDE_BITS, flags);
+                    assert_ne!(word & VIEW_STRIDE_BITS, SLOT_STRIDE_CBV);
+                }
+            }
+        }
+        assert_eq!(stride_word(None, 0, true, false), 0);
+        assert_eq!(stride_word(None, 0, true, true), SLOT_STRIDE_CBV);
+        assert_eq!(SLOT_STRIDE_CBV & (VIEW_INTEGER | VIEW_SIGNED), 0);
     }
 
     /// Only a sampler's records are taken for one in a heap of views.

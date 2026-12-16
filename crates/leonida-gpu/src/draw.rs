@@ -4307,7 +4307,13 @@ impl State {
             Some(Some((view, copy, crate::descriptor::entry_at(handle))))
         };
         let (threads, share) = (crate::viewpass::threads(), crate::viewpass::share());
+        let holds = crate::slotfree::holds_buffers();
         crate::viewpass::look_in_order(&records, threads, share, probe, |n, &(index, handle), looked| {
+            // A slot the title freed and the lists in flight may read keeps what was found of it,
+            // until it goes back to the pool and is named again (`crate::slotfree`).
+            if holds && handle.is_some_and(crate::slotfree::waits) {
+                return;
+            }
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.

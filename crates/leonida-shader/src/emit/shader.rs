@@ -46,6 +46,14 @@ pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
 
+// amd-only: begin
+/// The [`SLOT_STRIDES`] dword of a constant buffer view on an AMD host
+/// ([`super::amd::HEAP_KINDS`]), so that it is told from a texture or an empty slot (0).
+/// This value survives the stride mask, leaves both format flags clear,
+/// and lies above the D3D12 maximum buffer element stride (2048).
+pub const SLOT_STRIDE_CBV: u32 = VIEW_STRIDE_BITS;
+
+// amd-only: end
 /// The root SRV `t<SLOT_SHIFTS>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads a buffer through a descriptor from a table or the view heap: a raw
 /// buffer of [`SLOT_STRIDES_COUNT`] dwords the host keeps, dword `i` the

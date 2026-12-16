@@ -252,8 +252,18 @@ pub(super) fn repeated_test(hash: u64, form: &AmdForm) -> bool {
 /// on after the loop instead of leaving the program; every other lane computes what it did.
 pub static LOOP_EXIT: AmdForm = AmdForm::new("LEONIDA_LOOP_EXIT");
 
+/// `LEONIDA_HEAP_KINDS`: a read of a buffer the program picks from the view heap by an index
+/// it computes runs only where the slot holds a view of that kind (`lower.rs`
+/// `heap_load_kind`, `raw_heap_load_guard`), and gives zero elsewhere; the host marks the slots
+/// of constant buffers in its table for that ([`super::shader::SLOT_STRIDE_CBV`]). Without it
+/// a slot of a texture, or an empty one, is read as a constant buffer, and raw loads run
+/// whatever the slot holds: a Radeon can fault on an image's descriptor read as a buffer's,
+/// other ports found. On the console, and on NVIDIA cards, such a read gives nothing.
+// Adapted: see docs/credits.md.
+pub static HEAP_KINDS: AmdForm = AmdForm::new("LEONIDA_HEAP_KINDS");
+
 /// Every form of this module ([`forms`]).
-static FORMS: [&AmdForm; 13] = [
+static FORMS: [&AmdForm; 14] = [
     &COHERENT_VIEWS,
     &HEAP_FIRST_LANE,
     &BVH_FENCES,
@@ -267,6 +277,7 @@ static FORMS: [&AmdForm; 13] = [
     &JOINED_INDEX,
     &REPEATED_TEST,
     &LOOP_EXIT,
+    &HEAP_KINDS,
 ];
 
 /// The forms of this module, for the translation cache's key and the log.
