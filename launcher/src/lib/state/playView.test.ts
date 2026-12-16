@@ -212,6 +212,11 @@ describe('quickSummary', () => {
     c.launch.resolution = 'default'
     expect(quickSummary(c, {})).toBe('Series S · Auto · Auto')
   })
+  test('the picture preset on a Series X reads PS5 Pro', () => {
+    expect(quickSummary(config(), { picture_preset: 'ps5-pro', upscaler: 'dlss', upscaler_mode: 'quality' })).toBe(
+      'PS5 Pro · 1440p · DLSS Quality',
+    )
+  })
   test('a multi-word mode is capitalised', () => {
     expect(
       quickSummary(config(), { upscaler: 'dlss', upscaler_mode: 'ultra performance', frame_generation: '4x' }),

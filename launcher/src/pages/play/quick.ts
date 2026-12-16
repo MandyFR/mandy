@@ -5,6 +5,7 @@ import type { Config, LaunchOptions, Values } from '../../lib/backend/types'
 import { t, tId } from '../../lib/i18n/index.svelte'
 import { choiceId } from '../../lib/settings/choices'
 import { SETTINGS_LAYOUT, isDimmed, type LayoutRow } from '../../lib/settings/layout'
+import { PS5_PRO, graphicsPreset } from '../../lib/settings/profile'
 import { settingValue } from '../../lib/settings/rules'
 
 export const QUICK_IDS = [
@@ -30,7 +31,7 @@ export const QUICK_ROWS: LayoutRow[] = QUICK_IDS.map((id) => {
 const RESOLUTIONS = ['3840x2160', '5120x1440', '3440x1440', '2560x1440', '1920x1080', '1664x936', '1280x720']
 
 const SHORT_LISTS: Record<string, readonly string[]> = {
-  console: ['series-s', 'series-x'],
+  console: ['series-s', 'series-x', PS5_PRO],
   upscaler: ['default', 'off', 'dlss', 'fsr'],
   upscaler_mode: ['default', 'native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'],
   frame_generation: ['off', '2x', '3x', '4x'],
@@ -51,6 +52,7 @@ export function isTextLaunchKey(key: keyof LaunchOptions, launch: LaunchOptions)
 /** The current value of a quick row as the control shows it (frame generation reads Off for its default). */
 export function quickValue(row: LayoutRow, config: Config, values: Values): string {
   const { source } = row
+  if (row.id === 'console') return graphicsPreset(config.launch, values)
   if (source.kind === 'launch') return String(config.launch[source.key] ?? '')
   const value = source.kind === 'setting' ? settingValue(values, source.key) : ''
   return row.id === 'frame_generation' && value === 'default' ? 'off' : value
@@ -74,9 +76,11 @@ const NAMES: Record<string, string> = {
   xefg: 'XeFG',
 }
 
+const CONSOLES: Record<string, string> = { 'series-s': 'Series S', 'series-x': 'Series X', [PS5_PRO]: 'PS5 Pro' }
+
 /** A value's label in the language: the setting's choice id when the table has it, else the value written plainly. */
 export function quickLabel(row: LayoutRow, value: string): string {
-  if (row.id === 'console') return value === 'series-s' ? 'Series S' : value === 'series-x' ? 'Series X' : value
+  if (row.id === 'console') return CONSOLES[value] ?? value
   if (row.id === 'resolution') {
     if (value === 'default') return t('drawer.resolution.auto')
     return value.replace(/^(\d+)\s*x\s*(\d+)$/i, '$1 × $2')

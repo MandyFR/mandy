@@ -143,7 +143,8 @@ describe('the rows', () => {
   test('the options carry the values the backend accepts', () => {
     const byId = Object.fromEntries(allRows.map(({ row }) => [row.id, row]))
     const values = (id: string) => byId[id]!.options!.map((o) => o.value)
-    expect(values('console')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'console')!.choices)
+    // PS5 Pro is no console the backend knows: the Series X with one line of settings.ini (`graphicsPreset`).
+    expect(values('console')).toEqual([...LAUNCH_FIELDS.find((f) => f.key === 'console')!.choices!, 'ps5-pro'])
     expect(values('dlssPreset')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'dlssPreset')!.choices)
     expect(values('dlssInt8')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'dlssInt8')!.choices)
     expect(values('rt')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'rt')!.choices)

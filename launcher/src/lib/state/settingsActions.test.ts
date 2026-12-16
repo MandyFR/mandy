@@ -18,6 +18,7 @@ function fakeStores() {
   const stores = {
     settings: {
       setLaunch: record('setLaunch'),
+      setGraphicsPreset: record('setGraphicsPreset'),
       setMfgUnlocker: record('setMfgUnlocker'),
       setValue: record('setValue'),
       setLanguage: record('setLanguage'),
@@ -32,7 +33,7 @@ function fakeStores() {
 describe('commitRow sends a change to the store its source names', () => {
   test.each([
     ['ultrawide', true, ['setLaunch', 'ultrawide', true]],
-    ['console', 'series-s', ['setLaunch', 'console', 'series-s']],
+    ['console', 'ps5-pro', ['setGraphicsPreset', 'ps5-pro']],
     ['workers', '12', ['setLaunch', 'subrenderWorkers', 12]],
     ['mipBias', null, ['setLaunch', 'mipBias', null]],
     ['mipBias', -0.5, ['setLaunch', 'mipBias', -0.5]],

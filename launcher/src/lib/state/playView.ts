@@ -4,6 +4,7 @@
 import type { Config, PrepareState, Values } from '../backend/types'
 import { t, tBackend, tId, tn, type MessageId } from '../i18n/index.svelte'
 import { choiceId } from '../settings/choices'
+import { PS5_PRO, graphicsPreset } from '../settings/profile'
 import type { PlayScreen } from './playScreen'
 import { crashMessageId, type RunState } from './run'
 
@@ -108,14 +109,12 @@ export function isSummaryScreen(screen: PlayScreen): boolean {
   )
 }
 
+const PRESETS: Record<string, string> = { 'series-s': 'Series S', 'series-x': 'Series X', [PS5_PRO]: 'PS5 Pro' }
+
 /** "Series X · 1440p · DLSS Quality · FG 2×": what the next start will use. */
 export function quickSummary(config: Config, values: Values): string {
-  const preset =
-    config.launch.console === 'series-s'
-      ? 'Series S'
-      : config.launch.console === 'series-x'
-        ? 'Series X'
-        : config.launch.console
+  const profile = graphicsPreset(config.launch, values)
+  const preset = PRESETS[profile] ?? profile
   const upscaler = values.upscaler ?? 'default'
   const mode = values.upscaler_mode ?? 'default'
   const auto = t('play.summary.auto')

@@ -137,6 +137,8 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
           options: [
             opt('series-s', 'settings.graphics.console.option.series_s'),
             opt('series-x', 'settings.graphics.console.option.series_x'),
+            // Not a console of its own: the Series X with the game's picture preset on (`graphicsPreset`).
+            opt('ps5-pro', 'settings.graphics.console.option.ps5_pro'),
           ],
         },
       ),
@@ -382,7 +384,8 @@ export function isDimmed(row: LayoutRow, read: (id: string) => string | boolean)
 
 /**
  * The settings.rs keys no row shows and the tab Advanced leaves out too: DLSS 5's switch (`neural_rendering`) has its own
- * section in Upscaling (DlssNrSection), and its strengths and style keep the game's defaults (changed in F1 only).
+ * section in Upscaling (DlssNrSection), and its strengths and style keep the game's defaults (changed in F1 only); the
+ * picture preset is a choice of the row "Graphics preset" (`graphicsPreset`).
  */
 export const NOT_LISTED: ReadonlySet<string> = new Set([
   'neural_rendering',
@@ -391,6 +394,7 @@ export const NOT_LISTED: ReadonlySet<string> = new Set([
   'neural_structure',
   'neural_skin',
   'neural_style',
+  'picture_preset',
 ])
 
 /**

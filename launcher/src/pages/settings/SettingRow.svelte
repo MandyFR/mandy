@@ -3,6 +3,7 @@
   import { i18n, pickLanguage, t } from '../../lib/i18n/index.svelte'
   import { LAUNCH_FIELDS } from '../../lib/settings/fields'
   import type { LayoutOption, LayoutRow } from '../../lib/settings/layout'
+  import { PS5_PRO, ps5ProTooHeavy } from '../../lib/settings/profile'
   import {
     advancedWrongParts,
     isNvidiaOrUnknown,
@@ -78,6 +79,16 @@
     xefgTwoTimes && !['default', 'off'].includes(settingValue(stores.settings.values, 'frame_generation')),
   )
 
+  // PS5 Pro chosen: what it is, and on a card under 12 GB that it may be too heavy (it is offered all the same).
+  const ps5Pro = $derived(
+    row.id === 'console' && current.value === PS5_PRO
+      ? [
+          t('settings.graphics.console.ps5_pro.hint'),
+          ...(ps5ProTooHeavy(stores.hardware.current) ? [t('settings.graphics.console.ps5_pro.memory')] : []),
+        ].join(' ')
+      : null,
+  )
+
   // A greyed row says why instead of what it does.
   const hint = $derived(
     current.dimmed && row.off
@@ -86,11 +97,13 @@
         ? t('settings.upscaling.xefg.two_times')
         : noProfile
           ? t('settings.paths.nvProfile.not_nvidia')
-          : row.hint
-            ? rowHint(row, ctx.definitions)
-            : capped !== null
-              ? t('settings.paths.uiSize.capped', { pct: Math.round(capped * 100) })
-              : '',
+          : ps5Pro !== null
+            ? ps5Pro
+            : row.hint
+              ? rowHint(row, ctx.definitions)
+              : capped !== null
+                ? t('settings.paths.uiSize.capped', { pct: Math.round(capped * 100) })
+                : '',
   )
   const text = $derived(String(current.value))
   // The game's F1 menu choice of a launch option the launcher leaves at its default (display mode, budgets, MFG

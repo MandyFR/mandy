@@ -182,6 +182,34 @@ describe('a change goes to the store of its source', () => {
     expect(setLaunch).toHaveBeenLastCalledWith('console', 'series-s')
   })
 
+  test('the graphics preset: PS5 Pro says what it is, keeps the other settings, and a console takes it off', async () => {
+    const save = vi.fn(async (_dir: string, changes: Record<string, string>) => changes)
+    await open({ values: { mirror_quality: 'low' }, commands: { saveSettings: save } as never })
+    const row = () => within(rowOf('Graphics preset'))
+    const user = userEvent.setup()
+    expect(
+      row()
+        .getAllByRole('radio')
+        .map((r) => r.textContent?.trim()),
+    ).toEqual(['Series S', 'Series X', 'PS5 Pro'])
+    await user.click(row().getByRole('radio', { name: 'PS5 Pro' }))
+    expect(row().getByRole('radio', { name: 'PS5 Pro' })).toBeChecked()
+    expect(rowOf('Graphics preset')).toHaveTextContent('not measured on a PS5 Pro')
+    expect(rowOf('Graphics preset')).not.toHaveTextContent('less than 12 GB')
+    expect(stores.settings.config.launch.console).toBe('series-x')
+    expect(stores.settings.values).toEqual({ mirror_quality: 'low', picture_preset: 'ps5-pro' })
+    await user.click(row().getByRole('radio', { name: 'Series X' }))
+    expect(row().getByRole('radio', { name: 'Series X' })).toBeChecked()
+    expect(stores.settings.values).toEqual({ mirror_quality: 'low' })
+  })
+
+  test('PS5 Pro on an 8 GB card: said to be heavy, and taken all the same', async () => {
+    await open({ vramGb: 8 })
+    await userEvent.setup().click(within(rowOf('Graphics preset')).getByRole('radio', { name: 'PS5 Pro' }))
+    expect(rowOf('Graphics preset')).toHaveTextContent('Your card has less than 12 GB: it may be too heavy.')
+    expect(stores.settings.values.picture_preset).toBe('ps5-pro')
+  })
+
   test('launch: a select (resolution, through the top-layer list) and the worker count as a number', async () => {
     await open()
     const setLaunch = vi.spyOn(stores.settings, 'setLaunch')

@@ -77,7 +77,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*see", "*export", "*import", "*recommend", "*restart"]),
+            ("look.section.menu", &["*see", "*export", "*import", "*recommend", "picture_preset", "*restart"]),
         ],
     ),
     (
@@ -904,6 +904,7 @@ pub(super) fn view(s: &State) -> View {
             // "Default (Leonida): DLSS ...", the value known after a colon.
             let detail = shown.strip_prefix(short).map(str::trim).and_then(|d| d.strip_prefix('(')).and_then(|d| d.strip_suffix(')'));
             let default_text = match detail {
+                _ if opt.preset.is_some() => shown.clone(),
                 Some(d) if !d.is_empty() => format!("{whose}: {d}"),
                 _ => whose.to_owned(),
             };
@@ -915,6 +916,14 @@ pub(super) fn view(s: &State) -> View {
                 notes.push(leonida_core::i18n::format("look.res.output", &[&format!("{w} × {h}")]));
                 if unused(s, opt) {
                     notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
+                }
+            }
+            if opt.def.target == leonida_game::settings::Target::PicturePreset {
+                if menu::series_s(s) {
+                    notes.push(t("look.ps5_pro.series_x").to_owned());
+                }
+                if too_heavy(super::recommend::hardware().vram_mb) {
+                    notes.push(t("look.ps5_pro.memory").to_owned());
                 }
             }
             match (&opt.env, opt.def.env) {
@@ -969,6 +978,12 @@ pub(super) fn view(s: &State) -> View {
             no: upper(t("look.reset.no"), chinese),
         },
     }
+}
+
+/// Whether the PS5 Pro preset may be too heavy for a card of `vram_mb` MiB:
+/// one under 12 GB (a 12 GB card reports a little less). 0 is not known.
+fn too_heavy(vram_mb: u64) -> bool {
+    (1..11_500).contains(&vram_mb)
 }
 
 fn opt_of<'a>(s: &'a State, key: &str) -> Option<&'a super::Opt> {

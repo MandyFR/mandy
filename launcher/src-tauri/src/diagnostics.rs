@@ -428,7 +428,9 @@ pub fn info_text(version: &str, pc: &PcFacts, config: &Config, values: &Values, 
     if pc.ram_gb > 0.0 {
         lines.push(format!("RAM: {:.0} GB", pc.ram_gb));
     }
-    lines.push(format!("Profile: {}", console_label(&launch.console)));
+    // PS5 Pro: the Series X with the game's picture preset on (the window's `graphicsPreset`).
+    let ps5_pro = launch.console == "series-x" && setting(values, "picture_preset") == "ps5-pro";
+    lines.push(format!("Profile: {}", if ps5_pro { "PS5 Pro (Series X)" } else { console_label(&launch.console) }));
     let upscaler = setting(values, "upscaler");
     let mode = setting(values, "upscaler_mode");
     lines.push(if mode == DEFAULT { format!("Upscaler: {upscaler}") } else { format!("Upscaler: {upscaler} ({mode})") });

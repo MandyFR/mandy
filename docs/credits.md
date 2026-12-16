@@ -145,6 +145,10 @@ What Mandy takes from each project, file by file. The short list is in the READM
   of the mip handles' send finding each texture of a burst through a map of their addresses, in place of a look
   through every one before it (`crate::mips::first_seen`, `Host::mips_send` in `crates/leonida-gpu/src/host.rs`);
   the parity test and the time on the frame-rate line are written here.
+- **[larp-more-better](https://git.gtahub.st)** (GPL-3.0-or-later), version 0.6.2, source commit `a712fff`: the idea and
+  most of the values of the picture preset "PS5 Pro" (`PS5_PRO` in `crates/leonida-game/src/settings.rs`), read from
+  its launcher preset of that name. What was left out and how it is applied are our own
+  ([recommended-settings.md](recommended-settings.md#the-ps5-pro-preset)).
 - **Kestrel** (GPL-3.0), version 0.15: the early send of the copies queued before a submission to the copy queue
   (`LEONIDA_COPY_EARLY`, `crates/leonida-gpu/src/host.rs` `Host::copy_early`), reimplemented on our submission path.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own

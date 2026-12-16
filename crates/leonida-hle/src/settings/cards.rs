@@ -622,6 +622,8 @@ mod tests {
                 title: None,
                 env: (Some(def.key) == env_key).then(|| ("fixed".to_owned(), 1.0)),
                 auto: None,
+                preset: None,
+                own: None,
             })
             .collect();
         State {

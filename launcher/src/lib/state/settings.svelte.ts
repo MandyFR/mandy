@@ -2,6 +2,7 @@ import type { Commands } from '../backend/commands'
 import type { Bootstrap, Config, Definition, Hardware, LaunchOptions, Paths, Values } from '../backend/types'
 import { i18n, pickLanguage, t, type Lang } from '../i18n/index.svelte'
 import { SETTINGS_LAYOUT, unplacedDefinitions, type SettingsTabId } from '../settings/layout'
+import { PICTURE_PRESET, PS5_PRO } from '../settings/profile'
 import { applyMfgDefault, mfgUnlockerMenuWrite, mfgUnlockerWrites } from '../settings/rules'
 import { tabModifiedCount } from './settingsView'
 import { CHECKED_AT_START } from './setupRules'
@@ -172,12 +173,22 @@ export class SettingsStore {
 
   /**
    * A launch option: saved with config.json. The resolution is written into settings.ini too, where the game's F1 menu
-   * keeps it (`#followResolution`).
+   * keeps it (`#followResolution`). A console chosen is that console alone: the PS5 Pro preset goes.
    */
   setLaunch<K extends keyof LaunchOptions>(key: K, value: LaunchOptions[K]): void {
     this.#config.launch[key] = value
     void this.#saveConfig()
     if (key === 'resolution') this.setValue(RESOLUTION, String(value))
+    if (key === 'console' && PICTURE_PRESET in this.values) this.setValue(PICTURE_PRESET, 'default')
+  }
+
+  /**
+   * The "Graphics preset" row: a console, or PS5 Pro, the Series X with the game's picture preset on (`graphicsPreset`).
+   * Nothing else is written, so a console chosen again gives back the player's settings as they were.
+   */
+  setGraphicsPreset(preset: string): void {
+    this.setLaunch('console', preset === PS5_PRO ? 'series-x' : preset)
+    if (preset === PS5_PRO) this.setValue(PICTURE_PRESET, PS5_PRO)
   }
 
   /**
@@ -333,6 +344,7 @@ export class SettingsStore {
       // Kept in settings.ini too (`setLaunch`).
       if (key === 'resolution') changes[RESOLUTION] = this.#defaultLaunch.resolution
     }
+    if (launchKeys.includes('console') && PICTURE_PRESET in values) changes[PICTURE_PRESET] = 'default'
     if (launchChanged) void this.#saveConfig()
 
     for (const key of settingKeys) {
