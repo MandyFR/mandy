@@ -528,7 +528,7 @@ impl Backend for Leonida {
             ("settings.about", _) => {
                 return Ok(Some(format!(
                     "Leonida {} trainer menu. F4 opens and closes it; arrows or the number pad move, Enter or 5 selects, Backspace or 0 goes back. Single player only.",
-                    env!("CARGO_PKG_VERSION")
+                    option_env!("LEONIDA_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
                 )));
             }
             (id, value) if id.starts_with("mod.") => return crate::mods::apply(id, value),

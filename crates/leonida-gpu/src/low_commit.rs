@@ -136,6 +136,16 @@ const AT: (f32, f32) = (28.0, 96.0);
 /// The notice's draw list, in pixels of a 1080-line picture: a dark box with
 /// the lines in it, at [`AT`].
 fn notice() -> Vec<leonida_menu::overlay::Cmd> {
+    boxed(&LINES)
+}
+
+/// The warning is on the screen now (`crate::fg_notice` waits for it).
+pub(crate) fn on_screen() -> bool {
+    WATCH.lock().unwrap_or_else(|e| e.into_inner()).shown
+}
+
+/// [`notice`]'s box with `lines` in it, the first one amber.
+pub(crate) fn boxed(lines: &[&str]) -> Vec<leonida_menu::overlay::Cmd> {
     use leonida_menu::overlay::Cmd;
     const SIZE: f32 = 22.0;
     const LINE: f32 = 28.0;
@@ -143,15 +153,15 @@ fn notice() -> Vec<leonida_menu::overlay::Cmd> {
     let (x, y) = AT;
     // The overlay's fonts are proportional: these lines took 0.5 of the em a
     // character in game (Segoe UI); a little more keeps them inside.
-    let longest = LINES.iter().map(|l| l.len()).max().unwrap_or(0) as f32;
+    let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as f32;
     let mut cmds = vec![Cmd::Rect {
         x,
         y,
         w: longest * SIZE * 0.54 + 2.0 * PAD,
-        h: LINES.len() as f32 * LINE + 2.0 * PAD,
+        h: lines.len() as f32 * LINE + 2.0 * PAD,
         colour: [16, 16, 16, 215],
     }];
-    for (i, text) in LINES.iter().enumerate() {
+    for (i, text) in lines.iter().enumerate() {
         cmds.push(Cmd::Text {
             x: x + PAD,
             y: y + PAD + i as f32 * LINE,
@@ -213,7 +223,7 @@ fn drawn(change: Change) -> Vec<leonida_menu::overlay::Cmd> {
 /// Tells the overlay to show `cmds` (empty: nothing), on a thread of its own:
 /// the first paint makes the overlay's glyph atlas, which the present thread
 /// is not to wait for. Two changes are 10 s apart at least ([`CHANGE_EVERY`]).
-fn show(cmds: Vec<leonida_menu::overlay::Cmd>) {
+pub(crate) fn show(cmds: Vec<leonida_menu::overlay::Cmd>) {
     let spawned = std::thread::Builder::new()
         .name("low-commit notice".into())
         .spawn({

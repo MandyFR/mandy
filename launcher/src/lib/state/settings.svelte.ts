@@ -350,7 +350,7 @@ export class SettingsStore {
    * menu file follows (`mfgUnlockerMenuWrite`): an "off" takes its own choice out, which would stand otherwise (the
    * launcher's off is the option's default, under which PLAY says nothing over the F1 choice).
    */
-  setMfgUnlocker(on: boolean, hardware?: Pick<Hardware, 'gpu'> | null): void {
+  setMfgUnlocker(on: boolean, hardware?: Pick<Hardware, 'gpu' | 'vendor' | 'series'> | null): void {
     const before = this.#config.launch.useMfgUnlocker
     const writes = mfgUnlockerWrites(on, this.values, hardware)
     this.setLaunch('useMfgUnlocker', writes.useMfgUnlocker)
@@ -372,7 +372,7 @@ export class SettingsStore {
   }
 
   /** Once per PC: the MFG Unlocker on for an RTX 20/30, off for another card (the player's own choice then stays). */
-  applyMfgDefault(hardware: Pick<Hardware, 'gpu'> | null | undefined): void {
+  applyMfgDefault(hardware: Pick<Hardware, 'gpu' | 'vendor' | 'series'> | null | undefined): void {
     const want = applyMfgDefault(hardware, this.#config.launch.useMfgUnlocker)
     if (want !== null) this.setLaunch('useMfgUnlocker', want)
   }

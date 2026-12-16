@@ -109,6 +109,7 @@ mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
+pub(crate) mod fg_notice;
 mod low_commit;
 #[cfg(windows)]
 pub mod nvprofile;

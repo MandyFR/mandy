@@ -2,6 +2,7 @@
   import { t, tBackend } from '../../lib/i18n/index.svelte'
   import { useStores } from '../../lib/state/context'
   import {
+    cardName,
     isRtx20or30,
     mfgUnlockerShown,
     pastTwoTimes,
@@ -69,7 +70,7 @@
 
   /** The MFG Unlocker is only for an RTX 20 or 30 card, the only ones without DLSS frame generation of their own. */
   const series = $derived(
-    isRtx20or30(hardware.current) ? (/rtx\s*(20|30)\d0/i.exec(hardware.current?.gpu ?? '')?.[1] ?? null) : null,
+    isRtx20or30(hardware.current) ? (/rtx\s*(20|30)\d0/i.exec(cardName(hardware.current))?.[1] ?? null) : null,
   )
 
   /** DLSS frame generation on, on a card that has it through Streamline, and Streamline is not installed. */

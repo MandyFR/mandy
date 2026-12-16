@@ -160,6 +160,10 @@ export interface SelfInstallFallback {
 
 export interface Hardware {
   gpu: string | null
+  /** The card's PCI vendor (0x10de: NVIDIA), when the adapter said. */
+  vendor?: number | null
+  /** The RTX series (20 to 50) of an NVIDIA card whose name does not say it. */
+  series?: number | null
   vramBytes: number | null
   logicalCores: number
   os: string

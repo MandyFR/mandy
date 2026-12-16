@@ -179,6 +179,11 @@ pub(super) struct Generating {
     xefg: bool,
     generator: Option<Generator>,
     asked: u32,
+    /// The layer answers the title's upscaler, whose dispatch every generator
+    /// takes its inputs from.
+    upscaler: bool,
+    /// Streamline shows nothing generated while the window has no focus.
+    out_of_focus: bool,
 }
 
 impl Generating {
@@ -189,6 +194,8 @@ impl Generating {
             xefg: crate::xefg::presents(),
             generator: crate::dlssfg::running(),
             asked: crate::dlssfg::asked_count(),
+            upscaler: crate::dlss::on(),
+            out_of_focus: crate::slfg::out_of_focus(),
         }
     }
 }
@@ -221,6 +228,8 @@ fn frame_generation_of(
     }
     let off_reason = match g.asked {
         0 => None,
+        _ if !g.upscaler => Some("needs DLSS or FSR".to_owned()),
+        _ if g.out_of_focus => Some("click the game".to_owned()),
         // A generator runs and shows no made frames (between loads, or paused).
         _ if g.streamline || g.xefg || g.generator.is_some() => Some("idle".to_owned()),
         _ => Some("not started".to_owned()),
@@ -321,6 +330,8 @@ mod tests {
             xefg,
             generator,
             asked,
+            upscaler: true,
+            out_of_focus: false,
         };
         frame_generation_of(
             &g,

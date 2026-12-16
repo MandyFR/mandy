@@ -515,6 +515,25 @@ describe('isNvidiaOrUnknown (the one NVIDIA rule: runtime packages, driver profi
     expect(isNvidiaOrUnknown(undefined)).toBe(true)
     expect(isNvidiaOrUnknown({ gpu: '' })).toBe(true)
   })
+
+  test('goes by the PCI vendor before the name, which can be anything', () => {
+    const scrambled = { gpu: '1wtIRo5E UdiDAR', vendor: 0x10de, series: 30 }
+    expect(isNvidiaOrUnknown(scrambled)).toBe(true)
+    expect(isNvidiaOrUnknown({ gpu: 'NVIDIA GeForce RTX 4070', vendor: 0x1002 })).toBe(false)
+    expect(isNvidiaOrUnknown({ gpu: 'AMD Radeon RX 7800 XT', vendor: null })).toBe(false)
+    const missing = (id: string) => ({ id, status: 'Missing' }) as Package
+    expect(autoInstallIds([missing('dlss'), missing('streamline'), missing('fsr')], scrambled)).toEqual([
+      'dlss',
+      'streamline',
+      'fsr',
+    ])
+    // Its series too: the MFG Unlocker for this RTX 30, Streamline by itself for a 40 or 50.
+    expect(autoInstallIds([missing('mfg')], scrambled)).toEqual(['mfg'])
+    expect(isRtx20or30(scrambled)).toBe(true)
+    expect(isRtx40or50(scrambled)).toBe(false)
+    expect(isRtx40or50({ ...scrambled, series: 50 })).toBe(true)
+    expect(isRtx20to40(scrambled)).toBe(true)
+  })
 })
 
 describe('XeFG (Intel XeSS frame generation)', () => {

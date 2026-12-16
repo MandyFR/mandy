@@ -554,6 +554,7 @@
         "status.fg_sl_past_2x": "On an RTX 40, 3x and up go through leonida's own path; 2x goes through NVIDIA Streamline. A change between the two takes effect at the next start.",
         "status.fg_sl_quiet": "{0}x asked of NVIDIA Streamline, but no generated frame is shown:",
         "status.fg_sl_remembered": "NVIDIA Streamline showed no generated frame at an earlier start, so leonida generates them itself until the driver, Streamline or Mandy changes. Choose Streamline below to try it again.",
+        "status.fg_sl_unfocused": "The game was without the focus, where NVIDIA Streamline generates nothing: leonida generates the frames itself until the next start.",
         "status.fg_sl_waiting": "NVIDIA Streamline is ready: it generates from the next frame that has the upscaler's inputs.",
         "status.frame_warp_active": "Active: input {0} ms old, turned {1} degrees.",
         "status.frame_warp_blocked_fg": "Paused: it works without frame generation, or with DLSS frame generation through Streamline.",

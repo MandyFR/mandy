@@ -179,6 +179,31 @@ pub(crate) fn classify_adapter_description(description: &str) -> Arch {
     }
 }
 
+/// The class of an NVIDIA card by its PCI device number: by the chip's range,
+/// the GeForce GTX 16 (no RTX) left out.
+fn classify_device(id: u32) -> Arch {
+    match id {
+        // GB202 to GB207.
+        0x2B80..=0x2DFF | 0x2F00..=0x2F7F => Arch::Blackwell,
+        // AD102 to AD107.
+        0x2680..=0x28FF => Arch::Ada,
+        // TU102, TU104, TU106; GA102 to GA107.
+        0x1E00..=0x1F7F | 0x2200..=0x227F | 0x2400..=0x25FF => Arch::AmpereTuring,
+        _ => Arch::Other,
+    }
+}
+
+/// The class of the NVIDIA card named `name` with PCI device number `id`: by
+/// its name, or by the number where the name says nothing (a tool had an RTX
+/// 3060 Ti called "1wtIRo5E UdiDAR": taken for no RTX card, it got nothing of
+/// DLSS's).
+fn classify(name: &str, id: u32) -> Arch {
+    match classify_adapter_description(name) {
+        Arch::Other => classify_device(id),
+        known => known,
+    }
+}
+
 fn arch_from_desc(
     desc: &windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1,
     skip_flags: u32,
@@ -192,7 +217,7 @@ fn arch_from_desc(
         .position(|&c| c == 0)
         .unwrap_or(desc.Description.len());
     let name = String::from_utf16_lossy(&desc.Description[..len]);
-    Some(classify_adapter_description(&name))
+    Some(classify(&name, desc.DeviceId))
 }
 
 fn detect_arch_dxgi() -> Arch {
@@ -300,7 +325,7 @@ pub fn set_device_adapter(luid: windows::Win32::Foundation::LUID) {
             .position(|&c| c == 0)
             .unwrap_or(desc.Description.len());
         let name = String::from_utf16_lossy(&desc.Description[..len]);
-        classify_adapter_description(&name)
+        classify(&name, desc.DeviceId)
     } else {
         Arch::Other
     };
@@ -1395,6 +1420,21 @@ mod tests {
         assert_eq!(classify_adapter_description("NVIDIA RTX 2000 Ada Generation"), Arch::Ada);
         assert_eq!(classify_adapter_description("NVIDIA L40S"), Arch::Ada);
         assert_eq!(classify_adapter_description("NVIDIA L40"), Arch::Ada);
+        // A scrambled name: the PCI device number says it. (3060 Ti, 2080 Ti,
+        // 4070 Laptop, 5090, 5070; a GTX 1660 and a GTX 1650 are none.)
+        for (id, arch) in [
+            (0x2489, Arch::AmpereTuring),
+            (0x1E07, Arch::AmpereTuring),
+            (0x2820, Arch::Ada),
+            (0x2B85, Arch::Blackwell),
+            (0x2F04, Arch::Blackwell),
+            (0x2184, Arch::Other),
+            (0x1F82, Arch::Other),
+        ] {
+            assert_eq!(classify("1wtIRo5E UdiDAR", id), arch, "{id:#x}");
+        }
+        // The name stands where it says one.
+        assert_eq!(classify("NVIDIA GeForce RTX 4090", 0x2489), Arch::Ada);
         assert_eq!(classify_adapter_description("NVIDIA GeForce RTX 3080"), Arch::AmpereTuring);
         assert_eq!(classify_adapter_description("NVIDIA GeForce RTX 2080 Ti"), Arch::AmpereTuring);
         assert_eq!(classify_adapter_description("NVIDIA RTX A5000"), Arch::AmpereTuring);

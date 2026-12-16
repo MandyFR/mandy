@@ -151,13 +151,39 @@ fn upscaler_of(taken: u64) -> u32 {
 }
 
 /// The upscaler asked for, as it can answer: the default is DLSS where it
-/// is ready, else FSR where it is, else the title's own; one asked that is
-/// not ready leaves the title's own ([`status`] says why).
+/// is ready, else FSR where it is, else the title's own, and DLSS asked by
+/// name is that too: with the title's own no frame can be generated either.
+/// Another asked that is not ready leaves the title's own ([`status`] says
+/// why).
 fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
-        DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
+    answering(ASKED_UPSCALER.load(Relaxed), ready)
+}
+
+/// The rule of [`asked_upscaler`].
+fn answering(asked: u32, ready: impl Fn(u32) -> bool) -> u32 {
+    match asked {
+        DEFAULT | DLSS => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
         _ => OWN,
+    }
+}
+
+#[cfg(test)]
+mod answering_tests {
+    use super::{DEFAULT, DITTO, DLSS, FSR, OWN, answering};
+
+    #[test]
+    fn dlss_asked_and_not_there_leaves_it_to_fsr() {
+        let there = |list: &'static [u32]| move |u: u32| list.contains(&u);
+        for asked in [DEFAULT, DLSS] {
+            assert_eq!(answering(asked, there(&[DLSS, FSR])), DLSS);
+            assert_eq!(answering(asked, there(&[FSR, DITTO])), FSR);
+            assert_eq!(answering(asked, there(&[DITTO])), OWN);
+        }
+        // The others, and the title's own, are what is asked or nothing.
+        assert_eq!(answering(FSR, there(&[DLSS])), OWN);
+        assert_eq!(answering(DITTO, there(&[DLSS, FSR])), OWN);
+        assert_eq!(answering(OWN, there(&[DLSS, FSR])), OWN);
     }
 }
 

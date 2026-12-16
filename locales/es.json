@@ -555,6 +555,7 @@
         "status.fg_sl_past_2x": "En una RTX 40, 3x y más pasan por el propio leonida; 2x pasa por NVIDIA Streamline. El cambio entre ambos se aplica en el próximo inicio.",
         "status.fg_sl_quiet": "Se pidió {0}x a NVIDIA Streamline, pero no se muestra ningún fotograma generado:",
         "status.fg_sl_remembered": "NVIDIA Streamline no mostró ningún fotograma generado en un inicio anterior, así que leonida los genera por su cuenta hasta que cambie el controlador, Streamline o Mandy. Elige Streamline abajo para volver a probarlo.",
+        "status.fg_sl_unfocused": "El juego no estaba en primer plano, donde NVIDIA Streamline no genera nada: leonida genera los fotogramas por su cuenta hasta el próximo inicio.",
         "status.fg_sl_waiting": "NVIDIA Streamline está listo: genera desde el próximo fotograma con los datos del escalador.",
         "status.frame_warp_active": "Activo: entrada de {0} ms, girado {1} grados.",
         "status.frame_warp_blocked_fg": "En pausa: funciona sin generación de fotogramas o con la de DLSS a través de Streamline.",

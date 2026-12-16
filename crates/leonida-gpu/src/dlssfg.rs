@@ -248,8 +248,8 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     })
 }
 
-/// The generator [`ask_generator`] named; unless it named one, DLSS where it
-/// can generate, else FSR where it can.
+/// The generator [`ask_generator`] named; unless it named another than DLSS,
+/// DLSS where it can generate, else FSR where it can.
 fn chosen() -> Generator {
     choose(ASKED_GENERATOR.load(Relaxed), can)
 }
@@ -262,10 +262,10 @@ fn generates(generator: Generator) -> Option<u32> {
 
 /// The rule of [`chosen`]: the generator `named` names (as
 /// [`ASKED_GENERATOR`]), else DLSS where it can generate, else FSR where it
-/// can (`can`: as [`can`]).
+/// can (`can`: as [`can`]). DLSS named is that too: an RTX 30 with DLSS
+/// written in its settings had no generated frame and no word of why.
 fn choose(named: u32, can: impl Fn(Generator) -> bool) -> Generator {
     match named {
-        1 => Generator::Dlss,
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
         4 => Generator::Ditto,
@@ -277,7 +277,8 @@ fn choose(named: u32, can: impl Fn(Generator) -> bool) -> Generator {
 /// The rule of [`wanted`]: the generator [`choose`] picks, and the frames
 /// it generates to each of the title's for `count` asked: none where it
 /// does not generate (`generates`: the most it does, as [`generates`]). A
-/// named generator that does not generate gives none: no other takes over.
+/// named generator other than DLSS that does not generate gives none: no other
+/// takes over.
 /// `generates` is asked once, of the generator picked: it reads the
 /// environment (`crate::mfg::effective_max_generated`), at every present.
 fn pick(
@@ -343,6 +344,26 @@ pub(crate) fn asked_generator() -> u32 {
     ASKED_GENERATOR.load(Relaxed)
 }
 
+/// For the player's notice (`crate::fg_notice`): why frame generation, asked
+/// for, shows nothing now, or goes another way than meant; none where it is
+/// off, Intel's, or as it should be.
+pub(crate) fn why_nothing() -> Option<crate::fg_notice::Why> {
+    use crate::fg_notice::Why;
+    if asked() == 0 || asked_generator() == crate::xefg::GENERATOR || crate::xefg::presents() {
+        return None;
+    }
+    if !crate::dlss::on() {
+        return Some(Why::NeedsUpscaler);
+    }
+    if crate::slfg::out_of_focus() {
+        return Some(Why::NoFocus);
+    }
+    if !left_to_streamline() && wanted().1 == 0 {
+        return Some(Why::NotStarted);
+    }
+    crate::slfg::gave_way()
+}
+
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
@@ -353,17 +374,18 @@ pub fn status() -> String {
     if let Some(said) = crate::xefg::status() {
         return said;
     }
+    // The layer's upscaler, whose dispatch gives the inputs: as the title
+    // was last told, without fixing what it is told first.
+    let needs_upscaler = || leonida_core::i18n::text("status.fg_needs_upscaler").to_owned();
     if let Some(said) = crate::slfg::status() {
-        return said;
+        return if crate::dlss::on() { said } else { needs_upscaler() };
     }
     let (generator, most) = match offered() {
         Ok(found) => found,
         Err(why) => return leonida_core::i18n::format("status.not_there", &[&why]),
     };
-    // The layer's upscaler, whose dispatch gives the inputs: as the title
-    // was last told, without fixing what it is told first.
     if !crate::dlss::on() {
-        return leonida_core::i18n::text("status.fg_needs_upscaler").to_owned();
+        return needs_upscaler();
     }
     let count = asked.min(most);
     let mut said = if (running(), generated_each()) != (Some(generator), count) {
@@ -430,9 +452,10 @@ pub(crate) fn takes_presents() -> bool {
     !left_to_streamline() || generated_each() != 0
 }
 
-/// DLSS generates through leonida's own path in this run, if it is asked.
-pub(crate) fn own_dlss_can() -> bool {
-    can(Generator::Dlss)
+/// A generator of the layer's takes over from Streamline in this run: DLSS's
+/// own path, or FSR where that cannot ([`choose`]).
+pub(crate) fn takes_over() -> bool {
+    can(Generator::Dlss) || can(Generator::Fsr)
 }
 
 /// What was asked for.
@@ -2580,10 +2603,10 @@ mod give_up_tests {
     }
 
     #[test]
-    fn a_named_dlss_refused_at_any_size_gives_no_frame_generation() {
+    fn a_named_dlss_refused_at_any_size_leaves_it_to_fsr() {
         let slots = [const { OnceLock::new() }; 4];
         give_up_refused(&slots, 0xBAD0_0001, || None);
-        assert_eq!(pick(1, 1, can(&slots), generates(&slots)), (Generator::Dlss, 0));
+        assert_eq!(pick(1, 1, can(&slots), generates(&slots)), (Generator::Fsr, 1));
         // FSR named still generates.
         assert_eq!(pick(2, 1, can(&slots), generates(&slots)), (Generator::Fsr, 1));
     }
