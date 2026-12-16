@@ -285,6 +285,9 @@ impl App {
 
     /// A new picture if the view or the scale changed since the last.
     pub fn repaint(&mut self, scale: f32) -> Option<Layers> {
+        if let Some((line, warns)) = knobs::told() {
+            self.menu.tell(line, warns);
+        }
         let view = crate::i18n_trainer::view(self.menu.view(&self.backend));
         if self
             .last

@@ -34,8 +34,9 @@ const SET_VEHICLE_DIRT_LEVEL: u64 = 0x116E_A2F5_8A73_CB9F;
 /// SET_VEHICLE_ON_GROUND_PROPERLY (Vehicle, BOOL, int, BOOL) -> BOOL: corroborated; what the last three do is not
 /// known, they are given as 0.
 const SET_VEHICLE_ON_GROUND_PROPERLY: u64 = 0xFE1F_80AD_8D9C_CCDA;
-/// SET_VEHICLE_CHEAT_POWER_INCREASE (Vehicle, float): inferred-medium.
-const SET_VEHICLE_CHEAT_POWER_INCREASE: u64 = 0xAD41_E5E7_3182_066B;
+/// MODIFY_VEHICLE_TOP_SPEED (Vehicle, float, percent more): corroborated. After 3.5 s of full throttle a car did
+/// 36.9 m/s at 100 and 22.8 at 0 in scripthook-vi's test, where SET_VEHICLE_CHEAT_POWER_INCREASE changed nothing.
+const MODIFY_VEHICLE_TOP_SPEED: u64 = 0x8B35_3295_CA52_6C73;
 /// SET_PED_INFINITE_AMMO_CLIP (Ped, BOOL): corroborated.
 const SET_PED_INFINITE_AMMO_CLIP: u64 = 0x4943_58BE_0455_E1F9;
 /// _REFILL_AMMO_IN_CURRENT_PED_WEAPON (Ped) -> BOOL: a `guide` name.
@@ -63,7 +64,34 @@ const WASH_DECALS_FROM_VEHICLE: u64 = 0x4DBA_312A_4981_EA48;
 const REMOVE_DECALS_FROM_VEHICLE: u64 = 0x28D1_EA2E_EAD3_4512;
 /// The tyres a vehicle can have, as the studio's earlier games number them (0 to 5, then the trailers' 45 and 47).
 const TYRES: [u64; 8] = [0, 1, 2, 3, 4, 5, 45, 47];
-const BOOST_POWER: f32 = 1.8;
+const BOOST_PERCENT: f32 = 100.0;
+/// EXPLODE_VEHICLE (Vehicle, BOOL heard, BOOL unseen, Entity by whom).
+const EXPLODE_VEHICLE: u64 = 0x13A8_9628_8A23_1261;
+/// SET_VEHICLE_TYRE_BURST (Vehicle, int tyre, BOOL on the rim, float) and SET_VEHICLE_DOOR_BROKEN (Vehicle, int, BOOL).
+const SET_VEHICLE_TYRE_BURST: u64 = 0x7EBE_F0D1_E7E8_8C8D;
+const SET_VEHICLE_DOOR_BROKEN: u64 = 0x5E39_287F_6999_30DF;
+/// SET_VEHICLE_FORWARD_SPEED (Vehicle, float, BOOL), SET_VEHICLE_GRAVITY, SET_VEHICLE_FULLBEAM and
+/// SET_VEHICLE_INTERIORLIGHT (Vehicle, BOOL).
+const SET_VEHICLE_FORWARD_SPEED: u64 = 0x60ED_0918_0606_D50B;
+const SET_VEHICLE_GRAVITY: u64 = 0x588A_DBCC_60B3_3179;
+const SET_VEHICLE_FULLBEAM: u64 = 0x9408_EC23_8C9C_66B2;
+const SET_VEHICLE_INTERIORLIGHT: u64 = 0x0A0E_B658_A091_99B2;
+const SET_VEHICLE_DOORS_LOCKED: u64 = 0xF8A2_AA26_6908_7595;
+const GET_VEHICLE_ENGINE_HEALTH: u64 = 0xBC4D_DF7E_6F24_0053;
+const GET_VEHICLE_BODY_HEALTH: u64 = 0x81CC_3E91_BDEE_C47A;
+/// GET_ENTITY_HEALTH (Entity) and GET_ENTITY_MAX_HEALTH (Entity, BOOL): verified-high.
+const GET_ENTITY_HEALTH: u64 = 0x158C_3F08_7DC9_7878;
+const GET_ENTITY_MAX_HEALTH: u64 = 0x92E8_F3C3_EA28_A89F;
+/// STOP_ENTITY_FIRE (Entity, BOOL, BOOL); MAKE_PED_DROP_WEAPON (Ped, BOOL, int, BOOL, BOOL).
+const STOP_ENTITY_FIRE: u64 = 0x3BF3_E167_7C6F_8AE2;
+const MAKE_PED_DROP_WEAPON: u64 = 0x1AFD_2C98_310B_39A2;
+/// ADD_EXPLOSION (Vector3, int kind, float scale, BOOL heard, BOOL unseen, float shake).
+const ADD_EXPLOSION: u64 = 0x6256_DACF_8290_A709;
+/// SET_CREATE_RANDOM_COPS, SET_RANDOM_TRAINS, SET_RANDOM_BOATS (BOOL) and SET_RANDOM_WEATHER_TYPE (BOOL, BOOL).
+const SET_CREATE_RANDOM_COPS: u64 = 0xFDB2_AC92_EFD1_974D;
+const SET_RANDOM_TRAINS: u64 = 0x817D_5675_EEA9_3911;
+const SET_RANDOM_BOATS: u64 = 0xB1C9_2478_0BB2_BB92;
+const SET_RANDOM_WEATHER_TYPE: u64 = 0x1354_C38D_91A5_8041;
 // The natives below come from scripthook-vi's trainer (modpapi/scripthook-vi), in the forms it calls them.
 /// SET_EVERYONE_IGNORE_PLAYER (Ped, BOOL).
 const SET_EVERYONE_IGNORE_PLAYER: u64 = 0x76DA_47AD_CB9C_F589;
@@ -161,7 +189,16 @@ struct Action {
     run: unsafe fn(&Game) -> Result<String, String>,
 }
 
-static TOGGLES: [Toggle; 24] = [
+static TOGGLES: [Toggle; 33] = [
+    Toggle { id: "player.keep_health", natives: &[PLAYER_PED_ID, GET_ENTITY_HEALTH, GET_ENTITY_MAX_HEALTH, SET_ENTITY_HEALTH], keep: Keep::Every(20), set: keep_health },
+    Toggle { id: "vehicle.auto_repair", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, GET_VEHICLE_ENGINE_HEALTH, GET_VEHICLE_BODY_HEALTH, SET_VEHICLE_FIXED], keep: Keep::Every(60), set: auto_repair },
+    Toggle { id: "vehicle.no_gravity", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_GRAVITY], keep: Keep::Every(30), set: vehicle_no_gravity },
+    Toggle { id: "vehicle.invisible", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_ENTITY_VISIBLE], keep: Keep::Every(60), set: vehicle_invisible },
+    Toggle { id: "vehicle.full_beam", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_FULLBEAM], keep: Keep::Every(60), set: full_beam },
+    Toggle { id: "vehicle.locked", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_DOORS_LOCKED], keep: Keep::Every(120), set: locked_doors },
+    Toggle { id: "world.no_cops", natives: &[SET_CREATE_RANDOM_COPS], keep: Keep::Every(30), set: no_cops },
+    Toggle { id: "world.no_trains", natives: &[SET_RANDOM_TRAINS], keep: Keep::Every(30), set: no_trains },
+    Toggle { id: "world.no_boats", natives: &[SET_RANDOM_BOATS], keep: Keep::Every(30), set: no_boats },
     Toggle { id: "misc.no_shake", natives: &[STOP_GAMEPLAY_CAM_SHAKING], keep: Keep::EveryUpdate, set: no_shake },
     Toggle { id: "world.flee", natives: &[PLAYER_PED_ID, SET_ALL_RANDOM_PEDS_FLEE], keep: Keep::EveryUpdate, set: flee },
     Toggle {
@@ -220,7 +257,7 @@ static TOGGLES: [Toggle; 24] = [
         natives: &[
             PLAYER_PED_ID,
             GET_VEHICLE_PED_IS_USING,
-            SET_VEHICLE_CHEAT_POWER_INCREASE,
+            MODIFY_VEHICLE_TOP_SPEED,
         ],
         keep: Keep::EveryUpdate,
         set: boost,
@@ -271,7 +308,16 @@ static TOGGLES: [Toggle; 24] = [
     },
 ];
 
-static ACTIONS: [Action; 28] = [
+static ACTIONS: [Action; 37] = [
+    Action { id: "player.extinguish", natives: &[PLAYER_PED_ID, STOP_ENTITY_FIRE], run: extinguish },
+    Action { id: "weapons.drop", natives: &[PLAYER_PED_ID, MAKE_PED_DROP_WEAPON], run: drop_weapon },
+    Action { id: "vehicle.explode", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, EXPLODE_VEHICLE], run: explode },
+    Action { id: "vehicle.burst_tyres", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_TYRE_BURST], run: burst_tyres },
+    Action { id: "vehicle.break_doors", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_DOOR_BROKEN], run: break_doors },
+    Action { id: "vehicle.push", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_FORWARD_SPEED], run: push },
+    Action { id: "vehicle.stop", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_FORWARD_SPEED], run: stop },
+    Action { id: "world.explosion", natives: &[PLAYER_PED_ID, ADD_EXPLOSION], run: explosion },
+    Action { id: "weather.random", natives: &[SET_RANDOM_WEATHER_TYPE], run: random_weather },
     Action { id: "player.max_health", natives: &[PLAYER_PED_ID, SET_PED_MAX_HEALTH, SET_ENTITY_HEALTH], run: max_health },
     Action { id: "player.launch", natives: &[PLAYER_PED_ID, SET_ENTITY_VELOCITY], run: launch },
     Action {
@@ -736,7 +782,7 @@ unsafe fn set_place(game: &Game, to: [f32; 3]) -> Result<(), String> {
 }
 
 /// A height read where a native wrote it: a float that looks like one (a world's height, not 0 or junk).
-fn height(bits: u64) -> Option<f32> {
+pub(super) fn height(bits: u64) -> Option<f32> {
     let z = f32::from_bits(bits as u32);
     (z.is_finite() && z.abs() > 1.0e-3 && z.abs() < 5000.0).then_some(z)
 }
@@ -790,13 +836,8 @@ unsafe fn vehicle_god(game: &Game, on: bool) -> Result<(), String> {
 }
 
 unsafe fn boost(game: &Game, on: bool) -> Result<(), String> {
-    // SAFETY: SET_VEHICLE_CHEAT_POWER_INCREASE takes the vehicle and a float; 1 is its own power.
-    unsafe {
-        game.on_vehicle(
-            SET_VEHICLE_CHEAT_POWER_INCREASE,
-            &[float(if on { BOOST_POWER } else { 1.0 })],
-        )
-    }
+    // SAFETY: MODIFY_VEHICLE_TOP_SPEED takes the vehicle and a float; 0 is its own power.
+    unsafe { game.on_vehicle(MODIFY_VEHICLE_TOP_SPEED, &[float(if on { BOOST_PERCENT } else { 0.0 })]) }
 }
 
 /// No reload and Infinite ammo both hold the clip: it stays infinite while either is on, so turning one off
@@ -1310,9 +1351,136 @@ unsafe fn fires_out(game: &Game) -> Result<String, String> {
     Ok("put out within 50 m".into())
 }
 
+unsafe fn keep_health(game: &Game, on: bool) -> Result<(), String> {
+    if !on {
+        return Ok(());
+    }
+    // SAFETY: the ped (two slots), then what each takes; the killer is nobody (two slots).
+    unsafe {
+        let me = game.player_ref()?;
+        let now = game.native(GET_ENTITY_HEALTH, &me)?[0] as u32 as i32;
+        let most = game.native(GET_ENTITY_MAX_HEALTH, &[me[0], me[1], 0])?[0] as u32 as i32;
+        // Not one who is dying: the title's own wake-up follows.
+        if now > 0 && now < most {
+            game.native(SET_ENTITY_HEALTH, &[me[0], me[1], most as u64, 0, 0, 0, 0])?;
+        }
+    }
+    Ok(())
+}
+
+unsafe fn auto_repair(game: &Game, on: bool) -> Result<(), String> {
+    if !on {
+        return Ok(());
+    }
+    // SAFETY: each takes the vehicle.
+    unsafe {
+        let car = game.vehicle_ref()?;
+        let health = |out: [u64; 4]| f32::from_bits(out[0] as u32);
+        let engine = health(game.native(GET_VEHICLE_ENGINE_HEALTH, &car)?);
+        let body = health(game.native(GET_VEHICLE_BODY_HEALTH, &car)?);
+        if engine < 950.0 || body < 950.0 {
+            game.native(SET_VEHICLE_FIXED, &car)?;
+        }
+    }
+    Ok(())
+}
+
+unsafe fn vehicle_no_gravity(game: &Game, on: bool) -> Result<(), String> {
+    // SAFETY: the vehicle and a BOOL (gravity on).
+    unsafe { game.on_vehicle(SET_VEHICLE_GRAVITY, &[u64::from(!on)]) }
+}
+
+unsafe fn vehicle_invisible(game: &Game, on: bool) -> Result<(), String> {
+    // SAFETY: the vehicle and a BOOL.
+    unsafe { game.on_vehicle(SET_ENTITY_VISIBLE, &[u64::from(!on)]) }
+}
+
+unsafe fn full_beam(game: &Game, on: bool) -> Result<(), String> {
+    // SAFETY: the vehicle and a BOOL.
+    unsafe { game.on_vehicle(SET_VEHICLE_FULLBEAM, &[u64::from(on)]) }
+}
+
+unsafe fn locked_doors(game: &Game, on: bool) -> Result<(), String> {
+    // SAFETY: the vehicle and an int (1 unlocked, 2 locked).
+    unsafe { game.on_vehicle(SET_VEHICLE_DOORS_LOCKED, &[if on { 2 } else { 1 }]) }
+}
+
+unsafe fn no_cops(game: &Game, on: bool) -> Result<(), String> {
+    // SAFETY: a BOOL.
+    unsafe { game.native(SET_CREATE_RANDOM_COPS, &[u64::from(!on)]) }.map(|_| ())
+}
+
+unsafe fn no_trains(game: &Game, on: bool) -> Result<(), String> {
+    // SAFETY: a BOOL.
+    unsafe { game.native(SET_RANDOM_TRAINS, &[u64::from(!on)]) }.map(|_| ())
+}
+
+unsafe fn no_boats(game: &Game, on: bool) -> Result<(), String> {
+    // SAFETY: a BOOL.
+    unsafe { game.native(SET_RANDOM_BOATS, &[u64::from(!on)]) }.map(|_| ())
+}
+
+unsafe fn extinguish(game: &Game) -> Result<String, String> {
+    // SAFETY: the ped and two BOOLs.
+    unsafe { game.on_player(STOP_ENTITY_FIRE, &[0, 1]) }.map(|()| "out".into())
+}
+
+unsafe fn drop_weapon(game: &Game) -> Result<String, String> {
+    // SAFETY: the ped, a BOOL, an int and two BOOLs.
+    unsafe { game.on_player(MAKE_PED_DROP_WEAPON, &[1, 0, 0, 0]) }.map(|()| "asked".into())
+}
+
+unsafe fn explode(game: &Game) -> Result<String, String> {
+    // SAFETY: the vehicle, two BOOLs and nobody (two slots).
+    unsafe { game.on_vehicle(EXPLODE_VEHICLE, &[1, 0, 0, 0]) }.map(|()| "asked".into())
+}
+
+unsafe fn burst_tyres(game: &Game) -> Result<String, String> {
+    for tyre in TYRES {
+        // SAFETY: the vehicle, an int, a BOOL and a float.
+        unsafe { game.on_vehicle(SET_VEHICLE_TYRE_BURST, &[tyre, 1, float(1000.0)]) }?;
+    }
+    Ok("every tyre".into())
+}
+
+unsafe fn break_doors(game: &Game) -> Result<String, String> {
+    for door in 0..6 {
+        // SAFETY: the vehicle, an int and a BOOL.
+        unsafe { game.on_vehicle(SET_VEHICLE_DOOR_BROKEN, &[door, 0]) }?;
+    }
+    Ok("every door".into())
+}
+
+unsafe fn push(game: &Game) -> Result<String, String> {
+    // SAFETY: the vehicle, a float (metres a second) and a BOOL.
+    unsafe { game.on_vehicle(SET_VEHICLE_FORWARD_SPEED, &[float(45.0), 0]) }.map(|()| "45 m/s".into())
+}
+
+unsafe fn stop(game: &Game) -> Result<String, String> {
+    // SAFETY: as above.
+    unsafe { game.on_vehicle(SET_VEHICLE_FORWARD_SPEED, &[float(0.0), 0]) }.map(|()| "stopped".into())
+}
+
+unsafe fn explosion(game: &Game) -> Result<String, String> {
+    // SAFETY: forwarded from this function's contract.
+    let here = unsafe { game.world_position() }.ok_or("no player")?;
+    let ahead = game.forward().unwrap_or([0.0, 1.0, 0.0]);
+    let [x, y, z] = [here[0] + ahead[0] * 15.0, here[1] + ahead[1] * 15.0, here[2]].map(f32::to_bits);
+    let place = [u64::from(x) | u64::from(y) << 32, u64::from(z)];
+    // SAFETY: the place (two slots), an int, a float, two BOOLs and a float.
+    unsafe { game.native(ADD_EXPLOSION, &[place[0], place[1], 0, float(1.0), 1, 0, float(1.0)]) }?;
+    Ok("15 m ahead".into())
+}
+
+unsafe fn random_weather(game: &Game) -> Result<String, String> {
+    // SAFETY: two BOOLs.
+    unsafe { game.native(SET_RANDOM_WEATHER_TYPE, &[0, 0]) }?;
+    Ok("another weather".into())
+}
+
 unsafe fn flip(game: &Game) -> Result<String, String> {
     // SAFETY: SET_VEHICLE_ON_GROUND_PROPERLY takes the vehicle, a BOOL, an int and a BOOL.
-    unsafe { game.on_vehicle(SET_VEHICLE_ON_GROUND_PROPERLY, &[0, 0, 0]) }
+    unsafe { game.on_vehicle(SET_VEHICLE_ON_GROUND_PROPERLY, &[1, 0, 0]) }
         .map(|()| "the vehicle set upright".into())
 }
 

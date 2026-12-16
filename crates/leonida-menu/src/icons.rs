@@ -1,5 +1,6 @@
 //! The signs before the trainer's items: characters of Segoe MDL2 Assets, the icon font installed with Windows 10
-//! and 11 (nothing of it is shipped). Where the font is missing the rows go without.
+//! and 11 (nothing of it is shipped). Where the font is missing the rows go without. The kinds of vehicles have
+//! signs of their own (`vehicle_signs`).
 
 /// What the painter itself draws with the font: the keys named at the foot and the help's mark.
 pub const ENTER: char = '\u{e751}';
@@ -27,7 +28,8 @@ const SIGNS: &[(&str, char)] = &[
     ("go.skin", '\u{e771}'),
     ("go.peds", '\u{e716}'),
     ("go.vehicle", '\u{e804}'),
-    ("go.spawn", '\u{e804}'),
+    ("go.spawn.quick", '\u{e945}'),
+    ("go.spawn", '\u{e710}'),
     ("go.weapons", '\u{e81d}'),
     ("go.teleport", '\u{e707}'),
     ("go.world", '\u{e909}'),
@@ -38,6 +40,8 @@ const SIGNS: &[(&str, char)] = &[
     ("go.menu", '\u{e740}'),
     ("go.mods", '\u{ea86}'),
     ("player.heal", '\u{e95e}'),
+    ("player.keep_health", '\u{e95e}'),
+    ("player.extinguish", '\u{eb42}'),
     ("player.max_health", '\u{e710}'),
     ("player.cash", '\u{e8c7}'),
     ("player.clean", '\u{eb42}'),
@@ -62,6 +66,7 @@ const SIGNS: &[(&str, char)] = &[
     ("ped.count", '\u{e716}'),
     ("ped.god", '\u{ea18}'),
     ("ped.freeze", '\u{e718}'),
+    ("ped.behave", '\u{e805}'),
     ("ped.remove", '\u{e74d}'),
     ("vehicle.spawn_inside", '\u{e73e}'),
     ("vehicle.repair", '\u{e90f}'),
@@ -76,9 +81,20 @@ const SIGNS: &[(&str, char)] = &[
     ("vehicle.lights", '\u{ea18}'),
     ("vehicle.boost", '\u{e945}'),
     ("vehicle.burnout", '\u{e945}'),
+    ("vehicle.auto_repair", '\u{e90f}'),
+    ("vehicle.push", '\u{e72a}'),
+    ("vehicle.stop", '\u{e71a}'),
+    ("vehicle.full_beam", '\u{e793}'),
+    ("vehicle.locked", '\u{e72e}'),
+    ("vehicle.no_gravity", '\u{e74a}'),
+    ("vehicle.invisible", '\u{ed1a}'),
+    ("vehicle.burst_tyres", '\u{e7ba}'),
+    ("vehicle.break_doors", '\u{e785}'),
+    ("vehicle.explode", '\u{e945}'),
     ("vehicle.alarm", '\u{e767}'),
     ("vehicle.hazards", '\u{e7ba}'),
     ("vehicle.", '\u{e804}'),
+    ("weapons.drop", '\u{e74b}'),
     ("weapons.", '\u{e81d}'),
     ("teleport.save", '\u{e74e}'),
     ("teleport.second", '\u{e77b}'),
@@ -89,7 +105,9 @@ const SIGNS: &[(&str, char)] = &[
     ("world.speed", '\u{e916}'),
     ("world.empty", '\u{e804}'),
     ("world.flee", '\u{e805}'),
+    ("world.explosion", '\u{e945}'),
     ("world.fires", '\u{eb42}'),
+    ("weather.random", '\u{e8b1}'),
     ("weather.freeze", '\u{e718}'),
     ("weather.", '\u{e753}'),
     ("time.forward", '\u{e72a}'),
@@ -104,8 +122,12 @@ const SIGNS: &[(&str, char)] = &[
     ("settings.about", INFO),
 ];
 
-/// The sign of the item `id`; none for a model in a list, or a mod's item.
+/// The sign of the item `id`; none for a person in a list, or a mod's item.
 pub fn of(id: &str) -> Option<char> {
+    crate::vehicle_signs::of(id).or_else(|| of_the_font(id))
+}
+
+fn of_the_font(id: &str) -> Option<char> {
     SIGNS.iter().find(|(start, _)| id.starts_with(start)).map(|(_, sign)| *sign)
 }
 

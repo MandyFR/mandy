@@ -51,6 +51,7 @@ pub mod settings;
 pub mod shown;
 pub mod style;
 pub mod tree;
+mod vehicle_signs;
 pub mod vehicles;
 
 pub use app::{

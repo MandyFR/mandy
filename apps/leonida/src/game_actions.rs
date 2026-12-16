@@ -20,6 +20,9 @@
 //!   Teleport page goes there too), `lift <metres>` (that far above the player's place in the world),
 //!   `action <menu id>` (a menu action, such as `action weapons.all`) and
 //!   `native <0x hash> [slots]` (any native, its results into the log: the arguments are the asker's).
+//!   `menu <menu id> [value]` gives any item of the menu a value as its keys would, `check` logs the items that
+//!   cannot be done.
+//! - `LEONIDA_GAME_ACTIONS_FILE=<path>` does the lines added to that file as they come, the same commands.
 //! - `LEONIDA_GAME_ACTIONS_WARP=1` lets a teleport write the ped's position on the title's thread: an
 //!   experiment, the title's own function for moving a ped was not found.
 //!
@@ -791,6 +794,10 @@ fn index_of(hashes: &[u32], hash: u32) -> Option<usize> {
 enum Command {
     Do(Request),
     WeatherNamed(String),
+    /// An item of the menu by its id, and the value its keys would give it.
+    Menu(String, Option<f64>),
+    /// Every item of the menu that cannot be done now, into the log.
+    Check,
 }
 
 fn parse_command(text: &str) -> Result<Command, String> {
@@ -892,8 +899,90 @@ fn parse_command(text: &str) -> Result<Command, String> {
                 args,
             }
         }
+        "menu" => {
+            let id = rest.first().ok_or("menu: an item's id, and its value")?;
+            let value = if rest.len() > 1 { Some(f64::from(float(1)?)) } else { None };
+            return Ok(Command::Menu((*id).to_owned(), value));
+        }
+        "check" => return Ok(Command::Check),
         _ => return Err(format!("{name}: not a command")),
     }))
+}
+
+/// What the menu gives item `id` for `value`: by the item's kind, as the menu itself would.
+fn menu_value(id: &str, value: Option<f64>) -> Result<Value, String> {
+    use leonida_menu::model::Kind;
+    let kind = leonida_menu::tree::pages().into_iter().flat_map(|p| p.items).find(|i| i.id == id).map(|i| i.kind);
+    let given = || value.ok_or_else(|| format!("menu: {id} takes a value"));
+    Ok(match kind.ok_or_else(|| format!("menu: {id} is not an item"))? {
+        Kind::Toggle => Value::Bool(given()? != 0.0),
+        Kind::Number { .. } => Value::Number(given()?),
+        Kind::Choice(_) => Value::Index(given()? as usize),
+        _ => Value::None,
+    })
+}
+
+/// Does a command of a test: queued for the title's thread, or given to the menu's own hook as a key press would.
+fn run_command(command: Command) {
+    let request = match command {
+        Command::Do(request) => request,
+        Command::WeatherNamed(name) => {
+            let found = GAME.get().and_then(Game::weather).and_then(|w| index_of(&w.hashes, joaat(&name)));
+            match found {
+                Some(index) => Request::Weather(index as u32),
+                None => return log(&format!("the title has no weather type named {name}")),
+            }
+        }
+        Command::Menu(id, value) => {
+            let can = available(&id);
+            let done = match can {
+                Some(Err(why)) => format!("cannot be done: {why}"),
+                None => "nothing stands behind it".to_owned(),
+                Some(Ok(())) => match menu_value(&id, value) {
+                    Ok(value) => format!("{:?}", apply(&id, value)),
+                    Err(why) => why,
+                },
+            };
+            return log(&format!("menu {id} {value:?}: {done}"));
+        }
+        Command::Check => {
+            for item in leonida_menu::tree::pages().into_iter().flat_map(|p| p.items) {
+                if !item.id.is_empty() && !item.id.starts_with("go.") {
+                    match available(item.id) {
+                        Some(Ok(())) => {}
+                        Some(Err(why)) => log(&format!("check {}: {why}", item.id)),
+                        None => log(&format!("check {}: nothing of the title's stands behind it", item.id)),
+                    }
+                }
+            }
+            return log("check done");
+        }
+    };
+    log(&format!("asking {request:?} (updates so far: {})", FRAMES.load(Ordering::Relaxed)));
+    ask(request);
+}
+
+/// `LEONIDA_GAME_ACTIONS_FILE`: the lines added to that file are commands, done as they come (a test that looks at
+/// what each did before it asks the next).
+fn follow_file(path: PathBuf) {
+    let mut done = std::fs::metadata(&path).map_or(0, |m| m.len() as usize);
+    let spawned = std::thread::Builder::new().name("leonida-game-actions-file".into()).spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let Ok(text) = std::fs::read(&path) else { continue };
+        done = done.min(text.len());
+        let Some(end) = text[done..].iter().rposition(|b| *b == b'\n') else { continue };
+        let new = String::from_utf8_lossy(&text[done..done + end]).into_owned();
+        done += end + 1;
+        for line in new.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            match parse_command(line) {
+                Ok(command) => run_command(command),
+                Err(why) => log(&format!("{line}: {why}")),
+            }
+        }
+    });
+    if spawned.is_err() {
+        log("the commands' file could not be followed");
+    }
 }
 
 /// `LEONIDA_GAME_ACTIONS_RUN`: `<seconds>:<command>` parts between `;`, in the order given.
@@ -2133,6 +2222,7 @@ fn script_command(text: &str) -> Result<(), String> {
                 found.ok_or_else(|| format!("the title has no weather type named {name}"))? as u32,
             )
         }
+        Command::Menu(..) | Command::Check => return Err("menu and check are for tests, not for a script".into()),
     };
     let spawn = matches!(request, Request::Spawn(_));
     if spawn {
@@ -2300,7 +2390,7 @@ fn available(id: &str) -> Option<Result<(), String>> {
         }),
         id if SPAWNS.contains(&id) || id.starts_with("spawn.v.") => game.ready(CHEAT_SITES, true),
         "player.wanted" | "player.clear_wanted" => game.ready(WANTED_SITES, true),
-        "time.hour" | "time.forward" | "time.back" | "time.system" => {
+        "time.preset" | "time.hour" | "time.forward" | "time.back" | "time.system" => {
             game.ready(CLOCK_SITES, false)
         }
         "time.paused" => game.ready(PAUSE_SITES, false),
@@ -2315,6 +2405,9 @@ fn available(id: &str) -> Option<Result<(), String>> {
     })
 }
 
+/// The times of day offered by name, in the order of the menu's `DAYTIMES`, from the earliest.
+const PRESETS: [(i32, i32); 6] = [(6, 0), (9, 0), (12, 0), (16, 0), (19, 30), (23, 30)];
+
 fn value(id: &str) -> Option<Value> {
     let game = GAME.get()?;
     Some(match id {
@@ -2325,6 +2418,11 @@ fn value(id: &str) -> Option<Value> {
         }
         "player.god" => Value::Bool(GOD.load(Ordering::Relaxed)),
         "time.hour" => Value::Number(f64::from(game.clock().map_or(0, |(hour, _, _)| hour))),
+        "time.preset" => {
+            let now = game.clock().map_or(0, |(hour, minute, _)| hour * 60 + minute);
+            // Before dawn is still the night.
+            Value::Index(PRESETS.iter().rposition(|(h, m)| h * 60 + m <= now).unwrap_or(PRESETS.len() - 1))
+        }
         "time.paused" => {
             let paused = game
                 .at(Site::ClockPaused)
@@ -2424,6 +2522,10 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             let hour = (hour.round() as i32).rem_euclid(24);
             asked(Request::Hour(hour), format!("Asked for {hour}:00."))
         }
+        ("time.preset", Value::Index(i)) if i < PRESETS.len() => {
+            let (hour, minute) = PRESETS[i];
+            asked(Request::Time { hour, minute, second: 0 }, "Sent to the game.".into())
+        }
         ("time.forward", _) => asked(Request::Hours(1), "Asked for an hour on.".into()),
         ("time.back", _) => asked(Request::Hours(-1), "Asked for an hour back.".into()),
         ("time.paused", Value::Bool(on)) => asked(
@@ -2494,29 +2596,7 @@ fn run_script(script: Vec<(f32, Command)>) {
             for (at, command) in script {
                 let wait = Duration::from_secs_f32(at).saturating_sub(start.elapsed());
                 std::thread::sleep(wait);
-                let request = match command {
-                    Command::Do(request) => request,
-                    Command::WeatherNamed(name) => {
-                        let found = GAME
-                            .get()
-                            .and_then(Game::weather)
-                            .and_then(|w| index_of(&w.hashes, joaat(&name)));
-                        match found {
-                            Some(index) => Request::Weather(index as u32),
-                            None => {
-                                log(&format!(
-                                    "at {at} s: the title has no weather type named {name}"
-                                ));
-                                continue;
-                            }
-                        }
-                    }
-                };
-                log(&format!(
-                    "at {at} s: asking {request:?} (updates so far: {})",
-                    FRAMES.load(Ordering::Relaxed)
-                ));
-                ask(request);
+                run_command(command);
             }
         });
     if spawned.is_err() {
@@ -2632,6 +2712,9 @@ fn start(
         look: script_look,
         exit: script_exit,
     });
+    if let Some(path) = std::env::var_os("LEONIDA_GAME_ACTIONS_FILE") {
+        follow_file(path.into());
+    }
     if let Ok(text) = std::env::var("LEONIDA_GAME_ACTIONS_RUN") {
         match parse_script(&text) {
             Ok(script) => run_script(script),

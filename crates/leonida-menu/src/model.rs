@@ -194,6 +194,11 @@ impl Menu {
         }
     }
 
+    /// Shows `line` as the backend's last answer, until the cursor moves.
+    pub fn tell(&mut self, line: String, warns: bool) {
+        self.message = Some((line, warns));
+    }
+
     pub fn is_open(&self) -> bool {
         self.open
     }

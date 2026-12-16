@@ -74,7 +74,15 @@ impl Fonts {
             body: text(Face::Body, px(BODY_PX)),
             bold: text(Face::Bold, px(CAPTION_PX)),
             small: text(Face::Body, px(SMALL_PX)),
-            icons: signs(px(ICON_PX)),
+            icons: {
+                let mut atlas = signs(px(ICON_PX));
+                // Without the system's font there are no signs at all: the rows keep their place.
+                if !atlas.extra.is_empty() {
+                    atlas.extra.extend(crate::vehicle_signs::glyphs(px(ICON_PX)));
+                    atlas.extra.sort_by_key(|(c, _)| *c);
+                }
+                atlas
+            },
             hints: signs(px(HINT_PX)),
             scale,
         }

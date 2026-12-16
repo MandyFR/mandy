@@ -10,17 +10,19 @@
 //! The natives' hashes are those of modpapi/scripthook-vi's native database (CC BY 4.0); none of those called here
 //! asks which script runs, as far as their direct calls go.
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use leonida_loader::game_actions as places;
 use leonida_menu::model::Value;
 use leonida_menu::peds::{self, Ped};
 
 use super::{
-    ANY4, GET_ENTITY_COORDS, Game, HAS_MODEL_LOADED, IS_MODEL_IN_CDIMAGE, PLAYER_PED_ID, REQUEST_MODEL, SET_ENTITY_INVINCIBLE, bytes,
-    find_once, log, mem, read_u32, rel32_target,
+    ANY4, GET_ENTITY_COORDS, Game, HAS_MODEL_LOADED, IS_MODEL_IN_CDIMAGE, PLAYER_PED_ID, REQUEST_MODEL, SET_ENTITY_INVINCIBLE,
+    SET_MODEL_AS_NO_LONGER_NEEDED, bytes, find_once, log, mem, read_u32, rel32_target,
 };
 
 const SET_PLAYER_MODEL: u64 = 0x895C_EAF9_12BF_C7FF;
@@ -40,8 +42,16 @@ const TASK_STAND_STILL: u64 = 0x126C_E6A6_6E64_1EC1;
 const TASK_FOLLOW_TO_OFFSET_OF_ENTITY: u64 = 0xCA84_7381_CFB5_1BD1;
 /// (ped, int ms, ped to face, int ms, int flags).
 const TASK_HANDS_UP: u64 = 0x8658_06EF_0D15_4CE6;
+/// (ped, int ms, ped to hide from, int).
+const TASK_COWER: u64 = 0x716F_71EA_C14E_0161;
 /// (ped, ped target, hash, int, int combat flags, int threat response flags).
 const TASK_COMBAT_PED: u64 = 0xF845_3B7B_0E99_1B7B;
+/// (Vector3, Vector3* ground, Vector3* normal) -> BOOL.
+const GET_GROUND_Z: u64 = 0x9CE6_1954_D5D6_3565;
+/// () -> how many more peds the title has room for.
+const FREE_PED_SLOTS: u64 = 0x356E_A71D_CEC8_8712;
+/// GET_CLOSEST_PED's kind of ped: any. 0 is the player's own kind, which found nobody.
+const ANY_KIND: u64 = u32::MAX as u64;
 
 const SKIN_NATIVES: &[u64] =
     &[PLAYER_PED_ID, GET_PLAYER_INDEX, GET_ENTITY_MODEL, REQUEST_MODEL, HAS_MODEL_LOADED, SET_PLAYER_MODEL];
@@ -51,13 +61,28 @@ const FREEZE_NATIVES: &[u64] = &[PLAYER_PED_ID, GET_CLOSEST_PED, GET_ENTITY_COOR
 
 /// How far around the player a ped is looked for, in metres, and the most of ours at once.
 const REACH: f32 = 15.0;
-const MOST: usize = 20;
-/// How far ahead of the player one is spawned, and between two.
+const MOST: usize = 150;
+/// How many are spawned at once, in the order of the menu's `COUNTS`.
+const COUNTS: [u8; 9] = [1, 2, 3, 5, 10, 15, 20, 30, 50];
+/// Room left in the title's pool for its own peds.
+const SPARE_SLOTS: u32 = 8;
+/// How far ahead of the player the first row is spawned, between two of a row, and between two rows.
 const AHEAD: f32 = 3.0;
-const BESIDE: f32 = 1.2;
-/// Updates a model may take to load, and a ped to be made.
-const MODEL_WAIT: u64 = 900;
-const MAKE_WAIT: u64 = 900;
+const BESIDE: f32 = 1.3;
+const BEHIND: f32 = 1.5;
+/// How much higher or lower than the player's own ground one may stand: past that (the sea under a pier), they are
+/// brought next to the player.
+const STEP: f32 = 2.5;
+/// How many are asked of the title in one update, and for how long those that wait are kept.
+const AT_ONCE: usize = 3;
+const QUEUE_WAIT: Duration = Duration::from_secs(60);
+/// How long a model may take to load, and the updates between two requests for it.
+const MODEL_WAIT: Duration = Duration::from_secs(25);
+const ASK_EVERY: u64 = 30;
+/// Updates a ped may take to be made.
+const MAKE_WAIT: u64 = 1800;
+/// Updates between two looks at which of ours are still there.
+const PRUNE_EVERY: u64 = 60;
 /// Updates between two looks at who is around to freeze.
 const FREEZE_EVERY: u64 = 30;
 
@@ -70,6 +95,17 @@ enum Ask {
     Spawn(u64),
     SpawnClosest,
     Remove,
+    /// The behaviour chosen now, to all of ours.
+    Behave,
+}
+
+/// One to spawn, waiting for room in the title's queue.
+#[derive(Clone, Copy, Debug)]
+struct Todo {
+    key: u64,
+    place: [f32; 3],
+    heading: f32,
+    since: Instant,
 }
 
 /// A model asked of the title, until it is loaded: then what is done with it.
@@ -78,7 +114,7 @@ struct Wait {
     key: u64,
     /// `None`: the player takes its looks; else so many are spawned.
     spawn: Option<u32>,
-    since: u64,
+    since: Instant,
 }
 
 /// The menu's thread and the title's share these; each is held for a push or a take only.
@@ -90,10 +126,13 @@ static MAKING: Mutex<Vec<(i32, u64)>> = Mutex::new(Vec::new());
 static MADE: Mutex<Vec<(i32, usize)>> = Mutex::new(Vec::new());
 /// Our peds' references.
 static MINE: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
+static TODO: Mutex<VecDeque<Todo>> = Mutex::new(VecDeque::new());
+static PRUNED_AT: AtomicU64 = AtomicU64::new(0);
 static FROZEN: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
 
 static BEHAVIOUR: AtomicUsize = AtomicUsize::new(0);
-static COUNT: AtomicU8 = AtomicU8::new(1);
+/// The place in [`COUNTS`].
+static COUNT: AtomicU8 = AtomicU8::new(0);
 static INVINCIBLE: AtomicBool = AtomicBool::new(false);
 static FREEZE: AtomicBool = AtomicBool::new(false);
 static FREEZE_CHANGED: AtomicBool = AtomicBool::new(false);
@@ -108,6 +147,7 @@ const STAY: usize = 1;
 const FOLLOW: usize = 2;
 const HANDS_UP: usize = 3;
 const ATTACK: usize = 4;
+const COWER: usize = 5;
 
 fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -354,14 +394,14 @@ impl Game {
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
-    unsafe fn create_ped(&self, key: u64, place: [f32; 3], heading: f32) -> Result<i32, String> {
+    unsafe fn create_ped(&self, key: u64, place: [f32; 3], heading: f32) -> Result<i32, &'static str> {
         let at = self.creation().ok_or("the title's creation of a ped was not found")?;
         let factory = mem::read_u64(at.factory).unwrap_or(0) as usize;
         let room = (factory >= 0x10000).then(|| (read_u32(factory + 0x18), read_u32(factory + 0x1C)));
         match room {
             Some((Some(used), Some(most))) if used != most => {}
-            Some((Some(_), Some(_))) => return Err("the title's queue of peds is full".into()),
-            _ => return Err("the title's factory is not there".into()),
+            Some((Some(_), Some(_))) => return Err(QUEUE_FULL),
+            _ => return Err("the title's factory is not there"),
         }
         // SAFETY: the functions the native calls, found in its code, with the arguments it gives them.
         let (model, init, create, free) = unsafe {
@@ -381,7 +421,7 @@ impl Game {
         let kind = if info >= 0x10000 { mem::read_vec(info + 0x99, 1) } else { None };
         // Type 6 is a ped's: the creation asks the same.
         if kind.is_none_or(|k| k[0] & 7 != 6) {
-            return Err("the title has no ped of this model".into());
+            return Err("the title has no ped of this model");
         }
         let mut p = Box::new(Parameters([0; 0x240]));
         let matrix = standing(place, heading);
@@ -425,7 +465,7 @@ impl Game {
             // SAFETY: as above.
             unsafe { release(object) };
         }
-        if id == -1 { Err("the title made no ped".into()) } else { Ok(id) }
+        if id == -1 { Err("the title made no ped") } else { Ok(id) }
     }
 
     /// The reference of an entity the title just made, checked to be one.
@@ -475,8 +515,8 @@ impl Game {
         for point in points_around(here) {
             let mut out = Two([0; 2]);
             let [a, b] = vector(point);
-            let args = [a, b, float(POINT_REACH), 1, 1, (&raw mut out.0) as u64, 0, 0, 0, 0];
-            // SAFETY: GET_CLOSEST_PED: a place, how far, two flags, where the reference goes, four flags.
+            let args = [a, b, float(POINT_REACH), 1, 1, (&raw mut out.0) as u64, 0, 0, 0, ANY_KIND];
+            // SAFETY: GET_CLOSEST_PED: a place, how far, two flags, where the reference goes, three flags, the kind.
             unsafe { self.native(GET_CLOSEST_PED, &args) }?;
             if out.0[0] == 0 || out.0 == me || found.iter().any(|(_, of)| *of == out.0) {
                 continue;
@@ -546,6 +586,7 @@ pub(super) fn available(game: &Game, id: &str) -> Option<Result<(), String>> {
     Some(match id {
         "ped.behaviour" | "ped.count" | "ped.god" => Ok(()),
         "ped.freeze" => have(game, FREEZE_NATIVES),
+        "ped.behave" => have(game, &[PLAYER_PED_ID]),
         "ped.remove" => have(game, &[]).and_then(|()| game.removal().map(|_| ()).ok_or_else(|| MISSING.to_owned())),
         "ped.closest" => have(game, CLOSEST_NATIVES).and_then(|()| spawns()),
         "skin.closest" => have(game, CLOSEST_NATIVES).and_then(|()| have(game, SKIN_NATIVES)),
@@ -558,7 +599,7 @@ pub(super) fn available(game: &Game, id: &str) -> Option<Result<(), String>> {
 pub(super) fn value(id: &str) -> Option<Value> {
     Some(match id {
         "ped.behaviour" => Value::Index(BEHAVIOUR.load(Ordering::Relaxed)),
-        "ped.count" => Value::Number(f64::from(COUNT.load(Ordering::Relaxed))),
+        "ped.count" => Value::Index(usize::from(COUNT.load(Ordering::Relaxed))),
         "ped.god" => Value::Bool(INVINCIBLE.load(Ordering::Relaxed)),
         "ped.freeze" => Value::Bool(FREEZE.load(Ordering::Relaxed)),
         _ => return None,
@@ -576,8 +617,8 @@ pub(super) fn apply(id: &str, value: Value) -> Option<Result<Option<String>, Str
             BEHAVIOUR.store(i, Ordering::Relaxed);
             Ok(None)
         }
-        ("ped.count", Value::Number(n)) => {
-            COUNT.store(n.round().clamp(1.0, 5.0) as u8, Ordering::Relaxed);
+        ("ped.count", Value::Index(i)) if i < COUNTS.len() => {
+            COUNT.store(i as u8, Ordering::Relaxed);
             Ok(None)
         }
         ("ped.god", Value::Bool(on)) => {
@@ -589,8 +630,9 @@ pub(super) fn apply(id: &str, value: Value) -> Option<Result<Option<String>, Str
             FREEZE_CHANGED.store(true, Ordering::Release);
             shown(on)
         }
-        ("ped.remove", _) if locked(&MINE).is_empty() => Err("None of yours is there.".into()),
+        ("ped.behave" | "ped.remove", _) if locked(&MINE).is_empty() && locked(&TODO).is_empty() => Err("None of yours is there.".into()),
         ("ped.remove", _) => ask(Ask::Remove, "Sent to the game.".into()),
+        ("ped.behave", _) => ask(Ask::Behave, "Sent to the game.".into()),
         ("ped.closest", _) if full() => Err(TOO_MANY.into()),
         ("ped.closest", _) => ask(Ask::SpawnClosest, "Asked for the closest NPC.".into()),
         ("skin.closest", _) => ask(Ask::SkinOfClosest, "Asked for the looks of the closest NPC.".into()),
@@ -608,10 +650,16 @@ pub(super) fn apply(id: &str, value: Value) -> Option<Result<Option<String>, Str
     })
 }
 
-const TOO_MANY: &str = "You have 20 NPCs already: remove them first.";
+const TOO_MANY: &str = "You have 150 NPCs already: remove them first.";
+
+/// How many are ours: there, being made, or waiting.
+fn ours() -> usize {
+    let (mine, making, todo) = (locked(&MINE).len(), locked(&MAKING).len(), locked(&TODO).len());
+    mine + making + todo
+}
 
 fn full() -> bool {
-    locked(&MINE).len() + locked(&MAKING).len() >= MOST
+    ours() >= MOST
 }
 
 // ---- The title's side --------------------------------------------------------------------------------------------
@@ -621,6 +669,8 @@ pub(super) fn waits(frame: u64) -> bool {
     ASKED.try_lock().is_ok_and(|a| !a.is_empty())
         || WAITS.try_lock().is_ok_and(|w| !w.is_empty())
         || MADE.try_lock().is_ok_and(|m| !m.is_empty())
+        || TODO.try_lock().is_ok_and(|t| !t.is_empty())
+        || (frame >= PRUNED_AT.load(Ordering::Relaxed) + PRUNE_EVERY && MINE.try_lock().is_ok_and(|m| !m.is_empty()))
         || FREEZE_CHANGED.load(Ordering::Relaxed)
         || (FREEZE.load(Ordering::Relaxed) && frame >= FREEZE_AT.load(Ordering::Relaxed) + FREEZE_EVERY)
 }
@@ -638,12 +688,18 @@ pub(super) unsafe fn step(game: &Game, frame: u64) {
         // SAFETY: forwarded from this function's contract.
         if let Err(why) = unsafe { take(game, what, frame) } {
             log(&format!("update {frame}: NPCs: {what:x?} not done: {why}"));
+            tell(&what, &why);
         }
     }
     // SAFETY: as above, for each of these.
     unsafe {
         models(game, frame);
+        feed(game, frame);
         greet(game, frame);
+        if frame >= PRUNED_AT.load(Ordering::Relaxed) + PRUNE_EVERY {
+            PRUNED_AT.store(frame, Ordering::Relaxed);
+            prune(game);
+        }
         if FREEZE_CHANGED.swap(false, Ordering::Acquire)
             || (FREEZE.load(Ordering::Relaxed) && frame >= FREEZE_AT.load(Ordering::Relaxed) + FREEZE_EVERY)
         {
@@ -660,7 +716,7 @@ pub(super) unsafe fn step(game: &Game, frame: u64) {
 /// # Safety
 /// On the title's thread, from the deferred call.
 unsafe fn take(game: &Game, what: Ask, frame: u64) -> Result<(), String> {
-    let count = u32::from(COUNT.load(Ordering::Relaxed));
+    let count = u32::from(COUNTS[usize::from(COUNT.load(Ordering::Relaxed)) % COUNTS.len()]);
     // SAFETY: forwarded from this function's contract.
     let (key, spawn) = unsafe {
         match what {
@@ -670,6 +726,15 @@ unsafe fn take(game: &Game, what: Ask, frame: u64) -> Result<(), String> {
             Ask::Spawn(key) => (key, Some(count)),
             Ask::SpawnClosest => (game.closest_model()?.key, Some(count)),
             Ask::Remove => return remove(game, frame),
+            Ask::Behave => {
+                let behaviour = BEHAVIOUR.load(Ordering::Relaxed);
+                let mine = locked(&MINE).clone();
+                for ped in &mine {
+                    behave(game, *ped, behaviour)?;
+                }
+                log(&format!("update {frame}: NPCs: behaviour {behaviour} given to {}", mine.len()));
+                return Ok(());
+            }
         }
     };
     if game.natives.find(IS_MODEL_IN_CDIMAGE).is_some()
@@ -685,7 +750,7 @@ unsafe fn take(game: &Game, what: Ask, frame: u64) -> Result<(), String> {
         // The looks asked last are the ones put on.
         waits.retain(|w| w.spawn.is_some());
     }
-    waits.push(Wait { key, spawn, since: frame });
+    waits.push(Wait { key, spawn, since: Instant::now() });
     Ok(())
 }
 
@@ -700,10 +765,18 @@ unsafe fn models(game: &Game, frame: u64) {
         // SAFETY: HAS_MODEL_LOADED takes a model.
         let loaded = unsafe { game.native(HAS_MODEL_LOADED, &[w.key]) }.is_ok_and(|out| out[0] as u32 != 0);
         if !loaded {
-            if frame < w.since + MODEL_WAIT {
+            if w.since.elapsed() < MODEL_WAIT {
+                // Asked again now and then: a request the title let go of is never answered.
+                if frame.is_multiple_of(ASK_EVERY) {
+                    // SAFETY: REQUEST_MODEL takes a model and a flag.
+                    let _ = unsafe { game.native(REQUEST_MODEL, &[w.key, 0]) };
+                }
                 still.push(w);
             } else {
                 log(&format!("update {frame}: NPCs: the model {:#018x} did not load", w.key));
+                leonida_menu::knobs::tell("The game could not load this model now: try again in a moment.", true);
+                // SAFETY: forwarded from this function's contract.
+                unsafe { let_go(game, w.key) };
             }
             continue;
         }
@@ -711,15 +784,105 @@ unsafe fn models(game: &Game, frame: u64) {
         let done = unsafe {
             match w.spawn {
                 None => wear(game, w.key),
-                Some(count) => spawn(game, w.key, count, frame),
+                Some(count) => spawn(game, w.key, count),
             }
         };
         match done {
             Ok(line) => log(&format!("update {frame}: NPCs: {line}")),
-            Err(why) => log(&format!("update {frame}: NPCs: {:#018x} not done: {why}", w.key)),
+            Err(why) => {
+                log(&format!("update {frame}: NPCs: {:#018x} not done: {why}", w.key));
+                tell(&if w.spawn.is_some() { Ask::Spawn(w.key) } else { Ask::Skin(w.key) }, &why);
+            }
+        }
+        if w.spawn.is_none() {
+            // Worn, the model stays with the player; a spawn's goes once the last is made ([`feed`]).
+            // SAFETY: forwarded from this function's contract.
+            unsafe { let_go(game, w.key) };
         }
     }
     locked(&WAITS).extend(still);
+}
+
+/// Lets go of a model asked for, unless something of ours still waits for it: kept, every model ever asked for stays
+/// in the title's memory, until it loads no more.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+unsafe fn let_go(game: &Game, key: u64) {
+    let used = locked(&TODO).iter().any(|t| t.key == key) || locked(&WAITS).iter().any(|w| w.key == key);
+    if !used {
+        // SAFETY: SET_MODEL_AS_NO_LONGER_NEEDED takes a model.
+        let _ = unsafe { game.native(SET_MODEL_AS_NO_LONGER_NEEDED, &[key]) };
+    }
+}
+
+/// Says in the menu why something asked was not done: what the log says is seen by nobody.
+fn tell(what: &Ask, why: &str) {
+    let line = match what {
+        _ if why.contains("in a vehicle") => "Get out of the vehicle first.",
+        Ask::SkinOfClosest | Ask::SpawnClosest => "Nobody close enough to copy: get closer to someone.",
+        Ask::Spawn(_) | Ask::Skin(_) => "The game does not have this model.",
+        _ => return,
+    };
+    leonida_menu::knobs::tell(line, true);
+}
+
+/// Asks the title for those that wait, as many as it has room for.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+unsafe fn feed(game: &Game, frame: u64) {
+    if locked(&TODO).is_empty() {
+        return;
+    }
+    // SAFETY: the native takes nothing.
+    let free = unsafe { game.native(FREE_PED_SLOTS, &[]) }.map_or(u32::MAX, |out| out[0] as u32);
+    let room = (free.saturating_sub(SPARE_SLOTS) as usize).saturating_sub(locked(&MAKING).len());
+    for _ in 0..AT_ONCE.min(room) {
+        let Some(t) = locked(&TODO).pop_front() else { break };
+        // SAFETY: forwarded from this function's contract.
+        match unsafe { game.create_ped(t.key, t.place, t.heading) } {
+            Ok(id) => locked(&MAKING).push((id, frame)),
+            Err(QUEUE_FULL) => {
+                locked(&TODO).push_front(t);
+                break;
+            }
+            Err(why) => {
+                log(&format!("update {frame}: NPCs: {:#018x} not made: {why}", t.key));
+                tell(&Ask::Spawn(t.key), why);
+                locked(&TODO).retain(|o| o.key != t.key);
+            }
+        }
+        // SAFETY: forwarded from this function's contract.
+        unsafe { let_go(game, t.key) };
+    }
+    let late = {
+        let mut todo = locked(&TODO);
+        let before = todo.len();
+        todo.retain(|t| t.since.elapsed() < QUEUE_WAIT);
+        before - todo.len()
+    };
+    if late > 0 {
+        log(&format!("update {frame}: NPCs: {late} not made: no room in the title's pool ({free} free)"));
+        leonida_menu::knobs::tell("The game has no room for more people here.", true);
+    }
+}
+
+const QUEUE_FULL: &str = "the title's queue of peds is full";
+
+/// Forgets those of ours that are gone (killed and cleared away, or left far behind): they counted for ever.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+unsafe fn prune(game: &Game) {
+    let Some(at) = game.removal() else { return };
+    // SAFETY: the function DELETE_PED looks its entity up with, found in its code.
+    let entity_of =
+        unsafe { std::mem::transmute::<usize, unsafe extern "win64" fn(*const [u64; 2]) -> usize>(at.entity_of) };
+    #[repr(C, align(16))]
+    struct Two([u64; 2]);
+    // SAFETY: as above, on the title's thread; a reference whose entity is gone gives 0.
+    locked(&MINE).retain(|ped| unsafe { entity_of(&Two(*ped).0) } != 0);
 }
 
 /// Gives the player the model `key`.
@@ -745,11 +908,25 @@ unsafe fn wear(game: &Game, key: u64) -> Result<String, String> {
     Ok(format!("the player has the model {key:#018x}{}", if own { ", their own" } else { "" }))
 }
 
-/// Asks for `count` peds of the model `key` ahead of the player, facing them.
+/// The height of the ground under `from`, where the title has it loaded.
 ///
 /// # Safety
 /// On the title's thread, from the deferred call.
-unsafe fn spawn(game: &Game, key: u64, count: u32, frame: u64) -> Result<String, String> {
+unsafe fn ground(game: &Game, from: [f32; 3]) -> Option<f32> {
+    #[repr(C, align(16))]
+    struct Slots([u64; 4]);
+    let (mut at, mut normal) = (Slots([0; 4]), Slots([0; 4]));
+    let [a, b] = vector(from);
+    // SAFETY: the place's two slots, then two places of four slots each for what it writes.
+    let hit = unsafe { game.native(GET_GROUND_Z, &[a, b, (&raw mut at.0) as u64, (&raw mut normal.0) as u64]) }.ok()?;
+    (hit[0] as u32 != 0).then(|| super::effects::height(at.0[1]).or_else(|| super::effects::height(at.0[0])))?
+}
+
+/// Puts `count` peds of the model `key` ahead of the player, facing them, among those asked of the title.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+unsafe fn spawn(game: &Game, key: u64, count: u32) -> Result<String, String> {
     // SAFETY: forwarded from this function's contract.
     let here = unsafe { game.world_position() }.ok_or("the player's place does not read")?;
     let ahead = game.forward().ok_or("the player's heading does not read")?;
@@ -758,25 +935,50 @@ unsafe fn spawn(game: &Game, key: u64, count: u32, frame: u64) -> Result<String,
         return Err("the player faces no way".into());
     }
     let way = [ahead[0] / length, ahead[1] / length];
-    let mut asked = 0;
+    let count = (count as usize).min(MOST.saturating_sub(ours())) as u32;
+    // SAFETY: forwarded from this function's contract.
+    let mine = unsafe { ground(game, [here[0], here[1], here[2] + 0.5]) };
+    let mut brought = 0;
     for i in 0..count {
-        if full() {
-            break;
+        let (mut place, heading) = spot(here, way, i, count);
+        if let Some(mine) = mine {
+            // SAFETY: as above.
+            match unsafe { ground(game, [place[0], place[1], here[2] + STEP]) } {
+                Some(z) if (z - mine).abs() <= STEP => place[2] = here[2] + (z - mine) + 0.05,
+                // Nothing to stand on there: round the player.
+                _ => {
+                    place = beside(here, brought);
+                    brought += 1;
+                }
+            }
         }
-        let (place, heading) = spot(here, way, i, count);
-        // SAFETY: as above.
-        let id = unsafe { game.create_ped(key, place, heading) }?;
-        locked(&MAKING).push((id, frame));
-        asked += 1;
+        locked(&TODO).push_back(Todo { key, place, heading, since: Instant::now() });
     }
-    Ok(format!("{asked} of the model {key:#018x} asked for"))
+    Ok(format!("{count} of the model {key:#018x} asked for, {brought} of them round the player"))
 }
 
-/// The place and the heading of the `i`th of `count` in a row ahead of `here`, turned to it.
+/// How many stand side by side when `count` are spawned: a block twice as wide as deep.
+fn abreast(count: u32) -> u32 {
+    (1..=count.max(1)).find(|w| w * w >= count * 2).unwrap_or(count.max(1)).max(count.min(5))
+}
+
+/// The `i`th place close round `here`.
+fn beside(here: [f32; 3], i: u32) -> [f32; 3] {
+    let (ring, at) = (i / 8, i % 8);
+    let (sin, cos) = ((at as f32 + 0.5 * (ring % 2) as f32) * std::f32::consts::TAU / 8.0).sin_cos();
+    let far = 1.6 + 1.2 * ring.min(2) as f32;
+    [here[0] + far * cos, here[1] + far * sin, here[2]]
+}
+
+/// The place and the heading of the `i`th of `count` in rows ahead of `here`, turned to it.
 fn spot(here: [f32; 3], way: [f32; 2], i: u32, count: u32) -> ([f32; 3], f32) {
-    let aside = (i as f32 - (count as f32 - 1.0) / 2.0) * BESIDE;
+    let wide = abreast(count);
+    let (row, at) = (i / wide, i % wide);
+    let in_row = wide.min(count - row * wide);
+    let aside = (at as f32 - (in_row as f32 - 1.0) / 2.0) * BESIDE;
+    let ahead = AHEAD + row as f32 * BEHIND;
     let place =
-        [here[0] + way[0] * AHEAD + way[1] * aside, here[1] + way[1] * AHEAD - way[0] * aside, here[2]];
+        [here[0] + way[0] * ahead + way[1] * aside, here[1] + way[1] * ahead - way[0] * aside, here[2]];
     // Heading h looks along (-sin h, cos h): along -way here.
     (place, way[0].atan2(-way[1]))
 }
@@ -817,6 +1019,7 @@ fn task(behaviour: usize, me: [u64; 2]) -> (u64, Vec<u64>) {
             (TASK_FOLLOW_TO_OFFSET_OF_ENTITY, vec![me[0], me[1], a, b, float(3.0), for_ever, float(2.0), 1, 0, 0, 0, 0])
         }
         HANDS_UP => (TASK_HANDS_UP, vec![for_ever, me[0], me[1], for_ever, 0]),
+        COWER => (TASK_COWER, vec![for_ever, me[0], me[1], 0]),
         ATTACK => (TASK_COMBAT_PED, vec![me[0], me[1], 0, 0, 0, 16]),
         _ => (TASK_WANDER_STANDARD, vec![float(40_000.0), 0]),
     }
@@ -855,6 +1058,7 @@ unsafe fn remove(game: &Game, frame: u64) -> Result<(), String> {
             std::mem::transmute::<usize, unsafe extern "win64" fn(usize) -> bool>(at.destroy),
         )
     };
+    locked(&TODO).clear();
     let mine = std::mem::take(&mut *locked(&MINE));
     let (mut gone, mut left) = (0, Vec::new());
     #[repr(C, align(16))]
@@ -928,6 +1132,25 @@ mod tests {
     }
 
     #[test]
+    fn a_crowd_stands_in_rows_with_nobody_on_another() {
+        assert_eq!([1, 2, 5, 10, 50].map(abreast), [1, 2, 5, 5, 10]);
+        let all: Vec<[f32; 3]> = (0..50).map(|i| spot([0.0; 3], [0.0, 1.0], i, 50).0).collect();
+        for (i, a) in all.iter().enumerate() {
+            assert!(a[1] >= AHEAD, "ahead of the player");
+            for b in &all[i + 1..] {
+                assert!((a[0] - b[0]).hypot(a[1] - b[1]) > 1.2);
+            }
+        }
+        let round: Vec<[f32; 3]> = (0..16).map(|i| beside([0.0; 3], i)).collect();
+        assert!(round.iter().all(|p| (1.5..4.1).contains(&p[0].hypot(p[1]))));
+        assert_eq!(COUNTS.len(), leonida_menu::tree::COUNTS.len());
+        for (n, shown) in COUNTS.iter().zip(leonida_menu::tree::COUNTS) {
+            assert_eq!(n.to_string(), shown);
+        }
+        assert!(TOO_MANY.contains(&MOST.to_string()));
+    }
+
+    #[test]
     fn each_behaviour_has_its_native_with_the_slots_it_takes() {
         let slots = |b| {
             let (native, rest) = task(b, [1, 2]);
@@ -938,6 +1161,7 @@ mod tests {
         assert_eq!(slots(FOLLOW), (TASK_FOLLOW_TO_OFFSET_OF_ENTITY, 14));
         assert_eq!(slots(HANDS_UP), (TASK_HANDS_UP, 7));
         assert_eq!(slots(ATTACK), (TASK_COMBAT_PED, 8));
+        assert_eq!(slots(COWER), (TASK_COWER, 6));
     }
 
     #[test]

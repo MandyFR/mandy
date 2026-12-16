@@ -93,7 +93,11 @@ const SKIN_HELP: &str = "Take these looks. On foot only; yours come back with Be
 const SPAWN_HELP: &str = "Spawned in front of you.";
 
 /// What a new NPC does, in the order of the app's `game_actions::peds`.
-const BEHAVIOURS: [&str; 5] = ["Walks around", "Stays put", "Follows you", "Hands up", "Attacks you"];
+const BEHAVIOURS: [&str; 6] = ["Walks around", "Stays put", "Follows you", "Hands up", "Attacks you", "Cowers"];
+/// Times of day by name: in the order of the app's `PRESETS`.
+const DAYTIMES: [&str; 6] = ["Dawn", "Morning", "Noon", "Afternoon", "Dusk", "Night"];
+/// How many NPCs are spawned at once: in the order of the same.
+pub const COUNTS: [&str; 9] = ["1", "2", "3", "5", "10", "15", "20", "30", "50"];
 /// How fast the world goes: in the order of the app's `game_actions::world`.
 const SPEEDS: [&str; 4] = ["Normal", "75 %", "50 %", "25 %"];
 
@@ -177,10 +181,12 @@ pub fn pages() -> Vec<Page> {
             action("player.max_health", "Raise maximum health", "To 200, the game's limit, and heals you."),
             action("player.cash", "Money: 20 000 $", "Fills the cash you carry up to the game's cap (20 000 $)."),
             action("player.clean", "Clean blood and water", "Wash off blood and dry off."),
+            action("player.extinguish", "Put out the fire on you", "If you are burning."),
             action("player.bring_second", "Bring the other character here", "Jason or Lucia, whichever you are not playing."),
             action("player.launch", "Launch upwards", "Throws you some 8 metres up. The fall can hurt."),
             section("Abilities"),
             toggle("player.god", "God mode", "The player takes no damage."),
+            toggle("player.keep_health", "Health always full", "You take damage, and it heals at once."),
             toggle("player.stamina", "Unlimited stamina", "Run and swim without tiring."),
             toggle("player.breath", "Unlimited breath", "Stay underwater as long as you like."),
             toggle("player.ability", "Special ability always charged", "The special ability's meter stays full."),
@@ -216,12 +222,7 @@ pub fn pages() -> Vec<Page> {
         page("go.ped.search", "Search by name", "Type part of a name to find it.", PEDS_SEARCH),
         action("ped.closest", "Duplicate the closest NPC", "Another of the person or animal closest to you (15 m)."),
         Item::new("ped.behaviour", "Behaviour", "What an NPC does once spawned.", Kind::Choice(&BEHAVIOURS)),
-        Item::new(
-            "ped.count",
-            "How many",
-            "How many are spawned at once. 20 of yours at most.",
-            Kind::Number { min: 1.0, max: 5.0, step: 1.0, decimals: 0, suffix: "" },
-        ),
+        Item::new("ped.count", "How many", "How many are spawned at once. 150 of yours at most.", Kind::Choice(&COUNTS)),
         toggle("ped.god", "Invincible", "The NPCs you spawn take no damage."),
         section("Spawn"),
     ];
@@ -230,6 +231,7 @@ pub fn pages() -> Vec<Page> {
         section("Around you"),
         toggle("ped.freeze", "Freeze nearby NPCs", "Those within 15 m stay where they are until you turn it off."),
         toggle("world.flee", "Everyone flees", "People run away from you."),
+        action("ped.behave", "Give my NPCs this behaviour", "Those already there do what Behaviour says."),
         action("ped.remove", "Remove my NPCs", "Takes away those you spawned."),
     ]);
     pages[PEDS] = Page { title: "NPCs", items: people };
@@ -246,6 +248,10 @@ pub fn pages() -> Vec<Page> {
                 "Clears people and traffic within 150 m, your NPCs and any vehicle you are not in too.",
             ),
             action("world.fires", "Put out fires", "Every fire within 50 m."),
+            action("world.explosion", "Explosion ahead", "15 m in front of you."),
+            toggle("world.no_cops", "No police patrols", "No police appear by chance; they still come when you are wanted."),
+            toggle("world.no_trains", "No trains", "No more trains appear."),
+            toggle("world.no_boats", "No boats", "No more boats appear."),
         ],
     };
     pages[VEHICLE] = Page {
@@ -260,8 +266,11 @@ pub fn pages() -> Vec<Page> {
             action("vehicle.launch", "Launch upwards", "Throws the current vehicle into the air."),
             action("vehicle.open_doors", "Open all doors", "Open every door, the bonnet and the boot."),
             action("vehicle.close_doors", "Close all doors", "Shut them all."),
+            action("vehicle.push", "Full speed ahead", "Some 160 km/h at once, the way the vehicle points."),
+            action("vehicle.stop", "Stop dead", "Stands still at once."),
             section("Options"),
             toggle("vehicle.god", "Indestructible", "The current vehicle takes no damage."),
+            toggle("vehicle.auto_repair", "Repair automatically", "Fixed as soon as it is damaged."),
             toggle("vehicle.tyres", "Bulletproof tyres", "The current vehicle's tyres cannot burst."),
             toggle("vehicle.lights", "Unbreakable lights", "The current vehicle's lights cannot break."),
             toggle("vehicle.boost", "Speed boost", "Faster acceleration."),
@@ -269,6 +278,14 @@ pub fn pages() -> Vec<Page> {
             toggle("vehicle.seatbelt", "Seatbelt", "Never thrown through the windscreen."),
             toggle("vehicle.hazards", "Hazard lights", "Both indicators flash."),
             toggle("vehicle.alarm", "Alarm", "The car alarm is set."),
+            toggle("vehicle.full_beam", "Full beam", "The headlights at their brightest."),
+            toggle("vehicle.locked", "Doors locked", "Nobody can pull you out."),
+            toggle("vehicle.no_gravity", "No gravity", "The vehicle floats once off the ground."),
+            toggle("vehicle.invisible", "Invisible", "The vehicle is not seen."),
+            section("Wreck it"),
+            action("vehicle.burst_tyres", "Burst the tyres", "Every one of them."),
+            action("vehicle.break_doors", "Tear the doors off", "Doors, bonnet and boot."),
+            action("vehicle.explode", "Blow it up", "With you in it: turn God mode on first."),
             section("Details"),
             action(
                 "vehicle.tracker",
@@ -365,6 +382,7 @@ pub fn pages() -> Vec<Page> {
             action("weapons.all", "Get all weapons", "Every weapon, with ammunition."),
             toggle("weapons.infinite_ammo", "Infinite ammo", "Ammunition never runs out."),
             toggle("weapons.no_reload", "No reload", "The clip never empties."),
+            action("weapons.drop", "Drop this weapon", "Puts down the one in your hand."),
         ],
     };
     pages[TIME] = Page {
@@ -382,6 +400,7 @@ pub fn pages() -> Vec<Page> {
                     suffix: ":00",
                 },
             ),
+            Item::new("time.preset", "Time of day", "Pick a moment of the day.", Kind::Choice(&DAYTIMES)),
             action("time.forward", "Hour forward", "One hour on."),
             action("time.back", "Hour back", "One hour back."),
             toggle(
@@ -405,6 +424,7 @@ pub fn pages() -> Vec<Page> {
                 "Pick the weather.",
                 Kind::Choice(&WEATHERS),
             ),
+            action("weather.random", "Random weather", "The game picks another."),
             toggle(
                 "weather.freeze",
                 "Freeze weather",
