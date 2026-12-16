@@ -212,7 +212,7 @@ fn setting_to_lua(lua: &Lua, s: Setting) -> Result<Value> {
 fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, folder: &Path) -> Result<Table> {
     let t = lua.create_table()?;
     t.set("api_version", API_VERSION)?;
-    t.set("version", env!("CARGO_PKG_VERSION"))?;
+    t.set("version", option_env!("LEONIDA_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")))?;
     let platform: Rc<dyn Platform> = shared.borrow().platform.clone();
 
     // Events.
