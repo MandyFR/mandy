@@ -351,6 +351,14 @@ pub(crate) fn mips_seq_apart() -> bool {
     env_asked(&ON, "LEONIDA_MIPS_SEQ_APART", "a mip handle that shows another texture leaves the kept buffer copies alone")
 }
 
+/// Whether `Host::mips_send` records its copies in waves (`crate::mipwaves`;
+/// off by default): one barrier call ahead of all the copies that need none
+/// between them, not one at each copy.
+pub(crate) fn mips_send_waves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_MIPS_SEND_WAVES", "the mip handles' copies recorded in waves, one barrier call each")
+}
+
 /// Whether the `n`th time (from 1) a stability fix acts is worth a line in the
 /// log: the first eight, then each power of two, so that a fix acting every
 /// frame says so without filling the log.
