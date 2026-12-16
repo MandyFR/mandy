@@ -147,6 +147,11 @@ What Mandy takes from each project, file by file. The short list is in the READM
   the parity test and the time on the frame-rate line are written here.
 - **Kestrel** (GPL-3.0), version 0.15: the early send of the copies queued before a submission to the copy queue
   (`LEONIDA_COPY_EARLY`, `crates/leonida-gpu/src/host.rs` `Host::copy_early`), reimplemented on our submission path.
+- **[Kosko4578/yotikz](https://github.com/Kosko4578/yotikz)** and
+  **[ka1qux/clancy-larp](https://github.com/ka1qux/clancy-larp)** (GPL-3.0-or-later): the idea of writing the fed
+  graphics heap's announced ranges in place into a `GPU_UPLOAD` buffer instead of sending copies
+  (`LEONIDA_FED_INPLACE`, `crates/leonida-gpu/src/cardwrite.rs`, `crates/leonida-gpu/src/heapfeed.rs`). The idea
+  only: written anew here, no code taken.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
   name replaced by this one's throughout the code.
 - Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this
