@@ -23,12 +23,22 @@
 //! the feed is in lanes ([`FEEDS`]), each with its lock and its queue, and a
 //! thread announces on a lane of its own choosing. The lanes' copies are put
 //! back in one order, the one their announcements came in, when a submission
-//! takes them all ([`drain`]; why that order holds: [`Feed`]).
+//! takes them all ([`gather`]; why that order holds: [`Feed`]).
 //!
 //! A lane's lock protects what the lane holds; upload memory is made with
 //! no lock held, since every submission takes the locks, and the range it
 //! was made for is worked out again under the lock before it is cut
 //! (`Feed`).
+//!
+//! `LEONIDA_FEED_SHARED_UPLOAD=0`, `LEONIDA_FEED_LANES=0` and
+//! `LEONIDA_FEED_GROUP=0` together leave one lane whose copies go as they were
+//! queued, their bytes still read after its lock: for the feed as it was
+//! before 2.0.8, with the bytes read under the lock, `LEONIDA_HEAP_TAKE_LOCKED=1`
+//! is needed as well.
+//!
+//! What orders the copies (a lane's announcement, [`Feed::announce`]; the
+//! take of all lanes, [`gather`]; the card's own ranges, [`tell_own`]) takes
+//! the lanes it works on and knows no Direct3D, so the tests run it as it is.
 //!
 //! Diagnostics builds, `LEONIDA_HEAP_CHECK=1`: the feed keeps a model in
 //! the PC's memory of every byte it queued, the first fill's included, and
@@ -195,7 +205,7 @@ pub struct Region {
     pub to: usize,
 }
 
-/// What a drain took ([`drain`]): the copies queued so far, in order, the
+/// What a drain took ([`gather`]): the copies queued so far, in order, the
 /// upload memory they read, and the card buffer they write.
 pub(crate) struct Drained {
     /// Whether the copies write no byte twice and lie in the order of the
@@ -252,7 +262,7 @@ struct Heap {
 ///
 /// The order of the copies. Each gets a number under the lane's lock, before
 /// any of its bytes is read ([`next_seq`], one counter for all lanes). A drain
-/// holds every lane's lock at once ([`all_lanes`]), so it takes every copy
+/// holds every lane's lock at once ([`hold_all`]), so it takes every copy
 /// numbered so far and no later one, and puts them in the order of their
 /// numbers. Where the title wrote bytes again after an announcement of them
 /// (A, then the write, then B), B is numbered after A whatever lanes the two
@@ -273,10 +283,10 @@ struct Heap {
 /// lock again and goes on from that range ([`written`], [`fill`]).
 ///
 /// Locks are taken in one order: lanes by their index, then [`STAGING`].
-struct Feed {
+struct Feed<B = ID3D12Resource> {
     /// Set on the first lane only.
     heap: Option<Heap>,
-    queue: Queue<ID3D12Resource>,
+    queue: Queue<B>,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]): each lane has them all.
     cards_own: Vec<(usize, usize)>,
@@ -301,8 +311,8 @@ struct Feed {
     follow: Follow,
 }
 
-impl Feed {
-    const fn new() -> Feed {
+impl<B: PartialEq> Feed<B> {
+    const fn new() -> Self {
         Feed {
             heap: None,
             queue: Queue::new(),
@@ -324,7 +334,7 @@ const LANES: usize = 8;
 
 /// A lane on cache lines of its own.
 #[repr(align(128))]
-struct Lane(Mutex<Feed>);
+struct Lane<B = ID3D12Resource>(Mutex<Feed<B>>);
 
 static FEEDS: [Lane; LANES] = [const { Lane(Mutex::new(Feed::new())) }; LANES];
 
@@ -399,9 +409,19 @@ fn feed() -> Held<'static, Feed> {
     lane(0)
 }
 
+/// The lanes announcements go to ([`lanes`]).
+fn used() -> &'static [Lane] {
+    &FEEDS[..lanes()]
+}
+
 /// Lane `i`, its lock taken.
 fn lane(i: usize) -> Held<'static, Feed> {
-    let lane = &FEEDS[i].0;
+    hold(&FEEDS[i])
+}
+
+/// A lane, its lock taken.
+fn hold<B>(lane: &Lane<B>) -> Held<'_, Feed<B>> {
+    let lane = &lane.0;
     if stats_on() {
         match lane.try_lock() {
             Ok(held) => return Held::new(held),
@@ -418,9 +438,9 @@ fn lane(i: usize) -> Held<'static, Feed> {
     Held::new(lane.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// Every lane used, all held at once, taken by their index.
-fn all_lanes() -> Vec<Held<'static, Feed>> {
-    (0..lanes()).map(lane).collect()
+/// Every one of `lanes`, all held at once, taken by their index.
+fn hold_all<B>(lanes: &[Lane<B>]) -> Vec<Held<'_, Feed<B>>> {
+    lanes.iter().map(hold).collect()
 }
 
 /// With [`stats_on`], since the last frame line: a lane's lock found taken,
@@ -518,6 +538,8 @@ fn uploads_made(arena: bool, bytes: u64) {
 /// the run, so it is read where it is; a fault all the same goes to the
 /// kernel's read, and a range the kernel cannot read either is zeros.
 fn take(src: usize, dst: *mut u8, len: usize) {
+    #[cfg(test)]
+    let _read = tests::hook::Read;
     if crate::safecopy::copy_known(src as *const u8, dst, len) {
         return;
     }
@@ -527,6 +549,36 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
+    }
+}
+
+/// Where announcements' upload memory comes from: the feed's staging, or the
+/// tests' own.
+trait Upload<B> {
+    /// Upload memory not yet made.
+    type Want;
+    /// Whether memory was made for the range at hand ([`Queue::room`]).
+    fn fresh(&self) -> bool;
+    /// A piece of `bytes`, its offset in its buffer and where the CPU writes
+    /// it; on an error nothing changed.
+    fn cut(&mut self, bytes: u64) -> Result<(Cut<B>, u64, *mut u8), Self::Want>;
+}
+
+/// [`STAGING`], and the upload memory made for a [`Want`] with the locks let
+/// go, taken first; what of it is not used stays there for the caller to drop
+/// with the lock let go.
+struct FromStaging<'a>(&'a mut Option<Made>);
+
+impl Upload<ID3D12Resource> for FromStaging<'_> {
+    type Want = Want;
+
+    fn fresh(&self) -> bool {
+        self.0.is_some()
+    }
+
+    fn cut(&mut self, bytes: u64) -> Result<(Cut<ID3D12Resource>, u64, *mut u8), Want> {
+        let Piece { buffer, offset, data, arena } = staging().cut_from(bytes, self.0)?;
+        Ok((Cut { buffer, arena, bytes }, offset, data))
     }
 }
 
@@ -573,7 +625,45 @@ fn take_locked() -> bool {
 ///   order they took them, as before; a later drain's copies of the same
 ///   bytes land after, and hold bytes read after their own announcements.
 #[derive(Default)]
-struct Readers(AtomicUsize);
+struct Readers {
+    /// Those whose bytes are not all there.
+    at_work: AtomicUsize,
+    /// Whether the drain sleeps until the last is done ([`Readers::sleep`]).
+    awaited: AtomicBool,
+}
+
+impl Readers {
+    /// One reader done: the last one wakes the drain that sleeps for it.
+    /// (Both atomics in one total order with [`Readers::sleep`]'s: either the
+    /// reader finds the drain asleep, or the drain finds no reader left. The
+    /// reader's own count keeps `self` alive over the wake.)
+    fn one_done(&self) {
+        if self.at_work.fetch_sub(1, Ordering::SeqCst) == 1 && self.awaited.load(Ordering::SeqCst) {
+            crate::fence::wake_address(self.at_work.as_ptr().cast());
+        }
+    }
+
+    /// Sleeps until no reader is at work.
+    fn sleep(&self) {
+        self.awaited.store(true, Ordering::SeqCst);
+        loop {
+            let left = self.at_work.load(Ordering::SeqCst);
+            if left == 0 {
+                return;
+            }
+            // SAFETY: two live, aligned words of the size given. Back after a
+            // millisecond at most, where address waits are missing too.
+            unsafe {
+                crate::fence::wait_on_address(
+                    self.at_work.as_ptr().cast(),
+                    std::ptr::from_ref(&left).cast(),
+                    size_of::<usize>(),
+                    1,
+                )
+            };
+        }
+    }
+}
 
 /// One copy's reader done: one less on its drain's [`Readers`], also when
 /// the reader unwinds (a count left up would hold its drain for good).
@@ -581,7 +671,7 @@ struct ReaderDone<'a>(&'a Readers);
 
 impl Drop for ReaderDone<'_> {
     fn drop(&mut self) {
-        self.0 .0.fetch_sub(1, Ordering::Release);
+        self.0.one_done();
     }
 }
 
@@ -611,7 +701,7 @@ impl Taking {
         let open = open.get_or_insert_with(Arc::default);
         // One section of the lock between two `now`s: one drain's readers.
         debug_assert!(self.readers.as_ref().is_none_or(|r| Arc::ptr_eq(r, open)));
-        open.0.fetch_add(1, Ordering::Relaxed);
+        open.at_work.fetch_add(1, Ordering::Relaxed);
         if self.readers.is_none() {
             self.readers = Some(Arc::clone(open));
         }
@@ -663,14 +753,16 @@ fn stats_on() -> bool {
 /// ([`Readers`]); of them, those that found readers still at work and
 /// waited, the microseconds waited, the longest wait (not per frame), the
 /// waits past the spin (readers off their processor); the microseconds
-/// readers took bytes after the lock (with [`stats_on`] only).
-static DRAIN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// readers took bytes after the lock (with [`stats_on`] only); the waits that
+/// slept ([`Readers::sleep`]).
+static DRAIN: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 const DRAINS: usize = 0;
 const WAITS: usize = 1;
 const WAIT_US: usize = 2;
 const LONGEST_US: usize = 3;
 const PAST_SPIN: usize = 4;
 const TAKEN_US: usize = 5;
+const SLEPT: usize = 6;
 
 /// A drain's end of [`Readers`], of each lane it took from: lets go of `held`
 /// (the lanes' locks), then waits until every reader of the copies it took has
@@ -685,7 +777,7 @@ fn readers_done<G>(held: G, readers: impl IntoIterator<Item = Arc<Readers>>) {
         return;
     }
     DRAIN[DRAINS].fetch_add(1, Ordering::Relaxed);
-    let busy = || readers.iter().any(|r| r.0.load(Ordering::Acquire) != 0);
+    let busy = || readers.iter().any(|r| r.at_work.load(Ordering::Acquire) != 0);
     if !busy() {
         return;
     }
@@ -700,8 +792,12 @@ fn readers_done<G>(held: G, readers: impl IntoIterator<Item = Arc<Readers>>) {
         } else if turns < 320 {
             std::thread::yield_now();
         } else {
-            // A reader preempted on another processor: give this one up.
-            std::thread::sleep(std::time::Duration::ZERO);
+            // A reader off its processor, perhaps for want of one: this
+            // thread holds the submission lock, so it gives its own up until
+            // the last reader wakes it.
+            for r in &readers {
+                r.sleep();
+            }
         }
     }
     let us = since.elapsed().as_micros() as u64;
@@ -709,6 +805,7 @@ fn readers_done<G>(held: G, readers: impl IntoIterator<Item = Arc<Readers>>) {
     DRAIN[WAIT_US].fetch_add(us, Ordering::Relaxed);
     DRAIN[LONGEST_US].fetch_max(us, Ordering::Relaxed);
     DRAIN[PAST_SPIN].fetch_add(u64::from(turns >= 256), Ordering::Relaxed);
+    DRAIN[SLEPT].fetch_add(u64::from(turns >= 320), Ordering::Relaxed);
 }
 
 /// Since the last frame line: drains that took copies; the copies queued in
@@ -780,17 +877,18 @@ fn drain_line(frames: f64) {
     tracing::info!(
         "the fed graphics heap's reads after its lock per frame: {:.1} drains with such copies (all by the submitting \
          thread, Host::submit), {:.2} waited for readers, {:.0} microseconds waited (longest since the last line {} \
-         microseconds), {:.2} waits past the spin; readers took bytes for {:.0} microseconds",
+         microseconds), {:.2} waits past the spin, {:.2} of them asleep; readers took bytes for {:.0} microseconds",
         n(c[DRAINS]),
         n(c[WAITS]),
         n(c[WAIT_US]),
         c[LONGEST_US],
         n(c[PAST_SPIN]),
+        n(c[SLEPT]),
         n(c[TAKEN_US]),
     );
 }
 
-impl Feed {
+impl<B: PartialEq> Feed<B> {
     /// Queues a copy ([`Queue::push`]) and says so ([`queued`]).
     fn push_queued(&mut self, place: &Place, at: u64, len: u64, seq: u64) {
         let was_empty = self.queue.copies.is_empty();
@@ -802,18 +900,19 @@ impl Feed {
 
     /// Title bytes `[from, to)` of the heap into upload memory (by `later`,
     /// where there is one, once the lock is let go), and their copy queued,
-    /// in this one section of the feed's lock. `made`: upload
-    /// memory made for this range's [`Want`] with the lock let go, taken
-    /// first; what of it is not used stays there for the caller to drop
-    /// with the lock let go. `Err`: the range needs upload memory not yet
-    /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>, later: Option<&mut Taking>) -> Result<(), Want> {
+    /// in this one section of the lane's lock. `Err`: the range needs upload
+    /// memory not yet made, and nothing was taken or queued.
+    fn queue<U: Upload<B>>(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        upload: &mut U,
+        later: Option<&mut Taking>,
+    ) -> Result<(), U::Want> {
         let len = (to - from) as u64;
         let share = crate::perf_flags::feed_shared_upload();
-        let place = self.queue.room(len, share, made.is_some(), |bytes| {
-            let Piece { buffer, offset, data, arena } = staging().cut_from(bytes, made)?;
-            Ok((Cut { buffer, arena, bytes }, offset, data))
-        })?;
+        let place = self.queue.room(len, share, upload.fresh(), |bytes| upload.cut(bytes))?;
         let data = place.data;
         // Before the bytes are read ([`Feed`]).
         let seq = next_seq();
@@ -834,6 +933,36 @@ impl Feed {
         }
         self.push_queued(&place, (from - start) as u64, len, seq);
         Ok(())
+    }
+
+    /// An announcement's section of the lane's lock: what of `[from, to)`, in
+    /// the heap from title address `start`, is not the card's own is queued
+    /// ([`Feed::queue`]) and counted. How many bytes were, and the upload
+    /// memory wanted for the rest with the address it begins at, if it took
+    /// some not yet made.
+    fn announce<U: Upload<B>>(
+        &mut self,
+        start: usize,
+        (from, to): (usize, usize),
+        event: Event,
+        upload: &mut U,
+        mut later: Option<&mut Taking>,
+    ) -> (usize, Option<(U::Want, usize)>) {
+        let mut kept = 0;
+        for (a, b) in outside(from, to, &self.cards_own) {
+            if let Err(want) = self.queue(start, a, b, upload, later.as_deref_mut()) {
+                return (kept, Some((want, a)));
+            }
+            kept += b - a;
+            self.counts[2 * event as usize] += 1;
+            self.counts[2 * event as usize + 1] += (b - a) as u64;
+            // With the check: the differing runs this covers are stated.
+            #[cfg(feature = "diagnostics")]
+            if let Feed { follow, model: Some(model), .. } = self {
+                follow.stated(a, b, event, model, start);
+            }
+        }
+        (kept, None)
     }
 }
 
@@ -857,7 +986,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, end) = (start as usize, (start + len) as usize);
     let mut made: Option<Made> = None;
     loop {
-        let mut held = all_lanes();
+        let mut held = hold_all(used());
         let feed = &mut *held[0];
         if feed.heap.is_some() {
             drop(held);
@@ -868,7 +997,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made, None) {
+        if let Err(want) = feed.queue(start, start, end, &mut FromStaging(&mut made), None) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -1104,26 +1233,9 @@ pub fn written(address: usize, len: usize, event: Event) {
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
-            let mut kept = 0;
-            for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made, (!take_locked()).then_some(&mut taking)) {
-                    Ok(()) => {
-                        kept += b - a;
-                        feed.counts[2 * event as usize] += 1;
-                        feed.counts[2 * event as usize + 1] += (b - a) as u64;
-                        // With the check: the differing runs this covers are stated.
-                        #[cfg(feature = "diagnostics")]
-                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
-                        }
-                    }
-                    Err(want) => {
-                        wanted = Some((want, a));
-                        break;
-                    }
-                }
-            }
+            let later = (!take_locked()).then_some(&mut taking);
+            let kept;
+            (kept, wanted) = feed.announce(start, (from, to), event, &mut FromStaging(&mut made), later);
             // The card's own bytes passed over in this section.
             let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
             if kept < passed {
@@ -1161,7 +1273,9 @@ pub fn written(address: usize, len: usize, event: Event) {
 /// every byte the CPU writes there.
 pub(crate) fn layer_wrote(at: usize, len: usize) {
     let (start, end) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
-    if end != 0 && at < end && at.saturating_add(len) > start {
+    // Before the range is known the heap may be going up ([`fill`]), these
+    // bytes read already: [`written`] asks again once the fill is over.
+    if end == 0 || (at < end && at.saturating_add(len) > start) {
         written(at, len, Event::Layer);
     }
 }
@@ -1170,6 +1284,11 @@ pub(crate) fn layer_wrote(at: usize, len: usize) {
 /// title's frame heaps 4 and 5) is now `ranges`: what an announcement holds
 /// there is refused ([`written`]). The hooks tell it at each frame flip.
 pub fn cards_own(ranges: &[(usize, usize)]) {
+    tell_own(used(), ranges);
+}
+
+/// [`cards_own`] on `lanes`, each of them: whichever an announcement comes on.
+fn tell_own<B>(lanes: &[Lane<B>], ranges: &[(usize, usize)]) {
     let mut own: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(a, b)| a < b).collect();
     own.sort_unstable();
     let mut joined: Vec<(usize, usize)> = Vec::with_capacity(own.len());
@@ -1179,8 +1298,8 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    for i in 0..lanes() {
-        lane(i).cards_own.clone_from(&joined);
+    for lane in lanes {
+        hold(lane).cards_own.clone_from(&joined);
     }
 }
 
@@ -2210,17 +2329,34 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Every copy queued so far, on every lane, in the order of their numbers
-/// ([`Feed`]) or grouped ([`queue::settle`]), their staging pieces taken by
-/// submission `number`, and the card buffer; then, with the locks let go, the
-/// wait for the copies' bytes ([`readers_done`]). With the readers'
-/// ([`Readers`]) whatever comes out, so that no piece cut is given back while
-/// one is written.
-fn drain(number: u64) -> Option<Drained> {
-    // Room for as many as the last drain took, made before the locks.
-    static LAST: AtomicUsize = AtomicUsize::new(0);
-    let mut all = Gathered::with_room(LAST.load(Ordering::Relaxed));
-    let mut held = all_lanes();
+/// What [`gather`] took.
+struct Batch<B> {
+    all: Gathered<B>,
+    /// The copies as they were queued, before grouping.
+    queued: usize,
+    /// Whether they are grouped ([`queue::settle`]).
+    grouped: bool,
+    /// Nanoseconds taken to put them in order (with [`stats_on`]).
+    ordering: u64,
+    /// The card buffer (none on the tests' lanes).
+    to: Option<ID3D12Resource>,
+}
+
+/// Every copy queued so far on `lanes`, taken with all of them held at once,
+/// in the order of their numbers ([`Feed`]) or, with `group`, grouped
+/// ([`queue::settle`]); then, with the locks let go, the wait for the copies'
+/// bytes, every lane's ([`readers_done`]). With the readers' ([`Readers`])
+/// whatever comes out, so that no piece cut is given back while one is
+/// written. `room`: for how many copies, made before the locks; `look`: shown
+/// them as they were queued.
+fn gather<B: PartialEq>(
+    lanes: &[Lane<B>],
+    room: usize,
+    group: bool,
+    look: impl FnOnce(&Gathered<B>),
+) -> Option<Batch<B>> {
+    let mut all = Gathered::with_room(room);
+    let mut held = hold_all(lanes);
     QUEUED.store(false, Ordering::Release);
     let mut readers = Vec::with_capacity(held.len());
     for feed in &mut held {
@@ -2229,16 +2365,15 @@ fn drain(number: u64) -> Option<Drained> {
     }
     let to = held[0].heap.as_ref().map(|heap| heap.shadow.buffer.clone());
     drop(held);
-    LAST.store(all.copies.len(), Ordering::Relaxed);
     let queued = all.copies.len();
-    if crate::cardzones::times() && queued > 0 {
-        lie(&all);
+    if queued > 0 {
+        look(&all);
     }
     // While the last readers are at work.
     let since = stats_on().then(std::time::Instant::now);
     let pieces = &all.pieces;
     let same = |a: u32, b: u32| pieces[a as usize].buffer == pieces[b as usize].buffer;
-    let grouped = crate::perf_flags::feed_group().then(|| queue::settle(&all.copies, same)).flatten();
+    let grouped = group.then(|| queue::settle(&all.copies, same)).flatten();
     let is_grouped = grouped.is_some();
     match grouped {
         Some(grouped) => all.copies = grouped,
@@ -2246,29 +2381,36 @@ fn drain(number: u64) -> Option<Drained> {
     }
     let ordering = since.map_or(0, |s| s.elapsed().as_nanos() as u64);
     readers_done((), readers);
-    if queued == 0 {
-        return None;
-    }
+    (queued > 0).then_some(Batch { all, queued, grouped: is_grouped, ordering, to })
+}
+
+/// The copies queued for the fed heap ([`gather`]), their staging pieces taken
+/// by submission `number`: sent with others' ([`send`] alone), by
+/// `Host::submit` in one `copy_send` call with disjoint `small_send` copies.
+pub(crate) fn take_for_send(number: u64) -> Option<Drained> {
+    // Room for as many as the last drain took.
+    static LAST: AtomicUsize = AtomicUsize::new(0);
+    let batch = gather(used(), LAST.load(Ordering::Relaxed), crate::perf_flags::feed_group(), |all| {
+        if crate::cardzones::times() {
+            lie(all);
+        }
+    });
+    LAST.store(batch.as_ref().map_or(0, |b| b.queued), Ordering::Relaxed);
+    let Batch { all, queued, grouped, ordering, to } = batch?;
     {
         let mut staging = staging();
         for piece in &all.pieces {
             staging.taken(piece.arena, number);
         }
     }
-    sent(&all, queued, is_grouped, ordering);
+    sent(&all, queued, grouped, ordering);
     let Gathered { copies, pieces, .. } = all;
-    Some(Drained { grouped: is_grouped, copies, pieces, to: to? })
-}
-
-/// Drains queued fed-heap copies for submission `number` so `Host::submit`
-/// can batch them with disjoint `small_send` copies in one `copy_send` call.
-pub(crate) fn take_for_send(number: u64) -> Option<Drained> {
-    drain(number)
+    Some(Drained { grouped, copies, pieces, to: to? })
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
-/// to the copy queue (`Host::copy_send`), in the order queued, the staging
-/// pieces taken by `number`. The submission's queue goes behind them where
+/// to the copy queue (`Host::copy_send_refs`), grouped or else in the order of
+/// their numbers ([`gather`]), the staging pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let Some(drained) = take_for_send(number) else { return };
@@ -2487,7 +2629,7 @@ mod tests {
     /// What the drain protocol's tests see of it ([`Taking::now`],
     /// [`readers_done`], [`Held`]).
     pub(in crate::heapfeed) mod hook {
-        use std::cell::Cell;
+        use std::cell::{Cell, RefCell};
         use std::sync::OnceLock;
         use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -2542,6 +2684,38 @@ mod tests {
                 arena.generation[i].load(Ordering::Acquire),
                 "a reader wrote a piece cut again"
             );
+        }
+
+        /// What a test has happen at a moment of the code it runs, on its own
+        /// thread.
+        type Then = RefCell<Option<Box<dyn FnMut()>>>;
+
+        thread_local! {
+            /// Each time an announcement's bytes have been read ([`super::take`]).
+            pub(in crate::heapfeed) static AFTER_READ: Then = const { RefCell::new(None) };
+            /// Before each lane is taken from ([`super::Queue::take_into`]).
+            pub(in crate::heapfeed) static BEFORE_LANE: Then = const { RefCell::new(None) };
+        }
+
+        /// Runs what is set, not again for what it does itself.
+        fn run(then: &'static std::thread::LocalKey<Then>) {
+            if let Some(mut f) = then.take() {
+                f();
+                then.replace(Some(f));
+            }
+        }
+
+        /// Dropped once an announcement's bytes have been read.
+        pub(in crate::heapfeed) struct Read;
+
+        impl Drop for Read {
+            fn drop(&mut self) {
+                run(&AFTER_READ);
+            }
+        }
+
+        pub(in crate::heapfeed) fn before_lane() {
+            run(&BEFORE_LANE);
         }
 
         /// A drain is about to wait for readers.
@@ -2666,16 +2840,83 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(drained, announced.load(Ordering::Relaxed));
-        assert!(mock().readers.as_ref().is_none_or(|r| r.0.load(Ordering::Relaxed) == 0));
+        assert!(mock().readers.as_ref().is_none_or(|r| r.at_work.load(Ordering::Relaxed) == 0));
         assert!(DRAIN[WAITS].load(Ordering::Relaxed) > waits_before, "no drain found a reader at work");
     }
 
+    /// The tests' upload memory: an allocation for each piece, its address its
+    /// buffer. [`go_up`] gives it back here, for the next piece of its size: a
+    /// reader its drain did not wait for then writes another's bytes.
+    struct Memory;
+
+    static GIVEN_BACK: Mutex<Vec<Cut<usize>>> = Mutex::new(Vec::new());
+
+    impl Upload<usize> for Memory {
+        type Want = std::convert::Infallible;
+
+        fn fresh(&self) -> bool {
+            false
+        }
+
+        fn cut(&mut self, bytes: u64) -> Result<(Cut<usize>, u64, *mut u8), Self::Want> {
+            let mut back = GIVEN_BACK.lock().unwrap_or_else(|e| e.into_inner());
+            let data = match back.iter().position(|p| p.bytes == bytes) {
+                Some(i) => back.swap_remove(i).buffer as *mut u8,
+                None => Box::leak(vec![0xEEu8; bytes as usize].into_boxed_slice()).as_mut_ptr(),
+            };
+            Ok((Cut { buffer: data as usize, arena: None, bytes }, 0, data))
+        }
+    }
+
+    /// Lanes as the feed's, on memory of the test's own.
+    fn test_lanes(n: usize) -> &'static [Lane<usize>] {
+        Box::leak((0..n).map(|_| Lane(Mutex::new(Feed::new()))).collect())
+    }
+
+    /// Title memory of `len` bytes, reached through raw pointers only.
+    fn test_title(len: usize) -> usize {
+        Box::leak(vec![0u8; len].into_boxed_slice()).as_mut_ptr() as usize
+    }
+
+    fn title_writes(title: usize, from: usize, len: usize, value: impl Fn(usize) -> u8) {
+        for i in from..from + len {
+            // SAFETY: in the test's title memory. Where a copy reads it
+            // meanwhile, a later one holds it whole.
+            unsafe { ((title + i) as *mut u8).write_volatile(value(i)) };
+        }
+    }
+
+    /// An announcement of `[from, from + len)` on `lane`, as [`written`] makes
+    /// it; with `later`, its bytes still to be taken.
+    fn announce(lane: &Lane<usize>, title: usize, from: usize, len: usize, later: Option<&mut Taking>) -> usize {
+        let span = (title + from, title + from + len);
+        let (kept, wanted) = hold(lane).announce(title, span, Event::Layer, &mut Memory, later);
+        assert!(wanted.is_none());
+        kept
+    }
+
+    /// A drain of `lanes` ([`gather`]) and its copies into `card`.
+    fn go_up(lanes: &[Lane<usize>], card: &mut [u8], group: bool, look: impl FnOnce(&Gathered<usize>)) {
+        let Some(Batch { all, .. }) = gather(lanes, 0, group, look) else { return };
+        for q in &all.copies {
+            let from = all.pieces[q.piece as usize].buffer + q.offset as usize;
+            // SAFETY: in the piece, whose readers are done.
+            let bytes = unsafe { std::slice::from_raw_parts(from as *const u8, q.len as usize) };
+            card[q.at as usize..(q.at + q.len) as usize].copy_from_slice(bytes);
+        }
+        for p in &all.pieces {
+            // SAFETY: this piece's alone until it is given back.
+            unsafe { std::ptr::write_bytes(p.buffer as *mut u8, 0xEE, p.bytes as usize) };
+        }
+        GIVEN_BACK.lock().unwrap_or_else(|e| e.into_inner()).extend(all.pieces);
+    }
+
     /// Threads write title memory and announce it on lanes of their own, over
-    /// one another's bytes and across one another's ranges, and take the
-    /// bytes after the title has let others write them again; a drainer takes
-    /// every lane as [`drain`] does, meanwhile too. Each time all have
-    /// announced, the card holds title memory byte for byte: an older copy
-    /// never lands on a newer one, in a drain or between two.
+    /// one another's bytes and across one another's ranges, some taking the
+    /// bytes after the title has let others write them again; drains run
+    /// meanwhile too. Each time all have announced, the card holds title
+    /// memory byte for byte: an older copy never lands on a newer one, in a
+    /// drain or between two.
     #[test]
     fn lanes_leave_the_last_bytes_announced() {
         const THREADS: usize = 6;
@@ -2683,22 +2924,15 @@ mod tests {
         const WRITES: usize = 8;
         const BLOCK: usize = 64;
         const BLOCKS: usize = 24;
-        struct TestLane {
-            queue: Queue<usize>,
-            readers: Option<Arc<Readers>>,
-        }
-        let lanes: Arc<Vec<Mutex<TestLane>>> = Arc::new(
-            (0..4).map(|_| Mutex::new(TestLane { queue: Queue::new(), readers: None })).collect(),
-        );
-        // Title memory, reached through raw pointers only; the title's own
-        // locks say who writes a block.
-        let title = Box::leak(vec![0u8; BLOCKS * BLOCK].into_boxed_slice()).as_mut_ptr() as usize;
+        let lanes = test_lanes(4);
+        let title = test_title(BLOCKS * BLOCK);
+        // The title's own locks: who writes a block.
         let owned: Arc<Vec<Mutex<()>>> = Arc::new((0..BLOCKS).map(|_| Mutex::new(())).collect());
         // A round's start, and its end, met by every thread and the drainer.
         let round = Arc::new(std::sync::Barrier::new(THREADS + 1));
         let threads: Vec<_> = (0..THREADS)
             .map(|t| {
-                let (lanes, owned, round) = (Arc::clone(&lanes), Arc::clone(&owned), Arc::clone(&round));
+                let (owned, round) = (Arc::clone(&owned), Arc::clone(&round));
                 std::thread::spawn(move || {
                     let mut seed = 0x1234_5678_9ABC_DEF1u64.wrapping_mul(2 * t as u64 + 1);
                     let mut below = |n: usize| {
@@ -2715,28 +2949,9 @@ mod tests {
                         let len = 1 + below((BLOCKS * BLOCK - from).min(5 * BLOCK));
                         let blocks: Vec<_> =
                             (from / BLOCK..=(from + len - 1) / BLOCK).map(|b| owned[b].lock().unwrap()).collect();
-                        for i in from..from + len {
-                            // SAFETY: in title memory, written by the holder
-                            // of its block alone; a copy that reads it
-                            // meanwhile is behind by this very announcement.
-                            unsafe { ((title + i) as *mut u8).write_volatile((t * 41 + w * 7 + i) as u8) };
-                        }
+                        title_writes(title, from, len, |i| (t * 41 + w * 7 + i) as u8);
                         let mut taking = Taking::new();
-                        {
-                            let mut lane = Held::new(lanes[t % 4].lock().unwrap());
-                            let lane = &mut *lane;
-                            let place = lane
-                                .queue
-                                .room(len as u64, w % 3 != 0, false, |n| {
-                                    let memory = Box::leak(vec![0u8; n as usize].into_boxed_slice());
-                                    let data = memory.as_mut_ptr();
-                                    Ok::<_, ()>((Cut { buffer: data as usize, arena: None, bytes: n }, 0, data))
-                                })
-                                .unwrap();
-                            let seq = next_seq();
-                            assert!(taking.later(&mut lane.readers, title + from, place.data, len));
-                            lane.queue.push(&place, from as u64, len as u64, seq);
-                        }
+                        announce(&lanes[t % 4], title, from, len, (w % 4 != 0).then_some(&mut taking));
                         drop(blocks);
                         if w % 5 == 0 {
                             std::thread::yield_now();
@@ -2759,28 +2974,9 @@ mod tests {
                 2 => drop(round.wait()),
                 _ => std::thread::yield_now(),
             }
-            let mut all = Gathered::with_room(0);
-            let mut held: Vec<_> = lanes.iter().map(|l| Held::new(l.lock().unwrap())).collect();
-            let mut readers = Vec::new();
-            for lane in &mut held {
-                readers.extend(lane.readers.take());
-                lane.queue.take_into(&mut all);
-            }
-            readers_done(held, readers);
-            mixed += usize::from(!all.copies.is_sorted_by_key(|q| q.seq));
-            all.in_order();
-            for q in &all.copies {
-                let from = all.pieces[q.piece as usize].buffer + q.offset as usize;
-                // SAFETY: in the piece, whose readers are done.
-                let bytes = unsafe { std::slice::from_raw_parts(from as *const u8, q.len as usize) };
-                card[q.at as usize..(q.at + q.len) as usize].copy_from_slice(bytes);
-            }
-            for p in &all.pieces {
-                // SAFETY: leaked for this piece, and nothing reads it again.
-                drop(unsafe {
-                    Box::from_raw(std::ptr::slice_from_raw_parts_mut(p.buffer as *mut u8, p.bytes as usize))
-                });
-            }
+            go_up(lanes, &mut card, drain % 2 == 0, |all| {
+                mixed += usize::from(!all.copies.is_sorted_by_key(|q| q.seq));
+            });
             if drain % 3 == 2 {
                 // SAFETY: every thread waits for the next round, or is done.
                 let title = unsafe { std::slice::from_raw_parts(title as *const u8, BLOCKS * BLOCK) };
@@ -2793,6 +2989,106 @@ mod tests {
         assert!(mixed > 0, "no drain took lanes out of order");
     }
 
+    /// Bytes written and announced again on another lane between the reading
+    /// of an announcement's bytes and the end of its section: its copy is
+    /// numbered before that reading, so the newer one is the last.
+    #[test]
+    fn a_copy_is_numbered_before_its_bytes_are_read() {
+        let (lanes, title) = (test_lanes(2), test_title(64));
+        title_writes(title, 0, 64, |_| 1);
+        let mut again = Some(());
+        hook::AFTER_READ.replace(Some(Box::new(move || {
+            if again.take().is_some() {
+                title_writes(title, 0, 64, |_| 2);
+                announce(&lanes[1], title, 0, 64, None);
+            }
+        })));
+        announce(&lanes[0], title, 0, 64, None);
+        hook::AFTER_READ.replace(None);
+        let mut card = vec![0u8; 64];
+        go_up(lanes, &mut card, false, |all| assert_eq!(all.copies.len(), 2));
+        assert_eq!(card, [2; 64]);
+    }
+
+    /// While a drain takes the lanes, an announcement finds none of them let
+    /// go: let go one by one, the first would leave this older copy for the
+    /// next drain and the last the newer one for this drain.
+    #[test]
+    fn a_drain_takes_every_lane_at_once() {
+        let (lanes, title) = (test_lanes(3), test_title(64));
+        for lane in lanes {
+            title_writes(title, 0, 64, |_| 1);
+            announce(lane, title, 0, 64, None);
+        }
+        let mut at = 0;
+        hook::BEFORE_LANE.replace(Some(Box::new(move || {
+            at += 1;
+            let free = |i: usize| lanes[i].0.try_lock().is_ok();
+            if at == 2 && free(0) && free(2) {
+                title_writes(title, 0, 64, |_| 2);
+                announce(&lanes[0], title, 0, 64, None);
+                title_writes(title, 0, 64, |_| 3);
+                announce(&lanes[2], title, 0, 64, None);
+            }
+        })));
+        let mut card = vec![0u8; 64];
+        go_up(lanes, &mut card, false, |_| ());
+        hook::BEFORE_LANE.replace(None);
+        go_up(lanes, &mut card, false, |_| ());
+        // SAFETY: nothing writes it now.
+        let title = unsafe { std::slice::from_raw_parts(title as *const u8, 64) };
+        assert!(card == title, "the card holds {}, title memory {}", card[0], title[0]);
+    }
+
+    /// A drain goes on only once the readers of every lane are done, whichever
+    /// is late, and sleeps for one that is long.
+    #[test]
+    fn a_drain_waits_for_the_readers_of_every_lane() {
+        const LANES: usize = 3;
+        for late in 0..LANES {
+            let (lanes, title) = (test_lanes(LANES), test_title(64 * LANES));
+            title_writes(title, 0, 64 * LANES, |i| 1 + (i / 64) as u8);
+            let mut taking = Taking::new();
+            for (i, lane) in lanes.iter().enumerate() {
+                let mut done = Taking::new();
+                announce(lane, title, 64 * i, 64, Some(if i == late { &mut taking } else { &mut done }));
+                done.now();
+            }
+            let slept = DRAIN[SLEPT].load(Ordering::Relaxed);
+            let (tell, told) = std::sync::mpsc::channel();
+            let drainer = std::thread::spawn(move || {
+                let mut card = vec![0u8; 64 * LANES];
+                go_up(lanes, &mut card, true, |_| ());
+                tell.send(()).unwrap();
+                card
+            });
+            let early = told.recv_timeout(std::time::Duration::from_millis(60));
+            taking.now();
+            assert!(early.is_err(), "a drain went on with a reader of lane {late} at work");
+            let card = drainer.join().unwrap();
+            assert!(card.iter().enumerate().all(|(i, &b)| b == 1 + (i / 64) as u8), "{card:?}");
+            assert!(DRAIN[SLEPT].load(Ordering::Relaxed) > slept, "the drain did not sleep");
+        }
+    }
+
+    /// The card's own ranges are refused on whichever lane they are announced.
+    #[test]
+    fn every_lane_refuses_the_cards_own_ranges() {
+        let (lanes, title) = (test_lanes(4), test_title(256));
+        title_writes(title, 0, 256, |_| 7);
+        // Not in order, and two that touch.
+        tell_own(lanes, &[(title + 200, title + 220), (title + 32, title + 48), (title + 48, title + 64)]);
+        for (i, lane) in lanes.iter().enumerate() {
+            assert_eq!(announce(lane, title, 0, 256, None), 256 - 32 - 20, "lane {i}");
+            let mut card = vec![0u8; 256];
+            go_up(lanes, &mut card, true, |_| ());
+            let own = |at: usize| (32..64).contains(&at) || (200..220).contains(&at);
+            assert!(card.iter().enumerate().all(|(at, &b)| b == if own(at) { 0 } else { 7 }), "lane {i}");
+        }
+        tell_own(lanes, &[]);
+        assert!(lanes.iter().all(|lane| announce(lane, title, 0, 256, None) == 256));
+    }
+
     /// The hook fails a drain that would wait for readers with a feed lock
     /// held.
     #[test]
@@ -2800,7 +3096,7 @@ mod tests {
     fn a_drain_holding_the_lock_is_caught() {
         static OTHER: Mutex<()> = Mutex::new(());
         let readers = Arc::new(Readers::default());
-        readers.0.store(1, Ordering::Relaxed);
+        readers.at_work.store(1, Ordering::Relaxed);
         let _held = Held::new(OTHER.lock().unwrap_or_else(|e| e.into_inner()));
         readers_done((), Some(readers));
     }
@@ -2823,7 +3119,7 @@ mod tests {
         }));
         assert!(unwound.is_err());
         let readers = open.take().unwrap();
-        assert_eq!(readers.0.load(Ordering::Acquire), 0);
+        assert_eq!(readers.at_work.load(Ordering::Acquire), 0);
         assert_eq!(into, [7u8; 32]);
         readers_done((), Some(readers));
     }

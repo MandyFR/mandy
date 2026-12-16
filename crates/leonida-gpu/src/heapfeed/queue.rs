@@ -149,6 +149,8 @@ impl<B: PartialEq> Queue<B> {
     /// piece goes with it: the next announcement cuts another, since this
     /// one is given back by the submission that takes it.
     pub(super) fn take_into(&mut self, all: &mut Gathered<B>) {
+        #[cfg(test)]
+        super::tests::hook::before_lane();
         self.shared = None;
         all.in_shared += std::mem::take(&mut self.in_shared);
         if self.copies.is_empty() {
