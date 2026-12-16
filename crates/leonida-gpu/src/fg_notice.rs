@@ -55,7 +55,9 @@ impl Why {
     /// is not a fault.
     fn after(self) -> u32 {
         match self {
-            Why::NoFocus => 5,
+            // (Longer than Streamline waits before it lends its frames
+            // (`crate::slfg`): said only where nothing takes them.)
+            Why::NoFocus => 8,
             Why::NeedsUpscaler | Why::NotStarted => 12,
             Why::NoFiles | Why::GaveWay => 2,
         }

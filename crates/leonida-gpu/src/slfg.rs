@@ -207,6 +207,14 @@ pub(crate) fn gave_up() -> bool {
     GAVE_UP.load(Acquire) || LENT.load(Acquire)
 }
 
+/// Streamline has its presents back: what it was stuck at before it lent them
+/// says nothing of now. (Its frame generation is turned on anew: no cycle is
+/// needed.)
+fn woken(state: &mut State) {
+    (state.stuck, state.tries, state.last_retry, state.unfocused_since) = (0, 0, None, None);
+    QUIET.store(0, Relaxed);
+}
+
 /// Streamline lent its presents to another generator while the window is
 /// without the focus, where it generates nothing ([`out_of_sight`]); it has
 /// them back with the focus ([`focus_back`]).
@@ -217,6 +225,9 @@ static LENT: AtomicBool = AtomicBool::new(false);
 pub(crate) fn focus_back(hwnd: windows::Win32::Foundation::HWND) {
     if LENT.load(Acquire) && has_focus(hwnd) {
         LENT.store(false, Release);
+        if let Some(state) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            woken(state);
+        }
         tracing::info!("frame generation: the window has the focus again; Streamline generates DLSS's frames again");
     }
 }
@@ -695,6 +706,19 @@ fn log_version(sl: &Sl, feature: u32, name: &str) {
     }
 }
 
+/// Where each of Streamline's plugins was loaded from, and its version:
+/// Streamline takes NVIDIA's own copies (`ProgramData\NVIDIA\NGX\models`,
+/// put there by the driver's updates) over those of its folder.
+fn log_plugins() {
+    let ours = dir();
+    for name in PLUGINS {
+        let Some(path) = crate::dlssfg::loaded_from(name) else { continue };
+        let version = crate::dlssfg::file_version_at(&path).map(|[a, b, c, d]| format!("{a}.{b}.{c}.{d}"));
+        let own = ours.as_ref().is_some_and(|dir| path.starts_with(dir));
+        tracing::info!(path = %path.display(), version = version.as_deref().unwrap_or("?"), own, "Streamline: {name}");
+    }
+}
+
 /// Why Streamline stays out: the host device was made on another card than
 /// its support was checked on (that card could not make the device the
 /// layer needs, and `create_host_device` went on to the next one).
@@ -816,6 +840,7 @@ pub(crate) fn device_made(device: &ID3D12Device) {
     };
     log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
     log_version(sl, abi::FEATURE_REFLEX, "Reflex");
+    log_plugins();
     let reflex = functions.reflex_set_options.is_some() && functions.reflex_sleep.is_some() && functions.pcl_set_marker.is_some();
     let have = reflex && functions.dlssg_set_options.is_some() && functions.dlssg_get_state.is_some();
     if !have {
@@ -1094,6 +1119,16 @@ fn refused(quiet: u32, optiscaler: bool) -> bool {
 }
 
 /// What to do about [`refused`], for the log and the menu's status.
+/// What to do where DLSS-G generates nothing ([`refused`]): the unlocker's
+/// cards have their own way out.
+fn refused_advice() -> &'static str {
+    if crate::mfg::arch() == crate::mfg::Arch::AmpereTuring || crate::mfg::external_loaded() {
+        REFUSED_ADVICE
+    } else {
+        "another generator takes over where one can; the FSR frame generator can be picked too: docs/frame-generation.md"
+    }
+}
+
 const REFUSED_ADVICE: &str = "with MFG Unlocker on an RTX 20/30 card add OptiScaler (FGInput=dlssg, FGOutput=xefg), or pick the FSR frame generator and remove the unlocker: docs/frame-generation.md";
 
 /// Whether the frame's inputs are tagged valid only now, on the present's
@@ -1668,13 +1703,19 @@ pub(crate) fn after_present(hwnd: windows::Win32::Foundation::HWND) {
         );
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
-    let (quiet, say) = quiet_step(QUIET.load(Relaxed), state.num_frames_actually_presented);
+    // (Without the focus it generates nothing, and that is no fault.)
+    let (quiet, say) = if focused {
+        quiet_step(QUIET.load(Relaxed), state.num_frames_actually_presented)
+    } else {
+        (QUIET.load(Relaxed), false)
+    };
     QUIET.store(quiet, Relaxed);
     if say && refused(quiet, crate::mfg::optiscaler().is_some()) {
         tracing::warn!(
             presents = quiet,
             external_unlocker = crate::mfg::external_loaded(),
-            "Streamline: DLSS Frame Generation is on, but no generated frame was shown: the generator did not start; {REFUSED_ADVICE}"
+            "Streamline: DLSS Frame Generation is on, but no generated frame was shown: the generator did not start; {}",
+            refused_advice()
         );
     }
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
@@ -2021,7 +2062,7 @@ pub(crate) fn status() -> Option<String> {
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut said = match state.as_ref() {
         Some(s) if s.on && refused(QUIET.load(Relaxed), crate::mfg::optiscaler().is_some()) => {
-            format("status.fg_sl_quiet", &[&(s.generated + 1)]) + " " + REFUSED_ADVICE + "."
+            format("status.fg_sl_quiet", &[&(s.generated + 1)]) + " " + refused_advice() + "."
         }
         // (What is shown, never only what was asked.)
         Some(s) if s.on => format("status.fg_sl_active", &[&FG_PER.load(Relaxed)]),
@@ -2320,6 +2361,28 @@ mod tests {
         assert_eq!(run(&mut State::default(), 0, 400, 1, 0, false, GiveUp { own_path: false, ..facts }, true, true), []);
         // Generating: nothing, ever.
         assert_eq!(run(&mut State::default(), 0, 2000, 2, 0, true, before, true, true), []);
+    }
+
+    /// Cycled out before it lent its presents, Streamline starts anew when it
+    /// has them back: not given up at its first present.
+    #[test]
+    fn what_it_was_stuck_at_before_it_lent_is_forgotten() {
+        let facts = GiveUp { automatic: true, generated_once: false, helper: false, own_path: true };
+        let t = std::time::Instant::now();
+        let at = |ms: u64| t + std::time::Duration::from_millis(ms);
+        let mut state = State::default();
+        // Three cycles with the focus, then five seconds without it.
+        let cycles = (0..STUCK_AFTER * STUCK_TRIES).filter(|&i| act(&mut state, 1, 0, true, at(u64::from(i) * 50), facts, true, true) != Act::Nothing);
+        assert_eq!(cycles.count(), STUCK_TRIES as usize);
+        let from = u64::from(STUCK_AFTER * STUCK_TRIES) * 50;
+        assert_eq!(act(&mut state, 1, 0, false, at(from), facts, true, true), Act::Nothing);
+        assert_eq!(act(&mut state, 1, 0, false, at(from + 5000), facts, true, true), Act::Lend);
+        // Half a minute lent, with DLSS-G off: the focus seen back there.
+        state.unfocused = false;
+        woken(&mut state);
+        for i in 0..u64::from(STUCK_AFTER) - 1 {
+            assert_eq!(act(&mut state, 1, 0, true, at(from + 35_000 + i * 50), facts, true, true), Act::Nothing, "{i}");
+        }
     }
 
     #[test]

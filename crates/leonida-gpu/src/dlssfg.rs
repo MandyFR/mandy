@@ -697,9 +697,16 @@ pub(crate) fn file_version_at(path: &std::path::Path) -> Option<[u16; 4]> {
 /// The `nvngx_dlssg.dll` this process has loaded by that name: its path and
 /// its file version (none where the file has no version resource).
 fn loaded_dlssg() -> Option<(std::path::PathBuf, Option<[u16; 4]>)> {
+    let path = loaded_from(DLSSG_FILE)?;
+    let version = file_version_at(&path);
+    Some((path, version))
+}
+
+/// The file the library `name` of this process was loaded from.
+pub(crate) fn loaded_from(name: &str) -> Option<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
-    let name: Vec<u16> = DLSSG_FILE.encode_utf16().chain(Some(0)).collect();
+    let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     // SAFETY: a terminated name.
     let module = unsafe { GetModuleHandleW(name.as_ptr()) };
     if module.is_null() {
@@ -713,9 +720,7 @@ fn loaded_dlssg() -> Option<(std::path::PathBuf, Option<[u16; 4]>)> {
     let path = path
         .get(..length)
         .filter(|p| !p.is_empty() && p.len() < 1024)?;
-    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(path));
-    let version = file_version_at(&path);
-    Some((path, version))
+    Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(path)))
 }
 
 /// [`dlssg_version_said`] of this process and its model folder; the

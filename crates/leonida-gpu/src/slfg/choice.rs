@@ -106,7 +106,9 @@ static TITLE: AtomicBool = AtomicBool::new(false);
 
 /// `LEONIDA_FG_BACKEND` names a backend: the player's choice stands.
 pub(super) fn named() -> bool {
-    std::env::var("LEONIDA_FG_BACKEND").is_ok_and(|v| !v.trim().is_empty())
+    // (Asked at every present; the variable is set before the first.)
+    static NAMED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NAMED.get_or_init(|| std::env::var("LEONIDA_FG_BACKEND").is_ok_and(|v| !v.trim().is_empty()))
 }
 
 pub(super) fn automatic() -> bool {
