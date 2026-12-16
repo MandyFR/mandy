@@ -1597,6 +1597,30 @@ mod tests {
         assert_eq!(forced::seen().0, [0; KINDS]);
     }
 
+    /// A read of the heap is kept at the place in the layer that asked for the bytes, through both of the
+    /// reader's entries: the one that fills a slice and the one given the destination's first byte (what a
+    /// write in place calls, `crate::cardwrite`). Neither is kept at the reader itself, where every read
+    /// would be one site.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_read_of_title_memory_is_kept_at_the_place_that_asked() {
+        const BASE: usize = 0x7000_8000_0000;
+        crate::regions::reserved(BASE, 0x1_0000, 0x2000_3000, 0x283, 0x2404, false);
+        let _on = forced::hold(true);
+        let _ = CENSUS.take();
+        // Nothing is mapped there: the reads fail, and are counted before they are tried.
+        let mut into = [0u8; 16];
+        let slice = std::panic::Location::caller();
+        let _ = crate::host::read_title(BASE as *const u8, &mut into);
+        let first_byte = std::panic::Location::caller();
+        let _ = unsafe { crate::host::read_title_to((BASE + 0x100) as *const u8, into.as_mut_ptr(), 8) };
+        let sites = CENSUS.take().1;
+        assert_eq!(
+            sites.iter().map(|s| (s.file, s.line, s.reads, s.bytes)).collect::<Vec<_>>(),
+            vec![(slice.file(), slice.line() + 1, 1, 16), (first_byte.file(), first_byte.line() + 1, 1, 8)]
+        );
+    }
+
     #[test]
     fn lines_say_when_the_layer_read_nothing_of_the_heap() {
         let said = lines(&[0; KINDS], &[], 1.0);

@@ -15560,10 +15560,13 @@ pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
 /// and never loaded from (card memory the CPU maps, `crate::cardwrite`).
 /// Nothing here or below loads from `dst`: the copy in place is one
 /// string-move instruction (`crate::safecopy::read`), and otherwise the
-/// kernel reads into it.
+/// kernel reads into it. In diagnostics builds the read is counted at the
+/// caller's place, and at [`read_title`]'s caller through it
+/// (`crate::titlecensus`).
 ///
 /// # Safety
 /// `dst` is valid for writes of `len` bytes.
+#[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) unsafe fn read_title_to(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(feature = "diagnostics")]
     crate::regions::read_any(src as usize, len);
