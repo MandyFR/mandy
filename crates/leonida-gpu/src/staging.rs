@@ -9,8 +9,7 @@
 //!
 //! Each user keeps its own [`Staging`] behind its own lock (the buffer
 //! objects' uploads, `crate::shadow`; the fed heap, `crate::heapfeed`): the
-//! arenas are cut only under it. A piece's bytes are written by the thread
-//! that cut it, under the lock or after it (the fed heap), never by two.
+//! arenas are written only under it.
 //!
 //! The lock protects the arenas; the host's call that makes upload memory is
 //! made with no lock held, since the submitting thread waits for the users'
@@ -22,11 +21,9 @@
 //! thread's arena overtook meanwhile is a spare. Idle spares go back
 //! after the load ([`Staging::trim`]).
 //!
-//! What the users keep for it: a piece is cut and its copy queued in one
-//! section of the user's lock, and its bytes are read in it or after it
-//! (the fed heap, whose drain waits for them, its lock let go, before its
-//! queue goes to the card), so that a later copy holds what every earlier
-//! one was queued for.
+//! What the users keep for it: a piece's bytes are read and its copy queued
+//! in one section of the user's lock, the cut included, so that a later
+//! copy holds later bytes whichever threads make them.
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -91,9 +88,9 @@ pub(crate) struct Staging {
     made: fn(bool, u64),
 }
 
-// SAFETY: the arenas are cut only by the holder of the `Staging` (each user
-// keeps it behind its own lock), and each piece's bytes only by the thread
-// that cut it; D3D12 objects are free-threaded.
+// SAFETY: the arenas' mappings are written only by the holder of the
+// `Staging` (each user keeps it behind its own lock); D3D12 objects are
+// free-threaded.
 unsafe impl Send for Staging {}
 
 impl Staging {
