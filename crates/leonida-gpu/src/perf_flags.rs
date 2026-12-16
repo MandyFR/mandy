@@ -81,7 +81,11 @@ fn flag_asked(value: Option<&std::ffi::OsStr>) -> bool {
 #[inline]
 pub(crate) fn wc_demand_fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_asked(&ON, "LEONIDA_WC_DEMAND_FAST", "write-combined heap commit made outside the live lock")
+    env_asked(
+        &ON,
+        "LEONIDA_WC_DEMAND_FAST",
+        "write-combined heap commit made outside the live lock",
+    )
 }
 
 #[inline]
