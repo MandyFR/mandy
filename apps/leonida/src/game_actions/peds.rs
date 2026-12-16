@@ -127,6 +127,10 @@ static MADE: Mutex<Vec<(i32, usize)>> = Mutex::new(Vec::new());
 /// Our peds' references.
 static MINE: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
 static TODO: Mutex<VecDeque<Todo>> = Mutex::new(VecDeque::new());
+/// A new behaviour on its way to ours, and ours to be taken away: a few at each update ([`few`]). The title ended the
+/// game when 141 of them were given a task in one update.
+static TOLD: Mutex<VecDeque<([u64; 2], usize)>> = Mutex::new(VecDeque::new());
+static GOING: Mutex<VecDeque<[u64; 2]>> = Mutex::new(VecDeque::new());
 static PRUNED_AT: AtomicU64 = AtomicU64::new(0);
 static FROZEN: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
 
@@ -655,7 +659,7 @@ const TOO_MANY: &str = "You have 150 NPCs already: remove them first.";
 /// How many are ours: there, being made, or waiting.
 fn ours() -> usize {
     let (mine, making, todo) = (locked(&MINE).len(), locked(&MAKING).len(), locked(&TODO).len());
-    mine + making + todo
+    mine + making + todo + locked(&GOING).len()
 }
 
 fn full() -> bool {
@@ -670,6 +674,8 @@ pub(super) fn waits(frame: u64) -> bool {
         || WAITS.try_lock().is_ok_and(|w| !w.is_empty())
         || MADE.try_lock().is_ok_and(|m| !m.is_empty())
         || TODO.try_lock().is_ok_and(|t| !t.is_empty())
+        || TOLD.try_lock().is_ok_and(|t| !t.is_empty())
+        || GOING.try_lock().is_ok_and(|g| !g.is_empty())
         || (frame >= PRUNED_AT.load(Ordering::Relaxed) + PRUNE_EVERY && MINE.try_lock().is_ok_and(|m| !m.is_empty()))
         || FREEZE_CHANGED.load(Ordering::Relaxed)
         || (FREEZE.load(Ordering::Relaxed) && frame >= FREEZE_AT.load(Ordering::Relaxed) + FREEZE_EVERY)
@@ -696,6 +702,7 @@ pub(super) unsafe fn step(game: &Game, frame: u64) {
         models(game, frame);
         feed(game, frame);
         greet(game, frame);
+        few(game, frame);
         if frame >= PRUNED_AT.load(Ordering::Relaxed) + PRUNE_EVERY {
             PRUNED_AT.store(frame, Ordering::Relaxed);
             prune(game);
@@ -728,10 +735,11 @@ unsafe fn take(game: &Game, what: Ask, frame: u64) -> Result<(), String> {
             Ask::Remove => return remove(game, frame),
             Ask::Behave => {
                 let behaviour = BEHAVIOUR.load(Ordering::Relaxed);
+                prune(game);
                 let mine = locked(&MINE).clone();
-                for ped in &mine {
-                    behave(game, *ped, behaviour)?;
-                }
+                let mut told = locked(&TOLD);
+                told.clear();
+                told.extend(mine.iter().map(|ped| (*ped, behaviour)));
                 log(&format!("update {frame}: NPCs: behaviour {behaviour} given to {}", mine.len()));
                 return Ok(());
             }
@@ -875,14 +883,8 @@ const QUEUE_FULL: &str = "the title's queue of peds is full";
 /// # Safety
 /// On the title's thread, from the deferred call.
 unsafe fn prune(game: &Game) {
-    let Some(at) = game.removal() else { return };
-    // SAFETY: the function DELETE_PED looks its entity up with, found in its code.
-    let entity_of =
-        unsafe { std::mem::transmute::<usize, unsafe extern "win64" fn(*const [u64; 2]) -> usize>(at.entity_of) };
-    #[repr(C, align(16))]
-    struct Two([u64; 2]);
-    // SAFETY: as above, on the title's thread; a reference whose entity is gone gives 0.
-    locked(&MINE).retain(|ped| unsafe { entity_of(&Two(*ped).0) } != 0);
+    // SAFETY: forwarded from this function's contract.
+    locked(&MINE).retain(|ped| unsafe { there(game, *ped) });
 }
 
 /// Gives the player the model `key`.
@@ -1045,11 +1047,73 @@ unsafe fn behave(game: &Game, ped: [u64; 2], behaviour: usize) -> Result<(), Str
     Ok(())
 }
 
-/// Takes our peds away.
+/// The next few of those with a new behaviour, and of those going.
 ///
 /// # Safety
 /// On the title's thread, from the deferred call.
-unsafe fn remove(game: &Game, frame: u64) -> Result<(), String> {
+unsafe fn few(game: &Game, frame: u64) {
+    for _ in 0..AT_ONCE {
+        let Some((ped, behaviour)) = locked(&TOLD).pop_front() else { break };
+        // One gone since is not told anything.
+        // SAFETY: forwarded from this function's contract.
+        if unsafe { !there(game, ped) } {
+            continue;
+        }
+        // SAFETY: as above.
+        if let Err(why) = unsafe { behave(game, ped, behaviour) } {
+            log(&format!("update {frame}: NPCs: behaviour {behaviour} not given: {why}"));
+            locked(&TOLD).clear();
+        }
+    }
+    if locked(&GOING).is_empty() {
+        return;
+    }
+    let mut lot: Vec<[u64; 2]> = Vec::new();
+    {
+        let mut going = locked(&GOING);
+        while lot.len() < AT_ONCE * 2 {
+            let Some(ped) = going.pop_front() else { break };
+            lot.push(ped);
+        }
+    }
+    // SAFETY: forwarded from this function's contract.
+    if let Err(why) = unsafe { destroy(game, lot, frame) } {
+        log(&format!("update {frame}: NPCs: not taken away: {why}"));
+        locked(&GOING).clear();
+    }
+}
+
+/// Whether the ped is still there.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+unsafe fn there(game: &Game, ped: [u64; 2]) -> bool {
+    let Some(at) = game.removal() else { return true };
+    // SAFETY: the function DELETE_PED looks its entity up with, found in its code.
+    let entity_of =
+        unsafe { std::mem::transmute::<usize, unsafe extern "win64" fn(*const [u64; 2]) -> usize>(at.entity_of) };
+    #[repr(C, align(16))]
+    struct Two([u64; 2]);
+    // SAFETY: as above, on the title's thread; a reference whose entity is gone gives 0.
+    unsafe { entity_of(&Two(ped).0) != 0 }
+}
+
+/// Has our peds taken away.
+fn remove(game: &Game, frame: u64) -> Result<(), String> {
+    game.removal().ok_or("the title's removal of a ped was not found")?;
+    locked(&TODO).clear();
+    locked(&TOLD).clear();
+    let mine = std::mem::take(&mut *locked(&MINE));
+    log(&format!("update {frame}: NPCs: {} taken away", mine.len()));
+    locked(&GOING).extend(mine);
+    Ok(())
+}
+
+/// Takes `mine` away.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+unsafe fn destroy(game: &Game, mine: Vec<[u64; 2]>, frame: u64) -> Result<(), String> {
     let at = game.removal().ok_or("the title's removal of a ped was not found")?;
     // SAFETY: the functions DELETE_PED calls, found in its code, with the arguments it gives them.
     let (entity_of, destroy) = unsafe {
@@ -1058,9 +1122,7 @@ unsafe fn remove(game: &Game, frame: u64) -> Result<(), String> {
             std::mem::transmute::<usize, unsafe extern "win64" fn(usize) -> bool>(at.destroy),
         )
     };
-    locked(&TODO).clear();
-    let mine = std::mem::take(&mut *locked(&MINE));
-    let (mut gone, mut left) = (0, Vec::new());
+    let mut left = Vec::new();
     #[repr(C, align(16))]
     struct Two([u64; 2]);
     for ped in mine {
@@ -1071,9 +1133,13 @@ unsafe fn remove(game: &Game, frame: u64) -> Result<(), String> {
             continue;
         }
         // SAFETY: as above.
-        if unsafe { destroy(entity) } { gone += 1 } else { left.push(ped) }
+        if !unsafe { destroy(entity) } {
+            left.push(ped);
+        }
     }
-    log(&format!("update {frame}: NPCs: {gone} taken away, {} left", left.len()));
+    if !left.is_empty() {
+        log(&format!("update {frame}: NPCs: {} would not go", left.len()));
+    }
     locked(&MINE).extend(left);
     Ok(())
 }
