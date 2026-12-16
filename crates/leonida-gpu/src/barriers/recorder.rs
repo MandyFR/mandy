@@ -1366,6 +1366,10 @@ mod device_dispatch_tests {
         wrong_dwords(device, &found, n, 0xffff_ffff - EXPECTED)
     }
 
+    /// The draws read full counters. On an RTX 4070 Laptop and on WARP they do with the draws'
+    /// part forgotten too: a wait from dispatch to dispatch holds the draws there by itself, so
+    /// the test shows that the lists close and run, and no hole on a card where there could be
+    /// one. The part is kept for what the specification says of the stages.
     #[test]
     #[ignore = "requires D3D12 (device test)"]
     fn draws_behind_dispatches_in_a_row_read_what_the_first_one_wrote() {
