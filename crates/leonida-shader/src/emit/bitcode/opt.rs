@@ -466,6 +466,7 @@ impl Module {
                 let mut changed = self.merge(passes);
                 if passes & FOLD != 0 {
                     changed |= self.prune();
+                    changed |= self.branch_on_plain_conditions();
                 }
                 if !changed {
                     break;
@@ -1248,6 +1249,55 @@ impl Module {
         true
     }
 
+    /// The value an i1 `v` is the negation of, if it is one: `xor x, true` or
+    /// `xor true, x`.
+    fn negation_of(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        let Op::Bin(Bin::Xor, a, b) = self.insts[i as usize].op else {
+            return None;
+        };
+        match (self.int_k(a), self.int_k(b)) {
+            (_, Some((1, 1))) => Some(a),
+            (Some((1, 1)), _) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// [`FOLD`]: a branch on the negation of a condition branches on the
+    /// condition, its two ways exchanged (`br (xor c, true), a, b` is
+    /// `br c, b, a`); negations of negations cancel. The negation itself is
+    /// left to [`DEAD`]: another reader keeps it. A branch whose two ways are
+    /// one block is left as it is. Returns whether a branch changed.
+    ///
+    /// The two forms give the same for every input, but AMD's compiler was
+    /// measured to tell them apart: the shadow tile classifier
+    /// (`9991e29feaa26e3e`) branched on `xor (icmp ne 0, phi), true`, and on
+    /// an RX 7800 XT the scene lost its direct sunlight; the branch on the
+    /// plain condition held.
+    // Adapted from skuza-oss/vodka v0.7.1, GPL-3.0-or-later.
+    fn branch_on_plain_conditions(&mut self) -> bool {
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[b].term else {
+                continue;
+            };
+            if t == f {
+                continue;
+            }
+            let mut negated = false;
+            while let Some(x) = self.negation_of(c) {
+                c = x;
+                std::mem::swap(&mut t, &mut f);
+                negated = true;
+            }
+            if negated {
+                self.blocks[b].term = Some(Term::CondBr(c, t, f));
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Whether instruction `i` must stay whatever reads it.
     fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
@@ -1893,6 +1943,119 @@ mod tests {
                 "index {index:#x}"
             );
         }
+    }
+
+    /// A block's conditional branch: `(condition, way if true, way if false)`.
+    fn cond_br(m: &Module, block: usize) -> Option<(V, usize, usize)> {
+        match m.term(block) {
+            Some(Term::CondBr(c, t, f)) => Some((c, t, f)),
+            _ => None,
+        }
+    }
+
+    /// A shader whose entry block ends on a condition `c` read from an input, with two
+    /// blocks `a` and `b` that return: `(shader, c, a, b)`. The entry is not terminated.
+    fn two_ways() -> (crate::emit::shader::Shader, V, usize, usize) {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let (e, i32t) = (s.entry, s.t.i32);
+        let k0 = s.m.i32(0);
+        let x = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let c = s.m.cmp(e, pred::NE, x, k0);
+        let (a, b) = (s.m.new_block(), s.m.new_block());
+        s.m.terminate(a, Term::Ret);
+        s.m.terminate(b, Term::Ret);
+        (s, c, a, b)
+    }
+
+    /// `br (xor c, true), a, b` is `br c, b, a`, with the constant on either side; the
+    /// negation nothing else reads leaves with the clean-up.
+    #[test]
+    fn a_branch_on_a_negation_branches_on_the_condition_its_ways_exchanged() {
+        for constant_first in [false, true] {
+            let (mut s, c, a, b) = two_ways();
+            let e = s.entry;
+            let yes = s.m.bool(true);
+            let not_c = if constant_first {
+                s.m.bin(e, Bin::Xor, yes, c)
+            } else {
+                s.m.bin(e, Bin::Xor, c, yes)
+            };
+            s.m.terminate(e, Term::CondBr(not_c, a, b));
+            s.m.optimise(ALL);
+            assert_eq!(cond_br(&s.m, e), Some((c, b, a)), "constant first: {constant_first}");
+            let V::Inst(n) = not_c else { panic!("not an instruction") };
+            assert!(!s.m.blocks[e].body.contains(&n), "constant first: {constant_first}");
+        }
+    }
+
+    /// Two negations cancel: the branch goes on the condition, its ways as they were.
+    #[test]
+    fn two_negations_of_a_branch_condition_cancel() {
+        let (mut s, c, a, b) = two_ways();
+        let e = s.entry;
+        let yes = s.m.bool(true);
+        let not_c = s.m.bin(e, Bin::Xor, c, yes);
+        let not_not_c = s.m.bin(e, Bin::Xor, yes, not_c);
+        s.m.terminate(e, Term::CondBr(not_not_c, a, b));
+        assert!(s.m.branch_on_plain_conditions());
+        assert_eq!(cond_br(&s.m, e), Some((c, a, b)));
+        // Nothing left to change.
+        assert!(!s.m.branch_on_plain_conditions());
+    }
+
+    /// A negation another instruction reads stays for it: only the branch changes.
+    #[test]
+    fn a_negation_read_elsewhere_stays_for_its_reader() {
+        let (mut s, c, a, b) = two_ways();
+        let e = s.entry;
+        let yes = s.m.bool(true);
+        let not_c = s.m.bin(e, Bin::Xor, c, yes);
+        let (k1, k2) = (s.m.i32(1), s.m.i32(2));
+        let picked = s.m.select(e, not_c, k1, k2);
+        let h_uav = s.root_uav_handle(1);
+        let (undef, mask, four, k0) = (s.m.undef(s.t.i32), s.m.i8(15), s.m.i32(4), s.m.i32(0));
+        let void = s.t.void;
+        s.op(e, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h_uav, k0, undef, picked, picked, picked, picked, mask, four]);
+        s.m.terminate(e, Term::CondBr(not_c, a, b));
+        assert!(s.m.branch_on_plain_conditions());
+        s.m.drop_dead();
+        assert_eq!(cond_br(&s.m, e), Some((c, b, a)));
+        let (V::Inst(n), V::Inst(p)) = (not_c, picked) else { panic!("not instructions") };
+        assert!(s.m.blocks[e].body.contains(&n));
+        assert!(s.m.blocks[e].body.contains(&p));
+        assert!(matches!(s.m.insts[n as usize].op, Op::Bin(Bin::Xor, x, k) if x == c && k == yes));
+        assert!(matches!(s.m.insts[p as usize].op, Op::Select(sel, ..) if sel == not_c));
+    }
+
+    /// A branch whose two ways are one block, and a branch on a value that is not a
+    /// negation (an `xor` with false, an i32 `xor` with 1), are left as they are.
+    #[test]
+    fn a_branch_with_one_way_or_no_negation_is_left_as_it_is() {
+        let (mut s, c, a, _) = two_ways();
+        let e = s.entry;
+        let yes = s.m.bool(true);
+        let not_c = s.m.bin(e, Bin::Xor, c, yes);
+        s.m.terminate(e, Term::CondBr(not_c, a, a));
+        assert!(!s.m.branch_on_plain_conditions());
+        assert_eq!(cond_br(&s.m, e), Some((not_c, a, a)));
+
+        let (mut s, c, a, b) = two_ways();
+        let e = s.entry;
+        let no = s.m.bool(false);
+        let same_c = s.m.bin(e, Bin::Xor, c, no);
+        s.m.terminate(e, Term::CondBr(same_c, a, b));
+        assert!(!s.m.branch_on_plain_conditions());
+        assert_eq!(cond_br(&s.m, e), Some((same_c, a, b)));
+
+        let (mut s, _, a, b) = two_ways();
+        let e = s.entry;
+        let (k0, k1) = (s.m.i32(0), s.m.i32(1));
+        let y = s.op(e, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[k1]);
+        let flipped = s.m.bin(e, Bin::Xor, y, k1);
+        let c = s.m.cmp(e, pred::NE, flipped, k0);
+        s.m.terminate(e, Term::CondBr(c, a, b));
+        assert!(!s.m.branch_on_plain_conditions());
+        assert_eq!(cond_br(&s.m, e), Some((c, a, b)));
     }
 
     #[test]

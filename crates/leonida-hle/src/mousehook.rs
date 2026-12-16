@@ -149,6 +149,8 @@ pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
         CAM_DX.fetch_add(dx, Ordering::Relaxed);
         CAM_DY.fetch_add(dy, Ordering::Relaxed);
+        // Frame Warp's predictor reads the same counts, timed.
+        leonida_gpu::framewarp::record_mouse_counts(dx, dy);
     }
 }
 
@@ -207,15 +209,19 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
 
     if !mouse::mouse_captured() {
         clear_motion();
+        leonida_gpu::framewarp::discard_mouse();
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
     }
     if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
         clear_motion();
+        leonida_gpu::framewarp::discard_mouse();
         return;
     }
     let (dx, dy) = take_motion(block as usize);
     if dx == 0 && dy == 0 {
+        // Nothing new: Frame Warp's predictor takes the camera's input as read.
+        leonida_gpu::framewarp::mark_input_consumed(consumed_scale(block));
         return;
     }
     let _ = std::panic::catch_unwind(|| {
@@ -233,6 +239,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             // (-heading), the mouse up (-dy) raises the pitch.
             let dh = -(dx as f32) * sens * sx;
             let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+            // Radians a count, right and up, for Frame Warp's predictor.
+            leonida_gpu::framewarp::mark_input_consumed([sens * sx, if invert_y { sens * sy } else { -sens * sy }]);
             let heading_ptr = (block as *mut u8).cast::<f32>();
             let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
             let cur_h = heading_ptr.read_unaligned();
@@ -246,6 +254,27 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             (block as *mut u8).add(0x94).write(1);
         }
     });
+}
+
+/// Radians a mouse count turns the camera of `block` now, right and up
+/// (as [`look_returned`] gives it), for Frame Warp's predictor; only while it is on.
+fn consumed_scale(block: u64) -> [f32; 2] {
+    if !leonida_gpu::framewarp::active() {
+        return [0.0; 2];
+    }
+    let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
+    // SAFETY: as in `look_returned`: the live `LookInputBlock`.
+    let zoom = |at: usize| unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() };
+    let scale = |z: f32| if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 };
+    let (sx, sy) = (scale(zoom(0x30)), scale(zoom(0x34)));
+    [sens * sx, if mouse::look_invert_y() { sens * sy } else { -sens * sy }]
+}
+
+/// Whether the title asked for the camera within the last [`LIVE_US`]
+/// (false before the hook is in): Frame Warp treats look as locked otherwise.
+pub fn camera_asked_lately() -> bool {
+    let last = LAST_LOOK_US.load(Ordering::Relaxed);
+    BASE.load(Ordering::Relaxed) != 0 && last != 0 && now_us().saturating_sub(last) < LIVE_US
 }
 
 /// Whether the HUD component `hash` is shown, from the HUD manager's sorted

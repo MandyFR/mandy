@@ -544,6 +544,68 @@ fn keep_copy(number: u64, (lease, list): Small) {
 /// queue goes behind them ([`Host::behind_copies`]).
 static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Submissions whose head sent copies to the copy queue
+/// (`LEONIDA_COPY_EARLY`, [`Host::copy_early`]), for the frame line.
+static COPY_EARLY_SENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The two sends of a submission's copies to the copy queue: at its head
+/// ([`Host::copy_early`]) and once its lists are prepared
+/// ([`Host::small_and_heap_send`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopySend {
+    Early,
+    Late,
+}
+
+/// What one send of [`CopySend`] takes from the queues of copies waiting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CopyTake {
+    /// The pieces' copies (`crate::pieces`).
+    pieces: bool,
+    /// The fed heap's (`crate::heapfeed`).
+    heap: bool,
+    /// Buffer objects' and taken buffers' bytes, readback objects' with
+    /// them (`crate::shadow::owned_sends`).
+    owned: bool,
+}
+
+/// What `send` takes, `early` telling whether `LEONIDA_COPY_EARLY` (with
+/// the copy batching) is on. The early send takes only copies whose bytes
+/// were written into upload memory when they were queued, before the
+/// submission began, and whose destinations no other class of the
+/// submission's copies writes: the pieces' buffers and the fed heap. No
+/// `crate::shadow::owned_sends` copy goes into either: an upload is queued
+/// there only for a copy that is a buffer object's, a taken buffer's or a
+/// readback object's, and the fed heap's (`Shadow::fed_copy`) and the
+/// pieces' (`Shadow::pieces`) copies are none of these (checked in debug
+/// builds where it is queued, `crate::shadow::owned_upload_held`). The
+/// late send takes everything still waiting, so that a copy queued during
+/// the preparation goes behind those of the early send on the same queue,
+/// in the order queued. Both sends take the pieces (`crate::pieces::take`):
+/// its `settle` frees only rests whose submission has finished, each once,
+/// and hands nothing to `reap_now` when it freed nothing, so the second
+/// take does no work twice.
+fn copy_take(send: CopySend, early: bool) -> CopyTake {
+    match send {
+        CopySend::Early => CopyTake { pieces: early, heap: early, owned: false },
+        CopySend::Late => CopyTake { pieces: true, heap: true, owned: true },
+    }
+}
+
+/// [`Host::behind_copies`]'s choice: the copy queue's fence value a host
+/// queue must be behind (`sent`, its latest signal, behind every copy sent
+/// so far), against the value it already waits for (`waited`) and the one
+/// the fence has reached (`completed`). `None`: nothing to put on the queue,
+/// it is behind them already; `Some(true)`: the copies are done, nothing to
+/// put on the queue but the value is the queue's from now; `Some(false)`: a
+/// wait for `sent` goes on the queue.
+fn copy_wait(sent: u64, waited: u64, completed: u64) -> Option<bool> {
+    if sent <= waited {
+        return None;
+    }
+    Some(completed >= sent)
+}
+
 /// Since the last frame line: host submissions whose queue was to go behind
 /// copies of the copy queue it was not behind yet ([`Host::behind_copies`]),
 /// and of them those for which the copy queue had not reached them (a wait
@@ -922,7 +984,7 @@ mod graphics_queue_calls_tests {
     /// Every call that sends to, signals, waits on or maps tiles on the
     /// graphics queue goes through `Host::with_queue` (which holds the
     /// graphics queue's lock), as do its PIX markers and events, every
-    /// Present through `Host::present_swap_chain`, in host.rs and
+    /// Present through `Host::present_swap_chain_with`, in host.rs and
     /// dlssfg.rs: a new call outside them would race frame generation's
     /// Present in the driver. The only calls allowed outside are on queues
     /// that are not the graphics one (the copy queue, the compute queue by
@@ -937,7 +999,7 @@ mod graphics_queue_calls_tests {
         let methods: Vec<&str> = sends.into_iter().chain(pix).collect();
         let mut pix_locked = Vec::new();
         let not_graphics = ["self.copy_queue", "self.queues[crate::queues::COMPUTE]", "self.list"];
-        let present = fn_span(host, "present_swap_chain");
+        let present = fn_span(host, "present_swap_chain_with");
         let mut outside = Vec::new();
         for (file, source) in sources {
             let mut locked = call_spans(source, "with_queue(");
@@ -1208,6 +1270,7 @@ mod copy_runs_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let early = COPY_EARLY_SENDS.swap(0, Ordering::Relaxed);
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
     }
@@ -1224,7 +1287,8 @@ pub(crate) fn copy_line(frames: f64) {
     copy_say!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         signals ({:.1} at a submission's head, LEONIDA_COPY_EARLY); host submissions put behind it {:.1}, of \
+         them {:.1} it had not reached",
         h.0,
         h.1,
         o.0,
@@ -1235,6 +1299,7 @@ pub(crate) fn copy_line(frames: f64) {
         w.1,
         n(c[COPY_LIST_COUNT]),
         n(c[COPY_SIGNAL_COUNT]),
+        n(early),
         n(waits[0]),
         n(waits[1]),
     );
@@ -2759,6 +2824,12 @@ pub(crate) fn host() -> Option<&'static Host> {
             require_shader_caps(&host.device);
             require_ray_queries(&host.device);
             note_native_16bit(&host.device);
+            // The indirect-argument clamp is compiled with the system's
+            // compiler (`crate::indirect`), some hundreds of ms: made now on
+            // a thread of its own, not at the first indirect execution in play.
+            if let Err(e) = std::thread::Builder::new().name("leonida-clamp".into()).spawn(crate::indirect::warm) {
+                tracing::debug!(error = %e, "indirect execution: no thread to make the clamp ahead");
+            }
             Some(host)
         }
         Err(e) => {
@@ -3296,8 +3367,8 @@ fn create() -> windows::core::Result<Host> {
         // generator at a time: with it, Streamline is not loaded.
         crate::xefg::latch();
         let xefg = crate::xefg::ready();
-        // Streamline, only on explicit opt-in (`LEONIDA_FG_BACKEND=streamline`):
-        // loaded before the device. Unset, nothing of it is loaded or run.
+        // Streamline, where `leonida run` picked it or `LEONIDA_FG_BACKEND` names
+        // it: loaded before the device. Else nothing of it is loaded or run.
         if crate::slfg::backend_streamline() {
             if xefg {
                 tracing::info!("frame generation: Streamline backend not loaded, XeSS frame generation was chosen (one generator at a time)");
@@ -3338,15 +3409,14 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        // With Streamline's frame generation the direct queue is made through
-        // its device proxy (the native queue behind it is ours to submit on).
-        let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
-            Some(queue) => queue,
-            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                ..Default::default()
-            })?,
-        };
+        // With Streamline's frame generation the device is handed to it; the
+        // device and its queues stay the system's (only the DXGI factory is
+        // its proxy, for the swap chain: `crate::slfg::swap_chain_factory`).
+        crate::slfg::device_made(&device);
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })?;
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: crate::queues::COMPUTE_TYPE,
             ..Default::default()
@@ -3692,6 +3762,10 @@ pub(crate) struct HostList {
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
     has_barrier: std::sync::atomic::AtomicBool,
+    /// Whether the list owes the wait before a card copy of what shaders
+    /// wrote (`crate::barriers::card_copy_before`): from its start and each
+    /// bind of a title draw or dispatch, until its next such copy.
+    card_copy_owed: std::sync::atomic::AtomicBool,
     /// True for title-owned command lists created by `crate::list`; false for
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
     /// record commands directly onto the host list without touching `deferred`.
@@ -5738,6 +5812,7 @@ mod nvidia_blackwell_tests {
             "NVIDIA GeForce RTX 5080",
             "NVIDIA GeForce RTX 5090",
             "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+            "RTX 5000 Blackwell",
         ] {
             assert!(is_nvidia_blackwell_description(blackwell), "{blackwell}");
         }
@@ -8309,6 +8384,7 @@ impl Host {
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
+                card_copy_owed: std::sync::atomic::AtomicBool::new(true),
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
@@ -8477,8 +8553,9 @@ impl Host {
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
     fn small_and_heap_send(&self, number: u64) {
         let _zone = leonida_tracy::zone!("small_and_heap_send");
-        let pieces = crate::pieces::take();
-        let owned_all = if crate::shadow::owned_sends_waiting() {
+        let take = copy_take(CopySend::Late, false);
+        let pieces = if take.pieces { crate::pieces::take() } else { Vec::new() };
+        let owned_all = if take.owned && crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
         } else {
             Vec::new()
@@ -8486,11 +8563,72 @@ impl Host {
         let (owned, up): (Vec<_>, Vec<_>) = owned_all
             .into_iter()
             .partition(|send| send.copy.readback().is_some());
-        let heap = if crate::heapfeed::queued() {
+        let heap = if take.heap && crate::heapfeed::queued() {
             crate::heapfeed::take_for_send(number)
         } else {
             None
         };
+        self.copy_queue_batch(number, pieces, up, heap);
+        if owned.is_empty() {
+            return;
+        }
+        self.send_readback_owned(number, owned);
+    }
+
+    /// At the head of submission `number`, just after its uploads into
+    /// texture objects (`LEONIDA_COPY_EARLY`, [`copy_take`]): the pieces'
+    /// copies and the fed heap's queued before it began go to the copy
+    /// queue, and its fence is signalled behind them at once, so that the
+    /// copy queue moves their bytes while the CPU prepares the lists (the
+    /// write-watch asking, the deferred steps, the snapshots) instead of
+    /// after. What is queued during the preparation goes at
+    /// [`Host::small_and_heap_send`] as before, behind these on the same
+    /// queue. Buffer objects' and taken buffers' bytes
+    /// (`crate::shadow::owned_sends`) are not taken here: the submission's
+    /// own lock events queue them later. The order of the lists against the
+    /// copies is unchanged: every host submission still goes behind the
+    /// copy queue's latest signal ([`Host::behind_copies`]), which is behind
+    /// both sends. Adapted from a GPL-3.0 port (see docs/credits.md).
+    fn copy_early(&self, number: u64) {
+        let take = copy_take(
+            CopySend::Early,
+            crate::perf_flags::copy_early() && crate::perf_flags::opt_copy_batch(),
+        );
+        if !take.pieces && !take.heap {
+            return;
+        }
+        let _zone = leonida_tracy::zone!("copy_early");
+        let pieces = if take.pieces { crate::pieces::take() } else { Vec::new() };
+        let heap = if take.heap && crate::heapfeed::queued() {
+            crate::heapfeed::take_for_send(number)
+        } else {
+            None
+        };
+        if pieces.is_empty() && heap.is_none() {
+            return;
+        }
+        self.copy_queue_batch(number, pieces, Vec::new(), heap);
+        // The copy queue's fence behind them now, not at the end of the
+        // preparation: a host queue's wait for it ([`Host::behind_copies`])
+        // is then often found already met on the CPU.
+        self.signal_copies();
+        COPY_EARLY_SENDS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One send to the copy queue of the pieces' copies, taken buffers' and
+    /// buffer objects' bytes (`up`, no readback object's) and the fed heap's
+    /// copies, in that order ([`Host::copy_send_refs`]); then each upload
+    /// buffer of its own and each destination kept until submission
+    /// `number` has finished. The tile mappings of the pieces' buffers and
+    /// of the alias pool's reserved copies go to the graphics queue first,
+    /// and the copy queue behind them ([`Host::copies_behind_tiles`]).
+    fn copy_queue_batch(
+        &self,
+        number: u64,
+        pieces: Vec<CopyUp>,
+        up: Vec<crate::shadow::OwnedSend>,
+        heap: Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
+    ) {
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
             // The alias pool's reserved copies made since the head of this
@@ -8568,9 +8706,12 @@ impl Host {
                 retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
             }
         }
-        if owned.is_empty() {
-            return;
-        }
+    }
+
+    /// Readback objects' bytes up (`crate::copyback`), on the graphics
+    /// queue behind every compute flight that may still write them
+    /// ([`Host::small_and_heap_send`]).
+    fn send_readback_owned(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>) {
         self.graphics_send(crate::queues::SEND_READBACK, |t| {
             owned
                 .iter()
@@ -8910,10 +9051,11 @@ impl Host {
         if value <= waited[queue] {
             return;
         }
+        // SAFETY: a plain query.
+        let done = copy_wait(value, waited[queue], unsafe { self.copy_fence.GetCompletedValue() });
         waited[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-        // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+        if done != Some(false) {
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
@@ -11245,9 +11387,20 @@ impl Host {
     /// frame-generation pacer thread cannot race `IDXGISwapChain::Present`
     /// against concurrent `ExecuteCommandLists`/`Signal` on `queues[GRAPHICS]`.
     pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
+        self.present_swap_chain_with(swap_chain, 0, present_flags())
+    }
+
+    /// [`Self::present_swap_chain`] at `interval` with `flags` (Streamline's
+    /// swap chain with `LEONIDA_VSYNC`: `crate::slfg::present_params`).
+    pub(crate) fn present_swap_chain_with(
+        &self,
+        swap_chain: &IDXGISwapChain3,
+        interval: u32,
+        flags: DXGI_PRESENT,
+    ) -> windows::core::HRESULT {
         with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
-            unsafe { swap_chain.Present(0, present_flags()) }
+            unsafe { swap_chain.Present(interval, flags) }
         })
     }
 
@@ -11419,6 +11572,9 @@ impl Host {
         let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
+        // No cut of upload memory on this thread waits for an arena a
+        // streaming thread is making (`LEONIDA_UPLOAD_ARENA_ONE`).
+        let _no_arena_wait = crate::texevents::NoArenaWait::enter();
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         self.sweep(late);
         crate::submitzones::to(crate::submitzones::Place::Lock);
@@ -11503,6 +11659,10 @@ impl Host {
         // and the queues").
         crate::poolheap::send(self);
         self.object_send(this_submission, &mut submitted);
+        // The copies queued before this submission began, to the copy queue
+        // now (`LEONIDA_COPY_EARLY`, off by default): its lists still go
+        // behind them where they are sent ([`Host::behind_copies`]).
+        self.copy_early(this_submission);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -12653,6 +12813,7 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
+        self.card_copy_owed.store(true, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
@@ -13008,6 +13169,7 @@ impl HostList {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                     ..Default::default()
                 }]);
+                crate::barriers::card_copy_before_on(list);
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
                     list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
@@ -13201,6 +13363,17 @@ impl HostList {
         self.title
     }
 
+    /// A title draw or dispatch is being bound on this list: the next card
+    /// copy of what shaders wrote waits (`crate::barriers::card_copy_before`).
+    pub(crate) fn owe_card_copy_wait(&self) {
+        self.card_copy_owed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the list owes that wait, which is then taken as paid.
+    pub(crate) fn take_card_copy_wait(&self) -> bool {
+        self.card_copy_owed.swap(false, Ordering::Relaxed)
+    }
+
     /// Notes that a buffer or global barrier was recorded on this list.
     pub(crate) fn noted_barrier(&self) {
         self.has_barrier.store(true, Ordering::Relaxed);
@@ -13291,6 +13464,11 @@ impl HostList {
     /// [`Self::card_constants`], as the buffer and the byte in it (on 256
     /// bytes) the copy is at: what a raw view of the bytes is made from (a
     /// table's constants, `crate::draw`).
+    ///
+    /// Called only under `State::bind` (`crate::draw`), which arms the
+    /// "wait due" flag its copy consumes (`LEONIDA_COPY_SOURCE_BARRIER`): a
+    /// caller outside a bind, after a pass of ours that writes the source,
+    /// would copy without waiting for it.
     pub(crate) fn card_constants_at(
         &self,
         shadow: &crate::shadow::Shadow,
@@ -13328,11 +13506,13 @@ impl HostList {
             if *readable {
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
-            // What shaders of this list wrote to the copy before, first.
+            // What shaders of this list wrote to the copy before, first:
+            // their unordered accesses, then the copy's read of them.
             self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                 ..Default::default()
             }]);
+            crate::barriers::card_copy_before(self);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
@@ -15296,10 +15476,38 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
-/// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
+/// The swap chain's back buffers: [`BUFFERS`], or `LEONIDA_SWAP_BUFFERS`
+/// (2..8, for measuring: leonida's own frame generation presents two to six
+/// pictures a title frame on them), or more where Streamline's frame
+/// generation owns it (`crate::slfg::buffers`).
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() {
+        return crate::slfg::buffers();
+    }
+    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let asked = swap_buffers_asked(std::env::var("LEONIDA_SWAP_BUFFERS").ok().as_deref());
+        if asked != BUFFERS {
+            tracing::info!(buffers = asked, "swap chain: back buffers asked for (LEONIDA_SWAP_BUFFERS)");
+        }
+        asked
+    })
+}
+
+/// `LEONIDA_SWAP_BUFFERS`'s count: 2 to 8, else [`BUFFERS`].
+fn swap_buffers_asked(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (2..=8).contains(n)).unwrap_or(BUFFERS)
+}
+
+#[cfg(test)]
+#[test]
+fn swap_buffers_are_two_unless_a_count_from_two_to_eight_is_asked() {
+    assert_eq!(swap_buffers_asked(None), 2);
+    assert_eq!(swap_buffers_asked(Some("3")), 3);
+    assert_eq!(swap_buffers_asked(Some(" 8 ")), 8);
+    for v in ["", "1", "9", "x", "-3"] {
+        assert_eq!(swap_buffers_asked(Some(v)), 2, "{v:?}");
+    }
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -15420,6 +15628,19 @@ pub(crate) fn frames_generated() {
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
     if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+}
+
+/// `LEONIDA_VSYNC=1` (also `on`, `true`): Streamline's swap chain presents
+/// at the refresh where DLSS-G says it can (`crate::slfg::present_params`);
+/// leonida's own presents are not changed by it. As skuza-oss/vodka's VSync
+/// switch (`host::vsync_requested`), GPL-3.0-or-later.
+pub(crate) fn vsync_requested() -> bool {
+    static VSYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VSYNC.get_or_init(|| {
+        std::env::var("LEONIDA_VSYNC")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
 }
 
 /// The flags of a present at interval 0 ([`TEARING`]).
@@ -15879,6 +16100,7 @@ impl Meter {
             // Counts taken only here span the frames since the last logged
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
+            crate::viewpass::line(line_frames);
             self.intervals_line();
             self.stalls.line(crate::pipeline::making(), pipelines_made());
             #[cfg(feature = "diagnostics")]
@@ -16006,6 +16228,8 @@ impl Meter {
                 tracing::info!("{line}");
             }
             crate::reflex::line();
+            crate::slfg::report_line();
+            crate::dlssfg::report_line();
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
@@ -18142,6 +18366,7 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            crate::framewarp::resized();
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
@@ -18162,6 +18387,7 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            crate::framewarp::resized();
             // Not under the graphics queue's lock: `before_resize` above holds
             // frame generation's Present and has emptied its queue, so no
             // other thread presents now. Taking the lock here could instead
@@ -18215,13 +18441,25 @@ impl Host {
         // present; leonida's own stays out.
         let streamline = crate::slfg::live();
         let xefg = crate::xefg::presents();
+        // On Streamline's swap chain too where the generator is one of ours
+        // (chosen in the menu, or once Streamline gave up), DLSS-G off first.
+        let by_ours = !xefg && (!streamline || crate::dlssfg::takes_presents());
+        if by_ours && streamline {
+            crate::slfg::stand_aside();
+        }
         // The frame's colour without the interface, for Intel's swap chain
         // (`crate::hudless`; `dlssfg::present` takes it on its own path).
-        let hudless_copy = if xefg { crate::hudless::presented(&shown.texture) } else { None };
-        if !streamline
-            && !xefg
+        // (Under Streamline it also says whether Frame Warp finds the interface in the picture.)
+        let hudless_copy = if xefg || (streamline && !by_ours && crate::framewarp::runs()) {
+            crate::hudless::presented(&shown.texture).filter(|_| xefg)
+        } else {
+            None
+        };
+        if by_ours
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
+            // Not warped on this path: counted for the log.
+            crate::framewarp::present_done();
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -18256,6 +18494,22 @@ impl Host {
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
+            // Frame Warp (`crate::framewarp`, off by default): the picture
+            // before the interface planes, turned by the camera's latest
+            // turn, copied in its place; under Streamline's frame generation
+            // with its distortion field. Recorded before the reads below.
+            let warp = crate::framewarp::at_present(
+                self,
+                list,
+                shown,
+                [own.0, own.1],
+                format,
+                streamline,
+                crate::dlssfg::streamline_count() != 0,
+                whole,
+                xefg,
+                read_now,
+            );
             let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
             for plane in &over {
@@ -18274,12 +18528,22 @@ impl Host {
             };
             if whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back, texture);
+                list.CopyResource(&back, warp.picture.as_ref().unwrap_or(texture));
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    // The warped picture is scaled or letterboxed as the
+                    // title's would be; it goes back to its state of rest.
+                    let (rest, drawn_from) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                    if let Some(warped) = &warp.picture {
+                        list.ResourceBarrier(&[transition(warped, rest, drawn_from)]);
+                    }
+                    let picture = warp.picture.as_ref().unwrap_or(texture);
+                    crate::planes::record(self, list, &back, [width, height], format, picture, format, false);
+                    if let Some(warped) = &warp.picture {
+                        list.ResourceBarrier(&[transition(warped, drawn_from, rest)]);
+                    }
                 }
             }
             // Intel's swap chain: the frame's inputs and its picture without
@@ -18358,6 +18622,19 @@ impl Host {
                     copy.hold(keep);
                 }
             }
+            // Streamline's frame generation: the picture before the title's
+            // interface planes (the first plane, as the back buffer has it:
+            // scaled or with bars where it is), copied into a texture of
+            // ours and tagged below as the HUD-less colour. Adapted from
+            // skuza-oss/vodka (`dlssfg::streamline_frame`), GPL-3.0-or-later.
+            let sl_hudless = if streamline && !read_now && crate::slfg::wants_hudless(crate::reflex::presenting()) {
+                crate::slfg::hudless_target(&self.device, [width, height], format).inspect(|target| {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    list.CopyResource(target, &back);
+                })
+            } else {
+                None
+            };
             if drawn {
                 if state != D3D12_RESOURCE_STATE_RENDER_TARGET {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -18394,6 +18671,22 @@ impl Host {
             if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
+            // Streamline's frame generation: the frame's depth and motion
+            // vectors tagged on this list, which it copies them on, before
+            // the present (`crate::slfg::tag_on_list`).
+            if streamline {
+                let hudless = sl_hudless.as_ref().map(|t| (t, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32));
+                let field = warp.field.as_ref().map(|f| (&f.texture, crate::framewarp::field::REST.0 as u32, f.size));
+                let field_tag = crate::slfg::tag_on_list(list, crate::reflex::presenting(), [width, height], hudless, field, read_now);
+                // Only Streamline refusing the tag pauses the warp under generation.
+                if field_tag == crate::slfg::FieldTag::Refused {
+                    crate::framewarp::field_refused();
+                }
+            }
+            // What the warp recorded (even a failed one) until the list has run.
+            if let Some(keep) = warp.keep() {
+                copy.hold(keep);
+            }
             crate::cardzones::layer_close(list);
             copy.close();
             let (flown, _copy_marks) = match slot {
@@ -18423,12 +18716,30 @@ impl Host {
                 let _zone = leonida_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], read_now);
                 }
                 if xefg {
                     crate::xefg::before_present();
                 }
-                let result = self.present_swap_chain(&p.swap_chain);
+                let result = if streamline {
+                    // Under the graphics queue's lock like every present:
+                    // the swap chain was made on that queue, DXGI queues its
+                    // flips there, and DLSS-G (`eBlockPresentingClientQueue`,
+                    // the mode `crate::slfg::options` keeps) makes that queue
+                    // wait for its work inside this Present. With
+                    // `LEONIDA_VSYNC=1` a Present that waits for a free buffer
+                    // holds the lock, and the title's submissions, as long.
+                    let (interval, flags) = crate::slfg::present_params(
+                        vsync_requested() && crate::dlssfg::streamline_count() != 0,
+                        present_flags(),
+                    );
+                    let began = std::time::Instant::now();
+                    let result = self.present_swap_chain_with(&p.swap_chain, interval, flags);
+                    crate::slfg::present_took(began.elapsed());
+                    result
+                } else {
+                    self.present_swap_chain(&p.swap_chain)
+                };
                 #[cfg(feature = "diagnostics")]
                 if _copy_marks[0] != 0 && crate::texture_first_use::enabled() {
                     let cutoffs = _copy_marks;
@@ -18438,7 +18749,10 @@ impl Host {
                 presented(result);
                 crate::overlay::acknowledge(result, overlay_ack);
                 if streamline {
-                    crate::slfg::after_present();
+                    crate::slfg::after_present(p.hwnd);
+                    if crate::dlssfg::streamline_count() != 0 {
+                        crate::dlssfg::sample_displayed(&p.swap_chain);
+                    }
                 }
                 if xefg {
                     crate::xefg::after_present();
@@ -18552,15 +18866,15 @@ impl Host {
                 &desc,
                 self.adapter_vendor_id(),
             );
-            // With Streamline's frame generation: through its factory proxy
-            // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = if intel.is_some() {
-                None
-            } else {
-                crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
-                    proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
-                })
-            };
+            // With Streamline's frame generation: through its factory proxy,
+            // on our own direct queue, so the swap chain is its proxy. Adapted
+            // from skuza-oss/vodka (`Host::presenter`), GPL-3.0-or-later.
+            let proxy = if intel.is_some() { None } else { crate::slfg::swap_chain_factory(&factory) };
+            let proxied = proxy.as_ref().map(|proxy| {
+                proxy
+                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)
+                    .and_then(|s| s.cast::<IDXGISwapChain3>())
+            });
             let swap_chain = match (intel, proxied) {
                 (Some(intel), _) => intel,
                 (None, Some(Ok(swap_chain))) => {
@@ -18589,6 +18903,16 @@ impl Host {
                 .and_then(|parent| parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER));
             if let Err(e) = associated {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
+            }
+            // Streamline's proxy may take the association without passing it
+            // on: told on the proxy and on the system's factory too. As
+            // skuza-oss/vodka (`Host::presenter`), GPL-3.0-or-later.
+            if let Some(proxy) = proxy.as_ref().filter(|_| crate::slfg::live()) {
+                for (factory, which) in [(proxy, "Streamline's factory"), (&factory, "the system's factory")] {
+                    if let Err(e) = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) {
+                        tracing::warn!(error = %e, "window: could not keep Alt+Enter from {which}");
+                    }
+                }
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             // Apply startup display mode (`LEONIDA_DISPLAY_MODE=borderless|fullscreen|windowed`,
@@ -18799,6 +19123,19 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
+    }
+
+    /// Whether the host device shares the PC's memory
+    /// (`D3D12_FEATURE_ARCHITECTURE1.UMA`): an APU or integrated GPU, whose
+    /// [`Self::adapter_memory`] is RAM reserved in the BIOS. `None` if the
+    /// query fails.
+    pub(crate) fn is_uma(&self) -> Option<bool> {
+        let mut a = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+        // SAFETY: a plain query into a struct of its size (node 0).
+        let asked = unsafe {
+            self.device.CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, (&raw mut a).cast(), size_of_val(&a) as u32)
+        };
+        asked.is_ok().then_some(a.UMA.as_bool())
     }
 
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
@@ -20060,6 +20397,8 @@ fn pump() {
     }
 }
 
+/// By the adapter's name. The launcher offers neural rendering by the same
+/// rule (`isRtx50` in `launcher/src/lib/settings/rules.ts`): change both together.
 pub(crate) fn is_nvidia_blackwell_description(description: &str) -> bool {
     let upper = description.to_ascii_uppercase();
     if upper.contains("BLACKWELL") {
@@ -20622,6 +20961,7 @@ pub(crate) mod pix_test_support {
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
+            card_copy_owed: std::sync::atomic::AtomicBool::new(true),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
@@ -20892,6 +21232,117 @@ fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource
     );
     if !unique.is_empty() {
         retire_release(bytes, unique);
+    }
+}
+
+#[cfg(test)]
+mod copy_early_tests {
+    use super::{CopySend, CopyTake, copy_take, copy_wait};
+
+    #[test]
+    fn the_early_send_takes_only_pieces_and_the_fed_heap_and_only_when_on() {
+        let none = CopyTake { pieces: false, heap: false, owned: false };
+        assert_eq!(copy_take(CopySend::Early, false), none, "off: the head of a submission sends nothing");
+        let early = copy_take(CopySend::Early, true);
+        assert!(early.pieces && early.heap);
+        assert!(!early.owned, "buffer objects' and readback objects' bytes wait for the late send");
+        for on in [false, true] {
+            assert_eq!(
+                copy_take(CopySend::Late, on),
+                CopyTake { pieces: true, heap: true, owned: true },
+                "the late send takes everything still waiting"
+            );
+        }
+    }
+
+    /// A model of one submission on the copy queue: what is sent there runs
+    /// in the order sent, a signal completes once everything before it has
+    /// run, and the host queue's lists go behind the latest signal
+    /// ([`copy_wait`] as `Host::behind_copies` uses it).
+    #[derive(Default)]
+    struct Model {
+        /// The copy queue's items: a copy (its name) or a signal (its value).
+        queue: Vec<Result<&'static str, u64>>,
+        sent: u64,
+        waited: u64,
+        unsignalled: bool,
+    }
+
+    impl Model {
+        fn copies(&mut self, names: &[&'static str]) {
+            if names.is_empty() {
+                return;
+            }
+            self.queue.extend(names.iter().map(|&n| Ok(n)));
+            self.unsignalled = true;
+        }
+        fn signal(&mut self) {
+            if std::mem::take(&mut self.unsignalled) {
+                self.sent += 1;
+                self.queue.push(Err(self.sent));
+            }
+        }
+        /// The copies that have run once the fence reached `value`.
+        fn done_at(&self, value: u64) -> Vec<&'static str> {
+            let end = self.queue.iter().position(|i| *i == Err(value)).unwrap_or(0);
+            self.queue[..end].iter().filter_map(|i| i.ok()).collect()
+        }
+        /// `Host::behind_copies`: the value the lists go behind, and whether
+        /// a wait went on the host queue for it.
+        fn lists_behind(&mut self, completed: u64) -> (u64, bool) {
+            self.signal();
+            let sent = self.sent;
+            let wait = copy_wait(sent, self.waited, completed);
+            self.waited = self.waited.max(sent);
+            (sent, wait == Some(false))
+        }
+    }
+
+    /// The submission as `Host::submit` makes it: the early send and its
+    /// signal at the head, the late send and its signal once the lists are
+    /// prepared, the lists behind the copy queue.
+    fn submission(early: bool, before: &[&'static str], during: &[&'static str], owned: &[&'static str]) -> Model {
+        let mut m = Model::default();
+        let mut waiting: Vec<&'static str> = before.to_vec();
+        if copy_take(CopySend::Early, early).pieces {
+            m.copies(&std::mem::take(&mut waiting));
+            m.signal();
+        }
+        waiting.extend_from_slice(during);
+        waiting.extend_from_slice(owned);
+        m.copies(&waiting);
+        m.signal();
+        m
+    }
+
+    #[test]
+    fn the_lists_go_behind_every_copy_of_both_sends_in_the_order_queued() {
+        let (before, during, owned) = (["piece a", "heap b"], ["heap c"], ["object d"]);
+        for early in [false, true] {
+            let mut m = submission(early, &before, &during, &owned);
+            let (value, waited) = m.lists_behind(0);
+            assert!(waited, "nothing has run: the host queue waits");
+            assert_eq!(m.done_at(value), ["piece a", "heap b", "heap c", "object d"], "early {early}");
+        }
+        // On: the early copies are behind a signal of their own, which the
+        // lists do not stop at.
+        let m = submission(true, &before, &during, &owned);
+        assert_eq!(m.sent, 2);
+        assert_eq!(m.done_at(1), ["piece a", "heap b"]);
+    }
+
+    #[test]
+    fn copies_done_during_the_preparation_spare_the_host_queue_its_wait() {
+        // Nothing queued during the preparation: the late send adds no
+        // signal, and the early one's may be reached when the lists go.
+        let mut m = submission(true, &["piece a"], &[], &[]);
+        assert_eq!(m.sent, 1);
+        assert_eq!(m.lists_behind(1), (1, false), "reached: no wait on the host queue");
+        // Copies queued during the preparation: the lists wait for them too.
+        let mut m = submission(true, &["piece a"], &["heap b"], &[]);
+        assert_eq!(m.lists_behind(1), (2, true));
+        // A value the queue already waits for puts nothing on it again.
+        assert_eq!(copy_wait(2, 2, 0), None);
     }
 }
 

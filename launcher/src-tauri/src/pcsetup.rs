@@ -332,15 +332,25 @@ fn check_gpu(facts: &Facts) -> Check {
     let measured = fact("{gpu} · {gb} GB", [("gpu", facts.gpu.clone()), ("gb", format!("{:.0}", facts.vram_gb))]);
     let check = match facts.vendor {
         0x10de => Check::new("gpu", title, Status::Ok, vram),
+        // A note, not a problem: the AMD forms (2.0.3, 2.0.5) let Radeon players start the game.
         0x1002 => Check::new(
             "gpu",
             title,
-            Status::Warn,
-            format!("{vram}. Mandy is tuned and tested on NVIDIA only; Mandy 2 does not support AMD Radeon cards yet (the game often stops when the world starts to draw)."),
-        )
-        .fix("Open Mandy releases", false, false),
+            Status::Info,
+            format!("{vram}. AMD Radeon support is experimental: the game can start, but we tune and test on NVIDIA. Your logs help us."),
+        ),
         _ => Check::new("gpu", title, Status::Warn, format!("{vram}. Mandy is tuned and tested on NVIDIA only.")),
     };
+    if facts.vendor == 0x1002 {
+        // The row shows what was measured, not the check's detail: the note goes there, and nothing is "expected".
+        let gb = format!("{:.0}", facts.vram_gb);
+        let mut check = check;
+        check.measured = Some(fact(
+            "{gpu} · {gb} GB · AMD support is experimental: the game can start, and your logs help us",
+            [("gpu", facts.gpu.clone()), ("gb", gb)],
+        ));
+        return check;
+    }
     check.facts(Some(measured), fact("NVIDIA", []))
 }
 

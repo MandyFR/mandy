@@ -401,6 +401,12 @@ describe('reduceRun: the run ended', () => {
     })
   })
 
+  test('a failed run keeps the mods the game had loaded, and has none when there were none', () => {
+    const lost = { active: false, failed: true, reason: 'device_lost', message: 'lost' } as const
+    expect(reduceRun(STARTING, status({ ...lost, mods: ['one'] }))).toMatchObject({ kind: 'failed', mods: ['one'] })
+    expect(reduceRun(STARTING, status({ ...lost, mods: [] }))).not.toHaveProperty('mods')
+  })
+
   test('an end event in ready returns the same state object', () => {
     expect(reduceRun(READY, status({ active: false, message: 'Play finished' }))).toBe(READY)
   })

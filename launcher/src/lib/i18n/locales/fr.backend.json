@@ -1,4 +1,5 @@
 {
+  "A compatibility build (310.9.16) of nvngx_dlssnr.dll that NVIDIA did not sign, made by third parties, for DLSS 5 (Neural Rendering) on GeForce RTX 20, 30 and 40 cards. Experimental. The game loads it itself, from its own folder, only if its SHA-256 is the one pinned here. Taken from a third-party release (745 MB download; the archive is deleted) and not redistributed by the launcher. Downloaded only on request.": "Une version compatible (310.9.16) de nvngx_dlssnr.dll que NVIDIA n’a pas signée, faite par des tiers, pour DLSS 5 (Neural Rendering) sur GeForce RTX 20, 30 et 40. Expérimentale. Le jeu la charge lui-même, depuis son propre dossier, seulement si son SHA-256 est celui fixé ici. Prise dans une publication tierce (745 Mo à télécharger ; l’archive est supprimée) et non redistribuée par le launcher. Téléchargée seulement à la demande.",
   "At the driver's 512 MiB: the game fills it and the device is lost (0x887A0005). PLAY asks to raise it.": "À 512 MiB, la valeur du pilote : le jeu la remplit et le périphérique est perdu (0x887A0005). JOUER propose de l’augmenter.",
   "Choose the game folder in Settings → Game & Paths first.": "Choisissez d’abord le dossier du jeu dans Réglages → Jeu et dossiers.",
   "Could not be read.": "Lecture impossible.",
@@ -12,7 +13,8 @@
   "Microsoft’s Direct3D 12 runtime.": "Le runtime Direct3D 12 de Microsoft.",
   "NVIDIA": "NVIDIA",
   "NVIDIA's nvngx_dlssnr.dll for DLSS 5 (Neural Rendering) on GeForce RTX 50, taken from NVIDIA's RTX Remix 1.6.1 release (557 MB download, 254 MB kept) and not redistributed by the launcher. Downloaded only on request.": "La DLL nvngx_dlssnr.dll de NVIDIA pour DLSS 5 (Neural Rendering) sur GeForce RTX 50, prise dans la publication RTX Remix 1.6.1 de NVIDIA (557 Mo à télécharger, 254 Mo gardés) et non redistribuée par le launcher. Téléchargée seulement à la demande.",
-  "Native DLSS frame generation and Reflex (RTX 40/50 native; RTX 20/30 with MFG-Unlocker).": "Génération d’images DLSS native et Reflex (natif sur RTX 40/50 ; RTX 20/30 avec MFG-Unlocker).",
+  "NVIDIA's nvngx_latewarp.dll, used only by Frame Warp (off by default, F1 > Frames). Downloaded from a third-party repository (skuza-oss/vodka-runtimes), not from NVIDIA or Mandy; its SHA-256 and NVIDIA signature are checked. Downloaded only on request.": "La DLL nvngx_latewarp.dll de NVIDIA, utilisée seulement par Frame Warp (coupé par défaut, F1 > Images). Téléchargée depuis un dépôt tiers (skuza-oss/vodka-runtimes), ni de NVIDIA ni de Mandy ; son SHA-256 et la signature de NVIDIA sont vérifiés. Téléchargée seulement à la demande.",
+  "NVIDIA Streamline: shows DLSS's generated frames evenly, with Reflex. What the game uses by itself for DLSS frame generation on RTX 40/50; RTX 20/30 need the MFG Unlocker too.": "NVIDIA Streamline : affiche les images générées par DLSS à intervalles réguliers, avec Reflex. C’est ce que le jeu utilise de lui-même pour la génération d’images DLSS sur RTX 40/50 ; les RTX 20/30 ont aussi besoin du MFG Unlocker.",
   "None running": "Aucun en cours",
   "None running. If buttons still feel swapped, turn off Steam Input for Mandy (when added to Steam) and the controller's own remap app (e.g. SCUF).": "Aucun en cours. Si les boutons semblent toujours inversés, désactivez Steam Input pour Mandy (une fois ajouté à Steam) et l’appli de remappage de la manette (par exemple SCUF).",
   "Not checked: LEONIDA_SKIP_FILE_CHECK is set.": "Non vérifié : LEONIDA_SKIP_FILE_CHECK est défini.",
@@ -41,6 +43,7 @@
   "{free} GB free": "{free} Go libres",
   "{gb} GB": "{gb} Go",
   "{gpu} · {gb} GB": "{gpu} · {gb} Go",
+  "{gpu} · {gb} GB · AMD support is experimental: the game can start, and your logs help us": "{gpu} · {gb} Go · la prise en charge AMD est expérimentale : le jeu peut démarrer, et vos journaux nous aident",
   "{mb} MiB": "{mb} MiB",
   "{mb} MiB (driver default)": "{mb} MiB (valeur du pilote)",
   "{ram} GB RAM": "{ram} Go de RAM",

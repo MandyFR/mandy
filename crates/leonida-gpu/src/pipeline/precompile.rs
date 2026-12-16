@@ -13,6 +13,13 @@ fn blobs_dir() -> Option<PathBuf> {
     Some(super::library::folder()?.join(host.pipeline_identity()?.folder()))
 }
 
+/// Leonida: the card and driver this device's blobs are filed under (after the device), as the name of their folder
+/// (`super::blobs::BlobScope::folder`: the card's ids and description, the driver's version); `None` when the card or
+/// its driver's version is not known. The precompile's driver-blobs step is done once per executable and this.
+pub fn driver_scope() -> Option<String> {
+    Some(crate::host::host()?.pipeline_identity()?.folder())
+}
+
 /// Whether this device keeps pipeline blobs in a folder (after the device): without one nothing the precompile makes
 /// is kept for a later start.
 pub fn blobs_folder() -> bool {

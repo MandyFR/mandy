@@ -632,6 +632,311 @@ fn budget_why(f: &Figures) -> String {
     }
 }
 
+// The heaps' defaults on a small card.
+//
+// Two settings of the placed resources' heaps only help a card that runs
+// past its budget: textures cut from heaps of 32 MB (`LEONIDA_TEXHEAP_BLOCK_MB`,
+// `crate::texheap::block`), and the card's empty spare heap given back under
+// pressure (`LEONIDA_HEAP_SPARE_TRIM`, `crate::heaps`; the PC memory's spares
+// only with the variable set to `1`). Unset, both are on
+// for a discrete card of [`SMALL_DEFAULTS_MIN_MB`] to [`SMALL_DEFAULTS_MAX_MB`]
+// of its own memory, the line `leonida-hle`'s decompression workers go by; a
+// bigger card, an APU or integrated GPU (one that shares the PC's memory,
+// `D3D12_FEATURE_ARCHITECTURE1.UMA`, whatever the BIOS reserves for it: ROG
+// Ally, Legion Go, Ryzen 7840/8840; or under 2 GiB) or a card whose memory
+// is not known keeps 64 MB and no trim, as before. A value set wins either
+// way. Measured with both on; the gain comes from the 32 MB heaps, not from
+// the spares: an RTX 4070 Laptop 8 GB in 4K held 150 to 190 MB less of the
+// card from 60 to 95 s at equal fps; an RTX 4060 in 1440p, which did not go
+// past its budget, 120 MB less, at 13.95 fps against 14.75 without (one run
+// each: whether that is a loss is not settled).
+
+/// From this dedicated memory (2 GiB, in MiB) a card gets the small-card
+/// defaults: most integrated GPUs report 128 to 512 MiB.
+const SMALL_DEFAULTS_MIN_MB: u64 = 2048;
+/// Up to this dedicated memory (8.5 GiB, in MiB) a card gets the small-card
+/// defaults: 8 GB cards and smaller.
+const SMALL_DEFAULTS_MAX_MB: u64 = 8704;
+/// The textures' heap size on a small card, in MiB.
+const SMALL_TEXHEAP_BLOCK_MB: u64 = 32;
+/// The words `LEONIDA_TEXHEAP_BLOCK_MB` takes.
+const TEXHEAP_BLOCK_WORDS: [&str; 4] = ["16", "32", "64", "128"];
+
+/// Why a heap setting has its value (the start-up INFO line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DefaultWhy {
+    /// Its variable is set.
+    Explicit,
+    /// Unset, a discrete card of [`SMALL_DEFAULTS_MIN_MB`] to
+    /// [`SMALL_DEFAULTS_MAX_MB`].
+    SmallCard,
+    /// Unset, a bigger card, an APU or integrated GPU, or its memory not known.
+    Default,
+}
+
+impl DefaultWhy {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::SmallCard => "small card",
+            Self::Default => "default",
+        }
+    }
+}
+
+/// The card as the heaps' defaults go by it: its own memory in MiB, and
+/// whether it shares the PC's memory (UMA).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CardMemory {
+    pub(crate) mb: u64,
+    pub(crate) uma: bool,
+}
+
+/// Whether the card is small for the heaps' defaults: a discrete card of
+/// [`SMALL_DEFAULTS_MIN_MB`] to [`SMALL_DEFAULTS_MAX_MB`]; not known (`None`)
+/// or UMA, not.
+fn small_for_heaps(card: Option<CardMemory>) -> bool {
+    card.is_some_and(|c| !c.uma && (SMALL_DEFAULTS_MIN_MB..=SMALL_DEFAULTS_MAX_MB).contains(&c.mb))
+}
+
+/// A setting's value: `explicit` wins; otherwise a small card
+/// ([`small_for_heaps`]) gets `small`, any other `default`.
+fn small_card_default<T>(explicit: Option<T>, card: Option<CardMemory>, small: T, default: T) -> (T, DefaultWhy) {
+    match explicit {
+        Some(v) => (v, DefaultWhy::Explicit),
+        None if small_for_heaps(card) => (small, DefaultWhy::SmallCard),
+        None => (default, DefaultWhy::Default),
+    }
+}
+
+/// Which empty spare heaps go back under pressure (`crate::heaps`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpareTrim {
+    Off,
+    /// The card's only: what a small card gets by itself.
+    Card,
+    /// The PC memory's too: only with the variable set to `1`.
+    All,
+}
+
+impl SpareTrim {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Card => "the card's",
+            Self::All => "the card's and the PC memory's",
+        }
+    }
+}
+
+/// What the start-up line says of the card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CardSaid {
+    /// Both settings set: the card was not asked.
+    NotRead,
+    /// Asked, not known (no host yet, or its queries failed).
+    NotKnown,
+    Known(CardMemory),
+}
+
+/// The heaps' settings for the run ([`heap_defaults`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeapDefaults {
+    /// The textures' heap size in MiB (`LEONIDA_TEXHEAP_BLOCK_MB`).
+    pub(crate) texheap_block_mb: u64,
+    pub(crate) texheap_why: DefaultWhy,
+    /// The spares given back under pressure (`LEONIDA_HEAP_SPARE_TRIM`).
+    pub(crate) spare_trim: SpareTrim,
+    pub(crate) spare_trim_why: DefaultWhy,
+    pub(crate) card: CardSaid,
+}
+
+/// The heaps' settings from the variables' raw values (`None`: unset) and
+/// the card, asked of `card` only where a variable leaves it to the card.
+/// `LEONIDA_TEXHEAP_BLOCK_MB` set to none of its words is left to the card,
+/// with a warning (`leonida_core::switch::word_in`);
+/// `LEONIDA_HEAP_SPARE_TRIM` empty or blank is unset, any other value a
+/// switch word (`leonida_core::switch::value_on`).
+fn heap_defaults_from(
+    texheap_raw: Option<&std::ffi::OsStr>,
+    spare_trim_raw: Option<&std::ffi::OsStr>,
+    card: impl FnOnce() -> Option<CardMemory>,
+) -> HeapDefaults {
+    let texheap_mb = leonida_core::switch::word_in("LEONIDA_TEXHEAP_BLOCK_MB", texheap_raw, &TEXHEAP_BLOCK_WORDS)
+        .and_then(|w| w.parse::<u64>().ok());
+    let spare_trim = spare_trim_raw
+        .filter(|v| !v.to_string_lossy().trim().is_empty())
+        .map(|v| if leonida_core::switch::value_on("LEONIDA_HEAP_SPARE_TRIM", Some(v)) { SpareTrim::All } else { SpareTrim::Off });
+    let (known, said) = if texheap_mb.is_some() && spare_trim.is_some() {
+        (None, CardSaid::NotRead)
+    } else {
+        let known = card();
+        (known, known.map_or(CardSaid::NotKnown, CardSaid::Known))
+    };
+    let default_mb = crate::texheap::BLOCK >> 20;
+    let (texheap_block_mb, texheap_why) = small_card_default(texheap_mb, known, SMALL_TEXHEAP_BLOCK_MB, default_mb);
+    let (spare_trim, spare_trim_why) = small_card_default(spare_trim, known, SpareTrim::Card, SpareTrim::Off);
+    HeapDefaults { texheap_block_mb, texheap_why, spare_trim, spare_trim_why, card: said }
+}
+
+/// The host's card: its own memory as the device's adapter gives it
+/// (`Host::adapter_memory`) and whether the device is UMA (`Host::is_uma`).
+/// `None` before the host is made, or where either is not known.
+fn host_card() -> Option<CardMemory> {
+    let host = crate::host::host_if_initialized()?;
+    let mb = host.adapter_memory() >> 20;
+    let uma = host.is_uma()?;
+    (mb != 0).then_some(CardMemory { mb, uma })
+}
+
+/// The heaps' settings for the run, read once at their first use (the first
+/// placed texture's allocator, the first second's spares, both after the
+/// host is made) and said in one INFO line.
+pub(crate) fn heap_defaults() -> HeapDefaults {
+    static CHOSEN: std::sync::OnceLock<HeapDefaults> = std::sync::OnceLock::new();
+    *CHOSEN.get_or_init(|| {
+        let d = heap_defaults_from(
+            std::env::var_os("LEONIDA_TEXHEAP_BLOCK_MB").as_deref(),
+            std::env::var_os("LEONIDA_HEAP_SPARE_TRIM").as_deref(),
+            host_card,
+        );
+        tracing::info!(
+            texheap_block_mb = d.texheap_block_mb,
+            texheap_reason = d.texheap_why.name(),
+            spare_trim = d.spare_trim.name(),
+            spare_trim_reason = d.spare_trim_why.name(),
+            card_mb = %match d.card {
+                CardSaid::NotRead => "not read".to_owned(),
+                CardSaid::NotKnown => "not known".to_owned(),
+                CardSaid::Known(c) => c.mb.to_string(),
+            },
+            uma = %match d.card {
+                CardSaid::Known(c) => if c.uma { "yes" } else { "no" },
+                CardSaid::NotRead => "not read",
+                CardSaid::NotKnown => "not known",
+            },
+            "placed heaps: texture heap size and spare trim (LEONIDA_TEXHEAP_BLOCK_MB, LEONIDA_HEAP_SPARE_TRIM; \
+             32 MB and the card's spare by default on discrete cards of 2 to 8.5 GiB, the PC memory's spares only \
+             with LEONIDA_HEAP_SPARE_TRIM=1)"
+        );
+        d
+    })
+}
+
+#[cfg(test)]
+mod heap_defaults_tests {
+    use std::ffi::OsStr;
+
+    use super::{CardMemory, CardSaid, DefaultWhy, HeapDefaults, SpareTrim, heap_defaults_from};
+
+    const GB: u64 = 1024;
+
+    fn card(mb: u64) -> Option<CardMemory> {
+        Some(CardMemory { mb, uma: false })
+    }
+
+    /// The settings from the raw values `texheap` and `trim` on `known`.
+    fn from(texheap: Option<&str>, trim: Option<&str>, known: Option<CardMemory>) -> HeapDefaults {
+        heap_defaults_from(texheap.map(OsStr::new), trim.map(OsStr::new), || known)
+    }
+
+    type Chosen = (u64, DefaultWhy, SpareTrim, DefaultWhy);
+
+    fn chosen(texheap: Option<&str>, trim: Option<&str>, known: Option<CardMemory>) -> Chosen {
+        let d = from(texheap, trim, known);
+        (d.texheap_block_mb, d.texheap_why, d.spare_trim, d.spare_trim_why)
+    }
+
+    /// By itself a small card gives back its own spare only, never the PC memory's.
+    const SMALL: Chosen = (32, DefaultWhy::SmallCard, SpareTrim::Card, DefaultWhy::SmallCard);
+    const BEFORE: Chosen = (64, DefaultWhy::Default, SpareTrim::Off, DefaultWhy::Default);
+
+    #[test]
+    fn unset_on_discrete_cards_of_2_to_8_5_gib_both_are_on() {
+        for mb in [2048, 6 * GB, 8 * GB, 8 * GB + 512] {
+            assert_eq!(chosen(None, None, card(mb)), SMALL, "{mb} MiB");
+        }
+        // An 8 GB card as drivers report it, a little under.
+        assert_eq!(chosen(None, None, card(8188)).0, 32);
+        assert_eq!(from(None, None, card(8 * GB)).card, CardSaid::Known(CardMemory { mb: 8 * GB, uma: false }));
+    }
+
+    #[test]
+    fn unset_on_bigger_cards_nothing_changes() {
+        for mb in [8 * GB + 513, 10 * GB, 12 * GB, 24 * GB] {
+            assert_eq!(chosen(None, None, card(mb)), BEFORE, "{mb} MiB");
+        }
+    }
+
+    #[test]
+    fn unset_on_an_integrated_gpu_or_an_unknown_card_nothing_changes() {
+        for known in [None, card(512), card(2047)] {
+            assert_eq!(chosen(None, None, known), BEFORE, "{known:?}");
+        }
+        assert_eq!(from(None, None, None).card, CardSaid::NotKnown);
+    }
+
+    /// An APU whose BIOS reserves 2 to 8 GiB reports that as its own memory:
+    /// UMA, it keeps the defaults of before.
+    #[test]
+    fn unset_on_an_apu_nothing_changes() {
+        for mb in [2 * GB, 4 * GB, 6 * GB, 8 * GB] {
+            assert_eq!(chosen(None, None, Some(CardMemory { mb, uma: true })), BEFORE, "{mb} MiB UMA");
+        }
+    }
+
+    #[test]
+    fn a_value_set_wins_both_ways() {
+        for known in [card(6 * GB), card(8 * GB), card(8 * GB + 512), card(10 * GB), card(12 * GB), card(24 * GB), None] {
+            // 0: off, and the allocator's own 64 MB, on a small card too.
+            assert_eq!(chosen(Some("64"), Some("0"), known), (64, DefaultWhy::Explicit, SpareTrim::Off, DefaultWhy::Explicit), "{known:?}");
+            // 1: every spare, and 32 MB, on a big card too.
+            assert_eq!(chosen(Some("32"), Some("1"), known), (32, DefaultWhy::Explicit, SpareTrim::All, DefaultWhy::Explicit), "{known:?}");
+            assert_eq!(chosen(Some(" 128 "), Some(" off "), known).0, 128, "{known:?}");
+        }
+    }
+
+    #[test]
+    fn each_setting_is_decided_on_its_own() {
+        // One set, the other left to the card.
+        assert_eq!(chosen(Some("64"), None, card(8 * GB)), (64, DefaultWhy::Explicit, SpareTrim::Card, DefaultWhy::SmallCard));
+        assert_eq!(chosen(None, Some("0"), card(8 * GB)), (32, DefaultWhy::SmallCard, SpareTrim::Off, DefaultWhy::Explicit));
+        assert_eq!(chosen(None, Some("1"), card(12 * GB)), (64, DefaultWhy::Default, SpareTrim::All, DefaultWhy::Explicit));
+        assert_eq!(chosen(None, Some("1"), card(8 * GB)), (32, DefaultWhy::SmallCard, SpareTrim::All, DefaultWhy::Explicit));
+    }
+
+    /// An empty or blank trim is unset: the card decides.
+    #[test]
+    fn an_empty_or_blank_trim_is_unset() {
+        for blank in ["", " ", "  \t", "\r"] {
+            assert_eq!(chosen(Some("64"), Some(blank), card(8 * GB)).2, SpareTrim::Card, "{blank:?} on 8 GB");
+            assert_eq!(chosen(Some("64"), Some(blank), card(8 * GB)).3, DefaultWhy::SmallCard, "{blank:?}");
+            assert_eq!(chosen(Some("64"), Some(blank), card(12 * GB)).2, SpareTrim::Off, "{blank:?} on 12 GB");
+        }
+    }
+
+    /// A heap size that is none of 16, 32, 64 or 128 is left to the card.
+    #[test]
+    fn a_block_word_not_known_is_left_to_the_card() {
+        for wrong in ["0", "48", "big", ""] {
+            assert_eq!(chosen(Some(wrong), Some("1"), card(8 * GB)).0, 32, "{wrong:?} on 8 GB");
+            assert_eq!(chosen(Some(wrong), Some("1"), card(8 * GB)).1, DefaultWhy::SmallCard, "{wrong:?}");
+            assert_eq!(chosen(Some(wrong), Some("1"), card(12 * GB)).0, 64, "{wrong:?} on 12 GB");
+        }
+    }
+
+    /// Both set: the card is not asked, and the line says so.
+    #[test]
+    fn both_set_the_card_is_not_read() {
+        let d = heap_defaults_from(Some(OsStr::new("16")), Some(OsStr::new("on")), || {
+            panic!("the card was asked with both settings set")
+        });
+        assert_eq!((d.texheap_block_mb, d.spare_trim, d.card), (16, SpareTrim::All, CardSaid::NotRead));
+        // One unset: it is asked.
+        assert_eq!(from(Some("16"), None, None).card, CardSaid::NotKnown);
+    }
+}
+
 #[cfg(test)]
 mod margin_tests {
     use super::{

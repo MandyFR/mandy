@@ -51,6 +51,8 @@ struct Status {
     reason: Option<CrashReason>,
     /// PLAY only, set at every end: seconds from the end of the precompile (or from the start when there was none).
     played_secs: Option<u64>,
+    /// PLAY only, set when it failed: the mods the game had loaded, for the interface to say to try without them.
+    mods: Vec<String>,
 }
 
 /// The cause of a failed run, as a code the interface words itself (the English message stays in `message`).
@@ -221,13 +223,20 @@ fn resolve_runtime_dir(root: &Path, game_dir: &Path, subdir: &str, marker: &str)
 /// Whether DLSS 5 is on is the game's `neural_rendering` in settings.ini, which SETTINGS › Upscaling and the game's F1
 /// menu both write: LEONIDA_DLSS_NR is never passed, as it would win over the file and lock the F1 choice. The strengths
 /// are never passed either: the game's own defaults are kept (all at 1 made skin too red).
+///
+/// The `dlss-nr-compat` runtime (`dlss-nr-compat\`, the unsigned build for RTX 20/30/40, which the game loads itself and
+/// never through NGX) is said the same way, in LEONIDA_DLSS_NR_COMPAT_DIR: never in LEONIDA_DLSS_NR_DIR, which NGX
+/// searches.
 fn dlss_nr_env(root: &Path, game_dir: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
-    let Some(dir) = resolve_runtime_dir(root, game_dir, "dlssnr", "nvngx_dlssnr.dll") else {
-        return Vec::new();
-    };
-    // Always an absolute path: a relative one would depend on the game's working folder.
-    let dir = std::path::absolute(&dir).unwrap_or(dir);
-    vec![("LEONIDA_DLSS_NR_DIR", dir.into_os_string())]
+    [("LEONIDA_DLSS_NR_DIR", "dlssnr"), ("LEONIDA_DLSS_NR_COMPAT_DIR", "dlss-nr-compat")]
+        .into_iter()
+        .filter_map(|(name, folder)| {
+            let dir = resolve_runtime_dir(root, game_dir, folder, "nvngx_dlssnr.dll")?;
+            // Always an absolute path: a relative one would depend on the game's working folder.
+            let dir = std::path::absolute(&dir).unwrap_or(dir);
+            Some((name, dir.into_os_string()))
+        })
+        .collect()
 }
 
 fn resolve_mfg_unlocker(
@@ -1165,6 +1174,7 @@ fn run_end(
             if kind != Kind::Profile {
                 status.reason = Some(crash_reason(report.exit.code(), report.panic.is_some()));
             }
+            status.mods = blamed_mods(kind, &report);
             if kind == Kind::Profile && report.exit.code() == Some(2) {
                 "NVIDIA shader profile requires administrator rights".into()
             } else {
@@ -1190,6 +1200,8 @@ struct RunReport {
     /// Mandy's own crash report lines (`leonida: unhandled exception …` and the
     /// `title said:` lines after it), when the run ended on a fault.
     fault: Vec<String>,
+    /// The mods the game said it loaded (`Mod <name> loaded (<path>).`).
+    mods: Vec<String>,
 }
 
 struct Output {
@@ -1429,6 +1441,7 @@ impl Runner {
                 diagnostic,
                 reason: None,
                 played_secs: None,
+                mods: Vec::new(),
             },
             taken: Taken::new(kind, base, Instant::now()),
         };
@@ -1470,6 +1483,9 @@ impl Runner {
             );
             output.status.played_secs = output.taken.played_secs(Instant::now());
             output.note(&message);
+            if let Some(note) = mods_note(&output.status.mods) {
+                output.note(&note);
+            }
             output.record_time(false);
             output.message(message);
             *active = Active::default();
@@ -1565,6 +1581,7 @@ impl Runner {
         let mut unknown_prepare = false;
         let mut panic: Option<String> = None;
         let mut fault: Vec<String> = Vec::new();
+        let mut mods: Vec<String> = Vec::new();
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
@@ -1600,6 +1617,13 @@ impl Runner {
                     || (!fault.is_empty() && fault.len() < 4 && lower.trim_start().starts_with("title said:"))
                 {
                     fault.push(line.text.trim().trim_start_matches("leonida: ").to_owned());
+                }
+                if let Some(name) = loaded_mod(&line.text)
+                    && mods.len() < 6
+                    && !mods.iter().any(|m| m == name)
+                {
+                    // Five names, then that there are more.
+                    mods.push(if mods.len() < 5 { name.chars().take(40).collect() } else { "…".to_owned() });
                 }
                 unknown_prepare |= unknown_prepare_line(&lower);
             }
@@ -1638,6 +1662,7 @@ impl Runner {
             compatibility_mode: false,
             panic,
             fault,
+            mods,
         })
     }
 }
@@ -1681,6 +1706,24 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
     diagnose_exit_code(kind, report.exit.code(), &tail)
 }
 
+/// The name in the game's line `Mod <name> loaded (<path>).`.
+fn loaded_mod(line: &str) -> Option<&str> {
+    let (name, _) = line.trim().strip_prefix("Mod ")?.split_once(" loaded (")?;
+    (!name.is_empty()).then_some(name)
+}
+
+/// The Console's line on a stopped game that had mods in it: a mod is code in the game's own process, and its crash
+/// looks like the game's or the driver's. The interface words its own from [`Status::mods`].
+fn mods_note(mods: &[String]) -> Option<String> {
+    (!mods.is_empty())
+        .then(|| format!("Mods were loaded ({}): try once without them first, a mod can cause this.", mods.join(", ")))
+}
+
+/// The mods to name for a failed run: PLAY's, unless the card cannot run the game at all.
+fn blamed_mods(kind: Kind, report: &RunReport) -> Vec<String> {
+    if kind != Kind::Play || report.exit.code() == Some(78) { Vec::new() } else { report.mods.clone() }
+}
+
 /// Mandy stopped on an internal error of its own (a Rust panic). Those also
 /// end with 0xC0000409 (a panic on a thread that cannot unwind) or exit code
 /// 101, which must not be reported as a VRAM, pagefile or GPU problem.
@@ -1718,7 +1761,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
             }
         }
         0x887A_0005 | 0x887A_0006 => {
-            "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, raise the NVIDIA shader heap in Prepare the PC (PLAY asks for it once). On 8 GB GPUs, use Series S and close browsers/overlays. AMD Radeon cards are not supported by Mandy 2 yet.".into()
+            "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, raise the NVIDIA shader heap in Prepare the PC (PLAY asks for it once). On 8 GB GPUs, use Series S and close browsers/overlays. On AMD Radeon, support is still experimental: update your driver, and send us your logs if it keeps happening.".into()
         }
         0xC000_0409 => {
             "Fail-fast stop (0xC0000409): the game ended itself on a fatal error. Common causes: out of VRAM or of virtual memory (pagefile), or the integrated GPU selected. Set leonida.exe to High Performance GPU in Windows Graphics Settings, use Series S, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
@@ -1773,7 +1816,7 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     }
     message.push_str(". ");
     let hint = if lower.contains("887a0005") || lower.contains("887a0006") || lower.contains("887a0007") {
-        "The GPU driver reset: on NVIDIA, raise the NVIDIA shader heap in Prepare the PC; use Series S on 8 GB cards, and close browsers and overlays. AMD Radeon cards are not supported by Mandy 2 yet."
+        "The GPU driver reset: on NVIDIA, raise the NVIDIA shader heap in Prepare the PC; use Series S on 8 GB cards, and close browsers and overlays. On AMD Radeon, support is still experimental: update your driver, and send us your logs if it keeps happening."
     } else if lower.contains("8007000e") || lower.contains("bad_alloc") || lower.contains("out of memory") {
         "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps."
     } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {
@@ -1831,6 +1874,17 @@ mod tests {
         assert_eq!(crash_reason(None, false), CrashReason::Other);
     }
 
+    #[test]
+    fn a_stopped_game_with_mods_says_to_try_without_them_first() {
+        assert_eq!(loaded_mod(r"Mod my-mod loaded (C:\Mandy\mods\my-mod.dll)."), Some("my-mod"));
+        for line in ["Mod my-mod did not load (Windows error 5): running without it.", "Mod  loaded (", "a Mod x loaded (y)"] {
+            assert_eq!(loaded_mod(line), None, "{line}");
+        }
+        assert_eq!(mods_note(&[]), None);
+        let said = mods_note(&["one".into(), "two".into()]).unwrap();
+        assert!(said.starts_with("Mods were loaded (one, two)"), "{said}");
+    }
+
     /// 0xC0000409 is a fail-fast: the process ended itself at once (`__fastfail`: a stack buffer check, `abort`, a
     /// panic that cannot unwind). Running out of video or virtual memory and the integrated GPU are common causes, not
     /// the only ones: the reason the interface words is the code's own ("fail_fast"), not a certain "out of memory",
@@ -1860,6 +1914,7 @@ mod tests {
             diagnostic: false,
             reason: None,
             played_secs: None,
+            mods: Vec::new(),
         };
         let fresh = serde_json::to_value(&status).unwrap();
         assert!(fresh["reason"].is_null());
@@ -2115,6 +2170,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 diagnostic: false,
                 reason: None,
                 played_secs: None,
+                mods: Vec::new(),
             };
             let failure = Err(anyhow::anyhow!("Starting leonida.exe"));
             let message = run_end(kind, false, failure, None, &mut status, temp.path(), temp.path());
@@ -2139,6 +2195,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             diagnostic: false,
             reason: None,
             played_secs: None,
+            mods: Vec::new(),
         }
     }
 
@@ -2521,7 +2578,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let exit = std::os::windows::process::ExitStatusExt::from_raw(code);
         #[cfg(unix)]
         let exit = std::os::unix::process::ExitStatusExt::from_raw((code as i32) << 8);
-        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, fault: Vec::new() }
+        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, fault: Vec::new(), mods: Vec::new() }
     }
 
     /// What a run of `kind` whose leonida.exe said `lines` then exited with code 0 says at its end (`cancelled`: the
@@ -3225,7 +3282,11 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 .unwrap();
             for kind in [Kind::Play, Kind::Shaders] {
                 let child = prepare_command(&config, &root, kind).unwrap();
-                for name in ["LEONIDA_DLSS_NR", "LEONIDA_DLSS_NR_DIR", "LEONIDA_DLSS_NR_STYLE"].into_iter().chain(STRENGTHS) {
+                for name in
+                    ["LEONIDA_DLSS_NR", "LEONIDA_DLSS_NR_DIR", "LEONIDA_DLSS_NR_COMPAT_DIR", "LEONIDA_DLSS_NR_STYLE"]
+                        .into_iter()
+                        .chain(STRENGTHS)
+                {
                     assert_eq!(env_value(&child, name), None, "{value} {name}");
                 }
             }
@@ -3261,6 +3322,30 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert_eq!(env.len(), 1);
         assert_eq!(env[0].0, "LEONIDA_DLSS_NR_DIR");
         assert!(PathBuf::from(&env[0].1).is_absolute());
+    }
+
+    /// The compatibility build (RTX 20/30/40) is said in a variable of its own, never in the folder NGX searches.
+    #[test]
+    fn dlss_nr_compat_dir_is_passed_on_its_own_once_installed() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _, _, config) = fixture(temp.path());
+        fs::create_dir_all(root.join("dlss-nr-compat")).unwrap();
+        fs::write(root.join("dlss-nr-compat").join("nvngx_dlssnr.dll"), b"dll").unwrap();
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(env_value(&child, "LEONIDA_DLSS_NR"), None);
+        assert_eq!(env_value(&child, "LEONIDA_DLSS_NR_DIR"), None);
+        let dir = PathBuf::from(env_value(&child, "LEONIDA_DLSS_NR_COMPAT_DIR").expect("the compatibility DLL's folder"));
+        assert!(dir.is_absolute(), "{}", dir.display());
+        assert_eq!(dir, root.join("dlss-nr-compat"));
+        // With NVIDIA's DLL as well: each in its own variable.
+        fs::create_dir_all(root.join("dlssnr")).unwrap();
+        fs::write(root.join("dlssnr").join("nvngx_dlssnr.dll"), b"dll").unwrap();
+        let env = dlss_nr_env(&root, &config.paths.game_dir);
+        assert_eq!(
+            env.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            ["LEONIDA_DLSS_NR_DIR", "LEONIDA_DLSS_NR_COMPAT_DIR"]
+        );
+        assert_ne!(env[0].1, env[1].1);
     }
 
     /// `path` relative to the current folder when it can be (same drive), else as it is.
@@ -3716,6 +3801,7 @@ mod run_end_and_precompile_lines {
             compatibility_mode: false,
             panic: panic.map(str::to_owned),
             fault: Vec::new(),
+            mods: Vec::new(),
         })
     }
 
@@ -3731,6 +3817,7 @@ mod run_end_and_precompile_lines {
             diagnostic: false,
             reason: None,
             played_secs: None,
+            mods: Vec::new(),
         }
     }
 

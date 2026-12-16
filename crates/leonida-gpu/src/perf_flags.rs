@@ -88,6 +88,17 @@ pub(crate) fn opt_copy_batch() -> bool {
     env_bool(&ON, "LEONIDA_OPT_COPY_BATCH", "copy-upload batching & coalescing")
 }
 
+/// Whether the pieces' and the fed heap's copies queued before a submission
+/// began go to the copy queue at its head, its fence signalled behind them,
+/// instead of once the submission's lists are prepared
+/// (`LEONIDA_COPY_EARLY`, `Host::copy_early`; off by default until measured
+/// in game, `1` turns it on). Only with [`opt_copy_batch`]. Adapted from a
+/// GPL-3.0 port (see docs/credits.md).
+pub(crate) fn copy_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_COPY_EARLY", "copies queued before a submission sent at its head")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -232,6 +243,18 @@ pub(crate) fn shadow_slabs() -> bool {
     env_default_on(&ON, "LEONIDA_SHADOW_SLABS", "small host copies placed in shared heaps")
 }
 
+/// Whether a copy on the card waits for the shader writes ahead of it with a
+/// global barrier that names the writes and the copy
+/// (`LEONIDA_COPY_SOURCE_BARRIER`, `crate::barriers::Wait::CopyBefore` and
+/// `Wait::CardCopyBefore`; on by default, `0` turns it off: 2.0.5's waits).
+/// Those order nothing on NVIDIA (a legacy UAV barrier, ALL / COMMON to
+/// COPY / COMMON): on an RTX 3090 and an RTX 4070 Laptop nearly every such
+/// copy read a counter before the atomic writes of the dispatch ahead.
+pub(crate) fn copy_source_barrier() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_COPY_SOURCE_BARRIER", "copies on the card wait for shader writes to their source")
+}
+
 /// Whether the range of a small host copy in a shared heap is placed again
 /// once its buffer is destroyed and the card done with it, instead of
 /// never: the copies the CPU maps (zeroed on the CPU) and the buffer
@@ -360,7 +383,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 12] = [
+        let flags: [(&str, fn() -> bool); 13] = [
             ("LEONIDA_STREAM_BUDGET_ELASTIC", super::stream_budget_elastic),
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
@@ -368,6 +391,7 @@ mod tests {
             ("LEONIDA_STREAM_HISTORY", super::stream_history),
             ("LEONIDA_SHADOW_SLABS", super::shadow_slabs),
             ("LEONIDA_SHADOW_SLAB_REUSE", super::shadow_slab_reuse),
+            ("LEONIDA_COPY_SOURCE_BARRIER", super::copy_source_barrier),
             ("LEONIDA_DESCRIPTOR_READ_PARK", super::descriptor_read_park),
             ("LEONIDA_RT_WRITE_RECHECK", super::rt_write_recheck),
             ("LEONIDA_HEAP_RETRY", super::heap_retry),

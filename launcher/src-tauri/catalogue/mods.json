@@ -36,12 +36,13 @@
       "kind": "menu",
       "version": "v0.13.0",
       "repo": "https://github.com/KillianG/gta6-cheat-menu",
+      "withdrawn": true,
       "description": {
-        "en": "A small cheat menu drawn by its own mod SDK host. Its author advises turning frame generation off, or using the SDK's separate window.",
-        "fr": "Un petit menu de triche dessiné par son propre hôte de mods (SDK). Son auteur conseille de couper la génération d’images, ou d’utiliser la fenêtre à part du SDK.",
-        "de": "Ein kleines Cheat-Menü, das sein eigener Mod-SDK-Host zeichnet. Der Autor rät, die Frame-Generierung auszuschalten oder das separate Fenster des SDK zu nutzen.",
-        "es": "Un pequeño menú de trucos dibujado por su propio host de mods (SDK). Su autor aconseja desactivar la generación de fotogramas o usar la ventana aparte del SDK.",
-        "pt": "Um pequeno menu de trapaças desenhado pelo próprio host de mods (SDK). O autor recomenda desligar a geração de quadros ou usar a janela separada do SDK."
+        "en": "No longer offered here: the game can stop as it starts with this mod. Remove it if that happens to you.",
+        "fr": "N’est plus proposé ici : avec ce mod, le jeu peut s’arrêter dès le démarrage. Retire-le si ça t’arrive.",
+        "de": "Wird hier nicht mehr angeboten: Mit dieser Mod kann das Spiel schon beim Start abbrechen. Entferne sie, wenn das bei dir passiert.",
+        "es": "Ya no se ofrece aquí: con este mod el juego puede cerrarse al arrancar. Quítalo si te ocurre.",
+        "pt": "Já não é oferecido aqui: com este mod o jogo pode fechar ao iniciar. Remova-o se isso acontecer com você."
       },
       "needs": [],
       "assets": [
@@ -301,7 +302,7 @@
       "repo": "https://github.com/Ember-ReD/ViceRadio",
       "description": {
         "en": "Adds your own stations to the radio wheel, playing your music files through the game's sound: by default one station with your Windows Music folder. A ViceHook plugin: it needs ViceHook.dll in the mods folder.",
-        "fr": "Ajoute vos propres stations à la roue des radios, qui jouent vos fichiers de musique par le son du jeu : par défaut une station avec votre dossier Musique de Windows. Un plugin ViceHook : il lui faut ViceHook.dll dans le dossier des mods.",
+        "fr": "Ajoute vos propres stations à la roue des radios, qui jouent vos fichiers de musique par le son du jeu : par défaut une station avec votre dossier Musique de Windows. Un plugin ViceHook : il lui faut ViceHook.dll dans le dossier des mods.",
         "de": "Fügt dem Radiorad eigene Sender hinzu, die deine Musikdateien über den Spielsound abspielen: standardmäßig ein Sender mit deinem Windows-Ordner Musik. Ein ViceHook-Plugin: es braucht ViceHook.dll im Mod-Ordner.",
         "es": "Añade tus propias emisoras a la rueda de radios, que suenan con tus archivos de música a través del sonido del juego: por defecto una emisora con tu carpeta Música de Windows. Un plugin de ViceHook: necesita ViceHook.dll en la carpeta de mods.",
         "pt": "Adiciona suas próprias estações à roda de rádios, tocando seus arquivos de música pelo som do jogo: por padrão uma estação com a sua pasta Músicas do Windows. Um plugin do ViceHook: precisa do ViceHook.dll na pasta de mods."
@@ -376,7 +377,7 @@
       "repo": "https://github.com/frenchievi/french-touch",
       "description": {
         "en": "A French fan dub of the story's scenes, with French subtitles for them, mixed in as the game reads its own files: nothing on disk is changed. It follows the story from the start, so it is heard in a new game.",
-        "fr": "Un doublage français fait par des fans pour les scènes de l’histoire, avec leurs sous-titres en français, glissé dans les fichiers du jeu au moment où il les lit : rien n’est modifié sur le disque. Il suit l’histoire depuis le début, donc il s’entend dans une nouvelle partie.",
+        "fr": "Un doublage français fait par des fans pour les scènes de l’histoire, avec leurs sous-titres en français, glissé dans les fichiers du jeu au moment où il les lit : rien n’est modifié sur le disque. Il suit l’histoire depuis le début, donc il s’entend dans une nouvelle partie.",
         "de": "Eine französische Fan-Synchronisation der Story-Szenen, mit französischen Untertiteln dazu, eingemischt, während das Spiel seine eigenen Dateien liest: auf der Festplatte wird nichts geändert. Sie folgt der Story von Anfang an und ist daher in einem neuen Spiel zu hören.",
         "es": "Un doblaje francés hecho por fans para las escenas de la historia, con sus subtítulos en francés, mezclado mientras el juego lee sus propios archivos: no se cambia nada en el disco. Sigue la historia desde el principio, así que se oye en una partida nueva.",
         "pt": "Uma dublagem francesa feita por fãs para as cenas da história, com legendas em francês, misturada enquanto o jogo lê os próprios arquivos: nada é alterado no disco. Ela segue a história desde o início, então é ouvida num jogo novo."

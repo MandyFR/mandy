@@ -57,8 +57,9 @@ const STATE_LABEL: Record<ModStatus['state'], MessageId> = {
 
 export function modRow(mod: ModStatus): ModRowModel {
   const removable = mod.state === 'installed' || mod.state === 'update' || mod.state === 'changed'
-  const wanted: ModRowModel['primary'] =
-    mod.state === 'notInstalled'
+  const wanted: ModRowModel['primary'] = mod.withdrawn
+    ? null
+    : mod.state === 'notInstalled'
       ? 'install'
       : mod.state === 'update'
         ? 'update'
@@ -68,7 +69,11 @@ export function modRow(mod: ModStatus): ModRowModel {
   // A download needs a checked hash: without one the row says so instead of offering it.
   const soon = mod.pending && wanted !== null
   const tone: ModRowModel['tone'] =
-    mod.state === 'installed' ? 'ok' : mod.state === 'update' || mod.state === 'changed' ? 'warn' : 'idle'
+    mod.withdrawn || mod.state === 'update' || mod.state === 'changed'
+      ? 'warn'
+      : mod.state === 'installed'
+        ? 'ok'
+        : 'idle'
   return { primary: soon ? null : wanted, removable, soon, state: STATE_LABEL[mod.state], tone }
 }
 

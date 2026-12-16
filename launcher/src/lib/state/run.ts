@@ -26,6 +26,8 @@ export type RunState =
       reason: CrashReason
       message: string
       playedSecs: number | null
+      /** The mods the game had loaded, when it had any. */
+      mods?: string[]
       /** The start was refused (by the backend, or the settings could not be saved first): the game never opened. */
       refused?: true
     }
@@ -103,6 +105,7 @@ function reduceStatus(state: RunState, status: ProcessStatus): RunState {
           reason: toCrashReason(status.reason),
           message: status.message,
           playedSecs: status.playedSecs,
+          ...(status.mods?.length ? { mods: status.mods } : {}),
         }
     }
   }

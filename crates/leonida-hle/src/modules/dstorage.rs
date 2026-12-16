@@ -31,7 +31,8 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
-use leonida_formats::bcpack::{self, Tables};
+use leonida_formats::bcpack::Tables;
+use leonida_formats::bcpack_fast::{self, Fast};
 use leonida_gpu::mips::Destination;
 
 mod destinations;
@@ -53,6 +54,7 @@ const FACTORY: Guid = Guid::new(
 );
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
@@ -594,6 +596,66 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
+/// Cards with this much dedicated memory or less (8.5 GiB, in MiB) get at
+/// most [`SMALL_CARD_WORKERS`] by default.
+const SMALL_CARD_MB: u64 = 8704;
+
+/// Below this dedicated memory (2 GiB, in MiB) the previous default is kept:
+/// most APUs and integrated GPUs report 128 to 512 MiB. An APU whose memory
+/// reserved in the BIOS is 2 to 8.5 GiB (ROG Ally or Ally X, Legion Go, 780M
+/// mini-PCs) reports that size in `DedicatedVideoMemory`, so it is treated as
+/// a small card and gets at most [`SMALL_CARD_WORKERS`], which was not
+/// measured on those machines; with 16 GiB of RAM or less they already had 4
+/// ([`memory_cap`]). A 2 GB NVIDIA card reports about 2047 MiB and so keeps
+/// the previous default too, of no practical effect below the minimum
+/// configuration.
+const SMALL_CARD_MIN_MB: u64 = 2048;
+
+/// Default decompression workers at most on a card of [`SMALL_CARD_MIN_MB`]
+/// to [`SMALL_CARD_MB`]. Measured: with 16 workers an RTX 4070 Laptop (4K)
+/// stayed in a slow state (about -30 % fps for the whole run) 3 of 3 runs and
+/// an RTX 4060 (1440p) 5 of 6; with 4 the 4070 was fast 2 of 3 (+29 % fps on
+/// average, -56 % frames over 100 ms) and the 4060 2 of 2. Loading took no
+/// longer on 6 or 24 cores. Without the slow state (4060, 1080p) 4 workers
+/// gain nothing and may cost 0.5 fps; an RTX 5090 (not concerned) had equal
+/// fps and fewer long frames.
+const SMALL_CARD_WORKERS: usize = 4;
+
+/// Why [`workers_choice`] gave its count (the start-up INFO line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkersWhy {
+    /// `LEONIDA_DSTORAGE_WORKERS` / `DARNER_DSTORAGE_WORKERS` set.
+    Explicit,
+    /// No explicit count, a card of [`SMALL_CARD_MIN_MB`] to [`SMALL_CARD_MB`].
+    SmallCard,
+    /// No explicit count, a bigger card, an APU or integrated GPU, or its
+    /// memory not known.
+    Default,
+}
+
+impl WorkersWhy {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::SmallCard => "small card (\u{2264} 8.5 GiB)",
+            Self::Default => "default",
+        }
+    }
+}
+
+/// Decompression workers: an `explicit` count wins (clamped to 1..=64);
+/// otherwise a card of `vram_mb` from [`SMALL_CARD_MIN_MB`] to
+/// [`SMALL_CARD_MB`] gets at most [`SMALL_CARD_WORKERS`], and a bigger card,
+/// an APU or integrated GPU (below [`SMALL_CARD_MIN_MB`]) or one whose memory
+/// is not known (`None`) keeps `default` ([`dstorage_workers_for`]).
+fn workers_choice(explicit: Option<usize>, vram_mb: Option<u64>, default: usize) -> (usize, WorkersWhy) {
+    match (explicit, vram_mb) {
+        (Some(n), _) => (n.clamp(1, 64), WorkersWhy::Explicit),
+        (None, Some(mb)) if (SMALL_CARD_MIN_MB..=SMALL_CARD_MB).contains(&mb) => (default.min(SMALL_CARD_WORKERS), WorkersWhy::SmallCard),
+        (None, _) => (default, WorkersWhy::Default),
+    }
+}
+
 // Overflow workers (`LEONIDA_DSTORAGE_BURST`, off by default).
 //
 // On a CPU of 12 threads or fewer with one kind of core, a burst of ordinary
@@ -685,11 +747,22 @@ fn scheduler() -> Option<&'static Scheduler> {
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok());
         let asked_burst = explicit.is_none() && burst_on();
-        let (workers, burst) = match explicit {
-            Some(n) => (n.clamp(1, 64), 0),
-            None => {
+        // The card read by DXGI without a device (the scheduler can start
+        // before it): the first hardware adapter in HIGH_PERFORMANCE order,
+        // as `create_host_device` takes it, except in two rare cases where
+        // the layer takes another one (that first card lacks enhanced
+        // barriers, or it is a remote adapter, which `hwinfo` skips and the
+        // layer does not). 0 MiB is "not known".
+        let vram_mb = explicit
+            .is_none()
+            .then(|| crate::settings::recommend::hardware().vram_mb)
+            .filter(|&mb| mb > 0);
+        let (chosen, why) = workers_choice(explicit, vram_mb, default_workers);
+        let (workers, burst) = match why {
+            WorkersWhy::Explicit => (chosen, 0),
+            WorkersWhy::SmallCard | WorkersWhy::Default => {
                 let ecores = if asked_burst { crate::modules::placement::efficiency_processors() } else { 0 };
-                burst_workers_for(default_workers, parallelism, ecores, asked_burst)
+                burst_workers_for(chosen, parallelism, ecores, asked_burst)
             }
         };
         let (started, burst_started) = spawn_workers(workers, burst, |i, overflow| {
@@ -706,7 +779,17 @@ fn scheduler() -> Option<&'static Scheduler> {
             lanes.burst_threshold = (burst_started > 0).then_some((started * 2).max(4));
         }
         scheduler.workers_started.store(started + burst_started, Ordering::Release);
-        tracing::debug!(workers = started, burst = burst_started, "dstorage: workers");
+        tracing::info!(
+            workers = started,
+            burst = burst_started,
+            reason = why.name(),
+            card_mb = %match (why, vram_mb) {
+                (WorkersWhy::Explicit, _) => "not read".to_owned(),
+                (_, Some(mb)) => mb.to_string(),
+                (_, None) => "not known".to_owned(),
+            },
+            "dstorage: decompression workers"
+        );
         if asked_burst {
             tracing::info!(
                 primary = started,
@@ -753,6 +836,56 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// [`execute`], with a panic in decoding (inflate, BCPack, a copy) turned into
+/// a failed request: the worker goes on to [`Lanes::finish`], which reports
+/// the failure in the status entry, returns the staging and wakes the
+/// waiters, and then serves the next request. Without it the thread dies
+/// with the request still running: its status is never written and its
+/// staging never returned, and the title waits for it forever.
+fn serve(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+    // `AssertUnwindSafe`: `execute` takes the request and destination by
+    // shared reference and owns its buffers, which unwind with it; what it
+    // shares (the file's handle list, stats cells, the destination guard) is
+    // behind a lock or atomics, and a poisoned lock is read through
+    // (`unwrap_or_else(into_inner)`). The scheduler's lock is not held here.
+    let run = std::panic::AssertUnwindSafe(|| {
+        #[cfg(test)]
+        if request.tag == tests_support::PANIC_TAG {
+            panic!("injected decode panic");
+        }
+        execute(request, into)
+    });
+    match std::panic::catch_unwind(run) {
+        Ok(result) => result,
+        Err(payload) => {
+            // Once per site: a bad stream can repeat for every request.
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                let panic = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("non-text payload");
+                tracing::error!(
+                    options = format_args!("{:#x}", request.options),
+                    destination_size = request.destination_size,
+                    source_size = request.source_size,
+                    panic,
+                    "dstorage: decoding a request panicked: it fails with E_FAIL and the worker goes on (further \
+                     panics are not logged)"
+                );
+            });
+            Err(E_FAIL)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_support {
+    /// A request tag for which [`super::serve`] panics before decoding.
+    pub(super) const PANIC_TAG: u64 = 0x5041_4E49_4300_0001;
+}
+
 /// A worker: runs the next read of the most deserving queue. An overflow
 /// worker (`burst`) runs one only when [`Lanes::burst_needed`].
 fn work(scheduler: &'static Scheduler, burst: bool) {
@@ -778,7 +911,7 @@ fn work(scheduler: &'static Scheduler, burst: bool) {
             }
         }
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
+        let result = serve(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -1531,8 +1664,11 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
 /// `tables`, else zlib. Returns the bytes it produced.
 fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
-            .map(|()| out.len())
+        Some(tables) => stats::timed(Phase::Unpack, || bcpack_fast::decode(bc, source, out, tables, fast_bcpack()))
+            .map(|served| {
+                count_bcpack(served);
+                out.len()
+            })
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
         None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
     }
@@ -1547,6 +1683,54 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
 }
 
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    if !libdeflate_on() {
+        return inflate_zlib_rs(source, out);
+    }
+    if let Some(n) = inflate_libdeflate(source, out) {
+        return Ok(n);
+    }
+    // libdeflate refused, maybe after writing part of `out`. zlib-rs writes
+    // `out[..n]` again; past `n`, zeros where libdeflate may have written,
+    // so a stream zlib-rs takes leaves no libdeflate bytes in the
+    // destination (a title's memory, say).
+    let result = inflate_zlib_rs(source, out);
+    if let Ok(n) = result {
+        out[n..].fill(0);
+    }
+    result
+}
+
+/// `LEONIDA_LIBDEFLATE`: `0`, `off`, `false` or `no` inflates every stream
+/// with zlib-rs; anything else (or unset) tries libdeflate first. Read once.
+fn libdeflate_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LEONIDA_LIBDEFLATE").map_or(true, |v| switch_on(&v));
+        tracing::info!(on, "dstorage: zlib streams inflated by libdeflate (LEONIDA_LIBDEFLATE), by zlib-rs for those it refuses");
+        on
+    })
+}
+
+/// A switch's value: `0`, `off`, `false` and `no` (any case) are off.
+fn switch_on(v: &str) -> bool {
+    !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
+/// libdeflate inflates the whole zlib stream in one call into `out`, which
+/// bounds its size: the request's destination (or BCPack's intermediate)
+/// size, always known here. A stream that ends short of `out` passes, as
+/// with zlib-rs. `None` (bad data, or a stream larger than `out`) sends the
+/// stream to zlib-rs, which gives our result or our error, writing `out`
+/// again from the start (see `inflate_into` for the bytes past its end).
+fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Option<usize> {
+    thread_local! {
+        static DECOMPRESSOR: std::cell::RefCell<Option<libdeflater::Decompressor>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    DECOMPRESSOR.with_borrow_mut(|d| d.get_or_insert_with(libdeflater::Decompressor::new).zlib_decompress(source, out).ok())
+}
+
+fn inflate_zlib_rs(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1611,6 +1795,48 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
 /// The tables leonida ships with.
 fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+}
+
+/// Counts the streams our decoder took after fast-bcpack refused one (or
+/// panicked): an INFO line for the first 8, then each power of two. The
+/// streams ours would have refused among those the crate decoded are not
+/// counted: telling them apart would decode every stream twice.
+fn count_bcpack(served: bcpack_fast::Served) {
+    static FALLBACKS: AtomicUsize = AtomicUsize::new(0);
+    static PANICS: AtomicUsize = AtomicUsize::new(0);
+    let (counter, what) = match served {
+        bcpack_fast::Served::Fallback => (&FALLBACKS, "refused"),
+        bcpack_fast::Served::Panicked => (&PANICS, "panicked on"),
+        bcpack_fast::Served::Fast | bcpack_fast::Served::Ours => return,
+    };
+    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::info!(streams = n, "dstorage: BCPack streams fast-bcpack {what}, decoded by ours, so far (LEONIDA_FAST_BCPACK)");
+    }
+}
+
+/// The fast-bcpack crate's tables, from the same file, when
+/// `LEONIDA_FAST_BCPACK` lets it decode (see [`bcpack_fast`]); our decoder
+/// takes every stream it refuses. Read once.
+pub(super) fn fast_bcpack() -> Option<&'static Fast> {
+    static FAST: OnceLock<Option<Fast>> = OnceLock::new();
+    FAST.get_or_init(|| {
+        if !bcpack_fast::enabled() {
+            tracing::info!("dstorage: BCPack decoded by our decoder (LEONIDA_FAST_BCPACK off, or LEONIDA_BCPACK_OLD_BC7=1)");
+            return None;
+        }
+        match Fast::builtin() {
+            Ok(fast) => {
+                tracing::info!("dstorage: BCPack decoded by fast-bcpack (LEONIDA_FAST_BCPACK), by ours for the streams it refuses");
+                Some(fast)
+            }
+            Err(why) => {
+                tracing::warn!("dstorage: fast-bcpack cannot read the built-in BCPack tables, our decoder takes every stream: {why}");
+                None
+            }
+        }
+    })
+    .as_ref()
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
@@ -1704,13 +1930,27 @@ fn into_destination(
     // SAFETY: the title's destination holds `destination_size` bytes, at
     // least `len`, and nothing else writes it until completion.
     let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-    let done = fill(out);
     // The GPU side is told the bytes changed once they are in: `fill` reads
     // the file and decodes, and told before it a submission or a texture
     // drain that began meanwhile took the destination half written, with
     // nothing to tell it again. (After a failure too: part may be written.)
-    leonida_gpu::kernel_wrote(request.destination as usize, len);
-    done.map(drop)
+    // The guard tells it on every way out, a panic in `fill` included.
+    let _wrote = WroteOnDrop { at: request.destination as usize, len, notify: leonida_gpu::kernel_wrote };
+    fill(out).map(drop)
+}
+
+/// Calls `notify(at, len)` when dropped: [`leonida_gpu::kernel_wrote`] after
+/// `fill`, on a normal return, an error or an unwind alike.
+struct WroteOnDrop<F: Fn(usize, usize)> {
+    at: usize,
+    len: usize,
+    notify: F,
+}
+
+impl<F: Fn(usize, usize)> Drop for WroteOnDrop<F> {
+    fn drop(&mut self) {
+        (self.notify)(self.at, self.len);
+    }
 }
 
 /// Slots by the 2020 order, which the argument shapes at
@@ -1964,6 +2204,36 @@ mod queue_tests {
     }
 
     #[test]
+    fn small_cards_default_to_four_workers_and_an_explicit_count_wins() {
+        use WorkersWhy::{Default as Unchanged, Explicit, SmallCard};
+        // DXGI's DedicatedVideoMemory in MiB, as cards report it.
+        let (gb6, gb8, gb8_5, gb10, gb12, gb24) = (6_144, 8_188, 8_704, 10_240, 12_282, 24_564);
+        assert_eq!(workers_choice(None, Some(gb6), 16), (4, SmallCard));
+        assert_eq!(workers_choice(None, Some(gb8), 16), (4, SmallCard));
+        assert_eq!(workers_choice(None, Some(gb8_5), 16), (4, SmallCard));
+        assert_eq!(workers_choice(None, Some(gb8_5 + 1), 16), (16, Unchanged));
+        assert_eq!(workers_choice(None, Some(gb10), 16), (16, Unchanged));
+        assert_eq!(workers_choice(None, Some(gb12), 12), (12, Unchanged));
+        assert_eq!(workers_choice(None, Some(gb24), 24), (24, Unchanged));
+        // Never more than the current default (a 2-thread CPU keeps 2).
+        assert_eq!(workers_choice(None, Some(gb8), 2), (2, SmallCard));
+        // An explicit count wins both ways.
+        assert_eq!(workers_choice(Some(16), Some(gb8), 16), (16, Explicit));
+        assert_eq!(workers_choice(Some(4), Some(gb24), 24), (4, Explicit));
+        assert_eq!(workers_choice(Some(0), None, 8), (1, Explicit));
+        assert_eq!(workers_choice(Some(100), None, 8), (64, Explicit));
+        // Memory not known: the current behaviour.
+        assert_eq!(workers_choice(None, None, 16), (16, Unchanged));
+        assert_eq!(workers_choice(None, None, 8), (8, Unchanged));
+        // APUs and integrated GPUs (below 2 GiB): the current behaviour.
+        assert_eq!(workers_choice(None, Some(128), 16), (16, Unchanged));
+        assert_eq!(workers_choice(None, Some(512), 16), (16, Unchanged));
+        assert_eq!(workers_choice(None, Some(2_047), 16), (16, Unchanged));
+        assert_eq!(workers_choice(None, Some(2_048), 16), (4, SmallCard));
+        assert_eq!(WorkersWhy::SmallCard.name(), "small card (\u{2264} 8.5 GiB)");
+    }
+
+    #[test]
     fn scheduler_is_none_when_no_worker_started() {
         // Pure construction: the started count is a field, so no spawn
         // failure needs staging; `available` is the decision `scheduler` makes.
@@ -2196,6 +2466,72 @@ mod queue_tests {
     }
 
     include!("dstorage/submit_bench.rs");
+
+    /// A panic while decoding fails that request alone: it is reported as an
+    /// error, its staging and running slot come back, and the next request
+    /// is served as before.
+    #[test]
+    fn a_panic_while_decoding_fails_the_request_and_frees_its_staging() {
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 8));
+        let panicking = Request { tag: tests_support::PANIC_TAG, ..test_req(4096, 0) };
+        let lane = lanes.lanes.get_mut(&1).unwrap();
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(panicking), None));
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(4096, 0)), None));
+        lanes.submit(1);
+
+        let first = lanes.start().expect("first request starts");
+        assert!(lanes.staged > 0 && first.staging > 0);
+        let result = serve(&first.request, first.into.as_ref());
+        assert_eq!(result.err(), Some(E_FAIL));
+        lanes.finish(&first, result.map(drop));
+        assert_eq!(lanes.staged, 0);
+        let lane = &lanes.lanes[&1];
+        assert!(lane.running.is_empty());
+        assert_eq!(lane.failures.get(&first.seq), Some(&E_FAIL));
+
+        // The next one is still queued and starts and finishes normally
+        // (no source or destination: the plain error of `execute`).
+        let second = lanes.start().expect("the next request starts");
+        assert_eq!(second.seq, first.seq + 1);
+        let result = serve(&second.request, second.into.as_ref());
+        assert_eq!(result.err(), Some(E_INVALIDARG));
+        lanes.finish(&second, result.map(drop));
+        assert_eq!(lanes.staged, 0);
+        assert!(lanes.lanes[&1].running.is_empty());
+    }
+
+    /// Without a panic `serve` is `execute`: same result, no rewriting.
+    #[test]
+    fn serve_without_a_panic_returns_what_execute_returns() {
+        for options in [0, ZLIB, PAGE_DESTINATION, 1 << 40] {
+            let request = test_req(64, options);
+            assert_eq!(
+                serve(&request, None).err(),
+                execute(&request, None).err(),
+                "options {options:#x}"
+            );
+        }
+    }
+
+    /// The write notice goes out on a normal return, an error and a panic.
+    #[test]
+    fn the_write_notice_is_sent_even_when_the_fill_panics() {
+        let calls = std::cell::Cell::new(0);
+        let seen = std::cell::Cell::new((0, 0));
+        let notify = |at, len| {
+            calls.set(calls.get() + 1);
+            seen.set((at, len));
+        };
+        drop(WroteOnDrop { at: 0x1000, len: 64, notify });
+        assert_eq!((calls.get(), seen.get()), (1, (0x1000, 64)));
+        let run = std::panic::AssertUnwindSafe(|| {
+            let _guard = WroteOnDrop { at: 0x2000, len: 8, notify };
+            panic!("injected fill panic");
+        });
+        assert!(std::panic::catch_unwind(run).is_err());
+        assert_eq!((calls.get(), seen.get()), (2, (0x2000, 8)));
+    }
 
     fn push_read(lanes: &mut Lanes, id: u64, source_size: u32) {
         lanes
@@ -2721,5 +3057,182 @@ mod queue_tests {
 
         assert_eq!(release::<File>(file), 0);
         std::fs::remove_file(&path).unwrap();
+    }
+}
+
+/// libdeflate (`LEONIDA_LIBDEFLATE`) against zlib-rs, the inflate it sits
+/// in front of, on generated zlib streams: no game data.
+#[cfg(test)]
+mod inflate_tests {
+    use super::*;
+
+    /// Deterministic bytes of a few kinds: random, runs, text-like, and a
+    /// mix with long-distance repeats.
+    fn payload(kind: u32, len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            match kind {
+                0 => out.push(next() as u8),
+                1 => {
+                    let (b, n) = (next() as u8 & 7, 1 + next() as usize % 300);
+                    out.extend(std::iter::repeat_n(b, n));
+                }
+                2 => {
+                    const WORDS: [&[u8]; 8] = [b"block ", b"texture ", b"mip ", b"0x1f ", b"stream\n", b"the ", b"of ", b"tile "];
+                    out.extend_from_slice(WORDS[next() as usize % 8]);
+                }
+                _ => {
+                    if out.len() > 64 && next() % 3 == 0 {
+                        let back = 1 + next() as usize % out.len().min(32768);
+                        let n = 3 + next() as usize % 258;
+                        for _ in 0..n {
+                            out.push(out[out.len() - back]);
+                        }
+                    } else {
+                        out.push(next() as u8 & 0x3f);
+                    }
+                }
+            }
+        }
+        out.truncate(len);
+        out
+    }
+
+    /// zlib streams of `data` from both encoders at several levels (stored,
+    /// fixed and dynamic blocks).
+    fn streams(data: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for level in [0, 1, 6, 9] {
+            let mut buf = vec![0; zlib_rs::compress_bound(data.len())];
+            let (packed, rc) = zlib_rs::compress_slice(&mut buf, data, zlib_rs::DeflateConfig::new(level));
+            assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+            out.push(packed.to_vec());
+        }
+        for level in [0, 1, 6, 12] {
+            let mut c = libdeflater::Compressor::new(libdeflater::CompressionLvl::new(level).unwrap());
+            let mut buf = vec![0; c.zlib_compress_bound(data.len())];
+            let n = c.zlib_compress(data, &mut buf).unwrap();
+            buf.truncate(n);
+            out.push(buf);
+        }
+        out
+    }
+
+    /// What one input gave.
+    #[derive(Default, Debug)]
+    struct Count {
+        same: usize,
+        both_refuse: usize,
+        /// libdeflate refused, zlib-rs inflated: zlib-rs serves it.
+        fallback: usize,
+    }
+
+    fn check(input: &[u8], out_len: usize, what: &str, count: &mut Count) {
+        let mut a = vec![0xa5u8; out_len];
+        let ours = inflate_zlib_rs(input, &mut a);
+        let mut b = vec![0x5au8; out_len];
+        let theirs = inflate_libdeflate(input, &mut b);
+        match (&ours, theirs) {
+            (Ok(n), Some(m)) => {
+                assert_eq!(*n, m, "{what}: sizes differ");
+                assert!(a[..*n] == b[..m], "{what}: bytes differ");
+                count.same += 1;
+            }
+            (Ok(_), None) => count.fallback += 1,
+            (Err(_), None) => count.both_refuse += 1,
+            (Err(e), Some(m)) => panic!("{what}: zlib-rs refuses ({e:#x}), libdeflate inflates {m} bytes"),
+        }
+        // The path the requests take gives zlib-rs's answer.
+        let mut c = vec![0u8; out_len];
+        let got = inflate_into(input, &mut c);
+        assert_eq!(got, ours, "{what}: inflate_into is not zlib-rs");
+        if let Ok(n) = got {
+            assert!(c[..n] == a[..n], "{what}: inflate_into bytes");
+        }
+    }
+
+    /// Byte for byte on valid streams (exact and larger destinations, a
+    /// smaller one, trailing bytes after the stream) and on damaged ones
+    /// (cut short, one bit flipped, raw deflate without the zlib header).
+    #[test]
+    fn libdeflate_inflates_as_zlib_rs() {
+        let mut count = Count::default();
+        let mut flip = 0x1234_5678u64;
+        for kind in 0..4 {
+            for (seed, len) in [(1, 0), (2, 1), (3, 100), (4, 4096), (5, 65536), (6, 300_000), (7, 1 << 20)] {
+                let data = payload(kind, len, seed * 977 + u64::from(kind));
+                for (s, stream) in streams(&data).into_iter().enumerate() {
+                    let what = format!("kind {kind}, {len} bytes, stream {s}");
+                    check(&stream, len, &format!("{what}, exact"), &mut count);
+                    check(&stream, len + 4096, &format!("{what}, larger"), &mut count);
+                    if len > 0 {
+                        check(&stream, len - 1, &format!("{what}, one short"), &mut count);
+                    }
+                    let mut trailing = stream.clone();
+                    trailing.extend([0x78, 0x9c, 0, 1, 2, 3]);
+                    check(&trailing, len, &format!("{what}, trailing bytes"), &mut count);
+                    check(&stream[..stream.len() - 1], len, &format!("{what}, cut by 1"), &mut count);
+                    check(&stream[..stream.len() / 2], len, &format!("{what}, cut in half"), &mut count);
+                    check(&stream[2..], len, &format!("{what}, raw deflate"), &mut count);
+                    for k in 0..4 {
+                        flip ^= flip << 13;
+                        flip ^= flip >> 7;
+                        flip ^= flip << 17;
+                        let mut damaged = stream.clone();
+                        let at = flip as usize % damaged.len();
+                        damaged[at] ^= 1 << (flip >> 32) % 8;
+                        check(&damaged, len, &format!("{what}, flipped {k}"), &mut count);
+                    }
+                }
+            }
+        }
+        eprintln!("inflate parity: {count:?}");
+        assert!(count.same > 500, "{count:?}");
+    }
+
+    /// Decoded MB/s of zlib-rs and libdeflate, one thread, on 64 KiB and
+    /// 1 MiB chunks of mixed data at level 6:
+    /// `cargo test --release -p leonida-hle --lib inflate_tests::bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        for (kind, name) in [(3, "mixed"), (2, "text"), (0, "random")] {
+            for chunk in [64 << 10, 1 << 20] {
+                let data = payload(kind, chunk, 42);
+                let mut buf = vec![0; zlib_rs::compress_bound(chunk)];
+                let (packed, _) = zlib_rs::compress_slice(&mut buf, &data, zlib_rs::DeflateConfig::new(6));
+                let packed = packed.to_vec();
+                let reps = (64 << 20) / chunk;
+                let mut out = vec![0u8; chunk];
+                let mut time = |f: &mut dyn FnMut(&mut [u8]) -> usize| {
+                    let mut best = f64::MAX;
+                    for _ in 0..5 {
+                        let at = Instant::now();
+                        for _ in 0..reps {
+                            assert_eq!(f(black_box(&mut out)), chunk);
+                        }
+                        best = best.min(at.elapsed().as_secs_f64());
+                    }
+                    (reps * chunk) as f64 / best / 1e6
+                };
+                let a = time(&mut |o| inflate_zlib_rs(black_box(&packed), o).unwrap());
+                let b = time(&mut |o| inflate_libdeflate(black_box(&packed), o).unwrap());
+                eprintln!(
+                    "{name}, {} KiB chunks (ratio {:.2}): zlib-rs {a:.0} MB/s, libdeflate {b:.0} MB/s (x{:.2})",
+                    chunk >> 10,
+                    packed.len() as f64 / chunk as f64,
+                    b / a
+                );
+            }
+        }
     }
 }

@@ -334,6 +334,16 @@ fn clamp() -> Option<&'static Clamp> {
         .as_ref()
 }
 
+/// Makes the clamp ahead of the first indirect execution ([`clamp`]), from a
+/// thread the host starts once it stands: it waits for the host, then
+/// compiles.
+pub(crate) fn warm() {
+    let made = std::time::Instant::now();
+    if clamp().is_some() {
+        tracing::info!(ms = made.elapsed().as_millis() as u64, "indirect execution: argument clamp made ahead");
+    }
+}
+
 fn make() -> windows::core::Result<Clamp> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
     make_for(device)

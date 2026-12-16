@@ -10,7 +10,9 @@
 //!   (tag `v{CURRENT_VERSION}`) is downloaded from Mandy's Forgejo, checked against SHA256SUMS.txt and unpacked with
 //!   the updater's checks. When that release is gone (or lacks its files), the latest release is installed instead,
 //!   with the same checks, and the box says so. When the Forgejo cannot be reached at all (no connection, a timeout,
-//!   an HTTP 5xx), the same is done on Mandy's GitHub repository, with the same checks (`updater::Source`).
+//!   an HTTP 5xx), the same is done on Mandy's GitHub repository, with the same checks (`updater::Source`). Whichever
+//!   host chose the release, its zip is downloaded from GitHub's release of the same tag first and from the Forgejo's
+//!   second (`updater::FILE_SOURCES`), checked against the SHA256SUMS.txt of the host that chose it.
 //!
 //! The installed launcher then removes, as best it can, what was left behind: the copied release files of the old
 //! folder (each one only when the installed copy is the same bytes), and the folder only once empty; or the standalone
@@ -531,9 +533,9 @@ fn resolve_release_on(fetch: &dyn Fetch, source: Source, version: &str) -> Resul
     Ok(Release { info, wanted: version.to_owned() })
 }
 
-/// Downloads `release` from its host (Mandy's Forgejo, or the GitHub fallback) through `fetch`, checks it
-/// (SHA256SUMS.txt, the size limits, the allowed hosts, the names the updater takes) and unpacks it into `to`; each
-/// file written is read back and checked. Nothing is kept when a check fails. The launcher installed is the release's own mandy-launcher.exe (required), so its version
+/// Downloads `release` through `fetch` (its zip from GitHub first, then from Mandy's Forgejo:
+/// [`updater::download_verified_zip_with`]), checks it (SHA256SUMS.txt, the size limits, the allowed hosts, the names
+/// the updater takes) and unpacks it into `to`; each file written is read back and checked. Nothing is kept when a check fails. The launcher installed is the release's own mandy-launcher.exe (required), so its version
 /// is the release's and the updater does not offer that same release again.
 pub fn install_release(fetch: &dyn Fetch, release: &Release, to: &Path, progress: Progress<'_>) -> Result<Vec<PathBuf>> {
     let info = &release.info;
@@ -1386,17 +1388,40 @@ mod tests {
         forge
     }
 
-    /// The Forgejo answers: GitHub is never asked, though it has the same release.
+    /// The Forgejo answers: the release is the Forgejo's (GitHub's metadata are not read), and its zip comes from GitHub's
+    /// release of the same tag, checked against the Forgejo's SHA256SUMS.txt; the Forgejo's zip is not downloaded.
     #[test]
-    fn the_forgejo_answering_never_asks_github() {
+    fn the_forgejo_chooses_the_release_and_github_serves_its_zip() {
+        let root = tempfile::tempdir().unwrap();
+        let both = with_github(forge("2.0.5", "2.0.5", &release_zip()), "2.0.5", release_zip(), &release_zip());
+        let fetch = Watched::new(both, Outage::None);
+        let release = resolve_release(&fetch, "2.0.5").unwrap();
+        assert_eq!((release.info.source.as_str(), release.info.from_fallback), ("Mandy's Forgejo", false));
+        assert!(!fetch.asked_github(), "{:?}", fetch.asked.borrow());
+        let lines = std::cell::RefCell::new(Vec::new());
+        install_release(&fetch, &release, &root.path().join("Mandy"), &|stage, message, _, _| {
+            if stage == updater::SOURCE_STAGE {
+                lines.borrow_mut().push(message)
+            }
+        })
+        .unwrap();
+        assert_eq!(fs::read(root.path().join("Mandy").join(LAUNCHER_EXE)).unwrap(), b"launcher");
+        assert!(fetch.asked(&github_zip_url("2.0.5")) && fetch.asked(SUMS_URL), "{:?}", fetch.asked.borrow());
+        assert!(!fetch.asked(ZIP_URL) && !fetch.asked(&github_sums_url("2.0.5")), "{:?}", fetch.asked.borrow());
+        assert!(!fetch.asked(&Source::GitHub.tag_api("2.0.5")), "GitHub's API is not asked: {:?}", fetch.asked.borrow());
+        assert!(lines.borrow().iter().any(|l| l.starts_with("mandy-win64.zip of v2.0.5 from GitHub,")), "{:?}", lines.borrow());
+    }
+
+    /// GitHub's zip of the same tag is not the one the Forgejo's SHA256SUMS.txt names: the Forgejo's is installed.
+    #[test]
+    fn a_github_zip_not_matching_the_forgejos_sums_installs_the_forgejos() {
         let root = tempfile::tempdir().unwrap();
         let both = with_github(forge("2.0.5", "2.0.5", &release_zip()), "2.0.5", zip_of("2.0.5"), &zip_of("2.0.5"));
         let fetch = Watched::new(both, Outage::None);
         let release = resolve_release(&fetch, "2.0.5").unwrap();
-        assert_eq!((release.info.source.as_str(), release.info.from_fallback), ("Mandy's Forgejo", false));
         install_release(&fetch, &release, &root.path().join("Mandy"), &no_progress()).unwrap();
         assert_eq!(fs::read(root.path().join("Mandy").join(LAUNCHER_EXE)).unwrap(), b"launcher");
-        assert!(!fetch.asked_github(), "{:?}", fetch.asked.borrow());
+        assert!(fetch.asked(&github_zip_url("2.0.5")) && fetch.asked(ZIP_URL));
     }
 
     /// The Forgejo cannot be reached (a timeout, an HTTP 5xx): the release comes from GitHub, checked against its
@@ -1429,9 +1454,13 @@ mod tests {
         let release = resolve_release(&fetch, "2.0.5").unwrap();
         assert_eq!(release.info.source, "Mandy's Forgejo");
         assert_eq!(release.fallback().map(|f| f.latest), Some("2.0.6".to_owned()));
+        assert!(!fetch.asked_github(), "{:?}", fetch.asked.borrow());
         install_release(&fetch, &release, &root.path().join("Mandy"), &no_progress()).unwrap();
         assert_eq!(fs::read(root.path().join("Mandy").join(LAUNCHER_EXE)).unwrap(), b"launcher 2.0.6");
-        assert!(!fetch.asked_github(), "{:?}", fetch.asked.borrow());
+        // For the zip, GitHub's release v2.0.6 is tried at its download address (it has none, HTTP 404); its v2.0.5 is
+        // never downloaded, and its API never asked.
+        assert!(fetch.asked(&github_zip_url("2.0.6")) && !fetch.asked(&github_zip_url("2.0.5")));
+        assert!(!fetch.asked(&Source::GitHub.tag_api("2.0.6")));
     }
 
     /// GitHub serves a zip whose SHA-256 is not SHA256SUMS.txt's: refused, nothing kept.

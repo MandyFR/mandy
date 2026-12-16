@@ -437,7 +437,7 @@ pub fn run(
     let dir = folder()?;
     ensure_folder(&dir)?;
     if let Some(these) = these {
-        return if store { store_these(&dir, &these) } else { make(&dir, &these) };
+        return if store { store_these(&dir, &these, false) } else { make(&dir, &these) };
     }
     let began = Instant::now();
     // `LEONIDA_PIPELINE_RECIPES` (off by default): the shipped recipes the book lacks go into it first, with the
@@ -734,6 +734,9 @@ pub fn run(
     todo.sort_by_key(|&n| &keys[n]);
     todo.truncate(limit.unwrap_or(usize::MAX));
     let unkept = store_as_blobs(&dir, &fingerprint, &mark, &keys, &todo);
+    // Leonida: then the blobs given to the driver once for this executable (`LEONIDA_WARM_DRIVER_BLOBS`). It does not
+    // change how the precompile ends.
+    driver_blobs(&dir, limit);
     // Leonida (this base): pipelines left unmade or not kept: the first start notes `failed` ([`ended`]).
     ended(unmade, unkept)
 }
@@ -1169,8 +1172,10 @@ pub(crate) fn store_process_set_up(dir: &Path) -> Result<usize> {
     Ok(default_jobs(None))
 }
 
-/// Leonida: what the process that keeps the pipelines' blobs does ([`store_as_blobs`]).
-fn store_these(dir: &Path, these: &str) -> Result<()> {
+/// Leonida: what the process that keeps the pipelines' blobs does ([`store_as_blobs`]); with `present`, what the
+/// driver-blobs step's process does instead ([`driver_blobs`]): each pipeline with a blob kept made once from it
+/// ([`known::present`]), the others passed over.
+fn store_these(dir: &Path, these: &str, present: bool) -> Result<()> {
     let these = match these.strip_prefix('@') {
         Some(file) => std::fs::read_to_string(file).context("--these @file")?,
         None => these.to_owned(),
@@ -1178,21 +1183,621 @@ fn store_these(dir: &Path, these: &str) -> Result<()> {
     let these: Vec<usize> = these.trim().split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
     let threads = store_process_set_up(dir)?;
     let mut out = std::io::stdout();
-    known::store(dir, &these, threads, |n, came| {
+    let mut tell = |n: usize, came: Option<(f64, u8)>| {
         let told = match came {
             None => writeln!(out, "at {n}"),
-            Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
+            Some((ms, how)) => writeln!(out, "made {n} {ms:.2} {how}"),
         };
         if told.and_then(|()| out.flush()).is_err() {
             std::process::exit(1);
         }
-    });
+    };
+    if present {
+        // The time the step gives this process ([`PRESENT_UNTIL`]): no pipeline is begun past it.
+        let until = std::env::var(PRESENT_UNTIL)
+            .ok()
+            .and_then(|ms| ms.trim().parse::<u64>().ok())
+            .map(|ms| Instant::now() + Duration::from_millis(ms));
+        let well = known::present(dir, &these, threads, until, tell);
+        let _ = writeln!(out, "saving").and_then(|()| out.flush());
+        known::save_library();
+        let _ = out.flush();
+        // A pipeline not made though its blob is kept, or the device gone: an error ([`PRESENT_FAILED`]).
+        std::process::exit(if well { 0 } else { PRESENT_FAILED });
+    } else {
+        known::store(dir, &these, threads, |n, came| tell(n, came.map(|(ms, kept)| (ms, u8::from(kept)))));
+    }
     // (A line before the write, which takes a while: whoever waits hears from us.)
     let _ = writeln!(out, "saving").and_then(|()| out.flush());
     known::save_library();
     let _ = out.flush();
     // Only a process that came this far ends well: one that ended otherwise is a failed store.
     std::process::exit(0)
+}
+
+/// Leonida: the driver-blobs step's process (`leonida warm --these <list> --store --present`), started by
+/// [`driver_blobs`].
+pub(crate) fn present_these(these: &str) -> Result<()> {
+    let dir = folder()?;
+    ensure_folder(&dir)?;
+    store_these(&dir, these, true)
+}
+
+/// Leonida: what the driver-blobs step ([`driver_blobs`]) notes in the pipelines folder: `<mark> <scope>` once it went
+/// over its pipelines for an executable and a driver ([`present_mark`]), `<mark> failed <why>` when its process ended
+/// badly. What follows the first two words is for a person to read.
+const PRESENTED_FILE: &str = "warm-driver-blobs.txt";
+
+/// Leonida: what `LEONIDA_WARM_DRIVER_BLOBS` asks of the driver-blobs step ([`driver_blobs`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Present {
+    /// `0` (or `off`): no step.
+    Off,
+    /// Unset, `1`, `early` (or anything else): the pipelines earlier runs drew with (`early-pipelines.txt`) and those a
+    /// pass found slow (`slow-pipelines.txt`).
+    Listed,
+    /// `all`: those, then every other pipeline of the book whose blob is kept.
+    All,
+}
+
+/// [`Present`] from the switch's value.
+fn present_from(value: Option<&str>) -> Present {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off") => Present::Off,
+        Some("all") => Present::All,
+        _ => Present::Listed,
+    }
+}
+
+/// The word [`PRESENTED_FILE`] notes for a step that went over `want`'s pipelines.
+fn present_scope(want: Present) -> &'static str {
+    if want == Present::All { "all" } else { "early" }
+}
+
+/// Leonida: what the driver keeps its own cache by, of the executable at `exe`: its full path (in lower case: the same
+/// file whatever the case it is named in), its size and the time it was last written. A copy elsewhere, a build put
+/// over it or another name is another executable. `None` when it cannot be read.
+fn exe_identity(exe: &Path) -> Option<String> {
+    let meta = std::fs::metadata(exe).ok()?;
+    let written = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let path = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    Some(format!("{}|{}|{written}", path.to_string_lossy().to_lowercase(), meta.len()))
+}
+
+/// Leonida: the mark of the driver-blobs step ([`driver_blobs`]) for an executable (`exe`, [`exe_identity`]) and a
+/// card and driver (`driver`, `precompile::driver_scope`): 16 hex digits.
+fn present_mark(exe: &str, driver: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    for part in ["driver blobs", exe, driver] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    h.finalize().to_hex()[..16].to_owned()
+}
+
+/// Leonida: whether the driver-blobs step is due under `mark` for `want` ([`PRESENTED_FILE`]'s `text`).
+#[derive(Debug, PartialEq)]
+enum PresentDue {
+    /// To do.
+    Due,
+    /// Done for this executable and driver: a line `<mark> all`, or `<mark> early` when only those are asked.
+    Done(&'static str),
+    /// Its process ended badly twice under this mark with no pipeline to blame (an interrupt is no failure), or
+    /// [`PRESENT_ASIDE_MOST`] pipelines were set aside under it: not tried again for it.
+    GaveUp,
+}
+
+/// Leonida: the pipelines the driver-blobs step sets aside under one mark at most ([`present_aside`]) before it gives
+/// up for that mark.
+const PRESENT_ASIDE_MOST: usize = 50;
+
+fn present_due(text: &str, mark: &str, want: Present) -> PresentDue {
+    if present_aside(text, mark).len() >= PRESENT_ASIDE_MOST {
+        return PresentDue::GaveUp;
+    }
+    let mut failed = 0;
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() != Some(mark) {
+            continue;
+        }
+        match words.next() {
+            Some("all") => return PresentDue::Done("all"),
+            Some("early") if want == Present::Listed => return PresentDue::Done("early"),
+            Some("failed") => {
+                let why = line.split_once(" failed").map_or("", |(_, why)| why.trim());
+                if !known::interrupted(why) {
+                    failed += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    if failed >= 2 { PresentDue::GaveUp } else { PresentDue::Due }
+}
+
+/// Leonida: the pipelines of `keys` the driver-blobs step goes over, in order, and how many of each group: those
+/// earlier runs drew with (`early`), then those a pass found slow (`slow`, milliseconds by key), then, with `all`,
+/// every other one. In each group the longest known first (the step's threads take them in order: the last ones are
+/// quick), then by key. None that `warm-bad.txt` keeps out (`out`), nor one that ended a process once (`suspect`).
+fn present_order(
+    keys: &[String],
+    early: &HashSet<&str>,
+    slow: &std::collections::HashMap<&str, f64>,
+    out: &HashSet<&str>,
+    suspect: &HashSet<&str>,
+    all: bool,
+) -> (Vec<usize>, [usize; 3]) {
+    let group = |key: &str| {
+        if early.contains(key) {
+            0
+        } else if slow.contains_key(key) {
+            1
+        } else {
+            2
+        }
+    };
+    let mut order: Vec<usize> = (0..keys.len())
+        .filter(|&n| {
+            let key = keys[n].as_str();
+            !out.contains(key) && !suspect.contains(key) && (all || group(key) < 2)
+        })
+        .collect();
+    order.sort_by(|&a, &b| {
+        let (ka, kb) = (keys[a].as_str(), keys[b].as_str());
+        let ms = |key| slow.get(key).copied().unwrap_or(-1.0);
+        group(ka).cmp(&group(kb)).then(ms(kb).total_cmp(&ms(ka))).then(ka.cmp(kb))
+    });
+    // (A key twice in the book is gone over once.)
+    let mut seen = HashSet::new();
+    order.retain(|&n| seen.insert(keys[n].as_str()));
+    let mut counts = [0; 3];
+    for &n in &order {
+        counts[group(keys[n].as_str())] += 1;
+    }
+    (order, counts)
+}
+
+/// Leonida: the time the driver-blobs step ([`driver_blobs`]) has at each start, at most (`LEONIDA_WARM_DRIVER_BLOBS_SECS`,
+/// [`present_cap`]).
+const PRESENT_SECS: u64 = 120;
+
+/// Leonida: what the driver-blobs step's process is given ([`child_with`]): the milliseconds it may begin pipelines in.
+const PRESENT_UNTIL: &str = "LEONIDA_WARM_DRIVER_BLOBS_UNTIL_MS";
+
+/// Leonida: the time the driver-blobs step has at a start (`LEONIDA_WARM_DRIVER_BLOBS_SECS`): unset or not a whole
+/// number, [`PRESENT_SECS`]; `0`, no limit. Past it no other pipeline is begun, and the next start goes on from there
+/// ([`present_resume`]).
+fn present_cap(value: Option<&str>) -> Option<Duration> {
+    match value.map(str::trim).and_then(|v| v.parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(secs) => Some(Duration::from_secs(secs)),
+        None => Some(Duration::from_secs(PRESENT_SECS)),
+    }
+}
+
+/// Leonida: where the driver-blobs step goes on under `mark`, in `order` (the keys in the step's order,
+/// [`present_order`]): the last `<mark> at <place> <key>` line of [`PRESENTED_FILE`]'s `text` ([`present_notes`]), its
+/// place when the key is still there; else the start (the lists changed since: a pipeline put before it is not passed
+/// over, and one gone over already costs about 2 ms again).
+fn present_resume(text: &str, mark: &str, order: &[&str]) -> usize {
+    let mut last = None;
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() != Some(mark) || words.next() != Some("at") {
+            continue;
+        }
+        if let (Some(at), Some(key)) = (words.next().and_then(|at| at.parse::<usize>().ok()), words.next()) {
+            last = Some((at, key));
+        }
+    }
+    match last {
+        Some((at, key)) if order.get(at) == Some(&key) => at,
+        _ => 0,
+    }
+}
+
+/// Leonida: the pipelines the driver-blobs step set aside under `mark` (`<mark> aside <key>` lines of
+/// [`PRESENTED_FILE`]'s `text`, [`present_notes`]): those its process was making when it crashed, did not make though
+/// their blob is kept, or was making past its time. Left out of the step for that mark, as `warm-bad.txt` keeps
+/// pipelines out of the precompile; the game makes them as before.
+fn present_aside<'a>(text: &'a str, mark: &str) -> HashSet<&'a str> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next() == Some(mark) && words.next() == Some("aside")).then(|| words.next()).flatten()
+        })
+        .collect()
+}
+
+/// Leonida: how far the driver-blobs step went in its order: the first place not answered yet, the places before
+/// `from` (gone over at an earlier start) counted as answered. The step's threads take the pipelines in order but end
+/// them in any order.
+struct Reached {
+    answered: Vec<bool>,
+    next: usize,
+}
+
+impl Reached {
+    fn new(from: usize, len: usize) -> Reached {
+        let mut answered = vec![false; len];
+        answered[..from.min(len)].fill(true);
+        Reached { answered, next: from.min(len) }
+    }
+
+    /// The pipeline at `place` answered: where the step goes on from now.
+    fn answer(&mut self, place: usize) -> usize {
+        if let Some(seen) = self.answered.get_mut(place) {
+            *seen = true;
+        }
+        while self.answered.get(self.next) == Some(&true) {
+            self.next += 1;
+        }
+        self.next
+    }
+}
+
+/// Leonida: how the driver-blobs step's process ended ([`present_notes`]).
+#[derive(Debug, PartialEq)]
+enum PresentEnd {
+    /// It is still going: only how far it went.
+    Going,
+    /// It ended well: the pipelines it did not answer were left at the time limit ([`present_cap`]), if any.
+    Well,
+    /// It ended badly (`why`), or was interrupted, or did not start.
+    Ended(String),
+}
+
+/// Leonida: the lines [`PRESENTED_FILE`] gets for a driver-blobs step under `mark` that went over `want`'s pipelines
+/// (`scope`), `order` (keys, [`present_order`]) gone over to `next` ([`Reached`], the pipelines set aside counted as
+/// answered), ended as `end`:
+/// - done (`<mark> <scope> <about>`) when it reached the end;
+/// - else the place it goes on from (`<mark> at <place> <key>`: the place in the next start's order, which leaves out
+///   those set aside here);
+/// - when it ended badly (not an interrupt, nor a process that did not start), the pipelines it set aside (`aside`,
+///   places in `order`: `<mark> aside <key>`, [`present_aside`]), or a failure (`<mark> failed <why>`) when it had none
+///   to blame.
+///
+/// None for a slice (`limit`, `warm --limit`): a test's slice marks nothing.
+#[allow(clippy::too_many_arguments)]
+fn present_notes(
+    mark: &str,
+    scope: &str,
+    end: &PresentEnd,
+    next: usize,
+    order: &[&str],
+    limit: Option<usize>,
+    about: &str,
+    aside: &[usize],
+) -> Vec<String> {
+    if limit.is_some() {
+        return Vec::new();
+    }
+    // Those set aside are noted (and left out of the next start's order) only after a crash, never after an interrupt.
+    let noted_aside = match end {
+        PresentEnd::Ended(why) => !known::interrupted(why) && !why.starts_with(NOT_STARTED),
+        _ => false,
+    };
+    let place = next - if noted_aside { aside.iter().filter(|&&at| at < next).count() } else { 0 };
+    let at = order.get(next).map(|key| format!("{mark} at {place} {key}"));
+    match end {
+        PresentEnd::Going => at.filter(|_| next > 0).into_iter().collect(),
+        PresentEnd::Well => vec![at.unwrap_or_else(|| format!("{mark} {scope} {about}"))],
+        PresentEnd::Ended(why) => {
+            let mut lines: Vec<String> = at.filter(|_| next > 0).into_iter().collect();
+            if known::interrupted(why) || why.starts_with(NOT_STARTED) {
+                return lines;
+            }
+            let mut set_aside: Vec<&str> = aside.iter().filter_map(|&at| order.get(at).copied()).collect();
+            set_aside.sort_unstable();
+            set_aside.dedup();
+            if set_aside.is_empty() {
+                lines.push(format!("{mark} failed {why}"));
+            }
+            lines.extend(set_aside.iter().map(|key| format!("{mark} aside {key}")));
+            lines
+        }
+    }
+}
+
+/// Leonida: how the driver-blobs step's process ended, from what it said: `ended` (why, if it ended badly), `next` the
+/// place reached ([`Reached`]), `end_of_todo` the place after the last it was given, `capped` whether its time limit
+/// was reached. One that ended well short of its pipelines before its time limit did not do what it was given: a
+/// failure ([`present_notes`]), not a stop at the limit.
+fn present_end(ended: Option<String>, next: usize, end_of_todo: usize, capped: bool) -> PresentEnd {
+    match ended {
+        Some(why) => PresentEnd::Ended(why),
+        None if next >= end_of_todo || capped => PresentEnd::Well,
+        None => PresentEnd::Ended(format!(
+            "ended well at {next} of {end_of_todo}, before its time limit, its pipelines not all answered"
+        )),
+    }
+}
+
+/// Leonida: how many executables and drivers [`PRESENTED_FILE`] keeps lines of ([`present_compact`]).
+const PRESENT_MARKS_KEPT: usize = 20;
+
+/// Leonida: [`PRESENTED_FILE`]'s `text` kept short: the lines of the [`PRESENT_MARKS_KEPT`] marks seen last, and of
+/// each only what is read ([`present_due`], [`present_resume`], [`present_aside`]): its last `all` line alone when it
+/// has one; else its last `early` line, its last `at` line, its `aside` lines once each and its `failed` lines. In
+/// their order.
+fn present_compact(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    fn word(line: &str, i: usize) -> &str {
+        line.split_whitespace().nth(i).unwrap_or("")
+    }
+    // Each mark's last line, the marks kept.
+    let mut last: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, line) in lines.iter().enumerate() {
+        if !word(line, 0).is_empty() && !word(line, 1).is_empty() {
+            last.insert(word(line, 0), i);
+        }
+    }
+    let mut marks: Vec<(&str, usize)> = last.into_iter().collect();
+    marks.sort_by_key(|&(_, i)| std::cmp::Reverse(i));
+    let kept: HashSet<&str> = marks.iter().take(PRESENT_MARKS_KEPT).map(|&(mark, _)| mark).collect();
+    let last_of = |mark: &str, what: &str| lines.iter().rposition(|line| word(line, 0) == mark && word(line, 1) == what);
+    let mut seen_aside = HashSet::new();
+    let mut out = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        let (mark, what) = (word(line, 0), word(line, 1));
+        if !kept.contains(mark) {
+            continue;
+        }
+        let keep = match last_of(mark, "all") {
+            Some(all) => i == all,
+            None => match what {
+                "early" | "at" => last_of(mark, what) == Some(i),
+                "aside" => seen_aside.insert((mark, word(line, 2))),
+                "failed" => true,
+                _ => false,
+            },
+        };
+        if keep {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Leonida: what the driver-blobs step's process did with the pipelines it was given, for its line ([`present_said`]).
+#[derive(Default)]
+struct Presented {
+    /// Made from their blob: key and milliseconds.
+    times: Vec<(String, f64)>,
+    /// Made again without their blob (refused by the driver or damaged): compiled, and the blob replaced.
+    remade: usize,
+    /// Not made though their blob is kept (refused, and the making without it failed too; or the device gone): set
+    /// aside, and the process ends in error.
+    not_made: usize,
+    /// Passed over: no blob kept (or not in the book).
+    passed: usize,
+}
+
+impl Presented {
+    /// The pipeline `key` came as `came` ([`came_of`]) in `ms`: counted. Whether it is to be set aside (not made though
+    /// its blob is kept).
+    fn take(&mut self, key: &str, ms: f64, came: u8) -> bool {
+        match came {
+            1 => self.times.push((key.to_owned(), ms)),
+            2 => self.remade += 1,
+            3 => self.not_made += 1,
+            _ => self.passed += 1,
+        }
+        came == 3
+    }
+}
+
+/// Leonida: what the driver-blobs step says of `asked` pipelines its process went over in `secs` ([`Presented`]): how
+/// many were made from their blob, made again (blob refused or damaged), not made (set aside), passed over, and left
+/// for the next start (not begun before the time limit, or the process ended); the mean, how many took 20 ms or more
+/// (a compile behind the blob, as the game counts one) and 1 s or more, and the three longest.
+fn present_said(done: &mut Presented, asked: usize, secs: f64) -> String {
+    let times = &mut done.times;
+    times.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let sum: f64 = times.iter().map(|(_, ms)| ms).sum();
+    let mean = if times.is_empty() { 0.0 } else { sum / times.len() as f64 };
+    let longest: Vec<String> = times.iter().take(3).map(|(key, ms)| format!("{key} {ms:.0}")).collect();
+    let answered = times.len() + done.remade + done.not_made + done.passed;
+    format!(
+        "{} of {asked} made from their blob in {secs:.1} s ({} refused or damaged, made again and replaced; {} not made though their blob is kept, set aside; {} passed over: no blob kept; {} left for the next start); ms each: mean {mean:.1}, sum {:.1} s, 20 ms or more {}, 1 s or more {}; longest: {}",
+        times.len(),
+        done.remade,
+        done.not_made,
+        done.passed,
+        asked.saturating_sub(answered),
+        sum / 1e3,
+        times.iter().filter(|(_, ms)| *ms >= 20.0).count(),
+        times.iter().filter(|(_, ms)| *ms >= 1000.0).count(),
+        if longest.is_empty() { "none".to_owned() } else { longest.join(", ") }
+    )
+}
+
+/// Leonida: how often the driver-blobs step notes how far it went while it runs ([`present_notes`]'s `at` line): a
+/// start ended from outside (the launcher's Stop ends the process tree) keeps what was done.
+const PRESENT_NOTE_EVERY: Duration = Duration::from_secs(10);
+
+/// Leonida: the driver-blobs step (`LEONIDA_WARM_DRIVER_BLOBS`, on by default), at the end of the precompile and at a
+/// start with nothing to make (`first_start::ensure`), before the title: once per executable and driver
+/// ([`present_mark`]), the pipelines earlier runs drew with and those found slow (`all`: then every other one), each
+/// made once from its blob in one process of its own ([`store_these`] with `present`) and let go at once. The driver
+/// then has in its own cache, for this executable, what it makes of each blob. Nothing is done in the game: no
+/// thread, no wait at the menu, no change of what is drawn. Its end is one line, `driver blobs: ...`.
+///
+/// At most [`present_cap`] at each start (120 s by default): past it no other pipeline is begun, and the process is
+/// ended [`PRESENT_MARGIN`] later if it is still making one. The place reached is noted under the mark (also every
+/// [`PRESENT_NOTE_EVERY`] while it runs) and the next start goes on from there ([`present_resume`]); the step is marked
+/// done only once it reached the end. A process that crashed, did not make a pipeline whose blob is kept, or was
+/// ended past its time sets aside the pipelines it was making ([`present_aside`]): the next start goes on without them.
+/// Started by the launcher, its progress goes to the launcher's bar (`@progress pipelines`, [`ProgressClock`]). With
+/// `limit` (`warm --limit`) nothing is noted.
+///
+/// Why: on an RTX 5090, frames of about 1.7 s in the game where a pipeline of the early list was made from its blob,
+/// accepted by the driver (none refused) but with 1,687 ms of driver time where it took 96 (the `longest` of "made from
+/// their blob", 2026-12-15). They came back with every new executable: the driver's own cache is cold for it, and it
+/// compiles again behind a blob it accepts. Neither the marks of `warm-done.txt` nor the store (which passes over a
+/// pipeline whose blob is kept) gave a blob to the driver before.
+pub(crate) fn driver_blobs(dir: &Path, limit: Option<usize>) {
+    let want = present_from(std::env::var("LEONIDA_WARM_DRIVER_BLOBS").ok().as_deref());
+    if want == Present::Off {
+        say!("driver blobs: skipped (LEONIDA_WARM_DRIVER_BLOBS=0)");
+        return;
+    }
+    if !blob_store_on() || !leonida_gpu::pipeline::precompile::blobs_folder() {
+        say!("driver blobs: skipped (no pipeline blobs kept on this device)");
+        return;
+    }
+    let exe = std::env::current_exe().ok();
+    let (Some(exe_id), Some(driver)) =
+        (exe.as_deref().and_then(exe_identity), leonida_gpu::pipeline::precompile::driver_scope())
+    else {
+        say!("driver blobs: skipped (the executable or the driver is not known)");
+        return;
+    };
+    let mark = present_mark(&exe_id, &driver);
+    let noted = dir.join(PRESENTED_FILE);
+    let text = std::fs::read_to_string(&noted).unwrap_or_default();
+    match present_due(&text, &mark, want) {
+        PresentDue::Done(scope) => {
+            say!("driver blobs: skipped, done already for this executable and driver (mark {mark}, {scope})");
+            return;
+        }
+        PresentDue::GaveUp => {
+            say!("driver blobs: skipped, given up for this executable and driver (mark {mark}, {PRESENTED_FILE})");
+            return;
+        }
+        PresentDue::Due => {}
+    }
+    let began = Instant::now();
+    let cap = present_cap(std::env::var("LEONIDA_WARM_DRIVER_BLOBS_SECS").ok().as_deref());
+    let keys = known::keys(dir);
+    let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
+    let early: HashSet<&str> = early.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let slow = std::fs::read_to_string(dir.join("slow-pipelines.txt")).unwrap_or_default();
+    let slow = recorded_ms(&slow);
+    let bad = std::fs::read_to_string(dir.join(known::BAD_FILE)).unwrap_or_default();
+    let fingerprint = known::fingerprint();
+    let (mut out, suspect) = strikes(&bad, known::bad_fp_on().then_some(fingerprint.as_str()));
+    // Those set aside under this mark at an earlier start: left out as `warm-bad.txt`'s are.
+    out.extend(present_aside(&text, &mark));
+    let (order, [early_n, slow_n, rest_n]) = present_order(&keys, &early, &slow, &out, &suspect, want == Present::All);
+    let order_keys: Vec<&str> = order.iter().map(|&n| keys[n].as_str()).collect();
+    let from = present_resume(&text, &mark, &order_keys);
+    let mut todo = order[from..].to_vec();
+    todo.truncate(limit.unwrap_or(usize::MAX));
+    let scope = present_scope(want);
+    let about = format!("# {} {driver}", exe.as_deref().map_or_else(String::new, |p| p.display().to_string()));
+    let note = |lines: Vec<String>| {
+        if lines.is_empty() {
+            return;
+        }
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let written =
+            std::fs::OpenOptions::new().create(true).append(true).open(&noted).and_then(|mut f| f.write_all(text.as_bytes()));
+        if let Err(e) = written {
+            say!("driver blobs: {PRESENTED_FILE} could not be written ({e}): the step goes on from where it was at the next start");
+        }
+    };
+    if todo.is_empty() {
+        say!("driver blobs: nothing to make from a blob ({scope}: no pipeline listed); once per executable and driver (mark {mark})");
+        note(present_notes(&mark, scope, &PresentEnd::Well, order.len(), &order_keys, limit, &about, &[]));
+        compact_presented(&noted);
+        return;
+    }
+    // (Named for this process: two starts at once do not share it.)
+    let listed = dir.join(format!("driver-blobs-todo-{}.txt", std::process::id()));
+    let list: Vec<String> = todo.iter().map(usize::to_string).collect();
+    if let Err(e) = std::fs::write(&listed, list.join(",")) {
+        say!("driver blobs: skipped (its list: {e})");
+        return;
+    }
+    say!(
+        "driver blobs: {} pipelines made once from their blob for the driver's cache ({scope}: {early_n} early, {slow_n} slow, {rest_n} others; from {from} of {}; at most {})",
+        todo.len(),
+        order.len(),
+        cap.map_or_else(|| "no time limit".to_owned(), |cap| format!("{} s", cap.as_secs()))
+    );
+    // Where each pipeline is in the order, for how far the step went.
+    let place: std::collections::HashMap<usize, usize> = todo.iter().enumerate().map(|(i, &n)| (n, from + i)).collect();
+    let mut reached = Reached::new(from, order.len());
+    let mut done = Presented::default();
+    let mut aside = Vec::new();
+    let begun = Mutex::new(HashSet::new());
+    let (mut count, mut noted_at, mut last_note) = (0, from, Instant::now());
+    let for_launcher = for_launcher();
+    let mut clock = ProgressClock::new("pipelines");
+    // The time left once the lists are read: the process begins no pipeline past it (none: ten days).
+    let left = cap.map_or(Duration::from_secs(10 * 24 * 3600), |cap| cap.saturating_sub(began.elapsed()).max(Duration::from_millis(1)));
+    let (_, ended, _) = child_with(std::env::current_exe(), &todo, Some(&listed), Some(left), &begun, |n, ms, came| {
+        let at = place.get(&n).copied();
+        if done.take(&keys[n], ms, came) {
+            aside.extend(at);
+        }
+        count += 1;
+        let next = at.map_or(reached.next, |at| reached.answer(at));
+        if for_launcher {
+            if let Some(line) = clock.tick(count, todo.len(), began.elapsed().as_secs_f64()) {
+                say!("{line}");
+            }
+        } else if count % 1000 == 0 {
+            say!("driver blobs: {count} of {}, {:.0} s", todo.len(), began.elapsed().as_secs_f64());
+        }
+        // How far it went, noted while it runs: a start ended from outside keeps it.
+        if next > noted_at && last_note.elapsed() >= PRESENT_NOTE_EVERY {
+            note(present_notes(&mark, scope, &PresentEnd::Going, next, &order_keys, limit, &about, &[]));
+            (noted_at, last_note) = (next, Instant::now());
+        }
+    });
+    let _ = std::fs::remove_file(&listed);
+    if for_launcher {
+        // Where it stopped, not a full bar.
+        say!("{}", progress_line("pipelines", count, todo.len(), 0.0, 0.0));
+    }
+    // A process that crashed or was ended past its time: the pipelines it was making are set aside (not after an
+    // interrupt, nor when it did not start).
+    if let Some(why) = ended.as_deref()
+        && !known::interrupted(why)
+        && !why.starts_with(NOT_STARTED)
+    {
+        for n in lock(&begun).iter() {
+            if let Some(&at) = place.get(n) {
+                aside.push(at);
+                reached.answer(at);
+            }
+        }
+    }
+    let said = present_said(&mut done, todo.len(), began.elapsed().as_secs_f64());
+    let next = reached.next;
+    let capped = cap.is_some_and(|cap| began.elapsed() + Duration::from_secs(1) >= cap);
+    let end = present_end(ended, next, from + todo.len(), capped);
+    match &end {
+        PresentEnd::Well if next >= order.len() => {
+            say!("driver blobs: {said}; once per executable and driver (mark {mark}, {scope})")
+        }
+        PresentEnd::Well | PresentEnd::Going => say!(
+            "driver blobs: {said}; stopped at the time limit (LEONIDA_WARM_DRIVER_BLOBS_SECS), the next start goes on from {next} of {} (mark {mark})",
+            order.len()
+        ),
+        PresentEnd::Ended(why) => say!(
+            "driver blobs: its process ended ({why}): {said}; {} set aside, the next start goes on from {next} of {}",
+            aside.len(),
+            order.len()
+        ),
+    }
+    note(present_notes(&mark, scope, &end, next, &order_keys, limit, &about, &aside));
+    compact_presented(&noted);
+}
+
+/// Leonida: [`PRESENTED_FILE`] at `path` written again short ([`present_compact`]) when that leaves lines out.
+fn compact_presented(path: &Path) {
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+    let short = present_compact(&text);
+    if short.lines().count() < text.lines().count()
+        && let Err(e) = replace_whole(path, &short)
+    {
+        say!("driver blobs: {PRESENTED_FILE} was not written again short ({e})");
+    }
 }
 
 /// Whether a pipeline that got no host pipeline in the warm's process is written to
@@ -1232,7 +1837,22 @@ fn child_of(
     exe: io::Result<PathBuf>,
     these: &[usize],
     store: Option<&Path>,
-    each: impl FnMut(usize, f64, bool),
+    mut each: impl FnMut(usize, f64, bool),
+) -> (usize, Option<String>, Option<usize>) {
+    child_with(exe, these, store, None, &Mutex::default(), |n, ms, came| each(n, ms, came == 1))
+}
+
+/// [`child_of`], each pipeline told with the third word of its `made` line ([`came_of`]); with `present` (and
+/// `store`), the driver-blobs step's process ([`driver_blobs`]), given that time to make pipelines in
+/// ([`PRESENT_UNTIL`]) and ended past it and [`PRESENT_MARGIN`]. `begun` holds the pipelines it began and has not
+/// made (all of its threads'), when it ends.
+fn child_with(
+    exe: io::Result<PathBuf>,
+    these: &[usize],
+    store: Option<&Path>,
+    present: Option<Duration>,
+    begun: &Mutex<HashSet<usize>>,
+    each: impl FnMut(usize, f64, u8),
 ) -> (usize, Option<String>, Option<usize>) {
     // (The store's list is in a file: thousands of numbers do not fit a command line.)
     let list = match store {
@@ -1240,17 +1860,11 @@ fn child_of(
         None => these.iter().map(usize::to_string).collect::<Vec<_>>().join(","),
     };
     let spawned = exe.and_then(|exe| {
-        use std::os::windows::process::CommandExt;
-        const IDLE_PRIORITY_CLASS: u32 = 0x40;
-        let mut command = Command::new(exe);
-        command.args(["warm", "--these", &list]);
-        if store.is_some() {
-            command.arg("--store");
-        } else {
-            // (The store is one process the launcher waits for: not idle.)
-            command.creation_flags(IDLE_PRIORITY_CLASS);
+        let mut command = child_command(exe, &list, store.is_some());
+        if let Some(left) = present.filter(|_| store.is_some()) {
+            command.arg("--present");
+            command.env(PRESENT_UNTIL, left.as_millis().to_string());
         }
-        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // Leonida (this base): in the job that ends it with this process ([`Job`]).
         spawn_in_job(&mut command)
     });
@@ -1261,9 +1875,47 @@ fn child_of(
         Err(e) => return not_started(e),
     };
     let at = AtomicUsize::new(NO_PIPELINE);
-    let (made, ended) = collect_child_at(process, these.len(), silence_limit(store.is_some()), &at, each);
+    // The driver-blobs step's process is ended past its time and a margin: no wait of the store's silence limit.
+    let deadline = present.filter(|_| store.is_some()).map(|left| Instant::now() + left + PRESENT_MARGIN);
+    let watch = Watch { quiet_limit: silence_limit(store.is_some()), deadline, at: &at, begun };
+    let (made, ended) = collect_child_at(process, these.len(), &watch, each);
     (made, ended, Some(at.load(Ordering::Relaxed)).filter(|&n| n != NO_PIPELINE))
 }
+
+/// The command of a [`child_of`] process making the pipelines `list` (`@<file>` with `store`). With
+/// `LEONIDA_CACHE_CLEANUP=0`: the process that starts it holds the shader cache's folder and has
+/// cleaned it (`leonida-gpu` `cache_generations`); each child would only find it in use.
+fn child_command(exe: PathBuf, list: &str, store: bool) -> Command {
+    use std::os::windows::process::CommandExt;
+    const IDLE_PRIORITY_CLASS: u32 = 0x40;
+    let mut command = Command::new(exe);
+    command.args(["warm", "--these", list]);
+    command.env("LEONIDA_CACHE_CLEANUP", "0");
+    if store {
+        command.arg("--store");
+    } else {
+        // (The store is one process the launcher waits for: not idle.)
+        command.creation_flags(IDLE_PRIORITY_CLASS);
+    }
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+}
+
+/// The third word of a process's `made <n> <ms> <word>` line: `1` made (and kept, or from its blob for the
+/// driver-blobs step), `2` made again after its blob was refused or damaged, `3` not made though its blob is kept (the
+/// driver-blobs step), anything else 0.
+fn came_of(word: &str) -> u8 {
+    match word {
+        "1" => 1,
+        "2" => 2,
+        "3" => 3,
+        _ => 0,
+    }
+}
+
+/// Leonida: the exit code of a driver-blobs process that did not make a pipeline whose blob is kept, or whose device
+/// was gone at its end ([`known::present`]).
+const PRESENT_FAILED: i32 = 3;
 
 /// `at` while the process has begun no pipeline it has not made.
 const NO_PIPELINE: usize = usize::MAX;
@@ -1425,23 +2077,53 @@ fn collect_child(
     process: Child,
     total: usize,
     quiet_limit: Duration,
-    each: impl FnMut(usize, f64, bool),
+    mut each: impl FnMut(usize, f64, bool),
 ) -> (usize, Option<String>) {
-    collect_child_at(process, total, quiet_limit, &AtomicUsize::new(NO_PIPELINE), each)
+    let (at, begun) = (AtomicUsize::new(NO_PIPELINE), Mutex::default());
+    let watch = Watch { quiet_limit, deadline: None, at: &at, begun: &begun };
+    collect_child_at(process, total, &watch, |n, ms, came| each(n, ms, came == 1))
 }
 
-fn collect_child_at(
+/// [`collect_child_at`] with only a silence limit, the pipeline last begun in `at` (the tests' processes).
+#[cfg(test)]
+fn collect_child_quiet_at(
     process: Child,
     total: usize,
     quiet_limit: Duration,
     at: &AtomicUsize,
-    mut each: impl FnMut(usize, f64, bool),
+    each: impl FnMut(usize, f64, u8),
+) -> (usize, Option<String>) {
+    let begun = Mutex::default();
+    collect_child_at(process, total, &Watch { quiet_limit, deadline: None, at, begun: &begun }, each)
+}
+
+/// Leonida: how [`watch_child`] watches a process: ended after `quiet_limit` without a line, or past `deadline`; the
+/// pipeline it last began and has not made in `at`, all of those in `begun`.
+struct Watch<'a> {
+    quiet_limit: Duration,
+    deadline: Option<Instant>,
+    at: &'a AtomicUsize,
+    begun: &'a Mutex<HashSet<usize>>,
+}
+
+/// Leonida: the time a driver-blobs process has past its own ([`PRESENT_UNTIL`]) to end the pipelines it began, before
+/// it is ended ([`child_with`]): one made from its blob that takes longer is the driver hung, or compiling for long.
+const PRESENT_MARGIN: Duration = Duration::from_secs(30);
+
+/// Leonida: why a driver-blobs process was ended ([`PRESENT_MARGIN`]).
+const PAST_ITS_TIME: &str = "past its time limit";
+
+fn collect_child_at(
+    process: Child,
+    total: usize,
+    watch: &Watch<'_>,
+    mut each: impl FnMut(usize, f64, u8),
 ) -> (usize, Option<String>) {
     let (progress, reports) = mpsc::channel();
     std::thread::scope(|scope| {
         // Keep the watchdog running while a progress callback is writing a receipt or waiting for the log.
         let watcher = scope.spawn(move || {
-            watch_child(process, total, quiet_limit, at, |n, ms, there| {
+            watch_child(process, total, watch, |n, ms, there| {
                 let _ = progress.send((n, ms, there));
             })
         });
@@ -1455,10 +2137,10 @@ fn collect_child_at(
 fn watch_child(
     mut process: Child,
     total: usize,
-    quiet_limit: Duration,
-    at: &AtomicUsize,
-    mut report: impl FnMut(usize, f64, bool),
+    watch: &Watch<'_>,
+    mut report: impl FnMut(usize, f64, u8),
 ) -> (usize, Option<String>) {
+    let Watch { quiet_limit, deadline, at, begun } = *watch;
     const STACK_OVERFLOW: &str = "compiler process stack overflow";
     let (Some(out), Some(err)) = (process.stdout.take(), process.stderr.take()) else {
         return (total, None);
@@ -1480,6 +2162,7 @@ fn watch_child(
             if word == Some("at") {
                 if let Some(n) = words.next().and_then(|n| n.parse::<usize>().ok()) {
                     at.store(n, Ordering::Relaxed);
+                    lock(begun).insert(n);
                 }
             } else if word == Some("made")
                 && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
@@ -1487,7 +2170,8 @@ fn watch_child(
             {
                 made += 1;
                 at.store(NO_PIPELINE, Ordering::Relaxed);
-                report(n, ms, there == "1");
+                lock(begun).remove(&n);
+                report(n, ms, came_of(there));
             }
         }
         false
@@ -1511,6 +2195,9 @@ fn watch_child(
         }
         if heard.get().elapsed() > quiet_limit {
             break format!("hung for {} s", quiet_limit.as_secs());
+        }
+        if deadline.is_some_and(|deadline| Instant::now() > deadline) {
+            break PAST_ITS_TIME.to_owned();
         }
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -2138,7 +2825,7 @@ d x
         // The fixture child prints "made 7" then "at 8" and ends badly.
         let at = AtomicUsize::new(NO_PIPELINE);
         let process = fixture_command("exit").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        let (made, ended) = collect_child_at(process, 2, Duration::from_secs(8), &at, |_, _, _| {});
+        let (made, ended) = collect_child_quiet_at(process, 2, Duration::from_secs(8), &at, |_, _, _| {});
         assert_eq!(made, 1);
         assert!(ended.is_some());
         assert_eq!(at.load(Ordering::Relaxed), 8);
@@ -2172,7 +2859,7 @@ d x
                             .spawn()
                             .unwrap();
                         let (made, ended) =
-                            collect_child_at(process, rest.len(), Duration::from_secs(8), &at, |_, _, _| {});
+                            collect_child_quiet_at(process, rest.len(), Duration::from_secs(8), &at, |_, _, _| {});
                         (made, ended, Some(at.load(Ordering::Relaxed)).filter(|&n| n != NO_PIPELINE))
                     },
                     |n, why| blamed.push((n, why.to_owned())),
@@ -2247,6 +2934,17 @@ d x
         // Simulate a process whose remaining threads stay alive after the diagnostic.
         loop {
             std::thread::park();
+        }
+    }
+
+    /// The precompile's processes do not clean the shader cache: the process that starts them holds
+    /// its folder (`LEONIDA_CACHE_CLEANUP=0` in their environment, store or not).
+    #[test]
+    fn the_precompile_processes_leave_the_shader_cache_alone() {
+        for store in [false, true] {
+            let command = child_command(PathBuf::from("leonida.exe"), "1,2", store);
+            let set: Vec<_> = command.get_envs().filter(|(name, _)| *name == "LEONIDA_CACHE_CLEANUP").collect();
+            assert_eq!(set, [(std::ffi::OsStr::new("LEONIDA_CACHE_CLEANUP"), Some(std::ffi::OsStr::new("0")))], "store {store}");
         }
     }
 
@@ -2964,7 +3662,7 @@ d x
                         .spawn()
                         .unwrap();
                     let at = AtomicUsize::new(NO_PIPELINE);
-                    let (made, ended) = collect_child_at(process, rest.len(), Duration::from_secs(8), &at, |_, _, _| {});
+                    let (made, ended) = collect_child_quiet_at(process, rest.len(), Duration::from_secs(8), &at, |_, _, _| {});
                     (made, ended, Some(at.load(Ordering::Relaxed)).filter(|&n| n != NO_PIPELINE))
                 },
                 |n, _| blamed.push(n),
@@ -3001,5 +3699,330 @@ d x
         assert!(err.contains(&format!("creating {}", dir.display())), "{err}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `LEONIDA_WARM_DRIVER_BLOBS`: on by default for the early and slow pipelines; `all` for every one, `0` or `off`
+    /// for none; any other value as the default.
+    #[test]
+    fn the_driver_blobs_switch_is_on_by_default_for_the_listed_ones() {
+        use super::{Present, present_from, present_scope};
+        assert_eq!(present_from(None), Present::Listed);
+        assert_eq!(present_from(Some("1")), Present::Listed);
+        assert_eq!(present_from(Some(" early ")), Present::Listed);
+        assert_eq!(present_from(Some("yes")), Present::Listed);
+        assert_eq!(present_from(Some("ALL")), Present::All);
+        assert_eq!(present_from(Some("0")), Present::Off);
+        assert_eq!(present_from(Some("off")), Present::Off);
+        assert_eq!(present_scope(Present::Listed), "early");
+        assert_eq!(present_scope(Present::All), "all");
+    }
+
+    /// The mark follows the executable (its path, size and time written) and the card and driver: another of any of
+    /// them is another mark, the same ones the same mark.
+    #[test]
+    fn the_driver_blobs_mark_follows_the_executable_and_the_driver() {
+        use super::{exe_identity, present_mark};
+        let dir = std::env::temp_dir().join(format!("leonida-warm-driver-blobs-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("copy")).unwrap();
+        let exe = dir.join("leonida.exe");
+        std::fs::write(&exe, b"build one").unwrap();
+        let one = exe_identity(&exe).unwrap();
+        assert_eq!(exe_identity(&exe).unwrap(), one, "read twice, the same");
+        assert_eq!(present_mark(&one, "blobs-10de-2684-a"), present_mark(&one, "blobs-10de-2684-a"));
+        assert_eq!(present_mark(&one, "blobs-10de-2684-a").len(), 16);
+        // A new driver (its version is in the blobs folder's name).
+        assert_ne!(present_mark(&one, "blobs-10de-2684-a"), present_mark(&one, "blobs-10de-2684-b"));
+        // A new build put over it: another size.
+        std::fs::write(&exe, b"build number two").unwrap();
+        let two = exe_identity(&exe).unwrap();
+        assert_ne!(two, one);
+        assert_ne!(present_mark(&two, "blobs-10de-2684-a"), present_mark(&one, "blobs-10de-2684-a"));
+        // The same size, written again later.
+        let file = std::fs::File::options().write(true).open(&exe).unwrap();
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(60)).unwrap();
+        drop(file);
+        assert_ne!(exe_identity(&exe).unwrap(), two, "another time written");
+        // A copy in another folder, the same bytes and time.
+        let copy = dir.join("copy").join("leonida.exe");
+        std::fs::copy(&exe, &copy).unwrap();
+        let file = std::fs::File::options().write(true).open(&copy).unwrap();
+        file.set_modified(std::fs::metadata(&exe).unwrap().modified().unwrap()).unwrap();
+        drop(file);
+        assert_ne!(exe_identity(&copy).unwrap(), exe_identity(&exe).unwrap(), "another path");
+        // The case of the path does not count.
+        let upper = PathBuf::from(exe.to_string_lossy().to_uppercase());
+        assert_eq!(exe_identity(&upper).unwrap(), exe_identity(&exe).unwrap());
+        assert!(exe_identity(&dir.join("none.exe")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The step is done again for a mark not noted (a new executable or driver), done for one noted `all`, or noted
+    /// `early` when only those are asked; given up after two bad ends under that mark, an interrupt not counted.
+    #[test]
+    fn the_driver_blobs_step_is_done_once_per_mark() {
+        use super::{Present, PresentDue, present_due};
+        let (a, b) = ("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb");
+        assert_eq!(present_due("", a, Present::Listed), PresentDue::Due);
+        let text = format!("{b} all # other exe\n");
+        assert_eq!(present_due(&text, a, Present::Listed), PresentDue::Due, "another executable or driver");
+        assert_eq!(present_due(&text, b, Present::Listed), PresentDue::Done("all"));
+        assert_eq!(present_due(&text, b, Present::All), PresentDue::Done("all"));
+        let text = format!("{a} early # C:\\leonida\\leonida.exe blobs-10de\n");
+        assert_eq!(present_due(&text, a, Present::Listed), PresentDue::Done("early"));
+        assert_eq!(present_due(&text, a, Present::All), PresentDue::Due, "every pipeline asked: the rest is due");
+        let once = format!("{a} failed exit code: 0xc0000005\n");
+        assert_eq!(present_due(&once, a, Present::Listed), PresentDue::Due);
+        let twice = format!("{once}{once}");
+        assert_eq!(present_due(&twice, a, Present::Listed), PresentDue::GaveUp);
+        assert_eq!(present_due(&twice, b, Present::Listed), PresentDue::Due, "the failures of another mark");
+        let interrupted = format!("{once}{a} failed exit code: 0xc000013a\n");
+        assert_eq!(present_due(&interrupted, a, Present::Listed), PresentDue::Due, "an interrupt is no failure");
+        assert_eq!(present_due(&format!("{twice}{a} all\n"), a, Present::Listed), PresentDue::Done("all"));
+    }
+
+    /// Early first, then slow, then (with `all`) the rest; the longest known first in each, then by key; those
+    /// `warm-bad.txt` keeps out or suspects left out; a key twice in the book once.
+    #[test]
+    fn the_driver_blobs_go_early_then_slow_then_the_rest() {
+        use super::present_order;
+        let keys: Vec<String> = ["r2", "s1", "e2", "x", "e1", "s2", "r1", "e3", "q", "e1"].iter().map(|k| k.to_string()).collect();
+        let at = |key: &str| keys.iter().position(|k| k == key).unwrap();
+        let early: HashSet<&str> = ["e1", "e2", "e3", "gone"].into_iter().collect();
+        let slow: std::collections::HashMap<&str, f64> =
+            [("s1", 1200.0), ("s2", 4000.0), ("e3", 2500.0), ("x", 9000.0), ("q", 1500.0)].into_iter().collect();
+        let out: HashSet<&str> = ["x"].into_iter().collect();
+        let suspect: HashSet<&str> = ["q"].into_iter().collect();
+        let (order, counts) = present_order(&keys, &early, &slow, &out, &suspect, false);
+        let named: Vec<&str> = order.iter().map(|&n| keys[n].as_str()).collect();
+        assert_eq!(named, ["e3", "e1", "e2", "s2", "s1"]);
+        assert_eq!(counts, [3, 2, 0]);
+        assert_eq!(order[1], at("e1"), "the first of a key twice in the book");
+        let (order, counts) = present_order(&keys, &early, &slow, &out, &suspect, true);
+        let named: Vec<&str> = order.iter().map(|&n| keys[n].as_str()).collect();
+        assert_eq!(named, ["e3", "e1", "e2", "s2", "s1", "r1", "r2"]);
+        assert_eq!(counts, [3, 2, 2]);
+        let none = HashSet::new();
+        let (order, _) = present_order(&keys, &none, &std::collections::HashMap::new(), &none, &none, false);
+        assert!(order.is_empty(), "no list: nothing unless all");
+    }
+
+    /// The step's line: how many were made from their blob, made again (blob refused or damaged), not made, passed
+    /// over and left, of those asked; the time, and the longest by key.
+    #[test]
+    fn the_driver_blobs_line_names_the_longest() {
+        let mut done = super::Presented::default();
+        for (key, ms, came) in [("a", 2.0, 1), ("b", 1687.0, 1), ("c", 25.0, 1), ("d", 0.5, 1), ("r", 900.0, 2), ("p", 0.1, 0), ("q", 0.1, 0)] {
+            assert!(!done.take(key, ms, came));
+        }
+        let line = super::present_said(&mut done, 10, 3.04);
+        assert!(
+            line.starts_with("4 of 10 made from their blob in 3.0 s (1 refused or damaged, made again and replaced; 0 not made though their blob is kept, set aside; 2 passed over: no blob kept; 3 left for the next start)"),
+            "{line}"
+        );
+        assert!(line.contains("20 ms or more 2, 1 s or more 1"), "{line}");
+        assert!(line.ends_with("longest: b 1687, c 25, a 2"), "{line}");
+        assert!(super::present_said(&mut super::Presented::default(), 0, 0.0).ends_with("longest: none"));
+    }
+
+    /// The time the step has at a start: 120 s unless set, none with `0`.
+    #[test]
+    fn the_driver_blobs_step_has_120_s_unless_set() {
+        use super::present_cap;
+        assert_eq!(present_cap(None), Some(Duration::from_secs(120)));
+        assert_eq!(present_cap(Some("soon")), Some(Duration::from_secs(120)));
+        assert_eq!(present_cap(Some(" 30 ")), Some(Duration::from_secs(30)));
+        assert_eq!(present_cap(Some("0")), None);
+    }
+
+    /// How far the step went: the first place not answered, whatever order the threads end them in, the places
+    /// gone over at an earlier start counted.
+    #[test]
+    fn the_driver_blobs_step_goes_on_from_the_first_unanswered() {
+        let mut reached = super::Reached::new(2, 6);
+        assert_eq!(reached.next, 2);
+        assert_eq!(reached.answer(3), 2, "the one before is not answered yet");
+        assert_eq!(reached.answer(2), 4);
+        assert_eq!(reached.answer(5), 4);
+        assert_eq!(reached.answer(4), 6, "the end");
+        assert_eq!(reached.answer(9), 6, "a place out of the order changes nothing");
+        assert_eq!(super::Reached::new(9, 3).next, 3);
+    }
+
+    /// At the time limit: the place reached is noted, the step not marked done; the next start goes on from it while
+    /// the key is still at its place, else from the start (m3: a key put before it is not passed over). At the end it
+    /// is marked done. An interrupt keeps the place. A slice (`--limit`) notes nothing.
+    #[test]
+    fn the_driver_blobs_step_stops_at_its_limit_and_goes_on_at_the_next_start() {
+        use super::{Present, PresentDue, PresentEnd, present_due, present_notes, present_resume};
+        let mark = "aaaaaaaaaaaaaaaa";
+        let order = ["e1", "e2", "s1", "s2", "s3"];
+        let notes = |end: &PresentEnd, next: usize, limit: Option<usize>, aside: &[usize]| {
+            present_notes(mark, "early", end, next, &order, limit, "# x", aside)
+        };
+        // Stopped at the limit with 2 gone over.
+        let capped = notes(&PresentEnd::Well, 2, None, &[]);
+        assert_eq!(capped, [format!("{mark} at 2 s1")]);
+        let text = format!("{}\n", capped.join("\n"));
+        assert_eq!(present_due(&text, mark, Present::Listed), PresentDue::Due, "not done");
+        assert_eq!(present_resume(&text, mark, &order), 2);
+        // Notes while it runs, then a later one: the last counts.
+        let going = notes(&PresentEnd::Going, 3, None, &[]);
+        assert_eq!(going, [format!("{mark} at 3 s2")]);
+        let text = format!("{text}{}\n", going[0]);
+        assert_eq!(present_resume(&text, mark, &order), 3);
+        // The early list grew since: the key is not at its place, so from the start (the new key is not passed over).
+        assert_eq!(present_resume(&text, mark, &["e0", "e1", "e2", "s1", "s2", "s3"]), 0);
+        // Its key gone: from the start. Another mark's place: not ours.
+        assert_eq!(present_resume(&text, mark, &["e1", "e2"]), 0);
+        assert_eq!(present_resume(&text, "bbbbbbbbbbbbbbbb", &order), 0);
+        assert_eq!(present_resume("", mark, &order), 0);
+        // The end reached: done.
+        let whole = notes(&PresentEnd::Well, 5, None, &[]);
+        assert_eq!(whole, [format!("{mark} early # x")]);
+        let text = format!("{text}{}\n", whole[0]);
+        assert_eq!(present_due(&text, mark, Present::Listed), PresentDue::Done("early"));
+        // Interrupted: the place, no failure, nothing set aside. Nothing gone over: nothing.
+        let stopped = PresentEnd::Ended("exit code: 0xc000013a".to_owned());
+        assert_eq!(notes(&stopped, 1, None, &[0]), [format!("{mark} at 1 e2")], "nothing set aside after an interrupt");
+        assert!(notes(&stopped, 0, None, &[]).is_empty());
+        assert!(notes(&PresentEnd::Going, 0, None, &[]).is_empty());
+        // A process that did not start: no failure.
+        let unstarted = PresentEnd::Ended(format!("{}: refused", super::NOT_STARTED));
+        assert!(notes(&unstarted, 0, None, &[]).is_empty());
+        // `--limit`: a slice notes nothing, whole, stopped or failed.
+        let crashed = PresentEnd::Ended("exit code: 0xc0000005".to_owned());
+        for end in [PresentEnd::Well, PresentEnd::Going, crashed, stopped] {
+            for next in [0, 2, 5] {
+                assert!(notes(&end, next, Some(2), &[2]).is_empty(), "{end:?} {next}");
+            }
+        }
+    }
+
+    /// m4: a process that ended well short of its pipelines before its time limit failed (towards giving up); one
+    /// stopped at the limit, or that reached the end, ended well.
+    #[test]
+    fn a_driver_blobs_process_that_ends_short_before_its_limit_failed() {
+        use super::{Present, PresentDue, PresentEnd, present_due, present_end, present_notes};
+        assert_eq!(present_end(None, 10, 10, false), PresentEnd::Well, "all answered");
+        assert_eq!(present_end(None, 4, 10, true), PresentEnd::Well, "the time limit");
+        assert_eq!(present_end(Some("exit code: 3".to_owned()), 10, 10, false), PresentEnd::Ended("exit code: 3".to_owned()));
+        let short = present_end(None, 4, 10, false);
+        let none = present_end(None, 4, 10, false);
+        assert!(matches!(&short, PresentEnd::Ended(why) if why.contains("before its time limit")), "{short:?}");
+        let mark = "aaaaaaaaaaaaaaaa";
+        let order: Vec<String> = (0..10).map(|i| format!("k{i}")).collect();
+        let order: Vec<&str> = order.iter().map(String::as_str).collect();
+        // No progress at all (next == from), twice: given up, never "stopped at the time limit".
+        let lines = present_notes(mark, "early", &none, 4, &order, None, "# x", &[]);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0], format!("{mark} at 4 k4"));
+        assert!(lines[1].starts_with(&format!("{mark} failed ended well at 4 of 10")), "{lines:?}");
+        let text = format!("{}\n{}\n", lines.join("\n"), lines.join("\n"));
+        assert_eq!(present_due(&text, mark, Present::Listed), PresentDue::GaveUp);
+    }
+
+    /// m5: a pipeline not made though its blob is kept (its process then ends in error, code 3) is not counted as
+    /// passed over and not marked done: it is set aside, the place noted.
+    #[test]
+    fn a_pipeline_not_made_with_its_blob_kept_fails_the_step() {
+        use super::{Present, PresentDue, present_aside, present_due, present_end, present_notes};
+        let mut done = super::Presented::default();
+        assert!(done.take("k2", 5.0, 3), "set aside");
+        assert_eq!((done.passed, done.not_made), (0, 1));
+        assert!(super::present_said(&mut done, 3, 1.0).contains("1 not made though their blob is kept, set aside; 0 passed over"));
+        assert_eq!(super::came_of("3"), 3);
+        let end = present_end(Some(format!("exit code: {}", super::PRESENT_FAILED)), 3, 3, false);
+        let mark = "aaaaaaaaaaaaaaaa";
+        let order = ["k0", "k1", "k2", "k3"];
+        // k0, k1 made, k2 not made (set aside, answered): the next start goes on at k3, its place without k2.
+        let lines = present_notes(mark, "early", &end, 3, &order, None, "# x", &[2]);
+        assert_eq!(lines, [format!("{mark} at 2 k3"), format!("{mark} aside k2")]);
+        let text = format!("{}\n", lines.join("\n"));
+        assert_eq!(present_due(&text, mark, Present::Listed), PresentDue::Due, "not done, not given up");
+        assert_eq!(present_aside(&text, mark), ["k2"].into_iter().collect());
+        // The next start's order leaves k2 out: the place is found.
+        assert_eq!(super::present_resume(&text, mark, &["k0", "k1", "k3"]), 2);
+    }
+
+    /// m6: a crash or a process ended past its time sets aside the pipelines it was making, instead of a failure, so
+    /// the step goes on without them; a crash with none to blame is a failure. Fifty set aside under a mark: given up.
+    #[test]
+    fn a_crash_sets_aside_what_was_being_made() {
+        use super::{Present, PresentDue, PresentEnd, present_aside, present_due, present_notes, present_order};
+        let mark = "aaaaaaaaaaaaaaaa";
+        let order = ["e1", "e2", "s1", "s2"];
+        let crashed = PresentEnd::Ended("exit code: 0xc0000005".to_owned());
+        // Being made: e2 and s1; e1 made. All three answered: next 3.
+        let lines = present_notes(mark, "early", &crashed, 3, &order, None, "# x", &[2, 1]);
+        assert_eq!(lines, [format!("{mark} at 1 s2"), format!("{mark} aside e2"), format!("{mark} aside s1")]);
+        let past = PresentEnd::Ended(super::PAST_ITS_TIME.to_owned());
+        assert_eq!(present_notes(mark, "early", &past, 1, &order, None, "# x", &[0]), [format!("{mark} at 0 e2"), format!("{mark} aside e1")]);
+        // None being made: a failure.
+        assert_eq!(present_notes(mark, "early", &crashed, 0, &order, None, "# x", &[]), [format!("{mark} failed exit code: 0xc0000005")]);
+        // Crashes that set aside count no failure: never given up for them alone.
+        let text = format!("{}\n{}\n{}\n", lines.join("\n"), lines.join("\n"), lines.join("\n"));
+        assert_eq!(present_due(&text, mark, Present::Listed), PresentDue::Due);
+        // The next start leaves them out.
+        let aside = present_aside(&text, mark);
+        let keys: Vec<String> = order.iter().map(|k| k.to_string()).collect();
+        let early: HashSet<&str> = ["e1", "e2"].into_iter().collect();
+        let slow: std::collections::HashMap<&str, f64> = [("s1", 2000.0), ("s2", 1000.0)].into_iter().collect();
+        let (kept, _) = present_order(&keys, &early, &slow, &aside, &HashSet::new(), false);
+        let kept: Vec<&str> = kept.iter().map(|&n| keys[n].as_str()).collect();
+        assert_eq!(kept, ["e1", "s2"]);
+        assert_eq!(super::present_resume(&text, mark, &kept), 1);
+        // Fifty set aside: given up for that mark.
+        let many: String = (0..super::PRESENT_ASIDE_MOST).map(|i| format!("{mark} aside k{i}\n")).collect();
+        assert_eq!(present_due(&many, mark, Present::Listed), PresentDue::GaveUp);
+    }
+
+    /// m8: the file is kept short: the last 20 marks, of each what is read (its `all` line alone when done; else its
+    /// last `early` and `at` lines, its `aside` lines once each, its failures), in their order.
+    #[test]
+    fn the_driver_blobs_file_is_kept_short() {
+        use super::{Present, PresentDue, present_aside, present_compact, present_due, present_resume};
+        let (a, b) = ("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb");
+        let text = format!(
+            "{a} at 2 k2\n{b} at 1 x1\n{a} aside k9\n{a} at 5 k5\n{a} aside k9\n{a} failed exit code: 0xc0000005\n{b} at 3 x3\n{b} all # exe\n{a} at 7 k7\nnot a line\n"
+        );
+        let short = present_compact(&text);
+        assert_eq!(
+            short,
+            format!("{a} aside k9\n{a} failed exit code: 0xc0000005\n{b} all # exe\n{a} at 7 k7\n")
+        );
+        // What is read is the same.
+        for mark in [a, b] {
+            assert_eq!(present_due(&short, mark, Present::Listed), present_due(&text, mark, Present::Listed));
+            assert_eq!(present_aside(&short, mark), present_aside(&text, mark));
+        }
+        let order: Vec<String> = (0..10).map(|i| format!("k{i}")).collect();
+        let order: Vec<&str> = order.iter().map(String::as_str).collect();
+        assert_eq!(present_resume(&short, a, &order), 7);
+        assert_eq!(present_due(&short, b, Present::All), PresentDue::Done("all"));
+        // The last 20 marks.
+        let many: String = (0..25).map(|i| format!("{i:016x} early # exe\n")).collect();
+        let short = present_compact(&many);
+        assert_eq!(short.lines().count(), super::PRESENT_MARKS_KEPT);
+        assert!(short.starts_with(&format!("{:016x} early", 5)), "{short}");
+        assert_eq!(present_compact(&short), short, "short already");
+    }
+
+    /// The third word of a process's `made` line: 1 made (from its blob), 2 made again after a refused blob, else 0.
+    #[test]
+    fn a_made_line_tells_how_the_pipeline_came() {
+        assert_eq!(super::came_of("1"), 1);
+        assert_eq!(super::came_of("2"), 2);
+        assert_eq!(super::came_of("3"), 3);
+        assert_eq!(super::came_of("0"), 0);
+        assert_eq!(super::came_of("x"), 0);
+    }
+
+    /// The step's process is the store's, with `--present`: not idle, the store's silence limit.
+    #[test]
+    fn the_driver_blobs_process_is_the_stores_with_present() {
+        let command = super::child_command(PathBuf::from("leonida.exe"), "@list", true);
+        let args: Vec<String> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["warm", "--these", "@list", "--store"]);
     }
 }

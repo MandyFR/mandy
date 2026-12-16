@@ -9,11 +9,12 @@
 //! RTX 3090 and 1.05 ms less on an RTX 5070 Ti at a 1080p render to 4K (DLSS Performance), on
 //! earlier builds of this change, not re-measured since (`docs/design.md` says how).
 //!
-//! On by default where the host's card is NVIDIA's (measured there) and it does not run under Wine
-//! or Proton (not measured there: vkd3d-proton gives the barycentrics and the vertices' values
-//! through its own path), off elsewhere until it is measured there ([`level`], [`default_on`],
-//! [`NVIDIA_DEFAULT_ON`]); `1`, `on`, `true` or `yes` turns it on and `0`, `off`, `false` or `no`
-//! off on any host, in any case; any other value is the default, with a warning at the start.
+//! On by default where the host's card is NVIDIA's, any NVIDIA card (measured faster on two), and
+//! it does not run under Wine or Proton (not measured there: vkd3d-proton gives the barycentrics
+//! and the vertices' values through its own path), off elsewhere until it is measured there
+//! ([`level`], [`default_on`], [`NVIDIA_DEFAULT_ON`]); `1`, `on`, `true` or `yes` turns it on and
+//! `0`, `off`, `false` or `no` off on any host, in any case; any other value is the default, with a
+//! warning at the start.
 //! On, such a parameter travels as it is: one u32 component per console dword, in one element
 //! named after the element at the parameter's first dword, at the parameter's first row, declared
 //! constant (nointerpolation); the other rows of the parameter are left out of the signature. The
@@ -49,19 +50,21 @@
 //! (`tests/half_pairs_book.rs`, the guard). A pixel program replaced by hand-written code
 //! (`leonida-gpu` `shader_replace`) declares the unpacked layout: its pipeline's first stage runs
 //! its program's translation unpacked where that translation packs (`emit::translate_unpacked`,
-//! [`with_level`]; its translation says so, `HostShader::packed_outputs`), so the two link. A
-//! pipeline of the console's rectangle lists, lines or points whose first stage packs runs both
-//! stages unpacked: the geometry stage that makes each rectangle's fourth corner (`rect_list_gs`)
-//! continues float outputs and copies integer ones, which a packed dword is, and a line or a point
-//! has fewer than three vertices to interpolate from ([`unpacked_stages`]; `leonida-gpu`
-//! `pipeline/host.rs` `stage_forms`, from the pipeline's topology type).
+//! [`with_level`]; its translation says so, `HostShader::packed_outputs`), so the two link; a
+//! translated pixel beside a replaced vertex or mesh program runs unpacked, whether or not that
+//! program's translation packs. A pipeline of the console's rectangle lists, lines or points whose
+//! first stage packs runs both stages unpacked: the geometry stage that makes each rectangle's
+//! fourth corner (`rect_list_gs`) continues float outputs and copies integer ones, which a packed
+//! dword is, and a line or a point has fewer than three vertices to interpolate from
+//! ([`unpacked_stages`]; `leonida-gpu` `pipeline/host.rs` `stage_forms`, from the pipeline's
+//! topology type).
 //! The pixel also leaves out the 16-bit inputs its signature declares but no read of its stage data
 //! reaches ([`unread`]), which a producer may have packed into another element.
 //!
 //! The setting is one of the translator's switches (`crate::SWITCHES`): the level it gives on the
 //! host is part of the key of every kept translation (`crate::switch_key`), so the values that
-//! give one level share their translations. Plan: on by default on NVIDIA cards once the rare
-//! events are explained, on AMD and Intel cards once measured there; then the switch goes.
+//! give one level share their translations. Plan: on AMD and Intel cards once measured there; the
+//! switch goes once the rare events are explained.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -163,7 +166,7 @@ fn host_facts() -> (bool, bool) {
 /// Whether the measured default is in force: on where the host's card is NVIDIA's and it does not
 /// run under Wine or Proton ([`default_on_for`]); held off (`false`), off on every host. In force,
 /// by the maintainers' decision, although the rare translator events seen over the title's book at
-/// on and not off (access violations and panics, 4 in 95 passes against 0 in 110 through
+/// on and not off (access violations and panics, 4 in 100 passes against 0 in 114 through
 /// 2026-12-15) are not explained, nor an access violation once in a tree without half-pairs code
 /// (`docs/design.md`, "Rare translator events"); `0` turns it off. Holding it off again changes its
 /// tests (`on_by_default_on_an_nvidia_card_outside_wine_as_set`, and `leonida`'s
@@ -185,9 +188,10 @@ fn rule_on() -> bool {
     NVIDIA_DEFAULT_ON
 }
 
-/// The default: on where the host's card is NVIDIA's, where the gain was measured (an RTX 3090 and
-/// an RTX 5070 Ti, both under Windows); off on other cards, and under Wine or Proton whatever the
-/// card, until it is measured there; off on every host where [`NVIDIA_DEFAULT_ON`] is held off.
+/// The default: on where the host's card is NVIDIA's, any NVIDIA card (the gain was measured on an
+/// RTX 3090 and an RTX 5070 Ti, both under Windows); off on other cards, and under Wine or Proton
+/// whatever the card, until it is measured there; off on every host where [`NVIDIA_DEFAULT_ON`] is
+/// held off.
 fn default_on_for(nvidia: bool, wine: bool) -> bool {
     rule_on() && nvidia && !wine
 }
@@ -213,15 +217,21 @@ pub enum Primitive {
 /// translation exports pairs packed (`HostShader::packed_outputs`), whether its code is a
 /// replacement's (which declares them unpacked), whether the pipeline has a pixel program and its
 /// code is a replacement's (`Some(replaced)`; `None` without one: nothing reads the pairs), and
-/// what it draws ([`Primitive`]). The first stage runs unpacked beside a replaced pixel; both run
-/// unpacked for rectangle lists, lines and points, where a packed half would not be its value.
+/// what it draws ([`Primitive`]). The first stage runs unpacked beside a replaced pixel; a
+/// translated pixel runs unpacked beside a replaced first stage, whatever that stage's translation
+/// says (a replacement made without a translation has none), which costs a translation more where
+/// the pixel packs nothing; both run unpacked for rectangle lists, lines and points, where a packed
+/// half would not be its value.
 pub fn unpacked_stages(
     first_packs: bool,
     first_replaced: bool,
     pixel: Option<bool>,
     primitive: Primitive,
 ) -> (bool, bool) {
-    if !first_packs || first_replaced {
+    if first_replaced {
+        return (false, pixel == Some(false));
+    }
+    if !first_packs {
         return (false, false);
     }
     match pixel {
@@ -943,16 +953,18 @@ mod tests {
         });
     }
 
-    /// Which stages of a pipeline run their program's translation with the pairs unpacked, for
-    /// each kind of primitive and each (first stage packs, first stage replaced, pixel program:
-    /// none, translated or replaced): none where the first stage packs nothing or is a replacement
-    /// (its code declares them unpacked); the first stage where the pixel program is a replacement,
-    /// whatever the primitive; both where the pixel is translated and the pipeline draws the
-    /// console's rectangle lists (a geometry stage makes the fourth corner from three vertices'
-    /// outputs: a packed dword copied from the first vertex is not continued as two 16-bit values),
-    /// lines (the third barycentric is 0 and `attributeAtVertex(2)` is not defined) or points
-    /// (vertices 1 and 2 are not defined); none for triangles with a translated pixel, and none for
-    /// a pipeline without a pixel program (nothing reads the pairs).
+    /// Which stages of a pipeline run their program's translation with the pairs unpacked, for each
+    /// kind of primitive and each (first stage packs, first stage replaced, pixel program: none,
+    /// translated or replaced): beside a first stage that is a replacement (its code declares them
+    /// unpacked), the pixel where it is translated, whatever the primitive and whether the first
+    /// stage's translation packs; none where the first stage packs nothing; the first stage where
+    /// the pixel program is a replacement, whatever the primitive; both where the pixel is
+    /// translated and the pipeline draws the console's rectangle lists (a geometry stage makes the
+    /// fourth corner from three vertices' outputs: a packed dword copied from the first vertex is
+    /// not continued as two 16-bit values), lines (the third barycentric is 0 and
+    /// `attributeAtVertex(2)` is not defined) or points (vertices 1 and 2 are not defined); none
+    /// for triangles with a translated pixel, and none for a pipeline without a pixel program
+    /// (nothing reads the pairs).
     #[test]
     fn stages_run_unpacked_where_packed_pairs_would_not_hold() {
         use Primitive::*;
@@ -967,9 +979,12 @@ mod tests {
                 ((false, false, Some(false)), (false, false)),
                 ((false, false, Some(true)), (false, false)),
                 ((false, false, None), (false, false)),
-                ((true, true, Some(false)), (false, false)),
+                ((true, true, Some(false)), (false, true)),
                 ((true, true, Some(true)), (false, false)),
                 ((true, true, None), (false, false)),
+                ((false, true, Some(false)), (false, true)),
+                ((false, true, Some(true)), (false, false)),
+                ((false, true, None), (false, false)),
             ];
             for ((packs, replaced, pixel), want) in cases {
                 assert_eq!(

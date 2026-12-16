@@ -64,8 +64,9 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
-    /// A vertex or mesh program's translation with the 16-bit pairs unpacked
-    /// ([`Shader::unpacked_translated`]).
+    /// The translation with the 16-bit pairs unpacked ([`Shader::unpacked_translated`]): a vertex
+    /// or mesh program's, or a pixel program's beside a replaced vertex or mesh program or in a
+    /// rectangle, line or point list ([`Form::Unpacked`]).
     unpacked: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant with the 16-bit pairs unpacked
     /// ([`Shader::translation`] of [`Form::QuadMaskedUnpacked`]).
@@ -80,11 +81,13 @@ pub(crate) enum Form {
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     QuadMasked,
     /// Its translation with the 16-bit pairs unpacked ([`Shader::unpacked_translated`]): a
-    /// vertex or mesh program's whose pipeline's pixel program is a replacement, both stages' of
-    /// a pipeline that draws rectangle lists, lines or points (`host::stage_forms`).
+    /// vertex or mesh program's whose pipeline's pixel program is a replacement, a pixel
+    /// program's whose pipeline's vertex or mesh program is one, both stages' of a pipeline that
+    /// draws rectangle lists, lines or points (`host::stage_forms`).
     Unpacked,
     /// A pixel program's quad mask variant with the 16-bit pairs unpacked: the quad mask variant
-    /// of a pipeline whose stages run unpacked (rectangle lists, lines or points, `host::stage_forms`).
+    /// of a pipeline whose pixel stage runs unpacked (rectangle lists, lines or points, or beside a
+    /// replaced vertex or mesh program, `host::stage_forms`).
     /// Reached through the draw-time quad variants (`draw.rs` `quad_pipeline`: any graphics
     /// pipeline drawn with a quad sample mask that leaves pixels out); only the creation-time
     /// prewarm wants triangles (`GraphicsState::takes_quad_mask`).
@@ -351,9 +354,9 @@ impl Shader {
 
     /// Its translation with the 16-bit pairs unpacked (`leonida_shader::emit::translate_unpacked`),
     /// made on first use: what a stage runs where packed pairs would not hold (`host::stage_forms`:
-    /// the first stage beside a replaced pixel program, both stages of a rectangle list, a line or
-    /// a point list). One that does not translate is said once; such pipelines then get no host
-    /// pipeline.
+    /// the first stage beside a replaced pixel program, the pixel beside a replaced vertex or mesh
+    /// program, both stages of a rectangle list, a line or a point list). One that does not
+    /// translate is said once; such pipelines then get no host pipeline.
     pub(crate) fn unpacked_translated(&self) -> Option<&Translated> {
         timed(self.cell(Form::Unpacked), || {
             let zone = leonida_tracy::zone!("shader translation (16-bit pairs unpacked)", "{} {}", self.stage, self.hash);
@@ -364,8 +367,8 @@ impl Shader {
                     tracing::debug!(
                         stage = self.stage,
                         hash = %self.hash,
-                        "16-bit pairs unpacked: translated, for a pipeline whose pixel program is a replacement or \
-                         that draws rectangle lists, lines or points"
+                        "16-bit pairs unpacked: translated, for a pipeline whose pixel, vertex or mesh program is a \
+                         replacement or that draws rectangle lists, lines or points"
                     );
                     Some(t)
                 }
@@ -374,8 +377,8 @@ impl Shader {
                         stage = self.stage,
                         hash = %self.hash,
                         error = %e,
-                        "16-bit pairs unpacked: does not translate, its pipelines with a replaced pixel program or of \
-                         rectangle lists, lines or points get no host pipeline"
+                        "16-bit pairs unpacked: does not translate, its pipelines with a replaced pixel, vertex or \
+                         mesh program or of rectangle lists, lines or points get no host pipeline"
                     );
                     None
                 }

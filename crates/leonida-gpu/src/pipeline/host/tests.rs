@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 
-use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
+use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG, E_OUTOFMEMORY};
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 
 use super::{Fallback, GraphicsState, with_rect_fallback};
 
@@ -56,6 +57,8 @@ fn elements_saturates_the_running_offset_near_u32_max() {
 enum Outcome {
     Made,
     Refused,
+    OutOfMemory,
+    DeviceRemoved,
     PassedOver,
 }
 
@@ -76,6 +79,8 @@ fn run(gs: bool, outcomes: &[Outcome]) -> (Fallback<u32>, Vec<bool>, u32) {
             match outcome {
                 Outcome::Made => Ok(7),
                 Outcome::Refused => Err(E_INVALIDARG.into()),
+                Outcome::OutOfMemory => Err(E_OUTOFMEMORY.into()),
+                Outcome::DeviceRemoved => Err(DXGI_ERROR_DEVICE_REMOVED.into()),
                 Outcome::PassedOver => Err(E_ABORT.into()),
             }
         },
@@ -112,6 +117,25 @@ fn a_geometry_stage_the_host_refuses_falls_back_without_it() {
 }
 
 #[test]
+fn a_gone_device_is_not_asked_again_without_the_geometry_stage() {
+    let (made, asked, retries) = run(true, &[Outcome::DeviceRemoved, Outcome::Made]);
+    assert!(
+        matches!(made, Fallback::Refused(ref e) if e.code() == DXGI_ERROR_DEVICE_REMOVED),
+        "{made:?}"
+    );
+    assert_eq!(asked, [true]);
+    assert_eq!(retries, 0);
+}
+
+#[test]
+fn a_shortage_of_memory_with_the_geometry_stage_still_falls_back_without_it() {
+    let (made, asked, retries) = run(true, &[Outcome::OutOfMemory, Outcome::Made]);
+    assert!(matches!(made, Fallback::Made(7, false)), "{made:?}");
+    assert_eq!(asked, [true, false]);
+    assert_eq!(retries, 1);
+}
+
+#[test]
 fn refused_with_and_without_the_geometry_stage_is_refused() {
     let (made, asked, _) = run(true, &[Outcome::Refused, Outcome::Refused]);
     assert!(
@@ -139,12 +163,21 @@ fn without_a_geometry_stage_a_refusal_is_not_retried() {
     assert!(matches!(made, Fallback::PassedOver), "{made:?}");
 }
 
-/// A translated program for [`each_stage_runs_the_form_its_pipeline_needs`]: whether its
+/// A translated vertex program for [`each_stage_runs_the_form_its_pipeline_needs`]: whether its
 /// translation exports 16-bit pairs packed, and whether its code is a replacement's.
 fn translated(packed_outputs: bool, replaced: bool) -> super::Translated {
+    translated_as(leonida_shader::HwStage::Vs, packed_outputs, replaced)
+}
+
+/// [`translated`], a program of stage `stage` (a vertex or a mesh program).
+fn translated_as(
+    stage: leonida_shader::HwStage,
+    packed_outputs: bool,
+    replaced: bool,
+) -> super::Translated {
     super::Translated {
         host: leonida_shader::emit::HostShader {
-            stage: leonida_shader::HwStage::Vs,
+            stage,
             dxil: Vec::new(),
             user_data: Vec::new(),
             samplers: Vec::new(),
@@ -176,7 +209,9 @@ fn translated(packed_outputs: bool, replaced: bool) -> super::Translated {
 /// rectangle lists, lines and points whose first stage packs (the geometry stage's fourth corner
 /// would copy a packed dword; a line's third vertex and a point's second and third are not
 /// defined); else each as it is. A pipeline without a pixel program (the quad mask stage made for
-/// it reads only the position) and a replaced first stage run theirs as they are.
+/// it reads only the position) runs its first stage's as it is; a replaced first stage runs its
+/// own code, and a translated pixel beside it runs unpacked (the quad mask variant too), whether
+/// the first stage's translation packs or not, and whether it is a vertex or a mesh program.
 #[test]
 fn each_stage_runs_the_form_its_pipeline_needs() {
     use super::super::Form::{Plain, QuadMasked, QuadMaskedUnpacked, Unpacked};
@@ -189,6 +224,9 @@ fn each_stage_runs_the_form_its_pipeline_needs() {
         t(false, true),
         t(true, true),
     );
+    // Mesh programs as first stages: one that packs, and replaced ones (packing or not).
+    let ms = |packs, replaced| translated_as(leonida_shader::HwStage::Ms, packs, replaced);
+    let (mesh_packs, mesh_replaced, mesh_both) = (ms(true, false), ms(false, true), ms(true, true));
     type Case<'a> = (
         (
             &'a super::Translated,
@@ -245,12 +283,54 @@ fn each_stage_runs_the_form_its_pipeline_needs() {
             ),
             (
                 (&both, Some(&plain), false, primitive),
+                (Plain, Some(Unpacked)),
+            ),
+            (
+                (&both, Some(&plain), true, primitive),
+                (Plain, Some(QuadMaskedUnpacked)),
+            ),
+            (
+                (&replaced, Some(&plain), false, primitive),
+                (Plain, Some(Unpacked)),
+            ),
+            (
+                (&replaced, Some(&plain), true, primitive),
+                (Plain, Some(QuadMaskedUnpacked)),
+            ),
+            (
+                (&replaced, Some(&replaced), false, primitive),
+                (Plain, Some(Plain)),
+            ),
+            ((&replaced, None, false, primitive), (Plain, None)),
+            (
+                (&mesh_packs, Some(&replaced), false, primitive),
+                (Unpacked, Some(Plain)),
+            ),
+            (
+                (&mesh_packs, Some(&plain), false, primitive),
+                (unpacked, Some(unpacked)),
+            ),
+            (
+                (&mesh_replaced, Some(&plain), false, primitive),
+                (Plain, Some(Unpacked)),
+            ),
+            (
+                (&mesh_replaced, Some(&plain), true, primitive),
+                (Plain, Some(QuadMaskedUnpacked)),
+            ),
+            (
+                (&mesh_both, Some(&plain), false, primitive),
+                (Plain, Some(Unpacked)),
+            ),
+            (
+                (&mesh_replaced, Some(&replaced), false, primitive),
                 (Plain, Some(Plain)),
             ),
         ]);
     }
     for ((first, pixel, quad, primitive), want) in cases {
         let what = (
+            first.host.stage,
             first.host.packed_outputs,
             first.replaced,
             pixel.map(|p| p.replaced),
@@ -275,7 +355,8 @@ fn state_of(topology: i32) -> GraphicsState {
 /// (the quad mask variant's pixel too), and so does none of the others (undefined, triangles,
 /// patches, the console's quads, which the host draws as triangles) or one without a graphics
 /// state, which run as the quad flag alone says; beside a replaced pixel the first stage runs
-/// unpacked whatever the type; a first stage that packs nothing runs as it is.
+/// unpacked whatever the type, and beside a replaced first stage the pixel; a first stage that
+/// packs nothing runs as it is.
 #[test]
 fn each_topology_type_picks_the_forms_of_its_stages() {
     use super::super::Form::{Plain, QuadMasked, QuadMaskedUnpacked, Unpacked};
@@ -314,6 +395,11 @@ fn each_topology_type_picks_the_forms_of_its_stages() {
             forms_for(&packs, Some(&replaced), Some(&g), false),
             (Unpacked, Some(Plain)),
             "type {topology}, replaced pixel"
+        );
+        assert_eq!(
+            forms_for(&replaced, Some(&plain), Some(&g), false),
+            (Plain, Some(Unpacked)),
+            "type {topology}, replaced first stage"
         );
         assert_eq!(
             forms_for(&packs, None, Some(&g), false),

@@ -10,7 +10,10 @@ What Mandy takes from each project, file by file. The short list is in the READM
   CPU's instructions and the emulation of those a PC's CPU lacks (`crates/leonida-loader/src/console_insn.rs`)
   are based on its work, and its Direct3D 12 work was read for how the title behaves under another layer.
 - **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), by skuza: the desktop launcher in
-  `launcher/` comes from its `v0.4.13` launcher, renamed and put in Mandy's look. Its fonts (Archivo) are under
+  `launcher/` comes from its `v0.4.13` launcher, renamed and put in Mandy's look. Its Streamline path at `926b76c`
+  is the model of leonida's Streamline backend (`crates/leonida-gpu/src/slfg.rs`, `LEONIDA_FG_BACKEND=streamline`):
+  Streamline loaded at every start on a card that has it, the factory alone upgraded, two back buffers, the DLSS-G options, Reflex markers used to optimise, the tags valid
+  only now with the HUD-less picture, the camera history on a reset, the off-and-on recovery and `LEONIDA_VSYNC`. Its fonts (Archivo) are under
   the SIL Open Font License, kept beside them (`launcher/src/assets/fonts/OFL.txt`). The launcher's monospace font,
   JetBrains Mono, is under the same license (`launcher/src/assets/fonts/OFL-JetBrainsMono.txt`). Its `v0.6.1`
   (`a3afc7a`, itself adapting work by iPixzl, `ba78cbc` and `a0267cf`) is the source of four switches, adapted:
@@ -66,7 +69,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   source of four memory changes, written here in our own code: a streamed block given back takes off the counts what it
   was charged and the title's count never wraps below zero (`LEONIDA_PAGER_CHARGED`, on,
   `crates/leonida-gpu/src/pager.rs`); the placed buffers' empty spare heaps given back under card or RAM pressure
-  (`LEONIDA_HEAP_SPARE_TRIM`, off, `crates/leonida-gpu/src/heaps.rs`); the textures' compaction listing a sparse heap
+  (`LEONIDA_HEAP_SPARE_TRIM`, the card's only and on cards of 2 to 8.5 GiB unless set to `1`, `crates/leonida-gpu/src/heaps.rs`); the textures' compaction listing a sparse heap
   only where its own pool has room, and passing over a texture refused lately (`d3d12ma/shim.cpp`,
   `LEONIDA_TEX_COMPACT_SKIP_REFUSED`, with `LEONIDA_TEX_COMPACT`); and the NVIDIA driver's shader cache views taken out
   of the working set (`LEONIDA_DRIVER_CACHE_TRIM`, off, `crates/leonida-gpu/src/drivercache.rs`).
@@ -82,7 +85,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   tests. All on by default since 2.0.5 except the ring's refusal.
   Its `0585b40` (v0.7.1, GPL-3.0-or-later) is the source of the guard and the bound a pass of the guarded texture
   heap compaction (`LEONIDA_TEX_COMPACT_GUARDED`, on by default since 2.0.5, `crates/leonida-gpu/src/mips.rs`): no pass under
-  three heaps' worth of free space in the pools textures move in, a quarter free asked for until the card is past its
+  192 MB of free space in the pools textures move in, a quarter free asked for until the card is past its
   target, at most 32 MB, 48 textures or 4 refusals a pass. Its v0.7.1 `mips/maintenance.rs` is the source of the
   compaction's three steps, for both switches: the textures chosen under the handles' lock (a group whose handles
   show it under different names left), their new places made out of it, and each move shown under the lock again
@@ -98,6 +101,25 @@ What Mandy takes from each project, file by file. The short list is in the READM
   breakable-glass prepass left out by default on RX 6000 (RDNA 2) cards, where AMD's driver faults on it and the
   precompile never ends, Navi 33's `0x73F0` kept on the list (`glass_known_good`, `LEONIDA_AMD_GLASS_PREPASS=1`
   puts it back, `crates/leonida-gpu/src/pipeline/make.rs`).
+  Its `7e28100` (v0.7.1, work of VGLALALA): branches on a negated condition made plain (`emit/bitcode/opt.rs`).
+  Its `926b76c` is the source of NVIDIA Reflex 2 Frame Warp (`crates/leonida-gpu/src/framewarp.rs` and
+  `framewarp/`, `LEONIDA_FRAME_WARP`, off by default): the camera predictor and its tests, the NGX feature 15
+  evaluation, the mirrored margins, the distortion field for DLSS frame generation and the resets on a cut, a menu
+  or a vehicle, adapted. VODKA credits the online axis calibrator to
+  `chasmlol/reflex2-framewarp-reshade` and the camera controls, margins, field, stick predictor and mouse smoother
+  to tomk134's `vodka-fw` (`02792df`, `0ede3b2`, GPL-3.0-or-later). Written here: where the inputs are read in
+  this layer, the pause where the interface is drawn into the picture, the F1 entry and its texts.
+  Its `926b76cb0` (GPL-3.0-or-later) is the source of the direct loader of DLSS 5 Neural Rendering on GeForce RTX
+  20, 30 and 40 cards, its own adaptation of the D3D12 direct loader by @Git-Uzair and @morphberry for
+  @clshortfuse's openNR compatibility builds: the DLL loaded outside NGX with `LoadLibraryExW` and started with
+  `Init_Ext` on the device, its folders opened and kept, its SHA-256 checked against the one known build, its
+  `GetModuleFileName` imports answered as NGX's core during our calls, one session at a time (a live one taken
+  again), the 610.88 driver floor, the creation's parameters, the making on a list of its own and the card memory
+  check (`crates/leonida-gpu/src/dlssnr/direct.rs`, `caller.rs`, `digest.rs`); and of the launcher's
+  `dlss-nr-compat` package, its archive, pins and size bounds (`launcher/src-tauri/src/runtimes.rs`). Written
+  here: the route beside our NGX path (`dlssnr.rs`), the card test by name, the resolved-path check against NGX's
+  folders, the DLL kept loaded instead of a stop when its imports cannot be protected again, the F1 texts, the
+  launcher's button and texts, `LEONIDA_DLSS_NR_COMPAT_DIR` and the tests.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
@@ -107,6 +129,13 @@ What Mandy takes from each project, file by file. The short list is in the READM
   generation (XeFG with XeLL, `crates/leonida-gpu/src/xefg.rs`) is ported from its `crates/jaxe-gpu/src/xefg.rs`.
   Intel's XeSS SDK DLLs are not part of this repository: the launcher downloads them from Intel's release, under
   Intel's own licence.
+- **[a76374915-coder/smoothlarp](https://github.com/a76374915-coder/smoothlarp)** (GPL-3.0), a fork of
+  larpcity/larp: its `1cfbb4d` is the source of the fallback when a pipeline cache file cannot be renamed into place
+  (`crates/leonida-gpu/src/pipeline/blobs.rs`, `crates/leonida-gpu/src/pipeline/library.rs`).
+- **[Kosko4578/yotikz](https://github.com/Kosko4578/yotikz)** (GPL-3.0): its `10f0735e7` is the source of the heap buffer
+  views pass shared out to scoped threads (`crates/leonida-gpu/src/viewpass.rs`, `LEONIDA_VIEW_PASS_THREADS`).
+- **Kestrel** (GPL-3.0), version 0.15: the early send of the copies queued before a submission to the copy queue
+  (`LEONIDA_COPY_EARLY`, `crates/leonida-gpu/src/host.rs` `Host::copy_early`), reimplemented on our submission path.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
   name replaced by this one's throughout the code.
 - Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this
@@ -121,10 +150,13 @@ What Mandy takes from each project, file by file. The short list is in the READM
 - [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (MIT): AMD's address library as Mesa ships it, followed by the
   texture layouts (`crates/leonida-formats/src/texture.rs`), and the GFX10 opcode names
   (`crates/leonida-shader/src/gfx10/opcodes.rs`, generated from ACO's `aco_opcodes.py`).
+- [fast-bcpack](https://crates.io/crates/fast-bcpack) 0.2.0 (MIT OR Apache-2.0) by Sergey Aksenov, a fork of bcpack-rs by Ahmet Dedeler: the DirectStorage workers' BCPack decoding (`LEONIDA_FAST_BCPACK`, `crates/leonida-formats/src/bcpack_fast.rs`), with our decoder for the streams it refuses. It embeds, by its own notices: the rANS model tables and lane decoder of Microsoft's [silicon-rans](https://github.com/microsoft/silicon-rans) (MIT); the BC6H reconstruction of [gta6x](https://github.com/HolyRoses/gta6-explorer) by HolyRoses (MIT), with the public BC6H field layouts of [bcdec](https://github.com/iOrange/bcdec) by Sergii Kudlai (MIT or Unlicense); the BC2 reconstruction of [Xbox2Windows](https://github.com/R0Y00/Xbox2Windows) by R0Y00 and contributors (MIT); and the decoder of [bcpack-rs](https://github.com/Ahmet-Dedeler/bcpack-rs) by Ahmet Dedeler (MIT) it forks. Their licence texts are in `THIRD-PARTY-NOTICES.txt` at the root.
+- [libdeflater](https://crates.io/crates/libdeflater) 1.27.1 (Apache-2.0), with `libdeflate-sys` and Eric Biggers' libdeflate (MIT) built from its C source: the DirectStorage workers' zlib inflate in one call (`LEONIDA_LIBDEFLATE`, `crates/leonida-hle/src/modules/dstorage.rs`), with zlib-rs for the streams it refuses. Licence texts in `THIRD-PARTY-NOTICES.txt`.
 - [D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator) (MIT) by AMD, vendored
   in `crates/leonida-gpu/d3d12ma/` with its licence and notices.
 - The files the launcher downloads when a setting needs them come from their publishers' own releases, under their
   own licences, and are not in this repository: Microsoft's Direct3D 12 Agility SDK, NVIDIA's DLSS, Streamline and
   `nvngx_dlssnr.dll` (from NVIDIA's RTX Remix release), AMD's FidelityFX, Intel's XeSS and SDL3. Two community tools
-  come from their authors' own GitHub releases, not from NVIDIA: MFG Unlocker (`dashdogy/MFG-Unlocker`) and the DLSS
-  INT8 accelerator (`sdli1995/dlssg_for_sm86`).
+  come from their authors' own GitHub releases, not from NVIDIA: MFG Unlocker (`dashdogy/MFG-Unlocker`), the DLSS
+  INT8 accelerator (`sdli1995/dlssg_for_sm86`) and, only on request, the unsigned openNR build of `nvngx_dlssnr.dll`
+  for RTX 20/30/40 cards, from the `NR-v0.10.11` release of `ShyVortex/dlss-unlocked`.

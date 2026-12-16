@@ -30,6 +30,12 @@ pub fn commit() -> &'static str {
     }
 }
 
+/// When the source commit was made, seconds since 1970 (`build.rs`: `LEONIDA_COMMIT_TIME`, else git's), if
+/// known.
+pub fn commit_time() -> Option<u64> {
+    option_env!("LEONIDA_COMMIT_TIME_BUILT").and_then(|t| t.trim().parse().ok()).filter(|&t| t > 0)
+}
+
 /// Which of the release lines a build name belongs to, where the name says
 /// so (`v1.3.0-amd`, `linux-v1.3.0`, `nv-v1.1.9`).
 fn flavor(build: &str) -> &'static str {
