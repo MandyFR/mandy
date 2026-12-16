@@ -975,7 +975,6 @@ pub(crate) fn sent(object: &Object, why: Sent, bytes: &[u8]) {
 
 /// [`sent`]'s counts alone, for an upload of `len` bytes written in place
 /// (`crate::shadow`): there is no slice of what went up to hand over.
-#[cfg_attr(feature = "diagnostics", allow(dead_code))]
 pub(crate) fn counted(why: Sent, len: u64) {
     let (n, b) = match why {
         Sent::First => (FIRST_USES, FIRST_BYTES),
