@@ -592,6 +592,35 @@ mod tests {
     }
 
     #[test]
+    fn a_freed_block_merges_with_the_free_range_above_it() {
+        let mut b = Blocks::new(4 * GRANULE);
+        let at: Vec<usize> = (0..3).map(|i| b.alloc(GRANULE, i, ALWAYS).unwrap()).collect();
+        assert_eq!(at, [0, GRANULE, 2 * GRANULE]);
+        // The last block, under the range never handed out: one range of two granules.
+        assert_eq!(b.free(at[2], STAMP), Some(2));
+        assert_eq!(b.alloc(2 * GRANULE, 3, ALWAYS), Some(2 * GRANULE), "joined to the free range above");
+        // All freed from the top down: each joins the range above it.
+        for (i, token) in [(2, 3), (1, 1), (0, 0)] {
+            assert_eq!(b.free(at[i], STAMP), Some(token));
+        }
+        assert_eq!(b.alloc(0, 9, ALWAYS), None, "(the rested blocks go back)");
+        let f = b.figures();
+        assert_eq!((f.free_bytes, f.largest_free, f.resting_bytes), (4 * GRANULE, 4 * GRANULE, 0));
+        assert_eq!(b.alloc(4 * GRANULE, 9, ALWAYS), Some(0), "one range again");
+    }
+
+    #[test]
+    fn the_largest_free_range_is_the_largest() {
+        let mut b = Blocks::new(8 * GRANULE);
+        let at: Vec<usize> = (0..3).map(|i| b.alloc(GRANULE, i, ALWAYS).unwrap()).collect();
+        b.free(at[0], STAMP);
+        assert_eq!(b.alloc(0, 9, ALWAYS), None, "(the rested block goes back)");
+        // One granule at the start, five at the end.
+        let f = b.figures();
+        assert_eq!((f.free_bytes, f.largest_free), (6 * GRANULE, 5 * GRANULE));
+    }
+
+    #[test]
     fn a_block_has_rested_when_the_card_is_done_and_two_frames_have_begun() {
         let s = Stamp { started: 7, frame: 100 };
         assert!(!rested(s, 6, 102), "a submission started before the free has not finished");
@@ -644,6 +673,42 @@ mod tests {
         assert_eq!(f.region.block(at), Some((0, GRANULE)), "its offset and bytes");
         let second = f.allocate(Kind::TakenRing, GRANULE).expect("routed");
         assert_eq!(f.region.block(second), Some((GRANULE, GRANULE)));
+    }
+
+    /// Each block handed out is zeroed, itself and nothing else: not the
+    /// first block of the region in its place, and no byte of a block
+    /// another buffer lives in. A block handed out again after its rest is
+    /// zeroed again.
+    #[test]
+    fn every_block_handed_out_is_zeroed_and_no_other_block_is_touched() {
+        let f = fixture(Route::Rings, 5);
+        let base = f.memory.as_ptr() as usize;
+        let bytes = |from: usize, to: usize| f.memory[from * GRANULE..to * GRANULE].to_vec();
+        // The "title" fills a block it was handed.
+        let fill = |at: usize, granules: usize, with: u8| {
+            // SAFETY: a block of the fixture's memory, handed out to this test.
+            unsafe { std::ptr::write_bytes(at as *mut u8, with, granules * GRANULE) }
+        };
+        let first = f.allocate(Kind::TakenRing, GRANULE).expect("routed");
+        let second = f.allocate(Kind::TakenRing, 2 * GRANULE).expect("routed");
+        assert_eq!((first, second), (base, base + GRANULE));
+        assert!(bytes(1, 3).iter().all(|&b| b == 0), "the second block is zeroed");
+        assert!(bytes(3, 5).iter().all(|&b| b == 0xAA), "and nothing past it");
+        fill(first, 1, 0x11);
+        fill(second, 2, 0x22);
+        let third = f.allocate(Kind::TakenRing, GRANULE).expect("routed");
+        assert_eq!(third, base + 3 * GRANULE);
+        assert!(bytes(3, 4).iter().all(|&b| b == 0), "the third block is zeroed");
+        assert!(bytes(0, 1).iter().all(|&b| b == 0x11), "the first block, alive, keeps its bytes");
+        assert!(bytes(1, 3).iter().all(|&b| b == 0x22), "the second block, alive, keeps its bytes");
+        fill(third, 1, 0x33);
+        // The second block is released and, rested, handed out again: zeroed again.
+        assert!(f.region.give_back(second, STAMP).is_some());
+        let again = f.allocate(Kind::TakenRing, 2 * GRANULE).expect("routed");
+        assert_eq!(again, second, "the rested block is handed out again");
+        assert!(bytes(1, 3).iter().all(|&b| b == 0), "a block handed out again is zeroed");
+        assert!(bytes(0, 1).iter().all(|&b| b == 0x11) && bytes(3, 4).iter().all(|&b| b == 0x33), "its neighbours keep their bytes");
+        assert!(bytes(4, 5).iter().all(|&b| b == 0xAA), "and nothing past the blocks was written");
     }
 
     #[test]
