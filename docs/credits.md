@@ -132,10 +132,17 @@ What Mandy takes from each project, file by file. The short list is in the READM
 - **[a76374915-coder/smoothlarp](https://github.com/a76374915-coder/smoothlarp)** (GPL-3.0), a fork of
   larpcity/larp: its `1cfbb4d` is the source of the fallback when a pipeline cache file cannot be renamed into place
   (`crates/leonida-gpu/src/pipeline/blobs.rs`, `crates/leonida-gpu/src/pipeline/library.rs`).
-- **[Kosko4578/yotikz](https://github.com/Kosko4578/yotikz)** (GPL-3.0): its `10f0735e7` is the source of the heap buffer
-  views pass shared out to scoped threads (`crates/leonida-gpu/src/viewpass.rs`, `LEONIDA_VIEW_PASS_THREADS`).
+- **[Kosko4578/yotikz](https://github.com/Kosko4578/yotikz)** (GPL-3.0-or-later): its `10f0735e7` is the source of
+  the heap buffer views pass shared out to scoped threads (`crates/leonida-gpu/src/viewpass.rs`,
+  `LEONIDA_VIEW_PASS_THREADS`).
 - **Kestrel** (GPL-3.0), version 0.15: the early send of the copies queued before a submission to the copy queue
   (`LEONIDA_COPY_EARLY`, `crates/leonida-gpu/src/host.rs` `Host::copy_early`), reimplemented on our submission path.
+- **[Kosko4578/yotikz](https://github.com/Kosko4578/yotikz)** and
+  **[ka1qux/clancy-larp](https://github.com/ka1qux/clancy-larp)** (GPL-3.0-or-later): the idea of writing the fed
+  graphics heap's announced ranges in place into a `GPU_UPLOAD` buffer instead of sending copies
+  (`LEONIDA_FED_INPLACE`, `crates/leonida-gpu/src/cardwrite.rs`, `crates/leonida-gpu/src/heapfeed.rs`), and the
+  host copies of buffer objects and of taken buffers likewise (`LEONIDA_HOSTCOPY_INPLACE`,
+  `crates/leonida-gpu/src/shadow.rs`). The idea only: written anew here, no code taken.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
   name replaced by this one's throughout the code.
 - Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this

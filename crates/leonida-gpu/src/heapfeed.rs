@@ -7,22 +7,37 @@
 //! which is the layer's only copy of it (`crate::shadow`, the fed heap).
 //! Its whole range goes up once when it is made ([`fill`]). After that the
 //! title-side hooks call [`written`] with each range the title announces:
-//! the bytes are taken from title memory into upload memory at once, on the
-//! caller's thread, and a copy of them into the card buffer is queued.
-//! Ahead of every host submission the copies queued so far go to the copy
-//! queue (`crate::host`, `Host::copy_send`), and the submission's queue
-//! waits for them (`Host::behind_copies`). Nothing comes back from the card
-//! and nothing is compared: the card's own writes live in the card buffer
-//! alone, and the ranges the card alone writes (the title's frame heaps 4
-//! and 5, [`cards_own`]) are never a copy's destination.
+//! the bytes are taken from title memory at once, on the caller's thread,
+//! under the feed's lock, one of two ways.
+//!
+//! Fed by copies (the default): they go into upload memory and a copy of
+//! them into the card buffer is queued. Ahead of every host submission the
+//! copies queued so far go to the copy queue (`crate::host`,
+//! `Host::copy_send`), and the submission's queue waits for them
+//! (`Host::behind_copies`).
+//!
+//! Written in place (`LEONIDA_FED_INPLACE`, the card buffer in card memory
+//! the CPU maps, `crate::cardwrite`): they go straight into the card
+//! buffer, and the store fence runs before the lock is let go ([`Held`]).
+//! Nothing is queued, so no submission sends a copy, waits for one or
+//! takes the feed's lock. Nothing of the feed then orders an announcement
+//! against a submission: a list finds an announced range on the card
+//! because the title announces a range before it submits the lists that
+//! read it, and the fence has put the stores on the bus before the
+//! announcing thread goes on.
+//!
+//! Either way nothing comes back from the card and nothing is compared:
+//! the card's own writes live in the card buffer alone, and the ranges the
+//! card alone writes (the title's frame heaps 4 and 5, [`cards_own`]) are
+//! never written from title memory.
 //!
 //! The feed knows nothing of the title's structures: the hooks turn the
 //! title's calls into byte ranges.
 //!
 //! The feed's lock protects what the feed holds; upload memory is made with
-//! no lock held, since every submission takes the lock, and the range it
-//! was made for is worked out again under the lock before it is cut
-//! (`Feed`).
+//! no lock held, since a submission with copies queued takes the lock, and
+//! the range it was made for is worked out again under the lock before it
+//! is cut (`Feed`).
 //!
 //! Diagnostics builds, `LEONIDA_HEAP_CHECK=1`: the feed keeps a model in
 //! the PC's memory of every byte it queued, the first fill's included, and
@@ -35,7 +50,11 @@
 //! the heap the list's binds read, the transient pool's included: a
 //! difference there is bytes a list is sent to read that had not gone up
 //! as they are, announced after the list or written after their
-//! announcement.
+//! announcement. That comparison takes the feed's lock at each list's
+//! submission. Written in place, a release build never does: a run with
+//! the check orders announcements against submissions where a run without
+//! it does not, and so does not show a list sent while an announcement is
+//! half written.
 //!
 //! Such a difference is one of three things, which the submission alone
 //! cannot tell apart: bytes the title wrote for the list's frame and
@@ -111,6 +130,14 @@ static HOOKED: AtomicBool = AtomicBool::new(false);
 /// Whether the heap is not fed: said once, at the first ask for its title
 /// buffer that finds it cannot be ([`feeding`], [`refused`]).
 static NOT_FED: AtomicBool = AtomicBool::new(false);
+
+/// The most bytes of a fed heap made in card memory the CPU maps
+/// (`LEONIDA_FED_INPLACE`): a larger one is fed by copies.
+pub(crate) const INPLACE_MOST: u64 = 1 << 30;
+
+/// With `LEONIDA_FED_INPLACE`: whether the card buffer was made in card
+/// memory the CPU maps, or why not (`Shadow::fed_copy`).
+pub(crate) static INPLACE: crate::cardwrite::Tally = crate::cardwrite::Tally::new();
 
 /// The title-side hooks are all in: announcements will come. Without this
 /// the heap is not fed.
@@ -211,8 +238,8 @@ struct Heap {
 /// bytes were taken, whatever threads announce.
 ///
 /// The lock protects what the feed holds; the host's calls that make memory
-/// (upload memory, `crate::staging`) are made with no lock held, since every
-/// submission takes this lock ([`send`]). Where a range needs upload memory
+/// (upload memory, `crate::staging`) are made with no lock held, since a
+/// submission with copies queued takes this lock ([`send`]). Where a range needs upload memory
 /// not yet made, the announcement lets the lock go, has it made, takes the
 /// lock again and goes on from that range ([`written`], [`fill`]).
 struct Feed {
@@ -222,6 +249,21 @@ struct Feed {
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
+    /// The card buffer's bytes in card memory the CPU maps, set at the
+    /// first fill: ranges are written there and no copy is queued
+    /// ([`Feed::queue`]). A clone of the fed copy's (`Shadow::inplace`),
+    /// taken by [`fill`] alone ([`FirstFill`]): the feed is the mapping's
+    /// one writer, under its lock. The fed copy `heap.shadow` holds the
+    /// card buffer for the run ([`FED`]), and the clone holds the buffer
+    /// itself, so the bytes are mapped for as long as the feed writes.
+    inplace: Option<crate::cardwrite::CardBytes>,
+    /// Whether this section of the lock wrote in place and has not run its
+    /// store fence yet ([`Held`]).
+    unfenced: bool,
+    /// What this section of the lock wrote in place, as [`WROTE`] counts
+    /// it: added there when the section ends ([`Held`]), or taken by the
+    /// first fill ([`Feed::first_fill`]).
+    wrote: [u64; 3],
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -233,20 +275,41 @@ struct Feed {
     /// to the announcements that cover them.
     #[cfg(feature = "diagnostics")]
     follow: Follow,
+    /// With the check: the pages lists in flight read ([`InFlight`]).
+    #[cfg(feature = "diagnostics")]
+    inflight: InFlight,
+    /// With the check: where [`Feed::note_rewrite`] takes an announced
+    /// range's title bytes to compare them, kept from one announcement to
+    /// the next (it is as long as the longest range compared so far).
+    #[cfg(feature = "diagnostics")]
+    census: Vec<u8>,
 }
 
-static FEED: Mutex<Feed> = Mutex::new(Feed {
-    heap: None,
-    queued: Vec::new(),
-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
-    cards_own: Vec::new(),
-    #[cfg(feature = "diagnostics")]
-    regions: Vec::new(),
-    #[cfg(feature = "diagnostics")]
-    model: None,
-    #[cfg(feature = "diagnostics")]
-    follow: Follow::new(),
-});
+impl Feed {
+    const fn empty() -> Feed {
+        Feed {
+            heap: None,
+            queued: Vec::new(),
+            staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+            cards_own: Vec::new(),
+            inplace: None,
+            unfenced: false,
+            wrote: [0; 3],
+            #[cfg(feature = "diagnostics")]
+            regions: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            model: None,
+            #[cfg(feature = "diagnostics")]
+            follow: Follow::new(),
+            #[cfg(feature = "diagnostics")]
+            inflight: InFlight::new(),
+            #[cfg(feature = "diagnostics")]
+            census: Vec::new(),
+        }
+    }
+}
+
+static FEED: Mutex<Feed> = Mutex::new(Feed::empty());
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -266,8 +329,48 @@ pub(crate) fn check_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_HEAP_CHECK").is_some_and(|v| v == "1"))
 }
 
-fn feed() -> std::sync::MutexGuard<'static, Feed> {
-    FEED.lock().unwrap_or_else(|e| e.into_inner())
+/// The feed's lock, held. When it is let go after a range was written in
+/// place, the store fence runs first (`crate::cardwrite::fence`): the
+/// stores are in write-combining buffers until then, and the fence puts
+/// them on the bus before any later store of this thread, so before the
+/// next holder of the lock writes and before the announcing thread goes
+/// on. That is all it orders. Written in place no submission takes this
+/// lock (nothing is queued, [`queued`] stays false): a list is sent after
+/// an announcement because the title announces a range before it submits
+/// the lists that read it, and the check's census counts where bytes
+/// change under a list already sent ([`InFlight`]). `drop` runs before
+/// the guard inside is dropped, so the fence is under the lock; what the
+/// section wrote in place is counted then ([`WROTE`]).
+struct Held(std::sync::MutexGuard<'static, Feed>);
+
+impl std::ops::Deref for Held {
+    type Target = Feed;
+    fn deref(&self) -> &Feed {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Feed {
+        &mut self.0
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if std::mem::take(&mut self.0.unfenced) {
+            crate::cardwrite::fence();
+            for (count, wrote) in WROTE.iter().zip(std::mem::take(&mut self.0.wrote)) {
+                if wrote > 0 {
+                    count.fetch_add(wrote, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
+fn feed() -> Held {
+    Held(FEED.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
@@ -287,20 +390,45 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
-/// Since the last frame line: per [`Event`], copies queued and their bytes;
+/// Since the last frame line: per [`Event`], ranges taken (their copies
+/// queued, or written in place) and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
-/// memory that faulted and went through the kernel; microseconds the
-/// feed's lock was held by announcements.
+/// memory that faulted and went through the kernel; nanoseconds the
+/// feed's lock was held by announcements (summed per lock section: whole
+/// microseconds per section would count most sections as 0).
 static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * EVENTS + 6];
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
-const HELD_US: usize = 2 * EVENTS + 5;
+const HELD_NS: usize = 2 * EVENTS + 5;
+
+/// What a lock section's time counts for in [`HELD_NS`].
+fn section_ns(held: std::time::Duration) -> u64 {
+    held.as_nanos() as u64
+}
+
+/// For `crate::copyshare`'s line once a minute, from the counts of
+/// [`line`]: the ranges taken at announcements over every [`Event`], their
+/// bytes, and the nanoseconds the feed's lock was held.
+fn fed_counts(c: &[u64; 2 * EVENTS + 6]) -> [u64; 3] {
+    let taken = |i: usize| (0..EVENTS).map(|e| c[2 * e + i]).sum::<u64>();
+    [taken(0), taken(1), c[HELD_NS]]
+}
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
 }
+
+/// Since the last frame line: ranges taken at announcements that were
+/// written in place, and their bytes; ranges that did not lie in the
+/// mapping (never expected: the mapping is the heap's size on 64 KiB).
+/// Added when a section of the feed's lock ends ([`Held`], from
+/// `Feed::wrote`). The first fill is not among them
+/// ([`Feed::first_fill`]): it is no range taken at an announcement, and
+/// these are read against those (`crate::copyshare`'s line: "written in
+/// place: N of the ranges taken").
+static WROTE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Upload buffers made for the feed since the start: arenas, buffers of
 /// their own; and their bytes.
@@ -385,7 +513,18 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
+    ///
+    /// With the card buffer in card memory the CPU maps ([`Feed::inplace`],
+    /// `LEONIDA_FED_INPLACE`) the bytes are written there instead, in the
+    /// same section of the lock: no upload memory is cut, nothing is queued
+    /// and the answer is always `Ok`.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        #[cfg(feature = "diagnostics")]
+        self.note_rewrite(start, from, to);
+        if self.inplace.is_some() {
+            self.write_in_place(start, from, to);
+            return Ok(());
+        }
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
@@ -404,6 +543,80 @@ impl Feed {
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
+
+    /// The first fill: the heap's whole range `[start, end)`, as
+    /// [`Feed::queue`] takes a range. The answer is what of it was written
+    /// in place (ranges, bytes, ranges outside the mapping), taken out of
+    /// this lock section's counts: the fill is no range taken at an
+    /// announcement, and [`WROTE`] is read against those.
+    fn first_fill(&mut self, start: usize, end: usize, made: &mut Option<Made>) -> Result<[u64; 3], Want> {
+        self.queue(start, start, end, made)?;
+        Ok(std::mem::take(&mut self.wrote))
+    }
+
+    /// With the check, before `[from, to)` goes up: the bytes about to go
+    /// up against the model (what the card holds), over the pages lists in
+    /// flight read ([`InFlight`]). The title's bytes are taken into a
+    /// buffer the feed keeps (`Feed::census`): this runs under the feed's
+    /// lock at every announced range while a read is noted, and a buffer
+    /// made each time would add its making to the lock's time, which a
+    /// release build does not have.
+    #[cfg(feature = "diagnostics")]
+    fn note_rewrite(&mut self, start: usize, from: usize, to: usize) {
+        let Feed { model: Some(model), inflight, census, .. } = self else { return };
+        inflight.landed(crate::host::finished());
+        REWRITTEN[2].fetch_add(std::mem::take(&mut inflight.full), Ordering::Relaxed);
+        if inflight.noted.is_empty() {
+            return;
+        }
+        if census.len() < to - from {
+            census.resize(to - from, 0);
+        }
+        let now = &mut census[..to - from];
+        if !crate::safecopy::copy_known(from as *const u8, now.as_mut_ptr(), to - from)
+            && !crate::host::read_title(from as *const u8, now)
+        {
+            return;
+        }
+        let changed = inflight.rewritten(from - start, &model[from - start..to - start], &now);
+        if changed > 0 {
+            REWRITTEN[0].fetch_add(1, Ordering::Relaxed);
+            REWRITTEN[1].fetch_add(changed, Ordering::Relaxed);
+        }
+    }
+
+    /// Title bytes `[from, to)` of the heap straight into the card buffer's
+    /// mapping, in this section of the feed's lock: no upload memory, no
+    /// copy queued. With the check they go through the model, as they go
+    /// through it into upload memory: the mapping is never read. Nothing
+    /// without a mapping ([`Feed::inplace`]).
+    fn write_in_place(&mut self, start: usize, from: usize, to: usize) {
+        use crate::cardwrite::Wrote;
+        let Some(card) = &self.inplace else { return };
+        let (at, len) = (from - start, to - from);
+        self.unfenced = true;
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            let beside = &mut model[at..at + len];
+            take(from, beside.as_mut_ptr(), len);
+            let wrote = card.write(at, beside);
+            self.wrote[if wrote { 0 } else { 2 }] += 1;
+            self.wrote[1] += if wrote { len as u64 } else { 0 };
+            return;
+        }
+        match card.write_known(at, from, len) {
+            Wrote::Outside => {
+                self.wrote[2] += 1;
+            }
+            wrote => {
+                if wrote != Wrote::Whole {
+                    count(FAULTED, 1);
+                }
+                self.wrote[0] += 1;
+                self.wrote[1] += len as u64;
+            }
+        }
+    }
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -412,6 +625,21 @@ fn no_upload_memory() {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::warn!("the fed graphics heap: no upload memory; a range did not go up (said once)"));
 }
+
+/// How the heap is fed, for the line said when its card buffer is made.
+fn fed_words(in_place: bool) -> &'static str {
+    if in_place {
+        "one buffer in card memory the CPU maps, written in place from title memory at the title's announcements \
+         (LEONIDA_FED_INPLACE): no upload memory, no copy, no wait for the copy queue on its account"
+    } else {
+        "one buffer in the card's memory, fed from title memory at the title's announcements through the copy queue"
+    }
+}
+
+/// What `Shadow::inplace` asks for: made by the first fill and nowhere
+/// else (the field is private to this file), so that the fed copy's
+/// mapping has one writer, the feed.
+pub(crate) struct FirstFill(());
 
 /// The fed heap `shadow` (`Shadow::fed`) is made: it is registered, and its
 /// whole range goes up from title memory, under the feed's lock (an
@@ -436,24 +664,30 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
-            #[cfg(feature = "diagnostics")]
-            {
-                feed.model = None;
-            }
-            drop(feed);
-            drop(made.take());
-            match want.make() {
-                Some(m) => {
-                    made = Some(m);
-                    continue;
+        // In card memory the CPU maps: the first fill is written there too.
+        feed.inplace = shadow.inplace(&FirstFill(())).cloned();
+        let in_place = feed.inplace.is_some();
+        let filled = match feed.first_fill(start, end, &mut made) {
+            Ok(filled) => filled,
+            Err(want) => {
+                #[cfg(feature = "diagnostics")]
+                {
+                    feed.model = None;
                 }
-                None => {
-                    no_upload_memory();
-                    return false;
+                drop(feed);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => {
+                        made = Some(m);
+                        continue;
+                    }
+                    None => {
+                        no_upload_memory();
+                        return false;
+                    }
                 }
             }
-        }
+        };
         #[cfg(feature = "diagnostics")]
         if check_on() {
             tracing::debug!(
@@ -469,9 +703,16 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         drop(feed);
         drop(made);
         tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+            "the title's graphics heap {start:#x}+{len:#x}: {}; nothing compared, nothing fetched back, no guards",
+            fed_words(in_place)
         );
+        if filled[2] > 0 {
+            tracing::warn!(
+                "the fed graphics heap: its first fill did not lie in its card buffer's mapping ({} of {len:#x} bytes written in \
+                 place): the card buffer holds zeros until the title announces its ranges",
+                filled[1]
+            );
+        }
         return true;
     }
 }
@@ -692,7 +933,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        count(HELD_NS, section_ns(held.elapsed()));
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -774,6 +1015,84 @@ pub fn flipped() {
 /// card's own ranges.
 #[cfg(feature = "diagnostics")]
 static CHECKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// With the check, since the last report: announced ranges that changed
+/// bytes in pages a list in flight reads, those bytes, and reads not noted.
+#[cfg(feature = "diagnostics")]
+static REWRITTEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// With the check: the 4 KiB pages of the heap that lists of submissions
+/// not yet finished on the card were sent to read.
+#[cfg(any(feature = "diagnostics", test))]
+struct InFlight {
+    /// Per page of the heap: noted reads covering it whose submission has
+    /// not finished.
+    pages: Vec<u16>,
+    /// The noted reads in the order of their submissions: the submission's
+    /// number and its pages `[from, to)`.
+    noted: std::collections::VecDeque<(u64, u32, u32)>,
+    /// Reads not noted: [`InFlight::MOST`] were kept already.
+    full: u64,
+}
+
+#[cfg(any(feature = "diagnostics", test))]
+impl InFlight {
+    /// Noted reads kept at most: a page's count then never passes what it
+    /// can hold.
+    const MOST: usize = u16::MAX as usize;
+
+    const fn new() -> InFlight {
+        InFlight { pages: Vec::new(), noted: std::collections::VecDeque::new(), full: 0 }
+    }
+
+    /// A list of submission `number` reads offsets `[from, to)` of a heap
+    /// of `heap` bytes.
+    fn sent(&mut self, heap: usize, number: u64, from: usize, to: usize) {
+        let to = to.min(heap);
+        if from >= to {
+            return;
+        }
+        if self.noted.len() >= Self::MOST {
+            self.full += 1;
+            return;
+        }
+        if self.pages.len() < heap.div_ceil(4096) {
+            self.pages.resize(heap.div_ceil(4096), 0);
+        }
+        let (first, end) = (from >> 12, ((to - 1) >> 12) + 1);
+        for page in &mut self.pages[first..end] {
+            *page = page.saturating_add(1);
+        }
+        self.noted.push_back((number, first as u32, end as u32));
+    }
+
+    /// Every submission up to `finished` has finished on the card.
+    ///
+    /// (Submissions' numbers rise in the order their lists are checked,
+    /// under the submission lock, so the notes are in order and the walk
+    /// stops at the first number still in flight.)
+    fn landed(&mut self, finished: u64) {
+        while let Some(&(number, first, end)) = self.noted.front() {
+            if number > finished {
+                break;
+            }
+            for page in &mut self.pages[first as usize..end as usize] {
+                *page = page.saturating_sub(1);
+            }
+            self.noted.pop_front();
+        }
+    }
+
+    /// Of the bytes at offset `at` that differ between `old` and `new`,
+    /// those in pages a list in flight reads.
+    fn rewritten(&self, at: usize, old: &[u8], new: &[u8]) -> u64 {
+        if self.noted.is_empty() {
+            return 0;
+        }
+        let read = |offset: usize| self.pages.get(offset >> 12).is_some_and(|&n| n > 0);
+        old.iter().zip(new).enumerate().filter(|&(i, (a, b))| a != b && read(at + i)).count() as u64
+    }
+}
 
 /// At a flip, with the check: title memory over the heap's range but the
 /// transient pool against the model, under the feed's lock (no announcement
@@ -1019,7 +1338,7 @@ mod reads {
     pub(super) const UNREAD: usize = 8;
     pub(super) const WIDE: usize = 9;
     /// The bytes of the widest ask compared.
-    pub(super) const WIDEST: u64 = 1 << 20;
+    pub(super) const WIDEST: u64 = super::WIDEST_READ;
     /// The differing ranges said in full between two reports, at most:
     /// this many for each part of the heap, none of them said before (the
     /// ranges of a run's start do not use up the world's).
@@ -1416,7 +1735,9 @@ impl Follow {
 /// The ranges a list being submitted reads in the fed heap (the first
 /// address, the bytes, who asked), outside the card's own: title memory now
 /// against the model, under the feed's lock (every announcement so far is
-/// in the model, and its copy goes ahead of the submission). A range that
+/// in the model, and its copy goes ahead of the submission; written in
+/// place, this lock is what puts a whole announcement before or after the
+/// comparison, which a run without the check does not have). A range that
 /// differs is counted by its reader ([`ReaderKey`]), followed ([`Follow`]),
 /// and the first [`reads::SAID_MOST`] apart ones of each part since the
 /// last report are said with
@@ -1424,12 +1745,22 @@ impl Follow {
 /// both from the first that differs.
 #[cfg(feature = "diagnostics")]
 fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
+    let mut feed = feed();
+    let Some(heap) = feed.heap.as_ref().map(|heap| (heap.start, heap.end)) else { return };
+    compare_in(&mut feed, heap, ranges, sent);
+}
+
+/// [`compare`] in `feed`, whose heap is title memory `[heap.0, heap.1)`:
+/// apart from the feed's lock and its card buffer, so that a test can hand
+/// it a feed of its own.
+#[cfg(feature = "diagnostics")]
+fn compare_in(feed: &mut Feed, heap: (usize, usize), ranges: &[(u64, u64, Asker)], sent: Sent) {
     let add = |at: usize, n: u64| {
         READS[at].fetch_add(n, Ordering::Relaxed);
     };
-    let mut feed = feed();
-    let Feed { heap, model, follow, cards_own, regions, .. } = &mut *feed;
-    let (Some(heap), Some(model)) = (heap.as_ref(), model.as_ref()) else { return };
+    let heap = heap.0..heap.1;
+    let Feed { model, follow, cards_own, regions, inflight, .. } = feed;
+    let Some(model) = model.as_ref() else { return };
     let transient = (TRANSIENT[0].load(Ordering::Relaxed) as usize, TRANSIENT[1].load(Ordering::Relaxed) as usize);
     let late = FLIPS.load(Ordering::Relaxed).saturating_sub(sent.recorded);
     let mut now: Vec<u8> = Vec::new();
@@ -1438,6 +1769,7 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
         if from >= to {
             continue;
         }
+        inflight.sent(heap.end - heap.start, sent.number, from - heap.start, to - heap.start);
         let pieces = outside(from, to, cards_own.as_slice());
         if pieces.iter().map(|&(a, b)| b - a).sum::<usize>() < to - from {
             add(reads::OWN, 1);
@@ -1526,6 +1858,35 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
     }
 }
 
+/// The bytes of the widest ask the check compares ([`reads::WIDEST`]).
+#[cfg(any(feature = "diagnostics", test))]
+const WIDEST_READ: u64 = 1 << 20;
+
+/// The census's line ([`REWRITTEN`], taken), per frame over `frames`.
+#[cfg(feature = "diagnostics")]
+fn rewritten_line(frames: f64) -> String {
+    let [ranges, bytes, full] = REWRITTEN.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    rewritten_words(ranges, bytes, full)
+}
+
+/// The census's line for `ranges` announced ranges that changed `bytes`
+/// bytes under lists in flight and `full` reads not noted. It bounds, per
+/// page, the reads the check notes ([`Reads::note`]) and no others: what
+/// that leaves out is named, since a 0 here says nothing of those reads.
+#[cfg(any(feature = "diagnostics", test))]
+fn rewritten_words(ranges: f64, bytes: f64, full: f64) -> String {
+    format!(
+        "the fed graphics heap's check, bytes changed under lists in flight, per frame:\n  \
+         {ranges:.2} announced ranges changed {bytes:.0} bytes in 4 KiB pages that lists not yet finished on the card were sent to read\n  \
+         an upper bound per page over the reads the check notes (a page counts whole), not over all reads; {full:.2} reads not noted, the note full\n  \
+         not seen at all: reads through unordered-access views, of a copy's destination, of the view heap's views picked by index,\n  \
+         of whole copies read for ray tracing, asks of no declared size and asks wider than {} bytes\n  \
+         the reads line counts those as \"not compared\": read this figure beside them, a 0 here clears only the reads noted\n  \
+         written in place these bytes reach the card at the announcement; fed by copies, at the next submission's copy",
+        WIDEST_READ,
+    )
+}
+
 /// A host queue's name for the check's lines.
 #[cfg(feature = "diagnostics")]
 fn queue_words(queue: usize) -> &'static str {
@@ -1544,6 +1905,7 @@ pub(crate) fn report(frames: f64) {
         "the fed graphics heap's check per frame: {flips:.2} flips checked, {bytes:.0} bytes of title memory differing \
          from what went up, in {pages:.1} pages of 4 KiB, {own:.0} of the bytes in the card's own ranges"
     );
+    tracing::debug!("{}", rewritten_line(frames));
     let r = READS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     let mut by = std::mem::take(&mut *READS_BY.lock().unwrap_or_else(|e| e.into_inner()));
     by.sort_unstable_by_key(|&(_, (ranges, _))| std::cmp::Reverse(ranges));
@@ -1618,13 +1980,18 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
-/// For the frame line, when the heap is fed: per frame, the copies queued
-/// and their megabytes by [`Event`], the ranges refused and dropped, and
-/// the microseconds announcements held the feed's lock. (What the copy
-/// queue was sent, and the submissions put behind it: `crate::host`
-/// `copy_line`.)
+/// For the frame line: the counts go to `crate::copyshare`'s line once a
+/// minute ([`fed_counts`], at every frame line, fed or not); then, when the
+/// heap is fed: per frame, the ranges taken (their copies queued, or
+/// written in place) and their megabytes by
+/// [`Event`], the ranges refused and dropped, and the microseconds
+/// announcements held the feed's lock. (What the copy queue was sent, and
+/// the submissions put behind it: `crate::host` `copy_line`.)
 pub(crate) fn line(frames: f64) {
     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let wrote = WROTE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let [ranges, bytes, held_ns] = fed_counts(&c);
+    crate::copyshare::fed_second([ranges, bytes, held_ns, wrote[0], wrote[1], wrote[2]]);
     if !made() {
         return;
     }
@@ -1644,12 +2011,12 @@ pub(crate) fn line(frames: f64) {
     ]
     .map(e);
     tracing::debug!(
-        "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
+        "the fed graphics heap per frame: ranges taken (MB), copied or written in place, at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
          memory {:.2} ({:.3} MB), dropped before \
-         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
+         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.1} microseconds; reads of \
          title memory that faulted {:.2}",
         w.0,
         w.1,
@@ -1673,7 +2040,7 @@ pub(crate) fn line(frames: f64) {
         mb(c[REFUSED + 1]),
         n(c[DROPPED]),
         mb(c[DROPPED + 1]),
-        n(c[HELD_US]),
+        n(c[HELD_NS]) / 1e3,
         n(c[FAULTED]),
     );
     lie_line(frames);
@@ -1832,6 +2199,32 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_section_under_a_microsecond_counts_its_nanoseconds() {
+        assert_eq!(section_ns(std::time::Duration::from_nanos(600)), 600);
+        assert_eq!(section_ns(std::time::Duration::from_micros(3)), 3_000);
+    }
+
+    #[test]
+    fn the_minute_line_gets_the_ranges_their_bytes_and_the_lock_time() {
+        let mut c = [0u64; 2 * EVENTS + 6];
+        for event in 0..EVENTS {
+            c[2 * event] = 10 + event as u64;
+            c[2 * event + 1] = 1_000 * (1 + event as u64);
+        }
+        // What is not a range taken: refused, dropped, faulted reads.
+        c[REFUSED] = 70_000;
+        c[REFUSED + 1] = 80_000;
+        c[DROPPED] = 90_000;
+        c[DROPPED + 1] = 100_000;
+        c[FAULTED] = 110_000;
+        c[HELD_NS] = 123_456;
+        let events = EVENTS as u64;
+        let ranges = 10 * events + events * (events - 1) / 2;
+        let bytes = 1_000 * events * (events + 1) / 2;
+        assert_eq!(fed_counts(&c), [ranges, bytes, 123_456]);
+    }
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
@@ -2162,5 +2555,347 @@ mod tests {
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
         );
+    }
+
+    /// With the card buffer mapped, an announced range's bytes are in the
+    /// mapping when `queue` returns, nothing is queued for the copy queue
+    /// and no upload memory is asked for; the store fence runs once, when
+    /// the lock is let go, and not for a lock section that wrote nothing.
+    #[test]
+    fn a_range_written_in_place_queues_nothing_and_is_fenced_when_the_lock_is_let_go() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        let _counted = counted();
+        let title: Vec<u8> = (0..8192u32).map(|i| (i * 7 + 3) as u8).collect();
+        let mut card_memory = vec![0xAAu8; 8192];
+        // SAFETY: the test's own bytes, written under `LOCK` only.
+        let card = unsafe { crate::cardwrite::CardBytes::new(card_memory.as_mut_ptr(), card_memory.len()) }.expect("a mapping");
+        let start = title.as_ptr() as usize;
+        let fences = || crate::cardwrite::FENCES.get();
+        let before = fences();
+        {
+            let mut feed = Held(LOCK.lock().unwrap());
+            feed.inplace = Some(card);
+            let mut made: Option<Made> = None;
+            assert!(feed.queue(start, start + 100, start + 4196, &mut made).is_ok());
+            assert!(feed.queue(start, start + 6000, start + 6016, &mut made).is_ok());
+            assert!(feed.queued.is_empty(), "nothing goes to the copy queue");
+            assert!(made.is_none(), "no upload memory is asked for");
+            assert_eq!(fences(), before, "one fence for the lock section, when it ends");
+        }
+        assert_eq!(fences(), before + 1);
+        assert_eq!(&card_memory[100..4196], &title[100..4196]);
+        assert_eq!(&card_memory[6000..6016], &title[6000..6016]);
+        assert!(card_memory[..100].iter().chain(&card_memory[4196..6000]).chain(&card_memory[6016..]).all(|&b| b == 0xAA));
+        drop(Held(LOCK.lock().unwrap()));
+        assert_eq!(fences(), before + 1, "a lock section that wrote nothing is not fenced");
+    }
+
+    /// The fed copy's mapping is given to the first fill and to nobody
+    /// else: `Shadow::inplace` asks for a `FirstFill`, which only this
+    /// file can make (its field is private) and makes once, in `fill`.
+    /// Whoever else holds the fed copy (`holding`, `copy_holding`) cannot
+    /// get a second writer out of it.
+    #[test]
+    fn the_fed_copys_mapping_goes_to_the_first_fill_alone() {
+        let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+        assert!(code.len() < source.len(), "the tests were not found");
+        assert!(code.contains("\npub(crate) struct FirstFill(());\n"), "a private field: made in this file only");
+        assert_eq!(code.matches("FirstFill(())").count(), 2, "the type and one place that makes it");
+        let from = code.find("\npub(crate) fn fill(").expect("fill");
+        let fill = &code[from..from + code[from..].find("\n}\n").expect("its end")];
+        assert_eq!(fill.matches("feed.inplace = shadow.inplace(&FirstFill(())).cloned();").count(), 1, "{fill}");
+        let shadow = include_str!("shadow.rs").replace("\r\n", "\n");
+        assert!(
+            shadow.contains(
+                "    pub(crate) fn inplace(&self, _: &crate::heapfeed::FirstFill) -> Option<&crate::cardwrite::CardBytes> {\n"
+            ),
+            "the accessor asks for the first fill's token and lends the mapping"
+        );
+    }
+
+    #[test]
+    fn the_start_line_says_how_the_heap_is_fed() {
+        assert!(fed_words(false).contains("through the copy queue"));
+        let in_place = fed_words(true);
+        assert!(in_place.contains("written in place") && in_place.contains("LEONIDA_FED_INPLACE"), "{in_place}");
+        assert!(!in_place.contains("through the copy queue"), "{in_place}");
+    }
+
+    #[test]
+    fn bytes_changed_under_a_list_in_flight_are_counted_until_its_submission_finishes() {
+        let mut flying = InFlight::new();
+        let heap = 64 << 10;
+        // Submission 7 reads the second page and a little of the third.
+        flying.sent(heap, 7, 4096, 8200);
+        let old = vec![1u8; 12288];
+        let mut new = old.clone();
+        new[100] = 2; // first page: nobody in flight reads it
+        new[5000] = 2; // second page
+        new[5001] = 2;
+        new[9000] = 2; // third page: read in part, counted whole
+        assert_eq!(flying.rewritten(0, &old, &new), 3);
+        assert_eq!(flying.rewritten(0, &old, &old), 0, "the same bytes again are no rewrite");
+        // An announcement that starts inside a page.
+        assert_eq!(flying.rewritten(4990, &old[4990..5010], &new[4990..5010]), 2);
+        flying.landed(6);
+        assert_eq!(flying.rewritten(0, &old, &new), 3, "submission 7 has not finished");
+        flying.landed(7);
+        assert_eq!(flying.rewritten(0, &old, &new), 0);
+    }
+
+    #[test]
+    fn reads_of_two_submissions_on_one_page_land_one_by_one_and_a_full_note_is_counted() {
+        let mut flying = InFlight::new();
+        let heap = 16 << 10;
+        flying.sent(heap, 3, 0, 10);
+        flying.sent(heap, 4, 20, 30);
+        let (old, new) = ([0u8; 64], [1u8; 64]);
+        flying.landed(3);
+        assert_eq!(flying.rewritten(0, &old, &new), 64, "submission 4 still reads the page");
+        flying.landed(4);
+        assert_eq!(flying.rewritten(0, &old, &new), 0);
+        // Past the heap's end and empty ranges are left out.
+        flying.sent(heap, 5, heap, heap + 10);
+        flying.sent(heap, 5, 8, 8);
+        assert_eq!(flying.noted.len(), 0);
+        for _ in 0..InFlight::MOST + 2 {
+            flying.sent(heap, 9, 0, 1);
+        }
+        assert_eq!(flying.full, 2);
+        flying.landed(9);
+        assert!(flying.pages.iter().all(|&n| n == 0), "every page's count came back to 0");
+    }
+
+    /// One at a time for the tests that read the feed's counts ([`WROTE`],
+    /// [`COUNTS`], `REWRITTEN`): they are the process's.
+    fn counted() -> std::sync::MutexGuard<'static, ()> {
+        static COUNTED: Mutex<()> = Mutex::new(());
+        COUNTED.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wrote() -> [u64; 3] {
+        WROTE.each_ref().map(|c| c.load(Ordering::Relaxed))
+    }
+
+    fn over(memory: &mut [u8]) -> crate::cardwrite::CardBytes {
+        // SAFETY: the test's own bytes, written by this thread only.
+        unsafe { crate::cardwrite::CardBytes::new(memory.as_mut_ptr(), memory.len()) }.expect("a mapping")
+    }
+
+    /// Written in place without the check: a range is counted with its
+    /// bytes; one whose title memory cannot be read goes in as zeros and is
+    /// counted as a faulted read too; one outside the mapping is counted
+    /// apart, with no byte.
+    #[test]
+    fn a_range_written_in_place_is_counted_and_one_that_cannot_be_read_goes_in_as_zeros() {
+        let _counted = counted();
+        let title: Vec<u8> = (0..4096u32).map(|i| (i * 5 + 1) as u8).collect();
+        let mut card_memory = vec![0xAAu8; 4096];
+        let mut feed = Feed::empty();
+        feed.inplace = Some(over(&mut card_memory));
+        let mut made: Option<Made> = None;
+        let faulted = COUNTS[FAULTED].load(Ordering::Relaxed);
+        let faults = || COUNTS[FAULTED].load(Ordering::Relaxed) - faulted;
+        // The null page is not readable: a heap that "starts" at 0.
+        assert!(feed.queue(0, 16, 80, &mut made).is_ok());
+        assert_eq!((feed.wrote, faults()), ([1, 64, 0], 1), "zeros went in: written, and a faulted read");
+        assert_eq!(&card_memory[16..80], &[0; 64]);
+        assert!(card_memory[..16].iter().chain(&card_memory[80..]).all(|&b| b == 0xAA));
+        let start = title.as_ptr() as usize;
+        assert!(feed.queue(start, start + 200, start + 500, &mut made).is_ok());
+        assert_eq!((feed.wrote, faults()), ([2, 364, 0], 1), "a range read whole is no faulted read");
+        assert_eq!(&card_memory[200..500], &title[200..500]);
+        assert!(feed.queue(start, start + 4090, start + 4100, &mut made).is_ok());
+        assert_eq!((feed.wrote, faults()), ([2, 364, 1], 1), "outside the mapping: counted apart, no byte");
+        assert!(card_memory[4090..].iter().all(|&b| b == 0xAA));
+        assert!(feed.unfenced && feed.queued.is_empty() && made.is_none());
+    }
+
+    /// The first fill is written in place and is no range taken at an
+    /// announcement: the frame line's and the minute line's "written in
+    /// place" leave it out, so that they read against the ranges taken.
+    /// The fill answers with what it wrote.
+    #[test]
+    fn the_first_fill_is_not_counted_among_the_ranges_written_in_place() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        let _counted = counted();
+        let title: Vec<u8> = (0..8192u32).map(|i| (i * 11 + 5) as u8).collect();
+        let mut card_memory = vec![0xAAu8; 8192];
+        let start = title.as_ptr() as usize;
+        let mut made: Option<Made> = None;
+        let before = wrote();
+        let since = || {
+            let now = wrote();
+            [now[0] - before[0], now[1] - before[1], now[2] - before[2]]
+        };
+        {
+            let mut feed = Held(LOCK.lock().unwrap());
+            feed.inplace = Some(over(&mut card_memory));
+            assert_eq!(feed.first_fill(start, start + 8192, &mut made).ok(), Some([1, 8192, 0]));
+        }
+        assert_eq!(card_memory, title, "the fill is in the mapping");
+        assert_eq!(since(), [0, 0, 0], "and is not among the ranges written at announcements");
+        {
+            let mut feed = Held(LOCK.lock().unwrap());
+            assert!(feed.queue(start, start + 16, start + 48, &mut made).is_ok());
+            assert!(feed.queue(start, start + 8190, start + 8200, &mut made).is_ok());
+            assert_eq!(since(), [0, 0, 0], "counted when the lock is let go, with the fence");
+        }
+        assert_eq!(since(), [1, 32, 1], "an announced range is, and one outside the mapping apart");
+        assert!(made.is_none());
+    }
+
+    /// With the check, a range written in place goes title memory -> model
+    /// -> mapping (the mapping is never read: the model is what the card
+    /// holds), and is counted as without the check; a range outside the
+    /// mapping is counted apart.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn with_the_check_a_range_written_in_place_goes_through_the_model() {
+        let _counted = counted();
+        let title: Vec<u8> = (0..8192u32).map(|i| (i * 3 + 7) as u8).collect();
+        // A mapping shorter than the heap, to show a range outside it.
+        let mut card_memory = vec![0xAAu8; 4096];
+        let mut feed = Feed::empty();
+        feed.inplace = Some(over(&mut card_memory));
+        feed.model = Some(vec![0x55; 8192]);
+        let start = title.as_ptr() as usize;
+        let mut made: Option<Made> = None;
+        assert!(feed.queue(start, start + 100, start + 356, &mut made).is_ok());
+        assert_eq!(feed.wrote, [1, 256, 0]);
+        let model = feed.model.as_ref().expect("the model");
+        assert_eq!(&model[100..356], &title[100..356], "the model took the bytes");
+        assert!(model[..100].iter().chain(&model[356..]).all(|&b| b == 0x55));
+        assert_eq!(&card_memory[100..356], &title[100..356], "and the mapping holds the model's");
+        assert!(card_memory[..100].iter().chain(&card_memory[356..]).all(|&b| b == 0xAA));
+        assert!(feed.queue(start, start + 4000, start + 4200, &mut made).is_ok());
+        assert_eq!(feed.wrote, [1, 256, 1], "outside the mapping: counted apart, no byte counted written");
+        assert!(card_memory[356..].iter().all(|&b| b == 0xAA));
+        assert!(feed.unfenced && feed.queued.is_empty() && made.is_none());
+    }
+
+    /// The census as the check feeds and reads it: a read noted at a list's
+    /// submission ([`compare_in`]), then an announced range whose title
+    /// bytes changed under it ([`Feed::queue`]), is counted with its bytes
+    /// before the model takes them, and said by the report's line.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_census_counts_a_change_announced_under_a_read_noted_at_a_lists_submission() {
+        let _counted = counted();
+        let mut title: Vec<u8> = (0..12288u32).map(|i| (i * 7 + 3) as u8).collect();
+        let start = title.as_ptr() as usize;
+        let mut card_memory = vec![0u8; 12288];
+        let mut feed = Feed::empty();
+        feed.inplace = Some(over(&mut card_memory));
+        // What the card holds: title memory as it is now.
+        feed.model = Some(title.clone());
+        // A list of a submission that never finishes here reads 100 bytes
+        // of the heap's second page.
+        let sent = Sent { queue: usize::MAX, held: false, number: u64::MAX, recorded: 0 };
+        compare_in(&mut feed, (start, start + title.len()), &[((start + 4196) as u64, 100, ("a test's read", None))], sent);
+        assert_eq!(feed.inflight.noted.len(), 1, "the read is noted for the census");
+        let _ = rewritten_line(1.0);
+        // The title changes three bytes of that page and one of the first,
+        // and announces both pages.
+        for at in [100, 5000, 5001, 8000] {
+            title[at] ^= 0xFF;
+        }
+        let mut made: Option<Made> = None;
+        assert!(feed.queue(start, start, start + 8192, &mut made).is_ok());
+        assert_eq!(&feed.model.as_ref().expect("the model")[..8192], &title[..8192]);
+        assert_eq!(&card_memory[..8192], &title[..8192]);
+        // The same bytes announced again change nothing under the read.
+        assert!(feed.queue(start, start, start + 8192, &mut made).is_ok());
+        let line = rewritten_line(1.0);
+        assert!(line.contains("1.00 announced ranges changed 3 bytes in 4 KiB pages"), "{line}");
+        assert!(line.contains("0.00 reads not noted"), "{line}");
+        let again = rewritten_line(1.0);
+        assert!(again.contains("0.00 announced ranges changed 0 bytes"), "the counts begin anew at each line: {again}");
+    }
+
+    /// The census takes an announced range's title bytes into one buffer
+    /// the feed keeps, not into one made at each range (under the feed's
+    /// lock).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_census_takes_title_bytes_into_a_buffer_the_feed_keeps() {
+        let _counted = counted();
+        let title: Vec<u8> = (0..8192u32).map(|i| (i * 7 + 3) as u8).collect();
+        let start = title.as_ptr() as usize;
+        let mut card_memory = vec![0u8; 8192];
+        let mut feed = Feed::empty();
+        feed.inplace = Some(over(&mut card_memory));
+        feed.model = Some(title.clone());
+        let mut made: Option<Made> = None;
+        assert!(feed.queue(start, start, start + 8192, &mut made).is_ok());
+        assert_eq!(feed.census.capacity(), 0, "no read is noted: nothing is taken to compare");
+        let sent = Sent { queue: usize::MAX, held: false, number: u64::MAX, recorded: 0 };
+        compare_in(&mut feed, (start, start + title.len()), &[((start + 4196) as u64, 100, ("a test's read", None))], sent);
+        assert!(feed.queue(start, start, start + 8192, &mut made).is_ok());
+        let kept = feed.census.capacity();
+        assert!(kept >= 8192);
+        assert!(feed.queue(start, start + 16, start + 32, &mut made).is_ok());
+        assert_eq!(feed.census.capacity(), kept, "the same buffer for a shorter range");
+        let line = rewritten_line(1.0);
+        assert!(line.contains("0.00 announced ranges changed 0 bytes"), "nothing changed under the read: {line}");
+    }
+
+    /// What the feed says of itself holds for both ways it feeds: the
+    /// frame line names ranges taken, not copies queued (written in place
+    /// nothing is queued), and no text claims that every submission takes
+    /// the feed's lock or that the fence orders a submission (in place no
+    /// submission takes the lock: the title's own order does that).
+    #[test]
+    fn the_feeds_texts_hold_written_in_place_too() {
+        let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+        assert!(code.len() < source.len(), "the tests were not found");
+        let flat: String = code.replace("\n//! ", " ").replace("\n/// ", " ").replace("\n    /// ", " ");
+        assert!(!code.contains("copies queued (MB)"));
+        assert!(code.contains("the fed graphics heap per frame: ranges taken (MB), copied or written in place, at cache write-backs"));
+        for overclaim in ["every submission takes", "or submits a list, must find them on the card"] {
+            assert!(!flat.contains(overclaim), "`{overclaim}`");
+        }
+        assert!(flat.contains("the title announces a range before it submits the lists that read it"));
+    }
+
+    /// The census's line says what it bounds and what it does not see.
+    #[test]
+    fn the_census_line_names_the_reads_it_does_not_see() {
+        let line = rewritten_words(2.0, 300.0, 0.5);
+        assert!(line.contains("2.00 announced ranges changed 300 bytes in 4 KiB pages"), "{line}");
+        assert!(line.contains("0.50 reads not noted, the note full"), "{line}");
+        assert!(line.contains("an upper bound per page over the reads the check notes"), "{line}");
+        for unseen in [
+            "unordered-access views",
+            "a copy's destination",
+            "the view heap's views picked by index",
+            "whole copies read for ray tracing",
+            "asks of no declared size",
+            "asks wider than 1048576 bytes",
+        ] {
+            assert!(line.contains(unseen), "`{unseen}` is not named: {line}");
+        }
+        assert!(line.contains("\"not compared\""), "it points at the reads line's counts: {line}");
+        assert!(!line.contains("(an upper bound: a page counts whole"), "the old wording, which claimed a bound over all reads: {line}");
+        assert!(line.lines().all(|l| l.len() <= 200), "{line}");
+    }
+
+    /// A page's count holds every note kept: with the note full of reads
+    /// of one page, all landed but the last, the page is still read.
+    #[test]
+    fn a_page_every_kept_note_reads_is_still_read_while_the_last_is_in_flight() {
+        let mut flying = InFlight::new();
+        let heap = 8 << 10;
+        for number in 1..=InFlight::MOST as u64 {
+            flying.sent(heap, number, 0, 1);
+        }
+        assert_eq!(flying.full, 0, "every one was kept");
+        flying.landed(InFlight::MOST as u64 - 1);
+        assert_eq!(flying.noted.len(), 1);
+        assert_eq!(flying.rewritten(0, &[0u8; 8], &[1u8; 8]), 8, "the last submission still reads the page");
+        flying.landed(InFlight::MOST as u64);
+        assert_eq!(flying.rewritten(0, &[0u8; 8], &[1u8; 8]), 0);
     }
 }

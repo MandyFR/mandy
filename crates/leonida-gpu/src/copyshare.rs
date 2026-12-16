@@ -1,0 +1,888 @@
+//! Which copies the host queues' waits for the copy queue stood behind, and
+//! the copy queue's line once a minute.
+//!
+//! A host submission's queue goes behind the copy queue's latest fence
+//! signal (`crate::host`, `Host::behind_copies`), whatever classes of copies
+//! were sent before that signal. [`Share`] keeps, per signal, the classes
+//! sent since the signal before it, so that a wait can be counted by what it
+//! stood behind: the fed graphics heap's copies alone, those and others',
+//! or others' alone. [`Minute`] sums the per-second counts of
+//! `crate::host`'s `copy_line` and of `crate::heapfeed`'s `line` and says
+//! them at INFO once a minute, in every build and with no switch.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// The bit of copy class `class` (`crate::host::CopyClass as usize`).
+pub(crate) const fn bit(class: usize) -> u8 {
+    1 << class
+}
+
+/// The fed graphics heap's bit (`CopyClass::Heap`; `crate::host` refuses
+/// to build if that class is no longer the first).
+pub(crate) const HEAP: u8 = bit(0);
+
+/// How many copy classes the counts hold (`crate::host`'s `COPY_CLASSES`).
+pub(crate) const CLASSES: usize = 4;
+
+/// Where the lists and the fence signals are in the counts handed to
+/// [`second`] (`crate::host`'s `COPY_LIST_COUNT` and `COPY_SIGNAL_COUNT`,
+/// held equal there at build time).
+pub(crate) const LISTS: usize = 2 * CLASSES;
+pub(crate) const SIGNALS: usize = 2 * CLASSES + 1;
+
+/// Signals kept: about a second of them at the eight or so a frame the
+/// first runs showed, so that a queue that goes behind the copy queue once
+/// in many frames is still told apart.
+const RING: usize = 512;
+
+/// Per fence signal of the copy queue, the classes of the copies sent since
+/// the signal before it.
+pub(crate) struct Share {
+    pending: u8,
+    ring: [(u64, u8); RING],
+}
+
+/// What a wait stood behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum Behind {
+    /// The fed graphics heap's copies and no others.
+    HeapAlone = 0,
+    /// The fed heap's copies and others'.
+    HeapAndOthers = 1,
+    /// Others' alone.
+    OthersAlone = 2,
+    /// A signal in between is no longer kept.
+    NotKept = 3,
+}
+
+impl Share {
+    pub(crate) const fn new() -> Share {
+        Share {
+            pending: 0,
+            ring: [(0, 0); RING],
+        }
+    }
+
+    /// Copies of `classes` were sent to the copy queue.
+    pub(crate) fn sent(&mut self, classes: u8) {
+        self.pending |= classes;
+    }
+
+    /// The copy queue's fence was signalled with `value`, behind everything
+    /// sent so far.
+    pub(crate) fn signalled(&mut self, value: u64) {
+        self.ring[(value % RING as u64) as usize] = (value, std::mem::take(&mut self.pending));
+    }
+
+    /// A queue that was behind `waited` goes behind `value`: the classes of
+    /// the copies it newly stands behind; `None` if a signal in
+    /// `(waited, value]` is no longer kept.
+    pub(crate) fn behind(&self, waited: u64, value: u64) -> Option<u8> {
+        if value <= waited {
+            return Some(0);
+        }
+        if value - waited > RING as u64 {
+            return None;
+        }
+        let mut classes = 0;
+        for v in waited + 1..=value {
+            let (kept, of) = self.ring[(v % RING as u64) as usize];
+            if kept != v {
+                return None;
+            }
+            classes |= of;
+        }
+        Some(classes)
+    }
+}
+
+/// [`Behind`] of what [`Share::behind`] answered.
+pub(crate) fn kind(classes: Option<u8>) -> Behind {
+    match classes {
+        None => Behind::NotKept,
+        Some(c) if c == HEAP => Behind::HeapAlone,
+        Some(c) if c & HEAP != 0 => Behind::HeapAndOthers,
+        Some(_) => Behind::OthersAlone,
+    }
+}
+
+/// How often the line is said, in seconds.
+pub(crate) const EVERY: f64 = 60.0;
+
+/// The sums since the last line.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Minute {
+    /// The seconds the sums cover (each frame line's own).
+    seconds: f64,
+    frames: f64,
+    /// As `crate::host`'s `COPY_COUNTS`: per class the copies and their
+    /// bytes, then the lists ([`LISTS`]) and the fence signals
+    /// ([`SIGNALS`]).
+    counts: [u64; 2 * CLASSES + 2],
+    /// Of the fence signals, those at a submission's head
+    /// (`LEONIDA_COPY_EARLY`): with any, a submission signals twice and a
+    /// wait "behind the fed heap's copies alone" may be the early send's.
+    early: u64,
+    /// Submissions put behind the copy queue, and those it had not reached.
+    waits: [u64; 2],
+    /// Per [`Behind`]: the same two.
+    by: [[u64; 2]; 4],
+    /// The feed: ranges taken at announcements, their bytes, nanoseconds
+    /// its lock was held; ranges written in place, their bytes, ranges
+    /// outside the mapping.
+    fed: [u64; 6],
+    /// Uploads written in place (`crate::shadow::in_place_taken`): of
+    /// buffer objects and their bytes, of taken buffers and their bytes,
+    /// and those outside their mapping.
+    owned: [u64; 5],
+}
+
+impl Minute {
+    pub(crate) const fn new() -> Minute {
+        Minute {
+            seconds: 0.0,
+            frames: 0.0,
+            counts: [0; 2 * CLASSES + 2],
+            early: 0,
+            waits: [0; 2],
+            by: [[0; 2]; 4],
+            fed: [0; 6],
+            owned: [0; 5],
+        }
+    }
+
+    /// The counts of one frame line, which covered `seconds` and `frames`
+    /// frames.
+    pub(crate) fn add(
+        &mut self,
+        seconds: f64,
+        frames: f64,
+        counts: &[u64; 2 * CLASSES + 2],
+        early: u64,
+        waits: [u64; 2],
+        by: [[u64; 2]; 4],
+    ) {
+        self.seconds += seconds;
+        self.frames += frames;
+        for (sum, n) in self.counts.iter_mut().zip(counts) {
+            *sum += n;
+        }
+        self.early += early;
+        for (sum, n) in self.waits.iter_mut().zip(waits) {
+            *sum += n;
+        }
+        for (sums, ns) in self.by.iter_mut().zip(by) {
+            for (sum, n) in sums.iter_mut().zip(ns) {
+                *sum += n;
+            }
+        }
+    }
+
+    /// One frame line's counts of the feed.
+    pub(crate) fn add_fed(&mut self, fed: [u64; 6]) {
+        for (sum, n) in self.fed.iter_mut().zip(fed) {
+            *sum += n;
+        }
+    }
+
+    /// One second's uploads written in place (`crate::shadow::in_place_taken`).
+    pub(crate) fn add_owned(&mut self, owned: [u64; 5]) {
+        for (sum, n) in self.owned.iter_mut().zip(owned) {
+            *sum += n;
+        }
+    }
+
+    /// The report over what was summed; `None` when there is nothing to
+    /// say. `state`: what was made in card memory the CPU maps since the
+    /// start and what was not ([`in_place_state`]), each of its lines a
+    /// line here, said last; left out when empty.
+    pub(crate) fn line(&self, state: &str) -> Option<String> {
+        let nothing = self.counts.iter().all(|&v| v == 0)
+            && self.waits == [0, 0]
+            && self.fed == [0; 6]
+            && self.owned == [0; 5];
+        if self.frames <= 0.0 || nothing {
+            return None;
+        }
+        let n = |v: u64| v as f64 / self.frames;
+        let mb = |v: u64| v as f64 / 1e6 / self.frames;
+        let class = |k: usize| (n(self.counts[2 * k]), mb(self.counts[2 * k + 1]));
+        let [h, o, t, p] = [0, 1, 2, 3].map(class);
+        let by = |k: Behind| (n(self.by[k as usize][0]), n(self.by[k as usize][1]));
+        let [alone, with, others, lost] = [
+            Behind::HeapAlone,
+            Behind::HeapAndOthers,
+            Behind::OthersAlone,
+            Behind::NotKept,
+        ]
+        .map(by);
+        let mut line = format!(
+            "copy queue: over the last {:.0} s, per frame over {:.0} frames\n  \
+             the fed graphics heap: {:.0} ranges taken at announcements ({:.2} MB), the feed's lock held {:.1} \
+             microseconds; sent as {:.1} copies ({:.2} MB)\n  \
+             written in place: {:.0} of the ranges taken ({:.2} MB), {:.2} outside the mapping\n  \
+             others sent: buffer objects {:.1} copies ({:.2} MB), taken buffers {:.1} ({:.2} MB), pieces {:.1} \
+             ({:.2} MB)\n  \
+             {:.1} lists, {:.1} fence signals ({:.1} at a submission's head, LEONIDA_COPY_EARLY)\n  \
+             host submissions put behind it {:.1}, of them {:.1} it had not reached\n  \
+             by what they went behind (all, not reached): the fed heap's copies alone {:.1}, {:.1}; the fed \
+             heap's and others' {:.1}, {:.1}; others' alone {:.1}, {:.1}; not told apart {:.1}, {:.1}",
+            self.seconds,
+            self.frames,
+            n(self.fed[0]),
+            mb(self.fed[1]),
+            n(self.fed[2]) / 1e3,
+            h.0,
+            h.1,
+            n(self.fed[3]),
+            mb(self.fed[4]),
+            n(self.fed[5]),
+            o.0,
+            o.1,
+            t.0,
+            t.1,
+            p.0,
+            p.1,
+            n(self.counts[LISTS]),
+            n(self.counts[SIGNALS]),
+            n(self.early),
+            n(self.waits[0]),
+            n(self.waits[1]),
+            alone.0,
+            alone.1,
+            with.0,
+            with.1,
+            others.0,
+            others.1,
+            lost.0,
+            lost.1,
+        );
+        line.push_str(&format!(
+            "\n  written in place at the title's events: buffer objects {:.1} ({:.2} MB), taken buffers {:.1} ({:.2} \
+             MB), {:.2} outside their mapping",
+            n(self.owned[0]),
+            mb(self.owned[1]),
+            n(self.owned[2]),
+            mb(self.owned[3]),
+            n(self.owned[4]),
+        ));
+        for said in state.lines() {
+            line.push_str("\n  ");
+            line.push_str(said);
+        }
+        Some(line)
+    }
+
+    /// Once [`EVERY`] seconds are summed: the report over them
+    /// ([`Minute::line`]), and the sums begin anew.
+    fn said(&mut self, state: &str) -> Option<String> {
+        if self.seconds < EVERY {
+            return None;
+        }
+        std::mem::replace(self, Minute::new()).line(state)
+    }
+}
+
+static SHARE: Mutex<Share> = Mutex::new(Share::new());
+
+/// Since the last frame line, per [`Behind`]: waits counted, and of them
+/// those put on a queue.
+static WAITS: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
+
+static MINUTE: Mutex<Minute> = Mutex::new(Minute::new());
+
+/// Copies of `classes` went to the copy queue (`Host::copy_send_refs`).
+pub(crate) fn sent(classes: u8) {
+    SHARE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sent(classes);
+}
+
+/// The copy queue's fence is signalled with `value`
+/// (`Host::signal_copies`, before it lets `value` be seen).
+pub(crate) fn signalled(value: u64) {
+    SHARE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .signalled(value);
+}
+
+/// A host queue that was behind `waited` goes behind `value`
+/// (`Host::behind_copies`); `put`: a wait went on the queue (the copy queue
+/// had not reached `value`).
+pub(crate) fn behind(waited: u64, value: u64, put: bool) {
+    let k = kind(
+        SHARE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .behind(waited, value),
+    ) as usize;
+    WAITS[k][0].fetch_add(1, Relaxed);
+    if put {
+        WAITS[k][1].fetch_add(1, Relaxed);
+    }
+}
+
+/// [`WAITS`], taken: they count from 0 again.
+fn drained() -> [[u64; 2]; 4] {
+    std::array::from_fn(|k| std::array::from_fn(|i| WAITS[k][i].swap(0, Relaxed)))
+}
+
+/// One frame line's counts of the feed (`crate::heapfeed::line`, called
+/// before [`second`]).
+pub(crate) fn fed_second(fed: [u64; 6]) {
+    MINUTE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .add_fed(fed);
+}
+
+/// [`second`] into `minute`: the report, when it is due.
+fn second_into(
+    minute: &mut Minute,
+    state: &str,
+    seconds: f64,
+    frames: f64,
+    counts: &[u64; 2 * CLASSES + 2],
+    early: u64,
+    waits: [u64; 2],
+) -> Option<String> {
+    minute.add(seconds, frames, counts, early, waits, drained());
+    minute.add_owned(crate::shadow::in_place_taken());
+    minute.said(state)
+}
+
+/// What was made in card memory the CPU maps since the start and what was
+/// not, for the switches that were asked, two lines each ([`state_lines`]);
+/// empty with none.
+fn in_place_state() -> String {
+    in_place_state_of(
+        crate::perf_flags::fed_inplace(),
+        crate::perf_flags::hostcopy_inplace(),
+    )
+}
+
+/// [`in_place_state`] with `fed` and `hostcopy`: whether the fed heap's
+/// switch and the host copies' were asked.
+fn in_place_state_of(fed: bool, hostcopy: bool) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    if fed {
+        lines.extend(state_lines("the fed heap", "", &crate::heapfeed::INPLACE));
+    }
+    if hostcopy {
+        let [placed, kept] = crate::ownedslab::mapped_counts();
+        let alive = host_copies_alive(crate::shadow::HOSTCOPY_LIVE.bytes(), placed, kept);
+        lines.extend(state_lines(
+            "host copies",
+            &alive,
+            &crate::shadow::HOSTCOPY_INPLACE,
+        ));
+    }
+    lines.join("\n")
+}
+
+/// The state of one switch, of `what` it makes in card memory the CPU maps:
+/// what was made since the start, after `alive` (what is alive now, where
+/// that is counted: [`host_copies_alive`]; else empty), then on a line of
+/// its own what was not made, by reason. Two lines, so that neither passes
+/// the 200 characters of a log line, whatever the counts.
+fn state_lines(what: &str, alive: &str, tally: &crate::cardwrite::Tally) -> [String; 2] {
+    [
+        format!(
+            "in place since the start: {what} {alive}{}",
+            tally.made_words()
+        ),
+        format!("{what} not made in place: {}", tally.refused_words()),
+    ]
+}
+
+/// For [`state_lines`]: the host copies alive in card memory the CPU maps,
+/// `alive` bytes of them (each on 64 KiB: the figure the cap of 1 GiB is
+/// held against), and what the heaps they share take: `kept` bytes of
+/// heaps for `placed` bytes of ranges placed in them (copies of 1 MiB or
+/// less, and ranges let go that wait for the card). A copy over 1 MiB is a
+/// buffer of its own, of its size. So the card memory the copies take is
+/// about `alive - placed + kept`: the heaps may hold up to twice what is
+/// placed in them and 64 MiB more (`crate::ownedslab`). Card memory in all
+/// is on the card memory lines.
+fn host_copies_alive(alive: u64, placed: u64, kept: u64) -> String {
+    format!(
+        "{} MiB alive (shared heaps of {} MiB hold {} MiB of ranges placed), ",
+        alive >> 20,
+        kept >> 20,
+        placed >> 20
+    )
+}
+
+/// One frame line's counts of the copy queue, which covered `seconds` and
+/// `frames` frames (`crate::host`'s `copy_line`): summed, and said at INFO
+/// every [`EVERY`] seconds.
+pub(crate) fn second(
+    seconds: f64,
+    frames: f64,
+    counts: &[u64; 2 * CLASSES + 2],
+    early: u64,
+    waits: [u64; 2],
+) {
+    // (Made before the lock is taken.)
+    let state = in_place_state();
+    let line = second_into(
+        &mut MINUTE.lock().unwrap_or_else(|e| e.into_inner()),
+        &state,
+        seconds,
+        frames,
+        counts,
+        early,
+        waits,
+    );
+    if let Some(line) = line {
+        tracing::info!("{line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_stands_behind_the_classes_sent_since_the_value_it_had() {
+        let mut share = Share::new();
+        share.sent(HEAP);
+        share.signalled(1);
+        share.sent(bit(1));
+        share.sent(bit(2));
+        share.signalled(2);
+        share.sent(HEAP);
+        share.signalled(3);
+        assert_eq!(share.behind(0, 1), Some(HEAP));
+        assert_eq!(share.behind(1, 2), Some(bit(1) | bit(2)));
+        assert_eq!(share.behind(0, 3), Some(HEAP | bit(1) | bit(2)));
+        assert_eq!(share.behind(2, 3), Some(HEAP));
+        assert_eq!(share.behind(3, 3), Some(0), "nothing new to stand behind");
+    }
+
+    #[test]
+    fn classes_sent_after_a_signal_wait_for_the_next_one() {
+        let mut share = Share::new();
+        share.sent(HEAP);
+        share.signalled(1);
+        share.sent(bit(3));
+        assert_eq!(
+            share.behind(0, 1),
+            Some(HEAP),
+            "the pieces' copies are behind no signal yet"
+        );
+        share.signalled(2);
+        assert_eq!(share.behind(1, 2), Some(bit(3)));
+    }
+
+    #[test]
+    fn a_signal_no_longer_kept_is_said_so() {
+        let mut share = Share::new();
+        for value in 1..=(RING as u64 + 5) {
+            share.sent(HEAP);
+            share.signalled(value);
+        }
+        assert_eq!(share.behind(0, 3), None, "signals 1 to 3 were overwritten");
+        assert_eq!(
+            share.behind(0, RING as u64 + 5),
+            None,
+            "more signals than are kept"
+        );
+        assert_eq!(share.behind(RING as u64, RING as u64 + 5), Some(HEAP));
+        assert_eq!(
+            share.behind(RING as u64 + 5, RING as u64 + 7),
+            None,
+            "a signal never made here (another signaller) is not kept"
+        );
+    }
+
+    #[test]
+    fn a_wait_is_named_by_the_fed_heaps_part_in_it() {
+        assert_eq!(kind(Some(HEAP)), Behind::HeapAlone);
+        assert_eq!(kind(Some(HEAP | bit(2))), Behind::HeapAndOthers);
+        assert_eq!(kind(Some(bit(1) | bit(3))), Behind::OthersAlone);
+        assert_eq!(kind(Some(0)), Behind::OthersAlone);
+        assert_eq!(kind(None), Behind::NotKept);
+    }
+
+    #[test]
+    fn a_wait_as_many_signals_late_as_are_kept_is_still_told_apart() {
+        let mut share = Share::new();
+        let last = RING as u64 + 5;
+        for value in 1..=last {
+            share.sent(if value == 6 { bit(2) } else { HEAP });
+            share.signalled(value);
+        }
+        assert_eq!(
+            share.behind(5, last),
+            Some(HEAP | bit(2)),
+            "exactly as many as are kept"
+        );
+        assert_eq!(share.behind(4, last), None, "one more");
+    }
+
+    #[test]
+    fn a_queue_a_hundred_signals_late_is_told_apart() {
+        let mut share = Share::new();
+        for value in 1..=100 {
+            share.sent(bit(1));
+            share.signalled(value);
+        }
+        assert_eq!(share.behind(0, 100), Some(bit(1)));
+    }
+
+    /// The only test that touches the statics.
+    #[test]
+    fn the_entry_points_count_each_wait_once_by_what_it_stood_behind() {
+        let base = 1_000_000;
+        drained();
+        sent(HEAP);
+        signalled(base + 1);
+        behind(base, base + 1, true);
+        assert_eq!(drained(), [[1, 1], [0, 0], [0, 0], [0, 0]]);
+        assert_eq!(drained(), [[0; 2]; 4], "taken: they count from 0 again");
+        sent(HEAP);
+        sent(bit(2));
+        signalled(base + 2);
+        behind(base + 1, base + 2, false);
+        sent(bit(1));
+        signalled(base + 3);
+        behind(base + 2, base + 3, true);
+        behind(base + 2, base + 3, true);
+        behind(base + 3, base + 3, false);
+        assert_eq!(drained(), [[0, 0], [1, 0], [3, 2], [0, 0]]);
+        behind(0, base + 3, true);
+        assert_eq!(drained(), [[0, 0], [0, 0], [0, 0], [1, 1]]);
+
+        // The frame line's entry takes the waits into the sums it is given.
+        behind(base, base + 1, true);
+        behind(base + 1, base + 2, false);
+        let mut minute = Minute::new();
+        let mut counts = [0; 2 * CLASSES + 2];
+        counts[SIGNALS] = 3;
+        assert_eq!(
+            second_into(&mut minute, "", 1.0, 50.0, &counts, 0, [2, 1]),
+            None
+        );
+        let mut expected = Minute::new();
+        expected.add(
+            1.0,
+            50.0,
+            &counts,
+            0,
+            [2, 1],
+            [[1, 1], [1, 0], [0, 0], [0, 0]],
+        );
+        assert_eq!(minute, expected);
+        assert_eq!(drained(), [[0; 2]; 4]);
+        let line = second_into(&mut minute, "", EVERY, 50.0, &counts, 0, [0, 0]).expect("due");
+        assert!(
+            line.contains(
+                "the fed heap's copies alone 0.0, 0.0; the fed heap's and others' 0.0, 0.0"
+            ),
+            "{line}"
+        );
+        assert!(
+            line.contains("host submissions put behind it 0.0, of them 0.0"),
+            "{line}"
+        );
+        assert_eq!(minute, Minute::new());
+    }
+
+    /// Every figure differs from every other, so that two of them changing
+    /// places shows.
+    fn a_minute() -> Minute {
+        let mut minute = Minute::new();
+        // Two frame lines of 31 s and 50 frames each.
+        for _ in 0..2 {
+            minute.add(
+                31.0,
+                50.0,
+                // heap 350,000 copies of 1,500 MB; objects 3,000 of 700 MB; taken 500 of 412.5 MB;
+                // pieces 125 of 6 MB; 475 lists, 425 signals.
+                &[
+                    350_000,
+                    1_500_000_000,
+                    3_000,
+                    700_000_000,
+                    500,
+                    412_500_000,
+                    125,
+                    6_000_000,
+                    475,
+                    425,
+                ],
+                25,
+                [395, 370],
+                [[100, 90], [250, 245], [35, 30], [10, 5]],
+            );
+            minute.add_fed([
+                450_000,
+                1_550_000_000,
+                60_000_000,
+                440_000,
+                1_525_000_000,
+                50,
+            ]);
+        }
+        // Uploads written in place: buffer objects 6,100 of 1,410 MB, taken buffers 1,050 of 810 MB, 300 outside.
+        minute.add_owned([6_100, 1_410_000_000, 1_050, 810_000_000, 300]);
+        minute
+    }
+
+    #[test]
+    fn the_minute_line_says_each_figure_per_frame() {
+        assert_eq!(
+            a_minute()
+                .line("in place since the start: the fed heap 1 made (174 MiB)")
+                .as_deref(),
+            Some(
+                "copy queue: over the last 62 s, per frame over 100 frames\n  \
+                 the fed graphics heap: 9000 ranges taken at announcements (31.00 MB), the feed's lock held 1200.0 \
+                 microseconds; sent as 7000.0 copies (30.00 MB)\n  \
+                 written in place: 8800 of the ranges taken (30.50 MB), 1.00 outside the mapping\n  \
+                 others sent: buffer objects 60.0 copies (14.00 MB), taken buffers 10.0 (8.25 MB), pieces 2.5 \
+                 (0.12 MB)\n  \
+                 9.5 lists, 8.5 fence signals (0.5 at a submission's head, LEONIDA_COPY_EARLY)\n  \
+                 host submissions put behind it 7.9, of them 7.4 it had not reached\n  \
+                 by what they went behind (all, not reached): the fed heap's copies alone 2.0, 1.8; the fed \
+                 heap's and others' 5.0, 4.9; others' alone 0.7, 0.6; not told apart 0.2, 0.1\n  \
+                 written in place at the title's events: buffer objects 61.0 (14.10 MB), taken buffers 10.5 (8.10 MB), \
+                 3.00 outside their mapping\n  \
+                 in place since the start: the fed heap 1 made (174 MiB)"
+            )
+        );
+    }
+
+    /// Each line of the state is a line of the report, indented as the
+    /// others.
+    #[test]
+    fn the_minute_line_says_each_line_of_the_state_on_a_line_of_its_own() {
+        let line = a_minute()
+            .line("in place since the start: the fed heap 1 made (174 MiB)\nthe fed heap not made in place: none")
+            .expect("a line");
+        assert!(
+            line.ends_with(
+                "\n  in place since the start: the fed heap 1 made (174 MiB)\n  the fed heap not made in place: none"
+            ),
+            "{line}"
+        );
+    }
+
+    /// A switch's state: what was made on one line, with what is alive
+    /// said first where there is such a count, and the refusals by reason
+    /// on a line of their own.
+    #[test]
+    fn a_switchs_state_says_what_was_made_and_what_was_not_on_a_line_each() {
+        use crate::cardwrite::Tally;
+        let tally = Tally::of(8, 4 << 20, [0, 0, 0, 2, 1, 0]);
+        assert_eq!(
+            state_lines("the fed heap", "", &tally),
+            [
+                "in place since the start: the fed heap 8 made (4 MiB)",
+                "the fed heap not made in place: 0 no card memory the CPU maps, 0 the NVAPI route only, 0 under Wine, 2 \
+                 past the cap, 1 no room on the card, 0 refused by the host"
+            ]
+        );
+        // 3 MiB of copies alive; 2 MiB of ranges placed in shared heaps of 16 MiB (the rest are committed).
+        let alive = host_copies_alive(3 << 20, 2 << 20, 16 << 20);
+        assert_eq!(
+            alive,
+            "3 MiB alive (shared heaps of 16 MiB hold 2 MiB of ranges placed), "
+        );
+        assert_eq!(
+            state_lines("host copies", &alive, &tally)[0],
+            "in place since the start: host copies 3 MiB alive (shared heaps of 16 MiB hold 2 MiB of ranges placed), 8 \
+             made (4 MiB)"
+        );
+    }
+
+    #[test]
+    fn uploads_written_in_place_alone_are_something_to_say() {
+        let mut minute = Minute::new();
+        minute.add(1.0, 100.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        assert_eq!(minute.line(""), None);
+        minute.add_owned([0, 0, 1, 64, 0]);
+        minute.add_owned([0, 0, 1, 64, 0]);
+        let line = minute
+            .line("")
+            .expect("an upload written in place is something to say");
+        assert!(
+            line.contains("buffer objects 0.0 (0.00 MB), taken buffers 0.0 (0.00 MB), 0.00 outside their mapping"),
+            "two uploads of 64 bytes over 100 frames: {line}"
+        );
+        minute.add_owned([0, 0, 198, 1_999_872, 0]);
+        let line = minute.line("").expect("a line");
+        assert!(
+            line.contains("taken buffers 2.0 (0.02 MB)"),
+            "summed: {line}"
+        );
+    }
+
+    /// The form of `leonida_core::logging`: a subject and a colon, then
+    /// lines indented two spaces, none much past 200 characters.
+    #[test]
+    fn the_minute_line_has_the_logs_form() {
+        // The state as the game says it, both switches asked: the real
+        // words, then the same words with the figures of a long session (2.5
+        // million copies made, six digits of each refusal, the cap reached
+        // and its heaps at their limit).
+        let now = in_place_state_of(true, true);
+        assert_eq!(now.lines().count(), 4, "two lines a switch: {now}");
+        let long = crate::cardwrite::Tally::of(
+            2_500_000,
+            99_999 << 20,
+            [123_456; crate::cardwrite::REFUSALS],
+        );
+        let alive = host_copies_alive(1 << 30, 1 << 30, (2 << 30) + (64 << 20));
+        let mut state: Vec<String> = now.lines().map(str::to_owned).collect();
+        state.extend(state_lines("the fed heap", "", &long));
+        state.extend(state_lines("host copies", &alive, &long));
+        let line = a_minute().line(&state.join("\n")).expect("a line");
+        assert!(
+            line.contains("2500000 made (99999 MiB)")
+                && line.contains("123456 refused by the host"),
+            "{line}"
+        );
+        let mut lines = line.split('\n');
+        assert!(
+            lines
+                .next()
+                .is_some_and(|first| first.starts_with("copy queue: ")),
+            "{line}"
+        );
+        for (at, part) in line.split('\n').enumerate() {
+            assert!(
+                part.len() <= 200,
+                "line {at} is {} characters: {part}",
+                part.len()
+            );
+            assert_eq!(
+                part.starts_with("  ") && !part.starts_with("   "),
+                at > 0,
+                "line {at}: {part}"
+            );
+        }
+        assert!(lines.count() >= 4, "{line}");
+    }
+
+    #[test]
+    fn the_line_is_said_once_sixty_seconds_are_summed_and_the_sums_begin_anew() {
+        let mut minute = Minute::new();
+        let mut counts = [0; 2 * CLASSES + 2];
+        counts[LISTS] = 50;
+        for second in 1..=59 {
+            minute.add(1.0, 100.0, &counts, 0, [0, 0], [[0; 2]; 4]);
+            assert_eq!(minute.said(""), None, "after {second} s");
+        }
+        minute.add(1.0, 100.0, &counts, 0, [0, 0], [[0; 2]; 4]);
+        let line = minute.said("").expect("the sixtieth second");
+        assert!(
+            line.starts_with("copy queue: over the last 60 s, per frame over 6000 frames\n"),
+            "{line}"
+        );
+        assert!(line.contains("0.5 lists"), "{line}");
+        assert_eq!(minute, Minute::new(), "the sums begin anew");
+        // A minute with nothing to say is not kept either.
+        minute.add(EVERY, 100.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        assert_eq!(minute.said(""), None);
+        assert_eq!(minute, Minute::new());
+    }
+
+    #[test]
+    fn a_minute_with_no_frame_or_nothing_sent_says_nothing() {
+        assert_eq!(Minute::new().line(""), None);
+        let mut minute = Minute::new();
+        minute.add(1.0, 100.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        assert_eq!(
+            minute.line(""),
+            None,
+            "frames and no copy, no wait, no range"
+        );
+        minute.add_fed([1, 64, 2, 0, 0, 0]);
+        assert!(
+            minute.line("").is_some(),
+            "a range taken is something to say"
+        );
+    }
+
+    #[test]
+    fn the_feeds_lock_time_keeps_what_is_under_a_microsecond() {
+        let mut minute = Minute::new();
+        minute.add(1.0, 1.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        // Two lock sections of 600 nanoseconds each, in one frame.
+        minute.add_fed([1, 64, 600, 0, 0, 0]);
+        minute.add_fed([1, 64, 600, 0, 0, 0]);
+        let line = minute.line("").expect("a line");
+        assert!(
+            line.contains("the feed's lock held 1.2 microseconds"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_minute_line_leaves_the_in_place_state_out_when_there_is_none() {
+        let mut minute = Minute::new();
+        minute.add_fed([10, 640, 2, 0, 0, 0]);
+        minute.add(1.0, 10.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        let line = minute.line("").expect("a line");
+        assert!(!line.contains("in place since the start"), "{line}");
+        assert!(
+            line.contains("written in place: 0 of the ranges taken"),
+            "{line}"
+        );
+        assert!(
+            line.contains("buffer objects 0.0 (0.00 MB), taken buffers 0.0 (0.00 MB), 0.00 outside their mapping"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_in_place_state_is_said_only_for_a_switch_that_was_asked() {
+        assert_eq!(in_place_state_of(false, false), "");
+        let hostcopy = in_place_state_of(false, true);
+        let lines: Vec<&str> = hostcopy.lines().collect();
+        assert_eq!(lines.len(), 2, "{hostcopy}");
+        assert!(
+            lines[0].starts_with("in place since the start: host copies ")
+                && lines[0].contains(" MiB alive (shared heaps of ")
+                && lines[0].contains(" made (")
+                && lines[0].ends_with(" MiB)"),
+            "{hostcopy}"
+        );
+        assert!(
+            lines[1].starts_with("host copies not made in place: 0 no card memory the CPU maps, ")
+                || lines[1].starts_with("host copies not made in place: "),
+            "{hostcopy}"
+        );
+        assert!(
+            lines[1].ends_with(" refused by the host") && !hostcopy.contains("the fed heap"),
+            "{hostcopy}"
+        );
+        let both = in_place_state_of(true, true);
+        let lines: Vec<&str> = both.lines().collect();
+        assert_eq!(lines.len(), 4, "{both}");
+        assert!(
+            lines[0].starts_with("in place since the start: the fed heap ")
+                && lines[1].starts_with("the fed heap not made in place: ")
+                && lines[2].starts_with("in place since the start: host copies ")
+                && lines[3].starts_with("host copies not made in place: "),
+            "{both}"
+        );
+        let state = in_place_state_of(true, false);
+        assert!(!state.contains("host copies"), "{state}");
+        assert!(
+            state.starts_with("in place since the start: the fed heap ")
+                && state.contains(" made ("),
+            "{state}"
+        );
+        assert!(
+            !state.contains(" alive"),
+            "the fed heap has no count of bytes alive: {state}"
+        );
+    }
+}

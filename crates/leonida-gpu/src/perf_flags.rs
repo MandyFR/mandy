@@ -99,6 +99,31 @@ pub(crate) fn copy_early() -> bool {
     env_asked(&ON, "LEONIDA_COPY_EARLY", "copies queued before a submission sent at its head")
 }
 
+/// Whether the fed graphics heap's card buffer is made in card memory the
+/// CPU maps and written in place at the title's announcements, with no
+/// upload memory, no copy-queue copy and no wait for one
+/// (`LEONIDA_FED_INPLACE`, `crate::heapfeed`, `Shadow::fed_copy`; off by
+/// default until measured in game, `1` turns it on). Where the host cannot
+/// (`crate::cardwrite::route`), the heap is fed by copies as before. The
+/// idea is from two GPL-3.0-or-later ports (see docs/credits.md); written
+/// anew here.
+pub(crate) fn fed_inplace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_FED_INPLACE", "the fed graphics heap written in place in card memory the CPU maps")
+}
+
+/// Whether the host copies of buffer objects and of taken buffers (no
+/// readback object's) are made in card memory the CPU maps and written in
+/// place at the title's events, with no upload memory and no copy-queue
+/// copy (`LEONIDA_HOSTCOPY_INPLACE`, `crate::shadow`; off by default until
+/// measured in game, `1` turns it on). 1 GiB alive at most, and only with
+/// room on the card; otherwise copies as before. The idea is from the same
+/// two ports as [`fed_inplace`]'s (see docs/credits.md); written anew here.
+pub(crate) fn hostcopy_inplace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_HOSTCOPY_INPLACE", "buffer objects' and taken buffers' copies written in place in card memory the CPU maps")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -336,6 +361,22 @@ pub(crate) fn worth_saying(n: u64) -> bool {
 mod tests {
     use super::{default_on_value, flag_asked, flag_on, source};
     use std::ffi::OsStr;
+
+    /// The in-place switches are off when their variable is not set (read
+    /// from the environment, so only when the test process left it unset).
+    #[test]
+    fn the_fed_heap_is_written_in_place_only_when_asked_for() {
+        if std::env::var_os("LEONIDA_FED_INPLACE").is_none() {
+            assert!(!super::fed_inplace(), "LEONIDA_FED_INPLACE is off by default");
+        }
+    }
+
+    #[test]
+    fn host_copies_are_written_in_place_only_when_asked_for() {
+        if std::env::var_os("LEONIDA_HOSTCOPY_INPLACE").is_none() {
+            assert!(!super::hostcopy_inplace(), "LEONIDA_HOSTCOPY_INPLACE is off by default");
+        }
+    }
 
     #[test]
     fn a_fix_that_acts_often_is_said_less_and_less() {
