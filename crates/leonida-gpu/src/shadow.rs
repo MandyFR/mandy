@@ -497,13 +497,59 @@ fn mapped_host_copy_capped(
     kind: MappedCopy,
     most: u64,
 ) -> Option<(ID3D12Resource, crate::cardwrite::CardBytes, Option<crate::ownedslab::Placed>)> {
-    use crate::cardwrite::Refused;
     if !asked {
         return None;
     }
     let host = host()?;
+    let (reuse, written, enhanced) = match kind {
+        MappedCopy::Object { reuse, first } => (reuse, first, false),
+        MappedCopy::Taken => (false, 0, true),
+    };
+    let room = || crate::cardmem::may_place(size);
+    counted_mapped(&HOSTCOPY_LIVE, &HOSTCOPY_INPLACE, size, most, host.card_mapped_kind(), crate::host::on_wine(), room, || {
+        // Each kind by the creation call it has outside card memory the
+        // CPU maps, so its barrier model is the same: placed with other
+        // such copies when small, else committed.
+        crate::ownedslab::mapped_copy(size, reuse, written, enhanced).map(|(buffer, card, placed)| (buffer, card, Some(placed))).or_else(|| {
+            let committed = if enhanced {
+                host.owned_title_buffer_mapped(size)
+            } else {
+                // The host maps what it makes here and hands a bare address,
+                // which is not kept: the buffer is mapped once more for a
+                // mapping that holds it (D3D12 counts a buffer's maps and
+                // answers the same bytes).
+                host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
+                    .and_then(|(buffer, _)| crate::cardwrite::map_whole(&buffer).map(|card| (buffer, card)))
+            };
+            committed.map(|(buffer, card)| (buffer, card, None))
+        })
+    })
+}
+
+/// What `make` makes, a host copy of `size` bytes in card memory the CPU
+/// maps, counted around it: asked only where the copy may be there
+/// (`crate::cardwrite::route` with the host's `kind` of such memory and
+/// `wine`, then `most` bytes alive at most in `live`, then `room` on the
+/// card), its bytes counted alive in `live` from the cap's answer on.
+/// `None`, counted in `tally` by reason and said the first time, where it
+/// may not be there or `make` made nothing (the host refused the heap, the
+/// buffer or the mapping): the bytes the cap counted are then given back,
+/// whichever of the two came after it. The counts and the host's answers
+/// are the caller's, so that a test sees each way out with its own.
+#[allow(clippy::too_many_arguments)]
+fn counted_mapped<T>(
+    live: &crate::cardwrite::Live,
+    tally: &crate::cardwrite::Tally,
+    size: u64,
+    most: u64,
+    kind: Option<crate::cardwrite::MappedKind>,
+    wine: bool,
+    room: impl FnOnce() -> bool,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    use crate::cardwrite::Refused;
     let refuse = |why: Refused| {
-        if HOSTCOPY_INPLACE.refused(why) {
+        if tally.refused(why) {
             tracing::warn!(
                 size,
                 "host copies: one not made in card memory the CPU maps ({}): made and fed as before (said once)",
@@ -511,45 +557,20 @@ fn mapped_host_copy_capped(
             );
         }
     };
-    let routed = crate::cardwrite::route(
-        host.card_mapped_kind(),
-        crate::host::on_wine(),
-        || HOSTCOPY_LIVE.reserve(size, most),
-        || crate::cardmem::may_place(size),
-    );
-    if let Err(why) = routed {
+    if let Err(why) = crate::cardwrite::route(kind, wine, || live.reserve(size, most), room) {
         // The cap passed and counted the bytes; the room then refused them.
         if why == Refused::NoRoom {
-            HOSTCOPY_LIVE.release(size);
+            live.release(size);
         }
         refuse(why);
         return None;
     }
-    let (reuse, written, enhanced) = match kind {
-        MappedCopy::Object { reuse, first } => (reuse, first, false),
-        MappedCopy::Taken => (false, 0, true),
-    };
-    // Each kind by the creation call it has outside card memory the CPU
-    // maps, so its barrier model is the same: placed with other such
-    // copies when small, else committed.
-    let made = crate::ownedslab::mapped_copy(size, reuse, written, enhanced).map(|(buffer, card, placed)| (buffer, card, Some(placed))).or_else(|| {
-        let committed = if enhanced {
-            host.owned_title_buffer_mapped(size)
-        } else {
-            // The host maps what it makes here and hands a bare address,
-            // which is not kept: the buffer is mapped once more for a
-            // mapping that holds it (D3D12 counts a buffer's maps and
-            // answers the same bytes).
-            host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
-                .and_then(|(buffer, _)| crate::cardwrite::map_whole(&buffer).map(|card| (buffer, card)))
-        };
-        committed.map(|(buffer, card)| (buffer, card, None))
-    });
+    let made = make();
     if made.is_none() {
-        HOSTCOPY_LIVE.release(size);
+        live.release(size);
         refuse(Refused::Host);
     } else {
-        HOSTCOPY_INPLACE.made(size);
+        tally.made(size);
     }
     made
 }
@@ -5957,6 +5978,50 @@ mod tests {
         assert!(mapped_host_copy(false, 64 << 10, MappedCopy::Object { reuse: true, first: 0 }).is_none());
         assert!(mapped_host_copy(false, 2 << 20, MappedCopy::Object { reuse: false, first: 0 }).is_none());
         assert_eq!((HOSTCOPY_LIVE.bytes(), HOSTCOPY_INPLACE.words()), before, "nothing counted");
+    }
+
+    /// What is counted around the making of a host copy in card memory the
+    /// CPU maps, the host's answers and the makers being the test's own: a
+    /// copy made is counted, with its bytes alive; one the host does not
+    /// make (no heap, no buffer, no mapping) gives back the bytes the cap
+    /// counted and is counted "refused by the host"; so does one the card
+    /// has no room for; one past the cap counts no byte; and where the
+    /// host has no such memory, or under Wine, neither the cap, the room
+    /// nor the makers are asked.
+    #[test]
+    fn a_host_copy_not_made_mapped_gives_its_bytes_back_and_is_counted_by_reason() {
+        use crate::cardwrite::{Live, MappedKind, Tally};
+        let (live, tally) = (Live::new(), Tally::new());
+        let gpu = Some(MappedKind::GpuUpload);
+        let size = 64u64 << 10;
+        let count = |what: &str| tallied(&tally.words(), what);
+        assert_eq!(counted_mapped(&live, &tally, size, 1 << 20, gpu, false, || true, || Some(7)), Some(7));
+        assert_eq!((live.bytes(), count("made")), (size, 1), "made: counted, its bytes alive");
+        // The host makes nothing: the bytes the cap counted are given back.
+        let made: Option<u8> = counted_mapped(&live, &tally, size, 1 << 20, gpu, false, || true, || None);
+        assert_eq!(made, None);
+        assert_eq!(live.bytes(), size, "refused by the host: what the cap counted is given back");
+        assert_eq!((count("refused by the host"), count("made")), (1, 1), "{}", tally.words());
+        // No room on the card: the makers are not asked, the bytes are given back.
+        let made: Option<u8> = counted_mapped(&live, &tally, size, 1 << 20, gpu, false, || false, || unreachable!());
+        assert_eq!((made, live.bytes(), count("no room on the card")), (None, size, 1), "{}", tally.words());
+        // One byte past the cap: nothing counted alive, neither the room nor the makers asked.
+        let made: Option<u8> =
+            counted_mapped(&live, &tally, size, 2 * size - 1, gpu, false, || unreachable!(), || unreachable!());
+        assert_eq!((made, live.bytes(), count("past the cap")), (None, size, 1), "{}", tally.words());
+        // At the cap itself: made.
+        assert_eq!(counted_mapped(&live, &tally, size, 2 * size, gpu, false, || true, || Some(8)), Some(8));
+        assert_eq!((live.bytes(), count("made")), (2 * size, 2));
+        // No such memory, the NVAPI route, Wine: nothing asked, nothing alive.
+        for (kind, wine, what) in [
+            (None, false, "no card memory the CPU maps"),
+            (Some(MappedKind::Cvv), false, "the NVAPI route only"),
+            (gpu, true, "under Wine"),
+        ] {
+            let made: Option<u8> = counted_mapped(&live, &tally, size, u64::MAX, kind, wine, || unreachable!(), || unreachable!());
+            assert_eq!((made, live.bytes(), count(what)), (None, 2 * size, 1), "{}", tally.words());
+        }
+        assert_eq!(count("made"), 2, "{}", tally.words());
     }
 
     /// With the switch asked and a host that has GPU_UPLOAD heaps: a taken

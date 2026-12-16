@@ -1304,7 +1304,14 @@ mod graphics_queue_calls_tests {
         once(fn_text(shadow, "mapped_host_copy"), "mapped_host_copy_capped(asked, size, kind, HOSTCOPY_INPLACE_MOST)");
         let capped = fn_text(shadow, "mapped_host_copy_capped");
         let off = once(capped, "if !asked {");
-        assert!(off < once(capped, "let host = host()?;"), "without the switch nothing is asked of the host");
+        let host = once(capped, "let host = host()?;");
+        assert!(off < host, "without the switch nothing is asked of the host");
+        // The copies' own counts and the host's own answers go to what counts around the making.
+        let counted = once(
+            capped,
+            "counted_mapped(&HOSTCOPY_LIVE, &HOSTCOPY_INPLACE, size, most, host.card_mapped_kind(), crate::host::on_wine(), room, || {",
+        );
+        assert!(host < once(capped, "let room = || crate::cardmem::may_place(size);") && host < counted);
         // The uploads: a copy made there is written in place, first use and close alike.
         once(fn_text(shadow, "host_copy_in_place"), "self.inplace.is_some() && !self.fed");
         let upload = fn_text(shadow, "owned_upload");
