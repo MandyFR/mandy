@@ -99,6 +99,19 @@ pub(crate) fn copy_early() -> bool {
     env_asked(&ON, "LEONIDA_COPY_EARLY", "copies queued before a submission sent at its head")
 }
 
+/// Whether an announcement of the fed graphics heap writes its bytes into
+/// upload memory after it has let the feed's lock go, having reserved the
+/// memory and queued the copy under it, so that the title's threads no
+/// longer wait for each other's copies; each send to the copy queue then
+/// waits for the writes reserved before it (`LEONIDA_FED_STAGE_UNLOCKED`,
+/// `crate::heapfeed`; off by default until measured in game, `1` turns it
+/// on). Only where the heap is fed by copies, and not with the heap check.
+/// Adapted from a GPL-3.0-or-later port (see docs/credits.md).
+pub(crate) fn fed_stage_unlocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_FED_STAGE_UNLOCKED", "the fed heap's copies written into upload memory outside the feed's lock")
+}
+
 /// Whether the fed graphics heap's card buffer is made in card memory the
 /// CPU maps and written in place at the title's announcements, with no
 /// upload memory, no copy-queue copy and no wait for one
@@ -368,6 +381,13 @@ mod tests {
     fn the_fed_heap_is_written_in_place_only_when_asked_for() {
         if std::env::var_os("LEONIDA_FED_INPLACE").is_none() {
             assert!(!super::fed_inplace(), "LEONIDA_FED_INPLACE is off by default");
+        }
+    }
+
+    #[test]
+    fn the_stage_switch_is_off_unless_asked_for() {
+        if std::env::var_os("LEONIDA_FED_STAGE_UNLOCKED").is_none() {
+            assert!(!super::fed_stage_unlocked(), "LEONIDA_FED_STAGE_UNLOCKED is off by default");
         }
     }
 
