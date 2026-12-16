@@ -1394,7 +1394,6 @@ impl HostHeap {
 
     /// Whether title slot `index` is among those the next
     /// [`HostHeap::buffer_changes`] gives.
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_changed(&self, index: u32) -> bool {
         self.changed.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
     }

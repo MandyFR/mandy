@@ -90,6 +90,7 @@ pub mod device;
 mod draw;
 mod drivercache;
 mod perf_flags;
+mod viewahead;
 mod viewpass;
 pub use perf_flags::{mips_read_pool, opt_fence_wait, opt_pager_park};
 mod pagein;
