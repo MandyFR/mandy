@@ -67,6 +67,8 @@ use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
 mod queue;
+#[cfg(test)]
+pub(crate) use queue::settle;
 pub(crate) use queue::{Cut, Queued};
 use queue::{Gathered, Place, Queue};
 
@@ -196,6 +198,9 @@ pub struct Region {
 /// What a drain took ([`drain`]): the copies queued so far, in order, the
 /// upload memory they read, and the card buffer they write.
 pub(crate) struct Drained {
+    /// Whether the copies write no byte twice and lie in the order of the
+    /// card buffer's bytes ([`queue::settle`]).
+    grouped: bool,
     pub(crate) copies: Vec<Queued>,
     pub(crate) pieces: Vec<Cut<ID3D12Resource>>,
     to: ID3D12Resource,
@@ -213,6 +218,12 @@ impl Drained {
             at: q.at,
             len: q.len,
         })
+    }
+
+    /// How many of the copies are grouped: all or none
+    /// (`Host::copy_send_refs`).
+    pub(crate) fn grouped(&self) -> usize {
+        if self.grouped { self.copies.len() } else { 0 }
     }
 
     /// The upload buffers that are pieces of their own, and their bytes: for
@@ -700,19 +711,32 @@ fn readers_done<G>(held: G, readers: impl IntoIterator<Item = Arc<Readers>>) {
     DRAIN[PAST_SPIN].fetch_add(u64::from(turns >= 256), Ordering::Relaxed);
 }
 
-/// Since the last frame line: drains that took copies; the copies they took
-/// and their bytes; the upload pieces cut for them and their bytes; the
-/// announcements that shared a piece with others (`LEONIDA_FEED_SHARED_UPLOAD`).
-static SENT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Since the last frame line: drains that took copies; the copies queued in
+/// them; the upload pieces cut for them and their bytes; the announcements
+/// that shared a piece with others (`LEONIDA_FEED_SHARED_UPLOAD`); the copies
+/// given to the copy queue once grouped (`LEONIDA_FEED_GROUP`) and their
+/// bytes; the drains not grouped; the nanoseconds taken to put them in order.
+static SENT: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// Counts what a drain takes ([`SENT`]).
-fn sent(copies: &[Queued], pieces: &[Cut<ID3D12Resource>], in_shared: u64) {
+fn sent(all: &Gathered<ID3D12Resource>, queued: usize, grouped: bool, ordering: u64) {
     if !stats_on() {
         return;
     }
-    let bytes = copies.iter().map(|q| q.len).sum();
-    let cut = pieces.iter().map(|p| p.bytes).sum();
-    for (sum, n) in SENT.iter().zip([1, copies.len() as u64, bytes, pieces.len() as u64, cut, in_shared]) {
+    let cut = all.pieces.iter().map(|p| p.bytes).sum();
+    let bytes = all.copies.iter().map(|q| q.len).sum();
+    let counts = [
+        1,
+        queued as u64,
+        all.pieces.len() as u64,
+        cut,
+        all.in_shared,
+        all.copies.len() as u64,
+        bytes,
+        u64::from(!grouped),
+        ordering,
+    ];
+    for (sum, n) in SENT.iter().zip(counts) {
         sum.fetch_add(n, Ordering::Relaxed);
     }
 }
@@ -725,16 +749,20 @@ fn sent_line(frames: f64, held_ns: u64) {
         return;
     }
     tracing::info!(
-        "the fed graphics heap's drains per frame: {:.1} drains of {:.1} copies ({:.2} MB); {:.1} upload pieces cut for \
-         them ({:.2} MB), {:.1} announcements in shared ones (LEONIDA_FEED_SHARED_UPLOAD); {} lanes \
+        "the fed graphics heap's drains per frame: {:.1} drains of {:.1} copies queued, {:.1} ({:.2} MB) once grouped \
+         (LEONIDA_FEED_GROUP; {:.1} drains not grouped), put in order in {:.0} microseconds; {:.1} upload pieces cut \
+         for them ({:.2} MB), {:.1} announcements in shared ones (LEONIDA_FEED_SHARED_UPLOAD); {} lanes \
          (LEONIDA_FEED_LANES), their locks held by announcements for {:.0} microseconds, found taken {:.1} times and \
          waited for {:.0} microseconds, all threads together",
         c[0],
         c[1],
-        c[2] / 1e6,
-        c[3],
-        c[4] / 1e6,
         c[5],
+        c[6] / 1e6,
+        c[7],
+        c[8] / 1e3,
+        c[2],
+        c[3] / 1e6,
+        c[4],
         lanes(),
         held_ns as f64 / 1e3 / frames,
         l[LOCK_WAITS],
@@ -2118,13 +2146,14 @@ static LIE: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 const LIE_NEAR: u64 = 64;
 const LIE_CLOSE: u64 = 4096;
 
-/// Counts how the copies of one send lie in the card buffer ([`LIE`]), for
+/// Counts how the copies of one send, as they were queued, lie in the card
+/// buffer ([`LIE`]), for
 /// what fewer and larger copies could be: copies that touch are one copy
 /// if their upload pieces touch as well; copies with a gap between are one
 /// only by a copy that writes the gap too.
-fn lie(drained: &Drained) {
-    let buffer = |q: &Queued| &drained.pieces[q.piece as usize].buffer;
-    let mut order: Vec<&Queued> = drained.copies.iter().collect();
+fn lie(all: &Gathered<ID3D12Resource>) {
+    let buffer = |q: &Queued| &all.pieces[q.piece as usize].buffer;
+    let mut order: Vec<&Queued> = all.copies.iter().collect();
     order.sort_unstable_by_key(|q| q.at);
     let mut counts = [0u64; 10];
     (counts[0], counts[1]) = (1, order.len() as u64);
@@ -2182,10 +2211,11 @@ pub(crate) fn queued() -> bool {
 }
 
 /// Every copy queued so far, on every lane, in the order of their numbers
-/// ([`Feed`]), their staging pieces taken by submission `number`, and the card
-/// buffer; then, with the locks let go, the wait for the copies' bytes
-/// ([`readers_done`]). With the readers' ([`Readers`]) whatever comes out, so
-/// that no piece cut is given back while one is written.
+/// ([`Feed`]) or grouped ([`queue::settle`]), their staging pieces taken by
+/// submission `number`, and the card buffer; then, with the locks let go, the
+/// wait for the copies' bytes ([`readers_done`]). With the readers'
+/// ([`Readers`]) whatever comes out, so that no piece cut is given back while
+/// one is written.
 fn drain(number: u64) -> Option<Drained> {
     // Room for as many as the last drain took, made before the locks.
     static LAST: AtomicUsize = AtomicUsize::new(0);
@@ -2198,31 +2228,42 @@ fn drain(number: u64) -> Option<Drained> {
         feed.queue.take_into(&mut all);
     }
     let to = held[0].heap.as_ref().map(|heap| heap.shadow.buffer.clone());
-    readers_done(held, readers);
-    if all.copies.is_empty() {
+    drop(held);
+    LAST.store(all.copies.len(), Ordering::Relaxed);
+    let queued = all.copies.len();
+    if crate::cardzones::times() && queued > 0 {
+        lie(&all);
+    }
+    // While the last readers are at work.
+    let since = stats_on().then(std::time::Instant::now);
+    let pieces = &all.pieces;
+    let same = |a: u32, b: u32| pieces[a as usize].buffer == pieces[b as usize].buffer;
+    let grouped = crate::perf_flags::feed_group().then(|| queue::settle(&all.copies, same)).flatten();
+    let is_grouped = grouped.is_some();
+    match grouped {
+        Some(grouped) => all.copies = grouped,
+        None => all.in_order(),
+    }
+    let ordering = since.map_or(0, |s| s.elapsed().as_nanos() as u64);
+    readers_done((), readers);
+    if queued == 0 {
         return None;
     }
-    LAST.store(all.copies.len(), Ordering::Relaxed);
     {
         let mut staging = staging();
         for piece in &all.pieces {
             staging.taken(piece.arena, number);
         }
     }
-    all.in_order();
-    let Gathered { copies, pieces, in_shared, .. } = all;
-    sent(&copies, &pieces, in_shared);
-    Some(Drained { copies, pieces, to: to? })
+    sent(&all, queued, is_grouped, ordering);
+    let Gathered { copies, pieces, .. } = all;
+    Some(Drained { grouped: is_grouped, copies, pieces, to: to? })
 }
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<Drained> {
-    let drained = drain(number)?;
-    if crate::cardzones::times() {
-        lie(&drained);
-    }
-    Some(drained)
+    drain(number)
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -2232,7 +2273,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<Drained> {
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let Some(drained) = take_for_send(number) else { return };
     let copies: Vec<CopyRef<'_>> = drained.refs().collect();
-    host.copy_send_refs(number, &copies);
+    host.copy_send_refs(number, &copies, drained.grouped());
     drop(copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.

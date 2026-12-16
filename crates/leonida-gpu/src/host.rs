@@ -8696,7 +8696,8 @@ impl Host {
             if let Some(heap) = &heap {
                 copies.extend(heap.refs());
             }
-            self.copy_send_refs(number, &copies);
+            let grouped = heap.as_ref().map_or(0, |h| h.grouped());
+            self.copy_send_refs(number, &copies, grouped);
             drop(copies);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
@@ -8926,10 +8927,13 @@ impl Host {
                 len: c.len,
             })
             .collect();
-        self.copy_send_refs(number, &refs);
+        self.copy_send_refs(number, &refs, 0);
     }
 
-    pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
+    /// [`Host::copy_send`] of borrowed buffers. The last `settled` copies
+    /// write no byte twice, in the order they lie in one buffer: they are one
+    /// run as they are ([`copy_stream::plan`]).
+    pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>], settled: usize) {
         let _zone = leonida_tracy::zone!("copy_send");
         if copies.is_empty() {
             return;
@@ -8939,7 +8943,7 @@ impl Host {
             let c = &copies[i];
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
-        let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+        let mut runs = copy_stream::plan(copies.len(), settled, info, |first| copy_runs(&copies[..first]));
         let count = runs.len();
         if count == 0 {
             return;
