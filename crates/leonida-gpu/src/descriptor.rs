@@ -584,13 +584,23 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
 /// its high bits in [`SHAPE_INDEX`].
+///
+/// Two words a step and two lanes at once: the title's creates of placed views
+/// hash tens of thousands of shapes a frame, and a word a step was 28
+/// multiplications that each waited for the one before. The hash only says
+/// where to look: the shape found there is compared whole.
 fn shape_hash(shape: &Shape) -> u64 {
-    let mut h = u64::from(shape.0);
-    for &word in shape.1.iter().chain(&shape.2) {
-        h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 29;
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let pair = |words: &[u32; 14], i: usize| u64::from(words[2 * i]) | u64::from(words[2 * i + 1]) << 32;
+    let step = |h: u64, word: u64| (h ^ word).wrapping_mul(K).rotate_left(29);
+    let (mut a, mut b) = (u64::from(shape.0), K);
+    for i in 0..7 {
+        a = step(a, pair(&shape.1, i));
+        b = step(b, pair(&shape.2, i));
     }
-    h
+    let h = (a ^ b.rotate_left(17)).wrapping_mul(K);
+    let h = (h ^ h >> 32).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    h ^ h >> 32
 }
 
 /// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
@@ -2074,6 +2084,40 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod shape_hash_tests {
+    use super::{SHAPE_NUMBERS_KEPT, SHAPES, Shape, shape_hash};
+    use std::collections::HashSet;
+
+    /// Shapes as the title names them, one word apart: sizes, strides, formats.
+    fn near(word: usize, value: u32) -> Shape {
+        let (mut resource, mut view) = ([0u32; 14], [0u32; 14]);
+        (resource[0], resource[4], resource[6], resource[8]) = (1, 4096, 1, 28);
+        (view[0], view[1], view[2]) = (28, 1, 0x1688);
+        if word < 14 { resource[word] = value } else { view[word - 14] = value }
+        (false, resource, view)
+    }
+
+    #[test]
+    fn every_word_and_both_ends_of_the_hash_tell_shapes_apart() {
+        for word in 0..28 {
+            // A step of 256, as buffer sizes have.
+            let hashes: Vec<u64> = (0..4096).map(|v| shape_hash(&near(word, 1000 + v * 256))).collect();
+            assert_eq!(hashes.iter().collect::<HashSet<_>>().len(), 4096, "word {word}");
+            // Of 4096 thrown at 512 places, all but a few are taken; of the
+            // index's places, nearly each has its own.
+            let low: HashSet<u64> = hashes.iter().map(|h| h % SHAPE_NUMBERS_KEPT as u64).collect();
+            assert!(low.len() > 500, "word {word}: {} low places", low.len());
+            let high: HashSet<u64> = hashes.iter().map(|h| h >> (64 - (SHAPES * 2).trailing_zeros())).collect();
+            assert!(high.len() > 4080, "word {word}: {} high places", high.len());
+        }
+        let shape = near(0, 1);
+        assert_ne!(shape_hash(&shape), shape_hash(&(true, shape.1, shape.2)));
+        // The two halves are not exchangeable.
+        assert_ne!(shape_hash(&near(3, 7)), shape_hash(&near(17, 7)));
+    }
+}
 
 #[cfg(test)]
 mod tests {

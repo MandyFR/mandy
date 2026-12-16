@@ -1198,6 +1198,9 @@ struct Seen {
     read: Bits,
     write: Bits,
     texture: Bits,
+    /// Texture views with nothing to make readable at any read in the list
+    /// ([`Steady::Kept`]).
+    kept_texture: Bits,
     /// Buffer views of a copy whose card buffer is the layer's, held by the
     /// list: ready for a read, for any use (the fed heap's, whose shader
     /// writes stay in it).
@@ -1222,7 +1225,10 @@ struct Seen {
 /// ([`Steady::Held`]: a copy whose card buffer is the layer's, which the
 /// list holds); nothing until a write lock on a buffer object opens, for a
 /// read ([`Steady::Object`]); nothing until a texture of the list is
-/// written, for a read ([`Steady::Texture`]).
+/// written, for a read ([`Steady::Texture`]); nothing while the list stands,
+/// for a read of a placed texture view whose staged view settled what there
+/// is to it ([`Steady::Kept`]: no copy of the list's to use or bring up to
+/// date).
 #[derive(Clone, Copy)]
 enum Steady {
     Read,
@@ -1230,13 +1236,14 @@ enum Steady {
     Held { writes: bool },
     Object,
     Texture,
+    Kept,
 }
 
 impl Steady {
     fn lasts(self) -> Lasts {
         match self {
             Steady::Read | Steady::Any | Steady::Texture => Lasts::Counts,
-            Steady::Held { .. } => Lasts::List,
+            Steady::Held { .. } | Steady::Kept => Lasts::List,
             Steady::Object => Lasts::Opening,
         }
     }
@@ -1254,6 +1261,7 @@ impl Seen {
         self.read.clear();
         self.write.clear();
         self.texture.clear();
+        self.kept_texture.clear();
         self.owned_read.clear();
         self.owned_write.clear();
         self.object_read.clear();
@@ -1282,6 +1290,9 @@ impl Seen {
     /// `texture`: it views a texture.
     fn ready(&mut self, list: &HostList, n: usize, kind: ResourceType, texture: bool) -> Option<Lasts> {
         if texture {
+            if kind == ResourceType::Srv && self.kept_texture.test(n) {
+                return Some(Lasts::List);
+            }
             (kind == ResourceType::Srv && {
                 self.textures_now(list);
                 self.texture.test(n)
@@ -1315,6 +1326,7 @@ impl Seen {
                 }
             }
             Steady::Object => self.object_read.set(n),
+            Steady::Kept => self.kept_texture.set(n),
             Steady::Read | Steady::Any => {
                 self.refreshes_now(list);
                 self.read.set(n);
@@ -3744,9 +3756,7 @@ impl State {
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
-                    let listed = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    let listed = (u.root == RootType::Table).then(|| made.iter().find(|m| m.0 == u.slot)).flatten();
                     values[u.index as usize] = match listed {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
@@ -6047,13 +6057,16 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                // (Read once for the two: a write since moves the heap's count,
+                // and the list is built again at the next bind.)
+                let staged = title(k).and_then(|_| crate::descriptor::staged_record(handle(k)));
+                let entry = match staged.as_ref().and_then(|r| bytes_word(list, host, r)) {
                     Some(word) => {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     None => {
-                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
+                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), staged, entry_kind(e), reads.has(k), kept)?
                     }
                 };
                 changed |= entry.word != built.words[k as usize];
@@ -6099,8 +6112,9 @@ impl State {
                     Own::None => None,
                     own => Some((own, *word)),
                 };
+                let staged = title(k).and_then(|_| crate::descriptor::staged_record(handle(k)));
                 let entry =
-                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(*e), reads.has(k), kept);
+                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), staged, entry_kind(*e), reads.has(k), kept);
                 let Some(entry) = entry else {
                     built.made = false;
                     return None;
@@ -6207,10 +6221,11 @@ impl State {
         was_bytes: bool,
     ) {
         use crate::tablefill::{self, N};
+        let staged = title.and_then(|_| crate::descriptor::staged_record(handle));
         let found = if was_bytes {
-            bytes_word(list, host, handle)
+            staged.as_ref().and_then(|r| bytes_word(list, host, r))
         } else {
-            self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, None)
+            self.list_entry(list, title, host, heap_key, staged_here, handle, staged, entry_kind(old), false, None)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -6387,7 +6402,8 @@ impl State {
     /// work: its record's slot is found with one load
     /// (`crate::descriptor::stage::quick`). Otherwise the view is taken
     /// (found, or made now; nothing is held for it, [`State::live`]) and
-    /// made readable.
+    /// made readable. `record`: the entry's, as `crate::descriptor::staged_record`
+    /// read it at `handle`.
     #[allow(clippy::too_many_arguments)]
     fn list_entry(
         &mut self,
@@ -6397,6 +6413,7 @@ impl State {
         heap_key: usize,
         staged_here: bool,
         handle: u64,
+        record: Option<crate::descriptor::Record>,
         kind: ResourceType,
         read: bool,
         kept: Option<(Own, u32)>,
@@ -6428,7 +6445,6 @@ impl State {
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
-        let record = crate::descriptor::staged_record(handle);
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
         if staged_here
@@ -7661,7 +7677,7 @@ fn entry_kind(entry: u32) -> ResourceType {
     }
 }
 
-/// The word of the table entry at `handle` if its record carries bytes of
+/// The word of the table entry of record `r` if it carries bytes of
 /// the fed heap (`crate::descriptor::stage::carried_bytes`): their place in
 /// the heap view (`leonida_shader::emit::BYTES_IN_HEAP`), and the list's
 /// read of them noted, as for a table's constants ([`table_constants`]):
@@ -7670,9 +7686,8 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// stands while the list does. None for any other record, and for bytes the
 /// heap view does not show on 16 bytes (or with no heap view): that entry
 /// is a view like any other.
-fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
-    let r = crate::descriptor::staged_record(handle)?;
-    let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
+fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, r: &crate::descriptor::Record) -> Option<u32> {
+    let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
     let units = host.heap_view(at, len)?;
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
@@ -8014,6 +8029,14 @@ fn readable(
                     None => CAST_USE.with_borrow_mut(|c| c.wrote(*resource)),
                 }
             }
+        }
+        // A placed texture view its staged view resolved to itself: none of
+        // the above applies, now or at a later read of the same staged view
+        // (an object made at its address ends the view: `stage::changed`).
+        (View::Placed(false, ..), ResourceType::Srv)
+            if kept.is_some() && copy.is_none() && crate::descriptor::host::is_texture_view(view) && crate::perf_flags::placed_ready() =>
+        {
+            steady = Some(Steady::Kept);
         }
         _ => {}
     }

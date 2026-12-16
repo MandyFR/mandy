@@ -224,6 +224,15 @@ pub fn mips_read_pool() -> bool {
     env_asked(&ON, "LEONIDA_MIPS_READ_POOL", "mip read buffers kept and reused")
 }
 
+/// Whether a placed texture view whose making settled everything (a streamed
+/// texture's, taken by address) is noted ready for the list's later reads
+/// (`LEONIDA_PLACED_READY`, `crate::draw` `Steady::Kept`; on by default, `0`
+/// turns it off: such an entry is walked again at every bind).
+pub(crate) fn placed_ready() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_PLACED_READY", "streamed textures' table entries not walked again at every bind")
+}
+
 /// Whether the logs of ended views and of host copy changes keep 262,144
 /// entries each instead of 16,384 and 4,096, read by direct index
 /// (`LEONIDA_STREAM_HISTORY`, `crate::descriptor::history_window`; on by
