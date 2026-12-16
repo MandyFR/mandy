@@ -210,6 +210,20 @@ describe('a change goes to the store of its source', () => {
     expect(stores.settings.values.picture_preset).toBe('ps5-pro')
   })
 
+  test('a setting the game holds says why, and offers nothing above the limit', async () => {
+    await open({
+      bootstrap: (boot) => ({ ...boot, definitions: [...definitions, def('rt_directional_shadows', QUALITY, true)] }),
+      tab: /^Advanced/,
+    })
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: /Untested/ }))
+    const row = rowOf('Ray-traced sun shadows')
+    expect(row).toHaveTextContent('Kept at Low: above it, hair glows in sunlight.')
+    await user.click(within(row).getByRole('combobox'))
+    const held = screen.getAllByRole('option').filter((o) => o.getAttribute('aria-disabled') === 'true')
+    expect(held.map((o) => o.textContent?.trim())).toEqual(['Medium', 'High', 'Ultra'])
+  })
+
   test('launch: a select (resolution, through the top-layer list) and the worker count as a number', async () => {
     await open()
     const setLaunch = vi.spyOn(stores.settings, 'setLaunch')

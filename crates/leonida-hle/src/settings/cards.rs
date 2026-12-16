@@ -72,6 +72,9 @@ fn dimmed(s: &State, item: Item, count: usize) -> Vec<bool> {
         return vec![true; count];
     }
     match item {
+        Item::Opt(o) if super::menu::held_most(&s.opts[o]).is_some() => {
+            (0..count).map(|i| !super::menu::offered(s, o, super::menu::pick(i))).collect()
+        }
         Item::Opt(o) if leonida_gpu::dlssnr::missing().is_some() => {
             let on = super::menu::neural_on(s.opts[o].def).map(|i| super::menu::index(Some(i)));
             if on.is_some() { (0..count).map(|i| Some(i) == on).collect() } else { Vec::new() }

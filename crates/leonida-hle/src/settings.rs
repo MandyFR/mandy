@@ -27,7 +27,7 @@ pub mod recommend;
 mod share;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use leonida_game::hooks::SettingsManager;
@@ -199,6 +199,92 @@ static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// The holds lifted by the player's variables ([`held`]), each set to `1`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Free {
+    sun: bool,
+    trees: bool,
+    thin: bool,
+    local: bool,
+    gi_ultra: bool,
+}
+
+impl Free {
+    /// `LEONIDA_RT_SUN_ABOVE_LOW`, `LEONIDA_TREES_ABOVE_RETAIL`,
+    /// `LEONIDA_THIN_LIGHT_ABOVE_RETAIL`,
+    /// `LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL` and `LEONIDA_RT_GI_ULTRA`,
+    /// read once.
+    fn now() -> Free {
+        static FREE: OnceLock<Free> = OnceLock::new();
+        *FREE.get_or_init(|| {
+            let on = |var: &str| std::env::var(var).is_ok_and(|v| v.trim() == "1");
+            Free {
+                sun: on("LEONIDA_RT_SUN_ABOVE_LOW"),
+                trees: on("LEONIDA_TREES_ABOVE_RETAIL"),
+                thin: on("LEONIDA_THIN_LIGHT_ABOVE_RETAIL"),
+                local: on("LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL"),
+                gi_ultra: on("LEONIDA_RT_GI_ULTRA"),
+            }
+        })
+    }
+}
+
+/// The most the option `key` is let to have, above which the title's picture
+/// is reported to break, why, and the variable that lets it run; `None`:
+/// nothing holds it. `title` is the title's own value, the most of three of
+/// them (not held while it is not known).
+///
+/// - `rt_directional_shadows`: above Low, hair glows in sunlight.
+/// - `tree_quality`, `imposter_quality`: above the title's own, trees vanish.
+/// - `alpha_transmission`: above the title's own, faces fill with coloured noise.
+/// - `rt_local_shadows`: above the title's own, lamps cast blocky tiles.
+/// - `global_illumination_quality`: at Ultra, white fog outdoors.
+fn held(key: &str, title: Option<f64>, free: Free) -> Option<(f64, &'static str, &'static str)> {
+    let (lifted, most, why, var) = match key {
+        "rt_directional_shadows" => (free.sun, Some(0.0), "above it hair glows in sunlight", "LEONIDA_RT_SUN_ABOVE_LOW"),
+        "tree_quality" | "imposter_quality" => (free.trees, title, "trees vanish above it", "LEONIDA_TREES_ABOVE_RETAIL"),
+        "alpha_transmission" => {
+            (free.thin, title, "faces fill with coloured noise above it", "LEONIDA_THIN_LIGHT_ABOVE_RETAIL")
+        }
+        "rt_local_shadows" => {
+            (free.local, title, "local lights cast blocky tiles above it", "LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL")
+        }
+        "global_illumination_quality" => {
+            (free.gi_ultra, Some(2.0), "above it outdoor white fog appears", "LEONIDA_RT_GI_ULTRA")
+        }
+        _ => return None,
+    };
+    if lifted { None } else { most.map(|most| (most, why, var)) }
+}
+
+/// What goes into the title for the option `key`: `written`, ours (`None`:
+/// the title's own stays), brought down to what [`held`] lets it have. Said in
+/// the log once for each option.
+fn clamp_ultra_setting(key: &str, written: Option<f64>, title: Option<f64>, free: Free) -> Option<f64> {
+    let Some((most, why, var)) = held(key, title, free) else { return written };
+    if !written.or(title).is_some_and(|v| v > most) {
+        return written;
+    }
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|k| k == key) {
+        said.push(key.to_owned());
+        println!("settings       {key} held at {most}: {why} ({var}=1 lets it run)");
+    }
+    Some(most)
+}
+
+/// `rt_local_shadows` was at Low at the title's first apply: the title sizes
+/// its pool by it then, once, and a higher value later in the run reads past
+/// that pool, which ends the title ([`within_local_pool`]).
+static RT_LOCAL_STARTED_LOW: AtomicBool = AtomicBool::new(false);
+
+/// `v` for the option `key`, with `rt_local_shadows` left at Low for the rest
+/// of a run that `started_low`.
+fn within_local_pool(key: &str, v: Option<f64>, started_low: bool) -> Option<f64> {
+    if key == "rt_local_shadows" && started_low && v.is_some_and(|v| v > 0.0) { Some(0.0) } else { v }
+}
 
 pub(super) fn menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
@@ -1242,7 +1328,16 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) {
                 o.preset = None;
             }
         }
-        match o.written().or(o.own.filter(|own| *own != was)) {
+        let asked = o.written().or(o.own.filter(|own| *own != was));
+        let mut value = clamp_ultra_setting(o.def.key, asked, o.title, Free::now());
+        if o.def.key == "rt_local_shadows" {
+            if first {
+                RT_LOCAL_STARTED_LOW.store(value.unwrap_or(was) <= 0.0, Ordering::Relaxed);
+            } else {
+                value = within_local_pool(o.def.key, value, RT_LOCAL_STARTED_LOW.load(Ordering::Relaxed));
+            }
+        }
+        match value {
             None => o.title = Some(was),
             Some(v) => {
                 // SAFETY: as above, and writable (the caller).
@@ -1350,8 +1445,11 @@ pub unsafe fn asking(manager: usize) {
         };
         o.running = pick;
         if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.preset).or(o.title)
+            && let asked = pick.map(|i| o.def.choices[i].value).or(o.preset)
+            && let Some(v) = clamp_ultra_setting(o.def.key, asked, o.title, Free::now()).or(o.title)
         {
+            let started_low = RT_LOCAL_STARTED_LOW.load(Ordering::Relaxed);
+            let v = within_local_pool(o.def.key, Some(v), started_low).unwrap_or(v);
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
@@ -1699,6 +1797,73 @@ mod tests {
         assert_eq!(run(&[("shadow_long_shadows", "on")], true), [1.0, 0.0, 0.0]);
         assert_eq!(run(&[], false), [1.0, 1.0, 1.0]);
         assert_eq!(run(&[(PICTURE_PRESET, "ps5-pro")], true), [1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn ultra_safety_clamps_hold_broken_tiers_and_honor_opt_outs() {
+        use super::{Free, clamp_ultra_setting};
+        let none = Free::default();
+        // rt_directional_shadows held at Low (0.0)
+        assert_eq!(clamp_ultra_setting("rt_directional_shadows", Some(3.0), Some(0.0), none), Some(0.0));
+        let sun = Free { sun: true, ..none };
+        assert_eq!(clamp_ultra_setting("rt_directional_shadows", Some(3.0), Some(0.0), sun), Some(3.0));
+        // Nothing holds the other shadow options
+        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", None, Some(2.0), none), None);
+        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", Some(3.0), Some(2.0), none), Some(3.0));
+        assert_eq!(clamp_ultra_setting("directional_shadow_quality", None, Some(2.0), none), None);
+        assert_eq!(clamp_ultra_setting("directional_shadow_quality", Some(3.0), Some(2.0), none), Some(3.0));
+        // tree_quality, imposter_quality, alpha_transmission, rt_local_shadows held at the title's value
+        assert_eq!(clamp_ultra_setting("tree_quality", Some(3.0), Some(1.0), none), Some(1.0));
+        assert_eq!(clamp_ultra_setting("imposter_quality", Some(3.0), Some(1.0), none), Some(1.0));
+        assert_eq!(clamp_ultra_setting("alpha_transmission", Some(3.0), Some(2.0), none), Some(2.0));
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), Some(0.0), none), Some(0.0));
+        // Below it, at default and with the title's not known: as asked
+        assert_eq!(clamp_ultra_setting("tree_quality", Some(0.0), Some(1.0), none), Some(0.0));
+        assert_eq!(clamp_ultra_setting("tree_quality", None, Some(3.0), none), None);
+        assert_eq!(clamp_ultra_setting("tree_quality", Some(3.0), None, none), Some(3.0));
+        // Opt-outs release each clamp
+        let trees = Free { trees: true, ..none };
+        assert_eq!(clamp_ultra_setting("tree_quality", Some(3.0), Some(1.0), trees), Some(3.0));
+        assert_eq!(clamp_ultra_setting("imposter_quality", Some(3.0), Some(1.0), trees), Some(3.0));
+        let thin = Free { thin: true, ..none };
+        assert_eq!(clamp_ultra_setting("alpha_transmission", Some(3.0), Some(2.0), thin), Some(3.0));
+        let local = Free { local: true, ..none };
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), Some(0.0), local), Some(3.0));
+    }
+
+    #[test]
+    fn gi_ultra_stays_clamped_at_high_unless_opted_in() {
+        use super::{Free, clamp_ultra_setting};
+        let gi = |written, title, gi_ultra| {
+            clamp_ultra_setting("global_illumination_quality", written, title, Free { gi_ultra, ..Free::default() })
+        };
+        assert_eq!(gi(Some(3.0), Some(2.0), false), Some(2.0));
+        assert_eq!(gi(None, Some(3.0), false), Some(2.0));
+        assert_eq!(gi(Some(2.0), Some(2.0), false), Some(2.0));
+        assert_eq!(gi(Some(1.0), Some(2.0), false), Some(1.0));
+        assert_eq!(gi(None, Some(2.0), false), None);
+        assert_eq!(gi(Some(3.0), Some(2.0), true), Some(3.0));
+    }
+
+    #[test]
+    fn the_local_shadows_are_not_raised_in_a_run_that_started_at_low() {
+        use super::within_local_pool;
+        assert_eq!(within_local_pool("rt_local_shadows", Some(2.0), true), Some(0.0));
+        assert_eq!(within_local_pool("rt_local_shadows", Some(2.0), false), Some(2.0));
+        assert_eq!(within_local_pool("rt_local_shadows", None, true), None);
+        assert_eq!(within_local_pool("tree_quality", Some(2.0), true), Some(2.0));
+    }
+
+    /// The PS5 Pro preset asks for nothing that is held.
+    #[test]
+    fn the_preset_stays_within_the_holds() {
+        use super::{Free, held, preset_value};
+        for def in SETTINGS {
+            let Some(v) = preset_value(def, PS5_PRO) else { continue };
+            if let Some((most, ..)) = held(def.key, Some(0.0), Free::default()) {
+                assert!(v <= most, "{}: {v} above {most}", def.key);
+            }
+        }
     }
 
     /// `upscaler_mode` read from a variable of its own, so no other test

@@ -918,6 +918,11 @@ pub(super) fn view(s: &State) -> View {
                     notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
                 }
             }
+            if menu::held_most(opt).is_some()
+                && let Some(key) = held_text(opt.def.key)
+            {
+                notes.push(t(key).to_owned());
+            }
             if opt.def.target == leonida_game::settings::Target::PicturePreset {
                 if menu::series_s(s) {
                     notes.push(t("look.ps5_pro.series_x").to_owned());
@@ -978,6 +983,18 @@ pub(super) fn view(s: &State) -> View {
             no: upper(t("look.reset.no"), chinese),
         },
     }
+}
+
+/// The message that says why an option is held (`super::held`).
+fn held_text(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "rt_directional_shadows" => "look.held.hair",
+        "tree_quality" | "imposter_quality" => "look.held.trees",
+        "alpha_transmission" => "look.held.faces",
+        "rt_local_shadows" => "look.held.lamps",
+        "global_illumination_quality" => "look.held.fog",
+        _ => return None,
+    })
 }
 
 /// Whether the PS5 Pro preset may be too heavy for a card of `vram_mb` MiB:
@@ -1072,6 +1089,18 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every held option says why, and nothing else does.
+    #[test]
+    fn a_held_option_has_its_reason() {
+        for def in leonida_game::settings::SETTINGS {
+            let held = super::super::held(def.key, Some(0.0), super::super::Free::default()).is_some();
+            assert_eq!(held_text(def.key).is_some(), held, "{}", def.key);
+            if let Some(key) = held_text(def.key) {
+                assert!(leonida_core::i18n::lookup(key).is_some(), "{key} has no text");
+            }
+        }
+    }
 
     #[test]
     fn untested_tabs() {

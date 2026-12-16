@@ -7,7 +7,13 @@
     options,
     value,
     onchange,
-  }: { label: string; options: { value: T; label: string }[]; value: T; onchange: (value: T) => void } = $props()
+  }: {
+    label: string
+    /** A `disabled` option is shown but not offered, its `title` saying why (as `Segmented`'s). */
+    options: { value: T; label: string; disabled?: boolean; title?: string }[]
+    value: T
+    onchange: (value: T) => void
+  } = $props()
 
   const uid = $props.id()
   const listId = `${uid}-list`
@@ -50,6 +56,7 @@
 
   function pick(index: number): void {
     const option = options[index]
+    if (option?.disabled) return
     close()
     if (option && option.value !== value) onchange(option.value)
   }
@@ -193,6 +200,8 @@
           id={optionId(i)}
           role="option"
           aria-selected={option.value === value}
+          aria-disabled={option.disabled ? 'true' : undefined}
+          title={option.title}
           class:on={option.value === value}
           class:active={i === active}
           onpointermove={() => (active = i)}
@@ -273,6 +282,10 @@
   .menu li.active {
     background: var(--ui-hover);
     color: var(--fg);
+  }
+  .menu li[aria-disabled] {
+    opacity: 0.42;
+    cursor: default;
   }
   .menu li.on {
     color: var(--fg);
