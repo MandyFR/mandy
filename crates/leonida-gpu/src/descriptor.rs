@@ -10,6 +10,7 @@
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
+pub(crate) mod desc_fast;
 pub(crate) mod host;
 #[cfg(test)]
 mod read_tests;

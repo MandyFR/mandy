@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use super::{VIEW_TAG, View, view_at};
+use super::{VIEW_TAG, View, desc_fast, view_at};
 use crate::host::host;
 
 mod stripes;
@@ -96,6 +96,10 @@ pub(crate) struct HostHeap {
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
+    /// With `LEONIDA_DESC_FAST`, the dynamic slots taken from an atomic
+    /// bitmap in place of `next`, `free` and `too_long` (view heaps only).
+    /// Its presence is fixed for the heap's whole life.
+    fast_pool: Option<desc_fast::AtomicSlotPool>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a taker needs, the search is not made.
     free: std::sync::atomic::AtomicU32,
@@ -568,6 +572,14 @@ impl HostHeap {
         } else {
             1
         };
+        let fast_pool = (!sampler && dynamic != 0 && desc_fast::enabled()).then(|| {
+            let pool = desc_fast::AtomicSlotPool::new(dynamic);
+            let fixed = fixed.min(dynamic);
+            if fixed != 0 {
+                assert_eq!(pool.alloc(fixed), Some(0));
+            }
+            pool
+        });
         let mode = std::env::var("LEONIDA_DESCRIPTOR_STRIPES")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -596,6 +608,7 @@ impl HostHeap {
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
             next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
+            fast_pool,
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
@@ -1072,6 +1085,15 @@ fn dynamic_refusal_due(failures: u64) -> bool {
     failures == 1 || failures % 1024 == 0
 }
 
+/// Counts a refusal of `n` dynamic slots and says it when it is due.
+fn note_dynamic_refusal(n: u32) {
+    static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let failures = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if dynamic_refusal_due(failures) {
+        tracing::warn!(n, failures, "dynamic descriptor slots: no free run, what asked for it is not made");
+    }
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -1084,6 +1106,20 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
+        if let Some(pool) = &self.fast_pool {
+            let found = pool.alloc(n);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
+            let Some(first) = found else {
+                note_dynamic_refusal(n);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::DynamicRefused, 1);
+                return None;
+            };
+            #[cfg(feature = "diagnostics")]
+            drawstat::free_left(pool.free());
+            return Some(self.dynamic_base + first);
+        }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let (next, taken) = &mut *guard;
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
@@ -1110,11 +1146,7 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let failures = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if dynamic_refusal_due(failures) {
-                tracing::warn!(n, failures, "dynamic descriptor slots: no free run, what asked for it is not made");
-            }
+            note_dynamic_refusal(n as u32);
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1494,6 +1526,39 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
+        if let Some(pool) = &self.fast_pool {
+            let mut inline: [Option<ID3D12Resource>; 8] = Default::default();
+            let mut inline_len = 0usize;
+            let mut spilled: Vec<ID3D12Resource> = Vec::new();
+            pool.release_with(at, n, |slot| {
+                let index = (self.dynamic_base + slot) as usize;
+                if let Some(resource) = self.kept[index].lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    if !spilled.is_empty() {
+                        spilled.push(resource);
+                    } else if inline_len < inline.len() {
+                        inline[inline_len] = Some(resource);
+                        inline_len += 1;
+                    } else {
+                        spilled.reserve((n as usize).max(inline.len() + 1));
+                        for prev in &mut inline {
+                            if let Some(r) = prev.take() {
+                                spilled.push(r);
+                            }
+                        }
+                        spilled.push(resource);
+                    }
+                }
+            });
+            for prev in &mut inline[..inline_len] {
+                if let Some(old) = prev.take() {
+                    crate::host::retire(old);
+                }
+            }
+            for old in spilled {
+                crate::host::retire(old);
+            }
+            return;
+        }
         let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, |given| {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
@@ -1577,6 +1642,21 @@ impl HostHeap {
         self.set_shift(index, 0);
     }
 
+    /// With the atomic slot pool: tells it whether dynamic slot `index` holds
+    /// a resource now, so a release goes only to the slots that do. Called
+    /// under the slot's `kept` lock.
+    fn note_kept(&self, index: u32, holds: bool) {
+        if let Some(pool) = &self.fast_pool
+            && let Some(slot) = index.checked_sub(self.dynamic_base)
+        {
+            if holds {
+                pool.mark_kept(slot);
+            } else {
+                pool.clear_kept(slot);
+            }
+        }
+    }
+
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         #[cfg(feature = "diagnostics")]
@@ -1584,7 +1664,10 @@ impl HostHeap {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
         if let Some(slot) = self.kept.get(index as usize) {
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let old = std::mem::replace(&mut *kept, resource);
+            self.note_kept(index, kept.is_some());
+            drop(kept);
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = old {
@@ -1608,6 +1691,7 @@ impl HostHeap {
                 return;
             }
             let old = kept.replace(resource.clone());
+            self.note_kept(index, true);
             drop(kept);
             // As in `keep`.
             if let Some(old) = old {
