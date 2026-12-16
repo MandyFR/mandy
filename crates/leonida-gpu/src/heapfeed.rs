@@ -7,22 +7,37 @@
 //! which is the layer's only copy of it (`crate::shadow`, the fed heap).
 //! Its whole range goes up once when it is made ([`fill`]). After that the
 //! title-side hooks call [`written`] with each range the title announces:
-//! the bytes are taken from title memory into upload memory at once, on the
-//! caller's thread, and a copy of them into the card buffer is queued.
-//! Ahead of every host submission the copies queued so far go to the copy
-//! queue (`crate::host`, `Host::copy_send`), and the submission's queue
-//! waits for them (`Host::behind_copies`). Nothing comes back from the card
-//! and nothing is compared: the card's own writes live in the card buffer
-//! alone, and the ranges the card alone writes (the title's frame heaps 4
-//! and 5, [`cards_own`]) are never a copy's destination.
+//! the bytes are taken from title memory at once, on the caller's thread,
+//! under the feed's lock, one of two ways.
+//!
+//! Fed by copies (the default): they go into upload memory and a copy of
+//! them into the card buffer is queued. Ahead of every host submission the
+//! copies queued so far go to the copy queue (`crate::host`,
+//! `Host::copy_send`), and the submission's queue waits for them
+//! (`Host::behind_copies`).
+//!
+//! Written in place (`LEONIDA_FED_INPLACE`, the card buffer in card memory
+//! the CPU maps, `crate::cardwrite`): they go straight into the card
+//! buffer, and the store fence runs before the lock is let go ([`Held`]).
+//! Nothing is queued, so no submission sends a copy, waits for one or
+//! takes the feed's lock. Nothing of the feed then orders an announcement
+//! against a submission: a list finds an announced range on the card
+//! because the title announces a range before it submits the lists that
+//! read it, and the fence has put the stores on the bus before the
+//! announcing thread goes on.
+//!
+//! Either way nothing comes back from the card and nothing is compared:
+//! the card's own writes live in the card buffer alone, and the ranges the
+//! card alone writes (the title's frame heaps 4 and 5, [`cards_own`]) are
+//! never written from title memory.
 //!
 //! The feed knows nothing of the title's structures: the hooks turn the
 //! title's calls into byte ranges.
 //!
 //! The feed's lock protects what the feed holds; upload memory is made with
-//! no lock held, since every submission takes the lock, and the range it
-//! was made for is worked out again under the lock before it is cut
-//! (`Feed`).
+//! no lock held, since a submission with copies queued takes the lock, and
+//! the range it was made for is worked out again under the lock before it
+//! is cut (`Feed`).
 //!
 //! Diagnostics builds, `LEONIDA_HEAP_CHECK=1`: the feed keeps a model in
 //! the PC's memory of every byte it queued, the first fill's included, and
@@ -35,7 +50,11 @@
 //! the heap the list's binds read, the transient pool's included: a
 //! difference there is bytes a list is sent to read that had not gone up
 //! as they are, announced after the list or written after their
-//! announcement.
+//! announcement. That comparison takes the feed's lock at each list's
+//! submission. Written in place, a release build never does: a run with
+//! the check orders announcements against submissions where a run without
+//! it does not, and so does not show a list sent while an announcement is
+//! half written.
 //!
 //! Such a difference is one of three things, which the submission alone
 //! cannot tell apart: bytes the title wrote for the list's frame and
@@ -219,8 +238,8 @@ struct Heap {
 /// bytes were taken, whatever threads announce.
 ///
 /// The lock protects what the feed holds; the host's calls that make memory
-/// (upload memory, `crate::staging`) are made with no lock held, since every
-/// submission takes this lock ([`send`]). Where a range needs upload memory
+/// (upload memory, `crate::staging`) are made with no lock held, since a
+/// submission with copies queued takes this lock ([`send`]). Where a range needs upload memory
 /// not yet made, the announcement lets the lock go, has it made, takes the
 /// lock again and goes on from that range ([`written`], [`fill`]).
 struct Feed {
@@ -312,9 +331,16 @@ pub(crate) fn check_on() -> bool {
 
 /// The feed's lock, held. When it is let go after a range was written in
 /// place, the store fence runs first (`crate::cardwrite::fence`): the
-/// stores are in write-combining buffers until then, and whoever takes the
-/// lock next, or submits a list, must find them on the card. `drop` runs
-/// before the guard inside is dropped, so the fence is under the lock.
+/// stores are in write-combining buffers until then, and the fence puts
+/// them on the bus before any later store of this thread, so before the
+/// next holder of the lock writes and before the announcing thread goes
+/// on. That is all it orders. Written in place no submission takes this
+/// lock (nothing is queued, [`queued`] stays false): a list is sent after
+/// an announcement because the title announces a range before it submits
+/// the lists that read it, and the check's census counts where bytes
+/// change under a list already sent ([`InFlight`]). `drop` runs before
+/// the guard inside is dropped, so the fence is under the lock; what the
+/// section wrote in place is counted then ([`WROTE`]).
 struct Held(std::sync::MutexGuard<'static, Feed>);
 
 impl std::ops::Deref for Held {
@@ -364,7 +390,8 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
-/// Since the last frame line: per [`Event`], copies queued and their bytes;
+/// Since the last frame line: per [`Event`], ranges taken (their copies
+/// queued, or written in place) and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
 /// memory that faulted and went through the kernel; nanoseconds the
@@ -1708,7 +1735,9 @@ impl Follow {
 /// The ranges a list being submitted reads in the fed heap (the first
 /// address, the bytes, who asked), outside the card's own: title memory now
 /// against the model, under the feed's lock (every announcement so far is
-/// in the model, and its copy goes ahead of the submission). A range that
+/// in the model, and its copy goes ahead of the submission; written in
+/// place, this lock is what puts a whole announcement before or after the
+/// comparison, which a run without the check does not have). A range that
 /// differs is counted by its reader ([`ReaderKey`]), followed ([`Follow`]),
 /// and the first [`reads::SAID_MOST`] apart ones of each part since the
 /// last report are said with
@@ -1953,7 +1982,8 @@ pub(crate) fn report(frames: f64) {
 
 /// For the frame line: the counts go to `crate::copyshare`'s line once a
 /// minute ([`fed_counts`], at every frame line, fed or not); then, when the
-/// heap is fed: per frame, the copies queued and their megabytes by
+/// heap is fed: per frame, the ranges taken (their copies queued, or
+/// written in place) and their megabytes by
 /// [`Event`], the ranges refused and dropped, and the microseconds
 /// announcements held the feed's lock. (What the copy queue was sent, and
 /// the submissions put behind it: `crate::host` `copy_line`.)
@@ -1981,7 +2011,7 @@ pub(crate) fn line(frames: f64) {
     ]
     .map(e);
     tracing::debug!(
-        "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
+        "the fed graphics heap per frame: ranges taken (MB), copied or written in place, at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
@@ -2809,6 +2839,25 @@ mod tests {
         assert_eq!(feed.census.capacity(), kept, "the same buffer for a shorter range");
         let line = rewritten_line(1.0);
         assert!(line.contains("0.00 announced ranges changed 0 bytes"), "nothing changed under the read: {line}");
+    }
+
+    /// What the feed says of itself holds for both ways it feeds: the
+    /// frame line names ranges taken, not copies queued (written in place
+    /// nothing is queued), and no text claims that every submission takes
+    /// the feed's lock or that the fence orders a submission (in place no
+    /// submission takes the lock: the title's own order does that).
+    #[test]
+    fn the_feeds_texts_hold_written_in_place_too() {
+        let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+        assert!(code.len() < source.len(), "the tests were not found");
+        let flat: String = code.replace("\n//! ", " ").replace("\n/// ", " ").replace("\n    /// ", " ");
+        assert!(!code.contains("copies queued (MB)"));
+        assert!(code.contains("the fed graphics heap per frame: ranges taken (MB), copied or written in place, at cache write-backs"));
+        for overclaim in ["every submission takes", "or submits a list, must find them on the card"] {
+            assert!(!flat.contains(overclaim), "`{overclaim}`");
+        }
+        assert!(flat.contains("the title announces a range before it submits the lists that read it"));
     }
 
     /// The census's line says what it bounds and what it does not see.
