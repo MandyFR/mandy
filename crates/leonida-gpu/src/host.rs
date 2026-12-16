@@ -1184,6 +1184,110 @@ mod graphics_queue_calls_tests {
             .find(&format!("crate::copyshare::{}([ranges, bytes, held_ns, wrote[0], wrote[1], wrote[2]]);", "fed_second")).expect("the feed's counts handed over");
         assert!(fed < line.find("if !made() {").expect("the return for no heap made"));
     }
+
+    /// The text of `fn name` in `source`.
+    fn fn_text<'a>(source: &'a str, name: &str) -> &'a str {
+        let (from, to) = fn_span(source, name);
+        &source[from..to]
+    }
+
+    /// The census of bytes changed under lists in flight (`crate::heapfeed`,
+    /// `LEONIDA_HEAP_CHECK=1`) reads 0 when any of its wiring is lost, and 0
+    /// is the reading that lets in-place writes go on. So the wiring is
+    /// held here: a list's reads are noted under its own submission's
+    /// number (the one started, not the last finished), every range of the
+    /// heap it reads is noted before anything can leave it out, an
+    /// announced range is counted first thing in `Feed::queue` (before the
+    /// in-place write and before the model takes the new bytes, after
+    /// which old and new are the same), against what has finished, and the
+    /// report says the counts.
+    #[test]
+    fn the_in_flight_census_is_fed_at_each_submission_and_read_before_the_bytes_go_up() {
+        let heapfeed = include_str!("heapfeed.rs");
+        let reads = &heapfeed[once(heapfeed, "\nimpl Reads {")..];
+        let check = fn_text(reads, "check");
+        once(check, "number: crate::host::started(),");
+        assert!(!check.contains("finished()"), "a list is noted under the submission started, its own");
+        let compare = fn_text(heapfeed, "compare_in");
+        let cut = once(compare, "if from >= to {");
+        let noted = once(compare, "inflight.sent(heap.end - heap.start, sent.number, from - heap.start, to - heap.start);");
+        let pieces = once(compare, "let pieces = outside(from, to, cards_own.as_slice());");
+        assert!(cut < noted && noted < pieces, "every range of the heap a list reads is noted, before the card's own are cut out");
+        let queue = fn_text(heapfeed, "queue");
+        let census = once(queue, "self.note_rewrite(start, from, to);");
+        let in_place = once(queue, "if let Some(card) = self.inplace {");
+        let upload = once(queue, "self.staging.cut_from(len, made)?");
+        assert!(census < in_place && in_place < upload);
+        let body = queue.find('{').expect("the body") + 1;
+        assert_eq!(queue[body..census].trim(), "#[cfg(feature = \"diagnostics\")]", "nothing in `queue` comes before the census");
+        let note = fn_text(heapfeed, "note_rewrite");
+        let landed = once(note, "inflight.landed(crate::host::finished());");
+        let changed = once(note, "let changed = inflight.rewritten(from - start, &model[from - start..to - start], &now);");
+        let ranges = once(note, "REWRITTEN[0].fetch_add(1, Ordering::Relaxed);");
+        let bytes = once(note, "REWRITTEN[1].fetch_add(changed, Ordering::Relaxed);");
+        assert!(landed < changed && changed < ranges && changed < bytes);
+        once(fn_text(heapfeed, "report"), "tracing::debug!(\"{}\", rewritten_line(frames));");
+        let line = fn_text(heapfeed, "rewritten_line");
+        once(line, "REWRITTEN.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames)");
+    }
+
+    /// `LEONIDA_FED_INPLACE` reaches the feed and what is said of it: the
+    /// switch is read under its own name, it decides how the fed copy is
+    /// asked for, under the feed's cap; the first fill learns of the
+    /// mapping before it queues its first range, and the start line says
+    /// how this copy is fed; the minute line's state is the asked
+    /// switch's, made before the line's lock is taken.
+    #[test]
+    fn the_in_place_switch_reaches_the_feed_and_the_lines_that_say_it() {
+        let perf = include_str!("perf_flags.rs");
+        once(fn_text(perf, "fed_inplace"), "env_asked(&ON, \"LEONIDA_FED_INPLACE\", ");
+        let shadow = include_str!("shadow.rs");
+        once(fn_text(shadow, "fed_for"), "Shadow::fed_copy(from, to - from, crate::perf_flags::fed_inplace())");
+        once(fn_text(shadow, "fed_copy"), "Shadow::fed_copy_capped(start, len, inplace, crate::heapfeed::INPLACE_MOST)");
+        // A refusal with the switch asked is said, with the count by reason, before the copy is made as before.
+        let capped = fn_text(shadow, "fed_copy_capped");
+        let asked = once(capped, "tracing::warn!(");
+        let before = capped[..asked].trim_end();
+        assert!(before.ends_with("if inplace {") && !before.ends_with("= if inplace {"), "said only when the switch was asked");
+        let said = once(capped, "crate::heapfeed::INPLACE.words()");
+        let as_before = once(capped, "host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?");
+        assert!(asked < said && said < as_before);
+        once(capped, "LEONIDA_FED_INPLACE was asked and its card buffer is not in card memory the");
+        let heapfeed = include_str!("heapfeed.rs");
+        let fill = fn_text(heapfeed, "fill");
+        let learnt = once(fill, "feed.inplace = shadow.inplace();");
+        let first = once(fill, "feed.queue(start, start, end, &mut made)");
+        assert!(learnt < first, "the first fill is written in place too");
+        once(fill, "fed_words(shadow.inplace().is_some())");
+        let copyshare = include_str!("copyshare.rs");
+        once(fn_text(copyshare, "in_place_state"), "in_place_state_of(crate::perf_flags::fed_inplace())");
+        let second = fn_text(copyshare, "second");
+        let state = once(second, "let state = in_place_state();");
+        let locked = once(second, "MINUTE.lock()");
+        let handed = once(second, "&state,");
+        assert!(state < locked && locked < handed);
+    }
+
+    /// A buffer in a mapped heap of its own is asked of the route with the
+    /// host's own answers (which card memory the CPU maps, Wine, the
+    /// caller's cap, the card's room), each refusal is counted, and so is
+    /// what was made.
+    #[test]
+    fn a_mapped_heap_is_routed_by_the_hosts_kind_wine_the_cap_and_the_room_and_counted() {
+        let body = host_fn("uav_buffer_in_mapped_heap");
+        let bytes = once(body, "let bytes = lead.saturating_add(size);");
+        let routed = once(
+            body,
+            &format!("crate::cardwrite::{}(self.card_mapped_kind(), on_wine(), || bytes <= most, || crate::cardmem::may_place(bytes))", "route"),
+        );
+        let refused = once(body, "refuse(why);");
+        let made = once(body, &format!("crate::cardwrite::{}(&self.device, size, lead)", "mapped_uav_heap"));
+        let host_refused = once(body, "refuse(crate::cardwrite::Refused::Host);");
+        let counted = once(body, "tally.made(bytes);");
+        assert!(bytes < routed && routed < refused && refused < made && made < host_refused && host_refused < counted);
+        assert_eq!(body.matches("return None;").count(), 2, "one return for each refusal");
+        once(body, "if tally.refused(why) {");
+    }
 }
 
 #[cfg(test)]

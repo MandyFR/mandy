@@ -333,8 +333,13 @@ fn second_into(
 /// What was made in card memory the CPU maps since the start, for the
 /// switches that were asked; empty with none.
 fn in_place_state() -> String {
+    in_place_state_of(crate::perf_flags::fed_inplace())
+}
+
+/// [`in_place_state`] with `fed`: whether the fed heap's switch was asked.
+fn in_place_state_of(fed: bool) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if crate::perf_flags::fed_inplace() {
+    if fed {
         parts.push(format!("the fed heap {}", crate::heapfeed::INPLACE.words()));
     }
     parts.join("; ")
@@ -668,6 +673,20 @@ mod tests {
         assert!(
             line.contains("written in place: 0 of the ranges taken"),
             "{line}"
+        );
+    }
+
+    #[test]
+    fn the_in_place_state_is_said_only_for_a_switch_that_was_asked() {
+        assert_eq!(in_place_state_of(false), "");
+        let state = in_place_state_of(true);
+        assert!(
+            state.starts_with("the fed heap ") && state.contains(" made ("),
+            "{state}"
+        );
+        assert!(
+            !state.contains(';') || state.contains("; not made: "),
+            "{state}"
         );
     }
 }

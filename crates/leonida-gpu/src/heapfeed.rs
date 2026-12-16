@@ -1250,7 +1250,7 @@ mod reads {
     pub(super) const UNREAD: usize = 8;
     pub(super) const WIDE: usize = 9;
     /// The bytes of the widest ask compared.
-    pub(super) const WIDEST: u64 = 1 << 20;
+    pub(super) const WIDEST: u64 = super::WIDEST_READ;
     /// The differing ranges said in full between two reports, at most:
     /// this many for each part of the heap, none of them said before (the
     /// ranges of a run's start do not use up the world's).
@@ -1655,12 +1655,22 @@ impl Follow {
 /// both from the first that differs.
 #[cfg(feature = "diagnostics")]
 fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
+    let mut feed = feed();
+    let Some(heap) = feed.heap.as_ref().map(|heap| (heap.start, heap.end)) else { return };
+    compare_in(&mut feed, heap, ranges, sent);
+}
+
+/// [`compare`] in `feed`, whose heap is title memory `[heap.0, heap.1)`:
+/// apart from the feed's lock and its card buffer, so that a test can hand
+/// it a feed of its own.
+#[cfg(feature = "diagnostics")]
+fn compare_in(feed: &mut Feed, heap: (usize, usize), ranges: &[(u64, u64, Asker)], sent: Sent) {
     let add = |at: usize, n: u64| {
         READS[at].fetch_add(n, Ordering::Relaxed);
     };
-    let mut feed = feed();
-    let Feed { heap, model, follow, cards_own, regions, inflight, .. } = &mut *feed;
-    let (Some(heap), Some(model)) = (heap.as_ref(), model.as_ref()) else { return };
+    let heap = heap.0..heap.1;
+    let Feed { model, follow, cards_own, regions, inflight, .. } = feed;
+    let Some(model) = model.as_ref() else { return };
     let transient = (TRANSIENT[0].load(Ordering::Relaxed) as usize, TRANSIENT[1].load(Ordering::Relaxed) as usize);
     let late = FLIPS.load(Ordering::Relaxed).saturating_sub(sent.recorded);
     let mut now: Vec<u8> = Vec::new();
@@ -1758,6 +1768,35 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
     }
 }
 
+/// The bytes of the widest ask the check compares ([`reads::WIDEST`]).
+#[cfg(any(feature = "diagnostics", test))]
+const WIDEST_READ: u64 = 1 << 20;
+
+/// The census's line ([`REWRITTEN`], taken), per frame over `frames`.
+#[cfg(feature = "diagnostics")]
+fn rewritten_line(frames: f64) -> String {
+    let [ranges, bytes, full] = REWRITTEN.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    rewritten_words(ranges, bytes, full)
+}
+
+/// The census's line for `ranges` announced ranges that changed `bytes`
+/// bytes under lists in flight and `full` reads not noted. It bounds, per
+/// page, the reads the check notes ([`Reads::note`]) and no others: what
+/// that leaves out is named, since a 0 here says nothing of those reads.
+#[cfg(any(feature = "diagnostics", test))]
+fn rewritten_words(ranges: f64, bytes: f64, full: f64) -> String {
+    format!(
+        "the fed graphics heap's check, bytes changed under lists in flight, per frame:\n  \
+         {ranges:.2} announced ranges changed {bytes:.0} bytes in 4 KiB pages that lists not yet finished on the card were sent to read\n  \
+         an upper bound per page over the reads the check notes (a page counts whole), not over all reads; {full:.2} reads not noted, the note full\n  \
+         not seen at all: reads through unordered-access views, of a copy's destination, of the view heap's views picked by index,\n  \
+         of whole copies read for ray tracing, asks of no declared size and asks wider than {} bytes\n  \
+         the reads line counts those as \"not compared\": read this figure beside them, a 0 here clears only the reads noted\n  \
+         written in place these bytes reach the card at the announcement; fed by copies, at the next submission's copy",
+        WIDEST_READ,
+    )
+}
+
 /// A host queue's name for the check's lines.
 #[cfg(feature = "diagnostics")]
 fn queue_words(queue: usize) -> &'static str {
@@ -1776,13 +1815,7 @@ pub(crate) fn report(frames: f64) {
         "the fed graphics heap's check per frame: {flips:.2} flips checked, {bytes:.0} bytes of title memory differing \
          from what went up, in {pages:.1} pages of 4 KiB, {own:.0} of the bytes in the card's own ranges"
     );
-    let [ranges, bytes, full] = REWRITTEN.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
-    tracing::debug!(
-        "the fed graphics heap's check, bytes changed under lists in flight, per frame: {ranges:.2} announced ranges changed \
-         {bytes:.0} bytes in 4 KiB pages that lists not yet finished on the card were sent to read (an upper bound: a page \
-         counts whole; wide views and views of no declared size are not noted); {full:.2} reads not noted, the note full. \
-         Written in place these bytes reach the card at the announcement; fed by copies, at the next submission's copy"
-    );
+    tracing::debug!("{}", rewritten_line(frames));
     let r = READS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     let mut by = std::mem::take(&mut *READS_BY.lock().unwrap_or_else(|e| e.into_inner()));
     by.sort_unstable_by_key(|&(_, (ranges, _))| std::cmp::Reverse(ranges));
@@ -2440,6 +2473,7 @@ mod tests {
     #[test]
     fn a_range_written_in_place_queues_nothing_and_is_fenced_when_the_lock_is_let_go() {
         static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        let _counted = counted();
         let title: Vec<u8> = (0..8192u32).map(|i| (i * 7 + 3) as u8).collect();
         let mut card_memory = vec![0xAAu8; 8192];
         // SAFETY: the test's own bytes, written under `LOCK` only.
@@ -2516,5 +2550,165 @@ mod tests {
         assert_eq!(flying.full, 2);
         flying.landed(9);
         assert!(flying.pages.iter().all(|&n| n == 0), "every page's count came back to 0");
+    }
+
+    /// One at a time for the tests that read the feed's counts ([`WROTE`],
+    /// [`COUNTS`], `REWRITTEN`): they are the process's.
+    fn counted() -> std::sync::MutexGuard<'static, ()> {
+        static COUNTED: Mutex<()> = Mutex::new(());
+        COUNTED.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wrote() -> [u64; 3] {
+        WROTE.each_ref().map(|c| c.load(Ordering::Relaxed))
+    }
+
+    fn over(memory: &mut [u8]) -> crate::cardwrite::CardBytes {
+        // SAFETY: the test's own bytes, written by this thread only.
+        unsafe { crate::cardwrite::CardBytes::new(memory.as_mut_ptr(), memory.len()) }.expect("a mapping")
+    }
+
+    /// Written in place without the check: a range is counted with its
+    /// bytes; one whose title memory cannot be read goes in as zeros and is
+    /// counted as a faulted read too; one outside the mapping is counted
+    /// apart, with no byte.
+    #[test]
+    fn a_range_written_in_place_is_counted_and_one_that_cannot_be_read_goes_in_as_zeros() {
+        let _counted = counted();
+        let title: Vec<u8> = (0..4096u32).map(|i| (i * 5 + 1) as u8).collect();
+        let mut card_memory = vec![0xAAu8; 4096];
+        let mut feed = Feed::empty();
+        feed.inplace = Some(over(&mut card_memory));
+        let mut made: Option<Made> = None;
+        let (before, faulted) = (wrote(), COUNTS[FAULTED].load(Ordering::Relaxed));
+        let since = || {
+            let now = wrote();
+            ([now[0] - before[0], now[1] - before[1], now[2] - before[2]], COUNTS[FAULTED].load(Ordering::Relaxed) - faulted)
+        };
+        // The null page is not readable: a heap that "starts" at 0.
+        assert!(feed.queue(0, 16, 80, &mut made).is_ok());
+        assert_eq!(since(), ([1, 64, 0], 1), "zeros went in: written, and a faulted read");
+        assert_eq!(&card_memory[16..80], &[0; 64]);
+        assert!(card_memory[..16].iter().chain(&card_memory[80..]).all(|&b| b == 0xAA));
+        let start = title.as_ptr() as usize;
+        assert!(feed.queue(start, start + 200, start + 500, &mut made).is_ok());
+        assert_eq!(since(), ([2, 364, 0], 1), "a range read whole is no faulted read");
+        assert_eq!(&card_memory[200..500], &title[200..500]);
+        assert!(feed.queue(start, start + 4090, start + 4100, &mut made).is_ok());
+        assert_eq!(since(), ([2, 364, 1], 1), "outside the mapping: counted apart, no byte");
+        assert!(card_memory[4090..].iter().all(|&b| b == 0xAA));
+        assert!(feed.unfenced && feed.queued.is_empty() && made.is_none());
+    }
+
+    /// With the check, a range written in place goes title memory -> model
+    /// -> mapping (the mapping is never read: the model is what the card
+    /// holds), and is counted as without the check; a range outside the
+    /// mapping is counted apart.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn with_the_check_a_range_written_in_place_goes_through_the_model() {
+        let _counted = counted();
+        let title: Vec<u8> = (0..8192u32).map(|i| (i * 3 + 7) as u8).collect();
+        // A mapping shorter than the heap, to show a range outside it.
+        let mut card_memory = vec![0xAAu8; 4096];
+        let mut feed = Feed::empty();
+        feed.inplace = Some(over(&mut card_memory));
+        feed.model = Some(vec![0x55; 8192]);
+        let start = title.as_ptr() as usize;
+        let mut made: Option<Made> = None;
+        let before = wrote();
+        let since = || {
+            let now = wrote();
+            [now[0] - before[0], now[1] - before[1], now[2] - before[2]]
+        };
+        assert!(feed.queue(start, start + 100, start + 356, &mut made).is_ok());
+        assert_eq!(since(), [1, 256, 0]);
+        let model = feed.model.as_ref().expect("the model");
+        assert_eq!(&model[100..356], &title[100..356], "the model took the bytes");
+        assert!(model[..100].iter().chain(&model[356..]).all(|&b| b == 0x55));
+        assert_eq!(&card_memory[100..356], &title[100..356], "and the mapping holds the model's");
+        assert!(card_memory[..100].iter().chain(&card_memory[356..]).all(|&b| b == 0xAA));
+        assert!(feed.queue(start, start + 4000, start + 4200, &mut made).is_ok());
+        assert_eq!(since(), [1, 256, 1], "outside the mapping: counted apart, no byte counted written");
+        assert!(card_memory[356..].iter().all(|&b| b == 0xAA));
+        assert!(feed.unfenced && feed.queued.is_empty() && made.is_none());
+    }
+
+    /// The census as the check feeds and reads it: a read noted at a list's
+    /// submission ([`compare_in`]), then an announced range whose title
+    /// bytes changed under it ([`Feed::queue`]), is counted with its bytes
+    /// before the model takes them, and said by the report's line.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_census_counts_a_change_announced_under_a_read_noted_at_a_lists_submission() {
+        let _counted = counted();
+        let mut title: Vec<u8> = (0..12288u32).map(|i| (i * 7 + 3) as u8).collect();
+        let start = title.as_ptr() as usize;
+        let mut card_memory = vec![0u8; 12288];
+        let mut feed = Feed::empty();
+        feed.inplace = Some(over(&mut card_memory));
+        // What the card holds: title memory as it is now.
+        feed.model = Some(title.clone());
+        // A list of a submission that never finishes here reads 100 bytes
+        // of the heap's second page.
+        let sent = Sent { queue: usize::MAX, held: false, number: u64::MAX, recorded: 0 };
+        compare_in(&mut feed, (start, start + title.len()), &[((start + 4196) as u64, 100, ("a test's read", None))], sent);
+        assert_eq!(feed.inflight.noted.len(), 1, "the read is noted for the census");
+        let _ = rewritten_line(1.0);
+        // The title changes three bytes of that page and one of the first,
+        // and announces both pages.
+        for at in [100, 5000, 5001, 8000] {
+            title[at] ^= 0xFF;
+        }
+        let mut made: Option<Made> = None;
+        assert!(feed.queue(start, start, start + 8192, &mut made).is_ok());
+        assert_eq!(&feed.model.as_ref().expect("the model")[..8192], &title[..8192]);
+        assert_eq!(&card_memory[..8192], &title[..8192]);
+        // The same bytes announced again change nothing under the read.
+        assert!(feed.queue(start, start, start + 8192, &mut made).is_ok());
+        let line = rewritten_line(1.0);
+        assert!(line.contains("1.00 announced ranges changed 3 bytes in 4 KiB pages"), "{line}");
+        assert!(line.contains("0.00 reads not noted"), "{line}");
+        let again = rewritten_line(1.0);
+        assert!(again.contains("0.00 announced ranges changed 0 bytes"), "the counts begin anew at each line: {again}");
+    }
+
+    /// The census's line says what it bounds and what it does not see.
+    #[test]
+    fn the_census_line_names_the_reads_it_does_not_see() {
+        let line = rewritten_words(2.0, 300.0, 0.5);
+        assert!(line.contains("2.00 announced ranges changed 300 bytes in 4 KiB pages"), "{line}");
+        assert!(line.contains("0.50 reads not noted, the note full"), "{line}");
+        assert!(line.contains("an upper bound per page over the reads the check notes"), "{line}");
+        for unseen in [
+            "unordered-access views",
+            "a copy's destination",
+            "the view heap's views picked by index",
+            "whole copies read for ray tracing",
+            "asks of no declared size",
+            "asks wider than 1048576 bytes",
+        ] {
+            assert!(line.contains(unseen), "`{unseen}` is not named: {line}");
+        }
+        assert!(line.contains("\"not compared\""), "it points at the reads line's counts: {line}");
+        assert!(!line.contains("(an upper bound: a page counts whole"), "the old wording, which claimed a bound over all reads: {line}");
+        assert!(line.lines().all(|l| l.len() <= 200), "{line}");
+    }
+
+    /// A page's count holds every note kept: with the note full of reads
+    /// of one page, all landed but the last, the page is still read.
+    #[test]
+    fn a_page_every_kept_note_reads_is_still_read_while_the_last_is_in_flight() {
+        let mut flying = InFlight::new();
+        let heap = 8 << 10;
+        for number in 1..=InFlight::MOST as u64 {
+            flying.sent(heap, number, 0, 1);
+        }
+        assert_eq!(flying.full, 0, "every one was kept");
+        flying.landed(InFlight::MOST as u64 - 1);
+        assert_eq!(flying.noted.len(), 1);
+        assert_eq!(flying.rewritten(0, &[0u8; 8], &[1u8; 8]), 8, "the last submission still reads the page");
+        flying.landed(InFlight::MOST as u64);
+        assert_eq!(flying.rewritten(0, &[0u8; 8], &[1u8; 8]), 0);
     }
 }
