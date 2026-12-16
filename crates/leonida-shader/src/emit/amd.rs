@@ -193,8 +193,17 @@ pub static HEAP_INDICES_APART: AmdForm = AmdForm::new("LEONIDA_HEAP_INDICES_APAR
 // Adapted: see docs/credits.md.
 pub static HELPER_HANDLES: AmdForm = AmdForm::new("LEONIDA_HELPER_HANDLES");
 
+/// `LEONIDA_DWORD_COMPARES`: 64-bit integers are compared by their dwords, the high ones
+/// first (`lower.rs` `Lower::compare64`: `v_cmp_*_u64`, `v_cmp_*_i64` and the carry of
+/// `v_mad_u64_u32`), not as one 64-bit compare, which AMD's D3D12 compiler orders as if the
+/// dwords were swapped where the two sides share one: wrong in 124 of 324 cases on an RX 7900
+/// XT and on an RX 9070, other ports measured, where WARP and NVIDIA are right. Both forms
+/// give the same for every value.
+// Adapted: see docs/credits.md.
+pub static DWORD_COMPARES: AmdForm = AmdForm::new("LEONIDA_DWORD_COMPARES");
+
 /// Every form of this module ([`forms`]).
-static FORMS: [&AmdForm; 8] = [
+static FORMS: [&AmdForm; 9] = [
     &COHERENT_VIEWS,
     &HEAP_FIRST_LANE,
     &BVH_FENCES,
@@ -203,6 +212,7 @@ static FORMS: [&AmdForm; 8] = [
     &KILLS_GO_ON,
     &HEAP_INDICES_APART,
     &HELPER_HANDLES,
+    &DWORD_COMPARES,
 ];
 
 /// The forms of this module, for the translation cache's key and the log.

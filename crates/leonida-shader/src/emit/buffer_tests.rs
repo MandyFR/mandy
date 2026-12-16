@@ -1647,6 +1647,70 @@ mod gpu {
         }
     }
 
+    // amd-only: begin
+    /// `LEONIDA_DWORD_COMPARES`: every 64-bit compare, and the carry of `v_mad_u64_u32`, gives
+    /// on the host what it gives here, with the form on an AMD host has and without, where the
+    /// two sides share a dword too.
+    #[test]
+    fn dword_compares_of_64_bit_integers_are_exact() {
+        let edges = [0, 1, 2, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFE, 0xFFFF_FFFF];
+        let mut cases = Vec::new();
+        for a in edges {
+            for b in edges {
+                for c in edges {
+                    cases.push([a, b, c, 5]);
+                    cases.push([a, b, c, a]);
+                }
+            }
+        }
+        let wide = |lo: u32, hi: u32| u64::from(hi) << 32 | u64::from(lo);
+        let vop3 = |op: u32, dst: u32, carry: u32, src: [u16; 3]| {
+            [0x35 << 26 | op << 16 | carry << 8 | dst, u32::from(src[2]) << 18 | u32::from(src[1]) << 9 | u32::from(src[0])]
+        };
+        // v_cndmask_b32_e64 v0, 0, 1, s[20:21]'s low half: the compare's result as a number.
+        let as_number = vop3(0x101, 0, 0, [128, 129, 20]);
+        type Holds = fn(u64, u64) -> bool;
+        let compares: [(u32, Holds); 12] = [
+            (0xA1, |a, b| (a as i64) < b as i64),
+            (0xA2, |a, b| a == b),
+            (0xA3, |a, b| a as i64 <= b as i64),
+            (0xA4, |a, b| a as i64 > b as i64),
+            (0xA5, |a, b| a != b),
+            (0xA6, |a, b| a as i64 >= b as i64),
+            (0xE1, |a, b| a < b),
+            (0xE2, |a, b| a == b),
+            (0xE3, |a, b| a <= b),
+            (0xE4, |a, b| a > b),
+            (0xE5, |a, b| a != b),
+            (0xE6, |a, b| a >= b),
+        ];
+        for amd in [false, true] {
+            crate::emit::amd::TEST_HOST_AMD.set(Some(amd));
+            // v[1:2] against v[2:3]: v2 is the high dword of one and the low one of the other.
+            let built = compares.map(|(op, holds)| {
+                let mut body = vop3(op, 20, 0, [vgpr(1), vgpr(2), 0]).to_vec();
+                body.extend(as_number);
+                (op, holds, build_valu_cs(&body))
+            });
+            // v[6:7] = v1 * v2 + v[2:3], its carry in s20: the addend shares v2.
+            let mut body = vop3(0x176, 6, 20, [vgpr(1), vgpr(2), vgpr(2)]).to_vec();
+            body.extend(as_number);
+            let carry = build_valu_cs(&body);
+            crate::emit::amd::TEST_HOST_AMD.set(None);
+            for (op, holds, shader) in &built {
+                run_cases(shader, &cases, |label, [a, b, c, d], got| {
+                    let want = u32::from(holds(wide(a, b), wide(b, c)));
+                    assert_eq!(got, want, "{label}, amd forms {amd}, op {op:#x}, {:#x?}", [a, b, c, d]);
+                });
+            }
+            run_cases(&carry, &cases, |label, [a, b, c, d], got| {
+                let want = (u64::from(a) * u64::from(b)).overflowing_add(wide(b, c)).1;
+                assert_eq!(got, u32::from(want), "{label}, amd forms {amd}, carry, {:#x?}", [a, b, c, d]);
+            });
+        }
+    }
+
+    // amd-only: end
     const VCC_LO: u32 = 106;
     const EXEC_LO: u32 = 126;
     /// VOPC `v_cmp_eq_u32 vcc_lo, k, v0` (`k` an inline constant 0..=64; v0: the thread's id).
