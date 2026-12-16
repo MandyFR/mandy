@@ -1271,3 +1271,20 @@ mod quiet_title_watchdog_tests {
         assert!(finished.load(Ordering::Acquire));
     }
 }
+
+#[cfg(test)]
+mod title_rebar_start_tests {
+    /// `LEONIDA_TITLE_REBAR=taken`: the card region's start is asked here,
+    /// once, after the probe's and before the title runs, and nothing else
+    /// of the region is reached from the app (while its routing waits, that
+    /// start makes no region: `leonida_gpu::titleregion`).
+    #[test]
+    fn the_card_regions_start_is_asked_once_after_the_probes() {
+        let source = include_str!("run.rs");
+        let code = source.split("mod title_rebar_start_tests").next().expect("the code before this test");
+        let probe = code.find("leonida_gpu::titlebar::probe_at_start(crate::hooks::WC_HEAP);").expect("the probe's start");
+        let start = code.find("    leonida_gpu::titleregion::start();").expect("the card region's start");
+        assert!(probe < start);
+        assert_eq!(code.matches("titleregion::").count(), 1, "the start, and nothing else of the region");
+    }
+}

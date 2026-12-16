@@ -19829,8 +19829,10 @@ impl Host {
     /// all of it, mapped: what a range of title memory would be made of
     /// (`crate::titlebar`). `GPU_UPLOAD` only, and made directly, not through
     /// the allocator library, so that the mapping is one heap's. Not counted
-    /// in a pool: only `LEONIDA_TITLE_REBAR=probe` makes one, and releases it
-    /// at once. `each` is told before and after each of the three calls.
+    /// in a pool here: the probe (`LEONIDA_TITLE_REBAR=probe`) makes one and
+    /// releases it at once; the card region's (`crate::titleregion`), kept
+    /// for the run, is counted by what installs it. `each` is told before
+    /// and after each of the three calls.
     pub(crate) fn title_mapped_heap(
         &self,
         size: u64,

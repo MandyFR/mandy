@@ -6756,9 +6756,9 @@ mod tests {
         let region = Region::new(base, size, route);
         let token = |_: u64| 0x5000;
         // (A block before it: the copy is not at the heap's start.)
-        let lead = region.allocate(Some(Kind::TakenRing), 3 * GRANULE, &|_| true, &token, &|_| {}).expect("a block");
+        let lead = region.allocate(Some(Kind::TakenRing), 3 * GRANULE, &|_| true, &token).expect("a block");
         const LEN: usize = 70_000;
-        let at = region.allocate(Some(Kind::TakenRing), LEN, &|_| true, &token, &|_| {}).expect("a block");
+        let at = region.allocate(Some(Kind::TakenRing), LEN, &|_| true, &token).expect("a block");
         let offset = region.place(at, LEN.next_multiple_of(GRANULE)).expect("the block's place");
         assert_eq!((lead, at, offset), (base, base + 3 * GRANULE, 3 * GRANULE as u64));
         // The block is a taken buffer for the time of the test.

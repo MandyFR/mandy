@@ -18,8 +18,10 @@
 //!   never sees a region address: each block carries a small allocation of
 //!   the title's own (its token), which is what the title frees.
 //! - [`allocate`], [`give_back`], [`stray_free`], [`place`]: the same on the
-//!   process's region, and nothing where there is none.
-//! - [`start`]: where the region is made, once, before the title runs.
+//!   process's region, and nothing where there is none. A block's rest is
+//!   told by the host's submissions and the frame ([`Clock`]).
+//! - [`start`]: where the region is made, once, before the title runs;
+//!   [`install`]: what makes a mapping the process's region.
 //!
 //! **Not routed yet.** How the title's release path gives a buffer's memory
 //! back is being measured (the release-path lines of
@@ -30,7 +32,15 @@
 //! start without the switch, and the region's own code runs in tests only.
 //!
 //! The region's memory is written here (a block is zeroed when it is handed
-//! out) and never read: a read of it crosses the bus.
+//! out) and never read by this file: a read of it crosses the bus. The
+//! layer's other readers of title memory are not held off here. A taken
+//! buffer's own paths do not read it once its copy is in the region (no
+//! upload at a lock's close, `crate::shadow`); the diagnostics' readers
+//! leave a card region alone (`crate::regions::meets_card_region`); and any
+//! other read of title memory that meets a card region is counted by the
+//! census of a diagnostics build (`crate::titlecensus`, "card region per
+//! frame: layer reads"), which sees it only once the region's range is
+//! registered ([`install`]). A release build has no such count.
 //!
 //! With the switch unset (and, until the routing is wired, with it set) no
 //! region exists: [`place`] is one load of an empty cell at the making of a
@@ -107,10 +117,12 @@ impl Blocks {
         self.free.insert(at, len);
     }
 
-    /// A block for `asked` bytes carrying `token`: the lowest free range that
-    /// holds its granules. Blocks that have `rested` go back to the free
-    /// ranges first. `None`: no bytes asked, or no range holds it.
-    pub fn alloc(&mut self, asked: usize, token: u64, rested: impl Fn(Stamp) -> bool) -> Option<usize> {
+    /// Room for `asked` bytes, taken out of the free ranges: the lowest
+    /// range that holds its granules, as (offset, bytes). Blocks that have
+    /// `rested` go back to the free ranges first. `None`: no bytes asked, or
+    /// no range holds it. What is taken is no block yet: [`Blocks::hand`]
+    /// makes it one, [`Blocks::put_free`] gives it back as it was.
+    fn take(&mut self, asked: usize, rested: impl Fn(Stamp) -> bool) -> Option<(usize, usize)> {
         let (back, still): (Vec<_>, Vec<_>) = std::mem::take(&mut self.resting).into_iter().partition(|r| rested(r.2));
         self.resting = still;
         for (at, len, _) in back {
@@ -125,8 +137,21 @@ impl Blocks {
         if range > len {
             self.free.insert(at + len, range - len);
         }
+        Some((at, len))
+    }
+
+    /// The room [`Blocks::take`] gave is a live block for `asked` bytes carrying `token`.
+    fn hand(&mut self, (at, len): (usize, usize), asked: usize, token: u64) {
         self.live.insert(at, Live { len, asked, token });
-        Some(at)
+    }
+
+    /// A block for `asked` bytes carrying `token`: the lowest free range that
+    /// holds its granules. Blocks that have `rested` go back to the free
+    /// ranges first. `None`: no bytes asked, or no range holds it.
+    pub fn alloc(&mut self, asked: usize, token: u64, rested: impl Fn(Stamp) -> bool) -> Option<usize> {
+        let room = self.take(asked, rested)?;
+        self.hand(room, asked, token);
+        Some(room.0)
     }
 
     /// The block at `at` is freed at `stamp`: its token. `None`: no live block starts there.
@@ -195,36 +220,36 @@ impl Region {
     /// A block for a creation of `kind` allocating `size` bytes, if the
     /// route takes the kind: its address, zeroed, with a token of
     /// [`TOKEN`] bytes from `title_alloc`. `None`: the title's allocator
-    /// makes it (a kind not routed, no bytes, no token, or no room; the last
-    /// two counted, the token given back through `title_free`).
+    /// makes it (a kind not routed, no bytes, no room, or no token; the last
+    /// two counted). The room is found first and the token asked after, with
+    /// the blocks' lock let go: a creation the region has no room for costs
+    /// the title's allocator nothing, and room whose token was refused goes
+    /// straight back to the free ranges (it was never handed out, so it has
+    /// nothing to rest from).
     pub fn allocate(
         &self,
         kind: Option<crate::wcheap::Kind>,
         size: usize,
         rested: &dyn Fn(Stamp) -> bool,
         title_alloc: &dyn Fn(u64) -> u64,
-        title_free: &dyn Fn(u64),
     ) -> Option<usize> {
         if size == 0 || !kind.is_some_and(|kind| self.route.routes(kind)) {
             return None;
         }
-        let token = title_alloc(TOKEN);
-        if token == 0 {
-            self.counts[4].fetch_add(1, Relaxed);
-            return None;
-        }
-        let block = {
-            let mut blocks = self.blocks();
-            blocks.alloc(size, token, rested).and_then(|at| blocks.block(at).map(|(len, _)| (at, len)))
-        };
-        let Some((at, len)) = block else {
-            title_free(token);
+        let Some((at, len)) = self.blocks().take(size, rested) else {
             self.counts[3].fetch_add(1, Relaxed);
             return None;
         };
+        let token = title_alloc(TOKEN);
+        if token == 0 {
+            self.blocks().put_free(at, len);
+            self.counts[4].fetch_add(1, Relaxed);
+            return None;
+        }
+        self.blocks().hand((at, len), size, token);
         // SAFETY: a block of the region's mapping, `len` bytes, no one else's
-        // (handed out under the lock; rested since its last owner). Written,
-        // not read.
+        // (taken under the lock and not yet given to the caller; rested since
+        // its last owner). Written, not read.
         unsafe { std::ptr::write_bytes((self.base + at) as *mut u8, 0, len) };
         // The zeros are on the bus before the title or the card has the block.
         crate::cardwrite::fence();
@@ -256,9 +281,14 @@ impl Region {
         stray
     }
 
-    /// The live block that starts at the address `at`: its offset in the region and its bytes.
+    /// The live block that starts at the address `at`: its offset in the
+    /// region and its bytes. An address outside the region is answered
+    /// without the blocks' lock.
     pub fn block(&self, at: usize) -> Option<(usize, usize)> {
-        let offset = at.checked_sub(self.base)?;
+        if !self.holds(at) {
+            return None;
+        }
+        let offset = at - self.base;
         self.blocks().block(offset).map(|(len, _)| (offset, len))
     }
 
@@ -280,70 +310,141 @@ impl Region {
     }
 }
 
-/// The process's region, once made.
-static REGION: OnceLock<Region> = OnceLock::new();
+/// A region with what keeps its mapping alive: the two are installed as one
+/// ([`install`]), so a region is never there without its mapping.
+pub(crate) struct Here<M> {
+    region: Region,
+    mapped: M,
+}
 
 /// The region's mapping: kept for the run.
 struct Card(Mapped);
 // SAFETY: D3D12 heaps and resources are free-threaded; the mapping's address
-// is plain data, and nothing here reads or writes through it but
-// `Region::allocate`, under the blocks' lock.
+// is plain data, and nothing here reads through it or writes through it but
+// `Region::allocate`, which zeroes a block no one else has: taken under the
+// blocks' lock, written with the lock let go, before its address is given
+// to anyone.
 unsafe impl Send for Card {}
 // SAFETY: as above.
 unsafe impl Sync for Card {}
-static CARD: OnceLock<Card> = OnceLock::new();
+
+/// The process's region and its mapping, once made.
+static HERE: OnceLock<Here<Card>> = OnceLock::new();
 
 /// Routed creations that found no region (the switch says `taken`; the region was not made).
 static NO_REGION: AtomicU64 = AtomicU64::new(0);
 
+/// `mapped`, a mapping of card memory at `base`, becomes the region of
+/// `cell` for `route` ([`Route::region_bytes`] bytes), and `told` is called
+/// once with it, its address and its bytes. False, with `mapped` let go and
+/// nothing told: `cell` has a region already. The cell is set first and the
+/// range told after: no range is ever told whose mapping is not kept.
+pub(crate) fn install<M>(
+    cell: &OnceLock<Here<M>>,
+    mapped: M,
+    base: usize,
+    route: Route,
+    told: &dyn Fn(&M, usize, usize),
+) -> bool {
+    let size = route.region_bytes();
+    if cell.set(Here { region: Region::new(base, size, route), mapped }).is_err() {
+        return false;
+    }
+    if let Some(here) = cell.get() {
+        told(&here.mapped, base, size);
+    }
+    true
+}
+
+fn region() -> Option<&'static Region> {
+    HERE.get().map(|here| &here.region)
+}
+
 /// Whether the region is made.
 pub fn ready() -> bool {
-    REGION.get().is_some()
+    region().is_some()
 }
 
-fn now() -> Stamp {
-    Stamp { started: crate::host::started(), frame: crate::frame::current() }
+/// What a block's rest is told by: the last submission started, the last
+/// finished, and the frame.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Clock {
+    pub started: u64,
+    pub finished: u64,
+    pub frame: u64,
 }
 
-/// [`Region::allocate`] on the process's region. `None`: the title's allocator makes it.
-pub fn allocate(
+fn clock() -> Clock {
+    Clock { started: crate::host::started(), finished: crate::host::finished(), frame: crate::frame::current() }
+}
+
+/// [`Region::allocate`] on `region`, a block having rested by `clock`
+/// ([`rested`]). With no region, a creation `taken` (what the switch asks)
+/// routes is counted in `no_region`. `None`: the title's allocator makes it.
+pub(crate) fn allocate_in(
+    region: Option<&Region>,
+    taken: Option<Route>,
+    no_region: &AtomicU64,
+    clock: &dyn Fn() -> Clock,
     kind: Option<crate::wcheap::Kind>,
     size: usize,
     title_alloc: &dyn Fn(u64) -> u64,
-    title_free: &dyn Fn(u64),
 ) -> Option<usize> {
-    let Some(region) = REGION.get() else {
+    let Some(region) = region else {
         if size > 0
-            && let (Some(route), Some(kind)) = (crate::titlebar::classes().taken, kind)
+            && let (Some(route), Some(kind)) = (taken, kind)
             && route.routes(kind)
         {
-            NO_REGION.fetch_add(1, Relaxed);
+            no_region.fetch_add(1, Relaxed);
         }
         return None;
     };
-    let rested = |stamp| rested(stamp, crate::host::finished(), crate::frame::current());
-    region.allocate(kind, size, &rested, title_alloc, title_free)
+    let rested = |stamp| {
+        let now = clock();
+        rested(stamp, now.finished, now.frame)
+    };
+    region.allocate(kind, size, &rested, title_alloc)
 }
 
-/// [`Region::give_back`] on the process's region; `memory` itself with none.
-pub fn give_back(memory: usize) -> Option<u64> {
-    match REGION.get() {
-        Some(region) => region.give_back(memory, now()),
+/// [`Region::give_back`] on `region`, the release stamped by `clock`;
+/// `memory` itself with no region.
+pub(crate) fn give_back_in(region: Option<&Region>, clock: &dyn Fn() -> Clock, memory: usize) -> Option<u64> {
+    match region {
+        Some(region) => {
+            let now = clock();
+            region.give_back(memory, Stamp { started: now.started, frame: now.frame })
+        }
         None => Some(memory as u64),
     }
 }
 
+/// [`Region::place`] on the region of `here`, with what keeps its mapping.
+pub(crate) fn place_in<M>(here: Option<&Here<M>>, start: usize, size: usize) -> Option<(&M, u64)> {
+    let here = here?;
+    Some((&here.mapped, here.region.place(start, size)?))
+}
+
+/// [`Region::allocate`] on the process's region. `None`: the title's allocator makes it.
+pub fn allocate(kind: Option<crate::wcheap::Kind>, size: usize, title_alloc: &dyn Fn(u64) -> u64) -> Option<usize> {
+    allocate_in(region(), crate::titlebar::classes().taken, &NO_REGION, &clock, kind, size, title_alloc)
+}
+
+/// [`Region::give_back`] on the process's region; `memory` itself with none.
+pub fn give_back(memory: usize) -> Option<u64> {
+    give_back_in(region(), &clock, memory)
+}
+
 /// [`Region::stray_free`] on the process's region.
 pub fn stray_free(at: usize) -> bool {
-    REGION.get().is_some_and(|region| region.stray_free(at))
+    region().is_some_and(|region| region.stray_free(at))
 }
 
 /// Where the host copy of the taken buffer at `start` (`size` bytes on
 /// 64 KiB) is placed, if its memory is a live block of the region that holds
 /// it ([`Region::place`]): the region's heap and the block's offset in it.
 pub(crate) fn place(start: usize, size: usize) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)> {
-    let offset = REGION.get()?.place(start, size)?;
-    CARD.get().map(|card| (card.0.heap().clone(), offset))
+    let (card, offset) = place_in(HERE.get(), start, size)?;
+    Some((card.0.heap().clone(), offset))
 }
 
 /// The line of the region's making: its address and bytes, or why there is none.
@@ -415,7 +516,9 @@ pub(crate) fn mapped_with<M: Lands>(
 
 /// The region's mapping on the host for `route`, past the host's gates
 /// (`crate::titlebar::gates`), and where it landed; or why there is none.
-/// It creates the host device.
+/// It creates the host device. The heap is kept for the run and holds what
+/// every frame draws from: it is kept in the card's memory as the heaps of
+/// the copies written in place are (`crate::ownedslab`), and named.
 // (Reached by `start_made` and by the device test: see the module's "Not routed yet".)
 #[allow(dead_code)]
 pub(crate) fn made(route: Route, classes: Classes, say: &mut dyn FnMut(String)) -> Result<(Mapped, usize), String> {
@@ -424,26 +527,43 @@ pub(crate) fn made(route: Route, classes: Classes, say: &mut dyn FnMut(String)) 
     let want = region_want(classes, size);
     let local = || host.video_memory().map(|[_, used, ..]| used);
     let map = |each: &mut dyn FnMut(Call, bool)| host.title_mapped_heap(size as u64, each);
-    mapped_with(classes, &want, say, &local, &map)
+    let (mapped, base) = mapped_with(classes, &want, say, &local, &map)?;
+    crate::residency::set_heap(&host.device, mapped.heap(), crate::residency::Priority::Elevated);
+    crate::host::name(mapped.heap(), || "the title's card region: taken buffers' memory".to_owned());
+    Ok((mapped, base))
+}
+
+/// What [`install`] tells of the process's region: its heap is counted with
+/// the copies' (the taken buffers' copies are placed in it), and its range
+/// is a card region of the write-combined heap (`crate::regions`), from
+/// which on a buffer can be taken in it and the diagnostics leave it unread.
+// (Reached by `start_made` only: see the module's "Not routed yet".)
+#[allow(dead_code)]
+fn kept(card: &Card, base: usize, size: usize) {
+    crate::hostmem::heap(crate::hostmem::Pool::Copies, card.0.heap());
+    crate::regions::card_region(base, size);
 }
 
 /// The region made for `route` and installed as the process's, with its
 /// line: what [`start`] does once the creation and the release are wired to
 /// the region. Without a region everything stays in the title's heap, as
-/// with the switch unset.
+/// with the switch unset. Once only: with a region made already nothing is
+/// made, steered or registered again.
 // (Not called yet: see the module's "Not routed yet".)
 #[allow(dead_code)]
 pub(crate) fn start_made(route: Route, classes: Classes, say: &mut dyn FnMut(String)) {
-    let size = route.region_bytes();
+    if ready() {
+        return say(start_line(Err("a region is made already".to_owned())));
+    }
     let (mapped, base) = match made(route, classes, say) {
         Ok(made) => made,
         Err(why) => return say(start_line(Err(why))),
     };
-    crate::hostmem::heap(crate::hostmem::Pool::Copies, mapped.heap());
-    crate::regions::card_region(base, size);
-    let _ = CARD.set(Card(mapped));
-    let _ = REGION.set(Region::new(base, size, route));
-    say(start_line(Ok((base, size))));
+    say(start_line(if install(&HERE, Card(mapped), base, route, &kept) {
+        Ok((base, route.region_bytes()))
+    } else {
+        Err("a region is made already".to_owned())
+    }));
 }
 
 /// [`start`] for what the switch asks (`taken`), its line going to `say`:
@@ -523,7 +643,7 @@ pub(crate) fn reported(
 pub(crate) fn report() {
     let skips = std::array::from_fn(|i| crate::shadow::REGION_SKIPS[i].load(Relaxed));
     let no_region = NO_REGION.load(Relaxed);
-    if let Some(line) = reported(crate::titlebar::classes().taken, REGION.get(), no_region, skips) {
+    if let Some(line) = reported(crate::titlebar::classes().taken, region(), no_region, skips) {
         tracing::info!("{line}");
     }
 }
@@ -631,18 +751,17 @@ mod tests {
     use crate::wcheap::Kind;
     use std::cell::RefCell;
 
-    /// A region over plain memory of ours, and the title's allocator as two lists.
+    /// A region over plain memory of ours, and the tokens the title's allocator handed out.
     struct Fixture {
         memory: Vec<u8>,
         region: Region,
         handed: RefCell<Vec<u64>>,
-        freed: RefCell<Vec<u64>>,
     }
 
     fn fixture(route: Route, granules: usize) -> Fixture {
         let mut memory = vec![0xAAu8; granules * GRANULE];
         let region = Region::new(memory.as_mut_ptr() as usize, memory.len(), route);
-        Fixture { memory, region, handed: RefCell::default(), freed: RefCell::default() }
+        Fixture { memory, region, handed: RefCell::default() }
     }
 
     impl Fixture {
@@ -653,9 +772,7 @@ mod tests {
                 self.handed.borrow_mut().push(token);
                 token
             };
-            self.region.allocate(Some(kind), size, &|_| true, &title_alloc, &|token| {
-                self.freed.borrow_mut().push(token)
-            })
+            self.region.allocate(Some(kind), size, &|_| true, &title_alloc)
         }
     }
 
@@ -718,32 +835,255 @@ mod tests {
             assert_eq!(f.allocate(kind, 4096), None, "{kind:?}");
         }
         assert_eq!(f.allocate(Kind::TakenRing, 0), None);
-        assert_eq!(f.region.allocate(None, 4096, &|_| true, &|_| panic!("no token asked"), &|_| panic!()), None);
+        assert_eq!(f.region.allocate(None, 4096, &|_| true, &|_| panic!("no token asked")), None);
         assert!(f.handed.borrow().is_empty());
         assert_eq!(f.region.counts(), Counts::default());
         assert!(f.memory.iter().all(|&b| b == 0xAA), "nothing written");
         assert!(fixture(Route::All, 4).allocate(Kind::Taken, 4096).is_some());
     }
 
+    /// Room first, the token after: a creation the region has no room for
+    /// costs the title's allocator nothing.
     #[test]
-    fn a_full_region_falls_back_and_gives_its_token_back() {
+    fn a_full_region_falls_back_and_asks_no_token() {
         let f = fixture(Route::Rings, 2);
         assert!(f.allocate(Kind::TakenRing, 2 * GRANULE).is_some());
         assert_eq!(f.allocate(Kind::TakenRing, 1), None);
-        assert_eq!(*f.freed.borrow(), vec![0x5010], "the token of the block not made");
+        assert_eq!(*f.handed.borrow(), vec![0x5000], "no token is asked for a block not made");
         let c = f.region.counts();
-        assert_eq!((c.routed, c.routed_bytes, c.full), (1, 2 * GRANULE as u64, 1));
+        assert_eq!((c.routed, c.routed_bytes, c.full, c.no_token), (1, 2 * GRANULE as u64, 1, 0));
     }
 
+    /// A block taken for a creation that then gets no token was never
+    /// handed out: it is free at once, with no rest.
     #[test]
-    fn no_token_falls_back() {
+    fn no_token_falls_back_and_the_block_is_free_at_once() {
         let f = fixture(Route::Rings, 2);
-        assert_eq!(
-            f.region.allocate(Some(Kind::TakenRing), 4096, &|_| true, &|_| 0, &|_| panic!("nothing to free")),
-            None
-        );
-        assert_eq!(f.region.counts().no_token, 1);
-        assert_eq!(f.region.figures().live, 0);
+        assert_eq!(f.region.allocate(Some(Kind::TakenRing), 4096, &|_| true, &|_| 0), None);
+        let c = f.region.counts();
+        assert_eq!((c.no_token, c.full, c.routed), (1, 0, 0));
+        let free = Figures { free_bytes: 2 * GRANULE, largest_free: 2 * GRANULE, ..Figures::default() };
+        assert_eq!(f.region.figures(), free, "nothing alive, nothing resting, one free range");
+        assert!(f.memory.iter().all(|&b| b == 0xAA), "nothing written");
+        // (Nothing has rested: the block was not resting.)
+        let whole = f.region.allocate(Some(Kind::TakenRing), 2 * GRANULE, &|_| false, &|_| 0x5000);
+        assert_eq!(whole, Some(f.memory.as_ptr() as usize));
+    }
+
+    /// `place` and `block` are asked for every copy of memory the GPU owns
+    /// once a region exists: an address outside the region is answered
+    /// without the blocks' lock.
+    #[test]
+    fn an_address_outside_the_region_is_answered_without_the_blocks_lock() {
+        let f = fixture(Route::Rings, 4);
+        let at = f.allocate(Kind::TakenRing, 4096).expect("routed");
+        let (region, past) = (&f.region, at + 4 * GRANULE);
+        let held = region.blocks();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let _ = tx.send((region.place(past, 4096), region.block(past + GRANULE), region.place(0x1234_0000, 4096)));
+            });
+            let got = rx.recv_timeout(std::time::Duration::from_secs(3));
+            drop(held);
+            assert_eq!(got.ok(), Some((None, None, None)), "an answer while the lock is held");
+        });
+        assert_eq!(region.place(at, GRANULE), Some(0), "an address inside is looked up as before");
+    }
+
+    /// The clock the process's entry points are given: a block is stamped
+    /// at its release with the last submission started and the frame, and
+    /// handed out again once that submission has finished and two frames
+    /// have begun.
+    #[test]
+    fn the_entry_points_stamp_a_release_and_rest_a_block_by_the_clock() {
+        let f = fixture(Route::Rings, 1);
+        let none = AtomicU64::new(0);
+        let clock = std::cell::Cell::new(Clock { started: 7, finished: 3, frame: 100 });
+        let allocate = || {
+            let kind = Some(Kind::TakenRing);
+            allocate_in(Some(&f.region), Some(Route::Rings), &none, &|| clock.get(), kind, 4096, &|_| 0x5000)
+        };
+        let at = allocate().expect("routed");
+        assert_eq!(at, f.memory.as_ptr() as usize);
+        assert_eq!(give_back_in(Some(&f.region), &|| clock.get(), at), Some(0x5000));
+        // (An address that is not the region's: the title's own.)
+        assert_eq!(give_back_in(Some(&f.region), &|| clock.get(), 0x1234_0000), Some(0x1234_0000));
+        for (finished, frame, why) in [
+            (6, 200, "the submission started before the release has not finished"),
+            (7, 101, "one frame only"),
+            (200, 7, "the frame is the frame, not the submission"),
+        ] {
+            clock.set(Clock { started: 300, finished, frame });
+            assert_eq!(allocate(), None, "{why}");
+        }
+        assert_eq!(f.region.counts().full, 3);
+        clock.set(Clock { started: 300, finished: 7, frame: 102 });
+        assert_eq!(allocate(), Some(at), "rested: handed out again");
+        assert_eq!(none.load(Relaxed), 0, "a region was there each time");
+    }
+
+    /// With the switch asking for a route and no region made, a creation the
+    /// route takes is counted; nothing else is, and nothing is asked.
+    #[test]
+    fn a_routed_creation_that_finds_no_region_is_counted() {
+        let none = AtomicU64::new(0);
+        let ask = |taken: Option<Route>, kind: Option<Kind>, size: usize| {
+            let made = allocate_in(None, taken, &none, &|| panic!("no clock asked"), kind, size, &|_| panic!("no token asked"));
+            assert_eq!(made, None);
+            none.load(Relaxed)
+        };
+        assert_eq!(ask(Some(Route::Rings), Some(Kind::TakenRing), 4096), 1);
+        assert_eq!(ask(Some(Route::Rings), Some(Kind::Taken), 4096), 1, "a kind the route leaves");
+        assert_eq!(ask(Some(Route::All), Some(Kind::Taken), 4096), 2);
+        assert_eq!(ask(Some(Route::Rings), Some(Kind::TakenRing), 0), 2, "no bytes");
+        assert_eq!(ask(Some(Route::Rings), None, 4096), 2, "no kind predicted");
+        assert_eq!(ask(None, Some(Kind::TakenRing), 4096), 2, "the switch unset");
+        assert_eq!(give_back_in(None, &|| panic!("no clock asked"), 0x1234_0000), Some(0x1234_0000));
+    }
+
+    /// What installing a region does: the cell holds the region over the
+    /// mapping's range with the route's bytes, and the mapping; the range
+    /// is told once, after the cell is set. A second region is refused:
+    /// its mapping is let go and its range told to no one.
+    #[test]
+    fn a_region_is_installed_once_and_its_range_told_after() {
+        struct Kept<'a>(u32, &'a std::cell::Cell<u32>);
+        impl Drop for Kept<'_> {
+            fn drop(&mut self) {
+                self.1.set(self.1.get() + 1);
+            }
+        }
+        let dropped = std::cell::Cell::new(0);
+        let cell: OnceLock<Here<Kept>> = OnceLock::new();
+        let told = RefCell::new(Vec::new());
+        let tell = |kept: &Kept, base: usize, size: usize| {
+            told.borrow_mut().push((kept.0, base, size, cell.get().is_some()));
+        };
+        assert!(install(&cell, Kept(1, &dropped), 0xff_8000_0000, Route::Rings, &tell));
+        assert_eq!(*told.borrow(), [(1, 0xff_8000_0000, 64 << 20, true)], "told with the cell set");
+        let here = cell.get().expect("installed");
+        assert_eq!((here.region.base, here.region.len, here.region.route), (0xff_8000_0000, 64 << 20, Route::Rings));
+        assert_eq!((here.mapped.0, dropped.get()), (1, 0), "the mapping is kept");
+        assert!(here.region.holds(0xff_8000_0000 + (64 << 20) - 1) && !here.region.holds(0xff_8000_0000 + (64 << 20)));
+        // A second one.
+        assert!(!install(&cell, Kept(2, &dropped), 0xfe_0000_0000, Route::All, &tell));
+        assert_eq!(told.borrow().len(), 1, "the second range is told to no one");
+        assert_eq!(dropped.get(), 1, "the second mapping is let go");
+        let here = cell.get().expect("installed");
+        assert_eq!((here.mapped.0, here.region.base, here.region.len), (1, 0xff_8000_0000, 64 << 20));
+        let all: OnceLock<Here<Kept>> = OnceLock::new();
+        assert!(install(&all, Kept(3, &dropped), 0xfe_0000_0000, Route::All, &|_, _, size| assert_eq!(size, 1 << 30)));
+    }
+
+    /// The place of a copy in an installed region: the mapping the cell
+    /// keeps and the block's offset, for a copy the block holds.
+    #[test]
+    fn a_copy_is_placed_in_the_installed_region_only_if_its_block_holds_it() {
+        let f = fixture(Route::Rings, 4);
+        let lead = f.allocate(Kind::TakenRing, 100).expect("routed");
+        let at = f.allocate(Kind::TakenRing, GRANULE + 1).expect("routed");
+        let Fixture { memory: _memory, region, .. } = f;
+        let here = Here { region, mapped: 'm' };
+        assert_eq!(place_in(Some(&here), lead, GRANULE), Some((&'m', 0)));
+        assert_eq!(place_in(Some(&here), at, 2 * GRANULE), Some((&'m', GRANULE as u64)));
+        assert_eq!(place_in(Some(&here), lead, GRANULE + 1), None, "a copy larger than its block");
+        assert_eq!(place_in(Some(&here), at, 3 * GRANULE), None, "a copy larger than its block");
+        assert_eq!(place_in(Some(&here), at + 16, 4096), None, "not a block's first address");
+        assert_eq!(place_in(None::<&Here<char>>, at, 4096), None, "no region");
+    }
+
+    /// The text of the item of this file that starts a line with `head`.
+    fn item(code: &str, head: &str) -> String {
+        let from = code.find(&format!("\n{head}")).unwrap_or_else(|| panic!("`{head}` starts a line")) + 1;
+        let end = from + code[from..].find("\n}\n").expect("its end");
+        code[from..end].to_owned()
+    }
+
+    /// This file before its tests, comment lines left out, line ends as `\n`.
+    fn code() -> String {
+        let source = include_str!("titleregion.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests").next().expect("the code before the tests");
+        code.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The process's entry points are the tested ones on the process's own
+    /// region, counter and clock, and the clock is the host's submissions
+    /// and the frame. (No test installs the process's region: what they do
+    /// with one is tested on a region of the test's, above.)
+    #[test]
+    fn the_process_entry_points_are_the_tested_ones_on_the_process_region_and_the_real_clock() {
+        let code = code();
+        let has = |head: &str, lines: &[&str]| {
+            let body = item(&code, head);
+            for line in lines {
+                assert_eq!(body.matches(line).count(), 1, "`{line}` once in:\n{body}");
+            }
+        };
+        has("fn clock() -> Clock {", &[
+            "Clock { started: crate::host::started(), finished: crate::host::finished(), frame: crate::frame::current() }",
+        ]);
+        has("fn region() -> Option<&'static Region> {", &["HERE.get().map(|here| &here.region)"]);
+        has("pub fn ready() -> bool {", &["region().is_some()"]);
+        has("pub fn allocate(", &[
+            "allocate_in(region(), crate::titlebar::classes().taken, &NO_REGION, &clock, kind, size, title_alloc)",
+        ]);
+        has("pub fn give_back(", &["give_back_in(region(), &clock, memory)"]);
+        has("pub fn stray_free(", &["region().is_some_and(|region| region.stray_free(at))"]);
+        has("pub(crate) fn place(", &[
+            "let (card, offset) = place_in(HERE.get(), start, size)?;",
+            "Some((card.0.heap().clone(), offset))",
+        ]);
+    }
+
+    /// The start makes no region while the routing waits: it is
+    /// `start_with` on what the switch asks, and neither maker is reached
+    /// from it. (That the app calls it is held in the app's own tests.)
+    #[test]
+    fn the_start_is_the_refusal_and_reaches_no_maker() {
+        let start = item(&code(), "pub fn start() {");
+        assert_eq!(start.matches("start_with(crate::titlebar::classes().taken, &mut |text| {").count(), 1, "{start}");
+        assert!(!start.contains("made("), "{start}");
+    }
+
+    /// The making for the start: on the region's own line (64 KiB, not the
+    /// probe's), the heap kept in the card's memory as the mapped copies'
+    /// heaps are, and named; nothing made twice; and what is installed is
+    /// the mapping in the process's cell, its heap counted with the copies'
+    /// and its range a card region of the write-combined heap.
+    #[test]
+    fn the_making_wants_the_regions_line_and_installs_the_card_region() {
+        let code = code();
+        let at = |body: &str, what: &str| {
+            assert_eq!(body.matches(what).count(), 1, "`{what}` once in:\n{body}");
+            body.find(what).unwrap()
+        };
+        let made = item(&code, "pub(crate) fn made(");
+        let want = at(&made, "let want = region_want(classes, size);");
+        let mapped = at(&made, "let (mapped, base) = mapped_with(classes, &want, say, &local, &map)?;");
+        let kept = at(&made, "crate::residency::set_heap(&host.device, mapped.heap(), crate::residency::Priority::Elevated);");
+        let named = at(&made, "crate::host::name(mapped.heap(), ||");
+        assert!(want < mapped && mapped < kept && kept < named, "{made}");
+        assert!(!made.contains("probe_want"), "{made}");
+        let start = item(&code, "pub(crate) fn start_made(");
+        let once = at(&start, "if ready() {");
+        let making = at(&start, "made(route, classes, say)");
+        let installed = at(&start, "install(&HERE, Card(mapped), base, route, &kept)");
+        assert!(once < making && making < installed, "{start}");
+        let kept = item(&code, "fn kept(");
+        at(&kept, "crate::hostmem::heap(crate::hostmem::Pool::Copies, card.0.heap());");
+        at(&kept, "crate::regions::card_region(base, size);");
+    }
+
+    /// The region's line is said with the frame lines of a diagnostics
+    /// build, with the process's own region and counts.
+    #[test]
+    fn the_regions_line_is_said_with_the_frame_lines() {
+        let stats = include_str!("copystat.rs");
+        assert_eq!(stats.matches("    crate::titleregion::report();").count(), 1);
+        let report = item(&code(), "pub(crate) fn report() {");
+        assert!(report.contains("reported(crate::titlebar::classes().taken, region(), no_region, skips)"), "{report}");
+        assert!(report.contains("let no_region = NO_REGION.load(Relaxed);"), "{report}");
     }
 
     #[test]
@@ -787,7 +1127,7 @@ mod tests {
     fn with_no_region_everything_is_the_titles() {
         // (No test of this binary installs the process's region.)
         assert!(!ready());
-        assert_eq!(allocate(Some(Kind::TakenRing), 4096, &|_| panic!("no token asked"), &|_| panic!()), None);
+        assert_eq!(allocate(Some(Kind::TakenRing), 4096, &|_| panic!("no token asked")), None);
         assert_eq!(give_back(0x1234_0000), Some(0x1234_0000));
         assert!(!stray_free(0x1234_0000));
         assert!(place(0x1234_0000, GRANULE).is_none());
@@ -867,7 +1207,8 @@ mod tests {
         let (mapped, base): (Res, usize) = made.expect("a mapping");
         assert_eq!((base, mapped.at(), calls.get()), (at, at, 1));
         assert!(said[0].starts_with("loose") && said[0].contains(": usable"), "{said:?}");
-        assert!(said[1].starts_with("plugged 447 MiB"), "{said:?}");
+        // (How much is plugged depends on what else lies in the window.)
+        assert!(said[1].starts_with("plugged "), "{said:?}");
         assert_eq!(said.len(), 2, "{said:?}");
         assert_eq!((state(at), state(at + w.size), state(w.end - GRANULE)), (MEM_RESERVE, MEM_RESERVE, MEM_RESERVE));
         drop(mapped);
@@ -981,9 +1322,7 @@ mod tests {
     /// a store fence follows before the block is given to anyone.
     #[test]
     fn the_regions_memory_is_only_written_here() {
-        let source = include_str!("titleregion.rs").replace("\r\n", "\n");
-        let code = source.split("#[cfg(test)]\nmod tests").next().expect("the code before the tests");
-        let code: String = code.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        let code = code();
         assert_eq!(code.matches("unsafe {").count(), 1, "one unsafe block: the zeroing");
         let zeroed = code.find("unsafe { std::ptr::write_bytes((self.base + at) as *mut u8, 0, len) };").expect("the zeroing");
         let fenced = code.find("crate::cardwrite::fence();").expect("the fence");
