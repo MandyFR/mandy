@@ -500,8 +500,8 @@ fn wanted() -> (Generator, u32) {
 
 /// The frames generated to each of the title's as of its last present (0:
 /// off), and the generator (its index and one; 0: off); changed only by
-/// [`switch`], under the lock of [`PRESENTING`], which holds a presenting
-/// side exactly while they are not 0.
+/// [`switch`] and [`swap_chain_goes`], under the lock of [`PRESENTING`],
+/// which holds a presenting side exactly while they are not 0.
 static GENERATED_EACH: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicU32 = AtomicU32::new(0);
 
@@ -1749,6 +1749,24 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
     let mut q = batch();
     assert!(take_due(&mut q, at(40)) == Some((Shown::Kept, 2)));
     assert!(q.is_empty());
+}
+
+/// Of pictures that wait and will not be shown: the generated ones, and the
+/// title's own.
+fn unshown(waiting: &VecDeque<(Instant, Shown)>) -> (u64, u64) {
+    let kept = waiting.iter().filter(|(_, shown)| *shown == Shown::Kept).count();
+    ((waiting.len() - kept) as u64, kept as u64)
+}
+
+#[cfg(test)]
+#[test]
+fn pictures_let_go_unshown_are_counted_by_kind() {
+    let t = Instant::now();
+    assert_eq!(unshown(&VecDeque::new()), (0, 0));
+    let batch = VecDeque::from([(t, Shown::Generated(1)), (t, Shown::Generated(2)), (t, Shown::Kept)]);
+    assert_eq!(unshown(&batch), (2, 1));
+    assert_eq!(unshown(&VecDeque::from([(t, Shown::Kept)])), (0, 1));
+    assert_eq!(unshown(&VecDeque::from([(t, Shown::Generated(1))])), (1, 0));
 }
 
 /// Everything the presenting side has, under one lock: the thread that
@@ -3287,12 +3305,15 @@ pub(crate) fn before_resize() {
 /// (`crate::fsrsc::at_boundary`): nothing of ours holds it, where
 /// [`before_resize`] keeps the presenting side and its swap chain. What
 /// generated is taken up again at the next present, on the swap chain it is
-/// given then.
+/// given then. The pictures that still waited are not shown (where
+/// [`switch`] to off shows the title's own, `catch_up`): the generated ones
+/// are counted as let go, the title's own only said in the line.
 pub(crate) fn swap_chain_goes() {
     let mut presenting = held(&PRESENTING);
     let Some(mut p) = presenting.take() else { return };
-    DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
-    RUN_LET_GO.fetch_add(p.waiting.len() as u64, Relaxed);
+    let (generated, kept) = unshown(&p.waiting);
+    DROPPED.fetch_add(generated, Relaxed);
+    RUN_LET_GO.fetch_add(generated, Relaxed);
     p.waiting.clear();
     p.wait();
     p.land();
@@ -3300,7 +3321,9 @@ pub(crate) fn swap_chain_goes() {
     forget_inputs();
     GENERATED_EACH.store(0, Relaxed);
     RUNNING.store(0, Relaxed);
-    tracing::info!("frame generation: let go with the swap chain it presented on; taken up again at the next present");
+    tracing::info!(
+        "frame generation: let go with the swap chain it presented on ({generated} generated pictures and {kept} of the title's own waited and are not shown); taken up again at the next present"
+    );
 }
 
 /// Whether the steps between shown pictures start when the card has made

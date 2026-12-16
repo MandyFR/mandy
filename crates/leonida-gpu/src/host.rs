@@ -1054,17 +1054,26 @@ mod graphics_queue_calls_tests {
     /// A change of swap chain on the window it shows in
     /// (`crate::fsrsc::at_boundary`) is asked for at each present, behind
     /// the check of the window and before a presenter is made; and the
-    /// presenter there is let go as before a resize, with nothing of ours
-    /// holding its swap chain: a window has one flip-model swap chain.
+    /// presenter there is let go as before a resize, with the graphics queue
+    /// run empty whichever swap chain goes and nothing of ours holding it: a
+    /// window has one flip-model swap chain. The next one is made for the
+    /// same window, which keeps its display mode and its meter.
     #[test]
     fn a_change_of_swap_chain_lets_the_presenter_go_first() {
-        let host = include_str!("host.rs");
+        let host = include_str!("host.rs").replace("\r\n", "\n");
+        let host = host.as_str();
         let in_order = |body: &str, steps: &[&str]| {
             let mut from = 0;
             for step in steps {
                 let at = body[from..].find(step).unwrap_or_else(|| panic!("`{step}` is missing, or out of order"));
                 from += at + step.len();
             }
+        };
+        // A function's lines without their comments (and without the lines
+        // that are only one).
+        let code = |span: (usize, usize)| {
+            let lines = host[span.0..span.1].lines().map(|line| line.split("//").next().unwrap_or("").trim_end());
+            lines.filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n")
         };
         let present = fn_span(host, "present");
         in_order(
@@ -1078,31 +1087,103 @@ mod graphics_queue_calls_tests {
                 "crate::fsrsc::at_present()",
             ],
         );
-        let go = fn_span(host, "let_presenter_go");
+        let go = code(fn_span(host, "let_presenter_go"));
+        let not_ran = "if !self.graphics_ran() {\n            return false;\n        }\n";
         in_order(
-            &host[go.0..go.1],
+            &go,
             &[
                 "settle_now(WHY_SYNC);",
+                // Before anything is let go, and again once nothing presents:
+                // for AMD's swap chain and for the plain one alike.
+                not_ran,
                 "crate::dlssfg::swap_chain_goes();",
                 "crate::slfg::resizing();",
-                "if crate::fsrsc::resizing() {",
-                "if !self.graphics_ran() {",
-                "return false;",
-                "crate::fsrsc::let_go();",
+                "let amds = crate::fsrsc::resizing();\n",
+                not_ran,
+                "if amds {\n            crate::fsrsc::let_go();\n        }\n",
                 "crate::framewarp::resized();",
                 "SHOWN_IN.store(0, Ordering::Release);",
-                "presenter.take()",
+                "let Some(p) = presenter.take() else { return true };",
+                "SAME_WINDOW.store(p.hwnd.0 as usize, Ordering::Relaxed);",
+                "let Presenter { swap_chain, copy, ahead, meter, .. } = p;",
+                "*kept_meter() = Some(meter);",
                 "released(swap_chain)",
-                "true",
             ],
         );
-        // It leaves early only where the graphics queue did not run empty,
-        // and where there is no presenter.
-        assert_eq!(host[go.0..go.1].matches("return").count(), 2);
-        // Frame generation's own presenting side holds the swap chain too.
-        let dlssfg = include_str!("dlssfg.rs");
-        let goes = fn_span(dlssfg, "swap_chain_goes");
-        in_order(&dlssfg[goes.0..goes.1], &["held(&PRESENTING)", "presenting.take()", "p.wait();", "GENERATED_EACH.store(0, Relaxed);"]);
+        // It leaves early only where the graphics queue did not run empty
+        // (twice), and where there is no presenter; else it says it went.
+        assert_eq!(go.matches("return ").count(), 3, "{go}");
+        assert_eq!(go.matches("return false;").count(), 2);
+        assert!(go.ends_with("\n        true"), "{go}");
+        // The graphics queue ran empty, or it says not: a change is put off
+        // on that word alone.
+        let ran = code(fn_span(host, "graphics_ran"));
+        in_order(
+            &ran,
+            &[
+                "the graphics queue could not be waited for",
+                "return false;",
+                "while unsafe { fence.GetCompletedValue() } < 1 {",
+                "if std::time::Instant::now() >= until {",
+                "return false;",
+            ],
+        );
+        assert_eq!(ran.matches("return ").count(), 2, "{ran}");
+        assert!(ran.ends_with("\n        true"), "{ran}");
+        // The window let go is the one the next swap chain is for, while it
+        // lives; its display mode is left alone and its meter goes on.
+        let made = code(fn_span(host, "presenter"));
+        in_order(
+            &made,
+            &[
+                "window_kept(SAME_WINDOW.load(Ordering::Relaxed), |window| window_alive(HWND(window as _)))",
+                ".or_else(title_window)",
+                "let same = keeps_display_mode(SAME_WINDOW.swap(0, Ordering::Relaxed), hwnd.0 as usize);",
+                "if same {",
+                "} else if starts_borderless(&display_mode) {",
+                "PostMessageW(",
+                "meter: kept_meter().take().filter(|_| same).unwrap_or_else(Meter::new),",
+            ],
+        );
+        // Frame generation's own presenting side holds the swap chain too;
+        // the title's own picture, where one waited, is not counted with the
+        // generated ones let go.
+        let dlssfg = include_str!("dlssfg.rs").replace("\r\n", "\n");
+        let goes = fn_span(&dlssfg, "swap_chain_goes");
+        in_order(
+            &dlssfg[goes.0..goes.1],
+            &[
+                "held(&PRESENTING)",
+                "presenting.take()",
+                "let (generated, kept) = unshown(&p.waiting);",
+                "DROPPED.fetch_add(generated, Relaxed);",
+                "RUN_LET_GO.fetch_add(generated, Relaxed);",
+                "p.waiting.clear();",
+                "p.wait();",
+                "p.land();",
+                "drop(p);",
+                "forget_inputs();",
+                "GENERATED_EACH.store(0, Relaxed);",
+                "RUNNING.store(0, Relaxed);",
+            ],
+        );
+    }
+
+    /// The window a swap chain is made for once the one before was let go
+    /// for it alone ([`super::window_kept`]), and whether the startup
+    /// display mode is then left alone ([`super::keeps_display_mode`]): only
+    /// for that very window. With none let go (0), every run's first swap
+    /// chain: the title's window, and the startup mode.
+    #[test]
+    fn a_swap_chain_made_again_alone_keeps_its_window_and_its_display_mode() {
+        assert_eq!(super::window_kept(0, |_| true), None);
+        assert_eq!(super::window_kept(0x50, |window| window == 0x50), Some(0x50));
+        // Destroyed meanwhile: the title's current one.
+        assert_eq!(super::window_kept(0x50, |_| false), None);
+        assert!(super::keeps_display_mode(0x50, 0x50));
+        assert!(!super::keeps_display_mode(0x50, 0x60));
+        assert!(!super::keeps_display_mode(0, 0x60));
+        assert!(!super::keeps_display_mode(0, 0));
     }
 
     /// [`super::released`] gives up the caller's reference and says how
@@ -18475,7 +18556,10 @@ impl Host {
             SHOWN_IN.store(0, Ordering::Release);
             // (AMD's swap chain, as it goes, signals a fence of its own on
             // the graphics queue where its generation runs there: outside
-            // that queue's lock, and nothing of ours waits for it.)
+            // that queue's lock, and nothing of ours waits for it. It goes
+            // here, or with frame generation's presenting side, which
+            // `before_resize` keeps with its own hold on the swap chain:
+            // at its next present, outside that lock too.)
             *presenter = None;
         }
         // AMD's swap chain (`crate::fsrsc`) is there only while FSR's frames
@@ -18920,17 +19004,28 @@ impl Host {
     /// destroyed, and with nothing of ours left holding its swap chain, since
     /// a window has one flip-model swap chain at a time. False, with the
     /// presenter kept, where the graphics queue did not run empty: it may
-    /// still wait for a fence of AMD's swap chain.
+    /// still wait for a fence of AMD's swap chain, or still have a present
+    /// of the plain one to run.
     fn let_presenter_go(&self, presenter: &mut Option<Presenter>) -> bool {
         // As before a resize: nothing of ours still holds a back buffer.
         settle_now(WHY_SYNC);
+        // Where the graphics queue does not run empty, before anything is
+        // let go: frame generation stays as it is and the change is asked
+        // again later.
+        if !self.graphics_ran() {
+            return false;
+        }
         // Frame generation's presenting side holds the swap chain itself.
         crate::dlssfg::swap_chain_goes();
         crate::slfg::resizing();
-        if crate::fsrsc::resizing() {
-            if !self.graphics_ran() {
-                return false;
-            }
+        let amds = crate::fsrsc::resizing();
+        // Whichever swap chain goes: its last presents (ours and frame
+        // generation's) and the queue's waits for AMD's fences have run
+        // before it is released and another is made for the window.
+        if !self.graphics_ran() {
+            return false;
+        }
+        if amds {
             crate::fsrsc::let_go();
         }
         crate::framewarp::resized();
@@ -18938,7 +19033,8 @@ impl Host {
         SHOWN_IN.store(0, Ordering::Release);
         let Some(p) = presenter.take() else { return true };
         SAME_WINDOW.store(p.hwnd.0 as usize, Ordering::Relaxed);
-        let Presenter { swap_chain, copy, ahead, .. } = p;
+        let Presenter { swap_chain, copy, ahead, meter, .. } = p;
+        *kept_meter() = Some(meter);
         drop((copy, ahead));
         // (AMD's swap chain, as it goes, signals a fence of its own on the
         // graphics queue where its generation runs there: outside that
@@ -18959,7 +19055,11 @@ impl Host {
         height: u32,
         format: DXGI_FORMAT,
     ) -> windows::core::Result<Presenter> {
-        let hwnd = match title_window() {
+        // The window whose swap chain alone is made again, while it lives:
+        // not another the process may show above it by now.
+        let kept = window_kept(SAME_WINDOW.load(Ordering::Relaxed), |window| window_alive(HWND(window as _)))
+            .map(|window| HWND(window as _));
+        let hwnd = match kept.or_else(title_window) {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
@@ -19125,7 +19225,8 @@ impl Host {
                 .unwrap_or_default();
             // (A window whose swap chain alone was made again keeps the mode
             // it is in: the player may have changed it since the start.)
-            if SAME_WINDOW.swap(0, Ordering::Relaxed) == hwnd.0 as usize {
+            let same = keeps_display_mode(SAME_WINDOW.swap(0, Ordering::Relaxed), hwnd.0 as usize);
+            if same {
                 tracing::info!("display mode: kept, the swap chain alone was made again for the window");
             } else if starts_borderless(&display_mode) {
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
@@ -19162,7 +19263,9 @@ impl Host {
                 copy,
                 ahead: Vec::new(),
                 hwnd,
-                meter: Meter::new(),
+                // (The meter of the swap chain before, where this one is
+                // for the same window.)
+                meter: kept_meter().take().filter(|_| same).unwrap_or_else(Meter::new),
             })
         }
     }
@@ -19198,7 +19301,9 @@ fn title_window() -> Option<HWND> {
 }
 
 /// Gives up the caller's reference to `object`; the references left, as
-/// its `Release` counts them.
+/// its `Release` counts them. (A count for diagnosis, as COM says of it:
+/// AMD's swap chain keeps its own and gives 0 once nothing holds it; what a
+/// plain DXGI swap chain gives is only said in a line, never acted on.)
 fn released<T: windows::core::Interface>(object: T) -> u32 {
     let raw = object.into_raw();
     // SAFETY: a live COM object, whose first pointer is its `IUnknown`
@@ -19206,9 +19311,35 @@ fn released<T: windows::core::Interface>(object: T) -> u32 {
     unsafe { ((**raw.cast::<*const windows::core::IUnknown_Vtbl>()).Release)(raw) }
 }
 
+/// The window the next swap chain is made for where the one before was let
+/// go for it alone (`let_go`, [`SAME_WINDOW`]; 0: none) and it still is a
+/// window: that one, whatever other window the process shows by then. None:
+/// the title's current window, as at the start.
+fn window_kept(let_go: usize, alive: impl FnOnce(usize) -> bool) -> Option<usize> {
+    (let_go != 0 && alive(let_go)).then_some(let_go)
+}
+
+/// Whether the window `hwnd` a swap chain was just made for keeps the display
+/// mode it is in: where it is the one whose swap chain alone was let go
+/// (`let_go`, [`SAME_WINDOW`]; 0: none). Else the startup mode is applied.
+fn keeps_display_mode(let_go: usize, hwnd: usize) -> bool {
+    let_go != 0 && let_go == hwnd
+}
+
+/// The meter of the presenter let go for another swap chain
+/// ([`Host::let_presenter_go`]), for the next one where it is for the same
+/// window: the caption it read once, its line in progress and the time of
+/// its last present go on, so the change itself is in its frame times.
+static KEPT_METER: Mutex<Option<Meter>> = Mutex::new(None);
+
+fn kept_meter() -> std::sync::MutexGuard<'static, Option<Meter>> {
+    KEPT_METER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The window whose presenter was let go for another swap chain
-/// ([`Host::let_presenter_go`]); 0: none. The next presenter, if it is for
-/// that window, leaves its display mode as it is.
+/// ([`Host::let_presenter_go`]); 0: none. The next presenter is for that
+/// window while it lives ([`window_kept`]), and leaves its display mode as
+/// it is ([`keeps_display_mode`]).
 static SAME_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The window the swap chain shows the picture in; 0 before there is one.
