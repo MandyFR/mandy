@@ -173,9 +173,27 @@ pub static NO_LIVE_QUADS: AmdForm = AmdForm::new("LEONIDA_NO_LIVE_QUADS");
 /// leaves at the kill. On by default on AMD cards but RX 6000 ones, where it was not run.
 pub static KILLS_GO_ON: AmdForm = AmdForm::beside_rdna2("LEONIDA_KILLS_GO_ON");
 
+/// `LEONIDA_HEAP_INDICES_APART`: the clean-up passes keep the index of a heap handle marked
+/// non-uniform and an equal index of one that is not as two values
+/// (`bitcode/opt.rs` `IndexKinds`). A buffer's size query has a handle of its own, non-uniform,
+/// beside the uniform one of its loads (`lower.rs` `size_view_handle`), because `amdxc64.dll`
+/// faults (a read of address 8, at `+0x861b9f` with Adrenalin 26.11) on a `getDimensions` that
+/// shares the loads' handle; the passes then made the two handles' indices one value, with
+/// which the same compiler faults again: 22 compute programs on an RX 9070 XT, another port
+/// found, and none with the two kept apart.
+// Adapted: see docs/credits.md.
+pub static HEAP_INDICES_APART: AmdForm = AmdForm::new("LEONIDA_HEAP_INDICES_APART");
+
 /// Every form of this module ([`forms`]).
-static FORMS: [&AmdForm; 6] =
-    [&COHERENT_VIEWS, &HEAP_FIRST_LANE, &BVH_FENCES, &WAVE32_RETRY, &NO_LIVE_QUADS, &KILLS_GO_ON];
+static FORMS: [&AmdForm; 7] = [
+    &COHERENT_VIEWS,
+    &HEAP_FIRST_LANE,
+    &BVH_FENCES,
+    &WAVE32_RETRY,
+    &NO_LIVE_QUADS,
+    &KILLS_GO_ON,
+    &HEAP_INDICES_APART,
+];
 
 /// The forms of this module, for the translation cache's key and the log.
 pub fn forms() -> &'static [&'static AmdForm] {

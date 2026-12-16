@@ -72,6 +72,83 @@ pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
+// amd-only: begin
+/// [`IndexKinds`]: the index of a heap handle that is not marked non-uniform.
+const UNIFORM_INDEX: u8 = 1;
+/// [`IndexKinds`]: the index of a heap handle marked non-uniform.
+const NON_UNIFORM_INDEX: u8 = 2;
+
+/// For [`Module::merge`] on an AMD host ([`crate::emit::amd::HEAP_INDICES_APART`]): how the
+/// handles `createHandleFromHeap` makes with a value as their index take it, so that a value
+/// uniform handles take and an equal one non-uniform handles take stay two.
+///
+/// A buffer's size query has a handle of its own, marked non-uniform, beside the uniform one
+/// of the buffer's loads (`lower.rs` `size_view_handle`): AMD's compiler reads address 8 and
+/// faults on a `getDimensions` that shares the loads' handle. The index of the two is computed
+/// twice, the same way; made one value by the merge, the compiler faults again.
+#[derive(Default)]
+struct IndexKinds {
+    /// By instruction, [`UNIFORM_INDEX`] | [`NON_UNIFORM_INDEX`]; empty with the form off.
+    of: Vec<u8>,
+    /// By the first value of its kind and the kind: the value of that kind kept apart from it,
+    /// and its block.
+    other: FxHashMap<(u32, u8), (u32, usize)>,
+}
+
+impl IndexKinds {
+    fn new(m: &Module) -> Self {
+        let mut of = vec![0u8; m.insts.len()];
+        for inst in &m.insts {
+            let Op::Call(f, args) = &inst.op else { continue };
+            if !m.funcs[*f as usize].name.starts_with("dx.op.createHandleFromHeap") {
+                continue;
+            }
+            // (opcode, index, samplerHeap, nonUniformIndex)
+            if let (Some(&V::Inst(index)), Some(&flag)) = (args.get(1), args.get(3)) {
+                of[index as usize] |= match m.int_k(flag) {
+                    Some((_, 0)) => UNIFORM_INDEX,
+                    _ => NON_UNIFORM_INDEX,
+                };
+            }
+        }
+        IndexKinds { of, other: FxHashMap::default() }
+    }
+
+    /// Whether `i` and the equal value `first` index handles of different kinds.
+    fn apart(&self, i: u32, first: V) -> bool {
+        let V::Inst(f) = first else { return false };
+        !self.of.is_empty() && {
+            let (a, b) = (self.of[i as usize], self.of[f as usize]);
+            a != 0 && b != 0 && a != b
+        }
+    }
+
+    /// `i` becomes `first`, which then indexes what `i` did too.
+    fn merged(&mut self, i: u32, first: V) {
+        if let V::Inst(f) = first
+            && !self.of.is_empty()
+        {
+            self.of[f as usize] |= self.of[i as usize];
+        }
+    }
+
+    /// For `i` of `block`, kept apart from `first`: the value of its kind kept apart from
+    /// `first` before it, if one stands where every path to `block` has been (`above`, by that
+    /// value's block), else `i` is that value from here on.
+    fn other(&mut self, i: u32, first: V, block: usize, above: impl Fn(usize) -> bool) -> Option<V> {
+        let V::Inst(f) = first else { return None };
+        let slot = (f, self.of[i as usize]);
+        if let Some(&(v, at)) = self.other.get(&slot)
+            && above(at)
+        {
+            return Some(V::Inst(v));
+        }
+        self.other.insert(slot, (i, block));
+        None
+    }
+}
+
+// amd-only: end
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -994,6 +1071,14 @@ impl Module {
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
+        // amd-only: begin
+        // (`read`'s are of one block and since its last store, so in a set of their own)
+        let apart = crate::emit::amd::HEAP_INDICES_APART.on();
+        let mut kinds = if apart { IndexKinds::new(self) } else { IndexKinds::default() };
+        let mut read_kinds: FxHashMap<(u32, u8), (u32, usize)> = FxHashMap::default();
+        // The block being walked and those above it in the tree.
+        let mut path: Vec<usize> = Vec::new();
+        // amd-only: end
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
@@ -1060,9 +1145,15 @@ impl Module {
                     for k in facts.compares_undo.drain(cmp_mark..) {
                         facts.compares.remove(&k);
                     }
+                    // amd-only: begin
+                    path.pop();
+                    // amd-only: end
                     continue;
                 }
             };
+            // amd-only: begin
+            path.push(b);
+            // amd-only: end
             let known_mark = known_undo.len();
             let bits_mark = facts.bits_undo.len();
             let cmp_mark = facts.compares_undo.len();
@@ -1085,6 +1176,9 @@ impl Module {
                 _ => v,
             };
             read.clear();
+            // amd-only: begin
+            read_kinds.clear();
+            // amd-only: end
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 joins.clear();
@@ -1105,7 +1199,18 @@ impl Module {
                     // that of another.
                     key.push((ty.0 as usize, V::Global(u32::MAX)));
                     match joins.get(&key) {
+                        // amd-only: begin
+                        Some(&first) if kinds.apart(p, first) => {
+                            if let Some(v) = kinds.other(p, first, b, |at| at == b) {
+                                repl[p as usize] = Some(v);
+                                changed = true;
+                            }
+                        }
+                        // amd-only: end
                         Some(&first) => {
+                            // amd-only: begin
+                            kinds.merged(p, first);
+                            // amd-only: end
                             repl[p as usize] = Some(first);
                             changed = true;
                         }
@@ -1152,7 +1257,19 @@ impl Module {
                 };
                 if unchanging {
                     match known.get_or_insert(&self.insts, &self.types, i) {
+                        // amd-only: begin
+                        Lookup::Hit(first) if kinds.apart(i, first) => {
+                            if let Some(v) = kinds.other(i, first, b, |at| path.contains(&at)) {
+                                repl[i as usize] = Some(v);
+                                changed = true;
+                                continue;
+                            }
+                        }
+                        // amd-only: end
                         Lookup::Hit(first) => {
+                            // amd-only: begin
+                            kinds.merged(i, first);
+                            // amd-only: end
                             repl[i as usize] = Some(first);
                             changed = true;
                             continue;
@@ -1167,12 +1284,31 @@ impl Module {
                     && matches!(class, Effect::Reads | Effect::Lanes)
                     && let Lookup::Hit(first) = read.get_or_insert(&self.insts, &self.types, i)
                 {
+                    // amd-only: begin
+                    if kinds.apart(i, first) {
+                        std::mem::swap(&mut kinds.other, &mut read_kinds);
+                        let same = kinds.other(i, first, b, |_| true);
+                        std::mem::swap(&mut kinds.other, &mut read_kinds);
+                        match same {
+                            Some(v) => {
+                                repl[i as usize] = Some(v);
+                                changed = true;
+                            }
+                            None => kept.push(i),
+                        }
+                        continue;
+                    }
+                    kinds.merged(i, first);
+                    // amd-only: end
                     repl[i as usize] = Some(first);
                     changed = true;
                     continue;
                 }
                 if class == Effect::Writes {
                     read.clear();
+                    // amd-only: begin
+                    read_kinds.clear();
+                    // amd-only: end
                 }
                 kept.push(i);
             }
@@ -1538,6 +1674,84 @@ mod tests {
 
     use super::*;
 
+    // amd-only: begin
+    /// The index arguments, after [`REUSE`], of heap handles made from one value computed anew
+    /// for each, marked non-uniform or not by `flags`: the first two in the entry block, each
+    /// further one in a block of its own below it (both sides of a branch, then what follows).
+    fn handle_indices(amd: bool, flags: [bool; 5]) -> [V; 5] {
+        let mut m = Module::default();
+        let (i32t, void, i1) = (m.int(32), m.void(), m.int(1));
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(tid_ty);
+        let tid = m.function("dx.op.threadIdInGroup.i32", tid_ty, Some(Attr::ReadNone), false);
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1, i1]);
+        m.ptr(heap_ty);
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(sink_ty);
+        let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+        let (b0, b1, b2, b3) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let (k95, k0, k1, k218, no) = (m.i32(95), m.i32(0), m.i32(1), m.i32(218), m.bool(false));
+        let lane = m.call(b0, tid, vec![k95, k0]);
+        let mut handles = Vec::new();
+        for (flag, b) in flags.into_iter().zip([b0, b0, b1, b2, b3]) {
+            let index = m.bin(b, Bin::Add, lane, k1);
+            let flag = m.bool(flag);
+            let h = m.call(b, heap, vec![k218, index, no, flag]);
+            m.call(b, sink, vec![k0, h]);
+            handles.push(h);
+        }
+        let c = m.cmp(b0, pred::EQ, lane, k0);
+        m.terminate(b0, Term::CondBr(c, b1, b2));
+        m.terminate(b1, Term::Br(b3));
+        m.terminate(b2, Term::Br(b3));
+        m.terminate(b3, Term::Ret);
+        crate::emit::amd::TEST_HOST_AMD.set(Some(amd));
+        m.optimise(REUSE);
+        crate::emit::amd::TEST_HOST_AMD.set(None);
+        let mut sunk = Vec::new();
+        for blk in &m.blocks {
+            for &i in &blk.body {
+                if let Op::Call(f, args) = &m.insts[i as usize].op
+                    && m.funcs[*f as usize].name == "dx.op.sink"
+                    && let V::Inst(h) = args[1]
+                    && let Op::Call(_, args) = &m.insts[h as usize].op
+                {
+                    sunk.push(args[1]);
+                }
+            }
+        }
+        sunk.try_into().expect("five handles sunk")
+    }
+
+    /// On an AMD host a size query's index (non-uniform handle) stays apart from the equal one
+    /// of the loads' handle (uniform), and equal ones of one kind are still one value; on
+    /// another host all are one, as before.
+    #[test]
+    fn heap_indices_of_two_kinds_stay_two_values_on_an_amd_host_only() {
+        let [u, n, u1, n2, n3] = handle_indices(true, [false, true, false, true, true]);
+        assert_ne!(u, n);
+        assert_eq!((u1, n2, n3), (u, n, n));
+        let [n, u, n1, u2, u3] = handle_indices(true, [true, false, true, false, false]);
+        assert_ne!(u, n);
+        assert_eq!((n1, u2, u3), (n, u, u));
+        // Kept apart first in a side block: the value there does not serve the other side or
+        // what follows.
+        let [u, u1, n1, n2, n3] = handle_indices(true, [false, false, true, true, true]);
+        assert_eq!(u, u1);
+        assert!(n1 != u && n2 != u && n3 != u && n1 != n2 && n2 != n3 && n1 != n3);
+        for flags in [[false; 5], [true; 5]] {
+            let all = handle_indices(true, flags);
+            assert!(all.iter().all(|&v| v == all[0]), "{flags:?}");
+        }
+        let all = handle_indices(false, [false, true, false, true, true]);
+        assert!(all.iter().all(|&v| v == all[0]));
+    }
+
+    // amd-only: end
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     enum RefKey {
         Bin(u8, V, V),
