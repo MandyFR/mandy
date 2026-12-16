@@ -1710,6 +1710,43 @@ mod gpu {
         }
     }
 
+    /// `LEONIDA_LOOP_EXIT`: a loop that leaves from its middle, with a last block that only
+    /// jumps back, gives the same with its limit met in its own exit (an AMD host) and in that
+    /// last block; past the limit a lane goes on after the loop there.
+    #[test]
+    fn a_latch_behind_a_branch_is_counted_by_the_branch_on_an_amd_host() {
+        let v_add_v0 = |v: u8| 0x25 << 25 | u32::from(v) << 9 | 0x100;
+        let sopp = |op: u32, rel: i16| 0xBF80_0000 | op << 16 | u32::from(rel as u16);
+        // v0 = 0, s20 = 0; loop: v0 += v2; s20 += 1; leave if s20 >= s0; v0 += v3; back
+        let body = [
+            vop1(0x01, 0, 128),
+            s_mov_b32(20, 0x80),
+            v_add_v0(2),
+            0x8000_0000 | 20 << 16 | 129 << 8 | 20,
+            0xBF00_0000 | 0x09 << 16 | 20,
+            sopp(5, 2),
+            v_add_v0(3),
+            sopp(2, -6),
+        ];
+        let cases: Vec<[u32; 4]> = [0u32, 1, 2, 3, 7, 100, 4000].iter().map(|&n| [n, 3, 10_000, 0]).collect();
+        for amd in [false, true] {
+            crate::emit::amd::TEST_HOST_AMD.set(Some(amd));
+            lower::LATCHES_COUNTED.set(0);
+            let shader = build_valu_cs(&body);
+            crate::emit::amd::TEST_HOST_AMD.set(None);
+            assert_eq!(lower::LATCHES_COUNTED.get(), u32::from(amd));
+            run_cases(&shader, &cases, |label, [n, a, b, _], got| {
+                let n = n.max(1);
+                assert_eq!(got, n * a + (n - 1) * b, "{label}, amd forms {amd}, {n} iterations");
+            });
+            // A loop the limit stops (4,096 in a compute program) ends: the store after it is
+            // reached on an AMD host, and not where the limit returns from the program.
+            run_cases(&shader, &[[1_000_000, 1, 0, 0]], |label, _, got| {
+                assert_eq!(got, if amd { 4096 } else { 0 }, "{label}, amd forms {amd}, the limit");
+            });
+        }
+    }
+
     // amd-only: end
     const VCC_LO: u32 = 106;
     const EXEC_LO: u32 = 126;

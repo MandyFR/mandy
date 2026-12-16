@@ -210,8 +210,17 @@ pub static DWORD_COMPARES: AmdForm = AmdForm::new("LEONIDA_DWORD_COMPARES");
 /// measured; a program with fewer runs more waves at once. No instruction moves.
 pub static JOIN_EDGES: AmdForm = AmdForm::new("LEONIDA_JOIN_EDGES");
 
+/// `LEONIDA_LOOP_EXIT`: a loop whose last block only jumps back meets its iteration limit
+/// (`lower.rs` `LOOP_LIMIT`) in the branch before that block and leaves through the loop's own
+/// exit (`Lower::latch_behind`), where its latch had a way out of the program. For that way
+/// out inside each loop, AMD's compiler kept the whole program's values through its loops: 256
+/// vector registers and spills to memory in a ray tracing gather on an RX 7900 XT, 144
+/// without, another port measured. A lane that meets the limit (a loop that never ends) goes
+/// on after the loop instead of leaving the program; every other lane computes what it did.
+pub static LOOP_EXIT: AmdForm = AmdForm::new("LEONIDA_LOOP_EXIT");
+
 /// Every form of this module ([`forms`]).
-static FORMS: [&AmdForm; 10] = [
+static FORMS: [&AmdForm; 11] = [
     &COHERENT_VIEWS,
     &HEAP_FIRST_LANE,
     &BVH_FENCES,
@@ -222,6 +231,7 @@ static FORMS: [&AmdForm; 10] = [
     &HELPER_HANDLES,
     &DWORD_COMPARES,
     &JOIN_EDGES,
+    &LOOP_EXIT,
 ];
 
 /// The forms of this module, for the translation cache's key and the log.

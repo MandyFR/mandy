@@ -788,6 +788,11 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    // amd-only: begin
+    /// The latches (blocks that only jump back to a counted header) whose iteration the branch
+    /// before them counted ([`Self::latch_behind`]), with the count they carry back.
+    latches: HashMap<usize, V>,
+    // amd-only: end
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -1646,6 +1651,12 @@ thread_local! {
 /// are out of EXEC (as at a kill inside a per-lane branch, which goes so already).
 pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
     crate::ir::scoped(&KILLS_GO_ON, true, f)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The latches counted by the branch before them on this thread ([`Lower::count_for_latch`]).
+    pub(super) static LATCHES_COUNTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 // amd-only: end
@@ -3683,6 +3694,9 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            // amd-only: begin
+            latches: HashMap::new(),
+            // amd-only: end
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -15753,6 +15767,13 @@ impl<'a> Lower<'a> {
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
+            // amd-only: begin
+            LaneExit::Jump(t) if self.latches.contains_key(&b) => {
+                let next = self.latches[&b];
+                self.counters.get_mut(&t).expect("header").1.push((next, self.cur));
+                Term::Br(self.block[t].expect("reachable"))
+            }
+            // amd-only: end
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
@@ -15853,7 +15874,16 @@ impl<'a> Lower<'a> {
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
-                let cond = if back(self, taken) {
+                // amd-only: begin
+                let cond = if let Some(h) = self.latch_behind(b, taken, not_taken) {
+                    let ok = self.count_for_latch(h, taken, pred::IULT);
+                    self.s.m.bin(self.cur, Bin::And, cond, ok)
+                } else if let Some(h) = self.latch_behind(b, not_taken, taken) {
+                    let stop = self.count_for_latch(h, not_taken, pred::IUGE);
+                    self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                } else if back(self, taken) {
+                // amd-only: end
+                // amd-key: let cond = if back(self, taken) {
                     let ok = self.count_iteration(taken, pred::IULT);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
                 } else if back(self, not_taken) {
@@ -15952,6 +15982,50 @@ impl<'a> Lower<'a> {
         over
     }
 
+    // amd-only: begin
+    /// [`Self::count_iteration`] of the loop of header `to`, in the branch before its latch
+    /// `latch`, which carries the count back ([`Self::latches`]). (The loop report then also
+    /// names a lane that leaves by itself in the very iteration the limit is met.)
+    fn count_for_latch(&mut self, to: usize, latch: usize, p: u8) -> V {
+        let held = self.count_iteration(to, p);
+        let (next, _) = self.counters.get_mut(&to).expect("header").1.pop().expect("the count just made");
+        self.latches.insert(latch, next);
+        #[cfg(test)]
+        LATCHES_COUNTED.set(LATCHES_COUNTED.get() + 1);
+        held
+    }
+
+    /// [`super::amd::LOOP_EXIT`]: the header `latch` jumps back to, where `latch` is a latch
+    /// only `from` leads to (a branch to it or to `other`) and `other` lies after `from` and
+    /// outside the loop. `from` then counts the iteration and leaves through `other` at the
+    /// limit, as a branch straight back to a header does, so the loop keeps its one exit: the
+    /// latch's own count would add a second, a return from the program
+    /// ([`Self::abort_block`]).
+    // Adapted: see docs/credits.md.
+    fn latch_behind(&self, from: usize, latch: usize, other: usize) -> Option<usize> {
+        // (Where `other` is a back edge too, the "continue" of an outer loop, that edge keeps
+        // its own count.)
+        if !super::amd::LOOP_EXIT.on() || latch == from || self.rpo[other] <= self.rpo[from] {
+            return None;
+        }
+        let LaneExit::Jump(header) = self.x.st.exits[latch] else { return None };
+        if header == latch || !self.counters.contains_key(&header) || self.rpo[header] > self.rpo[latch] {
+            return None;
+        }
+        let before = |b: usize| self.x.p.blocks[b].preds.iter().copied().filter(|&q| self.block[q].is_some());
+        if before(latch).any(|q| q != from) {
+            return None;
+        }
+        // The blocks of the loop: those that reach the latch without passing the header.
+        let mut inside = HashSet::from([header, latch]);
+        let mut work = vec![latch];
+        while let Some(b) = work.pop() {
+            work.extend(before(b).filter(|&q| inside.insert(q)));
+        }
+        (!inside.contains(&other)).then_some(header)
+    }
+
+    // amd-only: end
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
     fn abort_block(&mut self) -> usize {
         if let Some(a) = self.abort {
@@ -16041,6 +16115,11 @@ impl<'a> Lower<'a> {
                     && self.rpo[not_taken] > self.rpo[q]
                     && !st.wide.contains(&q)
                     && !way
+                    // amd-only: begin
+                    // (a branch that counts for the latch behind it also leaves the loop at the
+                    // limit, whatever its condition says)
+                    && ![taken, not_taken].iter().any(|b| self.latches.contains_key(b))
+                    // amd-only: end
                 {
                     k.clone_from(&known);
                     k.push((when, taken == b));
