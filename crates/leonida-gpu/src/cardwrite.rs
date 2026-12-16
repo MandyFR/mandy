@@ -119,7 +119,6 @@ impl CardBytes {
     /// `len` bytes of any title memory at `src` to offset `at`, through the
     /// layer's reader (`crate::host::read_title`); zeros if it cannot be
     /// read.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn write_title(&self, at: usize, src: usize, len: usize) -> Wrote {
         let Some(to) = self.at(at, len) else {
             return Wrote::Outside;

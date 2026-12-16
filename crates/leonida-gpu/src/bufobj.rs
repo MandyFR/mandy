@@ -966,16 +966,23 @@ pub(crate) enum Sent {
 /// `object`'s bytes, `bytes` (read from title memory now), go up to its
 /// copy for `why` (counted; the check takes their hash).
 pub(crate) fn sent(object: &Object, why: Sent, bytes: &[u8]) {
+    counted(why, bytes.len() as u64);
+    #[cfg(feature = "diagnostics")]
+    check::sent(object, bytes);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = object;
+}
+
+/// [`sent`]'s counts alone, for an upload of `len` bytes written in place
+/// (`crate::shadow`): there is no slice of what went up to hand over.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(crate) fn counted(why: Sent, len: u64) {
     let (n, b) = match why {
         Sent::First => (FIRST_USES, FIRST_BYTES),
         Sent::Close => (CLOSES, CLOSE_BYTES),
     };
     add(n, 1);
-    add(b, bytes.len() as u64);
-    #[cfg(feature = "diagnostics")]
-    check::sent(object, bytes);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = object;
+    add(b, len);
 }
 
 /// A list of a program that stores by address declared every copy in the
