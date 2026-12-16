@@ -65,7 +65,7 @@ pub(crate) mod abi;
 mod choice;
 
 pub use choice::{Choice, choose, facts, line, pick};
-pub(crate) use choice::{Fallback, Load, fell_back, loads, note, past_2x_is_own};
+pub(crate) use choice::{Fallback, Load, fell_back, gave_way, loads, note, past_2x_is_own};
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
@@ -1785,15 +1785,16 @@ fn give_up_allowed() -> bool {
 /// What [`gives_up`] goes by.
 #[derive(Clone, Copy, Debug)]
 struct GiveUp {
-    /// Streamline was picked by itself ([`pick`]), not named, and may give way
-    /// ([`give_up_allowed`]).
+    /// Streamline was picked, for the card or for MFG Unlocker ([`pick`],
+    /// [`prefer`]), not named, and may give way ([`give_up_allowed`]).
     automatic: bool,
     /// It showed a generated frame in this run.
     generated_once: bool,
-    /// OptiScaler or an external MFG Unlocker is there: the first one's frames
-    /// are not counted, the second one generates through Streamline alone.
+    /// OptiScaler is there: its frames are not counted.
     helper: bool,
-    /// leonida's own path can generate.
+    /// A generator of leonida's can ([`crate::dlssfg::takes_over`]): with an
+    /// external MFG Unlocker, whose DLSS goes through Streamline alone, that
+    /// is FSR.
     own_path: bool,
 }
 
@@ -1852,10 +1853,10 @@ fn has_focus(hwnd: windows::Win32::Foundation::HWND) -> bool {
 
 fn give_up_facts(state: &State) -> GiveUp {
     GiveUp {
-        automatic: choice::automatic() && give_up_allowed(),
+        automatic: !choice::named() && give_up_allowed(),
         generated_once: state.generated_once,
-        helper: crate::mfg::optiscaler().is_some() || crate::mfg::external_loaded(),
-        own_path: crate::dlssfg::own_dlss_can(),
+        helper: crate::mfg::optiscaler().is_some(),
+        own_path: crate::dlssfg::takes_over(),
     }
 }
 
@@ -1872,7 +1873,11 @@ fn watch_stuck(state: &mut State, shown: u32, status: u32, focused: bool, now: s
     if gives_up(&step, facts) {
         GAVE_UP.store(true, Release);
         fell_back(Fallback::NoFrames);
-        choice::remember();
+        // (Only [`pick`] goes by it: for MFG Unlocker, Streamline is asked
+        // again at each start.)
+        if choice::automatic() {
+            choice::remember();
+        }
         return;
     }
     if away {

@@ -1,0 +1,186 @@
+//! A short notice on the screen that says why frame generation, asked for,
+//! shows nothing, or why NVIDIA Streamline gave way to another generator:
+//! the F1 menu and the log said it, and players read neither.
+//!
+//! One box, in the place of the low-commit warning (`crate::low_commit`,
+//! which goes first), in plain words: what happens, then what to do. Each
+//! reason is shown once a run, for [`SHOWN_FOR`] seconds, and goes as soon as
+//! it no longer holds. `LEONIDA_FG_NOTICE=0`: never.
+
+use std::sync::Mutex;
+
+/// Why, for the player.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Why {
+    /// No upscaler of the layer's answers the title: no generator has inputs.
+    NeedsUpscaler,
+    /// Streamline is on and the window is without the focus.
+    NoFocus,
+    /// No generator starts.
+    NotStarted,
+    /// Streamline's files are not all there: DLSS's own path generates.
+    NoFiles,
+    /// Streamline gave way: another generator took over.
+    GaveWay,
+}
+
+const ALL: [Why; 5] = [Why::NeedsUpscaler, Why::NoFocus, Why::NotStarted, Why::NoFiles, Why::GaveWay];
+
+impl Why {
+    /// What the player reads: what happens, and what to do (the keys of
+    /// `leonida_menu::i18n`'s table).
+    fn lines(self) -> [&'static str; 2] {
+        match self {
+            Why::NeedsUpscaler => [
+                "Frame generation is off: it needs DLSS or FSR.",
+                "Press F1 and set the upscaler to DLSS or FSR.",
+            ],
+            Why::NoFocus => ["Frame generation is paused: the game is not the active window.", "Click the game to resume it."],
+            Why::NotStarted => [
+                "Frame generation did not start on this card.",
+                "Press F1 and set the frame generator to FSR.",
+            ],
+            Why::NoFiles => [
+                "Frame generation is less smooth: NVIDIA Streamline is not installed.",
+                "Close the game and open PC Setup in the launcher to install it.",
+            ],
+            Why::GaveWay => [
+                "NVIDIA Streamline showed no frames: Mandy generates them another way.",
+                "It is a little less smooth. F1 says more.",
+            ],
+        }
+    }
+
+    /// Seconds in a row it has to hold before it is said: a load or a menu
+    /// is not a fault.
+    fn after(self) -> u32 {
+        match self {
+            Why::NoFocus => 5,
+            Why::NeedsUpscaler | Why::NotStarted => 12,
+            Why::NoFiles | Why::GaveWay => 2,
+        }
+    }
+}
+
+/// Seconds a reason stays on the screen.
+const SHOWN_FOR: u32 = 15;
+
+#[derive(Default)]
+struct Watch {
+    /// The reason that holds now and the seconds in a row it has.
+    holds: Option<(Why, u32)>,
+    /// On the screen, and for how many seconds yet.
+    shown: Option<(Why, u32)>,
+    /// Said in this run.
+    said: [bool; ALL.len()],
+}
+
+/// What a second changes on the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    Show(Why),
+    Hide,
+}
+
+impl Watch {
+    fn second(&mut self, why: Option<Why>) -> Option<Change> {
+        self.holds = match (why, self.holds) {
+            (None, _) => None,
+            (Some(w), Some((before, n))) if w == before => Some((w, n + 1)),
+            (Some(w), _) => Some((w, 1)),
+        };
+        if let Some((shown, left)) = self.shown {
+            // (One that gave way or is not there stays so: shown its time.)
+            let gone = matches!(shown, Why::NoFocus | Why::NeedsUpscaler | Why::NotStarted) && why != Some(shown);
+            if gone || left <= 1 {
+                self.shown = None;
+                return Some(Change::Hide);
+            }
+            self.shown = Some((shown, left - 1));
+            return None;
+        }
+        let (w, n) = self.holds?;
+        let said = &mut self.said[w as usize];
+        if *said || n < w.after() {
+            return None;
+        }
+        *said = true;
+        self.shown = Some((w, SHOWN_FOR));
+        Some(Change::Show(w))
+    }
+}
+
+static WATCH: Mutex<Watch> = Mutex::new(Watch { holds: None, shown: None, said: [false; ALL.len()] });
+
+fn wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LEONIDA_FG_NOTICE").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")))
+}
+
+/// Once a second, from the frame meter. Nothing while the low-commit warning
+/// is on the screen: the overlay has one place.
+pub(crate) fn second() {
+    if !wanted() {
+        return;
+    }
+    let busy = crate::low_commit::on_screen();
+    let why = if busy { None } else { crate::dlssfg::why_nothing() };
+    let change = {
+        let mut watch = WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        if busy {
+            // Its box replaced ours.
+            watch.shown = None;
+            return;
+        }
+        watch.second(why)
+    };
+    match change {
+        None => {}
+        Some(Change::Show(w)) => {
+            tracing::info!(why = ?w, "frame generation: the player is told on the screen: {} (LEONIDA_FG_NOTICE=0: never)", w.lines()[0]);
+            crate::low_commit::show(crate::low_commit::boxed(&w.lines().map(leonida_menu::i18n::tr)));
+        }
+        Some(Change::Hide) => crate::low_commit::show(Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reason_is_said_once_after_its_time_and_goes_when_it_no_longer_holds() {
+        let mut w = Watch::default();
+        let mut run = |why, n: u32| (0..n).filter_map(|_| w.second(why)).collect::<Vec<_>>();
+        let up = Some(Why::NeedsUpscaler);
+        // A load: not long enough.
+        assert_eq!(run(up, 11), []);
+        assert_eq!(run(None, 1), []);
+        assert_eq!(run(up, 11), []);
+        assert_eq!(run(up, 1), [Change::Show(Why::NeedsUpscaler)]);
+        // Mended while shown: gone at once, and not said again.
+        assert_eq!(run(None, 1), [Change::Hide]);
+        assert_eq!(run(up, 60), []);
+        // Another reason has its own turn, for its time.
+        assert_eq!(run(Some(Why::GaveWay), 2), [Change::Show(Why::GaveWay)]);
+        assert_eq!(run(None, SHOWN_FOR - 1), []);
+        assert_eq!(run(None, 1), [Change::Hide]);
+        assert_eq!(run(Some(Why::GaveWay), 60), []);
+    }
+
+    /// Each line is in the menu's table (French, Spanish, Portuguese, German)
+    /// and fits the box beside a 4:3 picture.
+    #[test]
+    fn every_line_is_translated_and_fits() {
+        use leonida_menu::i18n::{LANGS, Lang, tr_in};
+        for why in ALL {
+            for line in why.lines() {
+                for lang in LANGS {
+                    let said = tr_in(lang, line);
+                    assert!(lang == Lang::En || said != line, "{lang:?}: {line}");
+                    assert!(said.chars().count() <= 92, "{lang:?}: {said}");
+                }
+            }
+        }
+    }
+}

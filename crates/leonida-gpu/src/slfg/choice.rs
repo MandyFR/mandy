@@ -104,6 +104,11 @@ static AUTOMATIC: AtomicBool = AtomicBool::new(false);
 /// (not by the processes that only make pipelines).
 static TITLE: AtomicBool = AtomicBool::new(false);
 
+/// `LEONIDA_FG_BACKEND` names a backend: the player's choice stands.
+pub(super) fn named() -> bool {
+    std::env::var("LEONIDA_FG_BACKEND").is_ok_and(|v| !v.trim().is_empty())
+}
+
 pub(super) fn automatic() -> bool {
     AUTOMATIC.load(Acquire)
 }
@@ -271,6 +276,18 @@ pub(crate) fn fell_back(why: Fallback) {
         Fallback::Missing(_) | Fallback::Remembered | Fallback::NextStart => {}
     }
     *FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
+}
+
+/// For the player's notice (`crate::fg_notice`): Streamline was meant for
+/// DLSS's frames and does not make them in this run.
+pub(crate) fn gave_way() -> Option<crate::fg_notice::Why> {
+    use crate::fg_notice::Why;
+    match FALLBACK.lock().unwrap_or_else(|e| e.into_inner()).as_ref()? {
+        Fallback::Missing(_) => Some(Why::NoFiles),
+        Fallback::Failed(_) | Fallback::NoFrames | Fallback::Unfocused | Fallback::NeverOn => Some(Why::GaveWay),
+        // Nothing is wrong: said in the menu alone.
+        Fallback::Remembered | Fallback::NextStart => None,
+    }
 }
 
 /// For the menu's status: why Streamline does not make DLSS's frames, where

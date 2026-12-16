@@ -344,6 +344,26 @@ pub(crate) fn asked_generator() -> u32 {
     ASKED_GENERATOR.load(Relaxed)
 }
 
+/// For the player's notice (`crate::fg_notice`): why frame generation, asked
+/// for, shows nothing now, or goes another way than meant; none where it is
+/// off, Intel's, or as it should be.
+pub(crate) fn why_nothing() -> Option<crate::fg_notice::Why> {
+    use crate::fg_notice::Why;
+    if asked() == 0 || asked_generator() == crate::xefg::GENERATOR || crate::xefg::presents() {
+        return None;
+    }
+    if !crate::dlss::on() {
+        return Some(Why::NeedsUpscaler);
+    }
+    if crate::slfg::out_of_focus() {
+        return Some(Why::NoFocus);
+    }
+    if !left_to_streamline() && wanted().1 == 0 {
+        return Some(Why::NotStarted);
+    }
+    crate::slfg::gave_way()
+}
+
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
@@ -432,9 +452,10 @@ pub(crate) fn takes_presents() -> bool {
     !left_to_streamline() || generated_each() != 0
 }
 
-/// DLSS generates through leonida's own path in this run, if it is asked.
-pub(crate) fn own_dlss_can() -> bool {
-    can(Generator::Dlss)
+/// A generator of the layer's takes over from Streamline in this run: DLSS's
+/// own path, or FSR where that cannot ([`choose`]).
+pub(crate) fn takes_over() -> bool {
+    can(Generator::Dlss) || can(Generator::Fsr)
 }
 
 /// What was asked for.

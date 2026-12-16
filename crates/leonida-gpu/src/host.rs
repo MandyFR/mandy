@@ -16030,6 +16030,8 @@ impl Meter {
         crate::hostmem::second();
         // The player's warning when Windows is almost out of commit (one query a second).
         crate::low_commit::second();
+        // Why frame generation, asked for, shows nothing.
+        crate::fg_notice::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
