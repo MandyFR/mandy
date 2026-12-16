@@ -600,7 +600,7 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
     // SAFETY: the function as it was, with its arguments; its `rax` is passed back.
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(WC_HEAP_FREE.load(Ordering::Acquire)) };
-    // (The census of the release path, in diagnostics builds, keeps what it returned.)
+    // (The census of the release path, in diagnostics builds, keeps what it left in `rax`, as information only.)
     leonida_hle::wcheap::heap_free_followed(at as usize, || original(allocator, at))
 }
 

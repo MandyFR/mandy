@@ -102,9 +102,9 @@ struct Creating {
     /// The class's rule for it (`crate::bufobj`), once its memory is
     /// known (the heap, or why it is left out).
     decided: Option<Result<crate::bufobj::Heap, crate::bufobj::Out>>,
-    /// The bytes `gbuf_create_resource` is allocating ([`allocating`]); 0 before.
-    /// Read by the census of diagnostics builds only.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    /// The bytes `gbuf_create_resource` is allocating ([`allocating`], with
+    /// the census on); 0 before. For the census of diagnostics builds.
+    #[cfg(any(feature = "diagnostics", test))]
     size: usize,
 }
 
@@ -254,12 +254,18 @@ fn predicted(c: &Creating) -> Kind {
 }
 
 /// `gbuf_create_resource` is about to allocate `size` bytes for the creation
-/// under way on this thread: its predicted kind, noted with the size for the
-/// census. `None` with no creation under way.
+/// under way on this thread: its predicted kind. `None` with no creation
+/// under way. In diagnostics builds with the census on
+/// (`LEONIDA_TITLE_REBAR_CENSUS`) the size is noted on the creation for it;
+/// otherwise nothing is written.
 pub fn allocating(size: usize) -> Option<Kind> {
-    let mut c = CREATING.with(Cell::get)?;
-    c.size = size;
-    CREATING.with(|cell| cell.set(Some(c)));
+    let c = CREATING.with(Cell::get)?;
+    #[cfg(any(feature = "diagnostics", test))]
+    if crate::censuson::on() {
+        CREATING.with(|cell| cell.set(Some(Creating { size, ..c })));
+    }
+    #[cfg(not(any(feature = "diagnostics", test)))]
+    let _ = size;
     Some(predicted(&c))
 }
 
@@ -304,6 +310,7 @@ pub fn creating(bind: u16, mem_flags: u16, allocates: bool, initial_data: bool) 
             registered: None,
             readback: false,
             decided: None,
+            #[cfg(any(feature = "diagnostics", test))]
             size: 0,
         }))
     });
@@ -1102,7 +1109,7 @@ pub fn released(memory: usize, cpu_kind: u8) {
 /// Whether the census of the release path follows the release of a parts
 /// record whose memory field reads `memory`, of cpu_kind `cpu_kind`: memory
 /// of the heap's kinds (0 or 1), as [`released`] tests.
-#[cfg_attr(not(any(feature = "diagnostics", test)), allow(dead_code))]
+#[cfg(any(feature = "diagnostics", test))]
 fn release_followed(memory: usize, cpu_kind: u8) -> bool {
     memory != 0 && cpu_kind <= 1
 }
@@ -1125,16 +1132,18 @@ pub fn parts_release_followed(memory: usize, cpu_kind: u8, original: impl FnOnce
 }
 
 /// Runs `original`, the heap's free function as it was, for the allocation
-/// at `at`, and gives back what it returned. In diagnostics builds the
-/// census of the release path keeps that value and the address.
+/// at `at`, and passes back what it left in `rax` untouched (the function
+/// sets no return value: what it leaves there is a register's leftover).
+/// In diagnostics builds the census of the release path keeps the address
+/// and, as information only, that value.
 #[inline]
 pub fn heap_free_followed(at: usize, original: impl FnOnce() -> u64) -> u64 {
-    let returned = original();
+    let left = original();
     #[cfg(feature = "diagnostics")]
-    crate::titlecensus::heap_freed(at, returned);
+    crate::titlecensus::heap_freed(at, left);
     #[cfg(not(feature = "diagnostics"))]
     let _ = at;
-    returned
+    left
 }
 
 /// At the return of a creation that allocated `resource`'s memory (mem_flags
@@ -1947,11 +1956,23 @@ mod tests {
 
     #[test]
     fn allocating_notes_the_size_on_the_creation_under_way() {
+        let _on = crate::censuson::forced::hold(true);
         create_ended(false);
         assert_eq!(allocating(0x3000), None, "no creation under way");
         creating(0x80, 0, true, false);
         assert_eq!(allocating(0x3000), Some(Kind::Taken));
         assert_eq!(CREATING.with(Cell::get).map(|c| c.size), Some(0x3000));
+        create_ended(false);
+    }
+
+    /// With the census off the allocation's size is not noted; the predicted kind is given all the same.
+    #[test]
+    fn allocating_notes_nothing_with_the_census_off() {
+        let _off = crate::censuson::forced::hold(false);
+        create_ended(false);
+        creating(0x80, 0, true, false);
+        assert_eq!(allocating(0x3000), Some(Kind::Taken));
+        assert_eq!(CREATING.with(Cell::get).map(|c| c.size), Some(0));
         create_ended(false);
     }
 
@@ -1976,7 +1997,7 @@ mod tests {
         const BASE: usize = 0x7000_6000_0000;
         crate::regions::reserved(BASE, 0x1_0000, 0x2000_3000, 0x283, 0x2404, false);
         let _on = forced::hold(true);
-        // cpu_kind 1: followed. The free inside returns 0x11, the release 0x77.
+        // cpu_kind 1: followed. The free inside leaves 0x11 in `rax`, the release returns 0x77.
         let returned = parts_release_followed(BASE, 1, || {
             assert_eq!(heap_free_followed(BASE, || 0x11), 0x11);
             0x77u64
@@ -1991,7 +2012,7 @@ mod tests {
         let path = forced::seen().2;
         assert_eq!((path.releases, path.one, path.none, path.many, path.apart), (2, 1, 1, 0, 1));
         assert_eq!(path.matching.kept, vec![(0x11, 1)]);
-        assert_eq!(path.returns.kept, vec![(0x11, 1), (0x22, 1), (0x33, 2)]);
+        assert_eq!(path.left.kept, vec![(0x11, 1), (0x22, 1), (0x33, 2)]);
         assert_eq!(path.frees_outside, 3);
     }
 

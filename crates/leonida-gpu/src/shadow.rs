@@ -1943,7 +1943,7 @@ impl Shadow {
         let len = asked.min(self.start + self.len - address);
         let first = list.hold_copy(self);
         #[cfg(feature = "diagnostics")]
-        crate::titlecensus::taken_used(self.taken, self.start);
+        crate::titlecensus::taken_used(self.taken, self.readback.is_some(), self.start);
         // A buffer object's copy: its truth is title memory, which is not
         // the GPU's. A list that uses it while a write lock on it is open is
         // noted (the open-lock count), and the first use of each list said

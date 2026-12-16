@@ -20,7 +20,8 @@
 //! - the textures uploaded at events, by shape ([`upload`]);
 //! - taken buffers ([`taken_used`], [`taken_lock_opened`],
 //!   [`taken_lock_closed`]): the lists' asks for their copies (one list may
-//!   ask many times) and those made under an open write lock; the write
+//!   ask many times; readback objects' copies, whose locks are not
+//!   followed, are left out) and those made under an open write lock; the write
 //!   locks opened, on ring members and on others, and how many of each were
 //!   on a buffer a list had asked for (the control of the two counts that
 //!   follow: with no ask seen for the locked buffers they cannot count);
@@ -30,9 +31,19 @@
 //! - texture events at an address whose previous upload's submission may
 //!   not have finished on the card ([`texture_event`]);
 //! - the release path, since the start: the frees of a buffer's memory
-//!   inside its release, the heap's frees with no followed release under
-//!   way, and what the heap's free function returns ([`release_began`],
-//!   [`release_ended`], [`heap_freed`]).
+//!   inside its release, the frees of other addresses inside one (null
+//!   frees apart: the free function does nothing for them), and the heap's
+//!   frees with no followed release under way ([`release_began`],
+//!   [`release_ended`], [`heap_freed`]). What the heap's free function
+//!   leaves in `rax` is said too, as information only: the function sets no
+//!   return value, so it is a register's leftover and not a value the
+//!   title reads.
+//!
+//! Each counter is added and taken on its own, so two counters of one event
+//! (a creation and its agreement, a lock and its ask) can fall in two
+//! successive reports: a line can show one more of the second than of the
+//! first, and the one before one fewer. Nothing is lost or counted twice;
+//! such pairs are compared on the sums over a run's lines.
 //!
 //! **The in-flight count is a lower bound.** An ask is noted when a list
 //! records its use, and the list is submitted later, by a submission the ask
@@ -46,9 +57,10 @@
 //! before live writes to card memory are taken as safe (that count is a
 //! window of frames, not a bound either: the card may lag further).
 //!
-//! The texture count has the same lower bound, and its submission number is
-//! read after the upload was queued, so it can also be one too high when a
-//! submission starts between the two.
+//! The texture count misses events in the same way, and it is not a strict
+//! lower bound: its submission number is read after the upload was queued,
+//! so it can be one too high when a submission starts between the two, and
+//! an event is then counted one submission late.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -451,29 +463,40 @@ pub(crate) fn note_texture_event(census: &Census, carried_by: u64, bytes: u64, s
     started + 1
 }
 
-/// The taken buffers' line.
-pub(crate) fn taken_line(counts: &[u64; KINDS], frames: f64) -> String {
+/// The taken buffers' lines: the asks, the write locks, the two counts of
+/// those locks that say a race, the lock-close uploads.
+pub(crate) fn taken_lines(counts: &[u64; KINDS], frames: f64) -> Vec<String> {
     let n = |k: K| counts[k as usize] as f64 / frames;
     let mb = |k: K| counts[k as usize] as f64 / 1e6 / frames;
-    format!(
-        "  taken buffers per frame: asks by lists for their copies {:.1}, {:.2} of them under an open write lock; write \
-         locks opened on ring members {:.1} ({:.1} on a buffer a list had asked for), on others {:.1} ({:.1}); of those, \
-         at least {:.2} opened while work using the buffer had not finished on the card (a lower bound), {:.2} opened in \
-         the frame of an ask or the one after; sent up at a write lock's close: ring members {:.1} ({:.2} MB), others \
-         {:.1} ({:.2} MB)",
-        n(K::TakenUses),
-        n(K::TakenUsedOpen),
-        n(K::TakenLocksRing),
-        n(K::TakenLocksRingAsked),
-        n(K::TakenLocksOther),
-        n(K::TakenLocksOtherAsked),
-        n(K::TakenLockInFlight),
-        n(K::TakenLockRecent),
-        n(K::TakenCloseRing),
-        mb(K::TakenCloseRingBytes),
-        n(K::TakenCloseOther),
-        mb(K::TakenCloseOtherBytes),
-    )
+    vec![
+        format!(
+            "  taken buffers per frame: asks by lists for their copies {:.1}, {:.2} of them under an open write lock",
+            n(K::TakenUses),
+            n(K::TakenUsedOpen),
+        ),
+        format!(
+            "  taken buffers per frame: write locks opened on ring members {:.1} ({:.1} on a buffer a list had asked \
+             for), on others {:.1} ({:.1})",
+            n(K::TakenLocksRing),
+            n(K::TakenLocksRingAsked),
+            n(K::TakenLocksOther),
+            n(K::TakenLocksOtherAsked),
+        ),
+        format!(
+            "  taken buffers per frame, of those write locks: at least {:.2} opened while work using the buffer had not \
+             finished on the card (a lower bound), {:.2} opened in the frame of an ask or the one after",
+            n(K::TakenLockInFlight),
+            n(K::TakenLockRecent),
+        ),
+        format!(
+            "  taken buffers per frame, sent up at a write lock's close: ring members {:.1} ({:.2} MB), others {:.1} \
+             ({:.2} MB)",
+            n(K::TakenCloseRing),
+            mb(K::TakenCloseRingBytes),
+            n(K::TakenCloseOther),
+            mb(K::TakenCloseOtherBytes),
+        ),
+    ]
 }
 
 /// The texture events' race line.
@@ -486,22 +509,24 @@ pub(crate) fn race_line(counts: &[u64; KINDS], frames: f64) -> String {
     )
 }
 
-/// Distinct return values kept apart ([`Returns`]); more count together.
-pub(crate) const RETURNS_MOST: usize = 8;
+/// Distinct values kept apart ([`Leftovers`]); more count together.
+pub(crate) const LEFT_MOST: usize = 8;
 
-/// What a function returned, by value: the first [`RETURNS_MOST`] distinct
-/// values with their counts, the rest counted together.
+/// What a function left in `rax`, by value: the first [`LEFT_MOST`]
+/// distinct values with their counts, the rest counted together. (Of the
+/// heap's free function: a register's leftover, not a value the title
+/// reads. Kept as information only; no decision reads it.)
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Returns {
+pub(crate) struct Leftovers {
     pub(crate) kept: Vec<(u64, u64)>,
     pub(crate) other: u64,
 }
 
-impl Returns {
+impl Leftovers {
     pub(crate) fn note(&mut self, value: u64) {
         match self.kept.iter().position(|(v, _)| *v == value) {
             Some(at) => self.kept[at].1 += 1,
-            None if self.kept.len() < RETURNS_MOST => self.kept.push((value, 1)),
+            None if self.kept.len() < LEFT_MOST => self.kept.push((value, 1)),
             None => self.other += 1,
         }
     }
@@ -518,6 +543,18 @@ impl Returns {
     }
 }
 
+/// What a free made on a thread with a followed release under way is
+/// ([`Releasing::freed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum During {
+    /// Of the memory of a release under way.
+    Its,
+    /// Of another address.
+    Other,
+    /// Of no address (null): the free function does nothing for it.
+    Null,
+}
+
 /// The releases of buffer memory under way on one thread, innermost last:
 /// each record's memory (0: not followed) and the frees of it seen so far.
 #[derive(Debug, Default)]
@@ -532,15 +569,17 @@ impl Releasing {
         self.open.push((memory, 0));
     }
 
-    /// A free of `at` on the thread: whether it is of the memory of a
-    /// release under way (the innermost such). `None` with no followed
-    /// release under way.
-    pub(crate) fn freed(&mut self, at: usize) -> Option<bool> {
+    /// A free of `at` on the thread: what it is to the followed releases
+    /// under way, at whatever depth (of the memory of one of them, the
+    /// innermost such; of another address; a null free). `None` with no
+    /// followed release under way.
+    pub(crate) fn freed(&mut self, at: usize) -> Option<During> {
         if let Some((_, frees)) = self.open.iter_mut().rev().find(|(memory, _)| *memory != 0 && *memory == at) {
             *frees += 1;
-            return Some(true);
+            return Some(During::Its);
         }
-        self.open.last().filter(|(memory, _)| *memory != 0).map(|_| false)
+        let followed = self.open.iter().any(|(memory, _)| *memory != 0);
+        followed.then_some(if at == 0 { During::Null } else { During::Other })
     }
 
     /// The innermost release returned: its memory and the frees of it seen.
@@ -559,8 +598,10 @@ pub(crate) struct ReleasePath {
     pub(crate) one: u64,
     pub(crate) none: u64,
     pub(crate) many: u64,
-    /// Frees of other addresses inside a followed release.
+    /// Frees of other addresses inside a followed release, null ones left out.
     pub(crate) other_frees: u64,
+    /// Null frees inside a followed release.
+    pub(crate) null_frees: u64,
     /// Releases not followed.
     pub(crate) apart: u64,
     /// Frees of heap addresses, and of addresses outside the heap.
@@ -569,25 +610,28 @@ pub(crate) struct ReleasePath {
     /// Of the frees of heap addresses, those made with no followed release
     /// under way on the thread.
     pub(crate) frees_outside: u64,
-    /// What the free function as it was returned: for heap addresses, and
-    /// for the frees of a release's memory.
-    pub(crate) returns: Returns,
-    pub(crate) matching: Returns,
+    /// What the free function as it was left in `rax` (information only):
+    /// after frees of heap addresses, and after the frees of a release's
+    /// memory.
+    pub(crate) left: Leftovers,
+    pub(crate) matching: Leftovers,
 }
 
 impl ReleasePath {
-    /// The free function as it was returned `value` for an address in the
-    /// heap or not (`in_heap`); `during`: [`Releasing::freed`]'s answer.
-    pub(crate) fn freed(&mut self, value: u64, in_heap: bool, during: Option<bool>) {
+    /// The free function as it was left `value` in `rax` after a free of an
+    /// address in the heap or not (`in_heap`); `during`:
+    /// [`Releasing::freed`]'s answer.
+    pub(crate) fn freed(&mut self, value: u64, in_heap: bool, during: Option<During>) {
         match during {
-            Some(true) => self.matching.note(value),
-            Some(false) => self.other_frees += 1,
+            Some(During::Its) => self.matching.note(value),
+            Some(During::Other) => self.other_frees += 1,
+            Some(During::Null) => self.null_frees += 1,
             None => {}
         }
         if in_heap {
             self.frees += 1;
             self.frees_outside += u64::from(during.is_none());
-            self.returns.note(value);
+            self.left.note(value);
         } else {
             self.frees_elsewhere += 1;
         }
@@ -609,36 +653,43 @@ impl ReleasePath {
     }
 }
 
-/// The release path's lines.
+/// The release path's lines: the counts first (the followed releases by
+/// the frees of their memory, the frees of other addresses inside one, the
+/// heap's frees with none under way), then what the free function left in
+/// `rax`, said as what it is: not a value the title reads.
 pub(crate) fn release_lines(p: &ReleasePath) -> Vec<String> {
+    const LEFT: &str = "rax left by the free function (not a value the title reads; information only)";
     vec![
         format!(
             "  release path since the start, buffer memory of the heap's kinds: {} releases seen, {} with exactly one free \
-             of the record's memory inside, {} with none, {} with more than one; {} frees of other addresses inside a \
-             release; {} releases of other records (no memory, or another heap's kind) not followed",
-            p.releases, p.one, p.none, p.many, p.other_frees, p.apart
+             of the record's memory inside, {} with none, {} with more than one",
+            p.releases, p.one, p.none, p.many
         ),
         format!(
-            "  release path since the start, the free function as it was: {} frees of heap addresses returned {}, {} of \
-             them with no followed release under way on the thread; those of a release's memory returned {}; {} frees of \
-             addresses outside the heap",
-            p.frees,
-            p.returns.words(),
-            p.frees_outside,
-            p.matching.words(),
-            p.frees_elsewhere
+            "  release path since the start: {} frees of other addresses inside a followed release (null frees there, \
+             counted apart: {}); {} releases of other records (no memory, or another heap's kind) not followed",
+            p.other_frees, p.null_frees, p.apart
         ),
+        format!(
+            "  release path since the start: {} frees of heap addresses, {} of them with no followed release under way on \
+             the thread; {} frees of addresses outside the heap",
+            p.frees, p.frees_outside, p.frees_elsewhere
+        ),
+        format!("  release path since the start, {LEFT} after frees of heap addresses: {}", p.left.words()),
+        format!("  release path since the start, {LEFT} after frees of a release's memory: {}", p.matching.words()),
     ]
 }
 
 /// The lines of the later counters over `frames` frames.
 pub(crate) fn more_lines(more: &More, frames: f64) -> Vec<String> {
     use crate::wcheap::Kind;
-    let created = |k: Kind| {
+    // One line per kind predicted at the allocation.
+    let created = |k: Kind, name: &str| {
         let [n, bytes, agreed] = more.created[k as usize];
         let [no_resource, other_kind] = more.not_agreed[k as usize];
         format!(
-            "{:.2} ({:.2} MB; {:.2}, {:.2}, {:.2})",
+            "  buffer creations that allocate, per frame, predicted {name}: {:.2} ({:.2} MB; {:.2} registered as \
+             predicted, {:.2} with no resource registered, {:.2} registered as another kind)",
             n as f64 / frames,
             bytes as f64 / 1e6 / frames,
             agreed as f64 / frames,
@@ -646,30 +697,30 @@ pub(crate) fn more_lines(more: &More, frames: f64) -> Vec<String> {
             other_kind as f64 / frames
         )
     };
-    let mut out = vec![format!(
-        "  buffer creations that allocate, per frame, by the kind predicted at the allocation (bytes; registered as \
-         predicted, with no resource registered, registered as another kind): taken ring members {}, other taken \
-         buffers {}, readback objects {}, buffer objects {}, mirrored {}, textures {}",
-        created(Kind::TakenRing),
-        created(Kind::Taken),
-        created(Kind::ReadbackObject),
-        created(Kind::Object),
-        created(Kind::Mirrored),
-        created(Kind::Texture),
-    )];
+    let mut out = vec![
+        created(Kind::TakenRing, "taken ring members"),
+        created(Kind::Taken, "other taken buffers"),
+        created(Kind::ReadbackObject, "readback objects"),
+        created(Kind::Object, "buffer objects"),
+        created(Kind::Mirrored, "mirrored"),
+        created(Kind::Texture, "textures"),
+    ];
     let tex = |r: TexReader| {
         let [n, bytes] = more.tex[r as usize];
         format!("{:.1} ({:.2} MB)", n as f64 / frames, bytes as f64 / 1e6 / frames)
     };
     out.push(format!(
-        "  runs of texture memory of the heap read per frame, by reader: texture thread {}, drain {}, unmap event {}, \
-         lock event {}, video write-back {}, host copy made {}, check {}",
-        tex(TexReader::Thread),
-        tex(TexReader::Drain),
+        "  runs of texture memory of the heap read per frame at events, by reader: unmap event {}, lock event {}, video \
+         write-back {}, host copy made {}",
         tex(TexReader::Unmap),
         tex(TexReader::Lock),
         tex(TexReader::Video),
         tex(TexReader::Made),
+    ));
+    out.push(format!(
+        "  runs of texture memory of the heap read per frame otherwise, by reader: texture thread {}, drain {}, check {}",
+        tex(TexReader::Thread),
+        tex(TexReader::Drain),
         tex(TexReader::Check),
     ));
     for (s, [n, tiled, uploaded]) in &more.shapes {
@@ -726,10 +777,13 @@ fn flights(start: usize) -> std::sync::MutexGuard<'static, Flights> {
     FLIGHTS[part % FLIGHT_PARTS].lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A list asked for the copy of the buffer at `start` (`taken`: a taken buffer's; others are not noted).
+/// A list asked for the copy of the buffer at `start`. Noted for a taken
+/// buffer of the write-combined heap only (`taken`, and not `readback`: a
+/// readback object's copy is taken too, in either heap, but its locks are
+/// never followed here, so its asks would join nothing).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn taken_used(taken: bool, start: u64) {
-    if taken && on() {
+pub(crate) fn taken_used(taken: bool, readback: bool, start: u64) {
+    if taken && !readback && on() && crate::regions::in_wc_heap(start as usize, 1) {
         let start = start as usize;
         note_used(&CENSUS, &mut flights(start), start, crate::host::started(), crate::frame::current());
     }
@@ -763,11 +817,14 @@ pub(crate) fn taken_gone(start: usize) {
 /// submission `carried_by` at the earliest: counted if that may not have
 /// finished (`bytes`: the event's tiled bytes). Returns the earliest
 /// submission that can carry this event's upload (asked after the upload
-/// was queued: one too high if a submission started between the two).
+/// was queued: one too high if a submission started between the two). With
+/// the census off nothing is read and `carried_by` comes back as given.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn texture_event(carried_by: u64, bytes: u64) -> u64 {
-    let (started, finished) = (crate::host::started(), crate::host::finished());
-    if on() { note_texture_event(&CENSUS, carried_by, bytes, started, finished) } else { started + 1 }
+    if !on() {
+        return carried_by;
+    }
+    note_texture_event(&CENSUS, carried_by, bytes, crate::host::started(), crate::host::finished())
 }
 
 #[cfg(feature = "diagnostics")]
@@ -777,12 +834,13 @@ static RELEASE_PATH: Mutex<ReleasePath> = Mutex::new(ReleasePath {
     none: 0,
     many: 0,
     other_frees: 0,
+    null_frees: 0,
     apart: 0,
     frees: 0,
     frees_elsewhere: 0,
     frees_outside: 0,
-    returns: Returns { kept: Vec::new(), other: 0 },
-    matching: Returns { kept: Vec::new(), other: 0 },
+    left: Leftovers { kept: Vec::new(), other: 0 },
+    matching: Leftovers { kept: Vec::new(), other: 0 },
 });
 
 /// Frees of addresses outside the heap with no followed release under way
@@ -821,9 +879,9 @@ pub(crate) fn release_ended() {
     }
 }
 
-/// The heap's free function as it was returned `returned` for `at`.
+/// The heap's free function as it was ran for `at` and left `left` in `rax`.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn heap_freed(at: usize, returned: u64) {
+pub(crate) fn heap_freed(at: usize, left: u64) {
     if on() {
         // (A free while the thread's locals are being dropped: one with no release under way.)
         let during = RELEASING.try_with(|r| r.borrow_mut().freed(at)).ok().flatten();
@@ -832,7 +890,7 @@ pub(crate) fn heap_freed(at: usize, returned: u64) {
             FREES_ELSEWHERE.fetch_add(1, Relaxed);
             return;
         }
-        release_path().freed(returned, in_heap, during);
+        release_path().freed(left, in_heap, during);
     }
 }
 
@@ -907,7 +965,9 @@ pub(crate) fn report(frames: f64) {
     for line in lines(&counts, &sites, frames) {
         tracing::debug!("{line}");
     }
-    tracing::debug!("{}", taken_line(&counts, frames));
+    for line in taken_lines(&counts, frames) {
+        tracing::debug!("{line}");
+    }
     tracing::debug!("{}", race_line(&counts, frames));
     for line in release_lines(&release_path_now()) {
         tracing::debug!("{line}");
@@ -1007,6 +1067,16 @@ pub(crate) struct Site {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The creations' lines come first in [`more_lines`]: one per kind said.
+    const CREATION_LINES: usize = 6;
+
+    /// The log form: no line much past 200 characters.
+    fn short<S: AsRef<str>>(lines: &[S]) {
+        for line in lines {
+            assert!(line.as_ref().len() <= 200, "{} characters: {}", line.as_ref().len(), line.as_ref());
+        }
+    }
 
     #[test]
     fn take_returns_the_counts_since_the_last_take() {
@@ -1117,14 +1187,24 @@ mod tests {
         assert_eq!(more.created[Kind::Object as usize], [1, 4096, 0]);
         assert_eq!(more.not_agreed[Kind::Object as usize], [0, 1]);
         let lines = more_lines(&more, 1.0);
+        let nothing = "0.00 (0.00 MB; 0.00 registered as predicted, 0.00 with no resource registered, 0.00 registered as \
+                       another kind)";
         assert_eq!(
-            lines[0],
-            "  buffer creations that allocate, per frame, by the kind predicted at the allocation (bytes; registered as \
-             predicted, with no resource registered, registered as another kind): taken ring members 4.00 (3.15 MB; 1.00, \
-             2.00, 1.00), other taken buffers 0.00 (0.00 MB; 0.00, 0.00, 0.00), readback objects 0.00 (0.00 MB; 0.00, 0.00, \
-             0.00), buffer objects 1.00 (0.00 MB; 0.00, 0.00, 1.00), mirrored 0.00 (0.00 MB; 0.00, 0.00, 0.00), textures \
-             0.00 (0.00 MB; 0.00, 0.00, 0.00)"
+            lines[..CREATION_LINES],
+            [
+                "  buffer creations that allocate, per frame, predicted taken ring members: 4.00 (3.15 MB; 1.00 registered \
+                 as predicted, 2.00 with no resource registered, 1.00 registered as another kind)"
+                    .to_owned(),
+                format!("  buffer creations that allocate, per frame, predicted other taken buffers: {nothing}"),
+                format!("  buffer creations that allocate, per frame, predicted readback objects: {nothing}"),
+                "  buffer creations that allocate, per frame, predicted buffer objects: 1.00 (0.00 MB; 0.00 registered as \
+                 predicted, 0.00 with no resource registered, 1.00 registered as another kind)"
+                    .to_owned(),
+                format!("  buffer creations that allocate, per frame, predicted mirrored: {nothing}"),
+                format!("  buffer creations that allocate, per frame, predicted textures: {nothing}"),
+            ]
         );
+        short(&lines);
         let again = census.take_more();
         assert_eq!(again.created, [[0; 3]; crate::wcheap::KINDS]);
         assert_eq!(again.not_agreed, [[0; 2]; crate::wcheap::KINDS]);
@@ -1140,12 +1220,17 @@ mod tests {
         census.texture_read(TexReader::Check, 60, 400_000);
         let more = census.take_more();
         assert_eq!(more.tex[TexReader::Unmap as usize], [14, 770_000]);
+        let lines = more_lines(&more, 1.0);
         assert_eq!(
-            more_lines(&more, 1.0)[1],
-            "  runs of texture memory of the heap read per frame, by reader: texture thread 0.0 (0.00 MB), drain 0.0 \
-             (0.00 MB), unmap event 14.0 (0.77 MB), lock event 0.0 (0.00 MB), video write-back 0.0 (0.00 MB), host copy \
-             made 0.0 (0.00 MB), check 60.0 (0.40 MB)"
+            lines[CREATION_LINES..],
+            [
+                "  runs of texture memory of the heap read per frame at events, by reader: unmap event 14.0 (0.77 MB), lock \
+                 event 0.0 (0.00 MB), video write-back 0.0 (0.00 MB), host copy made 0.0 (0.00 MB)",
+                "  runs of texture memory of the heap read per frame otherwise, by reader: texture thread 0.0 (0.00 MB), \
+                 drain 0.0 (0.00 MB), check 60.0 (0.40 MB)",
+            ]
         );
+        short(&lines);
     }
 
     #[test]
@@ -1159,14 +1244,15 @@ mod tests {
         let more = census.take_more();
         assert_eq!(more.shapes.len(), 2);
         assert_eq!(more.shapes[0], (thick, [1, 147_456, 147_456]));
-        let lines = more_lines(&more, 1.0);
+        let lines = &more_lines(&more, 1.0)[CREATION_LINES + 2..];
+        short(lines);
         assert_eq!(
-            lines[2],
+            lines[0],
             "  texture uploads at events per frame, format 42 swizzle 5 3D 4-byte elements: 1.0 (0.15 MB of tiled bytes read, \
              0.15 MB uploaded)"
         );
         assert_eq!(
-            lines[3],
+            lines[1],
             "  texture uploads at events per frame, format 71 swizzle 5 2D 8-byte elements: 2.0 (0.13 MB of tiled bytes read, \
              0.11 MB uploaded)"
         );
@@ -1266,14 +1352,19 @@ mod tests {
         census.add(K::TakenCloseRing, 8);
         census.add(K::TakenCloseRingBytes, 7_790_000);
         let (counts, _) = census.take();
+        let lines = taken_lines(&counts, 1.0);
         assert_eq!(
-            taken_line(&counts, 1.0),
-            "  taken buffers per frame: asks by lists for their copies 900.0, 1.00 of them under an open write lock; write \
-             locks opened on ring members 8.0 (7.0 on a buffer a list had asked for), on others 4.0 (3.0); of those, at \
-             least 2.00 opened while work using the buffer had not finished on the card (a lower bound), 5.00 opened in \
-             the frame of an ask or the one after; sent up at a write lock's close: ring members 8.0 (7.79 MB), others \
-             0.0 (0.00 MB)"
+            lines,
+            [
+                "  taken buffers per frame: asks by lists for their copies 900.0, 1.00 of them under an open write lock",
+                "  taken buffers per frame: write locks opened on ring members 8.0 (7.0 on a buffer a list had asked for), on \
+                 others 4.0 (3.0)",
+                "  taken buffers per frame, of those write locks: at least 2.00 opened while work using the buffer had not \
+                 finished on the card (a lower bound), 5.00 opened in the frame of an ask or the one after",
+                "  taken buffers per frame, sent up at a write lock's close: ring members 8.0 (7.79 MB), others 0.0 (0.00 MB)",
+            ]
         );
+        short(&lines);
     }
 
     #[test]
@@ -1304,7 +1395,7 @@ mod tests {
     }
 
     #[test]
-    fn release_path_counts_the_frees_of_each_release_and_what_the_free_returned() {
+    fn release_path_counts_the_frees_of_each_release_and_what_the_free_left() {
         let mut open = Releasing::default();
         let mut path = ReleasePath::default();
         // A free of heap memory with no release open on the thread, and one of memory elsewhere.
@@ -1333,39 +1424,62 @@ mod tests {
         path.freed(1, true, open.freed(0x7000));
         path.released(open.end());
         path.released(open.end());
+        // A release not followed inside a followed one: a free of another address is still one made inside
+        // a followed release, not one with none under way.
+        open.begin(0xA000);
+        open.begin(0);
+        assert_eq!(open.freed(0xB000), Some(During::Other));
+        path.freed(1, true, Some(During::Other));
+        path.released(open.end());
+        path.released(open.end());
+        // A null free inside a followed release (the free function does nothing for it): counted apart,
+        // not as a free of another address.
+        open.begin(0xC000);
+        assert_eq!(open.freed(0), Some(During::Null));
+        path.freed(9, false, Some(During::Null));
+        path.freed(1, true, open.freed(0xC000));
+        path.released(open.end());
+        // A null free with no release under way.
+        assert_eq!(open.freed(0), None);
+        path.freed(9, false, None);
         // An end with no beginning counts nothing.
         assert_eq!(open.end(), None);
         path.released(None);
-        assert_eq!((path.releases, path.one, path.none, path.many), (5, 2, 2, 1));
-        assert_eq!((path.other_frees, path.apart, path.frees, path.frees_elsewhere), (1, 1, 7, 1));
-        // Of the 7 frees of heap addresses: the first one, and the one inside the release not followed.
+        assert_eq!((path.releases, path.one, path.none, path.many), (7, 3, 3, 1));
+        assert_eq!((path.other_frees, path.null_frees, path.apart), (2, 1, 2));
+        assert_eq!((path.frees, path.frees_elsewhere), (9, 3));
+        // Of the 9 frees of heap addresses: the first one, and the one inside the release not followed.
         assert_eq!(path.frees_outside, 2);
-        assert_eq!(path.returns.kept, vec![(1, 6), (0, 1)]);
-        assert_eq!(path.matching.kept, vec![(1, 3), (0, 1)]);
+        assert_eq!(path.left.kept, vec![(1, 8), (0, 1)]);
+        assert_eq!(path.matching.kept, vec![(1, 4), (0, 1)]);
+        let lines = release_lines(&path);
         assert_eq!(
-            release_lines(&path),
-            vec![
-                "  release path since the start, buffer memory of the heap's kinds: 5 releases seen, 2 with exactly one free \
-                 of the record's memory inside, 2 with none, 1 with more than one; 1 frees of other addresses inside a \
-                 release; 1 releases of other records (no memory, or another heap's kind) not followed"
-                    .to_owned(),
-                "  release path since the start, the free function as it was: 7 frees of heap addresses returned 0x1 x 6, \
-                 0x0 x 1, 2 of them with no followed release under way on the thread; those of a release's memory returned \
-                 0x1 x 3, 0x0 x 1; 1 frees of addresses outside the heap"
-                    .to_owned(),
+            lines,
+            [
+                "  release path since the start, buffer memory of the heap's kinds: 7 releases seen, 3 with exactly one free \
+                 of the record's memory inside, 3 with none, 1 with more than one",
+                "  release path since the start: 2 frees of other addresses inside a followed release (null frees there, \
+                 counted apart: 1); 2 releases of other records (no memory, or another heap's kind) not followed",
+                "  release path since the start: 9 frees of heap addresses, 2 of them with no followed release under way on \
+                 the thread; 3 frees of addresses outside the heap",
+                "  release path since the start, rax left by the free function (not a value the title reads; information \
+                 only) after frees of heap addresses: 0x1 x 8, 0x0 x 1",
+                "  release path since the start, rax left by the free function (not a value the title reads; information \
+                 only) after frees of a release's memory: 0x1 x 4, 0x0 x 1",
             ]
         );
+        short(&lines);
     }
 
     #[test]
-    fn return_values_past_the_table_are_counted_as_other() {
-        let mut r = Returns::default();
+    fn leftover_values_past_the_table_are_counted_as_other() {
+        let mut r = Leftovers::default();
         assert_eq!(r.words(), "nothing");
-        for value in 0..RETURNS_MOST as u64 + 3 {
+        for value in 0..LEFT_MOST as u64 + 3 {
             r.note(value);
         }
         r.note(3);
-        assert_eq!(r.kept.len(), RETURNS_MOST);
+        assert_eq!(r.kept.len(), LEFT_MOST);
         assert_eq!((r.kept[3], r.other), ((3, 2), 3));
         // Most often first; the values past the table together.
         assert!(r.words().starts_with("0x3 x 2, 0x0 x 1, "), "{}", r.words());
@@ -1384,10 +1498,10 @@ mod tests {
             creation(Kind::Taken, Kind::Taken, 100, true);
             texture_read(TexReader::Unmap, BASE as u64, &[(0, 0x100)]);
             upload(shape, 100, 100);
-            taken_used(true, 0x1000);
-            taken_lock_opened(0x1000, true);
-            taken_lock_closed(0x1000, 100, true);
-            taken_gone(0x1000);
+            taken_used(true, false, BASE as u64 + 0x1000);
+            taken_lock_opened(BASE + 0x1000, true);
+            taken_lock_closed(BASE + 0x1000, 100, true);
+            taken_gone(BASE + 0x1000);
             // An event whose address's previous upload cannot have finished (no submission has).
             texture_event(u64::MAX, 100);
             release_began(BASE, true);
@@ -1418,11 +1532,19 @@ mod tests {
     #[cfg(feature = "diagnostics")]
     #[test]
     fn an_ask_is_noted_for_a_taken_buffer_only() {
+        const BASE: usize = 0x7000_7000_0000;
+        crate::regions::reserved(BASE, 0x1_0000, 0x2000_3000, 0x283, 0x2404, false);
         let _on = forced::hold(true);
-        taken_used(false, 0x5000);
+        taken_used(false, false, BASE as u64);
         assert_eq!(forced::seen().0[K::TakenUses as usize], 0);
-        taken_used(true, 0x5000);
-        taken_lock_opened(0x5000, false);
+        // A readback object's copy is taken too: its locks are never followed, and its asks are not either.
+        taken_used(true, true, BASE as u64);
+        assert_eq!(forced::seen().0[K::TakenUses as usize], 0, "a readback object's copy");
+        // Nor are those of a taken copy of memory outside the write-combined heap.
+        taken_used(true, false, 0x5000);
+        assert_eq!(forced::seen().0[K::TakenUses as usize], 0, "memory outside the heap");
+        taken_used(true, false, BASE as u64);
+        taken_lock_opened(BASE, false);
         let counts = forced::seen().0;
         assert_eq!(
             (counts[K::TakenUses as usize], counts[K::TakenLocksOther as usize], counts[K::TakenLocksOtherAsked as usize]),
@@ -1431,7 +1553,7 @@ mod tests {
     }
 
     /// The release path through the hooks: the releases are followed per thread, the frees of each one's
-    /// memory are its own, and what the free function returned is kept as given.
+    /// memory are its own, and what the free function left in `rax` is kept as given.
     #[cfg(feature = "diagnostics")]
     #[test]
     fn release_path_hooks_follow_each_thread_s_releases() {
@@ -1463,7 +1585,16 @@ mod tests {
         assert_eq!((path.releases, path.one, path.none, path.many, path.apart), (2, 1, 1, 0, 1));
         assert_eq!((path.other_frees, path.frees, path.frees_outside, path.frees_elsewhere), (1, 4, 2, 2));
         assert_eq!(path.matching.kept, vec![(0x11, 1)]);
-        assert_eq!(path.returns.kept, vec![(0x11, 1), (0x22, 1), (0x33, 1), (0x44, 1)]);
+        assert_eq!(path.left.kept, vec![(0x11, 1), (0x22, 1), (0x33, 1), (0x44, 1)]);
+    }
+
+    /// With the census off a texture event reads no submission number and leaves the address's as it was.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_texture_event_changes_nothing_with_the_census_off() {
+        let _off = forced::hold(false);
+        assert_eq!(texture_event(7, 100), 7);
+        assert_eq!(forced::seen().0, [0; KINDS]);
     }
 
     #[test]
