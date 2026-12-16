@@ -1049,6 +1049,12 @@ pub(super) fn max_min_in(s: &mut Shader, c: usize, max: bool, a: V, b: V) -> V {
     if host_float_bits() & 1 != 0 {
         return r;
     }
+    // amd-only: begin
+    // (an AMD card's own instruction orders the zeros as the console's, `super::amd::OWN_FLOATS`)
+    if super::amd::OWN_FLOATS.on() {
+        return r;
+    }
+    // amd-only: end
     // Two zeros to order only where both operands' magnitude bits are 0: never with an
     // operand that is never ±0. The select below would give `r` for every input, the DXIL
     // op's result. (It tests the operands' bits, not the result: the same whatever the host's
@@ -5979,6 +5985,11 @@ impl<'a> Lower<'a> {
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even
     /// ([`f16_bits_in`]).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        // amd-only: begin
+        if rtz && super::amd::OWN_FLOATS.on() {
+            return self.s.op(self.cur, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
+        }
+        // amd-only: end
         let x = self.as_int(f);
         f16_bits_in(&mut self.s, self.cur, x, rtz)
     }

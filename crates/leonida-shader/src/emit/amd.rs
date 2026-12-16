@@ -262,8 +262,17 @@ pub static LOOP_EXIT: AmdForm = AmdForm::new("LEONIDA_LOOP_EXIT");
 // Adapted: see docs/credits.md.
 pub static HEAP_KINDS: AmdForm = AmdForm::new("LEONIDA_HEAP_KINDS");
 
+/// `LEONIDA_OWN_FLOATS`: `v_max_f32`, `v_min_f32` and the conversion to 16 bits rounded toward
+/// zero are the host's own instructions, as they come. An AMD card has the console's: its
+/// maximum and minimum put -0 below +0, and `f32tof16` rounds toward zero, so the five or so
+/// operations that order two zeros, and the conversion made by hand, are not needed there,
+/// another port found. What it could show, if a driver made something else of the two: the
+/// sign of a zero, or a last bit of a 16-bit value.
+// Adapted: see docs/credits.md.
+pub static OWN_FLOATS: AmdForm = AmdForm::new("LEONIDA_OWN_FLOATS");
+
 /// Every form of this module ([`forms`]).
-static FORMS: [&AmdForm; 14] = [
+static FORMS: [&AmdForm; 15] = [
     &COHERENT_VIEWS,
     &HEAP_FIRST_LANE,
     &BVH_FENCES,
@@ -278,6 +287,7 @@ static FORMS: [&AmdForm; 14] = [
     &REPEATED_TEST,
     &LOOP_EXIT,
     &HEAP_KINDS,
+    &OWN_FLOATS,
 ];
 
 /// The forms of this module, for the translation cache's key and the log.

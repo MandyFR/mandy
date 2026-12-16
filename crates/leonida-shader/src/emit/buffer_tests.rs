@@ -1747,6 +1747,43 @@ mod gpu {
         }
     }
 
+    /// `LEONIDA_OWN_FLOATS`: on an AMD host the maximum and minimum of two floats, and the
+    /// conversion to 16 bits toward zero, give what they give elsewhere, but for the sign of a
+    /// zero of two (this card's own order, where it is not an AMD one).
+    #[test]
+    fn the_hosts_own_max_min_and_narrowing_give_the_same_numbers() {
+        let on_host = |amd: bool, body: &[u32]| {
+            crate::emit::amd::TEST_HOST_AMD.set(Some(amd));
+            let shader = build_valu_cs(body);
+            crate::emit::amd::TEST_HOST_AMD.set(None);
+            shader
+        };
+        let floats: Vec<u32> = [0.0f32, 1.0, 0.5, 2.0, 1e-5, 6.1e-5, 5.97e-8, 0.333_333_34, 65504.0, 65519.9, 65520.0, 1e6, f32::INFINITY]
+            .iter()
+            .flat_map(|x| [x.to_bits(), (-x).to_bits()])
+            .chain((0..200u32).map(|k| 0x3300_0000 + k * 0x0015_4321))
+            .collect();
+        let pairs: Vec<[u32; 4]> =
+            floats.iter().step_by(5).flat_map(|&a| floats.iter().step_by(7).map(move |&b| [a, b, 0, 0])).collect();
+        for (op, max) in [(0x10u32, true), (0x0F, false)] {
+            let body = [op << 25 | 2 << 9 | 0x101];
+            assert_ne!(on_host(true, &body).dxil, on_host(false, &body).dxil);
+            run_cases(&on_host(true, &body), &pairs, |label, [a, b, ..], got| {
+                let (a, b) = (f32::from_bits(a), f32::from_bits(b));
+                let want = if max { a.max(b) } else { a.min(b) };
+                assert_eq!(f32::from_bits(got), want, "{label}, max {max}, {a} {b}");
+            });
+        }
+        // s_round_mode: 16-bit values toward zero; v_cvt_f16_f32 v0, v1
+        let body = [0xBF80_0000 | 0x24 << 16 | 0xC, vop1(0x0A, 0, vgpr(1))];
+        let cases: Vec<[u32; 4]> = floats.iter().map(|&x| [x, 0, 0, 0]).collect();
+        for amd in [false, true] {
+            run_cases(&on_host(amd, &body), &cases, |label, [x, ..], got| {
+                assert_eq!(got & 0xFFFF, lower::f16_bits_reference(x, true), "{label}, amd forms {amd}, {x:#x}");
+            });
+        }
+    }
+
     // amd-only: end
     const VCC_LO: u32 = 106;
     const EXEC_LO: u32 = 126;
