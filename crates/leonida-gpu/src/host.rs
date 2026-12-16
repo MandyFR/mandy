@@ -15480,9 +15480,23 @@ pub(crate) fn constant_preview(at: usize) -> Option<[f32; 4]> {
 /// the one reader that is meant to read them, the upload of a taken
 /// buffer's bytes to its copy on the card (`crate::shadow`).
 pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
+    // SAFETY: a slice is valid for writes of its length.
+    unsafe { read_title_to(src, dst.as_mut_ptr(), dst.len()) }
+}
+
+/// [`read_title`] into the `len` bytes at `dst`, given by their first byte:
+/// for a destination no slice is made over because it must be stored into
+/// and never loaded from (card memory the CPU maps, `crate::cardwrite`).
+/// Nothing here or below loads from `dst`: the copy in place is one
+/// string-move instruction (`crate::safecopy::read`), and otherwise the
+/// kernel reads into it.
+///
+/// # Safety
+/// `dst` is valid for writes of `len` bytes.
+pub(crate) unsafe fn read_title_to(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(feature = "diagnostics")]
-    crate::regions::read_any(src as usize, dst.len());
-    read(src, dst.as_mut_ptr(), dst.len())
+    crate::regions::read_any(src as usize, len);
+    read(src, dst, len)
 }
 
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
