@@ -2169,6 +2169,13 @@ impl Shadow {
         let (buffer, heap, card) = match mapped {
             Some((buffer, heap, card)) => (buffer, heap, Some(card)),
             None => {
+                if inplace {
+                    tracing::warn!(
+                        "the fed graphics heap: LEONIDA_FED_INPLACE was asked and its card buffer is not in card memory the \
+                         CPU maps; fed by copies as before ({})",
+                        crate::heapfeed::INPLACE.words()
+                    );
+                }
                 let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
                 (buffer, heap, None)
             }

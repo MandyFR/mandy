@@ -130,8 +130,9 @@ pub(crate) struct Minute {
     /// Per [`Behind`]: the same two.
     by: [[u64; 2]; 4],
     /// The feed: ranges taken at announcements, their bytes, nanoseconds
-    /// its lock was held.
-    fed: [u64; 3],
+    /// its lock was held; ranges written in place, their bytes, ranges
+    /// outside the mapping.
+    fed: [u64; 6],
 }
 
 impl Minute {
@@ -143,7 +144,7 @@ impl Minute {
             early: 0,
             waits: [0; 2],
             by: [[0; 2]; 4],
-            fed: [0; 3],
+            fed: [0; 6],
         }
     }
 
@@ -175,17 +176,18 @@ impl Minute {
     }
 
     /// One frame line's counts of the feed.
-    pub(crate) fn add_fed(&mut self, fed: [u64; 3]) {
+    pub(crate) fn add_fed(&mut self, fed: [u64; 6]) {
         for (sum, n) in self.fed.iter_mut().zip(fed) {
             *sum += n;
         }
     }
 
     /// The report over what was summed; `None` when there is nothing to
-    /// say.
-    pub(crate) fn line(&self) -> Option<String> {
+    /// say. `state`: what was made in card memory the CPU maps since the
+    /// start ([`in_place_state`]), said last; left out when empty.
+    pub(crate) fn line(&self, state: &str) -> Option<String> {
         let nothing =
-            self.counts.iter().all(|&v| v == 0) && self.waits == [0, 0] && self.fed == [0; 3];
+            self.counts.iter().all(|&v| v == 0) && self.waits == [0, 0] && self.fed == [0; 6];
         if self.frames <= 0.0 || nothing {
             return None;
         }
@@ -201,10 +203,11 @@ impl Minute {
             Behind::NotKept,
         ]
         .map(by);
-        Some(format!(
+        let mut line = format!(
             "copy queue: over the last {:.0} s, per frame over {:.0} frames\n  \
              the fed graphics heap: {:.0} ranges taken at announcements ({:.2} MB), the feed's lock held {:.1} \
              microseconds; sent as {:.1} copies ({:.2} MB)\n  \
+             written in place: {:.0} of the ranges taken ({:.2} MB), {:.2} outside the mapping\n  \
              others sent: buffer objects {:.1} copies ({:.2} MB), taken buffers {:.1} ({:.2} MB), pieces {:.1} \
              ({:.2} MB)\n  \
              {:.1} lists, {:.1} fence signals ({:.1} at a submission's head, LEONIDA_COPY_EARLY)\n  \
@@ -218,6 +221,9 @@ impl Minute {
             n(self.fed[2]) / 1e3,
             h.0,
             h.1,
+            n(self.fed[3]),
+            mb(self.fed[4]),
+            n(self.fed[5]),
             o.0,
             o.1,
             t.0,
@@ -237,16 +243,21 @@ impl Minute {
             others.1,
             lost.0,
             lost.1,
-        ))
+        );
+        if !state.is_empty() {
+            line.push_str("\n  in place since the start: ");
+            line.push_str(state);
+        }
+        Some(line)
     }
 
     /// Once [`EVERY`] seconds are summed: the report over them
     /// ([`Minute::line`]), and the sums begin anew.
-    fn said(&mut self) -> Option<String> {
+    fn said(&mut self, state: &str) -> Option<String> {
         if self.seconds < EVERY {
             return None;
         }
-        std::mem::replace(self, Minute::new()).line()
+        std::mem::replace(self, Minute::new()).line(state)
     }
 }
 
@@ -298,7 +309,7 @@ fn drained() -> [[u64; 2]; 4] {
 
 /// One frame line's counts of the feed (`crate::heapfeed::line`, called
 /// before [`second`]).
-pub(crate) fn fed_second(fed: [u64; 3]) {
+pub(crate) fn fed_second(fed: [u64; 6]) {
     MINUTE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -308,6 +319,7 @@ pub(crate) fn fed_second(fed: [u64; 3]) {
 /// [`second`] into `minute`: the report, when it is due.
 fn second_into(
     minute: &mut Minute,
+    state: &str,
     seconds: f64,
     frames: f64,
     counts: &[u64; 2 * CLASSES + 2],
@@ -315,7 +327,17 @@ fn second_into(
     waits: [u64; 2],
 ) -> Option<String> {
     minute.add(seconds, frames, counts, early, waits, drained());
-    minute.said()
+    minute.said(state)
+}
+
+/// What was made in card memory the CPU maps since the start, for the
+/// switches that were asked; empty with none.
+fn in_place_state() -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if crate::perf_flags::fed_inplace() {
+        parts.push(format!("the fed heap {}", crate::heapfeed::INPLACE.words()));
+    }
+    parts.join("; ")
 }
 
 /// One frame line's counts of the copy queue, which covered `seconds` and
@@ -328,8 +350,11 @@ pub(crate) fn second(
     early: u64,
     waits: [u64; 2],
 ) {
+    // (Made before the lock is taken.)
+    let state = in_place_state();
     let line = second_into(
         &mut MINUTE.lock().unwrap_or_else(|e| e.into_inner()),
+        &state,
         seconds,
         frames,
         counts,
@@ -463,7 +488,7 @@ mod tests {
         let mut counts = [0; 2 * CLASSES + 2];
         counts[SIGNALS] = 3;
         assert_eq!(
-            second_into(&mut minute, 1.0, 50.0, &counts, 0, [2, 1]),
+            second_into(&mut minute, "", 1.0, 50.0, &counts, 0, [2, 1]),
             None
         );
         let mut expected = Minute::new();
@@ -477,7 +502,7 @@ mod tests {
         );
         assert_eq!(minute, expected);
         assert_eq!(drained(), [[0; 2]; 4]);
-        let line = second_into(&mut minute, EVERY, 50.0, &counts, 0, [0, 0]).expect("due");
+        let line = second_into(&mut minute, "", EVERY, 50.0, &counts, 0, [0, 0]).expect("due");
         assert!(
             line.contains(
                 "the fed heap's copies alone 0.0, 0.0; the fed heap's and others' 0.0, 0.0"
@@ -518,7 +543,14 @@ mod tests {
                 [395, 370],
                 [[100, 90], [250, 245], [35, 30], [10, 5]],
             );
-            minute.add_fed([450_000, 1_550_000_000, 60_000_000]);
+            minute.add_fed([
+                450_000,
+                1_550_000_000,
+                60_000_000,
+                440_000,
+                1_525_000_000,
+                50,
+            ]);
         }
         minute
     }
@@ -526,17 +558,19 @@ mod tests {
     #[test]
     fn the_minute_line_says_each_figure_per_frame() {
         assert_eq!(
-            a_minute().line().as_deref(),
+            a_minute().line("the fed heap 1 made (174 MiB)").as_deref(),
             Some(
                 "copy queue: over the last 62 s, per frame over 100 frames\n  \
                  the fed graphics heap: 9000 ranges taken at announcements (31.00 MB), the feed's lock held 1200.0 \
                  microseconds; sent as 7000.0 copies (30.00 MB)\n  \
+                 written in place: 8800 of the ranges taken (30.50 MB), 1.00 outside the mapping\n  \
                  others sent: buffer objects 60.0 copies (14.00 MB), taken buffers 10.0 (8.25 MB), pieces 2.5 \
                  (0.12 MB)\n  \
                  9.5 lists, 8.5 fence signals (0.5 at a submission's head, LEONIDA_COPY_EARLY)\n  \
                  host submissions put behind it 7.9, of them 7.4 it had not reached\n  \
                  by what they went behind (all, not reached): the fed heap's copies alone 2.0, 1.8; the fed \
-                 heap's and others' 5.0, 4.9; others' alone 0.7, 0.6; not told apart 0.2, 0.1"
+                 heap's and others' 5.0, 4.9; others' alone 0.7, 0.6; not told apart 0.2, 0.1\n  \
+                 in place since the start: the fed heap 1 made (174 MiB)"
             )
         );
     }
@@ -545,7 +579,9 @@ mod tests {
     /// lines indented two spaces, none much past 200 characters.
     #[test]
     fn the_minute_line_has_the_logs_form() {
-        let line = a_minute().line().expect("a line");
+        let line = a_minute()
+            .line("the fed heap 1 made (174 MiB)")
+            .expect("a line");
         let mut lines = line.split('\n');
         assert!(
             lines
@@ -575,10 +611,10 @@ mod tests {
         counts[LISTS] = 50;
         for second in 1..=59 {
             minute.add(1.0, 100.0, &counts, 0, [0, 0], [[0; 2]; 4]);
-            assert_eq!(minute.said(), None, "after {second} s");
+            assert_eq!(minute.said(""), None, "after {second} s");
         }
         minute.add(1.0, 100.0, &counts, 0, [0, 0], [[0; 2]; 4]);
-        let line = minute.said().expect("the sixtieth second");
+        let line = minute.said("").expect("the sixtieth second");
         assert!(
             line.starts_with("copy queue: over the last 60 s, per frame over 6000 frames\n"),
             "{line}"
@@ -587,18 +623,25 @@ mod tests {
         assert_eq!(minute, Minute::new(), "the sums begin anew");
         // A minute with nothing to say is not kept either.
         minute.add(EVERY, 100.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
-        assert_eq!(minute.said(), None);
+        assert_eq!(minute.said(""), None);
         assert_eq!(minute, Minute::new());
     }
 
     #[test]
     fn a_minute_with_no_frame_or_nothing_sent_says_nothing() {
-        assert_eq!(Minute::new().line(), None);
+        assert_eq!(Minute::new().line(""), None);
         let mut minute = Minute::new();
         minute.add(1.0, 100.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
-        assert_eq!(minute.line(), None, "frames and no copy, no wait, no range");
-        minute.add_fed([1, 64, 2]);
-        assert!(minute.line().is_some(), "a range taken is something to say");
+        assert_eq!(
+            minute.line(""),
+            None,
+            "frames and no copy, no wait, no range"
+        );
+        minute.add_fed([1, 64, 2, 0, 0, 0]);
+        assert!(
+            minute.line("").is_some(),
+            "a range taken is something to say"
+        );
     }
 
     #[test]
@@ -606,11 +649,24 @@ mod tests {
         let mut minute = Minute::new();
         minute.add(1.0, 1.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
         // Two lock sections of 600 nanoseconds each, in one frame.
-        minute.add_fed([1, 64, 600]);
-        minute.add_fed([1, 64, 600]);
-        let line = minute.line().expect("a line");
+        minute.add_fed([1, 64, 600, 0, 0, 0]);
+        minute.add_fed([1, 64, 600, 0, 0, 0]);
+        let line = minute.line("").expect("a line");
         assert!(
             line.contains("the feed's lock held 1.2 microseconds"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_minute_line_leaves_the_in_place_state_out_when_there_is_none() {
+        let mut minute = Minute::new();
+        minute.add_fed([10, 640, 2, 0, 0, 0]);
+        minute.add(1.0, 10.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        let line = minute.line("").expect("a line");
+        assert!(!line.contains("in place since the start"), "{line}");
+        assert!(
+            line.contains("written in place: 0 of the ranges taken"),
             "{line}"
         );
     }
