@@ -769,7 +769,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             let name = if overflow { format!("dstorage burst {i}") } else { format!("dstorage {i}") };
             std::thread::Builder::new()
                 .name(name)
-                .spawn(move || work(scheduler, overflow))
+                .spawn(move || work(scheduler, overflow, i))
                 .is_ok()
         })
         .unwrap_or((0, 0));
@@ -886,24 +886,109 @@ mod tests_support {
     pub(super) const PANIC_TAG: u64 = 0x5041_4E49_4300_0001;
 }
 
-/// A worker: runs the next read of the most deserving queue. An overflow
-/// worker (`burst`) runs one only when [`Lanes::burst_needed`].
-fn work(scheduler: &'static Scheduler, burst: bool) {
-    #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+// Reads that waited (`LEONIDA_DSTORAGE_BOOST`, off by default).
+//
+// The workers run below the title's threads, so on a processor the frame
+// keeps busy a pile of reads is decoded late. With the switch on, the first
+// [`BOOSTED_WORKERS`] primary workers run a read at normal priority when
+// [`BOOST_WAITING`] more reads wait or the read itself waited
+// [`BOOST_AGE`], and go back below normal for the next read or before they
+// sleep. What is read and decoded is the same; only when it runs changes.
+// Adapted from skuza-oss/vodka v0.7.6, GPL-3.0-or-later.
+
+/// Primary workers a late read may raise.
+const BOOSTED_WORKERS: usize = 2;
+/// Reads still queued from which the one taken is run at normal priority.
+const BOOST_WAITING: usize = 8;
+/// A read's wait from which it is run at normal priority.
+const BOOST_AGE: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// Whether a read that waited `age`, with `waiting` more still queued, is
+/// late (comment above).
+fn late(waiting: usize, age: std::time::Duration) -> bool {
+    waiting >= BOOST_WAITING || age >= BOOST_AGE
+}
+
+/// Whether worker `index` raises itself for late reads: one of the first
+/// primaries, with the switch `on`; never an overflow worker.
+fn boosts(on: bool, burst: bool, index: usize) -> bool {
+    on && !burst && index < BOOSTED_WORKERS
+}
+
+/// This thread at normal priority (`raised`), or below normal as the workers
+/// start; whether the system took it.
+#[cfg(windows)]
+fn raise(raised: bool) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    let priority = if raised { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+    // SAFETY: the pseudo-handle is valid for the current thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
+}
+
+#[cfg(not(windows))]
+fn raise(_: bool) -> bool {
+    true
+}
+
+/// Reads the first workers took with the switch on, how many were late, and
+/// their waits in microseconds: the sum and the longest.
+static BOOST_SEEN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Counts a read in [`BOOST_SEEN`] and says the counts now and then.
+fn boost_seen(late: bool, age: std::time::Duration) {
+    let [reads, lates, sum, longest] = &BOOST_SEEN;
+    let us = u64::try_from(age.as_micros()).unwrap_or(u64::MAX);
+    let n = reads.fetch_add(1, Ordering::Relaxed) + 1;
+    let late_n = lates.fetch_add(u64::from(late), Ordering::Relaxed) + u64::from(late);
+    let sum = sum.fetch_add(us, Ordering::Relaxed).saturating_add(us);
+    let longest = longest.fetch_max(us, Ordering::Relaxed).max(us);
+    if n.is_multiple_of(4096) {
+        tracing::info!(
+            reads = n,
+            late = late_n,
+            wait_mean_us = sum / n,
+            wait_longest_us = longest,
+            "dstorage: reads taken by the first workers, the late ones at normal priority (LEONIDA_DSTORAGE_BOOST)"
         );
     }
+}
+
+/// Worker `index`: runs the next read of the most deserving queue. An
+/// overflow worker (`burst`) runs one only when [`Lanes::burst_needed`].
+fn work(scheduler: &'static Scheduler, burst: bool, index: usize) {
+    // Decompression stays below the title's threads.
+    let _ = raise(false);
+    let boosts = boosts(leonida_core::switch::on("LEONIDA_DSTORAGE_BOOST"), burst, index);
+    let mut raised = false;
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start_for(burst, &scheduler.work) else {
+            if raised {
+                // Not with the lock held; then the queues are looked at
+                // again, so a Submit in between is not slept through. A
+                // refusal by the system is not tried again before the next
+                // raise: the worker must come to its wait.
+                drop(lanes);
+                let _ = raise(false);
+                raised = false;
+                lanes = scheduler.lock();
+                continue;
+            }
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        let waiting = if boosts { lanes.waiting() } else { 0 };
         drop(lanes);
+        if boosts {
+            let age = job.queued.age();
+            let late = late(waiting, age);
+            boost_seen(late, age);
+            if late != raised && raise(late) {
+                raised = late;
+            }
+        }
         if burst {
             let n = BURST_RUNS.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
@@ -965,6 +1050,11 @@ impl Lanes {
             }
         }
         Some(job)
+    }
+
+    /// Reads submitted and not started, over every queue.
+    fn waiting(&self) -> usize {
+        self.lanes.values().map(|lane| lane.reads.len()).sum()
     }
 
     /// Whether an overflow worker helps: queued reads at the threshold, or
@@ -2231,6 +2321,40 @@ mod queue_tests {
         assert_eq!(workers_choice(None, Some(2_047), 16), (16, Unchanged));
         assert_eq!(workers_choice(None, Some(2_048), 16), (4, SmallCard));
         assert_eq!(WorkersWhy::SmallCard.name(), "small card (\u{2264} 8.5 GiB)");
+    }
+
+    #[test]
+    fn only_late_reads_raise_the_first_primaries_and_only_with_the_switch_on() {
+        use std::time::Duration;
+        assert!(!late(0, Duration::ZERO));
+        assert!(!late(BOOST_WAITING - 1, BOOST_AGE - Duration::from_micros(1)));
+        assert!(late(BOOST_WAITING, Duration::ZERO));
+        assert!(late(0, BOOST_AGE));
+        let who = |on, burst| (0..4).map(|i| boosts(on, burst, i)).collect::<Vec<_>>();
+        assert_eq!(who(true, false), [true, true, false, false]);
+        assert_eq!(who(true, true), [false; 4]);
+        assert_eq!(who(false, false), [false; 4]);
+    }
+
+    /// The priority really moves, and comes back below normal.
+    #[cfg(windows)]
+    #[test]
+    fn a_raised_worker_is_at_normal_priority_and_goes_back_below() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        // SAFETY: the pseudo-handle is valid for the current thread.
+        let now = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        std::thread::spawn(move || {
+            assert!(raise(false));
+            assert_eq!(now(), THREAD_PRIORITY_BELOW_NORMAL);
+            assert!(raise(true));
+            assert_eq!(now(), THREAD_PRIORITY_NORMAL);
+            assert!(raise(false));
+            assert_eq!(now(), THREAD_PRIORITY_BELOW_NORMAL);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
