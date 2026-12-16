@@ -224,7 +224,7 @@ pub fn pages() -> Vec<Page> {
         page("go.ped.search", "Search by name", "Type part of a name to find it.", PEDS_SEARCH),
         action("ped.closest", "Duplicate the closest NPC", "Another of the person or animal closest to you (15 m)."),
         Item::new("ped.behaviour", "Behaviour", "What an NPC does once spawned.", Kind::Choice(&BEHAVIOURS)),
-        Item::new("ped.count", "How many", "How many are spawned at once. 150 of yours at most.", Kind::Choice(&COUNTS)),
+        Item::new("ped.count", "How many", "How many are spawned at once. 80 of yours at most.", Kind::Choice(&COUNTS)),
         toggle("ped.god", "Invincible", "The NPCs you spawn take no damage."),
         section("Spawn"),
     ];

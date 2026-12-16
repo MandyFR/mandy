@@ -61,7 +61,9 @@ const FREEZE_NATIVES: &[u64] = &[PLAYER_PED_ID, GET_CLOSEST_PED, GET_ENTITY_COOR
 
 /// How far around the player a ped is looked for, in metres, and the most of ours at once.
 const REACH: f32 = 15.0;
-const MOST: usize = 150;
+/// The title has a fixed memory for what it makes of people: it ended the game at 120 of ours (and at 140), and held
+/// 100 through every behaviour (2026-12-16). Less than that, for the places with a crowd of their own.
+const MOST: usize = 80;
 /// How many are spawned at once, in the order of the menu's `COUNTS`.
 const COUNTS: [u8; 9] = [1, 2, 3, 5, 10, 15, 20, 30, 50];
 /// Room left in the title's pool for its own peds.
@@ -654,7 +656,7 @@ pub(super) fn apply(id: &str, value: Value) -> Option<Result<Option<String>, Str
     })
 }
 
-const TOO_MANY: &str = "You have 150 NPCs already: remove them first.";
+const TOO_MANY: &str = "You have 80 NPCs already: remove them first.";
 
 /// How many are ours: there, being made, or waiting.
 fn ours() -> usize {
