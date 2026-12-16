@@ -376,7 +376,7 @@ pub(crate) fn mapped_uav_heap(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn over(memory: &mut [u8]) -> CardBytes {
@@ -452,7 +452,7 @@ mod tests {
     fn nothing_here_reads_the_mapping_or_hands_it_out() {
         let source = include_str!("cardwrite.rs").replace("\r\n", "\n");
         let code = source
-            .split("#[cfg(test)]\nmod tests")
+            .split("#[cfg(test)]\npub(crate) mod tests")
             .next()
             .expect("the code before the tests");
         assert!(
@@ -487,6 +487,41 @@ mod tests {
         assert!(
             code.contains("data: NonNull<u8>,"),
             "the pointer stays a private field"
+        );
+    }
+
+    /// `fence` runs the processor's store fence where there is one: the
+    /// instruction that flushes write-combining buffers. No test can see
+    /// the instruction's effect (a kernel call or a locked instruction
+    /// drains the buffers too), so its presence is held here.
+    #[test]
+    fn the_fence_is_the_processors_store_fence() {
+        let source = include_str!("cardwrite.rs").replace("\r\n", "\n");
+        let from = source
+            .find("pub(crate) fn fence() {")
+            .expect("the function");
+        let body = &source[from..from + source[from..].find("\n}\n").expect("its end")];
+        let lines: Vec<&str> = body.lines().map(str::trim).collect();
+        let at = |what: &str| {
+            assert_eq!(
+                lines.iter().filter(|l| **l == what).count(),
+                1,
+                "`{what}` once, on a line of its own, in:\n{body}"
+            );
+            lines
+                .iter()
+                .position(|l| *l == what)
+                .expect("counted above")
+        };
+        let x86 = at("#[cfg(target_arch = \"x86_64\")]");
+        let sfence = at("core::arch::x86_64::_mm_sfence()");
+        let other = at("#[cfg(not(target_arch = \"x86_64\"))]");
+        assert!(x86 < sfence && sfence < other);
+        assert!(
+            lines[x86 + 1..sfence]
+                .iter()
+                .all(|l| l.starts_with("//") || *l == "unsafe {"),
+            "between the target and the instruction: its comment and its block, nothing that could skip it:\n{body}"
         );
     }
 
@@ -567,11 +602,19 @@ mod tests {
     use windows::core::Interface as _;
 
     /// The hardware adapter and WARP, each with its vendor id and a device, where there is one.
-    /// Prints each adapter's vendor and device ids.
+    /// Prints each adapter's vendor and device ids. With `LEONIDA_D3D12_DEBUG=1` the devices
+    /// are made with the D3D12 debug layer on, where the system has it ([`debug_layer_said`]).
     pub(crate) unsafe fn devices() -> Vec<(&'static str, u32, ID3D12Device)> {
         let mut out = Vec::new();
         // SAFETY: plain DXGI and D3D12 calls on objects made here.
         unsafe {
+            if crate::host::d3d12_debug_on() {
+                let mut layer: Option<ID3D12Debug> = None;
+                match D3D12GetDebugInterface(&mut layer) {
+                    Ok(()) => layer.expect("the debug interface").EnableDebugLayer(),
+                    Err(e) => println!("D3D12 debug layer: asked for and not available ({e})"),
+                }
+            }
             let dxgi: IDXGIFactory4 =
                 CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("DXGI");
             let adapters: [(&str, Option<IDXGIAdapter>); 2] = [
@@ -598,6 +641,53 @@ mod tests {
             }
         }
         out
+    }
+
+    /// What the D3D12 debug layer said on `device` since the last call: each message's
+    /// severity (0 corruption, 1 error, 2 warning, 3 info, 4 message), its id and its text.
+    /// `None`: the device was made without the layer.
+    pub(crate) fn debug_layer_said(device: &ID3D12Device) -> Option<Vec<(i32, i32, String)>> {
+        let queue = device.cast::<ID3D12InfoQueue>().ok()?;
+        let mut said = Vec::new();
+        // SAFETY: each message is read into a buffer of the size the queue reports, then
+        // the queue is emptied.
+        unsafe {
+            for i in 0..queue.GetNumStoredMessages() {
+                let mut size = 0;
+                if queue.GetMessage(i, None, &mut size).is_err() || size == 0 {
+                    continue;
+                }
+                let mut buffer = vec![0u64; size.div_ceil(8)];
+                let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                if queue.GetMessage(i, Some(message), &mut size).is_ok() {
+                    let m = &*message;
+                    let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
+                    let text = String::from_utf8_lossy(text);
+                    said.push((m.Severity.0, m.ID.0, text.trim_end_matches('\0').to_owned()));
+                }
+            }
+            queue.ClearStoredMessages();
+        }
+        Some(said)
+    }
+
+    /// Prints what the debug layer said on `device` during `what`, and fails on an error or
+    /// a corruption message. Says so when the device has no layer: nothing was checked then.
+    pub(crate) fn no_debug_layer_error(what: &str, device: &ID3D12Device) {
+        let Some(said) = debug_layer_said(device) else {
+            println!(
+                "{what}: no D3D12 debug layer on this device, its rules were not checked (LEONIDA_D3D12_DEBUG=1 asks for it, where the system has the layer)"
+            );
+            return;
+        };
+        println!("{what}: D3D12 debug layer on, {} messages", said.len());
+        for (severity, id, text) in &said {
+            println!("{what}: debug layer severity {severity}, id {id}: {text}");
+        }
+        assert!(
+            said.iter().all(|&(severity, ..)| severity > 1),
+            "{what}: the debug layer reported an error"
+        );
     }
 
     /// Whether `device` has `GPU_UPLOAD` heaps.
@@ -811,10 +901,43 @@ mod tests {
                 assert!(card.zero(AT, 64));
                 fence();
                 assert_eq!(card_holds(&device, &buffer, AT as u64, 64), vec![0; 64]);
+                // The writers the feed and the uploads use, on the real mapping: the copy
+                // in place (one instruction storing into write-combined memory), the
+                // kernel's read, and zeros for a source that cannot be read.
+                let title: Vec<u8> = (0..LEN).map(|i| (i * 11 + 5) as u8).collect();
+                assert_eq!(
+                    card.write_known(AT, title.as_ptr() as usize, LEN),
+                    Wrote::Whole
+                );
+                fence();
+                assert!(
+                    card_holds(&device, &buffer, AT as u64, LEN as u64) == title,
+                    "{backend}: the card did not read what the copy in place wrote"
+                );
+                let other_title: Vec<u8> = (0..LEN).map(|i| (i * 13 + 1) as u8).collect();
+                assert_eq!(
+                    card.write_title(AT, other_title.as_ptr() as usize, LEN),
+                    Wrote::Whole
+                );
+                fence();
+                assert!(
+                    card_holds(&device, &buffer, AT as u64, LEN as u64) == other_title,
+                    "{backend}: the card did not read what the kernel's read wrote"
+                );
+                // The null page is not readable: zeros, by either writer, and nothing beside.
+                assert_eq!(card.write_known(AT, 16, 4096), Wrote::Zeros);
+                assert_eq!(card.write_title(AT + 8192, 16, 4096), Wrote::Zeros);
+                fence();
+                let after = card_holds(&device, &buffer, AT as u64, 16384);
+                assert!(after[..4096].iter().all(|&b| b == 0), "{backend}");
+                assert!(after[4096..8192] == other_title[4096..8192], "{backend}");
+                assert!(after[8192..12288].iter().all(|&b| b == 0), "{backend}");
+                assert!(after[12288..] == other_title[12288..16384], "{backend}");
                 assert!(
                     !card.write(SIZE as usize - 8, &[0; 16]),
                     "past the buffer's end"
                 );
+                no_debug_layer_error(backend, &device);
                 println!(
                     "{backend} (vendor {vendor:#06x}): the card read what was written through the mapping"
                 );
