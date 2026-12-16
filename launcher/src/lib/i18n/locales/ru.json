@@ -154,6 +154,7 @@
   "play.notice.crashed": "Игра неожиданно закрылась",
   "play.notice.export_logs": "Экспорт журналов",
   "play.notice.open_console": "Открыть консоль",
+  "play.notice.open_paths": "Открыть настройки",
   "play.notice.recommend_applied": "Рекомендуемые настройки применены.",
   "play.notice.recommend_apply_failed": "Рекомендуемые настройки не применены",
   "play.notice.recommend_decline_failed": "Ваш ответ не сохранён",

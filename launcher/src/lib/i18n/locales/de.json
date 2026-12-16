@@ -150,6 +150,7 @@
   "play.notice.crashed": "Das Spiel wurde unerwartet beendet",
   "play.notice.export_logs": "Logs exportieren",
   "play.notice.open_console": "Konsole öffnen",
+  "play.notice.open_paths": "Einstellungen öffnen",
   "play.notice.recommend_applied": "Empfohlene Einstellungen übernommen.",
   "play.notice.recommend_apply_failed": "Empfohlene Einstellungen nicht übernommen",
   "play.notice.recommend_decline_failed": "Ihre Antwort wurde nicht gespeichert",

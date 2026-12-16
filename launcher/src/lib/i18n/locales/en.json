@@ -150,6 +150,7 @@
   "play.notice.crashed": "The game closed unexpectedly",
   "play.notice.export_logs": "Export logs",
   "play.notice.open_console": "Open the console",
+  "play.notice.open_paths": "Open Settings",
   "play.notice.recommend_applied": "Recommended settings applied.",
   "play.notice.recommend_apply_failed": "Recommended settings not applied",
   "play.notice.recommend_decline_failed": "Your answer was not saved",

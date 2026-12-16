@@ -11,7 +11,7 @@ Message ids (en.json is the source; fr, de, es, pt and ru carry the same ids):
   * every language has the same keys and the same {placeholders} as en; a plural form needs its .other,
     and the extra forms of the language (EXTRA_PLURAL_FORMS: Russian needs .few and .many beside .one and .other).
 Backend texts (the English sentences the Rust side sends without a stable id, translated by tBackend: the runtimes'
-details, the PC checks' facts and fixed details): each one is a key of every
+details, the PC checks' facts and fixed details, the paths never chosen): each one is a key of every
 <lang>.backend.json (en.backend.json too, where each text is its own key), and the tables hold nothing else.
 French typography is checked on fr.json and fr.backend.json:
 a no-break space (U+00A0 or U+202F) before : ; ? ! and inside « », and the apostrophe is U+2019.
@@ -49,6 +49,7 @@ SETTINGS_RS = "crates/leonida-game/src/settings.rs"
 RUNTIMES_RS = "launcher/src-tauri/src/runtimes.rs"
 PCSETUP_RS = "launcher/src-tauri/src/pcsetup.rs"
 PROCESS_RS = "launcher/src-tauri/src/process.rs"
+CONFIG_RS = "launcher/src-tauri/src/config.rs"
 PROGRESS_TS = "src/lib/state/progress.ts"  # relative to the launcher folder
 # A crash id the front end builds itself (the precompile's access violation), with no CrashReason variant.
 FRONT_END_CRASH_IDS = ("crash.prepare.access_violation",)
@@ -322,7 +323,7 @@ def check_unknown_dynamic_ids(launcher, repo):
 
 def backend_texts(repo):
     """{English text: 'source'}: the backend text that has no stable id, as the old checker extracted it (the runtimes'
-    details, the PC checks' fixed details and Measured / Expected templates). Check titles and fixes, setting labels,
+    details, the PC checks' fixed details and Measured / Expected templates, config.rs's NOT_SET). Check titles and fixes, setting labels,
     hints and choices are message ids; layer_default values are shown as they are."""
     texts = {}
     runtimes = read(os.path.join(repo, *RUNTIMES_RS.split("/")))
@@ -336,6 +337,11 @@ def backend_texts(repo):
         text = unescape_rust(m.group(1))
         if re.search(r"[A-Za-z]", re.sub(r"\{\w+\}", "", text)):  # one made of placeholders only has nothing to translate
             texts.setdefault(text, PCSETUP_RS)
+    config = read(os.path.join(repo, *CONFIG_RS.split("/")))
+    exe = re.search(r"const GAME_EXE: &str = " + RUST_STR, config)
+    table = re.search(r"const NOT_SET: [^=]*= &\[(.*?)\n\];", config, re.S)
+    for m in re.finditer(RUST_STR + r",\s*" + RUST_STR, table.group(1) if table else ""):
+        texts.setdefault(unescape_rust(m.group(2)).replace("{exe}", exe.group(1) if exe else "{exe}"), CONFIG_RS)
     return texts
 
 

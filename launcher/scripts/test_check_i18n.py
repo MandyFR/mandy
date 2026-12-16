@@ -159,7 +159,20 @@ DYNAMIC = [
     "crash.other",
 ]
 
+CONFIG_RS = """
+pub const GAME_EXE: &str = "game.exe";
+
+const NOT_SET: &[(&str, &str)] = &[
+    ("gameDir", "The game folder is not set: choose the one with {exe}."),
+    ("cacheDir", "The cache folder is not set."),
+];
+
+const OTHER: &[(&str, &str)] = &[("a", "Not a text of the launcher.")];
+"""
+
 BACKEND = [
+    "The game folder is not set: choose the one with game.exe.",
+    "The cache folder is not set.",
     "Microsoft’s Direct3D 12 runtime.",
     "Window and controller support.",
     "System managed: Windows grows it.",
@@ -203,6 +216,7 @@ class Tree:
         self.write("launcher/src-tauri/src/runtimes.rs", RUNTIMES_RS)
         self.write("launcher/src-tauri/src/pcsetup.rs", PCSETUP_RS)
         self.write("launcher/src-tauri/src/process.rs", PROCESS_RS)
+        self.write("launcher/src-tauri/src/config.rs", CONFIG_RS)
 
     def all_locales(self, ids, fr=None):
         """Every language gets the same ids (text '<lang>:<id>'), and Russian the two more forms of each plural; fr can

@@ -463,6 +463,7 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     child.env("LEONIDA_SHADER_REPLACE", dir);
     // The data folder for the shader step too: a custom one holds the pipeline cache PLAY reads, so first-start
     // must fill that one, not the default.
+    config::ensure_set("dataDir", &paths.data_dir)?;
     let data = config::data_dir(&paths.data_dir)?;
     child.env("LEONIDA_DATA_DIR", &data);
     if kind == Kind::Shaders {

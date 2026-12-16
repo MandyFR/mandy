@@ -150,6 +150,7 @@
   "play.notice.crashed": "Le jeu s’est fermé de façon inattendue",
   "play.notice.export_logs": "Exporter les logs",
   "play.notice.open_console": "Ouvrir la console",
+  "play.notice.open_paths": "Ouvrir les réglages",
   "play.notice.recommend_applied": "Réglages recommandés appliqués.",
   "play.notice.recommend_apply_failed": "Réglages recommandés non appliqués",
   "play.notice.recommend_decline_failed": "Votre réponse n’a pas été enregistrée",

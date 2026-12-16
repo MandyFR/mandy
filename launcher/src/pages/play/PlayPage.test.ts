@@ -631,6 +631,41 @@ describe('a refused start', () => {
     expect(notice).not.toHaveTextContent('The game closed with an error.')
   })
 
+  // config.rs NOT_SET, as the backend sends it.
+  const notSet =
+    'Your GTA VI folder is not set. Choose it in Settings → Game & Paths: the folder that contains game_scarlett_master.exe.'
+
+  test('for a path never chosen it says which one and opens Settings › Game & Paths', async () => {
+    await start({ commands: { startProcess: () => Promise.reject(notSet) } })
+    const user = userEvent.setup()
+    await user.click(playButton())
+    const notice = await screen.findByRole('alert')
+    expect(notice).toHaveTextContent(notSet)
+    expect(within(notice).queryByRole('button', { name: 'Export logs' })).toBeNull()
+    await user.click(within(notice).getByRole('button', { name: 'Open Settings' }))
+    const nav = await screen.findByRole('navigation', { name: 'Settings sections' })
+    expect(within(nav).getByRole('button', { name: 'Game & Paths' })).toHaveAttribute('aria-current', 'page')
+  })
+
+  test('for a path never chosen, in Russian too', async () => {
+    await start({
+      commands: { startProcess: () => Promise.reject(notSet) },
+      bootstrap: (b) => ({ ...b, config: { ...b.config, language: 'ru' } }),
+    })
+    await userEvent.setup().click(playButton())
+    const notice = await screen.findByRole('alert')
+    expect(notice).toHaveTextContent('Папка GTA VI не указана. Выберите её: Настройки → Игра и папки.')
+    expect(within(notice).getByRole('button', { name: 'Открыть настройки' })).toBeInTheDocument()
+  })
+
+  test('for any other reason it offers the console and the logs only', async () => {
+    await start({ commands: { startProcess: () => Promise.reject(refusal) } })
+    await userEvent.setup().click(playButton())
+    const notice = await screen.findByRole('alert')
+    expect(within(notice).queryByRole('button', { name: 'Open Settings' })).toBeNull()
+    expect(within(notice).getByRole('button', { name: 'Export logs' })).toBeInTheDocument()
+  })
+
   test('a refused Compile only says the compile could not start, not the game', async () => {
     await start({ scenario: 'first-start', commands: { startProcess: () => Promise.reject(refusal) } })
     await userEvent

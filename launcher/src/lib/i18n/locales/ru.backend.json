@@ -48,5 +48,9 @@
   "{mb} MiB (driver default)": "{mb} МиБ (значение драйвера)",
   "{ram} GB RAM": "{ram} ГБ ОЗУ",
   "{ram} GB RAM · {free} GB free": "{ram} ГБ ОЗУ · {free} ГБ свободно",
-  "{version} or newer": "{version} или новее"
+  "{version} or newer": "{version} или новее",
+  "Your GTA VI folder is not set. Choose it in Settings → Game & Paths: the folder that contains game_scarlett_master.exe.": "Папка GTA VI не указана. Выберите её: Настройки → Игра и папки. Нужна папка, в которой лежит game_scarlett_master.exe.",
+  "leonida.exe (Mandy core) is not set. Choose it in Settings → Game & Paths.": "Файл leonida.exe (ядро Mandy) не указан. Выберите его: Настройки → Игра и папки.",
+  "The data folder (saves and settings) is not set. Choose it in Settings → Game & Paths.": "Папка данных (сохранения и настройки) не указана. Выберите её: Настройки → Игра и папки.",
+  "The shader cache folder is not set. Choose it in Settings → Game & Paths.": "Папка кэша шейдеров не указана. Выберите её: Настройки → Игра и папки."
 }

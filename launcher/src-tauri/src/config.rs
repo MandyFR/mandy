@@ -399,7 +399,28 @@ pub fn data_dir(path: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// What a path the launcher needs and that was never chosen says: which one, and where it is chosen ({exe}: `GAME_EXE`).
+/// The front end translates them (`<lang>.backend.json`; scripts/check_i18n.py reads them here) and offers a button to
+/// that page for any text with "is not set. Choose it in Settings" (`missingPath` in src/lib/state/playView.ts).
+const NOT_SET: &[(&str, &str)] = &[
+    ("gameDir", "Your GTA VI folder is not set. Choose it in Settings → Game & Paths: the folder that contains {exe}."),
+    ("leonidaExe", "leonida.exe (Mandy core) is not set. Choose it in Settings → Game & Paths."),
+    ("dataDir", "The data folder (saves and settings) is not set. Choose it in Settings → Game & Paths."),
+    ("cacheDir", "The shader cache folder is not set. Choose it in Settings → Game & Paths."),
+];
+
+/// Refuses an empty path the launcher needs, by name (`NOT_SET`).
+pub fn ensure_set(key: &str, path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty()
+        && let Some((_, text)) = NOT_SET.iter().find(|(name, _)| *name == key)
+    {
+        anyhow::bail!(text.replace("{exe}", GAME_EXE));
+    }
+    Ok(())
+}
+
 pub fn validate_path(key: &str, path: &Path) -> Result<()> {
+    ensure_set(key, path)?;
     match key {
         "gameDir" => {
             ensure!(
@@ -737,6 +758,26 @@ mod tests {
         assert_eq!(fs::read(dir.path().join("launcher-config.json")).unwrap(), before);
         let loaded = Config::load_with(dir.path(), &search, || gib(32)).unwrap();
         assert_eq!(loaded.launch.console, "series-s");
+    }
+
+    #[test]
+    fn a_path_never_chosen_is_named_with_where_to_choose_it() {
+        let said = |key: &str, path: &str| validate_path(key, Path::new(path)).unwrap_err().to_string();
+        assert_eq!(
+            said("gameDir", ""),
+            "Your GTA VI folder is not set. Choose it in Settings → Game & Paths: the folder that contains game_scarlett_master.exe."
+        );
+        for (key, name) in [("leonidaExe", "leonida.exe"), ("dataDir", "data folder"), ("cacheDir", "shader cache folder")] {
+            let text = said(key, "");
+            assert!(text.contains(name), "{text}");
+            assert!(text.contains("is not set. Choose it in Settings → Game & Paths"), "{text}");
+        }
+        // A relative one keeps its own words, and an optional one may stay empty.
+        for key in ["gameDir", "leonidaExe", "dataDir", "cacheDir"] {
+            assert_eq!(said(key, "game"), "Choose an absolute path", "{key}");
+        }
+        validate_path("shaderReplace", Path::new("")).unwrap();
+        validate_path("mfgUnlocker", Path::new("")).unwrap();
     }
 
     #[test]
