@@ -14,7 +14,7 @@
 //!   ([`recording`]);
 //! - the pass is taken again, into the asking list, when the task that asks
 //!   has a lower number than every task that took it in this run
-//!   ([`before_the_carrier`]). Every task that asks then has the pass in a
+//!   ([`Gate::take`]). Every task that asks then has the pass in a
 //!   list submitted no later than its own, whatever the order they were
 //!   recorded in.
 //!
@@ -28,11 +28,12 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 /// Runs of the title's render phases begun.
 static RUN: AtomicU64 = AtomicU64::new(0);
-/// The lowest task that took the pass in a run ([`packed`]; 0: none yet).
-static CARRIER: AtomicU64 = AtomicU64::new(0);
+/// The pass over the view heap's buffer views.
+pub(crate) static PASS: Gate = Gate::new();
 /// Passes taken again for a lower task, since [`taken_again`] was asked.
 static AGAIN: AtomicU64 = AtomicU64::new(0);
 
@@ -56,7 +57,7 @@ thread_local! {
     static TASK: Cell<Option<Task>> = const { Cell::new(None) };
 }
 
-/// Task `number` of run `run` (from 1), as [`CARRIER`] keeps it.
+/// Task `number` of run `run` (from 1), as [`Gate`] keeps it.
 const fn packed(run: u64, number: u16) -> u64 {
     run << 16 | number as u64
 }
@@ -105,7 +106,7 @@ impl Drop for Recording {
 
 /// Whether no list took the pass yet for the frame under way.
 pub fn pass_due() -> bool {
-    !crate::draw::heap_pass_taken(crate::frame::current())
+    !PASS.taken(crate::frame::current())
 }
 
 fn note(what: impl FnOnce(&mut Noted)) {
@@ -115,30 +116,79 @@ fn note(what: impl FnOnce(&mut Noted)) {
     }
 }
 
-/// A list of this thread needs the pass.
-pub(crate) fn asks() {
-    note(|n| n.asked = true);
-}
-
 /// A list of this thread builds or copies a ray-tracing structure.
 pub(crate) fn builds() {
     note(|n| n.built = true);
 }
 
-/// Whether this thread records a task submitted before every task that took
-/// the pass in this run.
-pub(crate) fn before_the_carrier() -> bool {
-    TASK.get().is_some_and(|t| precedes(CARRIER.load(Ordering::Acquire), t.run, t.number))
+/// Who takes the pass: once a frame, and again for a task submitted before
+/// every one that took it.
+pub(crate) struct Gate {
+    /// Held while the pass is made: a later frame's copies do not overtake
+    /// an earlier frame's.
+    whole: Mutex<()>,
+    /// The last frame it was taken for, as
+    /// `crate::draw::admit_heap_pass_frame` stamps it.
+    frame: AtomicU64,
+    /// The lowest task that took it in a run ([`packed`]; 0: none yet).
+    carrier: AtomicU64,
 }
 
-/// This thread's list takes the pass. Called under the pass's lock, before
-/// the pass is marked as taken: who sees the mark sees the carrier.
-pub(crate) fn carries(again: bool) {
-    if let Some(t) = TASK.get() {
-        CARRIER.store(kept(CARRIER.load(Ordering::Relaxed), t.run, t.number), Ordering::Release);
+/// The pass, taken by this thread's list until this is dropped.
+pub(crate) struct Pass<'a> {
+    /// Another list took it for this frame, one submitted later.
+    pub(crate) again: bool,
+    _whole: MutexGuard<'a, ()>,
+}
+
+impl Gate {
+    const fn new() -> Self {
+        Self { whole: Mutex::new(()), frame: AtomicU64::new(0), carrier: AtomicU64::new(0) }
     }
-    if again {
-        AGAIN.fetch_add(1, Ordering::Relaxed);
+
+    /// Whether a list took the pass for `frame`.
+    fn taken(&self, frame: u64) -> bool {
+        self.frame.load(Ordering::Acquire) >= frame.saturating_add(1)
+    }
+
+    /// Whether the list this thread records has the pass for `frame` in a
+    /// list submitted no later: it was taken, and not only by tasks behind
+    /// the one this thread records.
+    fn served(&self, frame: u64) -> bool {
+        self.taken(frame) && !TASK.get().is_some_and(|t| precedes(self.carrier.load(Ordering::Acquire), t.run, t.number))
+    }
+
+    /// A list of this thread needs the pass for `frame`: `None` if it is
+    /// served, else the list is to take it.
+    pub(crate) fn take(&self, frame: u64) -> Option<Pass<'_>> {
+        note(|n| n.asked = true);
+        if self.served(frame) {
+            return None;
+        }
+        let whole = crate::phasestats::lock(&self.whole);
+        if self.served(frame) {
+            return None;
+        }
+        let again = self.taken(frame);
+        // The carrier first: who finds the frame's pass taken finds by whom.
+        if let Some(t) = TASK.get() {
+            self.carrier.store(kept(self.carrier.load(Ordering::Relaxed), t.run, t.number), Ordering::Release);
+        }
+        crate::draw::admit_heap_pass_frame(&self.frame, frame);
+        if again {
+            AGAIN.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(Pass { again, _whole: whole })
+    }
+}
+
+impl Pass<'_> {
+    /// Whether the pass leaves out a copy it would bring up to date: one
+    /// whose memory is not write-watched is copied whole, once a frame
+    /// (`due` takes this frame's turn), unless the pass is taken again: the
+    /// turn went to a list submitted later.
+    pub(crate) fn leaves_out(&self, unwatched: bool, due: impl FnOnce() -> bool) -> bool {
+        unwatched && !due() && !self.again
     }
 }
 
@@ -151,29 +201,37 @@ pub fn taken_again() -> u64 {
 mod tests {
     use super::*;
 
-    /// The tasks that take the pass when tasks ask in this order in one run.
-    fn carriers(run: u64, mut carrier: u64, asked: &[u16]) -> Vec<u16> {
-        let mut taken = false;
+    /// What this thread records: a task of a run of the test's own.
+    fn records(run: u64, number: u16) {
+        TASK.set(Some(Task { run, number, noted: Noted::default() }));
+    }
+
+    /// The tasks that take the pass when tasks ask in this order in run
+    /// `run`, for frame `frame`, each twice (a task has several lists).
+    fn carriers(gate: &Gate, run: u64, frame: u64, asked: &[u16]) -> Vec<u16> {
         let mut out = Vec::new();
         for &number in asked {
-            if !taken || precedes(carrier, run, number) {
-                carrier = kept(carrier, run, number);
-                taken = true;
+            records(run, number);
+            if let Some(pass) = gate.take(frame) {
+                assert_eq!(pass.again, !out.is_empty(), "again after the frame's first");
                 out.push(number);
             }
+            assert!(gate.take(frame).is_none(), "a task takes it once");
         }
+        TASK.set(None);
         out
     }
 
     #[test]
     fn in_the_titles_order_the_pass_is_taken_once() {
-        assert_eq!(carriers(3, 0, &[4, 5, 9, 40]), [4]);
-        assert_eq!(carriers(3, packed(2, 1), &[4, 5, 9, 40]), [4], "a carrier of the run before counts for nothing");
+        let gate = Gate::new();
+        assert_eq!(carriers(&gate, 3, 10, &[4, 5, 9, 40]), [4]);
+        assert_eq!(carriers(&gate, 4, 11, &[9, 12, 40]), [9], "the carrier of the run before counts for nothing");
     }
 
     #[test]
     fn a_lower_task_that_asks_later_takes_it_again() {
-        assert_eq!(carriers(3, 0, &[40, 4, 9, 2, 3]), [40, 4, 2]);
+        assert_eq!(carriers(&Gate::new(), 3, 10, &[40, 4, 9, 2, 3]), [40, 4, 2]);
     }
 
     #[test]
@@ -190,9 +248,10 @@ mod tests {
             }
         }
         let mut seen = 0;
+        let gate = Gate::new();
         orders(vec![0, 1, 5, 17, 40, 60], Vec::new(), &mut |asked| {
             seen += 1;
-            let took = carriers(7, packed(6, 0), asked);
+            let took = carriers(&gate, seen, seen, asked);
             for (at, n) in asked.iter().enumerate() {
                 // Taken by the time it has asked, by itself or a lower one.
                 assert!(took.iter().any(|c| c <= n && asked[..=at].contains(c)), "{asked:?}: {took:?}");
@@ -204,11 +263,42 @@ mod tests {
 
     #[test]
     fn a_thread_that_says_nothing_never_takes_it_again() {
-        let carrier = CARRIER.load(Ordering::Relaxed);
-        assert!(!before_the_carrier());
-        asks();
+        let gate = Gate::new();
+        records(3, 40);
+        assert!(gate.take(10).is_some());
+        TASK.set(None);
+        assert!(gate.take(10).is_none());
         assert!(TASK.get().is_none());
-        assert!(!precedes(0, 0, 0) && !precedes(carrier, 0, 0));
+        assert!(gate.take(11).is_some_and(|pass| !pass.again), "but the next frame's");
+    }
+
+    #[test]
+    fn who_waited_for_the_pass_looks_again() {
+        let gate = Gate::new();
+        let whole = gate.whole.lock().unwrap();
+        std::thread::scope(|s| {
+            let waits = s.spawn(|| gate.take(10).is_none());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            // Taken for the frame while the other waits for the lock.
+            crate::draw::admit_heap_pass_frame(&gate.frame, 10);
+            drop(whole);
+            assert!(waits.join().unwrap());
+        });
+    }
+
+    #[test]
+    fn a_pass_taken_again_leaves_no_copy_out() {
+        let gate = Gate::new();
+        records(3, 40);
+        let first = gate.take(10).unwrap();
+        // Copied whole this frame by another: left out; due, or watched: not.
+        assert!(first.leaves_out(true, || false));
+        assert!(!first.leaves_out(true, || true) && !first.leaves_out(false, || false));
+        drop(first);
+        records(3, 4);
+        let again = gate.take(10).unwrap();
+        TASK.set(None);
+        assert!(!again.leaves_out(true, || false), "its turn went to the later list");
     }
 
     #[test]
@@ -217,7 +307,7 @@ mod tests {
         {
             let outer = recording(12);
             assert_eq!(outer.noted(), Noted::default());
-            asks();
+            note(|n| n.asked = true);
             assert_eq!(outer.noted(), Noted { asked: true, built: false });
             let unwound = std::panic::catch_unwind(|| {
                 let inner = recording(3);

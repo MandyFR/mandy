@@ -1,4 +1,4 @@
-//! `LEONIDA_PHASES_LONG_FIRST=1` (off): the recording threads start the
+//! `LEONIDA_PHASES_LONG_FIRST` (on, `0` turns it off): the recording threads start the
 //! longest render phases ahead of their turn.
 //!
 //! The title's render thread makes one task for each parallel phase, in the
@@ -35,9 +35,11 @@
 //!   at the same time on two threads in the build, and a thread may be
 //!   suspended between taking a task and its first instruction: each
 //!   order of their starts is one the title has without us.
-//! - *Command memory.* The title shares its transient pages among the five
-//!   oldest tasks and keeps a fifth for all. A younger task has only that
-//!   fifth: with it used up the task sleeps until it is among the oldest.
+//! - *Command memory.* The title shares its transient pages among its oldest
+//!   tasks, as many as there are recording threads, and keeps a fifth for
+//!   all. A younger task has only that fifth: with it used up the task sleeps
+//!   until it is among the oldest. So none is moved while few of the fifth's
+//!   pages are left ([`floor`]).
 //!   The oldest is never held (its share, and beyond it what the render
 //!   thread allows the task it waits for), if a thread takes it. So at most
 //!   [`most_ahead`] tasks run ahead of their turn at once, and at least two
@@ -52,9 +54,9 @@
 //!   phase, nor twice: while it is due, a phase that asked for it in the
 //!   frame before is not moved ahead of an earlier one that did.
 //! - *Ray-tracing structures.* A top level is recorded from the layer's map
-//!   of the bottom levels recorded so far: a phase that built structures the
-//!   last time is not moved ahead of an earlier one that did, in the ring or
-//!   being recorded. (A phase that only traces may be: a structure is built
+//!   of the bottom levels recorded so far: a phase that ever built structures
+//!   is not moved ahead of an earlier one that ever did, in the ring or being
+//!   recorded. (A phase that only traces may be: a structure is built
 //!   in place, and what a list binds of it does not change with the build,
 //!   `crate::rt` `instance_array` in leonida-gpu.)
 //!
@@ -71,7 +73,7 @@
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 use leonida_game::subrender::{PhaseQueue, Subrender};
@@ -84,24 +86,24 @@ const LONG_US: u32 = 3_000;
 /// How many numbers ahead of the oldest task in the ring one is moved at
 /// most: near the most tasks a batch was seen to have (61).
 const REACH: u32 = 60;
-/// Long phases ahead of their turn at once, with `=1`.
+/// Long phases ahead of their turn at once, unless a count is given.
 const FEW: usize = 4;
 /// A measured time above this counts as this: a stall, not the phase.
 const MOST_US: u32 = 50_000;
 
 /// `LEONIDA_PHASES_LONG_FIRST` (`text`): how many long phases may run ahead
-/// of their turn at once; 0 is off. `1` and the words that turn a switch on
-/// are [`FEW`], a count from 2 to 6 is that many.
+/// of their turn at once; 0 is off. Unset, `1` and the words that turn a
+/// switch on are [`FEW`], a count from 2 to 6 is that many.
 fn few(text: Option<&str>) -> usize {
-    let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else { return 0 };
+    let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else { return FEW };
     match text.to_ascii_lowercase().as_str() {
         "0" | "off" | "false" | "no" => 0,
         "1" | "on" | "true" | "yes" => FEW,
         other => match other.parse::<usize>() {
             Ok(n @ 2..=6) => n,
             _ => {
-                tracing::warn!("long phases first: LEONIDA_PHASES_LONG_FIRST={text} is not 0, 1 or a count from 2 to 6; off");
-                0
+                tracing::warn!("long phases first: LEONIDA_PHASES_LONG_FIRST={text} is not 0, 1 or a count from 2 to 6; read as 1");
+                FEW
             }
         },
     }
@@ -111,6 +113,15 @@ fn few(text: Option<&str>) -> usize {
 /// at once: two always take the oldest.
 fn most_ahead(few: usize, threads: usize) -> usize {
     few.min(threads.saturating_sub(2))
+}
+
+/// The fewest transient pages that must be left for all tasks for one to be
+/// moved, with `pages` in the title's pool (0: not made yet): a third of what
+/// the title leaves for all at a frame's start ([`PhaseQueue::reserve`]), 8
+/// at most.
+fn floor(pages: u32) -> u32 {
+    const MOST: u32 = 8;
+    if pages == 0 { MOST } else { (pages.saturating_sub(4) / 5 / 3).min(MOST) }
 }
 
 /// Whether a phase of `a` microseconds is longer than one of `b` by more
@@ -130,7 +141,7 @@ struct Queued {
     us: u32,
     /// Its phase asked for the view heap's buffer pass the last time.
     asks: bool,
-    /// Its phase built ray-tracing structures the last time.
+    /// Its phase built ray-tracing structures once.
     builds: bool,
 }
 
@@ -208,19 +219,20 @@ fn blend(old: u32, us: u32) -> u32 {
 }
 
 const SLOTS: usize = 256;
-/// In [`Slot::time`]: the phase asked for the buffer pass; it built
-/// ray-tracing structures; the average.
+/// In [`Slot::time`]: the phase asked for the buffer pass; the average.
 const ASKS: u32 = 1 << 31;
-const BUILDS: u32 = 1 << 30;
-const TIME: u32 = BUILDS - 1;
+const TIME: u32 = ASKS - 1;
 /// A phase not recorded for this many frames is not one of the two longest.
 const GONE: u32 = 8;
 
 struct Slot {
     /// [`key`]; 0: free. Written once.
     key: AtomicU64,
-    /// The average in microseconds, [`ASKS`] and [`BUILDS`].
+    /// The average in microseconds, and [`ASKS`].
     time: AtomicU32,
+    /// It built ray-tracing structures once: kept, as a phase that builds
+    /// only now and then is not known to before it does.
+    built: AtomicBool,
     /// The frame it was last recorded in.
     frame: AtomicU32,
 }
@@ -232,7 +244,7 @@ struct Times {
 
 impl Times {
     const fn new() -> Self {
-        Self { slots: [const { Slot { key: AtomicU64::new(0), time: AtomicU32::new(0), frame: AtomicU32::new(0) } }; SLOTS] }
+        Self { slots: [const { Slot { key: AtomicU64::new(0), time: AtomicU32::new(0), built: AtomicBool::new(false), frame: AtomicU32::new(0) } }; SLOTS] }
     }
 
     /// `key`'s slot, taken for it if it has none (`make`) and one is free.
@@ -257,21 +269,25 @@ impl Times {
         None
     }
 
-    /// The phase's average and what it did the last time; `None` before its
-    /// first time.
+    /// The phase's average, whether it asked for the buffer pass the last
+    /// time and whether it ever built; `None` before its first time.
     fn get(&self, key: u64) -> Option<(u32, Noted)> {
-        let time = self.slot(key, false)?.time.load(Ordering::Relaxed);
-        (time != 0).then_some((time & TIME, Noted { asked: time & ASKS != 0, built: time & BUILDS != 0 }))
+        let slot = self.slot(key, false)?;
+        let time = slot.time.load(Ordering::Relaxed);
+        (time != 0).then_some((time & TIME, Noted { asked: time & ASKS != 0, built: slot.built.load(Ordering::Relaxed) }))
     }
 
     /// The phase took `us` in frame `frame`. (Two threads on one phase at
-    /// once: the last one's average stays.)
-    fn add(&self, key: u64, us: u32, noted: Noted, frame: u32) {
-        let Some(slot) = self.slot(key, true) else { return };
+    /// once: the last one's average stays.) Whether it built for the first
+    /// time.
+    fn add(&self, key: u64, us: u32, noted: Noted, frame: u32) -> bool {
+        let Some(slot) = self.slot(key, true) else { return false };
+        // First: who finds the time finds this.
+        let first = noted.built && !slot.built.swap(true, Ordering::AcqRel);
         let old = slot.time.load(Ordering::Relaxed) & TIME;
-        let flags = if noted.asked { ASKS } else { 0 } | if noted.built { BUILDS } else { 0 };
-        slot.time.store(blend(old, us) | flags, Ordering::Relaxed);
+        slot.time.store(blend(old, us) | if noted.asked { ASKS } else { 0 }, Ordering::Release);
         slot.frame.store(frame, Ordering::Relaxed);
+        first
     }
 
     /// The two longest phases recorded in the last [`GONE`] frames, by
@@ -385,7 +401,7 @@ impl Places {
 struct Taken {
     /// It was moved to the head.
     ahead: bool,
-    /// Its phase asked for the buffer pass, or built, the last time.
+    /// Its phase asked for the buffer pass the last time, or built once.
     asks: bool,
     builds: bool,
 }
@@ -404,8 +420,9 @@ struct Order {
     /// Runs of the render phases: frames, for [`Times`].
     frame: AtomicU32,
     /// Counted since the last line: taken ahead of a ready head, past a head
-    /// that still waits, and takes that left a longer one for the pass.
-    counts: [AtomicU64; 3],
+    /// that still waits, takes that left a longer one for the pass, and takes
+    /// that left one for want of transient pages.
+    counts: [AtomicU64; 4],
 }
 
 impl Order {
@@ -418,7 +435,7 @@ impl Order {
             asking: AtomicU32::new(0),
             building: AtomicU32::new(0),
             frame: AtomicU32::new(0),
-            counts: [const { AtomicU64::new(0) }; 3],
+            counts: [const { AtomicU64::new(0) }; 4],
         }
     }
 
@@ -429,13 +446,14 @@ impl Order {
 
     /// The ring's head made the task to take now, with fewer than `most`
     /// tasks ahead of their turn; `pass_due` is asked only if one may be
-    /// moved. What the thread takes next is counted as being recorded until
+    /// moved, `few_pages` (too few transient pages are left to move one) only
+    /// if one is to be. What the thread takes next is counted as being recorded until
     /// [`Order::until_done`]'s guard goes.
     ///
     /// # Safety
     /// The ring's lock is held by the thread that takes the head next, and
     /// [`Places`] names the title's ring.
-    unsafe fn choose(&self, most: u32, pass_due: impl FnOnce() -> bool) -> Taken {
+    unsafe fn choose(&self, most: u32, pass_due: impl FnOnce() -> bool, few_pages: impl FnOnce() -> bool) -> Taken {
         let p = &self.places;
         // SAFETY: the ring and its indices, under its lock; every entry is a
         // null or a task made and not taken.
@@ -470,11 +488,15 @@ impl Order {
                 n += 1;
             }
             let under_way = |c: &AtomicU32| c.load(Ordering::Relaxed) != 0;
-            let Pick { at, left } = if n > 1 {
+            let Pick { mut at, left } = if n > 1 {
                 pick(&queue[..n], Now { pass_due: pass_due(), asking: under_way(&self.asking), building: under_way(&self.building) })
             } else {
                 Pick::default()
             };
+            if at > 0 && few_pages() {
+                at = 0;
+                self.counts[3].fetch_add(1, Ordering::Relaxed);
+            }
             if at > 0 {
                 // The rest keep their order.
                 for k in (1..=at).rev() {
@@ -554,17 +576,19 @@ struct Live {
     /// Tasks ahead of their turn at most (0: the order is the title's).
     most: u32,
     priority: bool,
-    /// The transient pages left for tasks that are not among the oldest.
+    /// The transient pages left for every task, and those of the pool.
     reserve: *const u32,
+    pages: *const u32,
     /// The two longest phases, with `priority`.
     longest: [AtomicU64; 2],
-    /// Phases run above normal, and the fewest pages left when a task was
-    /// moved, since the last line.
+    /// Phases run above normal, and the fewest pages left for all while a
+    /// task ran ahead of its turn (looked at whenever a task is taken, and at
+    /// the end of each that ran ahead), since the last line.
     raised: AtomicU64,
     fewest_pages: AtomicU32,
 }
 
-// SAFETY: `reserve` is a word of the title's image, read only.
+// SAFETY: `reserve` and `pages` are words of the title's image, read only.
 unsafe impl Send for Live {}
 // SAFETY: as above.
 unsafe impl Sync for Live {}
@@ -585,10 +609,9 @@ extern "system" fn lock_and_choose(mutex: usize) -> usize {
     let lock: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(live.lock) };
     let locked = lock(mutex);
     // SAFETY: this thread holds the ring's lock and takes its head next.
-    let taken = unsafe { live.order.choose(live.most, leonida_gpu::phaseorder::pass_due) };
-    if taken.ahead {
-        // SAFETY: a word of the title's image.
-        live.fewest_pages.fetch_min(unsafe { live.reserve.read_volatile() }, Ordering::Relaxed);
+    let taken = unsafe { live.order.choose(live.most, leonida_gpu::phaseorder::pass_due, || live.few_pages()) };
+    if live.order.ahead.load(Ordering::Relaxed) != 0 {
+        live.see_pages();
     }
     TAKEN.set(taken);
     locked
@@ -602,7 +625,8 @@ extern "system" fn exec(task: usize, context: usize, compute: usize) -> u64 {
     let order = &live.order;
     // SAFETY: the function the title's call named.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(live.exec) };
-    let _running = order.until_done(TAKEN.take());
+    let taken = TAKEN.take();
+    let _running = order.until_done(taken);
     // SAFETY: the title's task, which it is about to read.
     let (number, phase) = unsafe { (order.places.number(task), order.places.phase(task)) };
     let key = phase.map(|p| key(p.function.wrapping_sub(order.base), p.id));
@@ -620,7 +644,15 @@ extern "system" fn exec(task: usize, context: usize, compute: usize) -> u64 {
     drop(raised);
     if let Some(key) = key {
         let noted = recording.as_ref().map_or_else(Noted::default, |r| r.noted());
-        order.times.add(key, us, noted, order.frame.load(Ordering::Relaxed));
+        if order.times.add(key, us, noted, order.frame.load(Ordering::Relaxed)) {
+            tracing::info!(
+                "long phases first: phase {} builds ray-tracing structures; from now on it starts after earlier ones that do",
+                key >> 1 & 0x7FFF
+            );
+        }
+    }
+    if taken.ahead {
+        live.see_pages();
     }
     result
 }
@@ -642,6 +674,38 @@ pub(super) fn run_started() {
 }
 
 impl Live {
+    /// What `threads` recording threads do in the image at `base`, with `few`
+    /// long phases ahead of their turn at once if the threads allow it.
+    fn new(q: &PhaseQueue, base: usize, few: usize, threads: usize, priority: bool) -> Self {
+        let named = |site: &leonida_game::mips::CallSite| {
+            let rel = i32::from_le_bytes([site.bytes[1], site.bytes[2], site.bytes[3], site.bytes[4]]);
+            (base + site.rva + 5).wrapping_add_signed(rel as isize)
+        };
+        Self {
+            order: Order::new(Places::of(q, base), base),
+            lock: named(&q.lock_to_take),
+            exec: named(&q.exec),
+            most: most_ahead(few, threads) as u32,
+            priority,
+            reserve: (base + q.reserve) as *const u32,
+            pages: (base + q.pages) as *const u32,
+            longest: [const { AtomicU64::new(0) }; 2],
+            raised: AtomicU64::new(0),
+            fewest_pages: AtomicU32::new(u32::MAX),
+        }
+    }
+
+    /// Whether too few transient pages are left for all to move a task.
+    fn few_pages(&self) -> bool {
+        // SAFETY: words of the title's image.
+        unsafe { self.reserve.read_volatile() < floor(self.pages.read_volatile()) }
+    }
+
+    fn see_pages(&self) {
+        // SAFETY: a word of the title's image.
+        self.fewest_pages.fetch_min(unsafe { self.reserve.read_volatile() }, Ordering::Relaxed);
+    }
+
     /// Every 30 seconds, one line of what was done per frame.
     fn report(&self) {
         // The render thread's alone.
@@ -658,16 +722,18 @@ impl Live {
         *last = Some((Instant::now(), frame));
         let frames = f64::from(frame.wrapping_sub(from).max(1));
         let per_frame = |n: u64| n as f64 / frames;
-        let [ahead, past, left] = self.order.counts.each_ref().map(|c| per_frame(c.swap(0, Ordering::Relaxed)));
+        let [ahead, past, left, short] = self.order.counts.each_ref().map(|c| per_frame(c.swap(0, Ordering::Relaxed)));
         let pages = self.fewest_pages.swap(u32::MAX, Ordering::Relaxed);
         let longest = self.longest.each_ref().map(|l| l.load(Ordering::Relaxed) >> 1 & 0x7FFF);
         tracing::info!(
             "long phases first, per frame over {frames:.0} frames: {:.2} started ahead of their turn ({ahead:.2} before a shorter \
              one, {past:.2} past one still waiting), {left:.2} times one was left for the view heap's buffer pass, that pass \
-             taken again {:.2} times; fewest transient pages left for a task started ahead: {}; {:.2} phases run above normal \
-             (the two longest: {} and {})",
+             taken again {:.2} times, {short:.2} times one was left for want of transient pages (under {} for all); fewest left \
+             while one ran ahead: {}; {:.2} phases run above normal (the two longest: {} and {})",
             ahead + past,
             per_frame(leonida_gpu::phaseorder::taken_again()),
+            // SAFETY: a word of the title's image.
+            floor(unsafe { self.pages.read_volatile() }),
             if pages == u32::MAX { "none was".to_string() } else { pages.to_string() },
             per_frame(self.raised.swap(0, Ordering::Relaxed)),
             longest[0],
@@ -676,7 +742,7 @@ impl Live {
     }
 }
 
-/// Replaces the recording threads' two calls, when asked, in the image at
+/// Replaces the recording threads' two calls, unless turned off, in the image at
 /// `base` where `threads` of them run. Before the title runs, and with
 /// `frame_run_render_phases` detoured ([`run_started`]).
 pub(super) fn install(s: &Subrender, base: usize, threads: usize) {
@@ -686,22 +752,8 @@ pub(super) fn install(s: &Subrender, base: usize, threads: usize) {
         return;
     }
     let q = &s.phase_queue;
-    let named = |site: &leonida_game::mips::CallSite| {
-        let rel = i32::from_le_bytes([site.bytes[1], site.bytes[2], site.bytes[3], site.bytes[4]]);
-        (base + site.rva + 5).wrapping_add_signed(rel as isize)
-    };
-    let live = |most: usize| Live {
-        order: Order::new(Places::of(q, base), base),
-        lock: named(&q.lock_to_take),
-        exec: named(&q.exec),
-        most: most as u32,
-        priority,
-        reserve: (base + q.reserve) as *const u32,
-        longest: [const { AtomicU64::new(0) }; 2],
-        raised: AtomicU64::new(0),
-        fewest_pages: AtomicU32::new(u32::MAX),
-    };
-    let most = most_ahead(few, threads);
+    let live = Live::new(q, base, few, threads, priority);
+    let most = live.most;
     // Both calls are looked at before one is replaced: a task moved and not
     // counted when done would be ahead of its turn for good.
     // SAFETY: the table is for this exact image (its hash), mapped at `base`.
@@ -712,7 +764,7 @@ pub(super) fn install(s: &Subrender, base: usize, threads: usize) {
         tracing::warn!("long phases first: the recording threads' calls are not this build's; the title's order and priorities stay");
         return;
     }
-    if LIVE.set(live(most)).is_err() {
+    if LIVE.set(live).is_err() {
         return;
     }
     // SAFETY: as above; `call_site` compares the bytes again, and no title

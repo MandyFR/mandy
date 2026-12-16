@@ -182,9 +182,14 @@ pub struct PhaseQueue {
     pub waits_at: usize,
     pub function_at: usize,
     pub id_at: usize,
-    /// The transient pages left for tasks that are not among the five
-    /// oldest (`u32`).
+    /// The transient pages left for every task: the oldest ones, as many as
+    /// there are recording threads, have shares of their own, and a younger
+    /// task has only these (`u32`). Dealt anew at each frame's start: a fifth
+    /// of `pages` less 4.
     pub reserve: usize,
+    /// The transient pool's pages, as the dealing counts them (`u32`, set
+    /// when the title makes the pool).
+    pub pages: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -286,6 +291,7 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
         function_at: 8,
         id_at: 0x1C,
         reserve: 0x9C3_D7EC,
+        pages: 0xA94_3914,
     },
     count: Site { rva: 0x43C_38DC, old: &[0xC7, 0x05, 0x7A, 0x9D, 0x87, 0x05, 0x05, 0x00, 0x00, 0x00] },
     index_store: Site { rva: 0x43C_41DB, old: &[0xC6, 0x80, 0x10, 0x11, 0x00, 0x00, 0x01] },

@@ -1178,16 +1178,35 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
     })
 }
 
+/// `s` into the map at `at`, and what was there. What another list records
+/// after this rests on it: noted for the render phase this thread records
+/// (`crate::phaseorder`), so that phases that build keep their order.
+fn mapped<T>(m: &mut BTreeMap<u64, Arc<T>>, at: u64, s: &Arc<T>) -> Option<Arc<T>> {
+    crate::phaseorder::builds();
+    m.insert(at, s.clone())
+}
+
+#[cfg(test)]
+#[test]
+fn a_structure_mapped_is_noted_for_the_phase_that_builds_it() {
+    crate::phaseorder::run_started();
+    let recording = crate::phaseorder::recording(3);
+    assert!(!recording.noted().built);
+    let mut m = BTreeMap::new();
+    assert!(mapped(&mut m, 0x100, &Arc::new(1)).is_none());
+    assert!(recording.noted().built);
+    assert_eq!(mapped(&mut m, 0x100, &Arc::new(2)).as_deref(), Some(&1));
+}
+
 /// Maps `s` at `at`: the generation mapped, for the list that records it ([`hold_recorded`]).
 /// The one it replaces is held by it ([`Structure::prior`]) when [`generations`] is on, else
 /// dropped here.
 fn put(m: &mut Structures, at: u64, s: Structure) -> Arc<Structure> {
-    crate::phaseorder::builds();
     let new = bottom(&s);
     let s = Arc::new(s);
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
-    let old = m.insert(at, s.clone());
+    let old = mapped(m, at, &s);
     if new != old.as_deref().and_then(bottom) {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
     }
