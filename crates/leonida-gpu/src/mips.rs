@@ -4361,14 +4361,21 @@ thread_local! {
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
 pub(crate) fn sent(handle: u64) {
-    with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
-            l.unsent = None;
-            l.sent = true;
-        }
-    });
+    with_mips(|m| sent_in(m, handle));
+}
+
+/// [`sent`] for each of `handles`, with the handles' lock taken once.
+pub(crate) fn all_sent(handles: impl Iterator<Item = u64>) {
+    with_mips(|m| handles.for_each(|handle| sent_in(m, handle)));
+}
+
+fn sent_in(m: &mut Mips, handle: u64) {
+    if let Ok(r) = record(m, handle)
+        && let Some(l) = r.loaded.as_mut()
+    {
+        l.unsent = None;
+        l.sent = true;
+    }
 }
 
 /// A reader's plain image of title level `level` of loaded handle

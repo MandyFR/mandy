@@ -359,6 +359,14 @@ pub(crate) fn mips_send_waves() -> bool {
     env_asked(&ON, "LEONIDA_MIPS_SEND_WAVES", "the mip handles' copies recorded in waves, one barrier call each")
 }
 
+/// Whether the mip handles a submission's sends show are told to the texture
+/// registry and to the handles' table together (`Host::mips_send`; off by
+/// default), one lock of each for all of them.
+pub(crate) fn mips_shows_together() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_MIPS_SHOWS_TOGETHER", "the mip handles a submission shows told under one lock each, not handle by handle")
+}
+
 /// Whether the `n`th time (from 1) a stability fix acts is worth a line in the
 /// log: the first eight, then each power of two, so that a fix acting every
 /// frame says so without filling the log.

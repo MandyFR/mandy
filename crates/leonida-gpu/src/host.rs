@@ -9505,7 +9505,14 @@ impl Host {
         for s in &seen {
             s.hosted.drained();
         }
-        for (handle, hosted) in &shows {
+        let together = crate::perf_flags::mips_shows_together();
+        if together && !shows.is_empty() {
+            // As below, each step for all the handles in their order.
+            shows.iter().for_each(|(_, hosted)| hosted.set_sent(number));
+            crate::texevents::handles_sent(&shows);
+            crate::mips::all_sent(shows.iter().map(|(handle, _)| *handle));
+        }
+        for (handle, hosted) in shows.iter().filter(|_| !together) {
             hosted.set_sent(number);
             // One exchanged with no drain's copies behind it waited behind
             // the handle's entry: it is the entry from here on, before the
