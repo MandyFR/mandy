@@ -18834,7 +18834,8 @@ impl Host {
     /// its window was destroyed, and with nothing of ours left holding its
     /// swap chain, since a window has one flip-model swap chain at a time.
     /// False, with the presenter kept, where the graphics queue did not run
-    /// empty.
+    /// empty, or where something else in the process (a recorder's or an
+    /// overlay's hook) holds the swap chain: the window would refuse another.
     fn let_presenter_go(&self, presenter: &mut Option<Presenter>) -> bool {
         // As before a resize: nothing of ours still holds a back buffer.
         settle_now(WHY_SYNC);
@@ -18847,6 +18848,11 @@ impl Host {
         // (Its last presents, on whichever queue they are.)
         crate::show_queue::idle();
         if !self.graphics_ran() {
+            return false;
+        }
+        let others = presenter.as_ref().map_or(0, |p| holders(&p.swap_chain).saturating_sub(1));
+        if others != 0 {
+            tracing::info!(others, "swap chain: held by something else in the process; kept on the queue it is on for now");
             return false;
         }
         // Not the window shown in until the next one is made.
@@ -18981,11 +18987,20 @@ impl Host {
             });
             // Ours, on the graphics queue or the presents' own.
             let own = || -> windows::core::Result<IDXGISwapChain3> {
-                let queue = crate::show_queue::for_swap_chain(&self.device);
-                let made = factory
-                    .CreateSwapChainForHwnd(queue.unwrap_or(&self.queues[crate::queues::GRAPHICS]), hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?;
-                crate::show_queue::swap_chain_made(if queue.is_some() { crate::show_queue::On::Own } else { crate::show_queue::On::Graphics });
+                let on = |queue: &ID3D12CommandQueue| {
+                    factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+                };
+                if let Some(queue) = crate::show_queue::for_swap_chain(&self.device) {
+                    match on(queue) {
+                        Ok(made) => {
+                            crate::show_queue::swap_chain_made(crate::show_queue::On::Own);
+                            return Ok(made);
+                        }
+                        Err(e) => crate::show_queue::give_up(&e),
+                    }
+                }
+                let made = on(&self.queues[crate::queues::GRAPHICS])?;
+                crate::show_queue::swap_chain_made(crate::show_queue::On::Graphics);
                 Ok(made)
             };
             let swap_chain = match (intel, proxied) {
@@ -19120,6 +19135,11 @@ fn released<T: windows::core::Interface>(object: T) -> u32 {
     // SAFETY: a live COM object, whose first pointer is its `IUnknown`
     // table; the reference given up is the one `into_raw` handed over.
     unsafe { ((**raw.cast::<*const windows::core::IUnknown_Vtbl>()).Release)(raw) }
+}
+
+/// The references to `object`, the caller's included.
+fn holders<T: windows::core::Interface + Clone>(object: &T) -> u32 {
+    released(object.clone())
 }
 
 /// The window the next swap chain is made for where the one before was let

@@ -18,7 +18,7 @@
 //!   the window and a wait of each queue for the other. Frame generation turned on or off in the menu makes the swap
 //!   chain again on the other queue, once it has lasted ([`at_boundary`]).
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -73,7 +73,16 @@ fn says_on(value: Option<&str>) -> bool {
 /// A swap chain of ours is to be on this queue now: where the switch says so and a generator of ours is asked for
 /// frames. (Off, nothing else is asked.)
 pub(crate) fn wanted() -> bool {
-    asked() && crate::dlssfg::ours_generates()
+    asked() && !GIVEN_UP.load(Relaxed) && crate::dlssfg::ours_generates()
+}
+
+/// The window took no swap chain on this queue: not asked for again in this run.
+static GIVEN_UP: AtomicBool = AtomicBool::new(false);
+
+/// The swap chain could not be made on this queue; the caller makes it on the graphics queue.
+pub(crate) fn give_up(why: &windows::core::Error) {
+    GIVEN_UP.store(true, Relaxed);
+    tracing::warn!(error = %why, "frame generation: no swap chain on the presents' own queue (LEONIDA_FG_SHOW_QUEUE); they stay on the graphics queue");
 }
 
 fn queue() -> Option<&'static ShowQueue> {
@@ -442,10 +451,32 @@ mod tests {
         in_order("a swap chain let go", body(&host, "fn let_presenter_go(", "\n    }\n"), &[
             "crate::dlssfg::swap_chain_goes();",
             "crate::show_queue::idle();",
+            "holders(&p.swap_chain)",
+            "return false;",
+            "presenter.take()",
             "released(swap_chain)",
         ]);
+        in_order("a window destroyed", body(&host, "its window was destroyed", "at_boundary("), &["crate::show_queue::idle();", "*presenter = None;"]);
+        in_order("our list on the presents' queue", body(here, "pub(crate) fn run(", "\n    }\n"), &[
+            "queue.Wait(made.0, made.1)?;",
+            "queue.ExecuteCommandLists(",
+            "queue.Signal(fence, value)",
+        ]);
+        // The present stays under the lock: the block's result, with nothing behind it.
+        in_order("a frame's present, under the lock", body(here, "fn present_behind(", "\n}\n"), &["s.calls.lock()", "(swap_chain.Present(interval, flags), ran)\n        }\n    };"]);
+        in_order("a swap chain of another's", body(here, "fn at_boundary(", "\n}\n"), &["== On::Another as u8", "return;", "presents()"]);
+        in_order("a set shown from", body(&fg, "fn show_of_batch(", "\n    }\n"), &["self.show_of(", "set.read = sent;", "side.retiring.push("]);
+        in_order("the swap chain on the other queue", body(&fg, "if p.show.is_some() != crate::show_queue::presents() {", "p.land();"), &[
+            "p.drop_waiting();",
+            "p.wait();",
+            "p.show = if crate::show_queue::presents()",
+            "p.pictures = None;",
+        ]);
         in_order("the swap chains", body(&host, "let own = || ", "crate::hdr::apply_swap_chain("), &[
+            "crate::show_queue::for_swap_chain(",
             "On::Own",
+            "crate::show_queue::give_up(&e)",
+            "on(&self.queues[crate::queues::GRAPHICS])?",
             "On::Graphics",
             "(Some(intel), _) => {",
             "On::Another",
