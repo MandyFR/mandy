@@ -387,8 +387,16 @@ unsafe fn walk_pages(
 /// # Safety
 /// As [`walk_freed`].
 unsafe fn release_freed(t: &HeapEvents, image: usize, batch: usize) {
+    let mut enqueue = Enqueue::begin(heapfeed::written);
     // SAFETY: by the contract.
-    unsafe { walk_freed(t, image, batch, release_page) };
+    unsafe {
+        walk_freed(t, image, batch, |pool, memory, page| {
+            if let Some((from, len)) = released(pool, memory, page) {
+                enqueue.send(from, len, Event::TransientRelease);
+            }
+        })
+    };
+    enqueue.finish(heapfeed::enqueue_took);
 }
 
 /// What a keep-enqueue's context holds at its nested enqueue: its kept
@@ -432,15 +440,18 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
     let tp = &t.transient;
     let mut freed = Vec::new();
+    let mut enqueue = Enqueue::begin(heapfeed::written);
     // SAFETY: by the contract.
     unsafe {
         walk_freed(t, image, batch, |pool, memory, page| {
             freed.push(memory);
-            release_page(pool, memory, page);
+            if let Some((from, len)) = released(pool, memory, page) {
+                enqueue.send(from, len, Event::TransientRelease);
+            }
         });
         walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
             if memory != 0 && memory != held.kept && !freed.contains(&memory) {
-                heapfeed::written(memory, page, Event::TransientRetired);
+                enqueue.send(memory, page, Event::TransientRetired);
             }
         });
     }
@@ -451,15 +462,47 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
         && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
         && mark.load(Ordering::Acquire) == cursor
     {
-        heapfeed::written(memory, cursor - memory, Event::TransientRetired);
+        enqueue.send(memory, cursor - memory, Event::TransientRetired);
+    }
+    enqueue.finish(heapfeed::enqueue_took);
+}
+
+/// What one enqueue announces, timed on the thread that enqueues: the
+/// feed's line says the time once per enqueue that announced a range
+/// (`heapfeed::enqueue_took`), and nothing for one that announced none.
+struct Enqueue {
+    began: std::time::Instant,
+    bytes: u64,
+    write: fn(usize, usize, Event),
+}
+
+impl Enqueue {
+    fn begin(write: fn(usize, usize, Event)) -> Enqueue {
+        Enqueue { began: std::time::Instant::now(), bytes: 0, write }
+    }
+
+    /// Announces `[address, address + len)`.
+    fn send(&mut self, address: usize, len: usize, event: Event) {
+        self.bytes += len as u64;
+        (self.write)(address, len, event);
+    }
+
+    /// The enqueue's announcements are made: their time and bytes go to
+    /// `took`, if there was one.
+    fn finish(self, took: fn(u64, u64)) {
+        if self.bytes > 0 {
+            took(self.began.elapsed().as_nanos() as u64, self.bytes);
+        }
     }
 }
 
-/// One released page at `memory`, `page` bytes.
-fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
+/// One released page at `memory`, `page` bytes: its mark is forgotten, and
+/// the answer is what of it goes up, where and how many bytes (the whole
+/// page, or below its mark if it was kicked); `None`: nothing.
+fn released(pool: Option<&Pool>, memory: usize, page: usize) -> Option<(usize, usize)> {
     if memory == 0 {
         seen(OUTSIDE, 1);
-        return;
+        return None;
     }
     let end = memory + page;
     let mark = match pool.and_then(|p| p.mark(memory)) {
@@ -477,9 +520,7 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
             end
         }
     };
-    if top > memory {
-        heapfeed::written(memory, top - memory, Event::TransientRelease);
-    }
+    (top > memory).then(|| (memory, top - memory))
 }
 
 /// A context's page state as it stands.
@@ -1570,4 +1611,60 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     }
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static WRITTEN: RefCell<Vec<(usize, usize, Event)>> = const { RefCell::new(Vec::new()) };
+        static TOOK: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn write(address: usize, len: usize, event: Event) {
+        WRITTEN.with(|w| w.borrow_mut().push((address, len, event)));
+    }
+
+    fn took(ns: u64, bytes: u64) {
+        TOOK.with(|t| t.borrow_mut().push((ns, bytes)));
+    }
+
+    /// An enqueue that announced ranges tells its time once, with the
+    /// bytes of all of them, after each went to the feed as it came; one
+    /// that announced nothing tells nothing.
+    #[test]
+    fn the_enqueues_time_is_counted_once_per_enqueue_that_announced() {
+        let mut enqueue = Enqueue::begin(write);
+        enqueue.send(0x1000, 0x400, Event::TransientRelease);
+        assert_eq!(WRITTEN.with(|w| w.borrow().clone()), [(0x1000, 0x400, Event::TransientRelease)], "sent as it comes");
+        enqueue.send(0x3000, 0x1000, Event::TransientRetired);
+        assert!(TOOK.with(|t| t.borrow().is_empty()), "nothing told before the enqueue's end");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        enqueue.finish(took);
+        let told = TOOK.with(|t| std::mem::take(&mut *t.borrow_mut()));
+        assert_eq!(told.len(), 1, "one add for the enqueue: {told:?}");
+        assert!(told[0].0 >= 1_000_000, "its time, from its beginning: {} ns", told[0].0);
+        assert_eq!(told[0].1, 0x1400, "the bytes of both ranges");
+        assert_eq!(WRITTEN.with(|w| w.borrow().len()), 2);
+
+        Enqueue::begin(write).finish(took);
+        assert!(TOOK.with(|t| t.borrow().is_empty()), "an enqueue that announced nothing tells nothing");
+    }
+
+    /// Both hooks of an enqueue time their announcements, and tell the
+    /// feed's own count.
+    #[test]
+    fn both_enqueue_hooks_time_their_announcements() {
+        let source = include_str!("heap_events.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+        for name in ["unsafe fn enqueue_pages(", "unsafe fn release_freed("] {
+            let from = code.find(name).unwrap_or_else(|| panic!("{name}"));
+            let body = &code[from..from + code[from..].find("\n}\n").expect("its end")];
+            assert_eq!(body.matches("Enqueue::begin(heapfeed::written)").count(), 1, "{body}");
+            assert_eq!(body.matches(".finish(heapfeed::enqueue_took);").count(), 1, "{body}");
+            assert!(!body.contains("heapfeed::written("), "every announcement of an enqueue goes through its count: {body}");
+        }
+    }
 }
