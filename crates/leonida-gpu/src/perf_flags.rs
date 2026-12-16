@@ -105,7 +105,8 @@ pub(crate) fn copy_early() -> bool {
 /// (`LEONIDA_FED_INPLACE`, `crate::heapfeed`, `Shadow::fed_copy`; off by
 /// default until measured in game, `1` turns it on). Where the host cannot
 /// (`crate::cardwrite::route`), the heap is fed by copies as before. The
-/// idea is from two GPL-3.0 ports (see docs/credits.md); written anew here.
+/// idea is from two GPL-3.0-or-later ports (see docs/credits.md); written
+/// anew here.
 pub(crate) fn fed_inplace() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_asked(&ON, "LEONIDA_FED_INPLACE", "the fed graphics heap written in place in card memory the CPU maps")

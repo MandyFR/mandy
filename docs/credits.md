@@ -139,8 +139,9 @@ What Mandy takes from each project, file by file. The short list is in the READM
 - **[a76374915-coder/smoothlarp](https://github.com/a76374915-coder/smoothlarp)** (GPL-3.0), a fork of
   larpcity/larp: its `1cfbb4d` is the source of the fallback when a pipeline cache file cannot be renamed into place
   (`crates/leonida-gpu/src/pipeline/blobs.rs`, `crates/leonida-gpu/src/pipeline/library.rs`).
-- **[Kosko4578/yotikz](https://github.com/Kosko4578/yotikz)** (GPL-3.0): its `10f0735e7` is the source of the heap buffer
-  views pass shared out to scoped threads (`crates/leonida-gpu/src/viewpass.rs`, `LEONIDA_VIEW_PASS_THREADS`).
+- **[Kosko4578/yotikz](https://github.com/Kosko4578/yotikz)** (GPL-3.0-or-later): its `10f0735e7` is the source of
+  the heap buffer views pass shared out to scoped threads (`crates/leonida-gpu/src/viewpass.rs`,
+  `LEONIDA_VIEW_PASS_THREADS`).
 - **[ka1qux/clancy-larp](https://github.com/ka1qux/clancy-larp)** (GPL-3.0-or-later): its `71d13b05b0` is the source
   of the mip handles' send finding each texture of a burst through a map of their addresses, in place of a look
   through every one before it (`crate::mips::first_seen`, `Host::mips_send` in `crates/leonida-gpu/src/host.rs`);
