@@ -21,6 +21,14 @@
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RANGE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device, ID3D12Heap, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
 /// A mapping of card memory, `len` bytes, valid while its buffer lives.
 #[derive(Clone, Copy)]
 pub(crate) struct CardBytes {
@@ -286,6 +294,86 @@ impl Tally {
     }
 }
 
+/// `buffer`, `len` bytes, in card memory the CPU maps: mapped whole for as
+/// long as it lives, with an empty range of bytes the CPU will load (none).
+pub(crate) fn map_whole(buffer: &ID3D12Resource, len: u64) -> Option<CardBytes> {
+    let none_loaded = D3D12_RANGE { Begin: 0, End: 0 };
+    let mut mapped = std::ptr::null_mut();
+    // SAFETY: a live buffer in a heap the CPU maps; the out pointer is ours.
+    unsafe { buffer.Map(0, Some(&raw const none_loaded), Some(&mut mapped)) }.ok()?;
+    // SAFETY: the host mapped `len` bytes there, for the buffer's life; the
+    // callers keep the buffer with the value.
+    unsafe { CardBytes::new(mapped.cast(), len as usize) }
+}
+
+/// A heap of its own in card memory the CPU maps (`GPU_UPLOAD`), for
+/// buffers only, `lead + size` bytes, with an unordered-access buffer of
+/// `size` bytes (a multiple of 64 KiB) placed at byte `lead` (a multiple of
+/// 64 KiB) and mapped whole: `Host::uav_buffer_in_heap`'s shape, so that
+/// further buffers placed in the heap show the same bytes from another
+/// first byte. Zeroed: the heap is new. `None` if the host refuses the
+/// heap, the buffer or the mapping.
+pub(crate) fn mapped_uav_heap(
+    device: &ID3D12Device,
+    size: u64,
+    lead: u64,
+) -> Option<(ID3D12Resource, ID3D12Heap, CardBytes)> {
+    let heap_desc = D3D12_HEAP_DESC {
+        SizeInBytes: lead.saturating_add(size).max(1),
+        Properties: D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+            ..Default::default()
+        },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    if let Err(error) = unsafe { device.CreateHeap(&heap_desc, &mut heap) } {
+        tracing::warn!(%error, size, "host buffers: no heap in card memory the CPU maps");
+        return None;
+    }
+    let heap = heap?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation in a live heap.
+    if let Err(error) = unsafe {
+        device.CreatePlacedResource(
+            &heap,
+            lead,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut buffer,
+        )
+    } {
+        tracing::warn!(%error, size, lead, "host buffers: no unordered-access buffer placed in card memory the CPU maps");
+        return None;
+    }
+    let buffer = buffer?;
+    let Some(card) = map_whole(&buffer, size) else {
+        tracing::warn!(
+            size,
+            "host buffers: a buffer in card memory the CPU maps could not be mapped"
+        );
+        return None;
+    };
+    Some((buffer, heap, card))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +555,274 @@ mod tests {
             tally.words(),
             "1 made (174 MiB); not made: 0 no card memory the CPU maps, 0 the NVAPI route only, 0 under Wine, 0 past the \
              cap, 2 no room on the card, 1 refused by the host"
+        );
+    }
+
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4,
+    };
+    use windows::core::Interface as _;
+
+    /// The hardware adapter and WARP, each with its vendor id and a device, where there is one.
+    /// Prints each adapter's vendor and device ids.
+    pub(crate) unsafe fn devices() -> Vec<(&'static str, u32, ID3D12Device)> {
+        let mut out = Vec::new();
+        // SAFETY: plain DXGI and D3D12 calls on objects made here.
+        unsafe {
+            let dxgi: IDXGIFactory4 =
+                CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("DXGI");
+            let adapters: [(&str, Option<IDXGIAdapter>); 2] = [
+                ("hardware", dxgi.EnumAdapters(0).ok()),
+                ("WARP", dxgi.EnumWarpAdapter().ok()),
+            ];
+            for (backend, adapter) in adapters {
+                let Some(adapter) = adapter else {
+                    println!("{backend}: no adapter");
+                    continue;
+                };
+                let desc = adapter.GetDesc().expect("the adapter's description");
+                let vendor = desc.VendorId;
+                println!(
+                    "{backend}: adapter vendor {vendor:#06x}, device {:#06x}",
+                    desc.DeviceId
+                );
+                let mut device: Option<ID3D12Device> = None;
+                if let Err(e) = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) {
+                    println!("{backend} (vendor {vendor:#06x}): no device ({e})");
+                    continue;
+                }
+                out.push((backend, vendor, device.expect("a device")));
+            }
+        }
+        out
+    }
+
+    /// Whether `device` has `GPU_UPLOAD` heaps.
+    pub(crate) fn gpu_upload(device: &ID3D12Device) -> bool {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: a plain query into a struct of its size.
+        let asked = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+    }
+
+    fn buffer_desc(len: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: len,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: flags,
+            ..Default::default()
+        }
+    }
+
+    /// Records one list with `record`, runs it on a queue of its own and waits for it.
+    pub(crate) unsafe fn run(device: &ID3D12Device, record: &dyn Fn(&ID3D12GraphicsCommandList)) {
+        // SAFETY: plain D3D12 calls on objects made here, waited for before they are dropped.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("a queue");
+            let alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("an allocator");
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .expect("a list");
+            record(&list);
+            list.Close().expect("the list closed");
+            queue.ExecuteCommandLists(&[Some(list.cast().expect("a command list"))]);
+            let fence: ID3D12Fence = device
+                .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                .expect("a fence");
+            queue.Signal(&fence, 1).expect("a signal");
+            let since = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 && since.elapsed().as_secs() < 30 {
+                std::thread::yield_now();
+            }
+            assert!(
+                fence.GetCompletedValue() >= 1 && device.GetDeviceRemovedReason().is_ok(),
+                "the list did not run"
+            );
+        }
+    }
+
+    fn committed(
+        device: &ID3D12Device,
+        heap: D3D12_HEAP_TYPE,
+        state: D3D12_RESOURCE_STATES,
+        len: u64,
+    ) -> ID3D12Resource {
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: heap,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &buffer_desc(len, D3D12_RESOURCE_FLAG_NONE),
+                    state,
+                    None,
+                    &mut buffer,
+                )
+                .expect("a committed buffer");
+        }
+        buffer.expect("the buffer")
+    }
+
+    /// What the card holds in `[at, at + len)` of `buffer`: copied on the
+    /// card into a readback buffer (the PC's memory) and read there.
+    pub(crate) unsafe fn card_holds(
+        device: &ID3D12Device,
+        buffer: &ID3D12Resource,
+        at: u64,
+        len: u64,
+    ) -> Vec<u8> {
+        let readback = committed(
+            device,
+            D3D12_HEAP_TYPE_READBACK,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            len,
+        );
+        // SAFETY: live buffers; the readback buffer is mapped after its copy ran.
+        unsafe {
+            run(device, &|list| {
+                list.CopyBufferRegion(&readback, 0, buffer, at, len)
+            });
+            let mut data = std::ptr::null_mut();
+            readback
+                .Map(0, None, Some(&mut data))
+                .expect("the readback buffer mapped");
+            std::slice::from_raw_parts(data.cast::<u8>(), len as usize).to_vec()
+        }
+    }
+
+    /// The card copies `bytes` into `buffer` at `at`, from upload memory.
+    pub(crate) unsafe fn card_writes(
+        device: &ID3D12Device,
+        buffer: &ID3D12Resource,
+        at: u64,
+        bytes: &[u8],
+    ) {
+        let upload = committed(
+            device,
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            bytes.len() as u64,
+        );
+        // SAFETY: live buffers; the upload buffer is written before its copy is recorded.
+        unsafe {
+            let mut data = std::ptr::null_mut();
+            upload
+                .Map(0, None, Some(&mut data))
+                .expect("the upload buffer mapped");
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast::<u8>(), bytes.len());
+            run(device, &|list| {
+                list.CopyBufferRegion(buffer, at, &upload, 0, bytes.len() as u64)
+            });
+        }
+    }
+
+    /// On the hardware adapter and on WARP, where each has GPU_UPLOAD
+    /// heaps: the card reads what was written through the mapping, with no
+    /// copy from upload memory; a buffer placed in the heap from another
+    /// 64 KiB line shows the same bytes; what the card writes stays beside
+    /// what the CPU writes.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device with GPU_UPLOAD heaps; run only when no game is running"]
+    fn the_card_reads_what_was_written_through_the_mapping() {
+        const LEAD: u64 = 2 << 16;
+        const SIZE: u64 = 64 << 20;
+        const AT: usize = (1 << 20) + 12;
+        const LEN: usize = 300_000;
+        let mut ran = 0;
+        // SAFETY: plain D3D12 calls on objects made here; every list is waited for.
+        unsafe {
+            for (backend, vendor, device) in devices() {
+                if !gpu_upload(&device) {
+                    println!("{backend} (vendor {vendor:#06x}): skipped, no GPU_UPLOAD heaps");
+                    continue;
+                }
+                let (buffer, heap, card) =
+                    mapped_uav_heap(&device, SIZE, LEAD).expect("the mapped heap");
+                assert_eq!(card.len(), SIZE as usize);
+                let pattern: Vec<u8> = (0..LEN).map(|i| (i * 7 + 3) as u8).collect();
+                assert!(card.write(AT, &pattern));
+                fence();
+                assert_eq!(
+                    card_holds(&device, &buffer, AT as u64, LEN as u64),
+                    pattern,
+                    "{backend}: the card did not read what the CPU wrote"
+                );
+                // A buffer from one line below the copy's start, as `Shadow::on_element` places them.
+                let from = 1u64 << 16;
+                let mut other: Option<ID3D12Resource> = None;
+                device
+                    .CreatePlacedResource(
+                        &heap,
+                        from,
+                        &buffer_desc(
+                            LEAD + SIZE - from,
+                            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        ),
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut other,
+                    )
+                    .expect("a buffer placed from another line");
+                let other = other.expect("the placed buffer");
+                assert_eq!(
+                    card_holds(&device, &other, LEAD - from + AT as u64, LEN as u64),
+                    pattern,
+                    "{backend}: a buffer from another line of the heap does not show the same bytes"
+                );
+                // The card's own write, then a CPU write elsewhere: both stand.
+                let own = vec![0x5Au8; 4096];
+                card_writes(&device, &buffer, 8 << 20, &own);
+                assert!(card.write(AT, &[0xC3; 64]));
+                fence();
+                assert_eq!(
+                    card_holds(&device, &buffer, 8 << 20, 4096),
+                    own,
+                    "{backend}: a CPU write elsewhere undid the card's write"
+                );
+                assert_eq!(card_holds(&device, &buffer, AT as u64, 64), vec![0xC3; 64]);
+                assert!(card.zero(AT, 64));
+                fence();
+                assert_eq!(card_holds(&device, &buffer, AT as u64, 64), vec![0; 64]);
+                assert!(
+                    !card.write(SIZE as usize - 8, &[0; 16]),
+                    "past the buffer's end"
+                );
+                println!(
+                    "{backend} (vendor {vendor:#06x}): the card read what was written through the mapping"
+                );
+                ran += 1;
+            }
+        }
+        assert!(
+            ran > 0,
+            "no adapter here has GPU_UPLOAD heaps: nothing was tested"
         );
     }
 }
