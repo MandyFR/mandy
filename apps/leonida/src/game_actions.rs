@@ -498,8 +498,8 @@ fn give_up(
     if let_model_go {
         let_go(wait.key);
     }
-    // Over a hundred different ones left standing fill the title's memory for them.
-    leonida_menu::knobs::tell("The game could not load this vehicle. If many are out, turn on Empty streets for a moment.", true);
+    // Seen after over a hundred different models in one run (2026-12-16); each loads in a run of its own.
+    leonida_menu::knobs::tell("The game could not load this model now: try again in a moment.", true);
     format!(
         "update {frame}: vehicle {:#018x} not spawned: model not reported loaded after {} updates \
          (the title's spawn would wait for it inside the title's update)",
