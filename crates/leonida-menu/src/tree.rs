@@ -5,6 +5,7 @@
 use crate::actions::GameActions;
 use crate::knobs;
 use crate::model::{Backend, Id, Item, Kind, Page, Value};
+use crate::{places, shelf};
 
 const MAIN: usize = 0;
 const PLAYER: usize = 1;
@@ -30,7 +31,15 @@ const SKIN_SEARCH: usize = SKIN + 1;
 /// Spawning people and animals: the same.
 const PEDS: usize = SKIN_SEARCH + 1;
 const PEDS_SEARCH: usize = PEDS + 1;
-const SKIN_MODELS: usize = PEDS_SEARCH + 1;
+/// What the player keeps (`crate::shelf`): the favourites and the last spawned, the positions, their names typed, the
+/// same positions to delete; the places known by name (`crate::places`), and every item of the menu by its name.
+const FAVOURITES: usize = PEDS_SEARCH + 1;
+const SAVED: usize = FAVOURITES + 1;
+const SAVE_AS: usize = SAVED + 1;
+const FORGET: usize = SAVE_AS + 1;
+const PLACES: usize = FORGET + 1;
+const SEARCH_ALL: usize = PLACES + 1;
+const SKIN_MODELS: usize = SEARCH_ALL + 1;
 const PEDS_MODELS: usize = SKIN_MODELS + crate::peds::PAGES;
 /// The first of the vehicle pages (`crate::vehicles`): a category's, then its groups'.
 const VEHICLES: usize = PEDS_MODELS + crate::peds::PAGES;
@@ -104,8 +113,83 @@ pub const COUNTS: [&str; 9] = ["1", "2", "3", "5", "10", "15", "20", "30", "50"]
 const SPEEDS: [&str; 4] = ["Normal", "75 %", "50 %", "25 %"];
 
 /// The search pages and what finds their items.
-pub const SEARCHES: [(usize, fn(&str) -> Vec<Item>); 3] =
-    [(SEARCH, search), (SKIN_SEARCH, search_skins), (PEDS_SEARCH, search_peds)];
+pub const SEARCHES: [(usize, fn(&str) -> Vec<Item>); 5] = [
+    (SEARCH, search),
+    (SKIN_SEARCH, search_skins),
+    (PEDS_SEARCH, search_peds),
+    (SAVE_AS, save_as),
+    (SEARCH_ALL, search_all),
+];
+
+/// The pages whose items are made as they open, what makes them, and what is said when there is none.
+pub const LISTS: [(usize, fn() -> Vec<Item>, &str); 3] = [
+    (
+        FAVOURITES,
+        || shelf::favourites(section("Last spawned")),
+        "Nothing here yet: Insert or + (X on a pad) on any line of the menu puts it here.",
+    ),
+    (SAVED, || positions("teleport.slot.", "Go there."), "Nothing saved yet: use Save position first."),
+    (FORGET, || positions("teleport.forget.", "Deletes it at once."), "Nothing saved yet: use Save position first."),
+];
+
+/// The positions kept, the last saved first; an item's id is `id` and its position's number.
+fn positions(id: &str, help: &'static str) -> Vec<Item> {
+    let one = |(n, p): (usize, shelf::Position)| action(shelf::lasting(&format!("{id}{n}")), shelf::lasting(&p.name), help);
+    shelf::positions().into_iter().enumerate().rev().map(one).collect()
+}
+
+/// What is typed is the name; the item saves.
+fn save_as(typed: &str) -> Vec<Item> {
+    shelf::type_name(typed);
+    let save = action("teleport.save_as", "Save here under this name", "A position with this name already is moved here.");
+    (!typed.trim().is_empty()).then_some(save).into_iter().collect()
+}
+
+/// The kinds of items the search through the whole menu tells apart: the start of their ids and their heading. The
+/// menu's own items come before them, without one.
+const FOUND: [(&str, &str); 5] = [
+    ("spawn.v.", "Vehicles"),
+    ("ped.m.", "NPCs"),
+    ("weapons.give.", "Weapons"),
+    ("teleport.place.", "Known places"),
+    ("skin.m.", "Appearance"),
+];
+
+/// Every item whose label holds each word of `query`, in English or in the language shown; the menu's own are found
+/// by their help too, after the others. Nothing for an empty query.
+fn search_all(query: &str) -> Vec<Item> {
+    static ALL: std::sync::OnceLock<Vec<Item>> = std::sync::OnceLock::new();
+    let all = ALL.get_or_init(|| {
+        let items = pages().into_iter().flat_map(|p| p.items);
+        items.filter(|i| i.kind != Kind::Section && i.id != "go.search").collect()
+    });
+    let query = query.to_lowercase();
+    let words: Vec<&str> = query.split_whitespace().collect();
+    let Some(first) = words.first() else { return Vec::new() };
+    let mut groups: [Vec<(u8, String, &Item)>; FOUND.len() + 1] = Default::default();
+    for item in all {
+        let group = FOUND.iter().position(|(start, _)| item.id.starts_with(start)).map_or(0, |g| g + 1);
+        let both = |text: &str| [text.to_lowercase(), crate::i18n_trainer::tr(text).to_lowercase()];
+        let fits = |texts: &[String; 2]| texts.iter().any(|t| words.iter().all(|w| t.contains(w)));
+        let label = both(item.label);
+        let rank = if fits(&label) {
+            u8::from(!label.iter().any(|l| l.split([' ', '\'', '-']).any(|w| w.starts_with(first))))
+        } else if group == 0 && fits(&both(item.help)) {
+            2
+        } else {
+            continue;
+        };
+        let [_, shown] = label;
+        groups[group].push((rank, shown, item));
+    }
+    let mut found = Vec::new();
+    for (g, mut items) in groups.into_iter().enumerate().filter(|(_, items)| !items.is_empty()) {
+        items.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        found.extend(g.checked_sub(1).map(|g| section(FOUND[g].1)));
+        found.extend(items.into_iter().map(|(.., item)| item.clone()));
+    }
+    found
+}
 
 fn search_skins(query: &str) -> Vec<Item> {
     crate::peds::search(query).into_iter().map(|p| action(p.skin, p.label, SKIN_HELP)).collect()
@@ -173,6 +257,8 @@ pub fn pages() -> Vec<Page> {
             page("go.weather", "Weather", "The weather.", WEATHER),
             page("go.time", "Time", "The time of day.", TIME),
             page("go.misc", "Misc", "Radio, camera and colour filters.", MISC),
+            page("go.favourites", "Favourites", "The lines you put there with Insert or + (X on a pad), and what you spawned last.", FAVOURITES),
+            page("go.search", "Search", "Type part of a name to find anything in this menu.", SEARCH_ALL),
             page("go.settings", "Settings", "The menu itself.", SETTINGS),
         ],
     };
@@ -206,6 +292,12 @@ pub fn pages() -> Vec<Page> {
             toggle("player.ignored", "Ignored by everyone", "People and police pay you no attention."),
             toggle("player.invisible", "Invisible", "Others cannot see the player."),
             section("Movement"),
+            toggle(
+                "player.fly",
+                "Free flight",
+                "Through walls, the way you look: move as you walk; Space, Ctrl and Shift (X, B and A on a pad) for up, down and faster. Takes your vehicle along.",
+            ),
+            toggle("player.super_jump", "Super jump", "Jumps some 8 metres high. The fall can hurt."),
             toggle("player.freeze", "Freeze position", "You stay where you are."),
             toggle("player.no_gravity", "No gravity", "You float."),
             toggle("player.no_collision", "No collision", "You go through walls and things."),
@@ -462,16 +554,7 @@ pub fn pages() -> Vec<Page> {
                 "To the waypoint set on the map.",
             ),
             action("teleport.clear_waypoint", "Remove waypoint", "Take the waypoint off the map."),
-            action(
-                "teleport.save",
-                "Save position",
-                "Remember where the player is.",
-            ),
-            action(
-                "teleport.load",
-                "Saved position",
-                "Back to the remembered place.",
-            ),
+            page("go.teleport.places", "Known places", "Where the story's missions start, by their names (spoilers).", PLACES),
             action("teleport.forward", "Forward 10 m", "A short hop forward."),
             action("teleport.second", "To the other character", "To Jason or Lucia, whichever you are not playing."),
             action(
@@ -479,8 +562,23 @@ pub fn pages() -> Vec<Page> {
                 "To Vice City",
                 "To the busiest streets of the city, held in place for a few seconds while the ground loads.",
             ),
+            section("Your positions"),
+            action("teleport.save", "Save position", "Remember where the player is."),
+            page("go.teleport.save_as", "Save with a name", "Type the name on the keyboard.", SAVE_AS),
+            action("teleport.load", "Last saved position", "Back to the remembered place."),
+            page("go.teleport.saved", "Saved positions", "All those you saved, kept from one run to the next.", SAVED),
+            page("go.teleport.forget", "Delete a position", "Pick the one to delete.", FORGET),
         ],
     };
+    pages[PLACES] = Page {
+        title: "Known places",
+        items: places::PLACES.iter().map(|p| action(p.id, p.name, "Go there.")).collect(),
+    };
+    pages[FAVOURITES] = Page { title: "Favourites", items: Vec::new() };
+    pages[SAVED] = Page { title: "Saved positions", items: Vec::new() };
+    pages[SAVE_AS] = Page { title: "Name of the position", items: Vec::new() };
+    pages[FORGET] = Page { title: "Delete a position", items: Vec::new() };
+    pages[SEARCH_ALL] = Page { title: "Search", items: Vec::new() };
     pages[MISC] = Page {
         title: "Misc",
         items: vec![
@@ -572,7 +670,13 @@ impl Backend for Leonida {
                 )));
             }
             (id, value) if id.starts_with("mod.") => return crate::mods::apply(id, value),
-            (id, value) if !id.starts_with("go.") => return self.game.apply(id, value),
+            (id, value) if !id.starts_with("go.") => {
+                let done = self.game.apply(id, value);
+                if done.is_ok() && (id.starts_with("spawn.v.") || id.starts_with("ped.m.")) {
+                    shelf::spawned(id);
+                }
+                return done;
+            }
             _ => {}
         }
         Ok(None)
@@ -585,6 +689,14 @@ impl Backend for Leonida {
             id if id.starts_with("mod.") => Ok(()),
             id => self.game.available(id),
         }
+    }
+
+    fn favourite(&self, id: Id) -> bool {
+        shelf::is_favourite(id)
+    }
+
+    fn flip_favourite(&mut self, id: Id) -> Result<String, String> {
+        shelf::flip_favourite(id)
     }
 }
 
@@ -599,8 +711,8 @@ mod tests {
         let pages = pages();
         let mut ids = std::collections::HashSet::new();
         for (i, p) in pages.iter().enumerate() {
-            // The search pages' items are found as one types.
-            let search = SEARCHES.iter().any(|(at, _)| *at == i);
+            // The search and list pages' items are found or made as they open.
+            let search = SEARCHES.iter().any(|(at, _)| *at == i) || LISTS.iter().any(|(at, ..)| *at == i);
             assert!(!p.title.is_empty() && (search || !p.items.is_empty()), "{i} {}", p.title);
             // The cursor opens a page on its first line: never a heading.
             assert!(p.items.first().is_none_or(|i| i.kind != Kind::Section), "{}", p.title);
@@ -615,7 +727,7 @@ mod tests {
         assert_eq!(
             main,
             [
-                "Player", "Appearance", "NPCs", "Vehicles", "Weapons", "Teleport", "World", "Weather", "Time", "Misc", "Settings"
+                "Player", "Appearance", "NPCs", "Vehicles", "Weapons", "Teleport", "World", "Weather", "Time", "Misc", "Favourites", "Search", "Settings"
             ]
         );
     }
@@ -653,6 +765,79 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!((events[0].page, events[0].item), (0, 0));
         crate::mods::set_pages(vec![]);
+    }
+
+    #[test]
+    fn the_whole_menu_is_searched_its_own_items_first() {
+        assert!(search_all("  ").is_empty());
+        let labels = |q: &str| search_all(q).iter().map(|i| i.label).collect::<Vec<_>>();
+        assert_eq!(labels("super jump"), ["Super jump"]);
+        assert_eq!(labels("GOD")[0], "God mode");
+        // A page is found too, and opens; its help finds an item after the labels.
+        assert!(search_all("teleport").iter().any(|i| i.kind == Kind::Submenu(TELEPORT)));
+        assert!(labels("blood").contains(&"Clean blood and water"));
+        // Each other kind is under its heading, never one left empty.
+        let found = search_all("shark");
+        assert!(found[0].kind == Kind::Section || found[0].id.starts_with("go."));
+        for (i, item) in found.iter().enumerate().filter(|(_, i)| i.kind == Kind::Section) {
+            assert!(found.get(i + 1).is_some_and(|next| next.kind != Kind::Section), "{}", item.label);
+        }
+        // Through the menu: the cursor starts on an item, not on the heading.
+        let mut b = Leonida::new(Box::new(NotYet));
+        let mut m = Menu::new(pages(), 11);
+        for (page, find) in SEARCHES {
+            m.add_search(page, find);
+        }
+        m.handle(Input::Toggle, &mut b);
+        m.handle(Input::Up, &mut b); // Settings
+        m.handle(Input::Up, &mut b); // Search
+        m.handle(Input::Select, &mut b);
+        for c in "SHARK".chars() {
+            m.type_char(c);
+        }
+        assert!(m.selected().is_some_and(|i| i.kind != Kind::Section));
+        // Into a page it finds and back: what was found is still there.
+        for _ in 0..5 {
+            m.handle(Input::Back, &mut b);
+        }
+        for c in "TELEPORT".chars() {
+            m.type_char(c);
+        }
+        while !m.selected().is_some_and(|i| i.id == "go.teleport") {
+            m.handle(Input::Down, &mut b);
+        }
+        m.handle(Input::Select, &mut b);
+        assert_eq!(m.page().title, "Teleport");
+        m.handle(Input::Back, &mut b);
+        assert_eq!((m.query(), m.selected().map(|i| i.id)), ("TELEPORT", Some("go.teleport")));
+    }
+
+    #[test]
+    fn a_position_is_named_listed_and_deleted_and_a_favourite_starred() {
+        let mut b = Leonida::new(Box::new(crate::actions::Player));
+        let mut m = Menu::new(pages(), 11);
+        for (page, make, empty) in LISTS {
+            m.add_list(page, make, empty);
+        }
+        shelf::keep_position("test only", [1.0, 2.0, 3.0]).unwrap();
+        assert!(positions("teleport.slot.", "").iter().any(|i| i.label == "test only"));
+        let at = shelf::positions().iter().position(|p| p.name == "test only").unwrap();
+        assert!(b.set(shelf::lasting(&format!("teleport.forget.{at}")), Value::None).is_ok());
+        assert!(!positions("teleport.slot.", "").iter().any(|i| i.label == "test only"));
+        // The star shows on the line, and the favourites' page lists it.
+        m.handle(Input::Toggle, &mut b);
+        m.handle(Input::Select, &mut b); // Player, on its first line
+        m.handle(Input::Favourite, &mut b);
+        assert_eq!(m.view(&b).rows[0].icon, Some(crate::icons::STAR));
+        m.handle(Input::Back, &mut b);
+        for _ in 0..3 {
+            m.handle(Input::Up, &mut b);
+        }
+        m.handle(Input::Select, &mut b);
+        assert_eq!(m.view(&b).caption, "Favourites");
+        assert_eq!(m.selected().map(|i| i.id), Some("player.heal"));
+        m.handle(Input::Favourite, &mut b);
+        assert!(m.selected().is_none_or(|i| i.id != "player.heal"));
     }
 
     #[test]

@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
-use super::{Game, PLAYER_PED_ID, SET_ENTITY_COORDS, SET_ENTITY_INVINCIBLE, log};
+use super::{Game, PLAYER_PED_ID, SET_ENTITY_COORDS, SET_ENTITY_INVINCIBLE, flight, log};
 
 /// SET_ENTITY_VISIBLE (Entity, BOOL): corroborated.
 const SET_ENTITY_VISIBLE: u64 = 0x37B2_7ED0_E86B_4B03;
@@ -28,7 +28,7 @@ const RESTORE_PED_STAMINA: u64 = 0x7640_5DE0_98A9_7F2F;
 /// SET_PED_MOVE_RATE_OVERRIDE (Ped, float): corroborated.
 const SET_PED_MOVE_RATE_OVERRIDE: u64 = 0x5AF5_C62E_F7A4_07F0;
 /// GET_VEHICLE_PED_IS_USING (Ped, BOOL) -> Vehicle: corroborated.
-const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D1_5782_9F6B_52FE;
+pub(super) const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D1_5782_9F6B_52FE;
 /// SET_VEHICLE_FIXED (Vehicle): corroborated.
 const SET_VEHICLE_FIXED: u64 = 0x562E_51A9_867E_ED7D;
 /// SET_VEHICLE_DIRT_LEVEL (Vehicle, float): corroborated.
@@ -97,11 +97,11 @@ const SET_RANDOM_WEATHER_TYPE: u64 = 0x1354_C38D_91A5_8041;
 /// SET_EVERYONE_IGNORE_PLAYER (Ped, BOOL).
 const SET_EVERYONE_IGNORE_PLAYER: u64 = 0x76DA_47AD_CB9C_F589;
 /// FREEZE_ENTITY_POSITION (Entity, BOOL).
-const FREEZE_ENTITY_POSITION: u64 = 0x294E_68AB_8261_0485;
+pub(super) const FREEZE_ENTITY_POSITION: u64 = 0x294E_68AB_8261_0485;
 /// SET_PED_GRAVITY (Ped, BOOL).
 const SET_PED_GRAVITY: u64 = 0x4952_69F5_600B_B849;
 /// SET_ENTITY_COLLISION (Entity, BOOL, BOOL, BOOL): checked by them in game (GET_ENTITY_COLLISION_DISABLED followed).
-const SET_ENTITY_COLLISION: u64 = 0xF6BA_C473_0990_7DF6;
+pub(super) const SET_ENTITY_COLLISION: u64 = 0xF6BA_C473_0990_7DF6;
 /// SET_PED_MAX_TIME_UNDERWATER and SET_PED_MAX_TIME_IN_WATER (Ped, float seconds).
 const SET_PED_MAX_TIME_UNDERWATER: u64 = 0xD726_1ADD_945B_D73A;
 const SET_PED_MAX_TIME_IN_WATER: u64 = 0xF99D_EEC2_BC37_AE96;
@@ -143,7 +143,7 @@ const STOP_GAMEPLAY_CAM_SHAKING: u64 = 0x6F04_9A06_1F21_BC2D;
 /// SET_ALL_RANDOM_PEDS_FLEE_THIS_FRAME (Ped, the player's): corroborated.
 const SET_ALL_RANDOM_PEDS_FLEE: u64 = 0xD0E2_14F5_2A3E_6759;
 /// SET_ENTITY_VELOCITY (Entity, Vector3 in metres a second): corroborated.
-const SET_ENTITY_VELOCITY: u64 = 0x9169_2E90_E366_4484;
+pub(super) const SET_ENTITY_VELOCITY: u64 = 0x9169_2E90_E366_4484;
 /// SET_PED_MAX_HEALTH (Ped, int): corroborated; SET_ENTITY_HEALTH (Entity, int, Entity killer, BOOL, BOOL).
 const SET_PED_MAX_HEALTH: u64 = 0xB0CB_E62C_0A09_C873;
 const SET_ENTITY_HEALTH: u64 = 0x7420_54EA_53D8_9812;
@@ -189,7 +189,27 @@ struct Action {
     run: unsafe fn(&Game) -> Result<String, String>,
 }
 
-static TOGGLES: [Toggle; 32] = [
+static TOGGLES: [Toggle; 34] = [
+    Toggle {
+        id: "player.fly",
+        natives: &[
+            PLAYER_PED_ID,
+            GET_VEHICLE_PED_IS_USING,
+            FREEZE_ENTITY_POSITION,
+            SET_ENTITY_COLLISION,
+            super::GET_ENTITY_COORDS,
+            flight::GET_GAMEPLAY_CAM_COORD,
+            flight::SET_ENTITY_COORDS_NO_OFFSET,
+        ],
+        keep: Keep::EveryUpdate,
+        set: flight::fly,
+    },
+    Toggle {
+        id: "player.super_jump",
+        natives: &[PLAYER_PED_ID, flight::IS_PED_JUMPING, SET_ENTITY_VELOCITY],
+        keep: Keep::EveryUpdate,
+        set: flight::super_jump,
+    },
     Toggle { id: "player.keep_health", natives: &[PLAYER_PED_ID, GET_ENTITY_HEALTH, GET_ENTITY_MAX_HEALTH, SET_ENTITY_HEALTH], keep: Keep::Every(20), set: keep_health },
     Toggle { id: "vehicle.auto_repair", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, GET_VEHICLE_ENGINE_HEALTH, GET_VEHICLE_BODY_HEALTH, SET_VEHICLE_FIXED], keep: Keep::Every(60), set: auto_repair },
     Toggle { id: "vehicle.no_gravity", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_GRAVITY], keep: Keep::Every(30), set: vehicle_no_gravity },
@@ -468,7 +488,7 @@ pub(super) fn set(id: &str, on: bool) -> Option<String> {
 
 /// Whether there is something to give the title at this update.
 pub(super) fn waits(frame: u64) -> bool {
-    RISING.try_lock().is_ok_and(|r| r.is_some()) || toggles().any(|(i, t)| CHANGED[i].load(Ordering::Relaxed) || due(i, t, frame))
+    flight::waits() || RISING.try_lock().is_ok_and(|r| r.is_some()) || toggles().any(|(i, t)| CHANGED[i].load(Ordering::Relaxed) || due(i, t, frame))
 }
 
 fn due(i: usize, t: &Toggle, frame: u64) -> bool {
@@ -495,7 +515,10 @@ pub(super) unsafe fn run(game: &Game, index: usize) -> Result<String, String> {
 /// On the title's thread, from the deferred call.
 pub(super) unsafe fn keep_up(game: &Game, frame: u64) {
     // SAFETY: forwarded from this function's contract.
-    unsafe { rise(game) };
+    unsafe {
+        flight::land(game);
+        rise(game);
+    }
     for (i, t) in toggles() {
         let changed = CHANGED[i].swap(false, Ordering::Acquire);
         if !changed && !due(i, t, frame) {
@@ -527,7 +550,7 @@ pub(super) unsafe fn keep_up(game: &Game, frame: u64) {
     }
 }
 
-fn float(v: f32) -> u64 {
+pub(super) fn float(v: f32) -> u64 {
     u64::from(v.to_bits())
 }
 
@@ -754,7 +777,7 @@ pub(super) unsafe fn enter_spawned(game: &Game, frame: u64) {
 }
 
 /// The player's vehicle, or the player on foot, set at `to` by the title's own SET_ENTITY_COORDS.
-unsafe fn set_place(game: &Game, to: [f32; 3]) -> Result<(), String> {
+pub(super) unsafe fn set_place(game: &Game, to: [f32; 3]) -> Result<(), String> {
     // SAFETY: forwarded from this function's contract.
     let [e0, e1] = match unsafe { game.vehicle_ref() } {
         Ok(car) => car,
@@ -804,6 +827,10 @@ unsafe fn to_waypoint(game: &Game) -> Result<String, String> {
         // No height known: the same height as now, as near the ground as can be said.
         // SAFETY: forwarded from this function's contract.
         let here = unsafe { game.world_position() }.ok_or("no player")?;
+        if flight::can_arrive(game) {
+            flight::arrive([x, y, here[2] + 1.0], true);
+            return Ok(format!("to the waypoint ({x:.1}, {y:.1}), held there until its ground is loaded"));
+        }
         // SAFETY: as above.
         unsafe { set_place(game, [x, y, here[2] + 1.0]) }?;
         return Ok(format!("at the waypoint ({x:.1}, {y:.1}), its ground not known yet: ask again once the place has loaded"));

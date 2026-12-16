@@ -115,6 +115,11 @@ fn opens_at_start(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| v == "1")
 }
 
+/// Whether the keys pressed now type a name in the menu.
+pub fn typing() -> bool {
+    TYPING.load(Ordering::Relaxed)
+}
+
 /// Keys (bits of `input::KEYS`) and pad buttons (XInput's) kept from the title.
 static WITHHELD_KEYS: AtomicU16 = AtomicU16::new(0);
 static WITHHELD_PAD: AtomicU16 = AtomicU16::new(0);
@@ -257,9 +262,12 @@ impl App {
                 for (page, find) in crate::tree::SEARCHES {
                     menu.add_search(page, find);
                 }
+                for (page, make, empty) in crate::tree::LISTS {
+                    menu.add_list(page, make, empty);
+                }
                 menu
             },
-            backend: Leonida::new(Box::new(Player::default())),
+            backend: Leonida::new(Box::new(Player)),
             fonts: None,
             source,
             last: None,
@@ -562,7 +570,7 @@ mod tests {
         assert!(app.repaint(1.0).is_none());
         app.handle(Input::Down);
         let l = app.repaint(1.0).unwrap();
-        assert_eq!((l.highlight, l.rows), (1, 11));
+        assert_eq!((l.highlight, l.rows), (1, VISIBLE));
         assert!(app.repaint(1.5).is_some(), "a new scale paints again");
     }
 

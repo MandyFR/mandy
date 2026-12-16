@@ -43,6 +43,7 @@ use crate::out::{say, say_err};
 use crate::player::mem;
 
 mod effects;
+mod flight;
 mod peds;
 mod placed;
 mod weapons;
@@ -953,13 +954,17 @@ fn run_command(command: Command) {
                 // As the menu does: the player's own teleports.
                 None => {
                     use leonida_menu::actions::GameActions;
-                    static PLAYER: OnceLock<Mutex<leonida_menu::actions::Player>> = OnceLock::new();
-                    let mut player = PLAYER.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
-                    let item = leonida_menu::tree::pages().into_iter().flat_map(|p| p.items).find(|i| i.id == id);
-                    match (item, menu_value(&id, value)) {
-                        (Some(item), Ok(value)) => {
-                            format!("{:?}", player.available(item.id).and_then(|()| player.apply(item.id, value)))
-                        }
+                    let mut player = leonida_menu::actions::Player;
+                    // The player's own positions are on no page until it opens.
+                    let made = ["teleport.slot.", "teleport.forget.", "teleport.save_as"].iter().any(|start| id.starts_with(start));
+                    let item = if made {
+                        Some((leonida_menu::shelf::lasting(&id), Ok(Value::None)))
+                    } else {
+                        let known = leonida_menu::tree::pages().into_iter().flat_map(|p| p.items).find(|i| i.id == id);
+                        known.map(|item| (item.id, menu_value(&id, value)))
+                    };
+                    match item {
+                        Some((id, Ok(value))) => format!("{:?}", player.available(id).and_then(|()| player.apply(id, value))),
                         _ => "not an item".to_owned(),
                     }
                 }
@@ -2396,7 +2401,12 @@ pub fn warp(to: [f32; 3], hold_ms: u32) -> Option<Result<String, String>> {
         .all(|&hash| game.natives.find(hash).is_some())
     {
         return Some(game.ready(&[], true).map(|()| {
-            ask(Request::Teleport { to });
+            // Held there until the ground is loaded, the vehicle driven with the player.
+            if flight::can_arrive(game) {
+                flight::arrive(to, false);
+            } else {
+                ask(Request::Teleport { to });
+            }
             format!(
                 "asked the title to set the player at ({:.1}, {:.1}, {:.1})",
                 to[0], to[1], to[2]

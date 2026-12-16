@@ -78,6 +78,14 @@ pub trait Backend {
     /// `Err` with the reason when item `id` cannot work in this build or run
     /// (it is shown dimmed, and selecting it shows the reason).
     fn available(&self, id: Id) -> Result<(), String>;
+    /// Whether the player keeps item `id` among the favourites (a star before it).
+    fn favourite(&self, _id: Id) -> bool {
+        false
+    }
+    /// Puts item `id` among the favourites or takes it off: a line to show, or `Err` with why not.
+    fn flip_favourite(&mut self, _id: Id) -> Result<String, String> {
+        Err("This line cannot be a favourite.".into())
+    }
 }
 
 /// What the player asked for.
@@ -91,6 +99,8 @@ pub enum Input {
     Right,
     Select,
     Back,
+    /// The selected item among the favourites, or off them.
+    Favourite,
 }
 
 /// Where the cursor is on one page of the stack.
@@ -169,7 +179,10 @@ pub struct Menu {
     message: Option<(String, bool)>,
     /// The pages whose items are found by name, and what finds them ([`Menu::add_search`]).
     searches: Vec<(usize, fn(&str) -> Vec<Item>)>,
-    /// What is typed on it, and what it found.
+    /// The pages whose items are made as they open and after each change, and the line shown when there is
+    /// none ([`Menu::add_list`]).
+    lists: Vec<(usize, fn() -> Vec<Item>, &'static str)>,
+    /// What is typed on a search page, and the items of the search or list page shown.
     query: String,
     found: Vec<Item>,
 }
@@ -189,6 +202,7 @@ impl Menu {
             visible: visible.max(1),
             message: None,
             searches: Vec::new(),
+            lists: Vec::new(),
             query: String::new(),
             found: Vec::new(),
         }
@@ -223,6 +237,7 @@ impl Menu {
             c.selected = c.selected.min(count.saturating_sub(1));
             c.scroll = c.scroll.min(c.selected);
         }
+        self.made_again();
         self.scroll_to_selection();
         self.message = None;
     }
@@ -234,6 +249,38 @@ impl Menu {
     /// Makes page `page` a search page: its items are what `find` answers for the text typed there.
     pub fn add_search(&mut self, page: usize, find: fn(&str) -> Vec<Item>) {
         self.searches.push((page, find));
+    }
+
+    /// Makes page `page` a list: its items are what `make` answers, and `empty` is said when there is none.
+    pub fn add_list(&mut self, page: usize, make: fn() -> Vec<Item>, empty: &'static str) {
+        self.lists.push((page, make, empty));
+    }
+
+    /// The list page shown.
+    fn list(&self) -> Option<&(usize, fn() -> Vec<Item>, &'static str)> {
+        let shown = self.cursor().page;
+        self.lists.iter().find(|(page, ..)| *page == shown)
+    }
+
+    /// The items of the search or list page shown made again, the cursor kept on one of them; nothing on
+    /// another page.
+    fn made_again(&mut self) {
+        self.found = if let Some(find) = self.finder() {
+            find(&self.query)
+        } else if let Some((_, make, _)) = self.list() {
+            make()
+        } else {
+            return;
+        };
+        let last = self.found.len().saturating_sub(1);
+        let at = self.cursor().selected.min(last);
+        // Never on a heading: the item before it, else the first after it.
+        let item = |i: &usize| self.found.get(*i).is_some_and(|i| i.kind != Kind::Section);
+        let at = (0..=at).rev().find(item).or_else(|| (at..=last).find(item)).unwrap_or(0);
+        let c = self.cursor_mut();
+        c.selected = at;
+        c.scroll = c.scroll.min(at);
+        self.scroll_to_selection();
     }
 
     /// What finds the items of the page shown, on a search page.
@@ -264,17 +311,15 @@ impl Menu {
 
     /// The search done again for what is typed, the cursor back on the first found.
     fn find(&mut self) {
-        if let Some(find) = self.finder() {
-            self.found = find(&self.query);
-        }
         let c = self.cursor_mut();
         (c.selected, c.scroll) = (0, 0);
+        self.made_again();
         self.message = None;
     }
 
-    /// The items of the page shown: on the search page, what was found.
+    /// The items of the page shown: on a search page, what was found; on a list page, what it made.
     fn items(&self) -> &[Item] {
-        if self.finder().is_some() { &self.found } else { &self.page().items }
+        if self.finder().is_some() || self.list().is_some() { &self.found } else { &self.page().items }
     }
 
     /// The page shown.
@@ -306,6 +351,7 @@ impl Menu {
     pub fn handle(&mut self, input: Input, backend: &mut dyn Backend) -> bool {
         if input == Input::Toggle {
             self.open = !self.open;
+            self.made_again();
             self.message = None;
             return true;
         }
@@ -371,8 +417,8 @@ impl Menu {
                             self.message = None;
                             if self.typing() {
                                 self.query.clear();
-                                self.find();
                             }
+                            self.made_again();
                         }
                     }
                     Kind::Toggle => {
@@ -402,10 +448,23 @@ impl Menu {
                 }
                 if self.stack.len() > 1 {
                     self.stack.pop();
+                    self.made_again();
                 } else {
                     self.open = false;
                 }
                 self.message = None;
+                true
+            }
+            Input::Favourite => {
+                let Some(id) = self.selected().filter(|i| i.kind != Kind::Section).map(|i| i.id) else {
+                    return false;
+                };
+                let (line, warns) = match backend.flip_favourite(id) {
+                    Ok(line) => (line, false),
+                    Err(why) => (why, true),
+                };
+                self.made_again();
+                self.message = Some((line, warns));
                 true
             }
         }
@@ -421,6 +480,10 @@ impl Menu {
             Ok(None) => None,
             Err(why) => Some((why, true)),
         };
+        // What was done can change a list: one of its lines deleted.
+        if self.list().is_some() {
+            self.made_again();
+        }
     }
 
     /// Keeps the selected item among the rows shown.
@@ -456,7 +519,7 @@ impl Menu {
                     enabled: true,
                 },
                 _ => Row {
-                    icon: crate::icons::of(item.id),
+                    icon: if backend.favourite(item.id) { Some(crate::icons::STAR) } else { crate::icons::of(item.id) },
                     section: false,
                     label: item.label.to_owned(),
                     right: right(item, backend.value(item.id)),
@@ -474,7 +537,7 @@ impl Menu {
                 ("Type a name with the keyboard. Backspace erases.".into(), false)
             }
             (None, None) if self.typing() => ("Nothing has this name.".into(), true),
-            (None, None) => (String::new(), false),
+            (None, None) => (self.list().map(|(.., empty)| (*empty).to_owned()).unwrap_or_default(), false),
         };
         // Headings are not counted.
         let counted = |to: usize| items[..to.min(count)].iter().filter(|i| i.kind != Kind::Section).count();

@@ -916,7 +916,7 @@ unsafe fn wear(game: &Game, key: u64) -> Result<String, String> {
 ///
 /// # Safety
 /// On the title's thread, from the deferred call.
-unsafe fn ground(game: &Game, from: [f32; 3]) -> Option<f32> {
+pub(super) unsafe fn ground(game: &Game, from: [f32; 3]) -> Option<f32> {
     #[repr(C, align(16))]
     struct Slots([u64; 4]);
     let (mut at, mut normal) = (Slots([0; 4]), Slots([0; 4]));

@@ -1,6 +1,7 @@
 //! Paints the menu on the CPU over a made-up backdrop and saves a PNG:
 //! `cargo run -p leonida-menu --example preview -- <out.png> [height] [page]`
-//! (`page`: `main`, `player`, `appearance`, `npcs`, `vehicles`, `world`, `misc`).
+//! (`page`: `main`, `player`, `appearance`, `npcs`, `vehicles`, `teleport`, `world`, `misc`, `search`; on the last, the
+//! text of `LEONIDA_PREVIEW_TYPED` is typed).
 
 use leonida_menu::model::Input;
 
@@ -16,10 +17,12 @@ fn main() {
     });
     // Where each page is from the main menu, and how far down its cursor goes.
     let (item, down) = match page.as_str() {
-        "player" => (0, 6),
+        "player" => (0, 19),
         "appearance" => (1, 1),
         "npcs" => (2, 2),
         "vehicles" => (3, 12),
+        "teleport" => (5, 2),
+        "search" => (11, 0),
         "world" => (6, 1),
         "misc" => (9, 2),
         _ => (usize::MAX, 1),
@@ -30,7 +33,14 @@ fn main() {
         inputs.push(Input::Select);
     }
     inputs.extend(vec![Input::Down; down]);
-    let layers = leonida_menu::preview(&inputs, leonida_menu::scale_for(height));
+    // As in the game: every item can be done.
+    leonida_menu::knobs::provide_game(leonida_menu::knobs::GameHook {
+        available: |_| Some(Ok(())),
+        value: |_| None,
+        apply: |_, _| Some(Ok(None)),
+    });
+    let typed = std::env::var("LEONIDA_PREVIEW_TYPED").unwrap_or_default();
+    let layers = leonida_menu::preview_typed(&inputs, &typed, leonida_menu::scale_for(height));
     let width = height * 16 / 9;
     // A sky-to-ground backdrop for the menu's translucent rows.
     let mut rgb = Vec::with_capacity((width * height * 3) as usize);

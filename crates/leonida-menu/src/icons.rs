@@ -10,10 +10,17 @@ pub const DOWN: char = '\u{e74b}';
 pub const INFO: char = '\u{e946}';
 pub const WARNING: char = '\u{e7ba}';
 pub const SEARCH: char = '\u{e721}';
+/// A favourite's, instead of its own.
+pub const STAR: char = '\u{e735}';
 
 /// The signs by the start of an item's id; the first that fits is taken.
 const SIGNS: &[(&str, char)] = &[
     ("go.player", '\u{e77b}'),
+    ("go.favourites", STAR),
+    ("go.search", SEARCH),
+    ("go.teleport.save_as", '\u{e8ac}'),
+    ("go.teleport.forget", '\u{e74d}'),
+    ("teleport.forget.", '\u{e74d}'),
     ("go.skin.search", SEARCH),
     ("go.ped.search", SEARCH),
     ("go.spawn.search", SEARCH),
@@ -57,6 +64,8 @@ const SIGNS: &[(&str, char)] = &[
     ("player.never_wanted", '\u{e733}'),
     ("player.ignored", '\u{e733}'),
     ("player.invisible", '\u{ed1a}'),
+    ("player.fly", '\u{e709}'),
+    ("player.super_jump", '\u{e74a}'),
     ("player.freeze", '\u{e718}'),
     ("player.", '\u{e7c3}'),
     ("skin.closest", '\u{e8c8}'),
@@ -132,7 +141,7 @@ fn of_the_font(id: &str) -> Option<char> {
 
 /// Every character this file names, once, for the atlas.
 pub fn all() -> Vec<char> {
-    let mut all = vec![ENTER, BACK, UP, DOWN, INFO, WARNING, SEARCH];
+    let mut all = vec![ENTER, BACK, UP, DOWN, INFO, WARNING, SEARCH, STAR];
     all.extend(SIGNS.iter().map(|(_, sign)| *sign));
     all.sort_unstable();
     all.dedup();
