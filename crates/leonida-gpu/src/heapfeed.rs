@@ -286,6 +286,9 @@ struct Feed {
     /// fence has run ([`Held`]): a submission that begins meanwhile finds
     /// it ([`before_lists`]).
     entered: Option<InFlightGuard>,
+    /// [`Mode::wide`]: the sections' writes in place go in by the wide
+    /// copy.
+    wide: bool,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -318,6 +321,7 @@ impl Feed {
             unfenced: false,
             wrote: [0; 5],
             entered: None,
+            wide: false,
             #[cfg(feature = "diagnostics")]
             regions: Vec::new(),
             #[cfg(feature = "diagnostics")]
@@ -721,6 +725,7 @@ fn write_unlocked(
     card: &crate::cardwrite::CardBytes,
     guard: InFlightGuard,
     noted: Option<&'static [Noted; IN_FLIGHT_SHARDS]>,
+    wide: bool,
     own: &[(usize, usize)],
     start: usize,
     from: usize,
@@ -741,7 +746,7 @@ fn write_unlocked(
     for (a, b) in outside(from, to, own) {
         let len = b - a;
         let began = (len >= TIMED_LEAST).then(std::time::Instant::now);
-        let how = card.write_known(a - start, a, len);
+        let how = if wide { card.write_known_wide(a - start, a, len) } else { card.write_known(a - start, a, len) };
         let took = began.map(|began| began.elapsed().as_nanos() as u64);
         pieces += 1;
         kept += len;
@@ -792,6 +797,34 @@ fn write_unlocked(
 /// [`Mode::helpers`], set by [`fill`] before the heap's range is
 /// published.
 static HELPERS: AtomicBool = AtomicBool::new(false);
+
+/// [`Mode::wide`], set by [`fill`] before the heap's range is published,
+/// for the writers that hold no lock (the lock's sections read
+/// [`Feed::wide`]).
+static WIDE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the processor has AVX2 (asked once, at the first fill).
+fn has_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// A batch's copier: the feed's own write of a piece, by the wide copy
+/// where that is in force.
+fn copier_of(wide: bool) -> fastcopy::Copier {
+    if wide { in_place_copy_wide } else { in_place_copy }
+}
+
+/// [`in_place_copy`] by the wide copy.
+fn in_place_copy_wide(card: &crate::cardwrite::CardBytes, at: usize, src: usize, len: usize) -> crate::cardwrite::Wrote {
+    card.write_known_wide(at, src, len)
+}
 
 /// Whether an enqueue's announcements are to be handed over as one batch
 /// ([`written_all`]): false until the heap is made that way, and the hooks
@@ -866,7 +899,7 @@ fn written_direct_all(ranges: &[(usize, usize, Event)]) -> bool {
         }
     };
     let (shared, bytes) =
-        with_cards_own_here(|own| batch_into(card, guard, fastcopy::shared(), fastcopy::MIN_BYTES, own, (start, stop), ranges, in_place_copy, tally));
+        with_cards_own_here(|own| batch_into(card, guard, fastcopy::shared(), fastcopy::MIN_BYTES, own, (start, stop), ranges, copier_of(WIDE.load(Ordering::Relaxed)), tally));
     batched(shared == Some(true), bytes);
     true
 }
@@ -1020,6 +1053,10 @@ struct Asked {
     unlocked: bool,
     /// `LEONIDA_FED_INPLACE_HELPERS`.
     helpers: bool,
+    /// `LEONIDA_FED_INPLACE_AVX2`.
+    avx2: bool,
+    /// Not asked, found: whether the processor has AVX2.
+    has_avx2: bool,
 }
 
 /// What the feed does, fixed at the first fill ([`mode_of`]).
@@ -1042,6 +1079,10 @@ struct Mode {
     /// ([`HELPERS`], [`written_all`]). It writes with no lock, so it needs
     /// the unlocked writes and the wait, and has them.
     helpers: bool,
+    /// Written in place: the bytes go in by the wide copy
+    /// (`crate::safecopy::copy_known_wide`), under the lock, with no lock
+    /// and in a batch alike ([`WIDE`]).
+    wide: bool,
 }
 
 /// What the feed does, from how the heap is fed (`in_place`: its card
@@ -1051,7 +1092,7 @@ struct Mode {
 fn mode_of(in_place: bool, checking: bool, asked: Asked) -> Mode {
     let helpers = in_place && asked.helpers && !checking;
     let unlocked = in_place && (asked.unlocked || asked.helpers) && !checking;
-    Mode { stage_unlocked: !in_place && asked.stage_unlocked && !checking, wait: in_place && (asked.wait || unlocked), unlocked, helpers }
+    Mode { stage_unlocked: !in_place && asked.stage_unlocked && !checking, wait: in_place && (asked.wait || unlocked), unlocked, helpers, wide: in_place && asked.avx2 && asked.has_avx2 }
 }
 
 /// [`Mode::stage_unlocked`], set by [`fill`] before the heap's range is
@@ -1061,11 +1102,17 @@ static STAGE_UNLOCKED: AtomicBool = AtomicBool::new(false);
 /// The switches of the feed's writes that are in force (what [`mode_of`]
 /// decided at the first fill, not what was asked), for the minute line.
 pub(crate) fn in_force() -> Vec<&'static str> {
-    in_force_of(STAGE_UNLOCKED.load(Ordering::Relaxed), WAIT.load(Ordering::Relaxed), UNLOCKED.get().is_some(), helpers_on())
+    in_force_of(
+        STAGE_UNLOCKED.load(Ordering::Relaxed),
+        WAIT.load(Ordering::Relaxed),
+        UNLOCKED.get().is_some(),
+        helpers_on(),
+        WIDE.load(Ordering::Relaxed),
+    )
 }
 
 /// [`in_force`] of what was decided.
-fn in_force_of(stage_unlocked: bool, wait: bool, unlocked: bool, helpers: bool) -> Vec<&'static str> {
+fn in_force_of(stage_unlocked: bool, wait: bool, unlocked: bool, helpers: bool, wide: bool) -> Vec<&'static str> {
     let mut switches = Vec::new();
     if stage_unlocked {
         switches.push("LEONIDA_FED_STAGE_UNLOCKED");
@@ -1078,6 +1125,9 @@ fn in_force_of(stage_unlocked: bool, wait: bool, unlocked: bool, helpers: bool) 
     }
     if helpers {
         switches.push("LEONIDA_FED_INPLACE_HELPERS");
+    }
+    if wide {
+        switches.push("LEONIDA_FED_INPLACE_AVX2");
     }
     switches
 }
@@ -1517,7 +1567,7 @@ impl Feed {
         // The bus write alone is timed, where it is long enough for two
         // clock reads not to weigh on it.
         let began = (len >= TIMED_LEAST).then(std::time::Instant::now);
-        let wrote = card.write_known(at, from, len);
+        let wrote = if self.wide { card.write_known_wide(at, from, len) } else { card.write_known(at, from, len) };
         let took = began.map(|began| began.elapsed().as_nanos() as u64);
         match wrote {
             Wrote::Outside => {
@@ -1619,12 +1669,19 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             wait: crate::perf_flags::fed_inplace_wait(),
             unlocked: crate::perf_flags::fed_inplace_unlocked(),
             helpers: crate::perf_flags::fed_inplace_helpers(),
+            avx2: crate::perf_flags::fed_inplace_avx2(),
+            has_avx2: has_avx2(),
         };
         let mode = mode_of(in_place, feed.checking(), asked);
         STAGE_UNLOCKED.store(mode.stage_unlocked, Ordering::Release);
         IN_PLACE.store(in_place, Ordering::Release);
         WAIT.store(mode.wait, Ordering::Release);
         HELPERS.store(mode.helpers, Ordering::Release);
+        WIDE.store(mode.wide, Ordering::Release);
+        feed.wide = mode.wide;
+        if asked.avx2 && in_place && !mode.wide {
+            tracing::info!("the fed graphics heap: the wide copy was asked (LEONIDA_FED_INPLACE_AVX2) and the processor has no AVX2: not in force");
+        }
         // The announcing threads' clone of the mapping, written out here
         // and nowhere else; the card's own ranges as they are, first.
         if mode.unlocked
@@ -1838,7 +1895,8 @@ pub fn written(address: usize, len: usize, event: Event) {
     {
         let guard = IN_FLIGHT.enter();
         let noted = crate::cardzones::times().then_some(&NOTED);
-        with_cards_own_here(|own| write_unlocked(card, guard, noted, own, start, address.max(start), end.min(stop), event));
+        let wide = WIDE.load(Ordering::Relaxed);
+        with_cards_own_here(|own| write_unlocked(card, guard, noted, wide, own, start, address.max(start), end.min(stop), event));
         return;
     }
     let unlocked = STAGE_UNLOCKED.load(Ordering::Relaxed);
@@ -4661,17 +4719,17 @@ mod tests {
         let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
         let from = code.find("\npub(crate) fn fill(").expect("fill");
         let fill = &code[from..from + code[from..].find("\n}\n").expect("its end")];
-        for switch in ["fed_stage_unlocked", "fed_inplace_wait", "fed_inplace_unlocked", "fed_inplace_helpers"] {
+        for switch in ["fed_stage_unlocked", "fed_inplace_wait", "fed_inplace_unlocked", "fed_inplace_helpers", "fed_inplace_avx2"] {
             assert_eq!(code.matches(&format!("crate::perf_flags::{switch}()")).count(), 1, "{switch} is read in one place");
             assert_eq!(fill.matches(&format!("crate::perf_flags::{switch}()")).count(), 1, "{switch}: {fill}");
         }
         assert_eq!(fill.matches("mode_of(in_place, feed.checking(), asked)").count(), 1, "{fill}");
         let range = fill.find("RANGE[1].store(").expect("the range");
-        for set in ["STAGE_UNLOCKED.store(mode.stage_unlocked", "IN_PLACE.store(in_place", "WAIT.store(mode.wait", "HELPERS.store(mode.helpers"] {
+        for set in ["STAGE_UNLOCKED.store(mode.stage_unlocked", "IN_PLACE.store(in_place", "WAIT.store(mode.wait", "HELPERS.store(mode.helpers", "WIDE.store(mode.wide", "feed.wide = mode.wide"] {
             assert!(fill.find(set).unwrap_or_else(|| panic!("`{set}` in {fill}")) < range, "`{set}` before the range");
         }
-        assert_eq!(in_force_of(false, false, false, false), Vec::<&str>::new());
-        assert_eq!(in_force_of(true, true, false, false), ["LEONIDA_FED_STAGE_UNLOCKED", "LEONIDA_FED_INPLACE_WAIT"]);
+        assert_eq!(in_force_of(false, false, false, false, false), Vec::<&str>::new());
+        assert_eq!(in_force_of(true, true, false, false, false), ["LEONIDA_FED_STAGE_UNLOCKED", "LEONIDA_FED_INPLACE_WAIT"]);
     }
 
     /// A mapping over memory of a test's own that outlives its threads,
@@ -4722,7 +4780,7 @@ mod tests {
         let before = counts_now();
         for (at, len, event) in said {
             let (from, to) = (start + at, (start + at + len).min(start + 0x4000));
-            write_unlocked(unlocked, FLIGHT.enter(), None, &own, start, from, to, event);
+            write_unlocked(unlocked, FLIGHT.enter(), None, false, &own, start, from, to, event);
         }
         let without: Vec<u64> = counts_now().iter().zip(&before).map(|(n, b)| n - b).collect();
         assert_eq!(without, under, "the same counts");
@@ -4756,7 +4814,7 @@ mod tests {
                     go.wait();
                     for i in 0..EACH {
                         let from = start + (t * EACH + i) * PIECE;
-                        write_unlocked(card, FLIGHT.enter(), None, &[], start, from, from + PIECE, Event::WriteBack);
+                        write_unlocked(card, FLIGHT.enter(), None, false, &[], start, from, from + PIECE, Event::WriteBack);
                     }
                 })
             })
@@ -4778,9 +4836,9 @@ mod tests {
         let (card, _) = a_card(8192);
         let start = title.as_ptr() as usize;
         let fences = crate::cardwrite::FENCES.get();
-        write_unlocked(card, FLIGHT.enter(), None, &[], start, start + 100, start + 5000, Event::WriteBack);
+        write_unlocked(card, FLIGHT.enter(), None, false, &[], start, start + 100, start + 5000, Event::WriteBack);
         assert_eq!(crate::cardwrite::FENCES.get(), fences + 1, "one fence for a call that wrote");
-        write_unlocked(card, FLIGHT.enter(), None, &[(start, start + 8192)], start, start + 100, start + 5000, Event::WriteBack);
+        write_unlocked(card, FLIGHT.enter(), None, false, &[(start, start + 8192)], start, start + 100, start + 5000, Event::WriteBack);
         assert_eq!(crate::cardwrite::FENCES.get(), fences + 1, "none for a call wholly refused");
         let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
         let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
@@ -4814,7 +4872,7 @@ mod tests {
         let start = title.as_ptr() as usize;
         let writer = std::thread::spawn(move || {
             BEFORE_FENCE.set(Some(|| stopped(&AT, &GO)));
-            write_unlocked(card, FLIGHT.enter(), None, &[], start, start, start + 8192, Event::WriteBack);
+            write_unlocked(card, FLIGHT.enter(), None, false, &[], start, start, start + 8192, Event::WriteBack);
         });
         assert!(until(|| AT.load(Ordering::SeqCst)), "the writer did not write");
         let submission = std::thread::spawn(|| {
@@ -4866,7 +4924,7 @@ mod tests {
         let writer = std::thread::spawn(move || {
             BEFORE_FENCE.set(Some(|| stopped(&AT, &GO)));
             let guard = FLIGHT.enter();
-            with_cards_own_here(|own| write_unlocked(card, guard, None, own, start, start, start + 4096, Event::WriteBack));
+            with_cards_own_here(|own| write_unlocked(card, guard, None, false, own, start, start, start + 4096, Event::WriteBack));
         });
         assert!(until(|| AT.load(Ordering::SeqCst)), "the writer did not write");
         let change = std::thread::spawn(move || {
@@ -4883,7 +4941,7 @@ mod tests {
         // A writer from now on reads the new ranges: nothing of the card's own is written.
         let (after, after_bytes) = a_card(8192);
         let guard = FLIGHT.enter();
-        with_cards_own_here(|own| write_unlocked(after, guard, None, own, start, start, start + 8192, Event::WriteBack));
+        with_cards_own_here(|own| write_unlocked(after, guard, None, false, own, start, start, start + 8192, Event::WriteBack));
         assert!(after_bytes[..4096].iter().all(|&b| b == 0xAA));
         assert_eq!(&after_bytes[4096..], &title[4096..]);
         // Under the lock's path the change waits for nobody.
@@ -4899,15 +4957,15 @@ mod tests {
     #[test]
     fn the_unlocked_path_is_off_with_the_check_and_on_copies_and_forces_the_wait() {
         let asked = Asked { unlocked: true, ..Asked::default() };
-        let mode = |stage_unlocked, wait, unlocked| Mode { stage_unlocked, wait, unlocked, helpers: false };
+        let mode = |stage_unlocked, wait, unlocked| Mode { stage_unlocked, wait, unlocked, helpers: false, wide: false };
         assert_eq!(mode_of(true, false, asked), mode(false, true, true), "asked, in place, unchecked");
         assert_eq!(mode_of(true, true, asked), mode(false, false, false), "with the check: under the lock");
         assert_eq!(mode_of(false, false, asked), mode(false, false, false), "fed by copies");
-        let both = Asked { unlocked: true, wait: true, stage_unlocked: true, helpers: false };
+        let both = Asked { unlocked: true, wait: true, stage_unlocked: true, ..Asked::default() };
         assert_eq!(mode_of(true, true, both), mode(false, true, false), "the wait asked for itself stays");
         assert_eq!(mode_of(false, false, both), mode(true, false, false));
         assert!(!mode_of(true, false, Asked::default()).unlocked, "not asked");
-        assert_eq!(in_force_of(false, true, true, false), ["LEONIDA_FED_INPLACE_WAIT", "LEONIDA_FED_INPLACE_UNLOCKED"]);
+        assert_eq!(in_force_of(false, true, true, false, false), ["LEONIDA_FED_INPLACE_WAIT", "LEONIDA_FED_INPLACE_UNLOCKED"]);
     }
 
     /// The handle the unlocked writers use is set in the first fill alone,
@@ -5360,11 +5418,52 @@ mod tests {
         #[test]
         fn helpers_force_unlocked_and_the_wait() {
             let asked = Asked { helpers: true, ..Asked::default() };
-            assert_eq!(mode_of(true, false, asked), Mode { stage_unlocked: false, wait: true, unlocked: true, helpers: true });
-            assert_eq!(mode_of(true, true, asked), Mode { stage_unlocked: false, wait: false, unlocked: false, helpers: false }, "with the check");
-            assert_eq!(mode_of(false, false, asked), Mode { stage_unlocked: false, wait: false, unlocked: false, helpers: false }, "fed by copies");
+            assert_eq!(mode_of(true, false, asked), Mode { stage_unlocked: false, wait: true, unlocked: true, helpers: true, wide: false });
+            assert_eq!(mode_of(true, true, asked), Mode { stage_unlocked: false, wait: false, unlocked: false, helpers: false, wide: false }, "with the check");
+            assert_eq!(mode_of(false, false, asked), Mode { stage_unlocked: false, wait: false, unlocked: false, helpers: false, wide: false }, "fed by copies");
             assert!(!mode_of(true, false, Asked { unlocked: true, ..Asked::default() }).helpers, "not asked");
-            assert_eq!(in_force_of(false, true, true, true), ["LEONIDA_FED_INPLACE_WAIT", "LEONIDA_FED_INPLACE_UNLOCKED", "LEONIDA_FED_INPLACE_HELPERS"]);
+            assert_eq!(in_force_of(false, true, true, true, false), ["LEONIDA_FED_INPLACE_WAIT", "LEONIDA_FED_INPLACE_UNLOCKED", "LEONIDA_FED_INPLACE_HELPERS"]);
+        }
+    }
+
+    /// The wide copy is in force only where the heap is written in place,
+    /// it was asked and the processor has AVX2; the check changes nothing
+    /// of it. In force, each of the three writers uses it: a section of
+    /// the lock, an unlocked write, a batch's copier.
+    #[test]
+    fn the_wide_copy_is_used_only_when_asked_in_place_and_with_avx2() {
+        let asked = |avx2, has_avx2| Asked { avx2, has_avx2, ..Asked::default() };
+        for checking in [false, true] {
+            assert!(mode_of(true, checking, asked(true, true)).wide);
+            assert!(!mode_of(true, checking, asked(true, false)).wide, "no AVX2: the switch does nothing");
+            assert!(!mode_of(true, checking, asked(false, true)).wide, "not asked");
+            assert!(!mode_of(false, checking, asked(true, true)).wide, "fed by copies");
+        }
+        assert_eq!(in_force_of(false, false, false, false, true), ["LEONIDA_FED_INPLACE_AVX2"]);
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        let _counted = counted();
+        let wide_copies = || crate::safecopy::WIDE_COPIES.get();
+        let title: &'static [u8] = leaked(8192, |i| (i * 7 + 3) as u8);
+        let start = title.as_ptr() as usize;
+        let mut made: Option<Made> = None;
+        for wide in [false, true] {
+            let before = wide_copies();
+            let (card, bytes) = a_card(8192);
+            let mut feed = Feed::empty();
+            feed.inplace = Some(card.clone());
+            feed.wide = wide;
+            assert!(feed.queue(start, start + 100, start + 4196, &mut made).is_ok());
+            assert_eq!(wide_copies() - before, u64::from(wide), "a section of the lock, wide {wide}");
+            write_unlocked(card, FLIGHT.enter(), None, wide, &[], start, start + 5000, start + 8192, Event::WriteBack);
+            assert_eq!(wide_copies() - before, 2 * u64::from(wide), "an unlocked write, wide {wide}");
+            assert_eq!(copier_of(wide)(card, 4300, start + 4300, 600), crate::cardwrite::Wrote::Whole);
+            assert_eq!(wide_copies() - before, 3 * u64::from(wide), "a batch's copier, wide {wide}");
+            assert_eq!(&bytes[100..4196], &title[100..4196]);
+            assert_eq!(&bytes[4300..4900], &title[4300..4900]);
+            assert_eq!(&bytes[5000..], &title[5000..]);
         }
     }
 

@@ -121,6 +121,22 @@ impl CardBytes {
         }
     }
 
+    /// [`CardBytes::write_known`] with the wide copy
+    /// (`crate::safecopy::copy_known_wide`; the caller knows the processor
+    /// has AVX2): the same bytes, the same answers.
+    pub(crate) fn write_known_wide(&self, at: usize, src: usize, len: usize) -> Wrote {
+        let Some(to) = self.at(at, len) else {
+            return Wrote::Outside;
+        };
+        if crate::safecopy::copy_known_wide(src as *const u8, to.as_ptr(), len) {
+            return Wrote::Whole;
+        }
+        match Self::through_reader(to, src, len) {
+            Wrote::Whole => Wrote::AfterFault,
+            other => other,
+        }
+    }
+
     /// `len` bytes of any title memory at `src` to offset `at`, through the
     /// layer's reader (`crate::host::read_title`); zeros if it cannot be
     /// read.
@@ -505,6 +521,34 @@ pub(crate) mod tests {
         assert!(untouched.all(|i| memory[i] == 0xAA));
         assert!(card.write(252, &[9; 4]), "up to the last byte");
         assert_eq!(&memory[252..], &[9; 4]);
+    }
+
+    /// The wide copy lands the same bytes and answers the same as the
+    /// one-instruction copy, whatever the length and where the range
+    /// begins; a source that cannot be read goes in as zeros by either.
+    #[test]
+    fn title_bytes_go_in_the_same_by_either_routine() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let title: Vec<u8> = (0..8192u32).map(|i| (i * 7 + i / 256 + 3) as u8).collect();
+        for len in (0..=700usize).step_by(7).chain([1023, 1024, 1025, 4095, 4096, 4097, 6000]) {
+            for at in [0usize, 1, 13, 31, 32, 39] {
+                let src = (at * 5 + len) % 37;
+                let (mut one, mut wide) = (vec![0xAAu8; 8192], vec![0xAAu8; 8192]);
+                assert_eq!(over(&mut one).write_known(at, title.as_ptr() as usize + src, len), Wrote::Whole);
+                assert_eq!(over(&mut wide).write_known_wide(at, title.as_ptr() as usize + src, len), Wrote::Whole, "len {len} at {at}");
+                assert!(one == wide, "len {len} at {at}");
+                assert_eq!(&wide[at..at + len], &title[src..src + len]);
+            }
+        }
+        let mut memory = vec![0xAAu8; 8192];
+        let card = over(&mut memory);
+        assert_eq!(card.write_known_wide(8190, title.as_ptr() as usize, 8), Wrote::Outside);
+        // The null page is not readable.
+        assert_eq!(card.write_known_wide(100, 16, 300), Wrote::Zeros);
+        assert_eq!(&memory[100..400], &[0; 300]);
+        assert!(memory[..100].iter().chain(&memory[400..]).all(|&b| b == 0xAA));
     }
 
     #[test]
