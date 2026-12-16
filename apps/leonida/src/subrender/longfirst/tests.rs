@@ -271,6 +271,14 @@ fn the_two_longest_change_only_for_a_clearly_longer_one() {
 }
 
 #[test]
+fn only_measured_phases_that_are_not_the_longest_go_wide() {
+    assert!(!goes_wide(Some(7), [0; 2]), "nothing measured");
+    assert!(!goes_wide(None, [3, 5]), "a phase not known");
+    assert!(!goes_wide(Some(3), [3, 5]) && !goes_wide(Some(5), [3, 5]));
+    assert!(goes_wide(Some(7), [3, 5]) && goes_wide(Some(7), [3, 0]));
+}
+
+#[test]
 fn the_priority_comes_back_even_by_a_panic() {
     use windows_sys::Win32::System::Threading as t;
     let priority = || unsafe { t::GetThreadPriority(t::GetCurrentThread()) };
