@@ -93,8 +93,8 @@ pub const DOWN_MOST: usize = 64 << 30;
 /// (the line says `NOT STEERED`; `slow` lifts the limit).
 ///
 /// The cost, measured on that first PC only: 12.4 s under the holds with
-/// the start 1.39 TiB above the window (a 64 MiB heap on the 3090), 3.5 to
-/// 9.6 s in the other runs kept; by that rate about 18 s at the limit.
+/// the start 1.39 TiB above the window (a 64 MiB heap on the 3090), 2.6 to
+/// 10 s in the other runs kept; by that rate about 18 s at the limit.
 /// Once, before the title runs, with every other thread's base-less
 /// reservation waiting; the line flags it.
 pub const DOWN_COLD_MOST: usize = 2 << 40;
