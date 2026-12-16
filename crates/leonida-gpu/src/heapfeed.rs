@@ -112,6 +112,14 @@ static HOOKED: AtomicBool = AtomicBool::new(false);
 /// buffer that finds it cannot be ([`feeding`], [`refused`]).
 static NOT_FED: AtomicBool = AtomicBool::new(false);
 
+/// The most bytes of a fed heap made in card memory the CPU maps
+/// (`LEONIDA_FED_INPLACE`): a larger one is fed by copies.
+pub(crate) const INPLACE_MOST: u64 = 1 << 30;
+
+/// With `LEONIDA_FED_INPLACE`: whether the card buffer was made in card
+/// memory the CPU maps, or why not (`Shadow::fed_copy`).
+pub(crate) static INPLACE: crate::cardwrite::Tally = crate::cardwrite::Tally::new();
+
 /// The title-side hooks are all in: announcements will come. Without this
 /// the heap is not fed.
 pub fn hooked() {

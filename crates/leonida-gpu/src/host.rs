@@ -19780,6 +19780,47 @@ impl Host {
         Some((buffer, heap))
     }
 
+    /// [`Host::uav_buffer_in_heap`] in card memory the CPU maps
+    /// (`crate::cardwrite::mapped_uav_heap`), with the buffer's mapping, if
+    /// the host has `GPU_UPLOAD` heaps, is not Wine, the heap's bytes are at
+    /// most `most` and the card has room for them
+    /// (`crate::cardwrite::route`). `None` otherwise, counted in `tally` by
+    /// reason and said the first time: the caller makes it the old way.
+    #[track_caller]
+    pub(crate) fn uav_buffer_in_mapped_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+        most: u64,
+        tally: &crate::cardwrite::Tally,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, crate::cardwrite::CardBytes)> {
+        let bytes = lead.saturating_add(size);
+        let refuse = |why: crate::cardwrite::Refused| {
+            if tally.refused(why) {
+                tracing::warn!(size, "host buffers: not made in card memory the CPU maps ({}): made as before", why.words());
+            }
+        };
+        if let Err(why) =
+            crate::cardwrite::route(self.card_mapped_kind(), on_wine(), || bytes <= most, || crate::cardmem::may_place(bytes))
+        {
+            refuse(why);
+            return None;
+        }
+        let Some((buffer, heap, card)) = crate::cardwrite::mapped_uav_heap(&self.device, size, lead) else {
+            refuse(crate::cardwrite::Refused::Host);
+            return None;
+        };
+        crate::made::at("card buffer", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        note_buffer("unordered access, over a mapped heap of its own", &buffer, size);
+        tally.made(bytes);
+        Some((buffer, heap, card))
+    }
+
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes placed at byte
     /// `from` (a multiple of 64 KiB) of `heap`, a heap of
     /// [`Host::uav_buffer_in_heap`]'s: it takes no memory of its own and
