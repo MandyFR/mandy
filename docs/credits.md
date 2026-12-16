@@ -148,7 +148,8 @@ What Mandy takes from each project, file by file. The short list is in the READM
 - **[larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better)** (GPL-3.0-or-later), a fork of `larpcity/larp`:
   its `a712fff` (v0.6.2) is the source of the work on the card's waits in `crates/leonida-gpu/src/barriers.rs`,
   `crates/leonida-gpu/src/barriers/recorder.rs` and `crates/leonida-gpu/src/rt.rs`: ray-tracing builds and structure
-  copies beside each other, with the wait behind them put off (`LEONIDA_RT_PARALLEL_BLAS`); one wait between
+  copies beside each other, with the wait behind them put off (`LEONIDA_RT_PARALLEL_BLAS`), and what they are built for
+  (`LEONIDA_RT_FAST_BUILD_TLAS`, `LEONIDA_RT_PREFER_STATIC_TRACE`); one wait between
   buffer copies in a row (`LEONIDA_COPY_BATCH_BARRIERS`); the title's barriers
   joined and narrowed (`LEONIDA_DEEP_BARRIERS`, `LEONIDA_DISPATCH_SCOPES`). Its flush ahead of each
   place that records a command is made here by the list itself (`Recorder`), and the stages, the tests and the device

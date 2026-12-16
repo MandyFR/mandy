@@ -3218,6 +3218,43 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+/// The build flags of a structure the title builds with `flags`: the title's, but for which of a
+/// fast build and a fast trace it is made for, with `fast_tops`
+/// ([`crate::perf_flags::rt_fast_build_tlas`]) and `static_trace`
+/// ([`crate::perf_flags::rt_prefer_static_trace`]). One answer for the size asked and for the
+/// build ([`host_inputs`]), which D3D12 wants alike. What rays meet is the same either way. From
+/// another port (docs/credits.md).
+fn made_for(top: bool, flags: u32, fast_tops: bool, static_trace: bool) -> u32 {
+    const FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    const FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+    const UPDATES: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32
+        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+    if top {
+        if fast_tops { (flags & !FAST_TRACE) | FAST_BUILD } else { flags }
+    } else if static_trace && flags & UPDATES == 0 {
+        (flags & !FAST_BUILD) | FAST_TRACE
+    } else {
+        flags
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn structures_are_made_for_a_fast_build_or_trace_only_where_asked() {
+    const COMPACT: u32 = ALLOW_COMPACTION;
+    // (ALLOW_UPDATE 1, PERFORM_UPDATE 0x20, PREFER_FAST_TRACE 4, PREFER_FAST_BUILD 8)
+    for flags in [0, 1, 4, 8, 0x21, 4 | COMPACT, 8 | COMPACT, 8 | 1 | COMPACT] {
+        for top in [false, true] {
+            assert_eq!(made_for(top, flags, false, false), flags, "off: the title's");
+        }
+        assert_eq!(made_for(true, flags, true, true), (flags & !4) | 8);
+        assert_eq!(made_for(false, flags, true, false), flags);
+        let made = made_for(false, flags, false, true);
+        assert_eq!(made, if flags & 0x21 == 0 { (flags & !8) | 4 } else { flags });
+        assert_ne!(made & 0xc, 0xc, "never both");
+    }
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
@@ -3233,7 +3270,12 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(made_for(
+            top,
+            flags,
+            crate::perf_flags::rt_fast_build_tlas(),
+            crate::perf_flags::rt_prefer_static_trace(),
+        ) as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {

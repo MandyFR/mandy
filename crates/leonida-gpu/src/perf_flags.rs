@@ -366,6 +366,23 @@ fn deep_level(value: Option<&std::ffi::OsStr>) -> u8 {
     }
 }
 
+/// Whether top levels are built for a fast build in place of a fast trace
+/// (`LEONIDA_RT_FAST_BUILD_TLAS`; off unless asked for): they are built anew
+/// every frame. From another port (docs/credits.md).
+pub(crate) fn rt_fast_build_tlas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_RT_FAST_BUILD_TLAS", "top levels built for a fast build")
+}
+
+/// Whether bottom levels that take no updates are built for a fast trace
+/// whatever the title asks (`LEONIDA_RT_PREFER_STATIC_TRACE`; off unless asked
+/// for): they are built once and traced every frame. From another port
+/// (docs/credits.md).
+pub(crate) fn rt_prefer_static_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_RT_PREFER_STATIC_TRACE", "bottom levels without updates built for a fast trace")
+}
+
 /// Whether a build is checked again when it is recorded against the bytes the
 /// call placed it in, in a committed block of the title's structure memory as
 /// in a reserved one (`crate::rt` `build_write_size`; on by default, `0` checks
