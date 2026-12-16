@@ -160,14 +160,21 @@ pub(super) fn shape() -> Option<([u8; 16], String)> {
 /// Leonida: runs `f`, which makes the host pipeline of the title pipeline `key`, with the misses it meets
 /// counted as that title pipeline's ([`note_miss`]).
 pub(crate) fn making_title<T>(key: &str, f: impl FnOnce() -> T) -> T {
+    making_title_told(super::slow::on(), key, f)
+}
+
+/// [`making_title`], the long creations told or not (`super::slow`): told, their line names `key`.
+fn making_title_told<T>(told: bool, key: &str, f: impl FnOnce() -> T) -> T {
     TITLE.with(|t| t.set(if listed_at_start(key) { 1 } else { 2 }));
-    struct Back;
+    super::slow::making(told, key);
+    struct Back(bool);
     impl Drop for Back {
         fn drop(&mut self) {
             TITLE.with(|t| t.set(0));
+            super::slow::made(self.0);
         }
     }
-    let _back = Back;
+    let _back = Back(told);
     f()
 }
 
@@ -575,13 +582,23 @@ pub(crate) fn pipeline(
 
 /// [`pipeline`] with the device's removal reason asked by `removed_reason`
 /// (a device of its own for the tests).
-fn pipeline_on(
+pub(super) fn pipeline_on(
+    name: Option<&str>,
+    removed_reason: impl Fn() -> windows::core::Result<()>,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    pipeline_told(&super::slow::Watch::here(), name, removed_reason, create)
+}
+
+/// [`pipeline_on`] with the driver's calls run by `watch` (`super::slow`: told when they take long, if asked).
+fn pipeline_told(
+    watch: &super::slow::Watch,
     name: Option<&str>,
     removed_reason: impl Fn() -> windows::core::Result<()>,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let create = |blob: Option<&[u8]>| {
-        super::slow::told(blob.is_some(), || create(blob)).map_err(|e| super::blobs::creation_failure(e, &removed_reason))
+        watch.told(name, blob.is_some(), || create(blob)).map_err(|e| super::blobs::creation_failure(e, &removed_reason))
     };
     if naming() {
         // Named only ([`name_only`]), or passed over ([`unless_kept`]): nothing is asked of the driver.
@@ -983,6 +1000,36 @@ mod tests {
         });
         assert!(created.get());
         assert!(result.is_err());
+    }
+
+    /// The driver's call is run by the watch it is given: told, the creation is among those under way while
+    /// the call runs, and counted.
+    #[test]
+    fn a_creation_is_run_by_its_watch() {
+        use super::super::slow::{LONG, Running, Watch};
+        let running = Mutex::new(Running::default());
+        let under_way = std::cell::Cell::new(usize::MAX);
+        let result = pipeline_told(&Watch { on: true, long: LONG, running: &running }, None, || Ok(()), |_| {
+            under_way.set(running.lock().unwrap().now.len());
+            Err(windows::core::Error::empty())
+        });
+        assert!(result.is_err());
+        assert_eq!(under_way.get(), 1, "under way while the driver's call runs");
+        assert_eq!(running.lock().unwrap().begun, 1);
+    }
+
+    /// The long creation's line names the title pipeline by the key the wait's line gives as `pso`
+    /// (`Pending::key`, which `Pending::make` hands to [`making_title`]): told, the key is this thread's
+    /// while the host pipeline is made, a quad mask variant's too, and not after.
+    #[test]
+    fn a_long_creation_names_the_title_pipeline_as_the_wait_does() {
+        use super::super::{make, slow};
+        let key = make::key_of_described([("vertex", "aa"), ("pixel", "bb")].into_iter(), "state");
+        for key in [make::quad_key(&key), key] {
+            assert_eq!(making_title_told(true, &key, slow::title), Some(key.clone()));
+            assert_eq!(slow::title(), None, "after the making");
+            assert_eq!(making_title_told(false, &key, slow::title), None, "not told");
+        }
     }
 
     #[test]

@@ -1,87 +1,528 @@
 //! What else the driver was making while one creation took long: a line for each that takes [`LONG`] or more.
 //! On an RTX 5090 (2026-12-16) a draw stood 1.73 s for a pipeline made from its blob, where they take 100 ms at most:
 //! was the driver busy with another one?
+//!
+//! Off unless [`SWITCH`] is set. Off, [`Watch::told`] runs the driver's call and nothing else: no lock, no clock,
+//! nothing kept. On, each creation takes the lock twice and reads the clock twice. A diagnostic, to be taken out
+//! once the cause of the long creations from blobs is known.
+//!
+//! Only the creations `super::library::pipeline` makes are seen: the title's graphics and compute pipelines.
+//! The ray tracing state objects and the DLSS and frame generation pipelines are made elsewhere and are not
+//! counted, neither as the one that took long nor among the others under way.
+//!
+//! The line: `ms` (the driver's call), `from_blob`, `others_at_the_start` (creations under way when it began),
+//! `of_them_compiled` (those without a blob), `oldest_of_them_ms`, `begun_meanwhile`, `still_under_way`, `thread`,
+//! `since_last_end_ms` (how long before it began the last creation had ended: none before the first end; a long
+//! one says the driver had been left idle), `pso` (the title pipeline it was made for, the `pso` of the line
+//! `pipeline: a draw or dispatch waited for its pipeline in play`: none outside one) and `name` (the name of its
+//! compiled file, `super::library::name`).
 
-use std::sync::Mutex;
+use std::ffi::OsStr;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+/// The switch: `1` tells the long creations.
+pub(super) const SWITCH: &str = "LEONIDA_PIPELINE_SLOW_LOG";
+
+/// A creation this long in the driver is told.
 pub(super) const LONG: Duration = Duration::from_millis(250);
 
-/// The creations under way and the number begun since the start.
+/// Whether a value of [`SWITCH`] asks for the line: the switch words of `leonida_core::switch`, off when unset.
+pub(super) fn asked(value: Option<&OsStr>) -> bool {
+    leonida_core::switch::value_on(SWITCH, value)
+}
+
+/// Whether [`SWITCH`] asks for the line, read once.
+pub(super) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = asked(std::env::var_os(SWITCH).as_deref());
+        if on {
+            tracing::info!(
+                "pipelines: driver creations of {} ms or more are told ({SWITCH})",
+                LONG.as_millis()
+            );
+        }
+        on
+    })
+}
+
+/// The creations under way, the number begun since the start, and when the last one ended.
 #[derive(Default)]
 pub(super) struct Running {
     pub(super) now: Vec<(u64, Instant, bool)>,
     pub(super) begun: u64,
+    pub(super) last_end: Option<Instant>,
 }
 
-static RUNNING: Mutex<Running> = Mutex::new(Running { now: Vec::new(), begun: 0 });
+/// What a creation finds as it begins ([`Running::begin`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Begun {
+    /// Its number.
+    pub(super) number: u64,
+    /// The others under way.
+    pub(super) others: usize,
+    /// Those of them without a blob.
+    pub(super) compiling: usize,
+    /// How long the oldest of them had run.
+    pub(super) oldest: Duration,
+    /// How long ago the last creation ended; none before the first end.
+    pub(super) since_last_end: Option<Duration>,
+}
+
+static RUNNING: Mutex<Running> = Mutex::new(Running {
+    now: Vec::new(),
+    begun: 0,
+    last_end: None,
+});
 
 impl Running {
-    /// One begins: its number, the others under way, those of them without a blob, and the time of the oldest.
-    pub(super) fn begin(&mut self, at: Instant, from_blob: bool) -> (u64, usize, usize, Duration) {
+    /// One begins at `at`.
+    pub(super) fn begin(&mut self, at: Instant, from_blob: bool) -> Begun {
         let compiling = self.now.iter().filter(|(_, _, blob)| !blob).count();
-        let oldest = self.now.iter().map(|(_, began, _)| at.duration_since(*began)).max().unwrap_or_default();
+        let oldest = self
+            .now
+            .iter()
+            .map(|(_, began, _)| at.duration_since(*began))
+            .max()
+            .unwrap_or_default();
         let others = self.now.len();
         self.begun += 1;
         self.now.push((self.begun, at, from_blob));
-        (self.begun, others, compiling, oldest)
+        let since_last_end = self.last_end.map(|end| at.saturating_duration_since(end));
+        Begun {
+            number: self.begun,
+            others,
+            compiling,
+            oldest,
+            since_last_end,
+        }
     }
 
-    /// The one of that number ended: the others begun since, and those still under way.
-    pub(super) fn end(&mut self, number: u64) -> (u64, usize) {
+    /// The one of that number ended at `at`: the others begun since, and those still under way.
+    pub(super) fn end(&mut self, number: u64, at: Instant) -> (u64, usize) {
+        self.last_end = Some(self.last_end.map_or(at, |end| end.max(at)));
         self.now.retain(|(n, _, _)| *n != number);
         (self.begun - number, self.now.len())
     }
 }
 
-/// Ends the creation of that number however `create` ends.
-struct Ending(u64);
-impl Drop for Ending {
-    fn drop(&mut self) {
-        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).end(self.0);
+/// The length of a title pipeline's key (`super::make::key_of`), in bytes.
+pub(super) const KEY: usize = 32;
+
+thread_local! {
+    /// The key of the title pipeline this thread makes a host pipeline for ([`making`]), and its length. Plain
+    /// data, no destructor (as `super::library`'s `LABEL`).
+    static TITLE: std::cell::Cell<([u8; KEY], usize)> = const { std::cell::Cell::new(([0; KEY], 0)) };
+}
+
+/// With `on`, this thread makes the host pipeline of the title pipeline `key` until [`made`].
+pub(super) fn making(on: bool, key: &str) {
+    if on {
+        let len = key.len().min(KEY);
+        let mut bytes = [0; KEY];
+        bytes[..len].copy_from_slice(&key.as_bytes()[..len]);
+        TITLE.with(|t| t.set((bytes, len)));
     }
 }
 
-/// Runs `create`, the driver's call alone.
-pub(super) fn told<T>(from_blob: bool, create: impl FnOnce() -> T) -> T {
-    let began = Instant::now();
-    let (number, others, compiling, oldest) =
-        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).begin(began, from_blob);
-    let ending = Ending(number);
-    let made = create();
-    let took = began.elapsed();
-    if took >= LONG {
-        std::mem::forget(ending);
-        let (since, still) = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).end(number);
-        tracing::info!(
-            ms = took.as_millis() as u64,
-            from_blob,
-            others_at_the_start = others,
-            of_them_compiled = compiling,
-            oldest_of_them_ms = oldest.as_millis() as u64,
-            begun_meanwhile = since,
-            still_under_way = still,
-            thread = std::thread::current().name().unwrap_or("?"),
-            "pipeline: one creation took long in the driver"
-        );
+/// With `on`, this thread makes no title pipeline's host pipeline any more.
+pub(super) fn made(on: bool) {
+    if on {
+        TITLE.with(|t| t.set(([0; KEY], 0)));
     }
-    made
+}
+
+/// The key [`making`] last gave on this thread, none after [`made`].
+pub(super) fn title() -> Option<String> {
+    let (bytes, len) = TITLE.with(std::cell::Cell::get);
+    (len > 0).then(|| String::from_utf8_lossy(&bytes[..len]).into_owned())
+}
+
+/// Ends the creation of that number if `create` unwinds.
+struct Ending<'a>(&'a Mutex<Running>, u64);
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .end(self.1, Instant::now());
+    }
+}
+
+/// Whether the creations are told, from how long, and where those under way are kept.
+pub(super) struct Watch<'a> {
+    pub(super) on: bool,
+    pub(super) long: Duration,
+    pub(super) running: &'a Mutex<Running>,
+}
+
+impl Watch<'static> {
+    /// The process's: told if [`SWITCH`] asks.
+    pub(super) fn here() -> Self {
+        Watch {
+            on: on(),
+            long: LONG,
+            running: &RUNNING,
+        }
+    }
+}
+
+impl Watch<'_> {
+    /// Runs `create`, the driver's call alone, for the pipeline named `name`.
+    pub(super) fn told<T>(
+        &self,
+        name: Option<&str>,
+        from_blob: bool,
+        create: impl FnOnce() -> T,
+    ) -> T {
+        if !self.on {
+            return create();
+        }
+        let began = Instant::now();
+        let begun = self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .begin(began, from_blob);
+        let ending = Ending(self.running, begun.number);
+        let made = create();
+        let ended = Instant::now();
+        std::mem::forget(ending);
+        let (since, still) = self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .end(begun.number, ended);
+        let took = ended.duration_since(began);
+        if took >= self.long {
+            let pso = title();
+            tracing::info!(
+                ms = took.as_millis() as u64,
+                from_blob,
+                others_at_the_start = begun.others,
+                of_them_compiled = begun.compiling,
+                oldest_of_them_ms = begun.oldest.as_millis() as u64,
+                begun_meanwhile = since,
+                still_under_way = still,
+                thread = std::thread::current().name().unwrap_or("?"),
+                since_last_end_ms = begun.since_last_end.map(|since| since.as_millis() as u64),
+                pso = pso.as_deref(),
+                name,
+                "pipeline: one creation took long in the driver"
+            );
+        }
+        made
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Running;
-    use std::time::{Duration, Instant};
+    use super::*;
+
+    fn kept(running: &Mutex<Running>) -> (usize, u64, bool) {
+        let running = running.lock().unwrap();
+        (running.now.len(), running.begun, running.last_end.is_some())
+    }
 
     #[test]
     fn a_creation_knows_the_others_around_it() {
         let mut running = Running::default();
         let start = Instant::now();
-        let (first, others, _, _) = running.begin(start, false);
-        assert_eq!(others, 0);
-        let (second, others, compiling, oldest) = running.begin(start + Duration::from_millis(30), true);
-        assert_eq!((others, compiling, oldest), (1, 1, Duration::from_millis(30)));
-        assert_eq!(running.end(first), (1, 1));
-        assert_eq!(running.end(second), (0, 0));
+        let first = running.begin(start, false);
+        assert_eq!(first.others, 0);
+        let second = running.begin(start + Duration::from_millis(30), true);
+        assert_eq!(
+            (second.others, second.compiling, second.oldest),
+            (1, 1, Duration::from_millis(30))
+        );
+        assert_eq!(
+            running.end(first.number, start + Duration::from_millis(40)),
+            (1, 1)
+        );
+        assert_eq!(
+            running.end(second.number, start + Duration::from_millis(50)),
+            (0, 0)
+        );
+    }
+
+    /// Off when unset, empty or an off word; on for an on word, and for any other value (the switches' rule).
+    #[test]
+    fn the_line_is_asked_for_by_an_on_word_only() {
+        assert!(!asked(None), "unset");
+        for off in ["", "0", "off", "false", "no", " 0 ", "OFF"] {
+            assert!(!asked(Some(OsStr::new(off))), "{off:?}");
+        }
+        for on in ["1", "on", "true", "yes", " 1 ", "ON", "2"] {
+            assert!(asked(Some(OsStr::new(on))), "{on:?}");
+        }
+    }
+
+    /// Off, the call is run and nothing is kept, not even while it runs; on, it is kept while it runs.
+    #[test]
+    fn a_creation_is_kept_only_when_told() {
+        let running = Mutex::new(Running::default());
+        let off = Watch {
+            on: false,
+            long: LONG,
+            running: &running,
+        };
+        assert_eq!(
+            off.told(None, true, || kept(&running)),
+            (0, 0, false),
+            "off, while it runs"
+        );
+        assert_eq!(kept(&running), (0, 0, false), "off, after");
+        let on = Watch {
+            on: true,
+            long: LONG,
+            running: &running,
+        };
+        assert_eq!(
+            on.told(None, true, || kept(&running)),
+            (1, 1, false),
+            "on, while it runs"
+        );
+        assert_eq!(kept(&running), (0, 1, true), "on, after");
+    }
+
+    /// A call that unwinds is not left among those under way.
+    #[test]
+    fn a_creation_that_unwinds_is_ended() {
+        let running = Mutex::new(Running::default());
+        let on = Watch {
+            on: true,
+            long: LONG,
+            running: &running,
+        };
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            on.told(None, false, || panic!("unwinds"))
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(kept(&running), (0, 1, true));
+    }
+
+    /// The time since the last end: none before any creation ended, then from the latest end to this beginning,
+    /// and nothing for an end the clock puts after this beginning.
+    #[test]
+    fn a_creation_knows_how_long_ago_the_last_one_ended() {
+        let ms = Duration::from_millis;
+        let mut running = Running::default();
+        let start = Instant::now();
+        let first = running.begin(start, false);
+        assert_eq!(first.since_last_end, None, "the first");
+        let second = running.begin(start + ms(10), true);
+        assert_eq!(second.since_last_end, None, "none has ended yet");
+        running.end(second.number, start + ms(50));
+        assert_eq!(
+            running.begin(start + ms(80), true).since_last_end,
+            Some(ms(30))
+        );
+        // The latest end counts, in whatever order the ends are noted.
+        running.end(first.number, start + ms(300));
+        running.end(3, start + ms(250));
+        assert_eq!(
+            running.begin(start + ms(1300), true).since_last_end,
+            Some(ms(1000))
+        );
+        // A thread that read its clock before another's end and took the lock after it.
+        assert_eq!(
+            running.begin(start + ms(290), true).since_last_end,
+            Some(ms(0))
+        );
+    }
+
+    /// The key of the title pipeline is given back whole, and only when told and until made.
+    #[test]
+    fn the_title_pipeline_of_this_thread_is_kept_only_when_told() {
+        let key = "0123456789abcdef0123456789abcdef";
+        assert_eq!(key.len(), KEY);
+        making(false, key);
+        assert_eq!(title(), None, "off");
+        making(true, key);
+        assert_eq!(title().as_deref(), Some(key));
+        made(false);
+        assert_eq!(title().as_deref(), Some(key), "off, nothing is touched");
+        made(true);
+        assert_eq!(title(), None, "made");
+    }
+
+    /// The fields of every line logged, in their order, text as it is and the rest as `{:?}` gives it.
+    struct Lines(std::sync::Arc<Mutex<Vec<Vec<(&'static str, String)>>>>);
+
+    impl tracing::Subscriber for Lines {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields(Vec<(&'static str, String)>);
+            impl tracing::field::Visit for Fields {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.0.push((field.name(), value.to_owned()));
+                }
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push((field.name(), format!("{value:?}")));
+                }
+            }
+            let mut fields = Fields(Vec::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The line of a creation that took [`Watch::long`]: the fields it had as posted, in their order, then the
+    /// time since the last end (not on the first), the title pipeline of this thread under `pso`, as the wait's
+    /// line names it, and the name of the compiled file. A shorter one says nothing.
+    #[test]
+    fn the_line_of_a_long_creation() {
+        let key = "0123456789abcdef0123456789abcdef";
+        let lines = std::sync::Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Lines(lines.clone()), || {
+            let running = Mutex::new(Running::default());
+            let watch = Watch {
+                on: true,
+                long: Duration::ZERO,
+                running: &running,
+            };
+            watch.told(None, false, || ());
+            making(true, key);
+            watch.told(Some("fedcba9876543210fedcba9876543210"), true, || ());
+            made(true);
+            Watch {
+                on: true,
+                long: Duration::from_secs(3600),
+                running: &running,
+            }
+            .told(None, true, || ());
+        });
+        let lines = lines.lock().unwrap();
+        let names = |line: &[(&'static str, String)]| {
+            line.iter().map(|(name, _)| *name).collect::<Vec<_>>()
+        };
+        let value = |line: &[(&'static str, String)], field: &str| {
+            line.iter()
+                .find(|(name, _)| *name == field)
+                .map(|(_, value)| value.clone())
+        };
+        const POSTED: [&str; 8] = [
+            "ms",
+            "from_blob",
+            "others_at_the_start",
+            "of_them_compiled",
+            "oldest_of_them_ms",
+            "begun_meanwhile",
+            "still_under_way",
+            "thread",
+        ];
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(
+            names(&lines[0]),
+            [&["message"][..], &POSTED[..]].concat(),
+            "the first, outside a title pipeline"
+        );
+        assert_eq!(
+            value(&lines[0], "message").as_deref(),
+            Some("pipeline: one creation took long in the driver")
+        );
+        assert_eq!(value(&lines[0], "from_blob").as_deref(), Some("false"));
+        assert_eq!(
+            names(&lines[1]),
+            [
+                &["message"][..],
+                &POSTED[..],
+                &["since_last_end_ms", "pso", "name"][..]
+            ]
+            .concat()
+        );
+        assert_eq!(value(&lines[1], "from_blob").as_deref(), Some("true"));
+        assert_eq!(value(&lines[1], "pso").as_deref(), Some(key));
+        assert_eq!(
+            value(&lines[1], "name").as_deref(),
+            Some("fedcba9876543210fedcba9876543210")
+        );
+        assert!(value(&lines[1], "since_last_end_ms").is_some_and(|ms| ms.parse::<u64>().is_ok()));
+    }
+
+    /// The process's own watch, the title pipeline's key and the creations `super::library` makes follow the
+    /// switch, read once: in processes of their own, one with the switch unset and one with it set.
+    #[test]
+    fn the_switch_tells_the_creations_of_its_process() {
+        const CHILD: &str = "SLOW_TEST_CHILD";
+        let key = "0123456789abcdef0123456789abcdef";
+        if std::env::var_os(CHILD).is_some() {
+            let here = Watch::here();
+            let ours = std::ptr::eq(here.running, &RUNNING) && here.long == LONG;
+            let titled = super::super::library::making_title(key, title);
+            let under_way = std::cell::Cell::new(usize::MAX);
+            let refused = super::super::library::pipeline_on(
+                None,
+                || Ok(()),
+                |_| {
+                    under_way.set(RUNNING.lock().unwrap().now.len());
+                    Err(windows::core::Error::empty())
+                },
+            );
+            assert!(refused.is_err());
+            println!(
+                "slow child: on={} here={} ours={ours} title={titled:?} under_way={}",
+                on(),
+                here.on,
+                under_way.get()
+            );
+            return;
+        }
+        let child = |value: Option<&str>| {
+            let mut child =
+                std::process::Command::new(std::env::current_exe().expect("this test binary"));
+            child
+                .args([
+                    "--exact",
+                    "pipeline::slow::tests::the_switch_tells_the_creations_of_its_process",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1");
+            match value {
+                Some(value) => child.env(SWITCH, value),
+                None => child.env_remove(SWITCH),
+            };
+            let out = child.output().expect("the test binary started again");
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(out.status.success(), "{said}");
+            said
+        };
+        let unset = child(None);
+        assert!(
+            unset.contains("slow child: on=false here=false ours=true title=None under_way=0"),
+            "{unset}"
+        );
+        let set = child(Some("1"));
+        assert!(
+            set.contains(&format!(
+                "slow child: on=true here=true ours=true title=Some({key:?}) under_way=1"
+            )),
+            "{set}"
+        );
+    }
+
+    /// A title pipeline's key, and a quad mask variant's, are [`KEY`] bytes: [`making`] keeps them whole.
+    #[test]
+    fn the_keys_of_title_pipelines_fit() {
+        let key = super::super::make::key_of_described(
+            [("vertex", "aa"), ("pixel", "bb")].into_iter(),
+            "state",
+        );
+        assert_eq!(key.len(), KEY);
+        assert_eq!(super::super::make::quad_key(&key).len(), KEY);
     }
 }
