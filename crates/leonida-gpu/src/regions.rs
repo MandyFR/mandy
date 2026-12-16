@@ -839,20 +839,25 @@ static CARD_REGIONS: RangeSet<HEAP_INLINE> = RangeSet::new();
 /// `[base, base + len)` is a card region: noted as a reservation with the
 /// write-combined heap's own arguments, so everything that asks whether an
 /// address lies in the heap answers as for the title's reservation, and
-/// kept apart for what must not read it ([`in_card_region`]).
+/// kept apart for what must not read it ([`meets_card_region`]).
 pub(crate) fn card_region(base: usize, len: usize) {
     reserved(base, len, WC_HEAP.0, WC_HEAP.1, WC_HEAP.2, false);
     CARD_REGIONS.add(base, len);
 }
 
-/// Whether all of `[at, at + len)` lies in a card region; a `len` of 0 asks
-/// about the byte at `at`. (Asked by the diagnostics' readers and counts: a
-/// release build reads no taken buffer's title memory, and a region holds
-/// nothing else.)
+/// Whether any byte of `[at, at + len)` lies in a card region; a `len` of 0
+/// asks about the byte at `at`. Any byte, not all: a read that only partly
+/// lies in a region still crosses the bus. Asked by the diagnostics'
+/// readers and counts only. A release build has no reader of its own to
+/// hold off, but it does read title memory there where a block's copy is
+/// not the block: at each write lock's close of a taken buffer whose
+/// placement in the region was refused (the upload reads the whole buffer),
+/// for a block not registered as a taken buffer, and for one registered as
+/// a readback object (`crate::copyback` hashes it at a lock's close).
 #[cfg(any(feature = "diagnostics", test))]
 #[inline]
-pub(crate) fn in_card_region(at: usize, len: usize) -> bool {
-    CARD_REGIONS.contains(at, len)
+pub(crate) fn meets_card_region(at: usize, len: usize) -> bool {
+    CARD_REGIONS.meets(at, len)
 }
 
 /// The console's "GPU coherent" label in a reservation's protection. The
@@ -2168,15 +2173,19 @@ mod tests {
         const HEAP: usize = 0x7001_3000_0000;
         const CARD: usize = 0x7001_4000_0000;
         reserved(HEAP, 1 << 20, 0x2000_3000, 0x283, 0x2404, false);
-        assert!(!in_wc_heap(CARD, 4096) && !in_card_region(CARD, 4096));
+        assert!(!in_wc_heap(CARD, 4096) && !meets_card_region(CARD, 4096));
         card_region(CARD, 1 << 20);
         // The heap-membership checks hold for it as for the title's own reservation.
         assert!(in_wc_heap(CARD, 4096) && meets_wc_heap(CARD + (1 << 20) - 1, 4096));
         assert!(in_takeable(CARD, 1 << 20) && in_committed_heap(CARD, 1 << 20));
         assert!(!in_wc_heap(CARD + (1 << 20), 1), "nothing past its end");
         // And it is told apart from the title's.
-        assert!(in_card_region(CARD, 0) && in_card_region(CARD + 4096, 4096));
-        assert!(!in_card_region(HEAP, 4096) && !in_card_region(CARD + (1 << 20) - 1, 2));
+        assert!(meets_card_region(CARD, 0) && meets_card_region(CARD + 4096, 4096));
+        assert!(!meets_card_region(HEAP, 4096));
+        // Any byte of it: a range across either of its edges meets it, one that ends or starts at an edge does not.
+        assert!(meets_card_region(CARD - 4096, 4097) && meets_card_region(CARD + (1 << 20) - 1, 2));
+        assert!(meets_card_region(CARD - 4096, (1 << 20) + 8192), "a range around all of it");
+        assert!(!meets_card_region(CARD - 4096, 4096) && !meets_card_region(CARD + (1 << 20), 4096));
         // A buffer can be taken in it.
         assert!(take(CARD + 0x10000, 0x10000) && in_taken(CARD + 0x10000, 0x10000));
         assert!(untake(CARD + 0x10000));

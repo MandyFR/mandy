@@ -5928,11 +5928,11 @@ pub(crate) fn report(frames: f64) {
 }
 
 /// The diagnostics' read of the instance descriptions at `at` in title
-/// memory, into `bytes`. Not made in the card region (`crate::titleregion`):
-/// a read there crosses the bus. False: not read.
+/// memory, into `bytes`. Not made where any of it lies in the card region
+/// (`crate::titleregion`): a read there crosses the bus. False: not read.
 #[cfg(feature = "diagnostics")]
 fn read_described(at: u64, bytes: &mut [u8]) -> bool {
-    !crate::regions::in_card_region(at as usize, bytes.len()) && crate::host::read_title(at as *const u8, bytes)
+    !crate::regions::meets_card_region(at as usize, bytes.len()) && crate::host::read_title(at as *const u8, bytes)
 }
 
 #[cfg(all(test, feature = "diagnostics"))]
@@ -5948,6 +5948,9 @@ mod described_tests {
         crate::regions::card_region(card, 0x1_0000);
         let mut bytes = [0u8; 128];
         assert!(!super::read_described(card as u64 + 64, &mut bytes));
+        assert_eq!(bytes, [0u8; 128], "nothing was read");
+        // A read across the region's end reads bytes of the region: not made either.
+        assert!(!super::read_described(plain as u64 - 64, &mut bytes));
         assert_eq!(bytes, [0u8; 128], "nothing was read");
         assert!(super::read_described(plain as u64 + 64, &mut bytes));
         assert_eq!(bytes, [0x5Au8; 128]);

@@ -942,7 +942,10 @@ pub fn unlocking(lock: Lock) {
         }
         #[cfg(feature = "diagnostics")]
         if crate::titlecensus::on() {
-            crate::titlecensus::taken_lock_closed(resource.memory, resource.len, ring_member(resource.memory));
+            // (Told apart by where the buffer lies: in a card region its copy is its own
+            // bytes and nothing is sent, but for a copy whose placement there was refused.)
+            let region = crate::regions::meets_card_region(resource.memory, resource.len);
+            crate::titlecensus::taken_lock_closed(resource.memory, resource.len, ring_member(resource.memory), region);
         }
         // The member's bytes as the close leaves them (diagnostics).
         #[cfg(feature = "diagnostics")]
@@ -1659,16 +1662,23 @@ pub(crate) mod check {
     /// Reads not made in the card region since the start.
     static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
-    /// Whether the check leaves `[memory, memory + len)` unread: card memory
-    /// the CPU maps (`crate::titleregion`), where a read crosses the bus and
-    /// would measure the bus, not the layer.
+    /// Whether the check leaves `[memory, memory + len)` unread: any of it
+    /// is card memory the CPU maps (`crate::titleregion`), where a read
+    /// crosses the bus and would measure the bus, not the layer.
     pub(super) fn skips(memory: usize, len: usize) -> bool {
-        crate::regions::in_card_region(memory, len)
+        crate::regions::meets_card_region(memory, len)
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// [`SKIPPED`], by this thread alone: a test's own count, whatever
+        /// the other tests of the binary skip meanwhile.
+        static SKIPPED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 
     #[cfg(test)]
     pub(super) fn skipped() -> u64 {
-        SKIPPED.load(Relaxed)
+        SKIPPED_HERE.get()
     }
 
     #[cfg(test)]
@@ -1688,6 +1698,8 @@ pub(crate) mod check {
     pub(super) fn read(memory: usize, len: usize) -> Option<u64> {
         if skips(memory, len) {
             SKIPPED.fetch_add(1, Relaxed);
+            #[cfg(test)]
+            SKIPPED_HERE.set(SKIPPED_HERE.get() + 1);
             return None;
         }
         let mut bytes = vec![0u8; len];
@@ -1775,17 +1787,33 @@ pub(crate) mod check {
         }
     }
 
+    /// The check's line for `frames` frames: the members hashed again and
+    /// the bytes read in them, then since the start the members changed,
+    /// the hashes not taken and the reads not made in the card region.
+    pub(super) fn line(frames: f64, [checks, bytes, changed, unreadable, skipped]: [u64; 5]) -> String {
+        format!(
+            "  write-combined heap, taken ring members checked per frame: {:.1} hashed \
+             again ({:.2} MB read for hashes in all); since the start {changed} whose title bytes changed with no event \
+             (expected 0), {unreadable} hashes not taken (bytes not readable); {skipped} reads not made in the card region",
+            checks as f64 / frames,
+            bytes as f64 / 1e6 / frames,
+        )
+    }
+
     /// The check's line (with the taken buffers' lines).
     pub(super) fn report(frames: f64) {
         tracing::debug!(
-            "  write-combined heap, taken ring members checked per frame: {:.1} hashed \
-             again ({:.2} MB read for hashes in all); since the start {} whose title bytes changed with no event (expected \
-             0), {} hashes not taken (bytes not readable); {} reads not made in the card region",
-            CHECKS.swap(0, Relaxed) as f64 / frames,
-            CHECK_BYTES.swap(0, Relaxed) as f64 / 1e6 / frames,
-            CHANGED.load(Relaxed),
-            UNREADABLE.load(Relaxed),
-            SKIPPED.load(Relaxed),
+            "{}",
+            line(
+                frames,
+                [
+                    CHECKS.swap(0, Relaxed),
+                    CHECK_BYTES.swap(0, Relaxed),
+                    CHANGED.load(Relaxed),
+                    UNREADABLE.load(Relaxed),
+                    SKIPPED.load(Relaxed),
+                ]
+            )
         );
     }
 }
@@ -2121,6 +2149,9 @@ mod tests {
         crate::regions::card_region(CARD, 1 << 20);
         assert!(check::skips(CARD, 4096));
         assert!(!check::skips(0x7000_1000_0000, 4096));
+        // A read that only partly lies in the region is not made either.
+        assert!(check::skips(CARD - 4096, 8192) && check::skips(CARD + (1 << 20) - 4096, 8192));
+        assert!(!check::skips(CARD - 4096, 4096) && !check::skips(CARD + (1 << 20), 4096));
         // No read is asked for: nothing is hashed, and the read is counted as not made.
         let skipped = check::skipped();
         assert_eq!(check::read(CARD, 4096), None);
@@ -2153,5 +2184,64 @@ mod tests {
         check::sweep();
         assert_eq!(check::skipped(), checks, "the sweep asks no read of it");
         registry().remove(&member);
+    }
+
+    /// The check's line: each figure in its place, the reads not made in the card region last.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_checks_line_gives_the_reads_not_made_in_the_card_region() {
+        assert_eq!(
+            check::line(2.0, [4, 1_000_000, 3, 6, 5]),
+            "  write-combined heap, taken ring members checked per frame: 2.0 hashed again (0.50 MB read for hashes in \
+             all); since the start 3 whose title bytes changed with no event (expected 0), 6 hashes not taken (bytes not \
+             readable); 5 reads not made in the card region"
+        );
+        // The report says it with the check's own counters, in that order (however the call is laid out).
+        let source: String = include_str!("wcheap.rs").split_whitespace().collect();
+        let said = "line(frames,[CHECKS.swap(0,Relaxed),CHECK_BYTES.swap(0,Relaxed),CHANGED.load(Relaxed),\
+                    UNREADABLE.load(Relaxed),SKIPPED.load(Relaxed)";
+        assert_eq!(source.matches(said).count(), 1);
+    }
+
+    /// A write lock's close on a taken buffer in a card region is not counted as bytes sent up: its
+    /// copy is the title's own bytes. It is counted apart.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_census_counts_a_close_in_the_card_region_apart() {
+        use crate::titlecensus::{forced, K};
+        const HEAP: usize = 0x7001_a000_0000;
+        const CARD: usize = 0x7001_b000_0000;
+        crate::regions::reserved(HEAP, 0x1_0000, 0x2000_3000, 0x283, 0x2404, false);
+        crate::regions::card_region(CARD, 0x1_0000);
+        let _on = forced::hold(true);
+        let buf = |ring: bool| Buf {
+            len: 0x2000,
+            bind: 0x88,
+            initial_data: false,
+            write_locks: 0,
+            taken: true,
+            lock_uploads: 0,
+            ring,
+            chain: [0; crate::writers::DEPTH],
+            check: None,
+        };
+        let resource = |memory: usize| Resource { mem_flags: 4, bind: 0x88, memory, len: 0x2000 };
+        let write = |memory: usize| Lock { ptr: memory, size: 0x2000, mode: 2, resource: Some(resource(memory)) };
+        let _ = forced::seen();
+        // (The one in the title's heap is no ring member: nothing is mapped there for the check to hash.)
+        for (memory, ring) in [(HEAP, false), (CARD, true)] {
+            assert!(crate::regions::take(memory, 0x2000));
+            registry().insert(memory, buf(ring));
+            locked(write(memory));
+            unlocking(write(memory));
+            registry().remove(&memory);
+            assert!(crate::regions::untake(memory));
+        }
+        let (counts, ..) = forced::seen();
+        let n = |k: K| counts[k as usize];
+        assert_eq!((n(K::TakenLocksRing), n(K::TakenLocksOther)), (1, 1), "both write locks are counted");
+        assert_eq!((n(K::TakenCloseOther), n(K::TakenCloseOtherBytes)), (1, 0x2000), "sent up: the title's heap only");
+        assert_eq!((n(K::TakenCloseRing), n(K::TakenCloseRingBytes)), (0, 0), "the ring member is in the card region");
+        assert_eq!((n(K::TakenCloseRegion), n(K::TakenCloseRegionBytes)), (1, 0x2000), "not sent: in the card region");
     }
 }

@@ -104,6 +104,10 @@ pub(crate) enum K {
     TakenCloseRingBytes,
     TakenCloseOther,
     TakenCloseOtherBytes,
+    /// Write locks closed on taken buffers in a card region (`crate::titleregion`), and the
+    /// buffers' bytes: nothing is sent up for them.
+    TakenCloseRegion,
+    TakenCloseRegionBytes,
     TexRace,
     TexRaceBytes,
     /// The layer's reads of title memory in the card region (`crate::titleregion`), and their bytes.
@@ -445,10 +449,15 @@ pub(crate) fn note_lock_opened(census: &Census, flights: &mut Flights, start: us
 }
 
 /// A write lock closed on the taken buffer at `start` (`len` bytes sent up; `ring`: a ring member).
-pub(crate) fn note_lock_closed(census: &Census, flights: &mut Flights, start: usize, len: usize, ring: bool) {
+/// `region`: the buffer lies in a card region, where its copy is its own bytes and nothing is sent
+/// up: counted apart, ring member or not.
+pub(crate) fn note_lock_closed(census: &Census, flights: &mut Flights, start: usize, len: usize, ring: bool, region: bool) {
     flights.closed(start);
-    let (n, bytes) =
-        if ring { (K::TakenCloseRing, K::TakenCloseRingBytes) } else { (K::TakenCloseOther, K::TakenCloseOtherBytes) };
+    let (n, bytes) = match (region, ring) {
+        (true, _) => (K::TakenCloseRegion, K::TakenCloseRegionBytes),
+        (false, true) => (K::TakenCloseRing, K::TakenCloseRingBytes),
+        (false, false) => (K::TakenCloseOther, K::TakenCloseOtherBytes),
+    };
     census.add(n, 1);
     census.add(bytes, len as u64);
 }
@@ -493,11 +502,13 @@ pub(crate) fn taken_lines(counts: &[u64; KINDS], frames: f64) -> Vec<String> {
         ),
         format!(
             "  taken buffers per frame, sent up at a write lock's close: ring members {:.1} ({:.2} MB), others {:.1} \
-             ({:.2} MB)",
+             ({:.2} MB); not sent, in the card region: {:.1} ({:.2} MB)",
             n(K::TakenCloseRing),
             mb(K::TakenCloseRingBytes),
             n(K::TakenCloseOther),
             mb(K::TakenCloseOtherBytes),
+            n(K::TakenCloseRegion),
+            mb(K::TakenCloseRegionBytes),
         ),
     ]
 }
@@ -809,11 +820,12 @@ pub(crate) fn taken_lock_opened(start: usize, ring: bool) {
     }
 }
 
-/// A write lock closed on the taken buffer at `start` (`len` bytes sent up; `ring`: a ring member).
+/// A write lock closed on the taken buffer at `start` (`len` bytes sent up; `ring`: a ring member;
+/// `region`: in a card region, nothing sent up).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn taken_lock_closed(start: usize, len: usize, ring: bool) {
+pub(crate) fn taken_lock_closed(start: usize, len: usize, ring: bool, region: bool) {
     if on() {
-        note_lock_closed(&CENSUS, &mut flights(start), start, len, ring);
+        note_lock_closed(&CENSUS, &mut flights(start), start, len, ring, region);
     }
 }
 
@@ -1063,7 +1075,7 @@ pub(crate) fn card_refused(why: K) {
 /// The layer read `len` bytes of title memory at `at`, from `site`.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn read(at: usize, len: usize, site: &'static std::panic::Location<'static>) {
-    if on() && crate::regions::in_card_region(at, len.max(1)) {
+    if on() && crate::regions::meets_card_region(at, len.max(1)) {
         CENSUS.add(K::RegionReads, 1);
         CENSUS.add(K::RegionReadBytes, len as u64);
     }
@@ -1329,10 +1341,10 @@ mod tests {
         note_lock_opened(&census, &mut f, 0x1000, true, 8, 101);
         // Asked for under that lock (carried by 9 at the earliest).
         note_used(&census, &mut f, 0x1000, 8, 101);
-        note_lock_closed(&census, &mut f, 0x1000, 4096, true);
+        note_lock_closed(&census, &mut f, 0x1000, 4096, true, false);
         // Another taken buffer no list asked for: its lock is neither.
         note_lock_opened(&census, &mut f, 0x2000, false, 8, 101);
-        note_lock_closed(&census, &mut f, 0x2000, 100, false);
+        note_lock_closed(&census, &mut f, 0x2000, 100, false, false);
         // The ring member again, two frames after its ask, submission 9 not finished: in flight, not recent.
         note_lock_opened(&census, &mut f, 0x1000, true, 8, 103);
         // The other one asked for, then locked the frame after with its work finished: recent only.
@@ -1349,10 +1361,30 @@ mod tests {
         // The lock closed: an ask after it is not under an open lock.
         note_used(&census, &mut f, 0x2000, 30, 104);
         note_used(&census, &mut f, 0x2000, 30, 104);
-        note_lock_closed(&census, &mut f, 0x2000, 100, false);
+        note_lock_closed(&census, &mut f, 0x2000, 100, false, false);
         note_used(&census, &mut f, 0x2000, 30, 104);
         let (counts, _) = census.take();
         assert_eq!((counts[K::TakenUses as usize], counts[K::TakenUsedOpen as usize]), (3, 2));
+    }
+
+    /// A close on a buffer in a card region sends nothing up: counted apart from the bytes sent,
+    /// whether a ring member or not, and the lock is closed for the asks all the same.
+    #[test]
+    fn a_lock_closed_in_the_card_region_is_counted_apart_from_the_bytes_sent_up() {
+        let census = Census::new();
+        let mut f = Flights::default();
+        note_lock_opened(&census, &mut f, 0x1000, true, 8, 101);
+        note_lock_closed(&census, &mut f, 0x1000, 4096, true, true);
+        note_lock_opened(&census, &mut f, 0x2000, false, 8, 101);
+        note_lock_closed(&census, &mut f, 0x2000, 100, false, true);
+        // (The locks closed: an ask after them is not under an open lock.)
+        note_used(&census, &mut f, 0x1000, 9, 101);
+        let (counts, _) = census.take();
+        let n = |k: K| counts[k as usize];
+        assert_eq!((n(K::TakenCloseRegion), n(K::TakenCloseRegionBytes)), (2, 4196));
+        assert_eq!((n(K::TakenCloseRing), n(K::TakenCloseRingBytes)), (0, 0));
+        assert_eq!((n(K::TakenCloseOther), n(K::TakenCloseOtherBytes)), (0, 0));
+        assert_eq!((n(K::TakenUses), n(K::TakenUsedOpen)), (1, 0));
     }
 
     #[test]
@@ -1368,6 +1400,8 @@ mod tests {
         census.add(K::TakenLockRecent, 5);
         census.add(K::TakenCloseRing, 8);
         census.add(K::TakenCloseRingBytes, 7_790_000);
+        census.add(K::TakenCloseRegion, 6);
+        census.add(K::TakenCloseRegionBytes, 5_500_000);
         let (counts, _) = census.take();
         let lines = taken_lines(&counts, 1.0);
         assert_eq!(
@@ -1378,7 +1412,8 @@ mod tests {
                  others 4.0 (3.0)",
                 "  taken buffers per frame, of those write locks: at least 2.00 opened while work using the buffer had not \
                  finished on the card (a lower bound), 5.00 opened in the frame of an ask or the one after",
-                "  taken buffers per frame, sent up at a write lock's close: ring members 8.0 (7.79 MB), others 0.0 (0.00 MB)",
+                "  taken buffers per frame, sent up at a write lock's close: ring members 8.0 (7.79 MB), others 0.0 (0.00 \
+                 MB); not sent, in the card region: 6.0 (5.50 MB)",
             ]
         );
         short(&lines);
@@ -1517,7 +1552,7 @@ mod tests {
             upload(shape, 100, 100);
             taken_used(true, false, BASE as u64 + 0x1000);
             taken_lock_opened(BASE + 0x1000, true);
-            taken_lock_closed(BASE + 0x1000, 100, true);
+            taken_lock_closed(BASE + 0x1000, 100, true, false);
             taken_gone(BASE + 0x1000);
             // An event whose address's previous upload cannot have finished (no submission has).
             texture_event(u64::MAX, 100);
@@ -1663,10 +1698,12 @@ mod tests {
         let _ = crate::host::read_title(HEAP as *const u8, &mut into);
         let _ = crate::host::read_title((CARD + 0x100) as *const u8, &mut into);
         let _ = crate::host::read_title((CARD + 0x200) as *const u8, &mut into[..8]);
+        // A read across the region's end: it reads bytes of the region.
+        let _ = crate::host::read_title((CARD + 0x1_0000 - 4) as *const u8, &mut into[..12]);
         let (counts, sites) = CENSUS.take();
-        assert_eq!((counts[K::RegionReads as usize], counts[K::RegionReadBytes as usize]), (2, 24), "the region's two");
+        assert_eq!((counts[K::RegionReads as usize], counts[K::RegionReadBytes as usize]), (3, 36), "the region's three");
         let kept: Vec<(u64, u64)> = sites.iter().map(|s| (s.reads, s.bytes)).collect();
-        assert_eq!(kept, vec![(1, 16), (1, 16), (1, 8)], "all three are reads of the heap, each at its place");
+        assert_eq!(kept, vec![(1, 16), (1, 16), (1, 12), (1, 8)], "all four are reads of the heap, each at its place");
     }
 
     #[test]
