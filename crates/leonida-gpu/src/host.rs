@@ -1368,6 +1368,24 @@ mod graphics_queue_calls_tests {
     ///   copies have outside such memory, and so do the mapped set's heaps.
     #[test]
     fn host_copies_in_card_memory_the_cpu_maps_keep_their_order_their_creation_calls_and_their_counts() {
+        // Each of the two switches is what the environment asks and nothing
+        // else: the whole of its function. (The device tests ask through
+        // seams, without the environment: a switch whose answer was changed
+        // after its read passed them all.)
+        let perf = include_str!("perf_flags.rs");
+        for (switch, read) in [
+            (
+                "hostcopy_inplace",
+                "env_asked(&ON, \"LEONIDA_HOSTCOPY_INPLACE\", \"buffer objects' and taken buffers' copies written in place in card memory the CPU maps\")",
+            ),
+            (
+                "fed_inplace",
+                "env_asked(&ON, \"LEONIDA_FED_INPLACE\", \"the fed graphics heap written in place in card memory the CPU maps\")",
+            ),
+        ] {
+            let whole = tight(&format!("fn {switch}() -> bool {{ static ON: OnceLock<bool> = OnceLock::new(); {read}"));
+            assert_eq!(tight(fn_text(perf, switch)), whole, "{switch}");
+        }
         let shadow = include_str!("shadow.rs");
         // The store, then the fence.
         let in_place = fn_text(shadow, "in_place");
