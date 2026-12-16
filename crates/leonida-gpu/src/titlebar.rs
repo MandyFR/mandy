@@ -1741,6 +1741,9 @@ mod tests {
         assert!(over.contains("stood 1200.00 ms, OVER THE 1 s TARGET"), "{over}");
         let under = line(&Try { held_ms: 300.0, ..tried() }, 64 * MIB, None);
         assert!(!under.contains("OVER THE"), "{under}");
+        // The target itself is not over it.
+        let at = line(&Try { held_ms: ms(HOLD_TARGET), ..tried() }, 64 * MIB, None);
+        assert!(!at.contains("OVER THE"), "{at}");
     }
 
     #[test]
@@ -1836,6 +1839,33 @@ mod tests {
     }
 
     #[test]
+    fn walk_plan_counts_the_taken_addresses_crossed_over_the_whole_walk() {
+        // Two gaps of 5 GiB under the start, each under the 8 GiB allowed, 10 GiB in all.
+        let free = [s(TOP, 4 * GIB), s(TOP + 9 * GIB, 4 * GIB), s(TOP + 18 * GIB, 100 * GIB)];
+        assert_eq!(walk_plan(&free, TOP + 18 * GIB, TOP, 8 * GIB), None);
+        // Exactly what is allowed is allowed; a grain less is not.
+        assert!(walk_plan(&free, TOP + 18 * GIB, TOP, 10 * GIB).is_some());
+        assert_eq!(walk_plan(&free, TOP + 18 * GIB, TOP, 10 * GIB - GRAIN), None);
+    }
+
+    #[test]
+    fn walk_plan_keeps_to_its_most_steps_and_holds() {
+        // Stretches of 4 GiB a grain apart under the start: one step each.
+        let steps = |n: usize| (0..n).map(|i| s(TOP + i * (4 * GIB + GRAIN), 4 * GIB)).collect::<Vec<_>>();
+        let start = |n: usize| TOP + n * (4 * GIB + GRAIN);
+        assert_eq!(walk_plan(&steps(WALK_STEPS), start(WALK_STEPS), TOP, GIB).map(|p| p.0.len()), Some(WALK_STEPS));
+        assert_eq!(walk_plan(&steps(WALK_STEPS + 1), start(WALK_STEPS + 1), TOP, GIB), None);
+        // One step under the start, and grains two grains apart at and above it: one hold each.
+        let above = |n: usize| {
+            let mut free = vec![s(TOP, 4 * GIB)];
+            free.extend((0..n).map(|i| s(TOP + 4 * GIB + i * 2 * GRAIN, GRAIN)));
+            free
+        };
+        assert_eq!(walk_plan(&above(HOLDS_MOST), TOP + 4 * GIB, TOP, GIB).map(|p| p.1.len()), Some(HOLDS_MOST));
+        assert_eq!(walk_plan(&above(HOLDS_MOST + 1), TOP + 4 * GIB, TOP, GIB), None);
+    }
+
+    #[test]
     fn plug_plan_is_what_is_free_from_the_landing_to_the_windows_end() {
         let free = [s(8 * GIB, GIB), s(TOP - 3 * GIB, GIB), s(TOP - GIB, 3 * GIB)];
         assert_eq!(plug_plan(&free, TOP - 4 * GIB, TOP, 8 * GIB), Some(vec![s(TOP - 3 * GIB, GIB), s(TOP - GIB, GIB)]));
@@ -1846,6 +1876,9 @@ mod tests {
         assert_eq!(plug_plan(&[], TOP - GIB, TOP, 8 * GIB), Some(vec![]));
         // More than the most: no plug (the landing was low in the window).
         assert_eq!(plug_plan(&free, 4 * GIB, TOP, GIB), None);
+        // Exactly the most is plugged; a grain over is not.
+        assert_eq!(plug_plan(&free, TOP - GIB, TOP, GIB), Some(vec![s(TOP - GIB, GIB)]));
+        assert_eq!(plug_plan(&free, TOP - GIB, TOP, GIB - GRAIN), None);
     }
 
     #[test]
