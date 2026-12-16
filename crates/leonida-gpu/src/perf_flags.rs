@@ -76,6 +76,14 @@ fn flag_asked(value: Option<&std::ffi::OsStr>) -> bool {
     })
 }
 
+/// Whether the commit of an allocation in the title's write-combined heap is
+/// made outside the live allocations' lock (`LEONIDA_WC_DEMAND_FAST`, off by default).
+#[inline]
+pub(crate) fn wc_demand_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_WC_DEMAND_FAST", "write-combined heap commit made outside the live lock")
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
