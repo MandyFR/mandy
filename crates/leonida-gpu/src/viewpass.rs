@@ -279,6 +279,56 @@ pub(crate) fn echo_check() -> bool {
     *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_VIEW_PASS_ECHO_CHECK"))
 }
 
+/// Diagnostics, the positive control of the stale count
+/// (`LEONIDA_VIEW_PASS_ECHO_SKIP_WRONG=1`, with the skip on): the skip leaves
+/// out slots it must not, so the count must rise. Off, it does nothing.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn echo_skip_wrong() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_VIEW_PASS_ECHO_SKIP_WRONG"))
+}
+
+/// Of the slots a skip really left out, read again after the pass: those
+/// compared, those whose view differs from the picks (stale), those that
+/// could not be read without writing. Per line, and since the start.
+#[cfg(feature = "diagnostics")]
+static AFTER_SKIP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+#[cfg(feature = "diagnostics")]
+static AFTER_SKIP_TOTAL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Counts the slots read again after a skip ([`AFTER_SKIP`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn tally_stale(compared: u64, stale: u64, unreadable: u64) {
+    for (at, n) in [compared, stale, unreadable].into_iter().enumerate() {
+        AFTER_SKIP[at].fetch_add(n, Relaxed);
+        AFTER_SKIP_TOTAL[at].fetch_add(n, Relaxed);
+    }
+}
+
+/// What the skip's part of the line says over `frames` frames.
+#[cfg(feature = "diagnostics")]
+fn skip_tail(redone: u64, frames: f64) -> String {
+    let [compared, stale, unreadable] = std::array::from_fn(|i| AFTER_SKIP[i].swap(0, Relaxed));
+    let total = std::array::from_fn::<u64, 3, _>(|i| AFTER_SKIP_TOTAL[i].load(Relaxed));
+    format!(
+        " ({:.2} looked at again late; stale after skip {:.2} of {:.2} compared per frame, {:.2} not readable \
+         without writing; since the start stale after skip {} of {} compared, {} not readable{})",
+        redone as f64 / frames,
+        stale as f64 / frames,
+        compared as f64 / frames,
+        unreadable as f64 / frames,
+        total[1],
+        total[0],
+        total[2],
+        if echo_skip_wrong() { "; CONTROL ON: slots skipped wrongly on purpose" } else { "" },
+    )
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn skip_tail(redone: u64, frames: f64) -> String {
+    format!(" ({:.2} looked at again late)", redone as f64 / frames)
+}
+
 /// Whether echoes are kept track of at all: one of the two switches is on.
 /// Off, nothing of them is kept, counted or looked at.
 pub(crate) fn echo_tracked() -> bool {
@@ -368,7 +418,7 @@ pub(crate) fn line(frames: f64) {
                 totals.6,
             )
         } else if echo_skip() {
-            format!(" ({:.2} looked at again late)", redone as f64 / frames)
+            skip_tail(redone, frames)
         } else {
             String::new()
         },

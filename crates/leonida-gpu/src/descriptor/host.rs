@@ -2585,6 +2585,16 @@ pub(crate) struct CopyAsked {
 }
 
 impl CopyAsked {
+    /// What [`Self::done`] would answer, as the copy's address and the title
+    /// range it reads, with nothing done: for a look that must change
+    /// nothing (diagnostics).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn peek(&self) -> Option<(usize, u64, u64)> {
+        let copy = self.asks.iter().flatten().next_back()?.copy()?;
+        let (address, len) = self.range;
+        Some((std::sync::Arc::as_ptr(copy) as usize, address, address + len))
+    }
+
     /// On the pass's own thread, what the asks do there besides answering
     /// ([`crate::shadow::Asked::done`]), in their order: the copy found
     /// and the title range `[from, to)` the view reads in it.

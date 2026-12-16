@@ -2317,6 +2317,93 @@ fn late_echoes_of(
         picks.slots.get(&slot).map(|p| (p.watch, p.entry))
     })
 }
+/// What a read-only look at a slot found ([`reread`]).
+#[cfg(feature = "diagnostics")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Reread {
+    /// What the pick would hold (`None`: no pick).
+    Stamp(Option<Stamp>),
+    /// The look would have written (a view or a copy to make): not judged.
+    Unreadable,
+}
+
+/// The look of the pass at slot `index` (its record `handle`) as the threads
+/// of the pass make it ([`crate::viewpass`]), kept as a stamp and writing
+/// nothing: it reads the view where it was made from the record it has now
+/// ([`crate::descriptor::host::HostHeap::made_view`]), and the copy by an ask
+/// that is not done ([`crate::descriptor::host::CopyAsked::peek`]). It makes
+/// no pick, view or copy, and does not repair what it finds.
+#[cfg(feature = "diagnostics")]
+fn reread(host: &crate::descriptor::host::HostHeap, index: u32, handle: Option<u64>) -> Reread {
+    let Some(handle) = handle else {
+        return Reread::Stamp(None);
+    };
+    let Some(view) = host.made_view(index, handle) else {
+        return Reread::Unreadable;
+    };
+    let Some(copy) = crate::descriptor::host::buffer_copy_unwritten(&view) else {
+        return Reread::Unreadable;
+    };
+    Reread::Stamp(copy.map(|copy| (copy.peek(), copy.watch, crate::descriptor::entry_at(handle))))
+}
+
+/// Whether the view the picks kept of a slot differs from the one read again.
+#[cfg(feature = "diagnostics")]
+fn stale_view(kept: &Option<Stamp>, read: &Option<Stamp>) -> bool {
+    kept != read
+}
+
+/// The slots a skip left out of a pass really: the skipped echoes and those
+/// the control skipped wrongly (`wrong`), but not those the pass looked at
+/// anyway (`looked`: its late round, the sweep). Sorted, once each.
+#[cfg(feature = "diagnostics")]
+fn truly_skipped(echoes: &[u32], wrong: &[u32], looked: &std::collections::HashSet<u32>) -> Vec<u32> {
+    let mut left: Vec<u32> = echoes.iter().chain(wrong).copied().filter(|slot| !looked.contains(slot)).collect();
+    left.sort_unstable();
+    left.dedup();
+    left
+}
+
+/// What the positive control skips wrongly of the sorted `slots` the pass
+/// would look at (named by something besides its own making): one in two.
+#[cfg(feature = "diagnostics")]
+fn wrong_skips(slots: &[u32]) -> Vec<u32> {
+    slots.iter().copied().skip(1).step_by(2).collect()
+}
+
+/// How many of the slots a skip left out were read again, and how many of
+/// those differ from the picks; those not readable without writing apart.
+#[cfg(feature = "diagnostics")]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StaleCount {
+    compared: u64,
+    stale: u64,
+    unreadable: u64,
+}
+
+/// Reads again each of `left_out` (`read`) and compares it with what the
+/// picks kept (`kept`). Both only read.
+#[cfg(feature = "diagnostics")]
+fn measure_stale(
+    left_out: &[u32],
+    kept: impl Fn(u32) -> Option<Stamp>,
+    read: impl Fn(u32) -> Reread,
+) -> StaleCount {
+    let mut count = StaleCount::default();
+    for &slot in left_out {
+        match read(slot) {
+            Reread::Unreadable => count.unreadable += 1,
+            Reread::Stamp(now) => {
+                count.compared += 1;
+                if stale_view(&kept(slot), &now) {
+                    count.stale += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Marks the last traced draw as not run on the host.
@@ -4505,6 +4592,19 @@ impl State {
         if all {
             why[3] = slots.len() as u64;
         }
+        // Diagnostics, the positive control of the stale count
+        // (`LEONIDA_VIEW_PASS_ECHO_SKIP_WRONG=1`): one in two of the slots
+        // something besides the pass named is left out too, which no skip
+        // may do. The count after the pass must find them stale; off, this
+        // takes nothing out.
+        #[cfg(feature = "diagnostics")]
+        let wrong_skipped: Vec<u32> = if skipping && !all && crate::viewpass::echo_skip_wrong() {
+            let wrong = wrong_skips(&slots);
+            slots.retain(|slot| wrong.binary_search(slot).is_err());
+            wrong
+        } else {
+            Vec::new()
+        };
         picks.seq = seq;
         picks.ended = ended;
         picks.passes += 1;
@@ -4748,6 +4848,23 @@ impl State {
         base = slots.len();
         slots.extend(late.iter().copied());
         records = late.iter().map(|&index| (index, heap.handle(index))).collect();
+        }
+        // Diagnostics, the direct measure of a skip: of the slots it really
+        // left out (no look of the pass touched them), the views read again
+        // now against what the picks kept. The look is read only: it writes
+        // nothing into the picks, makes no view and no copy, and calls none of
+        // what changes state (`update_with`, `mirror`); a slot whose look would
+        // write is counted apart as unreadable, not repaired.
+        #[cfg(feature = "diagnostics")]
+        if skipping {
+            let looked: std::collections::HashSet<u32> = slots.iter().copied().collect();
+            let left_out = truly_skipped(&echo_only, &wrong_skipped, &looked);
+            let count = measure_stale(
+                &left_out,
+                |slot| stamp(picks.slots.get(&slot)),
+                |slot| reread(host, slot, heap.handle(slot)),
+            );
+            crate::viewpass::tally_stale(count.compared, count.stale, count.unreadable);
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
@@ -9702,5 +9819,115 @@ mod single_pair_tests {
         assert_eq!(source.matches("self.singles.1.pop()").count(), 1, "one place pops a single");
         let pop = source.find("self.singles.1.pop()").expect("the pop");
         assert!(take < pop && pop < take_end, "the pop is take_single's");
+    }
+}
+
+/// The measure of what a skip left stale ([`measure_stale`]) and its positive
+/// control ([`wrong_skips`]).
+#[cfg(all(test, feature = "diagnostics"))]
+mod stale_after_skip_tests {
+    use super::{
+        Picked, Picks, Reread, Stamp, StaleCount, measure_stale, stale_view, stamp, truly_skipped, wrong_skips,
+    };
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+
+    fn pick(copy: &Arc<u32>, to: u64) -> Picked<u32> {
+        Picked { copy: Some((copy.clone(), 100, to)), watch: (100, to), entry: Some(10) }
+    }
+
+    #[test]
+    fn a_view_differs_from_the_one_kept_only_if_a_part_of_it_does() {
+        let (a, b) = (Arc::new(1u32), Arc::new(2u32));
+        let kept = stamp(Some(&pick(&a, 500)));
+        assert!(!stale_view(&kept, &stamp(Some(&pick(&a, 500)))));
+        assert!(!stale_view(&None, &None));
+        assert!(stale_view(&kept, &stamp(Some(&pick(&b, 500)))), "another copy");
+        assert!(stale_view(&kept, &stamp(Some(&pick(&a, 600)))), "another range");
+        assert!(stale_view(&kept, &None), "the view went");
+        assert!(stale_view(&None, &kept), "a view where there was none");
+        let mut entry = pick(&a, 500);
+        entry.entry = Some(11);
+        assert!(stale_view(&kept, &stamp(Some(&entry))), "another entry");
+    }
+
+    #[test]
+    fn the_measure_counts_compared_stale_and_unreadable_apart() {
+        let (a, b) = (Arc::new(1u32), Arc::new(2u32));
+        let kept: HashMap<u32, Option<Stamp>> =
+            [(1, stamp(Some(&pick(&a, 500)))), (2, stamp(Some(&pick(&a, 500)))), (3, None), (4, stamp(Some(&pick(&a, 500))))]
+                .into();
+        let now: HashMap<u32, Reread> = [
+            (1, Reread::Stamp(stamp(Some(&pick(&a, 500))))),
+            (2, Reread::Stamp(stamp(Some(&pick(&b, 500))))),
+            (3, Reread::Stamp(stamp(Some(&pick(&a, 500))))),
+            (4, Reread::Unreadable),
+        ]
+        .into();
+        let count = measure_stale(&[1, 2, 3, 4], |s| kept[&s], |s| now[&s].clone());
+        assert_eq!(count, StaleCount { compared: 3, stale: 2, unreadable: 1 });
+        assert_eq!(measure_stale(&[], |s| kept[&s], |s| now[&s].clone()), StaleCount::default());
+    }
+
+    /// The comparison reads the picks and writes none of them: the slots, the
+    /// indexes by entry and by watch, the copies' spans are as they were.
+    #[test]
+    fn the_measure_leaves_the_picks_as_they_were() {
+        let (a, b) = (Arc::new(1u32), Arc::new(2u32));
+        let mut picks = Picks::<u32>::default();
+        picks.update_with(1, Some(pick(&a, 500)), true);
+        picks.update_with(2, Some(pick(&a, 600)), true);
+        let shape = |p: &Picks<u32>| {
+            let mut slots: Vec<_> = p.slots.iter().map(|(s, k)| (*s, stamp(Some(k)))).collect();
+            slots.sort_by_key(|(s, _)| *s);
+            (slots, p.by_entry.clone(), p.by_watch.len(), p.views, p.spans.len())
+        };
+        let before = shape(&picks);
+        // Every slot reads differently now: the measure finds them all stale.
+        let count = measure_stale(
+            &[1, 2, 3],
+            |slot| stamp(picks.slots.get(&slot)),
+            |_| Reread::Stamp(stamp(Some(&pick(&b, 900)))),
+        );
+        assert_eq!(count, StaleCount { compared: 3, stale: 3, unreadable: 0 });
+        assert_eq!(shape(&picks), before);
+        assert!(!picks.slots.contains_key(&3), "no slot made for one the picks lacked");
+    }
+
+    #[test]
+    fn the_wrong_skip_takes_one_slot_in_two_of_the_named() {
+        assert_eq!(wrong_skips(&[]), Vec::<u32>::new());
+        assert_eq!(wrong_skips(&[7]), Vec::<u32>::new());
+        assert_eq!(wrong_skips(&[3, 5, 8, 13, 21]), [5, 13]);
+        let looked: HashSet<u32> = [13].into();
+        assert_eq!(truly_skipped(&[2, 9], &[5, 13, 9], &looked), [2, 5, 9], "not those looked at, once each");
+    }
+
+    /// The control: slots written since the picks were made. A pass that looks
+    /// at them leaves none stale; with the wrong skip, the ones it left out
+    /// are, and the measure sees them.
+    #[test]
+    fn the_wrong_skip_makes_the_stale_count_rise() {
+        let (a, b) = (Arc::new(1u32), Arc::new(2u32));
+        let named = [10u32, 11, 12, 13, 14, 15];
+        let run = |wrong: bool| {
+            let mut picks = Picks::<u32>::default();
+            for slot in named {
+                picks.update_with(slot, Some(pick(&a, 500)), true);
+            }
+            // The title wrote them all: the world holds the other copy.
+            let world = |_slot: u32| Some(pick(&b, 500));
+            let mut slots = named.to_vec();
+            let skipped = if wrong { wrong_skips(&slots) } else { Vec::new() };
+            slots.retain(|slot| skipped.binary_search(slot).is_err());
+            for &slot in &slots {
+                picks.update_with(slot, world(slot), true);
+            }
+            let looked: HashSet<u32> = slots.iter().copied().collect();
+            let left = truly_skipped(&[], &skipped, &looked);
+            measure_stale(&left, |s| stamp(picks.slots.get(&s)), |s| Reread::Stamp(stamp(world(s).as_ref())))
+        };
+        assert_eq!(run(false), StaleCount::default());
+        assert_eq!(run(true), StaleCount { compared: 3, stale: 3, unreadable: 0 });
     }
 }
