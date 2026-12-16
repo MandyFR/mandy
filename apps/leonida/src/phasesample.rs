@@ -42,6 +42,30 @@ struct Seen {
     ours: HashMap<usize, u64>,
     title: HashMap<usize, u64>,
     title_within: HashMap<usize, u64>,
+    /// The asks that found it waiting in the system, by who waits: the
+    /// places the wait was called from ([`waits`]).
+    waits: HashMap<[usize; CALLERS], u64>,
+}
+
+/// Callers given of a wait.
+const CALLERS: usize = 3;
+
+/// Who waits in a stack (each frame's address and its function's name, the
+/// innermost first): the places in the nearest functions that are the
+/// layer's or the title's (`known`), without the standard library's part of a
+/// lock. `None` if the thread is in no wait of the system's.
+fn waits(stack: &[(usize, &str)], known: impl Fn(&str) -> bool) -> Option<[usize; CALLERS]> {
+    const WAITS: [&str; 6] = ["ZwWaitFor", "NtWaitFor", "ZwDelayExecution", "NtDelayExecution", "ZwSignalAndWait", "NtSignalAndWait"];
+    let inner = stack.first()?.1;
+    if known(inner) || !WAITS.iter().any(|w| inner.contains(w)) {
+        return None;
+    }
+    let mut by = [0; CALLERS];
+    let callers = stack.iter().filter(|(_, f)| known(f) && !f.contains(" std::") && !f.contains(" core::"));
+    for (to, &(at, _)) in by.iter_mut().zip(callers) {
+        *to = at;
+    }
+    Some(by)
 }
 
 impl Seen {
@@ -139,11 +163,9 @@ fn run(phases: &[usize], base: usize) {
             else {
                 continue;
             };
-            let stack: Vec<usize> = sampler
-                .frames(|| phasework::recorder(id) == Some(thread))
-                .iter()
-                .map(|&f| function_at(f as usize))
-                .collect();
+            let at: Vec<usize> =
+                sampler.frames(|| phasework::recorder(id) == Some(thread)).iter().map(|&f| f as usize).collect();
+            let stack: Vec<usize> = at.iter().map(|&f| function_at(f)).collect();
             for &f in &stack {
                 names.entry(f).or_insert_with(|| name_at(f));
             }
@@ -151,6 +173,11 @@ fn run(phases: &[usize], base: usize) {
             seen.entry(id)
                 .or_default()
                 .add(&stack, |f| of(f, &ours), |f| of(f, &title));
+            let named: Vec<(usize, &str)> =
+                at.iter().zip(&stack).map(|(&at, f)| (at, names.get(f).map_or("", String::as_str))).collect();
+            if let Some(by) = waits(&named, |n| module(n) == ours || module(n) == title) {
+                *seen.entry(id).or_default().waits.entry(by).or_default() += 1;
+            }
         }
         if said.elapsed() < SAY {
             continue;
@@ -174,6 +201,17 @@ fn run(phases: &[usize], base: usize) {
                 s.asks,
                 modules.join("; ")
             );
+            let waited: u64 = s.waits.values().sum();
+            let mut by: Vec<_> = s.waits.iter().collect();
+            by.sort_by_key(|w| (std::cmp::Reverse(*w.1), *w.0));
+            let share = |n: u64| n as f64 * 100.0 / s.asks.max(1) as f64;
+            let by: Vec<String> = (by.iter().take(MOST))
+                .map(|(by, n)| {
+                    let callers: Vec<String> = by.iter().filter(|&&at| at != 0).map(|&at| name_at(at)).collect();
+                    format!("{:.1}% {}", share(**n), callers.join(" < "))
+                })
+                .collect();
+            tracing::info!("phase samples [{id}], waiting {:.1}%, by who waits: {}", share(waited), by.join("; "));
             tracing::info!(
                 "phase samples [{id}], innermost: {}",
                 most(&s.inner, s.asks, &mut name)
@@ -227,6 +265,27 @@ mod tests {
         );
         s.add(&[], ours, title);
         assert_eq!(s.asks, 3, "a stack that could not be read counts nothing");
+    }
+
+    #[test]
+    fn a_wait_is_named_by_who_called_the_lock() {
+        let known = |n: &str| n.starts_with("ours+") || n.starts_with("title+");
+        let lock = [
+            (9, "ntdll.dll+0x1 ZwWaitForAlertByThreadId"),
+            (8, "ntdll.dll+0x2 RtlWaitOnAddress"),
+            (7, "ours+0x3 std::sys::sync::mutex::futex::Mutex::lock_contended"),
+            (6, "ours+0x4 layer::takes"),
+            (5, "ours+0x5 layer::binds"),
+            (4, "title+0x6"),
+            (3, "title+0x7"),
+        ];
+        assert_eq!(waits(&lock, known), Some([6, 5, 4]));
+        // The title's own wait, with fewer callers than places.
+        assert_eq!(waits(&[lock[0], lock[6]], known), Some([3, 0, 0]));
+        // Running, in the system or in a function of ours that has such a name.
+        assert_eq!(waits(&lock[1..2], |_| false), None);
+        assert_eq!(waits(&[(1, "ours+0x9 layer::WaitForThing")], known), None);
+        assert_eq!(waits(&[], known), None);
     }
 
     #[test]

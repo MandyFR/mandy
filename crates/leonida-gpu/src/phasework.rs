@@ -84,6 +84,58 @@ const NAMES: [&str; KINDS] = [
     "wait",
 ];
 
+/// What is counted of the tables' lists made in a phase
+/// (`crate::draw`, `State::stand`), and why one was not made from the list
+/// before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Count {
+    /// Entries of the lists made, and those taken from the list before.
+    Entries = 0,
+    Carried,
+    /// Lists made from the one before, and those of them with the same words.
+    FromBefore,
+    Same,
+    /// No list stood there; the layout is another; it stood for another list
+    /// or part; a slot moved since; the layout names other entries now.
+    NoneBefore,
+    OtherLayout,
+    OtherList,
+    Moved,
+    OtherNames,
+    /// Constants of a table given a view of their own.
+    ConstantViews,
+    /// The title bound the table it had bound there before.
+    SameTable,
+}
+
+pub(crate) const COUNTS: usize = 11;
+const COUNT_NAMES: [&str; COUNTS] = [
+    "entries",
+    "entries carried",
+    "lists from the one before",
+    "with the same words",
+    "none before",
+    "other layout",
+    "other list",
+    "slot moved",
+    "other names",
+    "constant views",
+    "same table bound again",
+];
+
+/// Adds `n` to `what` of the job this thread is in.
+#[inline]
+pub(crate) fn count(what: Count, n: u32) {
+    if ON.load(Ordering::Relaxed) {
+        mine(|m| {
+            if m.on {
+                m.counts[what as usize] += n;
+            }
+        });
+    }
+}
+
 /// Phases counted apart (as `phasestats`).
 const PHASES: usize = 256;
 /// Phases the line gives, the longest first.
@@ -123,6 +175,7 @@ pub(crate) struct Tally {
     since: u64,
     time: [u64; KINDS],
     times: [u32; KINDS],
+    counts: [u32; COUNTS],
 }
 
 impl Tally {
@@ -132,6 +185,7 @@ impl Tally {
         since: 0,
         time: [0; KINDS],
         times: [0; KINDS],
+        counts: [0; COUNTS],
     };
 
     /// The kind changes to `kind` at `now`; the one before.
@@ -196,6 +250,7 @@ struct Slot {
     ran: AtomicU64,
     time: [AtomicU64; KINDS],
     times: [AtomicU64; KINDS],
+    counts: [AtomicU64; COUNTS],
 }
 
 static SLOTS: [Slot; PHASES] = [const {
@@ -205,6 +260,7 @@ static SLOTS: [Slot; PHASES] = [const {
         ran: AtomicU64::new(0),
         time: [const { AtomicU64::new(0) }; KINDS],
         times: [const { AtomicU64::new(0) }; KINDS],
+        counts: [const { AtomicU64::new(0) }; COUNTS],
     }
 }; PHASES];
 
@@ -285,6 +341,9 @@ pub(crate) fn job_end(slot: usize, began: Began) {
         add(&s.time[k], job.time[k]);
         add(&s.times[k], u64::from(job.times[k]));
     }
+    for (total, n) in s.counts.iter().zip(job.counts) {
+        add(total, u64::from(n));
+    }
 }
 
 /// A phase's figures of a line, in ticks.
@@ -295,6 +354,7 @@ pub(crate) struct Sum {
     pub ran: u64,
     pub time: [u64; KINDS],
     pub times: [u64; KINDS],
+    pub counts: [u64; COUNTS],
 }
 
 /// The line of `sums` over `frames` frames, with `per_ms` ticks to the
@@ -327,6 +387,11 @@ pub(crate) fn text(sums: &[Sum], frames: u64, per_ms: f64) -> String {
             if p.times[k] != 0 {
                 let _ = write!(s, " x{:.0}", p.times[k] as f64 / n);
             }
+        }
+        let counted: Vec<String> =
+            (0..COUNTS).filter(|&k| p.counts[k] != 0).map(|k| format!("{} {:.0}", COUNT_NAMES[k], p.counts[k] as f64 / n)).collect();
+        if !counted.is_empty() {
+            let _ = write!(s, " (tables made: {})", counted.join(", "));
         }
         s.push(';');
     }
@@ -375,6 +440,7 @@ pub(crate) fn report(frames: u64) {
             ran: take(&s.ran),
             time: s.time.each_ref().map(take),
             times: s.times.each_ref().map(take),
+            counts: s.counts.each_ref().map(take),
         })
         .collect();
     sums.sort_by_key(|s| std::cmp::Reverse(s.wall));
@@ -476,9 +542,12 @@ mod tests {
         sum.time[Kind::Title as usize] = 1_000;
         sum.time[Kind::Draw as usize] = 3_000;
         sum.times[Kind::Draw as usize] = 8;
+        sum.counts[Count::Entries as usize] = 30;
+        sum.counts[Count::SameTable as usize] = 4;
         assert_eq!(
             text(&[sum], 2, 100.0),
-            "phase work per frame (ms x times): [1] 20.00 ms, off the processor 5.00; draw 15.00 x4, title 5.00"
+            "phase work per frame (ms x times): [1] 20.00 ms, off the processor 5.00; draw 15.00 x4, title 5.00 \
+             (tables made: entries 15, same table bound again 2)"
         );
     }
 
@@ -486,5 +555,6 @@ mod tests {
     fn every_kind_has_a_name() {
         assert_eq!(Kind::Wait as usize + 1, KINDS);
         assert!(NAMES.iter().all(|n| !n.is_empty()));
+        assert_eq!(Count::SameTable as usize + 1, COUNTS);
     }
 }

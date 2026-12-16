@@ -2934,6 +2934,7 @@ impl State {
             slots.resize_with(s + 1, SlotTable::default);
         }
         let at = &mut slots[s];
+        crate::phasework::count(crate::phasework::Count::SameTable, u32::from(at.table == handle));
         if let Some(layout) = crate::tablefill::noted(handle) {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
@@ -6000,6 +6001,19 @@ impl State {
                 && built.live == self.live.serial()
                 && built.heap == heap_key
                 && built.counts.moved == now.moved;
+            use crate::phasework::Count;
+            if !from_before {
+                let why = if !prior || layout == 0 {
+                    Count::NoneBefore
+                } else if built.layout != layout {
+                    Count::OtherLayout
+                } else if built.counts.moved != now.moved {
+                    Count::Moved
+                } else {
+                    Count::OtherList
+                };
+                crate::phasework::count(why, 1);
+            }
             built.made = false;
             std::mem::swap(&mut built.entries, &mut built.before);
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
@@ -6021,10 +6035,14 @@ impl State {
                     "descriptor tables: the list before is short of a record, a word or a place for some entry; built whole (said once)"
                 );
             }
+            let could = from_before;
             let from_before = from_before
                 && count == built.count
                 && names_the_same(&built.entries, &built.before, built.records.len())
                 && sized_for(count, built.words.len(), built.at.len());
+            if could && !from_before {
+                crate::phasework::count(Count::OtherNames, 1);
+            }
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -6115,10 +6133,14 @@ impl State {
             (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
+            crate::phasework::count(Count::Entries, built.entries.len() as u32);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
             if !from_before {
                 return Some(());
             }
+            crate::phasework::count(Count::FromBefore, 1);
+            crate::phasework::count(Count::Same, u32::from(!changed));
+            crate::phasework::count(Count::Carried, carried as u32);
             tablefill::add(N::Carries, 1);
             tablefill::add(N::Carried, carried);
             tablefill::add(N::CarriesInPlace, u64::from(!changed));
@@ -6628,6 +6650,7 @@ impl State {
                     constants(leonida_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset)) => {
+                    crate::phasework::count(crate::phasework::Count::ConstantViews, 1);
                     let index = self.single(heap_key, host)?;
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
