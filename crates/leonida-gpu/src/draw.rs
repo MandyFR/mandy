@@ -6288,7 +6288,10 @@ impl State {
                 && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
             {
                 #[cfg(feature = "diagnostics")]
-                self.repeat_checked(list, &r, !q.texture);
+                {
+                    self.repeat_checked(list, &r, !q.texture);
+                    self.kept_checked(list, &r, n, kind, q.texture);
+                }
                 count_view(Sight::Repeat);
                 return Some(lasts);
             }
@@ -6456,7 +6459,10 @@ impl State {
             let ready = self.seen.ready(list, n, kind, q.texture);
             if ready.is_some() || !read {
                 #[cfg(feature = "diagnostics")]
-                self.repeat_checked(list, r, read && !q.texture);
+                {
+                    self.repeat_checked(list, r, read && !q.texture);
+                    self.kept_checked(list, r, n, kind, q.texture);
+                }
                 count_view(if q.carried { Sight::Carried } else { Sight::Table });
                 count_view(Sight::Repeat);
                 count(staged_kind);
@@ -6709,6 +6715,23 @@ impl State {
             && !list.noted_open_use(object)
         {
             repeat_differs("a buffer object's use under an open write lock", address, self.seen.opened);
+        }
+    }
+
+    /// Diagnostics builds, at an entry of record `r` skipped as a placed
+    /// texture's that is settled for the list ([`Steady::Kept`], slot `n`): a
+    /// walk of it now settles it the same way, having done nothing.
+    #[cfg(feature = "diagnostics")]
+    fn kept_checked(&self, list: &HostList, r: &crate::descriptor::Record, n: usize, kind: ResourceType, texture: bool) {
+        use crate::descriptor::host::drawstat;
+        if !texture || kind != ResourceType::Srv || !self.seen.kept_texture.test(n) {
+            return;
+        }
+        drawstat::add(drawstat::REPEAT_COMPARED, 1);
+        let same = crate::descriptor::stage::find(r, &self.live)
+            .is_some_and(|taken| matches!(readable(list, kind, taken.view(), Some(&taken)), Some(Steady::Kept)));
+        if !same {
+            repeat_differs("a placed texture's read", u64::from(r.i), n as u64);
         }
     }
 
@@ -8408,6 +8431,38 @@ mod tests {
 
     /// Leonida: a draw or dispatch dropped because a list keeps its pipeline out is counted apart, and only then;
     /// the per-frame line says the count when there is one, and nothing more when there is none.
+    /// A placed texture's slot settled in a list stands for its reads there
+    /// alone: not through a texture written in it (nothing of the list's is
+    /// behind it), but at another host list, and at another serial.
+    #[test]
+    fn a_settled_placed_texture_stands_for_its_list_and_no_longer() {
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let (srv, uav) = (ResourceType::Srv, ResourceType::Uav);
+        let lasts = |seen: &mut Seen, list: &HostList, n, kind, texture| seen.ready(list, n, kind, texture).map(|l| l as u32);
+        let mut seen = Seen::default();
+        seen.begin(&list, 1);
+        assert_eq!(lasts(&mut seen, &list, 70, srv, true), None);
+        seen.made_ready(&list, 70, Steady::Kept);
+        assert_eq!(lasts(&mut seen, &list, 70, srv, true), Some(Lasts::List as u32));
+        // For a read as a texture, and of that slot alone.
+        assert_eq!(lasts(&mut seen, &list, 70, uav, true), None);
+        assert_eq!(lasts(&mut seen, &list, 70, srv, false), None);
+        assert_eq!(lasts(&mut seen, &list, 71, srv, true), None);
+        // One ready until a texture is written is another matter.
+        seen.made_ready(&list, 71, Steady::Texture);
+        assert_eq!(lasts(&mut seen, &list, 71, srv, true), Some(Lasts::Counts as u32));
+        seen.begin(&list, 1);
+        assert_eq!(lasts(&mut seen, &list, 70, srv, true), Some(Lasts::List as u32));
+        // Another host list, then another serial.
+        let (other, _log) = crate::host::pix_test_support::mock_host_list();
+        assert_ne!(list.id(), other.id());
+        seen.begin(&other, 1);
+        assert_eq!(lasts(&mut seen, &other, 70, srv, true), None);
+        seen.made_ready(&other, 70, Steady::Kept);
+        seen.begin(&other, 2);
+        assert_eq!(lasts(&mut seen, &other, 70, srv, true), None);
+    }
+
     #[test]
     fn a_drop_for_a_listed_pipeline_is_counted_and_said() {
         let counter = AtomicU64::new(0);
