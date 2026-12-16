@@ -248,6 +248,9 @@ struct Feed {
     /// to the announcements that cover them.
     #[cfg(feature = "diagnostics")]
     follow: Follow,
+    /// With the check: the pages lists in flight read ([`InFlight`]).
+    #[cfg(feature = "diagnostics")]
+    inflight: InFlight,
 }
 
 impl Feed {
@@ -265,6 +268,8 @@ impl Feed {
             model: None,
             #[cfg(feature = "diagnostics")]
             follow: Follow::new(),
+            #[cfg(feature = "diagnostics")]
+            inflight: InFlight::new(),
         }
     }
 }
@@ -461,6 +466,8 @@ impl Feed {
     /// same section of the lock: no upload memory is cut, nothing is queued
     /// and the answer is always `Ok`.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        #[cfg(feature = "diagnostics")]
+        self.note_rewrite(start, from, to);
         if let Some(card) = self.inplace {
             self.write_in_place(card, start, from, to);
             return Ok(());
@@ -482,6 +489,30 @@ impl Feed {
         take(from, data, to - from);
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
+    }
+
+    /// With the check, before `[from, to)` goes up: the bytes about to go
+    /// up against the model (what the card holds), over the pages lists in
+    /// flight read ([`InFlight`]).
+    #[cfg(feature = "diagnostics")]
+    fn note_rewrite(&mut self, start: usize, from: usize, to: usize) {
+        let Feed { model: Some(model), inflight, .. } = self else { return };
+        inflight.landed(crate::host::finished());
+        REWRITTEN[2].fetch_add(std::mem::take(&mut inflight.full), Ordering::Relaxed);
+        if inflight.noted.is_empty() {
+            return;
+        }
+        let mut now = vec![0u8; to - from];
+        if !crate::safecopy::copy_known(from as *const u8, now.as_mut_ptr(), to - from)
+            && !crate::host::read_title(from as *const u8, &mut now)
+        {
+            return;
+        }
+        let changed = inflight.rewritten(from - start, &model[from - start..to - start], &now);
+        if changed > 0 {
+            REWRITTEN[0].fetch_add(1, Ordering::Relaxed);
+            REWRITTEN[1].fetch_add(changed, Ordering::Relaxed);
+        }
     }
 
     /// Title bytes `[from, to)` of the heap straight into the card buffer's
@@ -896,6 +927,84 @@ pub fn flipped() {
 /// card's own ranges.
 #[cfg(feature = "diagnostics")]
 static CHECKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// With the check, since the last report: announced ranges that changed
+/// bytes in pages a list in flight reads, those bytes, and reads not noted.
+#[cfg(feature = "diagnostics")]
+static REWRITTEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// With the check: the 4 KiB pages of the heap that lists of submissions
+/// not yet finished on the card were sent to read.
+#[cfg(any(feature = "diagnostics", test))]
+struct InFlight {
+    /// Per page of the heap: noted reads covering it whose submission has
+    /// not finished.
+    pages: Vec<u16>,
+    /// The noted reads in the order of their submissions: the submission's
+    /// number and its pages `[from, to)`.
+    noted: std::collections::VecDeque<(u64, u32, u32)>,
+    /// Reads not noted: [`InFlight::MOST`] were kept already.
+    full: u64,
+}
+
+#[cfg(any(feature = "diagnostics", test))]
+impl InFlight {
+    /// Noted reads kept at most: a page's count then never passes what it
+    /// can hold.
+    const MOST: usize = u16::MAX as usize;
+
+    const fn new() -> InFlight {
+        InFlight { pages: Vec::new(), noted: std::collections::VecDeque::new(), full: 0 }
+    }
+
+    /// A list of submission `number` reads offsets `[from, to)` of a heap
+    /// of `heap` bytes.
+    fn sent(&mut self, heap: usize, number: u64, from: usize, to: usize) {
+        let to = to.min(heap);
+        if from >= to {
+            return;
+        }
+        if self.noted.len() >= Self::MOST {
+            self.full += 1;
+            return;
+        }
+        if self.pages.len() < heap.div_ceil(4096) {
+            self.pages.resize(heap.div_ceil(4096), 0);
+        }
+        let (first, end) = (from >> 12, ((to - 1) >> 12) + 1);
+        for page in &mut self.pages[first..end] {
+            *page = page.saturating_add(1);
+        }
+        self.noted.push_back((number, first as u32, end as u32));
+    }
+
+    /// Every submission up to `finished` has finished on the card.
+    ///
+    /// (Submissions' numbers rise in the order their lists are checked,
+    /// under the submission lock, so the notes are in order and the walk
+    /// stops at the first number still in flight.)
+    fn landed(&mut self, finished: u64) {
+        while let Some(&(number, first, end)) = self.noted.front() {
+            if number > finished {
+                break;
+            }
+            for page in &mut self.pages[first as usize..end as usize] {
+                *page = page.saturating_sub(1);
+            }
+            self.noted.pop_front();
+        }
+    }
+
+    /// Of the bytes at offset `at` that differ between `old` and `new`,
+    /// those in pages a list in flight reads.
+    fn rewritten(&self, at: usize, old: &[u8], new: &[u8]) -> u64 {
+        if self.noted.is_empty() {
+            return 0;
+        }
+        let read = |offset: usize| self.pages.get(offset >> 12).is_some_and(|&n| n > 0);
+        old.iter().zip(new).enumerate().filter(|&(i, (a, b))| a != b && read(at + i)).count() as u64
+    }
+}
 
 /// At a flip, with the check: title memory over the heap's range but the
 /// transient pool against the model, under the feed's lock (no announcement
@@ -1550,7 +1659,7 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
         READS[at].fetch_add(n, Ordering::Relaxed);
     };
     let mut feed = feed();
-    let Feed { heap, model, follow, cards_own, regions, .. } = &mut *feed;
+    let Feed { heap, model, follow, cards_own, regions, inflight, .. } = &mut *feed;
     let (Some(heap), Some(model)) = (heap.as_ref(), model.as_ref()) else { return };
     let transient = (TRANSIENT[0].load(Ordering::Relaxed) as usize, TRANSIENT[1].load(Ordering::Relaxed) as usize);
     let late = FLIPS.load(Ordering::Relaxed).saturating_sub(sent.recorded);
@@ -1560,6 +1669,7 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
         if from >= to {
             continue;
         }
+        inflight.sent(heap.end - heap.start, sent.number, from - heap.start, to - heap.start);
         let pieces = outside(from, to, cards_own.as_slice());
         if pieces.iter().map(|&(a, b)| b - a).sum::<usize>() < to - from {
             add(reads::OWN, 1);
@@ -1665,6 +1775,13 @@ pub(crate) fn report(frames: f64) {
     tracing::debug!(
         "the fed graphics heap's check per frame: {flips:.2} flips checked, {bytes:.0} bytes of title memory differing \
          from what went up, in {pages:.1} pages of 4 KiB, {own:.0} of the bytes in the card's own ranges"
+    );
+    let [ranges, bytes, full] = REWRITTEN.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::debug!(
+        "the fed graphics heap's check, bytes changed under lists in flight, per frame: {ranges:.2} announced ranges changed \
+         {bytes:.0} bytes in 4 KiB pages that lists not yet finished on the card were sent to read (an upper bound: a page \
+         counts whole; wide views and views of no declared size are not noted); {full:.2} reads not noted, the note full. \
+         Written in place these bytes reach the card at the announcement; fed by copies, at the next submission's copy"
     );
     let r = READS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     let mut by = std::mem::take(&mut *READS_BY.lock().unwrap_or_else(|e| e.into_inner()));
@@ -2354,5 +2471,50 @@ mod tests {
         let in_place = fed_words(true);
         assert!(in_place.contains("written in place") && in_place.contains("LEONIDA_FED_INPLACE"), "{in_place}");
         assert!(!in_place.contains("through the copy queue"), "{in_place}");
+    }
+
+    #[test]
+    fn bytes_changed_under_a_list_in_flight_are_counted_until_its_submission_finishes() {
+        let mut flying = InFlight::new();
+        let heap = 64 << 10;
+        // Submission 7 reads the second page and a little of the third.
+        flying.sent(heap, 7, 4096, 8200);
+        let old = vec![1u8; 12288];
+        let mut new = old.clone();
+        new[100] = 2; // first page: nobody in flight reads it
+        new[5000] = 2; // second page
+        new[5001] = 2;
+        new[9000] = 2; // third page: read in part, counted whole
+        assert_eq!(flying.rewritten(0, &old, &new), 3);
+        assert_eq!(flying.rewritten(0, &old, &old), 0, "the same bytes again are no rewrite");
+        // An announcement that starts inside a page.
+        assert_eq!(flying.rewritten(4990, &old[4990..5010], &new[4990..5010]), 2);
+        flying.landed(6);
+        assert_eq!(flying.rewritten(0, &old, &new), 3, "submission 7 has not finished");
+        flying.landed(7);
+        assert_eq!(flying.rewritten(0, &old, &new), 0);
+    }
+
+    #[test]
+    fn reads_of_two_submissions_on_one_page_land_one_by_one_and_a_full_note_is_counted() {
+        let mut flying = InFlight::new();
+        let heap = 16 << 10;
+        flying.sent(heap, 3, 0, 10);
+        flying.sent(heap, 4, 20, 30);
+        let (old, new) = ([0u8; 64], [1u8; 64]);
+        flying.landed(3);
+        assert_eq!(flying.rewritten(0, &old, &new), 64, "submission 4 still reads the page");
+        flying.landed(4);
+        assert_eq!(flying.rewritten(0, &old, &new), 0);
+        // Past the heap's end and empty ranges are left out.
+        flying.sent(heap, 5, heap, heap + 10);
+        flying.sent(heap, 5, 8, 8);
+        assert_eq!(flying.noted.len(), 0);
+        for _ in 0..InFlight::MOST + 2 {
+            flying.sent(heap, 9, 0, 1);
+        }
+        assert_eq!(flying.full, 2);
+        flying.landed(9);
+        assert!(flying.pages.iter().all(|&n| n == 0), "every page's count came back to 0");
     }
 }
