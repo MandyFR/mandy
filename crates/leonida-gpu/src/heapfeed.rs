@@ -290,13 +290,27 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
-/// memory that faulted and went through the kernel; microseconds the
-/// feed's lock was held by announcements.
+/// memory that faulted and went through the kernel; nanoseconds the
+/// feed's lock was held by announcements (summed per lock section: whole
+/// microseconds per section would count most sections as 0).
 static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * EVENTS + 6];
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
-const HELD_US: usize = 2 * EVENTS + 5;
+const HELD_NS: usize = 2 * EVENTS + 5;
+
+/// What a lock section's time counts for in [`HELD_NS`].
+fn section_ns(held: std::time::Duration) -> u64 {
+    held.as_nanos() as u64
+}
+
+/// For `crate::copyshare`'s line once a minute, from the counts of
+/// [`line`]: the ranges taken at announcements over every [`Event`], their
+/// bytes, and the nanoseconds the feed's lock was held.
+fn fed_counts(c: &[u64; 2 * EVENTS + 6]) -> [u64; 3] {
+    let taken = |i: usize| (0..EVENTS).map(|e| c[2 * e + i]).sum::<u64>();
+    [taken(0), taken(1), c[HELD_NS]]
+}
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
@@ -692,7 +706,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        count(HELD_NS, section_ns(held.elapsed()));
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -1618,15 +1632,15 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
-/// For the frame line, when the heap is fed: per frame, the copies queued
-/// and their megabytes by [`Event`], the ranges refused and dropped, and
-/// the microseconds announcements held the feed's lock. (What the copy
-/// queue was sent, and the submissions put behind it: `crate::host`
-/// `copy_line`.)
+/// For the frame line: the counts go to `crate::copyshare`'s line once a
+/// minute ([`fed_counts`], at every frame line, fed or not); then, when the
+/// heap is fed: per frame, the copies queued and their megabytes by
+/// [`Event`], the ranges refused and dropped, and the microseconds
+/// announcements held the feed's lock. (What the copy queue was sent, and
+/// the submissions put behind it: `crate::host` `copy_line`.)
 pub(crate) fn line(frames: f64) {
     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
-    let taken = |i: usize| (0..EVENTS).map(|e| c[2 * e + i]).sum::<u64>();
-    crate::copyshare::fed_second([taken(0), taken(1), c[HELD_US]]);
+    crate::copyshare::fed_second(fed_counts(&c));
     if !made() {
         return;
     }
@@ -1651,7 +1665,7 @@ pub(crate) fn line(frames: f64) {
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
          memory {:.2} ({:.3} MB), dropped before \
-         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
+         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.1} microseconds; reads of \
          title memory that faulted {:.2}",
         w.0,
         w.1,
@@ -1675,7 +1689,7 @@ pub(crate) fn line(frames: f64) {
         mb(c[REFUSED + 1]),
         n(c[DROPPED]),
         mb(c[DROPPED + 1]),
-        n(c[HELD_US]),
+        n(c[HELD_NS]) / 1e3,
         n(c[FAULTED]),
     );
     lie_line(frames);
@@ -1834,6 +1848,32 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_section_under_a_microsecond_counts_its_nanoseconds() {
+        assert_eq!(section_ns(std::time::Duration::from_nanos(600)), 600);
+        assert_eq!(section_ns(std::time::Duration::from_micros(3)), 3_000);
+    }
+
+    #[test]
+    fn the_minute_line_gets_the_ranges_their_bytes_and_the_lock_time() {
+        let mut c = [0u64; 2 * EVENTS + 6];
+        for event in 0..EVENTS {
+            c[2 * event] = 10 + event as u64;
+            c[2 * event + 1] = 1_000 * (1 + event as u64);
+        }
+        // What is not a range taken: refused, dropped, faulted reads.
+        c[REFUSED] = 70_000;
+        c[REFUSED + 1] = 80_000;
+        c[DROPPED] = 90_000;
+        c[DROPPED + 1] = 100_000;
+        c[FAULTED] = 110_000;
+        c[HELD_NS] = 123_456;
+        let events = EVENTS as u64;
+        let ranges = 10 * events + events * (events - 1) / 2;
+        let bytes = 1_000 * events * (events + 1) / 2;
+        assert_eq!(fed_counts(&c), [ranges, bytes, 123_456]);
+    }
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();

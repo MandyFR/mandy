@@ -637,6 +637,16 @@ pub(crate) enum CopyClass {
 /// How many [`CopyClass`]es there are.
 const COPY_CLASSES: usize = 4;
 
+// `crate::copyshare` names the fed heap's class, the number of classes and
+// the places of the lists and the signals by itself: a change here that it
+// does not follow would put the report's figures under the wrong words.
+const _: () = {
+    assert!(crate::copyshare::HEAP == crate::copyshare::bit(CopyClass::Heap as usize));
+    assert!(CopyClass::Object as usize == 1 && CopyClass::Taken as usize == 2 && CopyClass::Pieces as usize == 3);
+    assert!(COPY_CLASSES == crate::copyshare::CLASSES);
+    assert!(COPY_LIST_COUNT == crate::copyshare::LISTS && COPY_SIGNAL_COUNT == crate::copyshare::SIGNALS);
+};
+
 /// The classes ([`crate::copyshare::bit`]) a send counted a copy for, from
 /// its counts (`local` of [`Host::copy_send_refs`]: per class, copies and
 /// bytes).
@@ -1095,6 +1105,84 @@ mod graphics_queue_calls_tests {
         assert!(!uses.is_empty(), "the scan finds the calls of update");
         assert!(outside.is_empty(), "update called outside tiles_send at sparse.rs lines {outside:?}");
     }
+
+    /// The text of `fn name` in host.rs.
+    fn host_fn(name: &str) -> &'static str {
+        let host = include_str!("host.rs");
+        let (from, to) = fn_span(host, name);
+        &host[from..to]
+    }
+
+    /// Where `what` is in `body`, which holds it once.
+    fn once(body: &str, what: &str) -> usize {
+        assert_eq!(body.matches(what).count(), 1, "`{what}` once in:\n{body}");
+        body.find(what).unwrap()
+    }
+
+    /// Every list sent to the copy queue hands its classes to
+    /// `crate::copyshare` before the fence is marked as to be signalled: a
+    /// send that did not would leave its copies out of what the next signal
+    /// stands for, and the waits behind it would be counted under other
+    /// classes.
+    #[test]
+    fn each_list_sent_to_the_copy_queue_says_its_classes_before_the_next_signal() {
+        let body = host_fn("copy_send_refs");
+        let sends: Vec<usize> = body.match_indices(&format!("self.copy_queue.{}(", "ExecuteCommandLists")).map(|(at, _)| at).collect();
+        assert_eq!(sends.len(), 2, "the joined send and the send per run");
+        let said = format!("crate::copyshare::{}(classes_of(&local));", "sent");
+        assert_eq!(body.matches(&said).count(), sends.len());
+        for at in sends {
+            let rest = &body[at..];
+            let marked = rest.find(&format!("COPIES_UNSIGNALLED.{}(true", "store")).expect("the send marks the fence as to be signalled");
+            assert!(rest[..marked].contains(&said), "a send does not say its classes before it marks the fence");
+        }
+    }
+
+    /// The signal's classes are kept before its value can be loaded
+    /// (`copy_sent`), so that no thread finds a value whose classes are not
+    /// there yet.
+    #[test]
+    fn a_signals_classes_are_kept_before_its_value_is_seen() {
+        let body = host_fn("signal_copies");
+        let signal = once(body, &format!("self.copy_queue.{}(&self.copy_fence, value)", "Signal"));
+        let kept = once(body, &format!("crate::copyshare::{}(value);", "signalled"));
+        let seen = once(body, &format!("self.copy_sent.{}(value, Ordering::Release);", "store"));
+        assert!(signal < kept && kept < seen);
+    }
+
+    /// A wait is counted from the value the queue waited for before
+    /// (`before`, read ahead of the update), and as put on the queue only
+    /// when the copy queue had not reached the new one.
+    #[test]
+    fn a_wait_is_counted_from_the_value_the_queue_had_and_by_whether_it_was_put() {
+        let body = host_fn("behind_copies");
+        let had = once(body, "let before = waited[queue];");
+        let asked = once(body, "let done = copy_wait(value, before, ");
+        let update = once(body, "waited[queue] = value;");
+        let counted = once(body, &format!("crate::copyshare::{}(before, value, done == Some(false));", "behind"));
+        assert!(had < asked && asked < update && update < counted);
+        let leaves = body[counted..].find("if done != Some(false) {").expect("the return when no wait goes on the queue");
+        assert!(body[counted..counted + leaves].trim_end().ends_with("done == Some(false));"), "counted on every path, right before that return");
+    }
+
+    /// The minute line gets every frame line's counts: the copy queue's
+    /// before `copy_line` may return for nothing to say, the feed's before
+    /// `heapfeed::line` may return for no heap made, and the feed's before
+    /// the copy queue's (which may say the line).
+    #[test]
+    fn the_minute_line_is_fed_by_every_frame_line_the_feeds_counts_first() {
+        let body = host_fn("copy_line");
+        let fed = once(body, &format!("crate::copyshare::{}(seconds, frames, &c, early, waits);", "second"));
+        assert!(fed < body.find("return;").expect("the return for nothing to say"));
+        let frame = host_fn("frame_at");
+        let feed = once(frame, &format!("crate::heapfeed::{}(frames);", "line"));
+        let copies = once(frame, &format!("{}(frames, elapsed.as_secs_f64());", "copy_line"));
+        assert!(feed < copies);
+        let heapfeed = include_str!("heapfeed.rs");
+        let line = &heapfeed[once(heapfeed, "pub(crate) fn line(frames: f64) {")..];
+        let fed = line.find(&format!("crate::copyshare::{}(fed_counts(&c));", "fed_second")).expect("the feed's counts handed over");
+        assert!(fed < line.find("if !made() {").expect("the return for no heap made"));
+    }
 }
 
 #[cfg(test)]
@@ -1275,12 +1363,16 @@ mod copy_runs_tests {
 /// The report's line of the copy queue, per frame: copies and
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
-/// not reached. Said only when there is something to say.
-pub(crate) fn copy_line(frames: f64) {
+/// not reached. Said only when there is something to say. The counts,
+/// which covered `seconds`, also go to [`crate::copyshare::second`], which
+/// sums them for its own line once a minute: before the return for nothing
+/// to say, so that a frame line with no copy still counts its frames and
+/// its seconds there.
+pub(crate) fn copy_line(frames: f64, seconds: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let early = COPY_EARLY_SENDS.swap(0, Ordering::Relaxed);
-    crate::copyshare::second(frames, &c, waits);
+    crate::copyshare::second(seconds, frames, &c, early, waits);
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
     }
@@ -9042,8 +9134,9 @@ impl Host {
             if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
             }
-            self.copy_sent.store(value, Ordering::Release);
+            // Before the value can be seen: whoever loads it finds what it is behind.
             crate::copyshare::signalled(value);
+            self.copy_sent.store(value, Ordering::Release);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -9053,7 +9146,9 @@ impl Host {
     /// the copy queue's fence signalled behind what it was sent since its
     /// last signal, and a wait on the queue for that value, unless the
     /// queue was told to wait for that much before or the fence has reached
-    /// it. Counted ([`COPY_WAITS`]) where the queue was not behind it yet.
+    /// it. Counted ([`COPY_WAITS`]) where the queue was not behind it yet,
+    /// and there by the classes of the copies it newly stands behind
+    /// ([`crate::copyshare::behind`], from the value it waited for before).
     /// Called under the submission lock, as [`Host::copy_send`] is; taken
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
@@ -16046,7 +16141,7 @@ impl Meter {
         // The player's warning when Windows is almost out of commit (one query a second).
         crate::low_commit::second();
         crate::heapfeed::line(frames);
-        copy_line(frames);
+        copy_line(frames, elapsed.as_secs_f64());
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
