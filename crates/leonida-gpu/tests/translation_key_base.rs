@@ -24,7 +24,39 @@ fn at_base(root: &Path, base: &str, path: &str) -> String {
     String::from_utf8(out.stdout).expect("utf-8 source")
 }
 
-/// The files `sources()` lists in a `lib.rs`, in its order.
+/// A source as the key takes it where no AMD form is on (`emit::amd::key_sources`): without its
+/// `amd-only` parts, its `amd-key` lines as the lines they name. One from before the AMD forms
+/// has neither, and stays as it is. Written again here: the base's own rule cannot be called,
+/// and a change to this tree's would change AMD hosts' key.
+fn plain(source: &str) -> String {
+    let mut inside = false;
+    let mut text = String::with_capacity(source.len());
+    for line in source.split_inclusive('\n') {
+        let code = line.trim_start_matches(' ');
+        match line.trim() {
+            "// amd-only: begin" => {
+                assert!(!inside, "an AMD part opened inside another");
+                inside = true;
+            }
+            "// amd-only: end" => {
+                assert!(inside, "an AMD part closed that was not open");
+                inside = false;
+            }
+            _ if inside => {}
+            _ => match code.strip_prefix("// amd-key: ") {
+                Some(named) => {
+                    text.push_str(&line[..line.len() - code.len()]);
+                    text.push_str(named);
+                }
+                None => text.push_str(line),
+            },
+        }
+    }
+    assert!(!inside, "an AMD part left open");
+    text
+}
+
+/// The files `sources()` lists in a [`plain`] `lib.rs`, in its order.
 fn listed(lib_rs: &str) -> Vec<String> {
     let start = lib_rs.find("pub fn sources() -> &'static [&'static str] {").expect("sources() in lib.rs");
     let body = &lib_rs[start..];
@@ -32,6 +64,23 @@ fn listed(lib_rs: &str) -> Vec<String> {
     body.lines()
         .filter_map(|line| line.trim().strip_prefix("include_str!(\"")?.strip_suffix("\"),").map(str::to_owned))
         .collect()
+}
+
+/// [`plain`] and [`listed`] make of this tree's files what the key is hashed from: a change of
+/// their form is seen here, not at the next check against a base.
+#[test]
+fn the_sources_read_from_the_files_are_those_the_key_takes() {
+    if leonida_shader::emit::host_amd() || leonida_shader::emit::amd::forms().iter().any(|f| f.on()) {
+        println!("SKIP: an AMD form is on where the tests run");
+        return;
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../leonida-shader/src");
+    let read = |file: &str| plain(&std::fs::read_to_string(root.join(file)).expect(file));
+    let files = listed(&read("lib.rs").replace("\r\n", "\n"));
+    assert_eq!(files.len(), leonida_shader::sources().len(), "{files:?}");
+    for (file, source) in files.iter().zip(leonida_shader::sources()) {
+        assert!(read(file) == *source, "{file}");
+    }
 }
 
 /// The sources' part of `shader_cache::build`'s hash.
@@ -56,9 +105,9 @@ fn a_host_without_amd_forms_keeps_the_translation_key_of_the_base() {
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let cache_rs = "crates/leonida-gpu/src/shader_cache.rs";
-    let paths = listed(&at_base(&root, &base, "crates/leonida-shader/src/lib.rs"));
+    let paths = listed(&plain(&at_base(&root, &base, "crates/leonida-shader/src/lib.rs")));
     let mut then: Vec<String> =
-        paths.iter().map(|p| at_base(&root, &base, &format!("crates/leonida-shader/src/{p}"))).collect();
+        paths.iter().map(|p| plain(&at_base(&root, &base, &format!("crates/leonida-shader/src/{p}")))).collect();
     then.push(at_base(&root, &base, cache_rs));
     let now_cache = std::fs::read_to_string(root.join(cache_rs)).unwrap();
     let mut now: Vec<&str> = leonida_shader::sources().to_vec();
