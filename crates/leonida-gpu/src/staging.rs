@@ -23,7 +23,11 @@
 //!
 //! What the users keep for it: a piece's bytes are read and its copy queued
 //! in one section of the user's lock, the cut included, so that a later
-//! copy holds later bytes whichever threads make them.
+//! copy holds later bytes whichever threads make them. (The fed heap may be
+//! asked to write a piece after the section that cut it and queued its
+//! copy: the piece's one writer is then counted in flight until it has
+//! written, and the submission that takes the copy waits for it,
+//! `crate::heapfeed`.)
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -89,7 +93,8 @@ pub(crate) struct Staging {
 }
 
 // SAFETY: the arenas' mappings are written only by the holder of the
-// `Staging` (each user keeps it behind its own lock); D3D12 objects are
+// `Staging` (each user keeps it behind its own lock), or by the one thread
+// a piece was cut for, into that piece alone; D3D12 objects are
 // free-threaded.
 unsafe impl Send for Staging {}
 
@@ -245,6 +250,19 @@ pub(crate) struct Made {
     data: *mut u8,
     own: bool,
     len: u64,
+}
+
+#[cfg(test)]
+impl Made {
+    /// The bytes of an arena, for the users' tests.
+    pub(crate) const ARENA: u64 = ARENA;
+
+    /// For the users' tests: upload memory of the test's own at `data`, an
+    /// arena of [`Made::ARENA`] bytes or (`own`) a buffer of its own of
+    /// `len` bytes.
+    pub(crate) fn of_test(buffer: ID3D12Resource, data: *mut u8, own: bool, len: u64) -> Made {
+        Made { buffer, data, own, len }
+    }
 }
 
 #[cfg(test)]

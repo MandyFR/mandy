@@ -420,10 +420,24 @@ fn second_into(
 /// not, for the switches that were asked, two lines each ([`state_lines`]);
 /// empty with none.
 fn in_place_state() -> String {
-    in_place_state_of(
+    let mut state = in_place_state_of(
         crate::perf_flags::fed_inplace(),
         crate::perf_flags::hostcopy_inplace(),
-    )
+    );
+    if let Some(line) = force_line(&crate::heapfeed::in_force()) {
+        if !state.is_empty() {
+            state.push('\n');
+        }
+        state.push_str(&line);
+    }
+    state
+}
+
+/// The line that names the switches of the fed heap's writes that are in
+/// force (`crate::heapfeed::in_force`: what the first fill decided, not
+/// what was asked); none with none.
+fn force_line(switches: &[&str]) -> Option<String> {
+    (!switches.is_empty()).then(|| format!("the fed heap's writes, in force: {}", switches.join(", ")))
 }
 
 /// [`in_place_state`] with `fed` and `hostcopy`: whether the fed heap's
@@ -805,6 +819,21 @@ mod tests {
             state_lines("host copies", &alive, &tally)[0],
             "in place since the start: host copies 3 MiB alive (shared heaps of 16 MiB hold 2 MiB of ranges placed), 8 \
              made (4 MiB)"
+        );
+    }
+
+    /// The switches in force are named on one line, and nothing is said
+    /// with none.
+    #[test]
+    fn the_switches_of_the_feeds_writes_in_force_are_named() {
+        assert_eq!(force_line(&[]), None);
+        assert_eq!(
+            force_line(&["LEONIDA_FED_STAGE_UNLOCKED"]).as_deref(),
+            Some("the fed heap's writes, in force: LEONIDA_FED_STAGE_UNLOCKED")
+        );
+        assert_eq!(
+            force_line(&["A", "B"]).as_deref(),
+            Some("the fed heap's writes, in force: A, B")
         );
     }
 
