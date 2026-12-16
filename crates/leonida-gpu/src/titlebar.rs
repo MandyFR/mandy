@@ -34,11 +34,21 @@
 //! would make the real mapping: before the title starts, to be handed out
 //! when the title reserves its heap (the size is ours, not the title's).
 //! The probe creates the host device earlier than a start without it
-//! does, so a run with the probe is never a measured run. Before steering,
-//! the probe moves where base-less searches start down to the window's end
-//! ([`walk_down`]); after it, what is free from the landing to the window's
-//! end stays reserved for the run ([`Plug`]), so later reservations of the
-//! process land above the window as before.
+//! does, so a run with the probe is never a measured run.
+//!
+//! Where the system's base-less searches start decides what a steering
+//! costs ([`search_start`]). In a fresh process they start hundreds of GiB
+//! above the window (119 to 2,015 GiB above 2^40 in 200 test processes on
+//! one PC), and the first steering makes the system search downward from
+//! there: seconds, with every other thread's base-less reservation
+//! waiting. Before steering, the probe tries to move that start down
+//! cheaply ([`walk_down`]). On the one PC measured this has never moved it,
+//! and the steering is then made anyway, the slow way, once
+//! ([`limit_after`], [`DOWN_COLD_MOST`]). A steered landing leaves the
+//! searches starting in the window, so what is free from the lowest
+//! landing to the window's end stays reserved for the run ([`plug_after`],
+//! [`Plug`]): later reservations of the process then land at or above the
+//! window's end (not where they landed before the steering).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -75,9 +85,18 @@ pub const HOLD_TARGET: Duration = Duration::from_secs(1);
 /// (a design figure). `LEONIDA_TITLE_REBAR=probe,slow` lifts it.
 pub const DOWN_MOST: usize = 64 << 30;
 /// How far down the first steering of a process may make the system search
-/// when the start could not be walked down first: 2 TiB, more than the
-/// starts seen (577 GiB and up to 1.4 TiB above the window on two cards).
-/// Seconds, once, before the title runs; the line flags it.
+/// when the start could not be walked down first: 2 TiB. The starts seen:
+/// 119 to 2,015 GiB above the window in 200 test processes on one PC (none
+/// over 2 TiB, two within 7 % of it), and 577 GiB above it in one game
+/// process on a second card. No game process on the first PC has been
+/// measured. A start farther above the landing than this is not steered
+/// (the line says `NOT STEERED`; `slow` lifts the limit).
+///
+/// The cost, measured on that first PC only: 12.4 s under the holds with
+/// the start 1.39 TiB above the window (a 64 MiB heap on the 3090), 3.5 to
+/// 9.6 s in the other runs kept; by that rate about 18 s at the limit.
+/// Once, before the title runs, with every other thread's base-less
+/// reservation waiting; the line flags it.
 pub const DOWN_COLD_MOST: usize = 2 << 40;
 
 /// The limit on the downward search for a steering after `walk` (`None`: no
@@ -92,8 +111,15 @@ pub(crate) fn limit_after(walk: Option<Walk>, asked: usize) -> usize {
 
 /// Which of the three calls that make the mapping the holds stand around.
 /// The 3090's driver takes the address space at the heap's creation (the
-/// device probe test); holding around that call alone lands the same and
-/// stands shorter. `hold-all` keeps the holds around all three.
+/// device probe test's trace, one run): for heaps of 1 GiB to 3,840 MiB,
+/// holds around that call alone landed at the planned address as holds
+/// around all three did, and stood about half as long (60 against 112 ms
+/// at 1 GiB, 162 against 334 ms at 3,840 MiB). The 64 MiB rows of that run
+/// show nothing either way: the driver gave those heaps the addresses of
+/// one it had just released. No other card or driver has been traced; on
+/// one that takes the addresses at another call the mapping lands outside
+/// the window, the line says so and nothing is used. `hold-all` keeps the
+/// holds around all three.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Around {
     All,
@@ -122,7 +148,8 @@ impl Around {
 /// What `LEONIDA_TITLE_REBAR` asks for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Classes {
-    /// `probe`: one steered mapping at the start, reported and released.
+    /// `probe`: one steered mapping at the start, reported and released;
+    /// the plug its steering needs stays ([`plug_after`]).
     pub probe: bool,
     /// `wc`: the write-combined heap. Read, not built: nothing follows it.
     pub wc: bool,
@@ -135,8 +162,9 @@ pub struct Classes {
     /// `slow`: the probe steers however far down from where searches start
     /// its landing lies ([`DOWN_MOST`] otherwise).
     pub slow: bool,
-    /// `no-walk`: the start is not moved down before steering ([`walk_down`]),
-    /// to measure the first steering of a process as it was.
+    /// `no-walk`: no try at moving the start down before steering
+    /// ([`walk_down`]), and no raised limit after it ([`limit_after`]): the
+    /// first steering of a process as it was.
     pub no_walk: bool,
 }
 
