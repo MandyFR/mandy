@@ -1256,7 +1256,7 @@ mod graphics_queue_calls_tests {
         let heapfeed = include_str!("heapfeed.rs");
         let fill = fn_text(heapfeed, "fill");
         let learnt = once(fill, "feed.inplace = shadow.inplace(&FirstFill(())).cloned();");
-        let first = once(fill, "feed.queue(start, start, end, &mut made)");
+        let first = once(fill, "feed.first_fill(start, end, &mut made)");
         assert!(learnt < first, "the first fill is written in place too");
         once(fill, "let in_place = feed.inplace.is_some();");
         once(fill, "fed_words(in_place)");
