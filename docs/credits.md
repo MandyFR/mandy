@@ -157,8 +157,10 @@ What Mandy takes from each project, file by file. The short list is in the READM
 - **[larp-more-better/larp-more-better](https://github.com/larp-more-better/larp-more-better)**
   (GPL-3.0-or-later): its `v0.6.2` (`a712fff`) is the source of the count of fed-heap writes in flight that each
   send to the copy queue and each host submission waits out (`LEONIDA_FED_INPLACE_WAIT`), and of the fed heap's
-  writes into upload memory made outside the feed's lock (`LEONIDA_FED_STAGE_UNLOCKED`,
-  `crates/leonida-gpu/src/heapfeed.rs`); written here: the switches, the counters and the tests.
+  writes made outside the feed's lock, into upload memory (`LEONIDA_FED_STAGE_UNLOCKED`) and in place
+  (`LEONIDA_FED_INPLACE_UNLOCKED`, `crates/leonida-gpu/src/heapfeed.rs`); written here: the switches, the
+  counters, the store fence kept before a write leaves the count, the settle at a change of the card's own ranges
+  and the tests.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
   name replaced by this one's throughout the code.
 - Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this
