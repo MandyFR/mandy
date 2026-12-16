@@ -111,8 +111,7 @@ const VI_CHARGE_SPECIAL_ABILITY: u64 = 0x8C63_A232_9E25_363C;
 /// CLEAR_PED_BLOOD_DAMAGE and CLEAR_PED_WETNESS (Ped).
 const CLEAR_PED_BLOOD_DAMAGE: u64 = 0x5A5B_A7E8_701D_D98A;
 const CLEAR_PED_WETNESS: u64 = 0x255B_C181_638D_F889;
-/// SET_VEHICLE_ALARM (Vehicle, BOOL) and SET_VEHICLE_INDICATOR_LIGHTS (Vehicle, int side, BOOL).
-const SET_VEHICLE_ALARM: u64 = 0xAF1B_44AD_E11A_2AB3;
+/// SET_VEHICLE_INDICATOR_LIGHTS (Vehicle, int side, BOOL).
 const SET_VEHICLE_INDICATOR_LIGHTS: u64 = 0x1561_A233_A564_614A;
 /// SET_VEHICLE_DOOR_OPEN (Vehicle, int door, BOOL loose, BOOL at once) and SET_VEHICLE_DOORS_SHUT (Vehicle, BOOL).
 const SET_VEHICLE_DOOR_OPEN: u64 = 0x5B98_DBED_AAF3_1C6D;
@@ -190,7 +189,7 @@ struct Action {
     run: unsafe fn(&Game) -> Result<String, String>,
 }
 
-static TOGGLES: [Toggle; 33] = [
+static TOGGLES: [Toggle; 32] = [
     Toggle { id: "player.keep_health", natives: &[PLAYER_PED_ID, GET_ENTITY_HEALTH, GET_ENTITY_MAX_HEALTH, SET_ENTITY_HEALTH], keep: Keep::Every(20), set: keep_health },
     Toggle { id: "vehicle.auto_repair", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, GET_VEHICLE_ENGINE_HEALTH, GET_VEHICLE_BODY_HEALTH, SET_VEHICLE_FIXED], keep: Keep::Every(60), set: auto_repair },
     Toggle { id: "vehicle.no_gravity", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_GRAVITY], keep: Keep::Every(30), set: vehicle_no_gravity },
@@ -219,12 +218,6 @@ static TOGGLES: [Toggle; 33] = [
         set: breath,
     },
     Toggle { id: "player.ability", natives: &[PLAYER_PED_ID, VI_CHARGE_SPECIAL_ABILITY], keep: Keep::Every(60), set: ability },
-    Toggle {
-        id: "vehicle.alarm",
-        natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_ALARM],
-        keep: Keep::Every(u64::MAX / 2),
-        set: alarm,
-    },
     Toggle {
         id: "vehicle.hazards",
         natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_INDICATOR_LIGHTS],
@@ -659,11 +652,6 @@ unsafe fn ability(game: &Game, on: bool) -> Result<(), String> {
         unsafe { game.on_player(VI_CHARGE_SPECIAL_ABILITY, &[kind, float(1.0), 1, 0]) }?;
     }
     Ok(())
-}
-
-unsafe fn alarm(game: &Game, on: bool) -> Result<(), String> {
-    // SAFETY: SET_VEHICLE_ALARM takes the vehicle and a BOOL.
-    unsafe { game.on_vehicle(SET_VEHICLE_ALARM, &[u64::from(on)]) }
 }
 
 unsafe fn hazards(game: &Game, on: bool) -> Result<(), String> {

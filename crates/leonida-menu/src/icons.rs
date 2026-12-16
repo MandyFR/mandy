@@ -91,7 +91,6 @@ const SIGNS: &[(&str, char)] = &[
     ("vehicle.burst_tyres", '\u{e7ba}'),
     ("vehicle.break_doors", '\u{e785}'),
     ("vehicle.explode", '\u{e945}'),
-    ("vehicle.alarm", '\u{e767}'),
     ("vehicle.hazards", '\u{e7ba}'),
     ("vehicle.", '\u{e804}'),
     ("weapons.drop", '\u{e74b}'),

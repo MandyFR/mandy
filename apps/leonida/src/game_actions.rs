@@ -161,6 +161,13 @@ static WORLD: Mutex<Option<[f32; 3]>> = Mutex::new(None);
 static WORLD_AT: AtomicU64 = AtomicU64::new(0);
 const WORLD_EVERY: u64 = 15;
 static CLOCK_SYNC: AtomicBool = AtomicBool::new(false);
+/// The time of day the clock is held at. The title's own switch does not hold it (the clock went on with its byte
+/// set, 2026-12-16), so the time is given again while this is on.
+static CLOCK_HELD: Mutex<Option<(i32, i32, i32)>> = Mutex::new(None);
+
+fn clock_held() -> Option<(i32, i32, i32)> {
+    *CLOCK_HELD.lock().unwrap_or_else(|e| e.into_inner())
+}
 /// The position a warp holds, and for how many more frames.
 static WARP: Mutex<Option<([f32; 3], u32)>> = Mutex::new(None);
 /// The deferred call copies four bytes of this; what they are does not matter.
@@ -1102,7 +1109,6 @@ const WANTED_SITES: &[Site] = &[
     Site::PlayerPed,
 ];
 const CLOCK_SITES: &[Site] = &[Site::ClockSet, Site::ClockTime];
-const PAUSE_SITES: &[Site] = &[Site::ClockPaused];
 const WEATHER_SITES: &[Site] = &[
     Site::WeatherForce,
     Site::WeatherClear,
@@ -1301,6 +1307,10 @@ impl Game {
                     return Err(missing.into());
                 };
                 let before = self.clock();
+                // A time given while the clock is held is the one it is held at.
+                if let Some(held) = CLOCK_HELD.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    *held = (hour, minute, second);
+                }
                 let set: unsafe extern "win64" fn(i32, i32, i32) =
                     // SAFETY: the address of the title's function, found by its pattern.
                     unsafe { std::mem::transmute(set) };
@@ -1338,10 +1348,11 @@ impl Game {
                 }
             }
             Request::ClockPaused(paused) => {
-                let at = self.at(Site::ClockPaused).ok_or(missing)?;
-                // The title's own setter is this one store.
-                if !mem::write(at, &[u8::from(paused)]) {
-                    return Err("the clock's switch could not be written".into());
+                let held = if paused { Some(self.clock().ok_or("the clock does not read")?) } else { None };
+                *CLOCK_HELD.lock().unwrap_or_else(|e| e.into_inner()) = held;
+                // The title's own switch as well: its setter is this one store.
+                if let Some(at) = self.at(Site::ClockPaused) {
+                    mem::write(at, &[u8::from(paused)]);
                 }
                 Ok(format!(
                     "clock {}",
@@ -2055,12 +2066,16 @@ impl Game {
         // SAFETY: forwarded from this function's contract.
         unsafe { peds::step(self, frame) };
         // SAFETY: forwarded from this function's contract.
+        unsafe { weapons::step(self, frame) };
+        // SAFETY: forwarded from this function's contract.
         unsafe { world::step(self) };
-        if CLOCK_SYNC.load(Ordering::Relaxed) && self.sites.has(CLOCK_SITES) {
-            let (hour, minute, second) = local_time();
+        let sync = CLOCK_SYNC.load(Ordering::Relaxed);
+        let wanted = if sync { Some(local_time()) } else { clock_held() };
+        if let Some((hour, minute, second)) = wanted.filter(|_| self.sites.has(CLOCK_SITES)) {
+            // The PC's clock moves with the title's: a minute apart is close enough. A held one does not move at all.
             if self
                 .clock()
-                .is_some_and(|(h, m, _)| (h, m) != (hour, minute))
+                .is_some_and(|(h, m, s)| (h, m) != (hour, minute) || (!sync && s != second))
             {
                 // SAFETY: forwarded from this function's contract.
                 let _ = unsafe {
@@ -2114,12 +2129,13 @@ fn work_waits(frame: u64) -> bool {
         // A script reads the spawned vehicle: kept up as the rest.
         || (frame.is_multiple_of(30) && SPAWNED.try_lock().is_ok_and(|s| s.wanted))
         // What is kept up is looked at twice a second or so.
-        || (frame.is_multiple_of(30) && CLOCK_SYNC.load(Ordering::Relaxed))
+        || (frame.is_multiple_of(30) && (CLOCK_SYNC.load(Ordering::Relaxed) || clock_held().is_some()))
         || (GOD.load(Ordering::Relaxed) && frame >= GOD_AT.load(Ordering::Relaxed) + GOD_EVERY)
         || (WORLD_ON.load(Ordering::Relaxed) && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY)
         || effects::waits(frame)
         || placed::waits()
         || peds::waits(frame)
+        || weapons::waits(frame)
         || world::waits()
 }
 
@@ -2421,7 +2437,7 @@ fn available(id: &str) -> Option<Result<(), String>> {
         "time.preset" | "time.hour" | "time.forward" | "time.back" | "time.system" => {
             game.ready(CLOCK_SITES, false)
         }
-        "time.paused" => game.ready(PAUSE_SITES, false),
+        "time.paused" => game.ready(CLOCK_SITES, false),
         "weather.type" | "weather.index" | "weather.freeze" => game.ready(WEATHER_SITES, false).and_then(|()| {
             game.weather().map(|_| ()).ok_or_else(|| "Not yet: the title's weather types are not loaded.".to_owned())
         }),
@@ -2452,10 +2468,7 @@ fn value(id: &str) -> Option<Value> {
             Value::Index(PRESETS.iter().rposition(|(h, m)| h * 60 + m <= now).unwrap_or(PRESETS.len() - 1))
         }
         "time.paused" => {
-            let paused = game
-                .at(Site::ClockPaused)
-                .and_then(|at| mem::read_vec(at, 1));
-            Value::Bool(paused.is_some_and(|b| b[0] != 0))
+            Value::Bool(clock_held().is_some())
         }
         "time.system" => Value::Bool(CLOCK_SYNC.load(Ordering::Relaxed)),
         "weather.type" => {

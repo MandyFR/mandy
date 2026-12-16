@@ -279,7 +279,6 @@ pub fn pages() -> Vec<Page> {
             toggle("vehicle.burnout", "Burnout", "Holds the car in place: accelerate to spin the wheels."),
             toggle("vehicle.seatbelt", "Seatbelt", "Never thrown through the windscreen."),
             toggle("vehicle.hazards", "Hazard lights", "Both indicators flash."),
-            toggle("vehicle.alarm", "Alarm", "The car alarm is set."),
             toggle("vehicle.full_beam", "Full beam", "The headlights at their brightest."),
             toggle("vehicle.locked", "Doors locked", "Nobody can pull you out."),
             toggle("vehicle.no_gravity", "No gravity", "The vehicle floats once off the ground."),
@@ -380,7 +379,7 @@ pub fn pages() -> Vec<Page> {
     let mut armoury = Vec::new();
     for (kind, weapons) in crate::weapons::KINDS {
         armoury.push(section(kind));
-        armoury.extend(weapons.iter().map(|w| action(w.id, w.label, "Given with its ammunition, if you have room for it.")));
+        armoury.extend(weapons.iter().map(|w| action(w.id, w.label, "Given with its ammunition, in place of one its size if you carry too many.")));
     }
     // The cursor opens a page on its first line: never a heading.
     armoury.remove(0);
@@ -388,7 +387,7 @@ pub fn pages() -> Vec<Page> {
     pages[WEAPONS] = Page {
         title: "Weapons",
         items: vec![
-            action("weapons.all", "Get all weapons", "Every weapon, with ammunition."),
+            action("weapons.all", "Get all weapons", "As many as the game lets you carry, with ammunition."),
             page("go.weapons.one", "Pick a weapon", "Pick the weapon you want, by its name in the game.", ARMOURY),
             toggle("weapons.infinite_ammo", "Infinite ammo", "Ammunition never runs out."),
             toggle("weapons.no_reload", "No reload", "The clip never empties."),
