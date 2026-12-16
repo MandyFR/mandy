@@ -334,6 +334,15 @@ pub(crate) fn dispatch_scopes() -> bool {
     env_asked(&ON, "LEONIDA_DISPATCH_SCOPES", "dispatches wait for dispatches, the draws' wait put off")
 }
 
+/// Whether the indirect dispatches that can pass the most groups of one
+/// dimension run in as many parts as the picture's size can fill, in place
+/// of four always (`LEONIDA_SMART_SPLIT`; off unless asked for;
+/// `crate::indirect` `parts_of`). From another port (docs/credits.md).
+pub(crate) fn smart_split() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_SMART_SPLIT", "large indirect dispatches in as many parts as the picture needs")
+}
+
 /// How far the waits of the title's barriers and of the layer's buffer
 /// copies are narrowed (`LEONIDA_DEEP_BARRIERS`; off unless asked for). `1`:
 /// what the DirectX specification shows to order the same work

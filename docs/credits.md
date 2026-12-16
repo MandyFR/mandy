@@ -153,6 +153,8 @@ What Mandy takes from each project, file by file. The short list is in the READM
   joined and narrowed (`LEONIDA_DEEP_BARRIERS`, `LEONIDA_DISPATCH_SCOPES`). Its flush ahead of each
   place that records a command is made here by the list itself (`Recorder`), and the stages, the tests and the device
   tests are written here.
+  The parts of large indirect dispatches by the picture's size (`LEONIDA_SMART_SPLIT`,
+  `crates/leonida-gpu/src/indirect.rs`) come from the same source.
 - **Kestrel** (GPL-3.0), version 0.15: the early send of the copies queued before a submission to the copy queue
   (`LEONIDA_COPY_EARLY`, `crates/leonida-gpu/src/host.rs` `Host::copy_early`), reimplemented on our submission path.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
