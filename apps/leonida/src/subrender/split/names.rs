@@ -15,13 +15,16 @@
 //! another name as nothing there lacks it: the phase is whole for
 //! [`AGAIN`] frames, as the place or the weather may have changed what it
 //! reads, and a name a piece lacks once more after that ends the split for
-//! good, with the names in the log.
+//! good, with the names in the log. (A table may hold a name its program does
+//! not use: then the split ends for nothing. `LEONIDA_PHASE_SPLIT_NAMES=0` only
+//! logs, to see whether the picture differs.)
 //!
 //! It does not see a name that is bound to something else than in the whole
 //! phase. The pieces are given names by the title's own functions only, from
 //! the title's words, which no piece writes.
 
 use std::cell::Cell;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Where a context keeps what is bound by name, an address each: views that
@@ -107,6 +110,16 @@ pub(super) struct Names {
     off: AtomicBool,
 }
 
+/// Whether a name the pieces lack ends the split.
+fn decides() -> bool {
+    static DECIDES: OnceLock<bool> = OnceLock::new();
+    *DECIDES.get_or_init(|| decides_by(std::env::var("LEONIDA_PHASE_SPLIT_NAMES").ok().as_deref()))
+}
+
+fn decides_by(text: Option<&str>) -> bool {
+    !matches!(text.map(|t| t.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
+}
+
 pub(super) static LIGHT: Names = Names::new();
 pub(super) static P11: Names = Names::new();
 
@@ -138,6 +151,10 @@ impl Names {
 
     /// A frame's render phases are recorded: no thread reads a name now.
     pub(super) fn frame_ended(&self, phase: &str) {
+        self.ended(phase, decides());
+    }
+
+    fn ended(&self, phase: &str, decides: bool) {
         if self.ran_whole.swap(false, Ordering::Relaxed) {
             let left = self.left.load(Ordering::Relaxed);
             self.left.store(left.saturating_sub(1), Ordering::Relaxed);
@@ -146,16 +163,22 @@ impl Names {
             return;
         }
         let mut names = Vec::new();
-        let mut again = false;
+        let (mut again, mut new) = (false, false);
         for name in (0..NAMES * STRETCHES).filter(|&name| has(&self.lacked, name)) {
-            again |= !add(&self.doubted, name);
-            names.push(called(name));
+            let first = add(&self.doubted, name);
+            again |= !first;
+            new |= first;
+            names.push(format!("{}{}", called(name), id_words(name)));
         }
         for word in &self.lacked {
             word.store(0, Ordering::Relaxed);
         }
         let names = names.join(" ");
-        if again {
+        if !decides {
+            if new {
+                tracing::info!("phase split: {phase}: a piece found nothing bound for {names} (LEONIDA_PHASE_SPLIT_NAMES=0: only said)");
+            }
+        } else if again {
             self.off.store(true, Ordering::Relaxed);
             tracing::warn!(
                 "phase split: {phase} stays whole from now on: a piece found nothing bound where the whole phase does not, twice: {names}"
@@ -168,8 +191,10 @@ impl Names {
 
     /// For the 30 s line.
     pub(super) fn says(&self) -> &'static str {
+        let lacks = || self.doubted.iter().any(|w| w.load(Ordering::Relaxed) != 0);
         match (self.off.load(Ordering::Relaxed), self.left.load(Ordering::Relaxed)) {
             (true, _) => "lacked by its pieces, whole for good",
+            (_, 0) if lacks() && !decides() => "lacked by its pieces, split all the same",
             (_, 0) => "as in the whole phase",
             _ => "being learned",
         }
@@ -184,6 +209,49 @@ fn called(name: usize) -> String {
         n if n < SRVS + UAVS => format!("{stretch}:u{}", n - SRVS),
         n => format!("{stretch}:b{}", n - SRVS - UAVS),
     }
+}
+
+/// Where the title keeps the numbers of the names its lighting and phase 11
+/// bind (a name's number is given when the title starts): offsets in the image.
+const ID_WORDS: [(usize, usize); 12] = [
+    (0x763_B900, 0x763_BA00),
+    (0x765_8A00, 0x765_8B00),
+    (0x766_6700, 0x766_7800),
+    (0x7B9_A300, 0x7B9_A500),
+    (0x840_6000, 0x840_6500),
+    (0x849_B300, 0x849_B500),
+    (0x84D_CB00, 0x84D_CF00),
+    (0x852_7B00, 0x852_7D00),
+    (0x856_2600, 0x856_2700),
+    (0x876_9C00, 0x877_0000),
+    (0x8D4_1D00, 0x8D4_2300),
+    (0x9E6_F100, 0x9E6_F200),
+];
+
+/// For the log: the title's words that hold the number of `name`, by which its
+/// binding is found in the title's code. Empty without the title.
+fn id_words(name: usize) -> String {
+    let base = super::BASE.load(Ordering::Relaxed);
+    if !super::PLACED.load(Ordering::Acquire) {
+        return String::new();
+    }
+    let name = match name % NAMES {
+        n if n < SRVS => n,
+        n if n < SRVS + UAVS => n - SRVS,
+        n => n - SRVS - UAVS,
+    };
+    let mut at = Vec::new();
+    for (from, to) in ID_WORDS {
+        for rva in (from..to).step_by(2) {
+            // SAFETY: the title's data, in the image the places are of.
+            let word = unsafe { ((base + rva) as *const u16).read_volatile() };
+            if word != 0 && usize::from(word >> 2) == name {
+                at.push(format!("{rva:x}"));
+            }
+        }
+    }
+    at.truncate(8);
+    format!("({})", at.join(","))
 }
 
 /// Each name that `layout` takes from `gctx` and that has nothing bound. Its
@@ -353,6 +421,18 @@ mod tests {
         whole_frames(&names, LEARN * 2);
         assert!(!names.may_split(), "for good");
         assert_eq!(names.says(), "lacked by its pieces, whole for good");
+    }
+
+    #[test]
+    fn told_only_to_say_so_a_lacked_name_does_not_end_the_split() {
+        assert!(decides_by(None) && decides_by(Some("1")) && !decides_by(Some(" off ")));
+        let names = Names::new();
+        whole_frames(&names, LEARN);
+        for _ in 0..3 {
+            names.read_as_nothing(12, true);
+            names.ended("test", false);
+            assert!(names.may_split());
+        }
     }
 
     #[test]

@@ -619,6 +619,8 @@ static SPLIT_4WAY_INSTALLED: AtomicBool = AtomicBool::new(false);
 static P11_SPLIT_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The title's image is at [`BASE`] (a test puts other things there).
+static PLACED: AtomicBool = AtomicBool::new(false);
 static ORIG_FREE_PHASE: AtomicUsize = AtomicUsize::new(0);
 static TITLE_TLS_INDEX: AtomicUsize = AtomicUsize::new(0);
 static LIGHT_MARKER_TARGET: AtomicUsize = AtomicUsize::new(0);
@@ -1901,6 +1903,7 @@ fn prepare(s: &Subrender, base: usize, exec: bool) -> Result<(), String> {
     }
     TITLE_TLS_INDEX.store(index as usize, Ordering::Release);
     BASE.store(base, Ordering::Release);
+    PLACED.store(true, Ordering::Release);
     for (target, rva) in [(&LIGHT_MARKER_TARGET, 0x36_9A50), (&LIGHT_5120_TARGET, 0x50C_CB70), (&LIGHT_63B4_TARGET, 0x52D_22E0)] {
         target.store(base + rva, Ordering::Release);
     }
