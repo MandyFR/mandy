@@ -64,11 +64,52 @@ pub(crate) fn on() -> bool {
 pub(crate) struct Census {
     counts: [AtomicU64; KINDS],
     sites: Mutex<Vec<Site>>,
+    /// By predicted kind: creations, bytes, creations registered as predicted.
+    created: [[AtomicU64; 3]; crate::wcheap::KINDS],
+    /// Creations not registered as predicted: with no resource registered, with one of another kind.
+    not_agreed: [AtomicU64; 2],
+}
+
+/// What the later counters hold, taken ([`Census::take_more`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct More {
+    /// By predicted kind: creations, bytes, creations registered as predicted.
+    pub(crate) created: [[u64; 3]; crate::wcheap::KINDS],
+    /// Not agreed: no resource was registered inside the creation; one was, as another kind.
+    pub(crate) no_resource: u64,
+    pub(crate) other_kind: u64,
 }
 
 impl Census {
     pub(crate) const fn new() -> Self {
-        Self { counts: [const { AtomicU64::new(0) }; KINDS], sites: Mutex::new(Vec::new()) }
+        Self {
+            counts: [const { AtomicU64::new(0) }; KINDS],
+            sites: Mutex::new(Vec::new()),
+            created: [const { [const { AtomicU64::new(0) }; 3] }; crate::wcheap::KINDS],
+            not_agreed: [const { AtomicU64::new(0) }; 2],
+        }
+    }
+
+    /// A creation predicted `predicted` allocated `bytes`; `made`: what was
+    /// registered for it; `registered`: a resource was registered inside it.
+    pub(crate) fn creation(&self, predicted: crate::wcheap::Kind, made: crate::wcheap::Kind, bytes: usize, registered: bool) {
+        let c = &self.created[predicted as usize];
+        c[0].fetch_add(1, Relaxed);
+        c[1].fetch_add(bytes as u64, Relaxed);
+        if predicted == made {
+            c[2].fetch_add(1, Relaxed);
+        } else {
+            self.not_agreed[usize::from(registered)].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// The later counters since the last take.
+    pub(crate) fn take_more(&self) -> More {
+        More {
+            created: std::array::from_fn(|k| std::array::from_fn(|i| self.created[k][i].swap(0, Relaxed))),
+            no_resource: self.not_agreed[0].swap(0, Relaxed),
+            other_kind: self.not_agreed[1].swap(0, Relaxed),
+        }
     }
 
     pub(crate) fn add(&self, k: K, n: u64) {
@@ -170,8 +211,38 @@ pub(crate) fn lines(counts: &[u64; KINDS], sites: &[Site], frames: f64) -> Vec<S
     out
 }
 
+/// The lines of the later counters over `frames` frames.
+pub(crate) fn more_lines(more: &More, frames: f64) -> Vec<String> {
+    use crate::wcheap::Kind;
+    let created = |k: Kind| {
+        let [n, bytes, agreed] = more.created[k as usize];
+        format!("{:.2} ({:.2} MB; {:.2})", n as f64 / frames, bytes as f64 / 1e6 / frames, agreed as f64 / frames)
+    };
+    vec![format!(
+        "  buffer creations that allocate, per frame, predicted at the allocation (bytes; agreed with what was \
+         registered): taken ring members {}, other taken buffers {}, readback objects {}, buffer objects {}, mirrored \
+         {}, textures {}; not agreed: no resource registered {:.2}, registered as another kind {:.2}",
+        created(Kind::TakenRing),
+        created(Kind::Taken),
+        created(Kind::ReadbackObject),
+        created(Kind::Object),
+        created(Kind::Mirrored),
+        created(Kind::Texture),
+        more.no_resource as f64 / frames,
+        more.other_kind as f64 / frames,
+    )]
+}
+
 #[cfg(feature = "diagnostics")]
 static CENSUS: Census = Census::new();
+
+/// A creation that allocated ended well ([`Census::creation`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn creation(predicted: crate::wcheap::Kind, made: crate::wcheap::Kind, bytes: usize, registered: bool) {
+    if on() {
+        CENSUS.creation(predicted, made, bytes, registered);
+    }
+}
 
 /// Logs the census per frame and starts it again (with `crate::copystat`'s lines).
 #[cfg(feature = "diagnostics")]
@@ -181,6 +252,9 @@ pub(crate) fn report(frames: f64) {
     }
     let (counts, sites) = CENSUS.take();
     for line in lines(&counts, &sites, frames) {
+        tracing::debug!("{line}");
+    }
+    for line in more_lines(&CENSUS.take_more(), frames) {
         tracing::debug!("{line}");
     }
 }
@@ -377,6 +451,28 @@ mod tests {
                 "  layer reads at src/host.rs:14421: 20.0 (2.00 MB)".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn creations_are_counted_by_predicted_kind_with_their_agreement() {
+        use crate::wcheap::Kind;
+        let census = Census::new();
+        census.creation(Kind::TakenRing, Kind::TakenRing, 2 << 20, true);
+        census.creation(Kind::TakenRing, Kind::Mirrored, 1 << 20, false);
+        census.creation(Kind::Object, Kind::Mirrored, 4096, true);
+        let more = census.take_more();
+        assert_eq!(more.created[Kind::TakenRing as usize], [2, 3 << 20, 1]);
+        assert_eq!(more.created[Kind::Object as usize], [1, 4096, 0]);
+        assert_eq!((more.no_resource, more.other_kind), (1, 1));
+        let lines = more_lines(&more, 1.0);
+        assert_eq!(
+            lines[0],
+            "  buffer creations that allocate, per frame, predicted at the allocation (bytes; agreed with what was \
+             registered): taken ring members 2.00 (3.15 MB; 1.00), other taken buffers 0.00 (0.00 MB; 0.00), readback \
+             objects 0.00 (0.00 MB; 0.00), buffer objects 1.00 (0.00 MB; 0.00), mirrored 0.00 (0.00 MB; 0.00), textures \
+             0.00 (0.00 MB; 0.00); not agreed: no resource registered 1.00, registered as another kind 1.00"
+        );
+        assert_eq!(census.take_more().created, [[0; 3]; crate::wcheap::KINDS]);
     }
 
     #[test]

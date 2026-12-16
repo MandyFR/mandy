@@ -253,6 +253,29 @@ fn predicted(c: &Creating) -> Kind {
     }
 }
 
+/// `gbuf_create_resource` is about to allocate `size` bytes for the creation
+/// under way on this thread: its predicted kind, noted with the size for the
+/// census. `None` with no creation under way.
+pub fn allocating(size: usize) -> Option<Kind> {
+    let mut c = CREATING.with(Cell::get)?;
+    c.size = size;
+    CREATING.with(|cell| cell.set(Some(c)));
+    Some(predicted(&c))
+}
+
+/// What was registered for the creation `c`, as a [`Kind`].
+#[cfg(feature = "diagnostics")]
+fn made(c: &Creating) -> Kind {
+    match c.registered {
+        Some((_, _, true)) if c.readback => Kind::ReadbackObject,
+        Some((_, _, true)) if c.ring => Kind::TakenRing,
+        Some((_, _, true)) => Kind::Taken,
+        _ if matches!(c.decided, Some(Ok(_))) => Kind::Object,
+        _ if !buffer(c) => Kind::Texture,
+        _ => Kind::Mirrored,
+    }
+}
+
 /// `gbuf_create_resource` is about to run for a buffer with these bind
 /// flags and mem_flags; `allocates`: its init has no memory, so it
 /// allocates; `initial_data`: it copies initial data in.
@@ -424,6 +447,10 @@ pub fn create_ended(ok: bool) {
     // release takes its entry out.
     OBJECT.with(|o| o.borrow_mut().take());
     let Some(c) = CREATING.with(Cell::take) else { return };
+    #[cfg(feature = "diagnostics")]
+    if ok && c.allocates {
+        crate::titlecensus::creation(predicted(&c), made(&c), c.size, c.registered.is_some());
+    }
     if ok && let Some(Err(why)) = c.decided {
         crate::bufobj::left_out(why);
     }
