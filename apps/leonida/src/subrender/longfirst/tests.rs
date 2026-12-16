@@ -16,11 +16,11 @@ const ASKED: Noted = Noted { asked: true, built: false };
 const NOTHING: Noted = Noted { asked: false, built: false };
 
 #[test]
-fn the_switch_is_off_unless_asked() {
-    assert_eq!([few(None), few(Some("")), few(Some("0")), few(Some("off"))], [0; 4]);
-    assert_eq!([few(Some("1")), few(Some(" on ")), few(Some("4"))], [FEW; 3]);
+fn the_switch_is_on_unless_turned_off() {
+    assert_eq!([few(None), few(Some("")), few(Some(" ")), few(Some("1")), few(Some(" on ")), few(Some("4"))], [FEW; 6]);
+    assert_eq!([few(Some("0")), few(Some(" 0 ")), few(Some("off")), few(Some("FALSE")), few(Some("no"))], [0; 5]);
     assert_eq!([few(Some("2")), few(Some("6"))], [2, 6]);
-    assert_eq!([few(Some("7")), few(Some("lots"))], [0; 2], "not understood: off");
+    assert_eq!([few(Some("7")), few(Some("lots"))], [FEW; 2], "not understood: as unset");
 }
 
 #[test]
@@ -30,6 +30,97 @@ fn two_threads_always_take_the_oldest() {
     assert_eq!(most_ahead(4, 5), 3);
     assert_eq!(most_ahead(4, 2), 0);
     assert_eq!(most_ahead(0, 8), 0);
+    // And so it is put in place. (Addresses of an image that is not there.)
+    let most = |few: usize, threads: usize| Live::new(&QUEUE, 0x1_4000_0000, few, threads, false).most;
+    assert_eq!([most(6, 6), most(6, 8), most(4, 5), most(4, 8), most(0, 8)], [4, 6, 3, 4, 0]);
+}
+
+/// The build's calls and places, for what is worked out from them.
+const QUEUE: PhaseQueue = PhaseQueue {
+    lock_to_take: leonida_game::mips::CallSite { rva: 0x1000, bytes: [0xE8, 0xFB, 0x0F, 0, 0] },
+    exec: leonida_game::mips::CallSite { rva: 0x1100, bytes: [0xE8, 0xFB, 0xFE, 0xFF, 0xFF] },
+    ring: 0x2000,
+    read: 0x2400,
+    count: 0x2404,
+    tasks: 0x2410,
+    task_size: 0x30,
+    phase_at: 0,
+    number_at: 0x2C,
+    waits_at: 0,
+    function_at: 8,
+    id_at: 0x1C,
+    reserve: 0,
+    pages: 4,
+};
+
+#[test]
+fn the_calls_replaced_still_reach_what_they_named() {
+    let live = Live::new(&QUEUE, 0x1_4000_0000, 4, 8, false);
+    assert_eq!((live.lock, live.exec), (0x1_4000_2000, 0x1_4000_1000));
+}
+
+#[test]
+fn none_is_moved_with_few_transient_pages_left() {
+    // The pool's fifth for all, a third of it, 8 at most.
+    assert_eq!([floor(0), floor(4), floor(32), floor(64), floor(128), floor(512)], [8, 0, 1, 4, 8, 8]);
+    // Reserve and pool, where `QUEUE` has them.
+    let words = [AtomicU32::new(8), AtomicU32::new(128)];
+    let live = Live::new(&QUEUE, words.as_ptr() as usize, 4, 8, false);
+    assert!(!live.few_pages());
+    words[0].store(7, Ordering::Relaxed);
+    assert!(live.few_pages());
+    live.see_pages();
+    words[0].store(20, Ordering::Relaxed);
+    live.see_pages();
+    assert_eq!(live.fewest_pages.load(Ordering::Relaxed), 7);
+    // The choice: the head stays, and it is counted; nothing is asked when
+    // none would be moved.
+    let mut title = Title::new();
+    let order = order_of(&mut title);
+    let made = [Made { id: 5, us: 100, after: None }, Made { id: 1, us: 13_000, after: None }];
+    for m in &made {
+        order.times.add(key(0x1000 + m.id as usize * 16, m.id), m.us, NOTHING, 0);
+    }
+    title.queue(&made, 0, 2);
+    let ring = title.ring.clone();
+    // SAFETY: the test's own memory.
+    unsafe {
+        assert_eq!(order.choose(4, || false, || true), Taken::default());
+        assert_eq!(title.ring, ring);
+        assert_eq!(order.counts[3].load(Ordering::Relaxed), 1);
+        assert_eq!(order.choose(0, || false, || panic!("none is to be moved")), Taken::default());
+        assert!(order.choose(4, || false, || false).ahead);
+    }
+}
+
+#[test]
+fn a_phase_is_ready_only_when_what_it_waits_for_was_released() {
+    let mut title = Title::new();
+    let order = order_of(&mut title);
+    let made = [Made { id: 5, us: 100, after: None }, Made { id: 1, us: 13_000, after: Some(0) }];
+    for m in &made {
+        order.times.add(key(0x1000 + m.id as usize * 16, m.id), m.us, NOTHING, 0);
+    }
+    title.queue(&made, 0, 2);
+    // Nothing released and nobody waiting; a thread waiting; released.
+    for (count, ahead) in [(0, false), (1, false), (-1, true)] {
+        title.waits[1].store(count, Ordering::Release);
+        // SAFETY: the test's own memory.
+        assert_eq!(unsafe { order.choose(4, || false, || false) }.ahead, ahead, "count {count}");
+    }
+}
+
+#[test]
+fn a_phase_that_built_once_is_a_builder_for_good() {
+    let t = Times::new();
+    let now_and_then = key(0x100, 67);
+    assert!(!t.add(now_and_then, 6_000, NOTHING, 1));
+    assert!(t.add(now_and_then, 6_000, Noted { asked: true, built: true }, 2), "said once");
+    for frame in 3..40 {
+        assert!(!t.add(now_and_then, 6_000, NOTHING, frame));
+        assert_eq!(t.get(now_and_then), Some((6_000, Noted { asked: false, built: true })));
+    }
+    assert!(!t.add(now_and_then, 6_000, Noted { asked: true, built: true }, 40));
 }
 
 #[test]
@@ -110,12 +201,12 @@ fn phases_not_measured_are_taken_to_do_all_that_holds_one_back() {
     let made = [Made { id: 5, us: 100, after: None }, Made { id: 1, us: 13_000, after: None }];
     title.queue(&made, 0, 2);
     // SAFETY: the test's own memory.
-    assert_eq!(unsafe { order.choose(4, || false) }, Taken { ahead: false, asks: true, builds: true });
+    assert_eq!(unsafe { order.choose(4, || false, || false) }, Taken { ahead: false, asks: true, builds: true });
     // The first one measured and found to do nothing of the kind: it goes.
     order.times.add(key(0x1000 + 5 * 16, 5), 100, NOTHING, 0);
     drop(order.until_done(Taken { ahead: false, asks: true, builds: true }));
     // SAFETY: as above.
-    assert_eq!(unsafe { order.choose(4, || true) }, Taken { ahead: true, asks: true, builds: true });
+    assert_eq!(unsafe { order.choose(4, || true, || false) }, Taken { ahead: true, asks: true, builds: true });
 }
 
 #[test]
@@ -301,7 +392,7 @@ impl Title {
     fn take(&mut self, order: Option<&Order>, most: u32, pass_due: bool) -> Option<(usize, Taken)> {
         assert!(*self.count > 0, "a thread takes only what its semaphore counted");
         // SAFETY: this memory, by one thread.
-        let taken = order.map_or_else(Taken::default, |o| unsafe { o.choose(most, || pass_due) });
+        let taken = order.map_or_else(Taken::default, |o| unsafe { o.choose(most, || pass_due, || false) });
         *self.read = (*self.read + 1) % PLACES as u32;
         *self.count -= 1;
         let task = self.ring[*self.read as usize];
@@ -513,7 +604,7 @@ fn nothing_is_moved_past_the_batchs_end_or_in_a_ring_it_does_not_know() {
     title.ring[1..=3].copy_from_slice(&end[1..=3]);
     let ring = title.ring.clone();
     // SAFETY: the test's own memory.
-    assert_eq!(unsafe { order.choose(4, || false) }, Taken::default());
+    assert_eq!(unsafe { order.choose(4, || false, || false) }, Taken::default());
     assert_eq!(title.ring, ring);
     // The same tasks with no end between: the long one goes first, the
     // others keep their order; with the most ahead, none does.
@@ -526,9 +617,9 @@ fn nothing_is_moved_past_the_batchs_end_or_in_a_ring_it_does_not_know() {
     let ring = title.ring.clone();
     // SAFETY: as above.
     unsafe {
-        assert_eq!(order.choose(0, || false), Taken::default());
+        assert_eq!(order.choose(0, || false, || false), Taken::default());
         assert_eq!(title.ring, ring);
-        let taken = order.choose(4, || false);
+        let taken = order.choose(4, || false, || false);
         assert_eq!(taken, Taken { ahead: true, ..Taken::default() });
         assert_eq!(title.ring[1..=4], [ring[3], ring[1], ring[2], 0]);
         assert_eq!(order.ahead.load(Ordering::Relaxed), 1);
@@ -537,13 +628,13 @@ fn nothing_is_moved_past_the_batchs_end_or_in_a_ring_it_does_not_know() {
         // Numbers that do not go up, or an entry that is no record: as it is.
         title.ring.copy_from_slice(&ring[..]);
         title.tasks[1][5] = 0;
-        assert_eq!(order.choose(4, || false), Taken::default());
+        assert_eq!(order.choose(4, || false, || false), Taken::default());
         title.ring[1] += 8;
-        assert_eq!(order.choose(4, || false), Taken::default());
+        assert_eq!(order.choose(4, || false, || false), Taken::default());
         // Nothing in the ring.
         *title.count = 0;
         order.places = title.places();
-        assert_eq!(order.choose(4, || false), Taken::default());
+        assert_eq!(order.choose(4, || false, || false), Taken::default());
     }
 }
 
