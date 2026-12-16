@@ -3283,6 +3283,26 @@ pub(crate) fn before_resize() {
     p.wait();
 }
 
+/// The swap chain is about to be let go for another on the same window
+/// (`crate::fsrsc::at_boundary`): nothing of ours holds it, where
+/// [`before_resize`] keeps the presenting side and its swap chain. What
+/// generated is taken up again at the next present, on the swap chain it is
+/// given then.
+pub(crate) fn swap_chain_goes() {
+    let mut presenting = held(&PRESENTING);
+    let Some(mut p) = presenting.take() else { return };
+    DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
+    RUN_LET_GO.fetch_add(p.waiting.len() as u64, Relaxed);
+    p.waiting.clear();
+    p.wait();
+    p.land();
+    drop(p);
+    forget_inputs();
+    GENERATED_EACH.store(0, Relaxed);
+    RUNNING.store(0, Relaxed);
+    tracing::info!("frame generation: let go with the swap chain it presented on; taken up again at the next present");
+}
+
 /// Whether the steps between shown pictures start when the card has made
 /// the first generated one (`LEONIDA_FG_PACE_MADE`, on unless `0`) or at the
 /// title's present, as before.

@@ -1051,6 +1051,72 @@ mod graphics_queue_calls_tests {
         assert_eq!(host.matches(&format!(".{}(", "ResizeBuffers")).count(), 1);
     }
 
+    /// A change of swap chain on the window it shows in
+    /// (`crate::fsrsc::at_boundary`) is asked for at each present, behind
+    /// the check of the window and before a presenter is made; and the
+    /// presenter there is let go as before a resize, with nothing of ours
+    /// holding its swap chain: a window has one flip-model swap chain.
+    #[test]
+    fn a_change_of_swap_chain_lets_the_presenter_go_first() {
+        let host = include_str!("host.rs");
+        let in_order = |body: &str, steps: &[&str]| {
+            let mut from = 0;
+            for step in steps {
+                let at = body[from..].find(step).unwrap_or_else(|| panic!("`{step}` is missing, or out of order"));
+                from += at + step.len();
+            }
+        };
+        let present = fn_span(host, "present");
+        in_order(
+            &host[present.0..present.1],
+            &[
+                "!window_alive(p.hwnd)",
+                "if presenter.is_some() {",
+                "crate::fsrsc::at_boundary(|| self.let_presenter_go(&mut presenter));",
+                "if presenter.is_none() {",
+                "self.presenter(width, height, format)",
+                "crate::fsrsc::at_present()",
+            ],
+        );
+        let go = fn_span(host, "let_presenter_go");
+        in_order(
+            &host[go.0..go.1],
+            &[
+                "settle_now(WHY_SYNC);",
+                "crate::dlssfg::swap_chain_goes();",
+                "crate::slfg::resizing();",
+                "if crate::fsrsc::resizing() {",
+                "if !self.graphics_ran() {",
+                "return false;",
+                "crate::fsrsc::let_go();",
+                "crate::framewarp::resized();",
+                "SHOWN_IN.store(0, Ordering::Release);",
+                "presenter.take()",
+                "released(swap_chain)",
+                "true",
+            ],
+        );
+        // It leaves early only where the graphics queue did not run empty,
+        // and where there is no presenter.
+        assert_eq!(host[go.0..go.1].matches("return").count(), 2);
+        // Frame generation's own presenting side holds the swap chain too.
+        let dlssfg = include_str!("dlssfg.rs");
+        let goes = fn_span(dlssfg, "swap_chain_goes");
+        in_order(&dlssfg[goes.0..goes.1], &["held(&PRESENTING)", "presenting.take()", "p.wait();", "GENERATED_EACH.store(0, Relaxed);"]);
+    }
+
+    /// [`super::released`] gives up the caller's reference and says how
+    /// many are left: none where nothing else holds the object.
+    #[test]
+    fn a_released_object_says_how_many_still_hold_it() {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory2};
+        // SAFETY: plain object creation.
+        let factory: IDXGIFactory2 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.expect("a DXGI factory");
+        let held = factory.clone();
+        assert_eq!(super::released(factory), 1);
+        assert_eq!(super::released(held), 0);
+    }
+
     /// sparse.rs maps tiles in exactly one place, `fn update`, and `update`
     /// runs only inside `Host::tiles_send` (which holds the graphics queue's
     /// lock): a second mapping call, or `update` called from elsewhere, would
@@ -11407,8 +11473,8 @@ impl Host {
     /// Waits until the graphics queue has run all it was given, waits of it
     /// for fences of others included (`crate::fsrsc`'s swap chain, whose
     /// fences go back to 0 at a resize); bounded, with a line where it is
-    /// not done by then.
-    fn graphics_ran(&self) {
+    /// not done by then. Whether it has.
+    fn graphics_ran(&self) -> bool {
         // SAFETY: plain object creation and a signal on our queue.
         let fence = unsafe { self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) };
         let sent = fence.and_then(|fence| {
@@ -11420,18 +11486,19 @@ impl Host {
             Ok(fence) => fence,
             Err(e) => {
                 tracing::warn!(error = %e, "swap chain: the graphics queue could not be waited for");
-                return;
+                return false;
             }
         };
         let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
         // SAFETY: our fence (a removed device's reads as done).
         while unsafe { fence.GetCompletedValue() } < 1 {
             if std::time::Instant::now() >= until {
-                tracing::warn!("swap chain: the graphics queue still runs after 2 s; its buffers are made again");
-                return;
+                tracing::warn!("swap chain: the graphics queue still runs after 2 s");
+                return false;
             }
             std::thread::sleep(std::time::Duration::from_micros(200));
         }
+        true
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -18406,7 +18473,17 @@ impl Host {
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
+            // (AMD's swap chain, as it goes, signals a fence of its own on
+            // the graphics queue where its generation runs there: outside
+            // that queue's lock, and nothing of ours waits for it.)
             *presenter = None;
+        }
+        // AMD's swap chain (`crate::fsrsc`) is there only while FSR's frames
+        // are asked of it: where that changed and has lasted, or it was
+        // given up, the presenter is let go here, between two presents and
+        // outside every call of AMD's, and made below with the other one.
+        if presenter.is_some() {
+            crate::fsrsc::at_boundary(|| self.let_presenter_go(&mut presenter));
         }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -18838,6 +18915,44 @@ impl Host {
         }
     }
 
+    /// Lets the presenter go for another swap chain to be made for the same
+    /// window (`crate::fsrsc::at_boundary`): as where its window was
+    /// destroyed, and with nothing of ours left holding its swap chain, since
+    /// a window has one flip-model swap chain at a time. False, with the
+    /// presenter kept, where the graphics queue did not run empty: it may
+    /// still wait for a fence of AMD's swap chain.
+    fn let_presenter_go(&self, presenter: &mut Option<Presenter>) -> bool {
+        // As before a resize: nothing of ours still holds a back buffer.
+        settle_now(WHY_SYNC);
+        // Frame generation's presenting side holds the swap chain itself.
+        crate::dlssfg::swap_chain_goes();
+        crate::slfg::resizing();
+        if crate::fsrsc::resizing() {
+            if !self.graphics_ran() {
+                return false;
+            }
+            crate::fsrsc::let_go();
+        }
+        crate::framewarp::resized();
+        // Not the window shown in until the next one is made.
+        SHOWN_IN.store(0, Ordering::Release);
+        let Some(p) = presenter.take() else { return true };
+        SAME_WINDOW.store(p.hwnd.0 as usize, Ordering::Relaxed);
+        let Presenter { swap_chain, copy, ahead, .. } = p;
+        drop((copy, ahead));
+        // (AMD's swap chain, as it goes, signals a fence of its own on the
+        // graphics queue where its generation runs there: outside that
+        // queue's lock, and nothing of ours waits for it.)
+        let left = released(swap_chain);
+        if left != 0 {
+            tracing::warn!(
+                left,
+                "swap chain: still held as it is let go for another; the window may refuse the next one until it is released"
+            );
+        }
+        true
+    }
+
     fn presenter(
         &self,
         width: u32,
@@ -19008,7 +19123,11 @@ impl Host {
             let display_mode = std::env::var("LEONIDA_DISPLAY_MODE")
                 .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
                 .unwrap_or_default();
-            if starts_borderless(&display_mode) {
+            // (A window whose swap chain alone was made again keeps the mode
+            // it is in: the player may have changed it since the start.)
+            if SAME_WINDOW.swap(0, Ordering::Relaxed) == hwnd.0 as usize {
+                tracing::info!("display mode: kept, the swap chain alone was made again for the window");
+            } else if starts_borderless(&display_mode) {
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                     Some(hwnd),
                     WM_APP_BORDERLESS,
@@ -19077,6 +19196,20 @@ fn title_window() -> Option<HWND> {
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
     found
 }
+
+/// Gives up the caller's reference to `object`; the references left, as
+/// its `Release` counts them.
+fn released<T: windows::core::Interface>(object: T) -> u32 {
+    let raw = object.into_raw();
+    // SAFETY: a live COM object, whose first pointer is its `IUnknown`
+    // table; the reference given up is the one `into_raw` handed over.
+    unsafe { ((**raw.cast::<*const windows::core::IUnknown_Vtbl>()).Release)(raw) }
+}
+
+/// The window whose presenter was let go for another swap chain
+/// ([`Host::let_presenter_go`]); 0: none. The next presenter, if it is for
+/// that window, leaves its display mode as it is.
+static SAME_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

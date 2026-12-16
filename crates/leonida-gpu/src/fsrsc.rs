@@ -2,7 +2,8 @@
 //! (`dx12/ffx_api_framegeneration_dx12.h`, `frame-interpolation-swap-chain.md`) in place of ours, which presents from
 //! a queue and threads of its own and paces the generated frames and the title's itself. Off unless
 //! `LEONIDA_FSR_FG_SWAPCHAIN=1`, and then only where FSR is what generates as the first swap chain is made
-//! ([`choice`]); fixed for the run there, and made again with the window if that changes.
+//! ([`choice`]); whether the run has it is fixed there. It is made again with the window if that changes, and is there
+//! only while it generates (below).
 //!
 //! Why: [`crate::dlssfg`]'s pacer presents on the graphics queue, so where the card is the limit the title's own
 //! picture waits behind the next frame's rendering, and the pictures come in pairs.
@@ -27,8 +28,12 @@
 //!   values, so the queue is let run empty first ([`crate::host`]).
 //! - It always presents with tearing where the system has it ([`Start::tearing_off`]).
 //!
-//! With another generator of the layer's picked in the menu, or once given up ([`give_up`]), its generation is off and
-//! [`crate::dlssfg`] presents on it as on ours, as on Streamline's.
+//! While it does not generate, a present through it still costs a copy on its queue, a wait of the graphics queue for
+//! it and its wait for the frame before: so it is there only while FSR's frames are asked of it. Once given up
+//! ([`give_up`]), at the next present, or with frame generation off or another generator of the layer's picked in the
+//! menu for [`SETTLED`] presents in a row, the presenter is let go and a plain swap chain made for the window
+//! ([`at_boundary`], [`change`]); it is made again the same way once FSR's frames have been asked for as long. Until
+//! then its generation is off and [`crate::dlssfg`] presents on it as on ours, as on Streamline's.
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -444,6 +449,174 @@ fn presents_since(before: Option<u32>, now: Option<u32>) -> u32 {
     }
 }
 
+/// The swap chain a window's presents go through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Chain {
+    /// The layer's own.
+    Plain,
+    /// AMD's, which generates and shows FSR's frames.
+    Amd,
+}
+
+/// What says which one a present should go through.
+#[derive(Clone, Copy, Debug)]
+struct Asked {
+    /// The run has AMD's swap chain ([`choice`], as the first swap chain was made).
+    chosen: bool,
+    gave_up: bool,
+    /// FSR is the generator frames are asked of.
+    fsr: bool,
+    /// Frame generation is on, and FSR generates.
+    frames: bool,
+}
+
+/// What is done about the swap chain at a present, before anything of it is recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    Keep,
+    /// AMD's is let go and a plain one made for the window.
+    ToPlain,
+    /// The plain one is let go and AMD's made for the window.
+    ToAmd,
+    /// AMD's was asked back and another was made: it is not asked for again in this run.
+    NotAgain,
+}
+
+/// Presents in a row that should go through the other swap chain before it is made: turning frame generation off and
+/// on in the menu, or stepping through its generators, makes none.
+const SETTLED: u32 = 120;
+
+/// What [`change`] keeps from one present to the next.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Settling {
+    /// The presents in a row that should have gone through the other swap chain.
+    differs: u32,
+    /// AMD's was asked back at the last present: it presents by now, or never will.
+    awaited: bool,
+}
+
+/// The swap chain a present should go through: AMD's only while FSR's frames are asked of it.
+fn wanted_chain(asked: Asked) -> Chain {
+    if asked.chosen && !asked.gave_up && asked.fsr && asked.frames { Chain::Amd } else { Chain::Plain }
+}
+
+/// The rule of [`Change`], at a present that would go through `current`. Given up, AMD's goes at once: that is for
+/// the run. Otherwise only once the other one has been wanted for [`SETTLED`] presents in a row.
+fn change(current: Chain, asked: Asked, settling: &mut Settling) -> Change {
+    if !asked.chosen {
+        return Change::Keep;
+    }
+    let awaited = std::mem::take(&mut settling.awaited);
+    let wanted = wanted_chain(asked);
+    if wanted == current {
+        settling.differs = 0;
+        return Change::Keep;
+    }
+    if awaited && current == Chain::Plain {
+        settling.differs = 0;
+        return Change::NotAgain;
+    }
+    settling.differs += 1;
+    if settling.differs < SETTLED && !asked.gave_up {
+        return Change::Keep;
+    }
+    settling.differs = 0;
+    match wanted {
+        Chain::Plain => Change::ToPlain,
+        Chain::Amd => Change::ToAmd,
+    }
+}
+
+/// [`change`], and what it asks for done: `let_go` lets the presenter go, so that the next one is made with the
+/// swap chain wanted (false: it could not, and is asked again at the next present); `not_again` gives AMD's up.
+fn act(
+    current: Chain,
+    asked: Asked,
+    settling: &mut Settling,
+    not_again: impl FnOnce(),
+    let_go: impl FnOnce() -> bool,
+) -> Change {
+    let change = change(current, asked, settling);
+    match change {
+        Change::Keep => {}
+        Change::NotAgain => not_again(),
+        Change::ToPlain | Change::ToAmd => {
+            if let_go() {
+                settling.awaited = change == Change::ToAmd;
+            } else {
+                settling.differs = SETTLED - 1;
+            }
+        }
+    }
+    change
+}
+
+/// The swap chain to make for a presenter after the first: AMD's only while it is wanted; `Err` where it would be
+/// and cannot ([`Start::tearing_off`], which the first one's [`choice`] refused too), given up for the run.
+fn made_now(asked: Asked, tearing_off: bool) -> Result<Chain, &'static str> {
+    match wanted_chain(asked) {
+        Chain::Amd if tearing_off => {
+            Err("presents without tearing are needed now (LEONIDA_NO_TEARING, or an output larger than the monitor)")
+        }
+        chain => Ok(chain),
+    }
+}
+
+/// Whether the run has AMD's swap chain, decided as the first swap chain is made ([`swap_chain`]).
+static CHOSEN: OnceLock<bool> = OnceLock::new();
+
+static SETTLING: Mutex<Settling> = Mutex::new(Settling { differs: 0, awaited: false });
+
+/// What is asked now. (Off, nothing else is asked.)
+fn asked_now() -> Asked {
+    let chosen = CHOSEN.get() == Some(&true);
+    Asked {
+        chosen,
+        gave_up: chosen && gave_up(),
+        fsr: chosen && crate::dlssfg::chosen_is_fsr(),
+        frames: chosen && crate::dlssfg::fsr_count().is_ok_and(|n| n > 0),
+    }
+}
+
+/// At each present with a presenter, before anything of it is recorded and outside every call of AMD's: whether the
+/// window's swap chain is still the one wanted ([`change`]). `let_go` lets the presenter and its swap chain go, as
+/// before a resize, for the caller to make the next one ([`swap_chain`] then gives AMD's or leaves the plain one);
+/// false where it could not. Nothing where the run never had AMD's swap chain.
+pub(crate) fn at_boundary(let_go: impl FnOnce() -> bool) {
+    let asked = asked_now();
+    if !asked.chosen {
+        return;
+    }
+    let current = if presents() { Chain::Amd } else { Chain::Plain };
+    let mut settling = SETTLING.lock().unwrap_or_else(|e| e.into_inner());
+    let not_again = || {
+        GAVE_UP.store(true, Release);
+        not_used("it was asked back for FSR's frames and another swap chain was made");
+    };
+    let mut gone = false;
+    let change = act(current, asked, &mut settling, not_again, || {
+        gone = let_go();
+        gone
+    });
+    match change {
+        _ if !gone => {}
+        Change::ToPlain => tracing::info!(
+            "FSR frame generation: AMD's swap chain is let go ({}); a plain swap chain presents from this present",
+            if asked.gave_up {
+                "given up for the run"
+            } else if !asked.fsr {
+                "another generator has the frames"
+            } else {
+                "frame generation is off"
+            }
+        ),
+        Change::ToAmd => tracing::info!(
+            "FSR frame generation: FSR's frames are asked for again; the plain swap chain is let go for AMD's"
+        ),
+        Change::Keep | Change::NotAgain => {}
+    }
+}
+
 /// AMD's swap chain for `hwnd` on `queue` in place of a plain one, where this run has it ([`choice`], said once where
 /// it was asked for and is not); none leaves the plain one to the caller. `tearing_off`: [`Start::tearing_off`].
 pub(crate) fn swap_chain(
@@ -453,7 +626,6 @@ pub(crate) fn swap_chain(
     desc: &DXGI_SWAP_CHAIN_DESC1,
     tearing_off: bool,
 ) -> Option<IDXGISwapChain3> {
-    static CHOSEN: OnceLock<bool> = OnceLock::new();
     let chosen = *CHOSEN.get_or_init(|| {
         let asked = says_on(std::env::var("LEONIDA_FSR_FG_SWAPCHAIN").ok().as_deref());
         // (Off, nothing else is asked.)
@@ -479,6 +651,16 @@ pub(crate) fn swap_chain(
     });
     if !chosen || gave_up() {
         return None;
+    }
+    // After the first: only while FSR's frames are asked of it, and not where it would tear against what is asked.
+    match made_now(asked_now(), tearing_off) {
+        Ok(Chain::Amd) => {}
+        Ok(Chain::Plain) => return None,
+        Err(why) => {
+            GAVE_UP.store(true, Release);
+            not_used(why);
+            return None;
+        }
     }
     // One at a time on a window: the one before, if the presenter could not be finished with it.
     let_go();
@@ -613,12 +795,13 @@ fn turn_off(r: &mut Running) {
     tracing::info!("FSR frame generation: AMD's swap chain generates none now; its context is let go");
 }
 
-/// Its generation is off for the rest of the run: the layer's own pacer has FSR's frames from the next present.
+/// Its generation is off for the rest of the run: from the next present the layer's own pacer has FSR's frames, on a
+/// plain swap chain ([`at_boundary`]).
 fn give_up(r: &mut Running, why: &str) {
     GAVE_UP.store(true, Release);
     WANTS.store(false, Relaxed);
     tracing::error!(
-        "FSR frame generation: AMD's swap chain generates no more in this run ({why}); leonida's own pacer shows FSR's frames, through it"
+        "FSR frame generation: AMD's swap chain generates no more in this run ({why}); leonida's own pacer shows FSR's frames, on a plain swap chain from the next present"
     );
     turn_off(r);
 }
@@ -647,7 +830,8 @@ pub(crate) fn at_present() -> bool {
     its
 }
 
-/// Another generator of the layer's has the present: its own generation is off.
+/// Another generator of the layer's has the present: its own generation is off. (Its swap chain goes once that has
+/// lasted, [`at_boundary`].)
 pub(crate) fn stand_aside() {
     if !presents() {
         return;
@@ -871,7 +1055,8 @@ pub(crate) fn resizing() -> bool {
     true
 }
 
-/// Its swap chain is let go (its window went): the context's reference here, the presenter's by the caller after.
+/// Its swap chain is let go (its window went, or a plain one takes its place): the context's reference here, the
+/// presenter's by the caller after.
 pub(crate) fn let_go() {
     let Some(mut r) = held().take() else { return };
     turn_off(&mut r);
@@ -1078,6 +1263,237 @@ mod tests {
             assert!(asked.reset);
             OK
         });
+    }
+
+    fn fsr_on() -> Asked {
+        Asked { chosen: true, gave_up: false, fsr: true, frames: true }
+    }
+
+    /// Every combination of what is asked.
+    fn every_fsr_on() -> impl Iterator<Item = Asked> {
+        (0..16u32).map(|bits| Asked {
+            chosen: bits & 1 != 0,
+            gave_up: bits & 2 != 0,
+            fsr: bits & 4 != 0,
+            frames: bits & 8 != 0,
+        })
+    }
+
+    /// Frame generation off in the menu, another generator picked, given up, or never chosen: the plain one.
+    #[test]
+    fn amds_swap_chain_is_wanted_only_while_it_generates() {
+        for a in every_fsr_on() {
+            let amd = a.chosen && !a.gave_up && a.fsr && a.frames;
+            assert_eq!(wanted_chain(a) == Chain::Amd, amd, "{a:?}");
+        }
+        assert_eq!(wanted_chain(fsr_on()), Chain::Amd);
+        assert_eq!(wanted_chain(Asked { frames: false, ..fsr_on() }), Chain::Plain);
+        assert_eq!(wanted_chain(Asked { fsr: false, ..fsr_on() }), Chain::Plain);
+        assert_eq!(wanted_chain(Asked { gave_up: true, ..fsr_on() }), Chain::Plain);
+        assert_eq!(wanted_chain(Asked { chosen: false, ..fsr_on() }), Chain::Plain);
+    }
+
+    /// The switch unset (or refused at the start): nothing is ever changed and nothing is counted.
+    #[test]
+    fn nothing_changes_where_amds_swap_chain_was_never_chosen() {
+        for a in every_fsr_on().filter(|a| !a.chosen) {
+            for current in [Chain::Plain, Chain::Amd] {
+                let mut s = Settling { differs: SETTLED, awaited: true };
+                assert_eq!(change(current, a, &mut s), Change::Keep, "{a:?}");
+                assert_eq!(s, Settling { differs: SETTLED, awaited: true });
+            }
+        }
+    }
+
+    #[test]
+    fn given_up_amds_swap_chain_goes_at_the_next_present() {
+        for a in every_fsr_on().filter(|a| a.chosen && a.gave_up) {
+            let mut s = Settling::default();
+            assert_eq!(change(Chain::Amd, a, &mut s), Change::ToPlain, "{a:?}");
+            assert_eq!(s, Settling::default());
+            // And the plain one stays, whatever is asked after.
+            for _ in 0..3 * SETTLED {
+                assert_eq!(change(Chain::Plain, a, &mut s), Change::Keep, "{a:?}");
+            }
+        }
+    }
+
+    /// Off in the menu, or another generator picked: the plain one once that has lasted, not at the first present.
+    #[test]
+    fn off_or_another_generator_amds_swap_chain_goes_once_settled() {
+        for a in [Asked { frames: false, ..fsr_on() }, Asked { fsr: false, ..fsr_on() }] {
+            let mut s = Settling::default();
+            for n in 1..SETTLED {
+                assert_eq!(change(Chain::Amd, a, &mut s), Change::Keep, "{a:?} at {n}");
+            }
+            assert_eq!(change(Chain::Amd, a, &mut s), Change::ToPlain, "{a:?}");
+            assert_eq!(s, Settling::default());
+            assert_eq!(change(Chain::Plain, a, &mut s), Change::Keep, "{a:?}");
+        }
+    }
+
+    #[test]
+    fn amds_swap_chain_comes_back_once_fsr_generating_has_settled() {
+        let mut s = Settling::default();
+        for n in 1..SETTLED {
+            assert_eq!(change(Chain::Plain, fsr_on(), &mut s), Change::Keep, "at {n}");
+        }
+        assert_eq!(change(Chain::Plain, fsr_on(), &mut s), Change::ToAmd);
+        assert_eq!(s, Settling::default());
+        assert_eq!(change(Chain::Amd, fsr_on(), &mut s), Change::Keep);
+    }
+
+    /// Off and on in the menu, or a walk through the generators: the count starts again each time it is as it was.
+    #[test]
+    fn a_flicker_makes_no_swap_chain() {
+        let off = Asked { frames: false, ..fsr_on() };
+        let mut s = Settling::default();
+        for _ in 0..10 {
+            for _ in 1..SETTLED {
+                assert_eq!(change(Chain::Amd, off, &mut s), Change::Keep);
+            }
+            assert_eq!(change(Chain::Amd, fsr_on(), &mut s), Change::Keep);
+            assert_eq!(s.differs, 0);
+        }
+        for _ in 0..10 {
+            for _ in 1..SETTLED {
+                assert_eq!(change(Chain::Plain, fsr_on(), &mut s), Change::Keep);
+            }
+            assert_eq!(change(Chain::Plain, off, &mut s), Change::Keep);
+            assert_eq!(s.differs, 0);
+        }
+    }
+
+    /// Asked back and another swap chain made in its place (Streamline's, Intel's): not asked for every [`SETTLED`]
+    /// presents for the rest of the run.
+    #[test]
+    fn asked_back_and_not_made_amds_swap_chain_is_not_asked_for_again() {
+        let mut s = Settling { differs: 0, awaited: true };
+        assert_eq!(change(Chain::Plain, fsr_on(), &mut s), Change::NotAgain);
+        assert_eq!(s, Settling::default());
+        // Made: nothing to say.
+        let mut s = Settling { differs: 0, awaited: true };
+        assert_eq!(change(Chain::Amd, fsr_on(), &mut s), Change::Keep);
+        assert_eq!(s, Settling::default());
+        // Given up as it was made (said there): the plain one stays.
+        let mut s = Settling { differs: 0, awaited: true };
+        assert_eq!(change(Chain::Plain, Asked { gave_up: true, ..fsr_on() }, &mut s), Change::Keep);
+        assert_eq!(s, Settling::default());
+    }
+
+    /// What [`act`] did: the change, how often the presenter was let go, how often it was given up.
+    fn acted(current: Chain, a: Asked, s: &mut Settling, lets_go: bool) -> (Change, u32, u32) {
+        let (mut let_go, mut not_again) = (0, 0);
+        let change = act(current, a, s, || not_again += 1, || {
+            let_go += 1;
+            lets_go
+        });
+        (change, let_go, not_again)
+    }
+
+    /// The presenter is let go exactly at a change, once, and at no other present.
+    #[test]
+    fn a_change_lets_the_presenter_go_once() {
+        let off = Asked { frames: false, ..fsr_on() };
+        let mut s = Settling::default();
+        for _ in 1..SETTLED {
+            assert_eq!(acted(Chain::Amd, off, &mut s, true), (Change::Keep, 0, 0));
+        }
+        assert_eq!(acted(Chain::Amd, off, &mut s, true), (Change::ToPlain, 1, 0));
+        assert_eq!(s, Settling::default());
+        assert_eq!(acted(Chain::Plain, off, &mut s, true), (Change::Keep, 0, 0));
+        // Given up: at once.
+        let gave_up = Asked { gave_up: true, ..fsr_on() };
+        assert_eq!(acted(Chain::Amd, gave_up, &mut Settling::default(), true), (Change::ToPlain, 1, 0));
+        // Back to AMD's: let go once, and AMD's is awaited at the next present.
+        let mut s = Settling { differs: SETTLED - 1, awaited: false };
+        assert_eq!(acted(Chain::Plain, fsr_on(), &mut s, true), (Change::ToAmd, 1, 0));
+        assert_eq!(s, Settling { differs: 0, awaited: true });
+        assert_eq!(acted(Chain::Amd, fsr_on(), &mut s, true), (Change::Keep, 0, 0));
+        // Not made then: given up, the presenter left alone.
+        let mut s = Settling { differs: 0, awaited: true };
+        assert_eq!(acted(Chain::Plain, fsr_on(), &mut s, true), (Change::NotAgain, 0, 1));
+    }
+
+    /// The presenter could not be let go (the graphics queue did not run empty): asked again at the next present,
+    /// and AMD's is not awaited.
+    #[test]
+    fn a_presenter_that_could_not_be_let_go_is_asked_again_at_the_next_present() {
+        let off = Asked { frames: false, ..fsr_on() };
+        let mut s = Settling { differs: SETTLED - 1, awaited: false };
+        assert_eq!(acted(Chain::Amd, off, &mut s, false), (Change::ToPlain, 1, 0));
+        assert_eq!(acted(Chain::Amd, off, &mut s, false), (Change::ToPlain, 1, 0));
+        assert_eq!(acted(Chain::Amd, off, &mut s, true), (Change::ToPlain, 1, 0));
+        assert_eq!(s, Settling::default());
+        let mut s = Settling { differs: SETTLED - 1, awaited: false };
+        assert_eq!(acted(Chain::Plain, fsr_on(), &mut s, false), (Change::ToAmd, 1, 0));
+        assert!(!s.awaited);
+        assert_eq!(acted(Chain::Plain, fsr_on(), &mut s, true), (Change::ToAmd, 1, 0));
+        assert!(s.awaited);
+        // Unless what is asked changed back meanwhile.
+        let mut s = Settling { differs: SETTLED - 1, awaited: false };
+        assert_eq!(acted(Chain::Amd, off, &mut s, false), (Change::ToPlain, 1, 0));
+        assert_eq!(acted(Chain::Amd, fsr_on(), &mut s, true), (Change::Keep, 0, 0));
+    }
+
+    /// A swap chain made later in the run (the window made again, a change back): AMD's only while it is wanted, and
+    /// given up where presents without tearing are needed by then.
+    #[test]
+    fn a_swap_chain_made_later_is_amds_only_while_wanted_and_never_against_tearing() {
+        for a in every_fsr_on() {
+            for tearing_off in [false, true] {
+                let made = made_now(a, tearing_off);
+                match (wanted_chain(a), tearing_off) {
+                    (Chain::Plain, _) => assert_eq!(made, Ok(Chain::Plain), "{a:?}"),
+                    (Chain::Amd, false) => assert_eq!(made, Ok(Chain::Amd), "{a:?}"),
+                    (Chain::Amd, true) => assert!(made.is_err_and(|why| why.contains("tearing")), "{a:?}"),
+                }
+            }
+        }
+        assert_eq!(made_now(fsr_on(), false), Ok(Chain::Amd));
+        assert!(made_now(fsr_on(), true).is_err());
+    }
+
+    /// The rules are what the module acts on: a swap chain is made through [`made_now`] before the one there is let
+    /// go and AMD's made, and a present's change is [`act`]'s, for the swap chain that presents.
+    #[test]
+    fn the_rules_are_the_ones_acted_on() {
+        let source = include_str!("fsrsc.rs");
+        let body = |from: &str, to: &str| {
+            let at = source.find(from).expect("the function");
+            &source[at..at + source[at..].find(to).expect("its end")]
+        };
+        let in_order = |body: &str, steps: &[&str]| {
+            let mut from = 0;
+            for step in steps {
+                let at = body[from..].find(step).unwrap_or_else(|| panic!("`{step}` is missing, or out of order"));
+                from += at + step.len();
+            }
+        };
+        in_order(
+            body(&format!("fn {}(", "swap_chain"), &format!("fn {}(", "not_used")),
+            &[
+                "if !chosen || gave_up() {",
+                "match made_now(asked_now(), tearing_off) {",
+                "Ok(Chain::Plain) => return None,",
+                "GAVE_UP.store(true, Release);",
+                "return None;",
+                "let_go();",
+                "match make(factory, queue, hwnd, desc) {",
+            ],
+        );
+        in_order(
+            body(&format!("fn {}(", "at_boundary"), &format!("fn {}(", "swap_chain")),
+            &[
+                "let asked = asked_now();",
+                "if !asked.chosen {",
+                "return;",
+                "let current = if presents() { Chain::Amd } else { Chain::Plain };",
+                "GAVE_UP.store(true, Release);",
+                "act(current, asked, &mut settling, not_again, || {",
+                "gone = let_go();",
+            ],
+        );
     }
 
     #[test]
