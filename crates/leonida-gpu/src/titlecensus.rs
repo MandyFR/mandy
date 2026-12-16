@@ -47,9 +47,11 @@ pub(crate) enum K {
     TakenCloseRingBytes,
     TakenCloseOther,
     TakenCloseOtherBytes,
+    TexRace,
+    TexRaceBytes,
 }
 
-const KINDS: usize = K::TakenCloseOtherBytes as usize + 1;
+const KINDS: usize = K::TexRaceBytes as usize + 1;
 /// Read sites kept apart; reads from more places count as [`OTHER`].
 pub(crate) const SITES_MOST: usize = 32;
 /// The site the reads past [`SITES_MOST`] places are kept under.
@@ -370,6 +372,16 @@ pub(crate) fn taken_line(counts: &[u64; KINDS], frames: f64) -> String {
     )
 }
 
+/// The texture events' race line.
+pub(crate) fn race_line(counts: &[u64; KINDS], frames: f64) -> String {
+    format!(
+        "  texture events per frame at an address whose previous upload's submission had not finished on the card: \
+         {:.2} ({:.2} MB)",
+        counts[K::TexRace as usize] as f64 / frames,
+        counts[K::TexRaceBytes as usize] as f64 / 1e6 / frames
+    )
+}
+
 /// The lines of the later counters over `frames` frames.
 pub(crate) fn more_lines(more: &More, frames: f64) -> Vec<String> {
     use crate::wcheap::Kind;
@@ -489,6 +501,19 @@ pub(crate) fn taken_gone(start: usize) {
     }
 }
 
+/// A texture event at an address whose previous upload was carried by
+/// submission `carried_by` at the earliest: counted if that may not have
+/// finished (`bytes`: the event's tiled bytes). Returns the earliest
+/// submission that carries this event's upload.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn texture_event(carried_by: u64, bytes: u64) -> u64 {
+    if on() && in_flight(carried_by, crate::host::finished()) {
+        CENSUS.add(K::TexRace, 1);
+        CENSUS.add(K::TexRaceBytes, bytes);
+    }
+    crate::host::started() + 1
+}
+
 /// A texture of `shape` was uploaded at an event ([`Census::upload`]).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn upload(shape: UploadShape, tiled: u64, uploaded: u64) {
@@ -508,6 +533,7 @@ pub(crate) fn report(frames: f64) {
         tracing::debug!("{line}");
     }
     tracing::debug!("{}", taken_line(&counts, frames));
+    tracing::debug!("{}", race_line(&counts, frames));
     for line in more_lines(&CENSUS.take_more(), frames) {
         tracing::debug!("{line}");
     }
@@ -802,6 +828,19 @@ mod tests {
             "  taken buffers per frame: uses by lists under an open write lock 1.00; write locks opened while work using \
              the buffer had not finished on the card 2.00, opened within a frame of a use 3.00; sent up at a write lock's \
              close: ring members 8.0 (7.79 MB), others 0.0 (0.00 MB)"
+        );
+    }
+
+    #[test]
+    fn texture_race_line() {
+        let census = Census::new();
+        census.add(K::TexRace, 3);
+        census.add(K::TexRaceBytes, 165_000);
+        let (counts, _) = census.take();
+        assert_eq!(
+            race_line(&counts, 1.0),
+            "  texture events per frame at an address whose previous upload's submission had not finished on the card: \
+             3.00 (0.17 MB)"
         );
     }
 

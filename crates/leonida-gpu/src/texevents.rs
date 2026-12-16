@@ -3201,6 +3201,10 @@ struct Filled {
     hash: Option<blake3::Hash>,
     frame: u64,
     checked: u64,
+    /// The earliest submission that carries the last event's upload (the
+    /// census of the title's write-combined heap, `crate::titlecensus`).
+    #[cfg(feature = "diagnostics")]
+    carried_by: u64,
 }
 
 /// How a title texture is detiled into its host copy: for the host copy it
@@ -3877,6 +3881,10 @@ fn feed_made(
     let frame = crate::frame::current();
     with_objects(|o| {
         let p = o.filled.entry(address).or_default();
+        #[cfg(feature = "diagnostics")]
+        {
+            p.carried_by = crate::titlecensus::texture_event(p.carried_by, tiled_read);
+        }
         p.fill = fill;
         p.told |= !matches!(fill, Fill::Made);
         p.from = from;
