@@ -242,6 +242,63 @@ pub(crate) fn list_lately() -> bool {
     env_default_on(&ON, "LEONIDA_LIST_LATELY", "a list's last texture uses and held copies answered with no lock")
 }
 
+/// How a shortcut whose answer can be checked runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Short {
+    Off,
+    On,
+    /// Taken, and the long way gone as well: a difference is said as an error.
+    Check,
+}
+
+/// [`Short`] of a variable's value: `1`, `on`, `true`, `yes`; `check`; off
+/// for anything else.
+fn short_of(value: Option<&str>) -> Short {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => Short::On,
+        Some("check") => Short::Check,
+        _ => Short::Off,
+    }
+}
+
+fn short(cell: &OnceLock<Short>, var: &str, label: &str) -> Short {
+    *cell.get_or_init(|| {
+        let mode = short_of(std::env::var(var).ok().as_deref());
+        tracing::info!(?mode, "perf: {label} ({var})");
+        mode
+    })
+}
+
+/// Whether a list answers a pipeline it bound lately from its own short table
+/// (`LEONIDA_PIPELINE_LATELY`, `crate::host` `HostList::binds_pipeline`; off).
+pub(crate) fn pipeline_lately() -> Short {
+    static ON: OnceLock<Short> = OnceLock::new();
+    short(&ON, "LEONIDA_PIPELINE_LATELY", "a list's pipeline bound lately not noted again")
+}
+
+/// Whether a bind looks for the entries of a table its program takes as a
+/// slot only where the program has any (`LEONIDA_SLOT_VIEWS_ASKED`,
+/// `crate::draw` `slot_views`; off).
+pub(crate) fn slot_views_asked() -> Short {
+    static ON: OnceLock<Short> = OnceLock::new();
+    short(&ON, "LEONIDA_SLOT_VIEWS_ASKED", "a table's entries taken as slots looked for only where a program has some")
+}
+
+/// A shortcut checked ([`Short::Check`]) answered as the long way, or not: the
+/// first 16 differences of `var` are said, and how many were checked at each
+/// doubling from 65,536 on.
+pub(crate) fn checked(var: &str, counts: &[std::sync::atomic::AtomicU64; 2], same: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = counts[0].fetch_add(1, Relaxed) + 1;
+    let wrong = if same { counts[1].load(Relaxed) } else { counts[1].fetch_add(1, Relaxed) + 1 };
+    if !same && wrong <= 16 {
+        tracing::error!(n, "{var}=check: the shortcut answered otherwise than the long way");
+    }
+    if n >= 1 << 16 && n.is_power_of_two() {
+        tracing::info!("{var}=check: {n} answers checked, {wrong} different");
+    }
+}
+
 /// Whether the logs of ended views and of host copy changes keep 262,144
 /// entries each instead of 16,384 and 4,096, read by direct index
 /// (`LEONIDA_STREAM_HISTORY`, `crate::descriptor::history_window`; on by
@@ -434,5 +491,15 @@ mod tests {
                 "{v:?} should turn the flag off"
             );
         }
+    }
+
+    #[test]
+    fn a_checked_switch_reads() {
+        use super::{Short, short_of};
+        assert_eq!(short_of(None), Short::Off);
+        assert_eq!(short_of(Some("0")), Short::Off);
+        assert_eq!(short_of(Some(" on ")), Short::On);
+        assert_eq!(short_of(Some("1")), Short::On);
+        assert_eq!(short_of(Some("Check")), Short::Check);
     }
 }

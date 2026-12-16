@@ -32,6 +32,7 @@ pub mod callhook;
 mod relocate;
 mod replay;
 pub mod resolve;
+pub mod sample;
 mod stacks;
 mod threads;
 mod thunks;

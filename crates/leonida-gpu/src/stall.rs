@@ -153,6 +153,8 @@ pub(crate) struct Noted {
     /// The profiler's zone of it (`leonida_tracy`).
     #[allow(dead_code)]
     zone: leonida_tracy::Zone,
+    #[allow(dead_code)]
+    work: crate::phasework::Work,
 }
 
 /// The profiler's zone of `what`.
@@ -192,8 +194,9 @@ impl Drop for Noted {
 /// line, the time from [`COARSE`].
 pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     let zone = zone(what);
+    let work = crate::phasework::enter(crate::phasework::Kind::Wait);
     let Some(s) = slot() else {
-        return Noted { before: None, zone };
+        return Noted { before: None, zone, work };
     };
     #[cfg(feature = "diagnostics")]
     s.counts[0].store(s.counts[0].load(Relaxed) + 1, Relaxed);
@@ -201,7 +204,7 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     s.arg.store(arg, Relaxed);
     s.since.store(coarse(), Relaxed);
     s.what.store(what as u32, Relaxed);
-    Noted { before: Some(before), zone }
+    Noted { before: Some(before), zone, work }
 }
 
 /// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since

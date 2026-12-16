@@ -168,6 +168,23 @@ fn read_stack_bounds(teb: *const usize) -> Option<(usize, usize)> {
     (ok && read == size_of::<[usize; 2]>()).then_some((bounds[0], bounds[1]))
 }
 
+/// The end of `thread`'s stack; `None` if the system does not say.
+pub(crate) fn stack_end(thread: HANDLE) -> Option<usize> {
+    // SAFETY: zeroed is valid for plain data the system fills.
+    let mut info: BasicInfo = unsafe { std::mem::zeroed() };
+    // SAFETY: writes `info`, whose layout and size are the system's.
+    let status = unsafe {
+        NtQueryInformationThread(
+            thread,
+            ThreadBasicInformation,
+            (&raw mut info).cast(),
+            size_of::<BasicInfo>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    (status == 0).then(|| read_stack_bounds(info.teb)).flatten().map(|(high, _)| high)
+}
+
 /// The thread's frames and its current and base scheduling priority (0-31).
 fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);

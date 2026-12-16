@@ -2934,6 +2934,7 @@ impl State {
             slots.resize_with(s + 1, SlotTable::default);
         }
         let at = &mut slots[s];
+        crate::phasework::count(crate::phasework::Count::SameTable, u32::from(at.table == handle));
         if let Some(layout) = crate::tablefill::noted(handle) {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
@@ -3620,6 +3621,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = leonida_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        let _work = crate::phasework::enter(crate::phasework::Kind::Bind);
         // The constants this bind copies on the card wait once for the shader
         // work recorded before it (`crate::barriers::card_copy_before`).
         list.owe_card_copy_wait();
@@ -3664,6 +3666,7 @@ impl State {
         }
         let root = p.root.as_raw() as usize;
         self.bind_root_if_changed(compute, root, || {
+            let _work = crate::phasework::enter(crate::phasework::Kind::CardPipeline);
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -3676,13 +3679,13 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            {
+                let _work = crate::phasework::enter(crate::phasework::Kind::CardPipeline);
+                // SAFETY: an open list and a live pipeline.
+                unsafe { l.SetPipelineState(&p.pso) };
+            }
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
-            // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            list.binds_pipeline(&p.pso, &p.root, &p.name);
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -4144,6 +4147,7 @@ impl State {
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
         let _zone = leonida_tracy::zone_fine!("draw: heap buffer views pass");
+        let _work = crate::phasework::enter(crate::phasework::Kind::HeapPass);
         let id = list.id();
         if Self::fast_heap_tables()
             && self.heap_tables[0].0 == id
@@ -4667,6 +4671,7 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        let card = crate::phasework::enter(crate::phasework::Kind::CardDraw);
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -4686,6 +4691,7 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        drop(card);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -5503,6 +5509,7 @@ impl State {
                     let cells = self.cells_before(list);
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                    let _work = crate::phasework::enter(crate::phasework::Kind::CardDraw);
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     #[cfg(feature = "diagnostics")]
@@ -5665,6 +5672,7 @@ impl State {
         made: &mut Vec<(u8, u32)>,
         (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let _work = crate::phasework::enter(crate::phasework::Kind::Tables);
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let Some(heap) = (match self.heaps[0] {
@@ -5778,15 +5786,7 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
-                .iter()
-                .filter(|&&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(u32::from(k))
-                })
-                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+            let viewed = slot_views(crate::perf_flags::slot_views_asked(), built, table_plan.every_slot, &table_plan.slot_bits, &reads);
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -5970,6 +5970,7 @@ impl State {
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
+        let _work = (!stands).then(|| crate::phasework::enter(crate::phasework::Kind::TableMade));
         if !stands {
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
@@ -5981,7 +5982,8 @@ impl State {
                 Described::Transient(layout) => layout,
                 _ => 0,
             };
-            let from_before = std::mem::take(&mut built.prior)
+            let prior = std::mem::take(&mut built.prior);
+            let from_before = prior
                 && layout != 0
                 && built.layout == layout
                 && built.part == self.part
@@ -5989,6 +5991,19 @@ impl State {
                 && built.live == self.live.serial()
                 && built.heap == heap_key
                 && built.counts.moved == now.moved;
+            use crate::phasework::Count;
+            if !from_before {
+                let why = if !prior || layout == 0 {
+                    Count::NoneBefore
+                } else if built.layout != layout {
+                    Count::OtherLayout
+                } else if built.counts.moved != now.moved {
+                    Count::Moved
+                } else {
+                    Count::OtherList
+                };
+                crate::phasework::count(why, 1);
+            }
             built.made = false;
             std::mem::swap(&mut built.entries, &mut built.before);
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
@@ -6010,10 +6025,14 @@ impl State {
                     "descriptor tables: the list before is short of a record, a word or a place for some entry; built whole (said once)"
                 );
             }
+            let could = from_before;
             let from_before = from_before
                 && count == built.count
                 && names_the_same(&built.entries, &built.before, built.records.len())
                 && sized_for(count, built.words.len(), built.at.len());
+            if could && !from_before {
+                crate::phasework::count(Count::OtherNames, 1);
+            }
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -6104,10 +6123,14 @@ impl State {
             (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
+            crate::phasework::count(Count::Entries, built.entries.len() as u32);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
             if !from_before {
                 return Some(());
             }
+            crate::phasework::count(Count::FromBefore, 1);
+            crate::phasework::count(Count::Same, u32::from(!changed));
+            crate::phasework::count(Count::Carried, carried as u32);
             tablefill::add(N::Carries, 1);
             tablefill::add(N::Carried, carried);
             tablefill::add(N::CarriesInPlace, u64::from(!changed));
@@ -6617,6 +6640,7 @@ impl State {
                     constants(leonida_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset)) => {
+                    crate::phasework::count(crate::phasework::Count::ConstantViews, 1);
                     let index = self.single(heap_key, host)?;
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
@@ -6957,11 +6981,13 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            let card = crate::phasework::enter(crate::phasework::Kind::CardDraw);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            drop(card);
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
@@ -7266,11 +7292,13 @@ impl State {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
             }
+            let card = crate::phasework::enter(crate::phasework::Kind::CardDraw);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            drop(card);
             if hud.is_some() {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
@@ -7498,6 +7526,7 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        let card = crate::phasework::enter(crate::phasework::Kind::CardDraw);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -7520,6 +7549,7 @@ impl State {
                 )
             }
         };
+        drop(card);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -7712,6 +7742,33 @@ fn half_twins(
     twins
 }
 
+/// The entries of `built` named by their bytes' place that a stage reads and
+/// whose word its program takes as a slot alone (`slot_views`: every entry of
+/// the table if `every`, those of `bits`), each with the class the layout
+/// names it as. None of the entries is looked at where the program takes none
+/// so ([`crate::perf_flags::slot_views_asked`]).
+fn slot_views(how: crate::perf_flags::Short, built: &Built, every: bool, bits: &[u64], reads: &Reads<'_>) -> Vec<(u32, ResourceType)> {
+    use crate::perf_flags::Short;
+    let asked = every || bits.iter().any(|&w| w != 0);
+    if how == Short::On && !asked {
+        return Vec::new();
+    }
+    let viewed: Vec<(u32, ResourceType)> = built
+        .bytes
+        .iter()
+        .filter(|&&k| {
+            let slot = bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+            (every || slot) && reads.has(u32::from(k))
+        })
+        .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
+        .collect();
+    if how == Short::Check {
+        static CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        crate::perf_flags::checked("LEONIDA_SLOT_VIEWS_ASKED", &CHECKED, asked || viewed.is_empty());
+    }
+    viewed
+}
+
 /// The kind a list's entry is made readable as: its class in the table's
 /// layout ([`Built::entries`]).
 fn entry_kind(entry: u32) -> ResourceType {
@@ -7827,6 +7884,7 @@ fn readable(
     view: &View,
     staged: Option<&crate::descriptor::stage::Taken>,
 ) -> Option<Steady> {
+    let _work = crate::phasework::enter(crate::phasework::Kind::Readable);
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
     #[cfg(feature = "diagnostics")]
@@ -8621,6 +8679,55 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
+    }
+
+    /// Asking first whether a program takes any entry as a slot gives what
+    /// looking at every entry gives, whichever entries those are.
+    #[test]
+    fn slot_views_asked_first_are_those_looked_for() {
+        use super::{Built, Reads, TableSlot, slot_views};
+        use crate::perf_flags::Short;
+        let mut random = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random >> 8
+        };
+        let (mut some, mut none) = (0, 0);
+        for round in 0..2_000 {
+            let n = 1 + next() as u32 % 150;
+            let mut built = Built::default();
+            built.at.resize(n as usize, 0);
+            for k in 0..n {
+                if next() % 2 == 0 {
+                    continue;
+                }
+                built.entries.push(k | (next() as u32 % 3) << crate::tablefill::CLASS_SHIFT);
+                built.at[k as usize] = built.entries.len() as u16;
+                if next() % 2 == 0 {
+                    built.bytes.push(k as TableSlot);
+                }
+            }
+            let words = (n as usize).div_ceil(64);
+            let named = vec![None; n as usize];
+            let read: Vec<u64> = (0..words).map(|_| next()).collect();
+            let picks: Vec<u32> = (0..n).filter(|_| next() % 20 == 0).collect();
+            let reads = Reads { named: &named, bits: &read, picks: &picks };
+            // None (in two forms), some in the last word alone, or many; or every entry.
+            let bits: Vec<u64> = match round % 4 {
+                0 => Vec::new(),
+                1 => vec![0; words],
+                2 => (0..words).map(|w| if w + 1 == words { next() } else { 0 }).collect(),
+                _ => (0..words).map(|_| next()).collect(),
+            };
+            let every = round % 12 < 2;
+            let all = slot_views(Short::Off, &built, every, &bits, &reads);
+            assert_eq!(slot_views(Short::On, &built, every, &bits, &reads), all, "round {round}");
+            assert_eq!(slot_views(Short::Check, &built, every, &bits, &reads), all);
+            if all.is_empty() { none += 1 } else { some += 1 }
+        }
+        assert!(some > 300 && none > 300, "{some} {none}");
     }
 
     #[test]

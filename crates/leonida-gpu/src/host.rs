@@ -3731,6 +3731,9 @@ const HELD_LATELY: usize = 128;
 /// Places of a list's `read_lately`.
 const READ_LATELY: usize = 128;
 
+/// Places of a list's `bound_lately`.
+const BOUND_LATELY: usize = 128;
+
 /// The legacy states of a texture the shaders read, as `crate::draw` asks
 /// them: the one use `read_lately` answers.
 const SHADER_READ: u32 = 0x40 | 0x80;
@@ -3764,6 +3767,12 @@ pub(crate) struct HostList {
     /// emptied with it ([`HostList::clear`]), so a texture found here was
     /// last read, and is held.
     read_lately: [std::sync::atomic::AtomicUsize; READ_LATELY],
+    /// Pipelines bound lately, each with its root signature, at the place the
+    /// pipeline's address falls on, 0 for none: their names are in
+    /// `pipelines` and the two objects kept (so no other object has their
+    /// addresses), and [`HostList::binds_pipeline`] of the same two notes
+    /// nothing. Emptied with what it stands for ([`HostList::clear`]).
+    bound_lately: [[std::sync::atomic::AtomicUsize; 2]; BOUND_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -8408,6 +8417,7 @@ impl Host {
                 deferred: Mutex::default(),
                 held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
                 read_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+                bound_lately: std::array::from_fn(|_| [const { std::sync::atomic::AtomicUsize::new(0) }; 2]),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -12887,6 +12897,9 @@ impl HostList {
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
             }
+            for bound in self.bound_lately.iter().flatten() {
+                bound.store(0, Ordering::Relaxed);
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
@@ -13530,6 +13543,46 @@ impl HostList {
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
         }
+    }
+
+    /// The list binds pipeline `pso` with root signature `root`, whose name
+    /// is `name`: the name is noted and the two objects are kept until the
+    /// list is reset, as the title may release them before it submits the
+    /// list. One bound lately, with the same root signature, was noted and is
+    /// kept since (`bound_lately`).
+    pub(crate) fn binds_pipeline(&self, pso: &impl Interface, root: &impl Interface, name: &str) {
+        self.binds_pipeline_as(crate::perf_flags::pipeline_lately(), pso, root, name);
+    }
+
+    fn binds_pipeline_as(&self, how: crate::perf_flags::Short, pso: &impl Interface, root: &impl Interface, name: &str) {
+        use crate::perf_flags::Short;
+        let both = [pso.as_raw() as usize, root.as_raw() as usize];
+        let place = &self.bound_lately[lately_place(both[0], BOUND_LATELY)];
+        if how != Short::Off && place.each_ref().map(|p| p.load(Ordering::Relaxed)) == both {
+            if how == Short::On {
+                return;
+            }
+            static CHECKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+            let same = self.notes_pipeline(both, name);
+            crate::perf_flags::checked("LEONIDA_PIPELINE_LATELY", &CHECKED, same);
+        }
+        self.used_pipeline(name);
+        self.keep(pso);
+        self.keep(root);
+        if how != Short::Off {
+            for (p, at) in place.iter().zip(both) {
+                p.store(at, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Whether the list noted the name and keeps the objects at `both`.
+    fn notes_pipeline(&self, both: [usize; 2], name: &str) -> bool {
+        let kept = {
+            let deferred = self.deferred();
+            both.iter().all(|id| deferred.kept_ids.contains(id))
+        };
+        kept && self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).contains(name)
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
@@ -21229,6 +21282,7 @@ pub(crate) mod pix_test_support {
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             read_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+            bound_lately: std::array::from_fn(|_| [const { std::sync::atomic::AtomicUsize::new(0) }; 2]),
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),
@@ -21378,6 +21432,73 @@ pub(crate) mod pix_test_support {
             assert_eq!(wrote, noted.values().filter(|n| n.2).count());
             list.clear();
             assert!(list.read_lately.iter().all(|r| r.load(Ordering::Relaxed) == 0));
+        }
+    }
+
+    /// Pipelines answered lately leave a list's names and its kept objects as
+    /// every bind noted one by one does, over more pipelines than places, one
+    /// pipeline with two root signatures, and resets.
+    #[test]
+    fn pipelines_answered_lately_note_what_binds_noted_one_by_one_do() {
+        use crate::perf_flags::Short;
+        // Objects to stand for pipelines and root signatures: fences of the
+        // software adapter, where there is one.
+        // SAFETY: plain creation calls.
+        let objects: Vec<ID3D12Fence> = unsafe {
+            let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory4 =
+                windows::Win32::Graphics::Dxgi::CreateDXGIFactory2(Default::default()).unwrap();
+            let Ok(warp) = factory.EnumWarpAdapter::<windows::Win32::Graphics::Dxgi::IDXGIAdapter>() else {
+                eprintln!("no WARP adapter: not tested");
+                return;
+            };
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&warp, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            (0..BOUND_LATELY + 72).map(|_| device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap()).collect()
+        };
+        let (roots, pipelines) = objects.split_at(8);
+        let ((lately, _a), (each, _b)) = (mock_host_list(), mock_host_list());
+        let mut random = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |n: usize| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            (random >> 20) as usize % n
+        };
+        let ids = |list: &HostList| {
+            let d = list.deferred();
+            let mut ids: Vec<usize> = d.kept_ids.iter().copied().collect();
+            ids.sort_unstable();
+            let mut kept: Vec<usize> = d.kept.iter().map(|k| k.as_raw() as usize).collect();
+            kept.sort_unstable();
+            (ids, kept)
+        };
+        for round in 0..4 {
+            // One pipeline with one root signature, then another that the list
+            // keeps for nothing else yet: that one is to be kept as well.
+            for root in &roots[..2] {
+                lately.binds_pipeline_as(Short::On, &pipelines[0], root, "pipeline 0");
+                each.binds_pipeline_as(Short::Off, &pipelines[0], root, "pipeline 0");
+                assert_eq!(ids(&lately), ids(&each));
+            }
+            for step in 0..3_000 {
+                let p = next(pipelines.len());
+                let root = &roots[(p + next(2) * 3) % roots.len()];
+                let name = format!("pipeline {p}");
+                lately.binds_pipeline_as(Short::On, &pipelines[p], root, &name);
+                each.binds_pipeline_as(Short::Off, &pipelines[p], root, &name);
+                assert!(lately.notes_pipeline([pipelines[p].as_raw() as usize, root.as_raw() as usize], &name), "{round} {step}");
+                if step < 400 || step % 100 == 0 {
+                    assert_eq!(ids(&lately), ids(&each));
+                    assert_eq!(*lately.pipelines.lock().unwrap(), *each.pipelines.lock().unwrap());
+                }
+            }
+            let there = |list: &HostList| list.bound_lately.iter().filter(|b| b[0].load(Ordering::Relaxed) != 0).count();
+            assert!(there(&lately) > 60, "the places are used");
+            assert_eq!(there(&each), 0);
+            lately.clear();
+            each.clear();
+            assert_eq!(there(&lately), 0);
         }
     }
 
