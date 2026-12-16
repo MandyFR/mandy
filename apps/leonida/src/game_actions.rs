@@ -246,6 +246,8 @@ const SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
 /// a ped's reference (two slots); it resets the ped's wanted state.
 const SET_ENTITY_COORDS: u64 = 0xF9F5_FD94_F97B_C258;
 const CLEAR_PLAYER_WANTED_LEVEL: u64 = 0x6D73_8559_B1B4_6693;
+/// VI_RAISE_PLAYER_WANTED_LEVEL (Ped player, int level): never lowers.
+const RAISE_PLAYER_WANTED_LEVEL: u64 = 0x88C9_7E5E_37D8_2C5F;
 /// GET_ENTITY_COORDS: an entity's reference (two slots) and a flag; its place in the world as four floats (two
 /// slots). The title keeps an entity's place at +0x70 relative to an origin of its own, which this native turns into
 /// the world's coordinates SET_ENTITY_COORDS takes: a place read at +0x70 and set through the native was elsewhere
@@ -1262,7 +1264,14 @@ impl Game {
                     }
                 }
                 // SAFETY: forwarded from this function's contract.
-                let after = unsafe { self.wanted_level(ped) }.unwrap_or(-1);
+                let mut after = unsafe { self.wanted_level(ped) }.unwrap_or(-1);
+                // The first star is not always taken by the cheats' function: the native the scripts raise it with.
+                if after < level && self.natives.find(RAISE_PLAYER_WANTED_LEVEL).is_some() {
+                    // SAFETY: the player's two slots, then an int.
+                    unsafe { self.on_player(RAISE_PLAYER_WANTED_LEVEL, &[level as u64]) }?;
+                    // SAFETY: forwarded from this function's contract.
+                    after = unsafe { self.wanted_level(ped) }.unwrap_or(-1);
+                }
                 WANTED.store(after, Ordering::Relaxed);
                 Ok(format!("wanted level {now} -> {level} asked, now {after}"))
             }

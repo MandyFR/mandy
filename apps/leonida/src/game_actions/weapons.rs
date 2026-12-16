@@ -166,13 +166,17 @@ pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
         }
         let inventory = inventory + INVENTORY_PART;
         let (mut given, mut full) = (0, 0);
+        let mut each = String::new();
         for hash in &items {
             let info = weapon_info(*hash);
+            each.push_str(&format!(" {hash:08x}"));
             if info == 0 {
+                each.push('?');
                 continue;
             }
             if can_add(inventory, info, 0) == 0 {
                 full += 1;
+                each.push('-');
                 continue;
             }
             let mut request = Block([0u8; REQUEST_LEN]);
@@ -188,8 +192,10 @@ pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
             give(&mut transaction, &player, &mut owner, &mut request);
             if transaction != none {
                 given += 1;
+                each.push('+');
             }
         }
+        super::log(&format!("weapons:{each}"));
         Ok(format!(
             "{given} of {} weapons given ({full} not taken: carried, or that kind full)",
             items.len()
