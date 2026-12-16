@@ -5951,6 +5951,7 @@ mod tests {
         let (start, len) = (0x40_0000_0000u64, (3u64 << 20) + 100);
         let made = || tallied(&crate::heapfeed::INPLACE.words(), "made");
         let before = made();
+        let alive = HOSTCOPY_LIVE.bytes();
         let plain = Shadow::fed_copy(start, len, false).expect("the fed copy");
         assert!(plain.inplace.is_none());
         assert_eq!(made(), before, "not asked: nothing is counted");
@@ -5962,7 +5963,14 @@ mod tests {
         }
         for copy in [&plain, &asked] {
             assert!(copy.fed() && copy.has_grids() && copy.data.is_null());
+            assert!(!copy.host_copy_in_place(), "the fed heap's copy is no host copy counted under the host copies' cap");
         }
+        // The fed heap's mapping is not among the host copies' bytes alive:
+        // letting the copy go gives none of them back (a count below zero
+        // would refuse every host copy from then on, as past the cap).
+        assert_eq!(HOSTCOPY_LIVE.bytes(), alive, "making the fed copies counts no host copy's bytes");
+        drop((plain, asked));
+        assert_eq!(HOSTCOPY_LIVE.bytes(), alive, "the fed copies' drop gives no host copy's bytes back");
         crate::cardwrite::tests::no_debug_layer_error("the fed copies", &host.device);
     }
 
@@ -6157,10 +6165,16 @@ mod tests {
         }
         let alive = HOSTCOPY_LIVE.bytes();
         let _ = owned_sends(0);
-        // Seventeen copies of 1 MiB in fresh ranges: two neighbours of them share one 16 MiB heap.
+        // Seventeen copies of 1 MiB in fresh ranges: three in a row of them share one 16 MiB heap. The one in
+        // the middle is let go: with a copy alive on each side, its range comes back alone, joined to no other.
         let mut copies: Vec<Arc<Shadow>> = (0..17).map(|_| make(false)).collect();
         assert!(copies.iter().all(|c| !place(c).again()), "asked without `reuse`: fresh ranges only");
-        let at = (0..16).find(|&i| place(&copies[i]).same_heap(place(&copies[i + 1]))).expect("two neighbours in one heap");
+        let at = (1..16)
+            .find(|&i| {
+                let [a, b, c] = [i - 1, i, i + 1].map(|k| place(&copies[k]));
+                a.same_heap(b) && b.same_heap(c) && a.offset() + size == b.offset() && b.offset() + size == c.offset()
+            })
+            .expect("three neighbours in one heap");
         let before = Arc::try_unwrap(copies.remove(at)).ok().expect("held here alone");
         let neighbour = copies[at].clone();
         // The copy before leaves no zero in its whole buffer.
@@ -6414,20 +6428,45 @@ mod tests {
         }
         assert!(copy.data.is_null() && copy.uploaded());
         assert_eq!(HOSTCOPY_LIVE.bytes(), alive + size);
-        // A taken buffer's copy, put together by hand (no taken buffer is registered here).
-        let (buffer, card, placed) = mapped_host_copy(true, size, MappedCopy::Taken).expect("a taken buffer's copy");
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut taken = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
-        taken.owned = true;
-        taken.taken = true;
-        taken.slab = placed;
-        taken.inplace = Some(card);
-        OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
-        OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
-        TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
-        TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
-        let taken = Arc::new(taken);
+        // A taken buffer's copy, put together by hand (the maker's own is
+        // in `a_host_copy_refused_in_card_memory_the_cpu_maps_is_made_and_fed_as_before`).
+        let by_hand = || {
+            let (buffer, card, placed) = mapped_host_copy(true, size, MappedCopy::Taken).expect("a taken buffer's copy");
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut taken = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+            taken.owned = true;
+            taken.taken = true;
+            taken.slab = placed;
+            taken.inplace = Some(card);
+            OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+            TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
+            Arc::new(taken)
+        };
+        let one_heap = |object: &Shadow, taken: &Shadow| match (&object.slab, &taken.slab) {
+            (Some(object), Some(taken)) => object.same_heap(taken),
+            _ => false,
+        };
+        let (mut copy, mut taken) = (copy, by_hand());
+        // The two kinds, made by two creation calls, alive in one heap of
+        // the mapped set at the same time: what the uploads below, and the
+        // card's reads, are then made on. Two copies made one after the
+        // other share a heap unless the first took a heap's last range: a
+        // second pair then does.
+        if crate::perf_flags::shadow_slabs() {
+            assert!(copy.slab.is_some() && taken.slab.is_some(), "128 KiB: both placed in the mapped set's heaps");
+            if !one_heap(&copy, &taken) {
+                copy = Arc::new(Shadow::uploaded_copy_asked(object(), true, true).expect("a buffer object's copy, in place asked"));
+                taken = by_hand();
+            }
+            assert!(one_heap(&copy, &taken), "a buffer object's copy and a taken buffer's, alive in one heap");
+            println!("a buffer object's copy (placed by the legacy call) and a taken buffer's (placed with no initial layout) are alive in one GPU_UPLOAD heap");
+        } else {
+            println!("no shared heaps (LEONIDA_SHADOW_SLABS=0): both copies are committed, the two kinds share no heap here");
+        }
+        assert_eq!(HOSTCOPY_LIVE.bytes(), alive + 2 * size);
         assert!(taken.host_copy_in_place());
         let holds = |copy: &Shadow, from: u64, len: u64| {
             // SAFETY: live objects of the host's device; the list is waited for.
@@ -6437,22 +6476,39 @@ mod tests {
         let _ = owned_sends(0);
         // The buffer object's first use, as `lookup` makes it.
         let fences = crate::cardwrite::FENCES.get();
+        let counted = crate::bufobj::uploads_counted();
         let (sends, cut) = first_sends(&copy, &mut None).ok().expect("no upload memory is wanted");
         assert!(cut.piece.is_none(), "no upload memory cut");
         assert!(owned_sends_waiting(), "a submission that finds the copy waits for the sends' lock");
         owned_upload_held(sends, cut, &copy, Upload::First);
-        assert!(crate::cardwrite::FENCES.get() > fences, "the store fence ran");
+        // (Also in a diagnostics build, where the bytes are taken beside first.)
+        assert_eq!(crate::cardwrite::FENCES.get(), fences + 1, "the store fence ran, once");
         assert!(owned_sends(0).is_empty(), "nothing for a submission to send");
         assert!(holds(&copy, 0, len) == title, "the card did not read the first use's bytes");
         assert!(holds(&copy, len, size - len).iter().all(|&b| b == 0), "past the object: zeros");
         assert_eq!(in_place_taken(), [1, len, 0, 0, 0]);
+        let [first_uses, first_bytes, closes, close_bytes] = counted;
+        assert_eq!(
+            crate::bufobj::uploads_counted(),
+            [first_uses + 1, first_bytes + len, closes, close_bytes],
+            "counted as a buffer object's first use, as an upload's"
+        );
         // A write lock's close on each, with other bytes in title memory.
         for byte in title.iter_mut() {
             *byte = byte.wrapping_mul(3).wrapping_add(7);
         }
         let closes = OWNED_UPLOADS[Upload::Written as usize * 2].load(Ordering::Relaxed);
+        let fences = crate::cardwrite::FENCES.get();
+        let counted = crate::bufobj::uploads_counted();
         owned_upload(&copy, Upload::Written);
         owned_upload(&taken, Upload::Written);
+        assert_eq!(crate::cardwrite::FENCES.get(), fences + 2, "a store fence a close");
+        let [first_uses, first_bytes, object_closes, close_bytes] = counted;
+        assert_eq!(
+            crate::bufobj::uploads_counted(),
+            [first_uses, first_bytes, object_closes + 1, close_bytes + len],
+            "the buffer object's close is counted as a close, the taken buffer's is not a buffer object's"
+        );
         assert!(!owned_sends_waiting() && owned_sends(0).is_empty(), "a close in place leaves nothing waiting");
         assert!(holds(&copy, 0, len) == title, "the card did not read the close's bytes (a buffer object)");
         assert!(holds(&taken, 0, len) == title, "the card did not read the close's bytes (a taken buffer)");

@@ -985,6 +985,13 @@ pub(crate) fn counted(why: Sent, len: u64) {
     add(b, len);
 }
 
+/// For the tests: the uploads counted since the start ([`counted`]), as
+/// first uses and their bytes, closes and their bytes.
+#[cfg(test)]
+pub(crate) fn uploads_counted() -> [u64; 4] {
+    [FIRST_USES, FIRST_BYTES, CLOSES, CLOSE_BYTES].map(|what| EVER[what].load(Relaxed))
+}
+
 /// A list of a program that stores by address declared every copy in the
 /// by-address directory written, and one is an object's (`crate::memory`):
 /// not acted on, counted.
