@@ -832,6 +832,26 @@ fn wc_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
     );
 }
 
+/// The card regions (`crate::titleregion`): ranges of the write-combined
+/// heap that are card memory the CPU maps. Reads of them cross the bus.
+static CARD_REGIONS: RangeSet<HEAP_INLINE> = RangeSet::new();
+
+/// `[base, base + len)` is a card region: noted as a reservation with the
+/// write-combined heap's own arguments, so everything that asks whether an
+/// address lies in the heap answers as for the title's reservation, and
+/// kept apart for what must not read it ([`in_card_region`]).
+pub(crate) fn card_region(base: usize, len: usize) {
+    reserved(base, len, WC_HEAP.0, WC_HEAP.1, WC_HEAP.2, false);
+    CARD_REGIONS.add(base, len);
+}
+
+/// Whether all of `[at, at + len)` lies in a card region; a `len` of 0 asks
+/// about the byte at `at`.
+#[inline]
+pub(crate) fn in_card_region(at: usize, len: usize) -> bool {
+    CARD_REGIONS.contains(at, len)
+}
+
 /// The console's "GPU coherent" label in a reservation's protection. The
 /// title's coherent heaps (memtypes 0, 4 and 5, its general heap) are made
 /// with flags 0x183 and protection 0x22004; buffers with cpu_kind 2 or 3
@@ -2138,6 +2158,25 @@ mod tests {
         assert!(!touches_taken(base, 0x1000));
         // (Not that `ANY_TAKEN` is clear: other tests of this binary take and
         // untake buffers of their own meanwhile.)
+    }
+
+    #[test]
+    fn the_card_region_is_write_combined_heap_and_known_apart() {
+        const HEAP: usize = 0x7001_3000_0000;
+        const CARD: usize = 0x7001_4000_0000;
+        reserved(HEAP, 1 << 20, 0x2000_3000, 0x283, 0x2404, false);
+        assert!(!in_wc_heap(CARD, 4096) && !in_card_region(CARD, 4096));
+        card_region(CARD, 1 << 20);
+        // The heap-membership checks hold for it as for the title's own reservation.
+        assert!(in_wc_heap(CARD, 4096) && meets_wc_heap(CARD + (1 << 20) - 1, 4096));
+        assert!(in_takeable(CARD, 1 << 20) && in_committed_heap(CARD, 1 << 20));
+        assert!(!in_wc_heap(CARD + (1 << 20), 1), "nothing past its end");
+        // And it is told apart from the title's.
+        assert!(in_card_region(CARD, 0) && in_card_region(CARD + 4096, 4096));
+        assert!(!in_card_region(HEAP, 4096) && !in_card_region(CARD + (1 << 20) - 1, 2));
+        // A buffer can be taken in it.
+        assert!(take(CARD + 0x10000, 0x10000) && in_taken(CARD + 0x10000, 0x10000));
+        assert!(untake(CARD + 0x10000));
     }
 
     #[test]
