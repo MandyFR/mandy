@@ -61,10 +61,10 @@ The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its laun
 - The menu speaks the language chosen in the launcher or the F1 menu, and changes with it while the game runs: the
   texts are in `crates/leonida-menu/src/i18n_trainer/table.rs`, by their English wording. A text or a language that
   is not there shows the English. Names of people, vehicles and models stay as they are.
-- Appearance: the player takes the looks of any of 843 people and animals (`crates/leonida-menu/src/peds.rs`, from
+- Appearance: the player takes the looks of any of 798 people and animals (`crates/leonida-menu/src/peds.rs`, from
   the GTA VI NativeDB of ScriptHook VI, CC BY 4.0), or of the NPC closest to them (15 m), by SET_PLAYER_MODEL. On
   foot only. "Be yourself again" gives back the model there was before.
-- NPCs: the same models spawned 3 m ahead of the player, one to five at once and 20 at most, who then walk around,
+- NPCs: the same models spawned 3 m ahead of the player, one to 50 at once and 80 at most, who then walk around,
   stay, follow, put their hands up or attack; the closest NPC duplicated; those within 15 m frozen. The title's
   native for a spawn belongs to a running script, so the function under it is called instead, found through the
   native's own code (`game_actions/peds.rs`); in another build where that code differs the items say so and nothing
