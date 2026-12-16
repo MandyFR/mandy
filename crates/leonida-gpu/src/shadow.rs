@@ -474,7 +474,9 @@ fn taken_in_place(taken: bool, readback: bool) -> bool {
 /// With `asked` (`LEONIDA_HOSTCOPY_INPLACE`): a host copy's buffer of
 /// `size` bytes (on 64 KiB) in card memory the CPU maps, its mapping
 /// (written, never read: `crate::cardwrite`), and its place in a shared
-/// heap if it has one. Zeroed. `None`, counted by reason and said the first
+/// heap if it has one. Zeroed, but for the bytes a buffer object's copy
+/// says its first upload writes, in a range placed before
+/// ([`MappedCopy::Object`]). `None`, counted by reason and said the first
 /// time, where it is not to be there (`crate::cardwrite::route`: no such
 /// heaps, the NVAPI route, Wine, past [`HOSTCOPY_INPLACE_MOST`] alive, no
 /// room on the card) or the host refused: the caller makes the copy as
@@ -2238,10 +2240,15 @@ impl Shadow {
         let taken = !window && crate::regions::in_taken(start as usize, len as usize);
         let readback = if taken { crate::copyback::readbacks::of(start as usize, len as usize) } else { None };
         let mut card = None;
-        // A taken buffer that is no readback object, outside the alias
-        // pool: in card memory the CPU maps when asked and possible
-        // (`LEONIDA_HOSTCOPY_INPLACE`), zeroed as a committed buffer is.
-        // (The main ReBAR plan's title region goes before this arm.)
+        // A taken buffer that is no readback object and was not placed in
+        // the alias pool's heap: in card memory the CPU maps when asked and
+        // possible (`LEONIDA_HOSTCOPY_INPLACE`), zeroed as a committed
+        // buffer is. A buffer of the alias pool whose placement there was
+        // refused (`crate::poolheap::refused`) comes here like any other:
+        // it gets a copy of its own, as it did before this arm, fed by
+        // uploads then and written in place now if it is a taken buffer.
+        // (The main ReBAR plan's title region is the first arm, ahead of
+        // the alias pool: a copy placed there never comes here.)
         let pooled = pooled.or_else(|| {
             if !taken_in_place(taken, readback.is_some()) {
                 return None;
@@ -4295,7 +4302,11 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     }
 }
 
-/// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
+/// Whether [`OWNED_SENDS`] may hold any, or a copy's first upload written
+/// in place may be under way under that lock ([`first_sends`], which
+/// queues nothing): asked at every submission, which then takes the lock
+/// ([`owned_sends`]) and so goes after the uploads queued and after that
+/// write and its fence.
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Uploads of taken buffers' bytes since the start, by [`Upload`]: count
@@ -4418,6 +4429,15 @@ fn upload_in_place(sends: std::sync::MutexGuard<'static, Sends>, shadow: &Arc<Sh
 /// find waits for, is held while this waits for an upload under way on
 /// another thread (a cut and a read of title memory), at a copy's first use
 /// only; this copy's own bytes are read with the table let go.
+///
+/// A copy written in place ([`Shadow::host_copy_in_place`]) has no piece
+/// cut ([`first_piece`]: never `Err`, no upload memory is wanted) and
+/// queues nothing: the caller's [`owned_upload_held`] writes its first
+/// bytes straight into its mapping, under this lock, after the table is
+/// let go. Submissions are told all the same that an upload waits: the one
+/// that finds the copy takes this lock before its lists go and so waits
+/// for those bytes, as it would wait to take a queued upload; it then
+/// finds nothing to send.
 fn first_sends(
     copy: &Shadow,
     made: &mut Option<crate::staging::Made>,
@@ -4431,7 +4451,8 @@ fn first_sends(
     // submission that finds the copy then takes this lock before its lists
     // go ([`owned_sends`]), and so waits for the copy's first bytes, which
     // are written under it ([`upload_in_place`]). (A copy the title itself
-    // writes, the main ReBAR plan's region, returns above this.)
+    // writes, the main ReBAR plan's region, never comes here: `lookup` asks
+    // no first upload for it.)
     OWNED_WAITING.store(true, Ordering::Release);
     Ok((sends, Cut { piece, sent }))
 }
@@ -6366,7 +6387,9 @@ mod tests {
         assert_eq!(crate::cardwrite::FENCES.get(), before + 1, "the store fence, before the lock is let go");
         assert_eq!(&memory[..5000], &title[..]);
         assert!(memory[5000..].iter().all(|&b| b == 0xAA));
-        assert!(sends.sends.is_empty());
+        // (Nothing is queued: `in_place` borrows the sends and cannot add
+        // to them. That no submission finds a send is the device test's,
+        // `an_upload_in_place_reaches_the_card_and_queues_no_send`.)
         assert!(in_place(&sends, &card, 16, 64), "the null page: zeros, as into upload memory");
         assert_eq!(&memory[..64], &[0; 64]);
         assert_eq!(&memory[64..5000], &title[64..]);

@@ -41,18 +41,32 @@
 //! a free range of a heap kept before a new heap is made. The CPU maps the
 //! shared heaps, so a range placed again there is zeroed through the
 //! mapping before the copy is handed out. A buffer object's copy placed
-//! again is not zeroed here: its first upload, queued before any list can
-//! find the copy, sends the whole range with its tail past the object
-//! zeroed, and a copy whose first upload finds no upload memory is made
-//! again in a fresh range (`crate::shadow`), so the card never reads
-//! another copy's bytes. The copies of memory the GPU owns ([`place`]) are
-//! not placed again.
+//! again in the card's memory ([`card_copy`]) is not zeroed here: its
+//! first upload, queued before any list can find the copy, sends the whole
+//! range with its tail past the object zeroed, and a copy whose first
+//! upload finds no upload memory is made again in a fresh range
+//! (`crate::shadow`), so the card never reads another copy's bytes. One
+//! placed again in card memory the CPU maps ([`mapped_copy`], below) is
+//! zeroed here, through its mapping, past the bytes its first upload
+//! writes in place: that upload cuts no upload memory, so it is never left
+//! out. The copies of memory the GPU owns placed in heaps of their own
+//! ([`place`]) are not placed again.
 //!
 //! **Other copies** (`LEONIDA_SHADOW_SLABS`, on by default; `0` turns it off). The copies of
 //! buffer objects in the card's memory and the copies the CPU maps (title
 //! buffers, loose windows) of 1 MiB or less are placed the same way, each
 //! kind in heaps and counts of its own, at the residency priority their
 //! committed buffers had ([`card_copy`], [`shared_copy`]).
+//!
+//! **Copies written in place** (`LEONIDA_HOSTCOPY_INPLACE`, off by default;
+//! with `LEONIDA_SHADOW_SLABS`). A fourth set of heaps, in card memory the
+//! CPU maps (`GPU_UPLOAD`), with counts of its own, holds the copies of 1
+//! MiB or less that `crate::shadow` writes in place ([`mapped_copy`]): here
+//! two kinds share the heaps, buffer objects' copies and taken buffers',
+//! each made by the creation call it has elsewhere. A taken buffer's copy
+//! takes a fresh range only (it has no first upload to count on); the
+//! range it leaves comes back like any other of the set and may be placed
+//! again by a buffer object's copy, zeroed as said above.
 //!
 //! **Counts** ([`counts_line`], on the `zoom stalls` line): per set, the
 //! copies placed in a fresh range, placed again, and left to commit, and
