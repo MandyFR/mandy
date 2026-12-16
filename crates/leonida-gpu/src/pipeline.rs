@@ -1147,6 +1147,7 @@ mod no_dxil;
 /// Leonida (this base): what the first start and the precompile ask of this base beside Mandy's book.
 pub mod precompile;
 pub(crate) mod samplers;
+/// A diagnostic (`LEONIDA_PIPELINE_SLOW_LOG`): what else the driver was making while one creation took long.
 mod slow;
 /// Leonida (this base): Mandy's tags. Not reached here: the run's notes (`note_drawn`, `note_compiled`,
 /// `note_presented`, `Run`'s), which the tags' point 6 hooks in.

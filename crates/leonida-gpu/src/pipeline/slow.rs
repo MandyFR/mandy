@@ -2,20 +2,31 @@
 //! On an RTX 5090 (2026-12-16) a draw stood 1.73 s for a pipeline made from its blob, where they take 100 ms at most:
 //! was the driver busy with another one?
 //!
-//! Off unless [`SWITCH`] is set. Off, [`Watch::told`] runs the driver's call and nothing else: no lock, no clock,
-//! nothing kept. On, each creation takes the lock twice and reads the clock twice. A diagnostic, to be taken out
-//! once the cause of the long creations from blobs is known.
+//! Off unless [`SWITCH`] is set to an on word. Off, [`Watch::told`] runs the driver's call and nothing else: no
+//! lock, no clock, nothing kept. On, each creation takes the lock twice and reads the clock twice, and every one
+//! that takes long is told: nothing limits the lines. A diagnostic, to be taken out once the cause of the long
+//! creations from blobs is known.
 //!
-//! Only the creations `super::library::pipeline` makes are seen: the title's graphics and compute pipelines.
-//! The ray tracing state objects and the DLSS and frame generation pipelines are made elsewhere and are not
-//! counted, neither as the one that took long nor among the others under way.
+//! Taking it out: `library.rs` is one of the sources the first start's id is made of
+//! (`super::precompile`'s `NAMING_SOURCES`), tests included, and this file is not. A change to the calls
+//! `library.rs` makes here sends every player's first start over the list once more. So the tests of those calls
+//! are here, and the diagnostic is taken out by making this file run the call and no more, the calls in
+//! `library.rs` left as they are, unless that pass is accepted.
+//!
+//! Only the creations `super::library::pipeline` makes in this process are seen: the title's graphics and compute
+//! pipelines. The layer's own pipelines (the overlay, sharpening, DLSS and frame generation, the ray tracing state
+//! objects and the others it makes straight on the device) and those other processes make (the precompile's)
+//! are not counted, neither as the one that took long nor among the others under way.
 //!
 //! The line: `ms` (the driver's call), `from_blob`, `others_at_the_start` (creations under way when it began),
-//! `of_them_compiled` (those without a blob), `oldest_of_them_ms`, `begun_meanwhile`, `still_under_way`, `thread`,
-//! `since_last_end_ms` (how long before it began the last creation had ended: none before the first end; a long
-//! one says the driver had been left idle), `pso` (the title pipeline it was made for, the `pso` of the line
-//! `pipeline: a draw or dispatch waited for its pipeline in play`: none outside one) and `name` (the name of its
-//! compiled file, `super::library::name`).
+//! `of_them_compiled` (those without a blob), `oldest_of_them_ms`, `begun_meanwhile`, `still_under_way`, `thread`
+//! (its id, `crate::host::thread_id`: asking std for its name would make std's handle of a title thread, with
+//! what std then runs at that thread's end, and the title's threads are kept clear of that, see
+//! `super::library`'s `LABEL`), `since_last_end_ms` (how long before it began the last creation had ended: none
+//! before the first end; with `others_at_the_start` = 0, a long one says no counted creation had run for that
+//! long), `pso` (the title pipeline it was made for,
+//! printed bare as the `pso` of the line `pipeline: a draw or dispatch waited for its pipeline in play`: none
+//! outside one) and `name` (the name of its compiled file, `super::library::name`, bare too).
 
 use std::ffi::OsStr;
 use std::sync::{Mutex, OnceLock};
@@ -205,10 +216,10 @@ impl Watch<'_> {
                 oldest_of_them_ms = begun.oldest.as_millis() as u64,
                 begun_meanwhile = since,
                 still_under_way = still,
-                thread = std::thread::current().name().unwrap_or("?"),
+                thread = crate::host::thread_id(),
                 since_last_end_ms = begun.since_last_end.map(|since| since.as_millis() as u64),
-                pso = pso.as_deref(),
-                name,
+                pso = pso.as_deref().map(tracing::field::display),
+                name = name.map(tracing::field::display),
                 "pipeline: one creation took long in the driver"
             );
         }
@@ -347,7 +358,8 @@ mod tests {
         assert_eq!(title(), None, "made");
     }
 
-    /// The fields of every line logged, in their order, text as it is and the rest as `{:?}` gives it.
+    /// The fields of every line logged, in their order, each as the log's text gives it: `tracing_subscriber`'s
+    /// `fmt` layer prints a text field with `{:?}`, in quotes, and one given with `%` bare.
     struct Lines(std::sync::Arc<Mutex<Vec<Vec<(&'static str, String)>>>>);
 
     impl tracing::Subscriber for Lines {
@@ -363,7 +375,7 @@ mod tests {
             struct Fields(Vec<(&'static str, String)>);
             impl tracing::field::Visit for Fields {
                 fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-                    self.0.push((field.name(), value.to_owned()));
+                    self.0.push((field.name(), format!("{value:?}")));
                 }
                 fn record_debug(
                     &mut self,
@@ -381,12 +393,44 @@ mod tests {
         fn exit(&self, _: &tracing::span::Id) {}
     }
 
-    /// The line of a creation that took [`Watch::long`]: the fields it had as posted, in their order, then the
-    /// time since the last end (not on the first), the title pipeline of this thread under `pso`, as the wait's
-    /// line names it, and the name of the compiled file. A shorter one says nothing.
+    type Line = [(&'static str, String)];
+
+    fn names(line: &Line) -> Vec<&'static str> {
+        line.iter().map(|(name, _)| *name).collect()
+    }
+
+    fn value(line: &Line, field: &str) -> Option<String> {
+        line.iter()
+            .find(|(name, _)| *name == field)
+            .map(|(_, value)| value.clone())
+    }
+
+    fn number(line: &Line, field: &str) -> u64 {
+        value(line, field)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("{field} is no number in {line:?}"))
+    }
+
+    /// The fields of the line as posted, in their order.
+    const POSTED: [&str; 8] = [
+        "ms",
+        "from_blob",
+        "others_at_the_start",
+        "of_them_compiled",
+        "oldest_of_them_ms",
+        "begun_meanwhile",
+        "still_under_way",
+        "thread",
+    ];
+
+    /// The line of a creation that took [`Watch::long`]: the fields it had as posted, in their order and with
+    /// their values (three creations one inside the other, the middle one alone without a blob), then the time
+    /// since the last end (none before one ended), the title pipeline of this thread under `pso`, bare as the
+    /// wait's line prints it, and the name of the compiled file, bare too. A shorter one says nothing.
     #[test]
     fn the_line_of_a_long_creation() {
         let key = "0123456789abcdef0123456789abcdef";
+        let file = "fedcba9876543210fedcba9876543210";
         let lines = std::sync::Arc::new(Mutex::new(Vec::new()));
         tracing::subscriber::with_default(Lines(lines.clone()), || {
             let running = Mutex::new(Running::default());
@@ -395,9 +439,16 @@ mod tests {
                 long: Duration::ZERO,
                 running: &running,
             };
-            watch.told(None, false, || ());
+            watch.told(None, true, || {
+                std::thread::sleep(Duration::from_millis(30));
+                watch.told(None, false, || {
+                    making(true, key);
+                    watch.told(Some(file), true, || ());
+                    made(true);
+                });
+            });
             making(true, key);
-            watch.told(Some("fedcba9876543210fedcba9876543210"), true, || ());
+            watch.told(Some(file), true, || ());
             made(true);
             Watch {
                 on: true,
@@ -407,37 +458,53 @@ mod tests {
             .told(None, true, || ());
         });
         let lines = lines.lock().unwrap();
-        let names = |line: &[(&'static str, String)]| {
-            line.iter().map(|(name, _)| *name).collect::<Vec<_>>()
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        let counts = |line: &Line| {
+            [
+                "others_at_the_start",
+                "of_them_compiled",
+                "begun_meanwhile",
+                "still_under_way",
+            ]
+            .map(|field| number(line, field))
         };
-        let value = |line: &[(&'static str, String)], field: &str| {
-            line.iter()
-                .find(|(name, _)| *name == field)
-                .map(|(_, value)| value.clone())
-        };
-        const POSTED: [&str; 8] = [
-            "ms",
-            "from_blob",
-            "others_at_the_start",
-            "of_them_compiled",
-            "oldest_of_them_ms",
-            "begun_meanwhile",
-            "still_under_way",
-            "thread",
-        ];
-        assert_eq!(lines.len(), 2, "{lines:?}");
+        // The innermost ends first: two under way when it began, one of them without a blob.
+        let inner = &lines[0];
         assert_eq!(
-            names(&lines[0]),
-            [&["message"][..], &POSTED[..]].concat(),
-            "the first, outside a title pipeline"
+            names(inner),
+            [&["message"][..], &POSTED[..], &["pso", "name"][..]].concat(),
+            "none has ended yet"
         );
         assert_eq!(
-            value(&lines[0], "message").as_deref(),
+            value(inner, "message").as_deref(),
             Some("pipeline: one creation took long in the driver")
         );
-        assert_eq!(value(&lines[0], "from_blob").as_deref(), Some("false"));
+        assert_eq!(value(inner, "from_blob").as_deref(), Some("true"));
+        assert_eq!(counts(inner), [2, 1, 0, 2]);
+        assert!(number(inner, "oldest_of_them_ms") >= 30, "{inner:?}");
+        assert_eq!(value(inner, "pso").as_deref(), Some(key), "bare");
+        assert_eq!(value(inner, "name").as_deref(), Some(file), "bare");
         assert_eq!(
-            names(&lines[1]),
+            number(inner, "thread"),
+            u64::from(crate::host::thread_id()),
+            "this thread's id"
+        );
+        let middle = &lines[1];
+        assert_eq!(
+            names(middle),
+            [&["message"][..], &POSTED[..]].concat(),
+            "outside a title pipeline, without a name"
+        );
+        assert_eq!(value(middle, "from_blob").as_deref(), Some("false"));
+        assert_eq!(counts(middle), [1, 0, 1, 1]);
+        let outer = &lines[2];
+        assert_eq!(names(outer), [&["message"][..], &POSTED[..]].concat());
+        assert_eq!(counts(outer), [0, 0, 2, 0]);
+        assert_eq!(number(outer, "oldest_of_them_ms"), 0);
+        assert!(number(outer, "ms") >= 30, "{outer:?}");
+        let after = &lines[3];
+        assert_eq!(
+            names(after),
             [
                 &["message"][..],
                 &POSTED[..],
@@ -445,41 +512,52 @@ mod tests {
             ]
             .concat()
         );
-        assert_eq!(value(&lines[1], "from_blob").as_deref(), Some("true"));
-        assert_eq!(value(&lines[1], "pso").as_deref(), Some(key));
-        assert_eq!(
-            value(&lines[1], "name").as_deref(),
-            Some("fedcba9876543210fedcba9876543210")
-        );
-        assert!(value(&lines[1], "since_last_end_ms").is_some_and(|ms| ms.parse::<u64>().is_ok()));
+        assert_eq!(counts(after), [0, 0, 0, 0]);
+        number(after, "since_last_end_ms");
     }
 
     /// The process's own watch, the title pipeline's key and the creations `super::library` makes follow the
-    /// switch, read once: in processes of their own, one with the switch unset and one with it set.
+    /// switch, read once (it says so once, however often it is asked): in processes of their own, one with the
+    /// switch unset and one with it set. On a card, `super::library::pipeline` itself too.
     #[test]
     fn the_switch_tells_the_creations_of_its_process() {
         const CHILD: &str = "SLOW_TEST_CHILD";
         let key = "0123456789abcdef0123456789abcdef";
         if std::env::var_os(CHILD).is_some() {
-            let here = Watch::here();
-            let ours = std::ptr::eq(here.running, &RUNNING) && here.long == LONG;
-            let titled = super::super::library::making_title(key, title);
-            let under_way = std::cell::Cell::new(usize::MAX);
-            let refused = super::super::library::pipeline_on(
-                None,
-                || Ok(()),
-                |_| {
+            let lines = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let said = tracing::subscriber::with_default(Lines(lines.clone()), || {
+                let here = Watch::here();
+                let ours = std::ptr::eq(here.running, &RUNNING) && here.long == LONG;
+                let titled = super::super::library::making_title(key, title);
+                let under_way = std::cell::Cell::new(usize::MAX);
+                let create = |_: Option<&[u8]>| {
                     under_way.set(RUNNING.lock().unwrap().now.len());
                     Err(windows::core::Error::empty())
-                },
-            );
-            assert!(refused.is_err());
-            println!(
-                "slow child: on={} here={} ours={ours} title={titled:?} under_way={}",
-                on(),
-                here.on,
-                under_way.get()
-            );
+                };
+                let refused = super::super::library::pipeline_on(None, || Ok(()), create);
+                assert!(refused.is_err());
+                let on_no_device = under_way.replace(usize::MAX);
+                let on_a_device = match crate::host::host() {
+                    Some(host) => {
+                        let refused = super::super::library::pipeline(&host.device, None, create);
+                        assert!(refused.is_err());
+                        under_way.get().to_string()
+                    }
+                    None => "none".to_owned(),
+                };
+                format!(
+                    "on={} here={} ours={ours} title={titled:?} under_way={on_no_device} device={on_a_device}",
+                    on(),
+                    here.on
+                )
+            });
+            let told = lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| value(line, "message").is_some_and(|m| m.contains(SWITCH)))
+                .count();
+            println!("slow child: {said} said={told} end");
             return;
         }
         let child = |value: Option<&str>| {
@@ -501,18 +579,156 @@ mod tests {
             assert!(out.status.success(), "{said}");
             said
         };
+        // `device`: the creations under way inside a call `library::pipeline` made on the card, if there is one.
+        let says = |said: &str, most: &str, device: &str, told: &str| {
+            let with = |device: &str| format!("slow child: {most} device={device} said={told} end");
+            if said.contains(&with("none")) {
+                eprintln!("no host GPU here; `library::pipeline` itself was not called");
+                return true;
+            }
+            said.contains(&with(device))
+        };
         let unset = child(None);
         assert!(
-            unset.contains("slow child: on=false here=false ours=true title=None under_way=0"),
+            says(
+                &unset,
+                "on=false here=false ours=true title=None under_way=0",
+                "0",
+                "0"
+            ),
             "{unset}"
         );
         let set = child(Some("1"));
         assert!(
-            set.contains(&format!(
-                "slow child: on=true here=true ours=true title=Some({key:?}) under_way=1"
-            )),
+            says(
+                &set,
+                &format!("on=true here=true ours=true title=Some({key:?}) under_way=1"),
+                "1",
+                "1"
+            ),
             "{set}"
         );
+    }
+
+    /// The driver's call is run by the watch it is given: told, the creation is among those under way while
+    /// the call runs, counted, and ended when the driver refuses.
+    #[test]
+    fn a_creation_is_run_by_its_watch() {
+        let running = Mutex::new(Running::default());
+        let watch = Watch {
+            on: true,
+            long: LONG,
+            running: &running,
+        };
+        let under_way = std::cell::Cell::new(usize::MAX);
+        let result = super::super::library::pipeline_told(
+            &watch,
+            None,
+            || None,
+            || Ok(()),
+            |_| {
+                under_way.set(kept(&running).0);
+                Err(windows::core::Error::empty())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(under_way.get(), 1, "under way while the driver's call runs");
+        assert_eq!(
+            kept(&running),
+            (0, 1, true),
+            "ended, the driver having refused"
+        );
+    }
+
+    /// Each call of the driver is a creation of its own, told with the name of the compiled file and whether
+    /// that call was handed the blob: a pipeline whose blob the driver refuses is made again without it, and
+    /// what comes before the driver's call (finding the blob) is not in it.
+    #[test]
+    fn a_creation_is_told_with_its_name_and_whether_it_was_handed_its_blob() {
+        let file = "fedcba9876543210fedcba9876543210";
+        let store = super::super::blobs::Store::new(None);
+        store.keep(file, std::sync::Arc::from(&b"blob"[..]), false, None);
+        let running = Mutex::new(Running::default());
+        let calls = std::cell::RefCell::new(Vec::new());
+        let lines = std::sync::Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Lines(lines.clone()), || {
+            let watch = Watch {
+                on: true,
+                long: Duration::ZERO,
+                running: &running,
+            };
+            let refused = super::super::library::pipeline_told(
+                &watch,
+                Some(file),
+                || Some(&store),
+                || Ok(()),
+                |blob| {
+                    let under_way = running.lock().unwrap().now.iter().map(|c| c.2).collect();
+                    calls
+                        .borrow_mut()
+                        .push((blob.map(<[u8]>::to_vec), under_way));
+                    Err(windows::Win32::Foundation::E_FAIL.into())
+                },
+            );
+            assert!(refused.is_err());
+        });
+        // Handed the blob, then not: each time the one creation under way, from its blob or not.
+        assert_eq!(
+            calls.into_inner(),
+            [
+                (Some(b"blob".to_vec()), vec![true]),
+                (None::<Vec<u8>>, vec![false])
+            ]
+        );
+        assert_eq!(kept(&running), (0, 2, true));
+        let lines = lines.lock().unwrap();
+        let ours: Vec<_> = lines
+            .iter()
+            .filter(|line| {
+                value(line, "message").as_deref()
+                    == Some("pipeline: one creation took long in the driver")
+            })
+            .map(|line| (value(line, "from_blob"), value(line, "name")))
+            .collect();
+        assert_eq!(
+            ours,
+            [
+                (Some("true".to_owned()), Some(file.to_owned())),
+                (Some("false".to_owned()), Some(file.to_owned()))
+            ]
+        );
+    }
+
+    /// The long creation's line names the title pipeline by its key: told, the key `super::library` is given
+    /// is this thread's while the host pipeline is made, a quad mask variant's too, and not after. Told or
+    /// not, the title pipeline the misses are counted for is set meanwhile and none after, as before.
+    #[test]
+    fn the_title_pipeline_s_key_is_this_thread_s_while_its_host_pipeline_is_made() {
+        use super::super::{library, make};
+        let key = make::key_of_described([("vertex", "aa"), ("pixel", "bb")].into_iter(), "state");
+        let meanwhile = || (title(), library::title_kind());
+        for key in [make::quad_key(&key), key] {
+            for (told, named) in [(true, Some(key.clone())), (false, None)] {
+                let (title_meanwhile, kind) = library::making_title_told(told, &key, meanwhile);
+                assert_eq!(title_meanwhile, named, "told: {told}");
+                assert_ne!(kind, 0, "the misses' title pipeline, told: {told}");
+                assert_eq!(meanwhile(), (None, 0), "after the making, told: {told}");
+            }
+        }
+    }
+
+    /// The other side of the join, by its text (it needs a device to run): `Pending::make` hands the title
+    /// pipeline's key to `super::library::making_title`, and the wait's line prints that key bare as `pso`.
+    #[test]
+    fn the_wait_s_line_gives_the_key_the_making_is_handed() {
+        let make = include_str!("make.rs").replace("\r\n", "\n");
+        assert_eq!(
+            make.matches("super::library::making_title(&self.key, ")
+                .count(),
+            1
+        );
+        assert_eq!(make.matches("pso = %p.key(),").count(), 1);
+        assert!(make.contains("pub(crate) fn key(&self) -> &str {\n        &self.key\n    }"));
     }
 
     /// A title pipeline's key, and a quad mask variant's, are [`KEY`] bytes: [`making`] keeps them whole.
