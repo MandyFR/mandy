@@ -90,6 +90,8 @@ use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
+mod fastcopy;
+
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -787,6 +789,214 @@ fn write_unlocked(
     }
 }
 
+/// [`Mode::helpers`], set by [`fill`] before the heap's range is
+/// published.
+static HELPERS: AtomicBool = AtomicBool::new(false);
+
+/// Whether an enqueue's announcements are to be handed over as one batch
+/// ([`written_all`]): false until the heap is made that way, and the hooks
+/// then announce one by one, as without the switch.
+pub fn helpers_on() -> bool {
+    HELPERS.load(Ordering::Relaxed)
+}
+
+/// Since the last frame line: batches of an enqueue shared with the
+/// helper threads and their bytes; batches written by their own thread
+/// alone (too small, one piece, a shared page, the pool busy) and theirs.
+static BATCHES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn batched(shared: bool, bytes: usize) {
+    let at = if shared { 0 } else { 2 };
+    BATCHES[at].fetch_add(1, Ordering::Relaxed);
+    BATCHES[at + 1].fetch_add(bytes as u64, Ordering::Relaxed);
+}
+
+/// [`written`] of each range in turn. With `LEONIDA_FED_INPLACE_HELPERS`
+/// in force, a batch of at least [`fastcopy::MIN_BYTES`] bytes is written
+/// by this thread and the helper threads together, every byte landed and
+/// fenced before it returns. The hooks call it for the ranges of one
+/// enqueue, on the thread that enqueues. Adapted from a GPL-3.0-or-later
+/// port (see docs/credits.md).
+pub fn written_all(ranges: &[(usize, usize, Event)]) {
+    let direct = routed(ranges, |r| helpers_on() && on() && written_direct_all(r), written);
+    if !direct {
+        batched(false, batch_bytes(ranges));
+    }
+}
+
+/// `ranges` offered whole to `shared`; if it does not take them, each to
+/// `each`, in order. Whether `shared` took them.
+fn routed(ranges: &[(usize, usize, Event)], shared: impl FnOnce(&[(usize, usize, Event)]) -> bool, mut each: impl FnMut(usize, usize, Event)) -> bool {
+    if shared(ranges) {
+        return true;
+    }
+    for &(address, len, event) in ranges {
+        each(address, len, event);
+    }
+    false
+}
+
+fn batch_bytes(ranges: &[(usize, usize, Event)]) -> usize {
+    ranges.iter().fold(0usize, |sum, r| sum.saturating_add(r.1))
+}
+
+/// Whether a batch of `bytes` is written as one: the heap made (`stop`),
+/// written with no lock (`mapped`), unchecked, and at least `min` bytes.
+fn shares(stop: usize, mapped: bool, checking: bool, bytes: usize, min: usize) -> bool {
+    stop != 0 && mapped && !checking && bytes >= min
+}
+
+/// The batch written with no lock, if it is to be ([`shares`]); false:
+/// nothing was done, and the caller announces each range.
+fn written_direct_all(ranges: &[(usize, usize, Event)]) -> bool {
+    let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let Some(card) = UNLOCKED.get() else { return false };
+    if !shares(stop, true, false, batch_bytes(ranges), fastcopy::MIN_BYTES) {
+        return false;
+    }
+    // One write in flight for the whole batch, entered before the card's
+    // own ranges are read ([`write_unlocked`]); the helpers do not enter:
+    // they are done before this thread leaves.
+    let guard = IN_FLIGHT.enter();
+    let tally = |at: usize, n: u64| {
+        if at >= WROTE_AT {
+            WROTE[at - WROTE_AT].fetch_add(n, Ordering::Relaxed);
+        } else {
+            count(at, n);
+        }
+    };
+    let (shared, bytes) =
+        with_cards_own_here(|own| batch_into(card, guard, fastcopy::shared(), fastcopy::MIN_BYTES, own, (start, stop), ranges, in_place_copy, tally));
+    batched(shared == Some(true), bytes);
+    true
+}
+
+/// [`written_direct_all`] with everything it takes from the process: the
+/// answer is whether the batch was shared and a helper wrote some of it
+/// (`None`: written by this thread, piece by piece), and its bytes.
+#[allow(clippy::too_many_arguments)]
+fn batch_into(
+    card: &'static crate::cardwrite::CardBytes,
+    guard: InFlightGuard,
+    pool: &'static fastcopy::Pool,
+    min: usize,
+    own: &[(usize, usize)],
+    heap: (usize, usize),
+    ranges: &[(usize, usize, Event)],
+    copy: fastcopy::Copier,
+    tally: impl FnMut(usize, u64),
+) -> (Option<bool>, usize) {
+    let mut plan = Plan::default();
+    direct_plan(ranges, heap, own, &mut plan);
+    let shared = land(&plan, card, min, pool, copy, tally);
+    // Each writer of a shared batch fenced its own stores; this thread's,
+    // where it wrote the pieces itself, here. Then out of the count: a
+    // submission that waited finds every byte of the batch on the bus.
+    if !plan.pieces.is_empty() {
+        crate::cardwrite::fence();
+    }
+    drop(guard);
+    (shared, plan.pieces.iter().map(|p| p.len).sum())
+}
+
+/// The feed's own write of a piece: in place, the kernel's read if a page
+/// faulted, zeros if that cannot read it either.
+fn in_place_copy(card: &crate::cardwrite::CardBytes, at: usize, src: usize, len: usize) -> crate::cardwrite::Wrote {
+    card.write_known(at, src, len)
+}
+
+/// Where a tally's place counts into [`WROTE`], past [`COUNTS`]' places.
+const WROTE_AT: usize = 2 * EVENTS + 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// Piece `i` of the plan is written.
+    Copy(usize),
+    /// `n` is added at a place of [`COUNTS`].
+    Count(usize, u64),
+}
+
+/// What a batch does, fixed before any of it is written: its pieces, and
+/// the writes and counts in the order the ranges came.
+#[derive(Default)]
+struct Plan {
+    pieces: Vec<fastcopy::Piece>,
+    steps: Vec<Step>,
+}
+
+/// Whether `pieces` may be written by several threads at once: two or
+/// more, of `min` bytes in all, no two writing one byte of the card buffer
+/// and no two reading one page of title memory.
+fn shareable(pieces: &[fastcopy::Piece], min: usize) -> bool {
+    pieces.len() >= 2 && pieces.iter().map(|p| p.len).sum::<usize>() >= min && !fastcopy::overlapping(pieces) && !fastcopy::sharing_a_page(pieces)
+}
+
+/// The plan carried out: shared with `pool` if it may be, else piece by
+/// piece on this thread; then its counts, in the plan's order whoever
+/// wrote. `Some`: it was shared, and whether a helper wrote some of it.
+fn land(
+    plan: &Plan,
+    card: &'static crate::cardwrite::CardBytes,
+    min: usize,
+    pool: &'static fastcopy::Pool,
+    copy: fastcopy::Copier,
+    mut tally: impl FnMut(usize, u64),
+) -> Option<bool> {
+    use crate::cardwrite::Wrote;
+    let landed = if shareable(&plan.pieces, min) { pool.run(card, &plan.pieces, copy) } else { None };
+    for &step in &plan.steps {
+        match step {
+            Step::Copy(i) => {
+                let p = plan.pieces[i];
+                let how = match &landed {
+                    Some(landed) => landed.wrote[i],
+                    None => copy(card, p.at, p.src, p.len),
+                };
+                match how {
+                    Wrote::Outside => tally(WROTE_AT + 2, 1),
+                    how => {
+                        if how != Wrote::Whole {
+                            tally(FAULTED, 1);
+                        }
+                        tally(WROTE_AT, 1);
+                        tally(WROTE_AT + 1, p.len as u64);
+                    }
+                }
+            }
+            Step::Count(at, n) => tally(at, n),
+        }
+    }
+    landed.map(|l| l.helped)
+}
+
+/// The plan of `ranges` over the heap `[start, stop)` but the card's own
+/// ranges `own`. Whether any range met the heap.
+fn direct_plan(ranges: &[(usize, usize, Event)], heap: (usize, usize), own: &[(usize, usize)], plan: &mut Plan) -> bool {
+    let (start, stop) = heap;
+    let mut met = false;
+    for &(address, len, event) in ranges {
+        let end = address.saturating_add(len);
+        let (from, to) = (address.max(start), end.min(stop));
+        if len == 0 || from >= to {
+            continue;
+        }
+        met = true;
+        let mut kept = 0usize;
+        for (a, b) in outside(from, to, own) {
+            plan.steps.push(Step::Copy(plan.pieces.len()));
+            plan.pieces.push(fastcopy::Piece { src: a, at: a - start, len: b - a });
+            kept += b - a;
+            plan.steps.push(Step::Count(2 * event as usize, 1));
+            plan.steps.push(Step::Count(2 * event as usize + 1, (b - a) as u64));
+        }
+        if kept < to - from {
+            plan.steps.push(Step::Count(REFUSED, 1));
+            plan.steps.push(Step::Count(REFUSED + 1, (to - from - kept) as u64));
+        }
+    }
+    met
+}
+
 /// The process's count of the fed heap's writes in flight
 /// ([`WritesInFlight`]): the heap is fed one way for the run, so one count
 /// serves whichever path writes outside the feed's lock.
@@ -808,6 +1018,8 @@ struct Asked {
     wait: bool,
     /// `LEONIDA_FED_INPLACE_UNLOCKED`.
     unlocked: bool,
+    /// `LEONIDA_FED_INPLACE_HELPERS`.
+    helpers: bool,
 }
 
 /// What the feed does, fixed at the first fill ([`mode_of`]).
@@ -825,6 +1037,11 @@ struct Mode {
     /// feed's, in the count of writes in flight ([`UNLOCKED`],
     /// [`write_unlocked`]). It needs the wait, and has it.
     unlocked: bool,
+    /// Written in place: an enqueue's announcements are written as one
+    /// batch, shared with helper threads where it is large enough
+    /// ([`HELPERS`], [`written_all`]). It writes with no lock, so it needs
+    /// the unlocked writes and the wait, and has them.
+    helpers: bool,
 }
 
 /// What the feed does, from how the heap is fed (`in_place`: its card
@@ -832,8 +1049,9 @@ struct Mode {
 /// (`checking`: the model and the census have one writer, under the lock)
 /// and what was asked.
 fn mode_of(in_place: bool, checking: bool, asked: Asked) -> Mode {
-    let unlocked = in_place && asked.unlocked && !checking;
-    Mode { stage_unlocked: !in_place && asked.stage_unlocked && !checking, wait: in_place && (asked.wait || unlocked), unlocked }
+    let helpers = in_place && asked.helpers && !checking;
+    let unlocked = in_place && (asked.unlocked || asked.helpers) && !checking;
+    Mode { stage_unlocked: !in_place && asked.stage_unlocked && !checking, wait: in_place && (asked.wait || unlocked), unlocked, helpers }
 }
 
 /// [`Mode::stage_unlocked`], set by [`fill`] before the heap's range is
@@ -843,11 +1061,11 @@ static STAGE_UNLOCKED: AtomicBool = AtomicBool::new(false);
 /// The switches of the feed's writes that are in force (what [`mode_of`]
 /// decided at the first fill, not what was asked), for the minute line.
 pub(crate) fn in_force() -> Vec<&'static str> {
-    in_force_of(STAGE_UNLOCKED.load(Ordering::Relaxed), WAIT.load(Ordering::Relaxed), UNLOCKED.get().is_some())
+    in_force_of(STAGE_UNLOCKED.load(Ordering::Relaxed), WAIT.load(Ordering::Relaxed), UNLOCKED.get().is_some(), helpers_on())
 }
 
 /// [`in_force`] of what was decided.
-fn in_force_of(stage_unlocked: bool, wait: bool, unlocked: bool) -> Vec<&'static str> {
+fn in_force_of(stage_unlocked: bool, wait: bool, unlocked: bool, helpers: bool) -> Vec<&'static str> {
     let mut switches = Vec::new();
     if stage_unlocked {
         switches.push("LEONIDA_FED_STAGE_UNLOCKED");
@@ -857,6 +1075,9 @@ fn in_force_of(stage_unlocked: bool, wait: bool, unlocked: bool) -> Vec<&'static
     }
     if unlocked {
         switches.push("LEONIDA_FED_INPLACE_UNLOCKED");
+    }
+    if helpers {
+        switches.push("LEONIDA_FED_INPLACE_HELPERS");
     }
     switches
 }
@@ -981,8 +1202,8 @@ fn count(at: usize, n: u64) {
 /// ([`fed_counts`]), what was written in place ([`WROTE`]), the sends that
 /// met a write in flight ([`MET`]), the waits for the lock ([`WAITED`]),
 /// the enqueues' time ([`ENQUEUE`]), the writes into upload memory timed
-/// ([`STAGED`]) and the overlaps ([`OVERLAP`]), each at its place; 0 where
-/// nothing counts yet.
+/// ([`STAGED`]), the overlaps ([`OVERLAP`]) and the enqueue's batches
+/// ([`BATCHES`]), each at its place.
 fn fed_minute(
     counts: [u64; 3],
     wrote: [u64; 5],
@@ -991,6 +1212,7 @@ fn fed_minute(
     enqueue: [u64; 2],
     staged: [u64; 2],
     overlap: [u64; 2],
+    batches: [u64; 4],
 ) -> [u64; crate::copyshare::FED] {
     use crate::copyshare::{FED_ENQUEUE, FED_MET, FED_OVERLAP, FED_STAGED, FED_WAITED};
     let mut fed = [0; crate::copyshare::FED];
@@ -1000,6 +1222,7 @@ fn fed_minute(
     fed[FED_MET..FED_MET + 3].copy_from_slice(&met);
     fed[FED_STAGED..FED_STAGED + 2].copy_from_slice(&staged);
     fed[FED_OVERLAP..FED_OVERLAP + 2].copy_from_slice(&overlap);
+    fed[crate::copyshare::FED_BATCHES..crate::copyshare::FED_BATCHES + 4].copy_from_slice(&batches);
     fed[FED_WAITED..FED_WAITED + 4].copy_from_slice(&waited);
     fed[FED_ENQUEUE..FED_ENQUEUE + 2].copy_from_slice(&enqueue);
     fed
@@ -1395,11 +1618,13 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             stage_unlocked: crate::perf_flags::fed_stage_unlocked(),
             wait: crate::perf_flags::fed_inplace_wait(),
             unlocked: crate::perf_flags::fed_inplace_unlocked(),
+            helpers: crate::perf_flags::fed_inplace_helpers(),
         };
         let mode = mode_of(in_place, feed.checking(), asked);
         STAGE_UNLOCKED.store(mode.stage_unlocked, Ordering::Release);
         IN_PLACE.store(in_place, Ordering::Release);
         WAIT.store(mode.wait, Ordering::Release);
+        HELPERS.store(mode.helpers, Ordering::Release);
         // The announcing threads' clone of the mapping, written out here
         // and nowhere else; the card's own ranges as they are, first.
         if mode.unlocked
@@ -2850,7 +3075,8 @@ pub(crate) fn line(frames: f64) {
     let met = MET.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let staged = STAGED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let overlap = OVERLAP.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    let fed = fed_minute(fed_counts(&c), wrote, met, waited, enqueue, staged, overlap);
+    let batches = BATCHES.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let fed = fed_minute(fed_counts(&c), wrote, met, waited, enqueue, staged, overlap, batches);
     crate::copyshare::fed_second(fed);
     if !made() {
         return;
@@ -3773,7 +3999,7 @@ mod tests {
         enqueue_took(500, 64);
         let now = ENQUEUE.each_ref().map(|c| c.load(Ordering::Relaxed));
         assert_eq!([now[0] - before[0], now[1] - before[1]], [2_000, 4_160]);
-        let fed = fed_minute([1, 2, 3], [4, 5, 6, 20, 21], [13, 14, 15], [7, 8, 9, 10], [11, 12], [16, 17], [18, 19]);
+        let fed = fed_minute([1, 2, 3], [4, 5, 6, 20, 21], [13, 14, 15], [7, 8, 9, 10], [11, 12], [16, 17], [18, 19], [22, 23, 24, 25]);
         assert_eq!(fed.len(), FED);
         assert_eq!(fed[..6], [1, 2, 3, 4, 5, 6]);
         assert_eq!(fed[FED_WAITED..FED_WAITED + 4], [7, 8, 9, 10]);
@@ -3782,8 +4008,9 @@ mod tests {
         assert_eq!(fed[FED_STAGED..FED_STAGED + 2], [16, 17]);
         assert_eq!(fed[FED_OVERLAP..FED_OVERLAP + 2], [18, 19]);
         assert_eq!(fed[FED_TIMED..FED_TIMED + 2], [20, 21]);
+        assert_eq!(fed[crate::copyshare::FED_BATCHES..], [22, 23, 24, 25]);
         let told: u64 = fed.iter().sum();
-        assert_eq!(told, (1..=21).sum::<u64>(), "every count has its place: {fed:?}");
+        assert_eq!(told, (1..=25).sum::<u64>(), "every count has its place: {fed:?}");
     }
 
     /// A host buffer for the tests of the copy path: it answers a query
@@ -4417,10 +4644,10 @@ mod tests {
     fn the_wait_is_in_force_only_when_asked_and_in_place() {
         for checking in [false, true] {
             for stage_unlocked in [false, true] {
-                let asked = Asked { wait: true, stage_unlocked, unlocked: false };
+                let asked = Asked { wait: true, stage_unlocked, ..Asked::default() };
                 assert!(mode_of(true, checking, asked).wait);
                 assert!(!mode_of(false, checking, asked).wait, "fed by copies: the sends wait, not the submission");
-                assert!(!mode_of(true, checking, Asked { wait: false, stage_unlocked, unlocked: false }).wait, "not asked");
+                assert!(!mode_of(true, checking, Asked { wait: false, stage_unlocked, ..Asked::default() }).wait, "not asked");
             }
         }
     }
@@ -4434,17 +4661,17 @@ mod tests {
         let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
         let from = code.find("\npub(crate) fn fill(").expect("fill");
         let fill = &code[from..from + code[from..].find("\n}\n").expect("its end")];
-        for switch in ["fed_stage_unlocked", "fed_inplace_wait", "fed_inplace_unlocked"] {
+        for switch in ["fed_stage_unlocked", "fed_inplace_wait", "fed_inplace_unlocked", "fed_inplace_helpers"] {
             assert_eq!(code.matches(&format!("crate::perf_flags::{switch}()")).count(), 1, "{switch} is read in one place");
             assert_eq!(fill.matches(&format!("crate::perf_flags::{switch}()")).count(), 1, "{switch}: {fill}");
         }
         assert_eq!(fill.matches("mode_of(in_place, feed.checking(), asked)").count(), 1, "{fill}");
         let range = fill.find("RANGE[1].store(").expect("the range");
-        for set in ["STAGE_UNLOCKED.store(mode.stage_unlocked", "IN_PLACE.store(in_place", "WAIT.store(mode.wait"] {
+        for set in ["STAGE_UNLOCKED.store(mode.stage_unlocked", "IN_PLACE.store(in_place", "WAIT.store(mode.wait", "HELPERS.store(mode.helpers"] {
             assert!(fill.find(set).unwrap_or_else(|| panic!("`{set}` in {fill}")) < range, "`{set}` before the range");
         }
-        assert_eq!(in_force_of(false, false, false), Vec::<&str>::new());
-        assert_eq!(in_force_of(true, true, false), ["LEONIDA_FED_STAGE_UNLOCKED", "LEONIDA_FED_INPLACE_WAIT"]);
+        assert_eq!(in_force_of(false, false, false, false), Vec::<&str>::new());
+        assert_eq!(in_force_of(true, true, false, false), ["LEONIDA_FED_STAGE_UNLOCKED", "LEONIDA_FED_INPLACE_WAIT"]);
     }
 
     /// A mapping over memory of a test's own that outlives its threads,
@@ -4672,14 +4899,15 @@ mod tests {
     #[test]
     fn the_unlocked_path_is_off_with_the_check_and_on_copies_and_forces_the_wait() {
         let asked = Asked { unlocked: true, ..Asked::default() };
-        assert_eq!(mode_of(true, false, asked), Mode { stage_unlocked: false, wait: true, unlocked: true }, "asked, in place, unchecked");
-        assert_eq!(mode_of(true, true, asked), Mode { stage_unlocked: false, wait: false, unlocked: false }, "with the check: under the lock");
-        assert_eq!(mode_of(false, false, asked), Mode { stage_unlocked: false, wait: false, unlocked: false }, "fed by copies");
-        let both = Asked { unlocked: true, wait: true, stage_unlocked: true };
-        assert_eq!(mode_of(true, true, both), Mode { stage_unlocked: false, wait: true, unlocked: false }, "the wait asked for itself stays");
-        assert_eq!(mode_of(false, false, both), Mode { stage_unlocked: true, wait: false, unlocked: false });
+        let mode = |stage_unlocked, wait, unlocked| Mode { stage_unlocked, wait, unlocked, helpers: false };
+        assert_eq!(mode_of(true, false, asked), mode(false, true, true), "asked, in place, unchecked");
+        assert_eq!(mode_of(true, true, asked), mode(false, false, false), "with the check: under the lock");
+        assert_eq!(mode_of(false, false, asked), mode(false, false, false), "fed by copies");
+        let both = Asked { unlocked: true, wait: true, stage_unlocked: true, helpers: false };
+        assert_eq!(mode_of(true, true, both), mode(false, true, false), "the wait asked for itself stays");
+        assert_eq!(mode_of(false, false, both), mode(true, false, false));
         assert!(!mode_of(true, false, Asked::default()).unlocked, "not asked");
-        assert_eq!(in_force_of(false, true, true), ["LEONIDA_FED_INPLACE_WAIT", "LEONIDA_FED_INPLACE_UNLOCKED"]);
+        assert_eq!(in_force_of(false, true, true, false), ["LEONIDA_FED_INPLACE_WAIT", "LEONIDA_FED_INPLACE_UNLOCKED"]);
     }
 
     /// The handle the unlocked writers use is set in the first fill alone,
@@ -4698,6 +4926,446 @@ mod tests {
         assert!(at("UNLOCKED.set(card.clone())") < at("RANGE[1].store("), "the handle before the range");
         assert!(fill.contains("&& let Some(card) = &feed.inplace"), "from the feed's own mapping: {fill}");
         assert_eq!(code.matches("FirstFill(())").count(), 2, "the fed copy's mapping still goes to the first fill alone");
+    }
+
+    mod batch_tests {
+        use super::*;
+        use std::time::Duration;
+
+        const PAGE: usize = 4096;
+
+        static BUDGETS: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+
+        fn readable(src: usize, len: usize) -> bool {
+            let mut budgets = BUDGETS.lock().unwrap_or_else(|e| e.into_inner());
+            for page in src / PAGE..=(src + len - 1) / PAGE {
+                if let Some(b) = budgets.iter_mut().find(|b| b.0 == page && b.1 > 0) {
+                    b.1 -= 1;
+                    return false;
+                }
+            }
+            true
+        }
+
+        /// A copier whose source pages fail as [`BUDGETS`] says: zeros go in.
+        fn oracle(card: &crate::cardwrite::CardBytes, at: usize, src: usize, len: usize) -> crate::cardwrite::Wrote {
+            if readable(src, len) {
+                return in_place_copy(card, at, src, len);
+            }
+            assert!(card.zero(at, len));
+            crate::cardwrite::Wrote::Zeros
+        }
+
+        fn noise(len: usize, seed: u64) -> Vec<u8> {
+            let mut x = seed | 1;
+            (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect()
+        }
+
+        /// The serial path's writes and counts, piece by piece, as
+        /// [`write_unlocked`] makes them.
+        fn serial_direct(
+            ranges: &[(usize, usize, Event)],
+            (start, stop): (usize, usize),
+            card: &crate::cardwrite::CardBytes,
+            own: &[(usize, usize)],
+            copy: fastcopy::Copier,
+            tally: &mut Vec<(usize, u64)>,
+        ) {
+            use crate::cardwrite::Wrote;
+            for &(address, len, event) in ranges {
+                if len == 0 {
+                    continue;
+                }
+                let end = address.saturating_add(len);
+                if address >= stop || end <= start {
+                    continue;
+                }
+                let (from, to) = (address.max(start), end.min(stop));
+                let mut kept = 0usize;
+                for (a, b) in outside(from, to, own) {
+                    match copy(card, a - start, a, b - a) {
+                        Wrote::Outside => tally.push((WROTE_AT + 2, 1)),
+                        how => {
+                            if how != Wrote::Whole {
+                                tally.push((FAULTED, 1));
+                            }
+                            tally.push((WROTE_AT, 1));
+                            tally.push((WROTE_AT + 1, (b - a) as u64));
+                        }
+                    }
+                    kept += b - a;
+                    tally.push((2 * event as usize, 1));
+                    tally.push((2 * event as usize + 1, (b - a) as u64));
+                }
+                if kept < to - from {
+                    tally.push((REFUSED, 1));
+                    tally.push((REFUSED + 1, (to - from - kept) as u64));
+                }
+            }
+        }
+
+        struct Case {
+            title: Vec<u8>,
+            own: Vec<(usize, usize)>,
+            ranges: Vec<(usize, usize, Event)>,
+        }
+
+        fn case(seed: u64) -> Case {
+            let title = noise(3 << 20, seed);
+            let start = title.as_ptr() as usize;
+            let stop = start + title.len();
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut next = |most: usize| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x as usize) % most
+            };
+            let mut own = Vec::new();
+            let mut at = start + next(1 << 16);
+            while at < stop - (1 << 16) {
+                let len = PAGE + next(40_000);
+                own.push((at, (at + len).min(stop)));
+                at += len + 1 + next(400_000);
+            }
+            let events = [Event::TransientRelease, Event::TransientRetired, Event::WriteBack];
+            let mut ranges = Vec::new();
+            let mut at = start - 100;
+            while at < stop - 300_000 {
+                let len = 1 + next(300_000);
+                ranges.push((at, len, events[ranges.len() % 3]));
+                at += len + PAGE + next(50_000);
+            }
+            ranges.push((at, 200_000, Event::TransientRelease));
+            ranges.push((start - 8192, 4096, Event::TransientRetired));
+            ranges.push((stop + 300_000, 4096, Event::TransientRetired));
+            ranges.push((start + 77, 0, Event::TransientRelease));
+            for i in (1..ranges.len()).rev() {
+                ranges.swap(i, next(i + 1));
+            }
+            Case { title, own, ranges }
+        }
+
+        fn heap_of(c: &Case) -> (usize, usize) {
+            let start = c.title.as_ptr() as usize;
+            (start, start + c.title.len())
+        }
+
+        /// A card of the case's size, every byte 0x5a.
+        fn card_of(c: &Case) -> (&'static crate::cardwrite::CardBytes, &'static [u8]) {
+            let memory: &'static mut [u8] = vec![0x5au8; c.title.len()].leak();
+            // SAFETY: the test's own bytes, written through the mapping alone.
+            let card = unsafe { crate::cardwrite::CardBytes::new(memory.as_mut_ptr(), memory.len()) }.expect("a mapping");
+            (Box::leak(Box::new(card)), memory)
+        }
+
+        type Landing = (&'static [u8], Vec<(usize, u64)>, bool, Option<bool>);
+
+        fn shared_land(c: &Case, pool: &'static fastcopy::Pool, copy: fastcopy::Copier) -> Landing {
+            let (card, bytes) = card_of(c);
+            let mut plan = Plan::default();
+            let met = direct_plan(&c.ranges, heap_of(c), &c.own, &mut plan);
+            let mut tally = Vec::new();
+            let shared = land(&plan, card, 0, pool, copy, |at, n| tally.push((at, n)));
+            (bytes, tally, met, shared)
+        }
+
+        fn serial_land(c: &Case, copy: fastcopy::Copier) -> (&'static [u8], Vec<(usize, u64)>) {
+            let (card, bytes) = card_of(c);
+            let mut tally = Vec::new();
+            serial_direct(&c.ranges, heap_of(c), card, &c.own, copy, &mut tally);
+            (bytes, tally)
+        }
+
+        fn leaked_pool(helpers: usize) -> &'static fastcopy::Pool {
+            Box::leak(Box::new(fastcopy::Pool::new(helpers, Duration::from_micros(50))))
+        }
+
+        fn plan_of(c: &Case) -> Plan {
+            let mut plan = Plan::default();
+            direct_plan(&c.ranges, heap_of(c), &c.own, &mut plan);
+            plan
+        }
+
+        #[test]
+        fn shared_landing_matches_the_serial_fast_path_byte_for_byte_and_count_for_count() {
+            for helpers in [0, 1, 3] {
+                let pool = leaked_pool(helpers);
+                for seed in 1..5u64 {
+                    let c = case(seed);
+                    assert!(!fastcopy::overlapping(&plan_of(&c).pieces));
+                    let (want, want_tally) = serial_land(&c, in_place_copy);
+                    let (got, got_tally, met, shared) = shared_land(&c, pool, in_place_copy);
+                    assert!(met);
+                    assert_eq!(shared.is_some(), helpers > 0, "helpers {helpers} seed {seed}");
+                    assert!(want == got, "helpers {helpers} seed {seed}: card bytes differ");
+                    assert_eq!(want_tally, got_tally, "helpers {helpers} seed {seed}: counts differ");
+                }
+            }
+        }
+
+        #[test]
+        fn shared_landing_through_the_fault_safe_copier_matches_the_serial_one() {
+            let pool = leaked_pool(2);
+            for seed in 7..9u64 {
+                let c = case(seed);
+                let (want, want_tally) = serial_land(&c, in_place_copy);
+                let (got, got_tally, _, shared) = shared_land(&c, pool, in_place_copy);
+                assert!(shared.is_some());
+                assert!(want == got, "seed {seed}: card bytes differ");
+                assert_eq!(want_tally, got_tally);
+                assert!(got != vec![0x5au8; got.len()].as_slice() && want_tally.iter().all(|t| t.0 != FAULTED));
+            }
+        }
+
+        fn with_budgets<R>(budgets: &[(usize, u32)], f: impl FnOnce() -> R) -> R {
+            *BUDGETS.lock().unwrap_or_else(|e| e.into_inner()) = budgets.to_vec();
+            let r = f();
+            BUDGETS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            r
+        }
+
+        /// (The other port tries a faulted piece twice, in place and
+        /// then by a fallback; here the one write falls back inside
+        /// itself, `CardBytes::write_known`, so a piece gets one attempt.)
+        #[test]
+        fn a_faulted_piece_gets_one_attempt_counted_once_in_the_plans_order() {
+            static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let c = case(21);
+            let plan = plan_of(&c);
+            let mut big = plan.pieces.iter().filter(|p| p.len > 8 * PAGE).map(|p| p.src);
+            let (one, two, three) = (big.next().unwrap(), big.next().unwrap(), big.next().unwrap());
+            let page = |a: usize| a / PAGE;
+            let scenarios: [&[(usize, u32)]; 3] = [
+                &[(page(one + 2 * PAGE), 1)],
+                &[(page(one + 2 * PAGE), u32::MAX)],
+                &[(page(one + 2 * PAGE), 1), (page(two), 1), (page(three + PAGE), 1)],
+            ];
+            let (clean, clean_tally) = serial_land(&c, in_place_copy);
+            for helpers in [0, 2] {
+                let pool = leaked_pool(helpers);
+                for (k, budgets) in scenarios.iter().enumerate() {
+                    let (want, want_tally) = with_budgets(budgets, || serial_land(&c, oracle));
+                    let (got, got_tally, _, shared) = with_budgets(budgets, || shared_land(&c, pool, oracle));
+                    let faults = want_tally.iter().filter(|t| t.0 == FAULTED).count();
+                    assert_eq!(faults, budgets.len(), "scenario {k}: each faulted piece is counted once");
+                    assert!(want != clean && want_tally.len() == clean_tally.len() + faults, "scenario {k}: zeros went in for it");
+                    assert_eq!(shared.is_some(), helpers > 0);
+                    assert!(want == got, "helpers {helpers} scenario {k}: card bytes differ");
+                    assert_eq!(want_tally, got_tally, "helpers {helpers} scenario {k}: counts differ");
+                }
+            }
+            let mut doubled = case(22);
+            let first = (doubled.title.as_ptr() as usize + 0x10_0000, 16 * PAGE, Event::TransientRetired);
+            doubled.ranges = vec![first, (first.0 + PAGE, PAGE, Event::TransientRetired), first];
+            doubled.own.clear();
+            let budgets = [(page(first.0 + PAGE), 2)];
+            let pool = leaked_pool(2);
+            let (want, want_tally) = with_budgets(&budgets, || serial_land(&doubled, oracle));
+            let (got, got_tally, _, shared) = with_budgets(&budgets, || shared_land(&doubled, pool, oracle));
+            assert!(shared.is_none(), "a batch writing one byte twice is not shared");
+            assert!(want == got && want_tally == got_tally);
+        }
+
+        #[test]
+        fn only_two_or_more_pieces_apart_in_card_and_title_pages_reaching_min_are_shareable() {
+            let at = |o: usize, len: usize| fastcopy::Piece { src: 0x10_0000 + o, at: 0x90_0000 + o, len };
+            assert!(!shareable(&[], 0));
+            assert!(!shareable(&[at(0, 1 << 20)], 0));
+            assert!(shareable(&[at(0, 300), at(PAGE, 700)], 1000));
+            assert!(!shareable(&[at(0, 300), at(PAGE, 700)], 1001));
+            assert!(!shareable(&[at(0, 300), at(300, 700)], 0));
+            let far = fastcopy::Piece { src: 0x20_0000, at: 0x90_0000 + 299, len: 10 };
+            assert!(!shareable(&[at(0, 300), far], 0));
+            assert!(shareable(&[at(0, 299), far], 0));
+        }
+
+        #[test]
+        fn a_batch_not_shared_goes_range_by_range_in_order_and_a_shared_one_not_again() {
+            let ranges = [(0x1000, 0x400, Event::TransientRelease), (0x9000, 0, Event::TransientRetired), (0x1000, 0x400, Event::TransientRetired)];
+            let mut sent = Vec::new();
+            assert!(!routed(&ranges, |_| false, |a, n, e| sent.push((a, n, e))));
+            assert_eq!(sent, ranges.to_vec());
+            let mut offered = Vec::new();
+            sent.clear();
+            assert!(routed(
+                &ranges,
+                |r| {
+                    offered.extend_from_slice(r);
+                    true
+                },
+                |a, n, e| sent.push((a, n, e))
+            ));
+            assert_eq!(offered, ranges.to_vec());
+            assert!(sent.is_empty());
+        }
+
+        #[test]
+        fn only_a_direct_unchecked_batch_of_at_least_min_bytes_is_shared() {
+            assert!(shares(0x2000, true, false, 1000, 1000));
+            assert!(shares(0x2000, true, false, 1001, 1000));
+            assert!(!shares(0x2000, true, false, 999, 1000));
+            assert!(!shares(0, true, false, 1 << 30, 1000));
+            assert!(!shares(0x2000, false, false, 1 << 30, 1000));
+            assert!(!shares(0x2000, true, true, 1 << 30, 1000));
+            assert_eq!(batch_bytes(&[(0, usize::MAX, Event::Layer), (0, 5, Event::Layer)]), usize::MAX);
+            assert_eq!(batch_bytes(&[(0, 7, Event::Layer), (0, 5, Event::Layer)]), 12);
+        }
+
+        #[test]
+        fn ranges_wholly_outside_the_heap_meet_nothing_and_copy_nothing() {
+            let title = noise(1 << 16, 3);
+            let start = title.as_ptr() as usize;
+            let stop = start + title.len();
+            let ranges = [(start - 4096, 4096, Event::TransientRetired), (stop, 1 << 20, Event::TransientRelease), (start + 64, 0, Event::TransientRelease)];
+            let mut plan = Plan::default();
+            assert!(!direct_plan(&ranges, (start, stop), &[], &mut plan));
+            assert!(plan.pieces.is_empty() && plan.steps.is_empty());
+        }
+
+        #[test]
+        fn a_range_under_the_cards_own_memory_is_refused_there_and_counted() {
+            let start = 0x100_0000usize;
+            let stop = start + 0x10_0000;
+            let own = [(start + 0x100, start + 0x200), (start + 0x800, start + 0x900)];
+            let mut plan = Plan::default();
+            assert!(direct_plan(&[(start, 0x1000, Event::TransientRetired)], (start, stop), &own, &mut plan));
+            assert_eq!(
+                plan.pieces,
+                vec![
+                    fastcopy::Piece { src: start, at: 0, len: 0x100 },
+                    fastcopy::Piece { src: start + 0x200, at: 0x200, len: 0x600 },
+                    fastcopy::Piece { src: start + 0x900, at: 0x900, len: 0x700 },
+                ]
+            );
+            let e = 2 * Event::TransientRetired as usize;
+            let (c, n) = (Step::Copy, Step::Count);
+            assert_eq!(
+                plan.steps,
+                vec![c(0), n(e, 1), n(e + 1, 0x100), c(1), n(e, 1), n(e + 1, 0x600), c(2), n(e, 1), n(e + 1, 0x700), n(REFUSED, 1), n(REFUSED + 1, 0x200)]
+            );
+        }
+
+        /// A batch under the least bytes, or of one piece, is written by
+        /// its own thread, every byte of it.
+        #[test]
+        fn a_batch_under_256_kib_or_of_one_piece_is_written_by_its_own_thread() {
+            assert_eq!(fastcopy::MIN_BYTES, 256 << 10);
+            let pool = leaked_pool(2);
+            let title: &'static [u8] = noise(1 << 20, 5).leak();
+            let start = title.as_ptr() as usize;
+            let heap = (start, start + title.len());
+            for ranges in [
+                vec![(start, 100_000, Event::TransientRelease), (start + (200 << 10), 100_000, Event::TransientRelease)],
+                vec![(start, 1 << 20, Event::TransientRelease)],
+            ] {
+                let memory: &'static mut [u8] = vec![0x5au8; title.len()].leak();
+                // SAFETY: the test's own bytes, written through the mapping alone.
+                let card: &'static crate::cardwrite::CardBytes =
+                    Box::leak(Box::new(unsafe { crate::cardwrite::CardBytes::new(memory.as_mut_ptr(), memory.len()) }.expect("a mapping")));
+                let mut plan = Plan::default();
+                assert!(direct_plan(&ranges, heap, &[], &mut plan));
+                assert_eq!(land(&plan, card, fastcopy::MIN_BYTES, pool, in_place_copy, |_, _| {}), None, "not shared");
+                for &(at, len, _) in &ranges {
+                    assert!(memory[at - start..at - start + len] == title[at - start..at - start + len]);
+                }
+            }
+        }
+
+        static HELD: AtomicBool = AtomicBool::new(false);
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+
+        /// A helper holds its piece until the test lets it go.
+        fn helper_held(card: &crate::cardwrite::CardBytes, at: usize, src: usize, len: usize) -> crate::cardwrite::Wrote {
+            if std::thread::current().name().is_some_and(|n| n.starts_with("leonida-heapfeed-copy")) {
+                HELD.store(true, Ordering::SeqCst);
+                while !RELEASE.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+            } else {
+                // (For 10 s at most: a batch that was not shared has no helper.)
+                until(|| HELD.load(Ordering::SeqCst));
+            }
+            in_place_copy(card, at, src, len)
+        }
+
+        /// The batch is one write in flight, entered by the announcing
+        /// thread: a submission that flips after it began waits until the
+        /// last helper has written, and the batch has left the count.
+        #[test]
+        fn a_submission_waits_for_a_shared_batch_until_its_last_helper_has_fenced() {
+            static FLIGHT: WritesInFlight = WritesInFlight::new();
+            static SETTLED: AtomicBool = AtomicBool::new(false);
+            let pool = leaked_pool(2);
+            let title: &'static [u8] = noise(1 << 20, 9).leak();
+            let start = title.as_ptr() as usize;
+            let memory: &'static mut [u8] = vec![0x5au8; title.len()].leak();
+            let bytes = memory.as_ptr() as usize;
+            // SAFETY: the test's own bytes, written through the mapping alone.
+            let card: &'static crate::cardwrite::CardBytes =
+                Box::leak(Box::new(unsafe { crate::cardwrite::CardBytes::new(memory.as_mut_ptr(), memory.len()) }.expect("a mapping")));
+            // Fifteen pieces of 60 KiB, each on pages of its own.
+            let first = start.next_multiple_of(PAGE);
+            let ranges: Vec<(usize, usize, Event)> = (0..15).map(|i| (first + i * (64 << 10), 60 << 10, Event::TransientRelease)).collect();
+            let said = ranges.clone();
+            let batch = std::thread::spawn(move || batch_into(card, FLIGHT.enter(), pool, 0, &[], (start, start + (1 << 20)), &ranges, helper_held, |_, _| {}));
+            assert!(until(|| HELD.load(Ordering::SeqCst)), "no helper took a piece");
+            let submission = std::thread::spawn(|| {
+                let found = FLIGHT.settle(true);
+                SETTLED.store(true, Ordering::SeqCst);
+                found
+            });
+            until(|| FLIGHT.waiters.load(Ordering::SeqCst) == 1 || SETTLED.load(Ordering::SeqCst));
+            assert!(!SETTLED.load(Ordering::SeqCst), "the submission went on with a helper still writing");
+            RELEASE.store(true, Ordering::SeqCst);
+            assert!(submission.join().expect("the submission").0);
+            // SAFETY: the test's bytes; the batch has left the count, so every writer is done.
+            let landed = unsafe { std::slice::from_raw_parts(bytes as *const u8, 1 << 20) };
+            for &(at, len, _) in &said {
+                assert!(landed[at - start..at - start + len] == title[at - start..at - start + len], "every piece landed before the submission came back");
+            }
+            let (shared, written) = batch.join().expect("the batch");
+            assert_eq!((shared, written), (Some(true), 15 * (60 << 10)));
+        }
+
+        /// The batch leaves the count after it landed and after the
+        /// announcing thread's own fence.
+        #[test]
+        fn the_batch_leaves_the_count_after_it_landed() {
+            let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+            let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+            let body = |name: &str| {
+                let from = code.find(name).unwrap_or_else(|| panic!("{name}"));
+                &code[from..from + code[from..].find("\n}\n").expect("its end")]
+            };
+            let batch = body("\nfn batch_into(");
+            let at = |what: &str| batch.find(what).unwrap_or_else(|| panic!("`{what}` in {batch}"));
+            assert!(at("land(&plan") < at("crate::cardwrite::fence();") && at("crate::cardwrite::fence();") < at("drop(guard);"), "{batch}");
+            let all = body("\nfn written_direct_all(");
+            let at = |what: &str| all.find(what).unwrap_or_else(|| panic!("`{what}` in {all}"));
+            assert!(at("IN_FLIGHT.enter()") < at("with_cards_own_here("), "entered before the card's own ranges are read: {all}");
+            assert!(all.contains("UNLOCKED.get()") && all.contains("fastcopy::shared()"), "{all}");
+        }
+
+        /// The helpers bring the unlocked writes and the wait with them,
+        /// and are off with the check and on copies.
+        #[test]
+        fn helpers_force_unlocked_and_the_wait() {
+            let asked = Asked { helpers: true, ..Asked::default() };
+            assert_eq!(mode_of(true, false, asked), Mode { stage_unlocked: false, wait: true, unlocked: true, helpers: true });
+            assert_eq!(mode_of(true, true, asked), Mode { stage_unlocked: false, wait: false, unlocked: false, helpers: false }, "with the check");
+            assert_eq!(mode_of(false, false, asked), Mode { stage_unlocked: false, wait: false, unlocked: false, helpers: false }, "fed by copies");
+            assert!(!mode_of(true, false, Asked { unlocked: true, ..Asked::default() }).helpers, "not asked");
+            assert_eq!(in_force_of(false, true, true, true), ["LEONIDA_FED_INPLACE_WAIT", "LEONIDA_FED_INPLACE_UNLOCKED", "LEONIDA_FED_INPLACE_HELPERS"]);
+        }
     }
 
     /// One at a time for the tests that read the feed's counts ([`WROTE`],

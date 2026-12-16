@@ -387,7 +387,8 @@ unsafe fn walk_pages(
 /// # Safety
 /// As [`walk_freed`].
 unsafe fn release_freed(t: &HeapEvents, image: usize, batch: usize) {
-    let mut enqueue = Enqueue::begin(heapfeed::written);
+    // (One by one: a batch enqueue's freed pages are not batched.)
+    let mut enqueue = Enqueue::begin(Sends::new(false, heapfeed::written, heapfeed::written_all));
     // SAFETY: by the contract.
     unsafe {
         walk_freed(t, image, batch, |pool, memory, page| {
@@ -440,7 +441,7 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
     let tp = &t.transient;
     let mut freed = Vec::new();
-    let mut enqueue = Enqueue::begin(heapfeed::written);
+    let mut enqueue = Enqueue::begin(Sends::new(heapfeed::helpers_on(), heapfeed::written, heapfeed::written_all));
     // SAFETY: by the contract.
     unsafe {
         walk_freed(t, image, batch, |pool, memory, page| {
@@ -473,25 +474,57 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
 struct Enqueue {
     began: std::time::Instant,
     bytes: u64,
-    write: fn(usize, usize, Event),
+    sends: Sends,
 }
 
 impl Enqueue {
-    fn begin(write: fn(usize, usize, Event)) -> Enqueue {
-        Enqueue { began: std::time::Instant::now(), bytes: 0, write }
+    fn begin(sends: Sends) -> Enqueue {
+        Enqueue { began: std::time::Instant::now(), bytes: 0, sends }
     }
 
     /// Announces `[address, address + len)`.
     fn send(&mut self, address: usize, len: usize, event: Event) {
         self.bytes += len as u64;
-        (self.write)(address, len, event);
+        self.sends.send(address, len, event);
     }
 
-    /// The enqueue's announcements are made: their time and bytes go to
-    /// `took`, if there was one.
+    /// The enqueue's announcements are made (a batch goes now, inside the
+    /// time): their time and bytes go to `took`, if there was one.
     fn finish(self, took: fn(u64, u64)) {
+        self.sends.finish();
         if self.bytes > 0 {
             took(self.began.elapsed().as_nanos() as u64, self.bytes);
+        }
+    }
+}
+
+/// An enqueue's announcements, each sent as it comes, or (`batch`) kept
+/// and handed over together at the end, in the order they came
+/// (`heapfeed::written_all`, which may share their writes with helper
+/// threads). Adapted from a GPL-3.0-or-later port (see docs/credits.md).
+struct Sends {
+    batched: Option<Vec<(usize, usize, Event)>>,
+    write: fn(usize, usize, Event),
+    write_all: fn(&[(usize, usize, Event)]),
+}
+
+impl Sends {
+    fn new(batch: bool, write: fn(usize, usize, Event), write_all: fn(&[(usize, usize, Event)])) -> Self {
+        Sends { batched: batch.then(Vec::new), write, write_all }
+    }
+
+    fn send(&mut self, address: usize, len: usize, event: Event) {
+        match &mut self.batched {
+            Some(all) => all.push((address, len, event)),
+            None => (self.write)(address, len, event),
+        }
+    }
+
+    fn finish(self) {
+        if let Some(all) = self.batched
+            && !all.is_empty()
+        {
+            (self.write_all)(&all);
         }
     }
 }
@@ -1631,12 +1664,94 @@ mod tests {
         TOOK.with(|t| t.borrow_mut().push((ns, bytes)));
     }
 
+    thread_local! {
+        static LOG: RefCell<Vec<(&'static str, Vec<(usize, usize, Event)>)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn one(address: usize, len: usize, event: Event) {
+        LOG.with(|l| l.borrow_mut().push(("one", vec![(address, len, event)])));
+    }
+
+    fn all(ranges: &[(usize, usize, Event)]) {
+        LOG.with(|l| l.borrow_mut().push(("all", ranges.to_vec())));
+    }
+
+    fn taken() -> Vec<(&'static str, Vec<(usize, usize, Event)>)> {
+        LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    }
+
+    const SENT: [(usize, usize, Event); 4] = [
+        (0x1000, 0x400, Event::TransientRelease),
+        (0x3000, 0x1000, Event::TransientRetired),
+        (0x1000, 0x400, Event::TransientRetired),
+        (0x8000, 0x80, Event::TransientRetired),
+    ];
+
+    #[test]
+    fn unbatched_sends_go_one_by_one_as_they_come() {
+        taken();
+        let mut sends = Sends::new(false, one, all);
+        for (i, &(a, n, e)) in SENT.iter().enumerate() {
+            sends.send(a, n, e);
+            assert_eq!(taken(), vec![("one", vec![SENT[i]])]);
+        }
+        sends.finish();
+        assert!(taken().is_empty());
+    }
+
+    #[test]
+    fn batched_sends_go_together_at_finish_in_the_order_they_came() {
+        taken();
+        let mut sends = Sends::new(true, one, all);
+        for &(a, n, e) in &SENT {
+            sends.send(a, n, e);
+        }
+        assert!(taken().is_empty());
+        sends.finish();
+        assert_eq!(taken(), vec![("all", SENT.to_vec())]);
+        Sends::new(true, one, all).finish();
+        assert!(taken().is_empty());
+    }
+
+    /// A batched enqueue's time holds the batch's writes: the batch goes
+    /// before the time is told, with all its bytes.
+    #[test]
+    fn a_batched_enqueues_time_is_told_after_its_batch_went() {
+        taken();
+        let mut enqueue = Enqueue::begin(Sends::new(true, one, all));
+        for &(a, n, e) in &SENT {
+            enqueue.send(a, n, e);
+        }
+        assert!(taken().is_empty() && TOOK.with(|t| t.borrow().is_empty()));
+        enqueue.finish(took);
+        assert_eq!(taken(), vec![("all", SENT.to_vec())]);
+        let told = TOOK.with(|t| std::mem::take(&mut *t.borrow_mut()));
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].1, 0x400 + 0x1000 + 0x400 + 0x80);
+    }
+
+    /// The enqueue of lists batches only once the helpers are in force
+    /// (before the heap is made that way it sends one by one, as without
+    /// the switch); the batch enqueue never does.
+    #[test]
+    fn the_enqueue_sends_one_by_one_until_the_helpers_are_in_force() {
+        let source = include_str!("heap_events.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+        let body = |name: &str| {
+            let from = code.find(name).unwrap_or_else(|| panic!("{name}"));
+            &code[from..from + code[from..].find("\n}\n").expect("its end")]
+        };
+        assert_eq!(body("unsafe fn enqueue_pages(").matches("Sends::new(heapfeed::helpers_on(), heapfeed::written, heapfeed::written_all)").count(), 1);
+        assert_eq!(body("unsafe fn release_freed(").matches("Sends::new(false, heapfeed::written, heapfeed::written_all)").count(), 1);
+        assert_eq!(code.matches("heapfeed::helpers_on()").count(), 1);
+    }
+
     /// An enqueue that announced ranges tells its time once, with the
     /// bytes of all of them, after each went to the feed as it came; one
     /// that announced nothing tells nothing.
     #[test]
     fn the_enqueues_time_is_counted_once_per_enqueue_that_announced() {
-        let mut enqueue = Enqueue::begin(write);
+        let mut enqueue = Enqueue::begin(Sends::new(false, write, all));
         enqueue.send(0x1000, 0x400, Event::TransientRelease);
         assert_eq!(WRITTEN.with(|w| w.borrow().clone()), [(0x1000, 0x400, Event::TransientRelease)], "sent as it comes");
         enqueue.send(0x3000, 0x1000, Event::TransientRetired);
@@ -1649,7 +1764,7 @@ mod tests {
         assert_eq!(told[0].1, 0x1400, "the bytes of both ranges");
         assert_eq!(WRITTEN.with(|w| w.borrow().len()), 2);
 
-        Enqueue::begin(write).finish(took);
+        Enqueue::begin(Sends::new(false, write, all)).finish(took);
         assert!(TOOK.with(|t| t.borrow().is_empty()), "an enqueue that announced nothing tells nothing");
     }
 
@@ -1662,7 +1777,7 @@ mod tests {
         for name in ["unsafe fn enqueue_pages(", "unsafe fn release_freed("] {
             let from = code.find(name).unwrap_or_else(|| panic!("{name}"));
             let body = &code[from..from + code[from..].find("\n}\n").expect("its end")];
-            assert_eq!(body.matches("Enqueue::begin(heapfeed::written)").count(), 1, "{body}");
+            assert_eq!(body.matches("Enqueue::begin(Sends::new(").count(), 1, "{body}");
             assert_eq!(body.matches(".finish(heapfeed::enqueue_took);").count(), 1, "{body}");
             assert!(!body.contains("heapfeed::written("), "every announcement of an enqueue goes through its count: {body}");
         }
