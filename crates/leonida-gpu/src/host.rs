@@ -16184,6 +16184,7 @@ impl Meter {
             crate::pager::line(frames);
             crate::mips::line(frames);
             crate::rt::refusals_line();
+            crate::rt::opt::line();
             crate::slotfree::line(frames);
             #[cfg(feature = "diagnostics")]
             crate::shows::line();

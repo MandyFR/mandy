@@ -99,6 +99,36 @@ pub(crate) fn copy_early() -> bool {
     env_asked(&ON, "LEONIDA_COPY_EARLY", "copies queued before a submission sent at its head")
 }
 
+/// Whether the device's prebuild sizes of a ray tracing structure are kept by
+/// the shape of its inputs and given again for the same shape without asking
+/// the driver (`LEONIDA_RT_PREBUILD_MEMO`, `crate::rt` `opt`; off by default
+/// until measured in game, `1` turns it on). Adapted from a GPL-3.0 port (see
+/// docs/credits.md).
+pub(crate) fn rt_prebuild_memo() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_RT_PREBUILD_MEMO", "ray tracing prebuild sizes kept by the inputs' shape")
+}
+
+/// Whether ray tracing reads a call's build descriptions, a structure's
+/// 24-byte inputs and a geometry's 56-byte description from title memory in
+/// one read each instead of one read a field (`LEONIDA_RT_ONE_READ`,
+/// `crate::rt` `opt`; off by default until measured in game, `1` turns it
+/// on). Adapted from a GPL-3.0 port (see docs/credits.md).
+pub(crate) fn rt_one_read() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_RT_ONE_READ", "ray tracing descriptions read in one read each")
+}
+
+/// Whether ray tracing's reads of title memory try the copy in place with
+/// the vectored handler's backstop (`crate::safecopy::copy_known`) before the
+/// kernel (`LEONIDA_RT_FAST_READ`, `crate::rt`; off by default until
+/// measured in game, `1` turns it on). Adapted from a GPL-3.0 port (see
+/// docs/credits.md).
+pub(crate) fn rt_fast_read() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_RT_FAST_READ", "ray tracing reads of title memory in place first")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
