@@ -62,6 +62,13 @@
 //! records one of the two longest phases ([`Times::two_longest`]), and at
 //! what it had after, however the phase ends ([`Raised`]).
 //!
+//! `LEONIDA_PHASE_CORES=1` (off): on a hybrid processor the recording threads
+//! are bound to its performance cores with the rest of the title's threads
+//! (`leonida_hle::modules::placement`), two to a core where there are fewer
+//! cores than threads, while the efficiency cores idle. A thread that begins
+//! a phase that is not one of the two longest may run on those too; one that
+//! begins one of the two longest, or a phase not measured yet, is bound again.
+//!
 //! The moving average, the choice at the moment a thread takes a task and
 //! the two threads that keep the order are adapted from skuza-oss/vodka
 //! (v0.7.6, `apps/larp/src/subrender.rs`, `lpt_worker_lock_and_pick`,
@@ -554,14 +561,19 @@ struct Live {
     /// Tasks ahead of their turn at most (0: the order is the title's).
     most: u32,
     priority: bool,
+    /// All phases but the two longest may run on the efficiency cores too.
+    cores: bool,
     /// The transient pages left for tasks that are not among the oldest.
     reserve: *const u32,
-    /// The two longest phases, with `priority`.
+    /// The two longest phases, with `priority` or `cores`.
     longest: [AtomicU64; 2],
     /// Phases run above normal, and the fewest pages left when a task was
     /// moved, since the last line.
     raised: AtomicU64,
     fewest_pages: AtomicU32,
+    /// Threads let onto the efficiency cores or bound again, since the last
+    /// line.
+    moved: AtomicU64,
 }
 
 // SAFETY: `reserve` is a word of the title's image, read only.
@@ -574,6 +586,16 @@ static LIVE: OnceLock<Live> = OnceLock::new();
 thread_local! {
     /// What this thread took and has not begun.
     static TAKEN: Cell<Taken> = const { Cell::new(Taken { ahead: false, asks: false, builds: false }) };
+    /// Whether this thread may run on the efficiency cores too
+    /// (`LEONIDA_PHASE_CORES`); it starts bound.
+    static WIDE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether a thread may run on every core while it records the phase `key`
+/// (none: not known, or not measured yet).
+fn goes_wide(key: Option<u64>, longest: [u64; 2]) -> bool {
+    // (Before anything is measured the two are 0, which is no phase's key.)
+    longest != [0; 2] && key.is_some_and(|key| !longest.contains(&key))
 }
 
 /// In place of the recording threads' lock of the ring before they take its
@@ -609,7 +631,16 @@ extern "system" fn exec(task: usize, context: usize, compute: usize) -> u64 {
     // Told only where the order changes: else the layer's once a frame work
     // stays as it was.
     let recording = (live.most > 0).then(|| leonida_gpu::phaseorder::recording(number));
-    let long = live.priority && key.is_some_and(|key| live.longest.iter().any(|l| l.load(Ordering::Relaxed) == key));
+    let longest = live.longest.each_ref().map(|l| l.load(Ordering::Relaxed));
+    let long = live.priority && key.is_some_and(|key| longest.contains(&key));
+    if live.cores {
+        let wide = goes_wide(key, longest);
+        // A bind the host refused is asked again at the next phase.
+        if wide != WIDE.get() && leonida_hle::modules::placement::spread(wide) {
+            WIDE.set(wide);
+            live.moved.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     let raised = if long { Raised::now() } else { None };
     if raised.is_some() {
         live.raised.fetch_add(1, Ordering::Relaxed);
@@ -632,7 +663,7 @@ pub(super) fn run_started() {
     if live.most > 0 {
         leonida_gpu::phaseorder::run_started();
     }
-    if live.priority {
+    if live.priority || live.cores {
         let held = live.longest.each_ref().map(|l| l.load(Ordering::Relaxed));
         for (l, key) in live.longest.iter().zip(live.order.times.two_longest(held, frame)) {
             l.store(key, Ordering::Relaxed);
@@ -665,13 +696,14 @@ impl Live {
             "long phases first, per frame over {frames:.0} frames: {:.2} started ahead of their turn ({ahead:.2} before a shorter \
              one, {past:.2} past one still waiting), {left:.2} times one was left for the view heap's buffer pass, that pass \
              taken again {:.2} times; fewest transient pages left for a task started ahead: {}; {:.2} phases run above normal \
-             (the two longest: {} and {})",
+             (the two longest: {} and {}), {:.2} changes of a thread's cores",
             ahead + past,
             per_frame(leonida_gpu::phaseorder::taken_again()),
             if pages == u32::MAX { "none was".to_string() } else { pages.to_string() },
             per_frame(self.raised.swap(0, Ordering::Relaxed)),
             longest[0],
             longest[1],
+            per_frame(self.moved.swap(0, Ordering::Relaxed)),
         );
     }
 }
@@ -682,7 +714,8 @@ impl Live {
 pub(super) fn install(s: &Subrender, base: usize, threads: usize) {
     let few = few(std::env::var("LEONIDA_PHASES_LONG_FIRST").ok().as_deref());
     let priority = leonida_core::switch::on("LEONIDA_PHASE_PRIORITY");
-    if few == 0 && !priority {
+    let cores = leonida_core::switch::on("LEONIDA_PHASE_CORES") && leonida_hle::modules::placement::spreads();
+    if few == 0 && !priority && !cores {
         return;
     }
     let q = &s.phase_queue;
@@ -696,10 +729,12 @@ pub(super) fn install(s: &Subrender, base: usize, threads: usize) {
         exec: named(&q.exec),
         most: most as u32,
         priority,
+        cores,
         reserve: (base + q.reserve) as *const u32,
         longest: [const { AtomicU64::new(0) }; 2],
         raised: AtomicU64::new(0),
         fewest_pages: AtomicU32::new(u32::MAX),
+        moved: AtomicU64::new(0),
     };
     let most = most_ahead(few, threads);
     // Both calls are looked at before one is replaced: a task moved and not
@@ -731,10 +766,12 @@ pub(super) fn install(s: &Subrender, base: usize, threads: usize) {
     }
     tracing::info!(
         threads,
-        "long phases first: {} (LEONIDA_PHASES_LONG_FIRST={few}); the two longest phases {} (LEONIDA_PHASE_PRIORITY={})",
+        "long phases first: {} (LEONIDA_PHASES_LONG_FIRST={few}); the two longest phases {} (LEONIDA_PHASE_PRIORITY={}); the others {} (LEONIDA_PHASE_CORES={})",
         if most > 0 { format!("on, at most {most} ahead of their turn at once") } else { "off".to_string() },
         if priority { "above normal" } else { "at the title's priority" },
         u8::from(priority),
+        if cores { "on the efficiency cores too" } else { "where the title's threads are" },
+        u8::from(cores),
     );
 }
 

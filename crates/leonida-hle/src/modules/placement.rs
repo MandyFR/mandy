@@ -211,22 +211,25 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
 /// span multiple CCDs; otherwise all of that class. `None` where the host
 /// does not describe its cores or has several processor groups.
 fn better() -> Option<u64> {
-    /// A cache's entry: its level at 8, its size at 12, its processors'
-    /// mask at 40 and their group at 48.
-    const ENTRY: usize = 56;
     let cores = classed_cores().ok()?;
     let fastest = cores.iter().map(|core| core.0).max()?;
     let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
-    // (size, the processors under it) of each third-level cache over them.
-    let caches: Vec<(u64, u64)> = described(CACHE)
+    let under = largest_cache_mask(&third_level(fast), fast);
+    Some(if under & fast != 0 { under & fast } else { fast })
+}
+
+/// (size, the processors under it) of each third-level cache over some of `over`.
+fn third_level(over: u64) -> Vec<(u64, u64)> {
+    /// A cache's entry: its level at 8, its size at 12, its processors'
+    /// mask at 40 and their group at 48.
+    const ENTRY: usize = 56;
+    described(CACHE)
         .unwrap_or_default()
         .iter()
         .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
-        .filter(|cache| cache.1 & fast != 0)
-        .collect();
-    let under = largest_cache_mask(&caches, fast);
-    Some(if under & fast != 0 { under & fast } else { fast })
+        .filter(|cache| cache.1 & over != 0)
+        .collect()
 }
 
 /// What `LEONIDA_CORES` asks for (the module's text).
@@ -372,6 +375,53 @@ pub fn effective_frame_threads() -> usize {
     bound_to()
         .map(|m| m.count_ones() as usize)
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
+}
+
+/// The processors a recording thread may run on while it records a phase the frame does not wait for
+/// (`LEONIDA_PHASE_CORES`): those it is bound to ([`bound_to`]) and the efficiency cores ([`wide`]). `None` where
+/// nothing is bound or there are no such cores.
+fn spread_to() -> Option<usize> {
+    static TO: OnceLock<Option<usize>> = OnceLock::new();
+    *TO.get_or_init(|| {
+        let bound = bound_to()? as u64;
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            return None;
+        }
+        let slow = slower_cores(&classed_cores().ok()?, allowed as u64)?;
+        let to = wide(bound, slow, &third_level(u64::MAX));
+        match to {
+            Some(to) => tracing::info!(
+                processors = listed(to),
+                "thread placement: a recording thread may run on these while it records a phase that is not one of the \
+                 two longest (LEONIDA_PHASE_CORES)"
+            ),
+            None => tracing::info!("thread placement: no efficiency cores for the recording threads (LEONIDA_PHASE_CORES)"),
+        }
+        to.map(|to| to as usize)
+    })
+}
+
+/// `bound` and those of the slower cores `slow` that are under a third-level cache (`caches`: size, processors). The
+/// ones under none are low-power cores on another die (Core Ultra): far slower, and of the same class.
+fn wide(bound: u64, slow: u64, caches: &[(u64, u64)]) -> Option<u64> {
+    let slow = slow & caches.iter().fold(0, |all, cache| all | cache.1) & !bound;
+    (slow.count_ones() >= 4).then_some(bound | slow)
+}
+
+/// Whether [`spread`] does anything here.
+pub fn spreads() -> bool {
+    spread_to().is_some()
+}
+
+/// Lets the calling thread, one the title's threads' cores are bound for, run on the efficiency cores too (`wide`) or
+/// binds it again. Whether the host did.
+pub fn spread(wide: bool) -> bool {
+    let (Some(to), Some(bound)) = (spread_to(), bound_to()) else { return false };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    set(current_thread(), if wide { to } else { bound }) != 0
 }
 
 fn chosen() -> Option<usize> {
@@ -670,10 +720,21 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::{
         CONSOLE_PROCESSORS, CREATE_SUSPENDED, Mode, ecores_on, largest_cache_mask, parse_mode,
-        resume_created_thread, slower_cores,
+        resume_created_thread, slower_cores, wide,
     };
     use std::ffi::c_void;
     use std::ffi::OsStr;
+
+    #[test]
+    fn a_recording_thread_goes_wide_onto_the_efficiency_cores_under_a_third_level_cache() {
+        // Core Ultra 7 155H: performance cores 0-1 and 10-19, efficiency cores 2-9, low-power ones 20-21 under no L3.
+        let (bound, slow) = (0xF_FC03, 0x30_03FC);
+        assert_eq!(wide(bound, slow, &[(24 << 20, 0xF_FFFF)]), Some(0xF_FFFF));
+        // None but low-power ones, or too few.
+        assert_eq!(wide(0xFF, 0xF00, &[(12 << 20, 0xFF)]), None);
+        assert_eq!(wide(0xFFF, 0x7000, &[(12 << 20, 0x7FFF)]), None);
+        assert_eq!(wide(bound, slow, &[]), None);
+    }
 
     /// The pipeline workers' efficiency cores: those of a lower class on a hybrid processor with 4 or more of
     /// each kind; none on a processor of one kind of core (an X3D's), nor with too few of either.
