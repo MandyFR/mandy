@@ -227,6 +227,22 @@ pub(super) fn joined_index(hash: u64, constant: bool, rdna2: bool, form: &AmdFor
     hash == JOINED_INDEX_PROGRAM && !constant && (form.asked() == Some(true) || rdna2 && form.on())
 }
 
+/// `LEONIDA_REPEATED_TEST`: in the compute program [`REPEATED_TEST_PROGRAM`] (the skinning of
+/// people with their velocity), a branch on "the list is empty", asked a second time where a
+/// search of that list has found a record, goes its one possible way
+/// (`bitcode/opt.rs` `Module::fold_repeated_test`). The branch is decided by then, so no
+/// result changes; on RDNA 3 cards AMD's compiler could take its wrong side and the people's
+/// geometry went wrong, two other ports found.
+pub static REPEATED_TEST: AmdForm = AmdForm::new("LEONIDA_REPEATED_TEST");
+
+/// The program [`REPEATED_TEST`] is for.
+pub(super) const REPEATED_TEST_PROGRAM: u64 = 0xdd24_ff46_af3a_e6ee;
+
+/// Whether `form` ([`REPEATED_TEST`]) takes the program `hash`.
+pub(super) fn repeated_test(hash: u64, form: &AmdForm) -> bool {
+    hash == REPEATED_TEST_PROGRAM && form.on()
+}
+
 /// `LEONIDA_LOOP_EXIT`: a loop whose last block only jumps back meets its iteration limit
 /// (`lower.rs` `LOOP_LIMIT`) in the branch before that block and leaves through the loop's own
 /// exit (`Lower::latch_behind`), where its latch had a way out of the program. For that way
@@ -237,7 +253,7 @@ pub(super) fn joined_index(hash: u64, constant: bool, rdna2: bool, form: &AmdFor
 pub static LOOP_EXIT: AmdForm = AmdForm::new("LEONIDA_LOOP_EXIT");
 
 /// Every form of this module ([`forms`]).
-static FORMS: [&AmdForm; 12] = [
+static FORMS: [&AmdForm; 13] = [
     &COHERENT_VIEWS,
     &HEAP_FIRST_LANE,
     &BVH_FENCES,
@@ -249,6 +265,7 @@ static FORMS: [&AmdForm; 12] = [
     &DWORD_COMPARES,
     &JOIN_EDGES,
     &JOINED_INDEX,
+    &REPEATED_TEST,
     &LOOP_EXIT,
 ];
 
