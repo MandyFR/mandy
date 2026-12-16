@@ -8656,9 +8656,9 @@ impl Host {
         number: u64,
         pieces: Vec<CopyUp>,
         up: Vec<crate::shadow::OwnedSend>,
-        heap: Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
+        heap: Option<crate::heapfeed::Drained>,
     ) {
-        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |h| h.copies.len());
         if total > 0 {
             // The alias pool's reserved copies made since the head of this
             // submission (`crate::poolheap`, "Tiles and the queues"): their
@@ -8693,17 +8693,8 @@ impl Host {
                     len: send.len,
                 });
             }
-            if let Some((ref queued, ref buffer)) = heap {
-                for q in queued {
-                    copies.push(CopyRef {
-                        class: CopyClass::Heap,
-                        to: buffer,
-                        from: &q.buffer,
-                        offset: q.offset,
-                        at: q.at,
-                        len: q.len,
-                    });
-                }
+            if let Some(heap) = &heap {
+                copies.extend(heap.refs());
             }
             self.copy_send_refs(number, &copies);
             drop(copies);
@@ -8723,13 +8714,9 @@ impl Host {
                 }
                 retired_shadows.push(send.copy);
             }
-            if let Some((queued, _buffer)) = heap {
-                for q in queued {
-                    if q.arena.is_none() {
-                        retired_bytes = retired_bytes.saturating_add(q.len as usize);
-                        retired_up.push(q.buffer);
-                    }
-                }
+            for (buffer, bytes) in heap.into_iter().flat_map(|h| h.own_buffers()) {
+                retired_bytes = retired_bytes.saturating_add(bytes as usize);
+                retired_up.push(buffer);
             }
             if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
                 retire_release(retired_bytes, (pieces, retired_up, retired_shadows));

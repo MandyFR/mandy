@@ -99,6 +99,15 @@ pub(crate) fn copy_early() -> bool {
     env_asked(&ON, "LEONIDA_COPY_EARLY", "copies queued before a submission sent at its head")
 }
 
+/// Whether the fed heap's small announcements share upload pieces
+/// (`LEONIDA_FEED_SHARED_UPLOAD`, `crate::heapfeed`; on by default, `0` turns
+/// it off: a piece cut, referenced and given back for each).
+#[inline]
+pub(crate) fn feed_shared_upload() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_FEED_SHARED_UPLOAD", "the fed heap's small writes in shared upload pieces")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -401,7 +410,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 14] = [
+        let flags: [(&str, fn() -> bool); 15] = [
             ("LEONIDA_STREAM_BUDGET_ELASTIC", super::stream_budget_elastic),
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
@@ -414,6 +423,7 @@ mod tests {
             ("LEONIDA_DESCRIPTOR_READ_PARK", super::descriptor_read_park),
             ("LEONIDA_RT_WRITE_RECHECK", super::rt_write_recheck),
             ("LEONIDA_HEAP_RETRY", super::heap_retry),
+            ("LEONIDA_FEED_SHARED_UPLOAD", super::feed_shared_upload),
             ("LEONIDA_MIPS_KEEP_COMPLETE", super::mips_keep_complete),
             ("LEONIDA_MIPS_TRIM_TRY", super::mips_trim_try),
         ];
