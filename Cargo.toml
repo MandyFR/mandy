@@ -60,6 +60,8 @@ mimalloc = { version = "0.1.52", default-features = false }
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+# `pgo_gen`: the instrumented build of `scripts/build_dist_pgo.ps1`.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(pgo_gen)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
