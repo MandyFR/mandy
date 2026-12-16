@@ -367,6 +367,14 @@ pub(crate) fn mips_shows_together() -> bool {
     env_asked(&ON, "LEONIDA_MIPS_SHOWS_TOGETHER", "the mip handles a submission shows told under one lock each, not handle by handle")
 }
 
+/// Whether the compaction's textures are chosen and their new places made on
+/// a thread of the layer's own (`crate::mips` `compaction`; off by default),
+/// not on the submitting thread under the submission lock.
+pub(crate) fn tex_compact_thread() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_TEX_COMPACT_THREAD", "the streamed textures' compaction finds its moves' places on a thread of its own")
+}
+
 /// Whether the `n`th time (from 1) a stability fix acts is worth a line in the
 /// log: the first eight, then each power of two, so that a fix acting every
 /// frame says so without filling the log.

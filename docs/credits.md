@@ -155,7 +155,8 @@ What Mandy takes from each project, file by file. The short list is in the READM
   buffers' kept copies (its `stage::mips_changed`; `LEONIDA_MIPS_SEQ_APART`), reimplemented as a count of its own,
   and the copies of those handles recorded in waves between barriers (its `emit_mips_waves`;
   `LEONIDA_MIPS_SEND_WAVES`, `crates/leonida-gpu/src/mipwaves.rs`, written here), and the exchanges told under
-  one lock (its `handles_sent`; `LEONIDA_MIPS_SHOWS_TOGETHER`, written here).
+  one lock (its `handles_sent`; `LEONIDA_MIPS_SHOWS_TOGETHER`, written here), and the streamed textures' compaction
+  on a thread (its `compact_soon`; `LEONIDA_TEX_COMPACT_THREAD`, `crates/leonida-gpu/src/mips.rs`).
 - **Kestrel** (GPL-3.0), version 0.15: the early send of the copies queued before a submission to the copy queue
   (`LEONIDA_COPY_EARLY`, `crates/leonida-gpu/src/host.rs` `Host::copy_early`), reimplemented on our submission path.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
