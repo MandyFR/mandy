@@ -122,9 +122,20 @@ export function advancedCacheDir(text: string): string {
   return parseAdvanced(text).values.get('LEONIDA_CACHE_DIR') ?? ''
 }
 
+/** What the rules below know a card by. */
+type Card = Pick<Hardware, 'gpu' | 'vendor' | 'series'>
+
+/**
+ * The name the rules below go by: the card's own, or, where it says nothing of an NVIDIA card that is one (a tool had
+ * scrambled it), one of its series.
+ */
+export function cardName(hardware: Card | null | undefined): string {
+  return hardware?.series ? `NVIDIA GeForce RTX ${hardware.series}60` : (hardware?.gpu ?? '')
+}
+
 /** An RTX 20 or 30 card: the only ones without DLSS frame generation of their own, where the MFG Unlocker is worth having. */
-export function isRtx20or30(hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
-  return !!hardware?.gpu && /rtx\s*(20|30)\d0/i.test(hardware.gpu)
+export function isRtx20or30(hardware: Card | null | undefined): boolean {
+  return /rtx\s*(20|30)\d0/i.test(cardName(hardware))
 }
 
 /**
@@ -132,8 +143,8 @@ export function isRtx20or30(hardware: Pick<Hardware, 'gpu'> | null | undefined):
  * there with NVIDIA's own DLL. The game's rule (`is_nvidia_blackwell_description` in crates/leonida-gpu/src/host.rs):
  * change both together. No name yet is not one.
  */
-export function isRtx50(hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
-  const name = hardware?.gpu?.toUpperCase() ?? ''
+export function isRtx50(hardware: Card | null | undefined): boolean {
+  const name = cardName(hardware).toUpperCase()
   if (name.includes('BLACKWELL')) return true
   // An RTX 5000 is a Turing (Quadro) or an Ada card.
   if (name.includes('QUADRO') || name.includes('RTX 5000') || /\bADA\b/.test(name)) return false
@@ -150,8 +161,8 @@ const ADA_WORKSTATION = /^(?:2000|3000|3500|4000|5000|6000)$/
  * (`dlss-nr-compat`). The game's rule (`earlier_rtx` in crates/leonida-gpu/src/dlssnr.rs): change both together. No name
  * yet is not one.
  */
-export function isRtx20to40(hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
-  const words = (hardware?.gpu ?? '').toUpperCase().split(/\s+/).filter(Boolean)
+export function isRtx20to40(hardware: Card | null | undefined): boolean {
+  const words = cardName(hardware).toUpperCase().split(/\s+/).filter(Boolean)
   const at = words.indexOf('RTX')
   const model = words[at + 1]
   if (at < 0 || !model) return false
@@ -169,7 +180,7 @@ export function isRtx20to40(hardware: Pick<Hardware, 'gpu'> | null | undefined):
 }
 
 /** An RTX card Frame Warp (NVIDIA Reflex 2) is offered on: the GeForce RTX 20 to 50 and the workstation ones beside them. */
-export function isRtxCard(hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
+export function isRtxCard(hardware: Card | null | undefined): boolean {
   return isRtx50(hardware) || isRtx20to40(hardware)
 }
 
@@ -190,8 +201,8 @@ export function dlssNrWithFrameGeneration(values: Values): boolean {
 }
 
 /** A GeForce RTX 40 or 50 card by its name: DLSS frame generation goes through NVIDIA Streamline there by itself. */
-export function isRtx40or50(hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
-  return !!hardware?.gpu && /\brtx\s*[45]0[5-9]0\b/i.test(hardware.gpu)
+export function isRtx40or50(hardware: Card | null | undefined): boolean {
+  return /\brtx\s*[45]0[5-9]0\b/i.test(cardName(hardware))
 }
 
 /**
@@ -201,7 +212,7 @@ export function isRtx40or50(hardware: Pick<Hardware, 'gpu'> | null | undefined):
  */
 export function streamlineWanting(
   values: Values,
-  hardware: Pick<Hardware, 'gpu'> | null | undefined,
+  hardware: Card | null | undefined,
   packages: readonly Package[],
 ): boolean {
   return (
@@ -226,13 +237,13 @@ const NVIDIA_VENDOR = 0x10de
  * The vendor first: an RTX 3060 Ti whose name a tool had scrambled was taken for another maker's, and got neither DLSS
  * nor Streamline.
  */
-export function isNvidiaOrUnknown(hardware: Pick<Hardware, 'gpu' | 'vendor'> | null | undefined): boolean {
+export function isNvidiaOrUnknown(hardware: Card | null | undefined): boolean {
   if (hardware?.vendor) return hardware.vendor === NVIDIA_VENDOR
   return !hardware?.gpu || /nvidia|geforce|\b(rtx|gtx)|\bquadro\b|\btitan\b/i.test(hardware.gpu)
 }
 
 /** A card named and not an NVIDIA one (AMD, Intel...): no DLSS there. No name yet is not "known". */
-function isKnownNonNvidia(hardware: Pick<Hardware, 'gpu' | 'vendor'> | null | undefined): boolean {
+function isKnownNonNvidia(hardware: Card | null | undefined): boolean {
   return !isNvidiaOrUnknown(hardware)
 }
 
@@ -245,7 +256,7 @@ const NVIDIA_PACKAGES = /^(dlss|streamline|mfg)/
  * (Agility SDK, SDL, FSR) everywhere. What the card does not use is neither installed by itself nor counted as a
  * problem.
  */
-export function runtimeNeeded(id: string, hardware: Pick<Hardware, 'gpu' | 'vendor'> | null | undefined): boolean {
+export function runtimeNeeded(id: string, hardware: Card | null | undefined): boolean {
   return (!NVIDIA_PACKAGES.test(id) || !isKnownNonNvidia(hardware)) && (id !== 'mfg' || isRtx20or30(hardware))
 }
 
@@ -253,10 +264,7 @@ export function runtimeNeeded(id: string, hardware: Pick<Hardware, 'gpu' | 'vend
  * The missing runtime packages that install themselves (legacy `autoInstallRuntimes`): the Missing ones this card
  * uses (`runtimeNeeded`). A package on disk (Verified, or Installed with other files) is not touched.
  */
-export function autoInstallIds(
-  packages: Package[],
-  hardware: Pick<Hardware, 'gpu' | 'vendor'> | null | undefined,
-): string[] {
+export function autoInstallIds(packages: Package[], hardware: Card | null | undefined): string[] {
   return packages
     .filter((p) => p.status === 'Missing' && !p.onRequest && runtimeNeeded(p.id, hardware))
     .map((p) => p.id)
@@ -271,12 +279,12 @@ export function optionalAndMissing(pkg: Pick<Package, 'onRequest' | 'status'>): 
 }
 
 /** An Intel card by its name (Arc, Iris Xe...); no name yet is not Intel. */
-export function isIntelGpu(hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
+export function isIntelGpu(hardware: Card | null | undefined): boolean {
   return !!hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu)
 }
 
 /** XeFG (Intel XeSS frame generation) is the frame generator, on a card where Intel's SDK makes 2× only (not Intel). */
-export function xefgTwoTimesOnly(values: Values, hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
+export function xefgTwoTimesOnly(values: Values, hardware: Card | null | undefined): boolean {
   return settingValue(values, 'frame_generator') === 'xefg' && !isIntelGpu(hardware)
 }
 
@@ -294,7 +302,7 @@ export function xefgWrites(
   key: string,
   value: string,
   values: Values,
-  hardware: Pick<Hardware, 'gpu'> | null | undefined,
+  hardware: Card | null | undefined,
 ): { key: string; value: string }[] {
   if (key !== 'frame_generator' || value !== 'xefg' || isIntelGpu(hardware)) return []
   return pastTwoTimes(settingValue(values, 'frame_generation')) ? [{ key: 'frame_generation', value: '2x' }] : []
@@ -309,11 +317,7 @@ export function xefgWrites(
  * default) and the card is not known to be non-NVIDIA (`hardware` null or without a name: it is DLSS). An FSR or other
  * non-DLSS frame generation stays. A setting that already has the value is not written.
  */
-export function mfgUnlockerWrites(
-  on: boolean,
-  values: Values,
-  hardware?: Pick<Hardware, 'gpu'> | null,
-): MfgUnlockerWrites {
+export function mfgUnlockerWrites(on: boolean, values: Values, hardware?: Card | null): MfgUnlockerWrites {
   const settings: MfgUnlockerWrites['settings'] = []
   const frameGeneration = settingValue(values, 'frame_generation')
   const generator = settingValue(values, 'frame_generator')
@@ -382,7 +386,7 @@ const MFG_DEFAULT_KEY = 'mfgDefaultApplied'
  * that is kept), the storage is unavailable, or the option already is what the card wants.
  */
 export function applyMfgDefault(
-  hardware: Pick<Hardware, 'gpu'> | null | undefined,
+  hardware: Card | null | undefined,
   current: boolean,
   storage: Pick<Storage, 'getItem' | 'setItem'> = window.localStorage,
 ): boolean | null {

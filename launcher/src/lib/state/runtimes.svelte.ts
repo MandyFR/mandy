@@ -51,7 +51,7 @@ export class RuntimesStore {
   /** The file dialog of an import is open: a second import opens no second dialog, an install is ignored. */
   #picking = false
   /** The card of an auto-install an import's open dialog put off (undefined: none): tried again once the import is over. */
-  #autoPutOff: Pick<Hardware, 'gpu'> | null | undefined = undefined
+  #autoPutOff: Pick<Hardware, 'gpu' | 'vendor' | 'series'> | null | undefined = undefined
   readonly #deps: RuntimesDeps
 
   constructor(deps: RuntimesDeps) {
@@ -140,7 +140,7 @@ export class RuntimesStore {
    * install or an import's file dialog is on; one put off by that dialog is tried again once the dialog is closed (after
    * the import of the files chosen, if any). A failure is the install's error notice; the package stays for Install by hand.
    */
-  async autoInstall(hardware: Pick<Hardware, 'gpu'> | null): Promise<void> {
+  async autoInstall(hardware: Pick<Hardware, 'gpu' | 'vendor' | 'series'> | null): Promise<void> {
     const leonidaExe = this.#deps.config().paths.leonidaExe
     if (!leonidaExe || this.#readFor !== leonidaExe || this.#autoTried === leonidaExe) return
     if (this.#picking) {

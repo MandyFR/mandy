@@ -42,7 +42,7 @@ export interface CheckRowsInput {
   /** An install or import of runtime files is running (the backend's progress events); null or absent otherwise. */
   runtimeProgress?: RuntimeProgress | null
   /** The card: it decides which packages count (`runtimeNeeded`); null or absent is a card not known yet. */
-  hardware?: Pick<Hardware, 'gpu'> | null
+  hardware?: Pick<Hardware, 'gpu' | 'vendor' | 'series'> | null
 }
 
 /** The checks whose fix only opens a page (mirrors the store's `LINK_CHECKS`): "Fix all" leaves them to their buttons. */
@@ -127,7 +127,7 @@ function runtimesRow(
   all: Package[],
   installFailed: boolean,
   working: RuntimeProgress | null,
-  hardware: Pick<Hardware, 'gpu'> | null,
+  hardware: Pick<Hardware, 'gpu' | 'vendor' | 'series'> | null,
 ): CheckRowModel | null {
   const title = t('setup.runtimes.title')
   if (working) {

@@ -6,6 +6,8 @@ pub struct Hardware {
     pub gpu: Option<String>,
     /// The card's PCI vendor (0x10de: NVIDIA): what the interface goes by, as a name can be anything.
     vendor: Option<u32>,
+    /// The series of an NVIDIA card whose name does not say it ([`series`]).
+    series: Option<u32>,
     vram_bytes: Option<usize>,
     logical_cores: usize,
     os: String,
@@ -16,6 +18,22 @@ pub struct Hardware {
     /// card's pipeline blobs (stats.rs `Card`); not sent to the interface.
     #[serde(skip)]
     ids: Option<(u32, u32, u64)>,
+}
+
+/// The GeForce RTX series (20 to 50) of an NVIDIA card by its PCI device number, where `name` names no NVIDIA card: some
+/// tools scramble it. The game's ranges (`classify_device` in crates/leonida-gpu/src/mfg.rs): change both together.
+fn series(name: &str, vendor: u32, device: u32) -> Option<u32> {
+    let name = name.to_ascii_uppercase();
+    if vendor != 0x10de || ["RTX", "GTX", "GEFORCE", "QUADRO", "TITAN", "NVIDIA"].iter().any(|word| name.contains(word)) {
+        return None;
+    }
+    match device {
+        0x2b80..=0x2dff | 0x2f00..=0x2f7f => Some(50),
+        0x2680..=0x28ff => Some(40),
+        0x2200..=0x227f | 0x2400..=0x25ff => Some(30),
+        0x1e00..=0x1f7f => Some(20),
+        _ => None,
+    }
 }
 
 /// The driver version as the card's maker numbers it, from Windows' user-mode driver version.
@@ -116,12 +134,16 @@ pub fn detect() -> Hardware {
     } else {
         "Windows".into()
     };
+    let gpu = adapter.as_ref().map(|desc| {
+        String::from_utf16_lossy(&desc.Description)
+            .trim_end_matches('\0')
+            .to_owned()
+    });
     Hardware {
-        gpu: adapter.as_ref().map(|desc| {
-            String::from_utf16_lossy(&desc.Description)
-                .trim_end_matches('\0')
-                .to_owned()
-        }),
+        series: adapter
+            .as_ref()
+            .and_then(|desc| series(gpu.as_deref().unwrap_or_default(), desc.VendorId, desc.DeviceId)),
+        gpu,
         vendor: adapter.as_ref().map(|desc| desc.VendorId),
         vram_bytes: adapter.map(|desc| desc.DedicatedVideoMemory),
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
@@ -136,6 +158,7 @@ pub fn detect() -> Hardware {
     Hardware {
         gpu: None,
         vendor: None,
+        series: None,
         vram_bytes: None,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os: std::env::consts::OS.to_owned(),
@@ -153,6 +176,13 @@ mod tests {
         // 32.0.15.7216: NVIDIA 572.16
         let umd = (32u64 << 48) | (15 << 16) | 7216;
         assert_eq!(driver_text(0x10de, umd), "572.16");
+        // Only a name that says nothing needs the number.
+        assert_eq!(super::series("1wtIRo5E UdiDAR", 0x10de, 0x2489), Some(30));
+        assert_eq!(super::series("1wtIRo5E UdiDAR", 0x10de, 0x2820), Some(40));
+        assert_eq!(super::series("1wtIRo5E UdiDAR", 0x10de, 0x2b85), Some(50));
+        assert_eq!(super::series("1wtIRo5E UdiDAR", 0x10de, 0x2184), None);
+        assert_eq!(super::series("1wtIRo5E UdiDAR", 0x1002, 0x2489), None);
+        assert_eq!(super::series("NVIDIA GeForce RTX 3060 Ti", 0x10de, 0x2489), None);
         assert_eq!(driver_text(0x1002, (31u64 << 48) | (24 << 16) | 30011), "31.0.24.30011");
     }
 }
