@@ -200,10 +200,68 @@ const LOST: usize = 12;
 /// (lost then fixed) and those still wrong after a few passes.
 const FIXED: usize = 15;
 const STILL: usize = 16;
-/// Since the game began (never taken back): the lost echoes watched, those
-/// put right by the normal path, those still wrong for good, those written
-/// again and looked at, and those still watched.
-static TOTALS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// The lost echoes of the check since the game began, never taken back
+/// (every heap's together). What was lost is what was put right by the
+/// normal path (`fixed`), still wrong for good, written again and looked at
+/// (`written`), refused for want of room to watch it, forgotten with its heap,
+/// or is still watched (`pending`, signed: kept as a sum of changes so that
+/// it adds every heap's).
+pub(crate) struct Totals {
+    lost: AtomicU64,
+    fixed: AtomicU64,
+    still: AtomicU64,
+    written: AtomicU64,
+    no_room: AtomicU64,
+    forgotten: AtomicU64,
+    pending: std::sync::atomic::AtomicI64,
+}
+
+impl Totals {
+    pub(crate) const fn new() -> Self {
+        Self {
+            lost: AtomicU64::new(0),
+            fixed: AtomicU64::new(0),
+            still: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+            no_room: AtomicU64::new(0),
+            forgotten: AtomicU64::new(0),
+            pending: std::sync::atomic::AtomicI64::new(0),
+        }
+    }
+
+    /// A pass of one heap: `added` lost echoes watched, `refused` lost with
+    /// no room to watch them, and the watches it settled.
+    pub(crate) fn step(&self, added: u64, refused: u64, fixed: u64, still: u64, written: u64) {
+        self.lost.fetch_add(added + refused, Relaxed);
+        self.no_room.fetch_add(refused, Relaxed);
+        self.fixed.fetch_add(fixed, Relaxed);
+        self.still.fetch_add(still, Relaxed);
+        self.written.fetch_add(written, Relaxed);
+        self.pending.fetch_add((added as i64) - (fixed + still + written) as i64, Relaxed);
+    }
+
+    /// A heap was forgotten with `n` watches pending.
+    pub(crate) fn forget(&self, n: usize) {
+        self.forgotten.fetch_add(n as u64, Relaxed);
+        self.pending.fetch_sub(n as i64, Relaxed);
+    }
+
+    /// (lost, fixed, still, written, no room, forgotten, pending).
+    pub(crate) fn read(&self) -> (u64, u64, u64, u64, u64, u64, i64) {
+        (
+            self.lost.load(Relaxed),
+            self.fixed.load(Relaxed),
+            self.still.load(Relaxed),
+            self.written.load(Relaxed),
+            self.no_room.load(Relaxed),
+            self.forgotten.load(Relaxed),
+            self.pending.load(Relaxed),
+        )
+    }
+}
+
+/// The totals of the line ([`line`]).
+pub(crate) static TOTALS: Totals = Totals::new();
 /// How many causes of a lost echo ([`LOST`] and the two after it).
 pub(crate) const LOST_CAUSES: usize = 3;
 
@@ -243,15 +301,6 @@ pub(crate) fn tally_lost_fates(fixed: u64, still: u64) {
     COUNTS[STILL].fetch_add(still, Relaxed);
 }
 
-/// Adds a pass's lost echoes to the totals ([`TOTALS`]), `pending` being
-/// those still watched now.
-pub(crate) fn tally_lost_totals(added: u64, fixed: u64, still: u64, written: u64, pending: usize) {
-    for (total, n) in TOTALS.iter().zip([added, fixed, still, written]) {
-        total.fetch_add(n, Relaxed);
-    }
-    TOTALS[4].store(pending as u64, Relaxed);
-}
-
 /// Counts `n` echoes looked at again late (or, in the check, that would be).
 pub(crate) fn tally_redone(n: usize) {
     COUNTS[REDONE].fetch_add(n as u64, Relaxed);
@@ -280,6 +329,7 @@ pub(crate) fn line(frames: f64) {
     if passes == 0 || frames <= 0.0 {
         return;
     }
+    let totals = TOTALS.read();
     tracing::info!(
         "heap buffer views pass per frame ({} threads): {:.1} passes ({:.1} shared out), {:.2} ms looking ({:.2} ms \
          the threads' part); slots {:.0} answered on the threads, {:.0} looked at again on the pass's thread, {:.0} \
@@ -299,7 +349,7 @@ pub(crate) fn line(frames: f64) {
             format!(
                 " ({:.2} with a changed view: {:.2} delayed, {:.2} lost, of those {:.2} with no copy yet, {:.2} with \
                  another copy, {:.2} other; {:.2} looked at again late; lost then fixed by a later pass {:.2}, lost and still \
-                 wrong {:.2}; totals since the start: lost {} = fixed {} + still {} + written again {} + pending {})",
+                 wrong {:.2}; totals since the start: lost {} = fixed {} + still {} + written again {} + no room {} + forgotten with their heap {} + pending {})",
                 (delayed + lost0 + lost1 + lost2) as f64 / frames,
                 delayed as f64 / frames,
                 (lost0 + lost1 + lost2) as f64 / frames,
@@ -309,11 +359,13 @@ pub(crate) fn line(frames: f64) {
                 redone as f64 / frames,
                 fixed as f64 / frames,
                 still as f64 / frames,
-                TOTALS[0].load(Relaxed),
-                TOTALS[1].load(Relaxed),
-                TOTALS[2].load(Relaxed),
-                TOTALS[3].load(Relaxed),
-                TOTALS[4].load(Relaxed),
+                totals.0,
+                totals.1,
+                totals.2,
+                totals.3,
+                totals.4,
+                totals.5,
+                totals.6,
             )
         } else if echo_skip() {
             format!(" ({:.2} looked at again late)", redone as f64 / frames)

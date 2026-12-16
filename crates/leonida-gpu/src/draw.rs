@@ -1850,7 +1850,16 @@ fn forget_heap_at(host_ptr: usize) {
         .unwrap_or_else(|e| e.into_inner())
         .as_mut()
         .and_then(|kept| kept.remove(&host_ptr));
+    forget_into(&crate::viewpass::TOTALS, gone.as_ref());
     drop(gone);
+}
+
+/// The lost echoes a forgotten heap's `Picks` still watched leave the
+/// totals' pending, counted as forgotten.
+fn forget_into(totals: &crate::viewpass::Totals, gone: Option<&Picks>) {
+    if let Some(picks) = gone {
+        totals.forget(picks.lost.len());
+    }
 }
 
 impl<T> Picks<T> {
@@ -2225,6 +2234,8 @@ const LOST_WATCHES: usize = 4096;
 #[derive(Debug, Default, PartialEq, Eq)]
 struct LostStep {
     added: u64,
+    /// Lost with no room left to watch them ([`LOST_WATCHES`]).
+    refused: u64,
     fixed: u64,
     still: u64,
     written: u64,
@@ -2241,7 +2252,7 @@ fn lost_step(
     let (fixed, still, written) = settle_lost(watches, now, in_normal);
     let take = new.len().min(LOST_WATCHES.saturating_sub(watches.len()));
     watches.extend(new[..take].iter().map(|&(slot, found)| LostWatch { slot, found, age: 0 }));
-    LostStep { added: take as u64, fixed, still, written }
+    LostStep { added: take as u64, refused: (new.len() - take) as u64, fixed, still, written }
 }
 
 /// What the check makes of its echoes.
@@ -4725,7 +4736,7 @@ impl State {
                 |slot| slots.binary_search(&slot).is_ok() && echo_only.binary_search(&slot).is_err(),
             );
             crate::viewpass::tally_lost_fates(step.fixed, step.still);
-            crate::viewpass::tally_lost_totals(step.added, step.fixed, step.still, step.written, watches.len());
+            crate::viewpass::TOTALS.step(step.added, step.refused, step.fixed, step.still, step.written);
             picks.lost = watches;
             break;
         }
@@ -9301,33 +9312,82 @@ mod picks_tests {
         assert!(!unechoed.contains(&8));
     }
 
+    /// What the totals say must add up: lost = fixed + still + written +
+    /// no room + forgotten + pending.
+    fn adds_up(totals: &crate::viewpass::Totals) -> (u64, i64) {
+        let (lost, fixed, still, written, no_room, forgotten, pending) = totals.read();
+        (lost, (fixed + still + written + no_room + forgotten) as i64 + pending)
+    }
+
+    fn step_into(totals: &crate::viewpass::Totals, step: LostStep) {
+        totals.step(step.added, step.refused, step.fixed, step.still, step.written);
+    }
+
     /// Over passes, what was lost is what was fixed, still wrong, written
     /// again, or still watched.
     #[test]
     fn the_lost_totals_add_up_over_passes() {
+        let totals = crate::viewpass::Totals::new();
         let mut watches = Vec::new();
-        let mut total = LostStep::default();
-        let mut add = |step: LostStep| {
-            total.added += step.added;
-            total.fixed += step.fixed;
-            total.still += step.still;
-            total.written += step.written;
-        };
         // What each slot's pick reads: slot 3 moves after pass 3.
         let reads = std::cell::Cell::new(SEEN);
         let now = |slot: u32| if slot == 3 { reads.get() } else { SEEN };
         // Pass 1: slots 1, 2 and 3 lost.
-        add(lost_step(&mut watches, &[(1, SEEN), (2, SEEN), (3, SEEN)], now, |_| false));
+        step_into(&totals, lost_step(&mut watches, &[(1, SEEN), (2, SEEN), (3, SEEN)], now, |_| false));
         // Pass 2: the normal path looks at slot 1 (fixed).
-        add(lost_step(&mut watches, &[], now, |slot| slot == 1));
+        step_into(&totals, lost_step(&mut watches, &[], now, |slot| slot == 1));
         // Pass 3: slot 4 lost; slot 3 written again and looked at; 2 waits.
         reads.set(MOVED);
-        add(lost_step(&mut watches, &[(4, SEEN)], now, |slot| slot == 3));
+        step_into(&totals, lost_step(&mut watches, &[(4, SEEN)], now, |slot| slot == 3));
         // Pass 4: slot 2 has waited three passes (still wrong); 4 waits.
-        add(lost_step(&mut watches, &[], now, |_| false));
-        assert_eq!((total.fixed, total.still, total.written), (1, 1, 1));
-        assert_eq!(total.added, total.fixed + total.still + total.written + watches.len() as u64);
-        assert_eq!((total.added, watches.len()), (4, 1));
+        step_into(&totals, lost_step(&mut watches, &[], now, |_| false));
+        let (lost, fixed, still, written, _, _, pending) = totals.read();
+        assert_eq!((lost, fixed, still, written, pending), (4, 1, 1, 1, 1));
+        assert_eq!(pending, watches.len() as i64);
+        assert_eq!(adds_up(&totals), (4, 4));
+    }
+
+    /// Two heaps each have their own watches; the pending is their sum, not
+    /// the last one's.
+    #[test]
+    fn the_pending_adds_every_heaps_watches() {
+        let totals = crate::viewpass::Totals::new();
+        let (mut first, mut second) = (Vec::new(), Vec::new());
+        step_into(&totals, lost_step(&mut first, &[(1, SEEN), (2, SEEN)], |_| SEEN, |_| false));
+        step_into(&totals, lost_step(&mut second, &[(1, SEEN)], |_| SEEN, |_| false));
+        // The first heap's next pass: slot 1 put right.
+        step_into(&totals, lost_step(&mut first, &[], |_| SEEN, |slot| slot == 1));
+        assert_eq!(totals.read().6, (first.len() + second.len()) as i64);
+        assert_eq!(adds_up(&totals), (3, 3));
+    }
+
+    /// A loss with no room to be watched is counted, as no room.
+    #[test]
+    fn a_loss_with_no_room_is_counted_as_such() {
+        let totals = crate::viewpass::Totals::new();
+        let mut watches: Vec<LostWatch> = (0..super::LOST_WATCHES as u32).map(|slot| lost(slot, SEEN)).collect();
+        totals.step(super::LOST_WATCHES as u64, 0, 0, 0, 0);
+        let step = lost_step(&mut watches, &[(9000, SEEN), (9001, SEEN)], |_| SEEN, |_| false);
+        assert_eq!((step.added, step.refused), (0, 2));
+        step_into(&totals, step);
+        assert_eq!(totals.read().4, 2);
+        assert_eq!(adds_up(&totals).0 as usize, super::LOST_WATCHES + 2);
+        assert_eq!(adds_up(&totals).0 as i64, adds_up(&totals).1);
+    }
+
+    /// A heap forgotten with watches pending takes them out of the pending.
+    #[test]
+    fn a_forgotten_heap_takes_its_watches_out_of_the_pending() {
+        let totals = crate::viewpass::Totals::new();
+        let mut picks = Picks::default();
+        step_into(&totals, lost_step(&mut picks.lost, &[(1, SEEN), (2, SEEN)], |_| SEEN, |_| false));
+        let mut other = Vec::new();
+        step_into(&totals, lost_step(&mut other, &[(5, SEEN)], |_| SEEN, |_| false));
+        super::forget_into(&totals, Some(&picks));
+        super::forget_into(&totals, None);
+        let (lost, _, _, _, _, forgotten, pending) = totals.read();
+        assert_eq!((lost, forgotten, pending), (3, 2, 1));
+        assert_eq!(adds_up(&totals), (3, 3));
     }
 
     /// The real sequence: the pass's making names the slot (an echo), its
