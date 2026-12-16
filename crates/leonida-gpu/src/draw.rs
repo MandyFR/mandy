@@ -1835,6 +1835,15 @@ fn admit_heap_pass_frame(last_stamp: &AtomicU64, frame: u64) -> bool {
     last_stamp.fetch_max(stamp, Ordering::AcqRel) < stamp
 }
 
+/// The last frame whose pass over the heap's buffer views was taken, as
+/// [`admit_heap_pass_frame`] stamps it.
+static HEAP_PASS_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a list took the pass over the heap's buffer views for `frame`.
+pub(crate) fn heap_pass_taken(frame: u64) -> bool {
+    HEAP_PASS_FRAME.load(Ordering::Acquire) >= frame.saturating_add(1)
+}
+
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
 /// pass ([`Picks`]). A heap's entry is dropped with the heap
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
@@ -4159,18 +4168,27 @@ impl State {
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        static FRAME: AtomicU64 = AtomicU64::new(0);
+        // Once per frame, but again for a list of a render phase that is
+        // submitted before every one that took it: with phases recorded out
+        // of the title's order the first list recorded is not the first
+        // submitted (`crate::phaseorder`).
         static WHOLE_PASS: Mutex<()> = Mutex::new(());
+        crate::phaseorder::asks();
         let frame = crate::frame::current();
-        if FRAME.load(Ordering::Acquire) >= frame.saturating_add(1) {
+        if heap_pass_taken(frame) && !crate::phaseorder::before_the_carrier() {
             return Some(gpu);
         }
         // Serialize admitted passes through refresh so a later frame cannot
         // overtake an earlier frame's copies.
-        let _pass = WHOLE_PASS.lock().unwrap_or_else(|e| e.into_inner());
-        if !admit_heap_pass_frame(&FRAME, frame) {
+        let _pass = crate::phasestats::lock(&WHOLE_PASS);
+        let again = heap_pass_taken(frame);
+        if again && !crate::phaseorder::before_the_carrier() {
             return Some(gpu);
         }
+        // The carrier first: who finds the frame's pass taken finds by whom.
+        crate::phaseorder::carries(again);
+        admit_heap_pass_frame(&HEAP_PASS_FRAME, frame);
+        crate::phasestats::pass_taken();
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -4403,7 +4421,8 @@ impl State {
         // copy is refreshed at most once per strictly newer frame without
         // keeping a map of past copy IDs.
         for (shadow, from, to) in spans.iter() {
-            if shadow.unwatched() && !shadow.whole_due(frame) {
+            // (Taken again for a list submitted earlier: that one needs it.)
+            if shadow.unwatched() && !shadow.whole_due(frame) && !again {
                 continue;
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));

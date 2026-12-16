@@ -1182,6 +1182,7 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
 /// The one it replaces is held by it ([`Structure::prior`]) when [`generations`] is on, else
 /// dropped here.
 fn put(m: &mut Structures, at: u64, s: Structure) -> Arc<Structure> {
+    crate::phaseorder::builds();
     let new = bottom(&s);
     let s = Arc::new(s);
     #[cfg(feature = "diagnostics")]

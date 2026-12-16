@@ -15984,6 +15984,7 @@ impl Meter {
         // (Before the line below takes the counters F3's panel reads back to 0.)
         crate::overlay::perf::frame(line, logged_report);
         crate::cardzones::frame();
+        crate::phasestats::frame();
         if !line {
             return;
         }
@@ -16305,6 +16306,7 @@ impl Meter {
             crate::slfg::report_line();
             crate::dlssfg::report_line();
             crate::cardzones::report();
+            crate::phasestats::report();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {

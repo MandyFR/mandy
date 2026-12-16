@@ -136,6 +136,9 @@ struct List {
     /// (`cut` / `end_at_write`) preserve the event stack on the replacement host
     /// list and excess `EndEvent`s consume overflowed `BeginEvent`s first.
     open_events: std::sync::Mutex<OpenEvents>,
+    /// The phase this recording was reset in, and when
+    /// (`LEONIDA_PHASE_STATS`).
+    phase: crate::phasestats::ListMark,
 }
 
 #[derive(Default)]
@@ -949,6 +952,7 @@ fn new_list(
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
+        phase: Default::default(),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -981,6 +985,10 @@ extern "system" fn close(this: This) -> HRESULT {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
     }
+    if crate::phasestats::on() && !this.is_null() {
+        // SAFETY: the title passes one of our lists.
+        crate::phasestats::list_closed(unsafe { &(*this.cast::<List>()).phase });
+    }
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
@@ -994,6 +1002,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    // SAFETY: as above.
+    crate::phasestats::list_reset(unsafe { &(*this.cast::<List>()).phase });
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     {
@@ -2451,6 +2461,7 @@ fn count_draw() {
     // Leave the native-frame and optional card timing measurements alone.
     if cfg!(feature = "diagnostics") { DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
     crate::framewaits::happened(crate::framewaits::Then::Draw);
+    crate::phasestats::draw();
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
@@ -3060,6 +3071,7 @@ mod pix_table_tests {
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
+            phase: Default::default(),
         })
     }
 

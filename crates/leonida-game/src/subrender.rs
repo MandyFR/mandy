@@ -152,6 +152,41 @@ pub struct Particles {
     pub uses: &'static [(usize, usize)],
 }
 
+/// The ring of tasks `frame_run_render_phases` hands to the recording
+/// threads, and the threads' two calls around taking one (in
+/// `frame_subrender_worker_main`). Offsets in the image unless said.
+#[derive(Debug, Clone, Copy)]
+pub struct PhaseQueue {
+    /// The call that locks the ring before its head is taken (rcx: the
+    /// lock), and the call that records the task taken (rcx: the task, rdx
+    /// and r8 the thread's contexts).
+    pub lock_to_take: crate::mips::CallSite,
+    pub exec: crate::mips::CallSite,
+    /// 128 task pointers (null: the batch's end, one per thread); the index
+    /// of the last one taken and how many are in it (`u32`).
+    pub ring: usize,
+    pub read: usize,
+    pub count: usize,
+    /// The tasks' records, 128, filled from the first on in the order of the
+    /// phase list at every batch; the render thread waits for them and
+    /// submits their lists in this order.
+    pub tasks: usize,
+    pub task_size: usize,
+    /// In a record: the phase's address, and the task's number among the
+    /// frame's (`u32`, counted on from batch to batch).
+    pub phase_at: usize,
+    pub number_at: usize,
+    /// In a phase: the semaphore it waits for before it is recorded (0:
+    /// none; its first word is its count, below 0 when released), its
+    /// function and its number (`u32`).
+    pub waits_at: usize,
+    pub function_at: usize,
+    pub id_at: usize,
+    /// The transient pages left for tasks that are not among the five
+    /// oldest (`u32`).
+    pub reserve: usize,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Subrender {
     pub tables: &'static [Table],
@@ -170,6 +205,7 @@ pub struct Subrender {
     /// `frame_run_render_phases(list)`: its first call makes the recording
     /// threads.
     pub run_phases: usize,
+    pub phase_queue: PhaseQueue,
     /// `mov [count], 5`: the immediate is the instruction's last four bytes.
     pub count: Site,
     /// In `frame_subrender_worker_main`, `mov byte [rax + flag], 1` with the
@@ -236,6 +272,21 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     replay: REPLAY,
     dirty_words: DIRTY_TABLE,
     run_phases: 0x43C_38A0,
+    phase_queue: PhaseQueue {
+        lock_to_take: CallSite { rva: 0x43C_42AC, bytes: [0xE8, 0x8F, 0x73, 0xAD, 0x00] },
+        exec: CallSite { rva: 0x43C_430F, bytes: [0xE8, 0x5C, 0x00, 0x00, 0x00] },
+        ring: 0x9C3_BA30,
+        read: 0x9C3_BE4C,
+        count: 0x9C3_BE50,
+        tasks: 0x9C3_BE60,
+        task_size: 0x30,
+        phase_at: 0,
+        number_at: 0x2C,
+        waits_at: 0,
+        function_at: 8,
+        id_at: 0x1C,
+        reserve: 0x9C3_D7EC,
+    },
     count: Site { rva: 0x43C_38DC, old: &[0xC7, 0x05, 0x7A, 0x9D, 0x87, 0x05, 0x05, 0x00, 0x00, 0x00] },
     index_store: Site { rva: 0x43C_41DB, old: &[0xC6, 0x80, 0x10, 0x11, 0x00, 0x00, 0x01] },
     tag_index: Site { rva: 0x3_7A5D, old: &[0x44, 0x0F, 0xB6, 0x90, 0x94, 0x12, 0x00, 0x00] },
