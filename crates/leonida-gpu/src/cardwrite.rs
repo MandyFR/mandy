@@ -26,14 +26,26 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-/// A mapping of card memory, `len` bytes, valid while its buffer lives.
-#[derive(Clone, Copy)]
+/// A mapping of card memory, `len` bytes, with a reference of its own to
+/// the buffer it is of: the bytes stay mapped for as long as the value or
+/// any clone of it lives, whatever becomes of the other holders of the
+/// buffer ([`map_whole`], the one place that makes it).
+///
+/// Not `Copy`: a clone is a second writer, and is written where it is
+/// made. The value orders nothing itself. Whoever writes through clones of
+/// one mapping does so under one lock, and runs [`fence`] before that lock
+/// is let go (the feed's lock for the fed heap's, `crate::heapfeed`).
+#[derive(Clone)]
 pub(crate) struct CardBytes {
     data: NonNull<u8>,
     len: usize,
+    /// Held and never used: the buffer mapped at `data`. `None` only over
+    /// memory of a test's own.
+    _buffer: Option<ID3D12Resource>,
 }
 
-// SAFETY: plain mapped memory; its writers are ordered by their callers'
+// SAFETY: mapped memory and a reference to a D3D12 buffer, which any
+// thread may hold and release; its writers are ordered by their callers'
 // locks (the feed's, the owned sends').
 unsafe impl Send for CardBytes {}
 // SAFETY: as above.
@@ -53,17 +65,6 @@ pub(crate) enum Wrote {
 }
 
 impl CardBytes {
-    /// # Safety
-    /// `data` is valid for writes of `len` bytes for as long as any copy of
-    /// the value is written through, and the callers' locks keep two
-    /// writers off the same bytes.
-    pub(crate) unsafe fn new(data: *mut u8, len: usize) -> Option<CardBytes> {
-        Some(CardBytes {
-            data: NonNull::new(data)?,
-            len,
-        })
-    }
-
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn len(&self) -> usize {
         self.len
@@ -85,7 +86,7 @@ impl CardBytes {
         let Some(to) = self.at(at, bytes.len()) else {
             return false;
         };
-        // SAFETY: `to` is valid for `bytes.len()` writes (`CardBytes::new`), apart from `bytes`.
+        // SAFETY: `to` is valid for `bytes.len()` writes (`map_whole`), apart from `bytes`.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to.as_ptr(), bytes.len()) };
         true
     }
@@ -295,16 +296,26 @@ impl Tally {
     }
 }
 
-/// `buffer`, `len` bytes, in card memory the CPU maps: mapped whole for as
-/// long as it lives, with an empty range of bytes the CPU will load (none).
-pub(crate) fn map_whole(buffer: &ID3D12Resource, len: u64) -> Option<CardBytes> {
+/// `buffer`, a buffer in card memory the CPU maps: mapped whole, with an
+/// empty range of bytes the CPU will load (none). The length is the
+/// buffer's own, and the value keeps a reference to the buffer, which is
+/// never unmapped: the mapping holds for as long as the value or a clone
+/// of it lives, also after every other holder let the buffer go. `None` if
+/// the host does not map it (a buffer in memory the CPU cannot map).
+pub(crate) fn map_whole(buffer: &ID3D12Resource) -> Option<CardBytes> {
+    // SAFETY: a live buffer.
+    let len = usize::try_from(unsafe { buffer.GetDesc().Width }).ok()?;
     let none_loaded = D3D12_RANGE { Begin: 0, End: 0 };
     let mut mapped = std::ptr::null_mut();
-    // SAFETY: a live buffer in a heap the CPU maps; the out pointer is ours.
+    // SAFETY: a live buffer; the out pointer is ours.
     unsafe { buffer.Map(0, Some(&raw const none_loaded), Some(&mut mapped)) }.ok()?;
-    // SAFETY: the host mapped `len` bytes there, for the buffer's life; the
-    // callers keep the buffer with the value.
-    unsafe { CardBytes::new(mapped.cast(), len as usize) }
+    // The host mapped the buffer's `len` bytes there for the buffer's
+    // life, which the reference kept here makes the value's.
+    Some(CardBytes {
+        data: NonNull::new(mapped.cast())?,
+        len,
+        _buffer: Some(buffer.clone()),
+    })
 }
 
 /// A heap of its own in card memory the CPU maps (`GPU_UPLOAD`), for
@@ -365,7 +376,7 @@ pub(crate) fn mapped_uav_heap(
         return None;
     }
     let buffer = buffer?;
-    let Some(card) = map_whole(&buffer, size) else {
+    let Some(card) = map_whole(&buffer) else {
         tracing::warn!(
             size,
             "host buffers: a buffer in card memory the CPU maps could not be mapped"
@@ -378,6 +389,39 @@ pub(crate) fn mapped_uav_heap(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    impl CardBytes {
+        /// A mapping over memory that is no buffer's: the tests' own.
+        ///
+        /// # Safety
+        /// `data` is valid for writes of `len` bytes for as long as the
+        /// value or a clone of it is written through, and one thread at a
+        /// time writes.
+        pub(crate) unsafe fn new(data: *mut u8, len: usize) -> Option<CardBytes> {
+            Some(CardBytes {
+                data: NonNull::new(data)?,
+                len,
+                _buffer: None,
+            })
+        }
+    }
+
+    /// The value is not `Copy` (this does not compile if it is: both
+    /// implementations below would then fit).
+    #[test]
+    fn a_second_writer_is_a_clone_written_out() {
+        trait NotCopy<A> {
+            fn held() {}
+        }
+        impl<T: ?Sized> NotCopy<()> for T {}
+        impl<T: ?Sized + Copy> NotCopy<u8> for T {}
+        <CardBytes as NotCopy<_>>::held();
+        let mut memory = vec![0u8; 8];
+        let card = over(&mut memory);
+        let second = card.clone();
+        assert!(second.write(4, &[7; 4]) && card.write(0, &[5; 4]));
+        assert_eq!(memory, [5, 5, 5, 5, 7, 7, 7, 7]);
+    }
 
     fn over(memory: &mut [u8]) -> CardBytes {
         // SAFETY: the test's own bytes, written by this thread only.
@@ -487,6 +531,39 @@ pub(crate) mod tests {
         assert!(
             code.contains("data: NonNull<u8>,"),
             "the pointer stays a private field"
+        );
+    }
+
+    /// Outside the tests a mapping is made in one place, `map_whole`, from
+    /// the buffer itself: its length is the buffer's, and the value keeps
+    /// a reference to the buffer, so the mapping lives as long as any
+    /// clone of the value. The maker from a bare pointer is the tests'.
+    #[test]
+    fn a_mapping_is_made_only_from_its_buffer_and_keeps_it() {
+        let source = include_str!("cardwrite.rs").replace("\r\n", "\n");
+        let code = source
+            .split("#[cfg(test)]\npub(crate) mod tests")
+            .next()
+            .expect("the code before the tests");
+        assert!(code.len() < source.len(), "the tests were not found");
+        assert_eq!(
+            code.matches("CardBytes {").count(),
+            5,
+            "the type, its methods, Send, Sync, and one place that makes it"
+        );
+        assert!(
+            !code.contains("unsafe fn new("),
+            "a mapping over a bare pointer is made in the tests only"
+        );
+        let from = code
+            .find("pub(crate) fn map_whole(buffer: &ID3D12Resource) -> Option<CardBytes> {")
+            .expect("map_whole takes the buffer alone: no length a caller could get wrong");
+        let body = &code[from..from + code[from..].find("\n}\n").expect("its end")];
+        assert!(body.contains("buffer.GetDesc().Width"), "{body}");
+        assert!(body.contains("_buffer: Some(buffer.clone()),"), "{body}");
+        assert!(
+            !code.contains("#[derive(Clone, Copy)]\npub(crate) struct CardBytes"),
+            "a copy of the value would be a second writer nobody named"
         );
     }
 
@@ -832,6 +909,69 @@ pub(crate) mod tests {
                 list.CopyBufferRegion(buffer, at, &upload, 0, bytes.len() as u64)
             });
         }
+    }
+
+    /// References held on `resource`, this call's own left out.
+    unsafe fn references(resource: &ID3D12Resource) -> u32 {
+        let unknown: windows::core::IUnknown = resource.cast().expect("IUnknown");
+        // SAFETY: a live object; one reference taken and given back.
+        unsafe {
+            (unknown.vtable().AddRef)(unknown.as_raw());
+            (unknown.vtable().Release)(unknown.as_raw()) - 1
+        }
+    }
+
+    /// A mapping keeps its buffer: with the caller's buffer and heap let
+    /// go, the bytes are still the card's and can be written, and the
+    /// buffer goes when the last clone of the mapping does.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device with GPU_UPLOAD heaps; run only when no game is running"]
+    fn a_mapping_keeps_its_buffer_alive() {
+        const LEAD: u64 = 1 << 16;
+        const SIZE: u64 = 4 << 20;
+        let mut ran = 0;
+        // SAFETY: plain D3D12 calls on objects made here.
+        unsafe {
+            for (backend, vendor, device) in devices() {
+                if !gpu_upload(&device) {
+                    println!("{backend} (vendor {vendor:#06x}): skipped, no GPU_UPLOAD heaps");
+                    continue;
+                }
+                let (buffer, heap, card) =
+                    mapped_uav_heap(&device, SIZE, LEAD).expect("the mapped heap");
+                assert_eq!(card.len() as u64, buffer.GetDesc().Width);
+                let alone = references(&buffer);
+                let second = card.clone();
+                assert_eq!(
+                    references(&buffer),
+                    alone + 1,
+                    "{backend}: a clone of the mapping holds the buffer too"
+                );
+                drop(second);
+                assert_eq!(references(&buffer), alone);
+                drop(card);
+                assert_eq!(
+                    references(&buffer),
+                    alone - 1,
+                    "{backend}: the mapping held a reference to its buffer"
+                );
+                let card = map_whole(&buffer).expect("mapped again");
+                assert_eq!(card.len() as u64, SIZE);
+                drop(buffer);
+                drop(heap);
+                // The caller's references are gone: the mapping's own keeps the bytes.
+                assert!(card.zero(0, SIZE as usize));
+                assert!(card.write(SIZE as usize - 4, &[1, 2, 3, 4]));
+                fence();
+                no_debug_layer_error(backend, &device);
+                println!("{backend} (vendor {vendor:#06x}): a mapping kept its buffer");
+                ran += 1;
+            }
+        }
+        assert!(
+            ran > 0,
+            "no adapter here has GPU_UPLOAD heaps: nothing was tested"
+        );
     }
 
     /// On the hardware adapter and on WARP, where each has GPU_UPLOAD

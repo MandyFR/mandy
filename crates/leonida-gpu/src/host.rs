@@ -1215,7 +1215,7 @@ mod graphics_queue_calls_tests {
         assert!(cut < noted && noted < pieces, "every range of the heap a list reads is noted, before the card's own are cut out");
         let queue = fn_text(heapfeed, "queue");
         let census = once(queue, "self.note_rewrite(start, from, to);");
-        let in_place = once(queue, "if let Some(card) = self.inplace {");
+        let in_place = once(queue, "if self.inplace.is_some() {");
         let upload = once(queue, "self.staging.cut_from(len, made)?");
         assert!(census < in_place && in_place < upload);
         let body = queue.find('{').expect("the body") + 1;
@@ -1255,10 +1255,11 @@ mod graphics_queue_calls_tests {
         once(capped, "LEONIDA_FED_INPLACE was asked and its card buffer is not in card memory the");
         let heapfeed = include_str!("heapfeed.rs");
         let fill = fn_text(heapfeed, "fill");
-        let learnt = once(fill, "feed.inplace = shadow.inplace();");
+        let learnt = once(fill, "feed.inplace = shadow.inplace(&FirstFill(())).cloned();");
         let first = once(fill, "feed.queue(start, start, end, &mut made)");
         assert!(learnt < first, "the first fill is written in place too");
-        once(fill, "fed_words(shadow.inplace().is_some())");
+        once(fill, "let in_place = feed.inplace.is_some();");
+        once(fill, "fed_words(in_place)");
         let copyshare = include_str!("copyshare.rs");
         once(fn_text(copyshare, "in_place_state"), "in_place_state_of(crate::perf_flags::fed_inplace())");
         let second = fn_text(copyshare, "second");
