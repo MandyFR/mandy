@@ -34,8 +34,14 @@ fn plain(source: &str) -> String {
     for line in source.split_inclusive('\n') {
         let code = line.trim_start_matches(' ');
         match line.trim() {
-            "// amd-only: begin" => inside = true,
-            "// amd-only: end" => inside = false,
+            "// amd-only: begin" => {
+                assert!(!inside, "an AMD part opened inside another");
+                inside = true;
+            }
+            "// amd-only: end" => {
+                assert!(inside, "an AMD part closed that was not open");
+                inside = false;
+            }
             _ if inside => {}
             _ => match code.strip_prefix("// amd-key: ") {
                 Some(named) => {
@@ -46,6 +52,7 @@ fn plain(source: &str) -> String {
             },
         }
     }
+    assert!(!inside, "an AMD part left open");
     text
 }
 
