@@ -11416,6 +11416,36 @@ impl Host {
         })
     }
 
+    /// Waits until the graphics queue has run all it was given, its waits for
+    /// the presents' own queue included; bounded, with a line where it is not
+    /// done by then. Whether it has.
+    fn graphics_ran(&self) -> bool {
+        // SAFETY: plain object creation and a signal on our queue.
+        let fence = unsafe { self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) };
+        let sent = fence.and_then(|fence| {
+            // SAFETY: our queue and fence.
+            self.with_queue(crate::queues::GRAPHICS, |queue| unsafe { queue.Signal(&fence, 1) })
+                .map(|()| fence)
+        });
+        let fence = match sent {
+            Ok(fence) => fence,
+            Err(e) => {
+                tracing::warn!(error = %e, "swap chain: the graphics queue could not be waited for");
+                return false;
+            }
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        // SAFETY: our fence (a removed device's reads as done).
+        while unsafe { fence.GetCompletedValue() } < 1 {
+            if std::time::Instant::now() >= until {
+                tracing::warn!("swap chain: the graphics queue still runs after 2 s");
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        true
+    }
+
     /// Runs `list`, a closed list of frame generation's
     /// (`crate::dlssfg`), on the graphics queue, behind everything sent to
     /// it so far, and signals `fence` with `value` behind it. The list
@@ -15497,15 +15527,15 @@ fn buffers() -> u32 {
         return crate::slfg::buffers();
     }
     static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *ASKED.get_or_init(|| {
+    let asked = *ASKED.get_or_init(|| {
         let asked = swap_buffers_asked(std::env::var("LEONIDA_SWAP_BUFFERS").ok().as_deref());
-        // (On a queue of its own one is shown and one is sent while the graphics queue draws the next.)
-        let asked = if crate::show_queue::asked() { asked.max(3) } else { asked };
         if asked != BUFFERS {
             tracing::info!(buffers = asked, "swap chain: back buffers asked for (LEONIDA_SWAP_BUFFERS)");
         }
         asked
-    })
+    });
+    // (On the presents' own queue one is shown and one is sent while the next is drawn.)
+    if crate::show_queue::wanted() { asked.max(3) } else { asked }
 }
 
 /// `LEONIDA_SWAP_BUFFERS`'s count: 2 to 8, else [`BUFFERS`].
@@ -18389,6 +18419,12 @@ impl Host {
             SHOWN_IN.store(0, Ordering::Release);
             *presenter = None;
         }
+        // The presents' own queue is there only while a generator of ours is
+        // asked for frames: where that changed and has lasted, the presenter
+        // is let go here, between two presents, and made below on the other.
+        if presenter.is_some() {
+            crate::show_queue::at_boundary(|| self.let_presenter_go(&mut presenter));
+        }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -18793,13 +18829,54 @@ impl Host {
         }
     }
 
+    /// Lets the presenter go for another swap chain to be made for the same
+    /// window, on the other queue (`crate::show_queue::at_boundary`): as where
+    /// its window was destroyed, and with nothing of ours left holding its
+    /// swap chain, since a window has one flip-model swap chain at a time.
+    /// False, with the presenter kept, where the graphics queue did not run
+    /// empty.
+    fn let_presenter_go(&self, presenter: &mut Option<Presenter>) -> bool {
+        // As before a resize: nothing of ours still holds a back buffer.
+        settle_now(WHY_SYNC);
+        if !self.graphics_ran() {
+            return false;
+        }
+        // Frame generation's presenting side holds the swap chain itself.
+        crate::dlssfg::swap_chain_goes();
+        crate::framewarp::resized();
+        // (Its last presents, on whichever queue they are.)
+        crate::show_queue::idle();
+        if !self.graphics_ran() {
+            return false;
+        }
+        // Not the window shown in until the next one is made.
+        SHOWN_IN.store(0, Ordering::Release);
+        let Some(p) = presenter.take() else { return true };
+        SAME_WINDOW.store(p.hwnd.0 as usize, Ordering::Relaxed);
+        let Presenter { swap_chain, copy, ahead, meter, .. } = p;
+        *kept_meter() = Some(meter);
+        drop((copy, ahead));
+        let left = released(swap_chain);
+        if left != 0 {
+            tracing::warn!(
+                left,
+                "swap chain: still held as it is let go for another; the window may refuse the next one until it is released"
+            );
+        }
+        true
+    }
+
     fn presenter(
         &self,
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
     ) -> windows::core::Result<Presenter> {
-        let hwnd = match title_window() {
+        // The window whose swap chain alone is made again, while it lives:
+        // not another the process may show above it by now.
+        let kept = window_kept(SAME_WINDOW.load(Ordering::Relaxed), |window| window_alive(HWND(window as _)))
+            .map(|window| HWND(window as _));
+        let hwnd = match kept.or_else(title_window) {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
@@ -18908,12 +18985,16 @@ impl Host {
                 let made = factory
                     .CreateSwapChainForHwnd(queue.unwrap_or(&self.queues[crate::queues::GRAPHICS]), hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?;
-                crate::show_queue::swap_chain_made(queue.is_some());
+                crate::show_queue::swap_chain_made(if queue.is_some() { crate::show_queue::On::Own } else { crate::show_queue::On::Graphics });
                 Ok(made)
             };
             let swap_chain = match (intel, proxied) {
-                (Some(intel), _) => intel,
+                (Some(intel), _) => {
+                    crate::show_queue::swap_chain_made(crate::show_queue::On::Another);
+                    intel
+                }
                 (None, Some(Ok(swap_chain))) => {
+                    crate::show_queue::swap_chain_made(crate::show_queue::On::Another);
                     crate::slfg::swap_chain_made(true, None);
                     swap_chain
                 }
@@ -18954,7 +19035,12 @@ impl Host {
             let display_mode = std::env::var("LEONIDA_DISPLAY_MODE")
                 .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
                 .unwrap_or_default();
-            if starts_borderless(&display_mode) {
+            // (A window whose swap chain alone was made again keeps the mode
+            // it is in: the player may have changed it since the start.)
+            let same = keeps_display_mode(SAME_WINDOW.swap(0, Ordering::Relaxed), hwnd.0 as usize);
+            if same {
+                tracing::info!("display mode: kept, the swap chain alone was made again for the window");
+            } else if starts_borderless(&display_mode) {
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                     Some(hwnd),
                     WM_APP_BORDERLESS,
@@ -18989,7 +19075,9 @@ impl Host {
                 copy,
                 ahead: Vec::new(),
                 hwnd,
-                meter: Meter::new(),
+                // (The meter of the swap chain before, where this one is for
+                // the same window.)
+                meter: kept_meter().take().filter(|_| same).unwrap_or_else(Meter::new),
             })
         }
     }
@@ -19023,6 +19111,47 @@ fn title_window() -> Option<HWND> {
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
     found
 }
+
+/// Gives up the caller's reference to `object`; the references left, as
+/// its `Release` counts them. (A count for diagnosis, as COM says of it:
+/// what a swap chain gives is only said in a line, never acted on.)
+fn released<T: windows::core::Interface>(object: T) -> u32 {
+    let raw = object.into_raw();
+    // SAFETY: a live COM object, whose first pointer is its `IUnknown`
+    // table; the reference given up is the one `into_raw` handed over.
+    unsafe { ((**raw.cast::<*const windows::core::IUnknown_Vtbl>()).Release)(raw) }
+}
+
+/// The window the next swap chain is made for where the one before was let
+/// go for it alone (`let_go`, [`SAME_WINDOW`]; 0: none) and it still is a
+/// window: that one, whatever other window the process shows by then. None:
+/// the title's current window, as at the start.
+fn window_kept(let_go: usize, alive: impl FnOnce(usize) -> bool) -> Option<usize> {
+    (let_go != 0 && alive(let_go)).then_some(let_go)
+}
+
+/// Whether the window `hwnd` a swap chain was just made for keeps the display
+/// mode it is in: where it is the one whose swap chain alone was let go
+/// (`let_go`, [`SAME_WINDOW`]; 0: none). Else the startup mode is applied.
+fn keeps_display_mode(let_go: usize, hwnd: usize) -> bool {
+    let_go != 0 && let_go == hwnd
+}
+
+/// The meter of the presenter let go for another swap chain
+/// ([`Host::let_presenter_go`]), for the next one where it is for the same
+/// window: the caption it read once, its line in progress and the time of
+/// its last present go on, so the change itself is in its frame times.
+static KEPT_METER: Mutex<Option<Meter>> = Mutex::new(None);
+
+fn kept_meter() -> std::sync::MutexGuard<'static, Option<Meter>> {
+    KEPT_METER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The window whose presenter was let go for another swap chain
+/// ([`Host::let_presenter_go`]); 0: none. The next presenter is for that
+/// window while it lives ([`window_kept`]), and leaves its display mode as
+/// it is ([`keeps_display_mode`]).
+static SAME_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

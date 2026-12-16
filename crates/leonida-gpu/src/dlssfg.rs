@@ -468,6 +468,12 @@ fn wanted() -> (Generator, u32) {
     pick(ASKED_GENERATOR.load(Relaxed), asked(), can, generates)
 }
 
+/// Frames are asked of a generator of the layer's, which shows them on a swap
+/// chain of ours: not Streamline's to generate, not Intel's.
+pub(crate) fn ours_generates() -> bool {
+    !crate::xefg::presents() && !left_to_streamline() && wanted().1 > 0
+}
+
 /// The frames generated to each of the title's as of its last present (0:
 /// off), and the generator (its index and one; 0: off); changed only by
 /// [`switch`], under the lock of [`PRESENTING`], which holds a presenting
@@ -1780,17 +1786,97 @@ struct ShowSide {
     sent: u64,
     lists: Vec<OwnList>,
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
-    /// The picture sets made, each with the value of the last list that
-    /// reads it: one is written again when no batch has it and that has run.
-    sets: Vec<(Arc<Pictures>, u64)>,
+    sets: Vec<PictureSet>,
+    /// The frames sets were asked for, and the most sets there have been.
+    asked: u64,
+    most: usize,
+    /// None was free for the last frame.
+    full: bool,
     batches: VecDeque<Batch>,
     /// When the last picture was shown ([`crate::show_queue::shown_at`]).
     last: Option<Instant>,
 }
 
+/// A set of pictures made for the presents' own queue.
+struct PictureSet {
+    pictures: Arc<Pictures>,
+    /// [`ShowSide::fence`]'s value behind the last list that reads it.
+    read: u64,
+    /// [`ShowSide::asked`] as it was last given.
+    used: u64,
+}
+
 /// The picture sets a card some frames behind can have in use at once: being
 /// made, made and waiting, and shown.
 const PICTURE_SETS: usize = 5;
+
+/// The card memory all sets together may take, but for the three a card one
+/// frame behind needs.
+const PICTURE_SETS_BYTES: u64 = 600 << 20;
+
+/// A set is let go where this many frames did without it.
+const PICTURE_SET_IDLE: u64 = 300;
+
+/// The most sets of pictures of `bytes` each.
+fn most_sets(bytes: u64) -> usize {
+    ((PICTURE_SETS_BYTES / bytes.max(1)) as usize).clamp(3, PICTURE_SETS)
+}
+
+/// What the rule of the sets knows of one: it is of the frame's sizes, its last
+/// list that reads it has run, and a batch that waits has it.
+#[derive(Clone, Copy, Debug)]
+struct SetState {
+    fits: bool,
+    read: bool,
+    waits: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Set {
+    /// This one is written again.
+    Again(usize),
+    New,
+    /// None is free and there are as many as may be.
+    None,
+}
+
+/// The set the next frame's pictures go into: one that fits, that nothing on
+/// the presents' queue reads any more and that no batch waits to show; the
+/// graphics queue's own lists write them in their order.
+fn set_for_frame(sets: &[SetState], most: usize) -> Set {
+    match sets.iter().position(|s| s.fits && s.read && !s.waits) {
+        Some(place) => Set::Again(place),
+        None if sets.len() < most => Set::New,
+        None => Set::None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_set_is_written_again_only_when_nothing_reads_it_or_waits_to_show_it() {
+    let free = SetState { fits: true, read: true, waits: false };
+    for (state, want) in [
+        (free, Set::Again(0)),
+        (SetState { fits: false, ..free }, Set::New),
+        (SetState { read: false, ..free }, Set::New),
+        (SetState { waits: true, ..free }, Set::New),
+    ] {
+        assert_eq!(set_for_frame(&[state], 3), want, "{state:?}");
+    }
+    let busy = SetState { read: false, ..free };
+    assert_eq!(set_for_frame(&[busy, busy, free], 3), Set::Again(2));
+    assert_eq!(set_for_frame(&[busy, busy, busy], 3), Set::None);
+    assert_eq!(set_for_frame(&[], 3), Set::New);
+}
+
+#[cfg(test)]
+#[test]
+fn the_sets_are_bounded_by_what_they_take() {
+    assert_eq!(most_sets(30 << 20), PICTURE_SETS);
+    assert_eq!(most_sets(150 << 20), 4);
+    assert_eq!(most_sets(332 << 20), 3);
+    assert_eq!(most_sets(0), PICTURE_SETS);
+}
 
 /// What [`pacer`] does next, with the presents on their own queue.
 #[derive(Debug, PartialEq)]
@@ -1812,6 +1898,9 @@ impl ShowSide {
             lists: Vec::new(),
             retiring: Vec::new(),
             sets: Vec::new(),
+            asked: 0,
+            most: 0,
+            full: false,
             batches: VecDeque::new(),
             last: None,
         })
@@ -1929,6 +2018,7 @@ impl Presenting {
     fn run_shown(
         &mut self,
         host: &Host,
+        turn: &crate::show_queue::Turn,
         made: u64,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
@@ -1937,7 +2027,7 @@ impl Presenting {
         let finished = unsafe { side.fence.GetCompletedValue() };
         side.retiring.retain(|(value, _)| *value > finished);
         run_on(host, &mut side.lists, &mut side.sent, finished, None, record, |list, value| {
-            crate::show_queue::run(list, (&self.fence, made), &side.fence, value)
+            turn.run(list, (&self.fence, made), &side.fence, value)
         })
     }
 
@@ -1967,6 +2057,15 @@ impl Presenting {
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
+        };
+        // On the presents' own queue: from the buffer's index to its present
+        // no other thread's present comes between.
+        let turn = match made {
+            Some(_) => match crate::show_queue::turn() {
+                Some(turn) => Some(turn),
+                None => return,
+            },
+            None => None,
         };
         // SAFETY: our swap chain.
         let back = unsafe {
@@ -2014,9 +2113,9 @@ impl Presenting {
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
         };
-        let ran = match made {
-            Some(made) => self.run_shown(host, made, record),
-            None => self.run(host, CARD_SHOWN, record),
+        let ran = match (made, &turn) {
+            (Some(made), Some(turn)) => self.run_shown(host, turn, made, record),
+            _ => self.run(host, CARD_SHOWN, record),
         };
         let overlay_ack = panel.and_then(|recorded| {
             // Until that list has run (or at once, if it did not).
@@ -2027,7 +2126,7 @@ impl Presenting {
             recorded.ack
         });
         if ran {
-            self.present(host, overlay_ack, made.is_some());
+            self.present(host, overlay_ack, turn);
             match shown {
                 Shown::Generated(_) => &RUN_SHOWN_GENERATED,
                 Shown::Kept => &RUN_SHOWN_KEPT,
@@ -2036,17 +2135,16 @@ impl Presenting {
         }
     }
 
-    /// (`own_queue`: the buffer was written on the presents' own queue.)
-    fn present(&self, host: &Host, ack: Option<crate::overlay::PresentAck>, own_queue: bool) {
+    /// (`turn`: the buffer was written on the presents' own queue.)
+    fn present(&self, host: &Host, ack: Option<crate::overlay::PresentAck>, turn: Option<crate::show_queue::Turn>) {
         let _zone = leonida_tracy::zone!("frame generation: swap chain Present");
         // Under the graphics queue's lock (`Host::present_swap_chain`): the
         // submit thread's ExecuteCommandLists/Signal on that queue must not
         // run inside the driver at the same time as this Present.
         // On the presents' own queue: under that one's.
-        let result = if own_queue {
-            crate::show_queue::present(&self.swap_chain, crate::host::present_flags())
-        } else {
-            host.present_swap_chain(&self.swap_chain)
+        let result = match turn {
+            Some(turn) => turn.present(&self.swap_chain, crate::host::present_flags()),
+            None => host.present_swap_chain(&self.swap_chain),
         };
         crate::host::presented(result);
         crate::overlay::acknowledge(result, ack);
@@ -2080,6 +2178,21 @@ impl Presenting {
         }
     }
 
+    /// What waits is not shown: the next evaluation starts anew.
+    fn drop_waiting(&mut self) {
+        let mut generated = self.waiting.len() as u64;
+        self.waiting.clear();
+        if let Some(side) = self.show.as_mut() {
+            generated += side.batches.drain(..).map(|batch| unshown(&batch.left).0).sum::<u64>();
+            side.last = None;
+        }
+        DROPPED.fetch_add(generated, Relaxed);
+        RUN_LET_GO.fetch_add(generated, Relaxed);
+        self.anchor = None;
+        self.anew = true;
+        self.earlier = None;
+    }
+
     /// Of the oldest frame whose pictures wait for the presents' own queue,
     /// the generated ones are let go and the title's own is shown.
     fn catch_up_one(&mut self, host: &Host) {
@@ -2099,8 +2212,8 @@ impl Presenting {
         self.show_of(host, &batch.pictures, batch.window, shown, Some(batch.made));
         if let Some(side) = self.show.as_mut() {
             let sent = side.sent;
-            if let Some((_, read)) = side.sets.iter_mut().find(|(set, _)| Arc::ptr_eq(set, &batch.pictures)) {
-                *read = sent;
+            if let Some(set) = side.sets.iter_mut().find(|set| Arc::ptr_eq(&set.pictures, &batch.pictures)) {
+                set.read = sent;
             }
             // Until that list has run, wherever the set goes.
             side.retiring.push((sent, Box::new(batch.pictures.clone())));
@@ -2180,20 +2293,36 @@ impl Presenting {
             // SAFETY: our fence.
             let finished = unsafe { side.fence.GetCompletedValue() };
             let fits = |p: &Pictures| p.made_for == key && p.generated.len() == count && p.over_for == over_for;
-            // (Batches hold theirs; lists there that still run are counted by `finished`.)
-            side.sets.retain(|(set, read)| fits(set) || *read > finished);
+            side.asked += 1;
+            // Those of another size, and those this many frames did without.
+            // (Lists that still name one hold it: [`Self::retiring`] and
+            // [`ShowSide::retiring`]; so does a batch.)
+            let asked = side.asked;
+            side.sets.retain(|set| fits(&set.pictures) && asked - set.used <= PICTURE_SET_IDLE);
             let batches = &side.batches;
-            let free = side.sets.iter().find(|(set, read)| {
-                fits(set) && *read <= finished && !batches.iter().any(|b| Arc::ptr_eq(&b.pictures, set))
-            });
-            if let Some((set, _)) = free {
-                self.pictures = Some(set.clone());
-                return self.pictures.clone();
+            let states: Vec<SetState> = side
+                .sets
+                .iter()
+                .map(|set| SetState {
+                    fits: fits(&set.pictures),
+                    read: set.read <= finished,
+                    waits: batches.iter().any(|b| Arc::ptr_eq(&b.pictures, &set.pictures)),
+                })
+                .collect();
+            let pixel = if format == DXGI_FORMAT_R16G16B16A16_FLOAT { 8 } else { 4 };
+            let bytes = u64::from(size[0]) * u64::from(size[1]) * pixel * (count + 1 + over_for.len()) as u64;
+            match set_for_frame(&states, most_sets(bytes)) {
+                Set::Again(place) => {
+                    side.sets[place].used = asked;
+                    self.pictures = Some(side.sets[place].pictures.clone());
+                    return self.pictures.clone();
+                }
+                Set::None => {
+                    side.full = true;
+                    return None;
+                }
+                Set::New => self.pictures = None,
             }
-            if side.sets.len() >= PICTURE_SETS {
-                return None;
-            }
-            self.pictures = None;
         }
         if let Some(p) =
             self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
@@ -2229,8 +2358,11 @@ impl Presenting {
             self.retire(Box::new(old));
         }
         if let Some(side) = self.show.as_mut() {
-            side.sets.push((made.clone(), 0));
-            tracing::debug!(sets = side.sets.len(), "frame generation: one more picture set for the presents' own queue");
+            side.sets.push(PictureSet { pictures: made.clone(), read: 0, used: side.asked });
+            if side.sets.len() > side.most {
+                side.most = side.sets.len();
+                tracing::info!(sets = side.most, "frame generation: one more set of pictures for the presents' own queue");
+            }
         }
         Some(made)
     }
@@ -3174,6 +3306,16 @@ pub(crate) fn present(
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
     }
+    if p.show.is_some() != crate::show_queue::presents() {
+        // Another swap chain, on the other queue: what waited was for the one before.
+        p.drop_waiting();
+        p.wait();
+        p.show = if crate::show_queue::presents() { ShowSide::new(host) } else { None };
+        p.pictures = None;
+        if crate::show_queue::presents() && p.show.is_none() {
+            return false;
+        }
+    }
     // (A frame that steps aside below records no list of ours.)
     p.land();
     // What still waits is shown in the window as it was when it was made.
@@ -3254,7 +3396,7 @@ pub(crate) fn present(
         return aside(p, failed);
     }
     let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
-        if p.show.as_ref().is_some_and(|side| side.sets.len() >= PICTURE_SETS) {
+        if p.show.as_mut().is_some_and(|side| std::mem::take(&mut side.full)) {
             // Every set waits or is read: this frame is presented as it is.
             return aside(p, &STEPPED_ASIDE);
         }
@@ -3524,19 +3666,25 @@ pub(crate) fn present(
 pub(crate) fn before_resize() {
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
-    DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
-    RUN_LET_GO.fetch_add(p.waiting.len() as u64, Relaxed);
-    p.waiting.clear();
-    if let Some(side) = p.show.as_mut() {
-        let generated: u64 = side.batches.drain(..).map(|batch| unshown(&batch.left).0).sum();
-        side.last = None;
-        DROPPED.fetch_add(generated, Relaxed);
-        RUN_LET_GO.fetch_add(generated, Relaxed);
-    }
-    p.anchor = None;
-    p.anew = true;
-    p.earlier = None;
+    p.drop_waiting();
     p.wait();
+}
+
+/// The swap chain is about to be let go for another on the same window
+/// (`crate::show_queue::at_boundary`): nothing of ours holds it, where
+/// [`before_resize`] keeps the presenting side and its swap chain. What
+/// generates is taken up again at the next present, on the swap chain it is
+/// given then.
+pub(crate) fn swap_chain_goes() {
+    let mut presenting = held(&PRESENTING);
+    let Some(mut p) = presenting.take() else { return };
+    p.drop_waiting();
+    p.wait();
+    p.land();
+    drop(p);
+    forget_inputs();
+    GENERATED_EACH.store(0, Relaxed);
+    RUNNING.store(0, Relaxed);
 }
 
 /// Whether the steps between shown pictures start when the card has made
