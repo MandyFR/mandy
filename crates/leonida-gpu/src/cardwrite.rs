@@ -34,7 +34,10 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 /// Not `Copy`: a clone is a second writer, and is written where it is
 /// made. The value orders nothing itself. Whoever writes through clones of
 /// one mapping does so under one lock, and runs [`fence`] before that lock
-/// is let go (the feed's lock for the fed heap's, `crate::heapfeed`).
+/// is let go (the feed's lock for the fed heap's, `crate::heapfeed`); or
+/// each range under the feed's count of writes in flight, fenced before
+/// the writer leaves it (`LEONIDA_FED_INPLACE_UNLOCKED`), where two writes
+/// of the same bytes at once leave either's.
 #[derive(Clone)]
 pub(crate) struct CardBytes {
     data: NonNull<u8>,
@@ -46,7 +49,9 @@ pub(crate) struct CardBytes {
 
 // SAFETY: mapped memory and a reference to a D3D12 buffer, which any
 // thread may hold and release; its writers are ordered by their callers'
-// locks (the feed's, the owned sends').
+// locks (the feed's, the owned sends') or counted in flight by the feed,
+// and the bytes are plain: writers of the same bytes at once leave some
+// writer's byte in each place.
 unsafe impl Send for CardBytes {}
 // SAFETY: as above.
 unsafe impl Sync for CardBytes {}

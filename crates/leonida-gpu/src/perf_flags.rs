@@ -123,6 +123,19 @@ pub(crate) fn fed_inplace_wait() -> bool {
     env_asked(&ON, "LEONIDA_FED_INPLACE_WAIT", "host submissions wait for the fed heap's writes in place that began before them")
 }
 
+/// Whether, where the fed graphics heap is written in place, an
+/// announcement writes its bytes with no lock of the feed's, each thread at
+/// once, counted in flight so that a host submission and a change of the
+/// card's own ranges wait for it (`LEONIDA_FED_INPLACE_UNLOCKED`,
+/// `crate::heapfeed`; off by default until measured in game, `1` turns it
+/// on). Only with [`fed_inplace`] in force and without the heap check; it
+/// brings [`fed_inplace_wait`] with it. Adapted from a GPL-3.0-or-later
+/// port (see docs/credits.md).
+pub(crate) fn fed_inplace_unlocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_FED_INPLACE_UNLOCKED", "the fed heap's writes in place made outside the feed's lock")
+}
+
 /// Whether the fed graphics heap's card buffer is made in card memory the
 /// CPU maps and written in place at the title's announcements, with no
 /// upload memory, no copy-queue copy and no wait for one
@@ -406,6 +419,13 @@ mod tests {
     fn the_fed_heaps_wait_is_off_unless_asked_for() {
         if std::env::var_os("LEONIDA_FED_INPLACE_WAIT").is_none() {
             assert!(!super::fed_inplace_wait(), "LEONIDA_FED_INPLACE_WAIT is off by default");
+        }
+    }
+
+    #[test]
+    fn the_fed_heaps_unlocked_writes_are_off_unless_asked_for() {
+        if std::env::var_os("LEONIDA_FED_INPLACE_UNLOCKED").is_none() {
+            assert!(!super::fed_inplace_unlocked(), "LEONIDA_FED_INPLACE_UNLOCKED is off by default");
         }
     }
 
