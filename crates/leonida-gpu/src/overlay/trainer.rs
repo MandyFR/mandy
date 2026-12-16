@@ -208,6 +208,7 @@ mod tests {
             row_height: 1,
             rows: 3,
             highlight: 1,
+            band: 1,
             ..Default::default()
         };
         let out = super::straight(&layers);

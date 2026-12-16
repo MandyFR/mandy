@@ -37,6 +37,8 @@ pub fn run(
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = leonida_hle::runtime::Title::from_manifest(&manifest);
     let settings = settings_path(&cfg, title_dir);
+    // The trainer menu's favourites and positions, beside the settings.
+    leonida_menu::shelf::open(&settings.with_file_name("trainer.txt"));
     use_caches(&cfg, &settings)?;
     let images = cfg.cache_subdir("images")?;
     // DirectStorage's decoded results, beside the translations.

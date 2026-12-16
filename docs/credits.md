@@ -130,8 +130,13 @@ What Mandy takes from each project, file by file. The short list is in the READM
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
-  table; the weather names of the F4 menu come from its lists, and the natives it calls follow the forms its
+  table; the people and animals of its Appearance and NPCs pages (`crates/leonida-menu/src/peds.rs`), from its
+  `ped_models.tsv`, the same way;
+  the weather names of the F4 menu come from its lists, and the natives it calls follow the forms its
   trainer uses.
+- **[ViceHook](https://github.com/0x000NULL/vicehook)** (MIT, (c) 2026 Ethan Aldrich): the places of the F4 menu's Teleport page
+  (`crates/leonida-menu/src/places.rs`), from its `landmarks.h`, converted to a table; the free flight and the super
+  jump (`apps/leonida/src/game_actions/flight.rs`) follow its menu. Its licence text: `docs/licenses/ViceHook.txt`.
 - **[MrEikka/jaxe](https://github.com/MrEikka/jaxe)** (GPL-3.0), by MrEikka: the native Intel XeSS frame
   generation (XeFG with XeLL, `crates/leonida-gpu/src/xefg.rs`) is ported from its `crates/jaxe-gpu/src/xefg.rs`.
   Intel's XeSS SDK DLLs are not part of this repository: the launcher downloads them from Intel's release, under

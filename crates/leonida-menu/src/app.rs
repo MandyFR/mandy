@@ -16,10 +16,10 @@ use crate::input::{Held, Keys, Withheld};
 use crate::knobs;
 use crate::model::{Input, Menu, View};
 use crate::paint::{Fonts, Layers, paint};
-use crate::tree::{Leonida, MODS, SEARCH, pages_with_mods};
+use crate::tree::{Leonida, MODS, pages_with_mods};
 
 /// Rows shown at once.
-pub const VISIBLE: usize = 11;
+pub const VISIBLE: usize = 12;
 
 /// The settings' `trainer` option (`leonida_game::settings`, F1, the
 /// launcher): off until it is turned on.
@@ -113,6 +113,11 @@ fn on_with(forced: Option<bool>, option: bool) -> bool {
 /// from the first present).
 fn opens_at_start(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| v == "1")
+}
+
+/// Whether the keys pressed now type a name in the menu.
+pub fn typing() -> bool {
+    TYPING.load(Ordering::Relaxed)
 }
 
 /// Keys (bits of `input::KEYS`) and pad buttons (XInput's) kept from the title.
@@ -254,10 +259,15 @@ impl App {
             mods_seen: crate::mods::generation(),
             menu: {
                 let mut menu = Menu::new(pages_with_mods(), VISIBLE);
-                menu.set_search(SEARCH, crate::tree::search);
+                for (page, find) in crate::tree::SEARCHES {
+                    menu.add_search(page, find);
+                }
+                for (page, make, empty) in crate::tree::LISTS {
+                    menu.add_list(page, make, empty);
+                }
                 menu
             },
-            backend: Leonida::new(Box::new(Player::default())),
+            backend: Leonida::new(Box::new(Player)),
             fonts: None,
             source,
             last: None,
@@ -283,7 +293,10 @@ impl App {
 
     /// A new picture if the view or the scale changed since the last.
     pub fn repaint(&mut self, scale: f32) -> Option<Layers> {
-        let view = self.menu.view(&self.backend);
+        if let Some((line, warns)) = knobs::told() {
+            self.menu.tell(line, warns);
+        }
+        let view = crate::i18n_trainer::view(self.menu.view(&self.backend));
         if self
             .last
             .as_ref()
@@ -294,11 +307,31 @@ impl App {
         if self.fonts.as_ref().is_none_or(|f| f.scale != scale) {
             self.fonts = Some(Fonts::new(&*self.source, scale));
         }
-        let layers = paint(&view, self.fonts.as_ref()?);
+        let fonts = self.fonts.as_mut()?;
+        let hints = crate::paint::HINTS.map(crate::i18n_trainer::tr);
+        let mut texts = vec![view.caption.as_str(), view.footer.as_str()];
+        texts.extend(view.query.as_deref());
+        texts.extend(hints.iter().map(String::as_str));
+        for row in &view.rows {
+            texts.push(&row.label);
+            if let crate::model::Right::Value(value) = &row.right {
+                texts.push(value);
+            }
+        }
+        fonts.learn(&*self.source, texts);
+        let layers = paint(&view, fonts);
         self.last = Some((view, scale));
         self.painted_at = Some(Instant::now());
         Some(layers)
     }
+}
+
+/// The trainer's fonts: the system's, smoothed as the F1 menu's are; else the dot font.
+fn menu_fonts() -> Box<dyn FontSource + Send> {
+    #[cfg(windows)]
+    return Box::new(crate::gdi::GdiSmooth);
+    #[cfg(not(windows))]
+    Box::new(crate::font::Dots)
 }
 
 /// The system's fonts where there are, else the dot font.
@@ -317,7 +350,7 @@ pub fn preview(inputs: &[Input], scale: f32) -> Layers {
 
 /// As [`preview`], with `typed` typed after the inputs (on the search page).
 pub fn preview_typed(inputs: &[Input], typed: &str, scale: f32) -> Layers {
-    let mut app = App::new(system_fonts());
+    let mut app = App::new(menu_fonts());
     app.handle(Input::Toggle);
     for &i in inputs {
         app.handle(i);
@@ -331,7 +364,7 @@ pub fn preview_typed(inputs: &[Input], typed: &str, scale: f32) -> Layers {
 /// The thread: samples, moves, paints.
 #[cfg(windows)]
 fn run() {
-    let mut app = App::new(system_fonts());
+    let mut app = App::new(menu_fonts());
     if opens_at_start(std::env::var_os("LEONIDA_MENU_OPEN").as_deref()) {
         app.handle(Input::Toggle);
     }
@@ -530,13 +563,14 @@ mod tests {
 
     #[test]
     fn a_preview_is_painted_and_repaints_only_on_change() {
+        let _one = crate::i18n::ONE_LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = App::new(Box::new(crate::font::Dots));
         app.handle(Input::Toggle);
         assert!(app.repaint(1.0).is_some());
         assert!(app.repaint(1.0).is_none());
         app.handle(Input::Down);
         let l = app.repaint(1.0).unwrap();
-        assert_eq!((l.highlight, l.rows), (1, 8));
+        assert_eq!((l.highlight, l.rows), (1, VISIBLE));
         assert!(app.repaint(1.5).is_some(), "a new scale paints again");
     }
 
