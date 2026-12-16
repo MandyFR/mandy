@@ -1298,7 +1298,9 @@ mod graphics_queue_calls_tests {
             fn_text(shadow, "owned_copy"),
             "Shadow::owned_copy_asked(start, len, window, crate::perf_flags::hostcopy_inplace())",
         );
-        let owned = fn_text(shadow, "owned_copy_asked");
+        // (The card region's arm, ahead of the alias pool, is held by `crate::shadow`'s own test.)
+        once(fn_text(shadow, "owned_copy_asked"), "Shadow::owned_copy_placed(start, len, window, inplace, region)");
+        let owned = fn_text(shadow, "owned_copy_placed");
         let alias = once(owned, "crate::poolheap::buffer(start as usize, size)");
         let asked = once(owned, "if !taken_in_place(taken, readback.is_some()) {");
         let mapped = once(owned, "mapped_host_copy(inplace, size, MappedCopy::Taken)?");

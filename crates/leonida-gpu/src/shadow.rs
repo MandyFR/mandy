@@ -47,7 +47,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{ID3D12Heap, ID3D12Resource};
 
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
@@ -119,6 +119,10 @@ pub(crate) struct Shadow {
     /// Of such a copy: a buffer of the write-combined heap the GPU owns from
     /// its creation to its release (`crate::wcheap`), not the alias pool.
     taken: bool,
+    /// Of a taken buffer's copy: `buffer` is placed over the buffer's own
+    /// memory, a block of the card region (`crate::titleregion`). The title
+    /// writes the card's bytes; nothing goes up to the copy.
+    region: bool,
     /// Of such a copy: a buffer of pieces (`crate::pieces`), over the
     /// pieces' addresses of its slots, not a title buffer's.
     pieces: bool,
@@ -481,6 +485,30 @@ enum MappedCopy {
 /// its uploads go on the graphics queue behind their writers, as before).
 fn taken_in_place(taken: bool, readback: bool) -> bool {
     taken && !readback
+}
+
+/// The host buffer of a taken buffer whose memory is a block of the card
+/// region (`crate::titleregion`): `size` bytes placed at the block's
+/// offset of the region's heap (`place`), over the bytes the title writes.
+/// Made as every taken buffer's copy is (`Host::owned_title_buffer`).
+/// `None`: not in the region, or the host refused (the caller makes the
+/// copy as before).
+fn region_buffer(place: Option<(ID3D12Heap, u64)>, size: u64) -> Option<ID3D12Resource> {
+    let (heap, offset) = place?;
+    host()?
+        .owned_title_buffer(size, Some((&heap, offset)))
+        .filter(|buffer| crate::poolheap::hold(buffer, &heap))
+}
+
+/// Since the start: uploads not made for copies in the card region, and their bytes.
+pub(crate) static REGION_SKIPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether a copy [`lookup`] made sends its bytes up before another thread
+/// can find it: a buffer object's copy, or a taken buffer's whose title
+/// memory holds bytes the CPU wrote, unless the copy is that memory (the
+/// card region).
+fn sends_first(uploaded: bool, entry_taken: bool, entry_upload: bool, copy_taken: bool, region: bool) -> bool {
+    uploaded || (entry_taken && entry_upload && copy_taken && !region)
 }
 
 /// With `asked` (`LEONIDA_HOSTCOPY_INPLACE`): a host copy's buffer of
@@ -2178,6 +2206,7 @@ impl Shadow {
             mapped: false,
             owned: false,
             taken: false,
+            region: false,
             pieces: false,
             fed: false,
             lines: None,
@@ -2224,6 +2253,11 @@ impl Shadow {
     /// console, and it is not zeroed. Another copy of 1 MiB or less is
     /// placed in a heap shared with other such copies, in a range never
     /// placed before (`crate::ownedslab`), so it is still zeroed.
+    ///
+    /// A taken buffer whose memory is a block of the card region
+    /// (`crate::titleregion`) gets a buffer placed over that block: the copy
+    /// and the title's memory are the same bytes. If that placement is
+    /// refused the copy is a buffer of its own, fed by uploads as before.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         Shadow::owned_copy_asked(start, len, window, crate::perf_flags::hostcopy_inplace())
     }
@@ -2233,25 +2267,47 @@ impl Shadow {
     /// switch).
     fn owned_copy_asked(start: u64, len: u64, window: bool, inplace: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|place| {
-            let buffer = match &place {
-                crate::poolheap::Where::Placed(heap, offset) => host()?
-                    .owned_title_buffer(size, Some((heap, *offset)))
-                    .filter(|buffer| crate::poolheap::hold(buffer, heap)),
-                // Reserved, its tiles mapped on the graphics queue before
-                // anything uses it, the copy queue's copies of its bytes
-                // included (`crate::poolheap`, "Tiles and the queues").
-                crate::poolheap::Where::Tiled(heap, tiles) => host()?
-                    .owned_title_buffer_reserved(size)
-                    .filter(|buffer| crate::poolheap::map(start as usize, buffer, heap, tiles)),
-            };
-            if buffer.is_none() {
-                crate::poolheap::refused();
-            }
-            buffer
+        let region = if window { None } else { crate::titleregion::place(start as usize, size as usize) };
+        Shadow::owned_copy_placed(start, len, window, inplace, region)
+    }
+
+    /// [`Shadow::owned_copy_asked`] with `region`, where the buffer is
+    /// placed if its memory is a block of the card region
+    /// (`crate::titleregion::place`: the region's heap and the block's
+    /// offset; a test hands in a region of its own).
+    fn owned_copy_placed(
+        start: u64,
+        len: u64,
+        window: bool,
+        inplace: bool,
+        region: Option<(ID3D12Heap, u64)>,
+    ) -> Option<Shadow> {
+        let size = len.next_multiple_of(1 << 16);
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        // A taken buffer in the card region, first of all: a buffer placed
+        // over its own bytes.
+        let regional = region_buffer(region.filter(|_| taken), size);
+        let region = regional.is_some();
+        let pooled = regional.or_else(|| {
+            if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|place| {
+                let buffer = match &place {
+                    crate::poolheap::Where::Placed(heap, offset) => host()?
+                        .owned_title_buffer(size, Some((heap, *offset)))
+                        .filter(|buffer| crate::poolheap::hold(buffer, heap)),
+                    // Reserved, its tiles mapped on the graphics queue before
+                    // anything uses it, the copy queue's copies of its bytes
+                    // included (`crate::poolheap`, "Tiles and the queues").
+                    crate::poolheap::Where::Tiled(heap, tiles) => host()?
+                        .owned_title_buffer_reserved(size)
+                        .filter(|buffer| crate::poolheap::map(start as usize, buffer, heap, tiles)),
+                };
+                if buffer.is_none() {
+                    crate::poolheap::refused();
+                }
+                buffer
+            })
         });
         let mut slab = None;
-        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
         let readback = if taken { crate::copyback::readbacks::of(start as usize, len as usize) } else { None };
         let mut card = None;
         // A taken buffer that is no readback object and was not placed in
@@ -2261,8 +2317,8 @@ impl Shadow {
         // refused (`crate::poolheap::refused`) comes here like any other:
         // it gets a copy of its own, as it did before this arm, fed by
         // uploads then and written in place now if it is a taken buffer.
-        // (The main ReBAR plan's title region is the first arm, ahead of
-        // the alias pool: a copy placed there never comes here.)
+        // (A copy placed in the card region, the first arm, never comes
+        // here: it has no mapping of the layer's.)
         let pooled = pooled.or_else(|| {
             if !taken_in_place(taken, readback.is_some()) {
                 return None;
@@ -2296,6 +2352,7 @@ impl Shadow {
         shadow.slab = slab;
         shadow.inplace = card;
         shadow.taken = taken;
+        shadow.region = region;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {
@@ -2310,6 +2367,7 @@ impl Shadow {
             start = format_args!("{start:#x}"),
             len,
             window,
+            region,
             "host copy: of memory the GPU owns, made in the card's memory"
         );
         Some(shadow)
@@ -4465,8 +4523,8 @@ fn first_sends(
     // submission that finds the copy then takes this lock before its lists
     // go ([`owned_sends`]), and so waits for the copy's first bytes, which
     // are written under it ([`upload_in_place`]). (A copy the title itself
-    // writes, the main ReBAR plan's region, never comes here: `lookup` asks
-    // no first upload for it.)
+    // writes, in the card region, never comes here: `lookup` asks no first
+    // upload for it, [`sends_first`].)
     OWNED_WAITING.store(true, Ordering::Release);
     Ok((sends, Cut { piece, sent }))
 }
@@ -4507,8 +4565,12 @@ struct Cut {
 /// written in place in that section instead ([`upload_in_place`]): no
 /// upload memory, nothing queued.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
-    // (A copy the title itself writes, the main ReBAR plan's region,
-    // returns above this.)
+    // In the card region the copy is the title's own bytes.
+    if shadow.region {
+        REGION_SKIPS[0].fetch_add(1, Ordering::Relaxed);
+        REGION_SKIPS[1].fetch_add(shadow.len, Ordering::Relaxed);
+        return;
+    }
     if shadow.host_copy_in_place() {
         let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         owned_upload_held(sends, Cut { piece: None, sent: shadow.len }, shadow, why);
@@ -5403,7 +5465,10 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // buffer object: their bytes go up once, ahead of the next
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
-            let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
+            let first = sends_first(copy.uploaded.is_some(), entry.taken, entry.upload, copy.taken, copy.region);
+            if copy.region {
+                entry.upload = false;
+            }
             let sends = if first && !no_memory {
                 match first_sends(&copy, &mut upload) {
                     Ok(sends) => Some(sends),
@@ -6583,6 +6648,160 @@ mod tests {
     }
 
     /// The count before ` what` in a tally's words (`crate::cardwrite::Tally::words`).
+    /// A copy in the card region (`crate::titleregion`) is the title's own
+    /// bytes: it asks no first upload, whatever the entry says; every other
+    /// copy as before.
+    #[test]
+    fn a_region_copy_takes_no_upload() {
+        // (a buffer object's copy, the entry taken, the entry asks an upload, the copy taken, the copy in the region)
+        assert!(sends_first(true, false, false, false, false), "a buffer object's first use");
+        assert!(sends_first(false, true, true, true, false), "a taken buffer with bytes the CPU wrote");
+        assert!(!sends_first(false, true, true, true, true), "in the card region: the copy is the title's bytes");
+        assert!(!sends_first(false, true, false, true, false));
+        assert!(!sends_first(false, false, true, true, false));
+    }
+
+    /// The text of the function `name` of this file, line ends as `\n`.
+    fn function(source: &str, name: &str) -> String {
+        let from = source.find(&format!("fn {name}(")).expect("the function");
+        let line = source[..from].rfind('\n').map_or(0, |i| i + 1);
+        let indent = &source[line..from];
+        let indent = &indent[..indent.len() - indent.trim_start().len()];
+        let end = from + source[from..].find(&format!("\n{indent}}}\n")).expect("its end");
+        source[from..end].to_owned()
+    }
+
+    /// The card region's copy in the code that makes, finds and feeds
+    /// copies: asked for first of all the makers, for a taken buffer only
+    /// and never for a window; told apart in the copy; no first upload at
+    /// its finding; and a close returns before the sends' lock is taken or
+    /// any upload memory cut, counted. (No test without a device can make a
+    /// copy: the order is held here, the bytes by the device test.)
+    #[test]
+    fn the_card_regions_copy_comes_first_and_nothing_is_sent_to_it() {
+        let source = include_str!("shadow.rs").replace("\r\n", "\n");
+        let at = |body: &str, what: &str| {
+            assert_eq!(body.matches(what).count(), 1, "`{what}` once in:\n{body}");
+            body.find(what).unwrap()
+        };
+        // The maker asks the region where the buffer is placed, but for a window.
+        let asked = function(&source, "owned_copy_asked");
+        at(&asked, "let region = if window { None } else { crate::titleregion::place(start as usize, size as usize) };");
+        at(&asked, "Shadow::owned_copy_placed(start, len, window, inplace, region)");
+        let maker = function(&source, "owned_copy_placed");
+        let taken = at(&maker, "let taken = !window && crate::regions::in_taken(start as usize, len as usize);");
+        let regional = at(&maker, "let regional = region_buffer(region.filter(|_| taken), size);");
+        let told = at(&maker, "let region = regional.is_some();");
+        let alias = at(&maker, "let pooled = regional.or_else(|| {");
+        let pool = at(&maker, "crate::poolheap::buffer(start as usize, size)");
+        let mapped = at(&maker, "mapped_host_copy(inplace, size, MappedCopy::Taken)?");
+        assert!(taken < regional && regional < told && told < alias && alias < pool && pool < mapped, "{maker}");
+        at(&maker, "shadow.region = region;");
+        let buffer = function(&source, "region_buffer");
+        at(&buffer, ".owned_title_buffer(size, Some((&heap, offset)))");
+        at(&buffer, ".filter(|buffer| crate::poolheap::hold(buffer, &heap))");
+        // Its finding asks no first upload and leaves none asked.
+        let lookup = function(&source, "lookup");
+        let first = at(
+            &lookup,
+            "let first = sends_first(copy.uploaded.is_some(), entry.taken, entry.upload, copy.taken, copy.region);",
+        );
+        let cleared = at(&lookup, "if copy.region {\n                entry.upload = false;\n            }");
+        assert!(first < cleared && cleared < at(&lookup, "first_sends(&copy, &mut upload)"), "{lookup}");
+        // A close: out before anything else.
+        let upload = function(&source, "owned_upload");
+        let head = at(&upload, "if shadow.region {");
+        let counted = at(&upload, "REGION_SKIPS[0].fetch_add(1, Ordering::Relaxed);");
+        let bytes = at(&upload, "REGION_SKIPS[1].fetch_add(shadow.len, Ordering::Relaxed);");
+        let out = upload.find("return;").expect("a return");
+        let in_place = at(&upload, "if shadow.host_copy_in_place() {");
+        let locked = upload.find("OWNED_SENDS.lock()").expect("the sends' lock");
+        assert!(head < counted && counted < bytes && bytes < out && out < in_place && in_place < locked, "{upload}");
+    }
+
+    /// On a device with GPU_UPLOAD heaps: the region's mapping made as the
+    /// start would make it (gates, steering, plug), a block of it handed
+    /// out, and the block's host copy made by the copies' maker with the
+    /// region's place. The copy is in the region and nowhere else; the card
+    /// reads the zeros of a fresh block, then what the "title" wrote
+    /// through the block's own address, with no upload made, queued or
+    /// written in place at a lock's close, and again after a rewrite.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device with GPU_UPLOAD; run only when no game is running"]
+    fn a_copy_in_the_card_region_is_the_titles_bytes_and_takes_no_upload() {
+        use crate::titlebar::Route;
+        use crate::titleregion::{GRANULE, Region, Stamp};
+        use crate::wcheap::Kind;
+        let host = host().expect("a D3D12 device");
+        match host.adapter_ids() {
+            Some((vendor, device)) => println!("host: adapter vendor {vendor:#06x}, device {device:#06x}"),
+            None => println!("host: no adapter description"),
+        }
+        let route = Route::Rings;
+        let size = route.region_bytes();
+        let made = crate::titleregion::made(route, crate::titlebar::parse(Some("taken")), &mut |text| {
+            println!("title rebar    {text}");
+        });
+        let (mapped, base) = match made {
+            Ok(made) => made,
+            Err(why) if !host.gpu_upload() || crate::host::on_wine() => {
+                println!("{}", crate::titleregion::start_line(Err(why)));
+                return;
+            }
+            Err(why) => panic!("no region on a host with GPU_UPLOAD heaps: {why}"),
+        };
+        println!("title rebar    {}", crate::titleregion::start_line(Ok((base, size))));
+        assert_eq!(mapped.data as usize, base);
+        assert!(base >= 1 << 32 && base + size <= 1 << 40 && base % GRANULE == 0, "{base:#x}: not in the title's window");
+        let region = Region::new(base, size, route);
+        let token = |_: u64| 0x5000;
+        // (A block before it: the copy is not at the heap's start.)
+        let lead = region.allocate(Some(Kind::TakenRing), 3 * GRANULE, &|_| true, &token, &|_| {}).expect("a block");
+        const LEN: usize = 70_000;
+        let at = region.allocate(Some(Kind::TakenRing), LEN, &|_| true, &token, &|_| {}).expect("a block");
+        let offset = region.place(at, LEN.next_multiple_of(GRANULE)).expect("the block's place");
+        assert_eq!((lead, at, offset), (base, base + 3 * GRANULE, 3 * GRANULE as u64));
+        // The block is a taken buffer for the time of the test.
+        assert!(crate::regions::take(at, LEN));
+        // (With the copies' own switch asked too: the region comes first.)
+        let place = Some((mapped.heap().clone(), offset));
+        let copy = Shadow::owned_copy_placed(at as u64, LEN as u64, false, true, place).expect("the copy");
+        let copy = Arc::new(copy);
+        assert!(copy.region && copy.taken && copy.owned() && copy.data.is_null());
+        assert!(copy.inplace.is_none() && !copy.host_copy_in_place() && copy.slab.is_none(), "in the region only");
+        let holds = |from: u64, len: u64| {
+            // SAFETY: live objects of the host's device; the list is waited for.
+            unsafe { crate::cardwrite::tests::card_holds(&host.device, &copy.buffer, from, len) }
+        };
+        let block = 2 * GRANULE as u64;
+        assert!(holds(0, block).iter().all(|&b| b == 0), "a fresh block reads zeros on the card");
+        let skips = || [0, 1].map(|i| REGION_SKIPS[i].load(Ordering::Relaxed));
+        for round in 0..2u32 {
+            // The title writes its buffer through the buffer's own address (written, never read).
+            let title: Vec<u8> = (0..LEN as u32).map(|i| (i * 11 + 1 + round * 5) as u8).collect();
+            // SAFETY: the block handed out above, `LEN` bytes of it, this thread's alone.
+            unsafe { std::ptr::copy_nonoverlapping(title.as_ptr(), at as *mut u8, LEN) };
+            crate::cardwrite::fence();
+            // The write lock's close: nothing goes up, by any way.
+            let _ = owned_sends(0);
+            let _ = in_place_taken();
+            let before = skips();
+            owned_upload(&copy, Upload::Written);
+            assert!(!owned_sends_waiting() && owned_sends(0).is_empty(), "round {round}: nothing waits for a submission");
+            assert_eq!(in_place_taken(), [0; 5], "round {round}: nothing written in place by the layer");
+            assert_eq!(skips(), [before[0] + 1, before[1] + LEN as u64], "round {round}: the upload not made is counted");
+            assert!(holds(0, LEN as u64) == title, "round {round}: the card did not read what the title wrote");
+            assert!(holds(LEN as u64, block - LEN as u64).iter().all(|&b| b == 0), "round {round}: past the buffer");
+        }
+        println!("a taken buffer's copy placed in the card region: the card read the title's bytes twice, no upload");
+        drop(copy);
+        assert!(crate::regions::untake(at));
+        assert_eq!(region.give_back(at, Stamp { started: 0, frame: 0 }), Some(0x5000));
+        crate::cardwrite::tests::no_debug_layer_error("the card region's copy", &host.device);
+        drop(mapped);
+        crate::titlebar::tests::unkeep();
+    }
+
     fn tallied(words: &str, what: &str) -> u64 {
         let at = words.find(&format!(" {what}")).expect("the words name it");
         words[..at].rsplit(|c: char| !c.is_ascii_digit()).next().expect("a count").parse().expect("a number")
