@@ -453,8 +453,12 @@ pub(crate) static HOSTCOPY_INPLACE: crate::cardwrite::Tally = crate::cardwrite::
 #[derive(Clone, Copy)]
 enum MappedCopy {
     /// A buffer object's ([`Shadow::uploaded_copy`]); `reuse`: its range in
-    /// a shared heap may have been placed before.
-    Object { reuse: bool },
+    /// a shared heap may have been placed before. Such a range is zeroed
+    /// when the buffer is placed, but for its first `first` bytes: those
+    /// the copy's first upload writes, under [`OWNED_SENDS`] taken before
+    /// the copy is stored where another thread finds it ([`first_sends`],
+    /// [`upload_in_place`]). 0 where no such upload follows.
+    Object { reuse: bool, first: u64 },
     /// A taken buffer's ([`Shadow::owned_copy`]).
     Taken,
 }
@@ -521,14 +525,14 @@ fn mapped_host_copy_capped(
         refuse(why);
         return None;
     }
-    let (reuse, enhanced) = match kind {
-        MappedCopy::Object { reuse } => (reuse, false),
-        MappedCopy::Taken => (false, true),
+    let (reuse, written, enhanced) = match kind {
+        MappedCopy::Object { reuse, first } => (reuse, first, false),
+        MappedCopy::Taken => (false, 0, true),
     };
     // Each kind by the creation call it has outside card memory the CPU
     // maps, so its barrier model is the same: placed with other such
     // copies when small, else committed.
-    let made = crate::ownedslab::mapped_copy(size, reuse, enhanced).map(|(buffer, card, placed)| (buffer, card, Some(placed))).or_else(|| {
+    let made = crate::ownedslab::mapped_copy(size, reuse, written, enhanced).map(|(buffer, card, placed)| (buffer, card, Some(placed))).or_else(|| {
         let committed = if enhanced {
             host.owned_title_buffer_mapped(size)
         } else {
@@ -2472,7 +2476,7 @@ impl Shadow {
         let (buffer, slab, card) = crate::stallcost::timed(crate::stallcost::Kind::CopyBuffer, || {
             // In card memory the CPU maps when asked and possible
             // (`LEONIDA_HOSTCOPY_INPLACE`).
-            if let Some((buffer, card, placed)) = mapped_host_copy(inplace, size, MappedCopy::Object { reuse }) {
+            if let Some((buffer, card, placed)) = mapped_host_copy(inplace, size, MappedCopy::Object { reuse, first: len }) {
                 crate::stallcost::count(if placed.is_some() {
                     crate::stallcost::Count::Placed
                 } else {
@@ -4533,8 +4537,9 @@ fn owned_upload_held(mut sends: std::sync::MutexGuard<'static, Sends>, cut: Cut,
     );
     let Some(piece) = piece else {
         // No piece is cut only for a copy written in place. (Its range, if
-        // placed before, was zeroed whole when its buffer was placed,
-        // `crate::ownedslab::mapped_copy`: nothing past the object to zero.)
+        // placed before, was zeroed past the object when its buffer was
+        // placed, `crate::ownedslab::mapped_copy`: nothing to zero here,
+        // and a first upload writes the object's bytes, all of them.)
         upload_in_place(sends, shadow, why);
         return;
     };
@@ -5949,8 +5954,8 @@ mod tests {
     fn no_host_copy_is_made_mapped_when_not_asked() {
         let before = (HOSTCOPY_LIVE.bytes(), HOSTCOPY_INPLACE.words());
         assert!(mapped_host_copy(false, 64 << 10, MappedCopy::Taken).is_none());
-        assert!(mapped_host_copy(false, 64 << 10, MappedCopy::Object { reuse: true }).is_none());
-        assert!(mapped_host_copy(false, 2 << 20, MappedCopy::Object { reuse: false }).is_none());
+        assert!(mapped_host_copy(false, 64 << 10, MappedCopy::Object { reuse: true, first: 0 }).is_none());
+        assert!(mapped_host_copy(false, 2 << 20, MappedCopy::Object { reuse: false, first: 0 }).is_none());
         assert_eq!((HOSTCOPY_LIVE.bytes(), HOSTCOPY_INPLACE.words()), before, "nothing counted");
     }
 
@@ -5977,10 +5982,10 @@ mod tests {
         let mut made_here = 0;
         for (size, kind) in [
             (64u64 << 10, MappedCopy::Taken),
-            (64 << 10, MappedCopy::Object { reuse: false }),
-            (64 << 10, MappedCopy::Object { reuse: true }),
+            (64 << 10, MappedCopy::Object { reuse: false, first: 0 }),
+            (64 << 10, MappedCopy::Object { reuse: true, first: 0 }),
             (2 << 20, MappedCopy::Taken),
-            (2 << 20, MappedCopy::Object { reuse: false }),
+            (2 << 20, MappedCopy::Object { reuse: false, first: 0 }),
         ] {
             let alive = HOSTCOPY_LIVE.bytes();
             let made = mapped_host_copy(true, size, kind);
@@ -6011,7 +6016,7 @@ mod tests {
             assert_eq!(HOSTCOPY_LIVE.bytes(), before, "past the cap: nothing counted");
             // More than any card holds, the cap out of the way: the cap
             // counted the bytes, the room refused them, they are given back.
-            assert!(mapped_host_copy_capped(true, 1 << 44, MappedCopy::Object { reuse: false }, u64::MAX).is_none());
+            assert!(mapped_host_copy_capped(true, 1 << 44, MappedCopy::Object { reuse: false, first: 0 }, u64::MAX).is_none());
             let last = HOSTCOPY_INPLACE.words();
             assert_eq!(tallied(&last, "no room on the card"), tallied(&after, "no room on the card") + 1, "{last}");
             assert_eq!(HOSTCOPY_LIVE.bytes(), before, "no room: what the cap counted is given back");
@@ -6038,6 +6043,99 @@ mod tests {
         }
         println!("host copies in card memory the CPU maps: {}", HOSTCOPY_INPLACE.words());
         crate::cardwrite::tests::no_debug_layer_error("mapped host copies", &host.device);
+    }
+
+    /// On a device with GPU_UPLOAD heaps, with ranges placed again
+    /// (`LEONIDA_SHADOW_SLAB_REUSE`): the range of a buffer object's copy
+    /// in the mapped set's heaps comes back only when the host destroys the
+    /// copy's buffer (not when the copy lets go of its place); the copy
+    /// placed there next, after its first use, shows the card its object's
+    /// bytes and zeros past them, none of the bytes the copy before left.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device; run only when no game is running"]
+    fn a_mapped_range_placed_again_waits_for_its_buffer_and_shows_none_of_the_copy_before() {
+        let host = host().expect("a D3D12 device");
+        match host.adapter_ids() {
+            Some((vendor, device)) => println!("host: adapter vendor {vendor:#06x}, device {device:#06x}"),
+            None => println!("host: no adapter description"),
+        }
+        let possible =
+            host.card_mapped_kind() == Some(crate::cardwrite::MappedKind::GpuUpload) && !crate::host::on_wine();
+        println!("card memory the CPU maps: {:?}; in place possible: {possible}", host.card_mapped_kind());
+        if !possible || !crate::perf_flags::shadow_slabs() || !crate::perf_flags::shadow_slab_reuse() {
+            println!("skipped: no card memory the CPU maps here, or no shared heaps, or no range placed again");
+            return;
+        }
+        let size = 1u64 << 20;
+        // No zero among the object's bytes.
+        let title: Vec<u8> = (0..size as u32 - 300).map(|i| (i * 7 + 3) as u8 | 1).collect();
+        let (start, len) = (title.as_ptr() as u64, title.len() as u64);
+        let object = || crate::bufobj::Object::new(start as usize, len as usize, 0, 0, crate::bufobj::Heap::WcHeap, false, false);
+        let make = |reuse: bool| {
+            let copy = Shadow::uploaded_copy_asked(object(), reuse, true).expect("a buffer object's copy, in place asked");
+            assert!(copy.host_copy_in_place() && copy.slab.is_some(), "1 MiB: placed in the mapped set's heaps");
+            Arc::new(copy)
+        };
+        let holds = |copy: &Shadow, from: u64, len: u64| {
+            // SAFETY: live objects of the host's device; the list is waited for.
+            unsafe { crate::cardwrite::tests::card_holds(&host.device, &copy.buffer, from, len) }
+        };
+        fn place(copy: &Shadow) -> &crate::ownedslab::Placed {
+            copy.slab.as_ref().expect("placed")
+        }
+        let alive = HOSTCOPY_LIVE.bytes();
+        let _ = owned_sends(0);
+        // Seventeen copies of 1 MiB in fresh ranges: two neighbours of them share one 16 MiB heap.
+        let mut copies: Vec<Arc<Shadow>> = (0..17).map(|_| make(false)).collect();
+        assert!(copies.iter().all(|c| !place(c).again()), "asked without `reuse`: fresh ranges only");
+        let at = (0..16).find(|&i| place(&copies[i]).same_heap(place(&copies[i + 1]))).expect("two neighbours in one heap");
+        let before = Arc::try_unwrap(copies.remove(at)).ok().expect("held here alone");
+        let neighbour = copies[at].clone();
+        // The copy before leaves no zero in its whole buffer.
+        let left = vec![0xEEu8; size as usize];
+        assert!(before.inplace.as_ref().expect("its mapping").write(0, &left));
+        crate::cardwrite::fence();
+        assert!(holds(&before, 0, size) == left);
+        let offset = place(&before).offset();
+        let buffer = before.buffer.clone();
+        let [placed, _] = crate::ownedslab::mapped_counts();
+        drop(before);
+        assert_eq!(HOSTCOPY_LIVE.bytes(), alive + 16 * size, "the copy's bytes are no longer alive");
+        assert_eq!(
+            crate::ownedslab::mapped_counts()[0],
+            placed,
+            "its range waits for its buffer, which a holder (here; in the game a list or a view slot) still has"
+        );
+        drop(buffer);
+        assert_eq!(
+            crate::ownedslab::mapped_counts()[0],
+            placed - size,
+            "the range came back when the host destroyed the buffer (no submission is running: retired at once)"
+        );
+        // Copies that may take a range placed before, until one takes that range.
+        let again = (0..40)
+            .find_map(|_| {
+                let copy = make(true);
+                let there = place(&copy).again() && place(&copy).same_heap(place(&neighbour)) && place(&copy).offset() == offset;
+                if !there {
+                    copies.push(copy);
+                    return None;
+                }
+                Some(copy)
+            })
+            .expect("the range let go is placed again");
+        // Its first use, as `lookup` makes it.
+        let (sends, cut) = first_sends(&again, &mut None).ok().expect("no upload memory is wanted");
+        owned_upload_held(sends, cut, &again, Upload::First);
+        assert!(owned_sends(0).is_empty(), "nothing for a submission to send");
+        assert!(holds(&again, 0, len) == title, "the card did not read the first use's bytes");
+        let past = holds(&again, len, size - len);
+        assert!(past.iter().all(|&b| b == 0), "past the object: {} bytes of the copy before", past.iter().filter(|&&b| b != 0).count());
+        println!("a range placed again: it waited for its buffer; the card read the object's bytes and zeros past them");
+        drop((again, neighbour, copies));
+        assert_eq!(HOSTCOPY_LIVE.bytes(), alive, "every copy's bytes are given back");
+        let _ = in_place_taken();
+        crate::cardwrite::tests::no_debug_layer_error("a mapped range placed again", &host.device);
     }
 
     fn test_sends() -> Sends {

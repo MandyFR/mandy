@@ -1290,7 +1290,8 @@ mod graphics_queue_calls_tests {
         let object = fn_text(shadow, "uploaded_copy_asked");
         // One timed call a copy, mapped or not: the `zoom stalls` line's count of copy buffers made stays a copy each.
         let timed = once(object, "crate::stallcost::timed(crate::stallcost::Kind::CopyBuffer, || {");
-        let mapped = once(object, "mapped_host_copy(inplace, size, MappedCopy::Object { reuse })");
+        // (`first: len`: what its first upload writes, the object's bytes and no more.)
+        let mapped = once(object, "mapped_host_copy(inplace, size, MappedCopy::Object { reuse, first: len })");
         let as_before = once(object, "crate::ownedslab::card_copy(size, reuse)");
         assert!(timed < mapped && mapped < as_before, "mapped when asked and possible, else as before");
         let owned = fn_text(shadow, "owned_copy");
