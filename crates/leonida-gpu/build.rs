@@ -20,4 +20,7 @@ fn main() {
         .file("d3d12ma/shim.cpp")
         .warnings(false)
         .compile("leonida_d3d12ma");
+    // One pipeline creation under structured exception handling (`src/pipeline/compiler_guard.rs`).
+    println!("cargo:rerun-if-changed=src/pipeline/compiler_guard.c");
+    cc::Build::new().file("src/pipeline/compiler_guard.c").compile("leonida_compiler_guard");
 }

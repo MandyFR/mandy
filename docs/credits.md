@@ -102,6 +102,10 @@ What Mandy takes from each project, file by file. The short list is in the READM
   precompile never ends, Navi 33's `0x73F0` kept on the list (`glass_known_good`, `LEONIDA_AMD_GLASS_PREPASS=1`
   puts it back, `crates/leonida-gpu/src/pipeline/make.rs`).
   Its `7e28100` (v0.7.1, work of VGLALALA): branches on a negated condition made plain (`emit/bitcode/opt.rs`).
+  Its `ad61e45` (v0.7.0, GPL-3.0-or-later) is the source of the guard around the AMD driver's shader compiler
+  (`crates/leonida-gpu/src/pipeline/compiler_guard.rs` and `.c`, `LEONIDA_COMPILER_GUARD`), which VODKA credits to
+  iceboerg00's `larp-amd` (`fdfe2bd`, GPL-3.0) through VGLALALA's `vodka-rdna` (`bbd26617`): the creation alone under
+  structured exception handling in C, and the filter for a read near address 0 by `amdxc64.dll`, adapted.
   Its `926b76c` is the source of NVIDIA Reflex 2 Frame Warp (`crates/leonida-gpu/src/framewarp.rs` and
   `framewarp/`, `LEONIDA_FRAME_WARP`, off by default): the camera predictor and its tests, the NGX feature 15
   evaluation, the mirrored margins, the distortion field for DLSS frame generation and the resets on a cut, a menu

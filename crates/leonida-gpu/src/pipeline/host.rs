@@ -948,7 +948,7 @@ impl HostPipeline {
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
-                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                    super::compiler_guard::compute(&host.device, &with_cached(&desc, cached, |d, c| d.CachedPSO = c))
                 },
             );
             let pso = match made {
@@ -1099,7 +1099,7 @@ impl HostPipeline {
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
-                    host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                    super::compiler_guard::graphics(&host.device, &with_cached(desc, cached, |d, c| d.CachedPSO = c))
                 },
             )
         };
@@ -1264,7 +1264,7 @@ fn stream_pipeline<S>(
         Some(name),
         |cached| match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device2.CreatePipelineState(&desc) },
+            None => unsafe { super::compiler_guard::stream(device2, &desc) },
             Some(_) => {
                 let mut with = Cached {
                     // SAFETY: subobjects of plain data and borrowed
@@ -1277,7 +1277,7 @@ fn stream_pipeline<S>(
                     pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                 };
                 // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device2.CreatePipelineState(&desc) }
+                unsafe { super::compiler_guard::stream(device2, &desc) }
             }
         },
     )
