@@ -309,7 +309,7 @@ static TOGGLES: [Toggle; 33] = [
     },
 ];
 
-static ACTIONS: [Action; 37] = [
+static ACTIONS: [Action; 36] = [
     Action { id: "player.extinguish", natives: &[PLAYER_PED_ID, STOP_ENTITY_FIRE], run: extinguish },
     Action { id: "weapons.drop", natives: &[PLAYER_PED_ID, MAKE_PED_DROP_WEAPON], run: drop_weapon },
     Action { id: "vehicle.explode", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, EXPLODE_VEHICLE], run: explode },
@@ -391,11 +391,6 @@ static ACTIONS: [Action; 37] = [
         run: super::weapons::give_all,
     },
     Action {
-        id: "vehicle.parts",
-        natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING],
-        run: parts,
-    },
-    Action {
         id: "vehicle.clean",
         natives: &[
             PLAYER_PED_ID,
@@ -444,7 +439,7 @@ pub(super) fn available(game: &Game, id: &str) -> Option<Result<(), String>> {
         .or_else(|| ACTIONS.iter().find(|a| a.id == id).map(|a| a.natives))?;
     let needs_player = natives.contains(&PLAYER_PED_ID);
     // These read or write the title's memory at 1.0.2.1's places: not offered on another build.
-    if matches!(id, "player.cash" | "vehicle.parts" | "weapons.all") && !known_build(game) {
+    if matches!(id, "player.cash" | "weapons.all") && !known_build(game) {
         return Some(Err(
             "Not in this executable: the places it uses are 1.0.2.1's.".to_owned(),
         ));
@@ -1045,11 +1040,6 @@ unsafe fn clean(game: &Game) -> Result<String, String> {
     ))
 }
 
-/// 1.0.2.1: the title's script reference (two slots) to entity resolver its vehicle commands call first.
-const FN_ENTITY_FROM_REF: usize = 0x00D3_5050;
-/// The resolver's first bytes on 1.0.2.1 (`push rsi; sub rsp, 0x20; call ...`): checked before each call, so a
-/// build or patch with other code there is not called into.
-const FN_ENTITY_FROM_REF_START: [u8; 9] = [0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0x76, 0x22, 0x70];
 /// 1.0.2.1: where the title keeps its inventory manager (a pointer), which maps inventory ids to inventories.
 /// The way to the cash carried below is fraustiz/fro-trainer's (`samples/trainer/trainer.hpp`, `trainer::cash`,
 /// MIT licence), found from the title's balance native; rewritten here, not copied.
@@ -1157,93 +1147,6 @@ const BUILD_PLAYER_PED: usize = 0x0AB5_6E38;
 pub(super) fn known_build(game: &Game) -> bool {
     game.sites.get(crate::game_actions::Site::PlayerPed) == Some(BUILD_PLAYER_PED)
         && game.size >= BUILD_PLAYER_PED + 8
-}
-
-/// Whether `start` (the bytes read where 1.0.2.1 has the resolver, `None` if unreadable) is that resolver's start.
-fn resolver_is_known(start: Option<&[u8]>) -> bool {
-    start == Some(&FN_ENTITY_FROM_REF_START[..])
-}
-
-/// The current vehicle's table entry, through the title's resolver (1.0.2.1 only: the caller checks the build).
-unsafe fn vehicle_entry(game: &Game) -> Result<usize, String> {
-    // SAFETY: forwarded from this function's contract.
-    let car = unsafe { game.vehicle_ref() }?;
-    let start = crate::player::mem::read_vec(game.base + FN_ENTITY_FROM_REF, FN_ENTITY_FROM_REF_START.len());
-    if !resolver_is_known(start.as_deref()) {
-        return Err("the title's vehicle resolver is not where 1.0.2.1 has it".into());
-    }
-    // SAFETY: the title's own resolver (its first bytes checked above), called as its vehicle commands call it: a pointer to the two slots.
-    let resolve: unsafe extern "win64" fn(*const [u64; 2]) -> usize =
-        unsafe { std::mem::transmute(game.base + FN_ENTITY_FROM_REF) };
-    let vehicle = unsafe { resolve(&car) };
-    if vehicle < 0x1_0000 {
-        return Err("the vehicle's entity was not found".into());
-    }
-    Ok(vehicle)
-}
-
-/// Where the entry points at the block holding the vehicle's item list (seen at the garage on 1.0.2.1).
-const PARTS_BLOCK_AT: usize = 0x38;
-/// How much of that block is searched for the list (it sat at +0x3D0 on a Ganado).
-const PARTS_BLOCK_LEN: usize = 0x800;
-
-/// The vehicle's item list in its block: a head (capacity, count, first item's id, 0), then `count` items of
-/// (hash, quantity, id). The garage added two items to it (hood, spoiler) and took them off when undone.
-fn find_parts(block: &[u8]) -> Option<Vec<(u32, u32, u32)>> {
-    let word = |o: usize| {
-        block
-            .get(o..o + 4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    };
-    (0..=block.len().saturating_sub(0x1C))
-        .step_by(4)
-        .find_map(|o| {
-            let (cap, count, first, zero) = (word(o)?, word(o + 4)?, word(o + 8)?, word(o + 12)?);
-            let fits =
-                (1..=0x100).contains(&cap) && (1..=cap).contains(&count) && zero == 0 && first != 0;
-            if !fits || word(o + 0x18)? != first || o + 0x10 + count as usize * 12 > block.len() {
-                return None;
-            }
-            Some(
-                (0..count as usize)
-                    .map(|i| {
-                        let at = o + 0x10 + i * 12;
-                        (
-                            word(at).unwrap_or(0),
-                            word(at + 4).unwrap_or(0),
-                            word(at + 8).unwrap_or(0),
-                        )
-                    })
-                    .collect(),
-            )
-        })
-}
-
-/// The current vehicle's item list (only read): one entry per item, hash and quantity, also in the log.
-unsafe fn parts(game: &Game) -> Result<String, String> {
-    use crate::player::mem;
-    if !known_build(game) {
-        return Err(
-            "Not this build: the vehicle's memory places are known on 1.0.2.1 only.".into(),
-        );
-    }
-    // SAFETY: forwarded from this function's contract.
-    let vehicle = unsafe { vehicle_entry(game) }?;
-    let block = mem::read_vec(vehicle + PARTS_BLOCK_AT, 8)
-        .map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()) as usize)
-        .filter(|&at| at >= 0x1_0000 && at % 8 == 0)
-        .and_then(|at| mem::read_vec(at, PARTS_BLOCK_LEN))
-        .ok_or("the vehicle's item block could not be read")?;
-    let items = find_parts(&block).ok_or("no item list found in the vehicle's block")?;
-    let list: Vec<String> = items
-        .iter()
-        .map(|&(hash, qty, _)| format!("{hash:08x} x{qty}"))
-        .collect();
-    Ok(format!(
-        "vehicle parts ({}): {}",
-        items.len(),
-        list.join(", ")
-    ))
 }
 
 unsafe fn fix_tyres(game: &Game) -> Result<String, String> {
@@ -1526,17 +1429,6 @@ unsafe fn flip(game: &Game) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn the_resolver_is_called_only_on_its_own_start() {
-        let known = super::FN_ENTITY_FROM_REF_START;
-        assert!(super::resolver_is_known(Some(&known)));
-        let mut other = known;
-        other[8] ^= 1;
-        assert!(!super::resolver_is_known(Some(&other)), "another build's call target");
-        assert!(!super::resolver_is_known(Some(&known[..8])), "a short read");
-        assert!(!super::resolver_is_known(None), "an unreadable page");
-    }
-
     use super::*;
 
     #[test]
@@ -1603,56 +1495,6 @@ mod tests {
             set("player.god", true).is_none(),
             "god mode is the parent module's"
         );
-    }
-
-    #[test]
-    fn parts_list_found_as_seen_on_a_ganado() {
-        // The block's words from +0x3C0 after the garage put a hood and a spoiler on (1.0.2.1).
-        let words: [u32; 30] = [
-            0x64,
-            0x52,
-            0xf60e_2820,
-            0xd,
-            0x30,
-            7,
-            0x13a,
-            0,
-            0x803a_b1b9,
-            2,
-            0x13a,
-            0x8d69_87ae,
-            1,
-            0x13c,
-            0x2a43_7c81,
-            1,
-            0x13d,
-            0x2600_e347,
-            1,
-            0x13e,
-            0xee00_b52c,
-            1,
-            0x13f,
-            0x3cf7_b609,
-            1,
-            0x140,
-            0xc656_0bef,
-            0,
-            0,
-            0,
-        ];
-        let block: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let items = find_parts(&block).expect("the list");
-        assert_eq!(items.len(), 7);
-        assert_eq!(items[0], (0x803a_b1b9, 2, 0x13a));
-        assert_eq!(items[4], (0xee00_b52c, 1, 0x13f));
-        assert_eq!(items[6], (0xc656_0bef, 0, 0));
-        assert!(find_parts(&[0u8; 64]).is_none());
-        // A one-item list that ends exactly at the end of the block is found too.
-        let one: Vec<u8> = [4u32, 1, 0x13a, 0, 0x803a_b1b9, 2, 0x13a]
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect();
-        assert_eq!(find_parts(&one), Some(vec![(0x803a_b1b9, 2, 0x13a)]));
     }
 
     #[test]
