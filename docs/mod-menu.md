@@ -48,7 +48,7 @@ one in the trainer.
 | `LEONIDA_GAME_ACTIONS=1` | the game actions (below) on even with the trainer off at the start, for the Lua mods or a test |
 | `LEONIDA_GAME_ACTIONS=0` | the game actions off even with the trainer on: the menu's items that need them say why not |
 | `LEONIDA_GAME_ACTIONS_WARP=1` | an experiment, apart: where the title's teleport native was not found, a teleport writes the ped's position instead |
-| `LEONIDA_VICE_CITY=x,y,z` | the place Teleport, To Vice City goes to, in metres |
+| `LEONIDA_VICE_CITY=x,y,z` | another place for Teleport, To Vice City to go to, in metres |
 
 The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its launcher.
 

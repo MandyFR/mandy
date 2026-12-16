@@ -477,7 +477,7 @@ pub fn pages() -> Vec<Page> {
             action(
                 "teleport.vice",
                 "To Vice City",
-                "To the position in LEONIDA_VICE_CITY (x,y,z in metres), held in place for a few seconds while the ground loads.",
+                "To the busiest streets of the city, held in place for a few seconds while the ground loads.",
             ),
         ],
     };
