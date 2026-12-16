@@ -26,12 +26,15 @@
 //! `LEONIDA_TITLE_REBAR_CENSUS`), and the creation and the release are wired
 //! to the region only once that is decided. Until then [`start`] says so in
 //! one line and makes no region: `taken` and `taken-all` parse and change
-//! nothing, and what is here runs in tests only.
+//! nothing. With no region the process-wide entry points answer as for a
+//! start without the switch, and the region's own code runs in tests only.
 //!
 //! The region's memory is written here (a block is zeroed when it is handed
 //! out) and never read: a read of it crosses the bus.
 //!
-//! With the switch unset nothing here runs but the parse.
+//! With the switch unset (and, until the routing is wired, with it set) no
+//! region exists: [`place`] is one load of an empty cell at the making of a
+//! copy of memory the GPU owns, and nothing else here runs.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
