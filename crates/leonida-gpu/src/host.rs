@@ -20090,6 +20090,64 @@ impl Host {
         }
     }
 
+    /// [`Host::owned_title_buffer`]'s committed buffer in card memory the
+    /// CPU maps (`GPU_UPLOAD`), mapped whole, with its mapping (written,
+    /// never read: `crate::cardwrite`). For a host with such heaps: the
+    /// caller asks `crate::cardwrite::route` first.
+    pub(crate) fn owned_title_buffer_mapped(&self, size: u64) -> Option<(ID3D12Resource, crate::cardwrite::CardBytes)> {
+        let device = self.device.cast::<ID3D12Device10>().ok()?;
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
+        crate::made::at("card buffer", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a plain buffer; the out pointer is ours.
+        let made = unsafe {
+            device.CreateCommittedResource3(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                None,
+                None,
+                None,
+                &mut buffer,
+            )
+        };
+        if let Err(error) = made {
+            tracing::warn!(%error, size, "host buffers: no GPU-owned title buffer in card memory the CPU maps");
+            return None;
+        }
+        let buffer = buffer?;
+        let Some(card) = crate::cardwrite::map_whole(&buffer) else {
+            tracing::warn!(size, "host buffers: a GPU-owned title buffer in card memory the CPU maps could not be mapped");
+            return None;
+        };
+        crate::hostmem::committed(Pool::Copies, &heap, &buffer);
+        crate::residency::set_resource(&self.device, &buffer, crate::residency::Priority::Elevated);
+        note_buffer("unordered access, mapped", &buffer, size);
+        Some((buffer, card))
+    }
+
+    /// For the device tests' lines: the host adapter's vendor and device ids.
+    #[cfg(test)]
+    pub(crate) fn adapter_ids(&self) -> Option<(u32, u32)> {
+        // SAFETY: a plain query of a live adapter.
+        let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
+        Some((desc.VendorId, desc.DeviceId))
+    }
+
     /// [`Host::owned_title_buffer`]'s buffer reserved: its memory is the
     /// tiles of the alias pool's heap its caller maps
     /// (`crate::poolheap::map`).

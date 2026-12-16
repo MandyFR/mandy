@@ -119,7 +119,6 @@ pub(crate) fn fed_inplace() -> bool {
 /// measured in game, `1` turns it on). 1 GiB alive at most, and only with
 /// room on the card; otherwise copies as before. The idea is from the same
 /// two ports as [`fed_inplace`]'s (see docs/credits.md); written anew here.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn hostcopy_inplace() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_asked(&ON, "LEONIDA_HOSTCOPY_INPLACE", "buffer objects' and taken buffers' copies written in place in card memory the CPU maps")

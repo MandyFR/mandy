@@ -712,7 +712,6 @@ pub(crate) fn shared_copy(size: u64) -> Option<(windows::Win32::Graphics::Direct
 /// with it, before the range came back; nothing else holds this buffer
 /// yet). Without `reuse` it takes a fresh range only. `None` as
 /// [`card_copy`]'s: the caller commits it.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn mapped_copy(
     size: u64,
     reuse: bool,
