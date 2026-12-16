@@ -637,6 +637,15 @@ pub(crate) enum CopyClass {
 /// How many [`CopyClass`]es there are.
 const COPY_CLASSES: usize = 4;
 
+/// The classes ([`crate::copyshare::bit`]) a send counted a copy for, from
+/// its counts (`local` of [`Host::copy_send_refs`]: per class, copies and
+/// bytes).
+fn classes_of(local: &[u64; 2 * COPY_CLASSES]) -> u8 {
+    (0..COPY_CLASSES)
+        .filter(|&k| local[2 * k] != 0)
+        .fold(0, |classes, k| classes | crate::copyshare::bit(k))
+}
+
 /// A copy the copy queue makes ([`Host::copy_send`]): `len` bytes from
 /// `offset` of upload buffer `from` to offset `at` of buffer `to` in the
 /// card's memory.
@@ -1271,6 +1280,7 @@ pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let early = COPY_EARLY_SENDS.swap(0, Ordering::Relaxed);
+    crate::copyshare::second(frames, &c, waits);
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
     }
@@ -9007,6 +9017,7 @@ impl Host {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
                 keep_copy(number, (lease, list));
+                crate::copyshare::sent(classes_of(&local));
                 for (idx, val) in local.into_iter().enumerate() {
                     if val != 0 {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -9039,6 +9050,7 @@ impl Host {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
             keep_copy(number, (lease, list));
+            crate::copyshare::sent(classes_of(&local));
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -9061,6 +9073,7 @@ impl Host {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
             }
             self.copy_sent.store(value, Ordering::Release);
+            crate::copyshare::signalled(value);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -9081,10 +9094,12 @@ impl Host {
         if value <= waited[queue] {
             return;
         }
+        let before = waited[queue];
         // SAFETY: a plain query.
-        let done = copy_wait(value, waited[queue], unsafe { self.copy_fence.GetCompletedValue() });
+        let done = copy_wait(value, before, unsafe { self.copy_fence.GetCompletedValue() });
         waited[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
+        crate::copyshare::behind(before, value, done == Some(false));
         if done != Some(false) {
             return;
         }
@@ -21617,7 +21632,25 @@ fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource
 
 #[cfg(test)]
 mod copy_early_tests {
-    use super::{CopySend, CopyTake, copy_take, copy_wait};
+    use super::{COPY_CLASSES, CopyClass, CopySend, CopyTake, classes_of, copy_take, copy_wait};
+
+    #[test]
+    fn the_classes_of_a_send_are_those_it_counted_a_copy_for() {
+        let mut local = [0u64; 2 * COPY_CLASSES];
+        assert_eq!(classes_of(&local), 0);
+        local[2 * CopyClass::Heap as usize] = 3;
+        local[2 * CopyClass::Heap as usize + 1] = 4096;
+        assert_eq!(classes_of(&local), crate::copyshare::HEAP);
+        local[2 * CopyClass::Taken as usize] = 1;
+        assert_eq!(
+            classes_of(&local),
+            crate::copyshare::HEAP | crate::copyshare::bit(CopyClass::Taken as usize)
+        );
+        // Bytes without a copy count for nothing.
+        let mut bytes_only = [0u64; 2 * COPY_CLASSES];
+        bytes_only[2 * CopyClass::Pieces as usize + 1] = 64;
+        assert_eq!(classes_of(&bytes_only), 0);
+    }
 
     #[test]
     fn the_early_send_takes_only_pieces_and_the_fed_heap_and_only_when_on() {
