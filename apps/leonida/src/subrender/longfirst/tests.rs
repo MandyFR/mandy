@@ -593,6 +593,26 @@ fn the_lists_are_submitted_in_the_titles_order() {
 }
 
 #[test]
+fn a_piece_of_a_split_phase_is_not_started_ahead_of_the_one_it_waits_for() {
+    let _one = super::super::split::one_at_a_time();
+    let later = super::super::split::a_later_piece(false);
+    let mut title = Title::new();
+    let order = order_of(&mut title);
+    // A short one, the first piece, and the later one, which takes longer.
+    let made = [Made { id: 5, us: 100, after: None }, Made { id: 1, us: 9_000, after: None }, Made { id: 1, us: 14_000, after: None }];
+    order.times.add(key(0x1000 + 5 * 16, 5), 100, NOTHING, 0);
+    order.times.add(key(0x1000 + 16, 1), 9_000, NOTHING, 0);
+    order.times.add(key(later, 1), 14_000, NOTHING, 0);
+    title.queue(&made, 0, 2);
+    title.phases[2][1] = later as u64;
+    let took = |title: &mut Title| title.take(Some(&order), 4, false).unwrap().0;
+    assert_eq!(took(&mut title), 1, "the first piece goes first");
+    super::super::split::a_later_piece(true);
+    assert_eq!(took(&mut title), 2, "then the later one, ahead of the short one");
+    assert_eq!(took(&mut title), 0);
+}
+
+#[test]
 fn every_task_is_recorded_whatever_waits_for_what() {
     // `run` fails when every thread waits with tasks left.
     let mut seed = 0x2545_F491_4F6C_DD1D;
