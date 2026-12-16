@@ -122,12 +122,15 @@ in pairs. AMD's swap chain presents from a queue and threads of its own and pace
   why (`AMD's swap chain asked for (LEONIDA_FSR_FG_SWAPCHAIN) and not used (...)`) and everything is as without it.
 - **Presents without tearing.** AMD's swap chain always presents with tearing where Windows has it, so it is not used
   with `LEONIDA_NO_TEARING=1` or with an output larger than the monitor.
+- **Not with black bars.** Where the window's shape is not the output's (a 16:9 output on a 16:10 or 21:9 screen) the
+  picture lies between black bars in the swap chain's buffer, which the generation does not take: ghosts followed what
+  moved. AMD's swap chain is then not used, or given up for the run when the bars come later, and leonida's pacer, which
+  generates before the bars, shows FSR's frames.
 - **In the menu.** Frame generation can be turned off and on while the game runs. With another of leonida's generators
   picked, AMD's generation goes off and leonida's pacer presents through its swap chain; back on FSR it has the frames
   again.
 - **The interface** stays in the picture: the runtime is given the picture without it (before the interface composite, or
-  before the interface planes) and keeps it still in the generated frame. The part of the window between black bars alone
-  is generated.
+  before the interface planes) and keeps it still in the generated frame.
 - **When it fails** (eight generations refused in a row, or 120 presents that ask for none) it is given up for the run
   and leonida's own pacer shows FSR's frames.
 - `LEONIDA_FSR_FG_ASYNC=1` runs the generation on the compute queue, beside the next frame, instead of the graphics

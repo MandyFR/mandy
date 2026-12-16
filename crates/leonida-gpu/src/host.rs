@@ -19085,6 +19085,11 @@ static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
     let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
+    client_area(hwnd)
+}
+
+/// Client-area dimensions (`[width, height]`) of `hwnd`; none without one.
+pub(crate) fn client_area(hwnd: HWND) -> Option<[u32; 2]> {
     if hwnd.0.is_null() {
         return None;
     }

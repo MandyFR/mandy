@@ -122,6 +122,17 @@ struct Start {
     /// The system has presents with tearing and ours are made without (`LEONIDA_NO_TEARING`, a swap chain larger
     /// than the monitor): AMD's would tear all the same.
     tearing_off: bool,
+    /// The picture lies between black bars in the back buffer ([`barred`]).
+    bars: bool,
+}
+
+const BARS: &str = "the picture lies between black bars, the window's shape not being the output's";
+
+/// Whether a back buffer of `size` has the picture between black bars in a window of client size `window`. The generation maps the depth and the motion
+/// vectors on the picture from its top left corner, and takes none that lies inside a larger one (the runtime's
+/// documentation, "Letterboxing or pillarboxing"): ghosts follow what moves.
+fn barred(size: [u32; 2], window: Option<[u32; 2]>) -> bool {
+    window.is_some_and(|window| crate::planes::aspect_viewport_in(size, window).is_some())
 }
 
 /// The rule of it: `Ok`, or why not; none where it is not asked for.
@@ -151,6 +162,7 @@ fn choice(s: &Start) -> Result<(), Option<String>> {
         Ok(_) if s.tearing_off => {
             no("presents without tearing are needed (LEONIDA_NO_TEARING, or an output larger than the monitor)")
         }
+        Ok(_) if s.bars => no(BARS),
         Ok(_) => Ok(()),
     }
 }
@@ -197,21 +209,6 @@ fn step(wanted: bool, inputs: Option<Made>, made: Option<Made>) -> Step {
         (true, None, Some(_)) => Step::Skip,
         (true, Some(want), made) => Step::Generate { make: !made.is_some_and(|m| m.takes(&want)) },
     }
-}
-
-/// The part of a back buffer of `size` the picture has (left, top, width, height): all of it, or `within`, the
-/// viewport it is drawn through between black bars (left, top, width, height), less any pixel it shares with a bar.
-fn picture_rect(size: [u32; 2], within: Option<[f32; 4]>) -> [i32; 4] {
-    let [w, h] = size.map(|v| v as i32);
-    let whole = [0, 0, w, h];
-    let Some([x, y, vw, vh]) = within else { return whole };
-    let side = |at: f32, length: f32, most: i32| {
-        let from = (at.ceil() as i32).clamp(0, most);
-        let to = ((at + length).floor() as i32).clamp(0, most);
-        (from, to - from)
-    };
-    let ((x, vw), (y, vh)) = (side(x, vw, w), side(y, vh, h));
-    if vw <= 0 || vh <= 0 { whole } else { [x, y, vw, vh] }
 }
 
 /// Where a frame's picture without the interface comes from, by what the present has (`copy`, `copy_fits`, `planes`
@@ -420,8 +417,9 @@ impl Meter {
             return;
         }
         let (waits, waited_ms, waited_longest_ms) = HELD_UP.take();
+        let taken = HELD_UP.taken.swap(0, Relaxed);
         tracing::info!(
-            "FSR frame generation, AMD's swap chain: {:.1} presents a second, {:.1} pictures shown (its own count); {} generated, {} refused, {} without inputs, {} with a HUD-less picture; between presents longest {:.1} ms; in its Present {:.1} ms each, longest {:.1}; other threads held up by it {:.1} times a present, {:.2} ms a present, longest {:.1}",
+            "FSR frame generation, AMD's swap chain: {:.1} presents a second, {:.1} pictures shown (its own count); {} generated, {} refused, {} without inputs, {} with a HUD-less picture; between presents longest {:.1} ms; in its Present {:.1} ms each, longest {:.1}; the graphics queue taken {:.1} times a present, other threads held up by it {:.1} times, {:.2} ms a present, longest {:.1}",
             f64::from(self.presents) / secs,
             self.shown as f64 / secs,
             self.generated,
@@ -431,6 +429,7 @@ impl Meter {
             self.longest_ms,
             self.in_present_ms / f64::from(self.presents.max(1)),
             self.in_present_longest_ms,
+            f64::from(taken) / f64::from(self.presents.max(1)),
             f64::from(waits) / f64::from(self.presents.max(1)),
             waited_ms / f64::from(self.presents.max(1)),
             waited_longest_ms,
@@ -443,6 +442,8 @@ impl Meter {
 /// under it: since the last line.
 struct HeldUp {
     presenting: AtomicBool,
+    /// The times it was taken at all: none of them waited for is then known from none seen.
+    taken: AtomicU32,
     times: AtomicU32,
     us: AtomicU32,
     longest_us: AtomicU32,
@@ -450,11 +451,12 @@ struct HeldUp {
 
 impl HeldUp {
     const fn new() -> HeldUp {
-        HeldUp { presenting: AtomicBool::new(false), times: AtomicU32::new(0), us: AtomicU32::new(0), longest_us: AtomicU32::new(0) }
+        HeldUp { presenting: AtomicBool::new(false), taken: AtomicU32::new(0), times: AtomicU32::new(0), us: AtomicU32::new(0), longest_us: AtomicU32::new(0) }
     }
 
     /// `lock`, with the time it was waited for counted where the present had it as the wait began.
     fn lock<'a>(&self, lock: &'a Mutex<()>) -> MutexGuard<'a, ()> {
+        self.taken.fetch_add(1, Relaxed);
         match lock.try_lock() {
             Ok(guard) => return guard,
             Err(TryLockError::Poisoned(e)) => return e.into_inner(),
@@ -533,6 +535,7 @@ pub(crate) fn swap_chain(
             fsr: asked && crate::dlssfg::chosen_is_fsr(),
             frames: if asked { crate::dlssfg::fsr_count() } else { Ok(0) },
             tearing_off,
+            bars: asked && barred([desc.Width, desc.Height], crate::host::client_area(hwnd)),
         };
         match choice(&start) {
             Ok(()) => true,
@@ -791,19 +794,22 @@ pub(crate) fn frame(
             | if crate::hdr::hdr_active() { fsrfg::HIGH_DYNAMIC_RANGE } else { 0 }
             | if r.beside { fsrfg::ASYNC_WORKLOADS } else { 0 },
     });
-    let within = crate::planes::aspect_viewport(size).map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height]);
     let mut told = ForSwapChain {
         swap_chain: r.proxy,
         enabled: true,
         allow_async: r.beside,
         hudless: Resource::NONE,
-        rect: picture_rect(size, within),
+        rect: [0, 0, size[0] as i32, size[1] as i32],
     };
     let made = r.context.as_ref().map(|(_, made)| *made);
     let (inputs, want) = match (step(wants(), want, made), &inputs, want) {
         (Step::Plain, ..) => return keep,
         (Step::TurnOff, ..) => {
             turn_off(r);
+            return keep;
+        }
+        (Step::Generate { .. }, ..) if barred(size, crate::host::shown_client_size()) => {
+            give_up(r, BARS);
             return keep;
         }
         (Step::Generate { make }, Some(inputs), Some(want)) => {
@@ -968,6 +974,7 @@ mod tests {
             fsr: true,
             frames: Ok(1),
             tearing_off: false,
+            bars: false,
         }
     }
 
@@ -1035,6 +1042,16 @@ mod tests {
         refused(Start { frames: Ok(0), ..start() }, "off at the start");
         refused(Start { frames: Err("no fsr folder".into()), ..start() }, "no fsr folder");
         refused(Start { tearing_off: true, ..start() }, "tearing");
+        refused(Start { bars: true, ..start() }, "black bars");
+    }
+
+    #[test]
+    fn a_window_of_another_shape_than_the_output_has_bars() {
+        assert!(!barred([2560, 1440], Some([1920, 1080])));
+        assert!(barred([2560, 1440], Some([2560, 1600])));
+        assert!(barred([2560, 1440], Some([3440, 1440])));
+        assert!(!barred([3440, 1440], Some([3440, 1440])));
+        assert!(!barred([2560, 1440], None), "no window to say so");
     }
 
     fn made(size: [u32; 2], render: [u32; 2], flags: u32) -> Made {
@@ -1071,18 +1088,6 @@ mod tests {
         // On again (its context went when it went off), and for another size.
         assert_eq!(step(true, Some(a), None), Step::Generate { make: true });
         assert_eq!(step(true, Some(b), Some(a)), Step::Generate { make: true });
-    }
-
-    #[test]
-    fn the_picture_is_the_back_buffer_less_its_bars() {
-        assert_eq!(picture_rect([2560, 1440], None), [0, 0, 2560, 1440]);
-        // 16:9 on a 16:10 monitor: bars over and under.
-        assert_eq!(picture_rect([3840, 2160], Some([0.0, 108.0, 3840.0, 1944.0])), [0, 108, 3840, 1944]);
-        // 21:9: bars at the sides, a pixel partly a bar's left out on each.
-        assert_eq!(picture_rect([3840, 2160], Some([491.16, 0.0, 2857.67, 2160.0])), [492, 0, 2856, 2160]);
-        // Never outside the buffer, never empty.
-        assert_eq!(picture_rect([100, 100], Some([-5.0, -5.0, 200.0, 200.0])), [0, 0, 100, 100]);
-        assert_eq!(picture_rect([100, 100], Some([50.0, 50.0, 0.2, 0.2])), [0, 0, 100, 100]);
     }
 
     #[test]
