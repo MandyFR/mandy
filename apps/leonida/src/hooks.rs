@@ -1636,6 +1636,10 @@ static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 struct AlignedMutex(std::sync::Mutex<()>);
 static GLOBAL_TABLE_SHARDS: [AlignedMutex; 64] =
     [const { AlignedMutex(std::sync::Mutex::new(())) }; 64];
+/// For each block, the blocks bound inside its own bind so far, as a mask: the orders the shards were asked for in.
+static GLOBAL_TABLE_NESTED: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+/// Those orders make a loop, so two threads could wait for each other: one lock for all blocks from then on.
+static GLOBAL_TABLE_LOOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 thread_local! {
     /// This thread is inside a bind that holds the lock (a block's setter
@@ -1695,6 +1699,33 @@ fn global_block_written(index: usize) -> bool {
     ok
 }
 
+/// Notes in `nested` that `index` is bound inside the blocks of `held`; whether that closes a loop.
+fn nested_bind_loops(nested: &[std::sync::atomic::AtomicU64; 64], held: u64, index: usize) -> bool {
+    let mut new = 0u64;
+    for outer in (0..64).filter(|outer| held >> outer & 1 != 0) {
+        // `SeqCst`, here and below: of two threads that each note half of a loop, one sees both halves.
+        if nested[outer].load(Ordering::Relaxed) >> index & 1 == 0
+            && nested[outer].fetch_or(1 << index, Ordering::SeqCst) >> index & 1 == 0
+        {
+            new |= 1 << outer;
+            tracing::info!("global tables: block {index} is bound inside block {outer}");
+        }
+    }
+    if new == 0 {
+        return false;
+    }
+    // Every block bound, at any depth, inside `index`.
+    let (mut inside, mut todo) = (0u64, 1u64 << index);
+    while todo != 0 {
+        let block = todo.trailing_zeros() as usize;
+        todo &= todo - 1;
+        let more = nested[block].load(Ordering::SeqCst) & !inside;
+        inside |= more;
+        todo |= more;
+    }
+    inside & new != 0
+}
+
 fn acquire_global_shard(
     shard: usize,
     index: usize,
@@ -1720,6 +1751,43 @@ fn acquire_global_shard(
     }
 }
 
+/// One lock for all blocks; a bind inside another takes none.
+fn global_table_bound_one_lock(
+    index: usize,
+    context: u64,
+    block: u64,
+    original: extern "system" fn(u64, u64) -> u64,
+) -> u64 {
+    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+        // SAFETY: the title's array of a byte per block, in its image.
+        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
+    if written || GLOBAL_TABLE_INSIDE.get() {
+        return original(context, block);
+    }
+    let held = match GLOBAL_TABLE_LOCK.try_lock() {
+        Ok(held) => held,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+            if waited.is_power_of_two() {
+                tracing::debug!(
+                    "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
+                     first binds",
+                    GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
+                );
+            }
+            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    };
+    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    let _inside = InsideGuard { entered: true };
+    GLOBAL_TABLE_INSIDE.set(true);
+    let result = original(context, block);
+    drop(_inside);
+    drop(held);
+    result
+}
+
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
 /// `desc_global_table_bind_compute_q(context, block)`: the function, with
 /// one thread at a time in it while the block's byte says its table is not
@@ -1743,39 +1811,11 @@ fn global_table_bound_with_mode(
     block: u64,
     original: extern "system" fn(u64, u64) -> u64,
 ) -> u64 {
-    // Only shard when the build's block table has <= 64 blocks (retail Scarlett has 62)
-    // and `index < 64`, guaranteeing a strict 1:1 block-to-shard bijection with zero
-    // aliasing and deadlock-free blocking locks across acyclic nested block setters.
+    // Only shard when the build's block table has <= 64 blocks (retail Scarlett has 62) and `index < 64`: a lock
+    // to each block, shared by no two.
     let block_count = GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed);
-    if !sharded || block_count > 64 || index >= 64 {
-        let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-            // SAFETY: the title's array of a byte per block, in its image.
-            && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-        if written || GLOBAL_TABLE_INSIDE.get() {
-            return original(context, block);
-        }
-        let held = match GLOBAL_TABLE_LOCK.try_lock() {
-            Ok(held) => held,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
-                if waited.is_power_of_two() {
-                    tracing::debug!(
-                        "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
-                         first binds",
-                        GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
-                    );
-                }
-                GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-            }
-        };
-        GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-        let _inside = InsideGuard { entered: true };
-        GLOBAL_TABLE_INSIDE.set(true);
-        let result = original(context, block);
-        drop(_inside);
-        drop(held);
-        return result;
+    if !sharded || block_count > 64 || index >= 64 || GLOBAL_TABLE_LOOP.load(Ordering::Acquire) {
+        return global_table_bound_one_lock(index, context, block, original);
     }
 
     if global_block_written(index) {
@@ -1786,6 +1826,21 @@ fn global_table_bound_with_mode(
     let held_mask = HELD_GLOBAL_SHARDS.get();
     if held_mask & bit != 0 {
         return original(context, block);
+    }
+    // A block bound inside another waits for its lock with the other's held: if the orders make a loop, two threads
+    // could wait for each other for ever. The thread that closes the loop, seen before it waits, and every later
+    // bind take the one lock instead, whose holder waits for no shard. Whoever binds in that order later holds the
+    // outer block's shard after that thread did, so it sees the flag.
+    if held_mask != 0 {
+        if nested_bind_loops(&GLOBAL_TABLE_NESTED, held_mask, index) && !GLOBAL_TABLE_LOOP.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                "global tables: blocks bound inside each other make a loop (block {index}, inside {held_mask:#x}): one \
+                 lock for all from now on (LEONIDA_LOCK_SHARD)"
+            );
+        }
+        if GLOBAL_TABLE_LOOP.load(Ordering::Acquire) {
+            return global_table_bound_one_lock(index, context, block, original);
+        }
     }
     let held = acquire_global_shard(shard, index, true);
     if global_block_written(index) {
@@ -3336,8 +3391,8 @@ pub fn speech(blake3_hex: &str, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{
-        FENCE_WAIT_TIMEOUT_MS, GLOBAL_TABLE_WRITTEN, HELD_GLOBAL_SHARDS, Ordering, fence_reached,
-        global_table_bound_with_mode, lock_shard_from, map_upscaler_mode, should_report_audio_change,
+        FENCE_WAIT_TIMEOUT_MS, GLOBAL_TABLE_LOOP, GLOBAL_TABLE_WRITTEN, HELD_GLOBAL_SHARDS, Ordering, fence_reached,
+        global_table_bound_with_mode, lock_shard_from, map_upscaler_mode, nested_bind_loops, should_report_audio_change,
     };
 
     #[test]
@@ -3368,11 +3423,42 @@ mod tests {
         assert_eq!(global_table_bound_with_mode(true, 4, 0, 4, leaf), 5);
         INSIDE.wait();
         assert_eq!(held.join().unwrap(), 3);
+        // Two threads, each in one block's bind, bind the other's block: a loop, and neither waits for ever.
+        static BOTH: std::sync::Barrier = std::sync::Barrier::new(2);
+        extern "system" fn crosses(c: u64, b: u64) -> u64 {
+            BOTH.wait();
+            global_table_bound_with_mode(true, (b ^ 1) as usize, c, b ^ 1, leaf)
+        }
+        assert!(!GLOBAL_TABLE_LOOP.load(Ordering::Relaxed));
+        let (done, ends) = std::sync::mpsc::channel();
+        for block in [20u64, 21] {
+            let done = done.clone();
+            std::thread::spawn(move || done.send(global_table_bound_with_mode(true, block as usize, 0, block, crosses)));
+        }
+        let mut both = [0; 2].map(|_| ends.recv_timeout(std::time::Duration::from_secs(20)).expect("a thread waits for ever"));
+        both.sort_unstable();
+        assert_eq!(both, [21, 22]);
+        assert!(GLOBAL_TABLE_LOOP.load(Ordering::Relaxed));
         // Builds with > 64 blocks fall back cleanly to the unsharded global lock.
         GLOBAL_TABLE_WRITTEN[1].store(128, Ordering::Relaxed);
         let r2 = global_table_bound_with_mode(true, 7, 0, 7, leaf);
         assert_eq!(r2, 8);
         GLOBAL_TABLE_WRITTEN[1].store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn blocks_bound_inside_each_other_are_seen_to_loop() {
+        let nested = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+        let bound = |held: &[usize], index| nested_bind_loops(&nested, held.iter().fold(0, |m, b| m | 1 << b), index);
+        assert!(!bound(&[1], 2));
+        assert!(!bound(&[2], 3));
+        assert!(!bound(&[1, 2], 3));
+        assert!(!bound(&[1, 63], 0));
+        assert!(!bound(&[2], 0));
+        // 3 binds 1, which binds 2, which binds 3. Said once: the order is known then.
+        assert!(bound(&[3], 1));
+        assert!(!bound(&[3], 1));
+        assert!(bound(&[0], 63));
     }
 
     #[test]
