@@ -230,6 +230,13 @@ struct Feed {
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
+    /// The card buffer's bytes in card memory the CPU maps
+    /// (`Shadow::inplace`), set at the first fill: ranges are written there
+    /// and no copy is queued ([`Feed::queue`]).
+    inplace: Option<crate::cardwrite::CardBytes>,
+    /// Whether this section of the lock wrote in place and has not run its
+    /// store fence yet ([`Held`]).
+    unfenced: bool,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -243,18 +250,26 @@ struct Feed {
     follow: Follow,
 }
 
-static FEED: Mutex<Feed> = Mutex::new(Feed {
-    heap: None,
-    queued: Vec::new(),
-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
-    cards_own: Vec::new(),
-    #[cfg(feature = "diagnostics")]
-    regions: Vec::new(),
-    #[cfg(feature = "diagnostics")]
-    model: None,
-    #[cfg(feature = "diagnostics")]
-    follow: Follow::new(),
-});
+impl Feed {
+    const fn empty() -> Feed {
+        Feed {
+            heap: None,
+            queued: Vec::new(),
+            staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+            cards_own: Vec::new(),
+            inplace: None,
+            unfenced: false,
+            #[cfg(feature = "diagnostics")]
+            regions: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            model: None,
+            #[cfg(feature = "diagnostics")]
+            follow: Follow::new(),
+        }
+    }
+}
+
+static FEED: Mutex<Feed> = Mutex::new(Feed::empty());
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -274,8 +289,36 @@ pub(crate) fn check_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_HEAP_CHECK").is_some_and(|v| v == "1"))
 }
 
-fn feed() -> std::sync::MutexGuard<'static, Feed> {
-    FEED.lock().unwrap_or_else(|e| e.into_inner())
+/// The feed's lock, held. When it is let go after a range was written in
+/// place, the store fence runs first (`crate::cardwrite::fence`): the
+/// stores are in write-combining buffers until then, and whoever takes the
+/// lock next, or submits a list, must find them on the card. `drop` runs
+/// before the guard inside is dropped, so the fence is under the lock.
+struct Held(std::sync::MutexGuard<'static, Feed>);
+
+impl std::ops::Deref for Held {
+    type Target = Feed;
+    fn deref(&self) -> &Feed {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Feed {
+        &mut self.0
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if std::mem::take(&mut self.0.unfenced) {
+            crate::cardwrite::fence();
+        }
+    }
+}
+
+fn feed() -> Held {
+    Held(FEED.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
@@ -323,6 +366,11 @@ fn fed_counts(c: &[u64; 2 * EVENTS + 6]) -> [u64; 3] {
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
 }
+
+/// Since the last frame line: ranges written in place and their bytes;
+/// ranges that did not lie in the mapping (never expected: the mapping is
+/// the heap's size on 64 KiB).
+static WROTE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Upload buffers made for the feed since the start: arenas, buffers of
 /// their own; and their bytes.
@@ -407,7 +455,16 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
+    ///
+    /// With the card buffer in card memory the CPU maps ([`Feed::inplace`],
+    /// `LEONIDA_FED_INPLACE`) the bytes are written there instead, in the
+    /// same section of the lock: no upload memory is cut, nothing is queued
+    /// and the answer is always `Ok`.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        if let Some(card) = self.inplace {
+            self.write_in_place(card, start, from, to);
+            return Ok(());
+        }
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
@@ -425,6 +482,37 @@ impl Feed {
         take(from, data, to - from);
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
+    }
+
+    /// Title bytes `[from, to)` of the heap straight into the card buffer's
+    /// mapping, in this section of the feed's lock: no upload memory, no
+    /// copy queued. With the check they go through the model, as they go
+    /// through it into upload memory: the mapping is never read.
+    fn write_in_place(&mut self, card: crate::cardwrite::CardBytes, start: usize, from: usize, to: usize) {
+        use crate::cardwrite::Wrote;
+        let (at, len) = (from - start, to - from);
+        self.unfenced = true;
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            let beside = &mut model[at..at + len];
+            take(from, beside.as_mut_ptr(), len);
+            let wrote = card.write(at, beside);
+            WROTE[if wrote { 0 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+            WROTE[1].fetch_add(if wrote { len as u64 } else { 0 }, Ordering::Relaxed);
+            return;
+        }
+        match card.write_known(at, from, len) {
+            Wrote::Outside => {
+                WROTE[2].fetch_add(1, Ordering::Relaxed);
+            }
+            wrote => {
+                if wrote != Wrote::Whole {
+                    count(FAULTED, 1);
+                }
+                WROTE[0].fetch_add(1, Ordering::Relaxed);
+                WROTE[1].fetch_add(len as u64, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -458,6 +546,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
+        // In card memory the CPU maps: the first fill is written there too.
+        feed.inplace = shadow.inplace();
         if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
@@ -2212,5 +2302,37 @@ mod tests {
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
         );
+    }
+
+    /// With the card buffer mapped, an announced range's bytes are in the
+    /// mapping when `queue` returns, nothing is queued for the copy queue
+    /// and no upload memory is asked for; the store fence runs once, when
+    /// the lock is let go, and not for a lock section that wrote nothing.
+    #[test]
+    fn a_range_written_in_place_queues_nothing_and_is_fenced_when_the_lock_is_let_go() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        let title: Vec<u8> = (0..8192u32).map(|i| (i * 7 + 3) as u8).collect();
+        let mut card_memory = vec![0xAAu8; 8192];
+        // SAFETY: the test's own bytes, written under `LOCK` only.
+        let card = unsafe { crate::cardwrite::CardBytes::new(card_memory.as_mut_ptr(), card_memory.len()) }.expect("a mapping");
+        let start = title.as_ptr() as usize;
+        let fences = || crate::cardwrite::FENCES.get();
+        let before = fences();
+        {
+            let mut feed = Held(LOCK.lock().unwrap());
+            feed.inplace = Some(card);
+            let mut made: Option<Made> = None;
+            assert!(feed.queue(start, start + 100, start + 4196, &mut made).is_ok());
+            assert!(feed.queue(start, start + 6000, start + 6016, &mut made).is_ok());
+            assert!(feed.queued.is_empty(), "nothing goes to the copy queue");
+            assert!(made.is_none(), "no upload memory is asked for");
+            assert_eq!(fences(), before, "one fence for the lock section, when it ends");
+        }
+        assert_eq!(fences(), before + 1);
+        assert_eq!(&card_memory[100..4196], &title[100..4196]);
+        assert_eq!(&card_memory[6000..6016], &title[6000..6016]);
+        assert!(card_memory[..100].iter().chain(&card_memory[4196..6000]).chain(&card_memory[6016..]).all(|&b| b == 0xAA));
+        drop(Held(LOCK.lock().unwrap()));
+        assert_eq!(fences(), before + 1, "a lock section that wrote nothing is not fenced");
     }
 }
