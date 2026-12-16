@@ -610,14 +610,31 @@ pub fn figures_line(len: usize, f: Figures, c: Counts) -> String {
     )
 }
 
-/// [`figures_line`], with the routed creations that found no region and the
-/// uploads not made for copies in the region (count, bytes).
-pub fn report_line(len: usize, f: Figures, c: Counts, no_region: u64, skips: [u64; 2]) -> String {
+/// The host copies of the region's buffers (`crate::shadow`): those placed
+/// over their blocks and alive (count, bytes), the uploads not made for
+/// them since the start (count, bytes), and the placements the host refused
+/// since the start (each such copy is a buffer of its own, fed by uploads
+/// that read the region).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Copies {
+    pub live: [u64; 2],
+    pub skips: [u64; 2],
+    pub refused: u64,
+}
+
+/// [`figures_line`], with the routed creations that found no region and
+/// the region's host copies.
+pub fn report_line(len: usize, f: Figures, c: Counts, no_region: u64, copies: Copies) -> String {
+    let mib = |bytes: u64| bytes as f64 / (1 << 20) as f64;
     format!(
-        "{}; {no_region} routed creations found no region; {} uploads not made ({:.2} MiB)",
+        "{}; {no_region} routed creations found no region; {} copies placed over their blocks ({:.2} MiB); {} uploads \
+         not made ({:.2} MiB); {} placements refused, their copies made apart and fed by uploads (expected 0)",
         figures_line(len, f, c),
-        skips[0],
-        skips[1] as f64 / (1 << 20) as f64
+        copies.live[0],
+        mib(copies.live[1]),
+        copies.skips[0],
+        mib(copies.skips[1]),
+        copies.refused,
     )
 }
 
@@ -628,11 +645,11 @@ pub(crate) fn reported(
     taken: Option<Route>,
     region: Option<&Region>,
     no_region: u64,
-    skips: [u64; 2],
+    copies: Copies,
 ) -> Option<String> {
     taken?;
     Some(match region {
-        Some(r) => report_line(r.len, r.figures(), r.counts(), no_region, skips),
+        Some(r) => report_line(r.len, r.figures(), r.counts(), no_region, copies),
         None => format!("title rebar region: none; {no_region} routed creations found no region"),
     })
 }
@@ -641,9 +658,9 @@ pub(crate) fn reported(
 /// frame lines of a diagnostics build).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
-    let skips = std::array::from_fn(|i| crate::shadow::REGION_SKIPS[i].load(Relaxed));
-    let no_region = NO_REGION.load(Relaxed);
-    if let Some(line) = reported(crate::titlebar::classes().taken, region(), no_region, skips) {
+    let said =
+        reported(crate::titlebar::classes().taken, region(), NO_REGION.load(Relaxed), crate::shadow::region_copies());
+    if let Some(line) = said {
         tracing::info!("{line}");
     }
 }
@@ -1082,8 +1099,8 @@ mod tests {
         let stats = include_str!("copystat.rs");
         assert_eq!(stats.matches("    crate::titleregion::report();").count(), 1);
         let report = item(&code(), "pub(crate) fn report() {");
-        assert!(report.contains("reported(crate::titlebar::classes().taken, region(), no_region, skips)"), "{report}");
-        assert!(report.contains("let no_region = NO_REGION.load(Relaxed);"), "{report}");
+        let said = "reported(crate::titlebar::classes().taken, region(), NO_REGION.load(Relaxed), crate::shadow::region_copies())";
+        assert!(report.contains(said), "{report}");
     }
 
     #[test]
@@ -1109,18 +1126,22 @@ mod tests {
     #[test]
     fn report_line_adds_what_never_found_a_region_and_the_uploads_not_made() {
         let f = fixture(Route::Rings, 4);
-        let line = report_line(4 * GRANULE, f.region.figures(), f.region.counts(), 3, [9, 7_790_000]);
+        let copies = Copies { live: [2, 3 << 20], skips: [9, 7_790_000], refused: 1 };
+        let line = report_line(4 * GRANULE, f.region.figures(), f.region.counts(), 3, copies);
         assert!(line.starts_with("title rebar region of 0 MiB: 0 buffers in 0.00 MiB of blocks"), "{line}");
         assert!(
-            line.ends_with("(expected 0); 3 routed creations found no region; 9 uploads not made (7.43 MiB)"),
+            line.ends_with(
+                "(expected 0); 3 routed creations found no region; 2 copies placed over their blocks (3.00 MiB); 9 \
+                 uploads not made (7.43 MiB); 1 placements refused, their copies made apart and fed by uploads (expected 0)"
+            ),
             "{line}"
         );
         assert_eq!(
-            reported(Some(Route::Rings), None, 3, [0, 0]).as_deref(),
+            reported(Some(Route::Rings), None, 3, Copies::default()).as_deref(),
             Some("title rebar region: none; 3 routed creations found no region")
         );
-        assert_eq!(reported(Some(Route::Rings), Some(&f.region), 3, [9, 7_790_000]), Some(line));
-        assert_eq!(reported(None, Some(&f.region), 3, [9, 7_790_000]), None, "nothing with the switch unset");
+        assert_eq!(reported(Some(Route::Rings), Some(&f.region), 3, copies), Some(line));
+        assert_eq!(reported(None, Some(&f.region), 3, copies), None, "nothing with the switch unset");
     }
 
     #[test]
