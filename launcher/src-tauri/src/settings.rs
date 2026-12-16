@@ -170,8 +170,25 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(data)?;
     file.as_file().sync_all()?;
-    file.persist(path)
-        .with_context(|| format!("Replacing {}", path.display()))?;
+    persist_patiently(file, path).with_context(|| format!("Replacing {}", path.display()))
+}
+
+/// Puts `file` in `path`'s place, tried again for about 2 s while another program has `path` open (an antivirus, a
+/// backup or the search index reading it right after a write): Windows refuses the replacement until it is closed.
+fn persist_patiently(mut file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    const TRIES: u32 = 20;
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+    let held = |error: &std::io::Error| cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33));
+    for tried in 1.. {
+        match file.persist(path) {
+            Ok(_) => break,
+            Err(error) if tried < TRIES && held(&error.error) => {
+                file = error.file;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     Ok(())
 }
 
@@ -532,6 +549,26 @@ mod tests {
         assert_eq!(loaded["resolution"], "1280x720");
         assert!(!updated.contains(" = default"));
         assert_eq!(rewrite(&updated, &edits).unwrap(), updated);
+    }
+
+    /// A file another program has open for a moment (an antivirus, the search index) is replaced once it is closed.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_for_a_moment_is_still_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("launcher-config.json");
+        fs::write(&path, b"before").unwrap();
+        // No sharing at all: neither read, write nor delete.
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            drop(held);
+        });
+        atomic_write(&path, b"after").unwrap();
+        holder.join().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"after");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1, "no temporary file left");
     }
 
     #[test]
