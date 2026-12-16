@@ -129,6 +129,7 @@ mod censuson;
 #[cfg(any(feature = "diagnostics", test))]
 mod titlecensus;
 pub mod titlebar;
+pub mod titleregion;
 mod residency;
 pub mod resource;
 mod cache_generations;
