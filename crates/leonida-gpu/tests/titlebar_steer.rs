@@ -36,6 +36,8 @@ const STEPS: &[(&str, fn())] = &[
     ("free_stretches_are_free_sorted_and_on_64k_lines", free_stretches_are_free_sorted_and_on_64k_lines),
     ("held_reserves_then_releases", held_reserves_then_releases),
     ("a_hold_that_cannot_be_taken_releases_what_it_took", a_hold_that_cannot_be_taken_releases_what_it_took),
+    ("a_hold_over_a_taken_spot_is_taken_in_few_pieces", a_hold_over_a_taken_spot_is_taken_in_few_pieces),
+    ("a_plug_counts_what_it_reserved", a_plug_counts_what_it_reserved),
     ("the_stretch_above_the_window_can_be_held_and_released", the_stretch_above_the_window_can_be_held_and_released),
     ("a_plain_reservation_without_holds_is_recorded", a_plain_reservation_without_holds_is_recorded),
     ("walking_the_start_down_is_quick", walking_the_start_down_is_quick),
@@ -163,6 +165,47 @@ fn a_hold_that_cannot_be_taken_releases_what_it_took() {
     assert!(Held::take(&[good, bad]).is_none());
     assert_eq!(live_holds(), 0);
     assert_eq!(query(good.base).State, MEM_FREE);
+}
+
+/// A free stretch of 40 MiB with one grain taken a grain above its base
+/// (released when the guard is dropped).
+fn spotted() -> (Stretch, Spot) {
+    let free = free_stretches(user_top());
+    let target = free.iter().find(|f| f.len >= 64 * MIB && f.base >= 4 * GIB).expect("a free stretch");
+    // SAFETY: reserves one grain at a free address.
+    let spot = unsafe { VirtualAlloc((target.base + GRAIN) as *const _, GRAIN, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+    assert_eq!(spot, target.base + GRAIN);
+    (Stretch { base: target.base, len: 40 * MIB }, Spot(spot))
+}
+
+struct Spot(usize);
+
+impl Drop for Spot {
+    fn drop(&mut self) {
+        // SAFETY: releases the reservation `spotted` made.
+        unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+/// A hold that meets a short free region goes on in pieces as long as what
+/// is left, not in pieces that short: 40 MiB in grains would be 640 pieces,
+/// more than a hold tries.
+fn a_hold_over_a_taken_spot_is_taken_in_few_pieces() {
+    let (hold, _spot) = spotted();
+    let held = Held::take(&[hold]).expect("the hold");
+    assert_eq!(held.pieces(), 2, "the grain under the spot, and all that is over it");
+    assert_eq!(query(hold.end() - GRAIN).State, MEM_RESERVE);
+    drop(held);
+    assert_eq!(live_holds(), 0);
+}
+
+/// A plug's bytes are what it reserved: a part another owner holds is not
+/// counted.
+fn a_plug_counts_what_it_reserved() {
+    let (part, _spot) = spotted();
+    let plug = Plug::take(&[part]).expect("the plug");
+    assert_eq!(plug.bytes(), part.len - GRAIN);
+    assert_eq!(live_holds(), 0);
 }
 
 /// The whole stretch above the window (some 127 TiB) can be held: in one

@@ -615,8 +615,9 @@ pub fn live_holds() -> usize {
     LIVE.load(Relaxed)
 }
 
-/// Reserved stretches of address space; released when dropped.
-pub struct Held(Vec<usize>);
+/// Reserved stretches of address space (the base and length of each
+/// reservation); released when dropped.
+pub struct Held(Vec<(usize, usize)>);
 
 impl Held {
     /// Reserves every stretch of `holds`. `None`, with what it took
@@ -640,8 +641,9 @@ impl Held {
         }
         let end = hold.end();
         let (mut at, mut piece) = (hold.base, hold.len);
-        // A stretch refused whole is held in pieces, halved until one is
-        // taken. The tries are bounded: a hold is not worth a stall.
+        // A stretch refused whole is held in pieces: up to what is taken, or
+        // halved until one is taken. The tries are bounded: a hold is not
+        // worth a stall.
         for _ in 0..256 {
             if at >= end {
                 return true;
@@ -649,9 +651,12 @@ impl Held {
             let len = piece.min(end - at);
             // SAFETY: reserves addresses only, at a base no one holds.
             if !unsafe { VirtualAlloc(at as *const _, len, MEM_RESERVE, PAGE_NOACCESS) }.is_null() {
-                self.0.push(at);
+                self.0.push((at, len));
                 LIVE.fetch_add(1, Relaxed);
                 at += len;
+                // What is left is asked whole again: a short free region
+                // behind does not make the pieces after it short.
+                piece = end - at;
                 continue;
             }
             let Some(info) = query(at) else { return false };
@@ -678,7 +683,7 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        for &at in &self.0 {
+        for &(at, _) in &self.0 {
             // SAFETY: releases a reservation this value made.
             unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
             LIVE.fetch_sub(1, Relaxed);
@@ -703,8 +708,8 @@ pub fn plug_plan(free: &[Stretch], from: usize, to: usize, most: usize) -> Optio
 /// Reservations kept after a landing ([`plug_plan`]); released when dropped.
 /// Not counted with the holds ([`live_holds`]).
 pub struct Plug {
-    pieces: Vec<usize>,
-    bytes: usize,
+    /// The base and length of each reservation.
+    pieces: Vec<(usize, usize)>,
 }
 
 static KEPT: std::sync::Mutex<Vec<Plug>> = std::sync::Mutex::new(Vec::new());
@@ -716,12 +721,13 @@ impl Plug {
         let mut held = Held::take(parts)?;
         let pieces = std::mem::take(&mut held.0);
         LIVE.fetch_sub(pieces.len(), Relaxed);
-        Some(Plug { pieces, bytes: parts.iter().map(|p| p.len).sum() })
+        Some(Plug { pieces })
     }
 
-    /// The bytes of the parts asked for.
+    /// The bytes it reserved: less than the parts asked for where another
+    /// owner took some of them first.
     pub fn bytes(&self) -> usize {
-        self.bytes
+        self.pieces.iter().map(|&(_, len)| len).sum()
     }
 
     /// How many reservations it stands on.
@@ -737,7 +743,7 @@ impl Plug {
 
 impl Drop for Plug {
     fn drop(&mut self) {
-        for &at in &self.pieces {
+        for &(at, _) in &self.pieces {
             // SAFETY: releases a reservation this value holds.
             unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
         }
