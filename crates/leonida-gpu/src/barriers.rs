@@ -88,6 +88,9 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+mod recorder;
+pub(crate) use recorder::Recorder;
+
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
@@ -98,6 +101,8 @@ pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 const SYNC_CLEAR_UNORDERED_ACCESS_VIEW: u32 = 0x8000;
+const SYNC_BUILD_RTAS: u32 = 0x80_0000;
+const SYNC_COPY_RTAS: u32 = 0x100_0000;
 /// The syncs D3D12 allows with CONSTANT_BUFFER access (DirectX-Specs
 /// `D3D12EnhancedBarriers.md`, "Access Bits Barrier Sync Compatibility"):
 /// ALL, DRAW, VERTEX_SHADING, PIXEL_SHADING, COMPUTE_SHADING, ALL_SHADING;
@@ -118,6 +123,8 @@ pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
+const ACCESS_RTAS_READ: u32 = 0x4000;
+const ACCESS_RTAS_WRITE: u32 = 0x8000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
@@ -431,6 +438,65 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
 pub(crate) struct Global {
     pub(crate) sync: [u32; 2],
     pub(crate) access: [u32; 2],
+}
+
+/// Each access with the stages D3D12 allows it with, beside ALL (DirectX-Specs
+/// `D3D12EnhancedBarriers.md`, "Access Bits Barrier Sync Compatibility").
+/// NON_PIXEL_SHADING stands for VERTEX_SHADING and COMPUTE_SHADING
+/// ("Aggregate Synchronization Scopes").
+#[cfg(test)]
+const STAGES: [(u32, u32); 18] = {
+    const DRAW: u32 = 0x2;
+    const INDEX_INPUT: u32 = 0x4;
+    const VERTEX: u32 = 0x8 | 0x2000 | SYNC_ALL_SHADING | DRAW;
+    const PIXEL: u32 = 0x10 | SYNC_ALL_SHADING | DRAW;
+    const COMPUTE: u32 = SYNC_COMPUTE_SHADING | 0x2000 | SYNC_ALL_SHADING;
+    const EMIT: u32 = 0x4000;
+    const RTAS: u32 = COMPUTE | SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS;
+    [
+        // VERTEX_BUFFER, CONSTANT_BUFFER, INDEX_BUFFER, RENDER_TARGET.
+        (0x1, VERTEX),
+        (ACCESS_CONSTANT_BUFFER, VERTEX | PIXEL | COMPUTE),
+        (ACCESS_INDEX_BUFFER, INDEX_INPUT | DRAW),
+        (0x8, 0x40 | DRAW),
+        (
+            ACCESS_UNORDERED_ACCESS,
+            VERTEX | PIXEL | COMPUTE | SYNC_RAYTRACING | SYNC_CLEAR_UNORDERED_ACCESS_VIEW | EMIT,
+        ),
+        (ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL | DRAW),
+        // DEPTH_STENCIL_READ.
+        (0x40, SYNC_DEPTH_STENCIL | DRAW),
+        (ACCESS_SHADER_RESOURCE, VERTEX | PIXEL | COMPUTE | SYNC_RAYTRACING | SYNC_BUILD_RTAS),
+        // STREAM_OUTPUT.
+        (0x100, VERTEX),
+        (ACCESS_INDIRECT_ARGUMENT, SYNC_EXECUTE_INDIRECT),
+        (ACCESS_COPY_DEST, SYNC_COPY),
+        (ACCESS_COPY_SOURCE, SYNC_COPY),
+        // RESOLVE_DEST, RESOLVE_SOURCE.
+        (0x1000, 0x400),
+        (0x2000, 0x400),
+        (ACCESS_RTAS_READ, RTAS | EMIT),
+        (ACCESS_RTAS_WRITE, RTAS),
+        // SHADING_RATE_SOURCE.
+        (0x1_0000, 0x10 | SYNC_ALL_SHADING),
+        (ACCESS_NO_ACCESS, u32::MAX),
+    ]
+};
+
+/// Whether D3D12 takes `sync` and `access` as one side of a barrier: ALL
+/// and NONE alone, NONE with no access only, and every access with a stage
+/// it is allowed with ([`STAGES`]).
+#[cfg(test)]
+fn pair_allowed(sync: u32, access: u32) -> bool {
+    if sync == SYNC_NONE {
+        return access == ACCESS_NO_ACCESS;
+    }
+    if sync & SYNC_ALL != 0 {
+        return sync == SYNC_ALL;
+    }
+    access == ACCESS_NO_ACCESS
+        || (access & ACCESS_NO_ACCESS == 0
+            && STAGES.iter().all(|&(a, stages)| access & a == 0 || sync & stages != 0))
 }
 
 /// What a group of an unknown type or an entry with a value outside the
@@ -1142,7 +1208,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    list.list.barrier(&[wait.global()], &[]);
 }
 
 /// Before a copy on the card from a buffer the list's shaders, or those of
@@ -1272,7 +1338,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
+            list.list.barrier(&read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1337,7 +1403,7 @@ pub(crate) fn buffer_wait(list: &HostList, global: Global) {
         list.note_op(|| format!("wait (ours, after a title barrier on buffers): global {}", global.text()));
         other_barrier(list);
     }
-    record(&list.list7, &[global], &[]);
+    list.list.barrier(&[global], &[]);
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
@@ -1346,7 +1412,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    record(&list.list7, &[FULL], &[]);
+    list.list.barrier(&[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
@@ -2459,7 +2525,7 @@ mod device_copy_source_tests {
         }
     }
 
-    fn buffer(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+    pub(super) fn buffer(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
         let props = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -2478,7 +2544,7 @@ mod device_copy_source_tests {
         made.expect("a buffer")
     }
 
-    fn shader(source: &str, target: windows::core::PCSTR) -> Vec<u8> {
+    pub(super) fn shader(source: &str, target: windows::core::PCSTR) -> Vec<u8> {
         crate::host::compile(source, windows::core::s!("main"), target).expect("a shader of the test compiles")
     }
 
@@ -2486,7 +2552,7 @@ mod device_copy_source_tests {
         D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() }
     }
 
-    fn compute_pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, code: &[u8]) -> ID3D12PipelineState {
+    pub(super) fn compute_pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, code: &[u8]) -> ID3D12PipelineState {
         // SAFETY: the description borrows live objects and bytes through the call.
         unsafe {
             device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -2532,7 +2598,7 @@ mod device_copy_source_tests {
     }
 
     /// Runs one list after another on a new queue, then waits for them.
-    fn run(device: &ID3D12Device, lists: u32, mut record: impl FnMut(u32, &ID3D12GraphicsCommandList, &ID3D12GraphicsCommandList7)) {
+    pub(super) fn run(device: &ID3D12Device, lists: u32, mut record: impl FnMut(u32, &ID3D12GraphicsCommandList, &ID3D12GraphicsCommandList7)) {
         // SAFETY: plain D3D12 calls on objects made here; the lists are kept until their run
         // was waited for.
         unsafe {
@@ -2672,7 +2738,7 @@ mod device_copy_source_tests {
 
     /// The default adapter and WARP, each with its device and a root signature of a constant,
     /// an unordered access view and a shader resource view (root views).
-    fn devices() -> Vec<(String, bool, ID3D12Device, ID3D12RootSignature)> {
+    pub(super) fn devices() -> Vec<(String, bool, ID3D12Device, ID3D12RootSignature)> {
         let mut out = Vec::new();
         // SAFETY: plain D3D12 and DXGI calls with valid out pointers.
         unsafe {

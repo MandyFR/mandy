@@ -2810,7 +2810,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             }
             let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
             let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
-            let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
+            // (What the list owes is recorded below, where this copy needs it: `raw`.)
+            let Ok(l4) = l.list.raw().cast::<ID3D12GraphicsCommandList4>() else {
                 gone(m, dest);
                 return false;
             };
@@ -2841,12 +2842,26 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             let pre_barriers = pre_targets.map(uav_barrier_for);
             l.note_rt_write();
             l.noted_barrier();
-            // SAFETY: an open list; both structures (and the process-lifetime positions pool)
-            // live while the list holds them.
-            unsafe {
-                l4.ResourceBarrier(&pre_barriers[..pre_len]);
-                l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
+            // With `LEONIDA_RT_PARALLEL_BLAS`: what the copy reads and writes, its wait put off.
+            let parallel = crate::perf_flags::rt_parallel_blas();
+            let mut memory = Vec::new();
+            if parallel {
+                memory.extend([span_of(from_gpu, from.size), span_of(gpu, size)]);
+                if let (Some(f), Some(r)) = (&from_range, &range) {
+                    memory.extend([f, r].map(|p| span_of(ready.copies.gpu + p.at, p.len)));
+                }
+                let beside = l.list.rt_batch(&memory, top);
+                if !beside {
+                    l.list.rt_before();
+                }
+                count_batch(beside);
+            } else {
+                // SAFETY: an open list; both structures (and the process-lifetime positions
+                // pool) live while the list holds them.
+                unsafe { l.list.ResourceBarrier(&pre_barriers[..pre_len]) };
             }
+            // SAFETY: an open list; both structures live while the list holds them.
+            unsafe { l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how) };
             if let (Some(f), Some(r)) = (&from_range, &range) {
                 let copies = &ready.copies;
                 copies.copy.bind(l);
@@ -2858,7 +2873,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                     let constants = [f.at as u32, r.at as u32, quads, groups * 64];
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
-                    l.list.Dispatch(groups, 1, 1);
+                    // (`raw`: the waits of both copies are recorded, or not needed)
+                    l.list.raw().Dispatch(groups, 1, 1);
                 }
                 l.hold(Box::new([f.clone(), r.clone()]));
                 state.host_compute_lost();
@@ -2866,7 +2882,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             }
             // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
             unsafe {
-                if copy_positions {
+                if parallel {
+                    l.list.rt_batch_done(&memory, top);
+                } else if copy_positions {
                     l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)]);
                 } else {
                     l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
@@ -3523,6 +3541,32 @@ fn next_indexed<'a, T>(items: &'a [(usize, T)], cursor: &mut usize, index: usize
 }
 
 #[cfg(test)]
+mod batch_tests {
+    use super::{Batch, span_of};
+
+    #[test]
+    fn builds_of_one_level_make_a_batch_and_others_do_not() {
+        let of = |tops: &[bool], built: &[usize], copied| {
+            Batch::of(tops.iter().copied(), built.iter().copied(), copied)
+        };
+        assert_eq!(of(&[false, false], &[0, 1], false), Some(Batch { top: false }));
+        assert_eq!(of(&[true, true], &[0, 1], false), Some(Batch { top: true }));
+        // A top level beside bottom levels reads them.
+        assert_eq!(of(&[false, true], &[0, 1], false), None);
+        assert_eq!(of(&[false, true, false], &[0, 2], false), Some(Batch { top: false }), "only what is built counts");
+        assert_eq!(of(&[false], &[], false), None);
+        assert_eq!(of(&[false], &[0], true), None, "a size copied on the card waits for the builds");
+    }
+
+    #[test]
+    fn a_span_is_never_empty_and_never_wraps() {
+        assert_eq!(span_of(0x100, 0x20), (0x100, 0x120));
+        assert_eq!(span_of(0x100, 0), (0x100, 0x101));
+        assert_eq!(span_of(u64::MAX - 1, 8), (u64::MAX - 1, u64::MAX));
+    }
+}
+
+#[cfg(test)]
 mod record_jobs_marks_tests {
     /// `record_jobs` marks its list as writing ray-tracing data before
     /// anything it records and before any return past the empty-jobs test:
@@ -3625,7 +3669,9 @@ mod indexed_table_tests {
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = leonida_tracy::zone!("ray tracing: host structure builds recorded");
-    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    // (`raw`: what the list owes is recorded where these builds need it, below; every command
+    // ahead of them goes through `l.list`, which records it first.)
+    let Ok(l4) = l.list.raw().cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
@@ -4107,12 +4153,44 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // One barrier for the builds and the copies of the positions: both read what shaders
     // wrote earlier on this list (skinned vertices), and a copy written again in place may
     // have been read by a dispatch before it.
-    let mut before = vec![uav_barrier()];
-    if let Some(p) = &post {
-        before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    //
+    // With `LEONIDA_RT_PARALLEL_BLAS`, none where the builds before these on the list are of the
+    // same level and write other memory, with nothing recorded since ([`Batch`]).
+    let parallel = crate::perf_flags::rt_parallel_blas();
+    let batch = if parallel {
+        Batch::of(
+            jobs.iter().map(|j| j.top),
+            descs.iter().map(|d| d.1),
+            descs.iter().any(|(_, k, slot)| slot.is_some() && jobs[*k].posts.iter().any(|&at| size_by_card(at))),
+        )
+    } else {
+        None
+    };
+    let mut memory: Vec<(u64, u64)> = Vec::new();
+    if let Some(batch) = &batch {
+        memory.reserve(descs.len() * 2 + writes.len());
+        for ((desc, ..), &(at, need, dest_size)) in descs.iter().zip(&scratch_at) {
+            memory.push(span_of(at.unwrap_or_else(|offset| base + offset), need));
+            memory.push(span_of(desc.DestAccelerationStructureData, dest_size));
+        }
+        memory.extend(writes.iter().map(|(_, r)| span_of(ready.copies.gpu + r.at, r.len)));
+        let beside = l.list.rt_batch(&memory, batch.top);
+        if !beside {
+            l.list.rt_before();
+        }
+        count_batch(beside);
+    } else if parallel {
+        l.list.rt_before();
+    } else {
+        let mut before = vec![uav_barrier()];
+        if let Some(p) = &post {
+            before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        }
+        // SAFETY: an open list; the post-build buffer is new, in the common state.
+        unsafe { l.list.ResourceBarrier(&before) };
     }
-    // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
+    // (With `parallel` the post-build buffer is left in the common state, which the builds'
+    // first write to it takes it out of by itself: a buffer is promoted.)
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -4132,7 +4210,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let mut active_scratch: Vec<(u64, u64)> = Vec::new();
         let mut active_dest: Vec<(u64, u64)> = Vec::new();
         let cross = uav_barriers();
-        for ((desc, _, slot), &(at, need, dest_size)) in descs.iter_mut().zip(&scratch_at) {
+        let mut level = None;
+        for ((desc, k, slot), &(at, need, dest_size)) in descs.iter_mut().zip(&scratch_at) {
             let s_addr = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
@@ -4144,7 +4223,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if barrier == BatchBarrier::Crossed {
                 acted(S_BARRIERS, 1, "LEONIDA_RT_UAV_BARRIERS", "UAV barriers added around structure inputs, builds and copies");
             }
-            if barrier.needed() {
+            if parallel {
+                // (a top level reads the bottom levels built before it in the call)
+                let top = jobs[*k].top;
+                if level.replace(top).is_some_and(|before| before != top) || barrier.needed() {
+                    l.list.rt_between();
+                }
+            } else if barrier.needed() {
                 l4.ResourceBarrier(&[uav_barrier()]);
             }
             desc.ScratchAccelerationStructureData = s_addr;
@@ -4154,17 +4239,77 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        match &batch {
+            Some(batch) => l.list.rt_batch_done(&memory, batch.top),
+            None if parallel => l.list.rt_after(),
+            None => l4.ResourceBarrier(&[uav_barrier()]),
+        }
     }
     for (dest, resource, gpu, span, holds, generation) in tops {
         shown_built(l, dest, &resource, gpu, &span, &holds, generation);
     }
-    give_sizes(l, post.as_ref(), &jobs, &descs);
+    give_sizes(l, post.as_ref(), &jobs, &descs, parallel);
     if let Some(scratch) = &scratch {
         l.keep(scratch);
     }
     drop(jobs);
     passes
+}
+
+/// `len` bytes of card memory at `at`, as `[from, to)`.
+fn span_of(at: u64, len: u64) -> (u64, u64) {
+    (at, at.saturating_add(len.max(1)))
+}
+
+/// Whether the compacted size the title asks at `at` is copied there on the card ([`give_sizes`]):
+/// not at a piece's address (refused), nor in memory the GPU owns (stored when the list has run).
+fn size_by_card(at: u64) -> bool {
+    !crate::pieces::holds(at, 8) && !crate::regions::owned(at as usize, 8)
+}
+
+/// The builds of one call as a batch that may run beside those of the calls before it
+/// (`LEONIDA_RT_PARALLEL_BLAS`, [`crate::barriers::Recorder::rt_batch`]). From another port
+/// (docs/credits.md).
+#[derive(Debug, PartialEq, Eq)]
+struct Batch {
+    /// Their level: top levels, or bottom levels.
+    top: bool,
+}
+
+impl Batch {
+    /// The builds `built` (places in the call's jobs, whose levels are `tops`), or none: builds of
+    /// both levels (the top one reads the bottom ones), or a compacted size copied on the card
+    /// behind them (`sizes_copied`), which waits for them at once.
+    fn of(tops: impl Iterator<Item = bool>, built: impl Iterator<Item = usize>, sizes_copied: bool) -> Option<Batch> {
+        if sizes_copied {
+            return None;
+        }
+        let tops: Vec<bool> = tops.collect();
+        let mut level = None;
+        for k in built {
+            if level.replace(tops[k]).is_some_and(|before| before != tops[k]) {
+                return None;
+            }
+        }
+        level.map(|top| Batch { top })
+    }
+}
+
+/// Counts a batch recorded with `LEONIDA_RT_PARALLEL_BLAS`, and says now and then how many ran
+/// beside the one before (`beside`), with no wait between.
+fn count_batch(beside: bool) {
+    static BATCHES: AtomicU64 = AtomicU64::new(0);
+    static BESIDE: AtomicU64 = AtomicU64::new(0);
+    let beside = BESIDE.fetch_add(u64::from(beside), Ordering::Relaxed) + u64::from(beside);
+    let batches = BATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+    if batches.is_power_of_two() && batches >= 64 {
+        tracing::info!(
+            batches,
+            beside,
+            "host ray tracing: calls of builds and structure copies, and those run beside the one before \
+             (LEONIDA_RT_PARALLEL_BLAS)"
+        );
+    }
 }
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
@@ -4191,19 +4336,28 @@ fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
 /// two BVH frames later). As a title copy into that memory is (`list.rs` `copy_owned`): a
 /// buffer object there leaves its class first; a destination whose copy is the GPU's own
 /// memory, or that has no copy, is not answered (counted).
+///
+/// With `lazy` (`LEONIDA_RT_PARALLEL_BLAS`) the buffer is made a copy's source at the first size
+/// copied on the card, and nothing is recorded where there is none.
 fn give_sizes(
     l: &HostList,
     post: Option<&Arc<PostBuild>>,
     jobs: &[Job],
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
+    lazy: bool,
 ) {
+    // Whether the buffer is a copy's source, and whether a size was copied.
+    let (mut source, mut copied) = (false, false);
     if let Some(post) = post {
-        // SAFETY: an open list; the buffer was written by this list's builds.
-        unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
-            ]);
+        if !lazy {
+            // SAFETY: an open list; the buffer was written by this list's builds.
+            unsafe {
+                l.list.ResourceBarrier(&[
+                    transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    uav_barrier(),
+                ]);
+            }
+            source = true;
         }
         l.keep(&post.resource);
     }
@@ -4241,6 +4395,19 @@ fn give_sizes(
                 C[C_POST_NO_COPY].fetch_add(1, Ordering::Relaxed);
                 continue;
             };
+            if !source {
+                // (through `l.list`: the wait behind the builds is recorded first)
+                // SAFETY: an open list; the buffer was written by this list's builds.
+                unsafe {
+                    l.list.ResourceBarrier(&[transition(
+                        &post.resource,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                }
+                source = true;
+            }
+            copied = true;
             copy.refresh(l, dest, 8, Ask::sized(Who::RtRange, 8));
             copy.gpu_writes(l, dest, 8);
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
@@ -4249,8 +4416,10 @@ fn give_sizes(
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    if !lazy || copied {
+        // SAFETY: an open list.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    }
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
@@ -4326,6 +4495,9 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
     l.used_pipeline("[layer: position copies]");
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
+    // What these passes need is recorded ahead of them, whatever else the list owes
+    // ([`record_jobs`]).
+    let list = l.list.raw();
     let align = |a: u64| (a & !15, (a & 15) as u32);
     // The ranges written since the last barrier on the pool ([`uav_barriers`]): two builds of
     // one call may share a bottom level's copy, and its second write must follow the first.
@@ -4335,7 +4507,7 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
         if ordered {
             if written.contains(&range.at) {
                 // SAFETY: an open list; the pool lives as long as the process.
-                unsafe { l.list.ResourceBarrier(&[uav_barrier_for(&copies._pool)]) };
+                unsafe { list.ResourceBarrier(&[uav_barrier_for(&copies._pool)]) };
                 written.clear();
                 acted(S_BARRIERS, 1, "LEONIDA_RT_UAV_BARRIERS", "UAV barriers added around structure inputs, builds and copies");
             }
@@ -4381,12 +4553,12 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
             // SAFETY: an open list; the inputs live while the list holds them (their copies, the
             // call's decode buffer), the pool as long as the process.
             unsafe {
-                l.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-                l.list.SetComputeRootShaderResourceView(1, vb);
-                l.list.SetComputeRootShaderResourceView(2, ib);
-                l.list.SetComputeRootShaderResourceView(3, tf);
-                l.list.SetComputeRootUnorderedAccessView(4, copies.gpu + range.at);
-                l.list.Dispatch(groups, 1, 1);
+                list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+                list.SetComputeRootShaderResourceView(1, vb);
+                list.SetComputeRootShaderResourceView(2, ib);
+                list.SetComputeRootShaderResourceView(3, tf);
+                list.SetComputeRootUnorderedAccessView(4, copies.gpu + range.at);
+                list.Dispatch(groups, 1, 1);
             }
             first += triangles;
         }

@@ -305,6 +305,16 @@ pub(crate) fn stream_budget_elastic() -> bool {
     env_default_on(&ON, "LEONIDA_STREAM_BUDGET_ELASTIC", "elastic streamed pool budget on a small card")
 }
 
+/// Whether ray-tracing builds and structure copies that title calls record
+/// one after another, of one level and on different memory, run beside each
+/// other on the card (`LEONIDA_RT_PARALLEL_BLAS`; off unless asked for): the
+/// wait behind a call is put off until a command needs it
+/// (`crate::barriers::Recorder`). From another port (docs/credits.md).
+pub(crate) fn rt_parallel_blas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_RT_PARALLEL_BLAS", "ray-tracing builds of one level beside each other")
+}
+
 /// Whether a build is checked again when it is recorded against the bytes the
 /// call placed it in, in a committed block of the title's structure memory as
 /// in a reserved one (`crate::rt` `build_write_size`; on by default, `0` checks

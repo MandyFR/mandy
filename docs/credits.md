@@ -145,6 +145,12 @@ What Mandy takes from each project, file by file. The short list is in the READM
   of the mip handles' send finding each texture of a burst through a map of their addresses, in place of a look
   through every one before it (`crate::mips::first_seen`, `Host::mips_send` in `crates/leonida-gpu/src/host.rs`);
   the parity test and the time on the frame-rate line are written here.
+- **[larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better)** (GPL-3.0-or-later), a fork of `larpcity/larp`:
+  its `a712fff` (v0.6.2) is the source of the work on the card's waits in `crates/leonida-gpu/src/barriers.rs`,
+  `crates/leonida-gpu/src/barriers/recorder.rs` and `crates/leonida-gpu/src/rt.rs`: ray-tracing builds and structure
+  copies beside each other, with the wait behind them put off (`LEONIDA_RT_PARALLEL_BLAS`). Its flush ahead of each
+  place that records a command is made here by the list itself (`Recorder`), and the stages, the tests and the device
+  tests are written here.
 - **Kestrel** (GPL-3.0), version 0.15: the early send of the copies queued before a submission to the copy queue
   (`LEONIDA_COPY_EARLY`, `crates/leonida-gpu/src/host.rs` `Host::copy_early`), reimplemented on our submission path.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
