@@ -16,7 +16,12 @@
 //!   has a lower number than every task that took it in this run
 //!   ([`Gate::take`]). Every task that asks then has the pass in a
 //!   list submitted no later than its own, whatever the order they were
-//!   recorded in.
+//!   recorded in;
+//! - but not behind a task that took it at its turn: every lower task had
+//!   been started by then, as in the title's own order, where one that asks
+//!   after a higher one has the pass a list late (the shortcut
+//!   `heap_buffers` names). To take it again there too cost a tenth of the
+//!   frames a wait of up to 14 ms for the first pass.
 //!
 //! Recording ray-tracing structures also goes by the order of recording: a
 //! build reads the layer's map of structures (`crate::rt`) as the builds
@@ -41,6 +46,8 @@ static AGAIN: AtomicU64 = AtomicU64::new(0);
 struct Task {
     run: u64,
     number: u16,
+    /// It was started ahead of its turn: lower ones wait to be.
+    ahead: bool,
     noted: Noted,
 }
 
@@ -84,10 +91,11 @@ pub struct Recording {
     before: Option<Task>,
 }
 
-/// This thread records task `number` of the run under way.
-pub fn recording(number: u32) -> Recording {
+/// This thread records task `number` of the run under way, started `ahead`
+/// of its turn or not.
+pub fn recording(number: u32, ahead: bool) -> Recording {
     let run = RUN.load(Ordering::Acquire);
-    let task = u16::try_from(number).ok().filter(|_| run != 0).map(|number| Task { run, number, noted: Noted::default() });
+    let task = u16::try_from(number).ok().filter(|_| run != 0).map(|number| Task { run, number, ahead, noted: Noted::default() });
     Recording { before: TASK.replace(task) }
 }
 
@@ -172,7 +180,9 @@ impl Gate {
         let again = self.taken(frame);
         // The carrier first: who finds the frame's pass taken finds by whom.
         if let Some(t) = TASK.get() {
-            self.carrier.store(kept(self.carrier.load(Ordering::Relaxed), t.run, t.number), Ordering::Release);
+            // (One at its turn counts as the lowest: no task is to be started that is behind it and submitted before it.)
+            let number = if t.ahead { t.number } else { 0 };
+            self.carrier.store(kept(self.carrier.load(Ordering::Relaxed), t.run, number), Ordering::Release);
         }
         crate::draw::admit_heap_pass_frame(&self.frame, frame);
         if again {
@@ -201,9 +211,35 @@ pub fn taken_again() -> u64 {
 mod tests {
     use super::*;
 
-    /// What this thread records: a task of a run of the test's own.
+    /// What this thread records: a task of a run of the test's own, started
+    /// ahead of its turn.
     fn records(run: u64, number: u16) {
-        TASK.set(Some(Task { run, number, noted: Noted::default() }));
+        TASK.set(Some(Task { run, number, ahead: true, noted: Noted::default() }));
+    }
+
+    #[test]
+    fn behind_a_task_at_its_turn_the_pass_is_not_taken_again() {
+        // Tasks that ask, in this order: the number, and whether it was started ahead.
+        let takes = |asked: &[(u16, bool)]| {
+            let gate = Gate::new();
+            let took: Vec<u16> = asked
+                .iter()
+                .filter(|&&(number, ahead)| {
+                    TASK.set(Some(Task { run: 3, number, ahead, noted: Noted::default() }));
+                    gate.take(10).is_some()
+                })
+                .map(|t| t.0)
+                .collect();
+            TASK.set(None);
+            took
+        };
+        // All at their turn, however they ask: once, as before.
+        assert_eq!(takes(&[(6, false), (4, false), (5, false)]), [6]);
+        // One started ahead took it: the first lower one that asks takes it again, and if that one was at its turn no other.
+        assert_eq!(takes(&[(40, true), (9, false), (4, false)]), [40, 9]);
+        assert_eq!(takes(&[(40, true), (9, true), (4, false), (2, false)]), [40, 9, 4]);
+        // One ahead behind one at its turn: served.
+        assert_eq!(takes(&[(9, false), (3, true)]), [9]);
     }
 
     /// The tasks that take the pass when tasks ask in this order in run
@@ -305,12 +341,12 @@ mod tests {
     fn a_recording_ends_with_its_guard_even_by_a_panic() {
         run_started();
         {
-            let outer = recording(12);
+            let outer = recording(12, false);
             assert_eq!(outer.noted(), Noted::default());
             note(|n| n.asked = true);
             assert_eq!(outer.noted(), Noted { asked: true, built: false });
             let unwound = std::panic::catch_unwind(|| {
-                let inner = recording(3);
+                let inner = recording(3, true);
                 assert_eq!(inner.noted(), Noted::default(), "another task did not ask");
                 builds();
                 assert_eq!(inner.noted(), Noted { asked: false, built: true });
@@ -321,7 +357,7 @@ mod tests {
         }
         assert!(TASK.get().is_none());
         // A number no batch has is not kept.
-        let _odd = recording(70_000);
+        let _odd = recording(70_000, false);
         assert!(TASK.get().is_none());
     }
 }

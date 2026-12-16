@@ -1190,7 +1190,7 @@ fn mapped<T>(m: &mut BTreeMap<u64, Arc<T>>, at: u64, s: &Arc<T>) -> Option<Arc<T
 #[test]
 fn a_structure_mapped_is_noted_for_the_phase_that_builds_it() {
     crate::phaseorder::run_started();
-    let recording = crate::phaseorder::recording(3);
+    let recording = crate::phaseorder::recording(3, false);
     assert!(!recording.noted().built);
     let mut m = BTreeMap::new();
     assert!(mapped(&mut m, 0x100, &Arc::new(1)).is_none());
