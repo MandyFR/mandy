@@ -3718,8 +3718,23 @@ fn tiles_after_copies() -> bool {
     })
 }
 
-/// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+/// Places of a list's `held_lately`. In a profile of two drives 8 places
+/// sent 18 % of the asks to the lock, 88 % of those for a copy already held.
+const HELD_LATELY: usize = 128;
+
+/// Places of a list's `read_lately`.
+const READ_LATELY: usize = 128;
+
+/// The legacy states of a texture the shaders read, as `crate::draw` asks
+/// them: the one use `read_lately` answers.
+const SHADER_READ: u32 = 0x40 | 0x80;
+
+/// The place of `address` among `places` (a power of two): its bits above 6
+/// (what is kept here is its own line of memory at least) folded, as
+/// allocations of one size leave the low ones of them alike.
+fn lately_place(address: usize, places: usize) -> usize {
+    ((address >> 6) ^ (address >> 13) ^ (address >> 20)) & (places - 1)
+}
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -3735,6 +3750,14 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// Textures the list named lately whose last use is a shader's read
+    /// ([`SHADER_READ`]), each at the place its address falls on, 0 for
+    /// none: [`HostList::uses`] for that same read again changes nothing and
+    /// returns with no lock. Written with `named` locked, at every use that
+    /// is not answered here (another use of the texture takes it out), and
+    /// emptied with it ([`HostList::clear`]), so a texture found here was
+    /// last read, and is held.
+    read_lately: [std::sync::atomic::AtomicUsize; READ_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -8377,7 +8400,8 @@ impl Host {
                 list,
                 list7,
                 deferred: Mutex::default(),
-                held_lately: Default::default(),
+                held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+                read_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -12808,7 +12832,13 @@ impl HostList {
         }
         crate::query::reset(self);
         self.zones.reset();
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            named.clear();
+            for read in &self.read_lately {
+                read.store(0, Ordering::Relaxed);
+            }
+        }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
@@ -12870,6 +12900,19 @@ impl HostList {
     /// first ([`Named::last`]).
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
+        let address = std::sync::Arc::as_ptr(copy) as usize;
+        let place = &self.read_lately[lately_place(address, READ_LATELY)];
+        // The texture's last use of the list is this one: everything below
+        // finds itself done. (Not in diagnostics builds, which note every
+        // use; a texture of the layer's own may have to be moved again.)
+        #[cfg(not(feature = "diagnostics"))]
+        if wanted == SHADER_READ
+            && crate::perf_flags::list_lately()
+            && place.load(Ordering::Relaxed) == address
+            && copy.rest().is_none()
+        {
+            return false;
+        }
         let legal = legal_for(copy.flags(), wanted);
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
@@ -12891,7 +12934,7 @@ impl HostList {
         let class = use_class(wanted);
         let (before, _new) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            let n = named.entry(address).or_insert_with(|| Named::of(copy));
             let before = std::mem::replace(&mut n.last, class);
             if before != class {
                 n.seen = 0;
@@ -12899,6 +12942,9 @@ impl HostList {
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
             n.write |= write;
+            // Another use than a shader's read empties the place: the
+            // texture's own read goes, or another's, asked again later.
+            place.store(if wanted == SHADER_READ { address } else { 0 }, Ordering::Relaxed);
             (before, new)
         };
         // Diagnostics: what the title's barriers say of the texture where
@@ -14082,8 +14128,10 @@ impl HostList {
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        // (A copy is its own line of memory at least: the bits above 6.)
-        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+        // With the switch off, the 8 places of before, by the bits above 6
+        // (a copy is its own line of memory at least).
+        let place = if crate::perf_flags::list_lately() { lately_place(copy, HELD_LATELY) } else { (copy >> 6) % 8 };
+        let lately = &self.held_lately[place];
         let first = if lately.load(Ordering::Relaxed) == copy {
             false
         } else {
@@ -20980,6 +21028,7 @@ pub(crate) mod pix_test_support {
             list7,
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+            read_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),
@@ -21024,6 +21073,112 @@ pub(crate) mod pix_test_support {
             first_use: Mutex::default(),
         };
         (host_list, MockListLog { ops, failures })
+    }
+
+    #[test]
+    fn lately_places_are_in_range_and_spread_same_size_allocations() {
+        for places in [8, HELD_LATELY, READ_LATELY] {
+            assert!(places.is_power_of_two());
+            assert!((0..10_000_usize).all(|i| lately_place(i.wrapping_mul(0x1_0101), places) < places));
+        }
+        // 128 allocations of one size: by the bits above 6 alone those 1 KiB
+        // apart share 8 places.
+        for size in [0x40, 0x80, 0x180, 0x200, 0x240, 0x400, 0x800, 0x1000] {
+            let taken: std::collections::HashSet<_> =
+                (0..128).map(|i| lately_place(0x1f0_0000_0000 + i * size, 128)).collect();
+            assert!(taken.len() > 80, "{size:#x}: {}", taken.len());
+        }
+    }
+
+    /// Reads answered with no lock leave what a list notes of its textures,
+    /// and what it answers, as the uses noted one by one do, over mixed uses
+    /// and a reset.
+    #[test]
+    fn uses_answered_lately_note_what_uses_noted_one_by_one_do() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        // SAFETY: plain creation calls; the textures are the software
+        // adapter's, where there is one.
+        let textures = unsafe {
+            let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory4 =
+                windows::Win32::Graphics::Dxgi::CreateDXGIFactory2(Default::default()).unwrap();
+            let Ok(warp) = factory.EnumWarpAdapter::<windows::Win32::Graphics::Dxgi::IDXGIAdapter>() else {
+                eprintln!("no WARP adapter: not tested");
+                return;
+            };
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&warp, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 4,
+                Height: 4,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            // More textures than places, so that they push each other out.
+            (0..READ_LATELY + 40)
+                .map(|_| {
+                    let mut texture: Option<ID3D12Resource> = None;
+                    device
+                        .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut texture)
+                        .unwrap();
+                    crate::resource::HostTexture::first_use_fixture(texture.unwrap())
+                })
+                .collect::<Vec<_>>()
+        };
+        let (list, _log) = mock_host_list();
+        let mut random = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = |n: u64| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            (random >> 20) % n
+        };
+        for _round in 0..3 {
+            let mut noted: std::collections::HashMap<usize, (u32, u32, bool)> = Default::default();
+            let (mut changes, mut writes) = (list.uses_key().1, list.texture_writes());
+            for _ in 0..20_000 {
+                let i = next(textures.len() as u64) as usize;
+                // Mostly shaders' reads, as a frame asks them.
+                let wanted = match next(12) {
+                    0 => 0x8,
+                    1 => 0x4,
+                    2 => 0x800,
+                    3 => 0x40,
+                    _ => SHADER_READ,
+                };
+                let (last, seen, write) = noted.entry(i).or_default();
+                let class = use_class(wanted);
+                let changed = *last != class;
+                if changed {
+                    changes += 1;
+                    writes += u64::from(wanted & WRITE_STATES != 0 && *last != 0);
+                    (*last, *seen) = (class, 0);
+                }
+                *seen |= wanted;
+                *write |= wanted & WRITE_STATES != 0;
+                assert_eq!(list.uses(i as _, &textures[i], wanted), changed);
+                assert_eq!((list.uses_key().1, list.texture_writes()), (changes, writes));
+            }
+            {
+                let named = list.named.lock().unwrap();
+                assert_eq!(named.len(), noted.len());
+                for (i, want) in &noted {
+                    let n = &named[&(std::sync::Arc::as_ptr(&textures[*i]) as usize)];
+                    assert_eq!((n.last, n.seen, n.write), *want);
+                }
+            }
+            let wrote = list.wrote().len();
+            assert_eq!(wrote, noted.values().filter(|n| n.2).count());
+            list.clear();
+            assert!(list.read_lately.iter().all(|r| r.load(Ordering::Relaxed) == 0));
+        }
     }
 
     #[test]

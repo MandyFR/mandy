@@ -233,6 +233,15 @@ pub(crate) fn placed_ready() -> bool {
     env_default_on(&ON, "LEONIDA_PLACED_READY", "streamed textures' table entries not walked again at every bind")
 }
 
+/// Whether a list answers a texture use it noted last, and a copy it already
+/// holds, from its own short tables with no lock (`LEONIDA_LIST_LATELY`,
+/// `crate::host` `HostList::uses` and `hold_copy`; on by default, `0` turns
+/// it off: 8 places for the held copies, none for the uses).
+pub(crate) fn list_lately() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_LIST_LATELY", "a list's last texture uses and held copies answered with no lock")
+}
+
 /// Whether the logs of ended views and of host copy changes keep 262,144
 /// entries each instead of 16,384 and 4,096, read by direct index
 /// (`LEONIDA_STREAM_HISTORY`, `crate::descriptor::history_window`; on by
