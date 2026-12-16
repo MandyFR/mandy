@@ -134,7 +134,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   (`crates/leonida-gpu/src/pipeline/blobs.rs`, `crates/leonida-gpu/src/pipeline/library.rs`).
 - **[Kosko4578/yotikz](https://github.com/Kosko4578/yotikz)** (GPL-3.0): its `10f0735e7` is the source of the heap buffer
   views pass shared out to scoped threads (`crates/leonida-gpu/src/viewpass.rs`, `LEONIDA_VIEW_PASS_THREADS`).
-- **larp-amd** (GPL-3.0-only): the idea of its `note_buffer`, that a slot named only by our own making is not named again; the code is written here (`LEONIDA_VIEW_PASS_ECHO_SKIP`, `crates/leonida-gpu/src/descriptor/host.rs` `Named`).
+- **iceboerg00/larp-amd** (GPL-3.0-only), tag `amd-4.7.3`: the idea of its `note_buffer`, that a slot named only by our own making is not named again (the idea only; the code is rewritten here: `LEONIDA_VIEW_PASS_ECHO_SKIP`, `crates/leonida-gpu/src/descriptor/host.rs` `Named`).
 - **Kestrel** (GPL-3.0), version 0.15: the early send of the copies queued before a submission to the copy queue
   (`LEONIDA_COPY_EARLY`, `crates/leonida-gpu/src/host.rs` `Host::copy_early`), reimplemented on our submission path.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own

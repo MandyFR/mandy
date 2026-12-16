@@ -164,7 +164,7 @@ pub(crate) fn look_in_order<T: Sync, P: Send>(
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// The passes' counts since the last line ([`line`]), at these indices.
-static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 /// Passes, and those shared out to threads.
 const PASSES: usize = 0;
 const SHARED: usize = 1;
@@ -188,8 +188,16 @@ const SAME: usize = 8;
 /// pass at the pass before.
 const ECHOES: usize = 9;
 /// Of the echoes `LEONIDA_VIEW_PASS_ECHO_CHECK` looked at, those whose view
-/// changed (what a skip would have missed).
-const GAPS: usize = 10;
+/// changed and that a skip would have caught up the same pass (delayed).
+const DELAYED: usize = 10;
+/// The echoes the pass looks at again after its looks, those something else
+/// named since it began ([`crate::draw`]'s `late_echoes`).
+const REDONE: usize = 11;
+/// Those whose view changed and that a skip would have missed (lost), by
+/// cause: their copy was absent, their copy changed, another change.
+const LOST: usize = 12;
+/// How many causes of a lost echo ([`LOST`] and the two after it).
+pub(crate) const LOST_CAUSES: usize = 3;
 
 /// Whether the slots only the pass's own making named are left out of its
 /// next look (`LEONIDA_VIEW_PASS_ECHO_SKIP=1`), read once.
@@ -205,9 +213,24 @@ pub(crate) fn echo_check() -> bool {
     *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_VIEW_PASS_ECHO_CHECK"))
 }
 
-/// Counts an echo whose view changed (`LEONIDA_VIEW_PASS_ECHO_CHECK`).
-pub(crate) fn tally_gap() {
-    COUNTS[GAPS].fetch_add(1, Relaxed);
+/// Whether echoes are kept track of at all: one of the two switches is on.
+/// Off, nothing of them is kept, counted or looked at.
+pub(crate) fn echo_tracked() -> bool {
+    echo_skip() || echo_check()
+}
+
+/// Counts the echoes whose view changed in a pass of the check, `delayed`
+/// (caught up by the pass's late look) and `lost` by cause.
+pub(crate) fn tally_echo_changes(delayed: u64, lost: [u64; LOST_CAUSES]) {
+    COUNTS[DELAYED].fetch_add(delayed, Relaxed);
+    for (n, count) in lost.into_iter().enumerate() {
+        COUNTS[LOST + n].fetch_add(count, Relaxed);
+    }
+}
+
+/// Counts `n` echoes looked at again late (or, in the check, that would be).
+pub(crate) fn tally_redone(n: usize) {
+    COUNTS[REDONE].fetch_add(n as u64, Relaxed);
 }
 
 /// Counts `n` slots named only by our own making (`HostHeap::buffer_changes`).
@@ -228,7 +251,7 @@ pub(crate) fn tally_changed(changed: bool) {
 /// copy table's read lock); the slots looked at again, what stays on the
 /// pass's thread.
 pub(crate) fn line(frames: f64) {
-    let [passes, shared, look_us, spread_us, answered, again, alone, changed, same, echoes, gaps] =
+    let [passes, shared, look_us, spread_us, answered, again, alone, changed, same, echoes, delayed, redone, lost0, lost1, lost2] =
         std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     if passes == 0 || frames <= 0.0 {
         return;
@@ -249,7 +272,19 @@ pub(crate) fn line(frames: f64) {
         same as f64 / frames,
         echoes as f64 / frames,
         if echo_check() {
-            format!(" ({:.2} of them with a changed view)", gaps as f64 / frames)
+            format!(
+                " ({:.2} with a changed view: {:.2} delayed, {:.2} lost, of those {:.2} with no copy yet, {:.2} with \
+                 another copy, {:.2} other; {:.2} looked at again late)",
+                (delayed + lost0 + lost1 + lost2) as f64 / frames,
+                delayed as f64 / frames,
+                (lost0 + lost1 + lost2) as f64 / frames,
+                lost0 as f64 / frames,
+                lost1 as f64 / frames,
+                lost2 as f64 / frames,
+                redone as f64 / frames,
+            )
+        } else if echo_skip() {
+            format!(" ({:.2} looked at again late)", redone as f64 / frames)
         } else {
             String::new()
         },

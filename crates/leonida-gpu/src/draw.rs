@@ -1984,6 +1984,21 @@ impl<T> Picks<T> {
         snapshot.clone()
     }
 
+    /// Why an echo whose view changed would be lost by a skip (an index of
+    /// [`crate::viewpass`]'s causes): 0 its copy was absent (`before` had
+    /// none) and is there now, 1 it has another copy, or none any more, 2
+    /// another change.
+    fn lost_cause(before: Option<&Picked<T>>, now: Option<&Picked<T>>) -> usize {
+        let had = before.and_then(|p| p.copy.as_ref());
+        let has = now.and_then(|p| p.copy.as_ref());
+        match (had, has) {
+            (None, Some(_)) => 0,
+            (Some(_), None) => 1,
+            (Some(a), Some(b)) if !std::sync::Arc::ptr_eq(&a.0, &b.0) => 1,
+            _ => 2,
+        }
+    }
+
     /// What a look at a slot no event named found changed, as an index of
     /// [`HEAP_SWEEP_FOUND`]: `before` and `now` what was kept of the slot
     /// and what is, `alive` whether its record names a view now.
@@ -2056,6 +2071,86 @@ fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
     // their ends too.
     let k = joined.partition_point(|r| r.1 <= start);
     joined.get(k).is_some_and(|r| r.0 < end)
+}
+
+/// Whether a slot was touched since the pass began, so that the pass's
+/// look at it is called for (the test of the sweep): something besides the
+/// pass's own making named it (`named`), a change of host copies met one of
+/// its `watches` (`told`, the changes since, joined; `None` if the log lost
+/// some), or the release of the table entry its record names (`gone`, the
+/// entries ended since; `None` likewise).
+fn touched(
+    named: bool,
+    watches: &[(u64, u64)],
+    entry: Option<u32>,
+    told: Option<&[(u64, u64)]>,
+    gone: Option<&[u32]>,
+) -> bool {
+    named
+        || told.is_none_or(|told| watches.iter().any(|watch| meets(told, *watch)))
+        || gone.is_none_or(|gone| entry.is_some_and(|entry| gone.contains(&entry)))
+}
+
+/// Of `skipped`, the echoes a pass left out of its looks (sorted), those it
+/// must look at after them (`LEONIDA_VIEW_PASS_ECHO_SKIP`): the ones
+/// `named` since it began by something besides itself (the title's write
+/// nulls the host slot until a look makes it again, and is told to the next
+/// pass only), or [`touched`] by a change of copies or an ended view. `kept`
+/// gives a slot's watched range and entry as the pass kept them. Their
+/// order is that of `skipped`.
+fn late_echoes(
+    skipped: &[u32],
+    named: &std::collections::HashSet<u32>,
+    told: Option<&[(u64, u64)]>,
+    gone: Option<&[u32]>,
+    kept: impl Fn(u32) -> Option<((u64, u64), Option<u32>)>,
+) -> Vec<u32> {
+    skipped
+        .iter()
+        .copied()
+        .filter(|slot| {
+            let (watches, entry) = match kept(*slot) {
+                Some((watch, entry)) => (vec![watch], entry),
+                None => (Vec::new(), None),
+            };
+            touched(named.contains(slot), &watches, entry, told, gone)
+        })
+        .collect()
+}
+
+/// Of the echoes whose view changed in the check (`changes`: slot, cause
+/// as [`Picks::lost_cause`] gives it, and whether something touched it
+/// before its look), how many a skip would have caught up the same pass
+/// (touched, or among the `late` echoes, sorted: delayed) and how many it
+/// would have lost, by cause.
+fn split_echo_changes(changes: &[(u32, usize, bool)], late: &[u32]) -> (u64, [u64; crate::viewpass::LOST_CAUSES]) {
+    let (mut delayed, mut lost) = (0u64, [0u64; crate::viewpass::LOST_CAUSES]);
+    for &(index, cause, touched) in changes {
+        if touched || late.binary_search(&index).is_ok() {
+            delayed += 1;
+        } else {
+            lost[cause] += 1;
+        }
+    }
+    (delayed, lost)
+}
+
+/// [`late_echoes`] of what the heap and the pass's picks hold now, `seq`
+/// and `ended` being the counts the pass began at.
+fn late_echoes_of(
+    host: &crate::descriptor::host::HostHeap,
+    picks: &Picks,
+    seq: u64,
+    ended: u64,
+    skipped: &[u32],
+) -> Vec<u32> {
+    let (seq_now, ended_now) = (crate::descriptor::stage::seq(), crate::descriptor::ended_count());
+    let named = host.named_apart(skipped);
+    let told = crate::descriptor::stage::changes_in(seq, seq_now).map(joined);
+    let gone = crate::descriptor::ended_in(ended, ended_now);
+    late_echoes(skipped, &named, told.as_deref(), gone.as_deref(), |slot| {
+        picks.slots.get(&slot).map(|p| (p.watch, p.entry))
+    })
 }
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -4189,12 +4284,19 @@ impl State {
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         // `LEONIDA_VIEW_PASS_ECHO_SKIP`: the slots only the pass's own making
-        // named are left out; `..._CHECK` looks at them all the same and
-        // counts those whose view changed.
+        // named are left out (and looked at again after the pass's looks if
+        // something else named them meanwhile, [`late_echoes`]);
+        // `..._CHECK` looks at them all the same and counts those whose view
+        // changed, apart those the late look would catch up (delayed) and
+        // the others (lost). Off, nothing of the echoes is kept or counted.
         let (skip, check) = (crate::viewpass::echo_skip(), crate::viewpass::echo_check());
+        let skipping = skip && !check;
+        let tracked = skip || check;
         let crate::descriptor::host::Changes { mut slots, echoes, echo_slots } =
-            host.buffer_changes(skip && !check, check);
-        crate::viewpass::tally_echoes(echoes);
+            host.buffer_changes(skipping, check || skipping);
+        if tracked {
+            crate::viewpass::tally_echoes(echoes);
+        }
         let mut echo_only = echo_slots;
         let mut why = [0u64; 5];
         // A pass after the first that looks at everything: a log lost what
@@ -4285,7 +4387,16 @@ impl State {
         // copies' asks do on the asking thread: the pass leaves the state
         // the one-thread pass leaves. (The handles are taken here: the
         // title's heap object stays on this thread.)
-        let records: Vec<(u32, Option<u64>)> = slots.iter().map(|&index| (index, heap.handle(index))).collect();
+        #[cfg(feature = "diagnostics")]
+        let sweep_end = slots.len();
+        let mut records: Vec<(u32, Option<u64>)> = slots.iter().map(|&index| (index, heap.handle(index))).collect();
+        // The looks at the echoes a skip left out and something else named
+        // since the pass began come after the others (a second round of the
+        // loop), their places in `slots` after those of the first round.
+        let (mut base, mut late_round) = (0usize, false);
+        // In the check, per echo whose view changed: why, and whether the
+        // late look would catch it up.
+        let mut echo_changes: Vec<(u32, usize, bool)> = Vec::new();
         let probe = |&(index, handle): &(u32, Option<u64>)| {
             let Some(handle) = handle else {
                 return Some(None);
@@ -4295,13 +4406,19 @@ impl State {
             Some(Some((view, copy, crate::descriptor::entry_at(handle))))
         };
         let (threads, share) = (crate::viewpass::threads(), crate::viewpass::share());
+        loop {
         crate::viewpass::look_in_order(&records, threads, share, probe, |n, &(index, handle), looked| {
+            let n = n + base;
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
             #[cfg(feature = "diagnostics")]
-            let swept = (n >= named)
+            let swept = (n >= named && n < sweep_end)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
+            // The check: an echo's naming by something else, and the counts,
+            // as they are before its look (which may make a copy itself).
+            let echo_before = (check && echo_only.binary_search(&index).is_ok())
+                .then(|| (host.named_apart_one(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             // Looked at on this thread (not answered by a thread of the
             // pass): counted below with whether its value changed.
             let on_this_thread = looked.is_none();
@@ -4402,14 +4519,50 @@ impl State {
                     }
                 }
             }
-            let changed = picks.update_with(index, now, cached_spans);
-            if changed && echo_only.binary_search(&index).is_ok() {
-                crate::viewpass::tally_gap();
+            if tracked && now.as_ref().is_none_or(|picked| picked.copy.is_none()) {
+                // No copy found: the first copy kept for a buffer is told
+                // to no one, so the slot must be looked at again.
+                host.unecho(index);
             }
-            if on_this_thread {
+            if let Some((named, seq_then, ended_then)) = echo_before {
+                let was = picks.slots.get(&index);
+                let differs = match (was, now.as_ref()) {
+                    (None, None) => false,
+                    (Some(was), Some(next)) => !was.same(next),
+                    _ => true,
+                };
+                if differs {
+                    let watches: Vec<(u64, u64)> =
+                        [was.map(|p| p.watch), now.as_ref().map(|p| p.watch)].into_iter().flatten().collect();
+                    let told = crate::descriptor::stage::changes_in(seq, seq_then).map(joined);
+                    let gone = crate::descriptor::ended_in(ended, ended_then);
+                    let touched = touched(named, &watches, was.and_then(|p| p.entry), told.as_deref(), gone.as_deref());
+                    echo_changes.push((index, Picks::lost_cause(was, now.as_ref()), touched));
+                }
+            }
+            let changed = picks.update_with(index, now, cached_spans);
+            if tracked && on_this_thread {
                 crate::viewpass::tally_changed(changed);
             }
         });
+        if late_round || !tracked || echo_only.is_empty() {
+            break;
+        }
+        late_round = true;
+        let late = late_echoes_of(host, picks, seq, ended, &echo_only);
+        crate::viewpass::tally_redone(late.len());
+        if check {
+            let (delayed, lost) = split_echo_changes(&echo_changes, &late);
+            crate::viewpass::tally_echo_changes(delayed, lost);
+            break;
+        }
+        if late.is_empty() {
+            break;
+        }
+        base = slots.len();
+        slots.extend(late.iter().copied());
+        records = late.iter().map(|&index| (index, heap.handle(index))).collect();
+        }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans = picks.published_spans_with(cached_spans);
@@ -8727,7 +8880,7 @@ mod picks_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{Picked, Picks, admit_heap_pass_frame};
+    use super::{Picked, Picks, admit_heap_pass_frame, joined, late_echoes, split_echo_changes};
 
     fn snap_sorted(picks: &mut Picks<u32>) -> Vec<(u32, u64, u64)> {
         let mut out: Vec<(u32, u64, u64)> =
@@ -8855,6 +9008,74 @@ mod picks_tests {
         picks.update_with(0, None, false);
         assert!(picks.published_spans_with(false).is_empty());
         assert_eq!(picks.views, 0);
+    }
+
+    fn picked(copy: Option<&Arc<u32>>, to: u64) -> Option<Picked<u32>> {
+        Some(Picked { copy: copy.map(|c| (c.clone(), 100, to)), watch: (100, to), entry: Some(10) })
+    }
+
+    #[test]
+    fn late_echoes_look_at_what_the_title_named_during_the_pass() {
+        let named: std::collections::HashSet<u32> = [4].into();
+        let kept = |_slot: u32| Some(((1000u64, 2000u64), Some(10u32)));
+        let late = late_echoes(&[3, 4, 5], &named, Some(&[]), Some(&[]), kept);
+        assert_eq!(late, [4]);
+    }
+
+    #[test]
+    fn late_echoes_look_at_what_a_change_of_copies_met_since_the_pass_began() {
+        let named = std::collections::HashSet::new();
+        let kept = |slot: u32| Some(((u64::from(slot) * 100, u64::from(slot) * 100 + 50), None));
+        // A change over slot 4's range only.
+        let told = joined(vec![(410, 420)]);
+        let late = late_echoes(&[3, 4, 5], &named, Some(&told), Some(&[]), kept);
+        assert_eq!(late, [4]);
+    }
+
+    #[test]
+    fn late_echoes_look_at_what_the_end_of_a_view_met_since_the_pass_began() {
+        let named = std::collections::HashSet::new();
+        let kept = |slot: u32| Some(((0, 10), Some(slot * 2)));
+        assert_eq!(late_echoes(&[3, 4, 5], &named, Some(&[]), Some(&[8]), kept), [4]);
+    }
+
+    #[test]
+    fn late_echoes_look_at_all_when_a_log_lost_some_and_at_none_when_nothing_happened() {
+        let named = std::collections::HashSet::new();
+        let kept = |_slot: u32| Some(((0u64, 10u64), Some(1u32)));
+        assert_eq!(late_echoes(&[3, 4], &named, None, Some(&[]), kept), [3, 4]);
+        assert_eq!(late_echoes(&[3, 4], &named, Some(&[]), None, kept), [3, 4]);
+        assert!(late_echoes(&[3, 4], &named, Some(&[]), Some(&[]), kept).is_empty());
+        assert!(late_echoes(&[3, 4], &named, Some(&[]), Some(&[]), |_| None).is_empty());
+    }
+
+    #[test]
+    fn a_slot_kept_with_no_pick_is_looked_at_only_when_named() {
+        let named: std::collections::HashSet<u32> = [4].into();
+        assert_eq!(late_echoes(&[3, 4], &named, Some(&[(0, 1000)]), Some(&[]), |_| None), [4]);
+    }
+
+    #[test]
+    fn a_delay_counts_delayed_and_not_lost() {
+        // 1: touched before its look; 2: caught up by the late look;
+        // 3 and 4: nothing told them, lost by their causes.
+        let changes = [(1, 2, true), (2, 0, false), (3, 0, false), (4, 1, false)];
+        let (delayed, lost) = split_echo_changes(&changes, &[2]);
+        assert_eq!(delayed, 2);
+        assert_eq!(lost, [1, 1, 0]);
+    }
+
+    #[test]
+    fn the_cause_of_a_lost_echo_is_told_by_its_copies() {
+        let (a, b) = (Arc::new(1u32), Arc::new(2u32));
+        // Absent, and found now.
+        assert_eq!(Picks::<u32>::lost_cause(picked(None, 500).as_ref(), picked(Some(&a), 500).as_ref()), 0);
+        assert_eq!(Picks::<u32>::lost_cause(None, picked(Some(&a), 500).as_ref()), 0);
+        // Another copy, or none any more.
+        assert_eq!(Picks::<u32>::lost_cause(picked(Some(&a), 500).as_ref(), picked(Some(&b), 500).as_ref()), 1);
+        assert_eq!(Picks::<u32>::lost_cause(picked(Some(&a), 500).as_ref(), picked(None, 500).as_ref()), 1);
+        // The same copy, another range.
+        assert_eq!(Picks::<u32>::lost_cause(picked(Some(&a), 500).as_ref(), picked(Some(&a), 600).as_ref()), 2);
     }
 
     #[test]
