@@ -97,6 +97,7 @@ pub mod fence;
 pub mod frame;
 mod finals;
 pub mod cardzones;
+pub mod phaseorder;
 pub mod phasestats;
 mod fillclose;
 mod formatviews;

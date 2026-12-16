@@ -102,6 +102,12 @@ What Mandy takes from each project, file by file. The short list is in the READM
   precompile never ends, Navi 33's `0x73F0` kept on the list (`glass_known_good`, `LEONIDA_AMD_GLASS_PREPASS=1`
   puts it back, `crates/leonida-gpu/src/pipeline/make.rs`).
   Its `7e28100` (v0.7.1, work of VGLALALA): branches on a negated condition made plain (`emit/bitcode/opt.rs`).
+  Its `0f331e0` (v0.7.6, GPL-3.0-or-later) is the source of the long render phases started first
+  (`LEONIDA_PHASES_LONG_FIRST`, off by default, `apps/leonida/src/subrender/longfirst.rs`): the choice of the
+  longest ready task at the moment a recording thread takes one (its `lpt_worker_lock_and_pick`), the phases' moving
+  average (`ema_blend`) and the two threads that keep the title's order (`hoist_room`), adapted. Written here: the
+  margin between near equals, the keyed table, the order kept for the view heap's buffer pass
+  (`crates/leonida-gpu/src/phaseorder.rs`) and the model of the title's queue in the tests.
   Its `926b76c` is the source of NVIDIA Reflex 2 Frame Warp (`crates/leonida-gpu/src/framewarp.rs` and
   `framewarp/`, `LEONIDA_FRAME_WARP`, off by default): the camera predictor and its tests, the NGX feature 15
   evaluation, the mirrored margins, the distortion field for DLSS frame generation and the resets on a cut, a menu
