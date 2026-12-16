@@ -1472,17 +1472,20 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = leonida_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = leonida_hle::cardzones::title_records(names.map(|n| n.0));
+    let job = leonida_gpu::phasestats::job_start(id);
     let result = original(phase);
+    leonida_gpu::phasestats::job_end(job);
     leonida_hle::cardzones::title_records(before);
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// In a build that is a profiler's client, or with the phases' counters
+/// on (`LEONIDA_PHASE_STATS=1`): detours the title's call of a render
+/// phase in the image at `base`, if it is a build we have it for, so the
+/// zones of the card's time are grouped by the phase whose work they are
+/// and each phase's jobs are counted. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !leonida_tracy::ON {
+    if !leonida_tracy::ON && !leonida_gpu::phasestats::on() {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";

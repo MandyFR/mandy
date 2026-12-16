@@ -4167,10 +4167,11 @@ impl State {
         }
         // Serialize admitted passes through refresh so a later frame cannot
         // overtake an earlier frame's copies.
-        let _pass = WHOLE_PASS.lock().unwrap_or_else(|e| e.into_inner());
+        let _pass = crate::phasestats::lock(&WHOLE_PASS);
         if !admit_heap_pass_frame(&FRAME, frame) {
             return Some(gpu);
         }
+        crate::phasestats::pass_taken();
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
