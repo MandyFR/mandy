@@ -70,8 +70,8 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -327,6 +327,177 @@ pub fn transient_pool(range: (usize, usize)) {
 pub(crate) fn check_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LEONIDA_HEAP_CHECK").is_some_and(|v| v == "1"))
+}
+
+/// The fed heap's writes in flight, counted in two slots: a write enters
+/// the slot the epoch names and leaves it when it is done; whoever must go
+/// after the writes that began before it flips the epoch and waits until
+/// the slot it left is empty, so it waits for none that began after.
+/// Adapted from a GPL-3.0-or-later port (see docs/credits.md).
+#[allow(dead_code)] // (Not wired yet: the feed's two write paths come to it one by one.)
+struct WritesInFlight {
+    /// Its low bit is the slot writes enter now. Flipped with `SeqCst`.
+    epoch: AtomicUsize,
+    shards: [InFlightShard; IN_FLIGHT_SHARDS],
+    /// What a waiter blocks on ([`WritesInFlight::wait`]), and how many do.
+    wait_mtx: Mutex<()>,
+    wait_cv: Condvar,
+    waiters: AtomicUsize,
+    /// One flip-and-wait at a time ([`WritesInFlight::settle`]), without
+    /// ever holding a writer back.
+    drain: Mutex<()>,
+}
+
+/// 16 cache-line-padded per-thread shards of the count, so that writers on
+/// several threads at once each update a line of their own.
+const IN_FLIGHT_SHARDS: usize = 16;
+
+#[repr(align(128))]
+struct InFlightShard([AtomicUsize; 2]);
+
+static NEXT_IN_FLIGHT_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+/// The shard this thread counts on (process-wide, whichever count).
+#[inline]
+#[allow(dead_code)]
+fn my_inflight_shard() -> usize {
+    thread_local! {
+        static IDX: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+    IDX.with(|c| {
+        let i = c.get();
+        if i != usize::MAX {
+            i
+        } else {
+            let assigned = NEXT_IN_FLIGHT_SHARD.fetch_add(1, Ordering::Relaxed) & (IN_FLIGHT_SHARDS - 1);
+            c.set(assigned);
+            assigned
+        }
+    })
+}
+
+/// A write in flight: it leaves the count when this is dropped.
+#[allow(dead_code)]
+struct InFlightGuard {
+    flight: &'static WritesInFlight,
+    slot: usize,
+    shard: usize,
+}
+
+impl Drop for InFlightGuard {
+    #[inline]
+    fn drop(&mut self) {
+        // `SeqCst` pairs with `waiters.fetch_add(1, SeqCst)` in `wait` so a
+        // waking thread can never miss a sleeping waiter.
+        let prev = self.flight.shards[self.shard].0[self.slot].fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 && self.flight.waiters.load(Ordering::SeqCst) != 0 {
+            let _g = self.flight.wait_mtx.lock().unwrap_or_else(|e| e.into_inner());
+            self.flight.wait_cv.notify_all();
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl WritesInFlight {
+    const fn new() -> WritesInFlight {
+        WritesInFlight {
+            epoch: AtomicUsize::new(0),
+            shards: [const { InFlightShard([const { AtomicUsize::new(0) }; 2]) }; IN_FLIGHT_SHARDS],
+            wait_mtx: Mutex::new(()),
+            wait_cv: Condvar::new(),
+            waiters: AtomicUsize::new(0),
+            drain: Mutex::new(()),
+        }
+    }
+
+    /// The slot writes enter now.
+    #[inline]
+    fn slot(&self) -> usize {
+        self.epoch.load(Ordering::Acquire) & 1
+    }
+
+    /// A writer that holds no lock enters: the slot is read, the count
+    /// added, and the slot read again; if a flip came between, the writer
+    /// leaves and enters anew. So a writer whose entry came back was in
+    /// the count of its slot before any flip that left that slot.
+    #[inline]
+    fn enter(&'static self) -> InFlightGuard {
+        loop {
+            let slot = self.epoch.load(Ordering::Acquire) & 1;
+            let g = self.enter_at(slot);
+            if (self.epoch.load(Ordering::SeqCst) & 1) == slot {
+                return g;
+            }
+            drop(g);
+        }
+    }
+
+    /// A writer enters at `slot`, with no second look. Only for a caller
+    /// that read [`WritesInFlight::slot`] under the feed's lock and is
+    /// still under it, where [`WritesInFlight::flip`] is made too: no flip
+    /// can come between the read and the add.
+    #[inline]
+    fn enter_at(&'static self, slot: usize) -> InFlightGuard {
+        // `SeqCst` pairs with `epoch.fetch_xor(1, SeqCst)` and `any`'s
+        // `SeqCst` load for the lock-free Dekker handoff.
+        let shard = my_inflight_shard();
+        self.shards[shard].0[slot].fetch_add(1, Ordering::SeqCst);
+        InFlightGuard { flight: self, slot, shard }
+    }
+
+    /// Whether a write is in `slot`.
+    #[inline]
+    fn any(&self, slot: usize) -> bool {
+        self.shards.iter().any(|s| s.0[slot].load(Ordering::SeqCst) != 0)
+    }
+
+    /// Writes enter the other slot from now on; the answer is the slot
+    /// they entered until now, to wait out ([`WritesInFlight::wait`]).
+    #[inline]
+    fn flip(&self) -> usize {
+        self.epoch.fetch_xor(1, Ordering::SeqCst) & 1
+    }
+
+    /// Waits for every write in `slot` to finish: whether one was found,
+    /// and the nanoseconds waited (the clock is read only when one was).
+    /// A short spin, then it blocks on a condition variable: a loop that
+    /// gave its time slice away could not give it to a writer of lower
+    /// priority, and would starve it.
+    #[inline]
+    fn wait(&self, slot: usize) -> (bool, u64) {
+        if !self.any(slot) {
+            return (false, 0);
+        }
+        let began = std::time::Instant::now();
+        let waited = || (true, (began.elapsed().as_nanos() as u64).max(1));
+        for _ in 0..64 {
+            std::hint::spin_loop();
+            if !self.any(slot) {
+                return waited();
+            }
+        }
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let mut g = self.wait_mtx.lock().unwrap_or_else(|e| e.into_inner());
+        while self.any(slot) {
+            g = self.wait_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(g);
+        self.waiters.fetch_sub(1, Ordering::Release);
+        waited()
+    }
+
+    /// One flip and what it found, for a caller that holds no lock of the
+    /// feed's: with `wait`, whether a write was in the slot left and the
+    /// nanoseconds waited for it; without, whether a write is in flight in
+    /// either slot (one not waited for outlives flips), and 0.
+    fn settle(&self, wait: bool) -> (bool, u64) {
+        let _drain = self.drain.lock().unwrap_or_else(|e| e.into_inner());
+        let old = self.flip();
+        if wait {
+            return self.wait(old);
+        }
+        (self.any(old) || self.any(old ^ 1), 0)
+    }
 }
 
 /// The feed's lock, held. When it is let go after a range was written in
@@ -2665,6 +2836,185 @@ mod tests {
         assert_eq!(flying.full, 2);
         flying.landed(9);
         assert!(flying.pages.iter().all(|&n| n == 0), "every page's count came back to 0");
+    }
+
+    /// Until `what` holds, for 10 s at most (a stand-in for a wait that
+    /// never ends: the assertion after it then says what did not happen).
+    fn until(what: impl Fn() -> bool) -> bool {
+        let began = std::time::Instant::now();
+        while !what() {
+            if began.elapsed() > std::time::Duration::from_secs(10) {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
+    }
+
+    #[test]
+    fn a_write_that_entered_before_the_flip_is_waited_for() {
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        static SETTLED: AtomicBool = AtomicBool::new(false);
+        let writer = FLIGHT.enter();
+        let submission = std::thread::spawn(|| {
+            let found = FLIGHT.settle(true);
+            SETTLED.store(true, Ordering::SeqCst);
+            found
+        });
+        // Blocked on the condition variable, or (the fault) gone through.
+        until(|| FLIGHT.waiters.load(Ordering::SeqCst) == 1 || SETTLED.load(Ordering::SeqCst));
+        assert!(!SETTLED.load(Ordering::SeqCst), "the submission went on with a write of before its flip in flight");
+        assert_eq!(FLIGHT.waiters.load(Ordering::SeqCst), 1);
+        drop(writer);
+        let (found, ns) = submission.join().expect("the submission");
+        assert!(SETTLED.load(Ordering::SeqCst));
+        assert!(found && ns > 0, "found {found}, waited {ns} ns");
+        assert_eq!(FLIGHT.waiters.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_write_that_entered_after_the_flip_is_not_waited_for() {
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let old = FLIGHT.epoch.load(Ordering::SeqCst) & 1;
+        assert_eq!(FLIGHT.settle(true), (false, 0), "nothing in flight: nothing found, no clock read");
+        let writer = FLIGHT.enter();
+        assert!(FLIGHT.any(old ^ 1), "the write is in the slot the flip opened");
+        assert!(!FLIGHT.any(old));
+        let waiting = std::thread::spawn(move || {
+            let found = FLIGHT.wait(old);
+            DONE.store(true, Ordering::SeqCst);
+            found
+        });
+        assert!(until(|| DONE.load(Ordering::SeqCst)), "the wait for the old slot went behind a write of the new one");
+        drop(writer);
+        assert_eq!(waiting.join().expect("the wait"), (false, 0), "nothing found there, no clock read");
+        assert!(!FLIGHT.any(0) && !FLIGHT.any(1));
+    }
+
+    #[test]
+    fn no_write_stamped_before_a_flip_is_still_inside_after_its_wait() {
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        static CLOCK: AtomicU64 = AtomicU64::new(1);
+        static INSIDE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let writers: Vec<_> = (0..8)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    let mut writes = 0u64;
+                    while !STOP.load(Ordering::Relaxed) {
+                        let guard = FLIGHT.enter();
+                        // (After the guard's second look at the epoch.)
+                        let stamp = CLOCK.fetch_add(1, Ordering::SeqCst);
+                        INSIDE[i].store(stamp, Ordering::SeqCst);
+                        for _ in 0..(writes % 7) * 20 {
+                            std::hint::spin_loop();
+                        }
+                        INSIDE[i].store(0, Ordering::SeqCst);
+                        drop(guard);
+                        writes += 1;
+                    }
+                    writes
+                })
+            })
+            .collect();
+        let mut found = 0u64;
+        for flip in 0..20_000u32 {
+            let t = CLOCK.fetch_add(1, Ordering::SeqCst);
+            found += u64::from(FLIGHT.settle(true).0);
+            for (i, inside) in INSIDE.iter().enumerate() {
+                let stamp = inside.load(Ordering::SeqCst);
+                if stamp != 0 && stamp <= t {
+                    STOP.store(true, Ordering::Relaxed);
+                    panic!("flip {flip}: writer {i}'s write stamped {stamp}, before the flip's {t}, is still inside after the wait");
+                }
+            }
+        }
+        STOP.store(true, Ordering::Relaxed);
+        let writes: u64 = writers.into_iter().map(|w| w.join().expect("a writer")).sum();
+        assert!(writes > 0 && found > 0, "{writes} writes, {found} flips found one in flight: the test met no write");
+        assert!(!FLIGHT.any(0) && !FLIGHT.any(1));
+    }
+
+    #[test]
+    fn with_wait_off_a_write_in_flight_is_counted_and_not_waited_for() {
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        assert_eq!(FLIGHT.settle(false), (false, 0));
+        let writer = FLIGHT.enter();
+        assert_eq!(FLIGHT.settle(false), (true, 0), "found, and the call came back with the write in flight");
+        // Not waited for, the write is in the slot of two flips ago: still found.
+        assert_eq!(FLIGHT.settle(false), (true, 0), "a write that outlives two flips is in flight all the same");
+        assert_eq!(FLIGHT.waiters.load(Ordering::SeqCst), 0);
+        drop(writer);
+        assert_eq!(FLIGHT.settle(false), (false, 0));
+    }
+
+    #[test]
+    fn each_thread_counts_on_a_line_of_its_own() {
+        assert_eq!(std::mem::align_of::<InFlightShard>(), 128);
+        assert_eq!(WritesInFlight::new().shards.len(), 16);
+        let here = my_inflight_shard();
+        assert_eq!(my_inflight_shard(), here, "a thread keeps its line");
+        // (Lines are dealt in turn; other tests' threads take theirs in
+        // between, so one of four threads having this thread's line by
+        // chance is allowed for, four of four is not.)
+        let there: Vec<usize> = (0..4).map(|_| std::thread::spawn(my_inflight_shard).join().expect("a thread")).collect();
+        assert!(here < 16 && there.iter().all(|&t| t < 16));
+        assert!(there.iter().any(|&t| t != here), "two threads, two lines: {here} and {there:?}");
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        let guard = FLIGHT.enter();
+        assert_eq!(FLIGHT.shards[here].0[guard.slot].load(Ordering::SeqCst), 1, "the count is on this thread's line");
+    }
+
+    #[test]
+    fn the_wait_blocks_and_never_yields() {
+        let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+        let from = code.find("\n    fn wait(&self, slot: usize) -> (bool, u64) {\n").expect("the wait");
+        let wait = &code[from..from + code[from..].find("\n    }\n").expect("its end")];
+        assert!(wait.contains("std::hint::spin_loop();") && wait.contains("self.wait_cv.wait("), "{wait}");
+        assert!(!wait.contains("yield_now") && !wait.contains("SwitchToThread") && !wait.contains("sleep"), "{wait}");
+    }
+
+    /// The copy path's entry: the slot is read under the feed's lock, where
+    /// the drain flips too, so a write entered at a slot read before the
+    /// flip is in the slot the drain waits out.
+    #[test]
+    fn a_write_entered_at_a_slot_read_before_the_flip_is_waited_for() {
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        static WAITED: AtomicBool = AtomicBool::new(false);
+        let writer = FLIGHT.enter_at(FLIGHT.slot());
+        let old = FLIGHT.flip();
+        assert_eq!(old, writer.slot, "the flip answers the slot it left");
+        assert_eq!(FLIGHT.slot(), old ^ 1, "and later writes enter the other");
+        let drain = std::thread::spawn(move || {
+            let found = FLIGHT.wait(old);
+            WAITED.store(true, Ordering::SeqCst);
+            found
+        });
+        until(|| FLIGHT.waiters.load(Ordering::SeqCst) == 1 || WAITED.load(Ordering::SeqCst));
+        assert!(!WAITED.load(Ordering::SeqCst), "the drain went on with a write of its slot in flight");
+        assert_eq!(FLIGHT.waiters.load(Ordering::SeqCst), 1);
+        drop(writer);
+        let (found, ns) = drain.join().expect("the drain");
+        assert!(found && ns > 0, "found {found}, waited {ns} ns");
+        assert!(!FLIGHT.any(0) && !FLIGHT.any(1));
+    }
+
+    /// The locked entry reads the epoch nowhere: its caller read the slot
+    /// under the lock the flip is made under. (The lock-free entry looks a
+    /// second time; this one must not be used without the lock.)
+    #[test]
+    fn the_locked_entry_makes_no_second_read_of_the_epoch() {
+        let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+        let from = code.find("\n    fn enter_at(&'static self, slot: usize) -> InFlightGuard {\n").expect("the locked entry");
+        let body = &code[from..from + code[from..].find("\n    }\n").expect("its end")];
+        assert_eq!(body.matches("fetch_add").count(), 1, "{body}");
+        assert!(!body.contains("epoch.load") && !body.contains("self.slot()"), "{body}");
+        let from = code.find("\n    fn enter(&'static self) -> InFlightGuard {\n").expect("the lock-free entry");
+        let body = &code[from..from + code[from..].find("\n    }\n").expect("its end")];
+        assert_eq!(body.matches("self.epoch.load(").count(), 2, "the lock-free entry looks again after its add: {body}");
     }
 
     /// One at a time for the tests that read the feed's counts ([`WROTE`],
