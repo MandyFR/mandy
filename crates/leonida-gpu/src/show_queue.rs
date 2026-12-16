@@ -1,4 +1,5 @@
-//! A queue of their own for the presents of leonida's frame generation (`LEONIDA_FG_SHOW_QUEUE=1`, off by default).
+//! A queue of their own for the presents of leonida's frame generation (`LEONIDA_FG_SHOW_QUEUE`, on with an
+//! NVIDIA card on Windows, off elsewhere, where it has not been tried).
 //!
 //! A swap chain's presents run in order on the queue it is made on. On the graphics queue a picture that is ready waits
 //! there behind every list sent before its present: where the card is the limit that is most of the title's next
@@ -60,14 +61,26 @@ pub(crate) enum On {
 
 static SWAP_CHAIN: AtomicU8 = AtomicU8::new(On::Another as u8);
 
-/// `LEONIDA_FG_SHOW_QUEUE=1`.
-pub(crate) fn asked() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| says_on(std::env::var("LEONIDA_FG_SHOW_QUEUE").ok().as_deref()))
+/// Whether the host's card is one it was measured on (an NVIDIA card, not under Wine or Proton): the default.
+static TRIED: AtomicBool = AtomicBool::new(false);
+
+/// The host's card, said as the host is made, before its first present.
+pub(crate) fn card(nvidia: bool) {
+    TRIED.store(nvidia && !crate::host::on_wine(), Relaxed);
 }
 
-fn says_on(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+/// `LEONIDA_FG_SHOW_QUEUE`, else whether the card is one it was measured on. Read at the first present.
+pub(crate) fn asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| says(std::env::var("LEONIDA_FG_SHOW_QUEUE").ok().as_deref(), TRIED.load(Relaxed)))
+}
+
+fn says(value: Option<&str>, default: bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => default,
+    }
 }
 
 /// A swap chain of ours is to be on this queue now: where the switch says so and a generator of ours is asked for
@@ -487,12 +500,17 @@ mod tests {
     }
 
     #[test]
-    fn it_is_off_unless_the_switch_says_on() {
-        for v in [None, Some(""), Some("0"), Some("off"), Some("2")] {
-            assert!(!says_on(v), "{v:?}");
-        }
-        for v in ["1", " on ", "TRUE", "yes"] {
-            assert!(says_on(Some(v)), "{v}");
+    fn the_switch_goes_before_the_cards_default() {
+        for default in [false, true] {
+            for v in [None, Some(""), Some("2")] {
+                assert_eq!(says(v, default), default, "{v:?}");
+            }
+            for v in ["0", " off ", "FALSE", "no"] {
+                assert!(!says(Some(v), default), "{v}");
+            }
+            for v in ["1", " on ", "TRUE", "yes"] {
+                assert!(says(Some(v), default), "{v}");
+            }
         }
     }
 

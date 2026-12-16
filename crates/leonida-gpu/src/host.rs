@@ -3442,6 +3442,7 @@ fn create() -> windows::core::Result<Host> {
         let desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
         let vendor = desc.as_ref().map(|d| d.VendorId);
         let nvidia = vendor == Some(0x10de);
+        crate::show_queue::card(nvidia);
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`leonida_shader::emit::USER_ZERO`), whichever way the device was chosen.
         leonida_shader::emit::set_host_nvidia(nvidia);
