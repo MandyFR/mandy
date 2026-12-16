@@ -3620,6 +3620,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = leonida_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        let _work = crate::phasework::enter(crate::phasework::Kind::Bind);
         // The constants this bind copies on the card wait once for the shader
         // work recorded before it (`crate::barriers::card_copy_before`).
         list.owe_card_copy_wait();
@@ -3664,6 +3665,7 @@ impl State {
         }
         let root = p.root.as_raw() as usize;
         self.bind_root_if_changed(compute, root, || {
+            let _work = crate::phasework::enter(crate::phasework::Kind::CardPipeline);
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -3676,8 +3678,11 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            {
+                let _work = crate::phasework::enter(crate::phasework::Kind::CardPipeline);
+                // SAFETY: an open list and a live pipeline.
+                unsafe { l.SetPipelineState(&p.pso) };
+            }
             self.host_pipeline = p.pso.as_raw() as usize;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
@@ -4144,6 +4149,7 @@ impl State {
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
         let _zone = leonida_tracy::zone_fine!("draw: heap buffer views pass");
+        let _work = crate::phasework::enter(crate::phasework::Kind::HeapPass);
         let id = list.id();
         if Self::fast_heap_tables()
             && self.heap_tables[0].0 == id
@@ -4667,6 +4673,7 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        let card = crate::phasework::enter(crate::phasework::Kind::CardDraw);
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -4686,6 +4693,7 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        drop(card);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -5503,6 +5511,7 @@ impl State {
                     let cells = self.cells_before(list);
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                    let _work = crate::phasework::enter(crate::phasework::Kind::CardDraw);
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     #[cfg(feature = "diagnostics")]
@@ -5665,6 +5674,7 @@ impl State {
         made: &mut Vec<(u8, u32)>,
         (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let _work = crate::phasework::enter(crate::phasework::Kind::Tables);
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let Some(heap) = (match self.heaps[0] {
@@ -5970,6 +5980,7 @@ impl State {
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
+        let _work = (!stands).then(|| crate::phasework::enter(crate::phasework::Kind::TableMade));
         if !stands {
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
@@ -6957,11 +6968,13 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            let card = crate::phasework::enter(crate::phasework::Kind::CardDraw);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            drop(card);
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
@@ -7266,11 +7279,13 @@ impl State {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
             }
+            let card = crate::phasework::enter(crate::phasework::Kind::CardDraw);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            drop(card);
             if hud.is_some() {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
@@ -7498,6 +7513,7 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        let card = crate::phasework::enter(crate::phasework::Kind::CardDraw);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -7520,6 +7536,7 @@ impl State {
                 )
             }
         };
+        drop(card);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -7827,6 +7844,7 @@ fn readable(
     view: &View,
     staged: Option<&crate::descriptor::stage::Taken>,
 ) -> Option<Steady> {
+    let _work = crate::phasework::enter(crate::phasework::Kind::Readable);
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
     #[cfg(feature = "diagnostics")]

@@ -22,6 +22,7 @@ mod launcher_contract;
 mod mips;
 mod mods;
 mod out;
+mod phasesample;
 mod player;
 mod pieces;
 #[cfg(windows)]

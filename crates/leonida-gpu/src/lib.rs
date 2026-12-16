@@ -101,6 +101,7 @@ mod finals;
 pub mod cardzones;
 pub mod phaseorder;
 pub mod phasestats;
+pub mod phasework;
 mod fillclose;
 mod formatviews;
 mod halves;

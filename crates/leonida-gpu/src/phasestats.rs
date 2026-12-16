@@ -5,7 +5,8 @@
 //! start (from the render thread's entry of `frame_run_render_phases`) and
 //! span (first start to last end) and the time only one of its recorders
 //! was busy; the render thread's wait in `frame_run_render_phases`; the
-//! waits for the heap buffer pass and the phases whose job took it.
+//! waits for the heap buffer pass and the phases whose job took it. What
+//! the longest phases' time is made of is `crate::phasework`'s.
 //!
 //! Off, each place costs one load of a `OnceLock` bool. On, a job takes
 //! two clock reads and a few atomics on its phase's counters; a draw adds
@@ -227,6 +228,7 @@ pub struct Job {
     phase: u16,
     draws: u64,
     outermost: bool,
+    work: crate::phasework::Began,
 }
 
 /// At the start of the title's call of phase `id` on this thread: what
@@ -262,12 +264,14 @@ pub fn job_start(id: u32) -> Option<Job> {
     }
     let phase = PHASE.replace(slot as u16 + 1);
     let draws = DRAWS.replace(0);
-    Some(Job { slot: slot as u16, at, phase, draws, outermost })
+    let work = crate::phasework::job_start(slot);
+    Some(Job { slot: slot as u16, at, phase, draws, outermost, work })
 }
 
 /// At the end of the job [`job_start`] gave.
 pub fn job_end(job: Option<Job>) {
     let Some(job) = job else { return };
+    crate::phasework::job_end(job.slot as usize, job.work);
     let end = now();
     let took = end.saturating_sub(job.at);
     let s = &SLOTS[job.slot as usize];
@@ -567,6 +571,7 @@ pub(crate) fn report() {
         return;
     }
     tracing::info!("{}", text(&totals, &passes, &phases));
+    crate::phasework::report(frames);
 }
 
 #[cfg(test)]

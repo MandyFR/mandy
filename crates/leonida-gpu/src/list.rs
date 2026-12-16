@@ -981,6 +981,7 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = leonida_tracy::zone!("list: close");
+    let _work = crate::phasework::enter(crate::phasework::Kind::ListEnds);
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
@@ -997,6 +998,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     leonida_tracy::title_thread_name("title: records lists");
     let _zone = leonida_tracy::zone!("list: reset");
+    let _work = crate::phasework::enter(crate::phasework::Kind::ListEnds);
     crate::dlssfg::discard_recording(this);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
@@ -1162,6 +1164,7 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = leonida_tracy::zone_fine!("list: barrier");
+    let _work = crate::phasework::enter(crate::phasework::Kind::Barriers);
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
@@ -1338,6 +1341,7 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     let _zone = leonida_tracy::zone_fine!("list: copy buffer region");
+    let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
@@ -1364,6 +1368,7 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = leonida_tracy::zone_fine!("list: copy resource");
+    let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
     let Some(list) = host_list(this) else {
         return;
     };
@@ -1423,6 +1428,7 @@ extern "system" fn copy_texture_region(
     source_box: *const [u32; 6],
 ) {
     let _zone = leonida_tracy::zone_fine!("list: copy texture region");
+    let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
@@ -1772,6 +1778,7 @@ extern "system" fn resolve(
     format: u32,
 ) {
     let _zone = leonida_tracy::zone_fine!("list: resolve");
+    let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
@@ -1841,6 +1848,7 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     let _zone = leonida_tracy::zone_fine!("list: clear");
+    let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
         return;
@@ -1891,6 +1899,7 @@ extern "system" fn clear_dsv(
     rects: *const Rect,
 ) {
     let _zone = leonida_tracy::zone_fine!("list: clear");
+    let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
     else {
@@ -1936,6 +1945,7 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = leonida_tracy::zone_fine!("list: copy memory");
+    let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
@@ -2004,6 +2014,7 @@ const USE_THREAD_DIMENSIONS: u32 = 1 << 5;
 /// bit 15, waves of 32 lanes, is the program's own.
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     let _zone = leonida_tracy::zone_fine!("list: dispatch");
+    let _work = crate::phasework::enter(crate::phasework::Kind::Dispatch);
     #[cfg(feature = "diagnostics")]
     {
         *DISPATCH_X.lock().unwrap_or_else(|e| e.into_inner()).entry(flags).or_default() += 1;
@@ -2014,6 +2025,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
@@ -2021,6 +2033,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
     if let Some(host) = host_list(this) {
         crate::query::end(host, heap, kind, index);
     }
@@ -2048,6 +2061,7 @@ extern "system" fn resolve_queries(
     offset: u64,
 ) {
     let _zone = leonida_tracy::zone_fine!("list: resolve queries");
+    let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
@@ -2100,6 +2114,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = leonida_tracy::zone_fine!("list: set pipeline");
+    let _work = crate::phasework::enter(crate::phasework::Kind::State);
     crate::pipeline::bound(pipeline);
     with_state(this, |_, state| state.set_pipeline(pipeline));
 }
@@ -2122,6 +2137,7 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
 /// The wait for earlier work of the pipeline syncs ([`sync_cache`]): a
 /// global barrier ALL / COMMON to ALL / COMMON (`crate::barriers::sync_wait`).
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    let _work = crate::phasework::enter(crate::phasework::Kind::Barriers);
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2152,6 +2168,7 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 /// (`crate::draw::State::upload_block`).
 extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
     let _zone = leonida_tracy::zone_fine!("list: allocate upload");
+    let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
     // (both 32 bits wide: the upper halves of their registers are not the title's)
     let (size, align) = (u64::from(size), (alignment as usize).max(16));
     let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
@@ -2195,6 +2212,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         with_state(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
@@ -2202,40 +2220,50 @@ mod state {
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
         with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         with_state(this, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         with_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         with_state(this, |_, s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         let _zone = leonida_tracy::zone_fine!("list: table");
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         with_state(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
         let _zone = leonida_tracy::zone_fine!("list: table");
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         with_state(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
@@ -2244,6 +2272,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
@@ -2254,6 +2283,7 @@ mod state {
         offset: u32,
     ) {
         let _zone = leonida_tracy::zone_fine!("list: constants");
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         with_state(this, |_, s| {
             s.set_constants(true, slot, items(values, count), offset)
         });
@@ -2266,6 +2296,7 @@ mod state {
         offset: u32,
     ) {
         let _zone = leonida_tracy::zone_fine!("list: constants");
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         with_state(this, |_, s| {
             s.set_constants(false, slot, items(values, count), offset)
         });
@@ -2273,12 +2304,14 @@ mod state {
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
         let _zone = leonida_tracy::zone_fine!("list: root view");
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
         with_state(this, |_, s| s.set_view(true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
         let _zone = leonida_tracy::zone_fine!("list: root view");
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
         with_state(this, |_, s| s.set_view(false, slot, address, 0));
@@ -2303,26 +2336,31 @@ mod state {
     /// for a shader resource view (`crate::rootsize`).
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
         let _zone = leonida_tracy::zone_fine!("list: root view");
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         let size = root_size(true, false, slot, address);
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
         let _zone = leonida_tracy::zone_fine!("list: root view");
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         let size = root_size(false, false, slot, address);
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
         let _zone = leonida_tracy::zone_fine!("list: root view");
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         let size = root_size(true, true, slot, address);
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
         let _zone = leonida_tracy::zone_fine!("list: root view");
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         let size = root_size(false, true, slot, address);
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         let _zone = leonida_tracy::zone_fine!("list: index buffer");
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         // SAFETY: the title passes a view or null.
         with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
@@ -2333,6 +2371,7 @@ mod state {
         views: *const VertexView,
     ) {
         let _zone = leonida_tracy::zone_fine!("list: vertex buffers");
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         with_state(this, |_, s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
@@ -2351,6 +2390,7 @@ mod state {
         depth: *const u64,
     ) {
         let _zone = leonida_tracy::zone_fine!("list: targets");
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
         // A copy of the handles, on the stack up to the eight targets a
         // list sets at most.
         let mut fixed = [0u64; 8];
@@ -2395,6 +2435,7 @@ mod state {
         first_instance: u32,
     ) {
         let _zone = leonida_tracy::zone_fine!("list: draw");
+        let _work = crate::phasework::enter(crate::phasework::Kind::Draw);
         super::count_draw();
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
@@ -2402,6 +2443,7 @@ mod state {
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = leonida_tracy::zone_fine!("list: dispatch");
+        let _work = crate::phasework::enter(crate::phasework::Kind::Dispatch);
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
@@ -2414,6 +2456,7 @@ mod state {
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _zone = leonida_tracy::zone_fine!("list: mesh dispatch");
+        let _work = crate::phasework::enter(crate::phasework::Kind::Draw);
         super::count_draw();
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2432,6 +2475,7 @@ mod state {
         _payload: u64,
     ) {
         let _zone = leonida_tracy::zone_fine!("list: mesh dispatch");
+        let _work = crate::phasework::enter(crate::phasework::Kind::Draw);
         super::count_draw();
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2449,6 +2493,7 @@ mod state {
         first_instance: u32,
     ) {
         let _zone = leonida_tracy::zone_fine!("list: draw");
+        let _work = crate::phasework::enter(crate::phasework::Kind::Draw);
         super::count_draw();
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
@@ -2483,6 +2528,7 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     let _zone = leonida_tracy::zone_fine!("list: ExecuteIndirect");
+    let _work = crate::phasework::enter(crate::phasework::Kind::Indirect);
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
@@ -2634,6 +2680,7 @@ impl ValueWait {
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Option<u32>) {
     let _zone = leonida_tracy::zone_fine!("list: wait for a memory value");
+    let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
     let wait = ValueWait {
         address,
         comparison,
@@ -2690,6 +2737,7 @@ extern "system" fn wait_value64(
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let _zone = leonida_tracy::zone_fine!("list: barrier groups");
+    let _work = crate::phasework::enter(crate::phasework::Kind::Barriers);
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
     if count > 0 {
@@ -2719,11 +2767,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// (the clocks a few frames later for its frame statistics, the
 /// watchdog's location markers at a crash).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
     crate::queues::write(crate::queues::WRITE_VALUE32);
     value_written(this, address, u64::from(value));
     write_value(this, address, Written::Value(u64::from(value)), 4);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {
