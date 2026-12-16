@@ -788,7 +788,8 @@ pub(crate) mod tests {
     #[test]
     fn the_tests_turn_the_debug_layer_on_in_one_place() {
         let call = format!("{}{}", ".EnableDebug", "Layer()");
-        let here = include_str!("cardwrite.rs");
+        // (Whatever line ends the checkout gave the file.)
+        let here = include_str!("cardwrite.rs").replace("\r\n", "\n");
         assert_eq!(here.matches(&call).count(), 1, "cardwrite.rs");
         let from = here
             .find(&format!("{} fn debug_layer_before_device(", "pub(crate)"))
