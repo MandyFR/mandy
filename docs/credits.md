@@ -155,12 +155,12 @@ What Mandy takes from each project, file by file. The short list is in the READM
   host copies of buffer objects and of taken buffers likewise (`LEONIDA_HOSTCOPY_INPLACE`,
   `crates/leonida-gpu/src/shadow.rs`). The idea only: written anew here, no code taken.
 - **[larp-more-better/larp-more-better](https://github.com/larp-more-better/larp-more-better)**
-  (GPL-3.0-or-later): its `v0.6.2` (`a712fff`) is the source of the count of fed-heap writes in flight that each
-  send to the copy queue and each host submission waits out (`LEONIDA_FED_INPLACE_WAIT`), and of the fed heap's
-  writes made outside the feed's lock, into upload memory (`LEONIDA_FED_STAGE_UNLOCKED`) and in place
-  (`LEONIDA_FED_INPLACE_UNLOCKED`, `crates/leonida-gpu/src/heapfeed.rs`), of the enqueue's batch shared with
-  helper threads with its tests (`LEONIDA_FED_INPLACE_HELPERS`, `crates/leonida-gpu/src/heapfeed/fastcopy.rs`)
-  and of the aligned AVX2 copy into write-combined memory with two of its tests (`LEONIDA_FED_INPLACE_AVX2`,
+  (GPL-3.0-or-later): its `v0.6.2` (`a712fff`) is the source of four things: the count of fed-heap writes in
+  flight that each send to the copy queue and each host submission waits out (`LEONIDA_FED_INPLACE_WAIT`), the fed
+  heap's writes made outside the feed's lock, into upload memory (`LEONIDA_FED_STAGE_UNLOCKED`) and in place
+  (`LEONIDA_FED_INPLACE_UNLOCKED`, `crates/leonida-gpu/src/heapfeed.rs`), the enqueue's batch shared with helper
+  threads, with its tests (`LEONIDA_FED_INPLACE_HELPERS`, `crates/leonida-gpu/src/heapfeed/fastcopy.rs`), and the
+  aligned AVX2 copy into write-combined memory, with two of its tests (`LEONIDA_FED_INPLACE_AVX2`,
   `crates/leonida-gpu/src/safecopy.rs`); written here: the switches, the counters, the store fence kept before a
   write leaves the count, the settle at a change of the card's own ranges, the write-only mapping the helpers go
   through and the other tests.

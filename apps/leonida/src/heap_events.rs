@@ -468,22 +468,28 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
     enqueue.finish(heapfeed::enqueue_took);
 }
 
-/// What one enqueue announces, timed on the thread that enqueues: the
-/// feed's line says the time once per enqueue that announced a range
-/// (`heapfeed::enqueue_took`), and nothing for one that announced none.
+/// What one enqueue announces, timed on the thread that enqueues from its
+/// first announcement to its last write: the feed's line says the time
+/// once per enqueue that announced a range (`heapfeed::enqueue_took`), and
+/// nothing for one that announced none, which reads no clock.
 struct Enqueue {
-    began: std::time::Instant,
+    began: Option<std::time::Instant>,
     bytes: u64,
     sends: Sends,
 }
 
 impl Enqueue {
     fn begin(sends: Sends) -> Enqueue {
-        Enqueue { began: std::time::Instant::now(), bytes: 0, sends }
+        Enqueue { began: None, bytes: 0, sends }
     }
 
     /// Announces `[address, address + len)`.
     fn send(&mut self, address: usize, len: usize, event: Event) {
+        // The clock is read at the first announcement: an enqueue that
+        // announces nothing reads none.
+        if self.began.is_none() {
+            self.began = Some(std::time::Instant::now());
+        }
         self.bytes += len as u64;
         self.sends.send(address, len, event);
     }
@@ -492,8 +498,10 @@ impl Enqueue {
     /// time): their time and bytes go to `took`, if there was one.
     fn finish(self, took: fn(u64, u64)) {
         self.sends.finish();
-        if self.bytes > 0 {
-            took(self.began.elapsed().as_nanos() as u64, self.bytes);
+        if let Some(began) = self.began
+            && self.bytes > 0
+        {
+            took(began.elapsed().as_nanos() as u64, self.bytes);
         }
     }
 }
@@ -1744,6 +1752,26 @@ mod tests {
         assert_eq!(body("unsafe fn enqueue_pages(").matches("Sends::new(heapfeed::helpers_on(), heapfeed::written, heapfeed::written_all)").count(), 1);
         assert_eq!(body("unsafe fn release_freed(").matches("Sends::new(false, heapfeed::written, heapfeed::written_all)").count(), 1);
         assert_eq!(code.matches("heapfeed::helpers_on()").count(), 1);
+    }
+
+    /// An enqueue's time begins at its first announcement: one that
+    /// announces nothing reads no clock, and the walk before the first
+    /// announcement is not in "the enqueue's announcements".
+    #[test]
+    fn an_enqueues_time_begins_at_its_first_announcement() {
+        TOOK.with(|t| t.borrow_mut().clear());
+        let mut enqueue = Enqueue::begin(Sends::new(false, write, all));
+        assert!(enqueue.began.is_none(), "no clock is read before an announcement");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        enqueue.send(0x1000, 0x400, Event::TransientRelease);
+        let began = enqueue.began.expect("read at the first announcement");
+        enqueue.send(0x3000, 0x400, Event::TransientRelease);
+        assert_eq!(enqueue.began, Some(began), "and once");
+        enqueue.finish(took);
+        let told = TOOK.with(|t| std::mem::take(&mut *t.borrow_mut()));
+        WRITTEN.with(|w| w.borrow_mut().clear());
+        assert_eq!(told.len(), 1);
+        assert!(told[0].0 < 150_000_000, "the time before the first announcement was counted: {} ns", told[0].0);
     }
 
     /// An enqueue that announced ranges tells its time once, with the
