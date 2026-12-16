@@ -131,6 +131,11 @@ pub(crate) struct Shadow {
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
+    /// The copy's bytes in card memory the CPU maps, to be written and
+    /// never read (`crate::cardwrite`): the fed heap's with
+    /// `LEONIDA_FED_INPLACE`. `data` stays null: no reader of copies finds
+    /// a CPU pointer here.
+    inplace: Option<crate::cardwrite::CardBytes>,
     /// Of such a copy: a buffer object the CPU writes and the GPU only
     /// reads (`crate::bufobj`). Shaped as the copy of memory the GPU owns,
     /// but its truth is title memory, whose bytes go up to it at its first
@@ -2019,6 +2024,7 @@ impl Shadow {
             pieces: false,
             fed: false,
             lines: None,
+            inplace: None,
             uploaded: None,
             readback: None,
             held: Default::default(),
@@ -2141,9 +2147,32 @@ impl Shadow {
     /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
     /// its bytes go up from title memory through the feed. Not counted with
     /// the copies of memory the GPU owns.
-    fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
+    ///
+    /// With `inplace` (`LEONIDA_FED_INPLACE`) and a host that allows it, the
+    /// heap is one of card memory the CPU maps and the copy keeps the
+    /// buffer's mapping ([`Shadow::inplace`]): the feed writes there. Else
+    /// as before.
+    fn fed_copy(start: u64, len: u64, inplace: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        let mapped = if inplace {
+            host.uav_buffer_in_mapped_heap(
+                crate::hostmem::Pool::FedHeap,
+                size,
+                LEAD,
+                crate::heapfeed::INPLACE_MOST,
+                &crate::heapfeed::INPLACE,
+            )
+        } else {
+            None
+        };
+        let (buffer, heap, card) = match mapped {
+            Some((buffer, heap, card)) => (buffer, heap, Some(card)),
+            None => {
+                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+                (buffer, heap, None)
+            }
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2152,6 +2181,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.fed = true;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
+        shadow.inplace = card;
         Some(shadow)
     }
 
@@ -2224,6 +2254,12 @@ impl Shadow {
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).
     pub(crate) fn fed(&self) -> bool {
         self.fed
+    }
+
+    /// The copy's bytes in card memory the CPU maps, if it was made there:
+    /// its writer writes them in place instead of queueing a copy.
+    pub(crate) fn inplace(&self) -> Option<crate::cardwrite::CardBytes> {
+        self.inplace
     }
 
     /// Whether what shaders write stays in the host buffer with nothing to
@@ -5078,7 +5114,7 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
         crate::heapfeed::beside(start, len);
         return None;
     }
-    let fed = Shadow::fed_copy(from, to - from).map(Arc::new);
+    let fed = Shadow::fed_copy(from, to - from, crate::perf_flags::fed_inplace()).map(Arc::new);
     if let Some(fed) = &fed
         && crate::heapfeed::fill(fed)
     {
@@ -5558,6 +5594,31 @@ mod tests {
         assert!(advance_whole_stamp(&whole_at, u64::MAX));
         assert!(!advance_whole_stamp(&whole_at, u64::MAX - 1));
         assert!(!advance_whole_stamp(&whole_at, u64::MAX));
+    }
+
+    /// With the switch asked and a host that has GPU_UPLOAD heaps (not
+    /// under Wine), the fed heap's copy holds its bytes in card memory the
+    /// CPU maps, of the buffer's size, and still has no CPU pointer of the
+    /// old kind; without the switch it is as before.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device; run only when no game is running"]
+    fn the_fed_heaps_copy_is_mapped_only_when_asked_and_possible() {
+        let host = host().expect("a D3D12 device");
+        let possible =
+            host.card_mapped_kind() == Some(crate::cardwrite::MappedKind::GpuUpload) && !crate::host::on_wine();
+        println!("card memory the CPU maps: {:?}; in place possible: {possible}", host.card_mapped_kind());
+        // An address of no meaning: the copy's memory is never touched here.
+        let (start, len) = (0x40_0000_0000u64, (3u64 << 20) + 100);
+        let plain = Shadow::fed_copy(start, len, false).expect("the fed copy");
+        assert!(plain.inplace().is_none());
+        let asked = Shadow::fed_copy(start, len, true).expect("the fed copy, in place asked");
+        assert_eq!(asked.inplace().is_some(), possible, "{}", crate::heapfeed::INPLACE.words());
+        if let Some(card) = asked.inplace() {
+            assert_eq!(card.len() as u64, len.next_multiple_of(1 << 16));
+        }
+        for copy in [&plain, &asked] {
+            assert!(copy.fed() && copy.has_grids() && copy.data.is_null());
+        }
     }
 }
 
