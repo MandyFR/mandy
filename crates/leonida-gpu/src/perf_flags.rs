@@ -315,6 +315,15 @@ pub(crate) fn rt_parallel_blas() -> bool {
     env_asked(&ON, "LEONIDA_RT_PARALLEL_BLAS", "ray-tracing builds of one level beside each other")
 }
 
+/// Whether the wait behind a buffer copy on the card is put off, and, where
+/// the next command is another such copy, made one with the wait ahead of it
+/// (`LEONIDA_COPY_BATCH_BARRIERS`; off unless asked for). From another port
+/// (docs/credits.md).
+pub(crate) fn copy_batch_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_COPY_BATCH_BARRIERS", "one wait between buffer copies in a row")
+}
+
 /// How far the waits of the title's barriers and of the layer's buffer
 /// copies are narrowed (`LEONIDA_DEEP_BARRIERS`; off unless asked for). `1`:
 /// what the DirectX specification shows to order the same work

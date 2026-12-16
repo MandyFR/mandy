@@ -22,7 +22,10 @@
 //!   of one level that touch different memory
 //!   (`LEONIDA_RT_PARALLEL_BLAS`: [`Recorder::rt_batch`]);
 //! - the title's barrier calls, until the next command, as one `Barrier`
-//!   call (`LEONIDA_DEEP_BARRIERS`: [`Recorder::owe`]).
+//!   call (`LEONIDA_DEEP_BARRIERS`: [`Recorder::owe`]);
+//! - the wait behind a buffer copy of the layer's, which the next command
+//!   records, or the next such copy makes one with its own
+//!   (`LEONIDA_COPY_BATCH_BARRIERS`: [`Recorder::owe_copy`]).
 
 #![allow(non_snake_case)] // the D3D12 methods passed on keep their names
 
@@ -104,6 +107,14 @@ pub(super) const RT_AFTER: Global = Global {
 
 #[cfg(test)]
 pub(super) const RT_WAITS: [Global; 3] = [RT_BEFORE, RT_BETWEEN, RT_AFTER];
+
+/// Between two buffer copies in a row: what the first wrote or read, before;
+/// the second after. What ran ahead of the first waits behind its own wait
+/// ahead of it, which every copy after it stands behind too.
+pub(super) const COPY_NEXT: Global = Global {
+    sync: [SYNC_COPY, SYNC_COPY],
+    access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
+};
 
 /// Whether `a` in a `Barrier` call makes `b` in the same call needless:
 /// every stage and access `b` orders, `a` orders.
@@ -196,6 +207,8 @@ pub(super) struct Pending {
     /// The title's barriers since the last command, as one call.
     globals: Vec<Global>,
     textures: Vec<Texture>,
+    /// The wait behind a buffer copy, the last command.
+    copied: Option<Global>,
     /// [`RT_AFTER`], behind batches of one level (true: top levels) since
     /// the last barrier.
     rt: Option<bool>,
@@ -209,8 +222,15 @@ impl Pending {
     fn clear(&mut self) {
         self.globals.clear();
         self.textures.clear();
+        self.copied = None;
         self.rt = None;
         self.rt_ranges.clear();
+    }
+
+    /// Takes the wait behind a copy where it is all that is owed: the next
+    /// copy waits for the last one alone ([`COPY_NEXT`]).
+    fn next_copy(&mut self) -> bool {
+        self.rt.is_none() && self.globals.is_empty() && self.textures.is_empty() && self.copied.take().is_some()
     }
 
     /// Whether the barriers of a title call may join what is owed, in one
@@ -218,7 +238,7 @@ impl Pending {
     /// only the two in turn give ([`chained`]) is one of the joined call's
     /// too, and no texture is named twice.
     fn joins(&self, globals: &[Global], textures: &[Texture]) -> bool {
-        let owed = || self.rt.map(|_| RT_AFTER).into_iter().chain(self.globals.iter().copied());
+        let owed = || self.rt.map(|_| RT_AFTER).into_iter().chain(self.copied).chain(self.globals.iter().copied());
         let full = |g: Global| g.sync[0] & g.sync[1] & SYNC_ALL != 0;
         owed().all(|first| {
             globals.iter().filter_map(|&then| chained(first, then)).all(|both| {
@@ -240,6 +260,7 @@ impl Pending {
     /// before it, with no wait; its ranges are then added to theirs.
     fn rt_joins(&mut self, ranges: &[(u64, u64)], top: bool) -> bool {
         if self.rt != Some(top)
+            || self.copied.is_some()
             || !(self.globals.is_empty() && self.textures.is_empty())
             || ranges_meet(&self.rt_ranges, ranges)
         {
@@ -265,6 +286,9 @@ impl Pending {
         if self.rt.take().is_some() {
             self.rt_ranges.clear();
             add(&mut self.globals, RT_AFTER);
+        }
+        if let Some(copied) = self.copied.take() {
+            add(&mut self.globals, copied);
         }
         if !(self.globals.is_empty() && self.textures.is_empty()) {
             emit(&self.globals, &self.textures);
@@ -413,6 +437,29 @@ impl Recorder {
         }
         self.pending().join(globals, textures);
         self.armed.store(true, Ordering::Relaxed);
+    }
+
+    /// Behind a buffer copy, the wait `after` it: put off to the next
+    /// command.
+    pub(super) fn owe_copy(&self, after: Global) {
+        self.settle();
+        self.pending().copied = Some(after);
+        self.armed.store(true, Ordering::Relaxed);
+    }
+
+    /// Ahead of a buffer copy that [`Recorder::owe_copy`] follows: whether
+    /// the last command was such a copy, whose wait and this one's are then
+    /// recorded as one ([`COPY_NEXT`]).
+    ///
+    /// The wait behind this copy stands for the first one's too: its stage
+    /// before is every copy recorded by then.
+    pub(super) fn next_copy(&self) -> bool {
+        if !self.armed.load(Ordering::Relaxed) || !self.pending().next_copy() {
+            return false;
+        }
+        self.armed.store(false, Ordering::Relaxed);
+        record(&self.list7, &[COPY_NEXT], &[]);
+        true
     }
 
     /// Ahead of a batch of builds or structure copies of one level (`top`:
@@ -712,6 +759,30 @@ mod tests {
         assert!(!p.rt_joins(&[(20, 30)], false));
         // (the builds' wait holds the dispatch's)
         assert_eq!(settled(&mut p), [(vec![RT_AFTER], 1)]);
+    }
+
+    #[test]
+    fn copies_in_a_row_share_a_wait_and_the_last_one_s_stays_owed() {
+        let after = super::super::BUFFERS_AFTER_COPY;
+        let mut p = Pending { copied: Some(after), ..Default::default() };
+        assert!(p.next_copy());
+        assert!(!p.next_copy(), "taken");
+        assert!(settled(&mut p).is_empty());
+        p.copied = Some(after);
+        assert_eq!(settled(&mut p), [(vec![after], 0)]);
+        // With a title's barrier behind the copy, that one stays too.
+        let mut p = Pending { copied: Some(after), ..Default::default() };
+        assert!(p.joins(&[SRV_BEHIND_COMPUTE], &[]));
+        p.join(&[SRV_BEHIND_COMPUTE], &[]);
+        assert!(!p.next_copy());
+        assert_eq!(settled(&mut p), [(vec![SRV_BEHIND_COMPUTE, after], 0)]);
+        // Builds wait for a copy.
+        let mut p = Pending { copied: Some(after), ..Default::default() };
+        assert!(!p.rt_joins(&[(0, 1)], false));
+        assert!(COPY_NEXT.global_takes());
+        for side in [0, 1] {
+            assert!(super::super::pair_allowed(COPY_NEXT.sync[side], COPY_NEXT.access[side]));
+        }
     }
 
     #[test]

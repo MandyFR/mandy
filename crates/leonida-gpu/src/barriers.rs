@@ -1386,6 +1386,35 @@ impl Wait {
     }
 }
 
+/// [`Wait::CopyBefore`] on `list`, ahead of one buffer copy that
+/// [`wait_behind_copy`] follows on every path. With
+/// `LEONIDA_COPY_BATCH_BARRIERS`, behind another such copy with no command
+/// between, the wait between the two alone ([`Recorder::next_copy`]).
+pub(crate) fn wait_ahead_of_copy(list: &HostList) {
+    if crate::perf_flags::copy_batch_barriers() && list.list.next_copy() {
+        list.noted_barrier();
+        #[cfg(feature = "diagnostics")]
+        {
+            list.note_op(|| format!("wait (ours, between two copies): global {}", recorder::COPY_NEXT.text()));
+            recorded(list, stats::SITE_COPY_BETWEEN);
+            crate::passes::by(stats::SITE_COPY_BETWEEN);
+        }
+        return;
+    }
+    wait(list, Wait::CopyBefore);
+}
+
+/// [`Wait::CopyAfter`] on `list`, behind the copy [`wait_ahead_of_copy`] was
+/// ahead of; with `LEONIDA_COPY_BATCH_BARRIERS` put off to the next command.
+pub(crate) fn wait_behind_copy(list: &HostList) {
+    if crate::perf_flags::copy_batch_barriers() {
+        list.noted_barrier();
+        list.list.owe_copy(Wait::CopyAfter.global());
+    } else {
+        wait(list, Wait::CopyAfter);
+    }
+}
+
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
