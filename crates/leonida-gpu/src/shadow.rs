@@ -1893,8 +1893,19 @@ impl Shadow {
             self.owned_use(list, address, len, ask);
             return;
         }
-        let len = len.min(self.start + self.len - address);
-        list.defer_refresh(self, address as usize, len as usize, ask);
+        let (address, len) = self.refreshed_range(address, len);
+        list.defer_refresh(self, address, len, ask);
+    }
+
+    /// The range (address, bytes) [`Shadow::refresh`] of `len` bytes at
+    /// `address` brings up to date: what of them the copy has.
+    pub(crate) fn refreshed_range(&self, address: u64, len: u64) -> (usize, usize) {
+        (address as usize, len.min(self.start + self.len - address) as usize)
+    }
+
+    /// Whether the copy is a buffer object's (`crate::bufobj`).
+    pub(crate) fn of_object(&self) -> bool {
+        self.uploaded.is_some()
     }
 
     /// Diagnostics (the bind path's repeat check, `crate::draw`): whether
@@ -1983,6 +1994,12 @@ impl Shadow {
             let d = unsafe { self.buffer.GetDesc() };
             (d.Width, d.Flags)
         })
+    }
+
+    /// A copy of nothing, for a bench of what asks for copies.
+    #[cfg(test)]
+    pub(crate) fn for_bench(buffer: ID3D12Resource, data: *mut u8, start: u64, len: u64) -> Shadow {
+        Shadow::new(buffer, data, 0, start, len)
     }
 
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {

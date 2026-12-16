@@ -5305,6 +5305,46 @@ enum Step {
     Exact(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
 }
 
+/// What the pass over the view heap's buffer views asks of the list that
+/// takes it (`crate::draw::State::heap_buffers`: each host copy its views
+/// read, over the span they cover), made ahead of the pass on a thread of
+/// ours (`crate::viewahead`), for [`HostList::take_heap_asks`].
+pub(crate) struct HeapAsks {
+    /// The copies brought up to date from title memory at the submission.
+    steps: Vec<Step>,
+    /// The copies whose card buffer is the layer's: only held.
+    held: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    /// Buffer objects' copies (with the range `[from, to)`): the ask looks
+    /// at whether a write lock on the object is open when it is made, so it
+    /// is made at the pass.
+    open: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+}
+
+impl HeapAsks {
+    /// The asks of `spans` (a copy, and the range `[from, to)` of title
+    /// memory its views cover); `None` if `stop` said so on the way.
+    pub(crate) fn of<'a>(
+        spans: impl ExactSizeIterator<Item = (&'a std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+        stop: impl Fn() -> bool,
+    ) -> Option<HeapAsks> {
+        let mut asks = HeapAsks { steps: Vec::with_capacity(spans.len()), held: Vec::new(), open: Vec::new() };
+        for (n, (shadow, from, to)) in spans.enumerate() {
+            if n % 64 == 0 && stop() {
+                return None;
+            }
+            if !shadow.only_held() {
+                let (address, len) = shadow.refreshed_range(from, to - from);
+                asks.steps.push(Step::Refresh(shadow.clone(), address, len, Ask::sized(Who::HeapViews, to - from)));
+            } else if shadow.of_object() {
+                asks.open.push((shadow.clone(), from, to));
+            } else {
+                asks.held.push(shadow.clone());
+            }
+        }
+        Some(asks)
+    }
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -5325,6 +5365,10 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// The same, held together by the pass over the view heap's buffer
+    /// views where its asks were made ahead ([`HeapAsks`]); none is looked
+    /// for here: a copy of one may be in `copies_held` too.
+    held_ahead: Vec<Vec<std::sync::Arc<crate::shadow::Shadow>>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -5403,6 +5447,7 @@ impl Deferred {
             kept,
             kept_ids,
             copies_held,
+            held_ahead,
             held,
             refreshed,
             textures,
@@ -5430,6 +5475,7 @@ impl Deferred {
         kept.reuse();
         kept_ids.reuse();
         copies_held.reuse();
+        held_ahead.reuse();
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -6120,6 +6166,9 @@ impl Touch {
                 }
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
+                }
+                for shadow in deferred.held_ahead.iter().flatten() {
+                    t.held.insert(Arc::as_ptr(shadow) as usize);
                 }
             }
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -13513,6 +13562,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.held_ahead.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -13785,6 +13835,51 @@ impl HostList {
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len, ask));
         }
+    }
+
+    /// The asks of the pass over the view heap's buffer views, made ahead
+    /// ([`HeapAsks`]), but for the copies in `left` (by address): what
+    /// [`crate::shadow::Shadow::refresh`] of each would do, under one lock.
+    /// A range the list asked already is asked again (a submission brings a
+    /// range up to date once, whoever asks), and the ranges are not noted as
+    /// asked: a later ask of one is a step more, never one less.
+    pub(crate) fn take_heap_asks(&self, asks: HeapAsks, left: &FastSet<usize>) {
+        let HeapAsks { mut steps, mut held, open } = asks;
+        if !left.is_empty() {
+            let stays = |shadow: &std::sync::Arc<crate::shadow::Shadow>| !left.contains(&(std::sync::Arc::as_ptr(shadow) as usize));
+            steps.retain(|step| !matches!(step, Step::Refresh(shadow, ..) if !stays(shadow)));
+            held.retain(stays);
+        }
+        {
+            let mut deferred = self.deferred();
+            deferred.copies.append(&mut steps);
+            if !held.is_empty() {
+                deferred.held_ahead.push(held);
+            }
+        }
+        for (shadow, from, to) in open {
+            if !left.contains(&(std::sync::Arc::as_ptr(&shadow) as usize)) {
+                shadow.refresh(self, from, to - from, Ask::sized(Who::HeapViews, to - from));
+            }
+        }
+    }
+
+    /// The copies the list brings up to date (with the ranges, address and
+    /// bytes) and those it holds, by address, each once and in order: for
+    /// the check of [`HostList::take_heap_asks`].
+    pub(crate) fn asked(&self) -> (Vec<(usize, usize, usize)>, Vec<usize>) {
+        let deferred = self.deferred();
+        let steps = deferred.copies.iter().filter_map(|step| match step {
+            Step::Refresh(shadow, address, len, _) => Some((std::sync::Arc::as_ptr(shadow) as usize, *address, *len)),
+            _ => None,
+        });
+        let ahead = deferred.held_ahead.iter().flatten().map(|s| std::sync::Arc::as_ptr(s) as usize);
+        let mut out = (steps.collect::<Vec<_>>(), ahead.chain(deferred.copies_held.keys().copied()).collect::<Vec<_>>());
+        out.0.sort_unstable();
+        out.0.dedup();
+        out.1.sort_unstable();
+        out.1.dedup();
+        out
     }
 
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
@@ -14370,6 +14465,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.held_ahead.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -16271,6 +16367,7 @@ impl Meter {
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
             crate::viewpass::line(line_frames);
+            crate::viewahead::line(line_frames);
             self.intervals_line();
             self.stalls.line(crate::pipeline::making(), pipelines_made());
             #[cfg(feature = "diagnostics")]

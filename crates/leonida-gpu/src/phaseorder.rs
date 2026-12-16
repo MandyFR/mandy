@@ -84,6 +84,7 @@ const fn kept(carrier: u64, run: u64, number: u16) -> u64 {
 /// tasks are numbered from 0 again.
 pub fn run_started() {
     RUN.fetch_add(1, Ordering::AcqRel);
+    crate::viewahead::kick();
 }
 
 /// A task being recorded by this thread, until it is dropped.
