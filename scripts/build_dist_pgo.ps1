@@ -6,7 +6,7 @@
 #        builds an instrumented exe into <Out>\instrumented\leonida.exe
 #   2. play a few minutes with that exe (the bench route, 1440p and 4K), with
 #        LLVM_PROFILE_FILE=<Out>\profiles\leonida-%p.profraw
-#      the `pgo-gen` feature writes the counters every 30 s, so a game ended
+#      the `pgo_gen` cfg writes the counters every 30 s, so a game ended
 #      by force still leaves its profile
 #   3. .\scripts\build_dist_pgo.ps1 -Phase Optimize
 #        merges the profiles and builds <Out>\final\leonida.exe
@@ -38,8 +38,8 @@ try {
         New-Item -ItemType Directory -Force -Path $profiles | Out-Null
         Get-ChildItem -Path $profiles -Filter '*.profraw' -ErrorAction SilentlyContinue | Remove-Item -Force
         $env:CARGO_TARGET_DIR = Join-Path $TargetBase 'target-pgo-gen'
-        $env:RUSTFLAGS = "-Cprofile-generate=$profiles"
-        & cargo build --profile dist -p leonida --features pgo-gen
+        $env:RUSTFLAGS = "-Cprofile-generate=$profiles --cfg=pgo_gen"
+        & cargo build --profile dist -p leonida
         if ($LASTEXITCODE -ne 0) { throw 'instrumented build failed' }
         $dest = Join-Path $Out 'instrumented'
         New-Item -ItemType Directory -Force -Path $dest | Out-Null

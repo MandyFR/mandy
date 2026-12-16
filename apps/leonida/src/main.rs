@@ -341,7 +341,7 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 fn main() -> Result<()> {
     agility::choose();
     leonida_core::logging::init();
-    #[cfg(feature = "pgo-gen")]
+    #[cfg(pgo_gen)]
     pgo_dump::start();
     leonida_tracy::thread_name("leonida-main");
     leonida_tracy::wait_for_profiler();
@@ -1079,8 +1079,10 @@ mod view_limit_tests {
 /// The instrumented build of `scripts/build_dist_pgo.ps1`: the profile
 /// runtime writes its counters only at a normal exit, and the bench ends the
 /// game by force, so a thread writes them every 30 s (each write replaces the
-/// file with the counts so far; `LLVM_PROFILE_FILE` names it).
-#[cfg(feature = "pgo-gen")]
+/// file with the counts so far; `LLVM_PROFILE_FILE` names it). A `--cfg` of
+/// that script, not a feature: a feature changes the names of every function
+/// of this crate, and the final build then finds no profile for them.
+#[cfg(pgo_gen)]
 mod pgo_dump {
     unsafe extern "C" {
         fn __llvm_profile_write_file() -> i32;
