@@ -412,7 +412,7 @@ const SAMPLERS: u32 = 2048;
 /// The title slots [`HostHeap::buffer_changes`] gives next, and those among
 /// them that a making of the pass named alone.
 #[derive(Default)]
-struct Named {
+pub(crate) struct Named {
     /// Each slot named, and whether it is an echo: named by the pass's own
     /// making ([`By::Pass`]) and by nothing else since, so that the pass
     /// finds it changed only because it remade it at the pass before.
@@ -437,7 +437,7 @@ pub(crate) struct Changes {
 impl Named {
     /// `track`: whether echoes are told apart at all (off, the slot is
     /// just named, as before echoes were).
-    fn name(&mut self, index: u32, by: By, track: bool) {
+    pub(crate) fn name(&mut self, index: u32, by: By, track: bool) {
         if !track {
             self.changed.insert(index, false);
         } else if by == By::Pass {
@@ -452,7 +452,7 @@ impl Named {
 
     /// Takes the echo out of `index` if it is one (the slot stays named,
     /// for the next pass to look at). Whether it was one.
-    fn unecho(&mut self, index: u32) -> bool {
+    pub(crate) fn unecho(&mut self, index: u32) -> bool {
         match self.changed.get_mut(&index) {
             Some(echo) if *echo => {
                 *echo = false;
@@ -464,7 +464,7 @@ impl Named {
     }
 
     /// Whether `index` is named by something besides the pass's making.
-    fn named_apart(&self, index: u32) -> bool {
+    pub(crate) fn named_apart(&self, index: u32) -> bool {
         self.changed.get(&index) == Some(&false)
     }
 
@@ -5847,7 +5847,7 @@ mod tests {
             let mut record = [0u32; 8];
             let handle = record.as_mut_ptr() as u64;
             assert!(super::super::write_record(handle, view.clone()));
-            for by in [By::Write, By::Draw, By::Drain] {
+            for by in [By::Write, By::Draw, By::Pass, By::Drain] {
                 // (It gives the record's view, whatever the slot got.)
                 let read = heap.make_from(index + 8, handle, by, false);
                 assert!(matches!(read, Some(View::Sampler(_) | View::ConsoleSampler(_))), "{read:?}");

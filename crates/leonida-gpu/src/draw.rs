@@ -2160,12 +2160,23 @@ struct LostWatch {
 /// before it counts as lost for good.
 const LOST_PASSES: u32 = 3;
 
+/// What the loop keeps of a look that found no copy: `was_echo` what
+/// [`crate::descriptor::host::HostHeap::unecho`] gave. Only the check reads
+/// the set (a real skip never does), and only a slot that was an echo is in it.
+fn keep_unecho(unechoed: &mut std::collections::HashSet<u32>, index: u32, was_echo: bool, check: bool) {
+    if check && was_echo {
+        unechoed.insert(index);
+    }
+}
+
 /// One pass's word on the watches: `now` what each slot's pick holds after
 /// the pass's looks, `in_normal` whether the pass's normal naming (not an
 /// echo's) lists it. Returns how many were put right (lost then fixed) and
-/// how many still read wrong after [`LOST_PASSES`]. A slot whose pick no
-/// longer reads what the look found was written again after the moment a
-/// pass without a skip would have looked at it: a normal delay, dropped.
+/// how many still read wrong after [`LOST_PASSES`]. A slot the normal naming
+/// looked at whose pick no longer reads what the look found was written
+/// again after the moment a pass without a skip would have looked at it: a
+/// normal delay, dropped. One nothing looked at is counted as before, moved
+/// or not.
 fn settle_lost(
     watches: &mut Vec<LostWatch>,
     now: impl Fn(u32) -> Option<Stamp>,
@@ -2174,9 +2185,10 @@ fn settle_lost(
     let (mut fixed, mut still) = (0, 0);
     watches.retain_mut(|watch| {
         watch.age += 1;
-        if now(watch.slot) != watch.found {
+        let normal = in_normal(watch.slot);
+        if normal && now(watch.slot) != watch.found {
             false
-        } else if in_normal(watch.slot) {
+        } else if normal {
             fixed += 1;
             false
         } else if watch.age >= LOST_PASSES {
@@ -4624,9 +4636,7 @@ impl State {
             if tracked && now.as_ref().is_none_or(|picked| picked.copy.is_none()) {
                 // No copy found: the first copy kept for a buffer is told
                 // to no one, so the slot must be looked at again.
-                if host.unecho(index) {
-                    unechoed.insert(index);
-                }
+                keep_unecho(&mut unechoed, index, host.unecho(index), check);
             }
             if let Some((named, seq_then, ended_then)) = echo_before {
                 let was = picks.slots.get(&index);
@@ -9002,7 +9012,7 @@ mod picks_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{Picked, Picks, admit_heap_pass_frame, joined, late_echoes, check_outcome, EchoLook, LostWatch, settle_lost, Stamp};
+    use super::{Picked, Picks, admit_heap_pass_frame, joined, late_echoes, check_outcome, EchoLook, LostWatch, keep_unecho, settle_lost, Stamp};
 
     fn snap_sorted(picks: &mut Picks<u32>) -> Vec<(u32, u64, u64)> {
         let mut out: Vec<(u32, u64, u64)> =
@@ -9224,20 +9234,41 @@ mod picks_tests {
 
     #[test]
     fn a_slot_written_again_after_the_look_is_a_normal_delay_not_a_loss() {
-        // Its pick reads other than what the look found: a write after the
-        // moment a pass without the skip would have looked at it.
+        // Its pick reads other than what the look found and the normal
+        // naming looked at it: a write after the moment a pass without the
+        // skip would have looked at it.
         let mut watches = vec![lost(1, SEEN), lost(2, SEEN)];
         let now = |slot| if slot == 1 { MOVED } else { SEEN };
-        assert_eq!(settle_lost(&mut watches, now, |_| false), (0, 0));
+        assert_eq!(settle_lost(&mut watches, now, |slot| slot == 1), (0, 0));
         assert_eq!(watches.len(), 1);
-        for _ in 0..2 {
-            settle_lost(&mut watches, now, |_| false);
-        }
-        assert!(watches.is_empty());
+        // One nothing looked at is counted as before, moved or not.
         let mut watches = vec![lost(1, SEEN)];
-        for _ in 0..3 {
-            assert_eq!(settle_lost(&mut watches, |_| MOVED, |_| false), (0, 0));
-        }
+        assert_eq!(settle_lost(&mut watches, |_| MOVED, |_| false), (0, 0));
+        assert_eq!(settle_lost(&mut watches, |_| MOVED, |_| false), (0, 0));
+        assert_eq!(settle_lost(&mut watches, |_| MOVED, |_| false), (0, 1));
+    }
+
+    /// The real sequence: the pass's making names the slot (an echo), its
+    /// look finds no copy and takes the echo, which then shows as named by
+    /// another; the check must still say lost.
+    #[test]
+    fn an_echo_the_pass_took_itself_is_kept_and_classed_lost() {
+        use crate::descriptor::host::{By, Named};
+        let mut named = Named::default();
+        named.name(7, By::Pass, true);
+        let mut unechoed = std::collections::HashSet::new();
+        keep_unecho(&mut unechoed, 7, named.unecho(7), true);
+        assert!(unechoed.contains(&7));
+        let apart: std::collections::HashSet<u32> = [7].into_iter().filter(|&s| named.named_apart(s)).collect();
+        assert!(apart.contains(&7));
+        let looks = [look(7, None, Some((0, false)))];
+        let out = check_outcome(&looks, &apart, &unechoed, Some(&[]), Some(&[]));
+        assert_eq!((out.delayed, out.lost), (0, [1, 0, 0]));
+        // Not an echo, or no check: nothing kept.
+        let mut kept = std::collections::HashSet::new();
+        keep_unecho(&mut kept, 7, false, true);
+        keep_unecho(&mut kept, 8, true, false);
+        assert!(kept.is_empty());
     }
 
     #[test]
