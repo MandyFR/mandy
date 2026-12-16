@@ -556,6 +556,7 @@
         "status.fg_sl_past_2x": "在 RTX 40 上，3x 以上由 leonida 自身處理，2x 由 NVIDIA Streamline 處理。兩者之間的切換在下次啟動時生效。",
         "status.fg_sl_quiet": "已向 NVIDIA Streamline 要求 {0}x，但沒有顯示生成的影格：",
         "status.fg_sl_remembered": "NVIDIA Streamline 在之前的一次啟動中沒有顯示任何生成的影格，因此在驅動程式、Streamline 或 Mandy 更新之前由 leonida 生成。要重試，請在下方選擇 Streamline。",
+        "status.fg_sl_unfocused": "遊戲不在前景，此時 NVIDIA Streamline 不會產生任何影格：在下次啟動前由 leonida 自行產生影格。",
         "status.fg_sl_waiting": "NVIDIA Streamline 已就緒：從下一個帶有升頻資料的影格開始生成。",
         "status.frame_warp_active": "生效中：輸入 {0} 毫秒前，旋轉 {1} 度。",
         "status.frame_warp_blocked_fg": "已暫停：僅在不開幀生成或透過 Streamline 使用 DLSS 幀生成時可用。",

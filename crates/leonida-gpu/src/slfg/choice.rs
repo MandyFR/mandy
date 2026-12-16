@@ -243,6 +243,10 @@ pub(crate) enum Fallback {
     Failed(String),
     /// It ran and showed no generated frame.
     NoFrames,
+    /// It ran without the focus and showed no generated frame.
+    Unfocused,
+    /// It ran and its frame generation was never on: a call refused.
+    NeverOn,
 }
 
 static FALLBACK: Mutex<Option<Fallback>> = Mutex::new(None);
@@ -256,6 +260,12 @@ pub(crate) fn fell_back(why: Fallback) {
         ),
         Fallback::NoFrames => tracing::warn!(
             "frame generation: Streamline showed no generated frame, off-and-on cycles included; DLSS frame generation goes through leonida's own path (NGX) from here on"
+        ),
+        Fallback::Unfocused => tracing::warn!(
+            "frame generation: the window is without the focus and Streamline shows no generated frame there; DLSS frame generation goes through leonida's own path (NGX) until the next start"
+        ),
+        Fallback::NeverOn => tracing::warn!(
+            "frame generation: Streamline's never turned on though the frames had its inputs (its lines above say why); DLSS frame generation goes through leonida's own path (NGX) until the next start"
         ),
         // Their lines are [`line`]'s and the host's.
         Fallback::Missing(_) | Fallback::Remembered | Fallback::NextStart => {}
@@ -277,6 +287,8 @@ pub(crate) fn note() -> Option<String> {
         Fallback::NextStart => text("status.fg_sl_next_start").to_owned(),
         Fallback::Failed(reason) => format("status.fg_sl_failed", &[&reason]),
         Fallback::NoFrames => text("status.fg_sl_no_frames").to_owned(),
+        Fallback::Unfocused => text("status.fg_sl_unfocused").to_owned(),
+        Fallback::NeverOn => format("status.fg_sl_failed", &[&"its frame generation never turned on"]),
     })
 }
 

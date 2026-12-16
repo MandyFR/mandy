@@ -23,7 +23,7 @@ second shown through Streamline at 2x, 32.0 on the own path. The default of each
 | `LEONIDA_FG_BACKEND` set, or a path picked in the menu (**Frame generation pacing**) | that one, always |
 | RTX 40/50, Windows, Streamline's files complete | Streamline (RTX 40: 3x and up with the MFG Unlocker, below) |
 | RTX 40/50, a file missing | own path; the log, the menu and the launcher name the file |
-| RTX 40/50, Streamline showed nothing at an earlier start (kept with `LEONIDA_SL_GIVE_UP=1` only) | own path, until the driver, Streamline or Mandy changes |
+| RTX 40/50, Streamline showed nothing at an earlier start (`LEONIDA_SL_GIVE_UP=0`: never kept) | own path, until the driver, Streamline or Mandy changes |
 | RTX 20/30, other cards, Wine, OptiScaler next to `leonida.exe` | as in "What is chosen" below |
 
 The menu's row is on **auto** until it is touched, and auto is written nowhere (`menu_style.ini` has no `fg_backend`
@@ -40,11 +40,13 @@ version was that version's default and is read as auto.
   freed; picking DLSS again gives it back.
 - **When it does not start** (a file or its signature refused, DLSS-G not supported, the swap chain not its proxy),
   the own path generates in the same run: `frame generation: Streamline is not used in this run (<why>)`.
-- **When it starts and shows nothing**, DLSS-G is switched off and on again, as before. With `LEONIDA_SL_GIVE_UP=1`
-  (off by default, not tried in the game yet), after three such cycles and a cooldown (about 30 s of play at 20
+- **When it starts and shows nothing**, DLSS-G is switched off and on again, as before. Unless
+  `LEONIDA_SL_GIVE_UP=0`, after three such cycles and a cooldown (about 30 s of play at 20
   frames a second) without one generated frame since the start, the own path takes over on the same device, and
   `streamline\no-frames.txt` in the data folder keeps it for the next starts, for one driver, one Streamline and one
-  build of Mandy; it is deleted once Streamline generates again. Only for the automatic pick, never with an external
+  build of Mandy; it is deleted once Streamline generates again. Without the window's focus Streamline generates
+  nothing and no cycle is made; after 30 s so since the start, the own path takes over until the next start. The same
+  after 600 presents that had its inputs and at which it was never on (Reflex, a call or its options refused). Only for the automatic pick, never with an external
   MFG Unlocker or OptiScaler.
 - **3x and up on an RTX 40**, with the built-in MFG Unlocker, go through Streamline too. DLSS-G refuses more frames
   than `nvngx_dlssg.dll` gives as its most when Streamline takes the device: one, below RTX 50. The gate the built-in

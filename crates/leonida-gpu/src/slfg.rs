@@ -38,7 +38,7 @@
 //! setting (its menu: 2x to 6x), within what DLSS-G says this card gives.
 //! Where Streamline does not start, or its swap chain is not ours, DLSS frame
 //! generation goes through leonida's own path in the same run; where it starts
-//! and shows no generated frame, with `LEONIDA_SL_GIVE_UP=1` ([`gives_up`]),
+//! and shows no generated frame (`LEONIDA_SL_GIVE_UP=0`: not; [`gives_up`]),
 //! from then on, on the same device and swap chain, and from the next start
 //! ([`choice`]).
 //!
@@ -969,6 +969,14 @@ struct State {
     last_retry: Option<std::time::Instant>,
     /// The window did not have the focus at the last present.
     unfocused: bool,
+    /// The last frame [`tag_frame`] looked at had the upscaler's inputs.
+    had_inputs: bool,
+    /// Presents with inputs at which frame generation, asked for, was not on,
+    /// since it last was ([`never_on`]).
+    off_presents: u32,
+    /// The first of the presents in a row made without the focus, with frame
+    /// generation on and one frame shown ([`out_of_sight`]).
+    unfocused_since: Option<std::time::Instant>,
     /// A generated frame was shown in this run.
     generated_once: bool,
     /// DLSS-G is off with its resources freed: another generator has the
@@ -1243,8 +1251,13 @@ fn tag_frame(
     field_tag: &mut FieldTag,
 ) -> (bool, Option<[[u32; 2]; 3]>) {
     // (The inputs are taken whatever: each frame's are its own.)
-    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0 && !plain);
+    let mut inputs = crate::dlssfg::for_streamline(wanted != 0 && !plain);
+    state.had_inputs = inputs.is_some();
     let previous_sizes = state.previous_sizes.take();
+    if frame == 0 {
+        // Nothing is tagged below: they go as the others do.
+        keep_inputs(state, inputs.take());
+    }
     if plain {
         // As skuza-oss/vodka (`dlssfg::streamline_frame`): a frame read back
         // at once is presented with frame generation off.
@@ -1369,15 +1382,19 @@ fn tag_frame(
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
-    if let Some(f) = inputs {
-        state.kept.push(f.keep);
-        let keep_limit = kept_limit(buffers());
-        while state.kept.len() > keep_limit {
-            let old = state.kept.remove(0);
-            crate::host::retire(old);
-        }
-    }
+    keep_inputs(state, inputs);
     (tagged, sizes)
+}
+
+/// The input copies of a frame, kept until enough later ones came.
+fn keep_inputs(state: &mut State, inputs: Option<crate::dlssfg::ForStreamline>) {
+    let Some(f) = inputs else { return };
+    state.kept.push(f.keep);
+    let keep_limit = kept_limit(buffers());
+    while state.kept.len() > keep_limit {
+        let old = state.kept.remove(0);
+        crate::host::retire(old);
+    }
 }
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
@@ -1404,7 +1421,14 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], plain: bool) {
         Some((prepared, tagged, sizes)) if prepared == frame => (tagged, sizes),
         _ => tag_frame(sl, state, None, frame, size, wanted, None, None, plain, &mut FieldTag::NotSent),
     };
+    let cycle = state.rearm_pending;
     present_step(functions, state, tagged, sizes, wanted);
+    if never_on(state, wanted, cycle) && gives_up(&Stuck::Rearm(0), give_up_facts(state)) {
+        // Not kept for the next start: what refused it (Reflex, a call) may
+        // not then.
+        GAVE_UP.store(true, Release);
+        fell_back(Fallback::NeverOn);
+    }
     if wanted == 0 {
         // Whatever [`switch`] did: DLSS-G may have been off already (a menu, a
         // frame without tags) when frame generation was turned off.
@@ -1749,20 +1773,20 @@ fn stuck_step(state: &mut State, shown: u32, focused: bool, regained: bool, now:
     Stuck::Fine
 }
 
-/// `LEONIDA_SL_GIVE_UP=1`: a Streamline that shows no generated frame gives way
-/// to leonida's own path during the run, and that is kept for the next start
-/// ([`gives_up`]). Off: never seen at work in the game yet, where NGX makes its
-/// frame generation beside Streamline's and presents on its swap chain.
-fn give_up_asked() -> bool {
+/// Whether a Streamline that shows no generated frame gives way to leonida's
+/// own path during the run, which is kept for the next start ([`gives_up`]);
+/// `LEONIDA_SL_GIVE_UP=0`: never. (Off unless asked in 2.0.6, whose players
+/// then had no generated frame at all.)
+fn give_up_allowed() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LEONIDA_SL_GIVE_UP").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| !std::env::var("LEONIDA_SL_GIVE_UP").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// What [`gives_up`] goes by.
 #[derive(Clone, Copy, Debug)]
 struct GiveUp {
     /// Streamline was picked by itself ([`pick`]), not named, and may give way
-    /// ([`give_up_asked`]).
+    /// ([`give_up_allowed`]).
     automatic: bool,
     /// It showed a generated frame in this run.
     generated_once: bool,
@@ -1782,6 +1806,43 @@ fn gives_up(step: &Stuck, facts: GiveUp) -> bool {
     *step == Stuck::Rearm(0) && facts.automatic && !facts.generated_once && !facts.helper && facts.own_path
 }
 
+/// Presents with inputs and without frame generation on, before Streamline
+/// gives way ([`never_on`]): some 25 s at 24 frames a second.
+const NEVER_ON_AFTER: u32 = 600;
+
+/// Whether frame generation, asked for (`wanted`), was not on at
+/// [`NEVER_ON_AFTER`] presents that had the upscaler's inputs, with none
+/// between them where it was: no Reflex frame number, no token, constants,
+/// tags or options refused. [`after_present`] sees none of these. A present
+/// without inputs (a menu, a load) and the off one of a `cycle` count for
+/// nothing.
+fn never_on(state: &mut State, wanted: u32, cycle: bool) -> bool {
+    if wanted == 0 || state.on {
+        state.off_presents = 0;
+        return false;
+    }
+    if state.had_inputs && !cycle {
+        state.off_presents += 1;
+    }
+    state.off_presents >= NEVER_ON_AFTER
+}
+
+/// Presents without the focus and without a generated frame, this long in a
+/// row, before Streamline gives way ([`out_of_sight`]).
+const UNFOCUSED_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether the window has been without the focus for [`UNFOCUSED_FOR`] with
+/// frame generation on and one frame shown a present: Streamline generates
+/// nothing then (an RTX 4060, 2026-12-15), where leonida's own path does. A
+/// game played with a pad beside another active window stays so.
+fn out_of_sight(state: &mut State, shown: u32, focused: bool, now: std::time::Instant) -> bool {
+    if focused || shown >= 2 {
+        state.unfocused_since = None;
+        return false;
+    }
+    now.duration_since(*state.unfocused_since.get_or_insert(now)) >= UNFOCUSED_FOR
+}
+
 /// Whether the window `hwnd` has the focus (or no window has).
 fn has_focus(hwnd: windows::Win32::Foundation::HWND) -> bool {
     // SAFETY: a plain query.
@@ -1789,24 +1850,37 @@ fn has_focus(hwnd: windows::Win32::Foundation::HWND) -> bool {
     foreground.0.is_null() || foreground == hwnd
 }
 
+fn give_up_facts(state: &State) -> GiveUp {
+    GiveUp {
+        automatic: choice::automatic() && give_up_allowed(),
+        generated_once: state.generated_once,
+        helper: crate::mfg::optiscaler().is_some() || crate::mfg::external_loaded(),
+        own_path: crate::dlssfg::own_dlss_can(),
+    }
+}
+
 fn watch_stuck(state: &mut State, shown: u32, status: u32, focused: bool, now: std::time::Instant) {
     // (Not short-circuited: the focus is noted at every present.)
     let was_unfocused = std::mem::replace(&mut state.unfocused, !focused);
     let regained = focused && was_unfocused;
+    let away = out_of_sight(state, shown, focused, now);
     let step = stuck_step(state, shown, focused, regained, now);
-    if step == Stuck::Fine || (!rearm_allowed() && step != Stuck::Regained) {
+    if !away && (step == Stuck::Fine || (!rearm_allowed() && step != Stuck::Regained)) {
         return;
     }
-    let facts = GiveUp {
-        automatic: choice::automatic() && give_up_asked(),
-        generated_once: state.generated_once,
-        helper: crate::mfg::optiscaler().is_some() || crate::mfg::external_loaded(),
-        own_path: crate::dlssfg::own_dlss_can(),
-    };
+    let facts = give_up_facts(state);
     if gives_up(&step, facts) {
         GAVE_UP.store(true, Release);
         fell_back(Fallback::NoFrames);
         choice::remember();
+        return;
+    }
+    if away {
+        // Not kept for the next start: with the focus it may well generate.
+        if gives_up(&Stuck::Rearm(0), facts) {
+            GAVE_UP.store(true, Release);
+            fell_back(Fallback::Unfocused);
+        }
         return;
     }
     // Off at the next present, on at the one after ([`present_step`]).
@@ -1852,6 +1926,14 @@ pub(crate) fn resizing() {
     }
     drop(state);
     release_hudless();
+}
+
+/// Frame generation is on through Streamline, the window is without the focus
+/// and no generated frame is shown: for the pill to say so.
+pub(crate) fn out_of_focus() -> bool {
+    live()
+        && FG_PER.load(Relaxed) <= 1
+        && STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on && s.unfocused)
 }
 
 /// Frames shown for each of the title's, as DLSS-G last said (1: none
@@ -2125,6 +2207,46 @@ mod tests {
             GiveUp { own_path: false, ..facts },
         ] {
             assert!(!gives_up(&Stuck::Rearm(0), other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn it_gives_way_where_it_is_never_on_though_the_inputs_are_there() {
+        let mut state = State { had_inputs: true, ..State::default() };
+        let run = |state: &mut State, n: u32, wanted: u32, cycle: bool| (0..n).any(|_| never_on(state, wanted, cycle));
+        assert!(!run(&mut state, NEVER_ON_AFTER - 1, 1, false));
+        // Loads and menus, and the off present of a cycle: neither counted
+        // nor a new start.
+        state.had_inputs = false;
+        assert!(!run(&mut state, 5000, 1, false));
+        state.had_inputs = true;
+        assert!(!run(&mut state, 5000, 1, true));
+        assert!(run(&mut state, 1, 1, false));
+        // On once, or turned off in the menu: from the start again.
+        for (on, wanted) in [(true, 1), (false, 0)] {
+            state.on = on;
+            assert!(!never_on(&mut state, wanted, false));
+            state.on = false;
+            assert!(!run(&mut state, NEVER_ON_AFTER - 1, 1, false));
+            assert!(run(&mut state, 1, 1, false));
+        }
+    }
+
+    #[test]
+    fn it_gives_way_without_the_focus_only_after_a_while_in_a_row() {
+        let t = std::time::Instant::now();
+        let at = |s: u64| t + std::time::Duration::from_secs(s);
+        let mut state = State::default();
+        assert!(!out_of_sight(&mut state, 1, false, at(0)));
+        assert!(!out_of_sight(&mut state, 1, false, at(29)));
+        assert!(out_of_sight(&mut state, 1, false, at(30)));
+        // The focus, or a generated frame, starts it anew.
+        for (n, (shown, focused)) in [(1, true), (2, false)].into_iter().enumerate() {
+            let at = |s: u64| at(100 * n as u64 + s);
+            assert!(!out_of_sight(&mut state, shown, focused, at(31)));
+            assert!(!out_of_sight(&mut state, 1, false, at(32)));
+            assert!(!out_of_sight(&mut state, 1, false, at(61)));
+            assert!(out_of_sight(&mut state, 1, false, at(62)));
         }
     }
 

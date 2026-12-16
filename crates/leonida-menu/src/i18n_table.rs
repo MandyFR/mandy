@@ -219,6 +219,8 @@ pub(crate) const TABLE: &[(&str, [&str; 4])] = &[
     ("FG off: {reason}", ["FG coupée : {reason}", "FG apagada: {reason}", "FG desligada: {reason}", "FG aus: {reason}"]),
     ("not started", ["non lancée", "no iniciada", "não iniciada", "nicht gestartet"]),
     ("idle", ["en pause", "en pausa", "em pausa", "pausiert"]),
+    ("needs DLSS or FSR", ["il faut DLSS ou FSR", "necesita DLSS o FSR", "precisa de DLSS ou FSR", "braucht DLSS oder FSR"]),
+    ("click the game", ["clique dans le jeu", "haz clic en el juego", "clique no jogo", "ins Spiel klicken"]),
     ("shaders {n} left", ["shaders : {n} restants", "shaders: quedan {n}", "shaders: faltam {n}", "Shader: {n} übrig"]),
     ("{ms} ms · worst {worst} ms", ["{ms} ms · pire {worst} ms", "{ms} ms · peor {worst} ms", "{ms} ms · pior {worst} ms", "{ms} ms · max. {worst} ms"]),
     ("{n} shown · worst {worst} ms", ["{n} affichées · pire {worst} ms", "{n} mostrados · peor {worst} ms", "{n} mostrados · pior {worst} ms", "{n} gezeigt · max. {worst} ms"]),
