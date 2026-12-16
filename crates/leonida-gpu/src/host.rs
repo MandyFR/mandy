@@ -1294,10 +1294,14 @@ mod graphics_queue_calls_tests {
         let mapped = once(object, "mapped_host_copy(inplace, size, MappedCopy::Object { reuse, first: len })");
         let as_before = once(object, "crate::ownedslab::card_copy(size, reuse)");
         assert!(timed < mapped && mapped < as_before, "mapped when asked and possible, else as before");
-        let owned = fn_text(shadow, "owned_copy");
+        once(
+            fn_text(shadow, "owned_copy"),
+            "Shadow::owned_copy_asked(start, len, window, crate::perf_flags::hostcopy_inplace())",
+        );
+        let owned = fn_text(shadow, "owned_copy_asked");
         let alias = once(owned, "crate::poolheap::buffer(start as usize, size)");
         let asked = once(owned, "if !taken_in_place(taken, readback.is_some()) {");
-        let mapped = once(owned, "mapped_host_copy(crate::perf_flags::hostcopy_inplace(), size, MappedCopy::Taken)?");
+        let mapped = once(owned, "mapped_host_copy(inplace, size, MappedCopy::Taken)?");
         let placed = once(owned, "crate::ownedslab::place(size)?");
         assert!(alias < asked && asked < mapped && mapped < placed, "the alias pool first, then mapped, then as before");
         once(owned, "let taken = !window && crate::regions::in_taken(start as usize, len as usize);");

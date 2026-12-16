@@ -2214,6 +2214,13 @@ impl Shadow {
     /// placed in a heap shared with other such copies, in a range never
     /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
+        Shadow::owned_copy_asked(start, len, window, crate::perf_flags::hostcopy_inplace())
+    }
+
+    /// [`Shadow::owned_copy`] with `inplace`, whether a taken buffer's copy
+    /// is asked for in card memory the CPU maps (a test asks without the
+    /// switch).
+    fn owned_copy_asked(start: u64, len: u64, window: bool, inplace: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|place| {
             let buffer = match &place {
@@ -2244,7 +2251,7 @@ impl Shadow {
             if !taken_in_place(taken, readback.is_some()) {
                 return None;
             }
-            let (buffer, bytes, placed) = mapped_host_copy(crate::perf_flags::hostcopy_inplace(), size, MappedCopy::Taken)?;
+            let (buffer, bytes, placed) = mapped_host_copy(inplace, size, MappedCopy::Taken)?;
             slab = placed;
             card = Some(bytes);
             Some(buffer)
@@ -6201,6 +6208,112 @@ mod tests {
         assert_eq!(HOSTCOPY_LIVE.bytes(), alive, "every copy's bytes are given back");
         let _ = in_place_taken();
         crate::cardwrite::tests::no_debug_layer_error("a mapped range placed again", &host.device);
+    }
+
+    /// A copy asked for in card memory the CPU maps and refused there is
+    /// made by its maker as before, and fed as before: past the cap, a
+    /// buffer object's copy and a taken buffer's exist, hold no mapping,
+    /// count nothing alive, and a close queues a send for a submission.
+    /// Where it is possible, the taken buffer's maker, asked with room
+    /// under the cap, makes its copy mapped and a close writes it in place.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device; run only when no game is running"]
+    fn a_host_copy_refused_in_card_memory_the_cpu_maps_is_made_and_fed_as_before() {
+        let host = host().expect("a D3D12 device");
+        match host.adapter_ids() {
+            Some((vendor, device)) => println!("host: adapter vendor {vendor:#06x}, device {device:#06x}"),
+            None => println!("host: no adapter description"),
+        }
+        let possible =
+            host.card_mapped_kind() == Some(crate::cardwrite::MappedKind::GpuUpload) && !crate::host::on_wine();
+        println!("card memory the CPU maps: {:?}; in place possible: {possible}", host.card_mapped_kind());
+        let title: Vec<u8> = (0..70_000u32).map(|i| (i * 11 + 1) as u8).collect();
+        let (start, len) = (title.as_ptr() as u64, title.len() as u64);
+        let object = || crate::bufobj::Object::new(start as usize, len as usize, 0, 0, crate::bufobj::Heap::WcHeap, false, false);
+        let holds = |copy: &Shadow, from: u64, len: u64| {
+            // SAFETY: live objects of the host's device; the list is waited for.
+            unsafe { crate::cardwrite::tests::card_holds(&host.device, &copy.buffer, from, len) }
+        };
+        let refusals = || {
+            let words = HOSTCOPY_INPLACE.words();
+            let all: u64 = ["no card memory the CPU maps", "the NVAPI route only", "under Wine", "past the cap", "no room on the card", "refused by the host"]
+                .iter()
+                .map(|what| tallied(&words, what))
+                .sum();
+            (all, tallied(&words, "past the cap"), tallied(&words, "made"))
+        };
+        // A close of `copy` queues one send of its bytes for a submission, and writes nothing in place.
+        let fed_as_before = |copy: &Arc<Shadow>, what: &str| {
+            let _ = owned_sends(0);
+            let _ = in_place_taken();
+            owned_upload(copy, Upload::Written);
+            assert!(owned_sends_waiting(), "{what}: a submission is told an upload waits");
+            let sends = owned_sends(0);
+            assert_eq!(sends.len(), 1, "{what}: a close queues a send, as before");
+            assert!(Arc::ptr_eq(&sends[0].copy, copy) && sends[0].len == len, "{what}: of this copy's bytes");
+            assert_eq!(in_place_taken(), [0; 5], "{what}: nothing written in place");
+        };
+        let alive = HOSTCOPY_LIVE.bytes();
+        // The cap is reached: what is left under it is counted alive for the time of each making.
+        let left = HOSTCOPY_INPLACE_MOST - alive;
+        let at_the_cap = |make: &dyn Fn() -> Option<Shadow>| {
+            assert!(HOSTCOPY_LIVE.reserve(left, HOSTCOPY_INPLACE_MOST));
+            let copy = make();
+            HOSTCOPY_LIVE.release(left);
+            copy
+        };
+        // A buffer object's copy.
+        let before = refusals();
+        let copy = at_the_cap(&|| Shadow::uploaded_copy_asked(object(), true, true));
+        let copy = Arc::new(copy.expect("refused in card memory the CPU maps: the buffer object's copy is made as before"));
+        let after = refusals();
+        assert!(!copy.host_copy_in_place() && copy.inplace.is_none() && copy.uploaded() && copy.data.is_null());
+        assert_eq!((after.0, after.2), (before.0 + 1, before.2), "one refusal counted, nothing made: {}", HOSTCOPY_INPLACE.words());
+        if possible {
+            assert_eq!(after.1, before.1 + 1, "past the cap: {}", HOSTCOPY_INPLACE.words());
+        }
+        assert_eq!(HOSTCOPY_LIVE.bytes(), alive, "nothing counted alive");
+        fed_as_before(&copy, "a buffer object's copy");
+        drop(copy);
+        assert_eq!(HOSTCOPY_LIVE.bytes(), alive, "its drop gives nothing back: nothing was counted");
+        // A taken buffer's copy, by its maker: the test's bytes are a taken buffer for the time of the test.
+        assert!(crate::regions::take(start as usize, len as usize));
+        let plain = Shadow::owned_copy_asked(start, len, false, false).expect("a taken buffer's copy");
+        assert!(plain.taken && plain.inplace.is_none(), "not asked: as before");
+        drop(plain);
+        let before = refusals();
+        let copy = at_the_cap(&|| Shadow::owned_copy_asked(start, len, false, true));
+        let copy = Arc::new(copy.expect("refused in card memory the CPU maps: the taken buffer's copy is made as before"));
+        let after = refusals();
+        assert!(copy.taken && !copy.host_copy_in_place() && copy.inplace.is_none());
+        assert_eq!((after.0, after.2), (before.0 + 1, before.2), "one refusal counted, nothing made: {}", HOSTCOPY_INPLACE.words());
+        if possible {
+            assert_eq!(after.1, before.1 + 1, "past the cap: {}", HOSTCOPY_INPLACE.words());
+        }
+        assert_eq!(HOSTCOPY_LIVE.bytes(), alive, "nothing counted alive");
+        fed_as_before(&copy, "a taken buffer's copy");
+        drop(copy);
+        // With room under the cap, the same maker makes it mapped where that is possible.
+        let before = refusals();
+        let copy = Arc::new(Shadow::owned_copy_asked(start, len, false, true).expect("a taken buffer's copy, in place asked"));
+        assert_eq!(copy.host_copy_in_place(), possible, "{}", HOSTCOPY_INPLACE.words());
+        if possible {
+            assert!(copy.taken && copy.readback.is_none() && copy.data.is_null());
+            assert_eq!(refusals().2, before.2 + 1, "made: {}", HOSTCOPY_INPLACE.words());
+            assert_eq!(HOSTCOPY_LIVE.bytes(), alive + len.next_multiple_of(1 << 16));
+            let _ = in_place_taken();
+            owned_upload(&copy, Upload::Written);
+            assert!(!owned_sends_waiting() && owned_sends(0).is_empty(), "a close in place leaves nothing waiting");
+            assert_eq!(in_place_taken(), [0, 0, 1, len, 0]);
+            assert!(holds(&copy, 0, len) == title, "the card did not read the close's bytes");
+            println!("a taken buffer's copy by its maker: mapped, a close written in place, the card read it");
+        }
+        drop(copy);
+        assert!(crate::regions::untake(start as usize));
+        assert_eq!(HOSTCOPY_LIVE.bytes(), alive, "every copy's bytes are given back");
+        println!("refused past the cap: a buffer object's copy and a taken buffer's were made and fed as before");
+        println!("host copies in card memory the CPU maps: {}", HOSTCOPY_INPLACE.words());
+        crate::cardwrite::tests::no_debug_layer_error("host copies refused", &host.device);
     }
 
     fn test_sends() -> Sends {
