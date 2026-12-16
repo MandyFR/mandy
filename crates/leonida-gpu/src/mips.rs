@@ -765,6 +765,15 @@ pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// `LEONIDA_MIPS_SEND_HASH=0`: `Host::mips_send` looks through the textures of
+/// a send for each op, as before [`first_seen`]. To measure it; on otherwise.
+pub(crate) fn send_hashed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LEONIDA_MIPS_SEND_HASH").is_none_or(|v| leonida_core::switch::value_on("LEONIDA_MIPS_SEND_HASH", Some(&v)))
+    })
+}
+
 /// The place in `list` of the entry for `key`, `list` kept in the order the
 /// keys were first found (`Host::mips_send`: the textures of one send, keyed
 /// by their `Arc`'s address, which `list` holds alive): `at` says where each

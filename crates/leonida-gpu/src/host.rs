@@ -9292,6 +9292,11 @@ impl Host {
         // adapted from a GPL-3.0 port (see docs/credits.md)): a look through
         // `seen` for each op grew with the square of a burst's textures.
         fn find(seen: &mut Vec<Seen>, at: &mut FastMap<usize, usize>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
+            if !crate::mips::send_hashed()
+                && let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted))
+            {
+                return Some(i);
+            }
             crate::mips::first_seen(seen, at, std::sync::Arc::as_ptr(hosted) as usize, || {
                 let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
                 let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
