@@ -145,6 +145,33 @@ impl Around {
     }
 }
 
+/// Which taken buffers go to the card region (`crate::titleregion`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// Taken ring members: the buffers the CPU rewrites under the ring lock.
+    Rings,
+    /// Every taken buffer.
+    All,
+}
+
+impl Route {
+    /// The region's size: a design figure from one census run (some 14 MB of
+    /// taken ring members alive; some 300 MB of taken buffers, 512 MB on
+    /// 64 KiB blocks).
+    pub fn region_bytes(self) -> usize {
+        match self {
+            Route::Rings => 64 << 20,
+            Route::All => 1 << 30,
+        }
+    }
+
+    /// Whether a creation predicted `kind` goes to the region.
+    pub fn routes(self, kind: crate::wcheap::Kind) -> bool {
+        use crate::wcheap::Kind;
+        matches!((self, kind), (_, Kind::TakenRing) | (Route::All, Kind::Taken))
+    }
+}
+
 /// What `LEONIDA_TITLE_REBAR` asks for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Classes {
@@ -166,6 +193,8 @@ pub struct Classes {
     /// ([`walk_down`]), and no raised limit after it ([`limit_after`]): the
     /// first steering of a process as it was.
     pub no_walk: bool,
+    /// `taken`, `taken-all`: taken buffers are made in a card region.
+    pub taken: Option<Route>,
 }
 
 /// The classes `value` names: words between commas, spaces and case
@@ -188,6 +217,8 @@ pub fn parse_words(value: Option<&str>) -> Result<Classes, String> {
             "hold-map" => classes.around = Around::Map,
             "slow" => classes.slow = true,
             "no-walk" => classes.no_walk = true,
+            "taken" => classes.taken = Some(Route::Rings),
+            "taken-all" => classes.taken = Some(Route::All),
             unknown => return Err(unknown.to_owned()),
         }
     }
@@ -2765,6 +2796,21 @@ mod tests {
     fn parse_no_walk() {
         assert!(parse(Some("probe,no-walk")).no_walk);
         assert!(!parse(Some("probe")).no_walk);
+    }
+
+    #[test]
+    fn parse_taken_routes() {
+        assert_eq!(parse(Some("taken")).taken, Some(Route::Rings));
+        assert_eq!(parse(Some("taken-all")).taken, Some(Route::All));
+        assert_eq!(parse(Some("probe")).taken, None);
+        assert_eq!(parse(None).taken, None);
+        assert_eq!((Route::Rings.region_bytes(), Route::All.region_bytes()), (64 << 20, 1 << 30));
+        use crate::wcheap::Kind;
+        assert!(Route::Rings.routes(Kind::TakenRing) && !Route::Rings.routes(Kind::Taken));
+        assert!(Route::All.routes(Kind::TakenRing) && Route::All.routes(Kind::Taken));
+        for kind in [Kind::Mirrored, Kind::Object, Kind::ReadbackObject, Kind::Borrowed, Kind::Texture] {
+            assert!(!Route::All.routes(kind), "{kind:?}");
+        }
     }
 
     #[test]
