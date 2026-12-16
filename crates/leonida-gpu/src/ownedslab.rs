@@ -175,6 +175,18 @@ impl<H: 'static> Placed<H> {
         self.again
     }
 
+    /// For the tests: whether `other` is a place in the same heap.
+    #[cfg(test)]
+    pub(crate) fn same_heap(&self, other: &Placed<H>) -> bool {
+        Arc::ptr_eq(&self.book, &other.book)
+    }
+
+    /// For the tests: the place's first byte in its heap.
+    #[cfg(test)]
+    pub(crate) fn offset(&self) -> u64 {
+        self.at
+    }
+
     /// The range, to go back when what takes it is dropped (the copy's
     /// buffer, [`attach`]) instead of with this place; `None` for a set
     /// whose ranges are never placed again, or once handed over.
@@ -540,6 +552,14 @@ static MAPPED_COUNTS: Counts = Counts {
 };
 static MAPPED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&MAPPED_COUNTS, Some(retire_freed)));
 
+/// Of the mapped set: the bytes of the ranges placed and not yet back in
+/// their heaps (copies alive, and ranges waiting for the card to be done
+/// with a buffer let go), and the bytes of the heaps kept for them.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn mapped_counts() -> [u64; 2] {
+    [MAPPED_COUNTS.live.load(Relaxed), MAPPED_COUNTS.kept.load(Relaxed)]
+}
+
 /// Which heaps a buffer is placed in.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -710,11 +730,16 @@ pub(crate) fn shared_copy(size: u64) -> Option<(windows::Win32::Graphics::Direct
 /// a range placed before and zeroed here through the mapping, with a store
 /// fence (the buffer placed there before was destroyed, and the card done
 /// with it, before the range came back; nothing else holds this buffer
-/// yet). Without `reuse` it takes a fresh range only. `None` as
+/// yet). Of such a range the first `written` bytes are left as they are:
+/// the caller says so only for bytes the copy's first upload writes before
+/// anything can find the copy (`crate::shadow`'s first use of a buffer
+/// object's copy), so that they do not cross the bus twice; 0 zeroes the
+/// whole buffer. Without `reuse` it takes a fresh range only. `None` as
 /// [`card_copy`]'s: the caller commits it.
 pub(crate) fn mapped_copy(
     size: u64,
     reuse: bool,
+    written: u64,
     enhanced: bool,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, crate::cardwrite::CardBytes, Placed)> {
     if size == 0 || !crate::perf_flags::shadow_slabs() {
@@ -746,14 +771,25 @@ pub(crate) fn mapped_copy(
         tally(Set::Mapped, Err(Refusal::Host));
         return None;
     };
-    if placed.again() {
-        // The mapping is the buffer's own length, `size` or more: all of it.
-        card.zero(0, card.len());
-        crate::cardwrite::fence();
-    }
+    zero_placed_again(&placed, &card, written);
     tally(Set::Mapped, Ok(again));
     crate::host::note_buffer("unordered access, mapped", &buffer, size);
     Some((buffer, card, placed))
+}
+
+/// Zeroes, through `card`, the mapping of the buffer at `placed` (the
+/// buffer's own length, the copy's size or more), what a range placed
+/// before still holds of the copy before it, from byte `written` to the
+/// mapping's last, then runs the store fence: before the buffer is handed
+/// out. Nothing for a fresh range (zeroed already, by the host). Written,
+/// never read (`crate::cardwrite`).
+fn zero_placed_again<H: 'static>(placed: &Placed<H>, card: &crate::cardwrite::CardBytes, written: u64) {
+    if !placed.again() {
+        return;
+    }
+    let from = usize::try_from(written).map_or(card.len(), |written| written.min(card.len()));
+    card.zero(from, card.len() - from);
+    crate::cardwrite::fence();
 }
 
 /// Zeroes the `size` bytes at `data`, the mapping of the buffer at
@@ -926,13 +962,62 @@ mod tests {
         assert!(!std::ptr::eq(&MAPPED_COUNTS, &CARD_COUNTS));
         assert!(!std::ptr::eq(&MAPPED_COUNTS, &SHARED_COUNTS));
         assert!(!std::ptr::eq(&MAPPED_COUNTS, &COUNTS));
-        assert!(mapped_copy(0, true, false).is_none());
-        assert!(mapped_copy(LARGEST + 1, true, true).is_none());
+        assert!(mapped_copy(0, true, 0, false).is_none());
+        assert!(mapped_copy(LARGEST + 1, true, 0, true).is_none());
         tally(Set::Mapped, Ok(false));
         // (Other tests may count meanwhile: only the shape is checked.)
         assert!(counts_line().contains("mapped "));
         // The other sets keep their rows of the counts.
         assert_eq!((Set::Owned as usize, Set::Card as usize, Set::Shared as usize, Set::Mapped as usize), (0, 1, 2, 3));
+    }
+
+    /// A range placed before is zeroed through the mapping past what the
+    /// copy's first upload writes, with a store fence; a fresh range (the
+    /// host's zeros) is left alone, and nothing is written through the
+    /// mapping for it.
+    #[test]
+    fn a_range_placed_again_is_zeroed_past_what_its_first_upload_writes() {
+        let mapping = |memory: &mut Vec<u8>| {
+            // SAFETY: the test's own bytes, written by this thread only.
+            unsafe { crate::cardwrite::CardBytes::new(memory.as_mut_ptr(), memory.len()) }.expect("a mapping")
+        };
+        let fences = crate::cardwrite::FENCES.get();
+        let mut fresh = vec![0xAAu8; 4096];
+        zero_placed_again(&placed_for_tests(false), &mapping(&mut fresh), 100);
+        assert!(fresh.iter().all(|&b| b == 0xAA), "a fresh range: nothing to zero");
+        assert_eq!(crate::cardwrite::FENCES.get(), fences, "and nothing stored");
+        let mut again = vec![0xAAu8; 4096];
+        zero_placed_again(&placed_for_tests(true), &mapping(&mut again), 100);
+        assert!(again[..100].iter().all(|&b| b == 0xAA), "what the first upload writes is not written twice");
+        assert!(again[100..].iter().all(|&b| b == 0), "all the rest of the buffer, to its last byte");
+        assert_eq!(crate::cardwrite::FENCES.get(), fences + 1, "the store fence, before the buffer is handed out");
+        let mut whole = vec![0xAAu8; 4096];
+        zero_placed_again(&placed_for_tests(true), &mapping(&mut whole), 0);
+        assert!(whole.iter().all(|&b| b == 0), "no first upload said: the whole buffer");
+        let mut past = vec![0xAAu8; 4096];
+        zero_placed_again(&placed_for_tests(true), &mapping(&mut past), 5000);
+        assert!(past.iter().all(|&b| b == 0xAA), "a first upload of the whole mapping or more: nothing left to zero");
+    }
+
+    /// `mapped_copy` hands the range to the buffer placed in it (so the
+    /// range comes back when the host destroys the buffer, not when the
+    /// copy lets go of its place), then maps the buffer, and zeroes a range
+    /// placed before ahead of handing the buffer out.
+    #[test]
+    fn a_mapped_copy_hands_its_range_to_its_buffer_and_is_zeroed_before_it_is_handed_out() {
+        let source = include_str!("ownedslab.rs").replace("\r\n", "\n");
+        let from = source.find("\npub(crate) fn mapped_copy(").expect("the function");
+        let body = &source[from..from + source[from..].find("\n}\n").expect("its end")];
+        let at = |what: &str| {
+            assert_eq!(body.matches(what).count(), 1, "`{what}` once in:\n{body}");
+            body.find(what).unwrap()
+        };
+        let held = at(".filter(|buffer| crate::poolheap::hold(buffer, &heap) && attach(buffer, &mut placed))");
+        let mapped = at("crate::cardwrite::map_whole(&buffer)");
+        // At the function's own depth: under no condition of its own.
+        let zeroed = at("\n    zero_placed_again(&placed, &card, written);\n");
+        let out = at("Some((buffer, card, placed))");
+        assert!(held < mapped && mapped < zeroed && zeroed < out, "{body}");
     }
 
     #[test]
@@ -1022,6 +1107,9 @@ mod tests {
         let lock = |m: &'static Mutex<Slabs<ID3D12Heap>>| m.lock().unwrap_or_else(|e| e.into_inner()).defer.is_some();
         assert!(lock(&CARD));
         assert!(lock(&SHARED));
+        // The mapped set too (`LEONIDA_HOSTCOPY_INPLACE`): without it every
+        // range let go would be lost to its heap.
+        assert!(lock(&MAPPED));
         assert!(!lock(&SLABS));
     }
 
