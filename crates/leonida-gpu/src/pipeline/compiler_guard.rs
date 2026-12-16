@@ -4,6 +4,11 @@
 //! pipeline are left out as for any the driver refuses.
 //! `LEONIDA_COMPILER_GUARD=0`: as without it. Only a native AMD card; every
 //! other card calls the driver as before. Not tried on an AMD card yet.
+//!
+//! The interrupted compiler may keep a lock: the pipeline is not asked again
+//! in other forms ([`faulted`]), and the processes that only make pipelines
+//! run without the guard (`apps/leonida` `warm.rs`): there a fault ends the
+//! process, which names its pipeline and starts with a driver afresh.
 //! Adapted from skuza-oss/vodka, GPL-3.0-or-later (see docs/credits.md).
 
 use std::ffi::c_void;
@@ -22,6 +27,16 @@ struct Fault {
     instruction: usize,
     module_base: usize,
     read_address: usize,
+}
+
+/// What a creation whose fault was caught fails with (a code of ours, the
+/// customer bit set: no driver gives it).
+const FAULTED: HRESULT = HRESULT(0xA04C_0001_u32 as i32);
+
+/// Whether a creation failed with `code` because the compiler faulted: it is
+/// not tried again without its blob or its geometry stage.
+pub(super) fn faulted(code: HRESULT) -> bool {
+    code == FAULTED
 }
 
 type Guarded<D> = unsafe extern "C" fn(*mut c_void, *const D, *const GUID, *mut *mut c_void, *mut Fault) -> HRESULT;
@@ -121,6 +136,7 @@ unsafe fn guarded<D>(create: Guarded<D>, device: *mut c_void, desc: &D) -> Resul
             read = format_args!("{:#x}", fault.read_address),
             "host pipeline: the AMD driver's shader compiler faulted; this pipeline is left out, the game goes on (LEONIDA_COMPILER_GUARD)"
         );
+        return Err(FAULTED.into());
     }
     code.ok()?;
     if out.is_null() {
@@ -144,6 +160,36 @@ mod tests {
         assert!(!guards(true, false, true));
         assert!(!guards(true, true, false));
         assert!(!guards(false, false, false));
+    }
+
+    /// A real fault under the guard: a device whose creation reads address 8,
+    /// this program standing in for the compiler's module.
+    #[test]
+    fn a_fault_in_the_creation_comes_back_as_a_failure() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_COMPUTE_PIPELINE_STATE_DESC, ID3D12PipelineState};
+        use windows::core::Interface;
+        unsafe extern "C" {
+            fn leonida_guarded_compute_for(
+                module: HMODULE,
+                device: *mut std::ffi::c_void,
+                desc: *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
+                iid: *const windows::core::GUID,
+                out: *mut *mut std::ffi::c_void,
+                fault: *mut Fault,
+            ) -> windows::core::HRESULT;
+            fn leonida_faulting_device() -> *mut std::ffi::c_void;
+        }
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC::default();
+        let mut out = std::ptr::dangling_mut();
+        let mut fault = Fault::default();
+        // SAFETY: the stand-in device's creation only faults; the rest is live.
+        let code = unsafe {
+            let this = GetModuleHandleW(std::ptr::null());
+            leonida_guarded_compute_for(this, leonida_faulting_device(), &desc, &ID3D12PipelineState::IID, &mut out, &mut fault)
+        };
+        assert!(code.is_err() && out.is_null());
+        assert_eq!(fault.read_address, 8);
+        assert_ne!(fault.module_base, 0);
     }
 
     /// Made-up records, with this program as the compiler's module: no fault

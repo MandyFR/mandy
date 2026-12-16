@@ -34,28 +34,35 @@ int leonida_compiler_filter(const EXCEPTION_RECORD *record, HMODULE compiler, Le
 
 // The module is looked up at the fault: the driver may load it in the very
 // creation that faults. Nothing is loaded and no reference is taken.
-static int filter(const EXCEPTION_POINTERS *info, LeonidaCompilerFault *fault) {
+static int filter(const EXCEPTION_POINTERS *info, HMODULE compiler, LeonidaCompilerFault *fault) {
     if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    return leonida_compiler_filter(info->ExceptionRecord, GetModuleHandleW(L"amdxc64.dll"), fault);
+    return leonida_compiler_filter(info->ExceptionRecord, compiler ? compiler : GetModuleHandleW(L"amdxc64.dll"), fault);
+}
+
+// `compiler` NULL: the AMD driver's. Another module only in the test.
+HRESULT leonida_guarded_compute_for(HMODULE compiler, ID3D12Device *device,
+                                    const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc, REFIID iid, void **out,
+                                    LeonidaCompilerFault *fault) {
+    __try {
+        return ID3D12Device_CreateComputePipelineState(device, desc, iid, out);
+    } __except (filter(GetExceptionInformation(), compiler, fault)) {
+        *out = NULL;
+        return E_FAIL;
+    }
 }
 
 HRESULT leonida_guarded_compute(ID3D12Device *device, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc, REFIID iid,
                                 void **out, LeonidaCompilerFault *fault) {
-    __try {
-        return ID3D12Device_CreateComputePipelineState(device, desc, iid, out);
-    } __except (filter(GetExceptionInformation(), fault)) {
-        *out = NULL;
-        return E_FAIL;
-    }
+    return leonida_guarded_compute_for(NULL, device, desc, iid, out, fault);
 }
 
 HRESULT leonida_guarded_graphics(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID iid,
                                  void **out, LeonidaCompilerFault *fault) {
     __try {
         return ID3D12Device_CreateGraphicsPipelineState(device, desc, iid, out);
-    } __except (filter(GetExceptionInformation(), fault)) {
+    } __except (filter(GetExceptionInformation(), NULL, fault)) {
         *out = NULL;
         return E_FAIL;
     }
@@ -65,8 +72,28 @@ HRESULT leonida_guarded_stream(ID3D12Device2 *device, const D3D12_PIPELINE_STATE
                                void **out, LeonidaCompilerFault *fault) {
     __try {
         return ID3D12Device2_CreatePipelineState(device, desc, iid, out);
-    } __except (filter(GetExceptionInformation(), fault)) {
+    } __except (filter(GetExceptionInformation(), NULL, fault)) {
         *out = NULL;
         return E_FAIL;
     }
+}
+
+// For the test: a device whose compute creation reads address 8, as the
+// driver's fault does.
+static HRESULT STDMETHODCALLTYPE faulting_compute(ID3D12Device *device, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc,
+                                                  REFIID iid, void **out) {
+    const volatile int *near_zero = (const volatile int *)(uintptr_t)8;
+    (void)device;
+    (void)desc;
+    (void)iid;
+    *out = (void *)(uintptr_t)1;
+    return (HRESULT)*near_zero;
+}
+
+ID3D12Device *leonida_faulting_device(void) {
+    static ID3D12DeviceVtbl table;
+    static ID3D12Device device;
+    table.CreateComputePipelineState = faulting_compute;
+    device.lpVtbl = &table;
+    return &device;
 }

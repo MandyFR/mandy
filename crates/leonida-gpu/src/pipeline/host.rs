@@ -681,7 +681,8 @@ fn with_rect_fallback<T>(
     }
     let (made, gs) = match made {
         // Not after the device is gone: without the stage it fails as well.
-        Err(ref e) if gs && !super::blobs::device_lost(e.code()) => {
+        // Nor after a fault of the driver's compiler.
+        Err(ref e) if gs && !super::blobs::device_lost(e.code()) && !super::compiler_guard::faulted(e.code()) => {
             retrying();
             (make(false), false)
         }

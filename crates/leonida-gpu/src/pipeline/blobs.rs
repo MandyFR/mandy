@@ -844,6 +844,8 @@ pub(super) fn make<T>(
                 }
                 // The device is gone: made without the blob, it fails as well.
                 Err(e) if device_lost(e.code()) => return Err(e),
+                // The driver's compiler faulted: not asked again in this run.
+                Err(e) if super::compiler_guard::faulted(e.code()) => return Err(e),
                 Err(e) => {
                     if note_refused(e.code()) {
                         tracing::info!(error = %e, "pipeline blobs: the driver refused a blob (another driver or card, or another description): its pipeline is made without it and the blob replaced; the summary line counts them by code");
