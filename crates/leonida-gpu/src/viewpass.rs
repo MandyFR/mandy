@@ -164,7 +164,7 @@ pub(crate) fn look_in_order<T: Sync, P: Send>(
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// The passes' counts since the last line ([`line`]), at these indices.
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 /// Passes, and those shared out to threads.
 const PASSES: usize = 0;
 const SHARED: usize = 1;
@@ -179,6 +179,17 @@ const SPREAD_US: usize = 3;
 const ANSWERED: usize = 4;
 const AGAIN: usize = 5;
 const ALONE: usize = 6;
+/// Of the slots looked at on the pass's thread (those looked at again and
+/// those of passes on one thread), the ones whose value in the picks
+/// changed, and the ones that stayed the same.
+const CHANGED: usize = 7;
+const SAME: usize = 8;
+
+/// Counts a slot looked at on the pass's thread: its value in the picks
+/// `changed`, or stayed the same.
+pub(crate) fn tally_changed(changed: bool) {
+    COUNTS[if changed { CHANGED } else { SAME }].fetch_add(1, Relaxed);
+}
 
 /// The line of the passes over `frames` frames (the logged report's, at
 /// most every 5 s), the counts then taken back to 0: for the in-game A/B
@@ -187,7 +198,7 @@ const ALONE: usize = 6;
 /// copy table's read lock); the slots looked at again, what stays on the
 /// pass's thread.
 pub(crate) fn line(frames: f64) {
-    let [passes, shared, look_us, spread_us, answered, again, alone, _] =
+    let [passes, shared, look_us, spread_us, answered, again, alone, changed, same] =
         std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     if passes == 0 || frames <= 0.0 {
         return;
@@ -195,7 +206,7 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "heap buffer views pass per frame ({} threads): {:.1} passes ({:.1} shared out), {:.2} ms looking ({:.2} ms \
          the threads' part); slots {:.0} answered on the threads, {:.0} looked at again on the pass's thread, {:.0} \
-         in passes on one thread",
+         in passes on one thread, of those {:.0} changed, {:.0} the same",
         threads(),
         passes as f64 / frames,
         shared as f64 / frames,
@@ -204,6 +215,8 @@ pub(crate) fn line(frames: f64) {
         answered as f64 / frames,
         again as f64 / frames,
         alone as f64 / frames,
+        changed as f64 / frames,
+        same as f64 / frames,
     );
 }
 

@@ -1942,19 +1942,23 @@ impl<T> Picks<T> {
     }
 
     /// [`Self::update`] with the `LEONIDA_OPT_HEAP_SPANS` switch given: off,
-    /// the slot is taken and put back even when nothing changed.
-    fn update_with(&mut self, slot: u32, now: Option<Picked<T>>, skip_same: bool) {
-        if skip_same {
-            match (self.slots.get(&slot), now.as_ref()) {
-                (None, None) => return,
-                (Some(was), Some(next)) if was.same(next) => return,
-                _ => {}
-            }
+    /// the slot is taken and put back even when nothing changed. Returns
+    /// whether the slot's value differs from what was kept (a diagnostic
+    /// count; it does not depend on the switch).
+    fn update_with(&mut self, slot: u32, now: Option<Picked<T>>, skip_same: bool) -> bool {
+        let same = match (self.slots.get(&slot), now.as_ref()) {
+            (None, None) => true,
+            (Some(was), Some(next)) => was.same(next),
+            _ => false,
+        };
+        if skip_same && same {
+            return false;
         }
         self.take(slot);
         if let Some(now) = now {
             self.put(slot, now);
         }
+        !same
     }
 
     /// Returns the cached snapshot of `(shadow, min_from, max_to)` for every
@@ -4284,6 +4288,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
+            // Looked at on this thread (not answered by a thread of the
+            // pass): counted below with whether its value changed.
+            let on_this_thread = looked.is_none();
             // Looked at by a thread of the pass with nothing written: its
             // view, the asks of its copy and the entry its record names.
             let (view, looked) = match looked {
@@ -4378,7 +4385,10 @@ impl State {
                     }
                 }
             }
-            picks.update_with(index, now, cached_spans);
+            let changed = picks.update_with(index, now, cached_spans);
+            if on_this_thread {
+                crate::viewpass::tally_changed(changed);
+            }
         });
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
@@ -8825,6 +8835,25 @@ mod picks_tests {
         picks.update_with(0, None, false);
         assert!(picks.published_spans_with(false).is_empty());
         assert_eq!(picks.views, 0);
+    }
+
+    #[test]
+    fn update_says_whether_the_slot_changed() {
+        // The diagnostic count of the pass: a slot put back identical is
+        // "the same" (with the switch on or off), a modified or removed
+        // one is "changed".
+        let mut picks = Picks::<u32>::default();
+        let a = Arc::new(1u32);
+        let other = Arc::new(2u32);
+        let view = |c: &Arc<u32>, to| Some(Picked { copy: Some((c.clone(), 100, to)), watch: (100, to), entry: Some(10) });
+        assert!(!picks.update_with(0, None, true));
+        assert!(picks.update_with(0, view(&a, 500), true));
+        assert!(!picks.update_with(0, view(&a, 500), true));
+        assert!(!picks.update_with(0, view(&a, 500), false));
+        assert!(picks.update_with(0, view(&a, 600), true));
+        assert!(picks.update_with(0, view(&other, 600), true));
+        assert!(picks.update_with(0, None, true));
+        assert!(!picks.update_with(0, None, false));
     }
 
     #[test]
