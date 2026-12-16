@@ -1603,6 +1603,7 @@ pub(crate) fn log(frames: f64) {
     crate::shadow::padded_report(frames);
     crate::askwhy::report(frames);
     crate::titlecensus::report(frames);
+    crate::titleregion::report();
 }
 
 thread_local! {

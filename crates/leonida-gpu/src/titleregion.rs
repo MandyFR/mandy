@@ -487,6 +487,44 @@ pub fn figures_line(len: usize, f: Figures, c: Counts) -> String {
     )
 }
 
+/// [`figures_line`], with the routed creations that found no region and the
+/// uploads not made for copies in the region (count, bytes).
+pub fn report_line(len: usize, f: Figures, c: Counts, no_region: u64, skips: [u64; 2]) -> String {
+    format!(
+        "{}; {no_region} routed creations found no region; {} uploads not made ({:.2} MiB)",
+        figures_line(len, f, c),
+        skips[0],
+        skips[1] as f64 / (1 << 20) as f64
+    )
+}
+
+/// What [`report`] says where the switch asks `taken` for a route: the
+/// region's line, or that there is none; nothing with the switch unset.
+#[cfg(any(feature = "diagnostics", test))]
+pub(crate) fn reported(
+    taken: Option<Route>,
+    region: Option<&Region>,
+    no_region: u64,
+    skips: [u64; 2],
+) -> Option<String> {
+    taken?;
+    Some(match region {
+        Some(r) => report_line(r.len, r.figures(), r.counts(), no_region, skips),
+        None => format!("title rebar region: none; {no_region} routed creations found no region"),
+    })
+}
+
+/// The region's line, at INFO, where the switch says `taken` (with the
+/// frame lines of a diagnostics build).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn report() {
+    let skips = std::array::from_fn(|i| crate::shadow::REGION_SKIPS[i].load(Relaxed));
+    let no_region = NO_REGION.load(Relaxed);
+    if let Some(line) = reported(crate::titlebar::classes().taken, REGION.get(), no_region, skips) {
+        tracing::info!("{line}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,6 +696,23 @@ mod tests {
         // The safety net at the title's own free.
         assert!(f.region.stray_free(at + GRANULE) && !f.region.stray_free(0x1234_0000));
         assert_eq!(f.region.counts().stray, 3);
+    }
+
+    #[test]
+    fn report_line_adds_what_never_found_a_region_and_the_uploads_not_made() {
+        let f = fixture(Route::Rings, 4);
+        let line = report_line(4 * GRANULE, f.region.figures(), f.region.counts(), 3, [9, 7_790_000]);
+        assert!(line.starts_with("title rebar region of 0 MiB: 0 buffers in 0.00 MiB of blocks"), "{line}");
+        assert!(
+            line.ends_with("(expected 0); 3 routed creations found no region; 9 uploads not made (7.43 MiB)"),
+            "{line}"
+        );
+        assert_eq!(
+            reported(Some(Route::Rings), None, 3, [0, 0]).as_deref(),
+            Some("title rebar region: none; 3 routed creations found no region")
+        );
+        assert_eq!(reported(Some(Route::Rings), Some(&f.region), 3, [9, 7_790_000]), Some(line));
+        assert_eq!(reported(None, Some(&f.region), 3, [9, 7_790_000]), None, "nothing with the switch unset");
     }
 
     #[test]

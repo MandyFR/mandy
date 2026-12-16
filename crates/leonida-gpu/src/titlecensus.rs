@@ -106,9 +106,12 @@ pub(crate) enum K {
     TakenCloseOtherBytes,
     TexRace,
     TexRaceBytes,
+    /// The layer's reads of title memory in the card region (`crate::titleregion`), and their bytes.
+    RegionReads,
+    RegionReadBytes,
 }
 
-const KINDS: usize = K::TexRaceBytes as usize + 1;
+const KINDS: usize = K::RegionReadBytes as usize + 1;
 /// Read sites kept apart; reads from more places count as [`OTHER`].
 pub(crate) const SITES_MOST: usize = 32;
 /// The site the reads past [`SITES_MOST`] places are kept under.
@@ -506,6 +509,15 @@ pub(crate) fn race_line(counts: &[u64; KINDS], frames: f64) -> String {
          card: {:.2} ({:.2} MB)",
         counts[K::TexRace as usize] as f64 / frames,
         counts[K::TexRaceBytes as usize] as f64 / 1e6 / frames
+    )
+}
+
+/// The card region's line: the layer's reads of title memory there, each of which crosses the bus.
+pub(crate) fn region_line(counts: &[u64; KINDS], frames: f64) -> String {
+    format!(
+        "  card region per frame: layer reads {:.1} ({:.2} MB) (expected 0)",
+        counts[K::RegionReads as usize] as f64 / frames,
+        counts[K::RegionReadBytes as usize] as f64 / 1e6 / frames
     )
 }
 
@@ -969,6 +981,7 @@ pub(crate) fn report(frames: f64) {
         tracing::debug!("{line}");
     }
     tracing::debug!("{}", race_line(&counts, frames));
+    tracing::debug!("{}", region_line(&counts, frames));
     for line in release_lines(&release_path_now()) {
         tracing::debug!("{line}");
     }
@@ -1050,6 +1063,10 @@ pub(crate) fn card_refused(why: K) {
 /// The layer read `len` bytes of title memory at `at`, from `site`.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn read(at: usize, len: usize, site: &'static std::panic::Location<'static>) {
+    if on() && crate::regions::in_card_region(at, len.max(1)) {
+        CENSUS.add(K::RegionReads, 1);
+        CENSUS.add(K::RegionReadBytes, len as u64);
+    }
     if heap(at, len) {
         CENSUS.read(site, len);
     }
@@ -1619,6 +1636,37 @@ mod tests {
             sites.iter().map(|s| (s.file, s.line, s.reads, s.bytes)).collect::<Vec<_>>(),
             vec![(slice.file(), slice.line() + 1, 1, 16), (first_byte.file(), first_byte.line() + 1, 1, 8)]
         );
+    }
+
+    #[test]
+    fn region_reads_line() {
+        let census = Census::new();
+        census.add(K::RegionReads, 2);
+        census.add(K::RegionReadBytes, 8192);
+        let (counts, _) = census.take();
+        assert_eq!(region_line(&counts, 1.0), "  card region per frame: layer reads 2.0 (0.01 MB) (expected 0)");
+        assert_eq!(region_line(&[0; KINDS], 4.0), "  card region per frame: layer reads 0.0 (0.00 MB) (expected 0)");
+    }
+
+    /// A read of title memory by the layer that lies in the card region is counted there (and at its
+    /// place, as any read of the heap); a read of the title's own reservation is not.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_layer_read_of_the_card_region_is_counted() {
+        const HEAP: usize = 0x7001_8000_0000;
+        const CARD: usize = 0x7001_9000_0000;
+        crate::regions::reserved(HEAP, 0x1_0000, 0x2000_3000, 0x283, 0x2404, false);
+        crate::regions::card_region(CARD, 0x1_0000);
+        let _on = forced::hold(true);
+        // Nothing is mapped at either: the reads fail, and are counted before they are tried.
+        let mut into = [0u8; 16];
+        let _ = crate::host::read_title(HEAP as *const u8, &mut into);
+        let _ = crate::host::read_title((CARD + 0x100) as *const u8, &mut into);
+        let _ = crate::host::read_title((CARD + 0x200) as *const u8, &mut into[..8]);
+        let (counts, sites) = CENSUS.take();
+        assert_eq!((counts[K::RegionReads as usize], counts[K::RegionReadBytes as usize]), (2, 24), "the region's two");
+        let kept: Vec<(u64, u64)> = sites.iter().map(|s| (s.reads, s.bytes)).collect();
+        assert_eq!(kept, vec![(1, 16), (1, 16), (1, 8)], "all three are reads of the heap, each at its place");
     }
 
     #[test]
