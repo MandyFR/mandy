@@ -53,11 +53,19 @@ pub const QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE: u64 = 0x0002_0007;
 pub const DISPATCH_FRAMEGENERATION_PREPARE_V2: u64 = 0x0002_000C;
 pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
 
+/// Description types of the frame generation swap chain
+/// (`dx12/ffx_api_framegeneration_dx12.h`, [`crate::fsrsc`]).
+pub const CREATE_SWAPCHAIN_FOR_HWND: u64 = 0x0003_0006;
+pub const DISPATCH_SWAPCHAIN_WAIT_FOR_PRESENTS: u64 = 0x0003_0007;
+pub const QUERY_SWAPCHAIN_GPU_MEMORY_USAGE: u64 = 0x0003_0009;
+pub const CREATE_SWAPCHAIN_VERSION: u64 = 0x0003_000B;
+
 /// `FfxApiResourceState`: the state a resource named in a description is
 /// in, and is left in, around the call that records with it.
 pub const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
 pub const STATE_COMPUTE_READ: u32 = 1 << 2;
 pub const STATE_PIXEL_COMPUTE_READ: u32 = (1 << 3) | (1 << 2);
+pub const STATE_COPY_DEST: u32 = 1 << 5;
 
 /// `FfxApiResourceDescription`.
 #[repr(C)]
@@ -344,6 +352,32 @@ pub fn provider(library: Library, context: &mut Context) -> Option<String> {
     }
     // SAFETY: a terminated string the runtime keeps.
     Some(unsafe { std::ffi::CStr::from_ptr(q.name.cast()) }.to_string_lossy().into_owned())
+}
+
+/// `FfxApiEffectMemoryUsage`.
+#[repr(C)]
+#[derive(Default)]
+struct MemoryUsage {
+    total: u64,
+    aliasable: u64,
+}
+
+/// `ffxQueryDescFrameGenerationGetGPUMemoryUsage` and
+/// `ffxQueryFrameGenerationSwapChainGetGPUMemoryUsageDX12`.
+#[repr(C)]
+struct MemoryQuery {
+    header: Header,
+    usage: *mut MemoryUsage,
+}
+
+/// The card memory a made context took, in bytes, by the query `kind`; 0:
+/// not said.
+pub fn memory(library: Library, context: &mut Context, kind: u64) -> u64 {
+    let Some(api) = api(library) else { return 0 };
+    let mut usage = MemoryUsage::default();
+    let mut query = MemoryQuery { header: Header::new(kind), usage: &mut usage };
+    // SAFETY: a context the runtime made; it writes the usage.
+    if unsafe { (api.query)(context, &mut query.header) } == OK { usage.total } else { 0 }
 }
 
 /// Loads a runtime once the host device is made: AMD's from

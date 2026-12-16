@@ -109,6 +109,37 @@ there). With frame generation on through Streamline and no generated frame shown
 seconds), the log says so once and the menu's frame generation status says the generator did not start (never with
 OptiScaler, whose frames are not in DLSS-G's count).
 
+## FSR through AMD's own swap chain (experimental)
+
+`LEONIDA_FSR_FG_SWAPCHAIN=1` has FSR's frames shown by the frame interpolation swap chain of AMD's FidelityFX runtime
+(the same `fsr` folder, no other file) instead of leonida's own pacer. leonida's pacer presents on the graphics queue:
+where the card is the limit, the game's own picture waits there behind the next frame's rendering and the pictures come
+in pairs. AMD's swap chain presents from a queue and threads of its own and paces both pictures itself.
+
+- **Chosen at start**, when the first swap chain is made, and only where FSR is what generates then: named
+  (`LEONIDA_FRAME_GENERATOR=fsr`, the menu's or the launcher's **FSR**), or the default where DLSS cannot generate; with
+  frame generation on; not under Wine or Proton, beside OptiScaler, with Streamline or with XeFG. Otherwise one line says
+  why (`AMD's swap chain asked for (LEONIDA_FSR_FG_SWAPCHAIN) and not used (...)`) and everything is as without it.
+- **Presents without tearing.** AMD's swap chain always presents with tearing where Windows has it, so it is not used
+  with `LEONIDA_NO_TEARING=1` or with an output larger than the monitor.
+- **In the menu.** Frame generation can be turned off and on while the game runs. With another of leonida's generators
+  picked, AMD's generation goes off and leonida's pacer presents through its swap chain; back on FSR it has the frames
+  again.
+- **The interface** stays in the picture: the runtime is given the picture without it (before the interface composite, or
+  before the interface planes) and keeps it still in the generated frame. The part of the window between black bars alone
+  is generated.
+- **When it fails** (eight generations refused in a row, or 120 presents that ask for none) it is given up for the run
+  and leonida's own pacer shows FSR's frames.
+- `LEONIDA_FSR_FG_ASYNC=1` runs the generation on the compute queue, beside the next frame, instead of the graphics
+  queue.
+- Its `Present` waits for the frame before to be shown, as AMD's documentation says: where the card is the limit the
+  game's frames run less far ahead. The log's line says the time spent there.
+
+Log lines that show it works: `FSR frame generation: AMD's swap chain presents, from a queue of its own`, `FSR frame
+generation: context made for AMD's swap chain`, `FSR frame generation: first frame given to AMD's swap chain`, `FSR frame
+generation: generating through AMD's swap chain`, then every 5 s `FSR frame generation, AMD's swap chain: ...` with the
+presents and the pictures shown a second (about twice the presents), the frames generated, refused and without inputs.
+
 ## Native XeSS frame generation (XeFG), without OptiScaler
 
 leonida can also run Intel's XeSS frame generation itself: pick **XeFG** as the frame generator (menu F1 →

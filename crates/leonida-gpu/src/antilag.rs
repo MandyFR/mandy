@@ -165,10 +165,11 @@ fn at_all() -> bool {
 }
 
 /// Whether another paces the title's frames: Streamline's frame generation swap chain is set
-/// up ([`crate::slfg::live`]: it has the presents and paces them), or a generator of ours shows
-/// two or more for each of the title's.
+/// up ([`crate::slfg::live`]: it has the presents and paces them), or a generator of ours (or
+/// AMD's swap chain, [`crate::fsrsc`]) shows two or more for each of the title's.
 fn another_paces() -> bool {
-    paced_by_another(crate::slfg::live(), crate::dlssfg::generated_each())
+    let generated = crate::dlssfg::generated_each().max(u32::from(crate::fsrsc::wants()));
+    paced_by_another(crate::slfg::live(), generated)
 }
 
 /// The rule of [`another_paces`]: Streamline's swap chain is `streamline_live`, and a generator

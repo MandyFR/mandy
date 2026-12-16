@@ -178,6 +178,11 @@ pub fn optiscaler_found() {
     OPTISCALER.store(true, Relaxed);
 }
 
+/// OptiScaler was found next to `leonida.exe` ([`optiscaler_found`]).
+pub(crate) fn optiscaler() -> bool {
+    OPTISCALER.load(Relaxed)
+}
+
 /// The multiplier XeFG is asked for: 2 to 4 when the generator named is XeFG ([`GENERATOR`]) and `generated`
 /// frames (1 and up) are asked for to each of the title's, else 0. 5x and 6x are asked as 4x, XeFG's most.
 pub(crate) fn multiplier_asked(named: u32, generated: u32) -> u32 {

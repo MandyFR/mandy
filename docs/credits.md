@@ -154,6 +154,9 @@ What Mandy takes from each project, file by file. The short list is in the READM
 - [libdeflater](https://crates.io/crates/libdeflater) 1.27.1 (Apache-2.0), with `libdeflate-sys` and Eric Biggers' libdeflate (MIT) built from its C source: the DirectStorage workers' zlib inflate in one call (`LEONIDA_LIBDEFLATE`, `crates/leonida-hle/src/modules/dstorage.rs`), with zlib-rs for the streams it refuses. Licence texts in `THIRD-PARTY-NOTICES.txt`.
 - [D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator) (MIT) by AMD, vendored
   in `crates/leonida-gpu/d3d12ma/` with its licence and notices.
+- AMD's [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) (MIT): the descriptions FSR's
+  frame generation is called with follow its headers, and what `crates/leonida-gpu/src/fsrsc.rs` says of its frame
+  interpolation swap chain is from its source.
 - The files the launcher downloads when a setting needs them come from their publishers' own releases, under their
   own licences, and are not in this repository: Microsoft's Direct3D 12 Agility SDK, NVIDIA's DLSS, Streamline and
   `nvngx_dlssnr.dll` (from NVIDIA's RTX Remix release), AMD's FidelityFX, Intel's XeSS and SDL3. Two community tools

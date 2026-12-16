@@ -1277,7 +1277,8 @@ static FIELD: Mutex<Option<field::Field>> = Mutex::new(None);
 /// that fills the back buffer, before it reads `shown`: the warp, where it runs.
 /// `streamline`: the swap chain is Streamline's; `generating`: its frame
 /// generation is asked for; `whole`: the picture is copied to the window as
-/// it is (not scaled or letterboxed); `xefg`: XeSS's swap chain presents;
+/// it is (not scaled or letterboxed); `xefg`: XeSS's swap chain presents, or
+/// AMD's generates (`crate::fsrsc`);
 /// `plain`: the frame is read back at once.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn at_present(

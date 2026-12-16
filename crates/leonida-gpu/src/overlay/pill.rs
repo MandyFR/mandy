@@ -192,7 +192,9 @@ impl Generating {
             per: super::perf::generation(),
             streamline: crate::dlssfg::left_to_streamline(),
             xefg: crate::xefg::presents(),
-            generator: crate::dlssfg::running(),
+            // (FSR's frames are AMD's swap chain's to show: `crate::fsrsc`.)
+            generator: crate::dlssfg::running()
+                .or_else(|| crate::dlssfg::left_to_amd().then_some(Generator::Fsr)),
             asked: crate::dlssfg::asked_count(),
             upscaler: crate::dlss::on(),
             out_of_focus: crate::slfg::out_of_focus(),

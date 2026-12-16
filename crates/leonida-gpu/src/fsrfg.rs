@@ -6,7 +6,9 @@
 //!
 //! It is driven by hand (`frame-interpolation-api.md`, "Dispatch frame
 //! generation"): AMD's replacement swap chain is not made, since
-//! [`crate::dlssfg`] shows and paces the pictures itself. The configuration
+//! [`crate::dlssfg`] shows and paces the pictures itself (unless
+//! `LEONIDA_FSR_FG_SWAPCHAIN=1` asks for that swap chain: [`crate::fsrsc`],
+//! which configures and prepares the same context). The configuration
 //! and the preparation name `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`
 //! (the generation has no flags), which keeps the
 //! context off the swap chain, as AMD's sample does where it has no
@@ -44,10 +46,11 @@ use windows::core::Interface;
 use crate::ffx::{self, Header, OK, Resource};
 
 /// `FfxApiCreateContextFramegenerationFlags`.
+pub(crate) const ASYNC_WORKLOADS: u32 = 1 << 0;
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
 const MOTION_VECTORS_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
-const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
+pub(crate) const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 
 /// `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`.
 const NO_SWAP_CHAIN: u32 = 1 << 3;
@@ -58,7 +61,15 @@ const HEADERS_VERSION: u32 = (4 << 22) | 2;
 
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
-const TRANSFER_SCRGB: u32 = 2;
+pub(crate) const TRANSFER_SCRGB: u32 = 2;
+
+/// scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values as they are
+/// in the runtime's linear colour.
+pub(crate) const SCRGB_LUMINANCE: [f32; 2] = [0.0, 80.0];
+
+/// `FfxApiFrameGenerationDispatchFunc`: what the replacement swap chain calls
+/// in its present to have a frame generated.
+pub(crate) type GenerationCallback = unsafe extern "C" fn(*mut Generate, *mut c_void) -> u32;
 
 /// `ffxCreateContextDescFrameGeneration`.
 #[repr(C)]
@@ -79,20 +90,52 @@ struct CreateVersion {
 
 /// `ffxConfigureDescFrameGeneration`.
 #[repr(C)]
-struct Configure {
+pub(crate) struct Configure {
     header: Header,
-    swap_chain: *mut c_void,
+    pub(crate) swap_chain: *mut c_void,
     present_callback: *const c_void,
     present_callback_context: *mut c_void,
-    generation_callback: *const c_void,
+    pub(crate) generation_callback: Option<GenerationCallback>,
     generation_callback_context: *mut c_void,
-    enabled: bool,
-    allow_async: bool,
-    hudless: Resource,
+    pub(crate) enabled: bool,
+    pub(crate) allow_async: bool,
+    pub(crate) hudless: Resource,
     flags: u32,
     only_generated: bool,
-    rect: [i32; 4],
-    frame: u64,
+    pub(crate) rect: [i32; 4],
+    pub(crate) frame: u64,
+}
+
+/// What the replacement swap chain is told of a frame ([`crate::fsrsc`]).
+pub(crate) struct ForSwapChain {
+    /// The proxy AMD's swap chain context made.
+    pub swap_chain: *mut c_void,
+    pub enabled: bool,
+    pub allow_async: bool,
+    /// The colour without the interface, or [`Resource::NONE`].
+    pub hudless: Resource,
+    /// Left, top, width and height of the picture in the back buffer.
+    pub rect: [i32; 4],
+}
+
+/// The configuration of frame number `frame` for the replacement swap chain:
+/// its context is told (no [`NO_SWAP_CHAIN`]); off, it is left no callback.
+pub(crate) fn for_swap_chain(frame: u64, callback: GenerationCallback, s: &ForSwapChain) -> Configure {
+    Configure {
+        header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
+        swap_chain: s.swap_chain,
+        present_callback: std::ptr::null(),
+        present_callback_context: std::ptr::null_mut(),
+        generation_callback: s.enabled.then_some(callback),
+        generation_callback_context: std::ptr::null_mut(),
+        enabled: s.enabled,
+        allow_async: s.allow_async,
+        hudless: if s.enabled { s.hudless } else { Resource::NONE },
+        flags: 0,
+        only_generated: false,
+        rect: s.rect,
+        frame,
+    }
 }
 
 /// `ffxDispatchDescFrameGenerationPrepareV2`.
@@ -121,35 +164,38 @@ struct Prepare {
 
 /// `ffxDispatchDescFrameGeneration`.
 #[repr(C)]
-struct Generate {
-    header: Header,
+pub(crate) struct Generate {
+    pub(crate) header: Header,
     list: *mut c_void,
     picture: Resource,
     outputs: [Resource; 4],
-    count: u32,
-    reset: bool,
-    transfer: u32,
-    luminance: [f32; 2],
+    pub(crate) count: u32,
+    pub(crate) reset: bool,
+    pub(crate) transfer: u32,
+    pub(crate) luminance: [f32; 2],
     rect: [i32; 4],
     frame: u64,
 }
 
-/// `FfxApiEffectMemoryUsage` and `ffxQueryDescFrameGenerationGetGPUMemoryUsage`.
-#[repr(C)]
-#[derive(Default)]
-struct MemoryUsage {
-    total: u64,
-    aliasable: u64,
-}
-
-#[repr(C)]
-struct MemoryQuery {
-    header: Header,
-    usage: *mut MemoryUsage,
-}
-
-// The headers' layouts on x64.
+// The headers' layouts on x64 (`ffx_framegeneration.h`, `ffx_api_types.h`).
 const _: () = {
+    use std::mem::offset_of;
+    assert!(offset_of!(Configure, generation_callback) == 40);
+    assert!(offset_of!(Configure, enabled) == 56);
+    assert!(offset_of!(Configure, allow_async) == 57);
+    assert!(offset_of!(Configure, hudless) == 64);
+    assert!(offset_of!(Configure, flags) == 112);
+    assert!(offset_of!(Configure, only_generated) == 116);
+    assert!(offset_of!(Configure, rect) == 120);
+    assert!(offset_of!(Configure, frame) == 136);
+    assert!(offset_of!(Generate, picture) == 24);
+    assert!(offset_of!(Generate, outputs) == 72);
+    assert!(offset_of!(Generate, count) == 264);
+    assert!(offset_of!(Generate, reset) == 268);
+    assert!(offset_of!(Generate, transfer) == 272);
+    assert!(offset_of!(Generate, luminance) == 276);
+    assert!(offset_of!(Generate, rect) == 284);
+    assert!(offset_of!(Generate, frame) == 304);
     assert!(std::mem::size_of::<Resource>() == 48);
     assert!(std::mem::size_of::<CreateDesc>() == 40);
     assert!(std::mem::size_of::<Configure>() == 144);
@@ -162,7 +208,7 @@ const _: () = {
 /// through the null it was given (an access violation reading 0 inside
 /// `amd_fidelityfx_framegeneration_dx12.dll`, seen by other ports after the title's work
 /// had removed the device): the crash report then named the runtime, not the removal.
-fn refuse_removed() -> Result<(), String> {
+pub(crate) fn refuse_removed() -> Result<(), String> {
     match crate::descriptor::host::device_removed() {
         Some(why) => Err(format!("the host device is removed ({why})")),
         None => Ok(()),
@@ -189,7 +235,7 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
 /// The swap chain's colour space is left at DXGI's default, which for a
 /// half-float picture is linear scRGB: the one picture format of ours that
 /// is high dynamic range.
-fn hdr(picture: DXGI_FORMAT) -> bool {
+pub(crate) fn hdr(picture: DXGI_FORMAT) -> bool {
     picture == DXGI_FORMAT_R16G16B16A16_FLOAT
 }
 
@@ -226,20 +272,12 @@ impl Drop for Context {
     }
 }
 
-/// What one generation is given.
-pub(crate) struct Frame<'a> {
-    /// The swap chain the pictures are shown on.
-    pub swap_chain: *mut c_void,
+/// What the preparation of a frame is given.
+pub(crate) struct Inputs<'a> {
     /// Our copies of the frame's depth and motion vectors, in the state of
     /// a shader's read outside the pixel stage.
     pub depth: &'a ID3D12Resource,
     pub vectors: &'a ID3D12Resource,
-    /// The title's picture, in the same state; and the generated one's
-    /// texture, in the state of unordered access. Each is left as it was.
-    pub picture: &'a ID3D12Resource,
-    pub output: &'a ID3D12Resource,
-    pub size: [u32; 2],
-    pub format: DXGI_FORMAT,
     pub render: [u32; 2],
     /// As the title gives them to its upscaler: jitter in render pixels,
     /// the motion vectors' scale to pixels, the two plane distances in its
@@ -255,6 +293,19 @@ pub(crate) struct Frame<'a> {
     pub up: [f32; 3],
     pub right: [f32; 3],
     pub forward: [f32; 3],
+}
+
+/// What one generation is given.
+pub(crate) struct Frame<'a> {
+    /// The swap chain the pictures are shown on.
+    pub swap_chain: *mut c_void,
+    pub inputs: Inputs<'a>,
+    /// The title's picture, in the state of the inputs; and the generated
+    /// one's texture, in the state of unordered access. Each is left as it was.
+    pub picture: &'a ID3D12Resource,
+    pub output: &'a ID3D12Resource,
+    pub size: [u32; 2],
+    pub format: DXGI_FORMAT,
     /// The colour without the interface (`crate::hudless`), read by the
     /// configuration; none: the input stays empty.
     pub hudless: Option<&'a ID3D12Resource>,
@@ -299,10 +350,7 @@ impl Context {
             ffx::Library::Amd => "?".to_owned(),
             ffx::Library::Ditto => "DittoSR".to_owned(),
         });
-        let mut usage = MemoryUsage::default();
-        let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
-        // SAFETY: a context the runtime made; it writes the usage.
-        let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
+        let memory = ffx::memory(library, &mut handle, ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE);
         Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory })
     }
 
@@ -319,7 +367,7 @@ impl Context {
             swap_chain: f.swap_chain,
             present_callback: std::ptr::null(),
             present_callback_context: std::ptr::null_mut(),
-            generation_callback: std::ptr::null(),
+            generation_callback: None,
             generation_callback_context: std::ptr::null_mut(),
             enabled: true,
             allow_async: false,
@@ -335,38 +383,7 @@ impl Context {
         if result != OK {
             return Err(format!("configuring returned FidelityFX {result}"));
         }
-        let prepare = Prepare {
-            header: Header::new(match self.library {
-                ffx::Library::Amd => ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2,
-                // The first preparation's fields: the start of this one
-                // (module comment).
-                ffx::Library::Ditto => ffx::DISPATCH_FRAMEGENERATION_PREPARE,
-            }),
-            frame,
-            flags: NO_SWAP_CHAIN,
-            list: list.as_raw(),
-            render: f.render,
-            jitter: f.jitter,
-            vectors_scale: f.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
-            frame_ms: f.frame_ms,
-            reset: f.reset,
-            near: f.planes[0],
-            far: f.planes[1],
-            fov: f.fov,
-            // As AMD's sample: the runtime's own unit.
-            meters: 0.0,
-            depth: ffx::resource(f.depth, ffx::STATE_COMPUTE_READ),
-            vectors: ffx::resource(f.vectors, ffx::STATE_COMPUTE_READ),
-            position: f.position,
-            up: f.up,
-            right: f.right,
-            forward: f.forward,
-        };
-        // SAFETY: as above; an open list of ours and live textures.
-        let result = unsafe { (api.dispatch)(&mut handle, &prepare.header) };
-        if result != OK {
-            return Err(format!("the preparation returned FidelityFX {result}"));
-        }
+        self.prepare(list, frame, NO_SWAP_CHAIN, &f.inputs)?;
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
         let hdr = hdr(f.format);
@@ -376,11 +393,9 @@ impl Context {
             picture: ffx::resource(f.picture, ffx::STATE_COMPUTE_READ),
             outputs,
             count: 1,
-            reset: f.reset,
-            // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
-            // as they are in the runtime's linear colour.
+            reset: f.inputs.reset,
             transfer: if hdr { TRANSFER_SCRGB } else { TRANSFER_SRGB },
-            luminance: if hdr { [0.0, 80.0] } else { [0.0, 0.0] },
+            luminance: if hdr { SCRGB_LUMINANCE } else { [0.0, 0.0] },
             rect,
             frame,
         };
@@ -390,5 +405,117 @@ impl Context {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
         Ok(())
+    }
+
+    /// Records the preparation of frame number `frame` on `list`.
+    fn prepare(&self, list: &ID3D12GraphicsCommandList, frame: u64, flags: u32, i: &Inputs) -> Result<(), String> {
+        let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
+        let prepare = Prepare {
+            header: Header::new(match self.library {
+                ffx::Library::Amd => ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2,
+                // The first preparation's fields: the start of this one
+                // (module comment).
+                ffx::Library::Ditto => ffx::DISPATCH_FRAMEGENERATION_PREPARE,
+            }),
+            frame,
+            flags,
+            list: list.as_raw(),
+            render: i.render,
+            jitter: i.jitter,
+            vectors_scale: i.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
+            frame_ms: i.frame_ms,
+            reset: i.reset,
+            near: i.planes[0],
+            far: i.planes[1],
+            fov: i.fov,
+            // As AMD's sample: the runtime's own unit.
+            meters: 0.0,
+            depth: ffx::resource(i.depth, ffx::STATE_COMPUTE_READ),
+            vectors: ffx::resource(i.vectors, ffx::STATE_COMPUTE_READ),
+            position: i.position,
+            up: i.up,
+            right: i.right,
+            forward: i.forward,
+        };
+        let mut handle = self.handle;
+        // SAFETY: a context the runtime made, a description that lives until
+        // the call returns, an open list of ours and live textures.
+        let result = unsafe { (api.dispatch)(&mut handle, &prepare.header) };
+        if result != OK {
+            return Err(format!("the preparation returned FidelityFX {result}"));
+        }
+        Ok(())
+    }
+
+    /// The runtime's handle, for the generation the replacement swap chain
+    /// asks for in its present ([`crate::fsrsc`]).
+    pub(crate) fn handle(&self) -> ffx::Context {
+        self.handle
+    }
+
+    /// Tells the replacement swap chain and this context of the next frame;
+    /// its number, one more than the last frame's. Off, the runtime waits for
+    /// its presents and ends its threads before it returns.
+    pub(crate) fn configure_swap_chain(&self, callback: GenerationCallback, s: &ForSwapChain) -> Result<u64, String> {
+        let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
+        if s.enabled {
+            refuse_removed()?;
+        }
+        let frame = self.next.fetch_add(1, Relaxed);
+        let configure = for_swap_chain(frame, callback, s);
+        let mut handle = self.handle;
+        // SAFETY: a context the runtime made and a description that lives
+        // until the call returns; the swap chain's proxy is alive.
+        let result = unsafe { (api.configure)(&mut handle, &configure.header) };
+        if result != OK {
+            return Err(format!("configuring returned FidelityFX {result}"));
+        }
+        Ok(frame)
+    }
+
+    /// Records the preparation of frame number `frame`, configured by
+    /// [`Context::configure_swap_chain`], on `list`.
+    pub(crate) fn prepare_for_swap_chain(&self, list: &ID3D12GraphicsCommandList, frame: u64, i: &Inputs) -> Result<(), String> {
+        refuse_removed()?;
+        self.prepare(list, frame, 0, i)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn never(_: *mut Generate, _: *mut c_void) -> u32 {
+        OK
+    }
+
+    fn told(enabled: bool) -> Configure {
+        let hudless = Resource { resource: 0x20 as *mut c_void, state: ffx::STATE_COPY_DEST, ..Resource::NONE };
+        for_swap_chain(
+            7,
+            never,
+            &ForSwapChain { swap_chain: 0x10 as *mut c_void, enabled, allow_async: true, hudless, rect: [0, 72, 2560, 1296] },
+        )
+    }
+
+    #[test]
+    fn the_swap_chain_is_told_of_a_frame_with_its_number_and_rect() {
+        let c = told(true);
+        assert_eq!(c.header.kind, 0x0002_0002);
+        assert_eq!((c.frame, c.rect), (7, [0, 72, 2560, 1296]));
+        assert_eq!(c.swap_chain as usize, 0x10);
+        assert!(c.enabled && c.allow_async && c.generation_callback.is_some());
+        assert_eq!((c.hudless.resource as usize, c.hudless.state), (0x20, 1 << 5));
+        // Its context is told, and it puts the interface on itself.
+        assert_eq!(c.flags & NO_SWAP_CHAIN, 0);
+        assert!(c.present_callback.is_null() && !c.only_generated);
+    }
+
+    /// Off: no callback is left to it, nor a texture we may release.
+    #[test]
+    fn the_swap_chain_turned_off_keeps_nothing_of_ours() {
+        let c = told(false);
+        assert!(!c.enabled && c.generation_callback.is_none());
+        assert!(c.hudless.resource.is_null());
     }
 }

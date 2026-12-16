@@ -68,6 +68,7 @@ pub mod slfg;
 pub mod xefg;
 pub mod ffx;
 pub mod fsr;
+mod fsrsc;
 mod fsrfg;
 mod mvfg;
 pub mod capture;

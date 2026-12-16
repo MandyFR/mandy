@@ -388,7 +388,13 @@ pub fn status() -> String {
         return needs_upscaler();
     }
     let count = asked.min(most);
-    let mut said = if (running(), generated_each()) != (Some(generator), count) {
+    // (AMD's swap chain, where it has FSR's frames: what it generates.)
+    let now = if left_to_amd() {
+        (Some(Generator::Fsr), crate::fsrsc::shown_each().saturating_sub(1))
+    } else {
+        (running(), generated_each())
+    };
+    let mut said = if now != (Some(generator), count) {
         leonida_core::i18n::format("status.fg_next_present", &[&generator.name()])
     } else {
         match generator {
@@ -426,6 +432,11 @@ pub(crate) fn fsr_runs() -> Option<String> {
     held(&FSR_RUNS).clone()
 }
 
+/// An FSR frame generation context was made ([`fsr_runs`]).
+pub(crate) fn fsr_made(context: &crate::fsrfg::Context) {
+    *held(&FSR_RUNS) = Some(context.provider.clone());
+}
+
 /// DLSS's frames are Streamline's to generate (`crate::slfg`): its swap chain
 /// is in, it has not given up, and no other generator is named. Then none of
 /// the layer's generates.
@@ -444,6 +455,25 @@ fn streamline_has(live: bool, gave_up: bool, named: u32) -> bool {
 /// not its to generate.
 pub(crate) fn streamline_count() -> u32 {
     if left_to_streamline() { asked() } else { 0 }
+}
+
+/// FSR's frames are AMD's swap chain's to generate and show (`crate::fsrsc`):
+/// it presents, it was not given up, and FSR is the generator. Then none of
+/// the layer's generates.
+pub(crate) fn left_to_amd() -> bool {
+    crate::fsrsc::presents() && !crate::fsrsc::gave_up() && chosen_is_fsr()
+}
+
+/// FSR is the generator frames are asked of: named, or the default where DLSS
+/// cannot generate. (With XeSS named none of the layer's is, [`pick`].)
+pub(crate) fn chosen_is_fsr() -> bool {
+    asked_generator() != crate::xefg::GENERATOR && chosen() == Generator::Fsr
+}
+
+/// The frames asked of FSR to each of the title's, within what it offers; or
+/// why it generates none in this run.
+pub(crate) fn fsr_count() -> Result<u32, String> {
+    offered_by(Generator::Fsr).map(|most| asked().min(most))
 }
 
 /// The present is the layer's own generators' to take, or one of them still
@@ -1369,12 +1399,14 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) and Intel's
-    // (`crate::xefg`) tag the same copies.
+    // Streamline's frame generation (`crate::slfg`), Intel's
+    // (`crate::xefg`) and AMD's swap chain (`crate::fsrsc`) take the same
+    // copies.
     // Frame Warp reads the same copies and camera ([`take_for_framewarp`]).
     if generated_each() == 0
         && streamline_count() == 0
         && !(crate::xefg::presents() && asked() != 0)
+        && !crate::fsrsc::wants()
         && !crate::framewarp::runs()
     {
         return;
@@ -2102,7 +2134,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
         ),
         Of::Fsr(context) => {
             if made.generator == Generator::Fsr {
-                *held(&FSR_RUNS) = Some(context.provider.clone());
+                fsr_made(context);
             }
             tracing::info!(
                 picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
@@ -2887,7 +2919,14 @@ pub(crate) fn present(
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
     // (Streamline's again: what one of ours still has goes first.)
-    let target = if left_to_streamline() { (Generator::Dlss, 0) } else { wanted() };
+    // (AMD's swap chain generates FSR's itself: the same.)
+    let target = if left_to_streamline() {
+        (Generator::Dlss, 0)
+    } else if left_to_amd() {
+        (Generator::Fsr, 0)
+    } else {
+        wanted()
+    };
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
         return false;
@@ -3090,23 +3129,25 @@ pub(crate) fn present(
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
-                            depth: &inputs.copies.depth,
-                            vectors: &inputs.copies.vectors,
+                            inputs: crate::fsrfg::Inputs {
+                                depth: &inputs.copies.depth,
+                                vectors: &inputs.copies.vectors,
+                                render: inputs.render,
+                                jitter: inputs.jitter,
+                                vectors_scale: inputs.vectors_scale,
+                                planes: inputs.planes,
+                                fov: inputs.fov,
+                                frame_ms,
+                                reset,
+                                position,
+                                up,
+                                right,
+                                forward,
+                            },
                             picture: bare.unwrap_or(&pictures.kept),
                             output: &pictures.generated[0],
                             size,
                             format,
-                            render: inputs.render,
-                            jitter: inputs.jitter,
-                            vectors_scale: inputs.vectors_scale,
-                            planes: inputs.planes,
-                            fov: inputs.fov,
-                            frame_ms,
-                            reset,
-                            position,
-                            up,
-                            right,
-                            forward,
                             hudless: hudless.as_ref(),
                         };
                         failure = context.generate(list, &frame).err();
@@ -3437,6 +3478,75 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
         vectors_at_output: inputs.vectors_at_output,
         camera,
         keep: Box::new(inputs.copies.clone()),
+    })
+}
+
+/// What AMD's frame generation swap chain ([`crate::fsrsc`]) takes of the
+/// frame the title presents next.
+pub(crate) struct FsrInputs {
+    /// Our copies, at rest in [`XEFG_INPUT_STATE`] between lists.
+    copies: Arc<InputCopies>,
+    pub render: [u32; 2],
+    pub reset: bool,
+    pub depth_inverted: bool,
+    pub vectors_jittered: bool,
+    pub vectors_at_output: bool,
+    jitter: [f32; 2],
+    vectors_scale: [f32; 2],
+    planes: [f32; 2],
+    fov: f32,
+    /// The camera in the world: right, up, forward and position.
+    axes: [[f32; 3]; 4],
+}
+
+impl FsrInputs {
+    /// As FSR's preparation takes them; `reset`: the generation starts anew.
+    pub(crate) fn prepared(&self, frame_ms: f32, reset: bool) -> crate::fsrfg::Inputs<'_> {
+        let [right, up, forward, position] = self.axes;
+        crate::fsrfg::Inputs {
+            depth: &self.copies.depth,
+            vectors: &self.copies.vectors,
+            render: self.render,
+            jitter: self.jitter,
+            vectors_scale: self.vectors_scale,
+            planes: self.planes,
+            fov: self.fov,
+            frame_ms,
+            reset,
+            position,
+            up,
+            right,
+            forward,
+        }
+    }
+
+    /// Held until the list that prepares the frame has run.
+    pub(crate) fn keep(&self) -> Box<dyn std::any::Any + Send> {
+        Box::new(self.copies.clone())
+    }
+}
+
+/// The inputs of the frame last submitted, taken (each frame's once): none
+/// when its sizes or numbers are not usable, or its camera is not the
+/// dispatch's ([`View::of`]), as [`present`] has it.
+pub(crate) fn take_for_fsrsc() -> Option<FsrInputs> {
+    let inputs = held(&SUBMITTED).take()?;
+    if !usable(&inputs) {
+        return None;
+    }
+    let view = inputs.camera.as_ref().and_then(|c| View::of(c, &inputs))?;
+    Some(FsrInputs {
+        render: inputs.render,
+        reset: inputs.reset,
+        depth_inverted: inputs.depth_inverted,
+        vectors_jittered: inputs.vectors_jittered,
+        vectors_at_output: inputs.vectors_at_output,
+        jitter: inputs.jitter,
+        vectors_scale: inputs.vectors_scale,
+        planes: inputs.planes,
+        fov: inputs.fov,
+        axes: view.axes(),
+        copies: inputs.copies,
     })
 }
 
