@@ -21072,11 +21072,15 @@ pub(crate) mod pix_test_support {
     fn uses_answered_lately_note_what_uses_noted_one_by_one_do() {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::*;
-        // SAFETY: plain creation calls on the software adapter.
+        // SAFETY: plain creation calls; the textures are the software
+        // adapter's, where there is one.
         let textures = unsafe {
             let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory4 =
                 windows::Win32::Graphics::Dxgi::CreateDXGIFactory2(Default::default()).unwrap();
-            let warp: windows::Win32::Graphics::Dxgi::IDXGIAdapter = factory.EnumWarpAdapter().unwrap();
+            let Ok(warp) = factory.EnumWarpAdapter::<windows::Win32::Graphics::Dxgi::IDXGIAdapter>() else {
+                eprintln!("no WARP adapter: not tested");
+                return;
+            };
             let mut device: Option<ID3D12Device> = None;
             D3D12CreateDevice(&warp, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
             let device = device.unwrap();
@@ -21113,6 +21117,7 @@ pub(crate) mod pix_test_support {
         };
         for _round in 0..3 {
             let mut noted: std::collections::HashMap<usize, (u32, u32, bool)> = Default::default();
+            let (mut changes, mut writes) = (list.uses_key().1, list.texture_writes());
             for _ in 0..20_000 {
                 let i = next(textures.len() as u64) as usize;
                 // Mostly shaders' reads, as a frame asks them.
@@ -21127,11 +21132,14 @@ pub(crate) mod pix_test_support {
                 let class = use_class(wanted);
                 let changed = *last != class;
                 if changed {
+                    changes += 1;
+                    writes += u64::from(wanted & WRITE_STATES != 0 && *last != 0);
                     (*last, *seen) = (class, 0);
                 }
                 *seen |= wanted;
                 *write |= wanted & WRITE_STATES != 0;
                 assert_eq!(list.uses(i as _, &textures[i], wanted), changed);
+                assert_eq!((list.uses_key().1, list.texture_writes()), (changes, writes));
             }
             {
                 let named = list.named.lock().unwrap();
