@@ -58,6 +58,10 @@
 //!   in place, and what a list binds of it does not change with the build,
 //!   `crate::rt` `instance_array` in leonida-gpu.)
 //!
+//! `LEONIDA_PHASE_PRIORITY=1` (off): a thread runs at above normal while it
+//! records one of the two longest phases ([`Times::two_longest`]), and at
+//! what it had after, however the phase ends ([`Raised`]).
+//!
 //! The moving average, the choice at the moment a thread takes a task and
 //! the two threads that keep the order are adapted from skuza-oss/vodka
 //! (v0.7.6, `apps/larp/src/subrender.rs`, `lpt_worker_lock_and_pick`,
@@ -209,11 +213,16 @@ const SLOTS: usize = 256;
 const ASKS: u32 = 1 << 31;
 const BUILDS: u32 = 1 << 30;
 const TIME: u32 = BUILDS - 1;
+/// A phase not recorded for this many frames is not one of the two longest.
+const GONE: u32 = 8;
+
 struct Slot {
     /// [`key`]; 0: free. Written once.
     key: AtomicU64,
     /// The average in microseconds, [`ASKS`] and [`BUILDS`].
     time: AtomicU32,
+    /// The frame it was last recorded in.
+    frame: AtomicU32,
 }
 
 /// The phases' times over the last frames, by [`key`].
@@ -223,7 +232,7 @@ struct Times {
 
 impl Times {
     const fn new() -> Self {
-        Self { slots: [const { Slot { key: AtomicU64::new(0), time: AtomicU32::new(0) } }; SLOTS] }
+        Self { slots: [const { Slot { key: AtomicU64::new(0), time: AtomicU32::new(0), frame: AtomicU32::new(0) } }; SLOTS] }
     }
 
     /// `key`'s slot, taken for it if it has none (`make`) and one is free.
@@ -255,13 +264,38 @@ impl Times {
         (time != 0).then_some((time & TIME, Noted { asked: time & ASKS != 0, built: time & BUILDS != 0 }))
     }
 
-    /// The phase took `us`. (Two threads on one phase at
+    /// The phase took `us` in frame `frame`. (Two threads on one phase at
     /// once: the last one's average stays.)
-    fn add(&self, key: u64, us: u32, noted: Noted) {
+    fn add(&self, key: u64, us: u32, noted: Noted, frame: u32) {
         let Some(slot) = self.slot(key, true) else { return };
         let old = slot.time.load(Ordering::Relaxed) & TIME;
         let flags = if noted.asked { ASKS } else { 0 } | if noted.built { BUILDS } else { 0 };
         slot.time.store(blend(old, us) | flags, Ordering::Relaxed);
+        slot.frame.store(frame, Ordering::Relaxed);
+    }
+
+    /// The two longest phases recorded in the last [`GONE`] frames, by
+    /// [`key`] (0: none): the two `held` until now stay unless another is
+    /// longer by more than an eighth.
+    fn two_longest(&self, held: [u64; 2], frame: u32) -> [u64; 2] {
+        let time = |key: u64| {
+            let slot = self.slot(key, false).filter(|_| key != 0)?;
+            let time = slot.time.load(Ordering::Relaxed) & TIME;
+            (time != 0 && frame.wrapping_sub(slot.frame.load(Ordering::Relaxed)) <= GONE).then_some(time)
+        };
+        let mut two = held.map(|key| time(key).map_or((0, 0), |us| (key, us)));
+        for slot in &self.slots {
+            let key = slot.key.load(Ordering::Acquire);
+            if key == 0 || two.iter().any(|t| t.0 == key) {
+                continue;
+            }
+            let Some(us) = time(key) else { continue };
+            let shorter = if two[0].1 < two[1].1 { 0 } else { 1 };
+            if longer(us, two[shorter].1) {
+                two[shorter] = (key, us);
+            }
+        }
+        two.map(|t| t.0)
     }
 }
 
@@ -367,7 +401,7 @@ struct Order {
     ahead: AtomicU32,
     asking: AtomicU32,
     building: AtomicU32,
-    /// Runs of the render phases: frames.
+    /// Runs of the render phases: frames, for [`Times`].
     frame: AtomicU32,
     /// Counted since the last line: taken ahead of a ready head, past a head
     /// that still waits, and takes that left a longer one for the pass.
@@ -396,7 +430,7 @@ impl Order {
     /// The ring's head made the task to take now, with fewer than `most`
     /// tasks ahead of their turn; `pass_due` is asked only if one may be
     /// moved. What the thread takes next is counted as being recorded until
-    /// [`Order::done`].
+    /// [`Order::until_done`]'s guard goes.
     ///
     /// # Safety
     /// The ring's lock is held by the thread that takes the head next, and
@@ -479,6 +513,39 @@ impl Drop for Running<'_> {
     }
 }
 
+/// The thread's priority above normal until this is dropped: at the end of
+/// the phase and on every other way out of it.
+struct Raised {
+    before: i32,
+}
+
+impl Raised {
+    /// `None` if the thread has that or more already, or it cannot be read
+    /// or set.
+    fn now() -> Option<Self> {
+        use windows_sys::Win32::System::Threading as t;
+        // What GetThreadPriority returns when it fails.
+        const FAILED: i32 = i32::MAX;
+        // SAFETY: the calling thread's own pseudo-handle.
+        unsafe {
+            let before = t::GetThreadPriority(t::GetCurrentThread());
+            (before != FAILED
+                && before < t::THREAD_PRIORITY_ABOVE_NORMAL
+                && t::SetThreadPriority(t::GetCurrentThread(), t::THREAD_PRIORITY_ABOVE_NORMAL) != 0)
+                .then_some(Self { before })
+        }
+    }
+}
+
+impl Drop for Raised {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Threading as t;
+        // SAFETY: the calling thread's own pseudo-handle (`Raised` is not
+        // sent to another: it is a local of the phase's call).
+        unsafe { t::SetThreadPriority(t::GetCurrentThread(), self.before) };
+    }
+}
+
 struct Live {
     order: Order,
     /// The functions the two replaced calls named.
@@ -486,9 +553,14 @@ struct Live {
     exec: usize,
     /// Tasks ahead of their turn at most (0: the order is the title's).
     most: u32,
+    priority: bool,
     /// The transient pages left for tasks that are not among the oldest.
     reserve: *const u32,
-    /// The fewest pages left when a task was moved, since the last line.
+    /// The two longest phases, with `priority`.
+    longest: [AtomicU64; 2],
+    /// Phases run above normal, and the fewest pages left when a task was
+    /// moved, since the last line.
+    raised: AtomicU64,
     fewest_pages: AtomicU32,
 }
 
@@ -523,7 +595,8 @@ extern "system" fn lock_and_choose(mutex: usize) -> usize {
 }
 
 /// In place of the recording threads' call that records a task: the same
-/// call, timed, its place in the order told to the layer.
+/// call, timed, its place in the order told to the layer, and above normal
+/// for the two longest phases (`LEONIDA_PHASE_PRIORITY`).
 extern "system" fn exec(task: usize, context: usize, compute: usize) -> u64 {
     let Some(live) = LIVE.get() else { std::process::abort() };
     let order = &live.order;
@@ -533,12 +606,21 @@ extern "system" fn exec(task: usize, context: usize, compute: usize) -> u64 {
     // SAFETY: the title's task, which it is about to read.
     let (number, phase) = unsafe { (order.places.number(task), order.places.phase(task)) };
     let key = phase.map(|p| key(p.function.wrapping_sub(order.base), p.id));
-    let recording = leonida_gpu::phaseorder::recording(number);
+    // Told only where the order changes: else the layer's once a frame work
+    // stays as it was.
+    let recording = (live.most > 0).then(|| leonida_gpu::phaseorder::recording(number));
+    let long = live.priority && key.is_some_and(|key| live.longest.iter().any(|l| l.load(Ordering::Relaxed) == key));
+    let raised = if long { Raised::now() } else { None };
+    if raised.is_some() {
+        live.raised.fetch_add(1, Ordering::Relaxed);
+    }
     let began = Instant::now();
     let result = original(task, context, compute);
     let us = began.elapsed().as_micros().min(u128::from(MOST_US)) as u32;
+    drop(raised);
     if let Some(key) = key {
-        order.times.add(key, us, recording.noted());
+        let noted = recording.as_ref().map_or_else(Noted::default, |r| r.noted());
+        order.times.add(key, us, noted, order.frame.load(Ordering::Relaxed));
     }
     result
 }
@@ -546,8 +628,16 @@ extern "system" fn exec(task: usize, context: usize, compute: usize) -> u64 {
 /// The render thread begins a frame's render phases.
 pub(super) fn run_started() {
     let Some(live) = LIVE.get() else { return };
-    live.order.frame.fetch_add(1, Ordering::Relaxed);
-    leonida_gpu::phaseorder::run_started();
+    let frame = live.order.frame.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if live.most > 0 {
+        leonida_gpu::phaseorder::run_started();
+    }
+    if live.priority {
+        let held = live.longest.each_ref().map(|l| l.load(Ordering::Relaxed));
+        for (l, key) in live.longest.iter().zip(live.order.times.two_longest(held, frame)) {
+            l.store(key, Ordering::Relaxed);
+        }
+    }
     live.report();
 }
 
@@ -570,13 +660,18 @@ impl Live {
         let per_frame = |n: u64| n as f64 / frames;
         let [ahead, past, left] = self.order.counts.each_ref().map(|c| per_frame(c.swap(0, Ordering::Relaxed)));
         let pages = self.fewest_pages.swap(u32::MAX, Ordering::Relaxed);
+        let longest = self.longest.each_ref().map(|l| l.load(Ordering::Relaxed) >> 1 & 0x7FFF);
         tracing::info!(
             "long phases first, per frame over {frames:.0} frames: {:.2} started ahead of their turn ({ahead:.2} before a shorter \
              one, {past:.2} past one still waiting), {left:.2} times one was left for the view heap's buffer pass, that pass \
-             taken again {:.2} times; fewest transient pages left for a task started ahead: {}",
+             taken again {:.2} times; fewest transient pages left for a task started ahead: {}; {:.2} phases run above normal \
+             (the two longest: {} and {})",
             ahead + past,
             per_frame(leonida_gpu::phaseorder::taken_again()),
             if pages == u32::MAX { "none was".to_string() } else { pages.to_string() },
+            per_frame(self.raised.swap(0, Ordering::Relaxed)),
+            longest[0],
+            longest[1],
         );
     }
 }
@@ -586,7 +681,8 @@ impl Live {
 /// `frame_run_render_phases` detoured ([`run_started`]).
 pub(super) fn install(s: &Subrender, base: usize, threads: usize) {
     let few = few(std::env::var("LEONIDA_PHASES_LONG_FIRST").ok().as_deref());
-    if few == 0 {
+    let priority = leonida_core::switch::on("LEONIDA_PHASE_PRIORITY");
+    if few == 0 && !priority {
         return;
     }
     let q = &s.phase_queue;
@@ -599,7 +695,10 @@ pub(super) fn install(s: &Subrender, base: usize, threads: usize) {
         lock: named(&q.lock_to_take),
         exec: named(&q.exec),
         most: most as u32,
+        priority,
         reserve: (base + q.reserve) as *const u32,
+        longest: [const { AtomicU64::new(0) }; 2],
+        raised: AtomicU64::new(0),
         fewest_pages: AtomicU32::new(u32::MAX),
     };
     let most = most_ahead(few, threads);
@@ -610,7 +709,7 @@ pub(super) fn install(s: &Subrender, base: usize, threads: usize) {
         std::slice::from_raw_parts((base + site.rva) as *const u8, 5) == site.bytes
     };
     if !there(&q.exec) || !there(&q.lock_to_take) {
-        tracing::warn!("long phases first: the recording threads' calls are not this build's; the title's order stays");
+        tracing::warn!("long phases first: the recording threads' calls are not this build's; the title's order and priorities stay");
         return;
     }
     if LIVE.set(live(most)).is_err() {
@@ -620,16 +719,23 @@ pub(super) fn install(s: &Subrender, base: usize, threads: usize) {
     // code runs yet.
     unsafe {
         if let Err(e) = leonida_loader::call_site(base + q.exec.rva, &q.exec.bytes, exec as *const () as usize) {
-            tracing::warn!("long phases first: the call that records a task not replaced: {e}; the title's order stays");
+            tracing::warn!("long phases first: the call that records a task not replaced: {e}; the title's order and priorities stay");
             return;
         }
-        if let Err(e) = leonida_loader::call_site(base + q.lock_to_take.rva, &q.lock_to_take.bytes, lock_and_choose as *const () as usize)
+        if most > 0
+            && let Err(e) = leonida_loader::call_site(base + q.lock_to_take.rva, &q.lock_to_take.bytes, lock_and_choose as *const () as usize)
         {
             tracing::warn!("long phases first: the lock before a task is taken not replaced: {e}; the title's order stays");
             return;
         }
     }
-    tracing::info!(threads, "long phases first: on, at most {most} ahead of their turn at once (LEONIDA_PHASES_LONG_FIRST={few})");
+    tracing::info!(
+        threads,
+        "long phases first: {} (LEONIDA_PHASES_LONG_FIRST={few}); the two longest phases {} (LEONIDA_PHASE_PRIORITY={})",
+        if most > 0 { format!("on, at most {most} ahead of their turn at once") } else { "off".to_string() },
+        if priority { "above normal" } else { "at the title's priority" },
+        u8::from(priority),
+    );
 }
 
 #[cfg(test)]

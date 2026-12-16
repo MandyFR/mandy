@@ -112,7 +112,7 @@ fn phases_not_measured_are_taken_to_do_all_that_holds_one_back() {
     // SAFETY: the test's own memory.
     assert_eq!(unsafe { order.choose(4, || false) }, Taken { ahead: false, asks: true, builds: true });
     // The first one measured and found to do nothing of the kind: it goes.
-    order.times.add(key(0x1000 + 5 * 16, 5), 100, NOTHING);
+    order.times.add(key(0x1000 + 5 * 16, 5), 100, NOTHING, 0);
     drop(order.until_done(Taken { ahead: false, asks: true, builds: true }));
     // SAFETY: as above.
     assert_eq!(unsafe { order.choose(4, || true) }, Taken { ahead: true, asks: true, builds: true });
@@ -122,16 +122,16 @@ fn phases_not_measured_are_taken_to_do_all_that_holds_one_back() {
 fn times_are_averaged_by_phase_and_function() {
     let t = Times::new();
     let (lighting, other) = (key(0x15B_4AA0, 1), key(0x15B_4AA0, 2));
-    t.add(lighting, 16_000, ASKED);
+    t.add(lighting, 16_000, ASKED, 1);
     assert_eq!(t.get(lighting), Some((16_000, ASKED)));
     assert_eq!(t.get(other), None, "another number is another phase");
-    t.add(lighting, 8_000, NOTHING);
+    t.add(lighting, 8_000, NOTHING, 2);
     assert_eq!(t.get(lighting), Some((15_000, NOTHING)), "an eighth of the new time");
     // A stall counts as at most 50 ms; nothing measured as 0 is forgotten.
-    t.add(other, 900_000, NOTHING);
+    t.add(other, 900_000, NOTHING, 2);
     assert_eq!(t.get(other), Some((MOST_US, NOTHING)));
     let quick = key(0x10, 3);
-    t.add(quick, 0, NOTHING);
+    t.add(quick, 0, NOTHING, 2);
     assert_eq!(t.get(quick), Some((1, NOTHING)));
     // A phase missing for a while keeps its time.
     assert_eq!(t.get(lighting), Some((15_000, NOTHING)));
@@ -141,12 +141,69 @@ fn times_are_averaged_by_phase_and_function() {
 fn a_full_table_drops_the_new_and_keeps_the_known() {
     let t = Times::new();
     for n in 0..SLOTS as u32 + 40 {
-        t.add(key(0x1000 + n as usize * 16, n % 90), n + 1, NOTHING);
+        t.add(key(0x1000 + n as usize * 16, n % 90), n + 1, NOTHING, 1);
     }
     for n in 0..SLOTS as u32 + 40 {
         let expected = (n < SLOTS as u32).then_some((n + 1, NOTHING));
         assert_eq!(t.get(key(0x1000 + n as usize * 16, n % 90)), expected);
     }
+}
+
+#[test]
+fn the_two_longest_change_only_for_a_clearly_longer_one() {
+    let t = Times::new();
+    let [a, b, c] = [1, 78, 65].map(|id| key(0x100 * id as usize, id));
+    t.add(a, 13_000, NOTHING, 1);
+    t.add(b, 9_000, NOTHING, 1);
+    t.add(c, 8_800, NOTHING, 1);
+    let mut two = t.two_longest([0; 2], 1);
+    two.sort_unstable();
+    let mut expected = [a, b];
+    expected.sort_unstable();
+    assert_eq!(two, expected);
+    // c a little longer than b: b stays; clearly longer: c.
+    for _ in 0..40 {
+        t.add(c, 9_900, NOTHING, 2);
+    }
+    assert!(t.two_longest(two, 2).contains(&b));
+    for _ in 0..40 {
+        t.add(c, 11_000, NOTHING, 3);
+    }
+    let now = t.two_longest(two, 3);
+    assert!(now.contains(&a) && now.contains(&c), "{now:?}");
+    // A phase not recorded any more makes room.
+    t.add(b, 9_000, NOTHING, 3 + GONE + 1);
+    t.add(c, 11_000, NOTHING, 3 + GONE + 1);
+    let now = t.two_longest(now, 3 + GONE + 1);
+    assert!(now.contains(&b) && now.contains(&c), "{now:?}");
+    assert_eq!(Times::new().two_longest([0; 2], 1), [0; 2], "no history: none");
+}
+
+#[test]
+fn the_priority_comes_back_even_by_a_panic() {
+    use windows_sys::Win32::System::Threading as t;
+    let priority = || unsafe { t::GetThreadPriority(t::GetCurrentThread()) };
+    std::thread::spawn(move || {
+        let before = priority();
+        assert!(before < t::THREAD_PRIORITY_ABOVE_NORMAL);
+        {
+            let raised = Raised::now();
+            assert!(raised.is_some());
+            assert_eq!(priority(), t::THREAD_PRIORITY_ABOVE_NORMAL);
+            assert!(Raised::now().is_none(), "raised once");
+            assert_eq!(priority(), t::THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+        assert_eq!(priority(), before);
+        let unwound = std::panic::catch_unwind(|| {
+            let _raised = Raised::now();
+            assert_eq!(priority(), t::THREAD_PRIORITY_ABOVE_NORMAL);
+            panic!("a phase that unwinds");
+        });
+        assert!(unwound.is_err());
+        assert_eq!(priority(), before);
+    })
+    .join()
+    .unwrap();
 }
 
 // The title's side, as its code has it (title+0x43c38a0, +0x43c4140): the
@@ -287,7 +344,7 @@ fn run(title: &mut Title, made: &[Made], threads: usize, order: Option<(&Order, 
                 free[thread] = end;
                 if let Some((o, _)) = order {
                     drop(o.until_done(taken));
-                    o.times.add(key(0x1000 + made[task].id as usize * 16 - o.base, made[task].id), made[task].us, NOTHING);
+                    o.times.add(key(0x1000 + made[task].id as usize * 16 - o.base, made[task].id), made[task].us, NOTHING, 0);
                 }
                 for (i, m) in made.iter().enumerate() {
                     if m.after == Some(task) {
@@ -439,7 +496,7 @@ fn nothing_is_moved_past_the_batchs_end_or_in_a_ring_it_does_not_know() {
     let order = order_of(&mut title);
     let long = made(&[10, 20, 9_000]);
     for (i, m) in long.iter().enumerate() {
-        order.times.add(key(0x1000 + m.id as usize * 16, i as u32 + 1), m.us, NOTHING);
+        order.times.add(key(0x1000 + m.id as usize * 16, i as u32 + 1), m.us, NOTHING, 0);
     }
     // The end between the head and the long one.
     title.queue(&long[..2], 0, 1);
@@ -456,7 +513,7 @@ fn nothing_is_moved_past_the_batchs_end_or_in_a_ring_it_does_not_know() {
     let mut order = order_of(&mut title);
     title.queue(&long, 7, 1);
     for m in &long {
-        order.times.add(key(0x1000 + m.id as usize * 16, m.id), m.us, NOTHING);
+        order.times.add(key(0x1000 + m.id as usize * 16, m.id), m.us, NOTHING, 0);
     }
     let ring = title.ring.clone();
     // SAFETY: as above.
@@ -488,7 +545,7 @@ fn a_task_expected_to_take_the_buffer_pass_is_counted_until_it_is_done() {
     let order = order_of(&mut title);
     let made = [Made { id: 5, us: 100, after: None }, Made { id: 1, us: 13_000, after: None }];
     for m in &made {
-        order.times.add(key(0x1000 + m.id as usize * 16, m.id), m.us, ASKED);
+        order.times.add(key(0x1000 + m.id as usize * 16, m.id), m.us, ASKED, 0);
     }
     title.queue(&made, 0, 2);
     // Due: the head is taken, and the long one waits for it to ask.

@@ -107,7 +107,8 @@ What Mandy takes from each project, file by file. The short list is in the READM
   longest ready task at the moment a recording thread takes one (its `lpt_worker_lock_and_pick`), the phases' moving
   average (`ema_blend`) and the two threads that keep the title's order (`hoist_room`), adapted. Written here: the
   margin between near equals, the keyed table, the order kept for the view heap's buffer pass
-  (`crates/leonida-gpu/src/phaseorder.rs`) and the model of the title's queue in the tests.
+  (`crates/leonida-gpu/src/phaseorder.rs`), the raised priority as a guard (`LEONIDA_PHASE_PRIORITY`, after its idea
+  of a boost for the lighting phase) and the model of the title's queue in the tests.
   Its `926b76c` is the source of NVIDIA Reflex 2 Frame Warp (`crates/leonida-gpu/src/framewarp.rs` and
   `framewarp/`, `LEONIDA_FRAME_WARP`, off by default): the camera predictor and its tests, the NGX feature 15
   evaluation, the mirrored margins, the distortion field for DLSS frame generation and the resets on a cut, a menu
