@@ -1032,6 +1032,12 @@ fn read_late(late: &Late, by_drain: bool) {
     };
     let mut hash = None;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
+    #[cfg(feature = "diagnostics")]
+    crate::titlecensus::texture_read(
+        if by_drain { crate::titlecensus::TexReader::Drain } else { crate::titlecensus::TexReader::Thread },
+        late.address,
+        &late.shape.runs,
+    );
     let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
         if check_on() {
             hash = Some(hash_runs(tiled, &late.shape.runs));
@@ -3718,6 +3724,17 @@ fn feed_made(
     let runs = union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect());
     let mut hash = None;
     let mut fed = Vec::with_capacity(jobs.len());
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::titlecensus::TexReader;
+        let reader = match fill {
+            Fill::Video { .. } => TexReader::Video,
+            Fill::Made => TexReader::Made,
+            Fill::Unmap if counts.host_wrote => TexReader::Lock,
+            Fill::Unmap => TexReader::Unmap,
+        };
+        crate::titlecensus::texture_read(reader, address, &runs);
+    }
     let ((), _missing) = with_runs_checked(address, size, &runs, Reader::Object, |tiled, checked| {
         if check_on() {
             hash = Some(hash_runs(tiled, &runs));
@@ -3949,6 +3966,7 @@ fn fed_check(resource: crate::object::This) {
         SPENT.fetch_add(size as u64, Relaxed);
     }
     let began = std::time::Instant::now();
+    crate::titlecensus::texture_read(crate::titlecensus::TexReader::Check, address, &runs);
     let (now, _) = with_runs(address, size, &runs, Reader::Check, |b| hash_runs(b, &runs));
     add(CHECK_BYTES, runs.iter().map(|r| r.1).sum());
     add(if video { VIDEO_CHECKED } else { OBJECT_CHECKED }, 1);
@@ -4162,6 +4180,7 @@ fn check(frame: u64) {
     });
     let began = std::time::Instant::now();
     for (address, shape, hash, serial) in batch {
+        crate::titlecensus::texture_read(crate::titlecensus::TexReader::Check, address, &shape.runs);
         let (now, _) = with_runs(address, shape.size, &shape.runs, Reader::Check, |b| hash_runs(b, &shape.runs));
         add(CHECK_BYTES, shape.runs.iter().map(|r| r.1).sum());
         if now == hash {

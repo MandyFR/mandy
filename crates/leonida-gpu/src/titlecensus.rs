@@ -68,6 +68,38 @@ pub(crate) struct Census {
     created: [[AtomicU64; 3]; crate::wcheap::KINDS],
     /// Creations not registered as predicted: with no resource registered, with one of another kind.
     not_agreed: [AtomicU64; 2],
+    /// By reader: texture reads of the heap, their bytes.
+    tex: [[AtomicU64; 2]; TEX_READERS],
+}
+
+/// Who reads texture memory of the heap for detiling or hashing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum TexReader {
+    /// The layer's texture thread, for a placed view.
+    Thread = 0,
+    /// A drain that reached a placed view's upload first.
+    Drain,
+    /// An Unmap of the title's after a write.
+    Unmap,
+    /// A lock of the title's that wrote a texture the host writes.
+    Lock,
+    /// The video write-back.
+    Video,
+    /// A host copy made after an event said the memory written.
+    Made,
+    /// The check's hash.
+    Check,
+}
+
+/// How many [`TexReader`]s there are.
+pub(crate) const TEX_READERS: usize = TexReader::Check as usize + 1;
+
+/// Of the runs (offset, length) from `address`, those `inside` holds whole: how many and their bytes.
+pub(crate) fn runs_in(address: usize, runs: &[(u64, u64)], inside: impl Fn(usize, usize) -> bool) -> (u64, u64) {
+    runs.iter()
+        .filter(|&&(at, len)| inside(address + at as usize, len as usize))
+        .fold((0, 0), |(n, bytes), &(_, len)| (n + 1, bytes + len))
 }
 
 /// What the later counters hold, taken ([`Census::take_more`]).
@@ -78,6 +110,8 @@ pub(crate) struct More {
     /// Not agreed: no resource was registered inside the creation; one was, as another kind.
     pub(crate) no_resource: u64,
     pub(crate) other_kind: u64,
+    /// By reader ([`TexReader`]): texture reads of the heap, their bytes.
+    pub(crate) tex: [[u64; 2]; TEX_READERS],
 }
 
 impl Census {
@@ -87,7 +121,14 @@ impl Census {
             sites: Mutex::new(Vec::new()),
             created: [const { [const { AtomicU64::new(0) }; 3] }; crate::wcheap::KINDS],
             not_agreed: [const { AtomicU64::new(0) }; 2],
+            tex: [const { [const { AtomicU64::new(0) }; 2] }; TEX_READERS],
         }
+    }
+
+    /// `reader` made `reads` reads of texture memory of the heap, of `bytes` in all.
+    pub(crate) fn texture_read(&self, reader: TexReader, reads: u64, bytes: u64) {
+        self.tex[reader as usize][0].fetch_add(reads, Relaxed);
+        self.tex[reader as usize][1].fetch_add(bytes, Relaxed);
     }
 
     /// A creation predicted `predicted` allocated `bytes`; `made`: what was
@@ -109,6 +150,7 @@ impl Census {
             created: std::array::from_fn(|k| std::array::from_fn(|i| self.created[k][i].swap(0, Relaxed))),
             no_resource: self.not_agreed[0].swap(0, Relaxed),
             other_kind: self.not_agreed[1].swap(0, Relaxed),
+            tex: std::array::from_fn(|r| std::array::from_fn(|i| self.tex[r][i].swap(0, Relaxed))),
         }
     }
 
@@ -218,7 +260,7 @@ pub(crate) fn more_lines(more: &More, frames: f64) -> Vec<String> {
         let [n, bytes, agreed] = more.created[k as usize];
         format!("{:.2} ({:.2} MB; {:.2})", n as f64 / frames, bytes as f64 / 1e6 / frames, agreed as f64 / frames)
     };
-    vec![format!(
+    let mut out = vec![format!(
         "  buffer creations that allocate, per frame, predicted at the allocation (bytes; agreed with what was \
          registered): taken ring members {}, other taken buffers {}, readback objects {}, buffer objects {}, mirrored \
          {}, textures {}; not agreed: no resource registered {:.2}, registered as another kind {:.2}",
@@ -230,7 +272,23 @@ pub(crate) fn more_lines(more: &More, frames: f64) -> Vec<String> {
         created(Kind::Texture),
         more.no_resource as f64 / frames,
         more.other_kind as f64 / frames,
-    )]
+    )];
+    let tex = |r: TexReader| {
+        let [n, bytes] = more.tex[r as usize];
+        format!("{:.1} ({:.2} MB)", n as f64 / frames, bytes as f64 / 1e6 / frames)
+    };
+    out.push(format!(
+        "  texture reads of the heap per frame, by reader: texture thread {}, drain {}, unmap event {}, lock event {}, \
+         video write-back {}, host copy made {}, check {}",
+        tex(TexReader::Thread),
+        tex(TexReader::Drain),
+        tex(TexReader::Unmap),
+        tex(TexReader::Lock),
+        tex(TexReader::Video),
+        tex(TexReader::Made),
+        tex(TexReader::Check),
+    ));
+    out
 }
 
 #[cfg(feature = "diagnostics")]
@@ -241,6 +299,17 @@ static CENSUS: Census = Census::new();
 pub(crate) fn creation(predicted: crate::wcheap::Kind, made: crate::wcheap::Kind, bytes: usize, registered: bool) {
     if on() {
         CENSUS.creation(predicted, made, bytes, registered);
+    }
+}
+
+/// `reader` read the runs (offset, length) of texture memory from `address`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn texture_read(reader: TexReader, address: u64, runs: &[(u64, u64)]) {
+    if on() {
+        let (reads, bytes) = runs_in(address as usize, runs, crate::regions::in_wc_heap);
+        if reads > 0 {
+            CENSUS.texture_read(reader, reads, bytes);
+        }
     }
 }
 
@@ -473,6 +542,24 @@ mod tests {
              0.00 (0.00 MB; 0.00); not agreed: no resource registered 1.00, registered as another kind 1.00"
         );
         assert_eq!(census.take_more().created, [[0; 3]; crate::wcheap::KINDS]);
+    }
+
+    #[test]
+    fn texture_reads_are_split_by_reader_and_counted_only_inside() {
+        // Runs (offset, length) from an address; only what lies in [0x1000, 0x3000) counts.
+        let inside = |at: usize, len: usize| at >= 0x1000 && at + len <= 0x3000;
+        assert_eq!(runs_in(0x1000, &[(0, 0x800), (0x1000, 0x800), (0x2800, 0x800)], inside), (2, 0x1000));
+        let census = Census::new();
+        census.texture_read(TexReader::Unmap, 14, 770_000);
+        census.texture_read(TexReader::Check, 60, 400_000);
+        let more = census.take_more();
+        assert_eq!(more.tex[TexReader::Unmap as usize], [14, 770_000]);
+        assert_eq!(
+            more_lines(&more, 1.0)[1],
+            "  texture reads of the heap per frame, by reader: texture thread 0.0 (0.00 MB), drain 0.0 (0.00 MB), unmap \
+             event 14.0 (0.77 MB), lock event 0.0 (0.00 MB), video write-back 0.0 (0.00 MB), host copy made 0.0 (0.00 MB), \
+             check 60.0 (0.40 MB)"
+        );
     }
 
     #[test]
