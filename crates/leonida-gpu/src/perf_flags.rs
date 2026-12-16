@@ -401,12 +401,13 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 13] = [
+        let flags: [(&str, fn() -> bool); 14] = [
             ("LEONIDA_STREAM_BUDGET_ELASTIC", super::stream_budget_elastic),
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
             ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
             ("LEONIDA_STREAM_HISTORY", super::stream_history),
+            ("LEONIDA_PLACED_READY", super::placed_ready),
             ("LEONIDA_SHADOW_SLABS", super::shadow_slabs),
             ("LEONIDA_SHADOW_SLAB_REUSE", super::shadow_slab_reuse),
             ("LEONIDA_COPY_SOURCE_BARRIER", super::copy_source_barrier),

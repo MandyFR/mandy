@@ -849,7 +849,10 @@ pub(crate) mod drawstat {
     pub(crate) const UNORDERED_DECLARED: usize = 74;
     pub(crate) const RESOLVED_FED: usize = 75;
     pub(crate) const TEXTURE_KEPT: usize = 76;
-    const N: usize = 77;
+    /// Entries skipped as a placed texture's settled for the list, walked
+    /// again by the check.
+    pub(crate) const KEPT_COMPARED: usize = 77;
+    const N: usize = 78;
 
     static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
     /// The fewest dynamic slots free after some were taken (`u64::MAX`:
@@ -1050,6 +1053,9 @@ pub(crate) mod drawstat {
             v[REPEAT_COMPARED],
             v[REPEAT_DIFFERENT],
         );
+        if v[KEPT_COMPARED] > 0.0 {
+            tracing::debug!("  settled placed textures' entries skipped and walked again by the check: {:.0} per frame", v[KEPT_COMPARED]);
+        }
         let [highest, past] = super::DEVICE_WRITES.each_ref().map(|c| c.load(Relaxed));
         tracing::debug!(
             "  title slots device calls wrote, since the start: the highest {} (the host's title slots end at {}), {past} writes at or past that end",
