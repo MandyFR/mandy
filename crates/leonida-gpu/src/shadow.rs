@@ -2153,16 +2153,17 @@ impl Shadow {
     /// buffer's mapping ([`Shadow::inplace`]): the feed writes there. Else
     /// as before.
     fn fed_copy(start: u64, len: u64, inplace: bool) -> Option<Shadow> {
+        Shadow::fed_copy_capped(start, len, inplace, crate::heapfeed::INPLACE_MOST)
+    }
+
+    /// [`Shadow::fed_copy`] with `most`, the most bytes of the heap made in
+    /// card memory the CPU maps (a test hands a cap of its own to see the
+    /// copy made as before).
+    fn fed_copy_capped(start: u64, len: u64, inplace: bool, most: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
         let mapped = if inplace {
-            host.uav_buffer_in_mapped_heap(
-                crate::hostmem::Pool::FedHeap,
-                size,
-                LEAD,
-                crate::heapfeed::INPLACE_MOST,
-                &crate::heapfeed::INPLACE,
-            )
+            host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size, LEAD, most, &crate::heapfeed::INPLACE)
         } else {
             None
         };
@@ -5616,16 +5617,85 @@ mod tests {
         println!("card memory the CPU maps: {:?}; in place possible: {possible}", host.card_mapped_kind());
         // An address of no meaning: the copy's memory is never touched here.
         let (start, len) = (0x40_0000_0000u64, (3u64 << 20) + 100);
+        let made = || tallied(&crate::heapfeed::INPLACE.words(), "made");
+        let before = made();
         let plain = Shadow::fed_copy(start, len, false).expect("the fed copy");
         assert!(plain.inplace().is_none());
+        assert_eq!(made(), before, "not asked: nothing is counted");
         let asked = Shadow::fed_copy(start, len, true).expect("the fed copy, in place asked");
         assert_eq!(asked.inplace().is_some(), possible, "{}", crate::heapfeed::INPLACE.words());
+        assert_eq!(made() - before, u64::from(possible), "what was made is counted: {}", crate::heapfeed::INPLACE.words());
         if let Some(card) = asked.inplace() {
             assert_eq!(card.len() as u64, len.next_multiple_of(1 << 16));
         }
         for copy in [&plain, &asked] {
             assert!(copy.fed() && copy.has_grids() && copy.data.is_null());
         }
+        crate::cardwrite::tests::no_debug_layer_error("the fed copies", &host.device);
+    }
+
+    /// The count before ` what` in a tally's words (`crate::cardwrite::Tally::words`).
+    fn tallied(words: &str, what: &str) -> u64 {
+        let at = words.find(&format!(" {what}")).expect("the words name it");
+        words[..at].rsplit(|c: char| !c.is_ascii_digit()).next().expect("a count").parse().expect("a number")
+    }
+
+    /// What `LEONIDA_FED_INPLACE` falls back on. A heap past the caller's
+    /// cap, or one the card has no room for, is not made in card memory the
+    /// CPU maps, and the refusal is counted by its reason; one at the cap
+    /// is made and counted. A fed copy asked in place and refused is made
+    /// as before, to be fed by copies.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device; run only when no game is running"]
+    fn a_fed_heap_refused_in_card_memory_the_cpu_maps_is_counted_and_made_as_before() {
+        use crate::cardwrite::Tally;
+        use crate::hostmem::Pool;
+        let host = host().expect("a D3D12 device");
+        let possible =
+            host.card_mapped_kind() == Some(crate::cardwrite::MappedKind::GpuUpload) && !crate::host::on_wine();
+        println!("card memory the CPU maps: {:?}; in place possible: {possible}", host.card_mapped_kind());
+        let size = 3u64 << 20;
+        let reasons =
+            ["no card memory the CPU maps", "the NVAPI route only", "under Wine", "past the cap", "no room on the card", "refused by the host"];
+        let refusals = |words: &str| reasons.map(|why| tallied(words, why));
+        if possible {
+            // One byte past the cap.
+            let tally = Tally::new();
+            assert!(host.uav_buffer_in_mapped_heap(Pool::FedHeap, size, LEAD, LEAD + size - 1, &tally).is_none());
+            assert_eq!((tallied(&tally.words(), "made"), refusals(&tally.words())), (0, [0, 0, 0, 1, 0, 0]), "{}", tally.words());
+            // At the cap itself.
+            let tally = Tally::new();
+            let made = host.uav_buffer_in_mapped_heap(Pool::FedHeap, size, LEAD, LEAD + size, &tally);
+            assert!(made.is_some(), "{}", tally.words());
+            assert!(tally.words().starts_with("1 made (3 MiB); "), "{}", tally.words());
+            assert_eq!(refusals(&tally.words()), [0; 6], "{}", tally.words());
+            drop(made);
+            // More than any card holds: the room is refused before the host is asked.
+            let tally = Tally::new();
+            assert!(host.uav_buffer_in_mapped_heap(Pool::FedHeap, 1 << 44, LEAD, u64::MAX, &tally).is_none());
+            assert_eq!((tallied(&tally.words(), "made"), refusals(&tally.words())), (0, [0, 0, 0, 0, 1, 0]), "{}", tally.words());
+        } else {
+            // This host's own reason, counted once: the path the 3090 never takes.
+            let tally = Tally::new();
+            assert!(host.uav_buffer_in_mapped_heap(Pool::FedHeap, size, LEAD, u64::MAX, &tally).is_none());
+            assert_eq!(tallied(&tally.words(), "made"), 0, "{}", tally.words());
+            assert_eq!(refusals(&tally.words()).iter().sum::<u64>(), 1, "{}", tally.words());
+        }
+        // The fed copy itself, asked in place with its cap at nothing: made as before.
+        let before = crate::heapfeed::INPLACE.words();
+        // An address of no meaning: the copy's memory is never touched here.
+        let (start, len) = (0x40_0000_0000u64, (3u64 << 20) + 100);
+        let copy = Shadow::fed_copy_capped(start, len, true, 0).expect("the fed copy, made as before");
+        assert!(copy.inplace().is_none(), "past its cap: not in card memory the CPU maps");
+        assert!(copy.fed() && copy.has_grids() && copy.data.is_null());
+        let after = crate::heapfeed::INPLACE.words();
+        assert_eq!(tallied(&after, "made"), tallied(&before, "made"), "{after}");
+        assert_eq!(refusals(&after).iter().sum::<u64>(), refusals(&before).iter().sum::<u64>() + 1, "one refusal counted: {after}");
+        if possible {
+            assert_eq!(tallied(&after, "past the cap"), tallied(&before, "past the cap") + 1, "{after}");
+        }
+        println!("the fed heap's tally after a refusal: {after}");
+        crate::cardwrite::tests::no_debug_layer_error("the refusals and the fallback", &host.device);
     }
 }
 
