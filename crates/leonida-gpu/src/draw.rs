@@ -325,7 +325,7 @@ fn a_list_of_an_earlier_task_takes_the_heap_pass_again() {
     let heap = crate::descriptor::test_view_heap();
     // Whether task `number`'s list took the pass.
     let takes = |number: u32| {
-        let recording = crate::phaseorder::recording(number);
+        let recording = crate::phaseorder::recording(number, true);
         let list = crate::host::host().unwrap().new_list().unwrap();
         let mut state = Box::<State>::default();
         state.set_heaps(&[std::ptr::from_ref(heap.as_ref()).cast()]);

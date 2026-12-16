@@ -676,7 +676,7 @@ extern "system" fn exec(task: usize, context: usize, compute: usize) -> u64 {
     let key = phase.map(|p| key(p.function.wrapping_sub(order.base), p.id));
     // Told only where the order changes: else the layer's once a frame work
     // stays as it was.
-    let recording = (live.now.load(Ordering::Relaxed) > 0).then(|| leonida_gpu::phaseorder::recording(number));
+    let recording = (live.now.load(Ordering::Relaxed) > 0).then(|| leonida_gpu::phaseorder::recording(number, taken.ahead));
     let longest = live.longest.each_ref().map(|l| l.load(Ordering::Relaxed));
     let long = live.priority && key.is_some_and(|key| longest.contains(&key));
     if live.cores {
