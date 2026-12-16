@@ -100,6 +100,15 @@ const fn section(label: &'static str) -> Item {
     Item::new("", label, "", Kind::Section)
 }
 
+/// Whether the Appearance pages are shown. Not yet: the title's native for it (SET_PLAYER_MODEL) does nothing in build
+/// 1.0.2.1, it queues a request that nothing reads.
+const APPEARANCE: bool = false;
+
+/// Whether an item belongs to the Appearance pages.
+fn of_appearance(id: &str) -> bool {
+    id.starts_with("skin.") || id == "go.skin" || id.starts_with("go.skin.")
+}
+
 const SKIN_HELP: &str = "Take these looks. On foot only; yours come back with Be yourself again.";
 const SPAWN_HELP: &str = "Spawned in front of you.";
 
@@ -161,7 +170,7 @@ fn search_all(query: &str) -> Vec<Item> {
     static ALL: std::sync::OnceLock<Vec<Item>> = std::sync::OnceLock::new();
     let all = ALL.get_or_init(|| {
         let items = pages().into_iter().flat_map(|p| p.items);
-        items.filter(|i| i.kind != Kind::Section && i.id != "go.search").collect()
+        items.filter(|i| i.kind != Kind::Section && i.id != "go.search" && (APPEARANCE || !of_appearance(i.id))).collect()
     });
     let query = query.to_lowercase();
     let words: Vec<&str> = query.split_whitespace().collect();
@@ -303,6 +312,7 @@ pub fn pages() -> Vec<Page> {
             toggle("player.no_collision", "No collision", "You go through walls and things."),
         ],
     };
+    pages[MAIN].items.retain(|i| APPEARANCE || !of_appearance(i.id));
     let mut skins = vec![
         page("go.skin.search", "Search by name", "Type part of a name to find it.", SKIN_SEARCH),
         action("skin.closest", "Copy the closest NPC", "Take the looks of the person or animal closest to you (15 m)."),
@@ -727,7 +737,7 @@ mod tests {
         assert_eq!(
             main,
             [
-                "Player", "Appearance", "NPCs", "Vehicles", "Weapons", "Teleport", "World", "Weather", "Time", "Misc", "Favourites", "Search", "Settings"
+                "Player", "NPCs", "Vehicles", "Weapons", "Teleport", "World", "Weather", "Time", "Misc", "Favourites", "Search", "Settings"
             ]
         );
     }
@@ -776,6 +786,8 @@ mod tests {
         // A page is found too, and opens; its help finds an item after the labels.
         assert!(search_all("teleport").iter().any(|i| i.kind == Kind::Submenu(TELEPORT)));
         assert!(labels("blood").contains(&"Clean blood and water"));
+        // What the title does not do is neither on the main page nor found.
+        assert!(["lucia", "appearance", "looks"].iter().all(|q| search_all(q).iter().all(|i| !of_appearance(i.id))));
         // Each other kind is under its heading, never one left empty.
         let found = search_all("shark");
         assert!(found[0].kind == Kind::Section || found[0].id.starts_with("go."));

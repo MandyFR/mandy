@@ -53,6 +53,9 @@ const FREE_PED_SLOTS: u64 = 0x356E_A71D_CEC8_8712;
 /// GET_CLOSEST_PED's kind of ped: any. 0 is the player's own kind, which found nobody.
 const ANY_KIND: u64 = u32::MAX as u64;
 
+/// SET_PLAYER_MODEL only queues a request that nothing reads in build 1.0.2.1 (found by ViceHook, `docs/credits.md`;
+/// seen in play on 2026-12-16): the pages are not shown (`leonida_menu::tree`).
+const SKIN_WORKS: bool = false;
 const SKIN_NATIVES: &[u64] =
     &[PLAYER_PED_ID, GET_PLAYER_INDEX, GET_ENTITY_MODEL, REQUEST_MODEL, HAS_MODEL_LOADED, SET_PLAYER_MODEL];
 const SPAWN_NATIVES: &[u64] = &[PLAYER_PED_ID, GET_ENTITY_COORDS, REQUEST_MODEL, HAS_MODEL_LOADED];
@@ -595,6 +598,8 @@ pub(super) fn available(game: &Game, id: &str) -> Option<Result<(), String>> {
         "ped.behave" => have(game, &[PLAYER_PED_ID]),
         "ped.remove" => have(game, &[]).and_then(|()| game.removal().map(|_| ()).ok_or_else(|| MISSING.to_owned())),
         "ped.closest" => have(game, CLOSEST_NATIVES).and_then(|()| spawns()),
+        // One kept among the favourites: said there, instead of a change announced that never comes.
+        id if id.starts_with("skin.") && !SKIN_WORKS => Err(MISSING.to_owned()),
         "skin.closest" => have(game, CLOSEST_NATIVES).and_then(|()| have(game, SKIN_NATIVES)),
         id if id.starts_with("skin.") => have(game, SKIN_NATIVES),
         id if id.starts_with("ped.") => spawns(),

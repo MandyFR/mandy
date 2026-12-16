@@ -151,6 +151,29 @@ static BROKEN: AtomicBool = AtomicBool::new(false);
 /// The wanted level last seen (-1: not yet), and whether the menu wants it read again.
 static WANTED: AtomicI32 = AtomicI32::new(-1);
 static SAMPLE: AtomicBool = AtomicBool::new(false);
+/// The wanted level the menu asked for last, and when: the title takes it some updates later.
+static WANTED_ASKED: Mutex<Option<(i32, Instant)>> = Mutex::new(None);
+/// How long the level asked for is shown while the title still says another.
+const WANTED_WAIT: Duration = Duration::from_secs(3);
+
+/// Shows the wanted level the title says, but for one asked for that it has not taken yet: shown, the old one came
+/// back for a moment, and the next press counted from it.
+fn wanted_seen(level: i32) {
+    let mut asked = WANTED_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((on_its_way, since)) = *asked {
+        if level != on_its_way && since.elapsed() < WANTED_WAIT {
+            return;
+        }
+        *asked = None;
+    }
+    WANTED.store(level, Ordering::Relaxed);
+}
+
+/// Shows `level` at once, as the menu asks for it.
+fn wanted_asked(level: i32) {
+    *WANTED_ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some((level, Instant::now()));
+    WANTED.store(level, Ordering::Relaxed);
+}
 /// God mode as last asked, and the update it was last given to the title at: kept up (a ped made anew, after a
 /// death or a switch of character, is not invincible).
 static GOD: AtomicBool = AtomicBool::new(false);
@@ -1299,7 +1322,7 @@ impl Game {
                     // SAFETY: forwarded from this function's contract.
                     after = unsafe { self.wanted_level(ped) }.unwrap_or(-1);
                 }
-                WANTED.store(after, Ordering::Relaxed);
+                wanted_seen(after);
                 Ok(format!("wanted level {now} -> {level} asked, now {after}"))
             }
             Request::Time {
@@ -2045,7 +2068,7 @@ impl Game {
         {
             // SAFETY: forwarded from this function's contract.
             let level = unsafe { self.wanted_level(ped) }.unwrap_or(-1);
-            WANTED.store(level, Ordering::Relaxed);
+            wanted_seen(level);
         }
         if WORLD_ON.load(Ordering::Relaxed)
             && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY
@@ -2550,17 +2573,16 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
         }
         ("player.wanted", Value::Number(level)) => {
             let level = level.round().clamp(0.0, 6.0) as i32;
-            // Shown at once; the title's answer replaces it at its next update.
-            WANTED.store(level, Ordering::Relaxed);
+            wanted_asked(level);
             asked(
                 Request::Wanted(level),
                 format!("Asked for wanted level {level}."),
             )
         }
-        ("player.clear_wanted", _) => asked(
-            Request::Wanted(0),
-            "Asked for the wanted level to be cleared.".into(),
-        ),
+        ("player.clear_wanted", _) => {
+            wanted_asked(0);
+            asked(Request::Wanted(0), "Asked for the wanted level to be cleared.".into())
+        }
         ("player.god", Value::Bool(on)) => {
             // Shown at once; kept up on the title's thread while on.
             GOD.store(on, Ordering::Relaxed);
@@ -3483,6 +3505,23 @@ mod tests {
         ] {
             assert!(ids.contains(&id), "{id}");
         }
+    }
+
+    #[test]
+    fn the_wanted_level_asked_for_is_shown_until_the_title_has_it() {
+        let shown = || WANTED.load(Ordering::Relaxed);
+        wanted_seen(0);
+        wanted_asked(1);
+        assert_eq!(shown(), 1);
+        wanted_seen(0);
+        assert_eq!(shown(), 1, "the title has not taken it yet");
+        wanted_seen(1);
+        wanted_seen(0);
+        assert_eq!(shown(), 0, "taken, then lost: what the title says again");
+        wanted_asked(5);
+        *WANTED_ASKED.lock().unwrap() = Instant::now().checked_sub(WANTED_WAIT).map(|since| (5, since));
+        wanted_seen(2);
+        assert_eq!(shown(), 2, "never taken: not shown for ever");
     }
 
     #[test]
