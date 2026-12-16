@@ -2983,7 +2983,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
             // Title memory holds the descriptions as the CPU wrote them, which is
             // what the build reads, also when the ring member is a buffer the GPU
             // owns (its shader writes come after the build): not a stale read.
-            if crate::host::read_title(at as *const u8, bytes) {
+            if read_described(at, bytes) {
                 job.described = d;
             }
         }
@@ -5924,6 +5924,33 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+/// The diagnostics' read of the instance descriptions at `at` in title
+/// memory, into `bytes`. Not made in the card region (`crate::titleregion`):
+/// a read there crosses the bus. False: not read.
+#[cfg(feature = "diagnostics")]
+fn read_described(at: u64, bytes: &mut [u8]) -> bool {
+    !crate::regions::in_card_region(at as usize, bytes.len()) && crate::host::read_title(at as *const u8, bytes)
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod described_tests {
+    /// The diagnostics' own read of the instance descriptions is not made
+    /// in the card region (a read there crosses the bus); elsewhere as
+    /// before.
+    #[test]
+    fn the_instance_descriptions_are_not_read_in_the_card_region() {
+        let memory: &'static mut [u8] = Box::leak(vec![0x5Au8; 0x3_0000].into_boxed_slice());
+        let base = (memory.as_ptr() as usize + 0xFFFF) & !0xFFFF;
+        let (card, plain) = (base, base + 0x1_0000);
+        crate::regions::card_region(card, 0x1_0000);
+        let mut bytes = [0u8; 128];
+        assert!(!super::read_described(card as u64 + 64, &mut bytes));
+        assert_eq!(bytes, [0u8; 128], "nothing was read");
+        assert!(super::read_described(plain as u64 + 64, &mut bytes));
+        assert_eq!(bytes, [0x5Au8; 128]);
     }
 }
 

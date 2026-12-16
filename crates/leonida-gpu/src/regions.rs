@@ -846,7 +846,10 @@ pub(crate) fn card_region(base: usize, len: usize) {
 }
 
 /// Whether all of `[at, at + len)` lies in a card region; a `len` of 0 asks
-/// about the byte at `at`.
+/// about the byte at `at`. (Asked by the diagnostics' readers and counts: a
+/// release build reads no taken buffer's title memory, and a region holds
+/// nothing else.)
+#[cfg(any(feature = "diagnostics", test))]
 #[inline]
 pub(crate) fn in_card_region(at: usize, len: usize) -> bool {
     CARD_REGIONS.contains(at, len)

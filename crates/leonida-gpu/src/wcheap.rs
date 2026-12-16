@@ -1656,10 +1656,40 @@ pub(crate) mod check {
     static CHECK_BYTES: AtomicU64 = AtomicU64::new(0);
     static CHANGED: AtomicU64 = AtomicU64::new(0);
     static UNREADABLE: AtomicU64 = AtomicU64::new(0);
+    /// Reads not made in the card region since the start.
+    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+    /// Whether the check leaves `[memory, memory + len)` unread: card memory
+    /// the CPU maps (`crate::titleregion`), where a read crosses the bus and
+    /// would measure the bus, not the layer.
+    pub(super) fn skips(memory: usize, len: usize) -> bool {
+        crate::regions::in_card_region(memory, len)
+    }
+
+    #[cfg(test)]
+    pub(super) fn skipped() -> u64 {
+        SKIPPED.load(Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn unreadable() -> u64 {
+        UNREADABLE.load(Relaxed)
+    }
+
+    /// Whether the once-a-frame sweep hashes the buffer `b` at `memory`
+    /// again: a taken ring member outside the card region.
+    pub(super) fn swept(memory: usize, b: &super::Buf) -> bool {
+        b.taken && b.ring && !skips(memory, b.len)
+    }
 
     /// The hash of `[memory, memory + len)` of title memory now; `None` if a
-    /// page of it cannot be read.
-    fn read(memory: usize, len: usize) -> Option<u64> {
+    /// page of it cannot be read, or if it is not read at all ([`skips`],
+    /// counted).
+    pub(super) fn read(memory: usize, len: usize) -> Option<u64> {
+        if skips(memory, len) {
+            SKIPPED.fetch_add(1, Relaxed);
+            return None;
+        }
         let mut bytes = vec![0u8; len];
         if !crate::host::read_title(memory as *const u8, &mut bytes) {
             return None;
@@ -1682,7 +1712,7 @@ pub(crate) mod check {
             return;
         };
         let sum = read(memory, len);
-        if sum.is_none() {
+        if sum.is_none() && !skips(memory, len) {
             UNREADABLE.fetch_add(1, Relaxed);
         }
         if let Some(b) = registry().get_mut(&memory) {
@@ -1696,7 +1726,7 @@ pub(crate) mod check {
     pub(crate) fn sweep() {
         let todo: Vec<(usize, usize, u64, u64)> = registry()
             .iter()
-            .filter(|(_, b)| b.taken && b.ring)
+            .filter(|&(&m, b)| swept(m, b))
             .filter_map(|(&m, b)| match b.check {
                 Some((events, Some(kept))) => Some((m, b.len, events, kept)),
                 _ => None,
@@ -1750,11 +1780,12 @@ pub(crate) mod check {
         tracing::debug!(
             "  write-combined heap, taken ring members checked per frame: {:.1} hashed \
              again ({:.2} MB read for hashes in all); since the start {} whose title bytes changed with no event (expected \
-             0), {} hashes not taken (bytes not readable)",
+             0), {} hashes not taken (bytes not readable); {} reads not made in the card region",
             CHECKS.swap(0, Relaxed) as f64 / frames,
             CHECK_BYTES.swap(0, Relaxed) as f64 / 1e6 / frames,
             CHANGED.load(Relaxed),
             UNREADABLE.load(Relaxed),
+            SKIPPED.load(Relaxed),
         );
     }
 }
@@ -2081,5 +2112,46 @@ mod tests {
         released(member, 0);
         released(other, 1);
         assert!(!crate::regions::touches_taken(base, 0x2_0000));
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_check_does_not_read_the_card_region() {
+        const CARD: usize = 0x7001_5000_0000;
+        crate::regions::card_region(CARD, 1 << 20);
+        assert!(check::skips(CARD, 4096));
+        assert!(!check::skips(0x7000_1000_0000, 4096));
+        // No read is asked for: nothing is hashed, and the read is counted as not made.
+        let skipped = check::skipped();
+        assert_eq!(check::read(CARD, 4096), None);
+        assert_eq!(check::skipped(), skipped + 1);
+        // A ring member there. Its events leave it unread, and that is not "bytes not readable".
+        let member = CARD + 0x1_0000;
+        let buf = |check| Buf {
+            len: 0x2000,
+            bind: 0x88,
+            initial_data: false,
+            write_locks: 0,
+            taken: true,
+            lock_uploads: 0,
+            ring: true,
+            chain: [0; crate::writers::DEPTH],
+            check,
+        };
+        registry().insert(member, buf(None));
+        let unreadable = check::unreadable();
+        check::now(member);
+        assert_eq!(check::unreadable(), unreadable, "a read not made is not a read that failed");
+        assert_eq!(check::skipped(), skipped + 2);
+        assert_eq!(registry().get(&member).and_then(|b| b.check), Some((0, None)));
+        // The sweep passes it by, whatever hash it is held against.
+        assert!(!check::swept(member, &buf(Some((0, Some(7))))));
+        assert!(check::swept(0x7000_1000_0000, &buf(None)), "a member of the title's heap is swept as before");
+        assert!(!check::swept(0x7000_1000_0000, &Buf { ring: false, ..buf(None) }), "ring members only");
+        registry().get_mut(&member).expect("the member").check = Some((0, Some(7)));
+        let checks = check::skipped();
+        check::sweep();
+        assert_eq!(check::skipped(), checks, "the sweep asks no read of it");
+        registry().remove(&member);
     }
 }
