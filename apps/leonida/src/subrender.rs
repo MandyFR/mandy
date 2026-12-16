@@ -47,6 +47,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod longfirst;
+pub(crate) mod split;
 
 use leonida_game::subrender::{Act, By, Fill, Subrender, Table};
 
@@ -437,11 +438,13 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
         leonida_loader::replay_for(live.added);
     });
     longfirst::run_started();
+    split::run_started(list);
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
     let run = leonida_gpu::phasestats::run_start();
     let result = original(list, b, c, d);
     leonida_gpu::phasestats::run_end(run);
+    split::run_ended();
     result
 }
 
@@ -775,7 +778,8 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
             tracing::info!(
                 "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
             );
-            longfirst::install(s, base, threads);
+            let exec = longfirst::install(s, base, threads, split::wanted());
+            split::install(s, base, exec);
         }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }

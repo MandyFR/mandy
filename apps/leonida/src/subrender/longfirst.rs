@@ -401,13 +401,22 @@ impl Places {
         unsafe { ((task + self.number_at) as *const u32).read() }
     }
 
+    /// The address of the task's phase.
+    ///
+    /// # Safety
+    /// `task` is a task made and not done yet.
+    unsafe fn phase_of(&self, task: usize) -> usize {
+        // SAFETY: by contract.
+        unsafe { ((task + self.phase_at) as *const usize).read() }
+    }
+
     /// # Safety
     /// `task` is a task made and not done yet.
     unsafe fn phase(&self, task: usize) -> Option<Phase> {
         // SAFETY: by contract; a phase's record lives as long as the title's
         // phase list, and its semaphore as long as the record.
         unsafe {
-            let phase = ((task + self.phase_at) as *const usize).read();
+            let phase = self.phase_of(task);
             if phase == 0 {
                 return None;
             }
@@ -506,7 +515,9 @@ impl Order {
                     n = 1;
                     break;
                 }
-                let Some(phase) = p.phase(task) else { break };
+                let Some(mut phase) = p.phase(task) else { break };
+                // A piece of a split phase stays behind the one it waits for.
+                phase.ready &= !super::split::behind(phase.function);
                 let (us, noted) = self.weight(&phase);
                 (tasks[n], queue[n]) = (task, Queued { number, ready: phase.ready, us, asks: noted.asked, builds: noted.built });
                 n += 1;
@@ -672,7 +683,8 @@ extern "system" fn exec(task: usize, context: usize, compute: usize) -> u64 {
     let taken = TAKEN.take();
     let _running = order.until_done(taken);
     // SAFETY: the title's task, which it is about to read.
-    let (number, phase) = unsafe { (order.places.number(task), order.places.phase(task)) };
+    let (number, phase, at) = unsafe { (order.places.number(task), order.places.phase(task), order.places.phase_of(task)) };
+    let part = phase.as_ref().and_then(|p| super::split::begin(at, p.function.wrapping_sub(order.base)));
     let key = phase.map(|p| key(p.function.wrapping_sub(order.base), p.id));
     // Told only where the order changes: else the layer's once a frame work
     // stays as it was.
@@ -693,7 +705,10 @@ extern "system" fn exec(task: usize, context: usize, compute: usize) -> u64 {
     }
     let began = Instant::now();
     let result = original(task, context, compute);
+    let blocked = part.as_ref().map_or(0, super::split::Part::blocked_us);
     let us = began.elapsed().as_micros().min(u128::from(MOST_US)) as u32;
+    let us = us.saturating_sub(blocked);
+    drop(part);
     drop(raised);
     if let Some(key) = key {
         let noted = recording.as_ref().map_or_else(Noted::default, |r| r.noted());
@@ -826,14 +841,15 @@ impl Live {
 
 /// Replaces the recording threads' two calls, unless turned off, in the image at
 /// `base` where `threads` of them run. Before the title runs, and with
-/// `frame_run_render_phases` detoured ([`run_started`]).
-pub(super) fn install(s: &Subrender, base: usize, threads: usize) {
+/// `frame_run_render_phases` detoured ([`run_started`]). The call that records
+/// a task is replaced for `splits` too (`super::split`); whether it is.
+pub(super) fn install(s: &Subrender, base: usize, threads: usize, splits: bool) -> bool {
     let text = std::env::var("LEONIDA_PHASES_LONG_FIRST").ok();
     let few = few(text.as_deref());
     let priority = leonida_core::switch::on("LEONIDA_PHASE_PRIORITY");
     let cores = leonida_core::switch::on("LEONIDA_PHASE_CORES") && leonida_hle::modules::placement::spreads();
-    if few == 0 && !priority && !cores {
-        return;
+    if few == 0 && !priority && !cores && !splits {
+        return false;
     }
     let q = &s.phase_queue;
     let live = Live { cores, ..Live::new(q, base, few, threads, priority) };
@@ -847,23 +863,23 @@ pub(super) fn install(s: &Subrender, base: usize, threads: usize) {
     };
     if !there(&q.exec) || !there(&q.lock_to_take) {
         tracing::warn!("long phases first: the recording threads' calls are not this build's; the title's order and priorities stay");
-        return;
+        return false;
     }
     if LIVE.set(live).is_err() {
-        return;
+        return false;
     }
     // SAFETY: as above; `call_site` compares the bytes again, and no title
     // code runs yet.
     unsafe {
         if let Err(e) = leonida_loader::call_site(base + q.exec.rva, &q.exec.bytes, exec as *const () as usize) {
             tracing::warn!("long phases first: the call that records a task not replaced: {e}; the title's order and priorities stay");
-            return;
+            return false;
         }
         if most > 0
             && let Err(e) = leonida_loader::call_site(base + q.lock_to_take.rva, &q.lock_to_take.bytes, lock_and_choose as *const () as usize)
         {
             tracing::warn!("long phases first: the lock before a task is taken not replaced: {e}; the title's order stays");
-            return;
+            return true;
         }
     }
     tracing::info!(
@@ -875,6 +891,7 @@ pub(super) fn install(s: &Subrender, base: usize, threads: usize) {
         if cores { "on the efficiency cores too" } else { "where the title's threads are" },
         u8::from(cores),
     );
+    true
 }
 
 #[cfg(test)]

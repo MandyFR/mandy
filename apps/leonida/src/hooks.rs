@@ -1660,10 +1660,14 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    let is_written = || {
+        index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+            // SAFETY: the title's array of a byte per block, in its image.
+            && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0
+    };
+    // A piece of a split render phase (`crate::subrender::split`).
+    let piece = N == 0 && crate::subrender::split::watches_blocks();
+    if GLOBAL_TABLE_INSIDE.get() || is_written() && !(piece && crate::subrender::split::lost_block(index)) {
         return original(context, block);
     }
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
@@ -1683,7 +1687,11 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     GLOBAL_TABLE_INSIDE.set(true);
-    let result = original(context, block);
+    let result = if piece {
+        crate::subrender::split::block_bound(context as usize, index, is_written(), || original(context, block))
+    } else {
+        original(context, block)
+    };
     GLOBAL_TABLE_INSIDE.set(false);
     drop(held);
     result
@@ -1735,6 +1743,10 @@ fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
     // nothing, and `rax` is passed back as it comes.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(TABLE_FILLS[N].load(Ordering::Acquire)) };
+    if N == 0 {
+        // SAFETY: the fill's own arguments.
+        unsafe { crate::subrender::split::table_read(block as usize, layout as usize) };
+    }
     let result = original(block, layout, table);
     leonida_hle::tablefill::filled(table, layout);
     result

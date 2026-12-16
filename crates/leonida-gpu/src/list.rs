@@ -277,6 +277,18 @@ pub(crate) fn with_recording<R>(
     Some(f(host, &mut state))
 }
 
+/// Records on the title's list at `list` a barrier behind everything recorded
+/// and submitted before it, as the title's own wait for earlier work
+/// ([`sync_wait`]): for a piece of a render phase that the title records as one,
+/// where no barrier of the title's stands at the seam. False if it is no list of
+/// ours.
+///
+/// # Safety
+/// `list` is 0 or a command list this thread records.
+pub unsafe fn order_behind_earlier(list: usize) -> bool {
+    with_recording(list as This, |host, _| crate::barriers::sync_wait(host)).is_some()
+}
+
 /// The host side of a submitted list, taken from it: a queue that waits
 /// for a fence runs it later, and the title may reset the list meanwhile.
 /// With it go the upload memory and the dynamic descriptor slots its

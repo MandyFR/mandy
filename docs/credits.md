@@ -9,6 +9,11 @@ What Mandy takes from each project, file by file. The short list is in the READM
 - **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only), by ivall and the XCL team: the decoder of the console
   CPU's instructions and the emulation of those a PC's CPU lacks (`crates/leonida-loader/src/console_insn.rs`)
   are based on its work, and its Direct3D 12 work was read for how the title behaves under another layer.
+- **larp-more-better** (GPL-3.0-or-later), by cuddlyblanket: its `v0.6.2` (`a712fff`) is the source of the mirrors'
+  constants bound again in the piece of the lighting phase that draws them (`rebind_mirror_cbvs` in
+  `apps/leonida/src/subrender/split.rs`, its `rebind_deferred_mirror_cbvs`), without which mirrors are black, and
+  its notes of what did not pay (a split of phase 25, whose doubled prologue cost more than it gained) were read for
+  what is split here.
 - **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), by skuza: the desktop launcher in
   `launcher/` comes from its `v0.4.13` launcher, renamed and put in Mandy's look. Its Streamline path at `926b76c`
   is the model of leonida's Streamline backend (`crates/leonida-gpu/src/slfg.rs`, `LEONIDA_FG_BACKEND=streamline`):
@@ -109,6 +114,16 @@ What Mandy takes from each project, file by file. The short list is in the READM
   margin between near equals, the keyed table, the order kept for the view heap's buffer pass
   (`crates/leonida-gpu/src/phaseorder.rs`), the raised priority as a guard (`LEONIDA_PHASE_PRIORITY`, after its idea
   of a boost for the lighting phase) and the model of the title's queue in the tests.
+  Its `0f331e0` with the fixes of `6fe66ca` (GPL-3.0-or-later, the fixes with lixonik, its #2784) is also the source of
+  the lighting phase recorded in two to four pieces and phase 11 in two (`LEONIDA_PHASE_SPLIT`,
+  `LEONIDA_PHASE_SPLIT_11`, off by default, `apps/leonida/src/subrender/split.rs`), taken nearly as written there: the
+  cuts, the pieces as phases of the title's list, the jumped-to stubs and their rollback, the byte checks, the pieces in
+  flight, what a later piece is given at its start, the wait at mark 46, the cleared render-target flag and most of the
+  tests. The idea and the cuts come from `cuddlyblanket/larp-frontier` and `cuddlyblanket/larp-more-better`. Written
+  here: the last piece held until the first is past `title+0x15b5a86` and, ahead of the batch renderer, until both are
+  done; the frames with the nested scene kept whole; phase 11's first piece ended by the phase's last step; the barrier
+  at each seam; the shared tables' names made up for (`block_bound`); the names the pieces lack (`split/names.rs`); the
+  model of what the pieces share in every order.
   Its `926b76c` is the source of NVIDIA Reflex 2 Frame Warp (`crates/leonida-gpu/src/framewarp.rs` and
   `framewarp/`, `LEONIDA_FRAME_WARP`, off by default): the camera predictor and its tests, the NGX feature 15
   evaluation, the mirrored margins, the distortion field for DLSS frame generation and the resets on a cut, a menu

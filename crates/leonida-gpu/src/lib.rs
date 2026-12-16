@@ -85,6 +85,7 @@ mod copystat;
 /// own in.
 #[cfg(feature = "diagnostics")]
 pub use copystat::Counting;
+pub use list::order_behind_earlier;
 pub mod descriptor;
 pub mod device;
 mod draw;
