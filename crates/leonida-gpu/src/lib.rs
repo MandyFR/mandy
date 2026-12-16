@@ -36,6 +36,7 @@ mod heapreap;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
+mod copyshare;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;
