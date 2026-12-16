@@ -19,6 +19,7 @@
 #![allow(dead_code)]
 
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// A mapping of card memory, `len` bytes, valid while its buffer lives.
 #[derive(Clone, Copy)]
@@ -155,6 +156,136 @@ pub(crate) fn fence() {
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Which card memory the CPU can map on this host (`Host::card_mapped_kind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MappedKind {
+    /// `D3D12_HEAP_TYPE_GPU_UPLOAD` heaps (`GPUUploadHeapSupported`).
+    GpuUpload,
+    /// NVAPI's CPU-visible card memory: committed buffers only, by its own
+    /// heap call.
+    Cvv,
+}
+
+/// Why a buffer is not made in card memory the CPU maps: the caller makes
+/// it the old way, fed by copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum Refused {
+    /// The host has no card memory the CPU maps.
+    NoMappedHeaps = 0,
+    /// Only the NVAPI route is there: left on copies.
+    Cvv = 1,
+    /// Under Wine: not proven there.
+    Wine = 2,
+    /// Past the caller's cap.
+    OverCap = 3,
+    /// The card has no room (`crate::cardmem::may_place`).
+    NoRoom = 4,
+    /// The host refused the heap, the buffer or the mapping.
+    Host = 5,
+}
+
+/// How many [`Refused`] there are.
+pub(crate) const REFUSALS: usize = 6;
+
+impl Refused {
+    pub(crate) fn words(self) -> &'static str {
+        match self {
+            Refused::NoMappedHeaps => "no card memory the CPU maps",
+            Refused::Cvv => "the NVAPI route only",
+            Refused::Wine => "under Wine",
+            Refused::OverCap => "past the cap",
+            Refused::NoRoom => "no room on the card",
+            Refused::Host => "refused by the host",
+        }
+    }
+}
+
+/// Whether a buffer may be made in card memory the CPU maps. `capped` and
+/// `room` are asked last and in that order, each only if everything before
+/// it passed: they may count what they allow.
+pub(crate) fn route(
+    kind: Option<MappedKind>,
+    wine: bool,
+    capped: impl FnOnce() -> bool,
+    room: impl FnOnce() -> bool,
+) -> Result<(), Refused> {
+    match kind {
+        None => return Err(Refused::NoMappedHeaps),
+        Some(MappedKind::Cvv) => return Err(Refused::Cvv),
+        Some(MappedKind::GpuUpload) => {}
+    }
+    if wine {
+        return Err(Refused::Wine);
+    }
+    if !capped() {
+        return Err(Refused::OverCap);
+    }
+    if !room() {
+        return Err(Refused::NoRoom);
+    }
+    Ok(())
+}
+
+/// Since the start: buffers made mapped and their bytes, and those not
+/// made, by reason.
+pub(crate) struct Tally {
+    made: AtomicU64,
+    bytes: AtomicU64,
+    refused: [AtomicU64; REFUSALS],
+}
+
+impl Tally {
+    pub(crate) const fn new() -> Tally {
+        Tally {
+            made: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            refused: [const { AtomicU64::new(0) }; REFUSALS],
+        }
+    }
+
+    pub(crate) fn made(&self, bytes: u64) {
+        self.made.fetch_add(1, Relaxed);
+        self.bytes.fetch_add(bytes, Relaxed);
+    }
+
+    /// Counts `why`; true the first time anything is refused (the caller
+    /// says it once).
+    pub(crate) fn refused(&self, why: Refused) -> bool {
+        let before: u64 = self.refused.iter().map(|n| n.load(Relaxed)).sum();
+        self.refused[why as usize].fetch_add(1, Relaxed);
+        before == 0
+    }
+
+    /// What was made and what was not, by reason, since the start.
+    pub(crate) fn words(&self) -> String {
+        let all = [
+            Refused::NoMappedHeaps,
+            Refused::Cvv,
+            Refused::Wine,
+            Refused::OverCap,
+            Refused::NoRoom,
+            Refused::Host,
+        ];
+        let refused: Vec<String> = all
+            .iter()
+            .map(|&why| {
+                format!(
+                    "{} {}",
+                    self.refused[why as usize].load(Relaxed),
+                    why.words()
+                )
+            })
+            .collect();
+        format!(
+            "{} made ({} MiB); not made: {}",
+            self.made.load(Relaxed),
+            self.bytes.load(Relaxed) >> 20,
+            refused.join(", ")
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,6 +398,75 @@ mod tests {
         assert!(
             code.contains("data: NonNull<u8>,"),
             "the pointer stays a private field"
+        );
+    }
+
+    #[test]
+    fn a_buffer_is_mapped_only_on_gpu_upload_heaps_off_wine_under_the_cap_and_with_room() {
+        let yes = || true;
+        assert_eq!(route(Some(MappedKind::GpuUpload), false, yes, yes), Ok(()));
+        assert_eq!(route(None, false, yes, yes), Err(Refused::NoMappedHeaps));
+        assert_eq!(
+            route(Some(MappedKind::Cvv), false, yes, yes),
+            Err(Refused::Cvv)
+        );
+        assert_eq!(
+            route(Some(MappedKind::GpuUpload), true, yes, yes),
+            Err(Refused::Wine)
+        );
+        assert_eq!(
+            route(Some(MappedKind::GpuUpload), false, || false, yes),
+            Err(Refused::OverCap)
+        );
+        assert_eq!(
+            route(Some(MappedKind::GpuUpload), false, yes, || false),
+            Err(Refused::NoRoom)
+        );
+    }
+
+    #[test]
+    fn the_cap_and_the_room_are_asked_only_when_the_rest_passed() {
+        let asked = std::cell::Cell::new(0);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        assert!(route(None, false, ask, ask).is_err());
+        assert!(route(Some(MappedKind::Cvv), false, ask, ask).is_err());
+        assert!(route(Some(MappedKind::GpuUpload), true, ask, ask).is_err());
+        assert_eq!(
+            asked.get(),
+            0,
+            "a room check counts what it allows: not asked for nothing"
+        );
+        assert_eq!(
+            route(Some(MappedKind::GpuUpload), false, || false, ask),
+            Err(Refused::OverCap)
+        );
+        assert_eq!(asked.get(), 0, "past the cap, the room is not asked");
+        assert!(route(Some(MappedKind::GpuUpload), false, ask, ask).is_ok());
+        assert_eq!(asked.get(), 2);
+    }
+
+    #[test]
+    fn the_tally_says_what_was_made_and_each_refusal() {
+        let tally = Tally::new();
+        assert_eq!(
+            tally.words(),
+            "0 made (0 MiB); not made: 0 no card memory the CPU maps, 0 the NVAPI route only, 0 under Wine, 0 past the \
+             cap, 0 no room on the card, 0 refused by the host"
+        );
+        tally.made(174 << 20);
+        assert!(
+            tally.refused(Refused::NoRoom),
+            "the first refusal is to be said"
+        );
+        assert!(!tally.refused(Refused::NoRoom));
+        assert!(!tally.refused(Refused::Host));
+        assert_eq!(
+            tally.words(),
+            "1 made (174 MiB); not made: 0 no card memory the CPU maps, 0 the NVAPI route only, 0 under Wine, 0 past the \
+             cap, 2 no room on the card, 1 refused by the host"
         );
     }
 }
