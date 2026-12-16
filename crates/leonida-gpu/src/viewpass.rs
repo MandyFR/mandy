@@ -164,7 +164,7 @@ pub(crate) fn look_in_order<T: Sync, P: Send>(
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// The passes' counts since the last line ([`line`]), at these indices.
-static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+static COUNTS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 /// Passes, and those shared out to threads.
 const PASSES: usize = 0;
 const SHARED: usize = 1;
@@ -196,6 +196,10 @@ const REDONE: usize = 11;
 /// Those whose view changed and that a skip would have missed (lost), by
 /// cause: their copy was absent, their copy changed, another change.
 const LOST: usize = 12;
+/// Of the lost echoes of the passes before, those the normal path put right
+/// (lost then fixed) and those still wrong after a few passes.
+const FIXED: usize = 15;
+const STILL: usize = 16;
 /// How many causes of a lost echo ([`LOST`] and the two after it).
 pub(crate) const LOST_CAUSES: usize = 3;
 
@@ -228,6 +232,13 @@ pub(crate) fn tally_echo_changes(delayed: u64, lost: [u64; LOST_CAUSES]) {
     }
 }
 
+/// Counts the lost echoes put right by the normal path, and those that
+/// stayed wrong.
+pub(crate) fn tally_lost_fates(fixed: u64, still: u64) {
+    COUNTS[FIXED].fetch_add(fixed, Relaxed);
+    COUNTS[STILL].fetch_add(still, Relaxed);
+}
+
 /// Counts `n` echoes looked at again late (or, in the check, that would be).
 pub(crate) fn tally_redone(n: usize) {
     COUNTS[REDONE].fetch_add(n as u64, Relaxed);
@@ -251,7 +262,7 @@ pub(crate) fn tally_changed(changed: bool) {
 /// copy table's read lock); the slots looked at again, what stays on the
 /// pass's thread.
 pub(crate) fn line(frames: f64) {
-    let [passes, shared, look_us, spread_us, answered, again, alone, changed, same, echoes, delayed, redone, lost0, lost1, lost2] =
+    let [passes, shared, look_us, spread_us, answered, again, alone, changed, same, echoes, delayed, redone, lost0, lost1, lost2, fixed, still] =
         std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     if passes == 0 || frames <= 0.0 {
         return;
@@ -274,7 +285,8 @@ pub(crate) fn line(frames: f64) {
         if echo_check() {
             format!(
                 " ({:.2} with a changed view: {:.2} delayed, {:.2} lost, of those {:.2} with no copy yet, {:.2} with \
-                 another copy, {:.2} other; {:.2} looked at again late)",
+                 another copy, {:.2} other; {:.2} looked at again late; lost then fixed by a later pass {:.2}, lost and still \
+                 wrong {:.2})",
                 (delayed + lost0 + lost1 + lost2) as f64 / frames,
                 delayed as f64 / frames,
                 (lost0 + lost1 + lost2) as f64 / frames,
@@ -282,6 +294,8 @@ pub(crate) fn line(frames: f64) {
                 lost1 as f64 / frames,
                 lost2 as f64 / frames,
                 redone as f64 / frames,
+                fixed as f64 / frames,
+                still as f64 / frames,
             )
         } else if echo_skip() {
             format!(" ({:.2} looked at again late)", redone as f64 / frames)

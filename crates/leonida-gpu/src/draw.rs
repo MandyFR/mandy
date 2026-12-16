@@ -1766,6 +1766,8 @@ struct Picks<T = crate::shadow::Shadow> {
     #[cfg(feature = "diagnostics")]
     cursor: u32,
     slots: crate::host::FastMap<u32, Picked<T>>,
+    /// The echoes the check lost, watched over the passes after.
+    lost: Vec<LostWatch>,
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
@@ -1793,6 +1795,7 @@ impl<T> Default for Picks<T> {
             #[cfg(feature = "diagnostics")]
             cursor: 0,
             slots: Default::default(),
+            lost: Vec::new(),
             by_entry: Default::default(),
             by_watch: Default::default(),
             spans: Default::default(),
@@ -2118,21 +2121,117 @@ fn late_echoes(
         .collect()
 }
 
-/// Of the echoes whose view changed in the check (`changes`: slot, cause
-/// as [`Picks::lost_cause`] gives it, and whether something touched it
-/// before its look), how many a skip would have caught up the same pass
-/// (touched, or among the `late` echoes, sorted: delayed) and how many it
-/// would have lost, by cause.
-fn split_echo_changes(changes: &[(u32, usize, bool)], late: &[u32]) -> (u64, [u64; crate::viewpass::LOST_CAUSES]) {
+/// What the check's first round found of one echo it looked at.
+struct EchoLook {
+    slot: u32,
+    /// The watched range and entry the pass kept of the slot before the
+    /// look: what a real skip, which does not look, would go by.
+    old: Option<((u64, u64), Option<u32>)>,
+    /// If its view changed: why ([`Picks::lost_cause`]), and whether
+    /// something touched it before its look.
+    change: Option<(usize, bool)>,
+    /// What the look found of the slot (what a normal look would keep).
+    found: Option<Stamp>,
+}
+
+/// What a pick holds, as plain data: its copy's address and range, its
+/// watched range and its entry. Two picks of one slot with the same stamp
+/// read the same.
+type Stamp = (Option<(usize, u64, u64)>, (u64, u64), Option<u32>);
+
+fn stamp<T>(picked: Option<&Picked<T>>) -> Option<Stamp> {
+    picked.map(|p| {
+        (p.copy.as_ref().map(|(copy, from, to)| (std::sync::Arc::as_ptr(copy) as usize, *from, *to)), p.watch, p.entry)
+    })
+}
+
+/// An echo the check lost, kept to see whether the normal path (what names
+/// a slot besides the pass's own making) puts it right in the passes after.
+struct LostWatch {
+    slot: u32,
+    /// What the look found when the echo was lost: what the slot must still
+    /// read for the loss to be that write's.
+    found: Option<Stamp>,
+    /// The passes since.
+    age: u32,
+}
+
+/// How many passes a lost echo is given to be put right by the normal path
+/// before it counts as lost for good.
+const LOST_PASSES: u32 = 3;
+
+/// One pass's word on the watches: `now` what each slot's pick holds after
+/// the pass's looks, `in_normal` whether the pass's normal naming (not an
+/// echo's) lists it. Returns how many were put right (lost then fixed) and
+/// how many still read wrong after [`LOST_PASSES`]. A slot whose pick no
+/// longer reads what the look found was written again after the moment a
+/// pass without a skip would have looked at it: a normal delay, dropped.
+fn settle_lost(
+    watches: &mut Vec<LostWatch>,
+    now: impl Fn(u32) -> Option<Stamp>,
+    in_normal: impl Fn(u32) -> bool,
+) -> (u64, u64) {
+    let (mut fixed, mut still) = (0, 0);
+    watches.retain_mut(|watch| {
+        watch.age += 1;
+        if now(watch.slot) != watch.found {
+            false
+        } else if in_normal(watch.slot) {
+            fixed += 1;
+            false
+        } else if watch.age >= LOST_PASSES {
+            still += 1;
+            false
+        } else {
+            true
+        }
+    });
+    (fixed, still)
+}
+
+/// What the check makes of its echoes.
+#[derive(Debug, PartialEq, Eq)]
+struct CheckOutcome {
+    /// The echoes a skip would look at again late.
+    redone: usize,
+    /// Of those whose view changed, those a skip would have caught up the
+    /// same pass.
+    delayed: u64,
+    /// And those it would have lost, by cause.
+    lost: [u64; crate::viewpass::LOST_CAUSES],
+    /// The lost ones, with what each look found.
+    lost_slots: Vec<(u32, Option<Stamp>)>,
+}
+
+/// The check's verdict on `looks`, with what is known after the looks:
+/// `named` the slots something named apart from the pass's making,
+/// `unechoed` those the pass itself took the echo from (its look found no
+/// copy: it names nothing, so they do not count as named by another), and
+/// the changes and ended entries since the pass began (as [`late_echoes`]).
+/// The selection goes by the ranges the pass kept before its looks.
+fn check_outcome(
+    looks: &[EchoLook],
+    named: &std::collections::HashSet<u32>,
+    unechoed: &std::collections::HashSet<u32>,
+    told: Option<&[(u64, u64)]>,
+    gone: Option<&[u32]>,
+) -> CheckOutcome {
+    let named: std::collections::HashSet<u32> = named.difference(unechoed).copied().collect();
+    let slots: Vec<u32> = looks.iter().map(|look| look.slot).collect();
+    let by_slot: std::collections::HashMap<u32, _> = looks.iter().map(|look| (look.slot, look.old)).collect();
+    let late = late_echoes(&slots, &named, told, gone, |slot| by_slot.get(&slot).copied().flatten());
     let (mut delayed, mut lost) = (0u64, [0u64; crate::viewpass::LOST_CAUSES]);
-    for &(index, cause, touched) in changes {
-        if touched || late.binary_search(&index).is_ok() {
+    let mut lost_slots = Vec::new();
+    for look in looks {
+        let Some((cause, touched)) = look.change else { continue };
+        if touched || late.contains(&look.slot) {
             delayed += 1;
         } else {
             lost[cause] += 1;
+            lost_slots.push((look.slot, look.found));
         }
     }
-    (delayed, lost)
+    CheckOutcome { redone: late.len(), delayed, lost, lost_slots }
 }
 
 /// [`late_echoes`] of what the heap and the pass's picks hold now, `seq`
@@ -4396,7 +4495,10 @@ impl State {
         let (mut base, mut late_round) = (0usize, false);
         // In the check, per echo whose view changed: why, and whether the
         // late look would catch it up.
-        let mut echo_changes: Vec<(u32, usize, bool)> = Vec::new();
+        let mut echo_looks: Vec<EchoLook> = Vec::new();
+        // The echoes whose look found no copy, so that the pass took the
+        // echo from them itself ([`HostHeap::unecho`]).
+        let mut unechoed: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let probe = |&(index, handle): &(u32, Option<u64>)| {
             let Some(handle) = handle else {
                 return Some(None);
@@ -4522,23 +4624,27 @@ impl State {
             if tracked && now.as_ref().is_none_or(|picked| picked.copy.is_none()) {
                 // No copy found: the first copy kept for a buffer is told
                 // to no one, so the slot must be looked at again.
-                host.unecho(index);
+                if host.unecho(index) {
+                    unechoed.insert(index);
+                }
             }
             if let Some((named, seq_then, ended_then)) = echo_before {
                 let was = picks.slots.get(&index);
+                let old = was.map(|p| (p.watch, p.entry));
                 let differs = match (was, now.as_ref()) {
                     (None, None) => false,
                     (Some(was), Some(next)) => !was.same(next),
                     _ => true,
                 };
-                if differs {
+                let change = differs.then(|| {
                     let watches: Vec<(u64, u64)> =
                         [was.map(|p| p.watch), now.as_ref().map(|p| p.watch)].into_iter().flatten().collect();
                     let told = crate::descriptor::stage::changes_in(seq, seq_then).map(joined);
                     let gone = crate::descriptor::ended_in(ended, ended_then);
                     let touched = touched(named, &watches, was.and_then(|p| p.entry), told.as_deref(), gone.as_deref());
-                    echo_changes.push((index, Picks::lost_cause(was, now.as_ref()), touched));
-                }
+                    (Picks::lost_cause(was, now.as_ref()), touched)
+                });
+                echo_looks.push(EchoLook { slot: index, old, change, found: stamp(now.as_ref()) });
             }
             let changed = picks.update_with(index, now, cached_spans);
             if tracked && on_this_thread {
@@ -4549,13 +4655,29 @@ impl State {
             break;
         }
         late_round = true;
-        let late = late_echoes_of(host, picks, seq, ended, &echo_only);
-        crate::viewpass::tally_redone(late.len());
         if check {
-            let (delayed, lost) = split_echo_changes(&echo_changes, &late);
-            crate::viewpass::tally_echo_changes(delayed, lost);
+            let named = host.named_apart(&echo_only);
+            let told = crate::descriptor::stage::changes_in(seq, crate::descriptor::stage::seq()).map(joined);
+            let gone = crate::descriptor::ended_in(ended, crate::descriptor::ended_count());
+            let outcome = check_outcome(&echo_looks, &named, &unechoed, told.as_deref(), gone.as_deref());
+            crate::viewpass::tally_redone(outcome.redone);
+            crate::viewpass::tally_echo_changes(outcome.delayed, outcome.lost);
+            // The lost ones of the passes before: put right by the normal
+            // path, or not. Then this pass's own join them.
+            let mut watches = std::mem::take(&mut picks.lost);
+            let (fixed, still) = settle_lost(
+                &mut watches,
+                |slot| stamp(picks.slots.get(&slot)),
+                |slot| slots.binary_search(&slot).is_ok() && echo_only.binary_search(&slot).is_err(),
+            );
+            crate::viewpass::tally_lost_fates(fixed, still);
+            watches.extend(outcome.lost_slots.iter().map(|&(slot, found)| LostWatch { slot, found, age: 0 }));
+            watches.truncate(4096);
+            picks.lost = watches;
             break;
         }
+        let late = late_echoes_of(host, picks, seq, ended, &echo_only);
+        crate::viewpass::tally_redone(late.len());
         if late.is_empty() {
             break;
         }
@@ -8880,7 +9002,7 @@ mod picks_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{Picked, Picks, admit_heap_pass_frame, joined, late_echoes, split_echo_changes};
+    use super::{Picked, Picks, admit_heap_pass_frame, joined, late_echoes, check_outcome, EchoLook, LostWatch, settle_lost, Stamp};
 
     fn snap_sorted(picks: &mut Picks<u32>) -> Vec<(u32, u64, u64)> {
         let mut out: Vec<(u32, u64, u64)> =
@@ -9055,14 +9177,105 @@ mod picks_tests {
         assert_eq!(late_echoes(&[3, 4], &named, Some(&[(0, 1000)]), Some(&[]), |_| None), [4]);
     }
 
+    fn look(slot: u32, old: Option<((u64, u64), Option<u32>)>, change: Option<(usize, bool)>) -> EchoLook {
+        EchoLook { slot, old, change, found: None }
+    }
+
     #[test]
     fn a_delay_counts_delayed_and_not_lost() {
-        // 1: touched before its look; 2: caught up by the late look;
-        // 3 and 4: nothing told them, lost by their causes.
-        let changes = [(1, 2, true), (2, 0, false), (3, 0, false), (4, 1, false)];
-        let (delayed, lost) = split_echo_changes(&changes, &[2]);
-        assert_eq!(delayed, 2);
-        assert_eq!(lost, [1, 1, 0]);
+        // 1: touched before its look; 2: named apart during the pass;
+        // 3 and 4: nothing told them, lost by their causes; 5: unchanged.
+        let looks = [
+            look(1, None, Some((2, true))),
+            look(2, None, Some((0, false))),
+            look(3, None, Some((0, false))),
+            look(4, None, Some((1, false))),
+            look(5, None, None),
+        ];
+        let named = [2].into();
+        let out = check_outcome(&looks, &named, &Default::default(), Some(&[]), Some(&[]));
+        assert_eq!((out.delayed, out.lost, out.redone), (2, [1, 1, 0], 1));
+    }
+
+    fn lost(slot: u32, found: Option<Stamp>) -> LostWatch {
+        LostWatch { slot, found, age: 0 }
+    }
+
+    const SEEN: Option<Stamp> = Some((None, (1, 2), Some(3)));
+    const MOVED: Option<Stamp> = Some((None, (1, 2), Some(4)));
+
+    #[test]
+    fn a_lost_echo_the_normal_path_puts_right_next_pass_counts_fixed() {
+        let mut watches = vec![lost(1, SEEN)];
+        let (fixed, still) = settle_lost(&mut watches, |_| SEEN, |_| true);
+        assert_eq!((fixed, still, watches.len()), (1, 0, 0));
+    }
+
+    #[test]
+    fn a_lost_echo_still_wrong_after_three_passes_counts_lost_for_good() {
+        let mut watches = vec![lost(1, SEEN)];
+        for _ in 0..2 {
+            assert_eq!(settle_lost(&mut watches, |_| SEEN, |_| false), (0, 0));
+            assert_eq!(watches.len(), 1);
+        }
+        assert_eq!(settle_lost(&mut watches, |_| SEEN, |_| false), (0, 1));
+        assert!(watches.is_empty());
+    }
+
+    #[test]
+    fn a_slot_written_again_after_the_look_is_a_normal_delay_not_a_loss() {
+        // Its pick reads other than what the look found: a write after the
+        // moment a pass without the skip would have looked at it.
+        let mut watches = vec![lost(1, SEEN), lost(2, SEEN)];
+        let now = |slot| if slot == 1 { MOVED } else { SEEN };
+        assert_eq!(settle_lost(&mut watches, now, |_| false), (0, 0));
+        assert_eq!(watches.len(), 1);
+        for _ in 0..2 {
+            settle_lost(&mut watches, now, |_| false);
+        }
+        assert!(watches.is_empty());
+        let mut watches = vec![lost(1, SEEN)];
+        for _ in 0..3 {
+            assert_eq!(settle_lost(&mut watches, |_| MOVED, |_| false), (0, 0));
+        }
+    }
+
+    #[test]
+    fn the_check_keeps_only_the_lost_ones_to_watch() {
+        let mut gone = look(2, None, Some((0, false)));
+        gone.found = SEEN;
+        let looks = [look(1, None, Some((1, true))), gone, look(3, None, None)];
+        let out = check_outcome(&looks, &Default::default(), &Default::default(), Some(&[]), Some(&[]));
+        assert_eq!(out.lost_slots, [(2, SEEN)]);
+    }
+
+    #[test]
+    fn a_view_the_pass_made_with_no_copy_is_lost_not_delayed() {
+        // The look found no copy and took the echo from the slot, which then
+        // shows as named apart: it is the pass's own doing, not a delay.
+        let looks = [look(7, None, Some((0, false)))];
+        let named = [7].into();
+        let unechoed = [7].into();
+        let out = check_outcome(&looks, &named, &unechoed, Some(&[]), Some(&[]));
+        assert_eq!((out.delayed, out.lost, out.redone), (0, [1, 0, 0], 0));
+        // The title named it too: told apart only by the pass's own doing.
+        let out = check_outcome(&looks, &named, &Default::default(), Some(&[]), Some(&[]));
+        assert_eq!((out.delayed, out.lost), (1, [0, 0, 0]));
+    }
+
+    #[test]
+    fn a_delay_that_meets_only_the_old_range_is_delayed() {
+        // The slot's range moved: a change met the range the pass kept, which
+        // a skip goes by, and not the one it found. (The look's own test saw
+        // nothing: touched is false.)
+        let looks = [look(9, Some(((100, 200), None)), Some((2, false)))];
+        let told = joined(vec![(150, 160)]);
+        let out = check_outcome(&looks, &Default::default(), &Default::default(), Some(&told), Some(&[]));
+        assert_eq!((out.delayed, out.lost, out.redone), (1, [0, 0, 0], 1));
+        // A change over the new range alone is no catch-up of a skip.
+        let told = joined(vec![(300, 310)]);
+        let out = check_outcome(&looks, &Default::default(), &Default::default(), Some(&told), Some(&[]));
+        assert_eq!((out.delayed, out.lost), (0, [0, 0, 1]));
     }
 
     #[test]

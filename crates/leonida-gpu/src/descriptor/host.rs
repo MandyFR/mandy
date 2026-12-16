@@ -1494,10 +1494,10 @@ impl HostHeap {
     }
 
     /// The pass's look at `index` found no host copy of its memory: the
-    /// slot is no echo (the first copy kept for a buffer is no change
+    /// slot is no echo (whether it was one is given; the first copy kept for a buffer is no change
     /// anything tells, so the next pass must look at the slot again).
-    pub(crate) fn unecho(&self, index: u32) {
-        self.changed.lock().unwrap_or_else(|e| e.into_inner()).unecho(index);
+    pub(crate) fn unecho(&self, index: u32) -> bool {
+        self.changed.lock().unwrap_or_else(|e| e.into_inner()).unecho(index)
     }
 
     /// The title gave title slot `index` back to its view pool
