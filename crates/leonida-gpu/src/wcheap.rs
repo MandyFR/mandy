@@ -102,6 +102,10 @@ struct Creating {
     /// The class's rule for it (`crate::bufobj`), once its memory is
     /// known (the heap, or why it is left out).
     decided: Option<Result<crate::bufobj::Heap, crate::bufobj::Out>>,
+    /// The bytes `gbuf_create_resource` is allocating ([`allocating`]); 0 before.
+    /// Read by the census of diagnostics builds only.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    size: usize,
 }
 
 thread_local! {
@@ -167,6 +171,88 @@ fn class_bind(c: &Creating) -> u16 {
     if c.object_ring && c.bind & 0x80 == 0 { c.bind & !0x100 } else { c.bind }
 }
 
+/// What a creation's buffer is to the layer, as far as the creation alone
+/// says ([`predicted`]): where its memory lies and whether a range there is
+/// taken already are not in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Kind {
+    /// Mirrored as any title memory.
+    Mirrored = 0,
+    /// A buffer object of `crate::bufobj`.
+    Object,
+    /// A taken buffer that is no ring member.
+    Taken,
+    /// A taken ring member: the CPU writes it under the ring lock.
+    TakenRing,
+    /// A readback object (`crate::copyback::readbacks`).
+    ReadbackObject,
+    /// On memory the caller gave: the creation allocates nothing.
+    Borrowed,
+    /// A texture.
+    Texture,
+}
+
+/// How many [`Kind`]s there are.
+pub const KINDS: usize = Kind::Texture as usize + 1;
+
+/// The readback mark: bit 2 of the GPU's kind.
+fn readback_mark(c: &Creating) -> bool {
+    (c.mem_flags >> 3) & 2 != 0
+}
+
+/// Not a texture (`mem_flags & 0x1F80` is 0x980 for one).
+fn buffer(c: &Creating) -> bool {
+    c.mem_flags & 0x1F80 != 0x980
+}
+
+/// A readback object's creation, but for where its memory lies.
+fn readback_object(c: &Creating) -> bool {
+    c.allocates && c.bind & 0x80 != 0 && readback_mark(c) && buffer(c)
+}
+
+/// A candidate of the take, but for where its memory lies.
+fn take_candidate(c: &Creating) -> bool {
+    c.allocates && take_bind(class_bind(c)) && c.mem_flags & 3 <= 1 && buffer(c)
+}
+
+/// Why a candidate of the take is left, by the creation alone.
+fn left_by_creation(c: &Creating) -> Option<Left> {
+    if c.ring && !c.taken_ring {
+        Some(Left::Ring)
+    } else if readback_mark(c) {
+        Some(Left::Readback)
+    } else {
+        None
+    }
+}
+
+/// What [`registering`] makes of the creation `c` when its memory lies in
+/// the heap its kind is allocated from and nothing there is taken already:
+/// the same rules, without the addresses.
+fn predicted(c: &Creating) -> Kind {
+    if !c.allocates {
+        return Kind::Borrowed;
+    }
+    if !buffer(c) {
+        return Kind::Texture;
+    }
+    if readback_object(c) {
+        return Kind::ReadbackObject;
+    }
+    if take_candidate(c) {
+        return match left_by_creation(c) {
+            Some(_) => Kind::Mirrored,
+            None if c.ring => Kind::TakenRing,
+            None => Kind::Taken,
+        };
+    }
+    match crate::bufobj::decide_by_creation(class_bind(c), c.mem_flags) {
+        Ok(()) => Kind::Object,
+        Err(_) => Kind::Mirrored,
+    }
+}
+
 /// `gbuf_create_resource` is about to run for a buffer with these bind
 /// flags and mem_flags; `allocates`: its init has no memory, so it
 /// allocates; `initial_data`: it copies initial data in.
@@ -186,13 +272,14 @@ pub fn creating(bind: u16, mem_flags: u16, allocates: bool, initial_data: bool) 
             registered: None,
             readback: false,
             decided: None,
+            size: 0,
         }))
     });
     OBJECT.with(|o| o.borrow_mut().take());
 }
 
 /// Why a candidate of the creation under way is not taken (diagnostics).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum Left {
     /// A ring member of a ring whose members are not taken.
@@ -223,12 +310,7 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
     // The GPU's from now on; title memory gets what the lists declare
     // written, copied back behind their submissions. Its title bytes go up
     // once when its copy is made.
-    if c.allocates
-        && c.bind & 0x80 != 0
-        && (c.mem_flags >> 3) & 2 != 0
-        && c.mem_flags & 0x1F80 != 0x980
-        && len > 0
-    {
+    if readback_object(&c) && len > 0 {
         let coherent = crate::regions::in_coherent(start, len);
         if (coherent || crate::regions::in_wc_heap(start, len)) && crate::regions::take(start, len) {
             c.registered = Some((start, len, true));
@@ -239,17 +321,11 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
             return Registered::Taken(true);
         }
     }
-    let candidate = c.allocates
-        && take_bind(class_bind(&c))
-        && c.mem_flags & 3 <= 1
-        && c.mem_flags & 0x1F80 != 0x980
-        && crate::regions::in_wc_heap(start, len);
+    let candidate = take_candidate(&c) && crate::regions::in_wc_heap(start, len);
     let left = if !candidate {
         None
-    } else if c.ring && !c.taken_ring {
-        Some(Left::Ring)
-    } else if (c.mem_flags >> 3) & 2 != 0 {
-        Some(Left::Readback)
+    } else if let Some(why) = left_by_creation(&c) {
+        Some(why)
     } else if !crate::regions::take(start, len) {
         Some(Left::Overlap)
     } else {
@@ -263,7 +339,7 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
     let object = if taken {
         c.decided = Some(Err(crate::bufobj::Out::GpuWrite));
         None
-    } else if c.allocates && len > 0 && c.mem_flags & 0x1F80 != 0x980 {
+    } else if c.allocates && len > 0 && buffer(&c) {
         let decided = crate::bufobj::decide(class_bind(&c), c.mem_flags, start, len);
         c.decided = Some(decided);
         decided.ok().map(|heap| crate::bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, true, false))
@@ -1633,5 +1709,89 @@ mod tests {
         assert!(crate::finals::touches(BASE, BASE + 256));
 
         crate::finals::end(BASE, BASE + LEN, Ended::BufferReleased);
+    }
+
+    const NO: (bool, bool, bool) = (false, false, false);
+    const RING: (bool, bool, bool) = (true, false, false);
+    const TAKEN_RING: (bool, bool, bool) = (true, true, false);
+    const OBJECT_RING: (bool, bool, bool) = (true, false, true);
+
+    fn creation(bind: u16, mem_flags: u16, allocates: bool, (ring, taken_ring, object_ring): (bool, bool, bool)) -> Creating {
+        Creating {
+            bind,
+            mem_flags,
+            allocates,
+            initial_data: false,
+            ring,
+            taken_ring,
+            object_ring,
+            registered: None,
+            readback: false,
+            decided: None,
+            size: 0,
+        }
+    }
+
+    /// The truth table of `registering`'s decision, by the creation alone.
+    #[test]
+    fn predicted_kind_by_the_creation_alone() {
+        let rows: &[(u16, u16, bool, (bool, bool, bool), Kind)] = &[
+            (0x88, 0, false, NO, Kind::Borrowed),          // the creation does not allocate
+            (0x88, 0x980, true, NO, Kind::Texture),
+            (0x88, 0x10, true, NO, Kind::ReadbackObject),  // unordered access and the readback mark
+            (0x88, 0x12, true, NO, Kind::ReadbackObject),  // in a coherent heap too
+            (0x80, 0, true, NO, Kind::Taken),
+            (0x104, 1, true, NO, Kind::Taken),
+            (0x108, 0, true, NO, Kind::Taken),
+            (0x88, 0, true, TAKEN_RING, Kind::TakenRing),
+            (0x88, 0, true, RING, Kind::Mirrored),         // a member of a ring whose members are not taken
+            (0x108, 0x10, true, NO, Kind::Mirrored),       // a copy destination with the readback mark
+            (0x88, 2, true, NO, Kind::Mirrored),           // a GPU-write bind in a coherent heap
+            (0x108, 0, true, OBJECT_RING, Kind::Object),   // judged without its copy-destination bit
+            (0x188, 0, true, OBJECT_RING, Kind::Mirrored), // unordered access keeps its bind: a ring member left
+            (0x08, 0, true, NO, Kind::Object),
+            (0x08, 3, true, NO, Kind::Object),
+            (0x08, 0x10, true, NO, Kind::Mirrored),        // the readback mark, no GPU-write bind
+        ];
+        for &(bind, mem_flags, allocates, rings, kind) in rows {
+            assert_eq!(
+                predicted(&creation(bind, mem_flags, allocates, rings)),
+                kind,
+                "bind {bind:#x} mem_flags {mem_flags:#x} {rings:?}"
+            );
+        }
+    }
+
+    /// Inside the heap, with nothing taken there, `registering` makes what the
+    /// prediction says. (Readback objects are left out: their registration is
+    /// `crate::copyback::readbacks`' own, with tests of its own.)
+    #[test]
+    fn registering_agrees_with_the_prediction_inside_the_heap() {
+        use crate::shadow::Registered;
+        const BASE: usize = 0x7000_2000_0000;
+        crate::regions::reserved(BASE, 1 << 24, 0x2000_3000, 0x283, 0x2404, false);
+        // rings: 0 none, 1 a ring, 2 a ring whose members are taken, 3 a ring whose members are objects
+        let rows: [(u16, u16, u8); 7] =
+            [(0x80, 0, 0), (0x104, 1, 0), (0x88, 0, 2), (0x88, 0, 1), (0x108, 0x10, 0), (0x08, 0, 0), (0x108, 0, 3)];
+        for (i, (bind, mem_flags, rings)) in rows.into_iter().enumerate() {
+            if rings > 0 {
+                ring_filling(true);
+            }
+            taken_rings_making(rings == 2);
+            object_rings_making(rings == 3);
+            creating(bind, mem_flags, true, false);
+            let kind = predicted(&CREATING.with(Cell::get).expect("a creation under way"));
+            let made = match registering(BASE + i * 0x10_0000, 0x1000) {
+                Registered::Taken(_) if rings > 0 => Kind::TakenRing,
+                Registered::Taken(_) => Kind::Taken,
+                Registered::Uploaded(_) => Kind::Object,
+                Registered::Mirrored => Kind::Mirrored,
+            };
+            create_ended(false);
+            taken_rings_making(false);
+            object_rings_making(false);
+            ring_filling(false);
+            assert_eq!(made, kind, "bind {bind:#x} mem_flags {mem_flags:#x} rings {rings}");
+        }
     }
 }

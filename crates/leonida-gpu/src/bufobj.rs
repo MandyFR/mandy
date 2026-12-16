@@ -753,16 +753,23 @@ fn meeting(map: &BTreeMap<usize, Arc<Object>>, at: usize, end: usize) -> impl It
     map.range(..end).rev().take_while(move |(_, o)| o.start.saturating_add(o.len) > at).map(|(_, o)| o)
 }
 
-/// The class's rule for a creation that allocated `[start, start + len)`
-/// with these bind flags and mem_flags: the heap it lies in, or why it is
-/// left out.
-pub(crate) fn decide(bind: u16, mem_flags: u16, start: usize, len: usize) -> Result<Heap, Out> {
+/// The half of [`decide`] the creation alone answers: left out for a
+/// GPU-write bind or the readback mark.
+pub(crate) fn decide_by_creation(bind: u16, mem_flags: u16) -> Result<(), Out> {
     if bind & 0x80 != 0 || bind == 0x104 || bind == 0x108 {
         return Err(Out::GpuWrite);
     }
     if (mem_flags >> 3) & 2 != 0 {
         return Err(Out::Readback);
     }
+    Ok(())
+}
+
+/// The class's rule for a creation that allocated `[start, start + len)`
+/// with these bind flags and mem_flags: the heap it lies in, or why it is
+/// left out.
+pub(crate) fn decide(bind: u16, mem_flags: u16, start: usize, len: usize) -> Result<Heap, Out> {
+    decide_by_creation(bind, mem_flags)?;
     if crate::regions::in_wc_heap(start, len) {
         Ok(Heap::WcHeap)
     } else if crate::regions::in_coherent(start, len) {
