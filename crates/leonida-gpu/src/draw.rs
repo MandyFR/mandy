@@ -3685,10 +3685,7 @@ impl State {
                 unsafe { l.SetPipelineState(&p.pso) };
             }
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
-            // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            list.binds_pipeline(&p.pso, &p.root, &p.name);
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -5789,15 +5786,7 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
-                .iter()
-                .filter(|&&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(u32::from(k))
-                })
-                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+            let viewed = slot_views(crate::perf_flags::slot_views_asked(), built, table_plan.every_slot, &table_plan.slot_bits, &reads);
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -5993,7 +5982,8 @@ impl State {
                 Described::Transient(layout) => layout,
                 _ => 0,
             };
-            let from_before = std::mem::take(&mut built.prior)
+            let prior = std::mem::take(&mut built.prior);
+            let from_before = prior
                 && layout != 0
                 && built.layout == layout
                 && built.part == self.part
@@ -7752,6 +7742,33 @@ fn half_twins(
     twins
 }
 
+/// The entries of `built` named by their bytes' place that a stage reads and
+/// whose word its program takes as a slot alone (`slot_views`: every entry of
+/// the table if `every`, those of `bits`), each with the class the layout
+/// names it as. None of the entries is looked at where the program takes none
+/// so ([`crate::perf_flags::slot_views_asked`]).
+fn slot_views(how: crate::perf_flags::Short, built: &Built, every: bool, bits: &[u64], reads: &Reads<'_>) -> Vec<(u32, ResourceType)> {
+    use crate::perf_flags::Short;
+    let asked = every || bits.iter().any(|&w| w != 0);
+    if how == Short::On && !asked {
+        return Vec::new();
+    }
+    let viewed: Vec<(u32, ResourceType)> = built
+        .bytes
+        .iter()
+        .filter(|&&k| {
+            let slot = bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+            (every || slot) && reads.has(u32::from(k))
+        })
+        .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
+        .collect();
+    if how == Short::Check {
+        static CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        crate::perf_flags::checked("LEONIDA_SLOT_VIEWS_ASKED", &CHECKED, asked || viewed.is_empty());
+    }
+    viewed
+}
+
 /// The kind a list's entry is made readable as: its class in the table's
 /// layout ([`Built::entries`]).
 fn entry_kind(entry: u32) -> ResourceType {
@@ -8662,6 +8679,55 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
+    }
+
+    /// Asking first whether a program takes any entry as a slot gives what
+    /// looking at every entry gives, whichever entries those are.
+    #[test]
+    fn slot_views_asked_first_are_those_looked_for() {
+        use super::{Built, Reads, TableSlot, slot_views};
+        use crate::perf_flags::Short;
+        let mut random = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random >> 8
+        };
+        let (mut some, mut none) = (0, 0);
+        for round in 0..2_000 {
+            let n = 1 + next() as u32 % 150;
+            let mut built = Built::default();
+            built.at.resize(n as usize, 0);
+            for k in 0..n {
+                if next() % 2 == 0 {
+                    continue;
+                }
+                built.entries.push(k | (next() as u32 % 3) << crate::tablefill::CLASS_SHIFT);
+                built.at[k as usize] = built.entries.len() as u16;
+                if next() % 2 == 0 {
+                    built.bytes.push(k as TableSlot);
+                }
+            }
+            let words = (n as usize).div_ceil(64);
+            let named = vec![None; n as usize];
+            let read: Vec<u64> = (0..words).map(|_| next()).collect();
+            let picks: Vec<u32> = (0..n).filter(|_| next() % 20 == 0).collect();
+            let reads = Reads { named: &named, bits: &read, picks: &picks };
+            // None (in two forms), some in the last word alone, or many; or every entry.
+            let bits: Vec<u64> = match round % 4 {
+                0 => Vec::new(),
+                1 => vec![0; words],
+                2 => (0..words).map(|w| if w + 1 == words { next() } else { 0 }).collect(),
+                _ => (0..words).map(|_| next()).collect(),
+            };
+            let every = round % 12 < 2;
+            let all = slot_views(Short::Off, &built, every, &bits, &reads);
+            assert_eq!(slot_views(Short::On, &built, every, &bits, &reads), all, "round {round}");
+            assert_eq!(slot_views(Short::Check, &built, every, &bits, &reads), all);
+            if all.is_empty() { none += 1 } else { some += 1 }
+        }
+        assert!(some > 300 && none > 300, "{some} {none}");
     }
 
     #[test]
