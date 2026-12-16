@@ -65,7 +65,6 @@ pub(crate) enum Wrote {
 }
 
 impl CardBytes {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn len(&self) -> usize {
         self.len
     }
@@ -92,7 +91,6 @@ impl CardBytes {
     }
 
     /// `len` zeros at offset `at`; false as [`CardBytes::write`].
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn zero(&self, at: usize, len: usize) -> bool {
         let Some(to) = self.at(at, len) else {
             return false;
@@ -304,10 +302,8 @@ impl Tally {
 }
 
 /// Bytes alive in card memory the CPU maps, kept under a cap.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct Live(AtomicU64);
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl Live {
     pub(crate) const fn new() -> Live {
         Live(AtomicU64::new(0))
@@ -335,6 +331,7 @@ impl Live {
         self.0.fetch_sub(bytes, Relaxed);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn bytes(&self) -> u64 {
         self.0.load(Relaxed)
     }

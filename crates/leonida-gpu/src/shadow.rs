@@ -133,8 +133,11 @@ pub(crate) struct Shadow {
     lines: Option<Lines>,
     /// The copy's bytes in card memory the CPU maps, to be written and
     /// never read (`crate::cardwrite`): the fed heap's with
-    /// `LEONIDA_FED_INPLACE`. `data` stays null: no reader of copies finds
-    /// a CPU pointer here.
+    /// `LEONIDA_FED_INPLACE`; a buffer object's and a taken buffer's (no
+    /// readback object's, none of the alias pool's) with
+    /// `LEONIDA_HOSTCOPY_INPLACE` ([`mapped_host_copy`]). `data` stays
+    /// null: no reader of copies finds a CPU pointer here. Dropped with the
+    /// copy, never cloned out of it: the mapping holds its buffer.
     inplace: Option<crate::cardwrite::CardBytes>,
     /// Of such a copy: a buffer object the CPU writes and the GPU only
     /// reads (`crate::bufobj`). Shaped as the copy of memory the GPU owns,
@@ -430,6 +433,119 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MAPPED[0].fetch_sub(size, Ordering::Relaxed);
     } else {
         MAPPED[1].fetch_add(1, Ordering::Relaxed);
+    }
+    made
+}
+
+/// The most bytes of host copies alive in card memory the CPU maps
+/// (`LEONIDA_HOSTCOPY_INPLACE`): past it copies are made and fed as before.
+const HOSTCOPY_INPLACE_MOST: u64 = 1 << 30;
+
+/// Bytes of such copies alive (on 64 KiB each): counted when one is made
+/// ([`mapped_host_copy`]), given back when it is dropped
+/// (`impl Drop for Shadow`).
+pub(crate) static HOSTCOPY_LIVE: crate::cardwrite::Live = crate::cardwrite::Live::new();
+
+/// Such copies made since the start, and those not made by reason.
+pub(crate) static HOSTCOPY_INPLACE: crate::cardwrite::Tally = crate::cardwrite::Tally::new();
+
+/// Which host copy is asked for in card memory the CPU maps.
+#[derive(Clone, Copy)]
+enum MappedCopy {
+    /// A buffer object's ([`Shadow::uploaded_copy`]); `reuse`: its range in
+    /// a shared heap may have been placed before.
+    Object { reuse: bool },
+    /// A taken buffer's ([`Shadow::owned_copy`]).
+    Taken,
+}
+
+/// Whether [`Shadow::owned_copy`] asks for its copy in card memory the CPU
+/// maps: of a taken buffer (`taken`; no window, no other memory the GPU
+/// owns: nothing uploads to those) that is no readback object (`readback`:
+/// its uploads go on the graphics queue behind their writers, as before).
+fn taken_in_place(taken: bool, readback: bool) -> bool {
+    taken && !readback
+}
+
+/// With `asked` (`LEONIDA_HOSTCOPY_INPLACE`): a host copy's buffer of
+/// `size` bytes (on 64 KiB) in card memory the CPU maps, its mapping
+/// (written, never read: `crate::cardwrite`), and its place in a shared
+/// heap if it has one. Zeroed. `None`, counted by reason and said the first
+/// time, where it is not to be there (`crate::cardwrite::route`: no such
+/// heaps, the NVAPI route, Wine, past [`HOSTCOPY_INPLACE_MOST`] alive, no
+/// room on the card) or the host refused: the caller makes the copy as
+/// before. The bytes are counted alive ([`HOSTCOPY_LIVE`]) until the copy
+/// that takes the mapping is dropped (`impl Drop for Shadow`): the caller
+/// puts it in a copy with nothing that can fail in between.
+fn mapped_host_copy(
+    asked: bool,
+    size: u64,
+    kind: MappedCopy,
+) -> Option<(ID3D12Resource, crate::cardwrite::CardBytes, Option<crate::ownedslab::Placed>)> {
+    mapped_host_copy_capped(asked, size, kind, HOSTCOPY_INPLACE_MOST)
+}
+
+/// [`mapped_host_copy`] with `most`, the most bytes of such copies alive (a
+/// test hands a cap of its own to see each refusal).
+fn mapped_host_copy_capped(
+    asked: bool,
+    size: u64,
+    kind: MappedCopy,
+    most: u64,
+) -> Option<(ID3D12Resource, crate::cardwrite::CardBytes, Option<crate::ownedslab::Placed>)> {
+    use crate::cardwrite::Refused;
+    if !asked {
+        return None;
+    }
+    let host = host()?;
+    let refuse = |why: Refused| {
+        if HOSTCOPY_INPLACE.refused(why) {
+            tracing::warn!(
+                size,
+                "host copies: one not made in card memory the CPU maps ({}): made and fed as before (said once)",
+                why.words()
+            );
+        }
+    };
+    let routed = crate::cardwrite::route(
+        host.card_mapped_kind(),
+        crate::host::on_wine(),
+        || HOSTCOPY_LIVE.reserve(size, most),
+        || crate::cardmem::may_place(size),
+    );
+    if let Err(why) = routed {
+        // The cap passed and counted the bytes; the room then refused them.
+        if why == Refused::NoRoom {
+            HOSTCOPY_LIVE.release(size);
+        }
+        refuse(why);
+        return None;
+    }
+    let (reuse, enhanced) = match kind {
+        MappedCopy::Object { reuse } => (reuse, false),
+        MappedCopy::Taken => (false, true),
+    };
+    // Each kind by the creation call it has outside card memory the CPU
+    // maps, so its barrier model is the same: placed with other such
+    // copies when small, else committed.
+    let made = crate::ownedslab::mapped_copy(size, reuse, enhanced).map(|(buffer, card, placed)| (buffer, card, Some(placed))).or_else(|| {
+        let committed = if enhanced {
+            host.owned_title_buffer_mapped(size)
+        } else {
+            // The host maps what it makes here and hands a bare address,
+            // which is not kept: the buffer is mapped once more for a
+            // mapping that holds it (D3D12 counts a buffer's maps and
+            // answers the same bytes).
+            host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
+                .and_then(|(buffer, _)| crate::cardwrite::map_whole(&buffer).map(|card| (buffer, card)))
+        };
+        committed.map(|(buffer, card)| (buffer, card, None))
+    });
+    if made.is_none() {
+        HOSTCOPY_LIVE.release(size);
+        refuse(Refused::Host);
+    } else {
+        HOSTCOPY_INPLACE.made(size);
     }
     made
 }
@@ -1492,6 +1608,11 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        // A host copy in card memory the CPU maps (not the fed heap, which
+        // is not counted there): its bytes are no longer alive.
+        if self.inplace.is_some() && !self.fed {
+            HOSTCOPY_LIVE.release(self.len.next_multiple_of(1 << 16));
+        }
         let window = self.window;
         if self.mapped {
             MAPPED[0].fetch_sub(self.len, Ordering::Relaxed);
@@ -2086,9 +2207,25 @@ impl Shadow {
             }
             buffer
         });
+        let mut slab = None;
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        let readback = if taken { crate::copyback::readbacks::of(start as usize, len as usize) } else { None };
+        let mut card = None;
+        // A taken buffer that is no readback object, outside the alias
+        // pool: in card memory the CPU maps when asked and possible
+        // (`LEONIDA_HOSTCOPY_INPLACE`), zeroed as a committed buffer is.
+        // (The main ReBAR plan's title region goes before this arm.)
+        let pooled = pooled.or_else(|| {
+            if !taken_in_place(taken, readback.is_some()) {
+                return None;
+            }
+            let (buffer, bytes, placed) = mapped_host_copy(crate::perf_flags::hostcopy_inplace(), size, MappedCopy::Taken)?;
+            slab = placed;
+            card = Some(bytes);
+            Some(buffer)
+        });
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
-        let mut slab = None;
         let pooled = pooled.or_else(|| {
             let (heap, offset, placed) = crate::ownedslab::place(size)?;
             let buffer = host()?
@@ -2109,7 +2246,8 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        shadow.inplace = card;
+        shadow.taken = taken;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {
@@ -2118,7 +2256,7 @@ impl Shadow {
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
             TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
-            shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
+            shadow.readback = readback;
         }
         tracing::trace!(
             start = format_args!("{start:#x}"),
@@ -2310,20 +2448,33 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>, reuse: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        // Placed with other copies with `LEONIDA_SHADOW_SLABS`, else
-        // committed (`crate::ownedslab::card_copy`; timed, `crate::stallcost`).
-        let (buffer, slab) = crate::stallcost::timed(crate::stallcost::Kind::CopyBuffer, || {
-            match crate::ownedslab::card_copy(size, reuse) {
-                Some((buffer, placed)) => {
-                    crate::stallcost::count(crate::stallcost::Count::Placed);
-                    Some((buffer, Some(placed)))
-                }
-                None => {
-                    crate::stallcost::count(crate::stallcost::Count::Committed);
-                    Some((host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None))
-                }
+        // In card memory the CPU maps when asked and possible
+        // (`LEONIDA_HOSTCOPY_INPLACE`; timed and counted as the others).
+        let mapped = crate::stallcost::timed(crate::stallcost::Kind::CopyBuffer, || {
+            let made = mapped_host_copy(crate::perf_flags::hostcopy_inplace(), size, MappedCopy::Object { reuse })?;
+            crate::stallcost::count(if made.2.is_some() { crate::stallcost::Count::Placed } else { crate::stallcost::Count::Committed });
+            Some(made)
+        });
+        let (buffer, slab, card) = match mapped {
+            Some((buffer, card, placed)) => (buffer, placed, Some(card)),
+            None => {
+                // Placed with other copies with `LEONIDA_SHADOW_SLABS`, else
+                // committed (`crate::ownedslab::card_copy`; timed, `crate::stallcost`).
+                let (buffer, slab) = crate::stallcost::timed(crate::stallcost::Kind::CopyBuffer, || {
+                    match crate::ownedslab::card_copy(size, reuse) {
+                        Some((buffer, placed)) => {
+                            crate::stallcost::count(crate::stallcost::Count::Placed);
+                            Some((buffer, Some(placed)))
+                        }
+                        None => {
+                            crate::stallcost::count(crate::stallcost::Count::Committed);
+                            Some((host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None))
+                        }
+                    }
+                })?;
+                (buffer, slab, None)
             }
-        })?;
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2332,6 +2483,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.uploaded = Some(object);
         shadow.slab = slab;
+        shadow.inplace = card;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -5636,6 +5788,113 @@ mod tests {
             assert!(copy.fed() && copy.has_grids() && copy.data.is_null());
         }
         crate::cardwrite::tests::no_debug_layer_error("the fed copies", &host.device);
+    }
+
+    /// What `Shadow::owned_copy` asks before it makes a copy in card memory
+    /// the CPU maps: a taken buffer, and no readback object.
+    #[test]
+    fn only_a_taken_buffer_that_is_no_readback_object_is_made_mapped() {
+        assert!(taken_in_place(true, false));
+        assert!(!taken_in_place(true, true), "a readback object's uploads go on the graphics queue: as before");
+        assert!(!taken_in_place(false, false), "other memory the GPU owns, a window: nothing uploads to it");
+        assert!(!taken_in_place(false, true));
+    }
+
+    /// Without the switch no host copy is made in card memory the CPU maps
+    /// and nothing is counted (no host is asked for either).
+    #[test]
+    fn no_host_copy_is_made_mapped_when_not_asked() {
+        let before = (HOSTCOPY_LIVE.bytes(), HOSTCOPY_INPLACE.words());
+        assert!(mapped_host_copy(false, 64 << 10, MappedCopy::Taken).is_none());
+        assert!(mapped_host_copy(false, 64 << 10, MappedCopy::Object { reuse: true }).is_none());
+        assert!(mapped_host_copy(false, 2 << 20, MappedCopy::Object { reuse: false }).is_none());
+        assert_eq!((HOSTCOPY_LIVE.bytes(), HOSTCOPY_INPLACE.words()), before, "nothing counted");
+    }
+
+    /// With the switch asked and a host that has GPU_UPLOAD heaps: a taken
+    /// buffer's copy and a buffer object's are made in card memory the CPU
+    /// maps, small ones in one shared heap and large ones committed; the
+    /// card reads what is written through their mappings; the bytes alive
+    /// are counted, given back by a refusal after the cap and by the copy's
+    /// drop. Without the switch nothing is made here.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device; run only when no game is running"]
+    fn host_copies_are_made_mapped_only_when_asked_and_possible() {
+        let host = host().expect("a D3D12 device");
+        match host.adapter_ids() {
+            Some((vendor, device)) => println!("host: adapter vendor {vendor:#06x}, device {device:#06x}"),
+            None => println!("host: no adapter description"),
+        }
+        let possible =
+            host.card_mapped_kind() == Some(crate::cardwrite::MappedKind::GpuUpload) && !crate::host::on_wine();
+        println!("card memory the CPU maps: {:?}; in place possible: {possible}", host.card_mapped_kind());
+        assert!(mapped_host_copy(false, 64 << 10, MappedCopy::Taken).is_none());
+        let before = HOSTCOPY_LIVE.bytes();
+        let made_before = tallied(&HOSTCOPY_INPLACE.words(), "made");
+        let mut made_here = 0;
+        for (size, kind) in [
+            (64u64 << 10, MappedCopy::Taken),
+            (64 << 10, MappedCopy::Object { reuse: false }),
+            (64 << 10, MappedCopy::Object { reuse: true }),
+            (2 << 20, MappedCopy::Taken),
+            (2 << 20, MappedCopy::Object { reuse: false }),
+        ] {
+            let alive = HOSTCOPY_LIVE.bytes();
+            let made = mapped_host_copy(true, size, kind);
+            assert_eq!(made.is_some(), possible, "{size} bytes: {}", HOSTCOPY_INPLACE.words());
+            let Some((buffer, card, placed)) = made else { continue };
+            made_here += 1;
+            assert_eq!(HOSTCOPY_LIVE.bytes(), alive + size, "its bytes are counted alive");
+            assert_eq!(card.len() as u64, size);
+            assert_eq!(placed.is_some(), size <= 1 << 20 && crate::perf_flags::shadow_slabs(), "small copies share a heap");
+            let bytes: Vec<u8> = (0..size as usize).map(|i| (i * 13 + 5) as u8).collect();
+            assert!(card.write(0, &bytes));
+            crate::cardwrite::fence();
+            // SAFETY: live objects of the host's device; the list is waited for.
+            let held = unsafe { crate::cardwrite::tests::card_holds(&host.device, &buffer, 0, size) };
+            assert!(held == bytes, "{size} bytes: the card did not read what was written through the mapping");
+            println!("{size} bytes, placed {}: the card read what was written through the mapping", placed.is_some());
+            HOSTCOPY_LIVE.release(size);
+        }
+        assert_eq!(HOSTCOPY_LIVE.bytes(), before, "what the test made is given back");
+        assert_eq!(tallied(&HOSTCOPY_INPLACE.words(), "made"), made_before + made_here, "{}", HOSTCOPY_INPLACE.words());
+        if possible {
+            // One byte past the cap: refused, nothing counted alive.
+            let size = 128u64 << 10;
+            let words = HOSTCOPY_INPLACE.words();
+            assert!(mapped_host_copy_capped(true, size, MappedCopy::Taken, HOSTCOPY_LIVE.bytes() + size - 1).is_none());
+            let after = HOSTCOPY_INPLACE.words();
+            assert_eq!(tallied(&after, "past the cap"), tallied(&words, "past the cap") + 1, "{after}");
+            assert_eq!(HOSTCOPY_LIVE.bytes(), before, "past the cap: nothing counted");
+            // More than any card holds, the cap out of the way: the cap
+            // counted the bytes, the room refused them, they are given back.
+            assert!(mapped_host_copy_capped(true, 1 << 44, MappedCopy::Object { reuse: false }, u64::MAX).is_none());
+            let last = HOSTCOPY_INPLACE.words();
+            assert_eq!(tallied(&last, "no room on the card"), tallied(&after, "no room on the card") + 1, "{last}");
+            assert_eq!(HOSTCOPY_LIVE.bytes(), before, "no room: what the cap counted is given back");
+            assert_eq!(tallied(&last, "made"), made_before + made_here, "{last}");
+            // A copy holding such a mapping gives its bytes back when it goes.
+            let len = (64u64 << 10) - 100;
+            let (buffer, card, _) = mapped_host_copy(true, 64 << 10, MappedCopy::Taken).expect("a mapped copy");
+            assert_eq!(HOSTCOPY_LIVE.bytes(), before + (64 << 10));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            // An address of no meaning: the copy's memory is never touched here.
+            let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, 0x40_0000_0000, len);
+            shadow.owned = true;
+            OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_add(64 << 10, Ordering::Relaxed);
+            shadow.inplace = Some(card);
+            drop(shadow);
+            assert_eq!(HOSTCOPY_LIVE.bytes(), before, "the copy's drop gives its bytes back");
+        } else {
+            // This host's own reason, counted: the path the 3090 never takes.
+            let words = HOSTCOPY_INPLACE.words();
+            println!("not possible here: {words}");
+            assert_eq!(tallied(&words, "made"), made_before);
+        }
+        println!("host copies in card memory the CPU maps: {}", HOSTCOPY_INPLACE.words());
+        crate::cardwrite::tests::no_debug_layer_error("mapped host copies", &host.device);
     }
 
     /// The count before ` what` in a tally's words (`crate::cardwrite::Tally::words`).
