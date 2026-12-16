@@ -109,6 +109,10 @@ What Mandy takes from each project, file by file. The short list is in the READM
   margin between near equals, the keyed table, the order kept for the view heap's buffer pass
   (`crates/leonida-gpu/src/phaseorder.rs`), the raised priority as a guard (`LEONIDA_PHASE_PRIORITY`, after its idea
   of a boost for the lighting phase) and the model of the title's queue in the tests.
+  Its `ad61e45` (v0.7.0, GPL-3.0-or-later) is the source of the guard around the AMD driver's shader compiler
+  (`crates/leonida-gpu/src/pipeline/compiler_guard.rs` and `.c`, `LEONIDA_COMPILER_GUARD`), which VODKA credits to
+  iceboerg00's `larp-amd` (`fdfe2bd`, GPL-3.0) through VGLALALA's `vodka-rdna` (`bbd26617`): the creation alone under
+  structured exception handling in C, and the filter for a read near address 0 by `amdxc64.dll`, adapted.
   Its `926b76c` is the source of NVIDIA Reflex 2 Frame Warp (`crates/leonida-gpu/src/framewarp.rs` and
   `framewarp/`, `LEONIDA_FRAME_WARP`, off by default): the camera predictor and its tests, the NGX feature 15
   evaluation, the mirrored margins, the distortion field for DLSS frame generation and the resets on a cut, a menu

@@ -41,6 +41,33 @@ pub(super) fn bad_reason(key: &str) -> Option<String> {
     bad_keys(|keys| keys.get(key).cloned())
 }
 
+/// The pipeline `key`, on which the driver's compiler faulted in the game
+/// (`super::compiler_guard`): not made again in this run, and listed as one
+/// that ended a precompile's process once, so the next precompile tries it in
+/// a process of its own and keeps it out for good only if it ends that too.
+pub(super) fn note_faulted(key: &str) {
+    bad_keys(|keys| keys.insert(key.to_owned(), FAULTED_WHY.to_owned()));
+    let Some(dir) = super::library::folder() else { return };
+    let fingerprint = current_fingerprint();
+    if let Err(e) = append_bad(&dir, key, fingerprint.as_deref()) {
+        tracing::warn!(error = %e, pipeline = key, "warm-bad.txt: the faulted pipeline was not listed");
+    }
+}
+
+/// What [`note_faulted`]'s line says after the key.
+const FAULTED_WHY: &str = "exit code: 0xc0000005 (caught in the game)";
+
+/// One line at the end of `warm-bad.txt` in `dir`, in a single write.
+fn append_bad(dir: &std::path::Path, key: &str, fingerprint: Option<&str>) -> std::io::Result<()> {
+    use std::io::Write;
+    let line = match fingerprint {
+        Some(fingerprint) => format!("{key} fp={fingerprint} {FAULTED_WHY}\n"),
+        None => format!("{key} {FAULTED_WHY}\n"),
+    };
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(BAD_FILE))?;
+    file.write_all(line.as_bytes())
+}
+
 /// The fingerprint `LEONIDA_WARM_BAD_FP=1` reads `warm-bad.txt` under: this run's translator and
 /// driver ([`super::known::fingerprint`]); none when the switch is off or the host is not up yet
 /// (then every line counts, the safe side).
@@ -143,6 +170,24 @@ mod tests {
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success(), "{said}");
         assert!(said.contains("bad exit code: 0xc0000005"), "{said}");
+    }
+
+    /// A pipeline that faulted in the game is listed as [`read_bad`] reads it,
+    /// and not as one out for good ([`super::super::known`]'s mark).
+    #[test]
+    fn a_pipeline_that_faulted_in_the_game_is_listed_once_not_for_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+        std::fs::write(dir.path().join(BAD_FILE), format!("{a} exit code: 0xc0000005\n")).unwrap();
+        append_bad(dir.path(), b, None).unwrap();
+        let text = std::fs::read_to_string(dir.path().join(BAD_FILE)).unwrap();
+        let listed = parse_bad_for(&text, None);
+        assert_eq!(listed.len(), 2, "{text}");
+        assert_eq!(listed[b], FAULTED_WHY);
+        assert!(!super::super::known::twice(FAULTED_WHY));
+        append_bad(dir.path(), b, Some("00000000000000aa")).unwrap();
+        let text = std::fs::read_to_string(dir.path().join(BAD_FILE)).unwrap();
+        assert!(parse_bad_for(&text, Some("00000000000000aa")).contains_key(b));
     }
 
     /// Under `LEONIDA_WARM_BAD_FP=1` a line of another fingerprint no longer keeps its pipeline out
