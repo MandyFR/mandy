@@ -241,6 +241,10 @@ struct Feed {
     /// Whether this section of the lock wrote in place and has not run its
     /// store fence yet ([`Held`]).
     unfenced: bool,
+    /// What this section of the lock wrote in place, as [`WROTE`] counts
+    /// it: added there when the section ends ([`Held`]), or taken by the
+    /// first fill ([`Feed::first_fill`]).
+    wrote: [u64; 3],
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -266,6 +270,7 @@ impl Feed {
             cards_own: Vec::new(),
             inplace: None,
             unfenced: false,
+            wrote: [0; 3],
             #[cfg(feature = "diagnostics")]
             regions: Vec::new(),
             #[cfg(feature = "diagnostics")]
@@ -322,6 +327,11 @@ impl Drop for Held {
     fn drop(&mut self) {
         if std::mem::take(&mut self.0.unfenced) {
             crate::cardwrite::fence();
+            for (count, wrote) in WROTE.iter().zip(std::mem::take(&mut self.0.wrote)) {
+                if wrote > 0 {
+                    count.fetch_add(wrote, Ordering::Relaxed);
+                }
+            }
         }
     }
 }
@@ -376,9 +386,14 @@ fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
 }
 
-/// Since the last frame line: ranges written in place and their bytes;
-/// ranges that did not lie in the mapping (never expected: the mapping is
-/// the heap's size on 64 KiB).
+/// Since the last frame line: ranges taken at announcements that were
+/// written in place, and their bytes; ranges that did not lie in the
+/// mapping (never expected: the mapping is the heap's size on 64 KiB).
+/// Added when a section of the feed's lock ends ([`Held`], from
+/// `Feed::wrote`). The first fill is not among them
+/// ([`Feed::first_fill`]): it is no range taken at an announcement, and
+/// these are read against those (`crate::copyshare`'s line: "written in
+/// place: N of the ranges taken").
 static WROTE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Upload buffers made for the feed since the start: arenas, buffers of
@@ -495,6 +510,16 @@ impl Feed {
         Ok(())
     }
 
+    /// The first fill: the heap's whole range `[start, end)`, as
+    /// [`Feed::queue`] takes a range. The answer is what of it was written
+    /// in place (ranges, bytes, ranges outside the mapping), taken out of
+    /// this lock section's counts: the fill is no range taken at an
+    /// announcement, and [`WROTE`] is read against those.
+    fn first_fill(&mut self, start: usize, end: usize, made: &mut Option<Made>) -> Result<[u64; 3], Want> {
+        self.queue(start, start, end, made)?;
+        Ok(std::mem::take(&mut self.wrote))
+    }
+
     /// With the check, before `[from, to)` goes up: the bytes about to go
     /// up against the model (what the card holds), over the pages lists in
     /// flight read ([`InFlight`]).
@@ -534,20 +559,20 @@ impl Feed {
             let beside = &mut model[at..at + len];
             take(from, beside.as_mut_ptr(), len);
             let wrote = card.write(at, beside);
-            WROTE[if wrote { 0 } else { 2 }].fetch_add(1, Ordering::Relaxed);
-            WROTE[1].fetch_add(if wrote { len as u64 } else { 0 }, Ordering::Relaxed);
+            self.wrote[if wrote { 0 } else { 2 }] += 1;
+            self.wrote[1] += if wrote { len as u64 } else { 0 };
             return;
         }
         match card.write_known(at, from, len) {
             Wrote::Outside => {
-                WROTE[2].fetch_add(1, Ordering::Relaxed);
+                self.wrote[2] += 1;
             }
             wrote => {
                 if wrote != Wrote::Whole {
                     count(FAULTED, 1);
                 }
-                WROTE[0].fetch_add(1, Ordering::Relaxed);
-                WROTE[1].fetch_add(len as u64, Ordering::Relaxed);
+                self.wrote[0] += 1;
+                self.wrote[1] += len as u64;
             }
         }
     }
@@ -601,24 +626,27 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         // In card memory the CPU maps: the first fill is written there too.
         feed.inplace = shadow.inplace(&FirstFill(())).cloned();
         let in_place = feed.inplace.is_some();
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
-            #[cfg(feature = "diagnostics")]
-            {
-                feed.model = None;
-            }
-            drop(feed);
-            drop(made.take());
-            match want.make() {
-                Some(m) => {
-                    made = Some(m);
-                    continue;
+        let filled = match feed.first_fill(start, end, &mut made) {
+            Ok(filled) => filled,
+            Err(want) => {
+                #[cfg(feature = "diagnostics")]
+                {
+                    feed.model = None;
                 }
-                None => {
-                    no_upload_memory();
-                    return false;
+                drop(feed);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => {
+                        made = Some(m);
+                        continue;
+                    }
+                    None => {
+                        no_upload_memory();
+                        return false;
+                    }
                 }
             }
-        }
+        };
         #[cfg(feature = "diagnostics")]
         if check_on() {
             tracing::debug!(
@@ -637,6 +665,13 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             "the title's graphics heap {start:#x}+{len:#x}: {}; nothing compared, nothing fetched back, no guards",
             fed_words(in_place)
         );
+        if filled[2] > 0 {
+            tracing::warn!(
+                "the fed graphics heap: its first fill did not lie in its card buffer's mapping ({} of {len:#x} bytes written in \
+                 place): the card buffer holds zeros until the title announces its ranges",
+                filled[1]
+            );
+        }
         return true;
     }
 }
@@ -2616,24 +2651,55 @@ mod tests {
         let mut feed = Feed::empty();
         feed.inplace = Some(over(&mut card_memory));
         let mut made: Option<Made> = None;
-        let (before, faulted) = (wrote(), COUNTS[FAULTED].load(Ordering::Relaxed));
-        let since = || {
-            let now = wrote();
-            ([now[0] - before[0], now[1] - before[1], now[2] - before[2]], COUNTS[FAULTED].load(Ordering::Relaxed) - faulted)
-        };
+        let faulted = COUNTS[FAULTED].load(Ordering::Relaxed);
+        let faults = || COUNTS[FAULTED].load(Ordering::Relaxed) - faulted;
         // The null page is not readable: a heap that "starts" at 0.
         assert!(feed.queue(0, 16, 80, &mut made).is_ok());
-        assert_eq!(since(), ([1, 64, 0], 1), "zeros went in: written, and a faulted read");
+        assert_eq!((feed.wrote, faults()), ([1, 64, 0], 1), "zeros went in: written, and a faulted read");
         assert_eq!(&card_memory[16..80], &[0; 64]);
         assert!(card_memory[..16].iter().chain(&card_memory[80..]).all(|&b| b == 0xAA));
         let start = title.as_ptr() as usize;
         assert!(feed.queue(start, start + 200, start + 500, &mut made).is_ok());
-        assert_eq!(since(), ([2, 364, 0], 1), "a range read whole is no faulted read");
+        assert_eq!((feed.wrote, faults()), ([2, 364, 0], 1), "a range read whole is no faulted read");
         assert_eq!(&card_memory[200..500], &title[200..500]);
         assert!(feed.queue(start, start + 4090, start + 4100, &mut made).is_ok());
-        assert_eq!(since(), ([2, 364, 1], 1), "outside the mapping: counted apart, no byte");
+        assert_eq!((feed.wrote, faults()), ([2, 364, 1], 1), "outside the mapping: counted apart, no byte");
         assert!(card_memory[4090..].iter().all(|&b| b == 0xAA));
         assert!(feed.unfenced && feed.queued.is_empty() && made.is_none());
+    }
+
+    /// The first fill is written in place and is no range taken at an
+    /// announcement: the frame line's and the minute line's "written in
+    /// place" leave it out, so that they read against the ranges taken.
+    /// The fill answers with what it wrote.
+    #[test]
+    fn the_first_fill_is_not_counted_among_the_ranges_written_in_place() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        let _counted = counted();
+        let title: Vec<u8> = (0..8192u32).map(|i| (i * 11 + 5) as u8).collect();
+        let mut card_memory = vec![0xAAu8; 8192];
+        let start = title.as_ptr() as usize;
+        let mut made: Option<Made> = None;
+        let before = wrote();
+        let since = || {
+            let now = wrote();
+            [now[0] - before[0], now[1] - before[1], now[2] - before[2]]
+        };
+        {
+            let mut feed = Held(LOCK.lock().unwrap());
+            feed.inplace = Some(over(&mut card_memory));
+            assert_eq!(feed.first_fill(start, start + 8192, &mut made).ok(), Some([1, 8192, 0]));
+        }
+        assert_eq!(card_memory, title, "the fill is in the mapping");
+        assert_eq!(since(), [0, 0, 0], "and is not among the ranges written at announcements");
+        {
+            let mut feed = Held(LOCK.lock().unwrap());
+            assert!(feed.queue(start, start + 16, start + 48, &mut made).is_ok());
+            assert!(feed.queue(start, start + 8190, start + 8200, &mut made).is_ok());
+            assert_eq!(since(), [0, 0, 0], "counted when the lock is let go, with the fence");
+        }
+        assert_eq!(since(), [1, 32, 1], "an announced range is, and one outside the mapping apart");
+        assert!(made.is_none());
     }
 
     /// With the check, a range written in place goes title memory -> model
@@ -2652,20 +2718,15 @@ mod tests {
         feed.model = Some(vec![0x55; 8192]);
         let start = title.as_ptr() as usize;
         let mut made: Option<Made> = None;
-        let before = wrote();
-        let since = || {
-            let now = wrote();
-            [now[0] - before[0], now[1] - before[1], now[2] - before[2]]
-        };
         assert!(feed.queue(start, start + 100, start + 356, &mut made).is_ok());
-        assert_eq!(since(), [1, 256, 0]);
+        assert_eq!(feed.wrote, [1, 256, 0]);
         let model = feed.model.as_ref().expect("the model");
         assert_eq!(&model[100..356], &title[100..356], "the model took the bytes");
         assert!(model[..100].iter().chain(&model[356..]).all(|&b| b == 0x55));
         assert_eq!(&card_memory[100..356], &title[100..356], "and the mapping holds the model's");
         assert!(card_memory[..100].iter().chain(&card_memory[356..]).all(|&b| b == 0xAA));
         assert!(feed.queue(start, start + 4000, start + 4200, &mut made).is_ok());
-        assert_eq!(since(), [1, 256, 1], "outside the mapping: counted apart, no byte counted written");
+        assert_eq!(feed.wrote, [1, 256, 1], "outside the mapping: counted apart, no byte counted written");
         assert!(card_memory[356..].iter().all(|&b| b == 0xAA));
         assert!(feed.unfenced && feed.queued.is_empty() && made.is_none());
     }
