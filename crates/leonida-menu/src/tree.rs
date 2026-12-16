@@ -22,8 +22,10 @@ const SEARCH: usize = MENU + 1;
 /// The title's own nine vehicle cheats, under the categories.
 const QUICK: usize = SEARCH + 1;
 const WORLD: usize = QUICK + 1;
+/// One weapon at a time (`crate::weapons`).
+const ARMOURY: usize = WORLD + 1;
 /// Taking a model's looks: the page, its search and its models (`crate::peds`).
-const SKIN: usize = WORLD + 1;
+const SKIN: usize = ARMOURY + 1;
 const SKIN_SEARCH: usize = SKIN + 1;
 /// Spawning people and animals: the same.
 const PEDS: usize = SKIN_SEARCH + 1;
@@ -292,7 +294,6 @@ pub fn pages() -> Vec<Page> {
                 "Remove tracker",
                 "Take the GPS tracker off the current vehicle (done by itself for a spawned one once you get in). Writes what it finds to the log.",
             ),
-            action("vehicle.parts", "Vehicle parts", "Lists the items the current vehicle carries (its garage parts), as codes. Only reads."),
         ],
     };
     let quick = Page {
@@ -376,10 +377,19 @@ pub fn pages() -> Vec<Page> {
         "The title's own nine vehicle cheats, as before.",
         QUICK,
     ));
+    let mut armoury = Vec::new();
+    for (kind, weapons) in crate::weapons::KINDS {
+        armoury.push(section(kind));
+        armoury.extend(weapons.iter().map(|w| action(w.id, w.label, "Given with its ammunition, if you have room for it.")));
+    }
+    // The cursor opens a page on its first line: never a heading.
+    armoury.remove(0);
+    pages[ARMOURY] = Page { title: "Pick a weapon", items: armoury };
     pages[WEAPONS] = Page {
         title: "Weapons",
         items: vec![
             action("weapons.all", "Get all weapons", "Every weapon, with ammunition."),
+            page("go.weapons.one", "Pick a weapon", "Pick the weapon you want, by its name in the game.", ARMOURY),
             toggle("weapons.infinite_ammo", "Infinite ammo", "Ammunition never runs out."),
             toggle("weapons.no_reload", "No reload", "The clip never empties."),
             action("weapons.drop", "Drop this weapon", "Puts down the one in your hand."),

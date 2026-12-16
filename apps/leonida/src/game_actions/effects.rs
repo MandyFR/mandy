@@ -13,7 +13,9 @@
 //! character, another car) does not carry them. A toggle whose subject is missing (no vehicle) waits quietly.
 
 use super::joaat;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 use super::{Game, PLAYER_PED_ID, SET_ENTITY_COORDS, SET_ENTITY_INVINCIBLE, log};
 
@@ -318,7 +320,7 @@ static ACTIONS: [Action; 37] = [
     Action { id: "world.explosion", natives: &[PLAYER_PED_ID, ADD_EXPLOSION], run: explosion },
     Action { id: "weather.random", natives: &[SET_RANDOM_WEATHER_TYPE], run: random_weather },
     Action { id: "player.max_health", natives: &[PLAYER_PED_ID, SET_PED_MAX_HEALTH, SET_ENTITY_HEALTH], run: max_health },
-    Action { id: "player.launch", natives: &[PLAYER_PED_ID, SET_ENTITY_VELOCITY], run: launch },
+    Action { id: "player.launch", natives: &[PLAYER_PED_ID, SET_ENTITY_COORDS], run: launch },
     Action {
         id: "player.bring_second",
         natives: &[PLAYER_PED_ID, GET_SECONDARY_PLAYER_PED, SET_ENTITY_COORDS],
@@ -478,7 +480,7 @@ pub(super) fn set(id: &str, on: bool) -> Option<String> {
 
 /// Whether there is something to give the title at this update.
 pub(super) fn waits(frame: u64) -> bool {
-    toggles().any(|(i, t)| CHANGED[i].load(Ordering::Relaxed) || due(i, t, frame))
+    RISING.try_lock().is_ok_and(|r| r.is_some()) || toggles().any(|(i, t)| CHANGED[i].load(Ordering::Relaxed) || due(i, t, frame))
 }
 
 fn due(i: usize, t: &Toggle, frame: u64) -> bool {
@@ -504,6 +506,8 @@ pub(super) unsafe fn run(game: &Game, index: usize) -> Result<String, String> {
 /// # Safety
 /// On the title's thread, from the deferred call.
 pub(super) unsafe fn keep_up(game: &Game, frame: u64) {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { rise(game) };
     for (i, t) in toggles() {
         let changed = CHANGED[i].swap(false, Ordering::Acquire);
         if !changed && !due(i, t, frame) {
@@ -1285,8 +1289,44 @@ unsafe fn burnout(game: &Game, on: bool) -> Result<(), String> {
 }
 
 unsafe fn launch(game: &Game) -> Result<String, String> {
-    // SAFETY: as above, on the player's ped: 12.5 m/s up is some 8 m.
-    unsafe { game.on_player(SET_ENTITY_VELOCITY, &[0, float(12.5)]) }.map(|()| "up".into())
+    // SAFETY: forwarded from this function's contract.
+    if unsafe { game.vehicle_ref() }.is_ok() {
+        return Err("in a vehicle: use the vehicle's own launch".into());
+    }
+    // SAFETY: as above.
+    let here = unsafe { game.world_position() }.ok_or("no player")?;
+    *RISING.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), here[2] - FEET));
+    Ok("up".into())
+}
+
+/// The start and the height of a launch going on. A standing ped does not take a velocity (SET_ENTITY_VELOCITY left
+/// it on the ground), so it is set higher at each update, as fast as the throw would go, up to its top.
+static RISING: Mutex<Option<(Instant, f32)>> = Mutex::new(None);
+/// How far over its feet a ped's place is.
+const FEET: f32 = 1.0;
+/// Metres a second up, and the pull.
+const THROW: f32 = 12.0;
+const PULL: f32 = 9.81;
+
+/// How high over its start a launch is after `seconds`; none once it is at its top.
+fn risen(seconds: f32) -> Option<f32> {
+    (seconds < THROW / PULL).then(|| THROW * seconds - PULL * seconds * seconds / 2.0)
+}
+
+/// # Safety
+/// On the title's thread, from the deferred call.
+unsafe fn rise(game: &Game) {
+    let mut rising = RISING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((since, from)) = *rising else { return };
+    // SAFETY: forwarded from this function's contract.
+    let done = match (risen(since.elapsed().as_secs_f32()), unsafe { game.world_position() }) {
+        // SAFETY: as above.
+        (Some(up), Some(here)) => unsafe { set_place(game, [here[0], here[1], from + up]) }.is_err(),
+        _ => true,
+    };
+    if done {
+        *rising = None;
+    }
 }
 
 unsafe fn launch_vehicle(game: &Game) -> Result<String, String> {
@@ -1377,7 +1417,8 @@ unsafe fn auto_repair(game: &Game, on: bool) -> Result<(), String> {
         let health = |out: [u64; 4]| f32::from_bits(out[0] as u32);
         let engine = health(game.native(GET_VEHICLE_ENGINE_HEALTH, &car)?);
         let body = health(game.native(GET_VEHICLE_BODY_HEALTH, &car)?);
-        if engine < 950.0 || body < 950.0 {
+        // Both go from 1 (whole) to 0 in this title.
+        if engine < 0.95 || body < 0.95 {
             game.native(SET_VEHICLE_FIXED, &car)?;
         }
     }

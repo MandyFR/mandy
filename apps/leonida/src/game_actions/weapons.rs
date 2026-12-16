@@ -122,6 +122,35 @@ fn weapons_of(all: &[u8], count: usize) -> Vec<u32> {
 /// # Safety
 /// On the title's thread, from the deferred call.
 pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
+    let items = weapon_items(game.base)?;
+    // SAFETY: forwarded from this function's contract.
+    let (given, full) = unsafe { give(game, &items) }?;
+    let all = items.len();
+    Ok(format!("{given} of {all} weapons given ({full} not taken: carried, or that kind full)"))
+}
+
+/// Gives the player one weapon, with ammunition.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+pub(super) unsafe fn give_one(game: &Game, hash: u32) -> Result<String, String> {
+    if !weapon_items(game.base)?.contains(&hash) {
+        leonida_menu::knobs::tell("The game does not have this weapon.", true);
+        return Err(format!("weapon {hash:08x} is not in the registry"));
+    }
+    // SAFETY: forwarded from this function's contract.
+    let (given, full) = unsafe { give(game, &[hash]) }?;
+    if given == 0 {
+        leonida_menu::knobs::tell("You carry this weapon already, or have no room for its kind.", true);
+    }
+    Ok(format!("weapon {hash:08x}: {given} given, {full} not taken"))
+}
+
+/// Gives `items` one after the other: how many were added, and how many the inventory did not take.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+unsafe fn give(game: &Game, items: &[u32]) -> Result<(usize, usize), String> {
     if !super::effects::known_build(game) {
         return Err("Not this build: the inventory's places are known on 1.0.2.1 only.".into());
     }
@@ -138,7 +167,6 @@ pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
     let id =
         mem::read_vec(ped + ENTITY_ID, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let id = id.ok_or("the player's entity id is unreadable")?;
-    let items = weapon_items(game.base)?;
 
     // SAFETY: the title's functions, checked above, called on its thread as its give natives call them.
     unsafe {
@@ -166,17 +194,13 @@ pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
         }
         let inventory = inventory + INVENTORY_PART;
         let (mut given, mut full) = (0, 0);
-        let mut each = String::new();
-        for hash in &items {
+        for hash in items {
             let info = weapon_info(*hash);
-            each.push_str(&format!(" {hash:08x}"));
             if info == 0 {
-                each.push('?');
                 continue;
             }
             if can_add(inventory, info, 0) == 0 {
                 full += 1;
-                each.push('-');
                 continue;
             }
             let mut request = Block([0u8; REQUEST_LEN]);
@@ -192,14 +216,9 @@ pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
             give(&mut transaction, &player, &mut owner, &mut request);
             if transaction != none {
                 given += 1;
-                each.push('+');
             }
         }
-        super::log(&format!("weapons:{each}"));
-        Ok(format!(
-            "{given} of {} weapons given ({full} not taken: carried, or that kind full)",
-            items.len()
-        ))
+        Ok((given, full))
     }
 }
 

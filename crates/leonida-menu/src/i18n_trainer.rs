@@ -87,7 +87,7 @@ mod tests {
         let french = |text: &str| translated(0, text);
         for page in crate::tree::pages() {
             for item in &page.items {
-                let named = ["spawn.v.", "skin.m.", "ped.m."].iter().any(|start| item.id.starts_with(start));
+                let named = ["spawn.v.", "skin.m.", "ped.m.", "weapons.give."].iter().any(|start| item.id.starts_with(start));
                 let mut texts = vec![page.title, item.help];
                 texts.extend((!named).then_some(item.label));
                 if let Kind::Choice(options) = item.kind {

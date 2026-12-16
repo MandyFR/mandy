@@ -53,6 +53,7 @@ pub mod style;
 pub mod tree;
 mod vehicle_signs;
 pub mod vehicles;
+pub mod weapons;
 
 pub use app::{
     App, Frame, VISIBLE, enabled, frame, host_pad_buttons, is_open, pad_taken, pad_toggle,

@@ -117,6 +117,8 @@ pub enum Request {
     Info,
     /// A trainer action done by natives ([`effects`]), by its index there.
     Effect(usize),
+    /// One weapon, by its item's hash (`leonida_menu::weapons`).
+    Weapon(u32),
     /// A trainer toggle ([`effects`]) set on or off, by its menu id (for tests: the menu sets it itself).
     Toggle(String, bool),
 }
@@ -939,7 +941,19 @@ fn run_command(command: Command) {
             let can = available(&id);
             let done = match can {
                 Some(Err(why)) => format!("cannot be done: {why}"),
-                None => "nothing stands behind it".to_owned(),
+                // As the menu does: the player's own teleports.
+                None => {
+                    use leonida_menu::actions::GameActions;
+                    static PLAYER: OnceLock<Mutex<leonida_menu::actions::Player>> = OnceLock::new();
+                    let mut player = PLAYER.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+                    let item = leonida_menu::tree::pages().into_iter().flat_map(|p| p.items).find(|i| i.id == id);
+                    match (item, menu_value(&id, value)) {
+                        (Some(item), Ok(value)) => {
+                            format!("{:?}", player.available(item.id).and_then(|()| player.apply(item.id, value)))
+                        }
+                        _ => "not an item".to_owned(),
+                    }
+                }
                 Some(Ok(())) => match menu_value(&id, value) {
                     Ok(value) => format!("{:?}", apply(&id, value)),
                     Err(why) => why,
@@ -1493,6 +1507,8 @@ impl Game {
             Request::Info => Ok(unsafe { self.info(frame) }),
             // SAFETY: forwarded from this function's contract.
             Request::Effect(index) => unsafe { effects::run(self, index) },
+            // SAFETY: forwarded from this function's contract.
+            Request::Weapon(hash) => unsafe { weapons::give_one(self, hash) },
             Request::Toggle(ref id, on) => effects::set(id, on).ok_or_else(|| format!("{id} is not a menu toggle")),
         }
     }
@@ -2386,6 +2402,9 @@ pub fn on() -> bool {
 
 fn available(id: &str) -> Option<Result<(), String>> {
     let game = GAME.get()?;
+    if leonida_menu::weapons::find(id).is_some() {
+        return effects::available(game, "weapons.all");
+    }
     Some(match id {
         "player.heal" => game.ready(CHEAT_SITES, true),
         "player.god" => game.ready(&[], true).and_then(|()| {
@@ -2463,6 +2482,9 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
         ask(request);
         Ok(Some(line))
     };
+    if let Some(weapon) = leonida_menu::weapons::find(id) {
+        return Some(asked(Request::Weapon(weapon.hash), "Sent to the game.".into()));
+    }
     Some(match (id, value) {
         ("player.heal", _) => asked(
             Request::Cheat(CHEAT_HEALTH),
