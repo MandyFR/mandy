@@ -24,11 +24,13 @@
 //! the CPU maps, `crate::cardwrite`): they go straight into the card
 //! buffer, and the store fence runs before the lock is let go ([`Held`]).
 //! Nothing is queued, so no submission sends a copy, waits for one or
-//! takes the feed's lock. Nothing of the feed then orders an announcement
-//! against a submission: a list finds an announced range on the card
-//! because the title announces a range before it submits the lists that
-//! read it, and the fence has put the stores on the bus before the
-//! announcing thread goes on.
+//! takes the feed's lock. By default nothing of the feed then orders an
+//! announcement against a submission: a list finds an announced range on
+//! the card because the title announces a range before it submits the
+//! lists that read it, and the fence has put the stores on the bus before
+//! the announcing thread goes on. With `LEONIDA_FED_INPLACE_WAIT` a
+//! submission also waits, ahead of its lists, for every write in place
+//! that began before it and for its fence ([`before_lists`]).
 //!
 //! Either way nothing comes back from the card and nothing is compared:
 //! the card's own writes live in the card buffer alone, and the ranges the
@@ -523,7 +525,7 @@ impl WritesInFlight {
 /// writes in place is in the count of writes in flight from its first
 /// write until that fence has run ([`Feed::entered`]): each host
 /// submission counts whether it found one ([`before_lists`]), and waits
-/// for none.
+/// for it with `LEONIDA_FED_INPLACE_WAIT`, for none without.
 struct Held(std::sync::MutexGuard<'static, Feed>);
 
 impl std::ops::Deref for Held {
@@ -605,14 +607,21 @@ fn lock_waited(event: Event, waited: std::time::Duration) {
 static IN_PLACE: AtomicBool = AtomicBool::new(false);
 
 /// Whether a host submission waits for the in-place writes that began
-/// before it ([`before_lists`]). Nothing sets it yet: they are counted.
+/// before it ([`before_lists`], [`Mode::wait`]), set by [`fill`] before the
+/// heap's range is published.
 static WAIT: AtomicBool = AtomicBool::new(false);
 
 /// Ahead of a host submission's lists, once its sends to the copy queue
 /// are made: written in place, the fed heap queues nothing, so no send
 /// meets its writes; the count of writes in flight is flipped here
-/// instead, and what was found goes to [`MET`], as a send's does. Nothing
-/// where the heap is fed by copies or not made (one load).
+/// instead, and what was found goes to [`MET`], as a send's does. With
+/// `LEONIDA_FED_INPLACE_WAIT` the submission then waits, blocking, until
+/// every write in place that began before the flip has ended and fenced:
+/// its lists are prepared and sent after those bytes are on the card. The
+/// wait is under the submission lock, as a send's wait for the feed's lock
+/// is where the heap is fed by copies; nothing a writer does between its
+/// entry and its leaving takes that lock. Nothing where the heap is fed by
+/// copies or not made (one load).
 pub(crate) fn before_lists() {
     lists_met(&IN_FLIGHT, IN_PLACE.load(Ordering::Relaxed), WAIT.load(Ordering::Relaxed));
 }
@@ -648,6 +657,8 @@ static MET: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 struct Asked {
     /// `LEONIDA_FED_STAGE_UNLOCKED`.
     stage_unlocked: bool,
+    /// `LEONIDA_FED_INPLACE_WAIT`.
+    wait: bool,
 }
 
 /// What the feed does, fixed at the first fill ([`mode_of`]).
@@ -658,6 +669,9 @@ struct Mode {
     /// after it; each send to the copy queue waits for the writes that
     /// were reserved before it ([`STAGE_UNLOCKED`]).
     stage_unlocked: bool,
+    /// Written in place: each host submission waits, ahead of its lists,
+    /// for the writes in place that began before it ([`WAIT`]).
+    wait: bool,
 }
 
 /// What the feed does, from how the heap is fed (`in_place`: its card
@@ -665,7 +679,7 @@ struct Mode {
 /// (`checking`: the model and the census have one writer, under the lock)
 /// and what was asked.
 fn mode_of(in_place: bool, checking: bool, asked: Asked) -> Mode {
-    Mode { stage_unlocked: !in_place && asked.stage_unlocked && !checking }
+    Mode { stage_unlocked: !in_place && asked.stage_unlocked && !checking, wait: in_place && asked.wait }
 }
 
 /// [`Mode::stage_unlocked`], set by [`fill`] before the heap's range is
@@ -675,9 +689,17 @@ static STAGE_UNLOCKED: AtomicBool = AtomicBool::new(false);
 /// The switches of the feed's writes that are in force (what [`mode_of`]
 /// decided at the first fill, not what was asked), for the minute line.
 pub(crate) fn in_force() -> Vec<&'static str> {
+    in_force_of(STAGE_UNLOCKED.load(Ordering::Relaxed), WAIT.load(Ordering::Relaxed))
+}
+
+/// [`in_force`] of what was decided.
+fn in_force_of(stage_unlocked: bool, wait: bool) -> Vec<&'static str> {
     let mut switches = Vec::new();
-    if STAGE_UNLOCKED.load(Ordering::Relaxed) {
+    if stage_unlocked {
         switches.push("LEONIDA_FED_STAGE_UNLOCKED");
+    }
+    if wait {
+        switches.push("LEONIDA_FED_INPLACE_WAIT");
     }
     switches
 }
@@ -1212,10 +1234,14 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
-        let asked = Asked { stage_unlocked: crate::perf_flags::fed_stage_unlocked() };
+        let asked = Asked {
+            stage_unlocked: crate::perf_flags::fed_stage_unlocked(),
+            wait: crate::perf_flags::fed_inplace_wait(),
+        };
         let mode = mode_of(in_place, feed.checking(), asked);
         STAGE_UNLOCKED.store(mode.stage_unlocked, Ordering::Release);
         IN_PLACE.store(in_place, Ordering::Release);
+        WAIT.store(mode.wait, Ordering::Release);
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
@@ -3905,7 +3931,7 @@ mod tests {
     /// takes it.
     #[test]
     fn the_copy_paths_writes_leave_the_lock_only_when_asked_fed_by_copies_and_unchecked() {
-        let asked = Asked { stage_unlocked: true };
+        let asked = Asked { stage_unlocked: true, ..Asked::default() };
         for in_place in [false, true] {
             for checking in [false, true] {
                 assert!(!mode_of(in_place, checking, Asked::default()).stage_unlocked, "not asked");
@@ -4134,6 +4160,92 @@ mod tests {
         drop(writer);
         lists_met(&FLIGHT, true, true);
         assert_eq!(since(), [3, 1, 0], "nothing in flight: nothing to wait for");
+    }
+
+    /// With the wait, a submission goes after a section of the lock that
+    /// was writing in place when it began: it blocks until the section has
+    /// ended, and the bytes are whole when it comes back.
+    #[test]
+    fn with_the_wait_a_submission_goes_after_a_write_in_flight() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        static AT: AtomicBool = AtomicBool::new(false);
+        static GO: AtomicBool = AtomicBool::new(false);
+        static SENT: AtomicBool = AtomicBool::new(false);
+        let _counted = counted();
+        let title: &'static [u8] = leaked(8192, |i| (i * 7 + 3) as u8);
+        let card_memory: &'static mut [u8] = leaked(8192, |_| 0xAA);
+        let card_at = card_memory.as_ptr() as usize;
+        // SAFETY: the test's own bytes, written under `LOCK` only.
+        let card = unsafe { crate::cardwrite::CardBytes::new(card_memory.as_mut_ptr(), 8192) }.expect("a mapping");
+        let start = title.as_ptr() as usize;
+        let met = MET.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let writer = std::thread::spawn(move || {
+            let mut feed = Held(LOCK.lock().unwrap());
+            feed.inplace = Some(card);
+            let mut made: Option<Made> = None;
+            assert!(feed.queue(start, start + 100, start + 4196, &mut made).is_ok());
+            // The section is still open: more could be written, nothing is fenced.
+            stopped(&AT, &GO);
+            assert!(feed.queue(start, start + 6000, start + 6016, &mut made).is_ok());
+        });
+        assert!(until(|| AT.load(Ordering::SeqCst)), "the writer did not write");
+        let submission = std::thread::spawn(|| {
+            lists_met(&IN_FLIGHT, true, true);
+            SENT.store(true, Ordering::SeqCst);
+        });
+        until(|| IN_FLIGHT.waiters.load(Ordering::SeqCst) == 1 || SENT.load(Ordering::SeqCst));
+        assert!(!SENT.load(Ordering::SeqCst), "the submission went on with a section writing in place");
+        GO.store(true, Ordering::SeqCst);
+        submission.join().expect("the submission");
+        // SAFETY: the test's bytes; the writer's section has ended (the submission waited for it).
+        let card_now = unsafe { std::slice::from_raw_parts(card_at as *const u8, 8192) };
+        assert_eq!(&card_now[100..4196], &title[100..4196]);
+        assert_eq!(&card_now[6000..6016], &title[6000..6016], "what the section wrote after the submission began is there too");
+        writer.join().expect("the writer");
+        let now = MET.each_ref().map(|c| c.load(Ordering::Relaxed));
+        assert_eq!([now[0] - met[0], now[1] - met[1]], [1, 1]);
+        assert!(now[2] > met[2], "the wait is timed");
+        // Without the wait the same submission comes back at once.
+        let held = IN_FLIGHT.enter();
+        lists_met(&IN_FLIGHT, true, false);
+        drop(held);
+    }
+
+    /// The wait is in force only where the heap is written in place and it
+    /// was asked; the check changes nothing of it (the writes stay under
+    /// the lock, and are waited for as without it).
+    #[test]
+    fn the_wait_is_in_force_only_when_asked_and_in_place() {
+        for checking in [false, true] {
+            for stage_unlocked in [false, true] {
+                let asked = Asked { wait: true, stage_unlocked };
+                assert!(mode_of(true, checking, asked).wait);
+                assert!(!mode_of(false, checking, asked).wait, "fed by copies: the sends wait, not the submission");
+                assert!(!mode_of(true, checking, Asked { wait: false, stage_unlocked }).wait, "not asked");
+            }
+        }
+    }
+
+    /// The first fill reads each switch once, hands them to the one
+    /// function that decides, and sets what it decided before the heap's
+    /// range is published.
+    #[test]
+    fn the_first_fill_reads_the_switches_once_and_sets_what_was_decided() {
+        let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+        let from = code.find("\npub(crate) fn fill(").expect("fill");
+        let fill = &code[from..from + code[from..].find("\n}\n").expect("its end")];
+        for switch in ["fed_stage_unlocked", "fed_inplace_wait"] {
+            assert_eq!(code.matches(&format!("crate::perf_flags::{switch}()")).count(), 1, "{switch} is read in one place");
+            assert_eq!(fill.matches(&format!("crate::perf_flags::{switch}()")).count(), 1, "{switch}: {fill}");
+        }
+        assert_eq!(fill.matches("mode_of(in_place, feed.checking(), asked)").count(), 1, "{fill}");
+        let range = fill.find("RANGE[1].store(").expect("the range");
+        for set in ["STAGE_UNLOCKED.store(mode.stage_unlocked", "IN_PLACE.store(in_place", "WAIT.store(mode.wait"] {
+            assert!(fill.find(set).unwrap_or_else(|| panic!("`{set}` in {fill}")) < range, "`{set}` before the range");
+        }
+        assert_eq!(in_force_of(false, false), Vec::<&str>::new());
+        assert_eq!(in_force_of(true, true), ["LEONIDA_FED_STAGE_UNLOCKED", "LEONIDA_FED_INPLACE_WAIT"]);
     }
 
     /// One at a time for the tests that read the feed's counts ([`WROTE`],
