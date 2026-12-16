@@ -330,7 +330,6 @@ impl Live {
         self.0.fetch_sub(bytes, Relaxed);
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn bytes(&self) -> u64 {
         self.0.load(Relaxed)
     }

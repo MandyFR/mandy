@@ -133,6 +133,10 @@ pub(crate) struct Minute {
     /// its lock was held; ranges written in place, their bytes, ranges
     /// outside the mapping.
     fed: [u64; 6],
+    /// Uploads written in place (`crate::shadow::in_place_taken`): of
+    /// buffer objects and their bytes, of taken buffers and their bytes,
+    /// and those outside their mapping.
+    owned: [u64; 5],
 }
 
 impl Minute {
@@ -145,6 +149,7 @@ impl Minute {
             waits: [0; 2],
             by: [[0; 2]; 4],
             fed: [0; 6],
+            owned: [0; 5],
         }
     }
 
@@ -182,12 +187,22 @@ impl Minute {
         }
     }
 
+    /// One second's uploads written in place (`crate::shadow::in_place_taken`).
+    pub(crate) fn add_owned(&mut self, owned: [u64; 5]) {
+        for (sum, n) in self.owned.iter_mut().zip(owned) {
+            *sum += n;
+        }
+    }
+
     /// The report over what was summed; `None` when there is nothing to
     /// say. `state`: what was made in card memory the CPU maps since the
-    /// start ([`in_place_state`]), said last; left out when empty.
+    /// start ([`in_place_state`]), a line a switch, said last; left out
+    /// when empty.
     pub(crate) fn line(&self, state: &str) -> Option<String> {
-        let nothing =
-            self.counts.iter().all(|&v| v == 0) && self.waits == [0, 0] && self.fed == [0; 6];
+        let nothing = self.counts.iter().all(|&v| v == 0)
+            && self.waits == [0, 0]
+            && self.fed == [0; 6]
+            && self.owned == [0; 5];
         if self.frames <= 0.0 || nothing {
             return None;
         }
@@ -244,9 +259,18 @@ impl Minute {
             lost.0,
             lost.1,
         );
-        if !state.is_empty() {
+        line.push_str(&format!(
+            "\n  written in place at the title's events: buffer objects {:.1} ({:.2} MB), taken buffers {:.1} ({:.2} \
+             MB), {:.2} outside their mapping",
+            n(self.owned[0]),
+            mb(self.owned[1]),
+            n(self.owned[2]),
+            mb(self.owned[3]),
+            n(self.owned[4]),
+        ));
+        for switch in state.lines() {
             line.push_str("\n  in place since the start: ");
-            line.push_str(state);
+            line.push_str(switch);
         }
         Some(line)
     }
@@ -327,22 +351,34 @@ fn second_into(
     waits: [u64; 2],
 ) -> Option<String> {
     minute.add(seconds, frames, counts, early, waits, drained());
+    minute.add_owned(crate::shadow::in_place_taken());
     minute.said(state)
 }
 
 /// What was made in card memory the CPU maps since the start, for the
-/// switches that were asked; empty with none.
+/// switches that were asked, a line each; empty with none.
 fn in_place_state() -> String {
-    in_place_state_of(crate::perf_flags::fed_inplace())
+    in_place_state_of(
+        crate::perf_flags::fed_inplace(),
+        crate::perf_flags::hostcopy_inplace(),
+    )
 }
 
-/// [`in_place_state`] with `fed`: whether the fed heap's switch was asked.
-fn in_place_state_of(fed: bool) -> String {
+/// [`in_place_state`] with `fed` and `hostcopy`: whether the fed heap's
+/// switch and the host copies' were asked.
+fn in_place_state_of(fed: bool, hostcopy: bool) -> String {
     let mut parts: Vec<String> = Vec::new();
     if fed {
         parts.push(format!("the fed heap {}", crate::heapfeed::INPLACE.words()));
     }
-    parts.join("; ")
+    if hostcopy {
+        parts.push(format!(
+            "host copies {}, {} MiB alive",
+            crate::shadow::HOSTCOPY_INPLACE.words(),
+            crate::shadow::HOSTCOPY_LIVE.bytes() >> 20
+        ));
+    }
+    parts.join("\n")
 }
 
 /// One frame line's counts of the copy queue, which covered `seconds` and
@@ -557,6 +593,8 @@ mod tests {
                 50,
             ]);
         }
+        // Uploads written in place: buffer objects 6,100 of 1,410 MB, taken buffers 1,050 of 810 MB, 300 outside.
+        minute.add_owned([6_100, 1_410_000_000, 1_050, 810_000_000, 300]);
         minute
     }
 
@@ -575,8 +613,47 @@ mod tests {
                  host submissions put behind it 7.9, of them 7.4 it had not reached\n  \
                  by what they went behind (all, not reached): the fed heap's copies alone 2.0, 1.8; the fed \
                  heap's and others' 5.0, 4.9; others' alone 0.7, 0.6; not told apart 0.2, 0.1\n  \
+                 written in place at the title's events: buffer objects 61.0 (14.10 MB), taken buffers 10.5 (8.10 MB), \
+                 3.00 outside their mapping\n  \
                  in place since the start: the fed heap 1 made (174 MiB)"
             )
+        );
+    }
+
+    /// Each switch's state has a line of its own.
+    #[test]
+    fn the_minute_line_says_each_switchs_state_on_a_line_of_its_own() {
+        let line = a_minute()
+            .line("the fed heap 1 made (174 MiB)\nhost copies 9 made (3 MiB), 3 MiB alive")
+            .expect("a line");
+        assert!(
+            line.ends_with(
+                "\n  in place since the start: the fed heap 1 made (174 MiB)\n  in place since the start: host \
+                 copies 9 made (3 MiB), 3 MiB alive"
+            ),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn uploads_written_in_place_alone_are_something_to_say() {
+        let mut minute = Minute::new();
+        minute.add(1.0, 100.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        assert_eq!(minute.line(""), None);
+        minute.add_owned([0, 0, 1, 64, 0]);
+        minute.add_owned([0, 0, 1, 64, 0]);
+        let line = minute
+            .line("")
+            .expect("an upload written in place is something to say");
+        assert!(
+            line.contains("buffer objects 0.0 (0.00 MB), taken buffers 0.0 (0.00 MB), 0.00 outside their mapping"),
+            "two uploads of 64 bytes over 100 frames: {line}"
+        );
+        minute.add_owned([0, 0, 198, 1_999_872, 0]);
+        let line = minute.line("").expect("a line");
+        assert!(
+            line.contains("taken buffers 2.0 (0.02 MB)"),
+            "summed: {line}"
         );
     }
 
@@ -674,12 +751,32 @@ mod tests {
             line.contains("written in place: 0 of the ranges taken"),
             "{line}"
         );
+        assert!(
+            line.contains("buffer objects 0.0 (0.00 MB), taken buffers 0.0 (0.00 MB), 0.00 outside their mapping"),
+            "{line}"
+        );
     }
 
     #[test]
     fn the_in_place_state_is_said_only_for_a_switch_that_was_asked() {
-        assert_eq!(in_place_state_of(false), "");
-        let state = in_place_state_of(true);
+        assert_eq!(in_place_state_of(false, false), "");
+        let hostcopy = in_place_state_of(false, true);
+        assert!(
+            hostcopy.starts_with("host copies ")
+                && hostcopy.contains(" made (")
+                && hostcopy.ends_with(" MiB alive")
+                && !hostcopy.contains('\n')
+                && !hostcopy.contains("the fed heap"),
+            "{hostcopy}"
+        );
+        let both = in_place_state_of(true, true);
+        let (first, second) = both.split_once('\n').expect("a line each");
+        assert!(
+            first.starts_with("the fed heap ") && second.starts_with("host copies "),
+            "{both}"
+        );
+        let state = in_place_state_of(true, false);
+        assert!(!state.contains("host copies"), "{state}");
         assert!(
             state.starts_with("the fed heap ") && state.contains(" made ("),
             "{state}"

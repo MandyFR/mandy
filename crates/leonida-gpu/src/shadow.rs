@@ -4283,7 +4283,6 @@ pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 
 static IN_PLACE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// [`IN_PLACE`], taken (`crate::copyshare`'s minute line).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn in_place_taken() -> [u64; 5] {
     IN_PLACE.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
 }
