@@ -81,6 +81,10 @@
 //! the title fills, and a host copy made after it is filled from it
 //! ([`lock_written`]). The texture stays the host's otherwise.
 //!
+//! A timer runs around the read and detile of each texture the title fills
+//! ([`feed_made`]), in every build: the events, their time and the tiled
+//! bytes read are said in one INFO line at most once a minute.
+//!
 //! The registry's host textures are made in the copy state and leave each
 //! drain in their resting state ([`Hosted::rest`]: shader read; for a
 //! loaded handle's, shader read and copy source). No barrier of the title's
@@ -3628,6 +3632,51 @@ const LOCK_COUNTS: Counts = Counts { textures: LOCK_TEXTURES, bytes: LOCK_BYTES,
 /// only their runs of the memory are read ([`runs`]; a texture whose slices
 /// are not the title's goes whole). The textures uploaded.
 ///
+/// Since the last line: events timed in [`feed_made`], their nanoseconds
+/// (the read of title memory and the detile), the tiled bytes they read.
+static FEED_TIMED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// When the last line was said, and the frame then.
+static FEED_SAID: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+/// The shortest time between two lines.
+const FEED_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether a line is due: an interval after the last one; the first event only starts it.
+fn feed_due(said: Option<std::time::Instant>, now: std::time::Instant, every: std::time::Duration) -> bool {
+    said.is_some_and(|at| now.saturating_duration_since(at) >= every)
+}
+
+/// The timer's line: `events` events took `ns` and read `tiled` bytes over `frames` frames.
+fn feed_timer_line(events: u64, ns: u64, tiled: u64, frames: u64) -> String {
+    let ms = ns as f64 / 1e6;
+    let mb = tiled as f64 / 1e6;
+    format!(
+        "texture events: textures the title fills, read and detiled at their events over the last {frames} frames: \
+         {events} events, {mb:.2} MB of tiled bytes read, {ms:.2} ms in all ({:.3} ms a frame, {:.2} ms a MB)",
+        if frames == 0 { 0.0 } else { ms / frames as f64 },
+        if tiled == 0 { 0.0 } else { ms / mb },
+    )
+}
+
+/// An event's read and detile took `took` for `tiled` bytes: counted, and
+/// said at INFO at most every [`FEED_EVERY`]. Never waits for another thread.
+fn feed_timed(took: std::time::Duration, tiled: u64) {
+    FEED_TIMED[0].fetch_add(1, Relaxed);
+    FEED_TIMED[1].fetch_add(took.as_nanos() as u64, Relaxed);
+    FEED_TIMED[2].fetch_add(tiled, Relaxed);
+    let Ok(mut said) = FEED_SAID.try_lock() else { return };
+    let (now, frame) = (std::time::Instant::now(), crate::frame::current());
+    let Some((at, then)) = *said else {
+        *said = Some((now, frame));
+        return;
+    };
+    if !feed_due(Some(at), now, FEED_EVERY) {
+        return;
+    }
+    let [events, ns, bytes] = std::array::from_fn(|i| FEED_TIMED[i].swap(0, Relaxed));
+    tracing::info!("{}", feed_timer_line(events, ns, bytes, frame.saturating_sub(then)));
+    *said = Some((now, frame));
+}
+
 /// A texture of `found` with no host copy and slots waiting for one
 /// (`crate::descriptor` `WAITING`) gets its copy here, once the statement is
 /// recorded and with no lock of the objects' held: its making fills it from
@@ -3735,6 +3784,8 @@ fn feed_made(
         };
         crate::titlecensus::texture_read(reader, address, &runs);
     }
+    let tiled_read: u64 = runs.iter().map(|r| r.1).sum();
+    let began = std::time::Instant::now();
     let ((), _missing) = with_runs_checked(address, size, &runs, Reader::Object, |tiled, checked| {
         if check_on() {
             hash = Some(hash_runs(tiled, &runs));
@@ -3801,6 +3852,7 @@ fn feed_made(
             fed.push((resource, host));
         }
     });
+    feed_timed(began.elapsed(), tiled_read);
     let uploaded = fed.len();
     if uploaded == 0 {
         stated(address, fill, from);
@@ -5500,5 +5552,30 @@ mod arena_turn_tests {
             assert!(NoArenaWait::here());
         }
         assert!(!NoArenaWait::here());
+    }
+}
+
+#[cfg(test)]
+mod feed_timer_tests {
+    use super::*;
+
+    #[test]
+    fn feed_timer_line_gives_the_totals_and_the_rates() {
+        assert_eq!(
+            feed_timer_line(1080, 36_000_000, 61_800_000, 60),
+            "texture events: textures the title fills, read and detiled at their events over the last 60 frames: 1080 \
+             events, 61.80 MB of tiled bytes read, 36.00 ms in all (0.600 ms a frame, 0.58 ms a MB)"
+        );
+        // No frame, no byte: no division by zero.
+        assert!(feed_timer_line(0, 0, 0, 0).ends_with("0.00 ms in all (0.000 ms a frame, 0.00 ms a MB)"));
+    }
+
+    #[test]
+    fn feed_timer_is_due_once_an_interval() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        assert!(!feed_due(None, t0, Duration::from_secs(60)), "the first event starts the interval");
+        assert!(!feed_due(Some(t0), t0 + Duration::from_secs(59), Duration::from_secs(60)));
+        assert!(feed_due(Some(t0), t0 + Duration::from_secs(60), Duration::from_secs(60)));
     }
 }
