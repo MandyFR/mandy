@@ -386,6 +386,15 @@ pub fn crossing(start: usize, steer: &Steer, want: &Want) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+/// The smallest step of a walk: 4 GiB. Measured on one PC (Windows 11, a
+/// test process): a reservation with no base of 4 GiB or more is placed at
+/// the lowest fit of the address space at once, and one that finds no fit
+/// is refused at once. A smaller one that finds no fit above the start is
+/// searched for downward, slowly, and one that finds no fit at all leaves
+/// the process's searches starting at the bottom of the address space
+/// (seen once: 15.6 s, then a start at 64 KiB). With every other fit held
+/// ([`walk_plan`]) a step must therefore never be a small one.
+pub const WALK_STEP_LEAST: usize = 4 << 30;
 /// The most reservations one walk makes.
 pub const WALK_STEPS: usize = 64;
 /// The most taken addresses a whole walk may cross downward: 64 GiB, under a
@@ -394,13 +403,20 @@ pub const WALK_CROSS_MOST: usize = 64 << 30;
 
 /// The plan to move where base-less searches start from `start` down to
 /// `floor` without the slow search: the free stretches under the start, from
-/// the top down, each to be reserved whole with no base (a search that finds
-/// nothing above lands in the nearest fit under the start, and the start
-/// moves there), and what to hold meanwhile (everything free at or above the
-/// start). Stretches under [`LEAST`] are passed over. `None`: nothing free
-/// under the start, the walk would cross more than `cross_most` taken
-/// addresses in all, or more than [`WALK_STEPS`] steps or [`HOLDS_MOST`]
-/// holds.
+/// the top down, each to be reserved whole with no base, and what to hold
+/// meanwhile so that each step's stretch is the only place its reservation
+/// fits: everything free at or above the start, what is free under the floor
+/// in a step's own stretch, and every other free stretch part under the
+/// start that could take the smallest step. (A later step that could take
+/// an earlier one's reservation is held for that step: [`walk_also`].)
+/// Stretches under [`WALK_STEP_LEAST`] are passed over. `None`: nothing
+/// free under the start to step on, the walk would cross more than
+/// `cross_most` taken addresses in all, or more than [`WALK_STEPS`] steps or
+/// [`HOLDS_MOST`] holds.
+///
+/// **While these holds stand, an allocation of the smallest step's size or
+/// more by any other thread fails (it does not wait), as under tight
+/// holds.** They stand for well under a millisecond.
 pub fn walk_plan(
     free: &[Stretch],
     start: usize,
@@ -410,7 +426,6 @@ pub fn walk_plan(
     if start <= floor {
         return Some((Vec::new(), Vec::new()));
     }
-    let holds: Vec<Stretch> = free.iter().filter_map(|f| span(f.base.max(start), f.end())).collect();
     let mut targets = Vec::new();
     let mut at = start;
     let mut crossed = 0usize;
@@ -419,7 +434,7 @@ pub fn walk_plan(
             break;
         }
         let Some(part) = span(f.base.max(floor), f.end().min(at)) else { continue };
-        if part.len < LEAST {
+        if part.len < WALK_STEP_LEAST {
             continue;
         }
         crossed += at - part.end();
@@ -429,7 +444,29 @@ pub fn walk_plan(
         at = part.base;
         targets.push(part);
     }
-    (!targets.is_empty() && targets.len() <= WALK_STEPS && holds.len() <= HOLDS_MOST).then_some((targets, holds))
+    let least = targets.iter().map(|t| t.len).min()?;
+    let mut holds = Vec::new();
+    for f in free {
+        // What is free under the start: a step's stretch is held under the
+        // floor (the reservation could start there); a stretch with no step
+        // is held whole if it could take one.
+        if let Some(under) = span(f.base, f.end().min(start)) {
+            if targets.iter().any(|t| f.base <= t.base && t.end() <= f.end()) {
+                holds.extend(span(f.base, f.end().min(floor)));
+            } else if under.len >= least {
+                holds.push(under);
+            }
+        }
+        holds.extend(span(f.base.max(start), f.end()));
+    }
+    (targets.len() <= WALK_STEPS && holds.len() <= HOLDS_MOST).then_some((targets, holds))
+}
+
+/// The steps of a walk after step `i` whose stretches could take its
+/// reservation: held while that one is made, so that it has one fit.
+pub fn walk_also(targets: &[Stretch], i: usize) -> Vec<Stretch> {
+    let len = targets[i].len;
+    targets[i + 1..].iter().copied().filter(|t| t.len >= len).collect()
 }
 
 /// Why a walk was not made, or was given up.
@@ -441,9 +478,17 @@ pub enum NoWalk {
     NoPlan,
     /// The holds could not be taken.
     Holds,
-    /// A step's reservation landed here, not in its stretch (another thread
-    /// reserved beside it, or the system places it otherwise).
+    /// A step's reservation was refused: its stretch was not whole any more
+    /// (another thread reserved in it).
+    Refused,
+    /// A step's reservation landed here, not in its stretch.
     Elsewhere(usize),
+    /// Every step landed in its stretch, and searches still start here
+    /// (0: unknown): the system placed the reservations without moving its
+    /// start.
+    Stayed(usize),
+    /// The holds had stood their longest before the last step was made.
+    Slow,
 }
 
 /// What [`walk_down`] did.
@@ -454,21 +499,25 @@ pub enum Walk {
     /// The start was moved down from `from` to `to`, in `steps`
     /// reservations and `ms` milliseconds, the holds' time counted in.
     Moved { from: usize, to: usize, steps: usize, ms: f64 },
-    /// The start stays where it was (`from`), or where a step that landed
-    /// elsewhere left it.
+    /// The start was not moved to the floor (`from`: where it was).
     Not { from: usize, why: NoWalk },
 }
 
-/// Moves where base-less searches of this process start down to `floor`
-/// ([`walk_plan`], over the free stretches under `top`), and releases
-/// everything it reserved. The start stays where the last reservation
-/// landed.
+/// Tries to move where base-less searches of this process start down to
+/// `floor` ([`walk_plan`], over the free stretches under `top`), and
+/// releases everything it reserved.
 ///
-/// The placement this rests on is inferred, not a rule of the system. In a
-/// test process on one PC (`tests/titlebar_steer.rs`, four runs of four) the
-/// one reservation of the stretch under the start landed lower in that
-/// stretch, at once, and the start did not move: [`NoWalk::Elsewhere`].
-/// Callers must go on without the walk then.
+/// The placement this rests on was inferred, and the one PC it was tried on
+/// (Windows 11, test processes, `tests/titlebar_steer.rs`) does not follow
+/// it. With only what is free above the start held, the step's reservation
+/// landed elsewhere, at a low fit (7 runs of 7). With its stretch the only
+/// fit, it lands there at once, and the start stays where it was (3 runs of
+/// 3 in a trial, and the kernel step since): a reservation this large is
+/// placed without the search that moves the start ([`WALK_STEP_LEAST`]).
+/// Small reservations kept one under the other do move it, at the slow
+/// search's own rate (200 GiB in 1.5 s in a trial), which gains nothing. So
+/// on that PC every walk ends in [`Walk::Not`], and callers must go on
+/// without it ([`limit_after`]).
 pub fn walk_down(floor: usize, top: usize, cross_most: usize) -> Walk {
     let from = search_start();
     if from == 0 {
@@ -480,20 +529,51 @@ pub fn walk_down(floor: usize, top: usize, cross_most: usize) -> Walk {
     let Some((targets, holds)) = walk_plan(&free_stretches(top), from, floor, cross_most) else {
         return Walk::Not { from, why: NoWalk::NoPlan };
     };
+    walk_steps(from, &targets, &holds, HOLD_MOST, &search_start, &|t| {
+        // SAFETY: reserves addresses only; the base is the system's choice.
+        unsafe { VirtualAlloc(std::ptr::null(), t.len, MEM_RESERVE, PAGE_NOACCESS) as usize }
+    })
+}
+
+/// The steps of a walk from `from`: under `holds`, each of `targets` is
+/// reserved with `reserve` (where it landed; 0: refused) while the later
+/// ones that could take it are held too ([`walk_also`]); then everything is
+/// released, and `start` says where searches start now. Given up at the
+/// first step that does not land on its stretch's base, or when the holds
+/// have stood `most` before a step (a release waits for the system's search
+/// to end, so no other thread could cut a step short as [`attempt`]'s watch
+/// does: the limit is looked at between steps).
+fn walk_steps(
+    from: usize,
+    targets: &[Stretch],
+    holds: &[Stretch],
+    most: Duration,
+    start: &dyn Fn() -> usize,
+    reserve: &dyn Fn(Stretch) -> usize,
+) -> Walk {
+    let Some(last) = targets.last() else { return Walk::NotNeeded(from) };
     let began = Instant::now();
-    let Some(held) = Held::take(&holds) else {
+    let Some(held) = Held::take(holds) else {
         return Walk::Not { from, why: NoWalk::Holds };
     };
     let mut kept = Vec::new();
     let mut why = None;
-    for t in &targets {
-        // SAFETY: reserves addresses only; the base is the system's choice.
-        let at = unsafe { VirtualAlloc(std::ptr::null(), t.len, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+    for (i, t) in targets.iter().enumerate() {
+        if began.elapsed() > most {
+            why = Some(NoWalk::Slow);
+            break;
+        }
+        let Some(also) = Held::take(&walk_also(targets, i)) else {
+            why = Some(NoWalk::Holds);
+            break;
+        };
+        let at = reserve(*t);
+        drop(also);
         if at != 0 {
             kept.push(at);
         }
         if at != t.base {
-            why = Some(NoWalk::Elsewhere(at));
+            why = Some(if at == 0 { NoWalk::Refused } else { NoWalk::Elsewhere(at) });
             break;
         }
     }
@@ -502,10 +582,17 @@ pub fn walk_down(floor: usize, top: usize, cross_most: usize) -> Walk {
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
     drop(held);
-    match why {
-        Some(why) => Walk::Not { from, why },
-        None => Walk::Moved { from, to: targets[targets.len() - 1].base, steps: targets.len(), ms: ms(began.elapsed()) },
+    let ms = ms(began.elapsed());
+    if let Some(why) = why {
+        return Walk::Not { from, why };
     }
+    // Landing in the stretch is not the start moving there: only where the
+    // next search starts says so.
+    let now = start();
+    if now == 0 || now > last.base {
+        return Walk::Not { from, why: NoWalk::Stayed(now) };
+    }
+    Walk::Moved { from, to: last.base, steps: targets.len(), ms }
 }
 
 /// Where a mapping landed.
@@ -1809,26 +1896,71 @@ mod tests {
 
     #[test]
     fn walk_plan_steps_down_the_free_stretches_under_the_start_to_the_floor() {
-        let free = [s(8 * GIB, GIB), s(TOP - GIB, 3 * GIB), s(TOP + 4 * GIB, GIB), s(TOP + 6 * GIB, 4 * GIB), s(TOP + 20 * GIB, 100 * GIB)];
-        let (targets, holds) = walk_plan(&free, TOP + 8 * GIB, TOP, 8 * GIB).expect("a plan");
-        assert_eq!(targets, vec![s(TOP + 6 * GIB, 2 * GIB), s(TOP + 4 * GIB, GIB), s(TOP, 2 * GIB)]);
-        // Everything free at or above the start is held.
-        assert_eq!(holds, vec![s(TOP + 8 * GIB, 2 * GIB), s(TOP + 20 * GIB, 100 * GIB)]);
+        let free = [
+            s(8 * GIB, GIB),
+            s(TOP - GIB, 9 * GIB),
+            s(TOP + 10 * GIB, 4 * GIB),
+            s(TOP + 16 * GIB, 14 * GIB),
+            s(TOP + 40 * GIB, 100 * GIB),
+        ];
+        let (targets, holds) = walk_plan(&free, TOP + 24 * GIB, TOP, 8 * GIB).expect("a plan");
+        assert_eq!(targets, vec![s(TOP + 16 * GIB, 8 * GIB), s(TOP + 10 * GIB, 4 * GIB), s(TOP, 8 * GIB)]);
+        // Held: everything free at or above the start, and what touches a
+        // step under the floor. The short stretch far under it takes no step.
+        assert_eq!(holds, vec![s(TOP - GIB, GIB), s(TOP + 24 * GIB, 6 * GIB), s(TOP + 40 * GIB, 100 * GIB)]);
+    }
+
+    /// The later steps of a walk that could take step `i`'s reservation,
+    /// written apart from the code under test.
+    fn later_fits(targets: &[Stretch], i: usize) -> Vec<Stretch> {
+        targets[i + 1..].iter().copied().filter(|t| t.len >= targets[i].len).collect()
+    }
+
+    #[test]
+    fn walk_plan_leaves_each_step_its_stretch_as_the_only_fit() {
+        let free = [
+            s(GIB, GIB),
+            s(8 * GIB, 40 * GIB),
+            s(100 * GIB, 2 * GIB),
+            s(TOP - 16 * GIB, 24 * GIB),
+            s(TOP + 9 * GIB, GIB),
+            s(TOP + 12 * GIB, 6 * GIB),
+            s(TOP + 20 * GIB, 105 * GIB),
+        ];
+        let (targets, holds) = walk_plan(&free, TOP + 25 * GIB, TOP, 8 * GIB).expect("a plan");
+        assert_eq!(targets, vec![s(TOP + 20 * GIB, 5 * GIB), s(TOP + 12 * GIB, 6 * GIB), s(TOP, 8 * GIB)]);
+        for (i, t) in targets.iter().enumerate() {
+            // Taken at step `i`: the holds, the steps before it (kept), and
+            // the later steps that could take it (held for this step).
+            let mut taken = holds.clone();
+            taken.extend(&targets[..i]);
+            taken.extend(later_fits(&targets, i));
+            let fits: Vec<Stretch> = minus(&free, &taken).into_iter().filter(|f| f.len >= t.len).collect();
+            assert_eq!(fits, vec![*t], "step {i}");
+        }
+        for h in &holds {
+            assert_eq!((h.base % GRAIN, h.len % GRAIN), (0, 0), "{h:?}");
+            assert!(free.iter().any(|f| f.base <= h.base && h.end() <= f.end()), "{h:?} is not free");
+        }
+        // What cannot take any step stays free for the other threads.
+        assert!(holds.iter().all(|h| h.base != GIB && h.base != 100 * GIB && h.base != TOP + 9 * GIB), "{holds:?}");
     }
 
     #[test]
     fn walk_plan_refusals_and_edges() {
-        let free = [s(TOP + GIB, GIB), s(TOP + 20 * GIB, GIB)];
+        let free = [s(TOP + GIB, 4 * GIB), s(TOP + 20 * GIB, 4 * GIB)];
         // A start at or under the floor: nothing to do.
         assert_eq!(walk_plan(&free, TOP, TOP, 8 * GIB), Some((vec![], vec![])));
         // A walk that would cross more taken addresses than allowed.
         assert_eq!(walk_plan(&free, TOP + 20 * GIB, TOP, 8 * GIB), None);
         // Nothing free under the start.
         assert_eq!(walk_plan(&[s(TOP + 20 * GIB, GIB)], TOP + 20 * GIB, TOP, 64 * GIB), None);
-        // A stretch under the smallest size is passed over, not a step.
-        let slivers = [s(TOP + GIB, GIB), s(TOP + 3 * GIB, 16 * MIB), s(TOP + 4 * GIB, GIB)];
-        let (targets, _) = walk_plan(&slivers, TOP + 5 * GIB, TOP, 8 * GIB).expect("a plan");
-        assert_eq!(targets, vec![s(TOP + 4 * GIB, GIB), s(TOP + GIB, GIB)]);
+        // A stretch under the smallest step is passed over, not a step.
+        let slivers = [s(TOP + GIB, 4 * GIB), s(TOP + 6 * GIB, 4 * GIB - GRAIN), s(TOP + 11 * GIB, 4 * GIB)];
+        let (targets, holds) = walk_plan(&slivers, TOP + 15 * GIB, TOP, 8 * GIB).expect("a plan");
+        assert_eq!(targets, vec![s(TOP + 11 * GIB, 4 * GIB), s(TOP + GIB, 4 * GIB)]);
+        assert_eq!(holds, vec![]);
+        assert_eq!(WALK_STEP_LEAST, 4 * GIB);
     }
 
     #[test]
@@ -1838,7 +1970,7 @@ mod tests {
         let start = TOP + 577 * GIB;
         let (targets, holds) = walk_plan(&free, start, TOP, WALK_CROSS_MOST).expect("a plan");
         assert_eq!(targets, vec![s(TOP, 577 * GIB)]);
-        assert_eq!(holds, vec![s(start, 2000 * GIB - GIB - 577 * GIB)]);
+        assert_eq!(holds, vec![s(TOP - GIB, GIB), s(start, 2000 * GIB - GIB - 577 * GIB)]);
         // The same distance with 100 GiB of it taken, in the way: past the budget.
         let cut = [s(TOP - GIB, 201 * GIB), s(TOP + 300 * GIB, 1000 * GIB)];
         assert_eq!(walk_plan(&cut, start, TOP, WALK_CROSS_MOST), None);
@@ -1869,6 +2001,129 @@ mod tests {
         };
         assert_eq!(walk_plan(&above(HOLDS_MOST), TOP + 4 * GIB, TOP, GIB).map(|p| p.1.len()), Some(HOLDS_MOST));
         assert_eq!(walk_plan(&above(HOLDS_MOST + 1), TOP + 4 * GIB, TOP, GIB), None);
+    }
+
+    #[test]
+    fn walk_also_names_the_later_steps_that_could_take_a_step() {
+        let targets = [s(TOP + 20 * GIB, 5 * GIB), s(TOP + 12 * GIB, 6 * GIB), s(TOP + 6 * GIB, 4 * GIB), s(TOP, 5 * GIB)];
+        for i in 0..targets.len() {
+            assert_eq!(walk_also(&targets, i), later_fits(&targets, i), "step {i}");
+        }
+        assert_eq!(walk_also(&targets, 0), vec![targets[1], targets[3]]);
+        assert_eq!(walk_also(&targets, 1), vec![]);
+    }
+
+    /// A free stretch of 1 GiB far from where the process's searches start
+    /// (the middle of the largest free stretch), for reservations at
+    /// addresses of a test's own choosing: nothing else lands there.
+    fn far() -> Stretch {
+        let largest = free_stretches(user_top()).into_iter().max_by_key(|f| f.len).expect("a free stretch");
+        s((largest.base + largest.len / 2) / GIB * GIB, GIB)
+    }
+
+    fn reserve_at(at: usize, len: usize) -> usize {
+        // SAFETY: reserves addresses only.
+        unsafe { VirtualAlloc(at as *const _, len, MEM_RESERVE, PAGE_NOACCESS) as usize }
+    }
+
+    fn state(at: usize) -> u32 {
+        query(at).expect("a query").State
+    }
+
+    #[test]
+    fn walk_steps_moved_when_every_step_lands_and_the_start_follows() {
+        let _one = one();
+        let f = far();
+        let targets = [s(f.base + 512 * MIB, 64 * MIB), s(f.base, 64 * MIB)];
+        let seen = std::cell::RefCell::new(Vec::new());
+        let walk = walk_steps(f.end(), &targets, &[], HOLD_MOST, &|| f.base, &|t| {
+            seen.borrow_mut().push(t);
+            reserve_at(t.base, t.len)
+        });
+        assert!(matches!(walk, Walk::Moved { from, to, steps: 2, .. } if from == f.end() && to == f.base), "{walk:x?}");
+        assert_eq!(*seen.borrow(), targets);
+        assert!(targets.iter().all(|t| state(t.base) == MEM_FREE), "a step's reservation was left");
+        assert_eq!(live_holds(), 0);
+    }
+
+    #[test]
+    fn walk_steps_not_moved_when_the_start_stays_above_the_last_step() {
+        let _one = one();
+        let f = far();
+        let targets = [s(f.base, 64 * MIB)];
+        // Every step lands, and searches start where they did, or anywhere above the last step's base.
+        for now in [f.end(), f.base + GRAIN, 0] {
+            let walk = walk_steps(f.end(), &targets, &[], HOLD_MOST, &|| now, &|t| reserve_at(t.base, t.len));
+            assert_eq!(walk, Walk::Not { from: f.end(), why: NoWalk::Stayed(now) }, "{now:#x}");
+            assert_eq!(state(f.base), MEM_FREE);
+        }
+    }
+
+    #[test]
+    fn walk_steps_gives_up_and_releases_at_a_step_that_lands_elsewhere_or_is_refused() {
+        let _one = one();
+        let f = far();
+        let targets = [s(f.base + 512 * MIB, 64 * MIB), s(f.base + 128 * MIB, 64 * MIB), s(f.base, 64 * MIB)];
+        let other = f.base + 256 * MIB;
+        let seen = std::cell::Cell::new(0);
+        let walk = walk_steps(f.end(), &targets, &[], HOLD_MOST, &|| panic!("the start is not asked"), &|t| {
+            seen.set(seen.get() + 1);
+            if t == targets[0] { reserve_at(t.base, t.len) } else { reserve_at(other, t.len) }
+        });
+        assert_eq!(walk, Walk::Not { from: f.end(), why: NoWalk::Elsewhere(other) });
+        assert_eq!(seen.get(), 2, "no step after the one that landed elsewhere");
+        for at in [targets[0].base, other, targets[2].base] {
+            assert_eq!(state(at), MEM_FREE, "{at:#x} was left reserved");
+        }
+        let walk = walk_steps(f.end(), &targets, &[], HOLD_MOST, &|| panic!("the start is not asked"), &|_| 0);
+        assert_eq!(walk, Walk::Not { from: f.end(), why: NoWalk::Refused });
+    }
+
+    #[test]
+    fn walk_steps_holds_the_later_steps_that_could_take_a_step_while_it_is_made() {
+        let _one = one();
+        let f = far();
+        let targets = [s(f.base + 512 * MIB, 64 * MIB), s(f.base + 256 * MIB, 128 * MIB), s(f.base, 64 * MIB)];
+        let holds = [s(f.base + 768 * MIB, 64 * MIB)];
+        let seen = std::cell::RefCell::new(Vec::new());
+        let walk = walk_steps(f.end(), &targets, &holds, HOLD_MOST, &|| f.base, &|t| {
+            seen.borrow_mut().push([holds[0].base, targets[1].base, targets[2].base].map(state));
+            reserve_at(t.base, t.len)
+        });
+        assert!(matches!(walk, Walk::Moved { .. }), "{walk:x?}");
+        // The walk's holds stand at every step; a later step is held while
+        // one it could take is made, and free when its own turn comes.
+        assert_eq!(
+            *seen.borrow(),
+            vec![
+                [MEM_RESERVE, MEM_RESERVE, MEM_RESERVE],
+                [MEM_RESERVE, MEM_FREE, MEM_FREE],
+                [MEM_RESERVE, MEM_RESERVE, MEM_FREE]
+            ]
+        );
+        assert_eq!(live_holds(), 0);
+        assert_eq!([holds[0].base, targets[1].base, targets[2].base].map(state), [MEM_FREE; 3]);
+    }
+
+    #[test]
+    fn walk_steps_makes_no_step_once_the_holds_stood_their_longest_or_could_not_be_taken() {
+        let _one = one();
+        let f = far();
+        let targets = [s(f.base + 512 * MIB, 64 * MIB), s(f.base, 64 * MIB)];
+        let seen = std::cell::Cell::new(0);
+        let walk = walk_steps(f.end(), &targets, &[], Duration::from_millis(10), &|| f.base, &|t| {
+            seen.set(seen.get() + 1);
+            std::thread::sleep(Duration::from_millis(40));
+            reserve_at(t.base, t.len)
+        });
+        assert_eq!(walk, Walk::Not { from: f.end(), why: NoWalk::Slow });
+        assert_eq!(seen.get(), 1);
+        assert_eq!(state(targets[0].base), MEM_FREE);
+        // A hold off the 64 KiB lines cannot be taken: no step is made.
+        let off = [s(f.base + 768 * MIB + 4096, GRAIN)];
+        let walk = walk_steps(f.end(), &targets, &off, HOLD_MOST, &|| f.base, &|_| panic!("a step without the holds"));
+        assert_eq!(walk, Walk::Not { from: f.end(), why: NoWalk::Holds });
+        assert_eq!(live_holds(), 0);
     }
 
     #[test]

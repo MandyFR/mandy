@@ -19,8 +19,8 @@ use std::io::Write;
 use std::time::Instant;
 
 use leonida_gpu::titlebar::{
-    GRAIN, Held, Landing, Mode, PLUG_MOST, Plug, Stretch, WALK_CROSS_MOST, Walk, Want, crossing, free_stretches,
-    landing, live_holds, plan, plug_plan, search_start, user_top, walk_down, walk_plan,
+    GRAIN, Held, Landing, Mode, NoWalk, PLUG_MOST, Plug, Stretch, WALK_CROSS_MOST, Walk, Want, crossing,
+    free_stretches, landing, live_holds, plan, plug_plan, search_start, user_top, walk_down, walk_plan,
 };
 use windows_sys::Win32::System::Memory::{
     MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
@@ -294,31 +294,69 @@ fn a_plain_reservation_without_holds_is_recorded() {
     print!("[not steered: landed {at:#x}: {:x?}; the system's search took {searched:.3?}] ", landing(at, w.size, &w));
 }
 
-/// The start is moved to the window's end by reservations that cross
-/// nothing taken: under a second, where the slow search takes seconds a TiB.
-/// The steering steps after this one then start from there. Where the
-/// system places the walk's reservation otherwise the walk gives up, which
-/// is recorded and not judged: the steering after it then searches slowly.
+/// Whether every address of `range` is free.
+fn all_free(range: Stretch) -> bool {
+    let mut at = range.base;
+    while at < range.end() {
+        let info = query(at);
+        if info.State != MEM_FREE {
+            return false;
+        }
+        at = info.BaseAddress as usize + info.RegionSize;
+    }
+    true
+}
+
+/// The walk: each step's reservation has its stretch as the only fit, and
+/// the start is judged by where the next search starts. Where the system
+/// places the reservation without moving its start the walk gives up, and
+/// the steering after it searches slowly: which of the two happens is
+/// recorded, not judged (on the PC this was written on it is always the
+/// second). Judged either way: nothing the walk reserved is left, a walk
+/// that was planned is tried, and one that says it moved the start did.
 fn walking_the_start_down_is_quick() {
     let before = search_start();
     // The plan the walk makes of the same address space, for the record.
-    let planned = walk_plan(&free_stretches(user_top()), before, TOP, WALK_CROSS_MOST);
+    let free = free_stretches(user_top());
+    let planned = walk_plan(&free, before, TOP, WALK_CROSS_MOST);
     let walked = walk_down(TOP, user_top(), WALK_CROSS_MOST);
     let after = search_start();
     print!("[searches started at {before:#x}, {walked:x?}, start at {after:#x} now] ");
     if let Some((targets, holds)) = &planned {
         print!("[planned {} steps under {} holds: {targets:x?}] ", targets.len(), holds.len());
+        for t in targets {
+            assert!(all_free(*t), "the walk left a reservation in {t:x?}");
+        }
     }
     assert_eq!(live_holds(), 0);
     match walked {
         Walk::NotNeeded(_) => assert!(before <= TOP, "{before:#x}"),
         Walk::Moved { from, to, ms, .. } => {
             assert_eq!(from, before);
-            assert!(to < from && after < before, "the start did not move down: {after:#x}");
-            assert!(after <= TOP + 64 * GIB, "the start is still far above the window: {after:#x}");
+            assert!(to < from && after <= to, "the start did not move down to the last step: {after:#x}");
             assert!(ms < 1000.0, "the walk took {ms} ms");
         }
-        Walk::Not { why, .. } => print!("[passed over: {why:x?}] "),
+        Walk::Not { from, why } => {
+            assert_eq!(from, before);
+            print!("[passed over: {why:x?}] ");
+            if before > TOP {
+                assert_eq!(planned.is_none(), why == NoWalk::NoPlan, "the walk and its plan disagree");
+            }
+            match why {
+                NoWalk::Elsewhere(at) => {
+                    // The free stretch the reservation was put in, and that it is free again.
+                    let holder = free.iter().find(|f| f.base <= at && at < f.end());
+                    print!("[it landed in the free stretch {holder:x?}] ");
+                    assert_eq!(query(at).State, MEM_FREE, "the walk left its reservation at {at:#x}");
+                    assert_eq!(after, before, "a step that landed elsewhere moved the start");
+                }
+                NoWalk::Stayed(now) => {
+                    assert_eq!(now, before, "the walk says the start stayed, at another address");
+                    assert_eq!(after, before);
+                }
+                _ => {}
+            }
+        }
     }
 }
 
