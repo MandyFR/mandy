@@ -49,10 +49,11 @@ pub fn host_rdna2() -> bool {
 /// Whether the PCI device id of an AMD adapter is a discrete RDNA 2 chip: Navi 21
 /// (`0x73A0`-`0x73BF`), Navi 22 (`0x73C0`-`0x73DF`), Navi 23 (`0x73E0`-`0x73FF`) and
 /// Navi 24 (`0x7420`-`0x743F`), the ranges the public PCI id lists give those chips.
-/// RDNA 1 (Navi 10-14) is below them, RDNA 3 starts with Navi 31 at `0x7440`; the
-/// RDNA 2 graphics of the APUs have ids of their own and are not counted.
+/// RDNA 1 (Navi 10-14) is below them, RDNA 3 starts with Navi 31 at `0x7440`, but for
+/// `0x73F0` (RX 7600M XT, a Navi 33 among Navi 23's ids); the RDNA 2 graphics of the APUs
+/// have ids of their own and are not counted.
 pub fn rdna2_device(device: u32) -> bool {
-    matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)
+    matches!(device, 0x73A0..=0x73EF | 0x73F1..=0x73FF | 0x7420..=0x743F)
 }
 
 /// A switch's word: `Some(true)` for `1`/`on`/`true`/`yes`, `Some(false)` for
@@ -278,9 +279,9 @@ mod tests {
         for id in [0x73A5, 0x73AF, 0x73BF, 0x73DF, 0x73FF, 0x73EF, 0x743F, 0x7422, 0x73A0, 0x7420] {
             assert!(rdna2_device(id), "{id:#06x}");
         }
-        // RX 5700 XT (RDNA 1), 7900 XTX, 7800 XT, 7600 (RDNA 3), 9070 XT (RDNA 4), an
-        // APU's graphics, and the ids just outside the ranges.
-        for id in [0x731F, 0x744C, 0x747E, 0x7480, 0x7550, 0x164E, 0x739F, 0x7400, 0x741F, 0x7440] {
+        // RX 5700 XT (RDNA 1), 7900 XTX, 7800 XT, 7600, 7600M XT (RDNA 3), 9070 XT
+        // (RDNA 4), an APU's graphics, and the ids just outside the ranges.
+        for id in [0x731F, 0x744C, 0x747E, 0x7480, 0x73F0, 0x7550, 0x164E, 0x739F, 0x7400, 0x741F, 0x7440] {
             assert!(!rdna2_device(id), "{id:#06x}");
         }
     }
