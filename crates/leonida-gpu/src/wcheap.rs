@@ -798,6 +798,12 @@ pub fn locked(lock: Lock) {
     if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    if let Some(resource) = lock.resource
+        && is_taken(&resource)
+    {
+        crate::titlecensus::taken_lock_opened(resource.memory);
+    }
     crate::finals::end(lock.ptr, end, Ended::LockOpened);
     #[cfg(feature = "diagnostics")]
     {
@@ -908,6 +914,11 @@ pub fn unlocking(lock: Lock) {
             && let Some(b) = registry().get_mut(&resource.memory)
         {
             b.lock_uploads += 1;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let ring = registry().get(&resource.memory).is_some_and(|b| b.ring);
+            crate::titlecensus::taken_lock_closed(resource.memory, resource.len, ring);
         }
         // The member's bytes as the close leaves them (diagnostics).
         #[cfg(feature = "diagnostics")]
@@ -1037,6 +1048,9 @@ pub fn released(memory: usize, cpu_kind: u8) {
     if crate::copyback::readbacks::released(memory) {
         crate::regions::untake(memory);
         crate::shadow::let_go_taken(memory as u64);
+        // (Its copy is a taken one too: the census noted its uses.)
+        #[cfg(feature = "diagnostics")]
+        crate::titlecensus::taken_gone(memory);
         if registry_on() {
             registry().remove(&memory);
         }
@@ -1047,6 +1061,8 @@ pub fn released(memory: usize, cpu_kind: u8) {
     }
     if crate::regions::untake(memory) {
         crate::shadow::let_go_taken(memory as u64);
+        #[cfg(feature = "diagnostics")]
+        crate::titlecensus::taken_gone(memory);
         #[cfg(feature = "diagnostics")]
         counts::add(counts::TAKEN_RELEASED, 1);
     }

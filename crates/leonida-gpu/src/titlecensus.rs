@@ -40,9 +40,16 @@ pub(crate) enum K {
     RefusedBudget,
     RefusedMost,
     RefusedNotMade,
+    TakenUsedOpen,
+    TakenLockInFlight,
+    TakenLockRecent,
+    TakenCloseRing,
+    TakenCloseRingBytes,
+    TakenCloseOther,
+    TakenCloseOtherBytes,
 }
 
-const KINDS: usize = K::RefusedNotMade as usize + 1;
+const KINDS: usize = K::TakenCloseOtherBytes as usize + 1;
 /// Read sites kept apart; reads from more places count as [`OTHER`].
 pub(crate) const SITES_MOST: usize = 32;
 /// The site the reads past [`SITES_MOST`] places are kept under.
@@ -292,6 +299,77 @@ pub(crate) fn lines(counts: &[u64; KINDS], sites: &[Site], frames: f64) -> Vec<S
     out
 }
 
+/// Whether work carried by submission `carried_by` at the earliest (0: none)
+/// may not have finished on the card, with `finished` the last finished.
+pub(crate) fn in_flight(carried_by: u64, finished: u64) -> bool {
+    carried_by != 0 && finished < carried_by
+}
+
+#[derive(Clone, Copy, Default)]
+struct Flight {
+    /// Write locks open on the buffer.
+    open: u32,
+    /// The earliest submission that carries the last list that used it.
+    carried_by: u64,
+    /// The frame of that use.
+    frame: u64,
+}
+
+/// Taken buffers' uses by lists and their write locks, by start.
+#[derive(Default)]
+pub(crate) struct Flights {
+    by: std::collections::BTreeMap<usize, Flight>,
+}
+
+impl Flights {
+    /// A list used the buffer's copy, with `started` the last submission
+    /// started, in `frame`. Whether a write lock on it is open.
+    pub(crate) fn used(&mut self, start: usize, started: u64, frame: u64) -> bool {
+        let f = self.by.entry(start).or_default();
+        (f.carried_by, f.frame) = (started + 1, frame);
+        f.open > 0
+    }
+
+    /// A write lock opens, with `finished` the last submission finished, in
+    /// `frame`: whether work that used the buffer may not have finished on
+    /// the card, and whether a list used it in this frame or the one before.
+    pub(crate) fn opened(&mut self, start: usize, finished: u64, frame: u64) -> (bool, bool) {
+        let f = self.by.entry(start).or_default();
+        f.open += 1;
+        (in_flight(f.carried_by, finished), f.carried_by != 0 && frame <= f.frame + 1)
+    }
+
+    /// A write lock on the buffer closes.
+    pub(crate) fn closed(&mut self, start: usize) {
+        if let Some(f) = self.by.get_mut(&start) {
+            f.open = f.open.saturating_sub(1);
+        }
+    }
+
+    /// The buffer is released.
+    pub(crate) fn gone(&mut self, start: usize) {
+        self.by.remove(&start);
+    }
+}
+
+/// The taken buffers' line.
+pub(crate) fn taken_line(counts: &[u64; KINDS], frames: f64) -> String {
+    let n = |k: K| counts[k as usize] as f64 / frames;
+    let mb = |k: K| counts[k as usize] as f64 / 1e6 / frames;
+    format!(
+        "  taken buffers per frame: uses by lists under an open write lock {:.2}; write locks opened while work using \
+         the buffer had not finished on the card {:.2}, opened within a frame of a use {:.2}; sent up at a write lock's \
+         close: ring members {:.1} ({:.2} MB), others {:.1} ({:.2} MB)",
+        n(K::TakenUsedOpen),
+        n(K::TakenLockInFlight),
+        n(K::TakenLockRecent),
+        n(K::TakenCloseRing),
+        mb(K::TakenCloseRingBytes),
+        n(K::TakenCloseOther),
+        mb(K::TakenCloseOtherBytes),
+    )
+}
+
 /// The lines of the later counters over `frames` frames.
 pub(crate) fn more_lines(more: &More, frames: f64) -> Vec<String> {
     use crate::wcheap::Kind;
@@ -365,6 +443,52 @@ pub(crate) fn texture_read(reader: TexReader, address: u64, runs: &[(u64, u64)])
     }
 }
 
+#[cfg(feature = "diagnostics")]
+static FLIGHTS: Mutex<Flights> = Mutex::new(Flights { by: std::collections::BTreeMap::new() });
+
+#[cfg(feature = "diagnostics")]
+fn flights() -> std::sync::MutexGuard<'static, Flights> {
+    FLIGHTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A list used the copy of the taken buffer at `start`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn taken_used(start: usize) {
+    if on() && flights().used(start, crate::host::started(), crate::frame::current()) {
+        CENSUS.add(K::TakenUsedOpen, 1);
+    }
+}
+
+/// A write lock opened on the taken buffer at `start`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn taken_lock_opened(start: usize) {
+    if on() {
+        let (flying, recent) = flights().opened(start, crate::host::finished(), crate::frame::current());
+        CENSUS.add(K::TakenLockInFlight, u64::from(flying));
+        CENSUS.add(K::TakenLockRecent, u64::from(recent));
+    }
+}
+
+/// A write lock closed on the taken buffer at `start` (`len` bytes sent up; `ring`: a ring member).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn taken_lock_closed(start: usize, len: usize, ring: bool) {
+    if on() {
+        flights().closed(start);
+        let (n, bytes) =
+            if ring { (K::TakenCloseRing, K::TakenCloseRingBytes) } else { (K::TakenCloseOther, K::TakenCloseOtherBytes) };
+        CENSUS.add(n, 1);
+        CENSUS.add(bytes, len as u64);
+    }
+}
+
+/// The taken buffer at `start` is released.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn taken_gone(start: usize) {
+    if on() {
+        flights().gone(start);
+    }
+}
+
 /// A texture of `shape` was uploaded at an event ([`Census::upload`]).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn upload(shape: UploadShape, tiled: u64, uploaded: u64) {
@@ -383,6 +507,7 @@ pub(crate) fn report(frames: f64) {
     for line in lines(&counts, &sites, frames) {
         tracing::debug!("{line}");
     }
+    tracing::debug!("{}", taken_line(&counts, frames));
     for line in more_lines(&CENSUS.take_more(), frames) {
         tracing::debug!("{line}");
     }
@@ -643,6 +768,41 @@ mod tests {
             "  texture uploads at events per frame, format 71 swizzle 5 2D 8-byte elements: 2.0 (0.13 MB tiled, 0.11 MB uploaded)"
         );
         assert!(census.take_more().shapes.is_empty());
+    }
+
+    #[test]
+    fn taken_buffers_flights_and_open_uses() {
+        // The earliest submission that can carry a use is the one after the last started.
+        assert!(!in_flight(0, 10), "never used");
+        assert!(in_flight(8, 7));
+        assert!(!in_flight(8, 8));
+        let mut f = Flights::default();
+        // Used by a list while no lock is open, with submission 7 the last started.
+        assert!(!f.used(0x1000, 7, 100));
+        // A write lock opens while submission 8 has not finished, in the same frame.
+        assert_eq!(f.opened(0x1000, 7, 100), (true, true));
+        // A list uses it while that lock is open.
+        assert!(f.used(0x1000, 8, 100));
+        f.closed(0x1000);
+        assert!(!f.used(0x1000, 9, 101));
+        // Submission 10 finished, three frames later: neither in flight nor recent.
+        assert_eq!(f.opened(0x1000, 10, 104), (false, false));
+        f.closed(0x1000);
+        f.gone(0x1000);
+        assert_eq!(f.opened(0x1000, 0, 104), (false, false), "a new buffer at the address");
+        let census = Census::new();
+        census.add(K::TakenUsedOpen, 1);
+        census.add(K::TakenLockInFlight, 2);
+        census.add(K::TakenLockRecent, 3);
+        census.add(K::TakenCloseRing, 8);
+        census.add(K::TakenCloseRingBytes, 7_790_000);
+        let (counts, _) = census.take();
+        assert_eq!(
+            taken_line(&counts, 1.0),
+            "  taken buffers per frame: uses by lists under an open write lock 1.00; write locks opened while work using \
+             the buffer had not finished on the card 2.00, opened within a frame of a use 3.00; sent up at a write lock's \
+             close: ring members 8.0 (7.79 MB), others 0.0 (0.00 MB)"
+        );
     }
 
     #[test]
