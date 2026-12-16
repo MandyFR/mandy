@@ -171,6 +171,11 @@ export function crashBody(run: Failed, reachedPlaying: boolean): string {
   return parts.join(' ')
 }
 
+/** A start refused for a path never chosen (config.rs `NOT_SET`, always in English): Settings › Game & Paths mends it. */
+export function missingPath(run: Failed): boolean {
+  return run.refused === true && run.message.includes('is not set. Choose it in Settings → Game & Paths')
+}
+
 /**
  * The body of the notice of a recommend answer (Apply, "Not now") that failed, in the language: process.rs's sentences
  * (`recommend`, `answer_failed`) said again, with leonida.exe's own last stderr line kept as it is. Any other text is the

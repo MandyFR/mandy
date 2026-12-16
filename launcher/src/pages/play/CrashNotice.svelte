@@ -1,6 +1,6 @@
 <script lang="ts">
   import { t } from '../../lib/i18n/index.svelte'
-  import { crashBody } from '../../lib/state/playView'
+  import { crashBody, missingPath } from '../../lib/state/playView'
   import type { RunState } from '../../lib/state/run'
   import Notice from '../../lib/ui/Notice.svelte'
 
@@ -9,6 +9,7 @@
     reachedPlaying,
     onconsole,
     onexport,
+    onpaths,
     ondismiss,
   }: {
     run: Extract<RunState, { kind: 'failed' }>
@@ -16,6 +17,8 @@
     reachedPlaying: boolean
     onconsole: () => void
     onexport: () => void
+    /** Opens Settings › Game & Paths, offered when a path the start needs was never chosen. */
+    onpaths: () => void
     ondismiss: () => void
   } = $props()
 
@@ -23,15 +26,18 @@
   const refusedTitle = $derived(
     run.refused ? (run.processKind === 'shaders' ? 'play.notice.compile_refused' : 'play.notice.start_refused') : null,
   )
+  const actions = $derived([
+    // Nothing ran, so there is no log to export: the way to the path instead.
+    ...(missingPath(run) ? [{ label: t('play.notice.open_paths'), onclick: onpaths }] : []),
+    { label: t('play.notice.open_console'), onclick: onconsole },
+    ...(missingPath(run) ? [] : [{ label: t('play.notice.export_logs'), onclick: onexport }]),
+  ])
 </script>
 
 <Notice
   tone="error"
   title={t(refusedTitle ?? 'play.notice.crashed')}
   body={crashBody(run, reachedPlaying)}
-  actions={[
-    { label: t('play.notice.open_console'), onclick: onconsole },
-    { label: t('play.notice.export_logs'), onclick: onexport },
-  ]}
+  {actions}
   {ondismiss}
 />

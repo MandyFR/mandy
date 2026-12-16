@@ -47,7 +47,7 @@ export interface Config {
   paths: Paths
   launch: LaunchOptions
   theme: Theme
-  /** The launcher's language (en, fr, es, pt, de), "" to follow Windows'. */
+  /** The launcher's language (en, fr, es, pt, de, ru), "" to follow Windows'. */
   language: string
   /**
    * The first start asked whether to make the Desktop and Start menu shortcuts, whatever the answer: not asked again. An
@@ -208,13 +208,14 @@ export type ModKind = 'menu' | 'camera' | 'picture' | 'scripts' | 'multiplayer' 
 /** Where a mod is (mods.rs `State`): byHand is a mod whose files are there without the launcher's record of them. */
 export type ModState = 'notInstalled' | 'installed' | 'update' | 'changed' | 'byHand'
 
-/** A catalogue text in the launcher's five languages. */
+/** A catalogue text in the launcher's six languages. */
 export interface ModTexts {
   en: string
   fr: string
   de: string
   es: string
   pt: string
+  ru: string
 }
 
 export interface ModStatus {

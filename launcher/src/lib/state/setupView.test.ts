@@ -179,6 +179,7 @@ describe('the shaders row', () => {
       de: 'Pipelines in unter einer Sekunde geprüft',
       es: 'Pipelines comprobados en menos de un segundo',
       pt: 'Pipelines verificados em menos de um segundo',
+      ru: 'Пайплайны проверены меньше чем за секунду',
     }
     for (const lang of LANGS) {
       i18n.setLang(lang)

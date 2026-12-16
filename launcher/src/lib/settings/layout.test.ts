@@ -7,6 +7,7 @@ import en from '../i18n/locales/en.json'
 import es from '../i18n/locales/es.json'
 import fr from '../i18n/locales/fr.json'
 import pt from '../i18n/locales/pt.json'
+import ru from '../i18n/locales/ru.json'
 import { choiceId } from './choices'
 import { LAUNCH_FIELDS, PATH_FIELDS } from './fields'
 import { getFieldDimState } from './rules'
@@ -128,7 +129,7 @@ describe('the rows', () => {
       else expect(row.options, `${tab}/${row.id}`).toBeUndefined()
     }
   })
-  test('option ids follow settings.<tab>.<id>.option.<slug> with the slug rule of choiceId, and are in the five languages', () => {
+  test('option ids follow settings.<tab>.<id>.option.<slug> with the slug rule of choiceId, and are in the six languages', () => {
     const slug = (value: string) => choiceId('x', value).replace('setting.x.choice.', '')
     for (const { tab, row } of allRows) {
       for (const option of row.options ?? []) {
@@ -149,7 +150,7 @@ describe('the rows', () => {
     expect(values('displayMode')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'displayMode')!.choices)
     expect(values('hdr')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'hdr')!.choices)
     expect(values('workers')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'subrenderWorkers')!.choices)
-    expect(values('language')).toEqual(['', 'en', 'fr', 'es', 'pt', 'de'])
+    expect(values('language')).toEqual(['', 'en', 'fr', 'es', 'pt', 'de', 'ru'])
     expect(values('uiSize')).toEqual(['auto', '90', '100', '115', '130'])
     expect(values('resolution')[0]).toBe('default')
   })
@@ -266,7 +267,7 @@ describe('unplacedDefinitions', () => {
 })
 
 describe('texts', () => {
-  const tables = { en, fr, de, es, pt } as Record<string, Record<string, string>>
+  const tables = { en, fr, de, es, pt, ru } as Record<string, Record<string, string>>
   const referenced = (): string[] => {
     const ids: string[] = []
     for (const { row } of allRows) {
@@ -279,7 +280,7 @@ describe('texts', () => {
     return ids
   }
 
-  test('every id the data references is in the five languages', () => {
+  test('every id the data references is in the six languages', () => {
     for (const id of referenced()) {
       for (const [lang, table] of Object.entries(tables)) expect(Object.hasOwn(table, id), `${lang}: ${id}`).toBe(true)
     }
@@ -321,9 +322,9 @@ describe('texts', () => {
       'HDR10 needs Windows HDR on an HDR display; otherwise the game stays SDR. With “Game default” the game decides; “On” or “Off” here always wins. Applies at the next start.',
     )
   })
-  test('de, es and pt are empty only where English is empty, for every referenced id', () => {
+  test('de, es, pt and ru are empty only where English is empty, for every referenced id', () => {
     for (const id of referenced()) {
-      for (const table of [de, es, pt]) {
+      for (const table of [de, es, pt, ru]) {
         expect(table[id as keyof typeof table] === '', id).toBe(en[id as keyof typeof en] === '')
       }
     }

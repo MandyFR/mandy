@@ -1,6 +1,6 @@
 import type { ModStatus, ModTexts, ModsReport } from '../types'
 
-const text = (en: string): ModTexts => ({ en, fr: en, de: en, es: en, pt: en })
+const text = (en: string): ModTexts => ({ en, fr: en, de: en, es: en, pt: en, ru: en })
 
 const base: Omit<ModStatus, 'id' | 'name' | 'kind' | 'description'> = {
   author: 'sample-author',

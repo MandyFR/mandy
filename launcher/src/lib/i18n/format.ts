@@ -1,4 +1,4 @@
-import { i18n, LOCALES, t } from './index.svelte'
+import { i18n, LOCALES, t, type Lang } from './index.svelte'
 
 function numberFormat(options?: Intl.NumberFormatOptions): Intl.NumberFormat {
   return new Intl.NumberFormat(LOCALES[i18n.lang], options)
@@ -9,13 +9,17 @@ export function formatCount(n: number): string {
   return numberFormat().format(n)
 }
 
+/** The byte units of the languages that do not write them in Latin letters. */
+const BYTE_UNITS: Partial<Record<Lang, readonly [string, string, string, string]>> = { ru: ['Б', 'КиБ', 'МиБ', 'ГиБ'] }
+
 /** Bytes in B, KiB, MiB or GiB, one decimal at most, the decimal mark of the language. */
 export function formatBytes(bytes: number): string {
+  const [b, kib, mib, gib] = BYTE_UNITS[i18n.lang] ?? ['B', 'KiB', 'MiB', 'GiB']
   const one = { maximumFractionDigits: 1 }
-  if (bytes >= 1024 ** 3) return `${numberFormat(one).format(bytes / 1024 ** 3)} GiB`
-  if (bytes >= 1024 ** 2) return `${numberFormat(one).format(bytes / 1024 ** 2)} MiB`
-  if (bytes >= 1024) return `${numberFormat({ maximumFractionDigits: 0 }).format(bytes / 1024)} KiB`
-  return `${bytes} B`
+  if (bytes >= 1024 ** 3) return `${numberFormat(one).format(bytes / 1024 ** 3)} ${gib}`
+  if (bytes >= 1024 ** 2) return `${numberFormat(one).format(bytes / 1024 ** 2)} ${mib}`
+  if (bytes >= 1024) return `${numberFormat({ maximumFractionDigits: 0 }).format(bytes / 1024)} ${kib}`
+  return `${bytes} ${b}`
 }
 
 /** The time left, roughly: "about 1 h 5 min", "about 2 min", "about 30 s". */

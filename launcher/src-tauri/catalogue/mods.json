@@ -13,7 +13,8 @@
         "fr": "Un script hook qui charge les plugins .asi posés à côté de lui, avec ViceMenu, un menu de triche sur F4 (la même touche que le trainer de Mandy). Plusieurs mods plus bas tournent dessus.",
         "de": "Ein Script-Hook, der die .asi-Plugins neben sich lädt, dazu ViceMenu, ein Cheat-Menü auf F4 (dieselbe Taste wie Mandys Trainer). Mehrere Mods weiter unten laufen darauf.",
         "es": "Un script hook que carga los plugins .asi que tiene al lado, con ViceMenu, un menú de trucos en F4 (la misma tecla que el trainer de Mandy). Varios mods de abajo funcionan sobre él.",
-        "pt": "Um script hook que carrega os plugins .asi ao lado dele, com o ViceMenu, um menu de trapaças no F4 (a mesma tecla do trainer do Mandy). Vários mods abaixo rodam sobre ele."
+        "pt": "Um script hook que carrega os plugins .asi ao lado dele, com o ViceMenu, um menu de trapaças no F4 (a mesma tecla do trainer do Mandy). Vários mods abaixo rodam sobre ele.",
+        "ru": "Script hook, который загружает плагины .asi, лежащие рядом с ним, вместе с ViceMenu — чит-меню на F4 (та же клавиша, что у трейнера Mandy). На нём работают несколько модов ниже."
       },
       "needs": [],
       "assets": [
@@ -42,7 +43,8 @@
         "fr": "N’est plus proposé ici : avec ce mod, le jeu peut s’arrêter dès le démarrage. Retire-le si ça t’arrive.",
         "de": "Wird hier nicht mehr angeboten: Mit dieser Mod kann das Spiel schon beim Start abbrechen. Entferne sie, wenn das bei dir passiert.",
         "es": "Ya no se ofrece aquí: con este mod el juego puede cerrarse al arrancar. Quítalo si te ocurre.",
-        "pt": "Já não é oferecido aqui: com este mod o jogo pode fechar ao iniciar. Remova-o se isso acontecer com você."
+        "pt": "Já não é oferecido aqui: com este mod o jogo pode fechar ao iniciar. Remova-o se isso acontecer com você.",
+        "ru": "Здесь больше не предлагается: с этим модом игра может закрыться при запуске. Если это происходит у вас, удалите его."
       },
       "needs": [],
       "assets": [
@@ -70,7 +72,8 @@
         "fr": "Un trainer qui s’ouvre par-dessus le jeu avec F8. Deux fichiers : un petit chargeur et son cœur dans un dossier palmline.",
         "de": "Ein Trainer, der sich mit F8 über dem Spiel öffnet. Zwei Dateien: ein kleiner Lader und sein Kern in einem Ordner palmline.",
         "es": "Un trainer que se abre sobre el juego con F8. Dos archivos: un pequeño cargador y su núcleo en una carpeta palmline.",
-        "pt": "Um trainer que abre por cima do jogo com F8. Dois arquivos: um pequeno carregador e o núcleo numa pasta palmline."
+        "pt": "Um trainer que abre por cima do jogo com F8. Dois arquivos: um pequeno carregador e o núcleo numa pasta palmline.",
+        "ru": "Трейнер, который открывается поверх игры по F8. Два файла: небольшой загрузчик и его ядро в папке palmline."
       },
       "needs": [],
       "assets": [
@@ -102,7 +105,8 @@
         "fr": "Un trainer solo en un seul fichier .asi : invincibilité, super saut, armes, météo, heure et téléportations, à la souris, au clavier ou à la manette.",
         "de": "Ein Einzelspieler-Trainer in einer einzigen .asi-Datei: Unverwundbarkeit, Supersprung, Waffen, Wetter, Uhrzeit und Teleports, mit Maus, Tastatur oder Controller.",
         "es": "Un trainer para un jugador en un solo archivo .asi: invencibilidad, súper salto, armas, clima, hora y teletransportes, con ratón, teclado o mando.",
-        "pt": "Um trainer single-player em um único arquivo .asi: invencibilidade, super pulo, armas, clima, horário e teletransportes, com mouse, teclado ou controle."
+        "pt": "Um trainer single-player em um único arquivo .asi: invencibilidade, super pulo, armas, clima, horário e teletransportes, com mouse, teclado ou controle.",
+        "ru": "Трейнер для одиночной игры в одном файле .asi: неуязвимость, суперпрыжок, оружие, погода, время и телепорты — с мыши, клавиатуры или геймпада."
       },
       "needs": [],
       "assets": [
@@ -127,7 +131,8 @@
         "fr": "Une caméra depuis le siège du conducteur quand vous conduisez. Une seule DLL dans le dossier des mods.",
         "de": "Eine Kamera vom Fahrersitz aus, während du fährst. Eine einzige DLL im Mod-Ordner.",
         "es": "Una cámara desde el asiento del conductor mientras conduces. Una sola DLL en la carpeta de mods.",
-        "pt": "Uma câmera do banco do motorista enquanto você dirige. Uma única DLL na pasta de mods."
+        "pt": "Uma câmera do banco do motorista enquanto você dirige. Uma única DLL na pasta de mods.",
+        "ru": "Камера с места водителя во время езды. Одна DLL в папке модов."
       },
       "needs": [],
       "assets": [
@@ -152,7 +157,8 @@
         "fr": "Une caméra libre avec des points de passage enregistrés et un parcours de benchmark, pilotée à la manette, au clavier et à la souris en même temps.",
         "de": "Eine freie Kamera mit gespeicherten Wegpunkten und einer Benchmark-Route, gleichzeitig mit Controller, Tastatur und Maus steuerbar.",
         "es": "Una cámara libre con puntos de paso guardados y un recorrido de benchmark, manejada con mando, teclado y ratón a la vez.",
-        "pt": "Uma câmera livre com pontos de passagem salvos e um percurso de benchmark, controlada por controle, teclado e mouse ao mesmo tempo."
+        "pt": "Uma câmera livre com pontos de passagem salvos e um percurso de benchmark, controlada por controle, teclado e mouse ao mesmo tempo.",
+        "ru": "Свободная камера с сохраняемыми точками маршрута и трассой для бенчмарка; управляется геймпадом, клавиатурой и мышью одновременно."
       },
       "needs": [],
       "assets": [
@@ -177,7 +183,8 @@
         "fr": "Un affichage par-dessus le jeu des images par seconde, des temps d’image, des minimums et de la mémoire vidéo, qui peut aussi enregistrer des journaux de benchmark.",
         "de": "Ein Overlay mit Bildrate, Frame-Zeiten, Tiefstwerten und Grafikspeicher, das auch Benchmark-Protokolle aufzeichnen kann.",
         "es": "Una superposición con fotogramas por segundo, tiempos de fotograma, mínimos y memoria de vídeo, que también puede grabar registros de benchmark.",
-        "pt": "Uma sobreposição com quadros por segundo, tempos de quadro, mínimos e memória de vídeo, que também pode gravar registros de benchmark."
+        "pt": "Uma sobreposição com quadros por segundo, tempos de quadro, mínimos e memória de vídeo, que também pode gravar registros de benchmark.",
+        "ru": "Оверлей с частотой кадров, временем кадра, просадками и расходом видеопамяти; умеет и записывать журналы бенчмарков."
       },
       "needs": [],
       "assets": [
@@ -202,7 +209,8 @@
         "fr": "Des séquences de gyrophares pour les voitures de police, ambulances et camions de pompiers. Un plugin ViceHook : il lui faut ViceHook.dll dans le dossier des mods.",
         "de": "Blaulicht-Muster für Polizeiautos, Krankenwagen und Feuerwehr. Ein ViceHook-Plugin: es braucht ViceHook.dll im Mod-Ordner.",
         "es": "Secuencias de luces de emergencia para coches de policía, ambulancias y bomberos. Un plugin de ViceHook: necesita ViceHook.dll en la carpeta de mods.",
-        "pt": "Padrões de luzes de emergência para viaturas, ambulâncias e bombeiros. Um plugin do ViceHook: precisa do ViceHook.dll na pasta de mods."
+        "pt": "Padrões de luzes de emergência para viaturas, ambulâncias e bombeiros. Um plugin do ViceHook: precisa do ViceHook.dll na pasta de mods.",
+        "ru": "Режимы проблесковых маячков для полицейских машин, скорой помощи и пожарных. Плагин ViceHook: нужен ViceHook.dll в папке модов."
       },
       "needs": ["ViceHook.dll"],
       "assets": [
@@ -227,7 +235,8 @@
         "fr": "Place des objets, des véhicules et des personnages dans le monde et les enregistre en cartes qui peuvent se charger à chaque démarrage. Un plugin ViceHook.",
         "de": "Platziert Objekte, Fahrzeuge und Figuren in der Welt und speichert sie als Karten, die bei jedem Start geladen werden können. Ein ViceHook-Plugin.",
         "es": "Coloca objetos, vehículos y personajes en el mundo y los guarda como mapas que pueden cargarse en cada inicio. Un plugin de ViceHook.",
-        "pt": "Coloca objetos, veículos e personagens no mundo e os salva como mapas que podem carregar a cada início. Um plugin do ViceHook."
+        "pt": "Coloca objetos, veículos e personagens no mundo e os salva como mapas que podem carregar a cada início. Um plugin do ViceHook.",
+        "ru": "Расставляет в мире объекты, транспорт и персонажей и сохраняет их как карты, которые могут загружаться при каждом запуске. Плагин ViceHook."
       },
       "needs": ["ViceHook.dll"],
       "assets": [
@@ -255,7 +264,8 @@
         "fr": "Des gardes du corps qui vous suivent, se battent pour vous et restent avec vous d’une zone à l’autre, sur F3. Un plugin ViceHook.",
         "de": "Leibwächter, die dir folgen, für dich kämpfen und zwischen Gebieten bei dir bleiben, auf F3. Ein ViceHook-Plugin.",
         "es": "Guardaespaldas que te siguen, luchan por ti y se quedan contigo entre zonas, en F3. Un plugin de ViceHook.",
-        "pt": "Guarda-costas que seguem você, lutam por você e ficam com você entre áreas, no F3. Um plugin do ViceHook."
+        "pt": "Guarda-costas que seguem você, lutam por você e ficam com você entre áreas, no F3. Um plugin do ViceHook.",
+        "ru": "Телохранители, которые следуют за вами, сражаются за вас и остаются рядом при переходе между районами; открывается по F3. Плагин ViceHook."
       },
       "needs": ["ViceHook.dll"],
       "assets": [
@@ -280,7 +290,8 @@
         "fr": "Joue ce que joue votre application Spotify comme une station de l’autoradio. Il faut Windows 11 et l’application Spotify pour PC.",
         "de": "Spielt, was deine Spotify-App spielt, als Sender im Autoradio. Braucht Windows 11 und die Spotify-Desktop-App.",
         "es": "Reproduce lo que suena en tu aplicación de Spotify como una emisora de la radio del coche. Necesita Windows 11 y la aplicación de escritorio de Spotify.",
-        "pt": "Toca o que o seu app do Spotify está tocando como uma estação do rádio do carro. Precisa do Windows 11 e do app do Spotify para PC."
+        "pt": "Toca o que o seu app do Spotify está tocando como uma estação do rádio do carro. Precisa do Windows 11 e do app do Spotify para PC.",
+        "ru": "Проигрывает то, что играет в вашем приложении Spotify, как станцию автомобильного радио. Нужны Windows 11 и приложение Spotify для ПК."
       },
       "needs": [],
       "assets": [
@@ -305,7 +316,8 @@
         "fr": "Ajoute vos propres stations à la roue des radios, qui jouent vos fichiers de musique par le son du jeu : par défaut une station avec votre dossier Musique de Windows. Un plugin ViceHook : il lui faut ViceHook.dll dans le dossier des mods.",
         "de": "Fügt dem Radiorad eigene Sender hinzu, die deine Musikdateien über den Spielsound abspielen: standardmäßig ein Sender mit deinem Windows-Ordner Musik. Ein ViceHook-Plugin: es braucht ViceHook.dll im Mod-Ordner.",
         "es": "Añade tus propias emisoras a la rueda de radios, que suenan con tus archivos de música a través del sonido del juego: por defecto una emisora con tu carpeta Música de Windows. Un plugin de ViceHook: necesita ViceHook.dll en la carpeta de mods.",
-        "pt": "Adiciona suas próprias estações à roda de rádios, tocando seus arquivos de música pelo som do jogo: por padrão uma estação com a sua pasta Músicas do Windows. Um plugin do ViceHook: precisa do ViceHook.dll na pasta de mods."
+        "pt": "Adiciona suas próprias estações à roda de rádios, tocando seus arquivos de música pelo som do jogo: por padrão uma estação com a sua pasta Músicas do Windows. Um plugin do ViceHook: precisa do ViceHook.dll na pasta de mods.",
+        "ru": "Добавляет в колесо радио ваши собственные станции, которые проигрывают ваши музыкальные файлы через звук игры: по умолчанию одна станция с вашей папкой «Музыка» в Windows. Плагин ViceHook: нужен ViceHook.dll в папке модов."
       },
       "needs": ["ViceHook.dll"],
       "assets": [
@@ -330,7 +342,8 @@
         "fr": "Des succès avec une notification et un son quand vous en gagnez un, et une liste sur F11. Gardés sur ce PC.",
         "de": "Erfolge mit Hinweis und Ton, wenn du einen erreichst, und einer Liste auf F11. Bleiben auf diesem PC.",
         "es": "Logros con un aviso y un sonido cuando ganas uno, y una lista en F11. Se guardan en este PC.",
-        "pt": "Conquistas com um aviso e um som quando você ganha uma, e uma lista no F11. Ficam neste PC."
+        "pt": "Conquistas com um aviso e um som quando você ganha uma, e uma lista no F11. Ficam neste PC.",
+        "ru": "Достижения с уведомлением и звуком при получении и списком на F11. Хранятся на этом ПК."
       },
       "needs": [],
       "assets": [
@@ -355,7 +368,8 @@
         "fr": "Des succès gardés sur votre PC uniquement, avec une notification quand l’un se débloque et la liste complète sur F7. Sans compte ni réseau.",
         "de": "Erfolge, die nur auf deinem PC bleiben, mit Hinweis beim Freischalten und der ganzen Liste auf F7. Kein Konto, kein Netzwerk.",
         "es": "Logros guardados solo en tu PC, con un aviso cuando se desbloquea uno y la lista completa en F7. Sin cuenta y sin red.",
-        "pt": "Conquistas guardadas só no seu PC, com um aviso quando uma é desbloqueada e a lista completa no F7. Sem conta e sem rede."
+        "pt": "Conquistas guardadas só no seu PC, com um aviso quando uma é desbloqueada e a lista completa no F7. Sem conta e sem rede.",
+        "ru": "Достижения, которые хранятся только на вашем ПК, с уведомлением при открытии и полным списком на F7. Без учётной записи и без сети."
       },
       "needs": [],
       "assets": [
@@ -380,7 +394,8 @@
         "fr": "Un doublage français fait par des fans pour les scènes de l’histoire, avec leurs sous-titres en français, glissé dans les fichiers du jeu au moment où il les lit : rien n’est modifié sur le disque. Il suit l’histoire depuis le début, donc il s’entend dans une nouvelle partie.",
         "de": "Eine französische Fan-Synchronisation der Story-Szenen, mit französischen Untertiteln dazu, eingemischt, während das Spiel seine eigenen Dateien liest: auf der Festplatte wird nichts geändert. Sie folgt der Story von Anfang an und ist daher in einem neuen Spiel zu hören.",
         "es": "Un doblaje francés hecho por fans para las escenas de la historia, con sus subtítulos en francés, mezclado mientras el juego lee sus propios archivos: no se cambia nada en el disco. Sigue la historia desde el principio, así que se oye en una partida nueva.",
-        "pt": "Uma dublagem francesa feita por fãs para as cenas da história, com legendas em francês, misturada enquanto o jogo lê os próprios arquivos: nada é alterado no disco. Ela segue a história desde o início, então é ouvida num jogo novo."
+        "pt": "Uma dublagem francesa feita por fãs para as cenas da história, com legendas em francês, misturada enquanto o jogo lê os próprios arquivos: nada é alterado no disco. Ela segue a história desde o início, então é ouvida num jogo novo.",
+        "ru": "Французский фанатский дубляж сюжетных сцен с французскими субтитрами к ним; подмешивается, когда игра читает свои файлы: на диске ничего не меняется. Он следует за сюжетом с самого начала, поэтому слышен в новой игре."
       },
       "needs": [],
       "assets": [

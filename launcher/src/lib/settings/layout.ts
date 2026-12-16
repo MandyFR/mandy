@@ -273,6 +273,7 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
             opt('es', 'settings.paths.language.option.es'),
             opt('pt', 'settings.paths.language.option.pt'),
             opt('de', 'settings.paths.language.option.de'),
+            opt('ru', 'settings.paths.language.option.ru'),
           ],
         },
       ),

@@ -108,7 +108,7 @@ impl Default for Theme {
 
 /// The languages the launcher's window is translated into (launcher/src/lib/i18n/locales/<code>.json; English is the
 /// source text). The game takes each of them as LEONIDA_LANGUAGE too (pt as its pt-BR).
-pub const LANGUAGES: &[&str] = &["en", "fr", "es", "pt", "de"];
+pub const LANGUAGES: &[&str] = &["en", "fr", "es", "pt", "de", "ru"];
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
@@ -399,7 +399,28 @@ pub fn data_dir(path: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// What a path the launcher needs and that was never chosen says: which one, and where it is chosen ({exe}: `GAME_EXE`).
+/// The front end translates them (`<lang>.backend.json`; scripts/check_i18n.py reads them here) and offers a button to
+/// that page for any text with "is not set. Choose it in Settings" (`missingPath` in src/lib/state/playView.ts).
+const NOT_SET: &[(&str, &str)] = &[
+    ("gameDir", "Your GTA VI folder is not set. Choose it in Settings → Game & Paths: the folder that contains {exe}."),
+    ("leonidaExe", "leonida.exe (Mandy core) is not set. Choose it in Settings → Game & Paths."),
+    ("dataDir", "The data folder (saves and settings) is not set. Choose it in Settings → Game & Paths."),
+    ("cacheDir", "The shader cache folder is not set. Choose it in Settings → Game & Paths."),
+];
+
+/// Refuses an empty path the launcher needs, by name (`NOT_SET`).
+pub fn ensure_set(key: &str, path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty()
+        && let Some((_, text)) = NOT_SET.iter().find(|(name, _)| *name == key)
+    {
+        anyhow::bail!(text.replace("{exe}", GAME_EXE));
+    }
+    Ok(())
+}
+
 pub fn validate_path(key: &str, path: &Path) -> Result<()> {
+    ensure_set(key, path)?;
     match key {
         "gameDir" => {
             ensure!(
@@ -740,6 +761,26 @@ mod tests {
     }
 
     #[test]
+    fn a_path_never_chosen_is_named_with_where_to_choose_it() {
+        let said = |key: &str, path: &str| validate_path(key, Path::new(path)).unwrap_err().to_string();
+        assert_eq!(
+            said("gameDir", ""),
+            "Your GTA VI folder is not set. Choose it in Settings → Game & Paths: the folder that contains game_scarlett_master.exe."
+        );
+        for (key, name) in [("leonidaExe", "leonida.exe"), ("dataDir", "data folder"), ("cacheDir", "shader cache folder")] {
+            let text = said(key, "");
+            assert!(text.contains(name), "{text}");
+            assert!(text.contains("is not set. Choose it in Settings → Game & Paths"), "{text}");
+        }
+        // A relative one keeps its own words, and an optional one may stay empty.
+        for key in ["gameDir", "leonidaExe", "dataDir", "cacheDir"] {
+            assert_eq!(said(key, "game"), "Choose an absolute path", "{key}");
+        }
+        validate_path("shaderReplace", Path::new("")).unwrap();
+        validate_path("mfgUnlocker", Path::new("")).unwrap();
+    }
+
+    #[test]
     fn language_is_kept_validated_and_an_unknown_one_follows_windows() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::initial(dir.path());
@@ -757,7 +798,7 @@ mod tests {
         let path = dir.path().join("launcher-config.json");
         let text = fs::read_to_string(&path)
             .unwrap()
-            .replace("\"language\": \"de\"", "\"language\": \"xx\"");
+            .replace("\"language\": \"ru\"", "\"language\": \"xx\"");
         fs::write(&path, text).unwrap();
         assert_eq!(Config::load(dir.path()).unwrap().language, "");
     }

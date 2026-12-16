@@ -48,5 +48,9 @@
   "{mb} MiB (driver default)": "{mb} MiB (padrão do driver)",
   "{ram} GB RAM": "{ram} GB de RAM",
   "{ram} GB RAM · {free} GB free": "{ram} GB de RAM · {free} GB livres",
-  "{version} or newer": "{version} ou mais recente"
+  "{version} or newer": "{version} ou mais recente",
+  "Your GTA VI folder is not set. Choose it in Settings → Game & Paths: the folder that contains game_scarlett_master.exe.": "Sua pasta do GTA VI não está definida. Escolha-a em Configurações → Jogo e pastas: a pasta que contém game_scarlett_master.exe.",
+  "leonida.exe (Mandy core) is not set. Choose it in Settings → Game & Paths.": "O leonida.exe (núcleo do Mandy) não está definido. Escolha-o em Configurações → Jogo e pastas.",
+  "The data folder (saves and settings) is not set. Choose it in Settings → Game & Paths.": "A pasta de dados (saves e configurações) não está definida. Escolha-a em Configurações → Jogo e pastas.",
+  "The shader cache folder is not set. Choose it in Settings → Game & Paths.": "A pasta do cache de shaders não está definida. Escolha-a em Configurações → Jogo e pastas."
 }
