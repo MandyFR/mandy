@@ -826,6 +826,106 @@ mod tests {
         assert_eq!((state(at), live_holds()), (MEM_FREE, 0));
     }
 
+    /// On the hardware adapter and on WARP, where each has GPU_UPLOAD heaps:
+    /// a buffer placed at a block's offset of the mapped heap holds what
+    /// the CPU wrote through the mapping (a copy on the card reads it
+    /// back); what the card then writes into it stays on the card and is
+    /// what another buffer over the same bytes holds; a CPU write after
+    /// that is again what the card reads; and nothing outside the block
+    /// moved. The mapping is written here and never read: what the card
+    /// holds is read through copies on the card.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device with GPU_UPLOAD; run only when no game is running"]
+    fn a_buffer_placed_in_the_region_is_the_mapped_bytes_on_the_card() {
+        use crate::cardwrite::tests::{card_holds, card_writes, devices, gpu_upload, no_debug_layer_error};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        const SIZE: u64 = 64 << 20;
+        const OFFSET: u64 = 3 * GRANULE as u64;
+        const LEN: u64 = GRANULE as u64;
+        let pattern = |mul: usize, add: usize| -> Vec<u8> { (0..LEN as usize).map(|i| (i * mul + add) as u8).collect() };
+        let mut ran = 0;
+        // SAFETY: plain D3D12 calls on objects made here, each list waited for before its result is read.
+        unsafe {
+            for (backend, vendor, device) in devices() {
+                if !gpu_upload(&device) {
+                    println!("{backend} (vendor {vendor:#06x}): skipped, no GPU_UPLOAD heaps");
+                    continue;
+                }
+                let mapped = crate::titlebar::mapped_heap(&device, SIZE, &mut |_, _| {}).expect("the mapped heap");
+                let placed = |at: u64, len: u64, flags| {
+                    let desc = D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: len,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        Flags: flags,
+                        ..Default::default()
+                    };
+                    let mut buffer: Option<ID3D12Resource> = None;
+                    device
+                        .CreatePlacedResource(mapped.heap(), at, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+                        .expect("a buffer placed in the heap");
+                    buffer.expect("the placed buffer")
+                };
+                // The block's buffer, as a taken buffer's copy is: one shaders may write.
+                let block = placed(OFFSET, LEN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                // Another over the block and a granule on each side of it.
+                let around = placed(OFFSET - LEN, 3 * LEN, D3D12_RESOURCE_FLAG_NONE);
+                let write = |bytes: &[u8]| {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.data.add(OFFSET as usize), bytes.len());
+                    crate::cardwrite::fence();
+                };
+                let sides = |what: &str| {
+                    let seen = card_holds(&device, &around, 0, 3 * LEN);
+                    let (before, rest) = seen.split_at(LEN as usize);
+                    let (inside, after) = rest.split_at(LEN as usize);
+                    assert!(before.iter().chain(after).all(|&b| b == 0), "{backend}: {what}: bytes outside the block moved");
+                    inside.to_vec()
+                };
+                // The CPU writes the block through the region's mapping; a copy on the card reads it back.
+                let cpu = pattern(7, 3);
+                write(&cpu);
+                assert!(card_holds(&device, &block, 0, LEN) == cpu, "{backend}: the card did not read what the CPU wrote");
+                assert!(sides("after the CPU's write") == cpu, "{backend}: a second buffer over the block holds other bytes");
+                // The card writes the block: seen through the other buffer over the same bytes.
+                let card = pattern(13, 5);
+                card_writes(&device, &block, 0, &card);
+                assert!(sides("after the card's write") == card, "{backend}: the card's write is not in the heap's bytes");
+                // The CPU writes it again: the card reads the new bytes.
+                let again = pattern(3, 1);
+                write(&again);
+                assert!(card_holds(&device, &block, 0, LEN) == again, "{backend}: the card did not read the second write");
+                assert!(sides("after the second write") == again, "{backend}");
+                no_debug_layer_error(backend, &device);
+                println!("{backend} (vendor {vendor:#06x}): a buffer placed in the mapped heap and the mapping are the same bytes");
+                ran += 1;
+            }
+        }
+        assert!(ran > 0, "no device with GPU_UPLOAD heaps");
+    }
+
+    /// The region's memory is written, never read: outside the tests this
+    /// file touches it in one place, the zeroing of a block handed out, and
+    /// a store fence follows before the block is given to anyone.
+    #[test]
+    fn the_regions_memory_is_only_written_here() {
+        let source = include_str!("titleregion.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests").next().expect("the code before the tests");
+        let code: String = code.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        assert_eq!(code.matches("unsafe {").count(), 1, "one unsafe block: the zeroing");
+        let zeroed = code.find("unsafe { std::ptr::write_bytes((self.base + at) as *mut u8, 0, len) };").expect("the zeroing");
+        let fenced = code.find("crate::cardwrite::fence();").expect("the fence");
+        let given = code.find("Some(self.base + at)").expect("the block is given");
+        assert!(zeroed < fenced && fenced < given);
+        for read in ["*const u8", "from_raw_parts", "copy_nonoverlapping", ".read()", "read_volatile", "read_unaligned", ".data"] {
+            assert!(!code.contains(read), "`{read}`: the region's mapping is not to be read or handed out");
+        }
+    }
+
     #[test]
     fn figures_line_gives_the_region_and_the_fallbacks() {
         let f = fixture(Route::Rings, 4);
