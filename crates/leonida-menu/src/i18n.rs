@@ -1,7 +1,7 @@
 //! Leonida: the language of the F1 settings menu and the F3 overlay,
 //! picked as the launcher picks its own (`tools/leonida_launcher.py`,
-//! `pick_language`): `LEONIDA_LANGUAGE` (`en`, `fr`, `es`, `pt`, `de`; the
-//! launcher passes its "language" setting there) wins; unset or empty, the
+//! `pick_language`): `LEONIDA_LANGUAGE` (`en`, `fr`, `es`, `pt`, `de`,
+//! `ru`; the launcher passes its "language" setting there) wins; unset or empty, the
 //! Windows display language (`GetUserDefaultUILanguage`, its primary
 //! language by the launcher's `WINDOWS_LANGUAGES`); anything else, English.
 //!
@@ -26,9 +26,10 @@ pub enum Lang {
     Es,
     Pt,
     De,
+    Ru,
 }
 
-pub const LANGS: [Lang; 5] = [Lang::En, Lang::Fr, Lang::Es, Lang::Pt, Lang::De];
+pub const LANGS: [Lang; 6] = [Lang::En, Lang::Fr, Lang::Es, Lang::Pt, Lang::De, Lang::Ru];
 
 impl Lang {
     pub fn code(self) -> &'static str {
@@ -38,6 +39,7 @@ impl Lang {
             Lang::Es => "es",
             Lang::Pt => "pt",
             Lang::De => "de",
+            Lang::Ru => "ru",
         }
     }
 
@@ -56,6 +58,7 @@ impl Lang {
             0x0A => Some(Lang::Es),
             0x16 => Some(Lang::Pt),
             0x07 => Some(Lang::De),
+            0x19 => Some(Lang::Ru),
             _ => None,
         }
     }
@@ -68,6 +71,17 @@ pub fn pick(setting: Option<&str>, system: Option<Lang>) -> Lang {
         .and_then(Lang::from_code)
         .or(system)
         .unwrap_or(Lang::En)
+}
+
+/// The letters `lang`'s texts use past those every atlas holds
+/// ([`crate::font::extra_chars`]): the painters ask for them first
+/// ([`crate::style::Type::want`]), or they are drawn as `?`.
+pub fn letters(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Ru => "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя\u{2014}",
+        Lang::Fr => "œ",
+        Lang::En | Lang::Es | Lang::Pt | Lang::De => "",
+    }
 }
 
 /// The Windows display language, if it is one of ours.
@@ -172,6 +186,7 @@ pub fn tr_in(lang: Lang, english: &str) -> &str {
         Lang::Es => 1,
         Lang::Pt => 2,
         Lang::De => 3,
+        Lang::Ru => 4,
     };
     match TABLE.iter().find(|(en, _)| *en == english) {
         Some((_, all)) if !all[column].is_empty() => all[column],
@@ -222,6 +237,7 @@ mod tests {
             "Portuguese (Brazil)"
         );
         assert_eq!(Lang::from_windows(0x0407), Some(Lang::De));
+        assert_eq!(Lang::from_windows(0x0419), Some(Lang::Ru));
         assert_eq!(Lang::from_windows(0x0410), None, "Italian: not translated");
     }
 
@@ -229,12 +245,13 @@ mod tests {
     fn the_hosts_language_is_followed_as_it_changes() {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         assert_eq!(
-            ["fr", "pt-BR", "de", "es", "en", "zh-CN", "pl", ""].map(of_tag),
+            ["fr", "pt-BR", "de", "es", "ru", "en", "zh-CN", "pl", ""].map(of_tag),
             [
                 Lang::Fr,
                 Lang::Pt,
                 Lang::De,
                 Lang::Es,
+                Lang::Ru,
                 Lang::En,
                 Lang::En,
                 Lang::En,
@@ -284,6 +301,22 @@ mod tests {
                 TABLE[..i].iter().all(|(other, _)| other != en),
                 "{en} twice"
             );
+        }
+    }
+
+    #[test]
+    fn every_letter_of_the_table_is_in_the_atlases_or_asked_for() {
+        for (en, all) in TABLE {
+            for (lang, text) in LANGS[1..].iter().zip(all) {
+                for c in text.chars() {
+                    assert!(
+                        c.is_ascii()
+                            || crate::font::extra_chars().any(|e| e == c)
+                            || letters(*lang).contains(c),
+                        "{lang:?}: {c:?} of {en}"
+                    );
+                }
+            }
         }
     }
 
@@ -353,6 +386,7 @@ mod tests {
             "Fensterformat",
             "the launcher's wording"
         );
+        assert_eq!(tr_in(Lang::Ru, "Frame generation"), "Генерация кадров");
         assert!(known("Live") && !known("nothing of the kind"));
     }
 }

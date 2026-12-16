@@ -108,6 +108,14 @@ impl Type {
         self.wanted.sort_unstable();
     }
 
+    /// Forgets every atlas when `most` are made and `face` at `px` is not one
+    /// of them, for a painter that may meet any size.
+    pub(crate) fn make_room(&mut self, most: usize, face: Face, px: u32) {
+        if self.made.len() >= most && !self.made.contains_key(&(face, px.max(6))) {
+            self.made.clear();
+        }
+    }
+
     /// Several faces at once, for painters that hold them together.
     pub fn atlases<const N: usize>(&mut self, wanted: [(Face, u32); N]) -> [&Atlas; N] {
         for (face, px) in wanted {

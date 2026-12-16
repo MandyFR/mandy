@@ -168,8 +168,8 @@ mod tests {
         assert_eq!(run(Some(Why::GaveWay), 60), []);
     }
 
-    /// Each line is in the menu's table (French, Spanish, Portuguese, German)
-    /// and fits the box beside a 4:3 picture.
+    /// Each line is in the menu's table (French, Spanish, Portuguese, German,
+    /// Russian) and fits the box beside a 4:3 picture.
     #[test]
     fn every_line_is_translated_and_fits() {
         use leonida_menu::i18n::{LANGS, Lang, tr_in};

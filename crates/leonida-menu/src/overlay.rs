@@ -9,13 +9,13 @@
 //! A present pays one atomic load (`knobs::work() & LUA_DRAW`) while no mod
 //! draws; the list is painted by the mod's own thread when it changes.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::app::{Frame, height, system_fonts};
 use crate::font::{Atlas, Face, FontSource};
 use crate::knobs;
 use crate::paint::{Canvas, Colour, Layers};
+use crate::style::Type;
 
 /// Draw commands kept per frame at most; the rest are dropped.
 pub const MAX_COMMANDS: usize = 1024;
@@ -51,8 +51,7 @@ pub enum Cmd {
 
 /// Paints draw lists; keeps the glyph atlases of the sizes it has met.
 pub struct Painter {
-    source: Box<dyn FontSource + Send>,
-    atlases: HashMap<u32, Atlas>,
+    fonts: Type,
 }
 
 /// A painted list: its top-left corner on the picture and its pixels.
@@ -64,18 +63,13 @@ pub struct Painted {
 impl Painter {
     pub fn new(source: Box<dyn FontSource + Send>) -> Painter {
         Painter {
-            source,
-            atlases: HashMap::new(),
+            fonts: Type::new(source),
         }
     }
 
     fn atlas(&mut self, px: u32) -> &Atlas {
-        if self.atlases.len() >= ATLASES && !self.atlases.contains_key(&px) {
-            self.atlases.clear();
-        }
-        self.atlases
-            .entry(px)
-            .or_insert_with(|| self.source.atlas(Face::Body, px))
+        self.fonts.make_room(ATLASES, Face::Body, px);
+        self.fonts.atlas(Face::Body, px)
     }
 
     /// `cmds` painted for a picture whose scale against 1080 lines is
@@ -91,6 +85,12 @@ impl Painter {
             (size.clamp(MIN_SIZE, MAX_SIZE) * scale).round().max(6.0) as u32
         };
         let int = |v: f32| (v * scale).round().clamp(-1e6, 1e6) as i32;
+        // The letters past Latin-1 (Cyrillic...) the atlases lack: else `?`.
+        for cmd in cmds.iter().take(MAX_COMMANDS) {
+            if let Cmd::Text { text, .. } = cmd {
+                self.fonts.want(text);
+            }
+        }
         // Boxes in picture pixels: (x0, y0, x1, y1) and the command's baseline.
         let mut boxes = Vec::with_capacity(cmds.len().min(MAX_COMMANDS));
         for cmd in cmds.iter().take(MAX_COMMANDS) {
@@ -316,6 +316,25 @@ mod tests {
         let w = p.layers.width as usize;
         let at = (y as usize * 2 * w + layer * w + x as usize) * 4;
         p.layers.pixels[at..at + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn letters_the_atlas_lacks_are_made_once() {
+        let source = crate::font::Asked::default();
+        let mut painter = Painter::new(Box::new(source.clone()));
+        let text = [Cmd::Text {
+            x: 0.0,
+            y: 0.0,
+            text: "Игра F1".into(),
+            size: 20.0,
+            colour: [255; 4],
+        }];
+        for _ in 0..2 {
+            let p = painter.paint(&text, 1.0).unwrap();
+            // Four letters of 20 pixels, not four `?` of 12; a space, F and 1 of the dot font.
+            assert_eq!(p.layers.width, 4 * 20 + 3 * 12);
+        }
+        assert_eq!(*source.0.lock().unwrap(), "Иагр");
     }
 
     #[test]
