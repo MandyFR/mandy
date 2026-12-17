@@ -736,6 +736,15 @@ pub(crate) fn stream_budget_fifths() -> bool {
     env_asked(&ON, "LEONIDA_STREAM_BUDGET_FIFTHS", "the automatic streamed pool budget of an 8 GB card is three fifths of it, not a third")
 }
 
+/// Whether the pass over the view heap's buffer views finds the slots a
+/// change of host copies names by the index of the watched ranges
+/// (`crate::viewahead` `Watched`; off by default), without the looks ahead
+/// `LEONIDA_VIEW_PASS_AHEAD` has with it, not by a look at each range.
+pub(crate) fn view_pass_index() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_VIEW_PASS_INDEX", "the heap buffer views pass finds the slots a change names by an index")
+}
+
 /// Whether a list keeps the view it made of the fed heap's bytes for a
 /// program that takes a table entry as a slot alone, for its next binds of
 /// the same record (`crate::draw` `State::view_entry`; off by default), not

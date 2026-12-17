@@ -4571,10 +4571,13 @@ impl State {
         };
         // The slots looked at ahead of the pass (`crate::viewahead`).
         let late = slots.len();
+        // (From the first pass, which looks at every slot: each range it
+        // notes goes into the index too. A range index for this pass on its
+        // own is also in a GPL-3.0 port, see docs/credits.md.)
+        if picks.passes == 0 && (ahead || crate::perf_flags::view_pass_index()) {
+            picks.early.watched = Some(Default::default());
+        }
         if ahead {
-            if picks.passes == 0 {
-                picks.early.watched = Some(Default::default());
-            }
             picks.take_over(&mut slots);
             picks.early.heap = std::ptr::from_ref(heap) as usize;
             HEAP_AHEAD.store(std::ptr::from_ref(host) as usize, Ordering::Relaxed);
