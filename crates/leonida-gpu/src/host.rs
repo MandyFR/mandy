@@ -2792,10 +2792,30 @@ struct CardClock {
     waits: [std::sync::Condvar; 2],
 }
 
+/// A point of a queue the clock watches: a value of the host's own fence of
+/// that queue, or of another fence (the clock's own; a read-back's or frame
+/// generation's, which signal theirs alone).
+#[derive(Clone, PartialEq)]
+enum ClockMark {
+    Host(u64),
+    Private(ID3D12Fence, u64),
+}
+
+impl ClockMark {
+    fn resolve<'a>(&'a self, host: &'a ID3D12Fence) -> (&'a ID3D12Fence, u64) {
+        match self {
+            Self::Host(value) => (host, *value),
+            Self::Private(fence, value) => (fence, *value),
+        }
+    }
+}
+
 /// [`CardClock`]'s state.
 struct ClockState {
-    /// Signals sent so far on each queue's fence.
-    sent: [u64; 2],
+    /// Signals sent so far on each of the clock's own fences.
+    signals: [u64; 2],
+    /// The latest point that covers what was sent to each queue.
+    sent: [ClockMark; 2],
     /// Per queue, since when the card has reached its last signal (`None`
     /// while something sent to it is not run).
     idle: [Option<std::time::Instant>; 2],
@@ -2804,7 +2824,7 @@ struct ClockState {
     /// Per queue, the waits for the other queue put on it and not yet
     /// watched, oldest first: the signals sent on its fence before the
     /// wait, and the value of the other queue's host fence it waits for.
-    waits: [std::collections::VecDeque<(u64, u64)>; 2],
+    waits: [std::collections::VecDeque<(ClockMark, u64)>; 2],
     /// Per queue, while it stands at a wait for the other queue (what was
     /// sent to it before the wait has run, the other has not reached the
     /// wait's value): since when.
@@ -2812,6 +2832,47 @@ struct ClockState {
     /// While both have something sent and not run and neither stands at a
     /// wait for the other: since when.
     both: Option<std::time::Instant>,
+}
+
+impl ClockState {
+    fn new() -> Self {
+        Self {
+            signals: [0; 2],
+            sent: [const { ClockMark::Host(0) }; 2],
+            idle: [Some(std::time::Instant::now()); 2],
+            none: None,
+            waits: Default::default(),
+            held: [None; 2],
+            both: None,
+        }
+    }
+
+    /// Something went to `queue`, behind it the point `mark`: the queue's
+    /// idle stretch, if one was under way, ends here, with the card's if the
+    /// other queue was idle too.
+    fn sent_at(&mut self, queue: usize, mark: ClockMark) {
+        self.sent[queue] = mark;
+        if self.idle[queue].take().is_some() {
+            if let Some((since, worked_then)) = self.none.take() {
+                let idle = since.elapsed().as_micros() as u64;
+                CARD_CLOCK_US[0].fetch_add(idle, Ordering::Relaxed);
+                CARD_IDLE_TOTAL_US.fetch_add(idle, Ordering::Relaxed);
+                CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
+            }
+            clock_both(self);
+        }
+    }
+}
+
+#[test]
+fn card_clock_uses_existing_queue_marks_including_skipped_group_signals() {
+    let mut state = ClockState::new();
+    for value in [3, 7, 8] {
+        state.sent_at(0, ClockMark::Host(value));
+        assert!(state.sent[0] == ClockMark::Host(value));
+        assert!(state.sent[1] == ClockMark::Host(0));
+        assert!(state.idle[0].is_none() && state.idle[1].is_some());
+    }
 }
 
 /// After a change of a queue's idle or held time: starts or ends the
@@ -2854,7 +2915,8 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
                 state = clock.waits[queue].wait(state).unwrap_or_else(|e| e.into_inner());
             }
         };
-        reached(&clock.fences[queue], before);
+        let (fence, mark) = before.resolve(&clock.host[queue]);
+        reached(fence, mark);
         // SAFETY: a plain query.
         if unsafe { clock.host[other].GetCompletedValue() } >= value {
             continue;
@@ -2889,7 +2951,7 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
     };
     CARD_CLOCK_WATCHED[queue].store(true, Ordering::Relaxed);
     let other = crate::queues::other(queue);
-    let mut seen = 0;
+    let mut seen = ClockMark::Host(0);
     loop {
         let target = {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2897,17 +2959,18 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
             while state.sent[queue] == seen {
                 state = clock.sent[queue].wait(state).unwrap_or_else(|e| e.into_inner());
             }
-            state.sent[queue]
+            state.sent[queue].clone()
         };
-        // SAFETY: the clock's fence and this thread's event.
+        let (fence, value) = target.resolve(&clock.host[queue]);
+        // SAFETY: a live fence (the mark holds it) and this thread's event.
         unsafe {
-            if clock.fences[queue].SetEventOnCompletion(target, event).is_ok() {
+            if fence.SetEventOnCompletion(value, event).is_ok() {
                 WaitForSingleObject(event, INFINITE);
             }
         }
         seen = target;
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.sent[queue] == target && state.idle[queue].is_none() {
+        if state.sent[queue] == seen && state.idle[queue].is_none() {
             let now = std::time::Instant::now();
             state.idle[queue] = Some(now);
             clock_both(&mut state);
@@ -9058,18 +9121,10 @@ impl Host {
             .get_or_init(|| {
                 // SAFETY: plain fences on our device.
                 let fence = || unsafe { self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok();
-                let now = std::time::Instant::now();
                 Some(CardClock {
                     fences: [fence()?, fence()?],
                     host: self.fences.clone(),
-                    state: Mutex::new(ClockState {
-                        sent: [0; 2],
-                        idle: [Some(now); 2],
-                        none: None,
-                        waits: Default::default(),
-                        held: [None; 2],
-                        both: None,
-                    }),
+                    state: Mutex::new(ClockState::new()),
                     sent: [std::sync::Condvar::new(), std::sync::Condvar::new()],
                     waits: [std::sync::Condvar::new(), std::sync::Condvar::new()],
                 })
@@ -10306,27 +10361,45 @@ impl Host {
     /// Lists of ours just went to host queue `queue`: the clock's signal
     /// goes behind them, and that queue's idle stretch, if one was under
     /// way, ends here, with the card's if the other queue was idle too
-    /// ([`CARD_CLOCK_US`]).
+    /// ([`CARD_CLOCK_US`]). With `LEONIDA_CARD_CLOCK_SHARED` no signal of the
+    /// clock's: the host's own next signal on the queue covers the lists
+    /// ([`Host::signal`]).
     fn card_sent(&self, queue: usize) {
+        if crate::perf_flags::card_clock_shared() {
+            return;
+        }
         let Some(clock) = self.card_clock() else {
             return;
         };
         let _host = crate::submitzones::within(crate::submitzones::Kind::Host);
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.sent[queue] += 1;
+        state.signals[queue] += 1;
+        let value = state.signals[queue];
         // SAFETY: our queue and the clock's fence.
-        let _ = self.with_queue(queue, |q| unsafe { q.Signal(&clock.fences[queue], state.sent[queue]) });
-        if state.idle[queue].take().is_some() {
-            if let Some((since, worked_then)) = state.none.take() {
-                let idle = since.elapsed().as_micros() as u64;
-                CARD_CLOCK_US[0].fetch_add(idle, Ordering::Relaxed);
-                CARD_IDLE_TOTAL_US.fetch_add(idle, Ordering::Relaxed);
-                CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
-            }
-            clock_both(&mut state);
-        }
+        let _ = self.with_queue(queue, |q| unsafe { q.Signal(&clock.fences[queue], value) });
+        state.sent_at(queue, ClockMark::Private(clock.fences[queue].clone(), value));
         drop(state);
         clock.sent[queue].notify_one();
+    }
+
+    /// The clock goes by `mark`, a signal already on host queue `queue`.
+    fn card_mark(&self, queue: usize, mark: ClockMark) {
+        let Some(clock) = self.card_clock() else {
+            return;
+        };
+        let _host = crate::submitzones::within(crate::submitzones::Kind::Host);
+        clock.state.lock().unwrap_or_else(|e| e.into_inner()).sent_at(queue, mark);
+        clock.sent[queue].notify_one();
+    }
+
+    /// [`Host::card_sent`] for lists followed on the graphics queue by a
+    /// signal of `fence`, which is not the host's own, at `value`.
+    fn card_sent_behind(&self, fence: &ID3D12Fence, value: u64) {
+        if crate::perf_flags::card_clock_shared() {
+            self.card_mark(crate::queues::GRAPHICS, ClockMark::Private(fence.clone(), value));
+        } else {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
     }
 
     /// Whether the host has what copies in the card's memory need (three
@@ -10958,7 +11031,7 @@ impl Host {
                     graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
                     graphics.Signal(fence, sent)
                 })?;
-                self.card_sent(crate::queues::GRAPHICS);
+                self.card_sent_behind(fence, sent);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = leonida_tracy::zone!("wait: the card (a level read back)");
                 wait_card(event, "a mip level read back");
@@ -11116,7 +11189,7 @@ impl Host {
                 }
                 let after = *order;
                 drop(order);
-                self.card_sent(crate::queues::GRAPHICS);
+                self.card_sent_behind(&fence, sent);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = leonida_tracy::zone!("wait: the card (card copies fetched)");
                 wait_card(event, "the relay's fetch");
@@ -11624,7 +11697,7 @@ impl Host {
         // was sent to it so far has run, until the other reaches `value`.
         if let Some(clock) = self.card_clock() {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-            let before = state.sent[queue];
+            let before = state.sent[queue].clone();
             state.waits[queue].push_back((before, value));
             drop(state);
             clock.waits[queue].notify_one();
@@ -11728,6 +11801,9 @@ impl Host {
         // SAFETY: our queue and its fence.
         self.with_queue(queue, |q| unsafe { q.Signal(&self.fences[queue], value) })?;
         self.signalled[queue].store(value, Ordering::Release);
+        if crate::perf_flags::card_clock_shared() {
+            self.card_mark(queue, ClockMark::Host(value));
+        }
         Ok(value)
     }
 
@@ -12252,7 +12328,7 @@ impl Host {
             queue.ExecuteCommandLists(&[Some(list.cast()?)]);
             queue.Signal(fence, value)
         })?;
-        self.card_sent(crate::queues::GRAPHICS);
+        self.card_sent_behind(fence, value);
         Ok(())
     }
 

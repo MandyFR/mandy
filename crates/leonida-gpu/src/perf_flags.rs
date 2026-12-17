@@ -811,6 +811,15 @@ pub(crate) fn list_spare_lazy() -> bool {
     env_asked(&ON, "LEONIDA_LIST_SPARE_LAZY", "a submitted list takes its next host list at its reset")
 }
 
+/// Whether the card's clock goes by the signals the host sends anyway
+/// (`crate::host` `ClockMark`; off by default), not by one of its own behind
+/// every send of lists. Ported from a GPL-3.0 port (see docs/credits.md).
+#[inline]
+pub(crate) fn card_clock_shared() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_CARD_CLOCK_SHARED", "the card's clock goes by the host's own signals")
+}
+
 /// Whether the layer's own texture uploads ahead of a submission (texture
 /// objects', the mip handles', the texture events') go to the graphics queue
 /// in the same `ExecuteCommandLists` call as the title's lists
