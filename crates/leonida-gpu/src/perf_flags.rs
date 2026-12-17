@@ -64,6 +64,13 @@ pub(crate) fn default_on(var: &str) -> (bool, bool) {
     default_on_value(std::env::var_os(var).as_deref())
 }
 
+/// A switch that is off by default, read from the environment: whether
+/// its variable asks for it (`1`, `on`, `true` or `yes`). Read again at
+/// each call: a caller caches it.
+pub(crate) fn asked(var: &str) -> bool {
+    flag_asked(std::env::var_os(var).as_deref())
+}
+
 /// What the log line says of a switch's state: `default` or `set`.
 pub(crate) fn source(set: bool) -> &'static str {
     if set { "set" } else { "default" }
@@ -254,7 +261,7 @@ pub(crate) fn fed_inplace() -> bool {
 /// object's) are made in card memory the CPU maps and written in place at the
 /// title's events, with no upload memory and no copy-queue copy
 /// (`LEONIDA_HOSTCOPY_INPLACE`, `crate::shadow`; on by default, `0` turns it
-/// off); with [`hostcopy_inplace_async`] (on by default) the bus writer's
+/// off); with [`hostcopy_inplace_async`] (off by default) the bus writer's
 /// thread writes them instead, after the event and before the next
 /// submission's lists. 1 GiB alive at most, and only with room on the card;
 /// otherwise copies as before. The idea is from the same two ports as
@@ -269,14 +276,15 @@ pub(crate) fn hostcopy_inplace() -> bool {
 /// `crate::buswrite`): a close or a first use pushes a job and goes on, the
 /// writer reads the title's bytes when it gets to it, and each host
 /// submission waits, before its lists go, for every job pushed before it.
-/// On by default (measured in game: no slower, the title's threads spend
-/// less time on closes, the writer's thread took that work), `0` turns it
-/// off; nothing without [`hostcopy_inplace`]. Diagnostics builds write at
+/// Off by default, `1` turns it on: a lever where the CPU limits the frame
+/// (the title's threads spend less time on closes, the writer's thread
+/// takes that work), not where the card does. Nothing without
+/// [`hostcopy_inplace`]. Diagnostics builds write at
 /// the title's events all the same (their check hashes the bytes there)
 /// and do not read the switch (`crate::shadow`'s `host_copy_writer`).
 pub(crate) fn hostcopy_inplace_async() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_default_on(&ON, "LEONIDA_HOSTCOPY_INPLACE_ASYNC", "host copies written in place by the bus writer's thread, not at the title's events")
+    env_asked(&ON, "LEONIDA_HOSTCOPY_INPLACE_ASYNC", "host copies written in place by the bus writer's thread, not at the title's events")
 }
 
 /// Whether a host submission waits for the bus writer where its lists are
@@ -1098,7 +1106,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 52] = [
+        let flags: [(&str, fn() -> bool); 51] = [
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
             ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
@@ -1121,7 +1129,6 @@ mod tests {
             ("LEONIDA_FED_INPLACE_AVX2", super::fed_inplace_avx2),
             ("LEONIDA_FED_INPLACE", super::fed_inplace),
             ("LEONIDA_HOSTCOPY_INPLACE", super::hostcopy_inplace),
-            ("LEONIDA_HOSTCOPY_INPLACE_ASYNC", super::hostcopy_inplace_async),
             ("LEONIDA_BUSWRITE_GPU_WAIT", super::buswrite_gpu_wait),
             ("LEONIDA_OPT_PAGER_PARK", super::opt_pager_park),
             ("LEONIDA_MIPS_READ_POOL", super::mips_read_pool),
@@ -1165,12 +1172,13 @@ mod tests {
     /// environment, as above).
     #[test]
     fn the_switches_left_out_of_the_measured_settings_are_off() {
-        let flags: [(&str, fn() -> bool); 5] = [
+        let flags: [(&str, fn() -> bool); 6] = [
             ("LEONIDA_OPT_FENCE_WAIT", super::opt_fence_wait),
             ("LEONIDA_COPY_SLAB_REUSE", super::copy_slab_reuse),
             ("LEONIDA_COPY_BATCH_BARRIERS", super::copy_batch_barriers),
             ("LEONIDA_COPY_EARLY", super::copy_early),
             ("LEONIDA_BUSWRITE_WAIT_AT_SEND", super::buswrite_wait_at_send),
+            ("LEONIDA_HOSTCOPY_INPLACE_ASYNC", super::hostcopy_inplace_async),
         ];
         for (var, flag) in flags {
             if std::env::var_os(var).is_none() {
