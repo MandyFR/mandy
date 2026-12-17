@@ -262,6 +262,19 @@ pub(crate) fn hostcopy_inplace() -> bool {
     env_default_on(&ON, "LEONIDA_HOSTCOPY_INPLACE", "buffer objects' and taken buffers' copies written in place in card memory the CPU maps")
 }
 
+/// Whether host copies written in place ([`hostcopy_inplace`]) are written
+/// by the bus writer's thread (`LEONIDA_HOSTCOPY_INPLACE_ASYNC`,
+/// `crate::buswrite`): a close or a first use pushes a job and goes on, the
+/// writer reads the title's bytes when it gets to it, and each host
+/// submission waits, before its lists go, for every job pushed before it.
+/// Off by default until measured in game, `1` turns it on; nothing without
+/// [`hostcopy_inplace`]. Diagnostics builds write at the title's events
+/// all the same (their check hashes the bytes there).
+pub(crate) fn hostcopy_inplace_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_HOSTCOPY_INPLACE_ASYNC", "host copies written in place by the bus writer's thread, not at the title's events")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1003,6 +1016,13 @@ mod tests {
         }
         for off in ["0", "false", "off", "no", "FALSE", "OFF", "NO", "", "bogus"] {
             assert!(!flag_asked(Some(OsStr::new(off))), "value={off:?}");
+        }
+    }
+
+    #[test]
+    fn host_copies_go_to_the_bus_writer_only_when_asked_for() {
+        if std::env::var_os("LEONIDA_HOSTCOPY_INPLACE_ASYNC").is_none() {
+            assert!(!super::hostcopy_inplace_async(), "LEONIDA_HOSTCOPY_INPLACE_ASYNC is off by default");
         }
     }
 

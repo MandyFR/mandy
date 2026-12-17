@@ -1286,6 +1286,24 @@ mod graphics_queue_calls_tests {
         assert_eq!(host_fn("copy_early").matches("before_lists").count(), 0, "not at the submission's head");
     }
 
+    /// Host copies written by the bus writer (`crate::buswrite`) are on
+    /// the bus before a submission's lists go: its wait comes right after
+    /// the fed heap's writes in flight are met, on either branch of the
+    /// sends (after `owned_sends` took the uploads' lock, so after every
+    /// first upload pushed before), before the copy fence is signalled.
+    #[test]
+    fn the_submission_waits_for_the_bus_writer_right_after_the_fed_heaps_writes() {
+        let host = include_str!("host.rs").replace("\r\n", "\n");
+        let from = host.find("\n    fn submit<'a>(").expect("the submission");
+        let body = &host[from..from + host[from..].find("\n    }\n").expect("its end")];
+        let settle = once(body, "\n        crate::heapfeed::before_lists();\n");
+        let writer = once(body, "\n        crate::buswrite::before_lists();\n");
+        let signal = once(body, "\n        self.signal_copies();\n");
+        assert!(settle < writer && writer < signal, "after the fed heap's writes, before the signal");
+        let between: Vec<&str> = body[settle..writer].lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("//")).collect();
+        assert_eq!(between, ["crate::heapfeed::before_lists();"], "nothing between the two waits");
+    }
+
     /// The text of `fn name` in `source`.
     fn fn_text<'a>(source: &'a str, name: &str) -> &'a str {
         let (from, to) = fn_span(source, name);
@@ -1465,9 +1483,11 @@ mod graphics_queue_calls_tests {
         let written = once(held, "upload_in_place(sends, shadow, why);");
         assert!(none < written && written < once(held, "sends.sends.push("), "nothing is queued for it");
         let in_place = fn_text(shadow, "upload_in_place");
-        let last = in_place.rfind("in_place(&sends, card, src, len)").expect("the write under the sends' lock");
+        // (Written here, or pushed to the bus writer in the uploads' order:
+        // under the sends' lock either way, `crate::buswrite`.)
+        let last = in_place.rfind("in_place_or_pushed(&sends, host_copy_writer(), shadow, card, src, len)").expect("the write under the sends' lock");
         let free = in_place.rfind("drop(sends);").expect("the lock let go");
-        assert!(last < free, "the lock is let go after the last write and its fence");
+        assert!(last < free, "the lock is let go after the last write and its fence, or the last push");
         // The line.
         let copyshare = include_str!("copyshare.rs");
         let second = fn_text(copyshare, "second_into");
@@ -13010,6 +13030,7 @@ impl Host {
         // the time since this thread's last enqueue, without that wait.
         crate::submitpath::lists_reached();
         crate::heapfeed::before_lists();
+        crate::buswrite::before_lists();
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.

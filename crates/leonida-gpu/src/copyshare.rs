@@ -166,6 +166,9 @@ pub(crate) struct Minute {
     /// What the threads that submit spent (`crate::submitpath`), at its
     /// places.
     submit: [u64; crate::submitpath::COUNTS],
+    /// What the host copies' bus writer did (`crate::buswrite::Counts`,
+    /// in its order).
+    bus: [u64; 8],
 }
 
 impl Minute {
@@ -180,6 +183,7 @@ impl Minute {
             fed: [0; FED],
             owned: [0; 5],
             submit: [0; crate::submitpath::COUNTS],
+            bus: [0; 8],
         }
     }
 
@@ -225,6 +229,15 @@ impl Minute {
         }
     }
 
+    /// What the host copies' bus writer did since its counts were last
+    /// taken (`crate::buswrite::HOST_COPIES`).
+    pub(crate) fn add_bus(&mut self, bus: crate::buswrite::Counts) {
+        let crate::buswrite::Counts { jobs, bytes, refused, failed, busy, asked, behind, waited } = bus;
+        for (sum, n) in self.bus.iter_mut().zip([jobs, bytes, refused, failed, busy, asked, behind, waited]) {
+            *sum += n;
+        }
+    }
+
     /// One second's uploads written in place (`crate::shadow::in_place_taken`).
     pub(crate) fn add_owned(&mut self, owned: [u64; 5]) {
         for (sum, n) in self.owned.iter_mut().zip(owned) {
@@ -241,6 +254,7 @@ impl Minute {
             && self.waits == [0, 0]
             && self.fed == [0; FED]
             && self.owned == [0; 5]
+            && self.bus == [0; 8]
             // (The sends' time alone, read at every submission, is not
             // something to say.)
             && self
@@ -359,6 +373,22 @@ impl Minute {
             mb(self.owned[3]),
             n(self.owned[4]),
         ));
+        if self.bus != [0; 8] {
+            let [jobs, bytes, refused, failed, busy, asked, behind, waited] = self.bus;
+            line.push_str(&format!(
+                "\n  the bus writer's jobs (LEONIDA_HOSTCOPY_INPLACE_ASYNC): {:.1} ({:.2} MB), {:.2} refused and written at \
+                 the event, {:.2} not landed whole\n  \
+                 the bus writer busy {:.3} ms; submissions that found it behind {:.2} of {:.1} (waited {:.3} ms)",
+                n(jobs),
+                mb(bytes),
+                n(refused),
+                n(failed),
+                ms(busy),
+                n(behind),
+                n(asked),
+                ms(waited),
+            ));
+        }
         {
             use crate::submitpath as s;
             let at = |i: usize| self.submit[i];
@@ -476,6 +506,7 @@ fn second_into(
 ) -> Option<String> {
     minute.add(seconds, frames, counts, early, waits, drained());
     minute.add_owned(crate::shadow::in_place_taken());
+    minute.add_bus(crate::buswrite::HOST_COPIES.taken());
     minute.add_submit(submit);
     minute.said(state)
 }
@@ -981,6 +1012,44 @@ mod tests {
         minute.add_submit(c);
         let line = minute.line("").expect("a line");
         assert!(line.lines().all(|l| l.len() <= 200), "{line}");
+    }
+
+    /// The bus writer's figures, per frame, on two lines of their own after
+    /// the uploads written at the title's events, within a line's length
+    /// with wide figures; something to say on their own; absent while the
+    /// writer did nothing.
+    #[test]
+    fn the_bus_writers_figures_are_said_per_frame_on_lines_of_their_own() {
+        let mut minute = Minute::new();
+        minute.add(1.0, 100.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        assert!(minute.line("").is_none(), "nothing to say");
+        minute.add_bus(crate::buswrite::Counts {
+            jobs: 7_000,
+            bytes: 2_310_000_000,
+            refused: 30,
+            failed: 2,
+            busy: 250_000_000,
+            asked: 900,
+            behind: 45,
+            waited: 6_000_000,
+        });
+        let line = minute.line("").expect("the writer's figures are something to say");
+        assert!(
+            line.contains(
+                "\n  written in place at the title's events: buffer objects 0.0 (0.00 MB), taken buffers 0.0 (0.00 MB), \
+                 0.00 outside their mapping\n  \
+                 the bus writer's jobs (LEONIDA_HOSTCOPY_INPLACE_ASYNC): 70.0 (23.10 MB), 0.30 refused and written at \
+                 the event, 0.02 not landed whole\n  \
+                 the bus writer busy 2.500 ms; submissions that found it behind 0.45 of 9.0 (waited 0.060 ms)\n"
+            ),
+            "{line}"
+        );
+        let mut wide = Minute::new();
+        wide.add(1.0, 1.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        wide.add_bus(crate::buswrite::Counts { jobs: 12_345, bytes: 123_456_789_000, refused: 12_345, failed: 12_345, busy: 123_456_789, asked: 12_345, behind: 12_345, waited: 123_456_789 });
+        let line = wide.line("").expect("a line");
+        assert!(line.lines().all(|l| l.len() <= 200), "{line}");
+        assert!(!a_minute().line("").expect("a line").contains("bus writer"), "absent while the writer did nothing");
     }
 
     #[test]
