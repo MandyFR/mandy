@@ -4004,8 +4004,16 @@ mod tests {
                 })
             })
             .collect();
+        // Under a loaded test run the writers may be scheduled late: the
+        // flips begin once one has written, and go on past 20,000 until one
+        // found a write in flight (10 s at most), so that the test meets
+        // writes whatever the load.
+        assert!(until(|| CLOCK.load(Ordering::SeqCst) > 1), "no writer wrote within 10 s");
+        let began = std::time::Instant::now();
         let mut found = 0u64;
-        for flip in 0..20_000u32 {
+        let mut flip = 0u32;
+        while flip < 20_000 || (found == 0 && began.elapsed() < std::time::Duration::from_secs(10)) {
+            flip += 1;
             let t = CLOCK.fetch_add(1, Ordering::SeqCst);
             found += u64::from(FLIGHT.settle(true).0);
             for (i, inside) in INSIDE.iter().enumerate() {
