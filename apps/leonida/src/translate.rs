@@ -676,6 +676,21 @@ fn translate_program(
             t.fail(reason, || format!("{} {:?}", example(), p.stage));
         }
     }
+    // A compute program refused on an AMD host is tried again as the layer does it, with the forms
+    // of a 32-lane host (`emit::amd::WAVE32_RETRY`).
+    if !emitted
+        && p.stage == HwStage::Cs
+        && !emit::host_uses_wave32()
+        && let Ok(shader) = emit::translate(container.raw)
+    {
+        emitted = true;
+        *counter(t, p.stage, 1) += 1;
+        let label = || format!("{} {:?}", example(), p.stage);
+        if t.list {
+            t.lines.push(format!("{}  translated with the forms of a 32-lane host", label()));
+        }
+        check(shader, t, checks, label);
+    }
     if !emitted && let Some(stage) = shader_replace::stage_name(p.stage) {
         // As the layer does: a replacement with an interface of its own made from the layout.
         let replaced = shader_replace::without_translation(hash, stage, p).and_then(|mut shader| {

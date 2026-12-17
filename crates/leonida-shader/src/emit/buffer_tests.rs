@@ -3720,3 +3720,194 @@ mod gpu {
     }
 }
 
+
+/// The image rules by hash, on small programs: what each changes, and nothing while it is off.
+#[cfg(test)]
+mod image_rule_tests {
+    use super::super::by_hash::{Lowering, enter_lowering};
+    use super::super::lower::{self, Lowered, Parts, TEST_HOST_WAVE32};
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+        UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | vdst << 17 | op << 9 | src0
+    }
+    const fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
+        (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0
+    }
+    const fn vop3(op: u32, vdst: u32, src0: u32, src1: u32, src2: u32) -> [u32; 2] {
+        [0xD400_0000 | (op << 16) | vdst, (src2 << 18) | (src1 << 9) | src0]
+    }
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+    const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+        [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25]
+    }
+    const fn mubuf_store_raw(vdata: u8, _vaddr: u8, _srsrc: u8) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18,
+            0x80 << 24 | ((20u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+    const fn v(n: u32) -> u32 {
+        256 + n
+    }
+    const fn int(n: u32) -> u32 {
+        128 + n
+    }
+
+    fn lower_cs_wave64(words: &[u32], lds_bytes: u32, lowering: Lowering) -> (Lowered, Vec<String>) {
+        lower_cs_wave64_threads(words, lds_bytes, [64, 1, 1], lowering)
+    }
+
+    fn lower_cs_wave64_threads(
+        words: &[u32],
+        lds_bytes: u32,
+        threads: [u32; 3],
+        lowering: Lowering,
+    ) -> (Lowered, Vec<String>) {
+        let mut full = vec![s_mov_b32(5, 0x80)];
+        full.extend_from_slice(&s_load_dwordx4(20, 4));
+        full.extend_from_slice(words);
+        full.push(S_ENDPGM);
+        let code: Vec<u8> = full.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let blocks = lds_bytes.div_ceil(512);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 32,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    slot: 0,
+                    user_data: 0,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    slot: 1,
+                    user_data: 4,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                slot: 1,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1 | (blocks << 15),
+                threads,
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, true, 32).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let io_info = io::raise(&p, &native).expect("io");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+        let _guard = enter_lowering(lowering);
+        let prev = TEST_HOST_WAVE32.replace(Some(true));
+        let (result, ops) = super::super::shader::recording(|| {
+            lower::lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io_info,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+        });
+        TEST_HOST_WAVE32.set(prev);
+        (result.expect("lower"), ops)
+    }
+
+    #[test]
+    fn shadow_atlas_ir_rewrites_store_and_read_layout_only_when_enabled() {
+        // Anchored visibility pack: v_fma_f32(63.0, vis, 0.5) -> v_cvt_u32_f32 -> v_lshl_or_b32(cls, 6, val)
+        let mut w = vec![
+            vop1(0x01, 8, int(3)),
+            vop1(0x01, 7, 240), // v7 = 0.5f
+        ];
+        w.extend(vop3(0x14b, 7, 255, v(7), 240));
+        w.push(63.0f32.to_bits());
+        w.push(vop1(0x07, 7, v(7))); // v_cvt_u32_f32 v7, v7
+        w.extend(vop3(0x36f, 7, v(8), int(6), v(7)));
+        w.push(vop2(0x1b, 6, 7, int(63)));
+        w.extend(vop3(0x148, 5, v(7), int(6), int(2)));
+        w.push(vop2(0x25, 2, 5, v(6)));
+        w.push(vop1(0x01, 3, int(0)));
+        w.extend(mubuf_store_raw(2, 3, 0));
+
+        let (plain, _) = lower_cs_wave64(&w, 0, Lowering::default());
+        let (rewritten, _) = lower_cs_wave64(
+            &w,
+            0,
+            Lowering { shadow_atlas: true, ..Lowering::default() },
+        );
+        assert_ne!(
+            plain.dxil, rewritten.dxil,
+            "shadow_atlas IR rule must transform anchored pack/unpack layout from class<<6|val to val<<2|(class&3)"
+        );
+    }
+
+    #[test]
+    fn shadow_atlas_ir_ignores_unanchored_shift_six() {
+        let mut w = vec![
+            vop1(0x01, 8, int(3)),
+            vop2(0x25, 7, 0, int(5)),
+        ];
+        w.extend(vop3(0x36f, 7, v(8), int(6), v(7)));
+        w.push(vop1(0x01, 2, v(7)));
+        w.push(vop1(0x01, 3, int(0)));
+        w.extend(mubuf_store_raw(2, 3, 0));
+
+        let (plain, _) = lower_cs_wave64(&w, 0, Lowering::default());
+        let (checked, _) = lower_cs_wave64(
+            &w,
+            0,
+            Lowering { shadow_atlas: true, ..Lowering::default() },
+        );
+        assert_eq!(
+            plain.dxil, checked.dxil,
+            "unanchored v_lshl_or_b32 *, 6, * must not be rewritten by shadow_atlas"
+        );
+    }
+
+    #[test]
+    fn decal_finite_math_guards_emit_is_special_float_only_when_enabled() {
+        let mut w = vec![
+            vop1(0x2e, 2, v(0)),
+            vop1(0x33, 4, v(2)),
+            vop1(0x2a, 5, v(4)),
+            vop1(0x01, 3, int(0)),
+        ];
+        w.extend(mubuf_store_raw(5, 3, 0));
+
+        let (_, ops0) = lower_cs_wave64(&w, 0, Lowering::default());
+        let (_, ops1) = lower_cs_wave64(&w, 0, Lowering { decal_finite_math: 1, ..Lowering::default() });
+        let (_, ops2) = lower_cs_wave64(&w, 0, Lowering { decal_finite_math: 2, ..Lowering::default() });
+        let c0 = ops0.iter().filter(|o| o.contains("isSpecialFloat")).count();
+        let c1 = ops1.iter().filter(|o| o.contains("isSpecialFloat")).count();
+        let c2 = ops2.iter().filter(|o| o.contains("isSpecialFloat")).count();
+        assert_eq!(c0, 0, "default lowering must not emit decal finite guards");
+        assert!(c1 >= 3, "decal_finite_math=1 must guard rsq and sqrt (got {c1})");
+        assert!(c2 > c1, "decal_finite_math=2 must also guard rcp (got {c2} vs {c1})");
+    }
+}
