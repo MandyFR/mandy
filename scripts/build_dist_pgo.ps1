@@ -38,7 +38,7 @@ try {
         New-Item -ItemType Directory -Force -Path $profiles | Out-Null
         Get-ChildItem -Path $profiles -Filter '*.profraw' -ErrorAction SilentlyContinue | Remove-Item -Force
         $env:CARGO_TARGET_DIR = Join-Path $TargetBase 'target-pgo-gen'
-        $env:CARGO_ENCODED_RUSTFLAGS = "-Cprofile-generate=$profiles", '--cfg=pgo_gen' -join [char]0x1f
+        $env:CARGO_ENCODED_RUSTFLAGS = "-Cprofile-generate=$profiles", '--cfg=pgo_gen', '-Ctarget-cpu=x86-64-v3' -join [char]0x1f
         & cargo build --profile dist -p leonida
         if ($LASTEXITCODE -ne 0) { throw 'instrumented build failed' }
         $dest = Join-Path $Out 'instrumented'
@@ -55,7 +55,7 @@ try {
         & $profdata merge -o $merged @($raw | ForEach-Object { $_.FullName })
         if ($LASTEXITCODE -ne 0) { throw 'llvm-profdata merge failed' }
         $env:CARGO_TARGET_DIR = Join-Path $TargetBase 'target-pgo-use'
-        $env:CARGO_ENCODED_RUSTFLAGS = "-Cprofile-use=$merged", '-Cllvm-args=-pgo-warn-missing-function' -join [char]0x1f
+        $env:CARGO_ENCODED_RUSTFLAGS = "-Cprofile-use=$merged", '-Cllvm-args=-pgo-warn-missing-function', '-Ctarget-cpu=x86-64-v3' -join [char]0x1f
         & cargo build --profile dist -p leonida
         if ($LASTEXITCODE -ne 0) { throw 'optimized build failed' }
         $dest = Join-Path $Out 'final'

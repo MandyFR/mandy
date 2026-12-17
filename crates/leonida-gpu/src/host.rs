@@ -17422,6 +17422,8 @@ impl Meter {
                 leonida_core::runinfo::set("card memory", line.trim_start());
                 tracing::info!("{line}");
             }
+            #[cfg(pgo_gen)]
+            crate::pgo_gate::report(draws, dropped, crate::pipeline::making());
             crate::reflex::line();
             crate::slfg::report_line();
             crate::dlssfg::report_line();

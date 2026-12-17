@@ -96,6 +96,8 @@ pub mod device;
 mod draw;
 mod drivercache;
 mod deferrec;
+#[cfg(any(test, pgo_gen))]
+mod pgo_gate;
 mod perf_flags;
 mod viewahead;
 mod viewpass;
