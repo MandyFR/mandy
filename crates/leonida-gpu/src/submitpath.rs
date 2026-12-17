@@ -352,20 +352,18 @@ mod tests {
         );
     }
 
-    /// A submission its queue holds whole (it waits for a fence) drops its
-    /// thread's mark where that is decided (`submit_cut`): none of its lists
-    /// reaches the host's submission on this thread.
+    /// A submission given to its queue (`submit_cut`) drops its thread's
+    /// mark last, once what of it was free ran here (and took the mark):
+    /// what is still held runs later, maybe on another thread.
     #[test]
     fn the_titles_held_submission_drops_the_mark() {
         let code = include_str!("queue.rs").replace("\r\n", "\n");
         let from = code.find("\nfn submit_cut(").expect("submit_cut");
         let body = &code[from..from + code[from..].find("\n}\n").expect("its end")];
-        let first = body.find("let first = ").expect("what runs at once");
-        let dropped = body
-            .find("    if first == 0 {\n        // Held whole")
-            .expect("held whole: the mark dropped");
-        let sent = body.find("host.execute").expect("what runs at once is sent");
-        assert!(first < dropped && dropped < sent, "{body}");
+        let released = body.rfind("    release_held(false, Releaser::Queue);\n").expect("what is free runs");
+        let dropped = body.rfind("    crate::submitpath::lists_held();").expect("the mark dropped");
+        assert!(released < dropped, "after what is free ran here: {body}");
+        assert!(body[dropped..].trim_end().ends_with("crate::submitpath::lists_held();"), "the last thing done: {body}");
         assert_eq!(code.matches("crate::submitpath::lists_held()").count(), 1, "once, in submit_cut");
     }
 

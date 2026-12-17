@@ -298,11 +298,6 @@ fn submit_cut(this: This, lists: &[This]) {
     } else {
         0
     };
-    if first == 0 {
-        // Held whole: its lists run later, maybe on another thread, so this
-        // thread's enqueue mark is dropped (`crate::submitpath`).
-        crate::submitpath::lists_held();
-    }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(this as usize, || {
         let named: Vec<String> = lists
@@ -374,6 +369,10 @@ fn submit_cut(this: This, lists: &[This]) {
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
     release_held(false, Releaser::Queue);
+    // Whatever of this submission ran on this thread took its enqueue mark
+    // already; what is still held runs later, maybe on another thread: the
+    // mark is dropped (`crate::submitpath`).
+    crate::submitpath::lists_held();
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
