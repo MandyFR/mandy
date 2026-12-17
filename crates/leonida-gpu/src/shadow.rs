@@ -4597,9 +4597,20 @@ thread_local! {
 
 /// `f` as a host submission's own upload of an object its lists used under
 /// an open write lock: written on the submitting thread, which would wait
-/// for it at once anyway, once the bus writer got past what was pushed
-/// before (not pushed to it, [`in_place_or_pushed`]).
+/// for it before its lists anyway, once the bus writer got past what was
+/// pushed before (not pushed to it, [`in_place_or_pushed`]).
 pub(crate) fn at_submission<R>(f: impl FnOnce() -> R) -> R {
+    at_submission_after(host_copy_writer(), f)
+}
+
+/// [`at_submission`] with its writer given. The writer's backlog is waited
+/// for here, before `f` takes [`OWNED_SENDS`] or an object's pages: under
+/// those locks only the jobs pushed in between are left to wait for, so the
+/// title's closes and first uses do not stand behind the whole backlog.
+fn at_submission_after<R>(writer: Option<&'static crate::buswrite::Writer>, f: impl FnOnce() -> R) -> R {
+    if let Some(writer) = writer {
+        writer.wait_for_pushed();
+    }
     struct Back(bool);
     impl Drop for Back {
         fn drop(&mut self) {
@@ -6983,7 +6994,8 @@ mod tests {
         copy.go.1.notify_all();
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("written"), Up::Here);
         assert_eq!(writer.pushed(), 1, "the submission's upload was not pushed");
-        assert!(memory.iter().all(|&b| b == 2), "the newer bytes last: {memory:?}");
+        writer.wait_for_pushed();
+        assert!(memory.iter().all(|&b| b == 2), "the newer bytes last, the older job landed: {memory:?}");
         assert!(!AT_SUBMISSION.get(), "the mark is this thread's and was never set here");
     }
 
@@ -6998,6 +7010,26 @@ mod tests {
             assert!(AT_SUBMISSION.get(), "still set after a nested call");
         });
         assert!(!AT_SUBMISSION.get());
+    }
+
+    /// A submission's own upload waits for the writer before it takes
+    /// anything ([`OWNED_SENDS`] among them): it begins only once the jobs
+    /// pushed before have landed, so the title's closes do not stand behind
+    /// the writer's backlog on that lock.
+    #[test]
+    fn a_submissions_own_upload_begins_once_the_writer_got_past_what_was_pushed() {
+        let writer: &'static crate::buswrite::Writer = Box::leak(Box::new(crate::buswrite::Writer::new(1 << 20)));
+        let (copy, _) = HeldCopy::leaked(16);
+        let title: &'static [u8] = Box::leak(vec![1u8; 16].into_boxed_slice());
+        let src = title.as_ptr() as usize;
+        let sends = test_sends();
+        assert_eq!(in_place_or_pushed(&sends, Some(writer), copy, &copy.card, src, 16), Up::Pushed, "a close: pushed");
+        drop(sends);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(at_submission_after(Some(writer), || writer.done())).unwrap());
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "not begun: the writer holds a job");
+        copy.go();
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("begun"), 1, "begun once the job landed");
     }
 
     /// An upload longer than its copy's mapping is neither pushed nor
@@ -7125,7 +7157,8 @@ mod tests {
         copy.go();
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("written"), Up::Outside);
         assert_eq!(writer.pushed(), 1, "no span pushed");
-        assert_eq!(memory[..8], [2; 8], "the newer bytes last inside the mapping");
+        writer.wait_for_pushed();
+        assert_eq!(memory[..8], [2; 8], "the newer bytes last inside the mapping, the older job landed");
     }
 
     /// A submission's own written spans are not pushed either: written here,
@@ -7152,7 +7185,8 @@ mod tests {
         copy.go();
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("written"), Up::Here);
         assert_eq!(writer.pushed(), 1, "the submission's spans were not pushed");
-        assert_eq!(memory[..4], [2; 4], "a span, the newer bytes last");
+        writer.wait_for_pushed();
+        assert_eq!(memory[..4], [2; 4], "a span, the newer bytes last, the older job landed");
         assert_eq!(memory[4..8], [1; 4], "between the spans, the older job's bytes");
         assert_eq!(memory[8..], [2; 8], "the other span, the newer bytes last");
     }

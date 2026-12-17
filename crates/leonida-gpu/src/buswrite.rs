@@ -655,6 +655,27 @@ mod tests {
         assert!(numbered < stored && stored < let_go, "{body}");
     }
 
+    /// Of two waits, the counts keep the longer as the longest, not their
+    /// sum.
+    #[test]
+    fn the_longest_of_two_waits_is_the_longer_one() {
+        let w = a_writer(1 << 20);
+        let mut waits = Vec::new();
+        for hold in [Duration::from_millis(20), Duration::from_millis(60)] {
+            let (mem, _) = Mem::new(1, false);
+            let seq = w.push(job(&mem, 0, &[1])).ok().expect("queued");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(w.wait_for(seq)).unwrap());
+            std::thread::sleep(hold);
+            mem.open();
+            waits.push(rx.recv_timeout(Duration::from_secs(5)).expect("returned").expect("waited").as_nanos() as u64);
+        }
+        let c = w.taken();
+        assert_eq!(c.longest, waits[0].max(waits[1]), "{c:?} {waits:?}");
+        assert_eq!(c.waited, waits[0] + waits[1], "{c:?}");
+        assert!(c.longest < c.waited, "{c:?}");
+    }
+
     /// The counts keep the longest wait.
     #[test]
     fn the_counts_keep_the_longest_wait() {
@@ -669,6 +690,30 @@ mod tests {
         let c = w.taken();
         assert_eq!(c.longest, waited.as_nanos() as u64, "{c:?}");
         assert!(c.longest <= c.waited);
+    }
+
+    /// The calling thread is at above-normal priority after it, and the
+    /// writer's thread asks for it, under its switch, before its first job.
+    #[test]
+    fn above_normal_raises_the_calling_threads_priority_and_the_writer_asks_for_it() {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+            let got = std::thread::spawn(|| {
+                above_normal();
+                // SAFETY: the pseudo-handle of the calling thread.
+                unsafe { GetThreadPriority(GetCurrentThread()) }
+            })
+            .join()
+            .expect("the thread");
+            assert_eq!(got, THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+        let code = include_str!("buswrite.rs").replace("\r\n", "\n");
+        let from = code.find("\n    fn serve(").expect("serve");
+        let body = &code[from..from + code[from..].find("\n    }\n").expect("its end")];
+        let asked = body.find("if crate::perf_flags::buswrite_above_normal() {\n            above_normal();").expect("asked");
+        let first = body.find("loop {").expect("the jobs' loop");
+        assert!(asked < first, "{body}");
     }
 
     /// The host submission's wait is the host copies' writer's.

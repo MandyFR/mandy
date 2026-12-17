@@ -379,8 +379,9 @@ impl Minute {
             line.push_str(&format!(
                 "\n  the bus writer's jobs (LEONIDA_HOSTCOPY_INPLACE_ASYNC): {:.1} ({:.2} MB), {:.2} refused and written at \
                  the event, {:.2} not landed whole\n  \
-                 the bus writer busy {:.3} ms; submissions that found it behind {:.2} of {:.1} (waited {:.3} ms, the longest \
-                 {:.3} ms)",
+                 the bus writer busy {:.3} ms\n  \
+                 waits for the bus writer (submissions, and uploads written after it): {:.2} of {:.1} found it behind, \
+                 waited {:.3} ms, the longest {:.3} ms",
                 n(jobs),
                 mb(bytes),
                 n(refused),
@@ -1044,8 +1045,9 @@ mod tests {
                  0.00 outside their mapping\n  \
                  the bus writer's jobs (LEONIDA_HOSTCOPY_INPLACE_ASYNC): 70.0 (23.10 MB), 0.30 refused and written at \
                  the event, 0.02 not landed whole\n  \
-                 the bus writer busy 2.500 ms; submissions that found it behind 0.45 of 9.0 (waited 0.060 ms, the longest \
-                 1.250 ms)\n"
+                 the bus writer busy 2.500 ms\n  \
+                 waits for the bus writer (submissions, and uploads written after it): 0.45 of 9.0 found it behind, \
+                 waited 0.060 ms, the longest 1.250 ms\n"
             ),
             "{line}"
         );
@@ -1055,6 +1057,19 @@ mod tests {
         let line = wide.line("").expect("a line");
         assert!(line.lines().all(|l| l.len() <= 200), "{line}");
         assert!(!a_minute().line("").expect("a line").contains("bus writer"), "absent while the writer did nothing");
+    }
+
+    /// Of two seconds' writer counts, the minute keeps the longer wait as
+    /// the longest, not their sum.
+    #[test]
+    fn the_minute_keeps_the_longest_of_the_writers_waits() {
+        let mut minute = Minute::new();
+        minute.add(1.0, 100.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        for longest in [1_250_000, 500_000] {
+            minute.add_bus(crate::buswrite::Counts { asked: 9, behind: 1, waited: longest, longest, ..Default::default() });
+        }
+        let line = minute.line("").expect("the writer's figures are something to say");
+        assert!(line.contains("the longest 1.250 ms"), "{line}");
     }
 
     #[test]
