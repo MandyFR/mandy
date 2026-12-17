@@ -806,7 +806,9 @@ describe('the recommended block', () => {
     await open({ gpu: 'NVIDIA GeForce RTX 4070 Laptop GPU', vramGb: 8 })
     expect(within(block()).getByText('Recommended for your PC')).toBeInTheDocument()
     expect(within(block()).getByText('NVIDIA GeForce RTX 4070 Laptop GPU · 8 GB')).toBeInTheDocument()
-    expect(within(block()).getByText('Series S · DLSS Quality (K by default) · FG DLSS 2× · Reflex')).toBeInTheDocument()
+    expect(
+      within(block()).getByText('Series S · DLSS Quality (K by default) · FG DLSS 2× · Reflex'),
+    ).toBeInTheDocument()
     const setValue = vi.spyOn(stores.settings, 'setValue')
     const setLaunch = vi.spyOn(stores.settings, 'setLaunch')
     await userEvent.setup().click(within(block()).getByRole('button', { name: 'Apply' }))
@@ -826,7 +828,9 @@ describe('the recommended block', () => {
   test('16 GB NVIDIA: Series X, and nothing to change on the profile', async () => {
     await open({ gpu: 'NVIDIA GeForce RTX 4080', vramGb: 16 })
     expect(within(block()).getByText('NVIDIA GeForce RTX 4080 · 16 GB')).toBeInTheDocument()
-    expect(within(block()).getByText('Series X · DLSS Quality (K by default) · FG DLSS 2× · Reflex')).toBeInTheDocument()
+    expect(
+      within(block()).getByText('Series X · DLSS Quality (K by default) · FG DLSS 2× · Reflex'),
+    ).toBeInTheDocument()
     const setLaunch = vi.spyOn(stores.settings, 'setLaunch')
     await userEvent.setup().click(within(block()).getByRole('button', { name: 'Apply' }))
     expect(setLaunch).not.toHaveBeenCalled()

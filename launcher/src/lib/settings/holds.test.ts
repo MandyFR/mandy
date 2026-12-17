@@ -11,13 +11,10 @@ describe('the settings the game holds because the picture breaks above', () => {
   test('global illumination: everything but Ultra', () => {
     expect(offered('global_illumination_quality')).toEqual(['default', 'low', 'medium', 'high'])
   })
-  test.each([
-    'rt_directional_shadows',
-    'tree_quality',
-    'imposter_quality',
-    'alpha_transmission',
-    'reflection_quality',
-  ])('%s is free', (key) => expect(offered(key)).toEqual(QUALITY))
+  test.each(['rt_directional_shadows', 'tree_quality', 'imposter_quality', 'alpha_transmission', 'reflection_quality'])(
+    '%s is free',
+    (key) => expect(offered(key)).toEqual(QUALITY),
+  )
   test('a saved value above the limit shows as what the game runs', () => {
     const shown = (key: string, value: string, advanced = '') => shownUnder(holdOf(key, advanced), value)
     expect(shown('global_illumination_quality', 'ultra')).toBe('high')

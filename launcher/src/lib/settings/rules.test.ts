@@ -413,13 +413,7 @@ describe('runtimeNeeded (the one rule for the packages a card uses)', () => {
   const needed = (name: string | null) => ids.filter((id) => runtimeNeeded(id, name === null ? null : gpu(name)))
 
   test('an RTX 4070 uses all but the MFG Unlocker', () => {
-    expect(needed('NVIDIA GeForce RTX 4070')).toEqual([
-      'agility',
-      'sdl',
-      'fsr',
-      'dlss',
-      'streamline',
-    ])
+    expect(needed('NVIDIA GeForce RTX 4070')).toEqual(['agility', 'sdl', 'fsr', 'dlss', 'streamline'])
   })
   test('an RTX 3090 uses all of them', () => {
     expect(needed('NVIDIA GeForce RTX 3090')).toEqual(ids)
@@ -457,13 +451,7 @@ describe('autoInstallIds (legacy autoInstallRuntimes)', () => {
   })
 
   test('an RTX 40 gets the NVIDIA packages but not the MFG Unlocker', () => {
-    expect(autoInstallIds(all, gpu('NVIDIA GeForce RTX 4070'))).toEqual([
-      'agility',
-      'sdl',
-      'dlss',
-      'fsr',
-      'streamline',
-    ])
+    expect(autoInstallIds(all, gpu('NVIDIA GeForce RTX 4070'))).toEqual(['agility', 'sdl', 'dlss', 'fsr', 'streamline'])
   })
 
   test('a card that is not NVIDIA gets no DLSS, Streamline or MFG package', () => {

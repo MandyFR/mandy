@@ -163,10 +163,7 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         'segmented',
         { label: 'settings.graphics.hdr.label', hint: 'settings.graphics.hdr.hint' },
         {
-          options: [
-            opt('off', 'settings.graphics.hdr.option.off'),
-            opt('on', 'settings.graphics.hdr.option.on'),
-          ],
+          options: [opt('off', 'settings.graphics.hdr.option.off'), opt('on', 'settings.graphics.hdr.option.on')],
         },
       ),
       own(
