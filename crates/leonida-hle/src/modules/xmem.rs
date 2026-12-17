@@ -1168,6 +1168,42 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     1
 }
 
+/// `LEONIDA_XMEM_EMPTY_CLEAR`: an unmapping of a range that shows no page
+/// returns at once, without the wait for reads in place; off by default,
+/// read once.
+fn empty_clears() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on("LEONIDA_XMEM_EMPTY_CLEAR");
+        if on {
+            tracing::info!("xmem: unmappings of ranges that show no page return at once (LEONIDA_XMEM_EMPTY_CLEAR)");
+        }
+        on
+    })
+}
+
+/// Whether no view of `views` meets the `n` pages at `base`. Views do not
+/// overlap, so only the last one that starts below the range's end can reach
+/// into it. `false` for any range or view that is not whole pages: those take
+/// the usual path. Source: `docs/credits.md`.
+fn empty_clear<T>(views: &BTreeMap<usize, (usize, T)>, base: usize, n: usize) -> bool {
+    if n == 0 {
+        return true;
+    }
+    let Some(end) = n.checked_mul(PAGE).and_then(|len| base.checked_add(len)) else {
+        return false;
+    };
+    if base == 0 || !base.is_multiple_of(PAGE) {
+        return false;
+    }
+    views.range(..end).next_back().is_none_or(|(&at, &(size, _))| {
+        size != 0
+            && at.is_multiple_of(PAGE)
+            && size.is_multiple_of(PAGE)
+            && at.checked_add(size).is_some_and(|to| to <= base)
+    })
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -1179,6 +1215,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
     let mut physical = physical();
+    if pages.is_null() && empty_clears() && empty_clear(&physical.views, base, n) {
+        return address;
+    }
     // Pages already shown where the title maps them are left as they are.
     // Each change of mapping takes whole views away and maps them again,
     // and under Wine each of those holds the lock over the process's memory
@@ -1953,6 +1992,29 @@ mod tests {
 
     /// A query that fails partway gives no total, and the reservation is
     /// kept to be walked again; one that answers every region gives one.
+    #[test]
+    fn empty_clears_exclude_adjacent_views_but_never_skip_an_intersection() {
+        let mut views: std::collections::BTreeMap<usize, (usize, ())> = Default::default();
+        views.insert(3 * PAGE, (3 * PAGE, ()));
+        views.insert(9 * PAGE, (PAGE, ()));
+        for base in 1..=12 {
+            for count in 0..=10 {
+                let overlaps = (base..base + count).any(|p| (3..6).contains(&p) || p == 9);
+                assert_eq!(super::empty_clear(&views, base * PAGE, count), !overlaps, "{base} {count}");
+            }
+        }
+        assert!(super::empty_clear(&views, usize::MAX, 0));
+        assert!(!super::empty_clear(&views, PAGE, usize::MAX / PAGE + 1));
+        let last = usize::MAX - (PAGE - 1);
+        assert!(!super::empty_clear(&views, last, 1));
+        assert!(!super::empty_clear(&views, PAGE + 1, 1));
+        assert!(!super::empty_clear(&views, 0, 1));
+        for size in [0, PAGE - 1, last] {
+            views.insert(12 * PAGE, (size, ()));
+            assert!(!super::empty_clear(&views, 14 * PAGE, 1));
+        }
+    }
+
     #[test]
     fn title_memory_walk_with_a_failed_query_gives_no_total() {
         use windows_sys::Win32::System::Memory::MEM_PRIVATE;
