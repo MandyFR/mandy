@@ -2503,17 +2503,23 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 }
 
 /// Reads title memory at `at` into `bytes`; false if a page of it is not readable. With
-/// `LEONIDA_RT_FAST_READ` the copy in place is tried first ([`crate::safecopy::copy_known`]: a
-/// fault goes to the vectored handler's backstop, and the read to the kernel): where no view
-/// of the runtime's shows the descriptions the title hands a call, [`crate::host::read_into`]
-/// reads them through the kernel, a call each. Also the console's packed index buffers' block
-/// records and header ([`crate::bvh`]).
+/// `LEONIDA_RT_FAST_READ` the copy in place is tried first ([`crate::safecopy::copy_in_place`]:
+/// a fault goes to the vectored handler's backstop, and the read to the kernel; a guard page,
+/// where a wrong address meets another thread's stack, gets its guard back and the read fails
+/// without the kernel): where no view of the runtime's shows the descriptions the title hands
+/// a call, [`crate::host::read_into`] reads them through the kernel, a call each. Also the
+/// console's packed index buffers' block records and header ([`crate::bvh`]).
 #[track_caller]
 pub(crate) fn read_bytes(at: u64, bytes: &mut [u8]) -> bool {
-    (crate::perf_flags::rt_fast_read()
-        && at >= 0x1_0000
-        && crate::safecopy::copy_known(at as *const u8, bytes.as_mut_ptr(), bytes.len()))
-        || crate::host::read_into(at as *const u8, bytes)
+    use crate::safecopy::InPlace;
+    if crate::perf_flags::rt_fast_read() && at >= 0x1_0000 {
+        match crate::safecopy::copy_in_place(at as *const u8, bytes.as_mut_ptr(), bytes.len()) {
+            InPlace::Done => return true,
+            InPlace::Guard => return false,
+            InPlace::Faulted => {}
+        }
+    }
+    crate::host::read_into(at as *const u8, bytes)
 }
 
 /// One structure of a call, as the host builds it.

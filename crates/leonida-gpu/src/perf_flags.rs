@@ -120,9 +120,10 @@ pub(crate) fn rt_one_read() -> bool {
 }
 
 /// Whether ray tracing's reads of title memory try the copy in place with
-/// the vectored handler's backstop (`crate::safecopy::copy_known`) before the
-/// kernel (`LEONIDA_RT_FAST_READ`, `crate::rt`; off by default until
-/// measured in game, `1` turns it on). Adapted from a GPL-3.0 port (see
+/// the vectored handler's backstop (`crate::safecopy::copy_in_place`; a guard
+/// page fails the read with its guard put back) before the kernel
+/// (`LEONIDA_RT_FAST_READ`, `crate::rt`; off by default until measured in
+/// game, `1` turns it on). Adapted from a GPL-3.0 port (see
 /// docs/credits.md).
 pub(crate) fn rt_fast_read() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
