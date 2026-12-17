@@ -120,10 +120,12 @@ mod lower;
 mod made;
 mod meshexact;
 mod own_bits;
+pub mod passes;
 mod rect;
 mod sampler;
 mod shader;
 mod threading;
+pub(crate) mod tune;
 pub mod validator;
 mod wave;
 
@@ -134,8 +136,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 // amd-only: begin
 pub use amd::{host_amd, host_rdna2, rdna2_device, set_host_amd, set_host_rdna2};
+pub use shader::SLOT_STRIDE_CBV;
 // amd-only: end
 pub use lower::{host_float_bits, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
+pub use passes::{host_native_16bit, set_host_native_16bit};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -1141,7 +1145,9 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
+        passes::with_sound_legacy_muls(by_hash::sound_legacy_muls(c), || lower::lower(&parts))
+    })?;
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,

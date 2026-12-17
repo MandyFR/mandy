@@ -4747,7 +4747,13 @@ impl State {
         // Looked at ahead, a look is short: the threads' making costs more
         // than it saves below some thousand slots each.
         let share = if ahead { share.saturating_mul(4) } else { share };
+        let holds = crate::slotfree::holds_buffers();
         crate::viewpass::look_in_order(&records, threads, share, probe, |n, &(index, handle), looked| {
+            // A slot the title freed and the lists in flight may read keeps what was found of it,
+            // until it goes back to the pool and is named again (`crate::slotfree`).
+            if holds && handle.is_some_and(crate::slotfree::waits) {
+                return;
+            }
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.

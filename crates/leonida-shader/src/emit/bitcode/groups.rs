@@ -274,7 +274,7 @@ impl Module {
             && self.funcs[*f as usize].name == "dx.op.binary.i32"
         {
             for (sum, off) in [(a[1], a[2]), (a[2], a[1])] {
-                if let Some(&Op::Bin(Bin::Add, x, y)) = op(sum) {
+                if let Some(&Op::Bin(Bin::Add, x, y, _)) = op(sum) {
                     if x == off {
                         return (sum, Some(y));
                     }
@@ -301,19 +301,19 @@ impl Module {
         let k = |x: V| self.int_value(x).map(|k| k as u32);
         match self.insts[i as usize].op {
             _ if depth == 0 => {}
-            Op::Bin(Bin::Add, x, y) => {
+            Op::Bin(Bin::Add, x, y, _) => {
                 let c = self.linear(x, depth - 1, parts);
                 return c.wrapping_add(self.linear(y, depth - 1, parts));
             }
-            Op::Bin(Bin::Sub, x, y) if k(y).is_some() => {
+            Op::Bin(Bin::Sub, x, y, _) if k(y).is_some() => {
                 return self.linear(x, depth - 1, parts).wrapping_sub(k(y).unwrap_or(0));
             }
-            Op::Bin(Bin::Or, x, y) | Op::Bin(Bin::Or, y, x)
+            Op::Bin(Bin::Or, x, y, _) | Op::Bin(Bin::Or, y, x, _)
                 if k(y).is_some_and(|c| u64::from(c) < 1u64 << self.low_zeros(x, 8)) =>
             {
                 return self.linear(x, depth - 1, parts).wrapping_add(k(y).unwrap_or(0));
             }
-            Op::Bin(Bin::And, x, y) if k(y).is_some_and(|c| !c != 0 && (!c & (!c).wrapping_add(1)) == 0) => {
+            Op::Bin(Bin::And, x, y, _) if k(y).is_some_and(|c| !c != 0 && (!c & (!c).wrapping_add(1)) == 0) => {
                 let low = !k(y).unwrap_or(0);
                 let mut inner = Vec::new();
                 let c = self.linear(x, depth - 1, &mut inner);
@@ -340,10 +340,10 @@ impl Module {
         }
         let z = |x: V| self.low_zeros(x, depth - 1);
         match self.insts[i as usize].op {
-            Op::Bin(Bin::Shl, x, s) => self.int_value(s).filter(|s| (0..32).contains(s)).map_or(0, |s| (z(x) + s as u32).min(32)),
-            Op::Bin(Bin::Mul, x, y) => (z(x) + z(y)).min(32),
-            Op::Bin(Bin::And, x, y) => z(x).max(z(y)),
-            Op::Bin(Bin::Add, x, y) | Op::Bin(Bin::Or, x, y) | Op::Select(_, x, y) => z(x).min(z(y)),
+            Op::Bin(Bin::Shl, x, s, _) => self.int_value(s).filter(|s| (0..32).contains(s)).map_or(0, |s| (z(x) + s as u32).min(32)),
+            Op::Bin(Bin::Mul, x, y, _) => (z(x) + z(y)).min(32),
+            Op::Bin(Bin::And, x, y, _) => z(x).max(z(y)),
+            Op::Bin(Bin::Add, x, y, _) | Op::Bin(Bin::Or, x, y, _) | Op::Select(_, x, y) => z(x).min(z(y)),
             _ => 0,
         }
     }
@@ -888,7 +888,7 @@ mod tests {
         let V::Inst(at) = loads[0].1 else { panic!("a computed offset") };
         let k = r.k(0x20);
         assert!(
-            matches!(r.m.insts[at as usize].op, Op::Bin(Bin::Add, x, s) if (x, s) == (k, shift) || (s, x) == (k, shift)),
+            matches!(r.m.insts[at as usize].op, Op::Bin(Bin::Add, x, s, _) if (x, s) == (k, shift) || (s, x) == (k, shift)),
             "read at the first dword's shifted byte"
         );
     }

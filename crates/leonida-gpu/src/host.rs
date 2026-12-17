@@ -3511,13 +3511,14 @@ pub(crate) fn native_16bit_ops() -> Option<bool> {
 }
 
 /// Reads the host device's native 16-bit shader operations once and says
-/// when they are missing. Only shader replacements compiled with 16-bit
-/// types need them (the translation never emits such code), so this is no
-/// startup gate: each such replacement is refused at its program's first use
-/// and the translation runs in its place (`crate::shader_replace::apply`).
+/// when they are missing. The translation uses them only where they are there
+/// (`leonida_shader::emit::host_native_16bit`), and a shader replacement compiled
+/// with 16-bit types is refused at its program's first use, the translation
+/// running in its place (`crate::shader_replace::apply`): this is no startup gate.
 fn note_native_16bit(device: &ID3D12Device) {
     let supported = native_16bit_supported(device);
     let _ = NATIVE_16BIT.set(supported);
+    leonida_shader::emit::set_host_native_16bit(supported == Some(true));
     if supported == Some(false) {
         tracing::warn!("{}", native_16bit_missing(on_wine()));
     }
@@ -4316,6 +4317,49 @@ fn tiles_after_copies() -> bool {
             leonida_shader::emit::host_amd(),
         )
     })
+}
+
+/// Whether copies of one submission that overlap earlier ones are sent on one copy-queue
+/// list with a global barrier between them ([`Host::copy_send_refs`]). Not on an AMD card by
+/// default: there a global enhanced barrier on the copy queue hung the copy engine and
+/// removed the device (`0x887A0006`), three other ports found; each run of copies then goes in
+/// an `ExecuteCommandLists` of its own, in the same order, as `LEONIDA_OPT_COPY_BATCH=0` sends
+/// them. `LEONIDA_COPY_QUEUE_BARRIER` `0` or `1` says otherwise on any card. Under Wine the
+/// one list stays (vkd3d-proton makes its own barrier of it).
+fn copy_queue_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("LEONIDA_COPY_QUEUE_BARRIER").ok();
+        let on = copy_queue_barriers_for(asked.as_deref(), leonida_shader::emit::host_amd(), on_wine());
+        if !on {
+            tracing::info!(
+                "copy queue: copies that overlap go in submissions of their own, with no barrier \
+                 (LEONIDA_COPY_QUEUE_BARRIER)"
+            );
+        }
+        on
+    })
+}
+
+/// [`copy_queue_barriers`] with the switch saying `asked`, on an AMD card (`amd`) or another,
+/// under Wine (`wine`) or not.
+fn copy_queue_barriers_for(asked: Option<&str>, amd: bool, wine: bool) -> bool {
+    leonida_shader::emit::amd::switch_word(asked).unwrap_or(!amd || wine)
+}
+
+#[cfg(test)]
+#[test]
+fn the_copy_queue_takes_no_barrier_on_a_native_amd_card_only() {
+    for unset in [None, Some(""), Some("auto")] {
+        assert!(!copy_queue_barriers_for(unset, true, false));
+        assert!(copy_queue_barriers_for(unset, true, true));
+        assert!(copy_queue_barriers_for(unset, false, false));
+        assert!(copy_queue_barriers_for(unset, false, true));
+    }
+    for (amd, wine) in [(false, false), (false, true), (true, false), (true, true)] {
+        assert!(copy_queue_barriers_for(Some("1"), amd, wine));
+        assert!(!copy_queue_barriers_for(Some("0"), amd, wine));
+    }
 }
 
 /// Places of a list's `held_lately`. In a profile of two drives 8 places
@@ -9708,7 +9752,7 @@ impl Host {
             });
         };
         let mut first_list: Option<Small> = None;
-        if opt && count > 1 {
+        if opt && count > 1 && copy_queue_barriers() {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -14010,6 +14054,14 @@ impl HostList {
             }
         }
         Some(layout)
+    }
+
+    /// The host layout subresource `index` of `copy` is in at this point of the list's
+    /// recording, as [`HostList::layout_now`] for a texture of any shape.
+    pub(crate) fn layout_of_now(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, index: u32) -> Option<u32> {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let own = entries.iter().filter(|e| std::sync::Arc::ptr_eq(&e.0, copy)).map(|&(_, sub, layout)| (sub, layout));
+        copy.layout_after(own, index)
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)

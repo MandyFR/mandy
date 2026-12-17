@@ -1773,6 +1773,25 @@ pub(crate) fn copy_into_block(
     uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
+    // (A texture of the layer's own is moved by `uses` above.)
+    let title = crate::barriers::copy_layouts()
+        .then(|| crate::resource::host_copy(resource).filter(|copy| copy.rest().is_none()))
+        .flatten();
+    let mut around = None;
+    if let Some(copy) = &title {
+        // Either the level goes to a layout that holds the copy's read, and back, or, where it
+        // has one, the copy waits for what wrote the level before it, and what follows for it.
+        match crate::barriers::copy_bracket(list.layout_of_now(copy, subresource)) {
+            crate::barriers::CopyBracket::Invalid => return false,
+            crate::barriers::CopyBracket::Unbracketed => crate::barriers::wait(list, crate::barriers::Wait::CopyBefore),
+            crate::barriers::CopyBracket::Around(layout) => {
+                let [there, back] =
+                    crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], layout, crate::barriers::ACCESS_COPY_SOURCE);
+                crate::barriers::record_textures(&list.list, &[there]);
+                around = Some(back);
+            }
+        }
+    }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
     unsafe {
@@ -1787,6 +1806,11 @@ pub(crate) fn copy_into_block(
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
         };
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+    }
+    match around {
+        Some(back) => crate::barriers::record_textures(&list.list, &[back]),
+        None if title.is_some() => crate::barriers::wait(list, crate::barriers::Wait::CopyAfter),
+        None => {}
     }
     list.keep(buffer);
     true

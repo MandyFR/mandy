@@ -1325,6 +1325,7 @@ pub(crate) struct HostTexture {
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
 /// one for all, or one each (by subresource index: mip, then slice, then
 /// plane) once the title named some apart.
+#[derive(Clone)]
 struct Layouts {
     all: u32,
     each: Vec<u32>,
@@ -1341,6 +1342,12 @@ impl Layouts {
         } else {
             self.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
         }
+    }
+
+    /// The layout of subresource `index` (none: the texture has no such subresource).
+    fn at(&self, shape: [u32; 3], index: u32) -> Option<u32> {
+        let total = shape.iter().fold(1u64, |total, &n| total.saturating_mul(u64::from(n)));
+        (u64::from(index) < total).then(|| self.each.get(index as usize).copied().unwrap_or(self.all))
     }
 
     fn stated(&mut self, shape: [u32; 3], sub: [u32; 6], layout: u32) {
@@ -2173,6 +2180,16 @@ impl HostTexture {
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
         self.layouts.lock().unwrap_or_else(|e| e.into_inner()).stated(self.shape, sub, layout);
+    }
+
+    /// The layout of subresource `index` once the barriers `then` (their range, the layout each
+    /// leaves) follow the lists submitted so far; none if it has no such subresource.
+    pub(crate) fn layout_after(&self, then: impl IntoIterator<Item = ([u32; 6], u32)>, index: u32) -> Option<u32> {
+        let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for (sub, layout) in then {
+            layouts.stated(self.shape, sub, layout);
+        }
+        layouts.at(self.shape, index)
     }
 
     /// Its mips, array slices and planes.
@@ -4562,6 +4579,21 @@ mod layout_tests {
         let ranges = layouts.ranges();
         assert_eq!(ranges[12].1, 40);
         assert_eq!(ranges[16].1, 10);
+    }
+
+    /// One subresource's layout, with every one alike and with some apart; none past the last.
+    #[test]
+    fn the_layout_at_a_subresource() {
+        let shape = [4, 3, 1];
+        let mut layouts = Layouts::new(1);
+        assert_eq!((layouts.at(shape, 0), layouts.at(shape, 11), layouts.at(shape, 12)), (Some(1), Some(1), None));
+        // Mips 1 and 2 of slices 1 and 2, then mip 2 of slice 0 alone.
+        layouts.stated(shape, [1, 2, 1, 2, 0, 1], 3);
+        layouts.stated(shape, [2, 0, 0, 0, 0, 0], 2);
+        let at = |index| layouts.at(shape, index);
+        assert_eq!((at(2), at(5), at(10), at(4), at(11)), (Some(2), Some(3), Some(3), Some(1), Some(1)));
+        assert_eq!((at(12), at(u32::MAX)), (None, None));
+        assert_eq!(Layouts::new(1).at([u32::MAX; 3], u32::MAX), Some(1));
     }
 
     #[test]

@@ -94,6 +94,7 @@ impl Lower<'_> {
                 let void = self.s.t.void;
                 self.s.op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
                 self.mesh_counted(c);
+                self.s.m.exact_mesh_counts = true;
                 // the culls of the primitives below the count, before any lane exports its own
                 self.mesh_pre_cull(mesh, p, true);
             }

@@ -1647,6 +1647,145 @@ mod gpu {
         }
     }
 
+    // amd-only: begin
+    /// `LEONIDA_DWORD_COMPARES`: every 64-bit compare, and the carry of `v_mad_u64_u32`, gives
+    /// on the host what it gives here, with the form on an AMD host has and without, where the
+    /// two sides share a dword too.
+    #[test]
+    fn dword_compares_of_64_bit_integers_are_exact() {
+        let edges = [0, 1, 2, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFE, 0xFFFF_FFFF];
+        let mut cases = Vec::new();
+        for a in edges {
+            for b in edges {
+                for c in edges {
+                    cases.push([a, b, c, 5]);
+                    cases.push([a, b, c, a]);
+                }
+            }
+        }
+        let wide = |lo: u32, hi: u32| u64::from(hi) << 32 | u64::from(lo);
+        let vop3 = |op: u32, dst: u32, carry: u32, src: [u16; 3]| {
+            [0x35 << 26 | op << 16 | carry << 8 | dst, u32::from(src[2]) << 18 | u32::from(src[1]) << 9 | u32::from(src[0])]
+        };
+        // v_cndmask_b32_e64 v0, 0, 1, s[20:21]'s low half: the compare's result as a number.
+        let as_number = vop3(0x101, 0, 0, [128, 129, 20]);
+        type Holds = fn(u64, u64) -> bool;
+        let compares: [(u32, Holds); 12] = [
+            (0xA1, |a, b| (a as i64) < b as i64),
+            (0xA2, |a, b| a == b),
+            (0xA3, |a, b| a as i64 <= b as i64),
+            (0xA4, |a, b| a as i64 > b as i64),
+            (0xA5, |a, b| a != b),
+            (0xA6, |a, b| a as i64 >= b as i64),
+            (0xE1, |a, b| a < b),
+            (0xE2, |a, b| a == b),
+            (0xE3, |a, b| a <= b),
+            (0xE4, |a, b| a > b),
+            (0xE5, |a, b| a != b),
+            (0xE6, |a, b| a >= b),
+        ];
+        for amd in [false, true] {
+            crate::emit::amd::TEST_HOST_AMD.set(Some(amd));
+            // v[1:2] against v[2:3]: v2 is the high dword of one and the low one of the other.
+            let built = compares.map(|(op, holds)| {
+                let mut body = vop3(op, 20, 0, [vgpr(1), vgpr(2), 0]).to_vec();
+                body.extend(as_number);
+                (op, holds, build_valu_cs(&body))
+            });
+            // v[6:7] = v1 * v2 + v[2:3], its carry in s20: the addend shares v2.
+            let mut body = vop3(0x176, 6, 20, [vgpr(1), vgpr(2), vgpr(2)]).to_vec();
+            body.extend(as_number);
+            let carry = build_valu_cs(&body);
+            crate::emit::amd::TEST_HOST_AMD.set(None);
+            for (op, holds, shader) in &built {
+                run_cases(shader, &cases, |label, [a, b, c, d], got| {
+                    let want = u32::from(holds(wide(a, b), wide(b, c)));
+                    assert_eq!(got, want, "{label}, amd forms {amd}, op {op:#x}, {:#x?}", [a, b, c, d]);
+                });
+            }
+            run_cases(&carry, &cases, |label, [a, b, c, d], got| {
+                let want = (u64::from(a) * u64::from(b)).overflowing_add(wide(b, c)).1;
+                assert_eq!(got, u32::from(want), "{label}, amd forms {amd}, carry, {:#x?}", [a, b, c, d]);
+            });
+        }
+    }
+
+    /// `LEONIDA_LOOP_EXIT`: a loop that leaves from its middle, with a last block that only
+    /// jumps back, gives the same with its limit met in its own exit (an AMD host) and in that
+    /// last block; past the limit a lane goes on after the loop there.
+    #[test]
+    fn a_latch_behind_a_branch_is_counted_by_the_branch_on_an_amd_host() {
+        let v_add_v0 = |v: u8| 0x25 << 25 | u32::from(v) << 9 | 0x100;
+        let sopp = |op: u32, rel: i16| 0xBF80_0000 | op << 16 | u32::from(rel as u16);
+        // v0 = 0, s20 = 0; loop: v0 += v2; s20 += 1; leave if s20 >= s0; v0 += v3; back
+        let body = [
+            vop1(0x01, 0, 128),
+            s_mov_b32(20, 0x80),
+            v_add_v0(2),
+            0x8000_0000 | 20 << 16 | 129 << 8 | 20,
+            0xBF00_0000 | 0x09 << 16 | 20,
+            sopp(5, 2),
+            v_add_v0(3),
+            sopp(2, -6),
+        ];
+        let cases: Vec<[u32; 4]> = [0u32, 1, 2, 3, 7, 100, 4000].iter().map(|&n| [n, 3, 10_000, 0]).collect();
+        for amd in [false, true] {
+            crate::emit::amd::TEST_HOST_AMD.set(Some(amd));
+            lower::LATCHES_COUNTED.set(0);
+            let shader = build_valu_cs(&body);
+            crate::emit::amd::TEST_HOST_AMD.set(None);
+            assert_eq!(lower::LATCHES_COUNTED.get(), u32::from(amd));
+            run_cases(&shader, &cases, |label, [n, a, b, _], got| {
+                let n = n.max(1);
+                assert_eq!(got, n * a + (n - 1) * b, "{label}, amd forms {amd}, {n} iterations");
+            });
+            // A loop the limit stops (4,096 in a compute program) ends: the store after it is
+            // reached, the limit being met in the loop's one exit on either host
+            // (`lower::guard_exits` where the form is off).
+            run_cases(&shader, &[[1_000_000, 1, 0, 0]], |label, _, got| {
+                assert_eq!(got, 4096, "{label}, amd forms {amd}, the limit");
+            });
+        }
+    }
+
+    /// `LEONIDA_OWN_FLOATS`: on an AMD host the maximum and minimum of two floats, and the
+    /// conversion to 16 bits toward zero, give what they give elsewhere, but for the sign of a
+    /// zero of two (this card's own order, where it is not an AMD one).
+    #[test]
+    fn the_hosts_own_max_min_and_narrowing_give_the_same_numbers() {
+        let on_host = |amd: bool, body: &[u32]| {
+            crate::emit::amd::TEST_HOST_AMD.set(Some(amd));
+            let shader = build_valu_cs(body);
+            crate::emit::amd::TEST_HOST_AMD.set(None);
+            shader
+        };
+        let floats: Vec<u32> = [0.0f32, 1.0, 0.5, 2.0, 1e-5, 6.1e-5, 5.97e-8, 0.333_333_34, 65504.0, 65519.9, 65520.0, 1e6, f32::INFINITY]
+            .iter()
+            .flat_map(|x| [x.to_bits(), (-x).to_bits()])
+            .chain((0..200u32).map(|k| 0x3300_0000 + k * 0x0015_4321))
+            .collect();
+        let pairs: Vec<[u32; 4]> =
+            floats.iter().step_by(5).flat_map(|&a| floats.iter().step_by(7).map(move |&b| [a, b, 0, 0])).collect();
+        for (op, max) in [(0x10u32, true), (0x0F, false)] {
+            let body = [op << 25 | 2 << 9 | 0x101];
+            assert_ne!(on_host(true, &body).dxil, on_host(false, &body).dxil);
+            run_cases(&on_host(true, &body), &pairs, |label, [a, b, ..], got| {
+                let (a, b) = (f32::from_bits(a), f32::from_bits(b));
+                let want = if max { a.max(b) } else { a.min(b) };
+                assert_eq!(f32::from_bits(got), want, "{label}, max {max}, {a} {b}");
+            });
+        }
+        // s_round_mode: 16-bit values toward zero; v_cvt_f16_f32 v0, v1
+        let body = [0xBF80_0000 | 0x24 << 16 | 0xC, vop1(0x0A, 0, vgpr(1))];
+        let cases: Vec<[u32; 4]> = floats.iter().map(|&x| [x, 0, 0, 0]).collect();
+        for amd in [false, true] {
+            run_cases(&on_host(amd, &body), &cases, |label, [x, ..], got| {
+                assert_eq!(got & 0xFFFF, lower::f16_bits_reference(x, true), "{label}, amd forms {amd}, {x:#x}");
+            });
+        }
+    }
+
+    // amd-only: end
     const VCC_LO: u32 = 106;
     const EXEC_LO: u32 = 126;
     /// VOPC `v_cmp_eq_u32 vcc_lo, k, v0` (`k` an inline constant 0..=64; v0: the thread's id).
