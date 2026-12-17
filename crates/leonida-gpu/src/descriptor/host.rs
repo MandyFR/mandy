@@ -271,6 +271,24 @@ fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
     })
 }
 
+/// What [`HostHeap::unmake_reset_views`] does with a slot.
+#[derive(Debug, PartialEq, Eq)]
+enum ResetSlot {
+    Skip,
+    Retry,
+    Clear,
+}
+
+fn reset_slot(key: u64, made: u64, kept: bool, expired: bool, linger_over: bool) -> ResetSlot {
+    if key != made || !kept {
+        ResetSlot::Skip
+    } else if !expired || !linger_over {
+        ResetSlot::Retry
+    } else {
+        ResetSlot::Clear
+    }
+}
+
 /// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
 /// device-removed reports: a shader indexing a heap past its end faults.
 static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
@@ -1372,6 +1390,47 @@ impl HostHeap {
         }
         self.unmake(index);
         true
+    }
+
+    /// Makes null the title slots still made from a view of `keys` that has
+    /// expired, the heap's first descriptor being at `start`: how many. A slot
+    /// held by the registry of textures, or whose view still stands, goes to
+    /// `retry`. The caller has settled the host queues.
+    pub(super) fn unmake_reset_views(
+        &self,
+        start: u64,
+        step: u64,
+        keys: &std::collections::HashSet<u64>,
+        retry: &mut std::collections::HashSet<u64>,
+    ) -> u32 {
+        let mut cleared = 0;
+        for (i, made) in self.made.iter().enumerate().take(self.count as usize) {
+            let key = made.load(std::sync::atomic::Ordering::Acquire);
+            if key == 0 || !keys.contains(&key) {
+                continue;
+            }
+            // A recording thread may have made the slot again since: asked
+            // again under the lock every making holds.
+            let index = i as u32;
+            let _stripe = self.made_locks[self.stripes.at(index)].0.lock().unwrap_or_else(|e| e.into_inner());
+            let locked = made.load(std::sync::atomic::Ordering::Acquire);
+            let kept = locked == key && self.keeps(index);
+            let expired = kept && view_at(key as u32, (key >> 32) as u32).is_none();
+            let over = expired && crate::texevents::linger_over(start + step * u64::from(index));
+            match reset_slot(key, locked, kept, expired, over) {
+                ResetSlot::Skip => {}
+                ResetSlot::Retry => {
+                    retry.insert(key);
+                }
+                ResetSlot::Clear => {
+                    self.unmake(index);
+                    self.set_shift(index, 0);
+                    self.note_buffer(index, None);
+                    cleared += 1;
+                }
+            }
+        }
+        cleared
     }
 
     /// Whether title slot `index` holds a host resource for what it shows.
@@ -4714,6 +4773,20 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_retries_only_still_kept_matching_slots_and_respects_registry_holds() {
+        let key = 7 << 32 | 42;
+        let remade = 8 << 32 | 42;
+        for expired in [false, true] {
+            for over in [false, true] {
+                assert_eq!(reset_slot(key, remade, true, expired, over), ResetSlot::Skip);
+                assert_eq!(reset_slot(key, key, false, expired, over), ResetSlot::Skip);
+                let expected = if expired && over { ResetSlot::Clear } else { ResetSlot::Retry };
+                assert_eq!(reset_slot(key, key, true, expired, over), expected);
+            }
+        }
+    }
 
     #[test]
     fn fault_lookup_skips_a_busy_heap_registry() {

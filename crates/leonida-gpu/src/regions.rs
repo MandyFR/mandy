@@ -993,6 +993,14 @@ pub(crate) fn pool_ranges() -> Vec<(usize, usize)> {
 /// time it places the pool, the first and at every frame reset.
 static POOL_PLACEMENTS: AtomicU64 = AtomicU64::new(0);
 
+/// The placements so far and the pool's reservations now, read together: the
+/// count moves under the table's write lock.
+pub(crate) fn pool_snapshot() -> (u64, Vec<(usize, usize)>) {
+    let table = OWNED.read();
+    let ranges = table.map.iter().filter(|(_, v)| v.1 == Owner::Pool).map(|(&s, v)| (s, v.0)).collect();
+    (POOL_PLACEMENTS.load(Relaxed), ranges)
+}
+
 /// How many times the title has reserved its alias pool: a reservation at
 /// addresses an earlier one had is another placement, with other pages
 /// under them.

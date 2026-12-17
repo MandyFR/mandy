@@ -328,6 +328,51 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+/// Makes null the host slots still made from the expired views `keys`
+/// (`crate::poolheap`, `LEONIDA_ALIAS_LET_GO`): how many. Called with the host
+/// queues settled. The list of heaps is held, so none goes meanwhile.
+pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
+    let Some(step) = increment(VIEWS_KIND).map(u64::from) else { return 0 };
+    let mut retry = std::collections::HashSet::new();
+    let mut cleared = 0;
+    {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        for &(start, _, heap) in heaps.iter() {
+            // SAFETY: registered heaps are live (removed when dropped).
+            let heap = unsafe { &*(heap as *const Heap) };
+            if heap.desc.kind == VIEWS_KIND
+                && let Some(Some(host)) = heap.host.get()
+            {
+                cleared += host.unmake_reset_views(start, step, keys, &mut retry);
+            }
+        }
+    }
+    crate::poolheap::retry_views(retry);
+    cleared
+}
+
+/// The views of `resource` about to expire in [`forget`], as the slots made
+/// from them are numbered (generation above, entry below). Only views whose
+/// first resource it is: a counter's does not own what the slot shows.
+pub(crate) fn pool_view_keys(resource: usize) -> Vec<u64> {
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).pool_view_keys(resource)
+}
+
+impl Views {
+    fn pool_view_keys(&self, resource: usize) -> Vec<u64> {
+        self.by_resource
+            .get(&resource)
+            .into_iter()
+            .flatten()
+            .filter_map(|&i| {
+                let (view, generation) = &self.list[i as usize];
+                (view.resources()[0] == resource && self.index.get(view) == Some(&i))
+                    .then_some(u64::from(*generation) << 32 | u64::from(i))
+            })
+            .collect()
+    }
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
