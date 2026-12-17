@@ -160,7 +160,14 @@ impl Store {
     pub(super) fn has(&self, name: &str) -> bool {
         self.waiting().contains_key(name)
             || self.dir.as_ref().is_some_and(|dir| {
-                std::fs::metadata(file_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEAD as u64)
+                let file = file_of(dir, name);
+                std::fs::metadata(&file).is_ok_and(|m| {
+                    let kept = m.is_file() && m.len() > HEAD as u64;
+                    if kept {
+                        looked_at(&file, Some(&m));
+                    }
+                    kept
+                })
             })
     }
 
@@ -171,12 +178,16 @@ impl Store {
         }
         let Some(dir) = &self.dir else { return Found::Absent };
         let began = Instant::now();
-        let found = match std::fs::read(file_of(dir, name)) {
+        let file = file_of(dir, name);
+        let found = match std::fs::read(&file) {
             Ok(bytes) => blob_in(&bytes).map_or(Found::Damaged, |blob| Found::Blob(Arc::from(blob))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
             Err(_) => Found::Damaged,
         };
         STATS.read.add(began.elapsed());
+        if matches!(found, Found::Blob(_)) {
+            looked_at(&file, None);
+        }
         found
     }
 
@@ -254,6 +265,67 @@ fn elsewhere(text: &str, me: &str, misses: &[([u8; 16], String)]) -> (usize, Opt
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Leonida: in a precompile of a new version (runtime-only, seconds since 1970: when that version's precompile first
+/// began): a blob it makes use of is dated now, so that the ones no pipeline of this version names keep an older date
+/// and are removed at its end ([`remove_unnamed`]).
+pub(super) const SINCE: &str = "LEONIDA_BLOBS_SINCE";
+
+/// Dates the blob `file` now if a precompile asks for it ([`SINCE`]) and its date is from before.
+fn looked_at(file: &Path, meta: Option<&std::fs::Metadata>) {
+    let Some(since) = std::env::var(SINCE).ok().and_then(|s| s.parse::<u64>().ok()) else { return };
+    let at = match meta {
+        Some(meta) => meta.modified(),
+        None => std::fs::metadata(file).and_then(|m| m.modified()),
+    };
+    if at.is_ok_and(|at| crate::cache_generations::secs(at) < since)
+        && let Ok(file) = std::fs::OpenOptions::new().write(true).open(file)
+    {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
+}
+
+/// Removes under the blob folder `dir` the blobs dated before `since`: after a precompile that went over every
+/// pipeline with [`SINCE`] set, those no pipeline of this version names. Only files of a blob's name in the store's own
+/// folders ([`is_blob_entry`]), nothing through a link or a junction. Their count and bytes.
+pub(super) fn remove_unnamed(dir: &Path, since: u64) -> (usize, u64) {
+    let plain = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.is_symlink());
+    if !plain(dir) {
+        return (0, 0);
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return (0, 0) };
+    let fans: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| Some((e.file_name().to_str()?.to_owned(), e.path())))
+        .filter(|(name, path)| is_blob_entry(&[name], true) && plain(path))
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let one = || {
+        let (mut files, mut bytes) = (0, 0);
+        while let Some((fan, path)) = fans.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let Ok(blobs) = std::fs::read_dir(path) else { continue };
+            for blob in blobs.flatten() {
+                let name = blob.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let Ok(meta) = blob.metadata() else { continue };
+                if meta.is_file()
+                    && name.ends_with(".pso")
+                    && is_blob_entry(&[fan, name], false)
+                    && meta.modified().is_ok_and(|at| crate::cache_generations::secs(at) < since)
+                    && std::fs::remove_file(blob.path()).is_ok()
+                {
+                    files += 1;
+                    bytes += meta.len();
+                }
+            }
+        }
+        (files, bytes)
+    };
+    std::thread::scope(|s| {
+        let threads: Vec<_> = (0..4).map(|_| s.spawn(one)).collect();
+        threads.into_iter().filter_map(|t| t.join().ok()).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    })
 }
 
 /// How long a temporary file ([`write`]) of another process goes unchanged before it is taken as left by a run that
@@ -1301,6 +1373,40 @@ mod tests {
         assert_eq!(std::fs::read(file_of(dir.path(), NAME)).unwrap(), file_bytes(b"first"));
         store.keep(NAME, Arc::from(&b"third"[..]), true, None);
         written(dir.path(), NAME, b"third");
+    }
+
+    /// Of the blobs of an earlier version, the ones this version's precompile looked at are kept, the others removed;
+    /// so are a file of another name and one of no blob folder. Without [`SINCE`] a look changes no date.
+    #[test]
+    fn what_a_new_versions_precompile_did_not_look_at_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(Some(dir.path().to_owned()));
+        let other = format!("{}{}", &NAME[..2], "f".repeat(30));
+        for name in [NAME, other.as_str()] {
+            assert!(store.keep(name, Arc::from(&b"old"[..]), false, None));
+        }
+        assert!(flush(Duration::from_secs(10)));
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(5 * 86_400);
+        let beside = [dir.path().join("mine.pso"), file_of(dir.path(), NAME).with_file_name("mine.pso")];
+        for file in &beside {
+            std::fs::write(file, b"mine").unwrap();
+        }
+        for file in [file_of(dir.path(), NAME), file_of(dir.path(), &other)].iter().chain(&beside) {
+            std::fs::OpenOptions::new().write(true).open(file).unwrap().set_modified(long_ago).unwrap();
+        }
+        let began = crate::cache_generations::secs(std::time::SystemTime::now()) - 2;
+        let store = Store::new(Some(dir.path().to_owned()));
+        assert!(store.has(&other) && store.has(NAME));
+        assert!(std::fs::metadata(file_of(dir.path(), NAME)).unwrap().modified().unwrap() < long_ago + Duration::from_secs(9));
+        // SAFETY: no other test reads this variable for a file older than it says.
+        unsafe { std::env::set_var(SINCE, began.to_string()) };
+        assert!(store.has(NAME));
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(SINCE) };
+        let bytes = std::fs::metadata(file_of(dir.path(), &other)).unwrap().len();
+        assert_eq!(remove_unnamed(dir.path(), began), (1, bytes));
+        assert!(store.has(NAME) && !store.has(&other));
+        assert!(beside.iter().all(|f| f.is_file()));
     }
 
     #[test]

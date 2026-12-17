@@ -123,7 +123,7 @@ pub(crate) fn strikes<'a>(text: &'a str, fingerprint: Option<&str>) -> (HashSet<
 }
 
 /// Leonida (this base): writes `text` to `path` whole: to a file beside it, then renamed over it.
-fn replace_whole(path: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn replace_whole(path: &Path, text: &str) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
@@ -942,6 +942,46 @@ pub(crate) fn driver_mark(fingerprint: &str) -> String {
     } else {
         format!("{fingerprint}-{name}")
     }
+}
+
+/// Leonida: the bytes of `warm-done.txt` in `dir` ([`forget_earlier`]).
+pub(crate) fn marks_bytes(dir: &Path) -> u64 {
+    std::fs::metadata(dir.join("warm-done.txt")).map_or(0, |m| m.len())
+}
+
+/// Leonida: `warm-done.txt` in `dir` without the marks of earlier translations, whose blobs the first start removes: only
+/// those of `fingerprint` are left (under any name of the executable) and those written after its first `from` bytes
+/// (the names by content this precompile made).
+pub(crate) fn forget_earlier(dir: &Path, fingerprint: &str, from: u64) -> io::Result<()> {
+    let file = dir.join("warm-done.txt");
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    replace_whole(&file, &marks_left(&text, fingerprint, from))
+}
+
+/// The marks [`forget_earlier`] leaves of `text`.
+fn marks_left(text: &str, fingerprint: &str, from: u64) -> String {
+    let mut at = 0;
+    let mut left = String::new();
+    for line in text.split_inclusive('\n') {
+        let of_it = line.strip_prefix(fingerprint).is_some_and(|rest| rest.starts_with([' ', '-']));
+        if of_it || at >= from {
+            left.push_str(line);
+        }
+        at += line.len() as u64;
+    }
+    left
+}
+
+#[cfg(test)]
+#[test]
+fn an_earlier_translations_marks_are_forgotten_and_this_ones_kept() {
+    let before = "aa k1\nname:d n1\nbb k1\nbb-leonida_sm k2\nbbb k9\n";
+    let text = format!("{before}bb k3\nname:d n3\n");
+    assert_eq!(marks_left(&text, "bb", before.len() as u64), "bb k1\nbb-leonida_sm k2\nbb k3\nname:d n3\n");
 }
 
 /// Leonida: what `text` (warm-done.txt) marks done under `mark`: lines `<mark> <key or name>`.
