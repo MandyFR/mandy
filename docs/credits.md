@@ -221,6 +221,14 @@ What Mandy takes from each project, file by file. The short list is in the READM
   site changes and one that has no method is recorded directly), the commands it has no counterpart for (indirect
   executions, clears, queries, markers and immediate writes as commands of their own), the allocator's `Closer`, the
   panic and drop paths, the counts' line and the tests.
+- **Card memory** (`LEONIDA_CARD_HEAP_KINDS`, `LEONIDA_COPY_SLAB_REUSE`, `LEONIDA_BIND_SPARE_TRIM`,
+  `LEONIDA_RT_COMPACT_PREBUILT`, `LEONIDA_RT_TRIM_TABLES`, `LEONIDA_SPARSE_FAST_IDLE`,
+  `LEONIDA_COPY_ADMIT_RESERVE_MB`, `LEONIDA_PIECES_PAGE_RELEASE`): from
+  [skuza-oss/vodka](https://github.com/skuza-oss/vodka) v0.7.7 (`41441a0`, `7132b81`, `f6426ea`, `6cf4b1b`, `a88725f`,
+  `658fe2e`, `f5377c8`, GPL-3.0-or-later). `copyslab.rs` and `host/coldspare.rs` are its code and tests with the names
+  changed; the compaction of prebuilt structures follows its design on the structure records here, itself adapted by
+  VODKA from ka1qux's Clancy (`0d66ded8f507`). VODKA credits the small heaps and the fixed chunks to LarpCity (#5691,
+  #5692).
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
   name replaced by this one's throughout the code.
 - Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this
