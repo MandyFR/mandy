@@ -212,6 +212,15 @@ What Mandy takes from each project, file by file. The short list is in the READM
   (heads of 1, 2, 4, 8 and 16 bytes to a 32 byte boundary, 4 x 32 bytes a turn, the tail), the range of its copy
   instructions in the fault handler and the tests of its bytes and of its faults, adapted. Written here: the switch,
   the counts and the minute's INFO line, and the test that the plain and the fast copy agree.
+- **Kelvaroq** (GPL-3.0-or-later), by the Kelvaroq contributors, `0.3.1-test.46` (`233b89f`): the calls on the title's
+  host lists written down and made by threads of the layer's (`LEONIDA_DEFERRED_RECORD`, off by default,
+  `crates/leonida-gpu/src/deferrec.rs`), from its `deferred_record.rs`, `recording.rs` and `record_workers.rs`: the
+  stream of a list with its two sides, the chunks of 256 commands, who makes them (`Owner`), the help of a waiting
+  submission, the longest list first, the raised thread, the sections recorded directly and the owned forms of
+  barriers, texture copies and targets. Written here: the place they hold in our recorder (`Recorder`, so that no call
+  site changes and one that has no method is recorded directly), the commands it has no counterpart for (indirect
+  executions, clears, queries, markers and immediate writes as commands of their own), the allocator's `Closer`, the
+  panic and drop paths, the counts' line and the tests.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
   name replaced by this one's throughout the code.
 - Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this
