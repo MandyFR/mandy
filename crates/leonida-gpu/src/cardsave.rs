@@ -65,5 +65,15 @@ fn parts() -> Vec<String> {
         mb(live),
         mb(cleared),
     );
-    vec![placed, copies]
+    let alive = |i: usize| crate::host::ALIVE[i].load(std::sync::atomic::Ordering::Relaxed);
+    let [on_card, trimmed, trimmed_bytes, missed] = crate::host::coldspare::counts();
+    let scratch = format!(
+        "lists' scratch chunks: {} in all, {} of it kept by no list ({} on the card with LEONIDA_BIND_SPARE_TRIM, \
+         {trimmed} of {} MB released cold and {missed} made since the start)",
+        mb(alive(2)),
+        mb(alive(4)),
+        mb(on_card),
+        mb(trimmed_bytes),
+    );
+    vec![placed, copies, scratch]
 }

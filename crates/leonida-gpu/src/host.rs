@@ -698,6 +698,7 @@ impl Spans {
 }
 
 mod copy_stream;
+pub(crate) mod coldspare;
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -1512,6 +1513,7 @@ fn sweep() {
     // which submits the title's work.)
     crate::shadow::let_go_idle();
     crate::copyslab::sweep();
+    coldspare::trim_idle_bind_spares();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -4762,8 +4764,12 @@ static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
-    if let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
-    {
+    let spare = if crate::perf_flags::bind_spare_trim() {
+        coldspare::take(size)
+    } else {
+        SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
+    };
+    if let Some(chunk) = spare {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
@@ -4788,6 +4794,10 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 /// without the pool.
 fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
+        return;
+    }
+    if crate::perf_flags::bind_spare_trim() {
+        coldspare::give(chunks);
         return;
     }
     let mut freed = Vec::new();

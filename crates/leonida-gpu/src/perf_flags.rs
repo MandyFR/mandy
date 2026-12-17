@@ -421,6 +421,14 @@ pub(crate) fn copy_slab_reuse() -> bool {
     env_asked(&ON, "LEONIDA_COPY_SLAB_REUSE", "small heaps of host copies, ranges cleared by the card and placed again")
 }
 
+/// Whether the lists' scratch chunks no list holds are bounded at 32 MiB on a
+/// tight card (64 on others) and given back when cold
+/// (`LEONIDA_BIND_SPARE_TRIM`, `crate::host::coldspare`; off by default).
+pub(crate) fn bind_spare_trim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_BIND_SPARE_TRIM", "scratch chunks no list holds given back when cold")
+}
+
 /// Whether descriptor record readers use 4,096 hashed stripes and sleep on
 /// the stripe's word (`WaitOnAddress`) after 32 spins, instead of 64 stripes
 /// and 2,048 spins then 1 ms sleeps (`LEONIDA_DESCRIPTOR_READ_PARK`,
