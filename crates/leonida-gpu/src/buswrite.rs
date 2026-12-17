@@ -661,7 +661,8 @@ mod tests {
     fn the_longest_of_two_waits_is_the_longer_one() {
         let w = a_writer(1 << 20);
         let mut waits = Vec::new();
-        for hold in [Duration::from_millis(20), Duration::from_millis(60)] {
+        // The longer first: the longest is not merely the last.
+        for hold in [Duration::from_millis(60), Duration::from_millis(20)] {
             let (mem, _) = Mem::new(1, false);
             let seq = w.push(job(&mem, 0, &[1])).ok().expect("queued");
             let (tx, rx) = std::sync::mpsc::channel();

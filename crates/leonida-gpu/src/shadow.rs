@@ -4323,7 +4323,7 @@ fn written_pages_up(shadow: &Arc<Shadow>) -> crate::bufobj::Closed {
 fn spans_up(shadow: &Arc<Shadow>, spans: &[(usize, usize)], bytes: u64) {
     let start = shadow.start as usize;
     if let Some(card) = &shadow.inplace {
-        let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let sends = owned_sends_lock(false);
         let up = spans_in_place_or_pushed(&sends, host_copy_writer(), shadow, card, start, spans);
         drop(sends);
         crate::bufobj::counted(crate::bufobj::Sent::Close, bytes);
@@ -4340,7 +4340,7 @@ fn spans_up(shadow: &Arc<Shadow>, spans: &[(usize, usize)], bytes: u64) {
     }
     let mut made: Option<crate::staging::Made> = None;
     loop {
-        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sends = owned_sends_lock(false);
         match sends.staging.cut_from(bytes, &mut made) {
             Ok(crate::staging::Piece { buffer: upload, offset, data, arena }) => {
                 // SAFETY: the upload memory's mapping, `bytes` bytes at least.
@@ -4543,6 +4543,47 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
 });
+
+/// Takes of [`OWNED_SENDS`] that found it held, since they were last taken
+/// ([`sends_waits_taken`]): how many, their wait and the longest
+/// (nanoseconds); and of them, those at a copy's first use ([`first_sends`]),
+/// which hold the buffer table's write lock meanwhile, so that every
+/// recording thread's find waits behind them: how many, their wait.
+static SENDS_WAITS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// [`OWNED_SENDS`], taken; a take that finds it held is timed
+/// ([`SENDS_WAITS`]). `first_use`: the caller holds the buffer table's
+/// write lock ([`first_sends`]).
+fn owned_sends_lock(first_use: bool) -> std::sync::MutexGuard<'static, Sends> {
+    lock_timed(&OWNED_SENDS, &SENDS_WAITS, first_use)
+}
+
+/// `lock`, taken: a first try that finds it free reads no clock; one that
+/// finds it held is counted into `waits`, in [`SENDS_WAITS`]'s order.
+fn lock_timed<T>(lock: &'static Mutex<T>, waits: &[AtomicU64; 5], first_use: bool) -> std::sync::MutexGuard<'static, T> {
+    match lock.try_lock() {
+        Ok(held) => held,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let began = std::time::Instant::now();
+            let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let waited = began.elapsed().as_nanos() as u64;
+            waits[0].fetch_add(1, Ordering::Relaxed);
+            waits[1].fetch_add(waited, Ordering::Relaxed);
+            waits[2].fetch_max(waited, Ordering::Relaxed);
+            if first_use {
+                waits[3].fetch_add(1, Ordering::Relaxed);
+                waits[4].fetch_add(waited, Ordering::Relaxed);
+            }
+            held
+        }
+    }
+}
+
+/// [`SENDS_WAITS`] since they were last taken, set back to zero.
+pub(crate) fn sends_waits_taken() -> [u64; 5] {
+    SENDS_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
+}
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
     let released = match OWNED_SENDS.try_lock() {
@@ -4800,7 +4841,7 @@ fn first_sends(
     copy: &Shadow,
     made: &mut Option<crate::staging::Made>,
 ) -> Result<(std::sync::MutexGuard<'static, Sends>, Cut), crate::staging::Want> {
-    let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sends = owned_sends_lock(true);
     // The bytes the first upload sends ([`first_len`]), counted once: the
     // piece is cut for them and `owned_upload_held` sends them.
     let sent = first_len(copy);
@@ -4850,13 +4891,13 @@ struct Cut {
 /// upload memory, nothing queued.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     if shadow.host_copy_in_place() {
-        let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let sends = owned_sends_lock(false);
         owned_upload_held(sends, Cut { piece: None, sent: shadow.len }, shadow, why);
         return;
     }
     let mut made: Option<crate::staging::Made> = None;
     loop {
-        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sends = owned_sends_lock(false);
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
                 owned_upload_held(sends, Cut { piece: Some(piece), sent: shadow.len }, shadow, why);
@@ -5012,7 +5053,7 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// arenas they were cut from are used again once that submission has
 /// finished.
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
-    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = owned_sends_lock(false);
     OWNED_WAITING.store(false, Ordering::Release);
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
@@ -7012,6 +7053,16 @@ mod tests {
         assert!(!AT_SUBMISSION.get());
     }
 
+    /// The submission's own uploads wait for the host copies' writer, the one
+    /// their closes push to, before they take anything.
+    #[test]
+    fn a_submissions_own_upload_waits_for_the_host_copies_writer() {
+        let source = include_str!("shadow.rs").replace("\r\n", "\n");
+        let from = source.find("\npub(crate) fn at_submission<R>(").expect("the function");
+        let body = &source[from..from + source[from..].find("\n}\n").expect("its end")];
+        assert!(body.contains("at_submission_after(host_copy_writer(), f)"), "{body}");
+    }
+
     /// A submission's own upload waits for the writer before it takes
     /// anything ([`OWNED_SENDS`] among them): it begins only once the jobs
     /// pushed before have landed, so the title's closes do not stand behind
@@ -7213,6 +7264,49 @@ mod tests {
         assert!(first_piece(&mut sends, false, 5000, &mut None).is_err(), "upload memory is wanted for any other copy");
     }
 
+    /// A take of a lock that finds it held is timed (how many, how long, the
+    /// longest, and apart those made at a copy's first use); a take that
+    /// finds it free counts nothing.
+    #[test]
+    fn a_take_that_finds_the_lock_held_is_timed() {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let waits: &'static [AtomicU64; 5] = Box::leak(Box::new([const { AtomicU64::new(0) }; 5]));
+        drop(lock_timed(&LOCK, waits, true));
+        assert_eq!(waits.each_ref().map(|c| c.load(Ordering::Relaxed)), [0; 5], "found free: nothing counted");
+        // The first use's wait the longer, so that the longest is neither the
+        // last wait nor their sum.
+        for (hold, first_use) in [(std::time::Duration::from_millis(80), true), (std::time::Duration::from_millis(20), false)] {
+            let held = LOCK.lock().unwrap();
+            let (go, gone) = std::sync::mpsc::channel();
+            let taker = std::thread::spawn(move || {
+                go.send(()).unwrap();
+                drop(lock_timed(&LOCK, waits, first_use));
+            });
+            gone.recv().unwrap();
+            std::thread::sleep(hold);
+            drop(held);
+            taker.join().unwrap();
+        }
+        let [n, ns, longest, first, first_ns] = waits.each_ref().map(|c| c.load(Ordering::Relaxed));
+        assert_eq!((n, first), (2, 1), "two takes waited, one at a first use");
+        assert_eq!(longest, first_ns, "the longest is the first use's: {waits:?}");
+        assert!(first_ns < ns, "the total holds both: {waits:?}");
+        assert!(first_ns >= 40_000_000, "the first use waited most of its 80 ms: {first_ns}");
+    }
+
+    /// Every take of the copies' lock outside the tests is timed, and the one
+    /// at a copy's first use, under the buffer table's write lock, says so.
+    #[test]
+    fn every_take_of_the_copies_lock_is_timed() {
+        let source = include_str!("shadow.rs").replace("\r\n", "\n");
+        let code = &source[..source.find("\n#[cfg(test)]\nmod tests {").expect("the tests")];
+        assert_eq!(code.matches("OWNED_SENDS.lock()").count(), 0, "no take that is not timed");
+        assert_eq!(code.matches("owned_sends_lock(true)").count(), 1, "one first use");
+        let from = code.find("\nfn first_sends(").expect("the function");
+        let body = &code[from..from + code[from..].find("\n}\n").expect("its end")];
+        assert!(body.contains("let mut sends = owned_sends_lock(true);"), "{body}");
+    }
+
     /// A first upload tells submissions that one waits also when it is
     /// written in place: the submission that finds the copy then takes the
     /// sends' lock before its lists go, and so waits for the copy's first
@@ -7222,7 +7316,7 @@ mod tests {
         let source = include_str!("shadow.rs").replace("\r\n", "\n");
         let from = source.find("\nfn first_sends(").expect("the function");
         let body = &source[from..from + source[from..].find("\n}\n").expect("its end")];
-        let locked = body.find("let mut sends = OWNED_SENDS.lock()").expect("the sends' lock is taken");
+        let locked = body.find("let mut sends = owned_sends_lock(true);").expect("the sends' lock is taken");
         let piece = body
             .find("let piece = first_piece(&mut sends, copy.host_copy_in_place(), sent, made)?;")
             .expect("the piece, or none for a copy written in place");

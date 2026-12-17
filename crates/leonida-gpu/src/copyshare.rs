@@ -169,6 +169,9 @@ pub(crate) struct Minute {
     /// What the host copies' bus writer did (`crate::buswrite::Counts`,
     /// in its order).
     bus: [u64; 9],
+    /// The takes of the copies' lock that found it held
+    /// (`crate::shadow::sends_waits_taken`, in its order).
+    sends_waits: [u64; 5],
 }
 
 impl Minute {
@@ -184,6 +187,7 @@ impl Minute {
             owned: [0; 5],
             submit: [0; crate::submitpath::COUNTS],
             bus: [0; 9],
+            sends_waits: [0; 5],
         }
     }
 
@@ -239,6 +243,15 @@ impl Minute {
         self.bus[8] = self.bus[8].max(longest);
     }
 
+    /// One second's takes of the copies' lock that found it held
+    /// (`crate::shadow::sends_waits_taken`): the longest kept, the rest
+    /// summed.
+    pub(crate) fn add_sends_waits(&mut self, waits: [u64; 5]) {
+        for (i, (sum, n)) in self.sends_waits.iter_mut().zip(waits).enumerate() {
+            *sum = if i == 2 { (*sum).max(n) } else { *sum + n };
+        }
+    }
+
     /// One second's uploads written in place (`crate::shadow::in_place_taken`).
     pub(crate) fn add_owned(&mut self, owned: [u64; 5]) {
         for (sum, n) in self.owned.iter_mut().zip(owned) {
@@ -256,6 +269,7 @@ impl Minute {
             && self.fed == [0; FED]
             && self.owned == [0; 5]
             && self.bus == [0; 9]
+            && self.sends_waits == [0; 5]
             // (The sends' time alone, read at every submission, is not
             // something to say.)
             && self
@@ -374,6 +388,19 @@ impl Minute {
             mb(self.owned[3]),
             n(self.owned[4]),
         ));
+        if self.sends_waits != [0; 5] {
+            let [takes, waited, longest, first, first_waited] = self.sends_waits;
+            line.push_str(&format!(
+                "\n  takes of the copies' lock (buffer objects', taken buffers') that found it held: {:.2} a frame, \
+                 waited {:.3} ms, the longest {:.3} ms\n  \
+                 of them at a copy's first use, the buffer table's write lock held meanwhile: {:.2}, waited {:.3} ms",
+                n(takes),
+                ms(waited),
+                longest as f64 / 1e6,
+                n(first),
+                ms(first_waited),
+            ));
+        }
         if self.bus != [0; 9] {
             let [jobs, bytes, refused, failed, busy, asked, behind, waited, longest] = self.bus;
             line.push_str(&format!(
@@ -510,6 +537,7 @@ fn second_into(
 ) -> Option<String> {
     minute.add(seconds, frames, counts, early, waits, drained());
     minute.add_owned(crate::shadow::in_place_taken());
+    minute.add_sends_waits(crate::shadow::sends_waits_taken());
     minute.add_bus(crate::buswrite::HOST_COPIES.taken());
     minute.add_submit(submit);
     minute.said(state)
@@ -1057,6 +1085,38 @@ mod tests {
         let line = wide.line("").expect("a line");
         assert!(line.lines().all(|l| l.len() <= 200), "{line}");
         assert!(!a_minute().line("").expect("a line").contains("bus writer"), "absent while the writer did nothing");
+    }
+
+    /// The takes of the copies' lock that found it held have a row of their
+    /// own, per frame, with those at a copy's first use apart; over two
+    /// seconds the longest is the longer one; no row while none waited.
+    #[test]
+    fn the_copies_lock_waits_have_a_row() {
+        let mut minute = Minute::new();
+        minute.add(1.0, 100.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        minute.add_owned([1, 64, 0, 0, 0]);
+        assert!(!minute.line("").expect("a line").contains("the copies' lock"), "no row while none waited");
+        minute.add_sends_waits([30, 9_000_000, 2_500_000, 5, 4_000_000]);
+        minute.add_sends_waits([20, 6_000_000, 1_000_000, 0, 0]);
+        let line = minute.line("").expect("a line");
+        assert!(
+            line.contains(
+                "\n  takes of the copies' lock (buffer objects', taken buffers') that found it held: 0.50 a frame, \
+                 waited 0.150 ms, the longest 2.500 ms\n  \
+                 of them at a copy's first use, the buffer table's write lock held meanwhile: 0.05, waited 0.040 ms"
+            ),
+            "{line}"
+        );
+        let mut wide = Minute::new();
+        wide.add(1.0, 1.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        wide.add_sends_waits([123_456, 123_456_789_000, 123_456_789_000, 123_456, 123_456_789_000]);
+        let line = wide.line("").expect("a line");
+        assert!(line.lines().all(|l| l.len() <= 200), "{line}");
+        // Each second's takes are fed in.
+        let code = include_str!("copyshare.rs").replace("\r\n", "\n");
+        let from = code.find("\nfn second_into(").expect("second_into");
+        let body = &code[from..from + code[from..].find("\n}\n").expect("its end")];
+        assert_eq!(body.matches("minute.add_sends_waits(crate::shadow::sends_waits_taken());").count(), 1, "{body}");
     }
 
     /// Of two seconds' writer counts, the minute keeps the longer wait as
