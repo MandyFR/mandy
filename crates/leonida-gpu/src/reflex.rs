@@ -140,19 +140,42 @@ pub enum Mode {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// The mode asked for, the one last given to the driver (`NONE` before the
 /// first), and whether the driver has the mode on.
-static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
+static WANTED: AtomicU8 = AtomicU8::new(AUTO);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
+/// [`WANTED`] where no mode is asked for: on while frames are generated, off
+/// otherwise, where the driver's sleep costs 2 to 3 % of the frame rate
+/// (RTX 4070 Laptop, 32 frames/s, limited by the card).
+const AUTO: u8 = 0x20;
 
 /// Asks for `mode`, from any thread at any time.
 pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
 }
 
+/// Asks for no mode: the layer's own choice ([`AUTO`]).
+pub fn set_auto() {
+    WANTED.store(AUTO, Relaxed);
+}
+
+/// The mode a value of [`WANTED`] is while frames are generated or not.
+fn chosen(wanted: u8, generating: bool) -> u8 {
+    match wanted {
+        AUTO if generating => Mode::On as u8,
+        AUTO => Mode::Off as u8,
+        mode => mode,
+    }
+}
+
+/// [`WANTED`] as a mode, now.
+fn wanted_mode() -> u8 {
+    chosen(WANTED.load(Relaxed), crate::dlssfg::asked_count() != 0)
+}
+
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
-    if paused_for_xefg(WANTED.load(Relaxed), crate::xefg::presents(), reflex_with_xefg()) {
+    if paused_for_xefg(wanted_mode(), crate::xefg::presents(), reflex_with_xefg()) {
         return leonida_core::i18n::text("status.reflex_paused_xefg").to_owned();
     }
     let wanted = wanted_now();
@@ -177,7 +200,7 @@ pub fn status() -> String {
 /// swap chain presents the generated frames too). `LEONIDA_REFLEX_WITH_XEFG=1`
 /// keeps both.
 fn wanted_now() -> u8 {
-    let wanted = WANTED.load(Relaxed);
+    let wanted = wanted_mode();
     if paused_for_xefg(wanted, crate::xefg::presents(), reflex_with_xefg()) {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -622,5 +645,17 @@ mod tests {
         assert!(!parse_sleep_enabled(Some("off")));
         assert!(!parse_sleep_enabled(Some("FALSE")));
         assert!(!parse_sleep_enabled(Some(" no ")));
+    }
+
+    /// With no mode asked for, Reflex is on only beside generated frames.
+    #[test]
+    fn unasked_it_follows_frame_generation() {
+        assert_eq!(chosen(AUTO, false), Mode::Off as u8);
+        assert_eq!(chosen(AUTO, true), Mode::On as u8);
+        for mode in [Mode::Off, Mode::On, Mode::Boost] {
+            for generating in [false, true] {
+                assert_eq!(chosen(mode as u8, generating), mode as u8);
+            }
+        }
     }
 }
