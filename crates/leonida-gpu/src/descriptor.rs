@@ -1697,6 +1697,20 @@ pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
     (generation >> KIND_SHIFT == PLACED).then(|| payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1))
 }
 
+/// The record at `handle` with the view it names, if that is a view of
+/// placed memory whole: address and shape are in the two words, so that
+/// equal words name equal views.
+pub(crate) fn placed_words_at(handle: u64) -> Option<((u32, u32), View)> {
+    if handle == 0 {
+        return None;
+    }
+    let [tag, i, generation] = read_record::<3>(handle);
+    if tag != VIEW_TAG || generation >> KIND_SHIFT != PLACED {
+        return None;
+    }
+    Some(((i, generation), view_at(i, generation)?))
+}
+
 /// A view's record as [`write_words`] wrote it into its 32-byte slot: the
 /// words `i` and `generation`, and the five after them. Those carry the
 /// staging slot of the host view of a view of per-frame memory, made when

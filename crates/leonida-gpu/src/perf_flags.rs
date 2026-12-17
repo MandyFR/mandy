@@ -727,6 +727,57 @@ pub(crate) fn mips_shows_together() -> bool {
     env_asked(&ON, "LEONIDA_MIPS_SHOWS_TOGETHER", "the mip handles a submission shows told under one lock each, not handle by handle")
 }
 
+/// Whether the title's automatic streamed pool budget on a card of 7 to
+/// under 10 GiB is three fifths of the card's, at most 4,000 MiB (the
+/// budgets of its categories with it), not a third (`crate::pager`
+/// `auto_stream_budget`; off by default). Read where that budget is set.
+pub(crate) fn stream_budget_fifths() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_STREAM_BUDGET_FIFTHS", "the automatic streamed pool budget of an 8 GB card is three fifths of it, not a third")
+}
+
+/// Whether the pass over the view heap's buffer views finds the slots a
+/// change of host copies names by the index of the watched ranges
+/// (`crate::viewahead` `Watched`; off by default), without the looks ahead
+/// `LEONIDA_VIEW_PASS_AHEAD` has with it, not by a look at each range.
+pub(crate) fn view_pass_index() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_VIEW_PASS_INDEX", "the heap buffer views pass finds the slots a change names by an index")
+}
+
+/// Whether a list keeps the view it made of the fed heap's bytes for a
+/// program that takes a table entry as a slot alone, for its next binds of
+/// the same record (`crate::draw` `State::view_entry`; off by default), not
+/// a new view at each.
+#[inline]
+pub(crate) fn list_byte_views() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_LIST_BYTE_VIEWS", "a list's views of the fed heap's bytes are used again by its later binds")
+}
+
+/// Whether the layer's own texture uploads ahead of a submission (texture
+/// objects', the mip handles', the texture events') go to the graphics queue
+/// in the same `ExecuteCommandLists` call as the title's lists
+/// (`crate::host` `Ahead`; off by default), not in one of their own each.
+/// Not in diagnostics builds, whose checks signal and time each send.
+#[inline]
+pub(crate) fn sends_with_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !cfg!(feature = "diagnostics")
+        && env_asked(&ON, "LEONIDA_SENDS_WITH_LISTS", "the layer's texture uploads go to the queue in one call with the title's lists")
+}
+
+/// Whether a closed write lock on a buffer object sends up the pages written
+/// since the last one only (`crate::shadow::object_written`; off by default),
+/// not the whole object. Not in diagnostics builds, whose check hashes the
+/// whole object as it goes up.
+#[inline]
+pub(crate) fn bufobj_written_pages() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !cfg!(feature = "diagnostics")
+        && env_asked(&ON, "LEONIDA_BUFOBJ_WRITTEN_PAGES", "a buffer object's written pages go up at a lock's close, not all of it")
+}
+
 /// Whether the compaction's textures are chosen and their new places made on
 /// a thread of the layer's own (`crate::mips` `compaction`; off by default),
 /// not on the submitting thread under the submission lock.

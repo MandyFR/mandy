@@ -532,6 +532,93 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     ))
 }
 
+/// The bytes of `[start, start + len)` the title wrote after the asking
+/// `since`, as sorted spans relative to `start` that neither meet nor touch,
+/// with this asking's number: at the kernel's 4 KiB pages where this asking
+/// finds them written, at the journal's 64 KiB where another asking after
+/// `since` did (it cleared the kernel's answer). With `since` 0 there is
+/// nothing to compare with: no spans, and the number to ask from next.
+/// `None` if the memory is not write-watched (views, which are guarded
+/// only where a copy asks through [`writes`]).
+///
+/// The pages found are noted in the journal, as every asking's are, so that
+/// the other copies of the same memory see them. Ask before the bytes are
+/// read: a write between the two is found again by the next asking.
+/// Adapted from a GPL-3.0 port (see docs/credits.md).
+pub(crate) fn written_spans(start: usize, len: usize, since: u64) -> Option<(u64, Vec<(usize, usize)>)> {
+    let _zone = leonida_tracy::zone_fine!("write watch: a buffer object's written pages");
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    let end = start.checked_add(len).filter(|_| len > 0)?;
+    let (from, to) = (start & !(KERNEL_PAGE - 1), end.next_multiple_of(KERNEL_PAGE));
+    let mut journal = journal_write();
+    let j = &mut *journal;
+    if known_view(&guards(), start / PAGE) {
+        crate::vmcalls::spared();
+        return None;
+    }
+    let mut count = (to - from) / KERNEL_PAGE;
+    j.found.resize(count.max(j.found.len()), 0);
+    let mut granularity = 0;
+    // SAFETY: the answer buffer holds `count` entries.
+    let failed = crate::vmcalls::timed(
+        || unsafe {
+            GetWriteWatch(
+                WRITE_WATCH_FLAG_RESET,
+                from as *const _,
+                to - from,
+                j.found.as_mut_ptr().cast(),
+                &mut count,
+                &mut granularity,
+            )
+        },
+        |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
+    ) != 0;
+    if failed {
+        return None;
+    }
+    j.asked += 1;
+    let now = j.asked;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut add = |a: usize, b: usize| {
+        let (a, b) = (a.max(start), b.min(end));
+        if a < b {
+            spans.push((a - start, b - start));
+        }
+    };
+    let Journal { found, written, .. } = j;
+    if since > 0 {
+        for (&page, _) in written.range(start / PAGE..end.div_ceil(PAGE)).filter(|(_, w)| **w > since) {
+            add(page * PAGE, (page + 1) * PAGE);
+        }
+    }
+    let mut last_page = usize::MAX;
+    for &at in &found[..count] {
+        if since > 0 {
+            add(at, at + KERNEL_PAGE);
+        }
+        if at / PAGE != last_page {
+            last_page = at / PAGE;
+            written.insert(last_page, now);
+        }
+    }
+    drop(journal);
+    Some((now, joined(spans)))
+}
+
+/// `spans` sorted, those that meet or touch made one.
+fn joined(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    spans.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (a, b) in spans {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
 /// Guarded blocks of view memory.
 const BLOCK: usize = PAGE;
 
@@ -2090,6 +2177,60 @@ pub(crate) mod calls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On write-watched memory: the pages written since the asking named,
+    /// cut to the range, neighbours joined; a page another asking took off
+    /// the kernel's answer is found in the journal, as its 64 KiB; what this
+    /// asking takes is found by the others. Other memory: none.
+    #[cfg(windows)]
+    #[test]
+    fn written_spans_find_every_write_since_the_asking() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const LEN: usize = 4 * PAGE;
+        // SAFETY: new memory, write-watched as the title's is.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+        let base = base as usize;
+        assert_ne!(base, 0);
+        // SAFETY: inside the memory just made, written by this thread only.
+        let write = |at: usize| unsafe { ((base + at) as *mut u8).write_volatile(1) };
+        // An object that begins and ends inside pages.
+        let (start, len) = (base + 100, 2 * PAGE + 500);
+        write(50);
+        let (first, none) = written_spans(start, len, 0).expect("write-watched memory");
+        assert!(first > 0 && none.is_empty(), "nothing to compare with");
+        assert_eq!(written_spans(start, len, first).unwrap().1, [], "nothing written");
+        write(50);
+        write(4096);
+        write(5 * 4096 + 7);
+        write(LEN - 1);
+        let (second, spans) = written_spans(start, len, first).unwrap();
+        assert_eq!(spans, [(0, 8192 - 100), (5 * 4096 - 100, 6 * 4096 - 100)], "page by page, cut to the object");
+        // Another copy's asking takes a page first.
+        write(PAGE + 9000);
+        writes(base + PAGE, base + 2 * PAGE).expect("write-watched memory");
+        let (third, spans) = written_spans(start, len, second).unwrap();
+        assert_eq!(spans, [(PAGE - 100, 2 * PAGE - 100)]);
+        assert_eq!(written_spans(start, len, third).unwrap().1, [], "once");
+        // What this asking takes, another finds.
+        let (seen, _) = writes(base, base + PAGE).unwrap();
+        write(0);
+        written_spans(start, len, third).unwrap();
+        let (_, pages) = writes(base, base + PAGE).unwrap();
+        assert!(pages.iter().any(|&(page, w)| page == base / PAGE && w > seen));
+        // SAFETY: the memory made above.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+        let plain = vec![0u8; 8192];
+        assert!(written_spans(plain.as_ptr() as usize, plain.len(), 0).is_none());
+    }
+
+    #[test]
+    fn spans_that_meet_or_touch_are_one() {
+        assert_eq!(joined(vec![(8, 12), (0, 4), (4, 6), (9, 10), (20, 21)]), [(0, 6), (8, 12), (20, 21)]);
+        assert_eq!(joined(Vec::new()), []);
+    }
 
     /// `LEONIDA_AB=<s>,LEONIDA_GUARD_HOT`: its off phases rest as without the hot blocks, its on
     /// phases as `LEONIDA_GUARD_HOT` says.

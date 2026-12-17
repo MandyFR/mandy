@@ -194,13 +194,37 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// staying near the 2500 MB the setup guide recommends there.
 /// [`lower_budget`] still only ever lowers.
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
+    stream_budget_of(asked, process_budget, physical, crate::perf_flags::stream_budget_fifths)
+}
+
+/// With `LEONIDA_STREAM_BUDGET_FIFTHS` ([`stream_budget_of`]): the smallest
+/// card it is for, and the most and the least it gives.
+const FIFTHS_FROM: u64 = 7 << 30;
+const FIFTHS_MOST: u64 = 4000 << 20;
+const FIFTHS_LEAST: u64 = 2880 << 20;
+
+/// [`auto_stream_budget`], `fifths` telling whether a card of
+/// [`FIFTHS_FROM`] to under 10 GiB gets three fifths of its budget: at most
+/// [`FIFTHS_MOST`], at least [`FIFTHS_LEAST`] or half the process's budget,
+/// and never over two thirds of that. The title refused loads for want of
+/// budget asks for them again without end, and its fit over category
+/// budgets cut to a third takes levels off textures it then loads again:
+/// the mip handles' copies of a room where nothing moves (an RTX 4070
+/// Laptop, 1080p: up to 440 a frame, half the submitting thread's time).
+/// Adapted from a GPL-3.0 port (see docs/credits.md).
+fn stream_budget_of(asked: u64, process_budget: u64, physical: u64, fifths: impl FnOnce() -> bool) -> u64 {
     if asked != 0 {
         return asked;
     }
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    let card = process_budget.min(physical);
+    if physical >= FIFTHS_FROM && process_budget != 0 && fifths() {
+        let least = FIFTHS_LEAST.min(process_budget / 2);
+        return (card / 5 * 3).min(FIFTHS_MOST).max(least).min(process_budget / 3 * 2) & !0xFFFF;
+    }
+    (card / 3) & !0xFFFF
 }
 
 /// The process's card budget [`auto_stream_budget`] goes by, in bytes (0:
@@ -1825,6 +1849,7 @@ mod tests {
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
         const MIB: u64 = 1 << 20;
+        let auto_stream_budget = |asked, process, physical| stream_budget_of(asked, process, physical, || false);
         // An asked-for budget always stands, whatever the card.
         assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
         assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
@@ -1845,8 +1870,26 @@ mod tests {
     }
 
     #[test]
+    fn three_fifths_are_for_an_8_gb_card_that_asks_for_none() {
+        const MIB: u64 = 1 << 20;
+        let of = |asked, process, physical| stream_budget_of(asked, process, physical, || true);
+        assert_eq!(of(0, 7180 * MIB, 7948 * MIB), 4000 * MIB, "an RTX 4070 Laptop");
+        assert_eq!(of(0, 6000 * MIB, 8 << 30), 3600 * MIB);
+        assert_eq!(of(0, 3000 * MIB, 8 << 30), 1800 * MIB, "never under half of it, nor over two thirds");
+        assert_eq!(of(0, 4600 * MIB, 8 << 30), 2760 * MIB);
+        assert_eq!(of(2000 * MIB, 7180 * MIB, 7948 * MIB), 2000 * MIB, "what was asked for stands");
+        assert_eq!(of(0, 6 << 30, 6 << 30), 2 << 30, "a smaller card keeps its third");
+        assert_eq!(of(0, 16 << 30, 16 << 30), 0);
+        assert_eq!(of(0, 0, 8 << 30), 0, "no figures");
+        let unread = || -> bool { unreachable!("the switch is read only for such a card") };
+        assert_eq!(stream_budget_of(0, 6 << 30, 6 << 30, unread), 2 << 30);
+        assert_eq!(stream_budget_of(0, 16 << 30, 16 << 30, unread), 0);
+    }
+
+    #[test]
     fn the_automatic_stream_budget_goes_by_the_budget_before_a_small_cards_margin() {
         const MIB: u64 = 1 << 20;
+        let auto_stream_budget = |asked, process, physical| stream_budget_of(asked, process, physical, || false);
         // An 8 GB card's figures with 512 MB of margin: 7,300 MB, not the
         // planned 6,788.
         let small = crate::cardmem::Figures {

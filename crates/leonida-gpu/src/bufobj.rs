@@ -938,12 +938,15 @@ pub(crate) enum Closed {
     Sent,
     /// No copy yet: its first use reads title memory.
     BeforeUse,
+    /// None of its pages was written since they last went up
+    /// (`LEONIDA_BUFOBJ_WRITTEN_PAGES`): its copy holds them.
+    Unwritten,
 }
 
 /// A close of a write lock on `object` was handled.
 pub(crate) fn closed(object: &Object, how: Closed) {
     match how {
-        Closed::Sent => {}
+        Closed::Sent | Closed::Unwritten => {}
         Closed::BeforeUse => {
             add(CLOSES_BEFORE_USE, 1);
             #[cfg(feature = "diagnostics")]

@@ -505,6 +505,10 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// With `LEONIDA_LIST_BYTE_VIEWS`, the list's views of the fed heap's
+    /// bytes ([`State::view_entry`]): per view heap and record words, the
+    /// single slot. They go with the singles ([`State::single`]).
+    byte_views: crate::host::FastMap<(usize, (u32, u32)), u32>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -885,6 +889,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        self.byte_views.clear();
         self.tables_gone = true;
     }
 }
@@ -2944,6 +2949,7 @@ impl State {
             lent,
             singles,
             list_views,
+            byte_views,
             tables_gone,
             upload_blocks,
             part,
@@ -3015,6 +3021,7 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        byte_views.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -4564,10 +4571,13 @@ impl State {
         };
         // The slots looked at ahead of the pass (`crate::viewahead`).
         let late = slots.len();
+        // (From the first pass, which looks at every slot: each range it
+        // notes goes into the index too. A range index for this pass on its
+        // own is also in a GPL-3.0 port, see docs/credits.md.)
+        if picks.passes == 0 && (ahead || crate::perf_flags::view_pass_index()) {
+            picks.early.watched = Some(Default::default());
+        }
         if ahead {
-            if picks.passes == 0 {
-                picks.early.watched = Some(Default::default());
-            }
             picks.take_over(&mut slots);
             picks.early.heap = std::ptr::from_ref(heap) as usize;
             HEAP_AHEAD.store(std::ptr::from_ref(host) as usize, Ordering::Relaxed);
@@ -7047,12 +7057,34 @@ impl State {
         handle: u64,
         kind: ResourceType,
     ) -> Option<u32> {
-        let Some(view) = crate::descriptor::view(handle) else {
-            return Some(host.title_null());
+        // The entries here are the fed heap's bytes ([`bytes_word`]), whose
+        // host buffer is one for the run: the slot a bind of this list made
+        // for the same record shows the same bytes, and stays the list's
+        // until its submission has run. What the read needs of the list is
+        // asked at every bind all the same. Adapted from a GPL-3.0 port
+        // (see docs/credits.md).
+        let placed = if crate::perf_flags::list_byte_views() { crate::descriptor::placed_words_at(handle) } else { None };
+        let (key, view) = match placed {
+            Some((words, view)) => {
+                if let Some(&index) = self.byte_views.get(&(heap_key, words)) {
+                    readable(list, kind, &view, None);
+                    BYTE_VIEWS_AGAIN.fetch_add(1, Ordering::Relaxed);
+                    return Some(index);
+                }
+                (Some((heap_key, words)), view)
+            }
+            None => match crate::descriptor::view(handle) {
+                Some(view) => (None, view),
+                None => return Some(host.title_null()),
+            },
         };
         let index = self.single(heap_key, host)?;
+        // (A view the host could not make is tried again at the next bind.)
         if let Some(resource) = host.make_held(index, &view) {
             self.held.push(HeldResource(resource));
+            if let Some(key) = key {
+                self.byte_views.insert(key, index);
+            }
         }
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
@@ -8122,6 +8154,21 @@ fn slot_views(how: crate::perf_flags::Short, built: &Built, every: bool, bits: &
         crate::perf_flags::checked("LEONIDA_SLOT_VIEWS_ASKED", &CHECKED, asked || viewed.is_empty());
     }
     viewed
+}
+
+/// Views of the fed heap's bytes a list's later binds used again since the
+/// last line (`LEONIDA_LIST_BYTE_VIEWS`); those made are `N::ByteViews`.
+static BYTE_VIEWS_AGAIN: AtomicU64 = AtomicU64::new(0);
+
+/// [`BYTE_VIEWS_AGAIN`] a frame, with the logged report.
+pub(crate) fn byte_views_line(frames: f64) {
+    if frames > 0.0 && crate::perf_flags::list_byte_views() {
+        tracing::info!(
+            "views of the fed heap's bytes (LEONIDA_LIST_BYTE_VIEWS), per frame over {frames:.0} frames: {:.1} used again \
+             in their list, none made",
+            BYTE_VIEWS_AGAIN.swap(0, Ordering::Relaxed) as f64 / frames
+        );
+    }
 }
 
 /// The kind a list's entry is made readable as: its class in the table's
