@@ -23,12 +23,17 @@
 //! past every job pushed before (an older job of the same copy then never
 //! lands over newer bytes). A job whose write panics is counted and the
 //! writer goes on; should its thread stop all the same (a panic past the
-//! write, or no thread at all), pushes are refused and a wait writes what
-//! is left itself: a submission never waits on a writer that stopped.
+//! write, no thread at all, or a thread ended from outside, as the loader
+//! ends every other thread at the process's exit), pushes are refused and a
+//! wait writes what is left itself: a submission never waits on a writer
+//! that stopped. (A thread ended while it held one of the writer's locks,
+//! which it holds only for a few instructions, leaves that lock taken, as
+//! any lock at the process's exit: the loader's deadline for the exit then
+//! ends the process.)
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Where a job's bytes go: offset `at` of a mapping of card memory.
@@ -96,6 +101,9 @@ pub(crate) struct Writer {
     stopped: AtomicBool,
     /// Held by a wait that writes what is left: one at a time, in order.
     draining: Mutex<()>,
+    /// The writer's thread, once started (never joined: it runs for as long
+    /// as the process does).
+    thread: OnceLock<std::thread::JoinHandle<()>>,
     /// The most bytes waiting: a push past it is refused.
     most: usize,
     /// [`Counts`], in its order.
@@ -113,6 +121,7 @@ impl Writer {
             landed_lock: Mutex::new(()),
             stopped: AtomicBool::new(false),
             draining: Mutex::new(()),
+            thread: OnceLock::new(),
             most,
             counts: [const { AtomicU64::new(0) }; 9],
         }
@@ -140,13 +149,13 @@ impl Writer {
             return Err(job);
         }
         if !q.started {
-            let spawned = std::thread::Builder::new().name("leonida-buswrite".into()).spawn(move || self.serve());
-            if spawned.is_err() {
+            let Ok(thread) = std::thread::Builder::new().name("leonida-buswrite".into()).spawn(move || self.serve()) else {
                 self.stopped.store(true, Ordering::Release);
                 drop(q);
                 self.add(2, 1);
                 return Err(job);
-            }
+            };
+            let _ = self.thread.set(thread);
             q.started = true;
         }
         q.pushed += 1;
@@ -200,12 +209,19 @@ impl Writer {
             }
             // (No wakeup is lost: `done` is stored before the writer takes
             // this lock to notify. The timeout is a safety net, and sees a
-            // writer that stopped.)
-            held = self
+            // writer that stopped, or whose thread is gone.)
+            let (again, timed) = self
                 .landed
                 .wait_timeout(held, Duration::from_millis(1))
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
+                .unwrap_or_else(|e| e.into_inner());
+            held = again;
+            // A thread ended from outside (at the process's exit the loader
+            // ends every other thread, `TerminateThread`) sets no `stopped`:
+            // seen gone, the writer is stopped all the same. Asked only once
+            // a wait timed out: no system call while the writer keeps up.
+            if timed.timed_out() && self.done() < seq && self.gone() {
+                self.stopped.store(true, Ordering::Release);
+            }
         }
         drop(held);
         let waited = began.elapsed();
@@ -240,14 +256,42 @@ impl Writer {
         self.landed.notify_all();
     }
 
+    /// The writer's thread was started and is gone: ended from outside
+    /// (one that stops on its own sets `stopped`). A thread object is
+    /// signalled once its thread ended, however it ended.
+    fn gone(&self) -> bool {
+        let Some(thread) = self.thread.get() else { return false };
+        #[cfg(windows)]
+        let gone = {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            // SAFETY: the thread's own handle, open for as long as the
+            // writer keeps it (for good); a wait of no time.
+            unsafe { WaitForSingleObject(thread.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+        };
+        #[cfg(not(windows))]
+        let gone = thread.is_finished();
+        gone
+    }
+
     /// The jobs left by a writer that stopped, written by the calling
-    /// thread in the order pushed (one such thread at a time).
+    /// thread in the order pushed (one such thread at a time). Once none is
+    /// left, every job pushed counts as landed: a job the writer's thread
+    /// held when it was ended from outside ([`Writer::gone`]) never lands,
+    /// and a wait for it must not last for ever (no job is pushed once the
+    /// writer stopped).
     fn drain(&self) {
         let _one = self.draining.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            let Some((seq, job)) = self.queue.lock().unwrap_or_else(|e| e.into_inner()).jobs.pop_front() else {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((seq, job)) = q.jobs.pop_front() else {
+                let pushed = q.pushed;
+                drop(q);
+                self.landed(pushed, 0);
                 return;
             };
+            drop(q);
             self.run(&job);
             self.landed(seq, job.len);
         }
@@ -533,6 +577,83 @@ mod tests {
         let refused = w.push(job(&after, 0, &[4, 4])).err().expect("refused once stopped");
         assert_eq!(refused.len, 2);
         assert!(w.taken().refused >= 1);
+    }
+
+    /// A destination whose write says it got there, then sleeps for good:
+    /// a writer's thread in it holds none of the writer's locks.
+    #[cfg(windows)]
+    struct Sleeps(AtomicBool);
+
+    #[cfg(windows)]
+    impl Dest for Sleeps {
+        fn put(&self, _: usize, _: usize, _: usize) -> bool {
+            self.0.store(true, Ordering::SeqCst);
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+    }
+
+    /// `w`'s thread, ended from outside while it writes `held`'s job, as
+    /// the loader ends every other thread at the process's exit
+    /// (`TerminateThread`): nothing sets `stopped`, and the job never lands.
+    #[cfg(windows)]
+    fn end_the_writers_thread(w: &'static Writer, held: &Sleeps) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::{INFINITE, TerminateThread, WaitForSingleObject};
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !held.0.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the writer never got to the job");
+            std::thread::yield_now();
+        }
+        // Asleep in the kernel by then.
+        std::thread::sleep(Duration::from_millis(50));
+        let thread = w.thread.get().expect("the writer's thread").as_raw_handle();
+        // SAFETY: the writer's own thread, asleep in the test's destination
+        // with no lock held; its handle stays open (the writer keeps it).
+        unsafe {
+            assert_ne!(TerminateThread(thread, 0), 0, "ended");
+            WaitForSingleObject(thread, INFINITE);
+        }
+    }
+
+    /// A writer whose thread was ended from outside (at the process's exit)
+    /// leaves nobody waiting either: a wait sees that the thread is gone,
+    /// writes what is left itself, and later pushes are refused.
+    #[test]
+    fn a_writer_whose_thread_was_ended_hands_its_jobs_to_the_waiters() {
+        #[cfg(windows)]
+        {
+            let w = a_writer(1 << 20);
+            let held = Arc::new(Sleeps(AtomicBool::new(false)));
+            w.push(Job { dest: held.clone(), at: 0, src: 0, len: 1 }).ok().expect("queued");
+            end_the_writers_thread(w, &held);
+            let (after, _) = Mem::new(2, true);
+            let last = w.push(job(&after, 0, &[3, 3])).ok().expect("queued: nothing told the writer's queue");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(w.wait_for(last)).unwrap());
+            rx.recv_timeout(Duration::from_secs(5)).expect("the wait returned");
+            assert_eq!(after.now(), [3, 3], "the job left, written by the wait");
+            assert!(w.done() >= last);
+            w.push(job(&after, 0, &[4, 4])).err().expect("refused once the thread is seen gone");
+        }
+    }
+
+    /// A wait for the very job the ended thread held returns too: that job
+    /// never lands (its thread is gone), and nothing is left to write.
+    #[test]
+    fn a_wait_for_the_job_an_ended_writer_held_returns() {
+        #[cfg(windows)]
+        {
+            let w = a_writer(1 << 20);
+            let held = Arc::new(Sleeps(AtomicBool::new(false)));
+            let seq = w.push(Job { dest: held.clone(), at: 0, src: 0, len: 1 }).ok().expect("queued");
+            end_the_writers_thread(w, &held);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(w.wait_for(seq)).unwrap());
+            rx.recv_timeout(Duration::from_secs(5)).expect("the wait returned");
+            assert!(w.done() >= seq);
+        }
     }
 
     /// A destination whose drop waits until the test lets it go.
