@@ -48,6 +48,9 @@ pub struct LaunchOptions {
     pub skip_intro: bool,
     pub stream_budget: Option<u64>,
     pub card_budget: Option<u64>,
+    /// The store add-ons the player has: LEONIDA_OWNED, as their store ids.
+    pub ultimate_edition: bool,
+    pub vice_city_pack: bool,
     pub dlss_preset: String,
     /// "default" (the game's own textures), "auto-soft" or "auto" (sharper ones with an upscaler): LEONIDA_MIP_BIAS.
     pub texture_sharpness: String,
@@ -73,6 +76,8 @@ impl Default for LaunchOptions {
             skip_intro: false,
             stream_budget: None,
             card_budget: None,
+            ultimate_edition: false,
+            vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
             texture_sharpness: DEFAULT.into(),
             subrender_workers: 8,
@@ -687,22 +692,25 @@ mod tests {
     }
 
     /// The options that did nothing in the game (2.1.0) are gone: a config that has them loads, with its other values,
-    /// and is saved back without them; a count of recording threads the game does not take comes to the nearest.
+    /// and is saved back without them; the two add-on boxes are alive again and kept; a count of recording threads the
+    /// game does not take comes to the nearest.
     #[test]
     fn an_older_config_with_the_dead_options_loads_and_drops_them() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("launcher-config.json");
-        let dead = r#""ultimateEdition": true, "viceCityPack": true, "dlssInt8": "m-int8", "rt": "off", "mipBias": -0.5, "ultrawide": true"#;
+        let dead = r#""dlssInt8": "m-int8", "rt": "off", "mipBias": -0.5, "ultrawide": true"#;
         for (saved, workers) in [(12, 8), (3, 5), (6, 6)] {
-            let launch = format!(r#"{{"launch": {{"console": "series-x", "hdr": "default", "subrenderWorkers": {saved}, {dead}}}}}"#);
+            let launch = format!(r#"{{"launch": {{"console": "series-x", "hdr": "default", "subrenderWorkers": {saved}, "ultimateEdition": true, "viceCityPack": true, {dead}}}}}"#);
             fs::write(&path, launch).unwrap();
             let config = Config::load(dir.path()).unwrap();
             assert_eq!(config.launch.console, "series-x");
             assert_eq!(config.launch.subrender_workers, workers, "{saved}");
             assert_eq!(config.launch.hdr, "off", "Game default was off in the game");
+            assert!(config.launch.ultimate_edition && config.launch.vice_city_pack, "the boxes live again");
             config.save(dir.path()).unwrap();
             let text = fs::read_to_string(&path).unwrap();
-            for key in ["ultimateEdition", "viceCityPack", "dlssInt8", "\"rt\"", "mipBias", "ultrawide"] {
+            assert!(text.contains("ultimateEdition") && text.contains("viceCityPack"), "kept in {text}");
+            for key in ["dlssInt8", "\"rt\"", "mipBias", "ultrawide"] {
                 assert!(!text.contains(key), "{key} in {text}");
             }
         }

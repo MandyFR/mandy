@@ -74,6 +74,8 @@ const defaultLaunch: LaunchOptions = {
   skipIntro: false,
   streamBudget: null,
   cardBudget: null,
+  ultimateEdition: false,
+  viceCityPack: false,
   dlssPreset: 'default',
   textureSharpness: 'default',
   subrenderWorkers: 6,

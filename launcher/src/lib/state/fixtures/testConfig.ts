@@ -6,6 +6,8 @@ export const TEST_LAUNCH: LaunchOptions = {
   skipIntro: true,
   streamBudget: null,
   cardBudget: null,
+  ultimateEdition: false,
+  viceCityPack: false,
   dlssPreset: 'default',
   textureSharpness: 'default',
   subrenderWorkers: 8,
