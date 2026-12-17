@@ -96,7 +96,7 @@
 //! instance array).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -108,6 +108,8 @@ use windows::core::{Interface, PCSTR, s};
 use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
+
+mod compact;
 
 pub(crate) mod opt;
 
@@ -980,6 +982,9 @@ struct Structure {
     compacted: Option<(Arc<PostBuild>, u32)>,
     /// An updated structure: where the card writes its newest update's compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// What has taken it, a compaction or a build in its place
+    /// (`LEONIDA_RT_COMPACT_PREBUILT`, [`compact`]).
+    claim: AtomicU8,
     /// The generation this one replaced at its name ([`put`], [`generations`]): a list
     /// recorded after this one's build and submitted before it still reads that one. Taken
     /// out, and let go behind the fence, when the list that recorded this one is reset
@@ -1628,7 +1633,6 @@ struct Slabs {
     /// Leases alive and their bytes, for the report.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     leases: u64,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     leased: u64,
 }
 
@@ -1720,6 +1724,13 @@ impl Drop for Lease {
             crate::host::retire(b.resource);
         }
     }
+}
+
+/// The prebuilt structures' memory now, for `crate::cardsave`: the bytes leased, the slabs'
+/// bytes and number; then what [`compact::counts`] says.
+pub(crate) fn prebuilt_memory() -> ([u64; 3], [u64; 4]) {
+    let s = slabs();
+    ([s.leased, s.by_id.values().map(|b| b.len).sum(), s.by_id.len() as u64], compact::counts())
 }
 
 /// The slabs now: (leases, their bytes, slabs, their bytes, slabs of one structure each).
@@ -2810,7 +2821,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
-            job.flags &= !0x20;
+            job.flags = compact::rehydrate_flags(job.flags, job.top, crate::perf_flags::rt_compact_prebuilt());
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -3035,6 +3046,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                     compactable,
                     compacted,
                     updated,
+                    claim: AtomicU8::new(compact::FREE),
                     prior: Mutex::new(None),
                 },
             );
@@ -3893,6 +3905,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // copies below write ray-tracing inputs, and the early returns after
     // them (no scratch, no build) must leave the list marked too.
     l.note_rt_write();
+    // Prebuilt bottom levels the card has sized, into ranges of that size, ahead of a top level.
+    if crate::perf_flags::rt_compact_prebuilt() && !rehydrate && jobs.iter().any(|j| j.top) {
+        compact::compact_prebuilt(l, &l4);
+    }
     // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
     // the call.
     let decoded: u64 = jobs
@@ -4064,11 +4080,21 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
     // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
     // (one taken by a structure skipped below stays unused).
-    let post = {
+    // A rehydrate's are in a buffer several calls share, in its common state ([`compact::sizes`]).
+    let shared_sizes = rehydrate && crate::perf_flags::rt_compact_prebuilt();
+    let (post, mut slots) = {
         let compactable = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
-        (compactable > 0).then(|| post_build(compactable)).flatten()
+        let made = (compactable > 0)
+            .then(|| if shared_sizes { compact::sizes(compactable) } else { post_build(compactable).map(|p| (p, 0)) })
+            .flatten();
+        match made {
+            Some((post, first)) => (Some(post), first),
+            None => (None, 0),
+        }
     };
-    let mut slots = 0u32;
+    if shared_sizes && let Some(post) = &post {
+        l.hold(Box::new(post.clone()));
+    }
     // The top levels built (dest, buffer, address, span, holds, generation): the heap slots that show them
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
@@ -4128,7 +4154,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // a new range, and the mapped one's goes back when the new one replaces it.
             let placed = match &job.block {
                 Some(block) => Some((block.clone(), job.dest, None)),
-                None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
+                None => match mapped
+                    .filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some())
+                    .filter(|_| !crate::perf_flags::rt_compact_prebuilt() || compact::may_build_in_place(job.dest))
+                {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                         Some((s.3, s.4, s.5))
@@ -4278,6 +4307,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     compactable,
                     compacted,
                     updated,
+                    claim: AtomicU8::new(compact::FREE),
                     prior: Mutex::new(None),
                 },
             );
@@ -4396,7 +4426,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         l.list.rt_before();
     } else {
         let mut before = vec![uav_barrier()];
-        if let Some(p) = &post {
+        if let Some(p) = post.as_ref().filter(|_| !shared_sizes) {
             before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         }
         // SAFETY: an open list; the post-build buffer is new, in the common state.
@@ -4462,7 +4492,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     for (dest, resource, gpu, span, holds, generation) in tops {
         shown_built(l, dest, &resource, gpu, &span, &holds, generation);
     }
-    give_sizes(l, post.as_ref(), &jobs, &descs, parallel);
+    give_sizes(l, post.as_ref(), &jobs, &descs, parallel || shared_sizes);
     if let Some(scratch) = &scratch {
         l.keep(scratch);
     }

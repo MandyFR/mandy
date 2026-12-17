@@ -429,6 +429,14 @@ pub(crate) fn bind_spare_trim() -> bool {
     env_asked(&ON, "LEONIDA_BIND_SPARE_TRIM", "scratch chunks no list holds given back when cold")
 }
 
+/// Whether the prebuilt bottom levels are compacted into ranges of their
+/// compacted size once the card has built them
+/// (`LEONIDA_RT_COMPACT_PREBUILT`, `crate::rt`; off by default).
+pub(crate) fn rt_compact_prebuilt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_RT_COMPACT_PREBUILT", "prebuilt ray-tracing structures compacted")
+}
+
 /// Whether descriptor record readers use 4,096 hashed stripes and sleep on
 /// the stripe's word (`WaitOnAddress`) after 32 spins, instead of 64 stripes
 /// and 2,048 spins then 1 ms sleeps (`LEONIDA_DESCRIPTOR_READ_PARK`,

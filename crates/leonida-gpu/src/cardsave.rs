@@ -75,5 +75,14 @@ fn parts() -> Vec<String> {
         mb(on_card),
         mb(trimmed_bytes),
     );
-    vec![placed, copies, scratch]
+    let ([leased, slabs, slab_count], [compacted, from, to, given_up]) = crate::rt::prebuilt_memory();
+    let structures = format!(
+        "prebuilt structures: {slab_count} buffers {} taken {} ({compacted} compacted since the start from {} to {}, \
+         {given_up} given up)",
+        mb(slabs),
+        mb(leased),
+        mb(from),
+        mb(to),
+    );
+    vec![placed, copies, scratch, structures]
 }
