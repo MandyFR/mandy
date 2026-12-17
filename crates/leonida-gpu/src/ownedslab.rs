@@ -560,6 +560,18 @@ fn tally(set: Set, outcome: Result<bool, Refusal>) {
     TALLY[set as usize][i].fetch_add(1, Relaxed);
 }
 
+/// The bytes alive and of the heaps kept, of the copies of memory the GPU
+/// owns and of buffer objects' copies in the card's memory.
+pub(crate) fn card_slabs() -> [[u64; 2]; 2] {
+    [&COUNTS, &CARD_COUNTS].map(|c| [c.live.load(Relaxed), c.kept.load(Relaxed)])
+}
+
+/// Counts a copy placed by `crate::copyslab` with these: of memory the GPU
+/// owns (`owned`) or a buffer object's, in a range placed before (`again`).
+pub(crate) fn placed_elsewhere(owned: bool, again: bool) {
+    tally(if owned { Set::Owned } else { Set::Card }, Ok(again));
+}
+
 /// The counts since the last call, for the `zoom stalls` line: per set the
 /// copies placed fresh / placed again / committed, then the refusals by
 /// reason; started again from 0.

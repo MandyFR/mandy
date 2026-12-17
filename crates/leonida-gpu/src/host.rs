@@ -543,6 +543,9 @@ fn keep_copy(number: u64, (lease, list): Small) {
 /// is not yet signalled behind: signalled where the next host submission's
 /// queue goes behind them ([`Host::behind_copies`]).
 static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Clears of copies' ranges placed again (`crate::copyslab`) went to the copy
+/// queue and the graphics queue does not wait behind them yet.
+static SLAB_ZEROS_UNWAITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Submissions whose head sent copies to the copy queue
 /// (`LEONIDA_COPY_EARLY`, [`Host::copy_early`]), for the frame line.
@@ -1508,6 +1511,7 @@ fn sweep() {
     // (The lists beside the pipeline blobs are saved by the pipeline workers, after a making: not on this thread,
     // which submits the title's work.)
     crate::shadow::let_go_idle();
+    crate::copyslab::sweep();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -8651,6 +8655,10 @@ impl Host {
         let (owned, up): (Vec<_>, Vec<_>) = owned_all
             .into_iter()
             .partition(|send| send.copy.readback().is_some());
+        // A producer can publish a newly reused buffer at any time before
+        // owned_sends. Its clear precedes publication, so look after taking
+        // the uploads and before recording them.
+        self.flush_slab_zeros(number);
         let heap = if take.heap && crate::heapfeed::queued() {
             crate::heapfeed::take_for_send(number)
         } else {
@@ -8800,6 +8808,7 @@ impl Host {
     /// queue behind every compute flight that may still write them
     /// ([`Host::small_and_heap_send`]).
     fn send_readback_owned(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>) {
+        self.graphics_behind_slab_zeros();
         self.graphics_send(crate::queues::SEND_READBACK, |t| {
             owned
                 .iter()
@@ -8859,6 +8868,8 @@ impl Host {
         if owned.is_empty() {
             return;
         }
+        // As in [`Host::small_and_heap_send`].
+        self.flush_slab_zeros(number);
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         if !up.is_empty() {
             let copies: Vec<CopyUp> = up
@@ -8895,6 +8906,7 @@ impl Host {
         if owned.is_empty() {
             return;
         }
+        self.graphics_behind_slab_zeros();
         self.graphics_send(crate::queues::SEND_READBACK, |t| owned.iter().any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize)));
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list to send readback objects' bytes up"));
@@ -8937,6 +8949,85 @@ impl Host {
             held.push(send.copy);
         }
         keep_small(number, (lease, list), held);
+    }
+
+    /// The clears of copies' ranges placed again that wait
+    /// (`crate::copyslab`), on the copy queue in a list and an
+    /// `ExecuteCommandLists` call of their own: uploads into the same buffers
+    /// are sent after it. The cleared buffers are held until submission
+    /// `number` has finished. Under the submission lock.
+    fn flush_slab_zeros(&self, number: u64) {
+        if !crate::copyslab::zeros_waiting() {
+            return;
+        }
+        let zeros = crate::copyslab::take_pending_zeros();
+        if zeros.is_empty() {
+            return;
+        }
+        let source = crate::copyslab::zero_source().expect("reused slots require a zero source");
+        let Some((lease, list)) = self.copy_list() else {
+            fail(format_args!("no list for copy slab clears"));
+        };
+        for (dst, len) in &zeros {
+            // SAFETY: the source is permanent; every destination is held
+            // through this submission below, abandoned copies' too.
+            unsafe { list.CopyBufferRegion(dst, 0, source, 0, *len) };
+        }
+        // SAFETY: a list of ours, open until here, and our queue.
+        let sent = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<()> {
+                list.Close()?;
+                crate::pagein::gate(&self.copy_queue);
+                self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                Ok(())
+            })
+        };
+        if let Err(e) = sent {
+            fail(format_args!("copy slab clears could not be sent on the copy queue ({e})"));
+        }
+        crate::copyslab::cleared(zeros.len() as u64, zeros.iter().map(|z| z.1).sum());
+        retire(zeros);
+        keep_copy(number, (lease, list));
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        SLAB_ZEROS_UNWAITED.store(true, Ordering::Relaxed);
+    }
+
+    /// The graphics queue goes behind the clears sent so far, before the
+    /// layer writes copies on it: a late clear would take the bytes written.
+    fn graphics_behind_slab_zeros(&self) {
+        if SLAB_ZEROS_UNWAITED.load(Ordering::Relaxed) {
+            self.behind_copies(crate::queues::GRAPHICS);
+        }
+    }
+
+    /// Copies `len` bytes of `from` to `to` on the copy queue behind the
+    /// clears that wait, and waits for it: for the tests of `crate::copyslab`.
+    #[cfg(test)]
+    pub(crate) fn slab_test_copy(&self, from: &ID3D12Resource, to: &ID3D12Resource, len: u64) {
+        let _guard = self.submitted.lock().unwrap();
+        assert_eq!(started(), finished(), "run this test alone");
+        let number = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        retire((from.clone(), to.clone()));
+        self.flush_slab_zeros(number);
+        self.copy_send(
+            number,
+            &[CopyUp { class: CopyClass::Object, from: from.clone(), to: to.clone(), offset: 0, at: 0, len }],
+        );
+        self.signal_copies();
+        let value = self.copy_sent.load(Ordering::Acquire);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            // SAFETY: this queue signalled its own fence after the copy.
+            let done = unsafe { self.copy_fence.GetCompletedValue() };
+            assert_ne!(done, u64::MAX, "device removed");
+            if done >= value {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "copy timed out");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        FINISHED.store(number, Ordering::Release);
+        bury(number);
     }
 
     /// A list of the copy queue's for [`Host::copy_send`], open on one of
@@ -9136,6 +9227,9 @@ impl Host {
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
+        if queue == crate::queues::GRAPHICS {
+            SLAB_ZEROS_UNWAITED.store(false, Ordering::Relaxed);
+        }
         if value <= waited[queue] {
             return;
         }
@@ -9927,7 +10021,7 @@ impl Host {
         // queue was sent bytes for (a taken buffer's copy, a buffer
         // object's): the graphics queue, which runs them, goes behind
         // those first, as the submission's lists do.
-        if !copies.is_empty() {
+        if !copies.is_empty() || (!dirty.is_empty() && SLAB_ZEROS_UNWAITED.load(Ordering::Relaxed)) {
             self.behind_copies(crate::queues::GRAPHICS);
         }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
@@ -12158,6 +12252,9 @@ impl Host {
                 crate::heapfeed::send(self, this_submission);
             }
         }
+        // The clears of copies made since the uploads were taken: before the
+        // layer's own copies on the host queues and before the lists.
+        self.flush_slab_zeros(this_submission);
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.

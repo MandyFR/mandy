@@ -2100,7 +2100,7 @@ impl Shadow {
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
-        let pooled = pooled.or_else(|| {
+        let pooled = pooled.or_else(|| crate::copyslab::owned_buffer(size)).or_else(|| {
             let (heap, offset, placed) = crate::ownedslab::place(size)?;
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
@@ -2282,6 +2282,12 @@ impl Shadow {
         // Placed with other copies with `LEONIDA_SHADOW_SLABS`, else
         // committed (`crate::ownedslab::card_copy`; timed, `crate::stallcost`).
         let (buffer, slab) = crate::stallcost::timed(crate::stallcost::Kind::CopyBuffer, || {
+            // Cleared by the card where its range was placed before, ahead of
+            // its first upload (`crate::copyslab`).
+            if let Some(buffer) = crate::copyslab::uploaded_buffer(size) {
+                crate::stallcost::count(crate::stallcost::Count::Placed);
+                return Some((buffer, None));
+            }
             match crate::ownedslab::card_copy(size, reuse) {
                 Some((buffer, placed)) => {
                     crate::stallcost::count(crate::stallcost::Count::Placed);

@@ -44,11 +44,26 @@ pub(crate) fn line() {
 fn parts() -> Vec<String> {
     let [shared, fixed, geometry] = crate::heaps::card_heaps();
     let heaps = |[n, bytes, taken]: [u64; 3]| format!("{n} heaps {} taken {}", mb(bytes), mb(taken));
-    vec![format!(
+    let placed = format!(
         "placed buffers: {}, ray tracing's {}, geometry's {}, nothing in them {}",
         heaps(shared),
         heaps(fixed),
         heaps(geometry),
         mb([shared, fixed, geometry].iter().map(|h| h[1] - h[2]).sum()),
-    )]
+    );
+    let [owned, objects] = crate::ownedslab::card_slabs();
+    let (live, kept) = crate::copyslab::stats();
+    let [ranges, cleared] = crate::copyslab::clears();
+    let copies = format!(
+        "copies' heaps: of memory the GPU owns {} alive {}, of buffer objects {} alive {}, small ones {} alive {} \
+         ({ranges} ranges cleared since the start, {} MB)",
+        mb(owned[1]),
+        mb(owned[0]),
+        mb(objects[1]),
+        mb(objects[0]),
+        mb(kept),
+        mb(live),
+        mb(cleared),
+    );
+    vec![placed, copies]
 }

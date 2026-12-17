@@ -274,6 +274,16 @@ pub(crate) fn small_host_card() -> bool {
     *SMALL.get_or_init(|| small_card(host.adapter_memory()))
 }
 
+/// Whether the card's budget is under [`SHARE_UNDER`] (8 GB cards), by the
+/// first figures there are and then for the run.
+pub(crate) fn tight_budget() -> bool {
+    static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match TIGHT.get() {
+        Some(&tight) => tight,
+        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.unplanned < SHARE_UNDER)),
+    }
+}
+
 /// The budget planned with for a system budget of `system` bytes, on a card
 /// found `small` ([`small_card`]), with a margin of `margin` bytes: `system`
 /// less `margin`, never under 2 GiB nor over `system`; on other cards (or
