@@ -21,12 +21,15 @@
 //! submission's preparation. With `LEONIDA_BUSWRITE_GPU_WAIT`
 //! ([`Writer::gpu_fence`]) the host queue waits there instead, on a fence
 //! whose values are the jobs' numbers: the writer signals it from the CPU
-//! once it landed a number a queue waits for, and a watch bounds a queue's
-//! wait on a writer that stopped, whose thread is gone, or that landed
-//! nothing for half a second (it then stops the writer for the rest of the
-//! run). At the process's exit, where the loader ends every thread but its
-//! own, a wait asked from then on is made on the CPU; one put on a queue
-//! before is left to the loader's deadline.
+//! once it landed a number a queue waits for. A watch takes over a writer
+//! that stopped or whose thread is gone at its next look, and one that lands
+//! nothing: after half a second without a landing while a queue waits, plus
+//! up to half a second for the job in hand, then the drain. A writer that is
+//! slow but landing is waited for at its pace. A takeover stops the writer
+//! for the rest of the run. At the process's exit, where the loader ends
+//! every thread but its own, a wait asked from then on is made on the CPU,
+//! and it signals past every job pushed, which also frees a wait put on a
+//! queue before; without one, that wait is left to the loader's deadline.
 //!
 //! A job keeps its destination alive until it has landed (an `Arc`): a
 //! copy let go by the title meanwhile is written and then dropped. Past
@@ -206,7 +209,8 @@ pub(crate) struct Writer {
     /// The fence host queues wait on for the writer ([`Writer::gpu_fence`]).
     gpu: OnceLock<Box<dyn Signaller>>,
     /// What the queues wait for, and what was signalled. A leaf lock: only
-    /// the fence's signal is made under it.
+    /// the fence's signal, and a look of no time whether the writer's thread
+    /// is gone, are made under it.
     wants: Mutex<Wants>,
     /// A signal failed: GPU waits are off for good.
     gpu_off: AtomicBool,
@@ -496,16 +500,21 @@ impl Writer {
     /// writer's job in hand let land first, for up to `in_hand` (its bytes
     /// are older than what is left); then what is left written here and
     /// every job pushed counted as landed ([`Writer::drain`], which signals
-    /// past it). Counted where a queue waited. A destination whose drop
+    /// past it). All of it as the one drain under way: a wait on the CPU
+    /// that sees the writer stopped waits for the takeover, and writes
+    /// nothing past the job in hand meanwhile. Counted: a stuck writer's
+    /// always, the others' where a queue waited. A destination whose drop
     /// panics does not end the watch.
     fn take_over(&self, in_hand: Option<Duration>) {
+        let one = self.draining.lock().unwrap_or_else(|e| e.into_inner());
+        let counted = in_hand.is_some() || !self.wants.lock().unwrap_or_else(|e| e.into_inner()).marks.is_empty();
         self.stopped.store(true, Ordering::Release);
         if let Some(bound) = in_hand {
             self.let_land(bound);
         }
-        let waited = !self.wants.lock().unwrap_or_else(|e| e.into_inner()).marks.is_empty();
-        while std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drain())).is_err() {}
-        if waited {
+        while std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drain_held(&one))).is_err() {}
+        drop(one);
+        if counted {
             self.add(TAKEN_OVER, 1);
         }
     }
@@ -668,7 +677,12 @@ impl Writer {
     /// writer stopped). A queue waiting on the writer's fence is signalled
     /// past each job written, and past them all at the end.
     fn drain(&self) {
-        let _one = self.draining.lock().unwrap_or_else(|e| e.into_inner());
+        let one = self.draining.lock().unwrap_or_else(|e| e.into_inner());
+        self.drain_held(&one);
+    }
+
+    /// [`Writer::drain`] with its lock held (`_one`).
+    fn drain_held(&self, _one: &std::sync::MutexGuard<'_, ()>) {
         loop {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             let Some((seq, job)) = q.jobs.pop_front() else {
@@ -1731,6 +1745,7 @@ mod tests {
         let read = wanted.find("if self.done() >= mark.value").expect("how far, read");
         assert!(locked < read, "{wanted}");
         let reached = body("reached");
+        assert_eq!(reached.matches("self.wants.lock()").count(), 1, "one hold of the lock spans the signal:\n{reached}");
         let signal = reached.find(".signal(seq)").expect("the signal");
         let kept = reached.find("w.signalled = seq;").expect("the value kept");
         let let_go = reached.rfind("drop(w);").expect("the lock let go");
@@ -1794,36 +1809,120 @@ mod tests {
     /// jobs of the same bytes, which then land last.
     #[test]
     fn the_watch_lets_the_job_in_hand_land_before_it_writes_past_it() {
-        let (w, fence) = a_writer_with_fence(1 << 20, Duration::from_millis(200));
+        let (w, fence) = a_writer_with_fence(1 << 20, Duration::from_secs(2));
         let (shared, _) = Mem::new(2, true);
-        /// The first job: held, then written through `shared` as its own.
-        struct Gated(Arc<Mem>, (Mutex<bool>, Condvar));
-        impl Dest for Gated {
-            fn put(&self, at: usize, src: usize, len: usize) -> bool {
-                let mut open = self.1.0.lock().unwrap();
-                while !*open {
-                    open = self.1.1.wait(open).unwrap();
-                }
-                drop(open);
-                self.0.put(at, src, len)
-            }
-        }
-        let gated = Arc::new(Gated(shared.clone(), (Mutex::new(false), Condvar::new())));
+        let gated = Gated::over(&shared);
         let older = source(&[1, 1]);
         w.push(Job { dest: gated.clone(), at: 0, src: older.as_ptr() as usize, len: 2 }).ok().expect("queued, held");
         let last = w.push(job(&shared, 0, &[2, 2])).ok().expect("queued: newer bytes of the same place");
         assert!(!w.wanted(Mark { value: last }));
+        taken_over(w);
+        // Taken over: the job in hand gets going now, within the watch's time.
+        gated.open();
+        assert!(fence.reaches(last, Duration::from_secs(10)), "{}", w.state());
+        gated.written();
+        assert_eq!(shared.now(), [2, 2], "the newer bytes last");
+        assert_eq!(w.taken().taken_over, 1);
+    }
+
+    /// A job held until the test opens it, then written through another
+    /// destination (`.0`) as its own: the same bytes as that one's jobs.
+    /// `.2`: written.
+    struct Gated(Arc<Mem>, (Mutex<bool>, Condvar), AtomicBool);
+
+    impl Dest for Gated {
+        fn put(&self, at: usize, src: usize, len: usize) -> bool {
+            let mut open = self.1.0.lock().unwrap();
+            while !*open {
+                open = self.1.1.wait(open).unwrap();
+            }
+            drop(open);
+            let wrote = self.0.put(at, src, len);
+            self.2.store(true, Ordering::SeqCst);
+            wrote
+        }
+    }
+
+    impl Gated {
+        fn over(shared: &Arc<Mem>) -> Arc<Gated> {
+            Arc::new(Gated(shared.clone(), (Mutex::new(false), Condvar::new()), AtomicBool::new(false)))
+        }
+
+        fn open(&self) {
+            *self.1.0.lock().unwrap() = true;
+            self.1.1.notify_all();
+        }
+
+        /// Back once its bytes are written (whoever wrote them, whenever).
+        fn written(&self) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !self.2.load(Ordering::SeqCst) {
+                assert!(Instant::now() < deadline, "the held job was never written");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// Back once the watch began to take `w` over (it is stopped).
+    fn taken_over(w: &Writer) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !w.stopped.load(Ordering::SeqCst) {
             assert!(Instant::now() < deadline, "never taken over: {}", w.state());
             std::thread::sleep(Duration::from_millis(1));
         }
-        // Taken over: the job in hand gets going now, within the watch's time.
-        *gated.1.0.lock().unwrap() = true;
-        gated.1.1.notify_all();
+    }
+
+    /// D1: while the watch waits for a stuck writer's job in hand, a wait on
+    /// the CPU (a refused close, a submission) does not write past it: it
+    /// waits for the takeover, so the job in hand still lands first and the
+    /// newer bytes of the same place last.
+    #[test]
+    fn a_wait_on_the_cpu_does_not_write_past_the_job_in_hand_during_a_takeover() {
+        let (w, fence) = a_writer_with_fence(1 << 20, WATCH);
+        let (shared, _) = Mem::new(2, true);
+        let gated = Gated::over(&shared);
+        let older = source(&[1, 1]);
+        w.push(Job { dest: gated.clone(), at: 0, src: older.as_ptr() as usize, len: 2 }).ok().expect("queued, held");
+        let last = w.push(job(&shared, 0, &[2, 2])).ok().expect("queued: newer bytes of the same place");
+        assert!(!w.wanted(Mark { value: last }));
+        taken_over(w);
+        // A title close refused now, or a submission, waits on the CPU.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(w.wait_for(last)).unwrap());
+        asked(w, 1);
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err(), "it waits for the takeover: {}", w.state());
+        assert_eq!(shared.now(), [0, 0], "nothing written past the job in hand");
+        gated.open();
+        rx.recv_timeout(Duration::from_secs(10)).expect("back once the takeover wrote what was left");
         assert!(fence.reaches(last, Duration::from_secs(10)), "{}", w.state());
+        gated.written();
         assert_eq!(shared.now(), [2, 2], "the newer bytes last");
-        assert_eq!(w.taken().taken_over, 1);
+    }
+
+    /// D2: a stuck writer's takeover is counted however the marks were met
+    /// (here the job in hand was the mark itself: it lands within the
+    /// watch's wait and its own signal lets the mark go).
+    #[test]
+    fn a_takeover_is_counted_even_when_the_job_in_hand_was_the_mark() {
+        let (w, fence) = a_writer_with_fence(1 << 20, Duration::from_millis(200));
+        let (shared, _) = Mem::new(2, true);
+        let gated = Gated::over(&shared);
+        let older = source(&[1, 1]);
+        let seq = w.push(Job { dest: gated.clone(), at: 0, src: older.as_ptr() as usize, len: 2 }).ok().expect("queued, held");
+        assert!(!w.wanted(Mark { value: seq }));
+        taken_over(w);
+        gated.open();
+        assert!(fence.reaches(seq, Duration::from_secs(10)), "{}", w.state());
+        // (The count is made by the watch's thread: let it get there.)
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut over = 0;
+        while over == 0 && Instant::now() < deadline {
+            over += w.taken().taken_over;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(over, 1, "the writer is off for the rest of the run: counted");
+        assert!(!w.gpu_waits(), "off");
+        assert_eq!(shared.now(), [1, 1]);
     }
 
     /// The writer's own order around a signal: in its thread and in the
@@ -1837,7 +1936,7 @@ mod tests {
             let from = code.find(&format!("\n    fn {name}(")).expect("the function");
             code[from..from + code[from..].find("\n    }\n").expect("its end")].to_string()
         };
-        for name in ["serve", "drain"] {
+        for name in ["serve", "drain_held"] {
             let loop_ = body(name);
             let told = loop_.find("self.landed(seq, job.len);").expect("how far");
             let reached = loop_.find("self.reached(seq);").expect("what it reached signalled");
@@ -1846,7 +1945,7 @@ mod tests {
                 assert!(reached < let_go, "{loop_}");
             }
         }
-        let drain = body("drain");
+        let drain = body("drain_held");
         let all = drain.find("self.landed(pushed, 0);").expect("every job pushed counts as landed");
         let past = drain.find("self.reached(pushed);").expect("and is signalled");
         assert!(all < past, "{drain}");
@@ -2006,7 +2105,7 @@ mod tests {
         let run = body("run");
         let (put, fence) = (run.find(".put(").expect("the job written"), run.find("crate::cardwrite::fence();").expect("the fence"));
         assert!(put < fence, "{run}");
-        for name in ["serve", "drain"] {
+        for name in ["serve", "drain_held"] {
             let loop_ = body(name);
             let ran = loop_.find("self.run(&job);").expect("the job run");
             let told = loop_.find("self.landed(seq, job.len);").expect("how far");

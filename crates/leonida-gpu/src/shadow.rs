@@ -6668,7 +6668,9 @@ mod tests {
         // The wait a submission makes for the bus writer: before its lists, or, where it
         // waits at its sends (`LEONIDA_BUSWRITE_WAIT_AT_SEND`, `LEONIDA_BUSWRITE_GPU_WAIT`), for its mark.
         if let Some(mark) = crate::buswrite::before_lists() {
+            let began = std::time::Instant::now();
             crate::buswrite::HOST_COPIES.wait_for(mark.value);
+            println!("waited {:?} for the bus writer's mark {} (at the sends)", began.elapsed(), mark.value);
         }
         let pushed = if writer { (1, len, 0, 0) } else { (0, 0, 0, 0) };
         assert_eq!(bus_jobs(), pushed, "with the bus writer, the first use is its job, landed whole (bus writer: {writer})");
@@ -6786,7 +6788,9 @@ mod tests {
             // The wait a submission makes for the bus writer: before its lists, or, where it
             // waits at its sends (`LEONIDA_BUSWRITE_WAIT_AT_SEND`, `LEONIDA_BUSWRITE_GPU_WAIT`), for its mark.
             if let Some(mark) = crate::buswrite::before_lists() {
+                let began = std::time::Instant::now();
                 crate::buswrite::HOST_COPIES.wait_for(mark.value);
+                println!("waited {:?} for the bus writer's mark {} (at the sends)", began.elapsed(), mark.value);
             }
             if writer {
                 assert_eq!((in_place_taken(), bus_jobs()), ([0; 5], (1, len, 0, 0)), "the bus writer's job, landed whole");
@@ -7680,7 +7684,9 @@ mod tests {
         // The wait a submission makes for the bus writer: before its lists, or, where it
         // waits at its sends (`LEONIDA_BUSWRITE_WAIT_AT_SEND`, `LEONIDA_BUSWRITE_GPU_WAIT`), for its mark.
         if let Some(mark) = crate::buswrite::before_lists() {
+            let began = std::time::Instant::now();
             crate::buswrite::HOST_COPIES.wait_for(mark.value);
+            println!("waited {:?} for the bus writer's mark {} (at the sends)", began.elapsed(), mark.value);
         }
         assert!(holds(&copy, 0, len) == title, "the card did not read the first use's bytes");
         assert!(holds(&copy, len, size - len).iter().all(|&b| b == 0), "past the object: zeros");
@@ -7715,7 +7721,9 @@ mod tests {
         // The wait a submission makes for the bus writer: before its lists, or, where it
         // waits at its sends (`LEONIDA_BUSWRITE_WAIT_AT_SEND`, `LEONIDA_BUSWRITE_GPU_WAIT`), for its mark.
         if let Some(mark) = crate::buswrite::before_lists() {
+            let began = std::time::Instant::now();
             crate::buswrite::HOST_COPIES.wait_for(mark.value);
+            println!("waited {:?} for the bus writer's mark {} (at the sends)", began.elapsed(), mark.value);
         }
         assert!(holds(&copy, 0, len) == title, "the card did not read the close's bytes (a buffer object)");
         assert!(holds(&taken, 0, len) == title, "the card did not read the close's bytes (a taken buffer)");

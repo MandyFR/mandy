@@ -10459,7 +10459,8 @@ impl Host {
     /// submitting thread waits here. Called under the submission lock, right
     /// before what reads the copies goes to the queue; a wait put on the
     /// graphics queue holds back whatever any thread sends to it after,
-    /// until the writer got there (the writer's watch bounds that). Where GPU
+    /// until the writer got there (the writer's watch bounds that for a
+    /// writer that lands nothing; a slow one is waited for). Where GPU
     /// waits turned off between a site's two calls, or a queue's wait cannot
     /// be put, the second call waits on the CPU under what its site holds
     /// (the queues' order, card_before's work): bounded, and the writer takes
