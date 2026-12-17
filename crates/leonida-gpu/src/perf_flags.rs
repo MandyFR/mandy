@@ -282,7 +282,9 @@ pub(crate) fn hostcopy_inplace_async() -> bool {
 /// Whether a host submission waits for the bus writer where its lists are
 /// sent (`LEONIDA_BUSWRITE_WAIT_AT_SEND`, `crate::buswrite`), not before it
 /// prepares them, and its own uploads are pushed to the writer; off by
-/// default, nothing without [`hostcopy_inplace_async`].
+/// default, nothing without [`hostcopy_inplace_async`]. [`buswrite_gpu_wait`]
+/// waits there too: this switch, with that one at `0`, is its arm with the
+/// waits on the CPU.
 pub(crate) fn buswrite_wait_at_send() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_asked(&ON, "LEONIDA_BUSWRITE_WAIT_AT_SEND", "host submissions wait for the bus writer where their lists are sent")
@@ -291,10 +293,12 @@ pub(crate) fn buswrite_wait_at_send() -> bool {
 /// Whether host queues wait for the bus writer on a fence it signals
 /// (`LEONIDA_BUSWRITE_GPU_WAIT`, `crate::buswrite`), where host submissions
 /// would wait for it at their sends, instead of the submitting thread on
-/// the CPU; off by default, nothing without [`hostcopy_inplace_async`].
+/// the CPU. On by default wherever the writer is, `0` turns it off;
+/// nothing without [`hostcopy_inplace`] and [`hostcopy_inplace_async`],
+/// never in diagnostics builds (`Host::create`).
 pub(crate) fn buswrite_gpu_wait() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_asked(&ON, "LEONIDA_BUSWRITE_GPU_WAIT", "host queues wait for the bus writer on its fence")
+    env_default_on(&ON, "LEONIDA_BUSWRITE_GPU_WAIT", "host queues wait for the bus writer on its fence")
 }
 
 #[inline]
@@ -1094,7 +1098,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 51] = [
+        let flags: [(&str, fn() -> bool); 52] = [
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
             ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
@@ -1118,6 +1122,7 @@ mod tests {
             ("LEONIDA_FED_INPLACE", super::fed_inplace),
             ("LEONIDA_HOSTCOPY_INPLACE", super::hostcopy_inplace),
             ("LEONIDA_HOSTCOPY_INPLACE_ASYNC", super::hostcopy_inplace_async),
+            ("LEONIDA_BUSWRITE_GPU_WAIT", super::buswrite_gpu_wait),
             ("LEONIDA_OPT_PAGER_PARK", super::opt_pager_park),
             ("LEONIDA_MIPS_READ_POOL", super::mips_read_pool),
             ("LEONIDA_CARD_HEAP_KINDS", super::card_heap_kinds),
@@ -1160,13 +1165,12 @@ mod tests {
     /// environment, as above).
     #[test]
     fn the_switches_left_out_of_the_measured_settings_are_off() {
-        let flags: [(&str, fn() -> bool); 6] = [
+        let flags: [(&str, fn() -> bool); 5] = [
             ("LEONIDA_OPT_FENCE_WAIT", super::opt_fence_wait),
             ("LEONIDA_COPY_SLAB_REUSE", super::copy_slab_reuse),
             ("LEONIDA_COPY_BATCH_BARRIERS", super::copy_batch_barriers),
             ("LEONIDA_COPY_EARLY", super::copy_early),
             ("LEONIDA_BUSWRITE_WAIT_AT_SEND", super::buswrite_wait_at_send),
-            ("LEONIDA_BUSWRITE_GPU_WAIT", super::buswrite_gpu_wait),
         ];
         for (var, flag) in flags {
             if std::env::var_os(var).is_none() {
