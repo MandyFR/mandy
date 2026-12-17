@@ -755,6 +755,81 @@ pub(crate) fn list_byte_views() -> bool {
     env_asked(&ON, "LEONIDA_LIST_BYTE_VIEWS", "a list's views of the fed heap's bytes are used again by its later binds")
 }
 
+/// Whether a table's list is built from its records read once and together
+/// (`crate::descriptor::read_records_table_batch`; off by default), not each
+/// up to three times one by one. Ported from a GPL-3.0 port (see
+/// docs/credits.md).
+#[inline]
+pub(crate) fn table_read_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_TABLE_READ_BATCH", "a table's records read once and together for its list")
+}
+
+/// Whether a list keeps the staged slots its tables' records named, by
+/// record (`crate::draw::stagedmemo`; off by default), not looked up at
+/// every entry. Ported from a GPL-3.0 port (see docs/credits.md).
+#[inline]
+pub(crate) fn staged_memo() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_STAGED_MEMO", "staged slots kept by record for the list")
+}
+
+/// Whether a list uses the raw view it made of a table's constants again for
+/// the same bytes of the same buffer (`crate::draw::rawviews`; off by
+/// default). Ported from a GPL-3.0 port (see docs/credits.md).
+#[inline]
+pub(crate) fn table_raw_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_TABLE_RAW_CACHE", "a list's raw views of its tables' constants are used again")
+}
+
+/// Whether the buffer a list's raw views show is held once by the list, not
+/// by each slot under its lock (`crate::draw::rawviews`; off by default).
+/// Ported from a GPL-3.0 port (see docs/credits.md).
+#[inline]
+pub(crate) fn raw_view_hold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_RAW_VIEW_HOLD", "the buffers of a list's raw views are held once by the list")
+}
+
+/// Whether a bind that finds another thread making an entry's staged view
+/// makes one of its own after a short look, not waiting for that thread
+/// (`crate::descriptor::stage` `entry_turn`; off by default). Ported from a
+/// GPL-3.0 port (see docs/credits.md).
+#[inline]
+pub(crate) fn entry_busy_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_ENTRY_BUSY_DIRECT", "a staged view another thread is making is not waited for")
+}
+
+/// Whether a title list whose host list a submission took gets another only
+/// at its next reset (`crate::list` `take_host`; off by default), not on the
+/// submitting thread. Ported from a GPL-3.0 port (see docs/credits.md).
+#[inline]
+pub(crate) fn list_spare_lazy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_LIST_SPARE_LAZY", "a submitted list takes its next host list at its reset")
+}
+
+/// Whether the card's clock goes by the signals the host sends anyway
+/// (`crate::host` `ClockMark`; off by default), not by one of its own behind
+/// every send of lists. Ported from a GPL-3.0 port (see docs/credits.md).
+#[inline]
+pub(crate) fn card_clock_shared() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_CARD_CLOCK_SHARED", "the card's clock goes by the host's own signals")
+}
+
+/// Whether the slots a drain makes again for the mip handles it sent copy a
+/// view several of them show from one made once
+/// (`crate::descriptor::host::remake`; off by default). Ported from a GPL-3.0
+/// port (see docs/credits.md).
+#[inline]
+pub(crate) fn remake_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_REMAKE_BATCH", "a view several slots made again show is made once and copied")
+}
+
 /// Whether the layer's own texture uploads ahead of a submission (texture
 /// objects', the mip handles', the texture events') go to the graphics queue
 /// in the same `ExecuteCommandLists` call as the title's lists

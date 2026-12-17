@@ -244,11 +244,23 @@ fn heap() -> Option<&'static Heap> {
     REGION.get()
 }
 
+/// The region's first slot in its view heap, and how many slots it has.
+#[inline]
+pub(crate) fn region() -> Option<(u32, u32)> {
+    heap().map(|heap| (heap.base, heap.slots))
+}
+
 /// The staging slot heap slot `index` is, numbered from 0 (`crate::draw`'s
 /// bits per slot); none outside the region.
 pub(crate) fn numbered(index: u32) -> Option<usize> {
-    let heap = heap()?;
-    index.checked_sub(heap.base).filter(|&n| n < heap.slots).map(|n| n as usize)
+    let (base, slots) = region()?;
+    numbered_in(base, slots, index)
+}
+
+/// [`numbered`] in a region of `slots` slots from `base` on ([`region`]).
+#[inline]
+pub(crate) fn numbered_in(base: u32, slots: u32, index: u32) -> Option<usize> {
+    index.checked_sub(base).filter(|&n| n < slots).map(|n| n as usize)
 }
 
 /// Where staging slot `slot` is.
@@ -1558,6 +1570,59 @@ fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64,
     old
 }
 
+/// Looks at an entry's lock another thread has before the bind makes its own
+/// view ([`entry_turn`]).
+const ENTRY_SPINS: usize = 96;
+
+enum EntryTurn<'a> {
+    Held(std::sync::MutexGuard<'a, Option<Arc<Kept>>>),
+    Answered(*const Kept),
+    Busy,
+}
+
+/// The entry's lock, waited for; or with `direct` (`LEONIDA_ENTRY_BUSY_DIRECT`)
+/// the view its maker publishes meanwhile, or neither after [`ENTRY_SPINS`]
+/// looks. Only a live list can use an answer read without the entry lock.
+/// Ported from a GPL-3.0 port (see docs/credits.md).
+fn entry_turn(e: &Entry, generation: u32, words: Option<u64>, direct: bool) -> EntryTurn<'_> {
+    if !direct {
+        return EntryTurn::Held(e.kept.lock().unwrap_or_else(|p| p.into_inner()));
+    }
+    for spin in 0..ENTRY_SPINS {
+        match e.kept.try_lock() {
+            Ok(g) => return EntryTurn::Held(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => return EntryTurn::Held(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        // The maker stores the place before publishing the key.
+        if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, words) {
+            return EntryTurn::Answered(kept);
+        }
+        if spin == ENTRY_SPINS / 2 {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+    EntryTurn::Busy
+}
+
+fn table_answer(e: &Entry, kept: *const Kept) -> Got {
+    touch(&e.used, now());
+    Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
+}
+
+/// A contended maker keeps exclusive publication rights. This list uses
+/// its own slot, just as when there is no free staging slot.
+fn busy_entry(view: Option<View>) -> Got {
+    count(N::EntryBusy);
+    match view {
+        Some(view) if is_other(&view) => Got::Other(view),
+        Some(view) => Got::Direct(view),
+        None => Got::Gone,
+    }
+}
+
 /// The kept view of table entry `i` at `generation`, found or made now.
 fn take_kept(i: u32, generation: u32) -> Got {
     let now = now();
@@ -1577,7 +1642,11 @@ fn take_kept(i: u32, generation: u32) -> Got {
         return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
     }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = match entry_turn(e, generation, None, crate::perf_flags::entry_busy_direct()) {
+        EntryTurn::Held(held) => held,
+        EntryTurn::Answered(kept) => return table_answer(e, kept),
+        EntryTurn::Busy => return busy_entry(view_at(i, generation)),
+    };
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, None)) {
         touch(&e.used, now);
@@ -1650,7 +1719,11 @@ fn take_entry(r: &Record, make: bool) -> Got {
         return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
     }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = match entry_turn(e, generation, Some(words), crate::perf_flags::entry_busy_direct()) {
+        EntryTurn::Held(held) => held,
+        EntryTurn::Answered(kept) => return table_answer(e, kept),
+        EntryTurn::Busy => return busy_entry(make.then(|| view_at(r.i, r.generation)).flatten()),
+    };
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, Some(words))) {
         touch(&e.used, now);
@@ -2507,7 +2580,10 @@ enum N {
     /// Views kept by address a change met at its event ([`changed`]): each
     /// moved [`MOVED`].
     MetPlaced = 41,
-    End = 42,
+    /// Entries another thread was making the view of, left to it
+    /// ([`busy_entry`]).
+    EntryBusy = 42,
+    End = 43,
 }
 
 #[cfg(feature = "diagnostics")]
@@ -2613,7 +2689,7 @@ pub(crate) fn line(frames: f64) {
     tracing::debug!(
         "  staged views per frame: {:.0} kept views made (table entries' buffer views {:.0} and texture views {:.0}, \
          placed buffer views {:.0} and placed texture views {:.0} kept by address, the title's null views {:.0}), {:.0} \
-         made at a single slot (no staging slot), {:.0} refused by their making (shader views of textures {:.0} and of \
+         made at a single slot (no staging slot), {:.1} busy entries, {:.0} refused by their making (shader views of textures {:.0} and of \
          buffers {:.0}, unordered views of textures {:.0} and of buffers {:.0}, placed buffer views {:.0}, placed \
          texture views {:.0}), {:.0} records naming no view; {:.1} changes and {:.1} releases of resources with views \
          told ({:.1} of the changes outside the memory of all views of per-frame memory; the changes searched {:.1} size \
@@ -2631,6 +2707,7 @@ pub(crate) fn line(frames: f64) {
         per(N::Made + 3),
         per(N::Nulls.into()),
         per(N::Direct.into()),
+        per(N::EntryBusy.into()),
         refused as f64 / frames,
         per(N::Refused + 0),
         per(N::Refused + 1),
@@ -2862,6 +2939,49 @@ mod tests {
                 .insert(idx, 1, a, b);
         }
         *e.kept.lock().unwrap() = Some(fake_kept(key_val, range));
+    }
+
+    #[test]
+    fn a_busy_entry_gives_a_direct_view_and_publishes_nothing() {
+        let e = Entry::default();
+        let held = e.kept.lock().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert!(matches!(entry_turn(&e, 3, None, true), EntryTurn::Busy)));
+        });
+        assert!(held.is_none() && e.view.load(Acquire).is_null() && e.key.load(Acquire) == 0);
+        let view = View::Shader(0, None);
+        assert!(matches!(busy_entry(Some(view.clone())), Got::Direct(v) if v == view));
+        assert!(matches!(busy_entry(Some(View::Constant(1, 2))), Got::Other(_)));
+        assert!(matches!(busy_entry(None), Got::Gone));
+    }
+
+    #[test]
+    fn a_view_published_while_waiting_is_taken_staged() {
+        let e = Entry::default();
+        let mut held = e.kept.lock().unwrap();
+        assert!(kept_answering(&e, e.key.load(Acquire), 3, None).is_none());
+        // Publish after the fast miss but keep the maker lock through the retry.
+        let key = 3u64 << 32;
+        let kept = fake_kept(key | 7, None);
+        assert!(put_kept(&e, &mut held, &kept, key, 1).is_none());
+        let EntryTurn::Answered(answer) = entry_turn(&e, 3, None, true) else { panic!("publication missed") };
+        assert!(matches!(table_answer(&e, answer), Got::Staged(t) if t.index() == 0 && !t.made));
+        assert!(matches!(entry_turn(&e, 3, Some(key | 8), true), EntryTurn::Busy));
+    }
+
+    #[test]
+    fn a_poisoned_entry_lock_is_taken() {
+        let e = Entry::default();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _held = e.kept.lock().unwrap();
+                panic!("maker unwound");
+            }))
+            .is_err()
+        );
+        for direct in [false, true] {
+            assert!(matches!(entry_turn(&e, 1, None, direct), EntryTurn::Held(_)));
+        }
     }
 
     #[test]
