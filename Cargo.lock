@@ -362,6 +362,7 @@ dependencies = [
  "leonida-menu",
  "leonida-pe",
  "leonida-tracy",
+ "libdeflate-sys",
  "libdeflater",
  "opus-pure",
  "tracing",
