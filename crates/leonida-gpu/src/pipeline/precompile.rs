@@ -33,6 +33,30 @@ pub fn blobs_kept() -> Option<bool> {
     blobs_dir().map(|dir| holds_blobs(&dir))
 }
 
+/// Before the precompile of a new version, begun at `since` (seconds since 1970): this process and its processes date
+/// the blobs they look at, for [`remove_unnamed_blobs`]. Nothing with `LEONIDA_CACHE_CLEANUP=0`.
+pub fn date_blobs_looked_at(since: u64) -> bool {
+    let on = crate::cache_generations::cleanup_on();
+    if on {
+        // SAFETY: called before the precompile starts its threads and processes.
+        unsafe { std::env::set_var(super::blobs::SINCE, since.to_string()) };
+    }
+    on
+}
+
+/// After that precompile went over every pipeline and ended well: this device's blobs it did not look at, an earlier
+/// version's, are removed. Their count and bytes.
+pub fn remove_unnamed_blobs(since: u64) -> (usize, u64) {
+    // SAFETY: the precompile is over.
+    unsafe { std::env::remove_var(super::blobs::SINCE) };
+    blobs_dir().map_or((0, 0), |dir| super::blobs::remove_unnamed(&dir, since))
+}
+
+/// When this program's source was made, seconds since 1970 (0 if not known): which of two versions is the newer.
+pub fn source_time() -> u64 {
+    crate::cache_generations::made_at()
+}
+
 /// Whether `dir` holds a blob: Mandy's blobs are kept in folders of the name's first two hex digits
 /// (`super::blobs`); `names.txt` beside them is no blob.
 fn holds_blobs(dir: &Path) -> bool {

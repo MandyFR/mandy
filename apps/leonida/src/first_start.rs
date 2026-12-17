@@ -33,7 +33,7 @@ const MARK: &str = "recipes-done.txt";
 const TRIES: usize = 2;
 
 /// What a start does with the list `id` given the note's text.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Due {
     /// Made for this list already.
     Done,
@@ -114,7 +114,7 @@ fn note(path: &Path, line: &str) {
 /// `game` is the title's executable; its folder holds `shaders.rpf`.
 pub(crate) fn ensure(game: &Path) {
     let Some(list) = shipped() else { return };
-    ensure_with(game, &list, &mut Real);
+    ensure_with(game, &list, &mut Real::default());
 }
 
 /// Leonida (this base): what the first start does, step by step, apart from its notes, its lock and its settings
@@ -140,10 +140,41 @@ pub(crate) trait Steps {
     /// Leonida: with nothing to make, the precompile's driver-blobs step alone (`warm::driver_blobs`: the blobs given
     /// to the driver once per executable and driver), before the title. Nothing by default (the tests' steps).
     fn present(&mut self, _pipelines: &Path) {}
+    /// Leonida: before the list is made as `id`: a newer version than the one that last emptied the folder of what it
+    /// does not use ([`Real`], [`SWEPT`]) is to do so after it. Nothing by default.
+    fn before(&mut self, _pipelines: &Path, _id: &str) {}
+    /// Leonida: once the list is made whole: an earlier version's compiled pipelines that this one does not use are
+    /// removed, if [`Steps::before`] said so. Nothing by default.
+    fn after(&mut self, _pipelines: &Path) {}
 }
 
-/// The first start's own steps.
-struct Real;
+/// Leonida: in the pipelines folder, `swept <source time>` of the version that last removed the compiled pipelines it
+/// does not use, and `since <id> <seconds>`, when the precompile for `id` first began (one cut short goes on later: what
+/// it looked at before counts).
+const SWEPT: &str = "versions-swept.txt";
+
+/// The lines of the note `text` ([`MARK`]) that are of the list `id`.
+fn only_of(text: &str, id: &str) -> String {
+    text.lines().filter(|l| l.split(' ').nth(1) == Some(id)).map(|l| format!("{l}\n")).collect()
+}
+
+/// When the precompile for `id` first began, by the text of [`SWEPT`], if a version of source time `made_at` is to
+/// remove what it does not use after it: `Some(None)` when it begins now, `None` when a version as new did so already
+/// (the same version with another setting, or an older one started again, removes nothing).
+fn sweep_since(text: &str, id: &str, made_at: u64) -> Option<Option<u64>> {
+    let swept = text.lines().filter_map(|l| l.strip_prefix("swept ")?.trim().parse().ok()).max().unwrap_or(0);
+    if made_at <= swept {
+        return None;
+    }
+    Some(text.lines().find_map(|l| l.strip_prefix("since ")?.strip_prefix(id)?.strip_prefix(' ')?.trim().parse().ok()))
+}
+
+/// The first start's own steps; for the precompile that is to remove an earlier version's pipelines, when it first
+/// began, its id and the bytes of `warm-done.txt` before it.
+#[derive(Default)]
+struct Real {
+    since: Option<(u64, String, u64)>,
+}
 
 impl Steps for Real {
     fn identity(&mut self, pipelines: &Path) -> anyhow::Result<String> {
@@ -175,6 +206,47 @@ impl Steps for Real {
 
     fn present(&mut self, pipelines: &Path) {
         crate::warm::driver_blobs(pipelines, None);
+    }
+
+    fn before(&mut self, pipelines: &Path, id: &str) {
+        use leonida_gpu::pipeline::precompile::{date_blobs_looked_at, source_time};
+        let file = pipelines.join(SWEPT);
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let Some(since) = sweep_since(&text, id, source_time()) else { return };
+        let since = since.unwrap_or_else(|| {
+            // (Two seconds less: a file's date may be rounded down.)
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let now = now.saturating_sub(2);
+            note(&file, &format!("since {id} {now}"));
+            now
+        });
+        if since > 0 && date_blobs_looked_at(since) {
+            self.since = Some((since, id.to_owned(), crate::warm::marks_bytes(pipelines)));
+        }
+    }
+
+    fn after(&mut self, pipelines: &Path) {
+        use leonida_gpu::pipeline::precompile::{remove_unnamed_blobs, source_time};
+        let Some((since, id, marks)) = self.since.take() else { return };
+        // (No store, or one given up for this translation: it looked at no blob.)
+        let Some(identity) = id.split('-').nth(1) else { return };
+        if crate::warm::no_blobs_to_keep(pipelines, identity) {
+            return;
+        }
+        // First what says that an earlier version's pipelines are there: started again, it makes them again.
+        let file = pipelines.join(MARK);
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        if let Err(e) = crate::warm::replace_whole(&file, &only_of(&text, &id))
+            .and_then(|()| crate::warm::forget_earlier(pipelines, identity, marks))
+        {
+            say!("The previous version's shaders are kept ({e}).");
+            return;
+        }
+        let (files, bytes) = remove_unnamed_blobs(since);
+        note(&pipelines.join(SWEPT), &format!("swept {}", source_time()));
+        if files > 0 {
+            say!("The previous version's shaders are removed: {files} files, {} MB freed.", bytes >> 20);
+        }
     }
 }
 
@@ -252,8 +324,15 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     // ([`due`]): that start is made again at the next one.
     note(&path, &format!("started {id}"));
     crate::warm::note_planned(false);
+    if due == Due::Make && blobs {
+        steps.before(&pipelines, &id);
+    }
     let made = steps.make(from);
+    let whole = made.is_ok() && !crate::warm::was_interrupted();
     note_end(&path, &id, made);
+    if whole {
+        steps.after(&pipelines);
+    }
     // Leonida (this base): once it reached its plan, unless it was stopped, this precompile went over the book and the
     // learned list as they are now (the recipes put into the book included): a pipeline met in play it could not make
     // makes no later start due until the game meets another ([`met_due`]). One that failed before its plan (review B
@@ -791,6 +870,20 @@ mod tests {
             .count();
         assert_eq!(gave_up, 1, "{text}");
         assert!(!text.lines().any(|l| l.starts_with(NOTHING_DUE)), "{text}");
+    }
+
+    /// A version removes what it does not use once: not again with another setting, nor when an older one is started
+    /// again; a precompile cut short goes on from the time it first began.
+    #[test]
+    fn a_new_version_removes_the_earlier_ones_pipelines_once() {
+        assert_eq!(sweep_since("", "L-A-N", 200), Some(None));
+        assert_eq!(sweep_since("since L-A-N 50\nsince L-B-N 60\n", "L-B-N", 200), Some(Some(60)));
+        assert_eq!(sweep_since("since L-A-N 50\nswept 200\n", "L-A-N", 200), None);
+        assert_eq!(sweep_since("swept 200\n", "L-A-N", 100), None, "an older version");
+        assert_eq!(sweep_since("swept 100\nswept 200\n", "L-C-N", 300), Some(None));
+        assert_eq!(sweep_since("", "L-A-N", 0), None, "a source time not known");
+        let note = "done L-A-N\nseen L-A-N 1 2\nstarted L-B-N\ndone L-B-N\nseen L-B-N 3 4\n";
+        assert_eq!(only_of(note, "L-B-N"), "started L-B-N\ndone L-B-N\nseen L-B-N 3 4\n");
     }
 
     /// A first start's steps that note what they are asked, and how ([`ensure_with`]).
@@ -1527,16 +1620,16 @@ mod tests {
                 crate::warm::store_set_up(pipelines)?;
                 return Ok("none".to_owned());
             }
-            let identity = Real.identity(pipelines)?;
+            let identity = Real::default().identity(pipelines)?;
             self.identity = Some(identity.clone());
-            self.kept_before = Some(Real.kept(pipelines, &identity));
+            self.kept_before = Some(Real::default().kept(pipelines, &identity));
             Ok(identity)
         }
         fn naming(&mut self) -> String {
-            Real.naming()
+            Real::default().naming()
         }
         fn blobs_folder(&mut self) -> bool {
-            !self.with_device || Real.blobs_folder()
+            !self.with_device || Real::default().blobs_folder()
         }
         fn kept(&mut self, _pipelines: &Path, _identity: &str) -> bool {
             false
@@ -1584,7 +1677,7 @@ mod tests {
             let (dir, fingerprint) = (root.join("kept"), "00000000000000aa");
             let none = crate::warm::no_blobs_to_keep(&dir, fingerprint);
             let real = if none {
-                u8::from(Real.kept(&dir, fingerprint)).to_string()
+                u8::from(Real::default().kept(&dir, fingerprint)).to_string()
             } else {
                 "-".to_owned()
             };
@@ -1706,12 +1799,12 @@ mod tests {
             struct RealId(bool, String);
             impl Steps for RealId {
                 fn identity(&mut self, pipelines: &Path) -> anyhow::Result<String> {
-                    let identity = Real.identity(pipelines)?;
+                    let identity = Real::default().identity(pipelines)?;
                     self.1.clone_from(&identity);
                     Ok(identity)
                 }
                 fn naming(&mut self) -> String {
-                    Real.naming()
+                    Real::default().naming()
                 }
                 fn blobs_folder(&mut self) -> bool {
                     true
