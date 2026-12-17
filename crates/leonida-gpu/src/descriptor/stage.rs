@@ -244,11 +244,23 @@ fn heap() -> Option<&'static Heap> {
     REGION.get()
 }
 
+/// The region's first slot in its view heap, and how many slots it has.
+#[inline]
+pub(crate) fn region() -> Option<(u32, u32)> {
+    heap().map(|heap| (heap.base, heap.slots))
+}
+
 /// The staging slot heap slot `index` is, numbered from 0 (`crate::draw`'s
 /// bits per slot); none outside the region.
 pub(crate) fn numbered(index: u32) -> Option<usize> {
-    let heap = heap()?;
-    index.checked_sub(heap.base).filter(|&n| n < heap.slots).map(|n| n as usize)
+    let (base, slots) = region()?;
+    numbered_in(base, slots, index)
+}
+
+/// [`numbered`] in a region of `slots` slots from `base` on ([`region`]).
+#[inline]
+pub(crate) fn numbered_in(base: u32, slots: u32, index: u32) -> Option<usize> {
+    index.checked_sub(base).filter(|&n| n < slots).map(|n| n as usize)
 }
 
 /// Where staging slot `slot` is.

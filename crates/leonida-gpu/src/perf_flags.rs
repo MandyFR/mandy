@@ -765,6 +765,15 @@ pub(crate) fn table_read_batch() -> bool {
     env_asked(&ON, "LEONIDA_TABLE_READ_BATCH", "a table's records read once and together for its list")
 }
 
+/// Whether a list keeps the staged slots its tables' records named, by
+/// record (`crate::draw::stagedmemo`; off by default), not looked up at
+/// every entry. Ported from a GPL-3.0 port (see docs/credits.md).
+#[inline]
+pub(crate) fn staged_memo() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_STAGED_MEMO", "staged slots kept by record for the list")
+}
+
 /// Whether the layer's own texture uploads ahead of a submission (texture
 /// objects', the mip handles', the texture events') go to the graphics queue
 /// in the same `ExecuteCommandLists` call as the title's lists

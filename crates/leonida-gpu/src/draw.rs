@@ -25,6 +25,10 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+pub(crate) mod stagedmemo;
+
+use stagedmemo::{StagedMemo, StagedScope};
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -477,6 +481,9 @@ pub(crate) struct State {
     /// The staged slots the host list's tables named and made readable
     /// ([`Seen`]).
     seen: Seen,
+    /// The staged slots of the records the list's tables named lately
+    /// (`LEONIDA_STAGED_MEMO`).
+    staged_memo: StagedMemo,
     /// Root UAVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none, 0) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -1369,13 +1376,28 @@ impl Seen {
     /// Whether slot `n`'s view was made readable for a use of `kind` in
     /// `list`, with nothing left to do now, and how long that stands;
     /// `texture`: it views a texture.
+    #[inline]
     fn ready(&mut self, list: &HostList, n: usize, kind: ResourceType, texture: bool) -> Option<Lasts> {
+        self.ready_with(n, kind, texture, |seen| {
+            if texture { seen.textures_now(list) } else { seen.refreshes_now(list) }
+        })
+    }
+
+    /// [`Seen::ready`], the list's counts looked at by `sync`.
+    #[inline]
+    fn ready_with(
+        &mut self,
+        n: usize,
+        kind: ResourceType,
+        texture: bool,
+        sync: impl FnOnce(&mut Self),
+    ) -> Option<Lasts> {
         if texture {
             if kind == ResourceType::Srv && self.kept_texture.test(n) {
                 return Some(Lasts::List);
             }
             (kind == ResourceType::Srv && {
-                self.textures_now(list);
+                sync(self);
                 self.texture.test(n)
             })
             .then_some(Lasts::Counts)
@@ -1383,7 +1405,7 @@ impl Seen {
             if self.owned_write.test(n) {
                 return Some(Lasts::List);
             }
-            self.refreshes_now(list);
+            sync(self);
             self.write.test(n).then_some(Lasts::Counts)
         } else {
             if self.owned_read.test(n) {
@@ -1392,7 +1414,7 @@ impl Seen {
             if self.object_read.test(n) {
                 return Some(Lasts::Opening);
             }
-            self.refreshes_now(list);
+            sync(self);
             self.read.test(n).then_some(Lasts::Counts)
         }
     }
@@ -2997,6 +3019,7 @@ impl State {
             held,
             live,
             seen,
+            staged_memo: _,
             root_uav_slots,
             table_slots,
             persistent,
@@ -6120,6 +6143,15 @@ impl State {
                 objects: self.seen.objects_emptied,
             }
         };
+        if self.staged_memo.enabled() {
+            self.staged_memo.sync(StagedScope {
+                heap_key,
+                list_id: list.id(),
+                live_serial: live,
+                moved: now.moved,
+                seq: crate::descriptor::stage::seq(),
+            });
+        }
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
@@ -6770,7 +6802,29 @@ impl State {
         if title.is_none() {
             return Some(Lasts::List);
         }
-        if let Some(r) = from.staged()
+        let staged = from.staged();
+        if self.staged_memo.enabled()
+            && let Some(r) = &staged
+            && let Some(region) = stage::region()
+            && let Some((_texture, lasts)) = self.staged_memo.read_again(
+                StagedMemo::key(r),
+                region,
+                word,
+                &mut self.seen,
+                |seen, n, texture| seen.ready(list, n, kind, texture),
+            )
+        {
+            #[cfg(feature = "diagnostics")]
+            {
+                self.repeat_checked(list, r, !_texture);
+                if let Some(n) = stage::numbered(word) {
+                    self.kept_checked(list, r, n, kind, _texture);
+                }
+            }
+            count_view(Sight::Repeat);
+            return Some(lasts);
+        }
+        if let Some(r) = staged
             && let Some(q) = stage::quick(&r)
             && q.index == word
             && let Some(n) = stage::numbered(word)
@@ -6941,6 +6995,28 @@ impl State {
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
         if staged_here
+            && self.staged_memo.enabled()
+            && let Some(r) = &record
+            && let Some(region) = stage::region()
+            && let Some((e, ready)) =
+                self.staged_memo.repeat(StagedMemo::key(r), region, &mut self.seen, read, |seen, n, texture| {
+                    seen.ready(list, n, kind, texture)
+                })
+        {
+            #[cfg(feature = "diagnostics")]
+            {
+                self.repeat_checked(list, r, read && !e.texture());
+                if let Some(n) = stage::numbered(e.slot) {
+                    self.kept_checked(list, r, n, kind, e.texture());
+                }
+            }
+            count_view(Sight::Repeat);
+            count(staged_kind);
+            as_constants();
+            let lasts = ready.unwrap_or(Lasts::Counts);
+            return Some(Entry { word: e.slot, owed: ready.is_none(), lasts, own: Own::None });
+        }
+        if staged_here
             && let Some(r) = &record
             && let Some(q) = stage::quick(r)
             && let Some(n) = stage::numbered(q.index)
@@ -6948,6 +7024,11 @@ impl State {
         {
             let ready = self.seen.ready(list, n, kind, q.texture);
             if ready.is_some() || !read {
+                // A diagnostic note prevents made_ready. Do not memoize
+                // an unread quick answer that might still carry such a note.
+                if !cfg!(feature = "diagnostics") || ready.is_some() {
+                    self.staged_memo.insert(StagedMemo::key(r), q.index, q.texture);
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     self.repeat_checked(list, r, read && !q.texture);
@@ -7006,6 +7087,9 @@ impl State {
                         }
                     }
                     let texture = crate::descriptor::host::is_texture_view(taken.view());
+                    if n.is_some() && why == 0 {
+                        self.staged_memo.insert(StagedMemo::key(&r), index, texture);
+                    }
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
                     if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())
