@@ -954,6 +954,18 @@ mod tests {
         assert!(line.lines().all(|l| l.len() <= 200), "{line}");
     }
 
+    /// The sends' time alone, read at every submission, is nothing to say.
+    #[test]
+    fn the_sends_time_alone_is_nothing_to_say() {
+        use crate::submitpath as s;
+        let mut minute = Minute::new();
+        minute.add(1.0, 100.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        let mut c = [0u64; s::COUNTS];
+        c[s::SENDS_NS] = 5_000_000;
+        minute.add_submit(c);
+        assert_eq!(minute.line(""), None);
+    }
+
     /// With wide figures (five-digit counts and three-digit milliseconds a
     /// frame) no line of the three passes the log's 200 characters.
     #[test]

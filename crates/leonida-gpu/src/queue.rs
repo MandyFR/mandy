@@ -809,6 +809,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             format!("SUBMIT queue kind {kind:?} held {kept} lists {named:?}")
         });
         if kept {
+            crate::submitpath::lists_held();
             return;
         }
         let host_lists: Vec<_> = lists

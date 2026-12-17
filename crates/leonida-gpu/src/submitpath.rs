@@ -91,7 +91,11 @@ pub(crate) fn enqueue_ended() {
 
 fn enqueue_ended_into(count: &Counts, now: Instant) {
     add(count, ENQUEUES, 1);
-    let since = ENQUEUED.get().map_or(0, |(_, n)| n);
+    // Enqueues since a mark older than the bound were never reached here.
+    let since = ENQUEUED
+        .get()
+        .filter(|&(ended, _)| now.saturating_duration_since(ended) <= STALE)
+        .map_or(0, |(_, n)| n);
     ENQUEUED.set(Some((now, since + 1)));
 }
 
@@ -99,6 +103,12 @@ fn enqueue_ended_into(count: &Counts, now: Instant) {
 /// `crate::heapfeed::before_lists`, which in place may wait).
 pub(crate) fn lists_reached() {
     lists_reached_into(&COUNT, Instant::now());
+}
+
+/// The calling thread's title submission was held whole (its lists run
+/// later, maybe elsewhere): its enqueue mark is dropped.
+pub(crate) fn lists_held() {
+    ENQUEUED.set(None);
 }
 
 fn lists_reached_into(count: &Counts, now: Instant) {
@@ -293,6 +303,63 @@ mod tests {
             [3, 1, 1, nanos(STALE), 1],
             "the first lists stale, the second at the bound timed"
         );
+    }
+
+    /// An enqueue after a mark older than [`STALE`] counts from 1 again: the
+    /// enqueues before it were never reached on this thread.
+    #[test]
+    fn an_enqueue_after_a_stale_mark_counts_from_one_again() {
+        reset_here();
+        let k = counts();
+        let t = Instant::now();
+        enqueue_ended_into(&k, t);
+        enqueue_ended_into(&k, t + MS);
+        enqueue_ended_into(&k, t + 200 * MS);
+        lists_reached_into(&k, t + 201 * MS);
+        let c = taken_from(&k);
+        assert_eq!(
+            [
+                c[ENQUEUES],
+                c[ENQUEUES_REACHED],
+                c[REACHES],
+                c[ENQUEUE_TO_LISTS_NS]
+            ],
+            [3, 1, 1, 1_000_000]
+        );
+    }
+
+    /// The title's lists held at a wait run later, maybe on another thread:
+    /// the mark is dropped, and the thread's next lists take none.
+    #[test]
+    fn a_held_submission_drops_the_mark() {
+        reset_here();
+        let k = counts();
+        let t = Instant::now();
+        enqueue_ended_into(&k, t);
+        lists_held();
+        lists_reached_into(&k, t + MS);
+        let c = taken_from(&k);
+        assert_eq!(
+            [
+                c[ENQUEUES],
+                c[ENQUEUES_REACHED],
+                c[REACHES],
+                c[STALE_REACHES]
+            ],
+            [1, 0, 0, 0]
+        );
+    }
+
+    /// The title's submission held whole drops its thread's mark before it
+    /// returns.
+    #[test]
+    fn the_titles_held_submission_drops_the_mark() {
+        let code = include_str!("queue.rs").replace("\r\n", "\n");
+        assert_eq!(
+            code.matches("        if kept {\n            crate::submitpath::lists_held();\n            return;\n        }\n").count(),
+            1
+        );
+        assert_eq!(code.matches("crate::submitpath::lists_held()").count(), 1);
     }
 
     /// A close counts on the submitters' line only on a thread that handed
