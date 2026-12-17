@@ -1464,6 +1464,35 @@ mod graphics_queue_calls_tests {
         assert!(copies < cpu && cpu < ordered && ordered < send_up && send_up < gpu && gpu < recorded);
     }
 
+    /// The sends noted behind the writer's mark are reached only from where
+    /// it is waited for: `send_groups` from the submission's path sent
+    /// ahead, `send_lists` from the waited path, from `send_groups`, and from
+    /// the present's own copy (`execute_own`, textures alone).
+    #[test]
+    fn the_sends_behind_the_writer_are_called_only_from_where_it_is_waited_for() {
+        let host = include_str!("host.rs").replace("\r\n", "\n");
+        let callers = |call: &str| -> Vec<String> {
+            let lines: Vec<&str> = host.lines().collect();
+            let mut out = Vec::new();
+            for (i, line) in lines.iter().enumerate() {
+                let code = line.trim_start();
+                // (A call named in a string, a test's, is not one.)
+                let Some(at) = line.find(call) else { continue };
+                if code.starts_with("//") || line[..at].contains('"') {
+                    continue;
+                }
+                let f = lines[..i].iter().rev().find_map(|l| {
+                    let l = l.trim_start();
+                    l.strip_prefix("fn ").or_else(|| l.strip_prefix("pub(crate) fn ")).or_else(|| l.strip_prefix("pub fn "))
+                });
+                out.push(f.and_then(|f| f.split(['(', '<']).next()).unwrap_or("?").to_string());
+            }
+            out
+        };
+        assert_eq!(callers("self.send_groups("), ["submit"]);
+        assert_eq!(callers("self.send_lists("), ["send_groups", "execute_own", "submit"]);
+    }
+
     /// Every send of lists to a host queue in host.rs says how it stands to
     /// the bus writer: right behind it (the sites where a submission's lists
     /// and card_before's copies go, [`Host::behind_writer`]), or reading no
@@ -1703,7 +1732,7 @@ mod graphics_queue_calls_tests {
         let create = &host_fn_lf("create");
         let guard = once(
             create,
-            "!cfg!(feature = \"diagnostics\")\n            && crate::perf_flags::hostcopy_inplace_async()\n            && crate::perf_flags::buswrite_gpu_wait()",
+            "!cfg!(feature = \"diagnostics\")\n            && crate::perf_flags::hostcopy_inplace()\n            && crate::perf_flags::hostcopy_inplace_async()\n            && crate::perf_flags::buswrite_gpu_wait()",
         );
         let made = once(create, "device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok()");
         let given = once(create, ".filter(|f| crate::buswrite::HOST_COPIES.gpu_fence(Box::new(crate::buswrite::WriterFence(f.clone())), crate::buswrite::WATCH))");
@@ -4519,6 +4548,7 @@ fn create() -> windows::core::Result<Host> {
         // cannot be started, never fails the host: the submissions wait for
         // the writer at their sends on the CPU (said).
         let writer_fence = if !cfg!(feature = "diagnostics")
+            && crate::perf_flags::hostcopy_inplace()
             && crate::perf_flags::hostcopy_inplace_async()
             && crate::perf_flags::buswrite_gpu_wait()
         {
@@ -10429,7 +10459,11 @@ impl Host {
     /// submitting thread waits here. Called under the submission lock, right
     /// before what reads the copies goes to the queue; a wait put on the
     /// graphics queue holds back whatever any thread sends to it after,
-    /// until the writer got there (the writer's watch bounds that).
+    /// until the writer got there (the writer's watch bounds that). Where GPU
+    /// waits turned off between a site's two calls, or a queue's wait cannot
+    /// be put, the second call waits on the CPU under what its site holds
+    /// (the queues' order, card_before's work): bounded, and the writer takes
+    /// neither.
     fn behind_writer(&self, queue: usize, mark: crate::buswrite::Mark) {
         let _zone = leonida_tracy::zone!("behind the bus writer");
         let fence = self.writer_fence.as_ref().filter(|_| self.writer_on_gpu());

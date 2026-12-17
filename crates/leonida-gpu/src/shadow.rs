@@ -6665,7 +6665,11 @@ mod tests {
         let (sends, cut) = first_sends(&again, &mut None).ok().expect("no upload memory is wanted");
         owned_upload_held(sends, cut, &again, Upload::First);
         assert!(owned_sends(0).is_empty(), "nothing for a submission to send");
-        crate::buswrite::before_lists();
+        // The wait a submission makes for the bus writer: before its lists, or, where it
+        // waits at its sends (`LEONIDA_BUSWRITE_WAIT_AT_SEND`, `LEONIDA_BUSWRITE_GPU_WAIT`), for its mark.
+        if let Some(mark) = crate::buswrite::before_lists() {
+            crate::buswrite::HOST_COPIES.wait_for(mark.value);
+        }
         let pushed = if writer { (1, len, 0, 0) } else { (0, 0, 0, 0) };
         assert_eq!(bus_jobs(), pushed, "with the bus writer, the first use is its job, landed whole (bus writer: {writer})");
         assert!(holds(&again, 0, len) == title, "the card did not read the first use's bytes");
@@ -6779,7 +6783,11 @@ mod tests {
             let _ = bus_jobs();
             owned_upload(&copy, Upload::Written);
             assert!(!owned_sends_waiting() && owned_sends(0).is_empty(), "a close in place leaves nothing waiting");
-            crate::buswrite::before_lists();
+            // The wait a submission makes for the bus writer: before its lists, or, where it
+            // waits at its sends (`LEONIDA_BUSWRITE_WAIT_AT_SEND`, `LEONIDA_BUSWRITE_GPU_WAIT`), for its mark.
+            if let Some(mark) = crate::buswrite::before_lists() {
+                crate::buswrite::HOST_COPIES.wait_for(mark.value);
+            }
             if writer {
                 assert_eq!((in_place_taken(), bus_jobs()), ([0; 5], (1, len, 0, 0)), "the bus writer's job, landed whole");
             } else {
@@ -7669,7 +7677,11 @@ mod tests {
         // The count is this thread's: the writer's fence is on its own thread.
         assert_eq!(crate::cardwrite::FENCES.get(), fences + u64::from(!writer), "the store fence ran once, here, or none here with the writer");
         assert!(owned_sends(0).is_empty(), "nothing for a submission to send");
-        crate::buswrite::before_lists();
+        // The wait a submission makes for the bus writer: before its lists, or, where it
+        // waits at its sends (`LEONIDA_BUSWRITE_WAIT_AT_SEND`, `LEONIDA_BUSWRITE_GPU_WAIT`), for its mark.
+        if let Some(mark) = crate::buswrite::before_lists() {
+            crate::buswrite::HOST_COPIES.wait_for(mark.value);
+        }
         assert!(holds(&copy, 0, len) == title, "the card did not read the first use's bytes");
         assert!(holds(&copy, len, size - len).iter().all(|&b| b == 0), "past the object: zeros");
         if writer {
@@ -7700,7 +7712,11 @@ mod tests {
             "the buffer object's close is counted as a close, the taken buffer's is not a buffer object's"
         );
         assert!(!owned_sends_waiting() && owned_sends(0).is_empty(), "a close in place leaves nothing waiting");
-        crate::buswrite::before_lists();
+        // The wait a submission makes for the bus writer: before its lists, or, where it
+        // waits at its sends (`LEONIDA_BUSWRITE_WAIT_AT_SEND`, `LEONIDA_BUSWRITE_GPU_WAIT`), for its mark.
+        if let Some(mark) = crate::buswrite::before_lists() {
+            crate::buswrite::HOST_COPIES.wait_for(mark.value);
+        }
         assert!(holds(&copy, 0, len) == title, "the card did not read the close's bytes (a buffer object)");
         assert!(holds(&taken, 0, len) == title, "the card did not read the close's bytes (a taken buffer)");
         assert!(holds(&taken, len, size - len).iter().all(|&b| b == 0), "past the taken buffer: zeros");

@@ -17,12 +17,16 @@
 //! title memory itself when the lists run. Where asked
 //! (`LEONIDA_BUSWRITE_WAIT_AT_SEND`, [`Writer::wait_at_send`]) it takes the
 //! number of the last job pushed ([`Writer::mark`]) where it waited, and
-//! waits where its lists are sent: the writer gets the submission's
-//! preparation for free. With `LEONIDA_BUSWRITE_GPU_WAIT`
+//! waits where its lists are sent: the writer can overlap the
+//! submission's preparation. With `LEONIDA_BUSWRITE_GPU_WAIT`
 //! ([`Writer::gpu_fence`]) the host queue waits there instead, on a fence
 //! whose values are the jobs' numbers: the writer signals it from the CPU
-//! once it landed a number a queue waits for, and a watch never leaves a
-//! queue waiting on a writer that stopped or got stuck.
+//! once it landed a number a queue waits for, and a watch bounds a queue's
+//! wait on a writer that stopped, whose thread is gone, or that landed
+//! nothing for half a second (it then stops the writer for the rest of the
+//! run). At the process's exit, where the loader ends every thread but its
+//! own, a wait asked from then on is made on the CPU; one put on a queue
+//! before is left to the loader's deadline.
 //!
 //! A job keeps its destination alive until it has landed (an `Arc`): a
 //! copy let go by the title meanwhile is written and then dropped. Past
@@ -106,6 +110,12 @@ impl Signaller for WriterFence {
 /// How long a mark a host queue waits for may stay unsignalled before the
 /// watch takes the writer over ([`Writer::gpu_fence`]).
 pub(crate) const WATCH: Duration = Duration::from_millis(500);
+
+/// How often the watch looks, for a watch of `most`: a quarter of it,
+/// between 1 and 25 ms.
+fn tick(most: Duration) -> Duration {
+    (most / 4).clamp(Duration::from_millis(1), Duration::from_millis(25))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Mark {
@@ -342,11 +352,11 @@ impl Writer {
     /// signals from the CPU once it landed a mark a queue waits for
     /// ([`Writer::wanted`]), and host submissions take their mark where
     /// they waited ([`Writer::waits_at_send`]). With it starts a watch
-    /// (`leonida-buswrite-watch`) that never leaves a queue waiting for a
-    /// writer that stopped, whose thread is gone, or that holds a mark a
-    /// queue waits for longer than `watch`: it takes over
-    /// ([`Writer::take_over`]). False, and nothing changed, if the watch
-    /// cannot be started or a fence was given before.
+    /// (`leonida-buswrite-watch`) that takes the writer over
+    /// ([`Writer::take_over`]) when a queue waits for a writer that stopped,
+    /// whose thread is gone, or that landed nothing for `watch`. False, and
+    /// nothing changed, if the watch cannot be started or a fence was given
+    /// before.
     pub(crate) fn gpu_fence(&'static self, fence: Box<dyn Signaller>, watch: Duration) -> bool {
         if self.gpu.get().is_some() {
             return false;
@@ -368,6 +378,9 @@ impl Writer {
     /// signals it once landed); true where none is needed: landed or
     /// signalled already (counted met), or, without GPU waits, waited for
     /// here on the CPU (a writer that stopped: what is left written here).
+    /// A writer whose thread was ended from outside is stopped here and
+    /// waited for on the CPU too: at the process's exit the loader ends every
+    /// other thread, the watch with it, and no one would signal.
     ///
     /// No mark is lost: the writer stores how far it got before it takes
     /// [`Wants`] to signal, and this reads it under that lock, so either the
@@ -381,10 +394,15 @@ impl Writer {
                 return true;
             }
             if !self.gpu_off.load(Ordering::Acquire) {
-                if w.marks.back().is_none_or(|&(v, _)| v < mark.value) {
-                    w.marks.push_back((mark.value, Instant::now()));
+                // (A wait of no time, asked only where a wait would go on a
+                // queue.)
+                if !self.gone() {
+                    if w.marks.back().is_none_or(|&(v, _)| v < mark.value) {
+                        w.marks.push_back((mark.value, Instant::now()));
+                    }
+                    return false;
                 }
-                return false;
+                self.stopped.store(true, Ordering::Release);
             }
         }
         self.wait_for(mark.value);
@@ -436,43 +454,79 @@ impl Writer {
         self.counts[LAG_LONGEST].fetch_max(lag, Ordering::Relaxed);
     }
 
-    /// The watch ([`Writer::gpu_fence`]): every so often, while a queue
-    /// waits for a mark, it takes the writer over when it stopped, when its
-    /// thread is gone, or when the oldest mark waited for is older than
-    /// `most` (said once, with the writer's state).
+    /// The watch ([`Writer::gpu_fence`]): every so often ([`tick`]), while
+    /// a queue waits for a mark, it takes the writer over when it stopped,
+    /// when its thread is gone, or when it is stuck: the oldest mark waited
+    /// for `most`, and the writer landed nothing for as long (one that is
+    /// slow but landing is left alone). A stuck writer's takeover is said,
+    /// with the writer's state.
     fn watch(&'static self, most: Duration) {
-        let tick = (most / 4).clamp(Duration::from_millis(1), Duration::from_millis(25));
-        let mut said = false;
+        let tick = tick(most);
+        let mut moved = (self.done(), Instant::now());
         loop {
             std::thread::sleep(tick);
+            let done = self.done();
+            if done != moved.0 {
+                moved = (done, Instant::now());
+            }
             let oldest = self.wants.lock().unwrap_or_else(|e| e.into_inner()).marks.front().map(|&(_, at)| at);
             let Some(at) = oldest else { continue };
-            let stopped = self.stopped.load(Ordering::Acquire) || self.gone();
-            if !stopped && at.elapsed() < most {
+            if self.stopped.load(Ordering::Acquire) || self.gone() {
+                self.take_over(None);
                 continue;
             }
-            if !stopped && !said {
-                said = true;
-                tracing::warn!(
-                    "the bus writer held a mark a host queue waits for {:.1} ms: the watch writes what is left and signals past it, and \
-                     GPU waits for it are off from now on; the bytes of the job it holds may land over newer ones of that copy until its \
-                     next close ({})",
-                    at.elapsed().as_secs_f64() * 1e3,
-                    self.state()
-                );
+            if at.elapsed() < most || moved.1.elapsed() < most {
+                continue;
             }
-            self.take_over();
+            tracing::warn!(
+                "the bus writer landed nothing for {:.1} ms while a host queue waited for it: the watch lets the job it holds land \
+                 for up to {:.1} ms, then writes what is left and signals past it; the writer stops for the rest of the run (later \
+                 uploads are written on the title's threads, as with LEONIDA_HOSTCOPY_INPLACE_ASYNC=0), and a job it still holds may \
+                 land later over newer bytes of that copy until its next close ({})",
+                moved.1.elapsed().as_secs_f64() * 1e3,
+                most.as_secs_f64() * 1e3,
+                self.state()
+            );
+            self.take_over(Some(most));
         }
     }
 
     /// The watch takes the writer over: stopped (pushes refused from now
-    /// on, its thread takes no further job), what is left written here and
+    /// on for the rest of the run, its thread takes no further job); a live
+    /// writer's job in hand let land first, for up to `in_hand` (its bytes
+    /// are older than what is left); then what is left written here and
     /// every job pushed counted as landed ([`Writer::drain`], which signals
-    /// past it). A destination whose drop panics does not end the watch.
-    fn take_over(&self) {
+    /// past it). Counted where a queue waited. A destination whose drop
+    /// panics does not end the watch.
+    fn take_over(&self, in_hand: Option<Duration>) {
         self.stopped.store(true, Ordering::Release);
+        if let Some(bound) = in_hand {
+            self.let_land(bound);
+        }
+        let waited = !self.wants.lock().unwrap_or_else(|e| e.into_inner()).marks.is_empty();
         while std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drain())).is_err() {}
-        self.add(TAKEN_OVER, 1);
+        if waited {
+            self.add(TAKEN_OVER, 1);
+        }
+    }
+
+    /// Once the writer is stopped (it takes no further job): waits up to
+    /// `bound` for the job its thread holds, if any, to land, that is for
+    /// every job before the first one left in the queue.
+    fn let_land(&self, bound: Duration) {
+        let before = {
+            let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.jobs.front().map_or(q.pushed, |&(seq, _)| seq - 1)
+        };
+        let until = Instant::now() + bound;
+        let mut held = self.landed_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.done() < before {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            held = self.landed.wait_timeout(held, left.min(Duration::from_millis(5))).unwrap_or_else(|e| e.into_inner()).0;
+        }
     }
 
     /// Where the writer is, for a warning: how far it got, what was pushed
@@ -848,6 +902,7 @@ mod tests {
         let seq = w.push(job(&mem, 0, &[5, 6])).ok().expect("queued");
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(w.wait_for(seq)).unwrap());
+        asked(w, 1);
         assert!(rx.recv_timeout(Duration::from_millis(50)).is_err(), "still waiting while the writer is held");
         assert_eq!(w.done(), 0);
         mem.open();
@@ -1064,6 +1119,7 @@ mod tests {
         let outside = w.push(job(&mem, 14, &[1; 3])).ok().expect("queued, lands outside");
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(w.wait_for(outside)).unwrap());
+        asked(w, 1);
         assert!(rx.recv_timeout(Duration::from_millis(30)).is_err(), "still waiting while the writer is held");
         mem.open();
         rx.recv_timeout(Duration::from_secs(5)).expect("returned").expect("waited");
@@ -1087,6 +1143,7 @@ mod tests {
         w.push(job(&mem, 2, &[2, 2])).ok().expect("queued");
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(w.wait_for_pushed()).unwrap());
+        asked(w, 1);
         assert!(rx.recv_timeout(Duration::from_millis(30)).is_err(), "still waiting while the writer is held");
         mem.open();
         assert!(rx.recv_timeout(Duration::from_secs(5)).expect("returned").is_some(), "it waited");
@@ -1184,6 +1241,20 @@ mod tests {
         }
     }
 
+    /// A watch too long to step in during a test: what the test checks is
+    /// the writer's own signal, never a takeover's.
+    const NO_WATCH: Duration = Duration::from_secs(3600);
+
+    /// Back once `n` waits were asked of `w` in all: a waiter spawned has got
+    /// to its wait, and the job it waits for may be opened.
+    fn asked(w: &Writer, n: u64) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while w.counts[5].load(Ordering::Relaxed) < n {
+            assert!(Instant::now() < deadline, "the waiter never asked");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// A writer of a test's own with a test fence for GPU waits and a watch
     /// of `watch`, for the test's whole run.
     fn a_writer_with_fence(most: usize, watch: Duration) -> (&'static Writer, Arc<TestFence>) {
@@ -1203,7 +1274,7 @@ mod tests {
     /// before.
     #[test]
     fn a_wanted_mark_is_signalled_once_landed_and_not_before() {
-        let (w, fence) = a_writer_with_fence(1 << 20, WATCH);
+        let (w, fence) = a_writer_with_fence(1 << 20, NO_WATCH);
         assert!(w.gpu_waits() && w.waits_at_send());
         let (mem, _) = Mem::new(2, false);
         w.push(job(&mem, 0, &[1, 1])).ok().expect("queued");
@@ -1231,7 +1302,7 @@ mod tests {
                 true
             }
         }
-        let (w, fence) = a_writer_with_fence(1 << 20, WATCH);
+        let (w, fence) = a_writer_with_fence(1 << 20, NO_WATCH);
         let dest = Arc::new(Fences(Mutex::new(None), (Mutex::new(false), Condvar::new())));
         w.push(Job { dest: dest.clone(), at: 0, src: 0, len: 1 }).ok().expect("queued");
         assert!(!want_last(w));
@@ -1246,7 +1317,7 @@ mod tests {
     /// A mark the writer landed already puts no wait and asks no signal.
     #[test]
     fn a_mark_the_writer_landed_already_needs_no_wait_and_no_signal() {
-        let (w, fence) = a_writer_with_fence(1 << 20, WATCH);
+        let (w, fence) = a_writer_with_fence(1 << 20, NO_WATCH);
         let (mem, _) = Mem::new(1, true);
         let seq = w.push(job(&mem, 0, &[1])).ok().expect("queued");
         w.wait_for(seq);
@@ -1257,30 +1328,42 @@ mod tests {
     }
 
     /// Whichever of the writer and the queue comes first, a mark the queue
-    /// is told to wait for is signalled.
+    /// is told to wait for is signalled (with no watch to step in). Both
+    /// orders happen: every hundredth job is slow (the queue comes first),
+    /// every other round asks for the mark only once it landed (the writer
+    /// came first), and the rest race.
     #[test]
     fn no_wanted_mark_is_lost_whoever_comes_first() {
-        let (w, fence) = a_writer_with_fence(1 << 30, WATCH);
+        let (w, fence) = a_writer_with_fence(1 << 30, NO_WATCH);
         let (mem, _) = Mem::new(1, true);
-        let mut waits = 0;
+        let slow: Arc<dyn Dest> = Arc::new(Slow(Duration::from_millis(1)));
+        let (mut waits, mut met) = (0, 0);
         for i in 0..20_000u32 {
-            w.push(job(&mem, 0, &[i as u8])).ok().expect("queued");
-            let mark = w.mark();
-            if let Some(mark) = mark
-                && !w.wanted(mark)
-            {
+            let seq = if i % 100 == 0 {
+                w.push(Job { dest: slow.clone(), at: 0, src: 0, len: 1 }).ok().expect("queued")
+            } else {
+                w.push(job(&mem, 0, &[i as u8])).ok().expect("queued")
+            };
+            if i % 2 == 1 {
+                w.wait_for(seq);
+            }
+            if w.wanted(Mark { value: seq }) {
+                met += 1;
+            } else {
                 waits += 1;
-                assert!(fence.reaches(mark.value, Duration::from_secs(5)), "round {i}: mark {} never signalled", mark.value);
+                assert!(fence.reaches(seq, Duration::from_secs(5)), "round {i}: mark {seq} never signalled: {}", w.state());
             }
         }
+        println!("of 20000 marks wanted: {waits} put a wait, {met} found the writer there");
+        assert!(waits > 0 && met > 0, "both orders: {waits} waits, {met} met");
         assert!(!fence.fell.load(Ordering::SeqCst));
-        println!("{waits} waits put of 20000");
+        assert_eq!(w.taken().taken_over, 0);
     }
 
     /// Many jobs behind one mark: one signal, for the mark.
     #[test]
     fn one_signal_per_wanted_mark_not_per_job() {
-        let (w, fence) = a_writer_with_fence(1 << 20, WATCH);
+        let (w, fence) = a_writer_with_fence(1 << 20, NO_WATCH);
         let (mem, _) = Mem::new(64, false);
         for i in 0..64 {
             w.push(job(&mem, i, &[i as u8])).ok().expect("queued");
@@ -1297,7 +1380,7 @@ mod tests {
     /// Two queues told to wait for the same mark: one signal.
     #[test]
     fn two_queues_waiting_for_one_mark_make_one_signal() {
-        let (w, fence) = a_writer_with_fence(1 << 20, WATCH);
+        let (w, fence) = a_writer_with_fence(1 << 20, NO_WATCH);
         let (mem, _) = Mem::new(1, false);
         let seq = w.push(job(&mem, 0, &[1])).ok().expect("queued");
         assert!(!w.wanted(Mark { value: seq }), "the graphics queue");
@@ -1312,7 +1395,7 @@ mod tests {
     /// writer: it does not wait for the later mark.
     #[test]
     fn an_earlier_mark_is_signalled_when_landed_not_held_for_a_later_one() {
-        let (w, fence) = a_writer_with_fence(1 << 20, WATCH);
+        let (w, fence) = a_writer_with_fence(1 << 20, NO_WATCH);
         let (first, _) = Mem::new(1, false);
         let (open, _) = Mem::new(1, true);
         let (later, _) = Mem::new(1, false);
@@ -1342,25 +1425,38 @@ mod tests {
         }
     }
 
+    /// A destination whose writes take 3 ms, and every tenth 20 ms: a stall
+    /// longer than the test's watch, which steps in while the writer holds
+    /// the job.
+    struct Stalls(AtomicU64);
+
+    impl Dest for Stalls {
+        fn put(&self, _: usize, _: usize, _: usize) -> bool {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(if n % 10 == 9 { 20 } else { 3 }));
+            true
+        }
+    }
+
     /// The writer, the waits that write what it left and the watch all
-    /// signal: the fence never goes down, and reaches the last mark.
+    /// signal: the fence never goes down, and reaches the last mark a queue
+    /// was told to wait for.
     #[test]
     fn the_signals_never_go_down() {
         let (w, fence) = a_writer_with_fence(1 << 20, Duration::from_millis(5));
-        let slow: Arc<dyn Dest> = Arc::new(Slow(Duration::from_millis(3)));
-        let mut last = 0;
+        let dest: Arc<dyn Dest> = Arc::new(Stalls(AtomicU64::new(0)));
+        let mut waited_for = 0;
         for _ in 0..30 {
-            match w.push(Job { dest: slow.clone(), at: 0, src: 0, len: 1 }) {
-                Ok(seq) => last = seq,
-                Err(_) => break,
+            let Ok(seq) = w.push(Job { dest: dest.clone(), at: 0, src: 0, len: 1 }) else { break };
+            if !w.wanted(Mark { value: seq }) {
+                waited_for = seq;
             }
-            w.wanted(Mark { value: last });
-            if last % 7 == 0 {
-                std::thread::spawn(move || w.wait_for(last));
+            if seq % 7 == 0 {
+                std::thread::spawn(move || w.wait_for(seq));
             }
         }
-        assert!(w.wait_for(last).is_some() || w.done() >= last);
-        assert!(fence.reaches(last, Duration::from_secs(5)), "the last mark signalled");
+        assert!(waited_for > 0);
+        assert!(fence.reaches(waited_for, Duration::from_secs(10)), "the last mark waited for, signalled: {}", w.state());
         assert!(!fence.fell.load(Ordering::SeqCst), "{:?}", fence.signals.lock().unwrap());
     }
 
@@ -1446,7 +1542,7 @@ mod tests {
     /// `gone` once, and later marks are waited for on the CPU.
     #[test]
     fn a_failed_signal_turns_gpu_waits_off_and_says_so() {
-        let (w, fence) = a_writer_with_fence(1 << 20, WATCH);
+        let (w, fence) = a_writer_with_fence(1 << 20, NO_WATCH);
         fence.fail.store(true, Ordering::SeqCst);
         let (mem, _) = Mem::new(1, false);
         w.push(job(&mem, 0, &[1])).ok().expect("queued");
@@ -1490,7 +1586,7 @@ mod tests {
     /// thread (what is left), and no wait goes on the queue.
     #[test]
     fn a_wanted_mark_on_a_stopped_writer_is_written_here() {
-        let (w, _fence) = a_writer_with_fence(1 << 20, WATCH);
+        let (w, _fence) = a_writer_with_fence(1 << 20, NO_WATCH);
         let (first, _) = Mem::new(1, false);
         w.push(job(&first, 0, &[1])).ok().expect("queued, held");
         let src = source(&[0]);
@@ -1515,7 +1611,7 @@ mod tests {
     /// signals and its longest, and start again from zero once taken.
     #[test]
     fn the_counts_say_waits_met_signals_and_the_lag_and_start_again_once_taken() {
-        let (w, fence) = a_writer_with_fence(1 << 20, WATCH);
+        let (w, fence) = a_writer_with_fence(1 << 20, NO_WATCH);
         let (mem, _) = Mem::new(1, false);
         let seq = w.push(job(&mem, 0, &[1])).ok().expect("queued");
         assert!(!w.wanted(Mark { value: seq }));
@@ -1550,11 +1646,11 @@ mod tests {
             let (w, fence) = a_writer_with_fence(1 << 20, Duration::from_secs(3600));
             let held = Arc::new(Sleeps(AtomicBool::new(false)));
             w.push(Job { dest: held.clone(), at: 0, src: 0, len: 1 }).ok().expect("queued");
-            end_the_writers_thread(w, &held);
             let (after, _) = Mem::new(2, true);
-            let last = w.push(job(&after, 0, &[3, 3])).ok().expect("queued: nothing told the writer's queue");
-            assert!(!w.wanted(Mark { value: last }), "the thread is not seen gone yet: a wait goes on the queue");
-            assert!(fence.reaches(last, Duration::from_secs(5)), "signalled past what was left");
+            let last = w.push(job(&after, 0, &[3, 3])).ok().expect("queued");
+            assert!(!w.wanted(Mark { value: last }), "alive and behind: a wait goes on the queue");
+            end_the_writers_thread(w, &held);
+            assert!(fence.reaches(last, Duration::from_secs(5)), "signalled past what was left: {}", w.state());
             assert_eq!(after.now(), [3, 3], "the job left, written");
             assert!(!w.gpu_waits());
         }
@@ -1572,10 +1668,10 @@ mod tests {
             assert!(w.gpu.set(Box::new(fence.clone())).is_ok(), "a fence and no watch");
             let held = Arc::new(Sleeps(AtomicBool::new(false)));
             w.push(Job { dest: held.clone(), at: 0, src: 0, len: 1 }).ok().expect("queued");
-            end_the_writers_thread(w, &held);
             let (after, _) = Mem::new(2, true);
             let last = w.push(job(&after, 0, &[3, 3])).ok().expect("queued");
-            assert!(!w.wanted(Mark { value: last }));
+            assert!(!w.wanted(Mark { value: last }), "alive and behind: a wait goes on the queue");
+            end_the_writers_thread(w, &held);
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || tx.send(w.wait_for(last)).unwrap());
             rx.recv_timeout(Duration::from_secs(5)).expect("the wait returned");
@@ -1595,8 +1691,8 @@ mod tests {
             assert!(w.gpu.set(Box::new(fence.clone())).is_ok(), "a fence and no watch");
             let held = Arc::new(Sleeps(AtomicBool::new(false)));
             let seq = w.push(Job { dest: held.clone(), at: 0, src: 0, len: 1 }).ok().expect("queued");
+            assert!(!w.wanted(Mark { value: seq }), "alive and behind: a wait goes on the queue");
             end_the_writers_thread(w, &held);
-            assert!(!w.wanted(Mark { value: seq }));
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || tx.send(w.wait_for(seq)).unwrap());
             rx.recv_timeout(Duration::from_secs(5)).expect("the wait returned");
@@ -1608,7 +1704,7 @@ mod tests {
     /// pushed and signalled, the marks queues wait for, the jobs waiting.
     #[test]
     fn the_writers_state_says_how_far_it_got_and_what_queues_wait_for() {
-        let (w, _fence) = a_writer_with_fence(1 << 20, WATCH);
+        let (w, _fence) = a_writer_with_fence(1 << 20, NO_WATCH);
         let (mem, _) = Mem::new(4, false);
         w.push(job(&mem, 0, &[1, 1])).ok().expect("queued");
         w.push(job(&mem, 2, &[2, 2])).ok().expect("queued");
@@ -1618,6 +1714,116 @@ mod tests {
         assert!(state.contains(" ms), ") && state.ends_with(" bytes) waiting"), "{state}");
         mem.open();
         w.wait_for(2);
+    }
+
+    /// What keeps a mark from being lost and the fence from going down:
+    /// `wanted` reads how far the writer got under the marks' lock, and
+    /// `reached` signals before it lets that lock go.
+    #[test]
+    fn the_mark_and_the_signal_are_read_and_made_under_the_marks_lock() {
+        let code = include_str!("buswrite.rs").replace("\r\n", "\n");
+        let body = |name: &str| {
+            let from = code.find(&format!("\n    pub(crate) fn {name}(")).or_else(|| code.find(&format!("\n    fn {name}("))).expect("the function");
+            code[from..from + code[from..].find("\n    }\n").expect("its end")].to_string()
+        };
+        let wanted = body("wanted");
+        let locked = wanted.find("let mut w = self.wants.lock()").expect("the lock");
+        let read = wanted.find("if self.done() >= mark.value").expect("how far, read");
+        assert!(locked < read, "{wanted}");
+        let reached = body("reached");
+        let signal = reached.find(".signal(seq)").expect("the signal");
+        let kept = reached.find("w.signalled = seq;").expect("the value kept");
+        let let_go = reached.rfind("drop(w);").expect("the lock let go");
+        assert!(signal < kept && kept < let_go, "{reached}");
+    }
+
+    /// The watch's time and tick: 500 ms; a quarter of it, between 1 and
+    /// 25 ms.
+    #[test]
+    fn the_watch_waits_500_ms_and_looks_every_25() {
+        assert_eq!(WATCH, Duration::from_millis(500));
+        assert_eq!(tick(WATCH), Duration::from_millis(25));
+        assert_eq!(tick(Duration::from_millis(40)), Duration::from_millis(10));
+        assert_eq!(tick(Duration::from_millis(2)), Duration::from_millis(1));
+    }
+
+    /// I1: a writer whose thread was ended from outside (the loader ends
+    /// every other thread, the watch too, at the process's exit) gets no wait
+    /// put on a queue: it is seen gone, and what is left is written here.
+    /// (No watch.)
+    #[test]
+    fn a_mark_wanted_of_an_ended_writer_puts_no_wait_and_is_written_here() {
+        #[cfg(windows)]
+        {
+            let w = a_writer(1 << 20);
+            let fence = Arc::new(TestFence::default());
+            assert!(w.gpu.set(Box::new(fence.clone())).is_ok(), "a fence and no watch");
+            let held = Arc::new(Sleeps(AtomicBool::new(false)));
+            w.push(Job { dest: held.clone(), at: 0, src: 0, len: 1 }).ok().expect("queued");
+            end_the_writers_thread(w, &held);
+            let (after, _) = Mem::new(2, true);
+            let last = w.push(job(&after, 0, &[3, 3])).ok().expect("queued: nothing told the writer's queue");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(w.wanted(Mark { value: last })).unwrap());
+            assert!(rx.recv_timeout(Duration::from_secs(5)).expect("back"), "no wait put on a queue");
+            assert_eq!(after.now(), [3, 3], "what was left, written here");
+            assert!(!w.gpu_waits(), "the writer is stopped");
+        }
+    }
+
+    /// I2: a writer that is slow but keeps landing jobs is not taken over,
+    /// however long the oldest mark waits: only one that landed nothing for
+    /// the watch's time is.
+    #[test]
+    fn a_slow_writer_that_keeps_landing_is_not_taken_over() {
+        let (w, fence) = a_writer_with_fence(1 << 20, Duration::from_millis(400));
+        let slow: Arc<dyn Dest> = Arc::new(Slow(Duration::from_millis(30)));
+        let mut last = 0;
+        for _ in 0..20 {
+            last = w.push(Job { dest: slow.clone(), at: 0, src: 0, len: 1 }).ok().expect("queued");
+        }
+        assert!(!w.wanted(Mark { value: last }), "behind: a wait goes on the queue");
+        assert!(fence.reaches(last, Duration::from_secs(10)), "{}", w.state());
+        let c = w.taken();
+        assert_eq!(c.taken_over, 0, "{c:?}");
+        assert!(w.gpu_waits(), "still on");
+    }
+
+    /// I2: a stuck writer's job in hand lands first if it gets going within
+    /// the watch's time: the watch waits for it before it writes the newer
+    /// jobs of the same bytes, which then land last.
+    #[test]
+    fn the_watch_lets_the_job_in_hand_land_before_it_writes_past_it() {
+        let (w, fence) = a_writer_with_fence(1 << 20, Duration::from_millis(200));
+        let (shared, _) = Mem::new(2, true);
+        /// The first job: held, then written through `shared` as its own.
+        struct Gated(Arc<Mem>, (Mutex<bool>, Condvar));
+        impl Dest for Gated {
+            fn put(&self, at: usize, src: usize, len: usize) -> bool {
+                let mut open = self.1.0.lock().unwrap();
+                while !*open {
+                    open = self.1.1.wait(open).unwrap();
+                }
+                drop(open);
+                self.0.put(at, src, len)
+            }
+        }
+        let gated = Arc::new(Gated(shared.clone(), (Mutex::new(false), Condvar::new())));
+        let older = source(&[1, 1]);
+        w.push(Job { dest: gated.clone(), at: 0, src: older.as_ptr() as usize, len: 2 }).ok().expect("queued, held");
+        let last = w.push(job(&shared, 0, &[2, 2])).ok().expect("queued: newer bytes of the same place");
+        assert!(!w.wanted(Mark { value: last }));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !w.stopped.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "never taken over: {}", w.state());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Taken over: the job in hand gets going now, within the watch's time.
+        *gated.1.0.lock().unwrap() = true;
+        gated.1.1.notify_all();
+        assert!(fence.reaches(last, Duration::from_secs(10)), "{}", w.state());
+        assert_eq!(shared.now(), [2, 2], "the newer bytes last");
+        assert_eq!(w.taken().taken_over, 1);
     }
 
     /// The writer's own order around a signal: in its thread and in the
@@ -1661,11 +1867,12 @@ mod tests {
         let w = a_writer(1 << 20);
         let mut waits = Vec::new();
         // The longer first: the longest is not merely the last.
-        for hold in [Duration::from_millis(60), Duration::from_millis(20)] {
+        for (n, hold) in [Duration::from_millis(60), Duration::from_millis(20)].into_iter().enumerate() {
             let (mem, _) = Mem::new(1, false);
             let seq = w.push(job(&mem, 0, &[1])).ok().expect("queued");
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || tx.send(w.wait_for(seq)).unwrap());
+            asked(w, n as u64 + 1);
             std::thread::sleep(hold);
             mem.open();
             waits.push(rx.recv_timeout(Duration::from_secs(5)).expect("returned").expect("waited").as_nanos() as u64);
@@ -1684,6 +1891,7 @@ mod tests {
         let seq = w.push(job(&mem, 0, &[1])).ok().expect("queued");
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(w.wait_for(seq)).unwrap());
+        asked(w, 1);
         assert!(rx.recv_timeout(Duration::from_millis(30)).is_err());
         mem.open();
         let waited = rx.recv_timeout(Duration::from_secs(5)).expect("returned").expect("waited");
