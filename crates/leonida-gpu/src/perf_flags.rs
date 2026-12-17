@@ -802,6 +802,15 @@ pub(crate) fn entry_busy_direct() -> bool {
     env_asked(&ON, "LEONIDA_ENTRY_BUSY_DIRECT", "a staged view another thread is making is not waited for")
 }
 
+/// Whether a title list whose host list a submission took gets another only
+/// at its next reset (`crate::list` `take_host`; off by default), not on the
+/// submitting thread. Ported from a GPL-3.0 port (see docs/credits.md).
+#[inline]
+pub(crate) fn list_spare_lazy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_LIST_SPARE_LAZY", "a submitted list takes its next host list at its reset")
+}
+
 /// Whether the layer's own texture uploads ahead of a submission (texture
 /// objects', the mip handles', the texture events') go to the graphics queue
 /// in the same `ExecuteCommandLists` call as the title's lists

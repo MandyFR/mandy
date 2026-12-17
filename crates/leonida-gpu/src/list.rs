@@ -386,6 +386,19 @@ fn spare_list() -> Option<crate::host::HostList> {
     })
 }
 
+/// The host side of title list `list` for a submission that takes it. With
+/// `LEONIDA_LIST_SPARE_LAZY` (`lazy`) the list is left without one until its
+/// next reset, which takes a spare; a list submitted again with no reset
+/// since takes a closed spare for its pipeline syncs ([`taking`]). Else a
+/// spare takes its place at once. Ported from a GPL-3.0 port (see
+/// docs/credits.md).
+fn take_host<H>(host: &mut Option<H>, again: bool, lazy: bool, spare: impl FnOnce() -> Option<H>) -> Option<H> {
+    if !lazy {
+        return host.replace(spare()?);
+    }
+    if again && host.is_none() { spare() } else { host.take() }
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are given back
@@ -733,13 +746,11 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let again = list.taken.load(std::sync::atomic::Ordering::Relaxed);
+        let Some(host) = take_host(&mut list.host, again, crate::perf_flags::list_spare_lazy(), spare_list) else {
             continue;
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
@@ -828,13 +839,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let again = list.taken.load(std::sync::atomic::Ordering::Relaxed);
+        let Some(host) = take_host(&mut list.host, again, crate::perf_flags::list_spare_lazy(), spare_list) else {
             continue;
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
@@ -1026,6 +1035,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        // (Left without a host side by its last submission: [`take_host`].)
+        if list.host.is_none() && list.taken.load(std::sync::atomic::Ordering::Relaxed) {
+            list.host = spare_list();
+        }
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -3568,5 +3581,28 @@ mod legacy_buffer_barrier_tests {
         assert!(decided < uav && uav < recorded && recorded < wait, "buffer_wait behind the recorded legacy barriers");
         assert!(body[..uav].trim_end().ends_with("if uav {"), "the UAV barrier where buffer_waits says");
         assert!(body[..wait].trim_end().ends_with("if let Some(global) = global {"), "buffer_wait where buffer_waits says");
+    }
+}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::take_host;
+
+    #[test]
+    fn a_taken_list_gets_its_spare_at_once_or_only_for_a_repeat() {
+        let mut host = Some(1);
+        assert_eq!(take_host(&mut host, false, false, || Some(2)), Some(1));
+        assert_eq!(host, Some(2));
+        // No spare to be had: the list keeps its host side, not submitted.
+        assert_eq!(take_host(&mut host, false, false, || None), None);
+        assert_eq!(host, Some(2));
+        assert_eq!(take_host(&mut host, false, true, || panic!("eager spare")), Some(2));
+        assert_eq!(host, None);
+        // The setup list submitted again: a spare for its syncs alone.
+        assert_eq!(take_host(&mut host, true, true, || Some(3)), Some(3));
+        assert_eq!(host, None);
+        assert_eq!(take_host(&mut host, true, true, || None), None);
+        // A list that never had a host side has none to give.
+        assert_eq!(take_host(&mut host, false, true, || panic!("no host")), None);
     }
 }
