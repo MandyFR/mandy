@@ -270,3 +270,14 @@ What Mandy takes from each project, file by file. The short list is in the READM
   come from their authors' own GitHub releases, not from NVIDIA: MFG Unlocker (`dashdogy/MFG-Unlocker`), the DLSS
   INT8 accelerator (`sdli1995/dlssg_for_sm86`) and, only on request, the unsigned openNR build of `nvngx_dlssnr.dll`
   for RTX 20/30/40 cards, from the `NR-v0.10.11` release of `ShyVortex/dlss-unlocked`.
+- **[larp-more-better/larp-more-better](https://github.com/larp-more-better/larp-more-better)** v0.6.3
+  (GPL-3.0-or-later) is the source of four switches, off by default: the written pages of buffer objects
+  (`LARP_BUFOBJ_DIRTY_UPLOAD`, here `LEONIDA_BUFOBJ_WRITTEN_PAGES`, `crates/leonida-gpu/src/watch.rs`, `shadow.rs`),
+  the layer's texture uploads in one call with the title's lists (`LARP_WDDM_BATCH`, here `LEONIDA_SENDS_WITH_LISTS`,
+  `host.rs`), three fifths of an 8 GB card for the streamed pool (`auto_stream_budget`, here
+  `LEONIDA_STREAM_BUDGET_FIFTHS`, `pager.rs`) and a list's views of the fed heap's bytes used again
+  (`LARP_DRAW_BYTE_VIEWS_CACHE`, here `LEONIDA_LIST_BYTE_VIEWS`, `draw.rs`). Written here: the whole object again
+  after an upload that did not go up, the written pages of copies in card memory the CPU maps, the compute queue's
+  mark moved behind the uploads sent with the lists, what a read needs of the list asked again when a view is used
+  again, and the counts. Its pass over the view heap finds the slots a change names by a range index of its own
+  (`WatchIndex`), which showed ours was worth having without the looks ahead (`LEONIDA_VIEW_PASS_INDEX`).
