@@ -2247,8 +2247,6 @@ impl Shadow {
         // refused (`crate::poolheap::refused`) comes here like any other:
         // it gets a copy of its own, as it did before this arm, fed by
         // uploads then and written in place now if it is a taken buffer.
-        // (The main ReBAR plan's title region is the first arm, ahead of
-        // the alias pool: a copy placed there never comes here.)
         let pooled = pooled.or_else(|| {
             if !taken_in_place(taken, readback.is_some()) {
                 return None;
@@ -4450,9 +4448,7 @@ fn first_sends(
     // Also for a copy written in place, which queues nothing: the
     // submission that finds the copy then takes this lock before its lists
     // go ([`owned_sends`]), and so waits for the copy's first bytes, which
-    // are written under it ([`upload_in_place`]). (A copy the title itself
-    // writes, the main ReBAR plan's region, never comes here: `lookup` asks
-    // no first upload for it.)
+    // are written under it ([`upload_in_place`]).
     OWNED_WAITING.store(true, Ordering::Release);
     Ok((sends, Cut { piece, sent }))
 }
@@ -4493,8 +4489,6 @@ struct Cut {
 /// written in place in that section instead ([`upload_in_place`]): no
 /// upload memory, nothing queued.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
-    // (A copy the title itself writes, the main ReBAR plan's region,
-    // returns above this.)
     if shadow.host_copy_in_place() {
         let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         owned_upload_held(sends, Cut { piece: None, sent: shadow.len }, shadow, why);
