@@ -326,6 +326,10 @@ What Mandy takes from each project, file by file. The short list is in the READM
   the views of slots made again together (`LEONIDA_REMAKE_BATCH`, `descriptor/host/remake.rs`). Written here: what each
   stands under in this tree's lists, the comparison of a table's list found with one built
   (`LEONIDA_TRANSIENT_TABLES=probe`), and a submission kept whole where a buffer object is under an open write lock.
+  Its `2475487` is the source of the plain zlib reads kept across runs in the storage layer's store
+  (`LEONIDA_DSTORAGE_STORE_ZLIB`, `LEONIDA_DSTORAGE_ZLIB_CAP_MB`, `crates/leonida-hle/src/modules/dstorage/store.rs`):
+  their own budget, the key's place, the smallest size kept and the tests. The drive's free space kept (10 GiB) is this
+  tree's.
 - **[TrustNo1/Darner](https://github.com/TrustNo1/Darner)** (GPL-3.0-or-later): its `f5456b63` is the source of the
   non-uniform handles of views picked by a first-lane read that helper lanes have their own value of
   (`LEONIDA_HELPER_HANDLES`, `Lower::helper_address` in `crates/leonida-shader/src/emit/lower.rs`) and of its test.
