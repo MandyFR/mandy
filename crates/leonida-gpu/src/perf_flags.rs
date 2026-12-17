@@ -279,6 +279,15 @@ pub(crate) fn hostcopy_inplace_async() -> bool {
     env_default_on(&ON, "LEONIDA_HOSTCOPY_INPLACE_ASYNC", "host copies written in place by the bus writer's thread, not at the title's events")
 }
 
+/// Whether a host submission waits for the bus writer where its lists are
+/// sent (`LEONIDA_BUSWRITE_WAIT_AT_SEND`, `crate::buswrite`), not before it
+/// prepares them, and its own uploads are pushed to the writer; off by
+/// default, nothing without [`hostcopy_inplace_async`].
+pub(crate) fn buswrite_wait_at_send() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_BUSWRITE_WAIT_AT_SEND", "host submissions wait for the bus writer where their lists are sent")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1142,11 +1151,12 @@ mod tests {
     /// environment, as above).
     #[test]
     fn the_switches_left_out_of_the_measured_settings_are_off() {
-        let flags: [(&str, fn() -> bool); 4] = [
+        let flags: [(&str, fn() -> bool); 5] = [
             ("LEONIDA_OPT_FENCE_WAIT", super::opt_fence_wait),
             ("LEONIDA_COPY_SLAB_REUSE", super::copy_slab_reuse),
             ("LEONIDA_COPY_BATCH_BARRIERS", super::copy_batch_barriers),
             ("LEONIDA_COPY_EARLY", super::copy_early),
+            ("LEONIDA_BUSWRITE_WAIT_AT_SEND", super::buswrite_wait_at_send),
         ];
         for (var, flag) in flags {
             if std::env::var_os(var).is_none() {

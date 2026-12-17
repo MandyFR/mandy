@@ -14,7 +14,11 @@
 //! until the writer got as far as every job pushed before it
 //! ([`Writer::wait_for`]): the card then reads bytes at least as recent as
 //! the event's, as it would have read them on the console, where it reads
-//! title memory itself when the lists run.
+//! title memory itself when the lists run. Where asked
+//! (`LEONIDA_BUSWRITE_WAIT_AT_SEND`, [`Writer::wait_at_send`]) it takes the
+//! number of the last job pushed ([`Writer::mark`]) where it waited, and
+//! waits where its lists are sent: the writer gets the submission's
+//! preparation for free.
 //!
 //! A job keeps its destination alive until it has landed (an `Arc`): a
 //! copy let go by the title meanwhile is written and then dropped. Past
@@ -61,6 +65,13 @@ struct Queue {
     started: bool,
 }
 
+/// How far a host submission's lists need the writer to have got: every
+/// job up to `value` landed and fenced ([`Writer::mark`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Mark {
+    pub(crate) value: u64,
+}
+
 /// What a writer did since its counts were last taken ([`Writer::taken`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Counts {
@@ -104,6 +115,9 @@ pub(crate) struct Writer {
     /// The writer's thread, once started (never joined: it runs for as long
     /// as the process does).
     thread: OnceLock<std::thread::JoinHandle<()>>,
+    /// Host submissions wait where their lists are sent
+    /// ([`Writer::wait_at_send`]).
+    at_send: AtomicBool,
     /// The most bytes waiting: a push past it is refused.
     most: usize,
     /// [`Counts`], in its order.
@@ -122,6 +136,7 @@ impl Writer {
             stopped: AtomicBool::new(false),
             draining: Mutex::new(()),
             thread: OnceLock::new(),
+            at_send: AtomicBool::new(false),
             most,
             counts: [const { AtomicU64::new(0) }; 9],
         }
@@ -184,6 +199,40 @@ impl Writer {
             0 => None,
             seq => self.wait_for(seq),
         }
+    }
+
+    /// From now on a host submission takes its mark ([`Writer::mark`]) and
+    /// waits where its lists are sent, not before it prepares them; its own
+    /// uploads are pushed like any other (`crate::shadow::at_submission`).
+    pub(crate) fn wait_at_send(&self) {
+        self.at_send.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a host submission waits where its lists are sent.
+    pub(crate) fn waits_at_send(&self) -> bool {
+        self.at_send.load(Ordering::Relaxed)
+    }
+
+    /// What a host submission's lists need landed: every job pushed so
+    /// far, `None` when nothing is left to wait for (none pushed, or all
+    /// landed).
+    pub(crate) fn mark(&self) -> Option<Mark> {
+        let value = self.last.load(Ordering::Acquire);
+        if value == 0 || self.done() >= value {
+            return None;
+        }
+        Some(Mark { value })
+    }
+
+    /// Before a host submission's lists go: its mark, where it waits at
+    /// the sends (nothing waited here); else every job pushed before now on
+    /// the bus, and no mark.
+    pub(crate) fn before_lists(&self) -> Option<Mark> {
+        if self.waits_at_send() {
+            return self.mark();
+        }
+        self.wait_for_pushed();
+        None
     }
 
     /// The sequence number of the last job landed and fenced.
@@ -343,7 +392,9 @@ pub(crate) static HOST_COPIES: Writer = Writer::new(64 << 20);
 
 /// Before a host submission's lists go (`Host::submit`, after the fed
 /// heap's writes in flight are met): every job pushed to [`HOST_COPIES`]
-/// before now is on the bus. One load while nothing was ever pushed.
+/// before now is on the bus ([`Writer::before_lists`]), or, where it waits
+/// at the sends, the mark it waits for there (`Host::behind_writer`). Two
+/// loads while nothing was ever pushed.
 ///
 /// No work of the layer's own that goes to the card before this wait, nor
 /// the relay's fetch, reads or writes a host copy written in place. The
@@ -355,9 +406,14 @@ pub(crate) static HOST_COPIES: Writer = Writer::new(64 << 20);
 /// places it in a copy slab. The relay's fetch and the card's compares read
 /// only copies in the card's own memory (`Shadow::carded`), which only a
 /// mirrored title buffer is (`crate::shadow`'s
-/// `host_copies_in_place_are_never_copies_in_the_cards_memory`).
-pub(crate) fn before_lists() {
-    HOST_COPIES.wait_for_pushed();
+/// `host_copies_in_place_are_never_copies_in_the_cards_memory`). Where the
+/// wait is made at the sends, what goes to the card between the mark and
+/// that wait reads none either: the tile mappings (`crate::sparse`,
+/// `crate::poolheap`), the sends of copies in the card's own memory
+/// (`Host::card_before`), the signal of the sends; card_before's copies
+/// between host copies go behind the mark first.
+pub(crate) fn before_lists() -> Option<Mark> {
+    HOST_COPIES.before_lists()
 }
 
 #[cfg(test)]
@@ -838,12 +894,70 @@ mod tests {
 
     /// The host submission's wait is the host copies' writer's.
     #[test]
-    fn before_lists_waits_for_what_was_pushed_to_the_host_copies_writer() {
+    fn before_lists_is_the_host_copies_writers() {
         let code = include_str!("buswrite.rs").replace("\r\n", "\n");
-        let from = code.find("\npub(crate) fn before_lists() {").expect("the function");
+        let from = code.find("\npub(crate) fn before_lists() -> Option<Mark> {").expect("the function");
         let body = &code[from..from + code[from..].find("\n}\n").expect("its end")];
         assert!(!body.contains("#[cfg(test)]"), "the function alone, not past its end:\n{body}");
-        assert!(body.contains("HOST_COPIES.wait_for_pushed()"), "{body}");
+        assert_eq!(body.lines().map(str::trim).filter(|l| !l.is_empty()).skip(1).collect::<Vec<_>>(), ["HOST_COPIES.before_lists()"], "{body}");
+    }
+
+    /// A writer never told otherwise has a submission wait before its
+    /// lists are prepared, for every job pushed before (as before the
+    /// switch): no mark is handed out.
+    #[test]
+    fn without_waits_at_the_sends_a_submission_waits_before_its_lists_and_takes_no_mark() {
+        let w = a_writer(1 << 20);
+        assert!(!w.waits_at_send());
+        assert_eq!(w.before_lists(), None, "nothing pushed: nothing to wait for");
+        let (mem, _) = Mem::new(2, false);
+        w.push(job(&mem, 0, &[1, 1])).ok().expect("queued");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(w.before_lists()).unwrap());
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err(), "it waits while the writer is held");
+        mem.open();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).expect("returned once landed"), None);
+        assert_eq!(w.done(), 1);
+    }
+
+    /// Told to wait at the sends, a submission waits for nothing before its
+    /// lists are prepared: it takes the mark of every job pushed before, to
+    /// wait for where its lists are sent.
+    #[test]
+    fn waiting_at_the_sends_a_submission_takes_the_mark_and_waits_for_nothing() {
+        let w = a_writer(1 << 20);
+        w.wait_at_send();
+        assert!(w.waits_at_send());
+        assert_eq!(w.before_lists(), None, "nothing pushed: no mark");
+        let (mem, _) = Mem::new(4, false);
+        w.push(job(&mem, 0, &[1, 1])).ok().expect("queued");
+        w.push(job(&mem, 2, &[2, 2])).ok().expect("queued");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(w.before_lists()).unwrap());
+        let mark = rx.recv_timeout(Duration::from_millis(500)).expect("back at once while the writer is held");
+        assert_eq!(mark, Some(Mark { value: 2 }), "every job pushed before");
+        assert_eq!((w.done(), w.taken().asked), (0, 0), "nothing waited for, nor asked");
+        mem.open();
+        w.wait_for(2);
+    }
+
+    /// The mark is the last job pushed while the writer has not got there,
+    /// and none once it has (or while nothing was ever pushed).
+    #[test]
+    fn the_mark_is_none_when_nothing_is_left() {
+        let w = a_writer(1 << 20);
+        assert_eq!(w.mark(), None, "nothing pushed");
+        let (open, _) = Mem::new(1, true);
+        let seq = w.push(job(&open, 0, &[1])).ok().expect("queued");
+        w.wait_for(seq);
+        assert_eq!(w.mark(), None, "all landed");
+        let (held, _) = Mem::new(1, false);
+        w.push(job(&held, 0, &[2])).ok().expect("queued");
+        let last = w.push(job(&open, 0, &[3])).ok().expect("queued");
+        assert_eq!(w.mark(), Some(Mark { value: last }), "held: the last pushed");
+        held.open();
+        w.wait_for(last);
+        assert_eq!(w.mark(), None, "landed again");
     }
 
     /// The writer, and a wait that writes what a stopped writer left, run

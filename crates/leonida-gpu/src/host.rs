@@ -106,6 +106,9 @@ pub(crate) struct Host {
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
+    /// Per host queue, the bus writer's mark it is behind
+    /// ([`Host::behind_writer`]).
+    writer_waited: Mutex<[u64; 2]>,
     /// Signalled on the graphics queue behind each send that maps chunks
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -672,6 +675,18 @@ fn copy_take(send: CopySend, early: bool) -> CopyTake {
     }
 }
 
+/// [`Host::behind_writer`]'s choice: whether host queue `queue` must go
+/// behind the bus writer's mark `mark`, given the marks each queue is
+/// behind already (`waited`). When it must, the submitting thread waits for
+/// the mark on the CPU, so every queue is behind it from then on (noted).
+fn writer_wait(waited: &mut [u64; 2], queue: usize, mark: u64) -> bool {
+    if mark <= waited[queue] {
+        return false;
+    }
+    *waited = waited.map(|w| w.max(mark));
+    true
+}
+
 /// [`Host::behind_copies`]'s choice: the copy queue's fence value a host
 /// queue must be behind (`sent`, its latest signal, behind every copy sent
 /// so far), against the value it already waits for (`waited`) and the one
@@ -1073,7 +1088,16 @@ mod graphics_queue_calls_tests {
     /// The body of `fn name`, from its name to the closing brace at its
     /// indentation.
     fn fn_span(source: &str, name: &str) -> (usize, usize) {
-        let at = source.find(&format!("fn {name}(")).expect("the function");
+        // The definition: nothing but qualifiers ahead of it on its line (a
+        // test's text that names the function holds it in a string).
+        let at = source
+            .match_indices(&format!("fn {name}("))
+            .map(|(at, _)| at)
+            .find(|&at| {
+                let line_start = source[..at].rfind('\n').map_or(0, |i| i + 1);
+                source[line_start..at].split_whitespace().all(|w| matches!(w, "pub" | "pub(crate)" | "unsafe" | "const"))
+            })
+            .expect("the function");
         let line_start = source[..at].rfind('\n').map_or(0, |i| i + 1);
         let indent = &source[line_start..at];
         let indent = &indent[..indent.len() - indent.trim_start().len()];
@@ -1195,6 +1219,21 @@ mod graphics_queue_calls_tests {
         &host[from..to]
     }
 
+    /// [`fn_span`] finds a function's definition, not a test's text that
+    /// names it.
+    #[test]
+    fn a_functions_text_is_its_definitions() {
+        let body = host_fn("submit<'a>");
+        assert!(body.contains("crate::heapfeed::before_lists();") && !body.contains("host.find("), "{}", &body[..200]);
+    }
+
+    /// [`host_fn`] with its line ends made `\n`, for texts of several lines.
+    fn host_fn_lf(name: &str) -> String {
+        let host = include_str!("host.rs").replace("\r\n", "\n");
+        let (from, to) = fn_span(&host, name);
+        host[from..to].to_string()
+    }
+
     /// Where `what` is in `body`, which holds it once.
     fn once(body: &str, what: &str) -> usize {
         assert_eq!(body.matches(what).count(), 1, "`{what}` once in:\n{body}");
@@ -1284,24 +1323,104 @@ mod graphics_queue_calls_tests {
         assert!(sends < heap_send && heap_send < settle && settle < signal, "after the sends, before the signal");
         assert!(body[heap_send..settle].contains("\n            }\n        }\n"), "outside the branch that sends the fed heap's copies");
         assert_eq!(host_fn("copy_early").matches("before_lists").count(), 0, "not at the submission's head");
+        assert_eq!(host_fn("copy_early").matches("behind_writer").count(), 0, "nor the bus writer's wait");
     }
 
     /// Host copies written by the bus writer (`crate::buswrite`) are on
-    /// the bus before a submission's lists go: its wait comes right after
-    /// the fed heap's writes in flight are met, on either branch of the
-    /// sends (after `owned_sends` took the uploads' lock, so after every
-    /// first upload pushed before), before the copy fence is signalled.
+    /// the bus before a submission's lists go: its wait, or its mark where
+    /// it waits at the sends, comes right after the fed heap's writes in
+    /// flight are met, on either branch of the sends (after `owned_sends`
+    /// took the uploads' lock, so after every first upload pushed before),
+    /// before the copy fence is signalled.
     #[test]
-    fn the_submission_waits_for_the_bus_writer_right_after_the_fed_heaps_writes() {
+    fn the_submission_takes_the_writers_mark_right_after_the_fed_heaps_writes() {
         let host = include_str!("host.rs").replace("\r\n", "\n");
         let from = host.find("\n    fn submit<'a>(").expect("the submission");
         let body = &host[from..from + host[from..].find("\n    }\n").expect("its end")];
         let settle = once(body, "\n        crate::heapfeed::before_lists();\n");
-        let writer = once(body, "\n        crate::buswrite::before_lists();\n");
+        let writer = once(body, "\n        let writer = crate::buswrite::before_lists();\n");
         let signal = once(body, "\n        self.signal_copies();\n");
         assert!(settle < writer && writer < signal, "after the fed heap's writes, before the signal");
         let between: Vec<&str> = body[settle..writer].lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("//")).collect();
         assert_eq!(between, ["crate::heapfeed::before_lists();"], "nothing between the two waits");
+    }
+
+    /// Where a submission took the bus writer's mark, its lists go behind
+    /// the writer right before they are sent, on either path: sent ahead
+    /// (`late`), before the queues' order is held (a wait on the CPU would
+    /// hold it) and before the lists go; waited for, after the wait for the
+    /// copy queue and before the lists go.
+    #[test]
+    fn the_lists_go_behind_the_writer_where_they_are_sent_on_either_path() {
+        let body = &host_fn_lf("submit<'a>");
+        let mark = once(body, "let writer = crate::buswrite::before_lists();");
+        let card = once(body, "let card = self.card_before(runs, &back, flown, writer);");
+        let late = once(body, "\n            if let Some(mark) = writer {\n                self.behind_writer(queue, mark);\n            }\n");
+        let execute = once(body, "let signalled = crate::submitzones::host(|| {");
+        let ordered = once(body, "let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());\n                    self.behind_fetch();");
+        let sent = once(body, "let sent = self.send_groups(&mut submitted, queue, &lists, &ends);");
+        assert!(mark < card && card < late && late < execute && execute < ordered && ordered < sent, "sent ahead");
+        let before: Vec<&str> = body[..late].lines().rev().map(str::trim).filter(|l| !l.starts_with("//")).take(2).collect();
+        assert_eq!(before, ["if late {", "}"], "on the path sent ahead, first thing");
+        let copies = once(body, "\n        self.behind_copies(crate::queues::GRAPHICS);\n");
+        let sync = once(body, "\n        if let Some(mark) = writer {\n            self.behind_writer(crate::queues::GRAPHICS, mark);\n        }\n");
+        let lists = once(body, "self.send_lists(&mut submitted, crate::queues::GRAPHICS, group)");
+        assert!(sent < copies && copies < sync && sync < lists, "waited for");
+    }
+
+    /// card_before's copies between host copies may read or write a host
+    /// copy the bus writer writes in place: the graphics queue, which runs
+    /// them, goes behind the writer's mark first, before the queues' order
+    /// is held.
+    #[test]
+    fn card_befores_copies_go_behind_the_writer_on_the_graphics_queue() {
+        let body = &host_fn_lf("card_before");
+        assert!(body.starts_with("fn card_before(&self, _runs: &[&HostList], back: &[Declared], flown: bool, writer: Option<crate::buswrite::Mark>)"), "{}", &body[..120]);
+        let copies = once(body, "let copies = CARD_COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));");
+        let wait = once(body, "if !copies.is_empty()\n            && let Some(mark) = writer\n        {\n            self.behind_writer(crate::queues::GRAPHICS, mark);\n        }");
+        let ordered = once(body, "let mut order = late().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));");
+        assert!(copies < wait && wait < ordered);
+    }
+
+    /// A queue goes behind the bus writer's mark only past what it was
+    /// behind already ([`writer_wait`]); then the submitting thread waits.
+    #[test]
+    fn a_writer_wait_is_made_only_past_what_the_queue_is_behind() {
+        let body = host_fn("behind_writer");
+        let held = once(body, "let mut waited = self.writer_waited.lock().unwrap_or_else(|e| e.into_inner());");
+        let chosen = once(body, "if writer_wait(&mut waited, queue, mark.value) {");
+        let waits = once(body, "crate::buswrite::HOST_COPIES.wait_for(mark.value);");
+        assert!(held < chosen && chosen < waits);
+    }
+
+    /// [`writer_wait`]: once per mark and queue; a wait on the CPU puts every
+    /// queue behind the mark (a compute submission whose card_before copies
+    /// waited does not wait again for its lists).
+    #[test]
+    fn a_queue_goes_behind_the_writer_once_per_mark_and_a_wait_on_the_cpu_covers_both() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        let mut waited = [0u64; 2];
+        assert!(super::writer_wait(&mut waited, GRAPHICS, 5), "card_before's copies");
+        assert_eq!(waited, [5, 5], "every queue behind it");
+        assert!(!super::writer_wait(&mut waited, COMPUTE, 5), "the compute lists: behind it already");
+        assert!(!super::writer_wait(&mut waited, GRAPHICS, 3), "an older mark");
+        assert!(super::writer_wait(&mut waited, COMPUTE, 7), "a later mark");
+        assert_eq!(waited, [7, 7]);
+    }
+
+    /// Submissions wait for the bus writer at their sends only where
+    /// `LEONIDA_BUSWRITE_WAIT_AT_SEND` asks it, with the writer on, and never
+    /// in diagnostics builds (whose copies are written at the title's events),
+    /// which do not ask the switches either.
+    #[test]
+    fn submissions_wait_for_the_bus_writer_at_their_sends_only_where_asked() {
+        let create = &host_fn_lf("create");
+        let guard = once(
+            create,
+            "if !cfg!(feature = \"diagnostics\")\n            && crate::perf_flags::buswrite_wait_at_send()\n            && crate::perf_flags::hostcopy_inplace_async()\n        {\n            crate::buswrite::HOST_COPIES.wait_at_send();\n        }",
+        );
+        assert_eq!(create.matches("wait_at_send()").count(), 2, "the switch and the call, nowhere else");
+        let _ = guard;
     }
 
     /// A submission's own uploads of objects its lists used under an open
@@ -4137,6 +4256,16 @@ fn create() -> windows::core::Result<Host> {
         // `LEONIDA_ANTILAG2=1`: AMD Anti-Lag 2.0, asked of the driver with the device made
         // (its DLLs are loaded with it), on an AMD card only.
         crate::antilag::start(&device, vendor == Some(0x1002), on_wine());
+        // Where asked, host submissions wait for the bus writer where their
+        // lists are sent ([`Host::behind_writer`]), not before they prepare
+        // them; only with the writer, which diagnostics builds never use
+        // (nor ask its switches).
+        if !cfg!(feature = "diagnostics")
+            && crate::perf_flags::buswrite_wait_at_send()
+            && crate::perf_flags::hostcopy_inplace_async()
+        {
+            crate::buswrite::HOST_COPIES.wait_at_send();
+        }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -4153,6 +4282,7 @@ fn create() -> windows::core::Result<Host> {
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
+            writer_waited: Mutex::new([0; 2]),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -9943,6 +10073,20 @@ impl Host {
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
 
+    /// Host queue `queue` runs nothing sent to it from here on before the
+    /// bus writer landed every job up to `mark`, the submission's mark
+    /// (`crate::buswrite::before_lists`, where submissions wait at their
+    /// sends, `LEONIDA_BUSWRITE_WAIT_AT_SEND`): unless the queue is behind it
+    /// already ([`writer_wait`]), the submitting thread waits for it here.
+    /// Called under the submission lock, right before what reads the copies
+    /// goes to the queue.
+    fn behind_writer(&self, queue: usize, mark: crate::buswrite::Mark) {
+        let mut waited = self.writer_waited.lock().unwrap_or_else(|e| e.into_inner());
+        if writer_wait(&mut waited, queue, mark.value) {
+            crate::buswrite::HOST_COPIES.wait_for(mark.value);
+        }
+    }
+
     /// Ahead of submission `number`'s lists and of everything else of it:
     /// the pieces' bytes waiting to go up (`crate::pieces`), on the copy
     /// queue, as the title's pager puts its page mappings on a copy queue of
@@ -10664,7 +10808,7 @@ impl Host {
     /// `flown`: the submission is sent ahead with [`late`]. Its compare
     /// then stores the hashes it makes (see [`flagged_pieces`] and
     /// `crate::shadow`'s notes on the relay).
-    fn card_before(&self, _runs: &[&HostList], back: &[Declared], flown: bool) -> Option<CardPlan> {
+    fn card_before(&self, _runs: &[&HostList], back: &[Declared], flown: bool, writer: Option<crate::buswrite::Mark>) -> Option<CardPlan> {
         let _zone = leonida_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy in card memory.
@@ -10689,6 +10833,19 @@ impl Host {
                 Some((latest, named))
             })
             .flatten();
+        // The submission's copies between host copies ([`copy_late`],
+        // [`refresh_late`]).
+        let copies = CARD_COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        // They may read or write a host copy the bus writer writes in place
+        // (a taken buffer's, a buffer object's): where the submission took
+        // the writer's mark, the graphics queue, which runs them, goes
+        // behind it first ([`Host::behind_writer`]), before the order of the
+        // queue is held (a wait on the CPU would hold it too).
+        if !copies.is_empty()
+            && let Some(mark) = writer
+        {
+            self.behind_writer(crate::queues::GRAPHICS, mark);
+        }
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = late().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -10700,9 +10857,6 @@ impl Host {
             None => 0,
         };
         let mut dirty = crate::shadow::card_dirty(sent_as);
-        // The submission's copies between host copies ([`copy_late`],
-        // [`refresh_late`]).
-        let copies = CARD_COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));
         if declared.is_empty() && dirty.is_empty() && copies.is_empty() {
             return None;
         }
@@ -13042,7 +13196,10 @@ impl Host {
         // the time since this thread's last enqueue, without that wait.
         crate::submitpath::lists_reached();
         crate::heapfeed::before_lists();
-        crate::buswrite::before_lists();
+        // The bus writer's jobs pushed so far land before the lists run:
+        // waited for here, or, where the submission waits at its sends, the
+        // mark it waits for there ([`Host::behind_writer`]).
+        let writer = crate::buswrite::before_lists();
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.
@@ -13059,7 +13216,7 @@ impl Host {
         crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
-        let card = self.card_before(runs, &back, flown);
+        let card = self.card_before(runs, &back, flown, writer);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -13124,6 +13281,11 @@ impl Host {
             crate::deferrec::joined(started);
         }
         if late {
+            // Behind the bus writer's mark, before the order of the queues is
+            // held (a wait on the CPU would hold it too).
+            if let Some(mark) = writer {
+                self.behind_writer(queue, mark);
+            }
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
@@ -13234,8 +13396,12 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Sync);
         submitting(2, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
-        // Behind every copy the copy queue was sent so far, as above.
+        // Behind every copy the copy queue was sent so far, as above, and
+        // behind the bus writer's mark.
         self.behind_copies(crate::queues::GRAPHICS);
+        if let Some(mark) = writer {
+            self.behind_writer(crate::queues::GRAPHICS, mark);
+        }
         let mut copy_capture = capture.map(|out| (out, self.present_compute_cutoff(&submitted)));
         for (i, group) in groups.iter().enumerate() {
             let _zone = leonida_tracy::zone!("synchronous submission: run and wait");
