@@ -340,6 +340,27 @@ pub(super) fn missing_wide_variants() -> usize {
         .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
 }
 
+/// The programs whose replacement writes or reads the shadow atlas in the
+/// layout before the translations' (`leonida_shader::emit::by_hash`): beside
+/// them it spoils the picture. Their files are never used, a folder named or
+/// not: the scripts of older packages still name theirs.
+const OLD_SHADOW_ATLAS: [&str; 7] = [
+    "002e93a6cc2aa355",
+    "07c93bfb77fecebb",
+    "0e64f14fae060d04",
+    "96ccb14ef981fd85",
+    "b1eb5db361c10621",
+    "c07823591d4c66c0",
+    "dbdbf36298727135",
+];
+
+/// Whether a file of a replacements' folder is for a program of
+/// [`OLD_SHADOW_ATLAS`] (its container, or a declaration beside it).
+fn old_shadow_atlas(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    name.split_once('.').is_some_and(|(hash, _)| OLD_SHADOW_ATLAS.iter().any(|old| hash.eq_ignore_ascii_case(old)))
+}
+
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
@@ -349,6 +370,16 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     paths.sort();
     // The names as this pass saw them, for the warning below (no second listing).
     let names = file_names(&paths);
+    let (old, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| old_shadow_atlas(p));
+    if !old.is_empty() {
+        tracing::warn!(
+            folder = %dir.display(),
+            "shader replacements: {} files of programs whose replacement has the older layout of the shadow atlas are \
+             not used ({}); the translations are",
+            old.len(),
+            file_names(&old).join(", ")
+        );
+    }
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
@@ -1239,6 +1270,40 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+
+    /// A container the reader takes: a compute program of no instruction and a `PSV0` of no binding.
+    fn empty_compute() -> Vec<u8> {
+        let words = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let dxil = words(&[0x5_0066, 7, u32::from_le_bytes(*b"DXIL"), 0x106, 16, 4, u32::from_le_bytes(*b"BC\xC0\xDE")]);
+        let psv = words(&[0, 0]);
+        let mut bytes = b"DXBC".to_vec();
+        bytes.extend_from_slice(&[0; 16]);
+        let first = 40u32;
+        let second = first + 8 + dxil.len() as u32;
+        bytes.extend_from_slice(&words(&[1, second + 8 + psv.len() as u32, 2, first, second]));
+        for (name, part) in [(b"DXIL", &dxil), (b"PSV0", &psv)] {
+            bytes.extend_from_slice(name);
+            bytes.extend_from_slice(&words(&[part.len() as u32]));
+            bytes.extend_from_slice(part);
+        }
+        bytes
+    }
+
+    /// The files with the older layout of the shadow atlas are left out of a folder that is named, and they alone.
+    #[test]
+    fn the_older_shadow_atlas_files_of_a_named_folder_are_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let container = empty_compute();
+        let kept = "0000000000000001";
+        for hash in super::OLD_SHADOW_ATLAS.into_iter().chain([kept]) {
+            std::fs::write(dir.path().join(format!("{hash}.compute.dxil")), &container).unwrap();
+        }
+        // The container by itself is a usable one.
+        super::load(&dir.path().join(format!("{}.compute.dxil", super::OLD_SHADOW_ATLAS[0]))).map(|_| ()).unwrap();
+        let files = super::read(dir.path()).unwrap();
+        assert_eq!(files.keys().map(|(hash, _)| hash.as_str()).collect::<Vec<_>>(), [kept]);
+        assert!(super::old_shadow_atlas(std::path::Path::new("C07823591D4C66C0.compute.views")));
+    }
 
     #[test]
     fn replacement_hash_uses_inline_u64_and_preserves_filename_format() {
