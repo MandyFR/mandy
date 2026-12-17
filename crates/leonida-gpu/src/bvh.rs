@@ -31,7 +31,8 @@ pub(crate) fn hooked() -> bool {
 }
 
 /// Reads a `T` of title memory at `at` (any title address); None if it is
-/// not readable.
+/// not readable. In place first with `LEONIDA_RT_FAST_READ`
+/// ([`crate::rt::read_bytes`]).
 fn read<T: Copy + Default>(at: u64) -> Option<T> {
     if at == 0 {
         return None;
@@ -39,7 +40,7 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
-    crate::host::read_into(at as *const u8, bytes).then_some(v)
+    crate::rt::read_bytes(at, bytes).then_some(v)
 }
 
 /// The bytes of an index buffer in the console's packed format (DXGI
@@ -61,7 +62,7 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     };
     let blocks = u64::from(d0 & 0x1FFFF);
     let mut records = vec![0u8; (blocks * 16) as usize];
-    if records.is_empty() || crate::host::read_into((ib + 12) as *const u8, &mut records) {
+    if records.is_empty() || crate::rt::read_bytes(ib + 12, &mut records) {
         packed_indices_len(d0, d1, &records)
     } else {
         // The records could not be read: the furthest placement falls back

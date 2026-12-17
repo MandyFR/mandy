@@ -109,6 +109,8 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+pub(crate) mod opt;
+
 /// The pool's size, `LEONIDA_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
@@ -2485,15 +2487,39 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 // ---- the hooks ----
 
-/// Reads a `T` of title memory.
+/// Reads a `T` of title memory: from this thread's open window when it holds it
+/// (`LEONIDA_RT_ONE_READ`, [`opt::windowed`]), else [`read_bytes`].
 fn read<T: Copy + Default>(at: u64) -> Option<T> {
+    if let Some(v) = opt::windowed(at) {
+        return Some(v);
+    }
     if at == 0 {
         return None;
     }
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
-    crate::host::read_into(at as *const u8, bytes).then_some(v)
+    read_bytes(at, bytes).then_some(v)
+}
+
+/// Reads title memory at `at` into `bytes`; false if a page of it is not readable. With
+/// `LEONIDA_RT_FAST_READ` the copy in place is tried first ([`crate::safecopy::copy_in_place`]:
+/// a fault goes to the vectored handler's backstop, and the read to the kernel; a guard page,
+/// where a wrong address meets another thread's stack, gets its guard back and the read fails
+/// without the kernel): where no view of the runtime's shows the descriptions the title hands
+/// a call, [`crate::host::read_into`] reads them through the kernel, a call each. Also the
+/// console's packed index buffers' block records and header ([`crate::bvh`]).
+#[track_caller]
+pub(crate) fn read_bytes(at: u64, bytes: &mut [u8]) -> bool {
+    use crate::safecopy::InPlace;
+    if crate::perf_flags::rt_fast_read() && at >= 0x1_0000 {
+        match crate::safecopy::copy_in_place(at as *const u8, bytes.as_mut_ptr(), bytes.len()) {
+            InPlace::Done => return true,
+            InPlace::Guard => return false,
+            InPlace::Faulted => {}
+        }
+    }
+    crate::host::read_into(at as *const u8, bytes)
 }
 
 /// One structure of a call, as the host builds it.
@@ -2560,14 +2586,23 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     let count = u64::from(count.min(4096));
+    // The call's descriptions, in one read with `LEONIDA_RT_ONE_READ` ([`Records`]).
+    let records = Records::read(descs as u64, count);
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
-    let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+    let scratches: Vec<u64> = (0..count).map(|i| records.u64(i, 0x28).unwrap_or(0)).collect();
+    // With `LEONIDA_RT_ONE_READ`, in order: the next one is found by halving, not by a pass
+    // over all ([`next_scratch`]).
+    let ordered = records.whole().then(|| {
+        let mut s = scratches.clone();
+        s.sort_unstable();
+        s
+    });
     let mut jobs = Vec::new();
     for i in 0..count {
         let d = descs as u64 + i * 80;
-        let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
-        let posts = post_asks(d);
+        let Some(dest) = records.u64(i, 0).filter(|&a| a != 0) else { continue };
+        let posts = post_asks(records.u32(i, 0x30), records.u64(i, 0x38));
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
             size_job(ready, &mut job);
@@ -2585,7 +2620,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let Some((block, span, capacity)) = placed(dest, need, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
+            let all = ordered.as_ref().map_or((&scratches[..], false), |o| (&o[..], true));
+            let Some(scratch) = title_scratch(dest, scratches[i as usize], all) else { continue };
             job.block = Some(block);
             job.span = span.map(|s| (s, need));
             job.capacity = capacity;
@@ -2600,14 +2636,14 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// title's scratch buffer (`rt_BuildBvhBatch_dup` hands each build of a batch the next range
 /// of it, on 256 bytes, of the size its prebuild returned, the host's), as the host address
 /// of the buffer's copy, and the bytes to the next build's range in the same call (`all`, the
-/// call's scratch addresses) or to the buffer's end. The title's buffer is memory the card
+/// call's scratch addresses, and whether they are in order) or to the buffer's end. The title's buffer is memory the card
 /// owns (`gbuf_new_rw_transient`: the alias pool or the write-combined heap), whose copy is a
 /// buffer in the card's memory with unordered access that nothing copies in or out
 /// (`crate::shadow`, `owned_copy`), kept by the list it is used on; between batches that
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted (the record at `dest` ends), when the description names no scratch, the address
 /// is in no memory the card owns, or its host address is not on 256 bytes.
-fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
+fn title_scratch(dest: u64, at: u64, all: (&[u64], bool)) -> Option<(u64, u64)> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
@@ -2627,7 +2663,7 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
         return refuse(C_SCRATCH_NOT_OWNED);
     };
     let left = copy.left(at);
-    let range = all.iter().filter(|&&s| s > at).min().map_or(left, |&next| (next - at).min(left));
+    let range = next_scratch(all.0, all.1, at).map_or(left, |next| (next - at).min(left));
     let gpu = copy.gpu(at);
     // D3D12 wants a build's scratch on 256 bytes; the title's are (its cursor steps by 256 from
     // its buffer's start), so the host's are when the copy begins where the title's buffer does.
@@ -2638,15 +2674,75 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
     Some((gpu, range))
 }
 
-/// The compacted-size asks of the 80-byte build description at `d`: its post-build
-/// descriptions (count at +0x30, pointer at +0x38; each D3D12's 16 bytes, the destination
-/// then the info type). Asks of another type are counted and not answered (the first of each
-/// type said once).
-fn post_asks(d: u64) -> Vec<u64> {
-    let (Some(n), Some(at)) = (read::<u32>(d + 0x30), read::<u64>(d + 0x38)) else { return Vec::new() };
+/// The first scratch address of `all` (in order when `sorted`) after `at`.
+fn next_scratch(all: &[u64], sorted: bool, at: u64) -> Option<u64> {
+    if sorted {
+        return all.get(all.partition_point(|&s| s <= at)).copied();
+    }
+    all.iter().filter(|&&s| s > at).min().copied()
+}
+
+/// A call's 80-byte build descriptions at `at`: with `LEONIDA_RT_ONE_READ` read in one go
+/// ([`read_bytes`]) and their fields taken from those bytes; else, or where the whole could
+/// not be read, each field read alone as it is wanted.
+struct Records {
+    at: u64,
+    words: Option<Vec<u64>>,
+}
+
+impl Records {
+    fn read(at: u64, count: u64) -> Self {
+        if !crate::perf_flags::rt_one_read() || at < 0x1_0000 || count == 0 {
+            return Records { at, words: None };
+        }
+        let mut words = vec![0u64; (count * 10) as usize];
+        // SAFETY: plain data of that many bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), words.len() * 8) };
+        let read = read_bytes(at, bytes);
+        Records { at, words: read.then_some(words) }
+    }
+
+    /// Whether the descriptions were read in one go.
+    fn whole(&self) -> bool {
+        self.words.is_some()
+    }
+
+    /// The `u64` at `off` (on 8 bytes) of description `i`.
+    fn u64(&self, i: u64, off: u64) -> Option<u64> {
+        match &self.words {
+            Some(w) => w.get((i * 10 + off / 8) as usize).copied(),
+            None => read::<u64>(self.at + i * 80 + off),
+        }
+    }
+
+    /// The `u32` at `off` (on 4 bytes) of description `i`.
+    fn u32(&self, i: u64, off: u64) -> Option<u32> {
+        match &self.words {
+            Some(_) => self.u64(i, off & !7).map(|v| (v >> (8 * (off & 4))) as u32),
+            None => read::<u32>(self.at + i * 80 + off),
+        }
+    }
+}
+
+/// The compacted-size asks of an 80-byte build description, by its post-build descriptions'
+/// count (+0x30) and pointer (+0x38) (each D3D12's 16 bytes, the destination then the info
+/// type); none where either could not be read. Asks of another type are counted and not
+/// answered (the first of each type said once).
+fn post_asks(n: Option<u32>, at: Option<u64>) -> Vec<u64> {
+    let (Some(n), Some(at)) = (n, at) else { return Vec::new() };
     let mut asks = Vec::new();
     for p in 0..u64::from(n.min(16)) {
-        let (Some(dest), Some(kind)) = (read::<u64>(at + p * 16), read::<u32>(at + p * 16 + 8)) else { continue };
+        let read_both = || {
+            if crate::perf_flags::rt_one_read() {
+                // The destination and the info type, in one read.
+                let [lo, hi, kind] = read::<[u32; 3]>(at + p * 16)?;
+                return Some((u64::from(lo) | u64::from(hi) << 32, kind));
+            }
+            // Both read, as before the switch, whatever the first gives.
+            let (dest, kind) = (read::<u64>(at + p * 16), read::<u32>(at + p * 16 + 8));
+            Some((dest?, kind?))
+        };
+        let Some((dest, kind)) = read_both() else { continue };
         if dest == 0 {
             continue;
         }
@@ -3058,9 +3154,13 @@ fn size_job(ready: &Ready, job: &mut Job) {
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
     let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
+    if opt::prebuild_known(&inputs, &geometries, &mut job.info) {
+        return;
+    }
     let _work = crate::phasework::enter(crate::phasework::Kind::CardSizes);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    opt::prebuild_asked(&job.info);
 }
 
 thread_local! {
@@ -3114,6 +3214,7 @@ struct Header {
 }
 
 fn header(at: u64) -> Result<Header, Refusal> {
+    let _window = opt::window(at, 24);
     let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
         (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
     else {
@@ -3154,6 +3255,7 @@ struct Described {
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
+    let _window = opt::window(g, 56);
     let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
     let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
     if r(g)? != 0 {
@@ -3266,9 +3368,13 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        if opt::prebuild_known(&inputs, &geometries, &mut info) {
+            return Ok((h.top, h.top.then_some(h.count), info));
+        }
         let _work = crate::phasework::enter(crate::phasework::Kind::CardSizes);
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        opt::prebuild_asked(&info);
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -3526,6 +3632,44 @@ fn next_indexed<'a, T>(items: &'a [(usize, T)], cursor: &mut usize, index: usize
     }
     *cursor += 1;
     Some(item)
+}
+
+#[cfg(test)]
+mod one_read_tests {
+    use super::{Records, next_scratch};
+
+    #[test]
+    fn the_next_scratch_is_the_same_found_in_order_or_by_a_pass() {
+        let all = [0x5000u64, 0x1000, 0, 0x3000, 0x3000, 0x9000];
+        let mut sorted = all.to_vec();
+        sorted.sort_unstable();
+        for at in [0, 0x800, 0x1000, 0x2000, 0x3000, 0x5000, 0x9000, 0xA000] {
+            assert_eq!(next_scratch(&sorted, true, at), next_scratch(&all, false, at), "{at:#x}");
+        }
+        assert_eq!(next_scratch(&sorted, true, 0), Some(0x1000));
+        assert_eq!(next_scratch(&sorted, true, 0x1000), Some(0x3000));
+        assert_eq!(next_scratch(&sorted, true, 0x3000), Some(0x5000), "past both at the same address");
+        assert_eq!(next_scratch(&sorted, true, 0x9000), None);
+        assert_eq!(next_scratch(&[], true, 0x9000), None);
+    }
+
+    #[test]
+    fn a_descriptions_fields_come_from_the_words_read_in_one_go() {
+        let mut words = vec![0u64; 20];
+        words[10] = 0xAAAA_0000_BBBB;
+        words[10 + 5] = 0x1_0000_002A;
+        words[10 + 6] = 0x0000_0007_0000_0003;
+        words[10 + 7] = 0xBEEF;
+        let r = Records { at: 0, words: Some(words) };
+        assert!(r.whole());
+        assert_eq!(r.u64(1, 0), Some(0xAAAA_0000_BBBB), "the destination");
+        assert_eq!(r.u64(1, 0x28), Some(0x1_0000_002A), "the scratch");
+        assert_eq!(r.u32(1, 0x30), Some(3), "the post-build count, low half");
+        assert_eq!(r.u32(1, 0x34), Some(7), "the high half");
+        assert_eq!(r.u64(1, 0x38), Some(0xBEEF), "the post-build descriptions");
+        assert_eq!(r.u64(0, 0), Some(0), "the first description");
+        assert_eq!(r.u64(2, 0), None, "past the call's descriptions");
+    }
 }
 
 #[cfg(test)]

@@ -46,7 +46,11 @@
 //! routine's) sends the thread to the failure return, and the kernel then
 //! reads the range. The reads above
 //! expect none; one reader relies on it ([`copy_known`] of memory that
-//! may be gone). Guard pages and stack overflows are not taken.
+//! may be gone). A guard page met by the copy (another thread's stack,
+//! where a wrong address can land): the kernel takes the guard off as it
+//! raises the exception, so the handler puts it back on that page and
+//! sends the copy to its own return ([`InPlace::Guard`]), and the reader
+//! does not ask the kernel for that range. Stack overflows are not taken.
 
 #[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
@@ -74,6 +78,12 @@ std::arch::global_asm!(
     ".globl leonida_read_in_place_fault",
     "leonida_read_in_place_fault:",
     "mov eax, 1",
+    "pop rsi",
+    "pop rdi",
+    "ret",
+    ".globl leonida_read_in_place_guard",
+    "leonida_read_in_place_guard:",
+    "mov eax, 2",
     "pop rsi",
     "pop rdi",
     "ret",
@@ -213,7 +223,7 @@ std::arch::global_asm!(
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
-    /// faulted (part of `dst` may be written).
+    /// faulted, 2 if it met a guard page (part of `dst` may be written).
     fn leonida_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// The same by AVX2 for every length (`LEONIDA_GUEST_READ_FAST`): heads
     /// to a 32 byte boundary of the destination by 1, 2, 4, 8 and 16 bytes,
@@ -222,6 +232,8 @@ unsafe extern "C" {
     /// The copy instruction, and where a fault in it goes on.
     static leonida_read_in_place_at: u8;
     static leonida_read_in_place_fault: u8;
+    /// Where it goes on from a guard page.
+    static leonida_read_in_place_guard: u8;
     /// The fast routine's copy instructions `[at, end)`, and where a fault
     /// in them goes on.
     static leonida_read_in_place_fast_at: u8;
@@ -382,13 +394,37 @@ fn install() {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
     };
+    /// `STATUS_GUARD_PAGE_VIOLATION`.
+    const STATUS_GUARD_PAGE_VIOLATION: NTSTATUS = 0x8000_0001_u32 as NTSTATUS;
+    /// Puts `PAGE_GUARD` back on the page holding `at` (as `leonida_hle`'s
+    /// `memcheck` does).
+    ///
+    /// # Safety
+    ///
+    /// Callable from the handler: two kernel calls, no allocation, no lock.
+    unsafe fn rearm_guard(at: usize) {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, VirtualProtect, VirtualQuery,
+        };
+        // SAFETY: plain data, filled by the call.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own address space into a value of ours.
+        let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if got == 0 || info.State != MEM_COMMIT || info.Protect & PAGE_GUARD != 0 {
+            return;
+        }
+        let mut old = 0u32;
+        // SAFETY: one page of our own address space; only the guard bit is added.
+        unsafe { VirtualProtect(at as *const _, 1, info.Protect | PAGE_GUARD, &mut old) };
+    }
     unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched and the
         // faulting thread's context.
         unsafe {
             let r = &*(*info).ExceptionRecord;
             let code = r.ExceptionCode;
-            if code != EXCEPTION_ACCESS_VIOLATION as NTSTATUS && code != EXCEPTION_IN_PAGE_ERROR as NTSTATUS {
+            let guard = code == STATUS_GUARD_PAGE_VIOLATION;
+            if !guard && code != EXCEPTION_ACCESS_VIOLATION as NTSTATUS && code != EXCEPTION_IN_PAGE_ERROR as NTSTATUS {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let context = &mut *(*info).ContextRecord;
@@ -396,12 +432,30 @@ fn install() {
             let fast_at = std::ptr::addr_of!(leonida_read_in_place_fast_at) as usize;
             let fast_end = std::ptr::addr_of!(leonida_read_in_place_fast_end) as usize;
             if rip >= fast_at && rip < fast_end {
-                // As below, for a copy instruction of the fast routine.
+                // As below, for a copy instruction of the fast routine: a guard page
+                // has its guard put back, and the kernel's read then fails there.
+                if guard && r.NumberParameters >= 2 {
+                    rearm_guard(r.ExceptionInformation[1]);
+                }
                 context.Rip = std::ptr::addr_of!(leonida_read_in_place_fast_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
+            // Only a fault on our own copy instruction is ours; a guard page
+            // met anywhere else goes on to its owner.
             if rip != std::ptr::addr_of!(leonida_read_in_place_at) as usize {
                 return EXCEPTION_CONTINUE_SEARCH;
+            }
+            if guard {
+                // A guard page (another thread's stack): the kernel took the
+                // guard off the page as it raised this, so put it back (its
+                // owner's stack still grows through it), and fail the copy
+                // at once: the kernel's read fails there too (it leaves the
+                // guard on), so asking it would only cost a call.
+                if r.NumberParameters >= 2 {
+                    rearm_guard(r.ExceptionInformation[1]);
+                }
+                context.Rip = std::ptr::addr_of!(leonida_read_in_place_guard) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
             }
             // Not expected (the source is known readable, the destination
             // is ours): the kernel reads the range, as it would have.
@@ -573,17 +627,42 @@ pub(crate) fn steps_line(frames: f64) {
 /// written): the caller then reads through the kernel or gives up. `dst`
 /// is mapped writable memory of ours of `len` bytes.
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    copy_in_place(src, dst, len) == InPlace::Done
+}
+
+/// How a copy in place with nothing asked first went ([`copy_in_place`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InPlace {
+    /// Every byte copied.
+    Done,
+    /// A page faulted (not mapped, not readable, an in-page error), or there
+    /// is no copy in place on this architecture: the kernel may read the
+    /// range.
+    Faulted,
+    /// The copy met a guard page, whose guard is put back: the range is no
+    /// title memory (a thread's stack), and the kernel is not to touch it.
+    Guard,
+}
+
+/// [`copy_known`], saying how it went. Part of `dst` may be written unless
+/// [`InPlace::Done`].
+pub(crate) fn copy_in_place(src: *const u8, dst: *mut u8, len: usize) -> InPlace {
     #[cfg(target_arch = "x86_64")]
     {
         install();
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
-        // bytes; a fault reading the source goes to the failure return.
-        unsafe { read_in_place(dst, src, len) == 0 }
+        // bytes; a fault reading the source goes to the failure return, a
+        // guard page to its own.
+        match unsafe { read_in_place(dst, src, len) } {
+            0 => InPlace::Done,
+            2 => InPlace::Guard,
+            _ => InPlace::Faulted,
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = (src, dst, len);
-        false
+        InPlace::Faulted
     }
 }
 
@@ -803,5 +882,92 @@ mod tests {
                 assert_eq!((a, b), (1, 1), "a read one byte past the source, len {len}");
             }
         }
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE,
+        VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+    };
+
+    const GUARD_CHILD: &str = "LEONIDA_SAFECOPY_GUARD_CHILD";
+    const CHILD_TEST: &str = "safecopy::tests::a_guard_page_fails_the_copy_and_keeps_the_guard";
+
+    fn protection_of(at: usize) -> u32 {
+        // SAFETY: plain data, filled by the call.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own address space.
+        let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        assert_ne!(got, 0);
+        info.Protect
+    }
+
+    /// Two pages of 7s, the second then given `second`.
+    fn two_pages(second: u32) -> usize {
+        // SAFETY: a fresh allocation of ours.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        // SAFETY: our own two committed pages.
+        unsafe { (base as *mut u8).write_bytes(7, 0x2000) };
+        let mut old = 0u32;
+        // SAFETY: our own page.
+        assert_ne!(unsafe { VirtualProtect((base + 0x1000) as *const _, 0x1000, second, &mut old) }, 0);
+        base
+    }
+
+    fn free(base: usize) {
+        // SAFETY: our own allocation.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// What the child does: copies into a guard page fail as such and leave
+    /// the guard on; the ray tracing read in place (on in the child) fails
+    /// there without taking the guard off; a page with no access is a fault.
+    fn guard_probe() {
+        let mut buf = [0u8; 16];
+        let base = two_pages(PAGE_READWRITE | PAGE_GUARD);
+        let guard = base + 0x1000;
+        assert_eq!(copy_in_place(base as *const u8, buf.as_mut_ptr(), 16), InPlace::Done);
+        assert_eq!(buf, [7; 16]);
+        assert_eq!(copy_in_place((guard - 8) as *const u8, buf.as_mut_ptr(), 16), InPlace::Guard, "into the guard page");
+        assert_ne!(protection_of(guard) & PAGE_GUARD, 0, "the guard is put back");
+        assert_eq!(copy_in_place(guard as *const u8, buf.as_mut_ptr(), 4), InPlace::Guard, "again: the guard holds");
+        assert_ne!(protection_of(guard) & PAGE_GUARD, 0);
+        assert!(!copy_known(guard as *const u8, buf.as_mut_ptr(), 4));
+        assert_ne!(protection_of(guard) & PAGE_GUARD, 0);
+        assert!(crate::perf_flags::rt_fast_read(), "the child runs with LEONIDA_RT_FAST_READ=1");
+        assert!(!crate::rt::read_bytes(guard as u64, &mut buf[..4]), "the ray tracing read fails there");
+        assert_ne!(protection_of(guard) & PAGE_GUARD, 0, "the ray tracing read leaves the guard on");
+        let mut whole = [0u8; 8];
+        assert!(crate::rt::read_bytes((base + 0x100) as u64, &mut whole), "a readable page is read");
+        assert_eq!(whole, [7; 8]);
+        free(base);
+        let base = two_pages(PAGE_NOACCESS);
+        assert_eq!(copy_in_place((base + 0x1000) as *const u8, buf.as_mut_ptr(), 4), InPlace::Faulted);
+        free(base);
+    }
+
+    /// Runs in a child process: a guard page met by the copy without the
+    /// handler's case kills the process (`0x80000001`), which a test cannot
+    /// survive.
+    #[test]
+    fn a_guard_page_fails_the_copy_and_keeps_the_guard() {
+        if std::env::var_os(GUARD_CHILD).is_some() {
+            guard_probe();
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().expect("test exe"))
+            .args(["--exact", CHILD_TEST, "--test-threads=1", "--nocapture"])
+            .env(GUARD_CHILD, "1")
+            .env("LEONIDA_RT_FAST_READ", "1")
+            .output()
+            .expect("child process");
+        assert!(
+            out.status.success(),
+            "the probe died or failed: {:?}\n{}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // A renamed test makes the child run nothing and exit 0: demand proof it ran.
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("1 passed"), "the child ran no test:\n{stdout}");
     }
 }

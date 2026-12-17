@@ -178,6 +178,10 @@ What Mandy takes from each project, file by file. The short list is in the READM
   held as one set: the idea of doing the heap buffer views pass's work at the present, on a thread of its own, and of
   handing its copies to the list together (`LEONIDA_VIEW_PASS_AHEAD`, `crates/leonida-gpu/src/viewahead.rs`). No code
   is taken: there the pass goes into a list of its own sent ahead; here it stays in the list that takes it.
+  its `a712fff` (v0.6.2) is the source of ray tracing's prebuild sizes kept by the shape of the inputs and of its
+  descriptions read from title memory in one read each, in place first (`crates/leonida-gpu/src/rt/opt.rs`, `Records` and
+  `read_bytes` in `crates/leonida-gpu/src/rt.rs`, `crates/leonida-gpu/src/bvh.rs`; `LEONIDA_RT_PREBUILD_MEMO`, `LEONIDA_RT_ONE_READ`, `LEONIDA_RT_FAST_READ`),
+  taken nearly as written there with their tests; the switches, off by default, and the counts' line are written here.
 - **Kestrel** (GPL-3.0), version 0.15: the early send of the copies queued before a submission to the copy queue
   (`LEONIDA_COPY_EARLY`, `crates/leonida-gpu/src/host.rs` `Host::copy_early`), reimplemented on our submission path.
 - **[larp-more-better/larp-more-better](https://github.com/larp-more-better/larp-more-better)** (GPL-3.0-or-later),
