@@ -27,9 +27,11 @@
 //! up to half a second for the job in hand, then the drain. A writer that is
 //! slow but landing is waited for at its pace. A takeover stops the writer
 //! for the rest of the run. At the process's exit, where the loader ends
-//! every thread but its own, a wait asked from then on is made on the CPU,
-//! and it signals past every job pushed, which also frees a wait put on a
-//! queue before; without one, that wait is left to the loader's deadline.
+//! every thread but its own, a wait asked from then on is made on the CPU
+//! (also where the watch was ended in a takeover, holding the drain's
+//! lock), and it signals past every job pushed, which also frees a wait put
+//! on a queue before; without one, that wait is left to the loader's
+//! deadline.
 //!
 //! A job keeps its destination alive until it has landed (an `Arc`): a
 //! copy let go by the title meanwhile is written and then dropped. Past
@@ -108,6 +110,23 @@ impl Signaller for WriterFence {
     fn gone(&self, why: &str) {
         crate::host::fail(format_args!("the bus writer's fence could not be signalled ({why})"));
     }
+}
+
+/// Whether `thread` ended, however it ended: a thread object is signalled
+/// once its thread ended (a look of no time).
+fn ended(thread: &std::thread::JoinHandle<()>) -> bool {
+    #[cfg(windows)]
+    let ended = {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: a thread's own handle, open for as long as its writer
+        // keeps it (for good); a wait of no time.
+        unsafe { WaitForSingleObject(thread.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+    };
+    #[cfg(not(windows))]
+    let ended = thread.is_finished();
+    ended
 }
 
 /// How long a mark a host queue waits for may stay unsignalled before the
@@ -200,6 +219,9 @@ pub(crate) struct Writer {
     stopped: AtomicBool,
     /// Held by a wait that writes what is left: one at a time, in order.
     draining: Mutex<()>,
+    /// The watch takes the writer over, and holds `draining` for it
+    /// ([`Writer::take_over`]).
+    taking: AtomicBool,
     /// The writer's thread, once started (never joined: it runs for as long
     /// as the process does).
     thread: OnceLock<std::thread::JoinHandle<()>>,
@@ -208,6 +230,8 @@ pub(crate) struct Writer {
     at_send: AtomicBool,
     /// The fence host queues wait on for the writer ([`Writer::gpu_fence`]).
     gpu: OnceLock<Box<dyn Signaller>>,
+    /// The watch's thread, once started (never joined).
+    watcher: OnceLock<std::thread::JoinHandle<()>>,
     /// What the queues wait for, and what was signalled. A leaf lock: only
     /// the fence's signal, and a look of no time whether the writer's thread
     /// is gone, are made under it.
@@ -231,9 +255,11 @@ impl Writer {
             landed_lock: Mutex::new(()),
             stopped: AtomicBool::new(false),
             draining: Mutex::new(()),
+            taking: AtomicBool::new(false),
             thread: OnceLock::new(),
             at_send: AtomicBool::new(false),
             gpu: OnceLock::new(),
+            watcher: OnceLock::new(),
             wants: Mutex::new(Wants { marks: VecDeque::new(), signalled: 0 }),
             gpu_off: AtomicBool::new(false),
             most,
@@ -365,9 +391,10 @@ impl Writer {
         if self.gpu.get().is_some() {
             return false;
         }
-        if std::thread::Builder::new().name("leonida-buswrite-watch".into()).spawn(move || self.watch(watch)).is_err() {
+        let Ok(watcher) = std::thread::Builder::new().name("leonida-buswrite-watch".into()).spawn(move || self.watch(watch)) else {
             return false;
-        }
+        };
+        let _ = self.watcher.set(watcher);
         self.gpu.set(fence).is_ok()
     }
 
@@ -486,7 +513,8 @@ impl Writer {
                 "the bus writer landed nothing for {:.1} ms while a host queue waited for it: the watch lets the job it holds land \
                  for up to {:.1} ms, then writes what is left and signals past it; the writer stops for the rest of the run (later \
                  uploads are written on the title's threads, as with LEONIDA_HOSTCOPY_INPLACE_ASYNC=0), and a job it still holds may \
-                 land later over newer bytes of that copy until its next close ({})",
+                 land later over newer bytes of that copy until its next close; meanwhile the waits on the CPU wait for the takeover, \
+                 among them a close refused while it holds the copies' lock, so the title's other closes wait too ({})",
                 moved.1.elapsed().as_secs_f64() * 1e3,
                 most.as_secs_f64() * 1e3,
                 self.state()
@@ -501,19 +529,23 @@ impl Writer {
     /// are older than what is left); then what is left written here and
     /// every job pushed counted as landed ([`Writer::drain`], which signals
     /// past it). All of it as the one drain under way: a wait on the CPU
-    /// that sees the writer stopped waits for the takeover, and writes
-    /// nothing past the job in hand meanwhile. Counted: a stuck writer's
+    /// that sees the writer stopped waits for the takeover (up to `bound`
+    /// plus the drain; a close refused then waits holding the copies' lock,
+    /// so the title's other closes wait too), and writes nothing past the
+    /// job in hand meanwhile. Counted: a stuck writer's
     /// always, the others' where a queue waited. A destination whose drop
     /// panics does not end the watch.
     fn take_over(&self, in_hand: Option<Duration>) {
+        self.taking.store(true, Ordering::Release);
         let one = self.draining.lock().unwrap_or_else(|e| e.into_inner());
         let counted = in_hand.is_some() || !self.wants.lock().unwrap_or_else(|e| e.into_inner()).marks.is_empty();
         self.stopped.store(true, Ordering::Release);
         if let Some(bound) = in_hand {
             self.let_land(bound);
         }
-        while std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drain_held(&one))).is_err() {}
+        while std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drain_left())).is_err() {}
         drop(one);
+        self.taking.store(false, Ordering::Release);
         if counted {
             self.add(TAKEN_OVER, 1);
         }
@@ -521,20 +553,19 @@ impl Writer {
 
     /// Once the writer is stopped (it takes no further job): waits up to
     /// `bound` for the job its thread holds, if any, to land, that is for
-    /// every job before the first one left in the queue.
+    /// every job before the first one left in the queue. Looked at every
+    /// millisecond, in no wait on a lock or a condition variable: a thread
+    /// ended in such a wait (the loader ends every other thread at the
+    /// process's exit) leaves its wait block, on its freed stack, for the
+    /// next wakeup to touch.
     fn let_land(&self, bound: Duration) {
         let before = {
             let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             q.jobs.front().map_or(q.pushed, |&(seq, _)| seq - 1)
         };
         let until = Instant::now() + bound;
-        let mut held = self.landed_lock.lock().unwrap_or_else(|e| e.into_inner());
-        while self.done() < before {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return;
-            }
-            held = self.landed.wait_timeout(held, left.min(Duration::from_millis(5))).unwrap_or_else(|e| e.into_inner()).0;
+        while self.done() < before && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -654,19 +685,7 @@ impl Writer {
     /// (one that stops on its own sets `stopped`). A thread object is
     /// signalled once its thread ended, however it ended.
     fn gone(&self) -> bool {
-        let Some(thread) = self.thread.get() else { return false };
-        #[cfg(windows)]
-        let gone = {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-            use windows_sys::Win32::System::Threading::WaitForSingleObject;
-            // SAFETY: the thread's own handle, open for as long as the
-            // writer keeps it (for good); a wait of no time.
-            unsafe { WaitForSingleObject(thread.as_raw_handle(), 0) == WAIT_OBJECT_0 }
-        };
-        #[cfg(not(windows))]
-        let gone = thread.is_finished();
-        gone
+        self.thread.get().is_some_and(ended)
     }
 
     /// The jobs left by a writer that stopped, written by the calling
@@ -676,13 +695,38 @@ impl Writer {
     /// and a wait for it must not last for ever (no job is pushed once the
     /// writer stopped). A queue waiting on the writer's fence is signalled
     /// past each job written, and past them all at the end.
+    ///
+    /// While the watch takes the writer over it holds the lock, and the
+    /// loader may end it there at the process's exit: then this waits for
+    /// the lock with looks and sleeps (no wait block left behind, as in
+    /// [`Writer::let_land`]), and once the watch's thread is gone it writes
+    /// what is left without the lock, no other thread running by then,
+    /// rather than wait for the lock until the loader's deadline.
     fn drain(&self) {
-        let one = self.draining.lock().unwrap_or_else(|e| e.into_inner());
-        self.drain_held(&one);
+        if !self.taking.load(Ordering::Acquire) {
+            let one = self.draining.lock().unwrap_or_else(|e| e.into_inner());
+            self.drain_left();
+            drop(one);
+            return;
+        }
+        loop {
+            let one = match self.draining.try_lock() {
+                Ok(one) => Some(one),
+                Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            if one.is_some() || self.watcher.get().is_some_and(ended) {
+                self.drain_left();
+                drop(one);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
-    /// [`Writer::drain`] with its lock held (`_one`).
-    fn drain_held(&self, _one: &std::sync::MutexGuard<'_, ()>) {
+    /// [`Writer::drain`]'s writes, with its lock held (or no other thread
+    /// left: the watch ended in a takeover at the process's exit).
+    fn drain_left(&self) {
         loop {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             let Some((seq, job)) = q.jobs.pop_front() else {
@@ -1045,6 +1089,50 @@ mod tests {
         unsafe {
             assert_ne!(TerminateThread(thread, 0), 0, "ended");
             WaitForSingleObject(thread, INFINITE);
+        }
+    }
+
+    /// The watch's thread, ended from outside while it waits for a stuck
+    /// writer's job in hand in a takeover (so holding the drain's lock), as
+    /// the loader ends every other thread at the process's exit.
+    #[cfg(windows)]
+    fn end_the_watch_in_a_takeover(w: &'static Writer) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::{INFINITE, TerminateThread, WaitForSingleObject};
+        taken_over(w);
+        let thread = w.watcher.get().expect("the watch's thread").as_raw_handle();
+        // SAFETY: the watch's own thread, in its timed wait for the job in
+        // hand; its handle stays open (the writer keeps it).
+        unsafe {
+            assert_ne!(TerminateThread(thread, 0), 0, "ended");
+            WaitForSingleObject(thread, INFINITE);
+        }
+    }
+
+    /// At the process's exit the loader may end the watch in a takeover,
+    /// holding the drain's lock: a wait asked then on the CPU (the loader's
+    /// thread, alone by then) still writes what is left and is back, instead
+    /// of waiting for that lock until the loader's deadline.
+    #[test]
+    fn a_wait_after_the_watch_was_ended_in_a_takeover_writes_what_is_left() {
+        #[cfg(windows)]
+        {
+            let (w, fence) = a_writer_with_fence(1 << 20, Duration::from_secs(2));
+            let (shared, _) = Mem::new(2, true);
+            let gated = Gated::over(&shared);
+            let older = source(&[1, 1]);
+            w.push(Job { dest: gated.clone(), at: 0, src: older.as_ptr() as usize, len: 2 }).ok().expect("queued, held");
+            let (after, _) = Mem::new(2, true);
+            let last = w.push(job(&after, 0, &[3, 3])).ok().expect("queued");
+            assert!(!w.wanted(Mark { value: last }));
+            end_the_watch_in_a_takeover(w);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(w.wait_for(last)).unwrap());
+            rx.recv_timeout(Duration::from_secs(5)).expect("back: written here, not left to the loader's deadline");
+            assert_eq!(after.now(), [3, 3], "what was left, written here");
+            assert!(fence.reaches(last, Duration::from_secs(5)), "{}", w.state());
+            // (The writer's thread, still held, is let go: a test's end.)
+            gated.open();
         }
     }
 
@@ -1936,7 +2024,7 @@ mod tests {
             let from = code.find(&format!("\n    fn {name}(")).expect("the function");
             code[from..from + code[from..].find("\n    }\n").expect("its end")].to_string()
         };
-        for name in ["serve", "drain_held"] {
+        for name in ["serve", "drain_left"] {
             let loop_ = body(name);
             let told = loop_.find("self.landed(seq, job.len);").expect("how far");
             let reached = loop_.find("self.reached(seq);").expect("what it reached signalled");
@@ -1945,7 +2033,7 @@ mod tests {
                 assert!(reached < let_go, "{loop_}");
             }
         }
-        let drain = body("drain_held");
+        let drain = body("drain_left");
         let all = drain.find("self.landed(pushed, 0);").expect("every job pushed counts as landed");
         let past = drain.find("self.reached(pushed);").expect("and is signalled");
         assert!(all < past, "{drain}");
@@ -2105,7 +2193,7 @@ mod tests {
         let run = body("run");
         let (put, fence) = (run.find(".put(").expect("the job written"), run.find("crate::cardwrite::fence();").expect("the fence"));
         assert!(put < fence, "{run}");
-        for name in ["serve", "drain_held"] {
+        for name in ["serve", "drain_left"] {
             let loop_ = body(name);
             let ran = loop_.find("self.run(&job);").expect("the job run");
             let told = loop_.find("self.landed(seq, job.len);").expect("how far");
