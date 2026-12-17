@@ -736,6 +736,16 @@ pub(crate) fn stream_budget_fifths() -> bool {
     env_asked(&ON, "LEONIDA_STREAM_BUDGET_FIFTHS", "the automatic streamed pool budget of an 8 GB card is three fifths of it, not a third")
 }
 
+/// Whether a list keeps the view it made of the fed heap's bytes for a
+/// program that takes a table entry as a slot alone, for its next binds of
+/// the same record (`crate::draw` `State::view_entry`; off by default), not
+/// a new view at each.
+#[inline]
+pub(crate) fn list_byte_views() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_LIST_BYTE_VIEWS", "a list's views of the fed heap's bytes are used again by its later binds")
+}
+
 /// Whether the layer's own texture uploads ahead of a submission (texture
 /// objects', the mip handles', the texture events') go to the graphics queue
 /// in the same `ExecuteCommandLists` call as the title's lists
