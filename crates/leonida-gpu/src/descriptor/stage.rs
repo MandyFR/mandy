@@ -601,6 +601,9 @@ static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 /// sequence is published to [`SEQ`] under the ring's writer lock.
 static RING: LazyLock<super::desc_fast::AtomicChangeRing> =
     LazyLock::new(|| super::desc_fast::AtomicChangeRing::with_capacity(log_len()));
+/// Of [`SEQ`]'s changes, those of title memory: not those told for a mip
+/// handle, whose bit 62 no address has (`crate::mips::HANDLE`).
+static MEMORY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The host copy that answers for addresses in `[start, end)` may be
 /// another from now on (`crate::shadow`): the staged buffer views there
@@ -615,11 +618,18 @@ pub(crate) fn changed(start: u64, end: u64) {
     if super::desc_fast::env_enabled() {
         // Under the ring's writer lock: the counts are in order.
         RING.push_with_seq(start, end, &SEQ);
+        // After the push: who read the count before it finds the change in the ring.
+        if !crate::mips::is_handle(start) {
+            MEMORY_SEQ.fetch_add(1, SeqCst);
+        }
     } else {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
+        if !crate::mips::is_handle(start) {
+            MEMORY_SEQ.fetch_add(1, SeqCst);
+        }
         if log.len() >= log_len() {
             log.pop_front();
         }
@@ -723,6 +733,27 @@ pub(crate) fn moved() -> u64 {
 /// is.
 pub(crate) fn seq() -> u64 {
     SEQ.load(SeqCst)
+}
+
+/// The count an answer for title *memory* (a vertex, index, constant or
+/// other buffer's copy, found by its address) stands by: [`seq`], or with
+/// `LEONIDA_MIPS_SEQ_APART=1` the count of the changes of memory alone. A
+/// change told for a mip handle is of one texture in the place of another:
+/// no range of memory meets it, and no copy of a buffer is another for it.
+/// The title's streaming tells some tens a frame, and each emptied what
+/// every recording thread had kept. Taken and compared as [`seq`] is.
+pub(crate) fn memory_seq() -> u64 {
+    if crate::perf_flags::mips_seq_apart() { MEMORY_SEQ.load(SeqCst) } else { seq() }
+}
+
+/// [`changes_in`] without those told for mip handles, which no buffer's
+/// memory meets (all of them with `LEONIDA_MIPS_SEQ_APART` off).
+pub(crate) fn memory_changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
+    let mut changes = changes_in(after, upto)?;
+    if crate::perf_flags::mips_seq_apart() {
+        changes.retain(|c| !crate::mips::is_handle(c.0));
+    }
+    Some(changes)
 }
 
 /// The changes told with counts in `(after, upto]` as (start, end); `None`
@@ -2779,6 +2810,33 @@ mod tests {
         live.end();
         assert_eq!(*heap.free.lock().unwrap(), [0, 1]);
         assert_eq!(shown(), [None; 2], "free kept and per-frame slots still show a resource");
+    }
+
+    /// What a change for a mip handle is to the kept answers for memory:
+    /// nothing, and a change of memory beside it is told as ever.
+    #[test]
+    fn a_handles_change_is_no_change_of_memory() {
+        let handle = crate::mips::HANDLE | 0x0BAD_0017;
+        let memory = 0x7FF0_0000_1000u64;
+        assert!(crate::mips::is_handle(handle) && !crate::mips::is_handle(memory));
+        // (Other tests tell changes of memory meanwhile: the log says which
+        // are ours.)
+        let before = seq();
+        changed(handle, handle + 1);
+        changed(memory, memory + 64);
+        let told = changes_in(before, seq()).expect("a short log");
+        assert!(told.contains(&(handle, handle + 1)) && told.contains(&(memory, memory + 64)));
+        assert!(met_since(before, (handle, handle + 1)) && met_since(before, (memory + 8, memory + 16)));
+        let of_memory = || changes_in(before, seq()).unwrap().iter().filter(|c| !crate::mips::is_handle(c.0)).count() as u64;
+        // (The log is read before the count and after it: it has every
+        // change the count has.)
+        let first = of_memory();
+        let memories = MEMORY_SEQ.load(SeqCst);
+        changed(handle, handle + 1);
+        let now = MEMORY_SEQ.load(SeqCst);
+        assert!(now - memories <= of_memory() - first, "the handle's change was counted as memory's");
+        changed(memory, memory + 64);
+        assert!(MEMORY_SEQ.load(SeqCst) > memories);
     }
 
     fn init_page(table: &Table, page_idx: usize) {

@@ -2566,55 +2566,109 @@ fn compaction() {
         return;
     }
     let start = std::time::Instant::now();
-    compaction_pass(mode);
+    if crate::perf_flags::tex_compact_thread() {
+        // (Where the thread could not be made, no pass is.)
+        if publish_ready() && new_frame() {
+            compact_soon();
+        }
+    } else {
+        compaction_pass(mode);
+    }
     window_tick(mode, start.elapsed());
+}
+
+/// Whether no pass was asked for this frame yet; one is now.
+fn new_frame() -> bool {
+    let next = crate::frame::current() + 1;
+    COMPACT_FRAME.swap(next, Relaxed) != next
+}
+
+// With `LEONIDA_TEX_COMPACT_THREAD=1` the pass's first two steps, the choice
+// and the new places (up to [`COMPACT_TIME`] of allocator and device calls),
+// are a thread's of ours, outside the submission lock; a submission asks for
+// a pass once a frame and publishes what the last one placed. Nothing of the
+// two steps rests on that lock: the choice is made under the handles' lock,
+// the placements show nothing, and the publication checks each texture again
+// ([`still_movable`]), as it does for placements a held lock left waiting.
+// One pass at a time: the thread makes no new one while placements wait.
+
+static COMPACT_DUE: Mutex<bool> = Mutex::new(false);
+static COMPACT_TOLD: std::sync::Condvar = std::sync::Condvar::new();
+
+fn compact_soon() {
+    static THREAD: std::sync::Once = std::sync::Once::new();
+    THREAD.call_once(|| {
+        let worker = || {
+            crate::host::frame_thread();
+            loop {
+                let mut due = COMPACT_DUE.lock().unwrap_or_else(|e| e.into_inner());
+                while !*due {
+                    due = COMPACT_TOLD.wait(due).unwrap_or_else(|e| e.into_inner());
+                }
+                *due = false;
+                drop(due);
+                if READY.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                    compaction_places(compact_mode());
+                }
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("leonida-tex-compact".into()).spawn(worker) {
+            tracing::warn!(error = %e, "streamed textures: no thread for the compaction, none is made (LEONIDA_TEX_COMPACT_THREAD)");
+        }
+    });
+    *COMPACT_DUE.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    COMPACT_TOLD.notify_one();
 }
 
 fn compaction_pass(mode: Compact) {
     // A pass's placements that found the handles' lock held go first; while
     // they wait, no new pass places more.
-    if !publish_ready() {
+    if !publish_ready() || !new_frame() {
         return;
     }
-    let next = crate::frame::current() + 1;
-    if COMPACT_FRAME.swap(next, Relaxed) == next {
-        return;
+    if compaction_places(mode) {
+        publish_ready();
     }
+}
+
+/// A pass's choice and its textures' new places, left in [`READY`] for
+/// [`publish_ready`]: whether there are any.
+fn compaction_places(mode: Compact) -> bool {
     let figures = crate::cardmem::figures().map(|f| (f.used, f.reserve(), f.target()));
     if !compact_pressed(mode, figures) {
-        return;
+        return false;
     }
     let guarded = guarded();
     if guarded {
-        let Some([_, pooled, taken]) = crate::texheap::pools_held() else { return };
+        let Some([_, pooled, taken]) = crate::texheap::pools_held() else { return false };
         if !guard_lets(pooled, taken, card_over(figures)) {
             COMPACTED[6].fetch_add(1, Relaxed);
-            return;
+            return false;
         }
     }
     let (sparse, room) = match read_listing(crate::texheap::sparse(COMPACT_HEAPS)) {
-        Listing::NoSparse => return,
+        Listing::NoSparse => return false,
         Listing::NoRoom => {
             COMPACTED[5].fetch_add(1, Relaxed);
-            return;
+            return false;
         }
         Listing::Pass(sparse, room) => (sparse, room),
     };
 
-    let Some(host) = crate::host::host() else { return };
-    let Some(order) = choose(&sparse) else { return };
+    let Some(host) = crate::host::host() else { return false };
+    let Some(order) = choose(&sparse) else { return false };
     let budget = if guarded { PassBudget::guarded(room) } else { PassBudget::new(room) };
     let placed = place_moves(host, order, budget.within(COMPACT_TIME));
     if placed.is_empty() {
-        return;
+        return false;
     }
+    // (Before they are there: a submission that finds them asks their age.)
+    READY_FRAME.store(crate::frame::current(), Relaxed);
     let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
     // Only a pass that found it empty ([`publish_ready`] above) gets here.
     debug_assert!(ready.is_empty());
     *ready = placed;
-    drop(ready);
-    READY_FRAME.store(crate::frame::current(), Relaxed);
-    publish_ready();
+    true
 }
 
 /// What the 5 s line of the compaction says, since its last line: the
@@ -4361,14 +4415,21 @@ thread_local! {
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
 pub(crate) fn sent(handle: u64) {
-    with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
-            l.unsent = None;
-            l.sent = true;
-        }
-    });
+    with_mips(|m| sent_in(m, handle));
+}
+
+/// [`sent`] for each of `handles`, with the handles' lock taken once.
+pub(crate) fn all_sent(handles: impl Iterator<Item = u64>) {
+    with_mips(|m| handles.for_each(|handle| sent_in(m, handle)));
+}
+
+fn sent_in(m: &mut Mips, handle: u64) {
+    if let Ok(r) = record(m, handle)
+        && let Some(l) = r.loaded.as_mut()
+    {
+        l.unsent = None;
+        l.sent = true;
+    }
 }
 
 /// A reader's plain image of title level `level` of loaded handle

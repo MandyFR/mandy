@@ -541,6 +541,38 @@ pub(crate) fn mips_trim_try() -> bool {
     env_default_on(&ON, "LEONIDA_MIPS_TRIM_TRY", "the submission does not wait for the mip store's lock to trim it")
 }
 
+/// Whether a mip handle that shows another texture leaves the count of
+/// changes the kept answers for *memory* go by as it is
+/// (`crate::descriptor::stage::memory_seq`; off by default).
+pub(crate) fn mips_seq_apart() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_MIPS_SEQ_APART", "a mip handle that shows another texture leaves the kept buffer copies alone")
+}
+
+/// Whether `Host::mips_send` records its copies in waves (`crate::mipwaves`;
+/// off by default): one barrier call ahead of all the copies that need none
+/// between them, not one at each copy.
+pub(crate) fn mips_send_waves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_MIPS_SEND_WAVES", "the mip handles' copies recorded in waves, one barrier call each")
+}
+
+/// Whether the mip handles a submission's sends show are told to the texture
+/// registry and to the handles' table together (`Host::mips_send`; off by
+/// default), one lock of each for all of them.
+pub(crate) fn mips_shows_together() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_MIPS_SHOWS_TOGETHER", "the mip handles a submission shows told under one lock each, not handle by handle")
+}
+
+/// Whether the compaction's textures are chosen and their new places made on
+/// a thread of the layer's own (`crate::mips` `compaction`; off by default),
+/// not on the submitting thread under the submission lock.
+pub(crate) fn tex_compact_thread() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_TEX_COMPACT_THREAD", "the streamed textures' compaction finds its moves' places on a thread of its own")
+}
+
 /// Whether the `n`th time (from 1) a stability fix acts is worth a line in the
 /// log: the first eight, then each power of two, so that a fix acting every
 /// frame says so without filling the log.

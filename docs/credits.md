@@ -192,6 +192,12 @@ What Mandy takes from each project, file by file. The short list is in the READM
   tests are written here.
   The parts of large indirect dispatches by the picture's size (`LEONIDA_SMART_SPLIT`,
   `crates/leonida-gpu/src/indirect.rs`) come from the same source.
+  larp-more-better v0.6.2 is also where the idea comes from that a mip handle's change of texture is no change for the
+  buffers' kept copies (its `stage::mips_changed`; `LEONIDA_MIPS_SEQ_APART`), reimplemented as a count of its own,
+  and the copies of those handles recorded in waves between barriers (its `emit_mips_waves`;
+  `LEONIDA_MIPS_SEND_WAVES`, `crates/leonida-gpu/src/mipwaves.rs`, written here), and the exchanges told under
+  one lock (its `handles_sent`; `LEONIDA_MIPS_SHOWS_TOGETHER`, written here), and the streamed textures' compaction
+  on a thread (its `compact_soon`; `LEONIDA_TEX_COMPACT_THREAD`, `crates/leonida-gpu/src/mips.rs`).
 - **Kestrel** (GPL-3.0), version 0.15: the early send of the copies queued before a submission to the copy queue
   (`LEONIDA_COPY_EARLY`, `crates/leonida-gpu/src/host.rs` `Host::copy_early`), reimplemented on our submission path.
 - **[larp-more-better/larp-more-better](https://github.com/larp-more-better/larp-more-better)** (GPL-3.0-or-later),
