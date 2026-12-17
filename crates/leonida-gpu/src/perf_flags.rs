@@ -405,6 +405,14 @@ pub(crate) fn shadow_slab_reuse() -> bool {
     env_default_on(&ON, "LEONIDA_SHADOW_SLAB_REUSE", "ranges of small host copies placed again")
 }
 
+/// Whether the card's memory for placed buffers and chunks comes from heaps
+/// by use, small ones on a small card, instead of one pool of 128 MiB heaps
+/// (`LEONIDA_CARD_HEAP_KINDS`, `crate::heaps`; off by default).
+pub(crate) fn card_heap_kinds() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_CARD_HEAP_KINDS", "the card's heaps of placed buffers by use")
+}
+
 /// Whether descriptor record readers use 4,096 hashed stripes and sleep on
 /// the stripe's word (`WaitOnAddress`) after 32 spins, instead of 64 stripes
 /// and 2,048 spins then 1 ms sleeps (`LEONIDA_DESCRIPTOR_READ_PARK`,

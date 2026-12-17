@@ -263,6 +263,17 @@ fn small_card(physical: u64) -> bool {
     physical != 0 && physical < LARGE_CARD_MEMORY
 }
 
+/// Whether the host's card is small ([`small_card`]), asked of it once; false
+/// while there is no host.
+pub(crate) fn small_host_card() -> bool {
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&small) = SMALL.get() {
+        return small;
+    }
+    let Some(host) = crate::host::host_if_initialized() else { return false };
+    *SMALL.get_or_init(|| small_card(host.adapter_memory()))
+}
+
 /// The budget planned with for a system budget of `system` bytes, on a card
 /// found `small` ([`small_card`]), with a margin of `margin` bytes: `system`
 /// less `margin`, never under 2 GiB nor over `system`; on other cards (or

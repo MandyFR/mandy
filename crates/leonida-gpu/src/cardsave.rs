@@ -1,0 +1,54 @@
+//! One line on where the card's memory goes, for the switches that spare it:
+//! with `LEONIDA_CARD_POOLS=1`, every frame line has beside it the card's use,
+//! what each pool holds, and how full the layer's own heaps are, with or
+//! without the switches, so that two runs compare term by term.
+//!
+//! It only reads counts the modules keep anyway; off, it is one read of a
+//! switch each frame line.
+
+use std::sync::OnceLock;
+
+/// `LEONIDA_CARD_POOLS=1`: [`line`] is written.
+fn wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_CARD_POOLS"))
+}
+
+fn mb(bytes: u64) -> u64 {
+    bytes >> 20
+}
+
+/// The line, by the frame line (`crate::hostmem::second`).
+pub(crate) fn line() {
+    if !wanted() {
+        return;
+    }
+    let account = crate::hostmem::now();
+    let pools = account
+        .largest(crate::hostmem::Place::Card)
+        .iter()
+        .map(|&(pool, bytes)| format!("{} {}", pool.name(), mb(bytes)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let card = crate::cardmem::figures().map_or_else(
+        || "no figures".to_owned(),
+        |f| format!("{} of a budget of {}, target {}", mb(f.used), mb(f.unplanned), mb(f.target())),
+    );
+    tracing::info!(
+        "the card's memory by use, MB (LEONIDA_CARD_POOLS): in use {card}; pools: {pools}; {}",
+        parts().join("; ")
+    );
+}
+
+/// What the layer's own heaps hold, a part each.
+fn parts() -> Vec<String> {
+    let [shared, fixed, geometry] = crate::heaps::card_heaps();
+    let heaps = |[n, bytes, taken]: [u64; 3]| format!("{n} heaps {} taken {}", mb(bytes), mb(taken));
+    vec![format!(
+        "placed buffers: {}, ray tracing's {}, geometry's {}, nothing in them {}",
+        heaps(shared),
+        heaps(fixed),
+        heaps(geometry),
+        mb([shared, fixed, geometry].iter().map(|h| h[1] - h[2]).sum()),
+    )]
+}

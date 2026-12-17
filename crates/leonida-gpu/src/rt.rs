@@ -589,18 +589,31 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
 /// caller is.
 #[track_caller]
 fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
+    buffer_in(Some(crate::heaps::Kind::Card), size, state, what)
+}
+
+/// [`buffer`], its piece cut from the heaps of `kind`; `None`: committed.
+#[track_caller]
+fn buffer_in(
+    kind: Option<crate::heaps::Kind>,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    what: &'static str,
+) -> Option<ID3D12Resource> {
     let host = host()?;
     // A piece of a heap of ours (`crate::heaps`): a build writes its
     // structure and uses its scratch as it likes, and the decoded inputs and
     // instance arrays are written before the build reads them.
-    if let Some(made) = crate::heaps::buffer(
-        &host.device,
-        crate::heaps::Kind::Card,
-        crate::hostmem::Pool::RayTracing,
-        size.max(256).next_multiple_of(256),
-        state,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    ) {
+    if let Some(kind) = kind
+        && let Some(made) = crate::heaps::buffer(
+            &host.device,
+            kind,
+            crate::hostmem::Pool::RayTracing,
+            size.max(256).next_multiple_of(256),
+            state,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )
+    {
         crate::host::note_buffer(what, &made, size);
         return Some(made);
     }
@@ -1793,10 +1806,15 @@ fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID
                 (s.resource().clone(), Some(s))
             }
             None => {
-                if reserved {
+                // A block made whole is asked for at its size; what is not
+                // reserved is a buffer of prebuilt structures ([`Lease`]).
+                let kind = if reserved {
                     crate::sparse::whole(Class::Structures);
-                }
-                (buffer(size, STATE, what)?, None)
+                    Some(crate::heaps::Kind::Card)
+                } else {
+                    crate::heaps::structures_kind(size)
+                };
+                (buffer_in(kind, size, STATE, what)?, None)
             }
         };
         // SAFETY: a live buffer.
