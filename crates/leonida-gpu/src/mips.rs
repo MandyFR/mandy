@@ -4410,15 +4410,11 @@ thread_local! {
         const { std::cell::RefCell::new(VecDeque::new()) };
 }
 
-/// The drain sent the uploads queued ahead of `handle`'s exchange
-/// (`Host::mips_send`, after its list is on the graphics queue): a loaded
-/// handle's levels are read on the card from here on ([`level_image`]),
-/// and its upload memory goes.
-pub(crate) fn sent(handle: u64) {
-    with_mips(|m| sent_in(m, handle));
-}
-
-/// [`sent`] for each of `handles`, with the handles' lock taken once.
+/// The drain sent the uploads queued ahead of the exchanges of `handles`
+/// (`Host::mips_send`, after its list is on the graphics queue, `Ahead`):
+/// a loaded handle's levels are read on the card from here on
+/// ([`level_image`]), and its upload memory goes. The handles' lock is
+/// taken once for them all.
 pub(crate) fn all_sent(handles: impl Iterator<Item = u64>) {
     with_mips(|m| handles.for_each(|handle| sent_in(m, handle)));
 }

@@ -727,6 +727,18 @@ pub(crate) fn mips_shows_together() -> bool {
     env_asked(&ON, "LEONIDA_MIPS_SHOWS_TOGETHER", "the mip handles a submission shows told under one lock each, not handle by handle")
 }
 
+/// Whether the layer's own texture uploads ahead of a submission (texture
+/// objects', the mip handles', the texture events') go to the graphics queue
+/// in the same `ExecuteCommandLists` call as the title's lists
+/// (`crate::host` `Ahead`; off by default), not in one of their own each.
+/// Not in diagnostics builds, whose checks signal and time each send.
+#[inline]
+pub(crate) fn sends_with_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !cfg!(feature = "diagnostics")
+        && env_asked(&ON, "LEONIDA_SENDS_WITH_LISTS", "the layer's texture uploads go to the queue in one call with the title's lists")
+}
+
 /// Whether a closed write lock on a buffer object sends up the pages written
 /// since the last one only (`crate::shadow::object_written`; off by default),
 /// not the whole object. Not in diagnostics builds, whose check hashes the

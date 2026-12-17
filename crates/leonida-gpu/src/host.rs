@@ -560,6 +560,83 @@ enum CopySend {
     Late,
 }
 
+/// The layer's own lists of texture uploads ahead of one submission's
+/// (`Host::object_send`, `Host::mips_send`, `Host::texture_drain`). With
+/// `LEONIDA_SENDS_WITH_LISTS` they are held, closed, and go to the graphics
+/// queue in the submission's own `ExecuteCommandLists` call, in front of its
+/// first list: each call of its own cost the submitting thread a trip to the
+/// kernel and the card a gap between two submissions.
+///
+/// Why the card sees the same: all of it happens under the submission lock,
+/// and one call runs its lists in the order given, as calls one behind the
+/// other do. What the layer puts on the graphics queue between their
+/// recording and that call (tile mappings, readback objects' bytes, card
+/// copies) touches none of their textures. Their lists, upload memory and
+/// textures are kept until the submission's number has finished, as before.
+/// Three things wait for the call itself: the handles' levels are read on
+/// the card only from then on ([`Ahead::on_the_queue`]; until then from
+/// their upload memory, `crate::mips::level_image`); the compute queue goes
+/// behind the signal after it (`Host::sends_at`); and where the submission's
+/// lists go to the compute queue, or are waited for, they are sent before
+/// it ([`Host::flush_ahead`]).
+/// Adapted from a GPL-3.0 port (see docs/credits.md), which left the second.
+#[derive(Default)]
+struct Ahead {
+    /// Lists are held for the submission's own call.
+    held: bool,
+    lists: Vec<Option<ID3D12CommandList>>,
+    /// The mip handles whose uploads the held lists make.
+    handles: Vec<u64>,
+}
+
+/// With `LEONIDA_SENDS_WITH_LISTS`, since the last line: the calls spared,
+/// and the submissions that spared some.
+static SENDS_SPARED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+impl Ahead {
+    /// The uploads of `handles` are recorded: told at once, or once on the
+    /// queue.
+    fn mips_sent(&mut self, handles: impl Iterator<Item = u64>) {
+        if self.held {
+            self.handles.extend(handles);
+        } else {
+            crate::mips::all_sent(handles);
+        }
+    }
+
+    /// The held lists in front of `lists`, the groups' `ends` moved with
+    /// them: how many.
+    fn take_into(&mut self, lists: &mut Vec<Option<ID3D12CommandList>>, ends: &mut [usize]) -> usize {
+        let held = self.lists.len();
+        lists.splice(0..0, self.lists.drain(..));
+        ends.iter_mut().for_each(|end| *end += held);
+        held
+    }
+
+    /// The held lists are on the graphics queue, `spared` calls less.
+    fn on_the_queue(&mut self, spared: u64) {
+        if !self.handles.is_empty() {
+            crate::mips::all_sent(self.handles.drain(..));
+        }
+        if spared > 0 {
+            SENDS_SPARED[0].fetch_add(spared, Ordering::Relaxed);
+            SENDS_SPARED[1].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// [`SENDS_SPARED`] a frame, with the logged report.
+fn sends_spared_line(frames: f64) {
+    if frames <= 0.0 || !crate::perf_flags::sends_with_lists() {
+        return;
+    }
+    let [calls, submissions] = SENDS_SPARED.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "texture uploads sent with the title's lists (LEONIDA_SENDS_WITH_LISTS), per frame over {frames:.0} frames: \
+         {calls:.1} ExecuteCommandLists calls spared, by {submissions:.1} submissions"
+    );
+}
+
 /// What one send of [`CopySend`] takes from the queues of copies waiting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CopyTake {
@@ -1252,6 +1329,44 @@ mod graphics_queue_calls_tests {
         once(fn_text(heapfeed, "report"), "tracing::debug!(\"{}\", rewritten_line(frames));");
         let line = fn_text(heapfeed, "rewritten_line");
         once(line, "REWRITTEN.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames)");
+    }
+
+    /// The held uploads go in front of the submission's lists, and the
+    /// groups' ends move with them; the handles are told only once the call
+    /// is made.
+    #[test]
+    fn held_uploads_go_in_front_and_the_groups_ends_with_them() {
+        let mut ahead = super::Ahead { held: true, lists: vec![None, None], handles: Vec::new() };
+        ahead.mips_sent([7, 9].into_iter());
+        assert_eq!(ahead.handles, [7, 9], "not told yet");
+        let (mut lists, mut ends) = (vec![None; 3], vec![1, 2]);
+        assert_eq!(ahead.take_into(&mut lists, &mut ends), 2);
+        assert_eq!((lists.len(), ends, ahead.lists.len()), (5, vec![3, 4], 0));
+        let mut none = super::Ahead::default();
+        let mut ends = vec![1];
+        assert_eq!(none.take_into(&mut lists, &mut ends), 0);
+        assert_eq!((lists.len(), ends), (5, vec![1]));
+    }
+
+    /// A submission whose lists go elsewhere than the graphics queue, or
+    /// that is waited for, sends the held uploads itself, ahead of the
+    /// signal the compute queue goes behind; the others' go behind that
+    /// signal, so the mark the compute queue goes behind moves past them
+    /// once they are sent, and only then are the handles told.
+    #[test]
+    fn held_uploads_are_on_the_queue_before_anything_counts_on_them() {
+        let body = host_fn("submit<'a>");
+        let uploads = once(body, "self.texture_send(this_submission, &mut ahead);");
+        let flush = once(body, "self.flush_ahead(&mut ahead);");
+        let signal = once(body, "self.sends_signal(&mut submitted, late);");
+        let take = once(body, "let held = ahead.take_into(&mut lists, &mut ends);");
+        let sent = once(body, "let sent = self.send_groups(&mut submitted, queue, &lists, &ends);");
+        let mark = once(body, "self.sends_at.store(*marks.first().unwrap_or(last), Ordering::Release);");
+        let told = once(body, "ahead.on_the_queue(held as u64);");
+        assert!(uploads < flush && flush < signal && signal < take && take < sent && sent < mark && mark < told);
+        for name in ["mips_send", "texture_drain", "object_send"] {
+            assert!(!host_fn(name).contains("q.ExecuteCommandLists"), "{name} sends through `send_ahead` alone");
+        }
     }
 
     /// `LEONIDA_FED_INPLACE` reaches the feed and what is said of it: the
@@ -9712,6 +9827,45 @@ impl Host {
         }
     }
 
+    /// A list of the layer's own sent ahead of a submission's, recorded and
+    /// open: closed, then on the graphics queue at once, or with `ahead`
+    /// holding lists ([`Ahead::held`]) kept for the submission's own call.
+    fn send_ahead(&self, list: &ID3D12GraphicsCommandList, ahead: &mut Ahead) -> windows::core::Result<()> {
+        crate::submitzones::host(|| {
+            // SAFETY: an open list of ours.
+            unsafe { list.Close()? };
+            let list: ID3D12CommandList = list.cast()?;
+            if ahead.held {
+                ahead.lists.push(Some(list));
+                return Ok(());
+            }
+            // SAFETY: a closed list on our queue.
+            self.with_queue(crate::queues::GRAPHICS, |q| unsafe {
+                crate::pagein::gate(q);
+                q.ExecuteCommandLists(&[Some(list)])
+            });
+            Ok(())
+        })
+    }
+
+    /// The lists held so far go to the graphics queue now, in one call: the
+    /// submission's own lists go to another queue, or are waited for.
+    fn flush_ahead(&self, ahead: &mut Ahead) {
+        if ahead.lists.is_empty() {
+            return;
+        }
+        crate::submitzones::host(|| {
+            // SAFETY: closed lists on our queue.
+            self.with_queue(crate::queues::GRAPHICS, |q| unsafe {
+                crate::pagein::gate(q);
+                q.ExecuteCommandLists(&ahead.lists)
+            });
+        });
+        self.card_sent(crate::queues::GRAPHICS);
+        ahead.on_the_queue(ahead.lists.len() as u64 - 1);
+        ahead.lists.clear();
+    }
+
     /// Ahead of submission `number`'s lists: what waits in
     /// `crate::texevents`. The slots showing textures whose memory was
     /// released keep them for the lists that may still read them
@@ -9723,14 +9877,14 @@ impl Host {
     /// (`crate::texevents::hold`); then the held slots whose texture's
     /// copy now runs before every list that may read them, or whose texture
     /// left the registry.
-    fn texture_send(&self, number: u64) {
+    fn texture_send(&self, number: u64, ahead: &mut Ahead) {
         let _zone = leonida_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
-        self.mips_send(number);
+        self.mips_send(number, ahead);
         crate::submitzones::to(crate::submitzones::Place::DrainList);
         if let Some(drained) = crate::texevents::take() {
-            self.texture_drain(number, drained);
+            self.texture_drain(number, drained, ahead);
         }
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         let due = crate::texevents::due();
@@ -9761,7 +9915,7 @@ impl Host {
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
-    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
+    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained, ahead: &mut Ahead) {
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
         for (handle, hosted) in drained.unbind {
@@ -9829,16 +9983,7 @@ impl Host {
                     drop(part);
                     crate::submitzones::to(crate::submitzones::Place::DrainExecute);
                     crate::cardzones::layer_close(&list);
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        list.Close()?;
-                        let cmd: ID3D12CommandList = list.cast()?;
-                        self.with_queue(crate::queues::GRAPHICS, |q| {
-                            crate::pagein::gate(q);
-                            q.ExecuteCommandLists(&[Some(cmd)])
-                        });
-                        Ok(())
-                    })?;
-                    Ok(())
+                    self.send_ahead(&list, ahead)
                 })()
             };
             if let Err(e) = sent {
@@ -9848,7 +9993,9 @@ impl Host {
                 h.set_sent(number);
             }
             keep_small(number, (lease, list), Vec::new());
-            self.card_sent(crate::queues::GRAPHICS);
+            if !ahead.held {
+                self.card_sent(crate::queues::GRAPHICS);
+            }
         }
         crate::submitzones::to(crate::submitzones::Place::DrainSlots);
         // Until this submission has finished (it is counted started).
@@ -9874,7 +10021,7 @@ impl Host {
     /// showing the handle are made again ([`crate::texevents::hold`] keeps
     /// each on its old texture until the new one's copies run before every
     /// list that can read it).
-    fn mips_send(&self, number: u64) {
+    fn mips_send(&self, number: u64, ahead: &mut Ahead) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         crate::submitzones::to(crate::submitzones::Place::MipsTake);
@@ -10017,16 +10164,7 @@ impl Host {
                 }
                 crate::submitzones::to(crate::submitzones::Place::MipsExecute);
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    let cmd: ID3D12CommandList = list.cast()?;
-                    self.with_queue(crate::queues::GRAPHICS, |q| {
-                        crate::pagein::gate(q);
-                        q.ExecuteCommandLists(&[Some(cmd)])
-                    });
-                    Ok(())
-                })?;
-                Ok(())
+                self.send_ahead(&list, ahead)
             })()
         };
         if let Err(e) = sent {
@@ -10040,7 +10178,7 @@ impl Host {
             // As below, each step for all the handles in their order.
             shows.iter().for_each(|(_, hosted)| hosted.set_sent(number));
             crate::texevents::handles_sent(&shows);
-            crate::mips::all_sent(shows.iter().map(|(handle, _)| *handle));
+            ahead.mips_sent(shows.iter().map(|(handle, _)| *handle));
         }
         for (handle, hosted) in shows.iter().filter(|_| !together) {
             hosted.set_sent(number);
@@ -10050,10 +10188,12 @@ impl Host {
             crate::texevents::handle_sent(*handle, hosted);
             // A loaded handle's upload is on the queue ahead of anything
             // sent from here on (`crate::mips::level_image`).
-            crate::mips::sent(*handle);
+            ahead.mips_sent(std::iter::once(*handle));
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
+        if !ahead.held {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
         crate::submitzones::to(crate::submitzones::Place::MipsSlots);
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(buffers);
@@ -10086,7 +10226,7 @@ impl Host {
     /// where those do not hold a copy's write (`crate::barriers::bracket`),
     /// copies every upload in event order, and takes it back.
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    fn object_send(&self, number: u64, submitted: &mut [u64; 2]) {
+    fn object_send(&self, number: u64, submitted: &mut [u64; 2], ahead: &mut Ahead) {
         let _zone = leonida_tracy::zone!("object_send");
         let uploads = crate::texevents::take_objects();
         if uploads.is_empty() {
@@ -10132,16 +10272,7 @@ impl Host {
                 }
                 crate::barriers::record_textures(&list, &back);
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    let cmd: ID3D12CommandList = list.cast()?;
-                    self.with_queue(crate::queues::GRAPHICS, |q| {
-                        crate::pagein::gate(q);
-                        q.ExecuteCommandLists(&[Some(cmd)])
-                    });
-                    Ok(())
-                })?;
-                Ok(())
+                self.send_ahead(&list, ahead)
             })()
         };
         if let Err(e) = sent {
@@ -12163,7 +12294,7 @@ impl Host {
         // The alias pool's tile mappings ahead of every send to the queue
         // (`crate::poolheap`, "Tiles and the queues").
         crate::poolheap::send(self);
-        self.object_send(number, &mut submitted);
+        self.object_send(number, &mut submitted, &mut Ahead::default());
         let from = submitted[crate::queues::GRAPHICS];
         let real = list.list.to_send();
         let copy_sent = real.is_some();
@@ -12362,7 +12493,8 @@ impl Host {
         // ahead of them, at the head of the sends (`crate::poolheap`, "Tiles
         // and the queues").
         crate::poolheap::send(self);
-        self.object_send(this_submission, &mut submitted);
+        let mut ahead = Ahead { held: crate::perf_flags::sends_with_lists(), ..Ahead::default() };
+        self.object_send(this_submission, &mut submitted, &mut ahead);
         // The copies queued before this submission began, to the copy queue
         // now (`LEONIDA_COPY_EARLY`, off by default): its lists still go
         // behind them where they are sent ([`Host::behind_copies`]).
@@ -12628,7 +12760,14 @@ impl Host {
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission);
+        self.texture_send(this_submission, &mut ahead);
+        // With `LEONIDA_SENDS_WITH_LISTS` they go to the queue with the
+        // submission's lists, where those go to the graphics queue and are
+        // not waited for; else here, before the signal the compute queue
+        // goes behind ([`Host::sends_signal`]).
+        if !late || queue != crate::queues::GRAPHICS {
+            self.flush_ahead(&mut ahead);
+        }
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -12780,11 +12919,21 @@ impl Host {
                 // A group that would end with the submission's last list
                 // is the submission itself.
                 ends.retain(|&end| end < lists.len());
+                let held = ahead.take_into(&mut lists, &mut ends);
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                let sent = self.send_groups(&mut submitted, queue, &lists, &ends);
+                if held > 0
+                    && let Ok((marks, last)) = &sent
+                {
+                    // The signal of the sends went before them: a compute
+                    // submission goes behind the first behind them.
+                    self.sends_at.store(*marks.first().unwrap_or(last), Ordering::Release);
+                    ahead.on_the_queue(held as u64);
+                }
+                sent
             });
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
@@ -16988,6 +17137,7 @@ impl Meter {
             crate::viewahead::line(line_frames);
             crate::submitzones::stats::line(line_frames);
             crate::shadow::written_pages_line(line_frames);
+            sends_spared_line(line_frames);
             self.intervals_line();
             self.stalls.line(crate::pipeline::making(), pipelines_made());
             #[cfg(feature = "diagnostics")]
