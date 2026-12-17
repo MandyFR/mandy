@@ -210,18 +210,24 @@ describe('a change goes to the store of its source', () => {
     expect(stores.settings.values.picture_preset).toBe('ps5-pro')
   })
 
-  test('a setting the game holds says why, and offers nothing above the limit', async () => {
+  test('a setting the game holds shows nothing above the limit, and says nothing of it', async () => {
     await open({
-      bootstrap: (boot) => ({ ...boot, definitions: [...definitions, def('rt_directional_shadows', QUALITY, true)] }),
+      bootstrap: (boot) => ({
+        ...boot,
+        definitions: [...definitions, def('global_illumination_quality', QUALITY, true)],
+      }),
+      values: { global_illumination_quality: 'ultra' },
       tab: /^Advanced/,
     })
     const user = userEvent.setup()
     await user.click(screen.getByRole('button', { name: /Untested/ }))
-    const row = rowOf('Ray-traced sun shadows')
-    expect(row).toHaveTextContent('Kept at Low: above it, hair glows in sunlight.')
-    await user.click(within(row).getByRole('combobox'))
-    const held = screen.getAllByRole('option').filter((o) => o.getAttribute('aria-disabled') === 'true')
-    expect(held.map((o) => o.textContent?.trim())).toEqual(['Medium', 'High', 'Ultra'])
+    const box = within(rowOf('Global illumination quality')).getByRole('combobox')
+    // Saved above the limit by an earlier version: it shows as what the game runs.
+    expect(box).toHaveTextContent('High')
+    await user.click(box)
+    const options = screen.getAllByRole('option')
+    expect(options.map((o) => o.textContent?.trim())).toEqual(['Auto', 'Low', 'Medium', 'High'])
+    expect(options.some((o) => o.hasAttribute('aria-disabled'))).toBe(false)
   })
 
   test('launch: a select (resolution, through the top-layer list) and the worker count as a number', async () => {

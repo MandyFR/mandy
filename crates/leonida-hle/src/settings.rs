@@ -76,6 +76,30 @@ struct Opt {
 }
 
 impl Opt {
+    /// How many of its choices, in their order, the menu shows: those above
+    /// what holds the option ([`held`]) are left out.
+    fn shown(&self) -> usize {
+        match self.most(Free::now()) {
+            Some(most) => self.def.choices.iter().take_while(|c| c.value <= most).count(),
+            None => self.def.choices.len(),
+        }
+    }
+
+    /// The most the option is let to have; none where nothing holds it.
+    fn most(&self, free: Free) -> Option<f64> {
+        held(self.def.key, self.title, free).map(|(most, ..)| most)
+    }
+
+    /// `pick`, brought down to the highest choice [`held`] lets the option
+    /// have; the log says it ([`clamp_ultra_setting`]).
+    fn within_hold(&self, pick: Pick, free: Free) -> Pick {
+        let asked = pick.map(|i| self.def.choices[i].value)?;
+        match clamp_ultra_setting(self.def.key, Some(asked), self.title, free) {
+            Some(most) if most < asked => self.def.choices.iter().rposition(|c| c.value <= most),
+            _ => pick,
+        }
+    }
+
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
         self.env
@@ -144,7 +168,8 @@ impl Opt {
             }
             None => {
                 let title_word = leonida_core::i18n::text("menu.value.title");
-                match self.title {
+                let most = self.most(Free::now()).unwrap_or(f64::INFINITY);
+                match self.title.map(|v| v.min(most)) {
                     Some(v) => format!("{title_word} ({})", self.number(v)),
                     None => title_word.to_owned(),
                 }
@@ -203,59 +228,40 @@ static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 /// The holds lifted by the player's variables ([`held`]), each set to `1`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Free {
-    sun: bool,
-    trees: bool,
-    thin: bool,
     local: bool,
     gi_ultra: bool,
 }
 
 impl Free {
-    /// `LEONIDA_RT_SUN_ABOVE_LOW`, `LEONIDA_TREES_ABOVE_RETAIL`,
-    /// `LEONIDA_THIN_LIGHT_ABOVE_RETAIL`,
-    /// `LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL` and `LEONIDA_RT_GI_ULTRA`,
-    /// read once.
+    /// `LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL` and `LEONIDA_RT_GI_ULTRA`, read
+    /// once.
     fn now() -> Free {
         static FREE: OnceLock<Free> = OnceLock::new();
         *FREE.get_or_init(|| {
             let on = |var: &str| std::env::var(var).is_ok_and(|v| v.trim() == "1");
-            Free {
-                sun: on("LEONIDA_RT_SUN_ABOVE_LOW"),
-                trees: on("LEONIDA_TREES_ABOVE_RETAIL"),
-                thin: on("LEONIDA_THIN_LIGHT_ABOVE_RETAIL"),
-                local: on("LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL"),
-                gi_ultra: on("LEONIDA_RT_GI_ULTRA"),
-            }
+            Free { local: on("LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL"), gi_ultra: on("LEONIDA_RT_GI_ULTRA") }
         })
     }
 }
 
 /// The most the option `key` is let to have, above which the title's picture
 /// is reported to break, why, and the variable that lets it run; `None`:
-/// nothing holds it. `title` is the title's own value, the most of three of
-/// them (not held while it is not known).
+/// nothing holds it. `title` is the title's own value, the most of
+/// `rt_local_shadows` (not held while it is not known). The menu and the
+/// launcher do not show what is above; only the log says it.
 ///
-/// - `rt_directional_shadows`: above Low, hair glows in sunlight.
-/// - `tree_quality`, `imposter_quality`: above the title's own, trees vanish.
-/// - `alpha_transmission`: above the title's own, faces fill with coloured noise.
 /// - `rt_local_shadows`: above the title's own, lamps cast blocky tiles.
 /// - `global_illumination_quality`: at Ultra, white fog outdoors.
 fn held(key: &str, title: Option<f64>, free: Free) -> Option<(f64, &'static str, &'static str)> {
-    let (lifted, most, why, var) = match key {
-        "rt_directional_shadows" => (free.sun, Some(0.0), "above it hair glows in sunlight", "LEONIDA_RT_SUN_ABOVE_LOW"),
-        "tree_quality" | "imposter_quality" => (free.trees, title, "trees vanish above it", "LEONIDA_TREES_ABOVE_RETAIL"),
-        "alpha_transmission" => {
-            (free.thin, title, "faces fill with coloured noise above it", "LEONIDA_THIN_LIGHT_ABOVE_RETAIL")
+    match key {
+        "rt_local_shadows" if !free.local => {
+            title.map(|most| (most, "local lights cast blocky tiles above it", "LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL"))
         }
-        "rt_local_shadows" => {
-            (free.local, title, "local lights cast blocky tiles above it", "LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL")
+        "global_illumination_quality" if !free.gi_ultra => {
+            Some((2.0, "above it outdoor white fog appears", "LEONIDA_RT_GI_ULTRA"))
         }
-        "global_illumination_quality" => {
-            (free.gi_ultra, Some(2.0), "above it outdoor white fog appears", "LEONIDA_RT_GI_ULTRA")
-        }
-        _ => return None,
-    };
-    if lifted { None } else { most.map(|most| (most, why, var)) }
+        _ => None,
+    }
 }
 
 /// What goes into the title for the option `key`: `written`, ours (`None`:
@@ -853,6 +859,8 @@ pub fn load(path: PathBuf) {
         }
     }
     for o in &mut opts {
+        // (One held at the title's own value waits for it: `apply_to`.)
+        o.wanted = o.within_hold(o.wanted, Free::now());
         o.running = o.wanted;
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
@@ -1327,6 +1335,10 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) {
                 }
                 o.preset = None;
             }
+            // A value kept above what holds the option, now that the title's
+            // own is known: the menu shows what runs. The file keeps its line.
+            o.wanted = o.within_hold(o.wanted, Free::now());
+            o.running = o.within_hold(o.running, Free::now());
         }
         let asked = o.written().or(o.own.filter(|own| *own != was));
         let mut value = clamp_ultra_setting(o.def.key, asked, o.title, Free::now());
@@ -1825,35 +1837,43 @@ mod tests {
     }
 
     #[test]
-    fn ultra_safety_clamps_hold_broken_tiers_and_honor_opt_outs() {
+    fn local_shadows_are_held_at_the_titles_value_and_the_other_options_are_free() {
         use super::{Free, clamp_ultra_setting};
         let none = Free::default();
-        // rt_directional_shadows held at Low (0.0)
-        assert_eq!(clamp_ultra_setting("rt_directional_shadows", Some(3.0), Some(0.0), none), Some(0.0));
-        let sun = Free { sun: true, ..none };
-        assert_eq!(clamp_ultra_setting("rt_directional_shadows", Some(3.0), Some(0.0), sun), Some(3.0));
-        // Nothing holds the other shadow options
-        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", None, Some(2.0), none), None);
-        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", Some(3.0), Some(2.0), none), Some(3.0));
-        assert_eq!(clamp_ultra_setting("directional_shadow_quality", None, Some(2.0), none), None);
-        assert_eq!(clamp_ultra_setting("directional_shadow_quality", Some(3.0), Some(2.0), none), Some(3.0));
-        // tree_quality, imposter_quality, alpha_transmission, rt_local_shadows held at the title's value
-        assert_eq!(clamp_ultra_setting("tree_quality", Some(3.0), Some(1.0), none), Some(1.0));
-        assert_eq!(clamp_ultra_setting("imposter_quality", Some(3.0), Some(1.0), none), Some(1.0));
-        assert_eq!(clamp_ultra_setting("alpha_transmission", Some(3.0), Some(2.0), none), Some(2.0));
         assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), Some(0.0), none), Some(0.0));
-        // Below it, at default and with the title's not known: as asked
-        assert_eq!(clamp_ultra_setting("tree_quality", Some(0.0), Some(1.0), none), Some(0.0));
-        assert_eq!(clamp_ultra_setting("tree_quality", None, Some(3.0), none), None);
-        assert_eq!(clamp_ultra_setting("tree_quality", Some(3.0), None, none), Some(3.0));
-        // Opt-outs release each clamp
-        let trees = Free { trees: true, ..none };
-        assert_eq!(clamp_ultra_setting("tree_quality", Some(3.0), Some(1.0), trees), Some(3.0));
-        assert_eq!(clamp_ultra_setting("imposter_quality", Some(3.0), Some(1.0), trees), Some(3.0));
-        let thin = Free { thin: true, ..none };
-        assert_eq!(clamp_ultra_setting("alpha_transmission", Some(3.0), Some(2.0), thin), Some(3.0));
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(1.0), Some(2.0), none), Some(1.0));
+        // At default and with the title's not known: as asked.
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", None, Some(3.0), none), None);
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), None, none), Some(3.0));
         let local = Free { local: true, ..none };
         assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), Some(0.0), local), Some(3.0));
+        for key in [
+            "rt_directional_shadows",
+            "tree_quality",
+            "imposter_quality",
+            "alpha_transmission",
+            "shadow_soft_shadows",
+            "directional_shadow_quality",
+        ] {
+            assert_eq!(clamp_ultra_setting(key, Some(3.0), Some(0.0), none), Some(3.0), "{key}");
+        }
+    }
+
+    /// A value kept above a hold comes down to it, and the menu offers none
+    /// above; an option nothing holds keeps both.
+    #[test]
+    fn a_kept_value_above_a_hold_comes_down_and_is_not_shown() {
+        let keys = ["global_illumination_quality", "rt_local_shadows", "tree_quality"];
+        let opts = options_with(&keys.map(|key| (key, "ultra")));
+        let (after, s) = applied(opts, &keys.map(|key| (key, 1.0)));
+        assert_eq!(after, [2.0, 1.0, 3.0]);
+        let now = |key: &str| {
+            let o = &s.opts[at(&s.opts, key)];
+            (o.wanted.map(|i| o.def.choices[i].text), o.running == o.wanted, o.shown())
+        };
+        assert_eq!(now("global_illumination_quality"), (Some("high"), true, 3));
+        assert_eq!(now("rt_local_shadows"), (Some("medium"), true, 2));
+        assert_eq!(now("tree_quality"), (Some("ultra"), true, 4));
     }
 
     #[test]
@@ -1876,7 +1896,7 @@ mod tests {
         assert_eq!(within_local_pool("rt_local_shadows", Some(2.0), true), Some(0.0));
         assert_eq!(within_local_pool("rt_local_shadows", Some(2.0), false), Some(2.0));
         assert_eq!(within_local_pool("rt_local_shadows", None, true), None);
-        assert_eq!(within_local_pool("tree_quality", Some(2.0), true), Some(2.0));
+        assert_eq!(within_local_pool("local_shadow_quality", Some(2.0), true), Some(2.0));
     }
 
     /// The PS5 Pro preset asks for nothing that is held.

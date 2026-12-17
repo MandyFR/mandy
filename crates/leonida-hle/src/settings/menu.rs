@@ -282,22 +282,13 @@ fn xefg_named(s: &State) -> bool {
         .is_some_and(|v| (v - xefg).abs() < 1e-4)
 }
 
-/// The most an option is let to have ([`super::held`]); none where nothing
-/// holds it.
-pub(super) fn held_most(opt: &super::Opt) -> Option<f64> {
-    super::held(opt.def.key, opt.title, super::Free::now()).map(|(most, ..)| most)
-}
-
-/// Whether option `o` offers `pick` in the menu: nothing above what holds it; with XeSS frame generation
+/// Whether option `o` offers `pick` in the menu: with XeSS frame generation
 /// on a card that is not Intel's, frame generation offers off and 2x only
 /// (Intel's SDK makes one frame between two there); while Streamline generates,
 /// no more than it takes on this card.
 pub(super) fn offered(s: &State, o: usize, pick: Pick) -> bool {
     let def = s.opts[o].def;
     let Some(i) = pick else { return true };
-    if held_most(&s.opts[o]).is_some_and(|most| def.choices[i].value > most) {
-        return false;
-    }
     if def.target != Target::FrameGeneration {
         return true;
     }
@@ -678,6 +669,8 @@ pub(super) fn neural_on(def: &leonida_game::settings::Setting) -> Pick {
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
+    // (An import or a preset may ask for more than holds the option.)
+    let to = opt.within_hold(to, super::Free::now());
     if opt.wanted == to {
         return;
     }

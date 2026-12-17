@@ -249,20 +249,3 @@ test('the list is kept inside the window by its layout width, not by its width w
     rect.mockRestore()
   }
 })
-
-test('a disabled option is shown with its reason and not picked, by the pointer or the keys', async () => {
-  const onchange = vi.fn()
-  const held = [options[0]!, { ...options[1]!, disabled: true, title: 'Held' }, options[2]!]
-  render(Select, { props: { label: 'Mode', options: held, value: 'native', onchange } })
-  const user = userEvent.setup()
-  await user.click(combo())
-  const option = screen.getByRole('option', { name: 'Quality' })
-  expect(option).toHaveAttribute('aria-disabled', 'true')
-  expect(option).toHaveAttribute('title', 'Held')
-  await user.click(option)
-  await user.keyboard('{Enter}')
-  expect(onchange).not.toHaveBeenCalled()
-  expect(screen.getByRole('listbox')).toBeInTheDocument()
-  await user.click(screen.getByRole('option', { name: 'Balanced' }))
-  expect(onchange).toHaveBeenCalledExactlyOnceWith('balanced')
-})

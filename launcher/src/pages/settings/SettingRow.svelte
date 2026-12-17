@@ -80,8 +80,7 @@
     xefgTwoTimes && !['default', 'off'].includes(settingValue(stores.settings.values, 'frame_generation')),
   )
 
-  // A setting the game holds because the picture breaks above: the choices above are shown, not offered, and the row
-  // says why.
+  // A setting the game holds because the picture breaks above: the choices above are not shown.
   const hold = $derived(row.source.kind === 'setting' ? holdOf(row.source.key, ctx.config.launch.advanced) : null)
 
   // PS5 Pro chosen: what it is, and on a card under 12 GB that it may be too heavy (it is offered all the same).
@@ -104,13 +103,11 @@
           ? t('settings.paths.nvProfile.not_nvidia')
           : ps5Pro !== null
             ? ps5Pro
-            : hold
-              ? t(hold.why)
-              : row.hint
-                ? rowHint(row, ctx.definitions)
-                : capped !== null
-                  ? t('settings.paths.uiSize.capped', { pct: Math.round(capped * 100) })
-                  : '',
+            : row.hint
+              ? rowHint(row, ctx.definitions)
+              : capped !== null
+                ? t('settings.paths.uiSize.capped', { pct: Math.round(capped * 100) })
+                : '',
   )
   const text = $derived(String(current.value))
   // The game's F1 menu choice of a launch option the launcher leaves at its default (display mode, budgets, MFG
@@ -130,10 +127,7 @@
   const choices = $derived.by((): Choice[] => {
     if (row.source.kind === 'setting') {
       const list = settingChoices(row.source.key, ctx.definitions, text)
-      if (hold) {
-        const title = t(hold.why)
-        return list.map((choice) => (offeredUnder(hold, choice.value) ? choice : { ...choice, disabled: true, title }))
-      }
+      if (hold) return list.filter((choice) => offeredUnder(hold, choice.value))
       if (!xefgTwoTimes) return list
       const why = t('settings.upscaling.xefg.two_times')
       return list.map((choice) => (pastTwoTimes(choice.value) ? { ...choice, disabled: true, title: why } : choice))
