@@ -349,42 +349,42 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
         key: "flight_throttle_up",
         aliases: &["flightthrottleup"],
-        default_text: "W, NUMADD",
+        default_text: "MOUSE1, NUMADD",
     },
     ControlMeta {
         key: "flight_throttle_down",
         aliases: &["flightthrottledown"],
-        default_text: "S, NUMSUBTRACT",
+        default_text: "MOUSE2, NUMSUBTRACT",
     },
     ControlMeta {
         key: "flight_yaw_left",
         aliases: &["flightyawleft"],
-        default_text: "A, NUM7",
+        default_text: "Q, NUM7",
     },
     ControlMeta {
         key: "flight_yaw_right",
         aliases: &["flightyawright"],
-        default_text: "D, NUM9",
+        default_text: "E, NUM9",
     },
     ControlMeta {
         key: "flight_pitch_down",
         aliases: &["flightpitchdown"],
-        default_text: "NUM8, I",
+        default_text: "W, NUM8",
     },
     ControlMeta {
         key: "flight_pitch_up",
         aliases: &["flightpitchup"],
-        default_text: "NUM5, K",
+        default_text: "S, NUM5",
     },
     ControlMeta {
         key: "flight_roll_left",
         aliases: &["flightrollleft"],
-        default_text: "NUM4, J",
+        default_text: "A, NUM4",
     },
     ControlMeta {
         key: "flight_roll_right",
         aliases: &["flightrollright"],
-        default_text: "NUM6, L",
+        default_text: "D, NUM6",
     },
     ControlMeta {
         key: "flight_fire",
@@ -1631,14 +1631,14 @@ const CLASSIC_PRESET: &[(&str, &str)] = &[
     ("right_stick_drag", "R, MOUSE5"),
     // W/S work the throttle, A/D the rudder. IJKL mirror the numpad pitch and roll
     // so the throttle and stick can be held together on any keyboard.
-    ("flight_throttle_up", "W, NUMADD"),
-    ("flight_throttle_down", "S, NUMSUBTRACT"),
-    ("flight_yaw_left", "A, NUM7"),
-    ("flight_yaw_right", "D, NUM9"),
-    ("flight_pitch_down", "NUM8, I"),
-    ("flight_pitch_up", "NUM5, K"),
-    ("flight_roll_left", "NUM4, J"),
-    ("flight_roll_right", "NUM6, L"),
+    ("flight_throttle_up", "MOUSE1, NUMADD"),
+    ("flight_throttle_down", "MOUSE2, NUMSUBTRACT"),
+    ("flight_yaw_left", "Q, NUM7"),
+    ("flight_yaw_right", "E, NUM9"),
+    ("flight_pitch_down", "W, NUM8"),
+    ("flight_pitch_up", "S, NUM5"),
+    ("flight_roll_left", "A, NUM4"),
+    ("flight_roll_right", "D, NUM6"),
     ("flight_fire", "SPACE, NUM0"),
     ("flight_gear", "G"),
 ];
@@ -1721,6 +1721,19 @@ fn matches_preset(entries: &HashMap<String, String>, p: Profile) -> bool {
     build_bindings(&preset_entries(p)) == build_bindings(&with_preset_additions(entries, p))
 }
 
+/// Classic PC's flight keys in 2.1.0 (W / S throttle, IJKL pitch and roll),
+/// written into players' files then; they move to the current ones.
+const CLASSIC_FLIGHT_210: &[(&str, &str)] = &[
+    ("flight_throttle_up", "W, NUMADD"),
+    ("flight_throttle_down", "S, NUMSUBTRACT"),
+    ("flight_yaw_left", "A, NUM7"),
+    ("flight_yaw_right", "D, NUM9"),
+    ("flight_pitch_down", "NUM8, I"),
+    ("flight_pitch_up", "NUM5, K"),
+    ("flight_roll_left", "NUM4, J"),
+    ("flight_roll_right", "NUM6, L"),
+];
+
 const PREVIOUS_CLASSIC_FLIGHT: &[(&str, &str)] = &[
     ("flight_throttle_up", "NUMADD"),
     ("flight_throttle_down", "NUMSUBTRACT"),
@@ -1741,16 +1754,18 @@ fn matches_previous_classic(entries: &HashMap<String, String>) -> bool {
         return true;
     }
 
-    let mut previous = current;
-    let mut actual = filled;
-    for &(key, value) in PREVIOUS_CLASSIC_FLIGHT {
-        previous.insert(key.into(), value.into());
-        if !has_binding(entries, key) {
-            actual.insert(key.into(), value.into());
+    [PREVIOUS_CLASSIC_FLIGHT, CLASSIC_FLIGHT_210].into_iter().any(|flight| {
+        let mut previous = current.clone();
+        let mut actual = filled.clone();
+        for &(key, value) in flight {
+            previous.insert(key.into(), value.into());
+            if !has_binding(entries, key) {
+                actual.insert(key.into(), value.into());
+            }
         }
-    }
-    build_bindings(&actual) == build_bindings(&previous)
-        || matches_classic_before_drag_update(actual, previous, explicit_drag)
+        build_bindings(&actual) == build_bindings(&previous)
+            || matches_classic_before_drag_update(actual, previous, explicit_drag)
+    })
 }
 
 fn matches_classic_before_drag_update(
@@ -4267,14 +4282,15 @@ pub(crate) mod tests {
     fn classic_preset_flies_with_letter_keys_and_the_numpad() {
         let b = build_bindings(&preset_entries(Profile::Classic));
         let f = &b.flight;
-        assert_eq!(f.throttle_up, vec![b'W', 0x6B]);
-        assert_eq!(f.throttle_down, vec![b'S', 0x6D]);
-        assert_eq!(f.yaw_left, vec![b'A', 0x67]);
-        assert_eq!(f.yaw_right, vec![b'D', 0x69]);
-        assert_eq!(f.pitch_down, vec![0x68, b'I']);
-        assert_eq!(f.pitch_up, vec![0x65, b'K']);
-        assert_eq!(f.roll_left, vec![0x64, b'J']);
-        assert_eq!(f.roll_right, vec![0x66, b'L']);
+        // As the game's prompt says: the mouse buttons are the throttle, WASD the stick.
+        assert_eq!(f.throttle_up, vec![0x01, 0x6B]);
+        assert_eq!(f.throttle_down, vec![0x02, 0x6D]);
+        assert_eq!(f.yaw_left, vec![b'Q', 0x67]);
+        assert_eq!(f.yaw_right, vec![b'E', 0x69]);
+        assert_eq!(f.pitch_down, vec![b'W', 0x68]);
+        assert_eq!(f.pitch_up, vec![b'S', 0x65]);
+        assert_eq!(f.roll_left, vec![b'A', 0x64]);
+        assert_eq!(f.roll_right, vec![b'D', 0x66]);
         assert_eq!(f.fire, vec![0x20, 0x60]);
         assert_eq!(f.gear, vec![b'G']);
         // No key does two flight actions.
@@ -4307,7 +4323,7 @@ pub(crate) mod tests {
         old.insert("profile".to_owned(), "classic".to_owned());
         assert_eq!(infer_profile(&old), Profile::Classic);
         let filled = with_preset_additions(&old, Profile::Classic);
-        assert_eq!(filled.get("flight_pitch_down").map(String::as_str), Some("NUM8, I"));
+        assert_eq!(filled.get("flight_pitch_down").map(String::as_str), Some("W, NUM8"));
         assert_eq!(filled.get("left_stick_drag").map(String::as_str), Some("MOUSE4"));
         // Without the profile line, the old exact layout is Classic PC too.
         old.remove("profile");
@@ -4324,6 +4340,29 @@ pub(crate) mod tests {
         cleared.insert("profile".to_owned(), "classic".to_owned());
         cleared.insert("flight_pitch_down".to_owned(), "none".to_owned());
         assert_eq!(infer_profile(&cleared), Profile::Custom);
+    }
+
+    #[test]
+    fn a_classic_file_from_2_1_0_moves_to_the_mouse_throttle_and_wasd_stick() {
+        let mut old = preset_entries(Profile::Classic);
+        for &(key, value) in CLASSIC_FLIGHT_210 {
+            old.insert(key.into(), value.into());
+        }
+        old.insert("profile".into(), "classic".into());
+        assert_eq!(infer_profile(&old), Profile::Classic);
+        let mut text = old.iter().map(|(key, value)| format!("{key} = {value}\n")).collect::<String>();
+        assert_eq!(load_profile(&mut text, &mut old), Profile::Classic);
+        let f = build_bindings(&old).flight;
+        assert_eq!(f.throttle_up, vec![0x01, 0x6B]);
+        assert_eq!(f.pitch_down, vec![b'W', 0x68]);
+        assert!(text.contains("flight_throttle_up = MOUSE1, NUMADD"), "{text}");
+        // A 2.1.0 file with one flight key changed stays Custom, as written.
+        let mut edited = preset_entries(Profile::Classic);
+        for &(key, value) in CLASSIC_FLIGHT_210 {
+            edited.insert(key.into(), value.into());
+        }
+        edited.insert("flight_gear".into(), "H".into());
+        assert_eq!(infer_profile(&edited), Profile::Custom);
     }
 
     #[test]
@@ -4369,7 +4408,7 @@ pub(crate) mod tests {
         assert_eq!(parsed.get("sensitivity").map(String::as_str), Some("2.0"));
         apply_profile_to(&mut text, &mut entries, Profile::Classic);
         let parsed = parse_ini_text(&text);
-        assert_eq!(parsed.get("flight_roll_right").map(String::as_str), Some("NUM6, L"));
+        assert_eq!(parsed.get("flight_roll_right").map(String::as_str), Some("D, NUM6"));
         assert_eq!(infer_profile(&parsed), Profile::Classic);
     }
 
@@ -4386,40 +4425,38 @@ pub(crate) mod tests {
     fn pilot_seat_keys_map_to_console_pad_flight_controls() {
         let b = build_bindings(&preset_entries(Profile::Classic));
         // Pitch and roll stay independent of throttle.
-        for vk in [0x68, b'I'] {
+        for vk in [b'W', 0x68] {
             assert_eq!(fly(&b, &[ks(vk)], 0), (0, 0.0, 0.0, 0.0, 1.0));
         }
-        for vk in [0x65, b'K'] {
+        for vk in [b'S', 0x65] {
             assert_eq!(fly(&b, &[ks(vk)], 0), (0, 0.0, 0.0, 0.0, -1.0));
         }
-        for vk in [0x64, b'J'] {
+        for vk in [b'A', 0x64] {
             assert_eq!(fly(&b, &[ks(vk)], 0), (0, 0.0, 0.0, -1.0, 0.0));
         }
-        for vk in [0x66, b'L'] {
+        for vk in [b'D', 0x66] {
             assert_eq!(fly(&b, &[ks(vk)], 0), (0, 0.0, 0.0, 1.0, 0.0));
         }
         // Yaw sends the game's rudder buttons with the left stick centered.
-        for vk in [b'A', 0x67] {
+        for vk in [b'Q', 0x67] {
             assert_eq!(fly(&b, &[ks(vk)], 0), (X, 0.0, 0.0, 0.0, 0.0));
         }
-        for vk in [b'D', 0x69] {
+        for vk in [b'E', 0x69] {
             assert_eq!(fly(&b, &[ks(vk)], 0), (B, 0.0, 0.0, 0.0, 0.0));
         }
-        for vk in [b'W', 0x6B] {
-            assert_eq!(fly(&b, &[ks(vk)], 0), (0, 0.0, 1.0, 0.0, 0.0));
-        }
-        for vk in [b'S', 0x6D] {
-            assert_eq!(fly(&b, &[ks(vk)], 0), (0, 1.0, 0.0, 0.0, 0.0));
-        }
-        // Takeoff: keep W held and pull up with either pitch key, no mouse buttons.
-        for vk in [0x65, b'K'] {
-            let held = [ks(b'W'), ks(vk)];
-            assert_eq!(fly(&b, &held, 0), (0, 0.0, 1.0, 0.0, -1.0));
-            assert_eq!(ijkl_right_stick(&held, true, &b.flight), (0.0, 0.0));
-        }
-        // Helicopter: climb and pitch forward together, without mouse input.
-        assert_eq!(fly(&b, &[ks(b'W'), ks(b'I')], 0), (0, 0.0, 1.0, 0.0, 1.0));
-        assert_eq!(fly(&b, &[ks(b'S'), ks(b'I')], 0), (0, 1.0, 0.0, 0.0, 1.0));
+        // Throttle: the left mouse button (as the game's prompt says) or Num+.
+        assert_eq!(fly(&b, &[], MB_LEFT), (0, 0.0, 1.0, 0.0, 0.0));
+        assert_eq!(fly(&b, &[ks(0x6B)], 0), (0, 0.0, 1.0, 0.0, 0.0));
+        assert_eq!(fly(&b, &[], MB_RIGHT), (0, 1.0, 0.0, 0.0, 0.0));
+        assert_eq!(fly(&b, &[ks(0x6D)], 0), (0, 1.0, 0.0, 0.0, 0.0));
+        // Takeoff: hold the left button and pull up with S.
+        assert_eq!(fly(&b, &[ks(b'S')], MB_LEFT), (0, 0.0, 1.0, 0.0, -1.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'S')], true, &b.flight), (0.0, 0.0));
+        // Helicopter: climb and pitch forward together.
+        assert_eq!(fly(&b, &[ks(b'W')], MB_LEFT), (0, 0.0, 1.0, 0.0, 1.0));
+        assert_eq!(fly(&b, &[ks(b'W')], MB_RIGHT), (0, 1.0, 0.0, 0.0, 1.0));
+        // I / J / K / L are free for the camera while flying.
+        assert_eq!(ijkl_right_stick(&[ks(b'I')], true, &b.flight), (0.0, 1.0));
         // Space / Num0 fire (RB), it does not jump / handbrake (A).
         for vk in [0x20, 0x60] {
             assert_eq!(fly(&b, &[ks(vk)], 0).0, RIGHT_SHOULDER);
@@ -4434,7 +4471,7 @@ pub(crate) mod tests {
         let (_, _, _, lx, ly) = fly(&b, &[ks(0x65), ks(0x66)], 0);
         assert_eq!((lx, ly), (1.0, -1.0));
         // The key and its numpad twin together do not double the stick.
-        assert_eq!(fly(&b, &[ks(b'I'), ks(0x68)], 0).4, 1.0);
+        assert_eq!(fly(&b, &[ks(b'W'), ks(0x68)], 0).4, 1.0);
     }
 
     #[test]
@@ -5619,18 +5656,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn flight_keys_default_to_wasd_in_every_profile_and_none_unbinds_them() {
+    fn flight_keys_default_to_the_classic_ones_in_every_profile_and_none_unbinds_them() {
         // Modern (no binding keys) and a Custom file without flight keys both fly on WASD.
         for text in ["profile = modern\n", "profile = custom\njump = V\n"] {
             let cfg = build_bindings(&parse_ini_text(text));
-            assert_eq!(cfg.flight.throttle_up, vec![b'W', 0x6B], "{text}");
-            assert_eq!(cfg.flight.yaw_left, vec![b'A', 0x67], "{text}");
-            assert_eq!(cfg.flight.pitch_down, vec![0x68, b'I'], "{text}");
+            assert_eq!(cfg.flight.throttle_up, vec![0x01, 0x6B], "{text}");
+            assert_eq!(cfg.flight.yaw_left, vec![b'Q', 0x67], "{text}");
+            assert_eq!(cfg.flight.pitch_down, vec![b'W', 0x68], "{text}");
             assert_eq!(cfg.flight.gear, vec![b'G'], "{text}");
         }
         // `flight_mouse` is an option, not a flight key.
         let cfg = build_bindings(&parse_ini_text("flight_mouse = 1\n"));
-        assert_eq!(cfg.flight.throttle_up, vec![b'W', 0x6B]);
+        assert_eq!(cfg.flight.throttle_up, vec![0x01, 0x6B]);
         // A file that names a flight key is the whole flight layout, `none` included.
         let cfg = build_bindings(&parse_ini_text("flight_throttle_up = none\nflight_yaw_left = Q\n"));
         assert!(cfg.flight.throttle_up.is_empty());
