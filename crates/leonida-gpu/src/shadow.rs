@@ -4663,10 +4663,18 @@ fn at_submission_after<R>(writer: Option<&'static crate::buswrite::Writer>, f: i
 }
 
 /// The bus writer that host copies written in place go to
-/// (`LEONIDA_HOSTCOPY_INPLACE_ASYNC`, `crate::buswrite`); none where not
-/// asked: they are written at the title's events, as before.
+/// (`LEONIDA_HOSTCOPY_INPLACE_ASYNC`, `crate::buswrite`; on unless turned
+/// off); none where turned off (`0`) or in diagnostics builds: they are
+/// written at the title's events, as before.
 fn host_copy_writer() -> Option<&'static crate::buswrite::Writer> {
-    (crate::perf_flags::hostcopy_inplace_async() && !cfg!(feature = "diagnostics")).then_some(&crate::buswrite::HOST_COPIES)
+    host_copy_writer_if(crate::perf_flags::hostcopy_inplace_async)
+}
+
+/// [`host_copy_writer`] with its switch given (`on`), asked only outside
+/// diagnostics builds: they never use the writer (their check hashes the
+/// bytes at the title's events), so their log does not say it is on.
+fn host_copy_writer_if(on: impl FnOnce() -> bool) -> Option<&'static crate::buswrite::Writer> {
+    (!cfg!(feature = "diagnostics") && on()).then_some(&crate::buswrite::HOST_COPIES)
 }
 
 /// Where an upload in place went ([`in_place_or_pushed`]).
@@ -7114,12 +7122,13 @@ mod tests {
 
     /// Host copies go to the bus writer unless the switch turns it off, and
     /// never in diagnostics builds; the two places that write a copy's
-    /// upload in place go through the choice.
+    /// upload in place go through the choice. (Run with the variable unset
+    /// and with `LEONIDA_HOSTCOPY_INPLACE_ASYNC=0`: either way the writer
+    /// follows it.)
     #[test]
     fn host_copies_go_to_the_bus_writer_unless_turned_off() {
-        if std::env::var_os("LEONIDA_HOSTCOPY_INPLACE_ASYNC").is_none() {
-            assert_eq!(host_copy_writer().is_some(), !cfg!(feature = "diagnostics"), "on unless turned off, never in diagnostics builds");
-        }
+        let (on, _) = crate::perf_flags::default_on("LEONIDA_HOSTCOPY_INPLACE_ASYNC");
+        assert_eq!(host_copy_writer().is_some(), on && !cfg!(feature = "diagnostics"), "on unless turned off, never in diagnostics builds");
         let source = include_str!("shadow.rs").replace("\r\n", "\n");
         let from = source.find("\nfn upload_in_place(").expect("the function");
         let body = &source[from..from + source[from..].find("\n}\n").expect("its end")];
@@ -7127,7 +7136,26 @@ mod tests {
         assert!(!body.contains("in_place(&sends"), "no write that skips the choice:\n{body}");
         let from = source.find("\nfn host_copy_writer(").expect("the choice");
         let body = &source[from..from + source[from..].find("\n}\n").expect("its end")];
-        assert!(body.contains("crate::perf_flags::hostcopy_inplace_async()") && body.contains("&crate::buswrite::HOST_COPIES"), "{body}");
+        assert!(body.contains("host_copy_writer_if(crate::perf_flags::hostcopy_inplace_async)"), "the switch decides:\n{body}");
+    }
+
+    /// The switch decides: turned off, no bus writer; on, the host copies'
+    /// writer, but in diagnostics builds, which never ask the switch (so
+    /// their log does not say the writer is on).
+    #[test]
+    fn the_switch_turned_off_gives_no_bus_writer_and_diagnostics_builds_never_ask_it() {
+        assert!(host_copy_writer_if(|| false).is_none(), "turned off: no writer");
+        let asked = std::cell::Cell::new(false);
+        let writer = host_copy_writer_if(|| {
+            asked.set(true);
+            true
+        });
+        if cfg!(feature = "diagnostics") {
+            assert!(writer.is_none(), "diagnostics builds: no writer");
+            assert!(!asked.get(), "diagnostics builds: the switch is not asked");
+        } else {
+            assert!(writer.is_some_and(|w| std::ptr::eq(w, &crate::buswrite::HOST_COPIES)), "on: the host copies' writer");
+        }
     }
 
     /// With a bus writer, a close's written spans are a job each: on the
