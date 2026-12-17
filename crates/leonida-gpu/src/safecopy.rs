@@ -882,6 +882,8 @@ mod tests {
                 assert_eq!((a, b), (1, 1), "a read one byte past the source, len {len}");
             }
         }
+    }
+
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE,
         VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
