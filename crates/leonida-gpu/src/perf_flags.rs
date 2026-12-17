@@ -275,6 +275,14 @@ pub(crate) fn hostcopy_inplace_async() -> bool {
     env_asked(&ON, "LEONIDA_HOSTCOPY_INPLACE_ASYNC", "host copies written in place by the bus writer's thread, not at the title's events")
 }
 
+/// Whether the bus writer's thread (`crate::buswrite`) runs at above-normal
+/// priority (`LEONIDA_BUSWRITE_ABOVE_NORMAL`; off by default): it is on the
+/// host submissions' path when they wait for it.
+pub(crate) fn buswrite_above_normal() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_BUSWRITE_ABOVE_NORMAL", "the bus writer's thread at above-normal priority")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1016,6 +1024,13 @@ mod tests {
         }
         for off in ["0", "false", "off", "no", "FALSE", "OFF", "NO", "", "bogus"] {
             assert!(!flag_asked(Some(OsStr::new(off))), "value={off:?}");
+        }
+    }
+
+    #[test]
+    fn the_bus_writer_is_at_normal_priority_unless_asked() {
+        if std::env::var_os("LEONIDA_BUSWRITE_ABOVE_NORMAL").is_none() {
+            assert!(!super::buswrite_above_normal(), "LEONIDA_BUSWRITE_ABOVE_NORMAL is off by default");
         }
     }
 

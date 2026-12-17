@@ -1304,6 +1304,18 @@ mod graphics_queue_calls_tests {
         assert_eq!(between, ["crate::heapfeed::before_lists();"], "nothing between the two waits");
     }
 
+    /// A submission's own uploads of objects its lists used under an open
+    /// write lock are marked as such (`crate::shadow::at_submission`): the
+    /// bus writer does not take them, the submitting thread writes them.
+    #[test]
+    fn the_submissions_open_use_uploads_are_marked_as_its_own() {
+        let host = include_str!("host.rs").replace("\r\n", "\n");
+        let from = host.find("\n    fn submit<'a>(").expect("the submission");
+        let body = &host[from..from + host[from..].find("\n    }\n").expect("its end")];
+        assert_eq!(body.matches("crate::shadow::object_written(").count(), 1, "one upload of an open use");
+        assert!(body.contains("crate::shadow::at_submission(|| crate::shadow::object_written(object))"), "marked");
+    }
+
     /// The text of `fn name` in `source`.
     fn fn_text<'a>(source: &'a str, name: &str) -> &'a str {
         let (from, to) = fn_span(source, name);
@@ -12987,7 +12999,7 @@ impl Host {
                     continue;
                 }
                 crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                if matches!(crate::shadow::at_submission(|| crate::shadow::object_written(object)), crate::bufobj::Closed::Sent) {
                     crate::bufobj::sent_at_submission(object.len as u64);
                     open_uses_sent += 1;
                 }

@@ -74,6 +74,8 @@ pub(crate) struct Counts {
     pub(crate) asked: u64,
     pub(crate) behind: u64,
     pub(crate) waited: u64,
+    /// The longest of those waits, nanoseconds.
+    pub(crate) longest: u64,
 }
 
 /// The writer: a queue of jobs and how far its thread got.
@@ -97,7 +99,7 @@ pub(crate) struct Writer {
     /// The most bytes waiting: a push past it is refused.
     most: usize,
     /// [`Counts`], in its order.
-    counts: [AtomicU64; 8],
+    counts: [AtomicU64; 9],
 }
 
 impl Writer {
@@ -112,7 +114,7 @@ impl Writer {
             stopped: AtomicBool::new(false),
             draining: Mutex::new(()),
             most,
-            counts: [const { AtomicU64::new(0) }; 8],
+            counts: [const { AtomicU64::new(0) }; 9],
         }
     }
 
@@ -122,8 +124,8 @@ impl Writer {
 
     /// The counts since they were last taken, set back to zero.
     pub(crate) fn taken(&self) -> Counts {
-        let [jobs, bytes, refused, failed, busy, asked, behind, waited] = self.counts.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-        Counts { jobs, bytes, refused, failed, busy, asked, behind, waited }
+        let [jobs, bytes, refused, failed, busy, asked, behind, waited, longest] = self.counts.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        Counts { jobs, bytes, refused, failed, busy, asked, behind, waited, longest }
     }
 
     /// `job` queued for the writer's thread (started at the first push):
@@ -209,6 +211,7 @@ impl Writer {
         let waited = began.elapsed();
         self.add(6, 1);
         self.add(7, waited.as_nanos() as u64);
+        self.counts[8].fetch_max(waited.as_nanos() as u64, Ordering::Relaxed);
         Some(waited)
     }
 
@@ -267,6 +270,9 @@ impl Writer {
             }
         }
         let stop = Stop(self, std::cell::Cell::new((0, 0)));
+        if crate::perf_flags::buswrite_above_normal() {
+            above_normal();
+        }
         loop {
             let (seq, job) = {
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -286,6 +292,18 @@ impl Writer {
             // were told: a wait does not pay for its teardown.
             drop(job);
         }
+    }
+}
+
+/// The calling thread at above-normal priority
+/// (`LEONIDA_BUSWRITE_ABOVE_NORMAL`): the writer is on the submissions'
+/// path, and the title's threads should not keep it off a core.
+fn above_normal() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        // SAFETY: the pseudo-handle of the calling thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
     }
 }
 
@@ -605,6 +623,52 @@ mod tests {
         mem.open();
         assert!(rx.recv_timeout(Duration::from_secs(5)).expect("returned").is_some(), "it waited");
         assert_eq!((w.done(), mem.now()), (2, vec![1, 1, 2, 2]));
+    }
+
+    /// A wait for what was pushed covers the last job pushed too, not only
+    /// the ones before it: the earlier job lands at once, the last is held.
+    #[test]
+    fn a_wait_for_what_was_pushed_covers_the_last_job_pushed() {
+        let w = a_writer(1 << 20);
+        let (open, _) = Mem::new(2, true);
+        let (held, _) = Mem::new(2, false);
+        w.push(job(&open, 0, &[1, 1])).ok().expect("queued");
+        w.push(job(&held, 0, &[2, 2])).ok().expect("queued");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(w.wait_for_pushed()).unwrap());
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err(), "the last job is not in yet");
+        held.open();
+        rx.recv_timeout(Duration::from_secs(5)).expect("returned once it landed");
+        assert_eq!(held.now(), [2, 2]);
+    }
+
+    /// The last pushed number is stored under the queue's lock, so that two
+    /// pushing threads store it in the order they took their numbers.
+    #[test]
+    fn the_last_pushed_number_is_stored_under_the_queues_lock() {
+        let code = include_str!("buswrite.rs").replace("\r\n", "\n");
+        let from = code.find("\n    pub(crate) fn push(").expect("push");
+        let body = &code[from..from + code[from..].find("\n    }\n").expect("its end")];
+        let numbered = body.find("q.pushed += 1;").expect("the number taken");
+        let stored = body.find("self.last.store(seq, Ordering::Release);").expect("the number stored");
+        let let_go = body.rfind("drop(q);").expect("the lock let go");
+        assert!(numbered < stored && stored < let_go, "{body}");
+    }
+
+    /// The counts keep the longest wait.
+    #[test]
+    fn the_counts_keep_the_longest_wait() {
+        let w = a_writer(1 << 20);
+        let (mem, _) = Mem::new(1, false);
+        let seq = w.push(job(&mem, 0, &[1])).ok().expect("queued");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(w.wait_for(seq)).unwrap());
+        assert!(rx.recv_timeout(Duration::from_millis(30)).is_err());
+        mem.open();
+        let waited = rx.recv_timeout(Duration::from_secs(5)).expect("returned").expect("waited");
+        let c = w.taken();
+        assert_eq!(c.longest, waited.as_nanos() as u64, "{c:?}");
+        assert!(c.longest <= c.waited);
     }
 
     /// The host submission's wait is the host copies' writer's.

@@ -522,7 +522,7 @@ mod tests {
             .expect("the clock read before the loop");
         let sent = span(
             body,
-            "if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {",
+            "if matches!(crate::shadow::at_submission(|| crate::shadow::object_written(object)), crate::bufobj::Closed::Sent) {",
             "}",
         );
         assert!(

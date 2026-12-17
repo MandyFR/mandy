@@ -4392,9 +4392,10 @@ fn spans_in_place_or_pushed<D: crate::buswrite::Dest + 'static>(
     let mut rest = spans;
     if let Some(writer) = writer {
         if spans.iter().any(|&(_, end)| end > card.len()) {
+            writer.wait_for_pushed();
             return if spans_in_place(held, card, start, spans) { Up::Here } else { Up::Outside };
         }
-        while let Some((&(from, end), after)) = rest.split_first() {
+        while let Some((&(from, end), after)) = rest.split_first().filter(|_| !AT_SUBMISSION.get()) {
             let dest: Arc<dyn crate::buswrite::Dest> = dest.clone();
             if writer.push(crate::buswrite::Job { dest, at: from, src: start + from, len: end - from }).is_err() {
                 break;
@@ -4588,6 +4589,27 @@ fn in_place(_held: &Sends, card: &crate::cardwrite::CardBytes, src: usize, len: 
     wrote
 }
 
+thread_local! {
+    /// This thread runs a host submission's open-use uploads
+    /// ([`at_submission`]).
+    static AT_SUBMISSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f` as a host submission's own upload of an object its lists used under
+/// an open write lock: written on the submitting thread, which would wait
+/// for it at once anyway, once the bus writer got past what was pushed
+/// before (not pushed to it, [`in_place_or_pushed`]).
+pub(crate) fn at_submission<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            AT_SUBMISSION.set(self.0);
+        }
+    }
+    let _back = Back(AT_SUBMISSION.replace(true));
+    f()
+}
+
 /// The bus writer that host copies written in place go to
 /// (`LEONIDA_HOSTCOPY_INPLACE_ASYNC`, `crate::buswrite`); none where not
 /// asked: they are written at the title's events, as before.
@@ -4626,9 +4648,13 @@ fn in_place_or_pushed<D: crate::buswrite::Dest + 'static>(
         if len > card.len() {
             return Up::Outside;
         }
-        let dest: Arc<dyn crate::buswrite::Dest> = dest.clone();
-        if writer.push(crate::buswrite::Job { dest, at: 0, src, len }).is_ok() {
-            return Up::Pushed;
+        // A submission's own upload is written here: it would wait for
+        // the job at once.
+        if !AT_SUBMISSION.get() {
+            let dest: Arc<dyn crate::buswrite::Dest> = dest.clone();
+            if writer.push(crate::buswrite::Job { dest, at: 0, src, len }).is_ok() {
+                return Up::Pushed;
+            }
         }
         writer.wait_for_pushed();
     }
@@ -6852,6 +6878,36 @@ mod tests {
         }
     }
 
+    impl HeldCopy {
+        /// A held copy of `len` bytes of zeros, and its memory, alive for the
+        /// run.
+        fn leaked(len: usize) -> (&'static Arc<HeldCopy>, &'static [u8]) {
+            let memory: &'static mut [u8] = Box::leak(vec![0u8; len].into_boxed_slice());
+            // SAFETY: the test's own bytes, alive for the run, written through the mapping alone.
+            let card = unsafe { crate::cardwrite::CardBytes::new(memory.as_mut_ptr(), len) }.expect("a mapping");
+            let copy = Box::leak(Box::new(Arc::new(HeldCopy {
+                card,
+                read: (Mutex::new(false), std::sync::Condvar::new()),
+                go: (Mutex::new(false), std::sync::Condvar::new()),
+            })));
+            (copy, memory)
+        }
+
+        /// Back once a job read its bytes.
+        fn wait_read(&self) {
+            let mut read = self.read.0.lock().unwrap();
+            while !*read {
+                read = self.read.1.wait(read).unwrap();
+            }
+        }
+
+        /// The jobs held between their read and their stores go on.
+        fn go(&self) {
+            *self.go.0.lock().unwrap() = true;
+            self.go.1.notify_all();
+        }
+    }
+
     /// A push the writer refuses is written here only once the writer got
     /// past every job pushed before it: an older job of the same copy, read
     /// before the title wrote the copy again, never lands over the newer
@@ -6889,6 +6945,59 @@ mod tests {
         copy.go.1.notify_all();
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("written once the writer got past it"), Up::Here);
         assert!(memory.iter().all(|&b| b == 2), "the newer bytes last: {memory:?}");
+    }
+
+    /// A submission's own upload (an object its lists used under an open
+    /// write lock) is written on the submitting thread, not pushed, once the
+    /// writer got past an older job of the same copy (held here between its
+    /// read and its stores).
+    #[test]
+    fn an_upload_at_a_submission_is_written_here_after_the_writer() {
+        let writer: &'static crate::buswrite::Writer = Box::leak(Box::new(crate::buswrite::Writer::new(1 << 20)));
+        let memory: &'static mut [u8] = Box::leak(vec![0u8; 16].into_boxed_slice());
+        // SAFETY: the test's own bytes, alive for the run, written through the mapping alone.
+        let card = unsafe { crate::cardwrite::CardBytes::new(memory.as_mut_ptr(), 16) }.expect("a mapping");
+        let copy: &'static Arc<HeldCopy> = Box::leak(Box::new(Arc::new(HeldCopy {
+            card,
+            read: (Mutex::new(false), std::sync::Condvar::new()),
+            go: (Mutex::new(false), std::sync::Condvar::new()),
+        })));
+        let title: &'static mut [u8] = Box::leak(vec![1u8; 16].into_boxed_slice());
+        let src = title.as_ptr() as usize;
+        let sends = test_sends();
+        assert_eq!(in_place_or_pushed(&sends, Some(writer), copy, &copy.card, src, 16), Up::Pushed, "a close: pushed");
+        let mut read = copy.read.0.lock().unwrap();
+        while !*read {
+            read = copy.read.1.wait(read).unwrap();
+        }
+        drop(read);
+        // SAFETY: the writer read its job's bytes already and reads no more.
+        unsafe { std::ptr::write_bytes(title.as_ptr() as *mut u8, 2, 16) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let sends = test_sends();
+            tx.send(at_submission(|| in_place_or_pushed(&sends, Some(writer), copy, &copy.card, src, 16))).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "it waits for the older job first");
+        *copy.go.0.lock().unwrap() = true;
+        copy.go.1.notify_all();
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("written"), Up::Here);
+        assert_eq!(writer.pushed(), 1, "the submission's upload was not pushed");
+        assert!(memory.iter().all(|&b| b == 2), "the newer bytes last: {memory:?}");
+        assert!(!AT_SUBMISSION.get(), "the mark is this thread's and was never set here");
+    }
+
+    /// The mark of a submission's own uploads lasts for the call alone, and
+    /// nests.
+    #[test]
+    fn the_submission_mark_lasts_for_the_call_alone() {
+        assert!(!AT_SUBMISSION.get());
+        at_submission(|| {
+            assert!(AT_SUBMISSION.get());
+            at_submission(|| assert!(AT_SUBMISSION.get()));
+            assert!(AT_SUBMISSION.get(), "still set after a nested call");
+        });
+        assert!(!AT_SUBMISSION.get());
     }
 
     /// An upload longer than its copy's mapping is neither pushed nor
@@ -6990,6 +7099,62 @@ mod tests {
             let sent = i < 100 || (4096..8192).contains(&i) || (10_000..10_010).contains(&i);
             assert_eq!(b, if sent { title[i] } else { 0xAA }, "byte {i}");
         }
+    }
+
+    /// Spans of which one ends past the copy's mapping are not pushed: what
+    /// lies inside it is written here, only once the writer got past an
+    /// older job of the same copy (held between its read and its stores),
+    /// so that job never lands over the newer bytes.
+    #[test]
+    fn spans_past_the_mapping_are_written_here_after_the_writer() {
+        let writer: &'static crate::buswrite::Writer = Box::leak(Box::new(crate::buswrite::Writer::new(1 << 20)));
+        let (copy, memory) = HeldCopy::leaked(16);
+        let title: &'static mut [u8] = Box::leak(vec![1u8; 32].into_boxed_slice());
+        let src = title.as_ptr() as usize;
+        let sends = test_sends();
+        assert_eq!(in_place_or_pushed(&sends, Some(writer), copy, &copy.card, src, 16), Up::Pushed, "a close: pushed");
+        copy.wait_read();
+        // SAFETY: the writer read its job's bytes already and reads no more.
+        unsafe { std::ptr::write_bytes(title.as_ptr() as *mut u8, 2, 32) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let sends = test_sends();
+            tx.send(spans_in_place_or_pushed(&sends, Some(writer), copy, &copy.card, src, &[(0, 8), (8, 32)])).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "it waits for the older job first");
+        copy.go();
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("written"), Up::Outside);
+        assert_eq!(writer.pushed(), 1, "no span pushed");
+        assert_eq!(memory[..8], [2; 8], "the newer bytes last inside the mapping");
+    }
+
+    /// A submission's own written spans are not pushed either: written here,
+    /// once the writer got past an older job of the same copy (held between
+    /// its read and its stores).
+    #[test]
+    fn spans_at_a_submission_are_written_here_after_the_writer() {
+        let writer: &'static crate::buswrite::Writer = Box::leak(Box::new(crate::buswrite::Writer::new(1 << 20)));
+        let (copy, memory) = HeldCopy::leaked(16);
+        let title: &'static mut [u8] = Box::leak(vec![1u8; 16].into_boxed_slice());
+        let src = title.as_ptr() as usize;
+        let sends = test_sends();
+        assert_eq!(in_place_or_pushed(&sends, Some(writer), copy, &copy.card, src, 16), Up::Pushed, "a close: pushed");
+        copy.wait_read();
+        // SAFETY: the writer read its job's bytes already and reads no more.
+        unsafe { std::ptr::write_bytes(title.as_ptr() as *mut u8, 2, 16) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let sends = test_sends();
+            tx.send(at_submission(|| spans_in_place_or_pushed(&sends, Some(writer), copy, &copy.card, src, &[(0, 4), (8, 16)])))
+                .unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "it waits for the older job first");
+        copy.go();
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("written"), Up::Here);
+        assert_eq!(writer.pushed(), 1, "the submission's spans were not pushed");
+        assert_eq!(memory[..4], [2; 4], "a span, the newer bytes last");
+        assert_eq!(memory[4..8], [1; 4], "between the spans, the older job's bytes");
+        assert_eq!(memory[8..], [2; 8], "the other span, the newer bytes last");
     }
 
     /// The written spans of a copy in place go through the choice of the bus
