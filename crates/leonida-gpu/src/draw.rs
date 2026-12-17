@@ -25,6 +25,7 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+pub(crate) mod rawviews;
 pub(crate) mod stagedmemo;
 pub(crate) mod transient;
 
@@ -474,6 +475,8 @@ pub(crate) struct State {
     /// own that its tables' lists name (views not staged, unsigned twins):
     /// held until the list has run.
     held: Vec<HeldResource>,
+    /// The buffers of raw views `held` has lately (`LEONIDA_RAW_VIEW_HOLD`).
+    held_raw_bufs: rawviews::HeldRawBufs,
     /// The state's place in the order of lists
     /// (`crate::descriptor::stage::Live`): live from its first bind of
     /// tables through lists until the list has run or is reset, so the
@@ -521,6 +524,10 @@ pub(crate) struct State {
     /// bytes ([`State::view_entry`]): per view heap and record words, the
     /// single slot. They go with the singles ([`State::single`]).
     byte_views: crate::host::FastMap<(usize, (u32, u32)), u32>,
+    /// With `LEONIDA_TABLE_RAW_CACHE`, the list's raw views of its tables'
+    /// constants: per view heap, buffer, byte offset and length, the single
+    /// slot. They go with the singles too.
+    table_const_raw_srv: crate::host::FastMap<(usize, usize, u64, u64), u32>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -892,6 +899,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         self.held.clear();
+        self.held_raw_bufs = Default::default();
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
@@ -906,6 +914,7 @@ impl State {
         self.singles.1.clear();
         self.list_views.clear();
         self.byte_views.clear();
+        self.table_const_raw_srv.clear();
         self.tables_gone = true;
     }
 }
@@ -3023,6 +3032,7 @@ impl State {
             heap_tables,
             dynamic,
             held,
+            held_raw_bufs,
             live,
             seen,
             staged_memo: _,
@@ -3035,6 +3045,7 @@ impl State {
             singles,
             list_views,
             byte_views,
+            table_const_raw_srv,
             tables_gone,
             upload_blocks,
             part,
@@ -3088,6 +3099,7 @@ impl State {
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
         held.reuse();
+        *held_raw_bufs = Default::default();
         live.end();
         seen.clear();
         transient_tables.invalidate();
@@ -3108,6 +3120,7 @@ impl State {
         singles.1.reuse();
         list_views.reuse();
         byte_views.reuse();
+        table_const_raw_srv.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -6954,7 +6967,7 @@ impl State {
             let view = self.single(heap_key, host)?;
             // SAFETY: a live buffer.
             let width = unsafe { buffer.GetDesc() }.Width;
-            host.raw_at(view, &buffer, 0, width);
+            self.write_raw_srv(host, view, &buffer, 0, width);
             self.list_views.insert((heap_key, chunk), view);
         }
         Some((chunk, offset, to))
@@ -7223,16 +7236,23 @@ impl State {
                     constants(leonida_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset)) => {
-                    crate::phasework::count(crate::phasework::Count::ConstantViews, 1);
-                    let index = self.single(heap_key, host)?;
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
-                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
-                    if leonida_shader::emit::constants_cbv_views() {
-                        host.constants_at(index + 1, &buffer, offset, size);
-                    }
+                    let len = u64::from(size).next_multiple_of(256);
+                    let key = (heap_key, buffer.as_raw() as usize, offset, len);
+                    let (index, made) = self.table_raw_slot(key, |state| {
+                        crate::phasework::count(crate::phasework::Count::ConstantViews, 1);
+                        let index = state.single(heap_key, host)?;
+                        state.write_raw_srv(host, index, &buffer, offset, len);
+                        if leonida_shader::emit::constants_cbv_views() {
+                            host.constants_at(index + 1, &buffer, offset, size);
+                        }
+                        Some(index)
+                    })?;
                     count(constant_kind);
-                    count(constant_made_kind);
+                    if made {
+                        count(constant_made_kind);
+                    }
                     constants(index)
                 }
                 None => {

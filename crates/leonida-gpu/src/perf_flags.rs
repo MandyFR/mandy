@@ -774,6 +774,24 @@ pub(crate) fn staged_memo() -> bool {
     env_asked(&ON, "LEONIDA_STAGED_MEMO", "staged slots kept by record for the list")
 }
 
+/// Whether a list uses the raw view it made of a table's constants again for
+/// the same bytes of the same buffer (`crate::draw::rawviews`; off by
+/// default). Ported from a GPL-3.0 port (see docs/credits.md).
+#[inline]
+pub(crate) fn table_raw_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_TABLE_RAW_CACHE", "a list's raw views of its tables' constants are used again")
+}
+
+/// Whether the buffer a list's raw views show is held once by the list, not
+/// by each slot under its lock (`crate::draw::rawviews`; off by default).
+/// Ported from a GPL-3.0 port (see docs/credits.md).
+#[inline]
+pub(crate) fn raw_view_hold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_RAW_VIEW_HOLD", "the buffers of a list's raw views are held once by the list")
+}
+
 /// Whether the layer's own texture uploads ahead of a submission (texture
 /// objects', the mip handles', the texture events') go to the graphics queue
 /// in the same `ExecuteCommandLists` call as the title's lists

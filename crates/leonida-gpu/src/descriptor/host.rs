@@ -1706,6 +1706,12 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        self.raw_at_fast(index, buffer, offset, len, true);
+    }
+
+    /// [`HostHeap::raw_at`]; without `keep_in_slot` the list must already hold
+    /// the buffer through the card's work, also where it uses the slot again.
+    pub(crate) fn raw_at_fast(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64, keep_in_slot: bool) {
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(RAW_VIEW_ELEMENTS)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1723,7 +1729,12 @@ impl HostHeap {
         };
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
-        self.keep_shown(index, buffer);
+        if keep_in_slot {
+            self.keep_shown(index, buffer);
+        } else {
+            #[cfg(feature = "diagnostics")]
+            crate::host::shown_after_let_go(buffer, index, "kept by the list's state");
+        }
     }
 
     /// Makes slot `index` (a dynamic one) a constant buffer view of `len`
