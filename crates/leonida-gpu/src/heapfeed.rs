@@ -1266,6 +1266,7 @@ static ENQUEUE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub fn enqueue_took(ns: u64, bytes: u64) {
     ENQUEUE[0].fetch_add(ns, Ordering::Relaxed);
     ENQUEUE[1].fetch_add(bytes, Ordering::Relaxed);
+    crate::submitpath::enqueue_ended();
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {

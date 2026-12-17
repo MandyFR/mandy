@@ -767,7 +767,9 @@ pub fn unlocking(lock: Lock) {
     // first use nothing does.
     if let Some(object) = lock_object(&lock) {
         crate::bufobj::lock_closing(&object);
+        let began = std::time::Instant::now();
         let how = crate::shadow::object_written(&object);
+        crate::submitpath::closed(began.elapsed());
         crate::bufobj::closed(&object, how);
         return;
     }
@@ -792,7 +794,9 @@ pub fn unlocking(lock: Lock) {
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
     if seen.is_some() && is_taken(&resource) {
+        let began = std::time::Instant::now();
         let now = crate::shadow::taken_written(resource.memory as u64);
+        crate::submitpath::closed(began.elapsed());
         if registry_on()
             && let Some(b) = registry().get_mut(&resource.memory)
         {

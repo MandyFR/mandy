@@ -163,6 +163,9 @@ pub(crate) struct Minute {
     /// buffer objects and their bytes, of taken buffers and their bytes,
     /// and those outside their mapping.
     owned: [u64; 5],
+    /// What the threads that submit spent (`crate::submitpath`), at its
+    /// places.
+    submit: [u64; crate::submitpath::COUNTS],
 }
 
 impl Minute {
@@ -176,6 +179,7 @@ impl Minute {
             by: [[0; 2]; 4],
             fed: [0; FED],
             owned: [0; 5],
+            submit: [0; crate::submitpath::COUNTS],
         }
     }
 
@@ -213,6 +217,14 @@ impl Minute {
         }
     }
 
+    /// What the threads that submit spent since the last call
+    /// (`crate::submitpath::taken`).
+    pub(crate) fn add_submit(&mut self, submit: [u64; crate::submitpath::COUNTS]) {
+        for (sum, n) in self.submit.iter_mut().zip(submit) {
+            *sum += n;
+        }
+    }
+
     /// One second's uploads written in place (`crate::shadow::in_place_taken`).
     pub(crate) fn add_owned(&mut self, owned: [u64; 5]) {
         for (sum, n) in self.owned.iter_mut().zip(owned) {
@@ -228,7 +240,8 @@ impl Minute {
         let nothing = self.counts.iter().all(|&v| v == 0)
             && self.waits == [0, 0]
             && self.fed == [0; FED]
-            && self.owned == [0; 5];
+            && self.owned == [0; 5]
+            && self.submit == [0; crate::submitpath::COUNTS];
         if self.frames <= 0.0 || nothing {
             return None;
         }
@@ -340,6 +353,24 @@ impl Minute {
             mb(self.owned[3]),
             n(self.owned[4]),
         ));
+        {
+            use crate::submitpath as s;
+            let at = |i: usize| self.submit[i];
+            line.push_str(&format!(
+                "\n  the threads that submit: buffer objects used under an open write lock, up at submissions {:.2} \
+                 ({:.3} ms); write-lock closes {:.1} ({:.3} ms), {:.1} of them on a thread that submits ({:.3} ms)\n  \
+                 from an enqueue's end to its thread's next lists: {:.3} ms, {:.1} of {:.1} enqueues",
+                n(at(s::OPEN_USES)),
+                ms(at(s::OPEN_USES_NS)),
+                n(at(s::CLOSES)),
+                ms(at(s::CLOSES_NS)),
+                n(at(s::CLOSES_SUBMITTER)),
+                ms(at(s::CLOSES_SUBMITTER_NS)),
+                ms(at(s::ENQUEUE_TO_LISTS_NS)),
+                n(at(s::ENQUEUES_REACHED)),
+                n(at(s::ENQUEUES)),
+            ));
+        }
         for said in state.lines() {
             line.push_str("\n  ");
             line.push_str(said);
@@ -424,6 +455,7 @@ fn second_into(
 ) -> Option<String> {
     minute.add(seconds, frames, counts, early, waits, drained());
     minute.add_owned(crate::shadow::in_place_taken());
+    minute.add_submit(crate::submitpath::taken());
     minute.said(state)
 }
 
@@ -791,6 +823,9 @@ mod tests {
                  heap's and others' 5.0, 4.9; others' alone 0.7, 0.6; not told apart 0.2, 0.1\n  \
                  written in place at the title's events: buffer objects 61.0 (14.10 MB), taken buffers 10.5 (8.10 MB), \
                  3.00 outside their mapping\n  \
+                 the threads that submit: buffer objects used under an open write lock, up at submissions 0.00 \
+                 (0.000 ms); write-lock closes 0.0 (0.000 ms), 0.0 of them on a thread that submits (0.000 ms)\n  \
+                 from an enqueue's end to its thread's next lists: 0.000 ms, 0.0 of 0.0 enqueues\n  \
                  in place since the start: the fed heap 1 made (174 MiB)"
             )
         );
@@ -852,6 +887,37 @@ mod tests {
             force_line(&["A", "B"]).as_deref(),
             Some("the fed heap's writes, in force: A, B")
         );
+    }
+
+    /// What the threads that submit spent (`crate::submitpath`), per frame,
+    /// on two lines of their own; alone they are something to say.
+    #[test]
+    fn the_threads_that_submit_are_said_per_frame() {
+        use crate::submitpath as s;
+        let mut minute = Minute::new();
+        minute.add(1.0, 100.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        assert_eq!(minute.line(""), None);
+        let mut c = [0u64; s::COUNTS];
+        c[s::OPEN_USES] = 250;
+        c[s::OPEN_USES_NS] = 30_000_000;
+        c[s::CLOSES] = 7_000;
+        c[s::CLOSES_NS] = 150_000_000;
+        c[s::CLOSES_SUBMITTER] = 3_000;
+        c[s::CLOSES_SUBMITTER_NS] = 60_000_000;
+        c[s::ENQUEUES] = 5_500;
+        c[s::ENQUEUES_REACHED] = 900;
+        c[s::ENQUEUE_TO_LISTS_NS] = 45_000_000;
+        minute.add_submit(c);
+        let line = minute.line("").expect("the threads that submit alone are something to say");
+        assert!(
+            line.contains(
+                "\n  the threads that submit: buffer objects used under an open write lock, up at submissions 2.50 \
+                 (0.300 ms); write-lock closes 70.0 (1.500 ms), 30.0 of them on a thread that submits (0.600 ms)\n  \
+                 from an enqueue's end to its thread's next lists: 0.450 ms, 9.0 of 55.0 enqueues"
+            ),
+            "{line}"
+        );
+        assert!(line.lines().all(|l| l.len() <= 200), "{line}");
     }
 
     #[test]

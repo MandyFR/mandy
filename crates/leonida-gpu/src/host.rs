@@ -12553,6 +12553,9 @@ impl Host {
         held: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         sendprep::begin();
+        // This thread submits: its write-lock closes count on the
+        // submitters' line too (`crate::submitpath`).
+        crate::submitpath::submitting();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -12952,6 +12955,10 @@ impl Host {
         // upload lands ahead of all of them and reads the same title memory.
         crate::submitzones::to(crate::submitzones::Place::OpenObjects);
         let mut sent_objects = std::collections::HashSet::new();
+        // Their number and time (`crate::submitpath`), whichever way they
+        // go up.
+        let open_uses_began = std::time::Instant::now();
+        let mut open_uses_sent = 0u64;
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -12965,6 +12972,7 @@ impl Host {
                 crate::bufobj::lock_event(object);
                 if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
                     crate::bufobj::sent_at_submission(object.len as u64);
+                    open_uses_sent += 1;
                 }
             }
             #[cfg(feature = "diagnostics")]
@@ -12972,6 +12980,7 @@ impl Host {
                 crate::bufobj::submitting(used);
             }
         }
+        crate::submitpath::open_uses_took(open_uses_sent, open_uses_began.elapsed());
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
         // Taken buffers' and buffer objects' bytes
@@ -12998,6 +13007,7 @@ impl Host {
         // (`crate::heapfeed::before_lists`; one load where it is fed by
         // copies).
         crate::heapfeed::before_lists();
+        crate::submitpath::lists_reached();
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.
