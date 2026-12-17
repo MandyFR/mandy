@@ -24,10 +24,19 @@
 //!    physical endpoints (headphones/headsets, speakers, other physical outputs,
 //!    then virtual/unknown) ahead of broken/virtual ones, and retries the
 //!    title's initializer on each viable candidate until one succeeds.
+//!
+//! With `LEONIDA_AUDIO_FALLBACK_GUARD` (off by default): the title calls the
+//! initializer again every 100 ms for as long as no output starts (a playback
+//! device being removed, such as a controller's headset jack). A pass that
+//! recovers nothing is then not repeated for [`RECOVERY_BACKOFF`], two passes
+//! never run at once, and the initializer is called again only on a manager
+//! its cleanup left empty (see [`may_reenter`]). Source: `docs/credits.md`.
 
 use std::cmp::Reverse;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Signature of the title's spatial audio initializer (`0x1E7_F580` on 1.0.2.1).
 ///
@@ -170,6 +179,133 @@ where
     ret
 }
 
+/// `LEONIDA_AUDIO_FALLBACK_GUARD`: the bounds on recovery passes; off by
+/// default, read once.
+fn guarded() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on("LEONIDA_AUDIO_FALLBACK_GUARD");
+        if on {
+            tracing::info!("audio: spatial fallback passes are bounded (LEONIDA_AUDIO_FALLBACK_GUARD)");
+        }
+        on
+    })
+}
+
+/// The manager's count of spatial streams, and of audio rings.
+const STREAM_COUNT: usize = 0x4FC;
+const RING_COUNT: usize = 0x52C;
+
+/// The manager's stream and ring counts, or `None` for a null manager.
+///
+/// # Safety
+/// A non-null `this` is the title's audio manager (readable through
+/// `RING_COUNT + 4`), as the initializer is given it.
+unsafe fn manager_counts(this: *const c_void) -> Option<(u32, u32)> {
+    if this.is_null() {
+        return None;
+    }
+    let at = |offset: usize| {
+        // SAFETY: inside the manager, per the caller; the counts are 4-byte
+        // fields, read unaligned so no alignment is assumed of `this`.
+        unsafe { this.cast::<u8>().add(offset).cast::<u32>().read_unaligned() }
+    };
+    Some((at(STREAM_COUNT), at(RING_COUNT)))
+}
+
+/// Whether the initializer may be called again on `this`. Every failure exit
+/// of the title's initializer runs its cleanup, which zeroes both counts. A
+/// manager entered with rings left over runs into the title's ring teardown,
+/// which frees the same buffer again and again: so the fallback calls it only
+/// on a manager its cleanup left empty, and says why when it does not.
+///
+/// # Safety
+/// As [`manager_counts`].
+unsafe fn may_reenter(this: *const c_void) -> bool {
+    // SAFETY: forwarded from the caller.
+    match unsafe { manager_counts(this) } {
+        Some((0, 0)) => true,
+        Some((streams, rings)) => {
+            tracing::warn!(
+                streams,
+                rings,
+                "audio: spatial fallback stopped: the failed init left audio state behind, so the title is not called again"
+            );
+            false
+        }
+        None => {
+            tracing::warn!("audio: spatial fallback stopped: no audio manager");
+            false
+        }
+    }
+}
+
+/// How long the fallback leaves a failing initializer to the title alone
+/// after a pass that recovered nothing.
+const RECOVERY_BACKOFF: Duration = Duration::from_secs(2);
+
+/// When the last recovery pass that recovered nothing ended, and whether a
+/// pass is running now.
+#[derive(Default)]
+struct Backoff {
+    failed_at: Option<Instant>,
+    /// Set while a pass runs, so a second caller (another thread, or the
+    /// title re-entering) neither enumerates endpoints nor calls the title's
+    /// initializer alongside it.
+    in_progress: bool,
+}
+
+impl Backoff {
+    fn waiting(&self, now: Instant) -> bool {
+        self.failed_at
+            .is_some_and(|at| now.saturating_duration_since(at) < RECOVERY_BACKOFF)
+    }
+}
+
+static BACKOFF: Mutex<Backoff> = Mutex::new(Backoff { failed_at: None, in_progress: false });
+
+/// Clears [`Backoff::in_progress`] when the pass that set it ends, by return
+/// or by panic.
+struct PassRunning<'a>(&'a Mutex<Backoff>);
+
+impl Drop for PassRunning<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).in_progress = false;
+    }
+}
+
+/// Runs a recovery `pass`, unless one is already running or one that
+/// recovered nothing ended less than [`RECOVERY_BACKOFF`] before; then
+/// returns `failure`, the title's own result. `clock` is read before and
+/// after the pass.
+fn with_backoff(
+    backoff: &Mutex<Backoff>,
+    clock: impl Fn() -> Instant,
+    failure: u32,
+    pass: impl FnOnce() -> u32,
+) -> u32 {
+    let state = || backoff.lock().unwrap_or_else(PoisonError::into_inner);
+    let running = {
+        let mut state = state();
+        if state.in_progress || state.waiting(clock()) {
+            return failure;
+        }
+        state.in_progress = true;
+        PassRunning(backoff)
+    };
+    let ret = pass();
+    let recovered = ret & 0xFF != 0;
+    state().failed_at = (!recovered).then(&clock);
+    drop(running);
+    if !recovered {
+        tracing::info!(
+            "audio: spatial fallback found no working output; the next attempt is in {} s",
+            RECOVERY_BACKOFF.as_secs()
+        );
+    }
+    ret
+}
+
 unsafe extern "system" fn hook_spatial_init(
     this: *mut c_void,
     device: *mut c_void,
@@ -189,6 +325,7 @@ unsafe extern "system" fn hook_spatial_init(
     // SAFETY: forwarding the title's exact arguments to the original function.
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };
     if ret & 0xFF != 0 {
+        BACKOFF.lock().unwrap_or_else(PoisonError::into_inner).failed_at = None;
         // Said each time (the start, and each change of playback device): a
         // report of missing sounds otherwise cannot tell this path from the
         // fallback below (#3794).
@@ -207,16 +344,18 @@ unsafe extern "system" fn hook_spatial_init(
     // Failure path: guard against any panic unwinding across the FFI boundary.
     #[cfg(windows)]
     {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let guard = guarded();
+        let pass = || match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: inside the title's audio init call with valid arguments.
-            unsafe { recover_spatial_init(orig, this, device, headphones, device_changed, config) }
+            unsafe { recover_spatial_init(orig, this, device, headphones, device_changed, config, guard) }
         })) {
             Ok(recovered) => recovered,
             Err(_) => {
                 tracing::warn!("audio: panic during spatial audio fallback recovery");
                 0
             }
-        }
+        };
+        if guard { with_backoff(&BACKOFF, Instant::now, ret, pass) } else { pass() }
     }
     #[cfg(not(windows))]
     {
@@ -286,7 +425,7 @@ mod win_probe {
 
     use super::{
         CandidateInfo, FORCE_STEREO_ADDR, SpatialInitFn, SpatialStep,
-        headphones_flag_for_form_factor, rank_fallback_candidates, retry_with_force_stereo,
+        headphones_flag_for_form_factor, may_reenter, rank_fallback_candidates, retry_with_force_stereo,
     };
 
     /// `PKEY_Device_FriendlyName`.
@@ -430,7 +569,14 @@ mod win_probe {
         headphones: u32,
         device_changed: u32,
         config: *const c_void,
+        guard: bool,
     ) -> u32 {
+        // SAFETY: `this` is the title's manager, as the initializer was
+        // given it, alive for the whole call.
+        let refused = || guard && !unsafe { may_reenter(this) };
+        if refused() {
+            return 0;
+        }
         let force_stereo_ptr = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *mut u8;
         let mut failed_id: Option<String> = None;
 
@@ -466,6 +612,9 @@ mod win_probe {
 
             // (b) Same-device stereo retry if ISpatialAudioClient itself works.
             if probe.spatial.ready() {
+                if refused() {
+                    return 0;
+                }
                 let ret = unsafe {
                     retry_with_force_stereo(force_stereo_ptr, || {
                         orig(this, device, headphones, device_changed, config)
@@ -534,6 +683,9 @@ mod win_probe {
             let fallback_headphones =
                 headphones_flag_for_form_factor(info.form_factor, headphones);
             let raw = dev.as_raw();
+            if refused() {
+                return 0;
+            }
             // SAFETY: `dev` stays alive for the duration of `orig`; if the
             // title retains it, COM AddRef owns its reference.
             let ret = unsafe { orig(this, raw, fallback_headphones, device_changed, config) };
@@ -546,6 +698,9 @@ mod win_probe {
                     "audio: recovered spatial audio using fallback endpoint"
                 );
                 return ret;
+            }
+            if refused() {
+                return 0;
             }
             let stereo_ret = unsafe {
                 retry_with_force_stereo(force_stereo_ptr, || {
@@ -574,6 +729,147 @@ use win_probe::recover_spatial_init;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in for the title's audio manager with the two counts set.
+    #[repr(C, align(16))]
+    struct Manager([u8; 0x540]);
+
+    fn manager(streams: u32, rings: u32) -> Manager {
+        let mut m = Manager([0; 0x540]);
+        m.0[STREAM_COUNT..STREAM_COUNT + 4].copy_from_slice(&streams.to_le_bytes());
+        m.0[RING_COUNT..RING_COUNT + 4].copy_from_slice(&rings.to_le_bytes());
+        m
+    }
+
+    #[test]
+    fn manager_counts_read_both_fields_and_refuse_a_null_manager() {
+        let m = manager(0x0102_0304, 7);
+        // SAFETY: a full stand-in manager, or null.
+        unsafe {
+            assert_eq!(manager_counts(m.0.as_ptr().cast()), Some((0x0102_0304, 7)));
+            assert_eq!(manager_counts(std::ptr::null()), None);
+            assert!(may_reenter(manager(0, 0).0.as_ptr().cast()));
+            assert!(!may_reenter(std::ptr::null()));
+            for (streams, rings) in [(1, 0), (0, 1), (2, 3)] {
+                assert!(!may_reenter(manager(streams, rings).0.as_ptr().cast()));
+            }
+        }
+    }
+
+    /// A manager the failed init left with streams or rings makes the
+    /// fallback stop before it probes, enumerates or calls the title again,
+    /// entered directly.
+    #[cfg(windows)]
+    #[test]
+    fn leftover_streams_or_rings_mean_no_extra_initializer_call() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn failing(
+            _: *mut c_void,
+            _: *mut c_void,
+            _: u32,
+            _: u32,
+            _: *const c_void,
+        ) -> u32 {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            0x100
+        }
+        for (streams, rings) in [(0, 1), (1, 0), (4, 2)] {
+            let mut m = manager(streams, rings);
+            // SAFETY: a full stand-in manager; the device is null.
+            let ret = unsafe {
+                recover_spatial_init(
+                    failing,
+                    m.0.as_mut_ptr().cast(),
+                    std::ptr::null_mut(),
+                    1,
+                    0,
+                    std::ptr::null(),
+                    true,
+                )
+            };
+            assert_eq!(ret, 0);
+        }
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_pass_that_recovers_nothing_is_not_repeated_for_two_seconds() {
+        use std::cell::Cell;
+
+        let backoff = Mutex::new(Backoff::default());
+        let t0 = Instant::now();
+        let passes = Cell::new(0);
+        let attempt = |at: Instant, result: u32| {
+            with_backoff(&backoff, || at, 0x100, || {
+                passes.set(passes.get() + 1);
+                result
+            })
+        };
+        let ms = Duration::from_millis;
+
+        // Two failures 100 ms apart: one enumeration, then the title's own
+        // failure is returned as it is.
+        assert_eq!(attempt(t0, 0), 0);
+        assert_eq!(attempt(t0 + ms(100), 0), 0x100);
+        assert_eq!(attempt(t0 + ms(1_999), 1), 0x100);
+        assert_eq!(passes.get(), 1);
+        // Tried again from two seconds on.
+        assert_eq!(attempt(t0 + RECOVERY_BACKOFF, 0), 0);
+        assert_eq!(passes.get(), 2);
+        assert_eq!(attempt(t0 + ms(4_000), 1), 1);
+        assert_eq!(passes.get(), 3);
+        // A recovery clears the wait: the next failure is tried at once.
+        assert_eq!(attempt(t0 + ms(4_100), 0), 0);
+        assert_eq!(passes.get(), 4);
+    }
+
+    /// While a pass runs, a second call (from another thread, or re-entered
+    /// from inside the pass) returns the title's failure without its own
+    /// pass; the flag is released when the pass returns or panics.
+    #[test]
+    fn a_second_call_during_a_pass_does_not_run_another() {
+        use std::sync::mpsc;
+
+        let backoff = Mutex::new(Backoff::default());
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+
+        // Re-entered from inside the pass.
+        let nested = with_backoff(&backoff, || t0, 0x100, || {
+            with_backoff(&backoff, || t0, 0x200, || unreachable!("a nested pass ran"))
+        });
+        assert_eq!(nested, 0x200);
+        assert!(!backoff.lock().unwrap().in_progress);
+
+        // From another thread while the first pass is held open.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let shared = &backoff;
+        let other = std::thread::scope(|scope| {
+            let first = scope.spawn(move || {
+                with_backoff(shared, || t0 + ms(10_000), 0x100, || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    1
+                })
+            });
+            entered_rx.recv().unwrap();
+            let other = with_backoff(&backoff, || t0 + ms(10_000), 0x300, || unreachable!("passes overlapped"));
+            release_tx.send(()).unwrap();
+            assert_eq!(first.join().unwrap(), 1);
+            other
+        });
+        assert_eq!(other, 0x300);
+        assert!(!backoff.lock().unwrap().in_progress);
+
+        // A panicking pass releases the flag too; the next call runs.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_backoff(&backoff, || t0 + ms(20_000), 0x100, || panic!("pass failed"))
+        }));
+        assert!(panicked.is_err());
+        assert!(!backoff.lock().unwrap_or_else(PoisonError::into_inner).in_progress);
+        assert_eq!(with_backoff(&backoff, || t0 + ms(20_000), 0x100, || 1), 1);
+    }
 
     fn cand(
         index: usize,
