@@ -6651,16 +6651,22 @@ mod tests {
                 Some(copy)
             })
             .expect("the range let go is placed again");
-        // Its first use, as `lookup` makes it.
+        // Its first use, as `lookup` makes it: with the bus writer (on unless turned off, never in diagnostics
+        // builds) its job, and the card is read only after the wait a submission makes before its lists.
+        let writer = host_copy_writer().is_some();
+        let _ = bus_jobs();
         let (sends, cut) = first_sends(&again, &mut None).ok().expect("no upload memory is wanted");
         owned_upload_held(sends, cut, &again, Upload::First);
         assert!(owned_sends(0).is_empty(), "nothing for a submission to send");
+        crate::buswrite::before_lists();
+        let pushed = if writer { (1, len, 0, 0) } else { (0, 0, 0, 0) };
+        assert_eq!(bus_jobs(), pushed, "with the bus writer, the first use is its job, landed whole (bus writer: {writer})");
         assert!(holds(&again, 0, len) == title, "the card did not read the first use's bytes");
         let past = holds(&again, len, size - len);
         assert!(past.iter().all(|&b| b == 0), "past the object: {} bytes of the copy before", past.iter().filter(|&&b| b != 0).count());
-        println!("a range placed again: it waited for its buffer; the card read the object's bytes and zeros past them");
+        println!("a range placed again (bus writer: {writer}): it waited for its buffer; the card read the object's bytes and zeros past them");
         drop((again, neighbour, copies));
-        assert_eq!(HOSTCOPY_LIVE.bytes(), alive, "every copy's bytes are given back");
+        assert_eq!(live_bytes_once(alive), alive, "every copy's bytes are given back");
         let _ = in_place_taken();
         crate::cardwrite::tests::no_debug_layer_error("a mapped range placed again", &host.device);
     }
@@ -6698,16 +6704,18 @@ mod tests {
                 .sum();
             (all, tallied(&words, "past the cap"), tallied(&words, "made"))
         };
-        // A close of `copy` queues one send of its bytes for a submission, and writes nothing in place.
+        // A close of `copy` queues one send of its bytes for a submission, and writes nothing in place (nor
+        // pushes a job to the bus writer).
         let fed_as_before = |copy: &Arc<Shadow>, what: &str| {
             let _ = owned_sends(0);
             let _ = in_place_taken();
+            let _ = bus_jobs();
             owned_upload(copy, Upload::Written);
             assert!(owned_sends_waiting(), "{what}: a submission is told an upload waits");
             let sends = owned_sends(0);
             assert_eq!(sends.len(), 1, "{what}: a close queues a send, as before");
             assert!(Arc::ptr_eq(&sends[0].copy, copy) && sends[0].len == len, "{what}: of this copy's bytes");
-            assert_eq!(in_place_taken(), [0; 5], "{what}: nothing written in place");
+            assert_eq!((in_place_taken(), bus_jobs()), ([0; 5], (0, 0, 0, 0)), "{what}: nothing written in place");
         };
         let alive = HOSTCOPY_LIVE.bytes();
         // The cap is reached: what is left under it is counted alive for the time of each making.
@@ -6757,16 +6765,25 @@ mod tests {
             assert!(copy.taken && copy.readback.is_none() && copy.data.is_null());
             assert_eq!(refusals().2, before.2 + 1, "made: {}", HOSTCOPY_INPLACE.words());
             assert_eq!(HOSTCOPY_LIVE.bytes(), alive + len.next_multiple_of(1 << 16));
+            // With the bus writer (on unless turned off, never in diagnostics builds) the close is its job,
+            // and the card is read only after the wait a submission makes before its lists.
+            let writer = host_copy_writer().is_some();
             let _ = in_place_taken();
+            let _ = bus_jobs();
             owned_upload(&copy, Upload::Written);
             assert!(!owned_sends_waiting() && owned_sends(0).is_empty(), "a close in place leaves nothing waiting");
-            assert_eq!(in_place_taken(), [0, 0, 1, len, 0]);
+            crate::buswrite::before_lists();
+            if writer {
+                assert_eq!((in_place_taken(), bus_jobs()), ([0; 5], (1, len, 0, 0)), "the bus writer's job, landed whole");
+            } else {
+                assert_eq!((in_place_taken(), bus_jobs()), ([0, 0, 1, len, 0], (0, 0, 0, 0)), "written at the event");
+            }
             assert!(holds(&copy, 0, len) == title, "the card did not read the close's bytes");
-            println!("a taken buffer's copy by its maker: mapped, a close written in place, the card read it");
+            println!("a taken buffer's copy by its maker (bus writer: {writer}): mapped, a close written in place, the card read it");
         }
         drop(copy);
         assert!(crate::regions::untake(start as usize));
-        assert_eq!(HOSTCOPY_LIVE.bytes(), alive, "every copy's bytes are given back");
+        assert_eq!(live_bytes_once(alive), alive, "every copy's bytes are given back");
         println!("refused past the cap: a buffer object's copy and a taken buffer's were made and fed as before");
         println!("host copies in card memory the CPU maps: {}", HOSTCOPY_INPLACE.words());
         crate::cardwrite::tests::no_debug_layer_error("host copies refused", &host.device);
@@ -7453,7 +7470,14 @@ mod tests {
             // SAFETY: live objects of the host's device; the list is waited for.
             unsafe { crate::cardwrite::tests::card_holds(&host.device, &copy.buffer, from, len) }
         };
+        // With the bus writer (on unless turned off, never in diagnostics
+        // builds) the uploads below are its jobs: its thread writes them and
+        // runs their fence, and the card is read only after the wait a
+        // submission makes before its lists.
+        let writer = host_copy_writer().is_some();
+        println!("bus writer: {writer}");
         let _ = in_place_taken();
+        let _ = bus_jobs();
         let _ = owned_sends(0);
         // The buffer object's first use, as `lookup` makes it.
         let fences = crate::cardwrite::FENCES.get();
@@ -7463,11 +7487,17 @@ mod tests {
         assert!(owned_sends_waiting(), "a submission that finds the copy waits for the sends' lock");
         owned_upload_held(sends, cut, &copy, Upload::First);
         // (Also in a diagnostics build, where the bytes are taken beside first.)
-        assert_eq!(crate::cardwrite::FENCES.get(), fences + 1, "the store fence ran, once");
+        // The count is this thread's: the writer's fence is on its own thread.
+        assert_eq!(crate::cardwrite::FENCES.get(), fences + u64::from(!writer), "the store fence ran once, here, or none here with the writer");
         assert!(owned_sends(0).is_empty(), "nothing for a submission to send");
+        crate::buswrite::before_lists();
         assert!(holds(&copy, 0, len) == title, "the card did not read the first use's bytes");
         assert!(holds(&copy, len, size - len).iter().all(|&b| b == 0), "past the object: zeros");
-        assert_eq!(in_place_taken(), [1, len, 0, 0, 0]);
+        if writer {
+            assert_eq!((in_place_taken(), bus_jobs()), ([0; 5], (1, len, 0, 0)), "the bus writer's job, landed whole");
+        } else {
+            assert_eq!((in_place_taken(), bus_jobs()), ([1, len, 0, 0, 0], (0, 0, 0, 0)), "written at the event");
+        }
         let [first_uses, first_bytes, closes, close_bytes] = counted;
         assert_eq!(
             crate::bufobj::uploads_counted(),
@@ -7483,7 +7513,7 @@ mod tests {
         let counted = crate::bufobj::uploads_counted();
         owned_upload(&copy, Upload::Written);
         owned_upload(&taken, Upload::Written);
-        assert_eq!(crate::cardwrite::FENCES.get(), fences + 2, "a store fence a close");
+        assert_eq!(crate::cardwrite::FENCES.get(), fences + if writer { 0 } else { 2 }, "a store fence a close, here, or none here with the writer");
         let [first_uses, first_bytes, object_closes, close_bytes] = counted;
         assert_eq!(
             crate::bufobj::uploads_counted(),
@@ -7491,14 +7521,19 @@ mod tests {
             "the buffer object's close is counted as a close, the taken buffer's is not a buffer object's"
         );
         assert!(!owned_sends_waiting() && owned_sends(0).is_empty(), "a close in place leaves nothing waiting");
+        crate::buswrite::before_lists();
         assert!(holds(&copy, 0, len) == title, "the card did not read the close's bytes (a buffer object)");
         assert!(holds(&taken, 0, len) == title, "the card did not read the close's bytes (a taken buffer)");
         assert!(holds(&taken, len, size - len).iter().all(|&b| b == 0), "past the taken buffer: zeros");
-        assert_eq!(in_place_taken(), [1, len, 1, len, 0]);
+        if writer {
+            assert_eq!((in_place_taken(), bus_jobs()), ([0; 5], (2, 2 * len, 0, 0)), "a job of the bus writer a close, landed whole");
+        } else {
+            assert_eq!((in_place_taken(), bus_jobs()), ([1, len, 1, len, 0], (0, 0, 0, 0)), "written at the events");
+        }
         assert_eq!(OWNED_UPLOADS[Upload::Written as usize * 2].load(Ordering::Relaxed), closes + 1, "counted as a taken buffer's upload");
         drop((copy, taken));
-        assert_eq!(HOSTCOPY_LIVE.bytes(), alive, "both copies' bytes are given back");
-        println!("uploads in place: the card read a first use's and two closes' bytes; nothing was queued for a submission");
+        assert_eq!(live_bytes_once(alive), alive, "both copies' bytes are given back");
+        println!("uploads in place (bus writer: {writer}): the card read a first use's and two closes' bytes; nothing was queued for a submission");
         crate::cardwrite::tests::no_debug_layer_error("uploads in place", &host.device);
     }
 
@@ -7506,6 +7541,30 @@ mod tests {
     fn tallied(words: &str, what: &str) -> u64 {
         let at = words.find(&format!(" {what}")).expect("the words name it");
         words[..at].rsplit(|c: char| !c.is_ascii_digit()).next().expect("a count").parse().expect("a number")
+    }
+
+    /// The host copies' bus writer's jobs pushed and their bytes, pushes
+    /// refused and jobs failed since they were last taken
+    /// (`crate::buswrite::HOST_COPIES`). A job's failure is counted before
+    /// the wait for it returns.
+    fn bus_jobs() -> (u64, u64, u64, u64) {
+        let c = crate::buswrite::HOST_COPIES.taken();
+        (c.jobs, c.bytes, c.refused, c.failed)
+    }
+
+    /// [`HOSTCOPY_LIVE`] once it reads `want`, or what it reads after 5 s: a
+    /// copy the bus writer wrote may be let go on the writer's thread, after
+    /// the wait for its bytes returned (the job holds it until then,
+    /// `crate::buswrite::Writer::wait_for`).
+    fn live_bytes_once(want: u64) -> u64 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let now = HOSTCOPY_LIVE.bytes();
+            if now == want || std::time::Instant::now() >= deadline {
+                return now;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     /// What `LEONIDA_FED_INPLACE` falls back on. A heap past the caller's
