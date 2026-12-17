@@ -792,6 +792,16 @@ pub(crate) fn raw_view_hold() -> bool {
     env_asked(&ON, "LEONIDA_RAW_VIEW_HOLD", "the buffers of a list's raw views are held once by the list")
 }
 
+/// Whether a bind that finds another thread making an entry's staged view
+/// makes one of its own after a short look, not waiting for that thread
+/// (`crate::descriptor::stage` `entry_turn`; off by default). Ported from a
+/// GPL-3.0 port (see docs/credits.md).
+#[inline]
+pub(crate) fn entry_busy_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_ENTRY_BUSY_DIRECT", "a staged view another thread is making is not waited for")
+}
+
 /// Whether the layer's own texture uploads ahead of a submission (texture
 /// objects', the mip handles', the texture events') go to the graphics queue
 /// in the same `ExecuteCommandLists` call as the title's lists
