@@ -50,13 +50,22 @@ fn made() -> Option<&'static Made> {
 /// through, if the switch is on and `first_dynamic`, the heap's first
 /// dynamic slot, puts that slot where shaders know it.
 pub(crate) fn show(heap: &crate::descriptor::host::HostHeap, first_dynamic: u32) {
-    if !leonida_shader::emit::loop_report() {
+    // (the mesh count report shares the slot)
+    let loops = leonida_shader::emit::loop_report();
+    if !loops && !crate::meshreport::on() {
         return;
     }
     let slot = leonida_shader::emit::loop_report_slot();
     if first_dynamic + 1 != slot {
         tracing::warn!(first_dynamic, slot, "loop report: not shown in a view heap whose slots lie elsewhere");
         return;
+    }
+    if !loops {
+        crate::meshreport::show(heap, slot);
+        return;
+    }
+    if crate::meshreport::on() {
+        tracing::warn!("LEONIDA_LOOP_REPORT is set: the mesh count report adds into its buffer, unset one of the two");
     }
     if let Some(made) = made() {
         heap.raw_uav_at(slot, &made.buffer, 0, DWORDS as u64 * 4);

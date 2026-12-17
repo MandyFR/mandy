@@ -160,6 +160,9 @@ What Mandy takes from each project, file by file. The short list is in the READM
   thread's raised priority (`LEONIDA_MAIN_PRIORITY`), both off by default (`apps/leonida/src/join_wake.rs`): the idea,
   the places in the title, the layout of its job pools and the spill into the linked one, adapted. Written here: the
   count of the waits and of their time.
+  Its v0.6.3 is the source of the mesh programs' own vertex and primitive counts (`LEONIDA_MESH_EXACT`,
+  `meshexact.rs` and `meshcounts.rs` in `crates/leonida-shader/src/emit`), with the report and verify modes. Written
+  here: the report's reading in `crates/leonida-gpu/src/meshreport.rs`.
 - **[a76374915-coder/smoothlarp](https://github.com/a76374915-coder/smoothlarp)** (GPL-3.0), a fork of
   larpcity/larp: its `1cfbb4d` is the source of the fallback when a pipeline cache file cannot be renamed into place
   (`crates/leonida-gpu/src/pipeline/blobs.rs`, `crates/leonida-gpu/src/pipeline/library.rs`).

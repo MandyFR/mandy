@@ -863,6 +863,11 @@ impl Module {
         g
     }
 
+    /// How many blocks the module has.
+    pub(crate) fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
     pub fn new_block(&mut self) -> usize {
         self.blocks.push(Block::default());
         self.blocks.len() - 1

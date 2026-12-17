@@ -92,6 +92,8 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/lmul.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
+        include_str!("emit/meshcounts.rs"),
+        include_str!("emit/meshexact.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
@@ -148,6 +150,7 @@ pub fn aux_sources() -> &'static [&'static str] {
 pub const SWITCHES: &[&str] = &[
     "LEONIDA_LOOP_REPORT",
     "LEONIDA_MESH_EDGE_FLAGS",
+    "LEONIDA_MESH_EXACT",
     "LEONIDA_SHADER_LOOP_LIMIT",
     "LEONIDA_SHADER_OPT",
     "LEONIDA_CONSTANTS_CBV",
