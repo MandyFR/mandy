@@ -207,3 +207,8 @@ What Mandy takes from each project, file by file. The short list is in the READM
   queue without a global barrier on them is the same rule as `LEONIDA_COPY_QUEUE_BARRIER`. The card's own maximum,
   minimum and conversion to 16 bits there (`LEONIDA_OWN_FLOATS`, `max_min_in` and `f16_bits` in
   `crates/leonida-shader/src/emit/lower.rs`) are its `max_min` and `f16_bits`.
+  Its version 0.6.3 is the source of the clean-up passes over a finished shader and of their checks
+  (`crates/leonida-shader/src/emit/bitcode/`: `opt.rs` and `opt/`, `d2.rs`, `mesh_fold.rs`, `pass.rs`, `reuse.rs`,
+  `uniformity.rs`, `uniform_analysis.rs`, `verify.rs`, and `pairs.rs`' group memory), of the programs they treat apart
+  (`emit/tune.rs`) and of the interpreter that tests them. Kept from here: the forms for AMD hosts, the branches on plain
+  conditions, the grouped raw reads and the double-buffered exchanges. Left out: its passes that are off there.

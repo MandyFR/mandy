@@ -429,6 +429,11 @@ pub const USER_ZERO: u32 = 0x10a;
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    /// 16-bit types, as the next says native ones.
+    pub const LOW_PRECISION: u64 = 1 << 5;
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
+    /// Native 16-bit operations.
+    pub const NATIVE_16BIT: u64 = LOW_PRECISION | NATIVE_LOW_PRECISION;
     pub const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
@@ -659,6 +664,7 @@ impl Shader {
             None
         };
         self.m.pair_lanes(counter)?;
+        self.m.lane_pairs = true;
         self.threads = Some([group / 2, 1, 1]);
         self.wave_size = Some(32);
         self.flags |= flags::WAVE_OPS;
@@ -675,6 +681,22 @@ impl Shader {
         let g = self.m.global("lds", arr, 3);
         self.lds = Some(g);
         g
+    }
+
+    /// Takes the group memory as the clean-up passes left it.
+    fn sync_lds_global(&mut self) {
+        match self.m.resolve_lds_state() {
+            super::bitcode::LdsState::Valid { global, dwords } => {
+                self.lds = Some(global);
+                self.lds_dwords = dwords;
+            }
+            super::bitcode::LdsState::Absent => {
+                if self.lds.take().is_some() {
+                    self.lds_dwords = 0;
+                }
+            }
+            super::bitcode::LdsState::Unsupported => {}
+        }
     }
 
     /// For [`CBV_HEAP_UNGUARDED`]: whether `args` of `rawBufferLoad` or
@@ -1069,17 +1091,116 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    /// `LEONIDA_MESH_FOLD` and `LEONIDA_MESH_FOLD_V2`: on Wave32 hosts, folds a 64/96/128-lane mesh shader whose lanes never interact
+    /// into a single 32-lane warp looping `threads / 32` times, then hoists every-iteration
+    /// lane-free reads into block 0.
+    pub(crate) fn try_fold_mesh_wave32(&mut self, passes: u32) -> bool {
+        use super::tune::MeshFoldMode;
+        let tune_mf = super::tune::current_tune().and_then(|tv| tv.mesh_fold);
+        let enable_fold = match tune_mf {
+            Some(MeshFoldMode::Off) => false,
+            Some(MeshFoldMode::V1 | MeshFoldMode::V1DynTrip | MeshFoldMode::V2UniformHoist) => true,
+            None => super::passes::mesh_workgroup_fold_enabled(),
+        };
+        if passes & super::bitcode::opt::FOLD == 0
+            || !enable_fold
+            || !super::host_uses_wave32()
+        {
+            return false;
+        }
+        let Some(mesh) = self.mesh else {
+            return false;
+        };
+        if mesh.topology != 2 || self.lds_dwords != 0 || self.lds.is_some() {
+            return false;
+        }
+        if self.wave_size.is_some_and(|w| w != 32) {
+            return false;
+        }
+        let Some([threads, 1, 1]) = self.threads else {
+            return false;
+        };
+        if threads <= 32 || threads % 32 != 0 || threads > 128 {
+            return false;
+        }
+        let fold_passes = threads / 32;
+        if let Some((preheader, header, latch)) = self.m.fold_mesh_wave32_ex(fold_passes, self.t.i32) {
+            let do_v2 = match tune_mf {
+                Some(MeshFoldMode::V2UniformHoist) => true,
+                Some(MeshFoldMode::Off | MeshFoldMode::V1 | MeshFoldMode::V1DynTrip) => false,
+                None => super::passes::mesh_workgroup_fold_v2_enabled(),
+            };
+            if do_v2 {
+                self.m.hoist_folded_mesh_reads_at(preheader, header, latch);
+            }
+            if super::passes::mesh_fold_dyn() {
+                let post = passes
+                    & (super::bitcode::opt::FOLD
+                        | super::bitcode::opt::DEAD
+                        | super::bitcode::opt::LOADS);
+                if post != 0 {
+                    self.m.optimise_cleanup(post);
+                }
+            }
+            self.threads = Some([32, 1, 1]);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The clean-up passes ([`super::bitcode::opt`]) before anything is declared about the code: a
+    /// feature whose last use they removed must not be declared (the validator compares the flags
+    /// with what the code uses). Returns the passes that ran.
+    pub(crate) fn optimise_for_finish(&mut self) -> u32 {
+        use super::bitcode::opt;
+        let mut passes = super::shader_opt() & opt::MODULE;
+        if passes == 0 {
+            return 0;
+        }
+        if super::passes::shader_d2() {
+            passes |= opt::D2;
+        }
+        let ctx = opt::OptContext {
+            is_compute: self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none(),
+            is_mesh: self.mesh.is_some(),
+            threads: self.threads,
+            wave_size: self.wave_size,
+            host_wave: if super::host_uses_wave32() { 32 } else { 64 },
+            title_lds_dwords: self.lds_dwords,
+            total_lds_dwords: self.lds_dwords,
+        };
+        self.m.set_pixel(self.pixel);
+        let cfg = super::bitcode::pass::PassConfig::resolve(passes);
+        self.m.run_passes(&cfg, &ctx);
+        self.sync_lds_global();
+        let exact = self.m.exact_mesh_counts
+            && !self.m.lane_pairs
+            && self.mesh.is_some_and(|mesh| mesh.topology == 2)
+            && passes & opt::FOLD != 0;
+        let folded = self.try_fold_mesh_wave32(passes);
+        if folded {
+            self.m.verify_after("fold_mesh_wave32");
+        }
+        // Motion runs after folding and never changes thread count or broadcasts.
+        if exact
+            && !folded
+            && self.threads == Some([128, 1, 1])
+            && self.lds_dwords == 0
+            && cfg.early_counts
+            && self.m.checked_rewrite(|m| m.early_mesh_counts())
+        {
+            self.m.optimise_cleanup(passes & (opt::DEAD | opt::FOLD));
+            self.m.verify_after("early_mesh_counts");
+        }
+        passes
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
-        // The clean-up, before anything is declared about the code: a
-        // feature whose last use it removed must not be declared (the
-        // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
-        if passes != 0 {
-            self.m.optimise(passes);
-        }
+        let passes = self.optimise_for_finish();
         // One raw load for adjacent dwords (`CBV_RAW_GROUPS`), after the clean-up has made one
         // value of each handle and offset term; the loads and terms it leaves unread go after.
         if program_cbv() & CBV_RAW_GROUPS != 0
@@ -1097,10 +1218,14 @@ impl Shader {
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+                (flags::NATIVE_16BIT, used.native_16bit),
             ] {
                 if !used {
                     self.flags &= !flag;
                 }
+            }
+            if used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
             }
         }
         let mut resources = None;
@@ -1326,6 +1451,12 @@ impl Shader {
             self.m.named_md("dx.viewIdState", vec![view_node]);
         }
 
+        let native_16bit = self.m.uses_16bit();
+        if native_16bit {
+            self.flags |= flags::NATIVE_16BIT;
+        } else {
+            self.flags &= !flags::NATIVE_16BIT;
+        }
         let sigs = if graphics {
             let ins = self.signature_md(self.inputs.clone());
             let outs = self.signature_md(self.outputs.clone());
@@ -1427,7 +1558,8 @@ impl Shader {
                 all.push(self.m.raw_loads());
             }
         });
-        let bitcode = self.m.write();
+        self.m.verify_after("final");
+        let bitcode = self.m.write_with(native_16bit);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
@@ -1473,6 +1605,9 @@ impl Shader {
         }
         if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
             features |= 0x10_0000;
+        }
+        if native_16bit {
+            features |= 0x4_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);
@@ -1591,7 +1726,7 @@ mod tests {
         let four = s.m.i32(4);
         let mask = s.m.i8(15);
         let i32t = s.t.i32;
-        let res_ret = s.t.res_ret;
+        let res_ret = s.m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
         let voidt = s.t.void;
         let mut acc = zero;
         for step in 0..16u32 {
@@ -1782,7 +1917,8 @@ mod tests {
                 let mut s = Shader::new(false);
                 s.threads = Some([64, 1, 1]);
                 let b = s.entry;
-                let (h_srv, h_uav) = (s.root_srv_handle(0), s.root_uav_handle(1));
+                // (views the program can write: the clean-up itself joins the reads of one it cannot)
+                let (h_srv, h_uav) = (s.root_uav_handle(0), s.root_uav_handle(1));
                 let (iu, fu) = (s.m.undef(s.t.i32), s.m.undef(s.t.f32));
                 let (one, four) = (s.m.i8(1), s.m.i32(4));
                 let (res_ret, voidt) = (s.t.res_ret, s.t.void);

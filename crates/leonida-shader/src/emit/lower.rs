@@ -495,7 +495,7 @@ const MAX_KNOWN: usize = 4;
 struct Walked<C> {
     sets: HashSet<
         (Value, [Option<C>; MAX_KNOWN]),
-        std::hash::BuildHasherDefault<super::bitcode::FxHasher>,
+        std::hash::BuildHasherDefault<crate::det::FxHasher>,
     >,
 }
 
@@ -2877,7 +2877,7 @@ pub fn host_float_bits() -> u32 {
 thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
-    pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the host GPU is NVIDIA's; see [`set_host_nvidia`].
@@ -2929,6 +2929,21 @@ fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host GPU's widest wave ([`set_host_max_wave`]).
+pub(crate) fn host_max_wave() -> u32 {
+    #[cfg(test)]
+    if let Some(lanes) = TEST_HOST_WAVE.get() {
+        return lanes;
+    }
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).
+    pub(crate) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 thread_local! {
@@ -7367,6 +7382,19 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         if pick.iter().all(|&q| q == pick[0]) {
+            // (a block split from another can run for some lanes of a quad alone, even where its
+            // console block runs for whole quads)
+            if self.s.pixel
+                && self.block[self.cur_ir] == Some(c)
+                && super::shader_opt() & super::bitcode::opt::FOLD != 0
+                && self
+                    .quad_whole
+                    .get_or_insert_with(|| quad_blocks(self.x.st))
+                    .as_ref()
+                    .is_some_and(|blocks| blocks[self.cur_ir])
+            {
+                self.s.m.mark_whole_quad(c);
+            }
             let k = self.s.m.i32(pick[0]);
             return self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[x, k]);
         }
@@ -16176,6 +16204,9 @@ impl<'a> Lower<'a> {
             let offset = self.x.p.blocks[to].offset as u32;
             self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
             self.end_guarded(at, &[]);
+        } else {
+            // (left out where the loop is proved to end: `bitcode::opt`'s `bounded_loops`)
+            self.s.m.mark_loop_limit_guard(over);
         }
         self.counters
             .get_mut(&to)
@@ -16886,7 +16917,6 @@ mod rcp_tests {
 /// as zero, an overflow infinity to nearest and the largest half toward zero, a NaN its
 /// payload's top ten bits, quieted. The rounding the translator emitted before
 /// ([`f16_bits_old_in`]) gives the same bits (`f16_bits_tests`).
-#[cfg(test)]
 pub(super) fn f16_bits_reference(x: u32, rtz: bool) -> u32 {
     let sign = x >> 16 & 0x8000;
     let a = x & 0x7FFF_FFFF;
@@ -18274,11 +18304,10 @@ pub(super) mod int_image_load_tests {
         let (wave32, wave64) = (ands(false, true, false), ands(true, true, false));
         assert_eq!(wave32, wave64 + 1, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
         // `v_mbcnt_hi_u32_b32 vN, -1, x` counts the lanes below from lane 32 on.
-        // It takes the same lane, so in a wave32 program it is masked too (one
-        // `and` more): no lane of the console's wave is past 31, and it adds
-        // nothing, where the host's lanes 32 to 63 would have added 0 to 31.
-        let (wave32, wave64) = (ands(false, false, true), ands(true, false, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
+        // It takes the same lane, masked too in a wave32 program: no lane of the
+        // console's wave is past 31, so it adds nothing (the clean-up leaves no `and`),
+        // where the host's lanes 32 to 63 would have added 0 to 31.
+        assert_eq!(ands(false, false, true), 0, "`and`s, high half");
         // The pair, low half then high half added to it, is how a 64-lane wave's
         // lane number is taken. Both instructions use the one masked lane: one
         // `and` more for the two of them.

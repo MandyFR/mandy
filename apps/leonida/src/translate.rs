@@ -194,6 +194,9 @@ pub fn run(
     let rdna2 = leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_HOST_RDNA2").ok().as_deref()) == Some(true);
     leonida_shader::emit::set_host_amd(amd);
     leonida_shader::emit::set_host_rdna2(amd && rdna2);
+    // `LEONIDA_HOST_NATIVE_16BIT=1`: as for a card with 16-bit operations of its own.
+    let native16 = leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_HOST_NATIVE_16BIT").ok().as_deref());
+    leonida_shader::emit::set_host_native_16bit(native16 == Some(true));
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

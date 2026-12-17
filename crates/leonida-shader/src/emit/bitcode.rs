@@ -5,89 +5,27 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 
 #[cfg(test)]
 mod line;
 mod groups;
+mod d2;
+mod mesh_fold;
 pub mod opt;
 mod pairs;
+pub(super) mod pass;
+mod reuse;
+mod uniform_analysis;
+mod uniformity;
+mod verify;
 
 #[cfg(test)]
 pub(crate) use line::{Host, Line, MinMaxNan, Round, Step};
 
-/// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
-/// tables that are never iterated (so output ordering never depends on hashes).
-#[derive(Default)]
-pub(super) struct FxHasher {
-    hash: u64,
-}
+use std::cell::Cell;
 
-impl FxHasher {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-
-    #[inline]
-    pub(super) fn add(&mut self, word: u64) {
-        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
-    }
-}
-
-impl Hasher for FxHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.hash
-    }
-
-    #[inline]
-    fn write(&mut self, mut bytes: &[u8]) {
-        while bytes.len() >= 8 {
-            let w = u64::from_ne_bytes(bytes[..8].try_into().expect("8 bytes"));
-            self.add(w);
-            bytes = &bytes[8..];
-        }
-        if bytes.len() >= 4 {
-            let w = u32::from_ne_bytes(bytes[..4].try_into().expect("4 bytes"));
-            self.add(u64::from(w));
-            bytes = &bytes[4..];
-        }
-        if bytes.len() >= 2 {
-            let w = u16::from_ne_bytes(bytes[..2].try_into().expect("2 bytes"));
-            self.add(u64::from(w));
-            bytes = &bytes[2..];
-        }
-        if let Some(&b) = bytes.first() {
-            self.add(u64::from(b));
-        }
-    }
-
-    #[inline]
-    fn write_u8(&mut self, i: u8) {
-        self.add(u64::from(i));
-    }
-    #[inline]
-    fn write_u16(&mut self, i: u16) {
-        self.add(u64::from(i));
-    }
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.add(u64::from(i));
-    }
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.add(i);
-    }
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.add(i as u64);
-    }
-    #[inline]
-    fn write_i64(&mut self, i: i64) {
-        self.add(i as u64);
-    }
-}
-
-pub(super) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub(super) type FxHashMap<K, V> = crate::det::HashMap<K, V>;
+pub(super) type FxHashSet<K> = crate::det::HashSet<K>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -98,11 +36,20 @@ enum TypeDef {
     Int(u32),
     Float,
     Double,
+    /// A 16-bit float (native 16-bit modules only, [`Module::layout`]).
+    Half,
     /// Pointee and address space.
     Ptr(Ty, u32),
     Struct(Option<String>, Vec<Ty>),
     Array(u32, Ty),
+    Vector(u32, Ty),
     Func(Ty, Vec<Ty>),
+}
+
+pub(crate) enum LdsState {
+    Absent,
+    Valid { global: V, dwords: u32 },
+    Unsupported,
 }
 
 /// A value: a global variable, a function, a module constant, or an
@@ -129,13 +76,14 @@ struct Global {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Const {
     Int(i64),
+    Half(u16),
     Float(u32),
     Undef,
     Aggregate(Vec<u32>),
 }
 
 /// LLVM binary opcodes (the same codes serve the float forms).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Bin {
     Add = 0,
     Sub = 1,
@@ -175,6 +123,10 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    #[allow(dead_code)]
+    FpTrunc = 7,
+    #[allow(dead_code)]
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -215,9 +167,22 @@ pub(crate) mod pred {
     pub const SLE: u8 = 41;
 }
 
+/// LLVM 3.7 `FastMathMap` flags for floating-point `Op::Bin` (`FUNC_CODE_INST_BINOP`).
+pub(crate) mod fmf {
+    /// `AllowReciprocal` (`arcp`): permits lowering `1.0 / x` to hardware `rcp(x)`
+    /// without assuming inputs are non-NaN/non-Inf or ignoring signed zeros.
+    pub const ARCP: u8 = 1 << 4;
+}
+
+/// LLVM 3.7 `OverflowingBinaryOperatorOptionalFlags` for integer `Op::Bin` (`FUNC_CODE_INST_BINOP`).
+pub(crate) mod bin_flags {
+    pub const OBO_NUW: u8 = 1 << 0;
+    pub const OBO_NSW: u8 = 1 << 1;
+}
+
 #[derive(Debug, Clone)]
 enum Op {
-    Bin(Bin, V, V),
+    Bin(Bin, V, V, u8),
     Cast(Cast, V),
     Cmp(u8, V, V),
     Select(V, V, V),
@@ -233,33 +198,6 @@ enum Op {
     AtomicRmw(Rmw, V, V),
     /// Pointer, expected, new; returns `{i32, i1}`.
     CmpXchg(V, V, V),
-}
-
-/// What a float value's instructions prove of it ([`Module::float_sign`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FloatSign {
-    /// Never -0 nor a negative denormal (which a host that flushes denormals makes -0).
-    pub no_minus_zero: bool,
-    /// Always a finite number >= +0 that is not -0 nor a denormal.
-    pub finite_plus: bool,
-    /// Never ±0 nor a denormal (an infinity or a NaN may be): it never compares equal to 0,
-    /// whether the host flushes denormals or not, and its magnitude bits are never all 0.
-    pub away: bool,
-    /// Never a NaN, and at least the least normal f32 (+∞ included): `away` too.
-    pub pos: bool,
-    /// Never a NaN, whatever the inputs.
-    pub no_nan: bool,
-}
-
-impl FloatSign {
-    /// The fact, checked in debug builds: `pos` says `away` and `no_nan` too.
-    fn checked(self) -> Self {
-        debug_assert!(
-            !self.pos || (self.away && self.no_nan),
-            "pos without away and no_nan: {self:?}"
-        );
-        self
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -329,148 +267,55 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    pub(crate) legacy_mul_sites: FxHashSet<u32>,
+    /// `Select` instruction ids emitted by `Lower::legacy_mul` eligible for post-FACTS
+    /// elimination in `Module::simplify_legacy_mul_guards`.
+    legacy_mul_guards: Vec<u32>,
+    /// `Bin::Add` instruction ids emitted by `v_mad_legacy_f32`/`v_mac_legacy_f32` eligible
+    /// for post-guard `FMad` fusion in `Module::fuse_fmad_candidates`.
+    fmad_candidates: Vec<u32>,
+    /// Synthetic `LOOP_LIMIT` compare instruction ids eligible for `Module::strip_bounded_loop_guards`.
+    loop_limit_guards: Vec<u32>,
+    /// Set only for an all-lane, exact count plan with real count operands.
+    pub(crate) exact_mesh_counts: bool,
+    allow_byte_loop: bool,
+    /// Whether this module is a pixel shader (helper lanes restrict `WaveReadLaneFirst` waterfalls).
+    pixel: bool,
+    /// Whether `Rule::LanePairs` pairing was applied to this module.
+    pub(crate) lane_pairs: bool,
+    /// Pixel blocks where the lowerer proved the quad executes together.
+    whole_quad: crate::det::HashSet<usize>,
+    uniform_solutions: uniform_analysis::UniformityCache,
+}
+
+/// What a float value's instructions prove of it ([`Module::float_sign`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FloatSign {
+    /// Never -0 nor a negative denormal (which a host that flushes denormals makes -0).
+    pub no_minus_zero: bool,
+    /// Always a finite number >= +0 that is not -0 nor a denormal.
+    pub finite_plus: bool,
+    /// Never ±0 nor a denormal (an infinity or a NaN may be): it never compares equal to 0,
+    /// whether the host flushes denormals or not, and its magnitude bits are never all 0.
+    pub away: bool,
+    /// Never a NaN, and at least the least normal f32 (+∞ included): `away` too.
+    pub pos: bool,
+    /// Never a NaN, whatever the inputs.
+    pub no_nan: bool,
+}
+
+impl FloatSign {
+    /// The fact, checked in debug builds: `pos` says `away` and `no_nan` too.
+    fn checked(self) -> Self {
+        debug_assert!(
+            !self.pos || (self.away && self.no_nan),
+            "pos without away and no_nan: {self:?}"
+        );
+        self
+    }
 }
 
 impl Module {
-    fn ty(&mut self, def: TypeDef) -> Ty {
-        if let Some(&t) = self.type_ids.get(&def) {
-            return Ty(t);
-        }
-        let t = Ty(self.types.len() as u32);
-        match def {
-            TypeDef::Void => self.ty_void = Some(t),
-            TypeDef::Int(1) => self.ty_i1 = Some(t),
-            TypeDef::Int(8) => self.ty_i8 = Some(t),
-            TypeDef::Int(32) => self.ty_i32 = Some(t),
-            TypeDef::Float => self.ty_f32 = Some(t),
-            _ => {}
-        }
-        self.types.push(def.clone());
-        self.type_ids.insert(def, t.0);
-        t
-    }
-
-    pub fn void(&mut self) -> Ty {
-        if let Some(t) = self.ty_void {
-            return t;
-        }
-        self.ty(TypeDef::Void)
-    }
-    pub fn int(&mut self, bits: u32) -> Ty {
-        match bits {
-            1 => {
-                if let Some(t) = self.ty_i1 {
-                    return t;
-                }
-            }
-            8 => {
-                if let Some(t) = self.ty_i8 {
-                    return t;
-                }
-            }
-            32 => {
-                if let Some(t) = self.ty_i32 {
-                    return t;
-                }
-            }
-            _ => {}
-        }
-        self.ty(TypeDef::Int(bits))
-    }
-    pub fn float(&mut self) -> Ty {
-        if let Some(t) = self.ty_f32 {
-            return t;
-        }
-        self.ty(TypeDef::Float)
-    }
-    pub fn double(&mut self) -> Ty {
-        self.ty(TypeDef::Double)
-    }
-    pub fn ptr(&mut self, to: Ty) -> Ty {
-        self.ty(TypeDef::Ptr(to, 0))
-    }
-    pub fn ptr_in(&mut self, to: Ty, space: u32) -> Ty {
-        self.ty(TypeDef::Ptr(to, space))
-    }
-    pub fn array(&mut self, n: u32, of: Ty) -> Ty {
-        self.ty(TypeDef::Array(n, of))
-    }
-    pub fn named_struct(&mut self, name: &str, fields: Vec<Ty>) -> Ty {
-        self.ty(TypeDef::Struct(Some(name.into()), fields))
-    }
-    pub fn func_ty(&mut self, ret: Ty, params: Vec<Ty>) -> Ty {
-        self.ty(TypeDef::Func(ret, params))
-    }
-
-    fn is_void(&self, t: Ty) -> bool {
-        self.types[t.0 as usize] == TypeDef::Void
-    }
-
-    fn constant(&mut self, ty: Ty, c: Const) -> V {
-        let key = (ty, c);
-        if let Some(&i) = self.const_ids.get(&key) {
-            return V::Const(i);
-        }
-        let i = self.consts.len() as u32;
-        self.consts.push(key.clone());
-        self.const_ids.insert(key, i);
-        V::Const(i)
-    }
-
-    pub fn int_const(&mut self, ty: Ty, v: i64) -> V {
-        self.constant(ty, Const::Int(v))
-    }
-    pub fn i32(&mut self, v: u32) -> V {
-        let t = self.int(32);
-        self.int_const(t, i64::from(v as i32))
-    }
-    pub fn i8(&mut self, v: u8) -> V {
-        let t = self.int(8);
-        self.int_const(t, i64::from(v as i8))
-    }
-    pub fn bool(&mut self, v: bool) -> V {
-        let t = self.int(1);
-        self.int_const(t, -i64::from(v))
-    }
-    pub fn f32(&mut self, bits: u32) -> V {
-        let t = self.float();
-        self.constant(t, Const::Float(bits))
-    }
-    pub fn undef(&mut self, ty: Ty) -> V {
-        self.constant(ty, Const::Undef)
-    }
-    /// A constant struct or array of constants.
-    pub fn aggregate(&mut self, ty: Ty, fields: &[V]) -> V {
-        let ids = fields
-            .iter()
-            .map(|f| match f {
-                V::Const(i) => *i,
-                _ => panic!("aggregate of a non-constant"),
-            })
-            .collect();
-        self.constant(ty, Const::Aggregate(ids))
-    }
-
-    /// The value of an integer constant; `None` for anything else.
-    pub fn int_value(&self, v: V) -> Option<i64> {
-        match v {
-            V::Const(i) => match self.consts[i as usize].1 {
-                Const::Int(x) => Some(x),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    /// An upper bound on the unsigned value of the `i32` value `v`, from how it
-    /// is computed: constants, `and`, `lshr` and `shl` by constants, `add`,
-    /// `mul` and `or` of bounded values that cannot wrap, `select`, and the
-    /// unsigned minimum and maximum (`dx.op.binary.i32` 40, 39); `u32::MAX` for
-    /// anything else.
-    pub fn u32_bound(&self, v: V) -> u32 {
-        self.bound_at(v, 8)
-    }
-
     /// Whether the handle `h` is a view of the descriptor heap: `annotateHandle`
     /// of `createHandleFromHeap` (not a root view's `createHandleFromBinding`, nor
     /// a handle chosen by `phi` or `select`).
@@ -486,6 +331,15 @@ impl Module {
             if args.get(1).and_then(|&made| call(made)).is_some_and(|(name, _)| name == "dx.op.createHandleFromHeap"))
     }
 
+    /// An upper bound on the unsigned value of the `i32` value `v`, from how it
+    /// is computed: constants, `and`, `lshr` and `shl` by constants, `add`,
+    /// `mul` and `or` of bounded values that cannot wrap, `select`, and the
+    /// unsigned minimum and maximum (`dx.op.binary.i32` 40, 39); `u32::MAX` for
+    /// anything else.
+    pub fn u32_bound(&self, v: V) -> u32 {
+        self.bound_at(v, 8)
+    }
+
     fn bound_at(&self, v: V, depth: u32) -> u32 {
         const ANY: u32 = u32::MAX;
         if let Some(x) = self.int_value(v) {
@@ -499,12 +353,12 @@ impl Module {
         let shift = |s: V| self.int_value(s).filter(|s| (0..32).contains(s));
         let fit = |x: u64| u32::try_from(x).unwrap_or(ANY);
         match &self.insts[i as usize].op {
-            Op::Bin(Bin::And, x, y) => b(*x).min(b(*y)),
-            Op::Bin(Bin::LShr, x, s) => shift(*s).map_or(ANY, |s| b(*x) >> s),
-            Op::Bin(Bin::Shl, x, s) => shift(*s).map_or(ANY, |s| fit(u64::from(b(*x)) << s)),
-            Op::Bin(Bin::Add, x, y) => fit(u64::from(b(*x)) + u64::from(b(*y))),
-            Op::Bin(Bin::Mul, x, y) => fit(u64::from(b(*x)) * u64::from(b(*y))),
-            Op::Bin(Bin::Or, x, y) => {
+            Op::Bin(Bin::And, x, y, _) => b(*x).min(b(*y)),
+            Op::Bin(Bin::LShr, x, s, _) => shift(*s).map_or(ANY, |s| b(*x) >> s),
+            Op::Bin(Bin::Shl, x, s, _) => shift(*s).map_or(ANY, |s| fit(u64::from(b(*x)) << s)),
+            Op::Bin(Bin::Add, x, y, _) => fit(u64::from(b(*x)) + u64::from(b(*y))),
+            Op::Bin(Bin::Mul, x, y, _) => fit(u64::from(b(*x)) * u64::from(b(*y))),
+            Op::Bin(Bin::Or, x, y, _) => {
                 let m = b(*x) | b(*y);
                 if m == 0 { 0 } else { ANY >> m.leading_zeros() }
             }
@@ -611,7 +465,7 @@ impl Module {
             },
             // `x * x` (the same bits twice, whatever bitcasts read them): + but for a NaN; one
             // that flushes rounds to +0.
-            Op::Bin(Bin::Mul, a, b) if self.bits_of(*a) == self.bits_of(*b) => FloatSign {
+            Op::Bin(Bin::Mul, a, b, _) if self.bits_of(*a) == self.bits_of(*b) => FloatSign {
                 no_minus_zero: true,
                 ..NONE
             },
@@ -641,7 +495,7 @@ impl Module {
             // `a + b` of one at least the least normal (`pos`) and one that is no NaN and at
             // least +0 (`pos`, `finite_plus`): at least the least normal, which every rounding
             // keeps (it is a float) and no flush touches, or +∞; no NaN (no -∞ to add).
-            Op::Bin(Bin::Add, a, b) if depth > 0 => {
+            Op::Bin(Bin::Add, a, b, _) if depth > 0 => {
                 let (a, b) = (
                     self.float_sign_at(*a, depth - 1),
                     self.float_sign_at(*b, depth - 1),
@@ -720,10 +574,10 @@ impl Module {
         let float = |s: &Self, v: V| s.types[s.type_of(v).0 as usize] == TypeDef::Float;
         for inst in &self.insts {
             let k = match inst.op {
-                Op::Bin(Bin::Mul, a, _) if float(self, a) => 0,
+                Op::Bin(Bin::Mul, a, _, _) if float(self, a) => 0,
                 Op::Cmp(p, a, _) if p <= pred::TRUE && float(self, a) => 1,
                 Op::Select(_, t, _) if float(self, t) => 2,
-                Op::Bin(Bin::Or, a, _)
+                Op::Bin(Bin::Or, a, _, _)
                     if self.types[self.type_of(a).0 as usize] == TypeDef::Int(1) =>
                 {
                     3
@@ -733,6 +587,411 @@ impl Module {
             n[k] += 1;
         }
         n
+    }
+
+    /// Each `cbufferLoadLegacy` on `handle`, before any clean-up: its constant row, and the
+    /// value added to that row if the row is `row + value` (`None` for a constant row).
+    #[cfg(test)]
+    pub(super) fn cbuffer_rows(&self, handle: V) -> Vec<(i64, Option<V>)> {
+        self.insts.iter().filter_map(|inst| {
+            let Op::Call(func, args) = &inst.op else { return None };
+            if !self.funcs[*func as usize].name.starts_with("dx.op.cbufferLoadLegacy.") || args.get(1) != Some(&handle) {
+                return None;
+            }
+            let row = *args.get(2)?;
+            if let Some(r) = self.int_value(row) {
+                return Some((r, None));
+            }
+            let V::Inst(i) = row else { return None };
+            let Op::Bin(Bin::Add, a, b, _) = self.insts[i as usize].op else { return None };
+            Some((self.int_value(a)?, Some(b)))
+        }).collect()
+    }
+
+    // amd-only: begin
+    /// [`super::amd::JOIN_EDGES`]: leaves out the blocks with no instruction that only branch
+    /// on (the lowering gives every forward edge into a join a block of its own, for what it
+    /// computes on that edge; most compute nothing). The block before goes straight on, and
+    /// the joins after name it. No instruction moves, so every lane computes what it did. A
+    /// block stays where the one before reaches the target already (one block cannot give a
+    /// join two values), and so does the entry. A block left out has no way in, and
+    /// [`Self::write`] leaves such blocks out.
+    // Adapted: see docs/credits.md.
+    pub fn skip_empty_edges(&mut self) {
+        let n = self.blocks.len();
+        let mut reached = vec![false; n];
+        let mut work = if n > 0 { vec![0usize] } else { Vec::new() };
+        while let Some(b) = work.pop() {
+            if !std::mem::replace(&mut reached[b], true) {
+                work.extend(successors(self.blocks[b].term).iter().copied());
+            }
+        }
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for b in (0..n).filter(|&b| reached[b]) {
+            for &s in successors(self.blocks[b].term).iter() {
+                preds[s].push(b);
+            }
+        }
+        for empty in 1..n {
+            let blk = &self.blocks[empty];
+            let (true, Some(Term::Br(target))) = (reached[empty] && blk.phis.is_empty() && blk.body.is_empty(), blk.term)
+            else {
+                continue;
+            };
+            let [before] = preds[empty][..] else { continue };
+            if target == empty || before == empty || successors(self.blocks[before].term).contains(&target) {
+                continue;
+            }
+            let on = |b: usize| if b == empty { target } else { b };
+            self.blocks[before].term = match self.blocks[before].term {
+                Some(Term::Br(t)) => Some(Term::Br(on(t))),
+                Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, on(t), on(f))),
+                other => other,
+            };
+            for &phi in &self.blocks[target].phis {
+                if let Op::Phi(incoming) = &mut self.insts[phi as usize].op {
+                    for (_, from) in incoming.iter_mut().filter(|(_, from)| *from == empty) {
+                        *from = before;
+                    }
+                }
+            }
+            preds[empty].clear();
+            for from in preds[target].iter_mut().filter(|from| **from == empty) {
+                *from = before;
+            }
+            self.blocks[empty].term = Some(Term::Ret);
+        }
+    }
+    // amd-only: end
+
+    /// Double-buffered exchange dwords (`LEONIDA_PINGPONG_EXCHANGE`, `lower.rs`): each
+    /// instruction of `bank_adds` is `pair + 0`, the first exchange dword of a console wave in
+    /// one exchange of its two host waves. It becomes `pair + bank`, where `bank` alternates
+    /// between 0 and `stride` at every such instruction along every path (a join at a block
+    /// with several predecessors, loop headers included), and the barriers of `trailing_syncs`
+    /// (the one after each exchange's loads) are left out.
+    ///
+    /// Exact: two exchanges that write the same bank have an exchange of the other bank
+    /// between them on every path, and the group barrier between that one's stores and its
+    /// loads is passed by every thread only after each has read the earlier exchange. That
+    /// barrier orders the earlier reads before the later stores, as the barrier left out did.
+    /// Every writer of the exchange dwords must be in `bank_adds`, and every exchange's
+    /// trailing barrier in `trailing_syncs` only if its base is.
+    ///
+    /// How many barriers it left out (none where it changed nothing).
+    ///
+    /// Adapted: see docs/credits.md.
+    pub(crate) fn ping_pong_exchanges(
+        &mut self,
+        stride: u32,
+        bank_adds: &std::collections::HashSet<u32>,
+        trailing_syncs: &std::collections::HashSet<u32>,
+    ) -> usize {
+        if stride == 0 || bank_adds.is_empty() || self.blocks.is_empty() {
+            return 0;
+        }
+        let (rpo, preds, _) = self.analyze();
+        // (an entry block that is also a loop's has no bank to start from)
+        if rpo.is_empty() || !preds[0].is_empty() {
+            return 0;
+        }
+        let mut dropped = 0;
+        let n = self.blocks.len();
+        let i32t = self.int(32);
+        let zero = self.i32(0);
+        let k_stride = self.i32(stride);
+        // The blocks from which an exchange can still be reached (their own included): past
+        // the others no bank is read, and their joins get no phi.
+        let mut ahead = vec![false; n];
+        let mut work: Vec<usize> = (0..n)
+            .filter(|&b| self.blocks[b].body.iter().any(|i| bank_adds.contains(i)))
+            .collect();
+        for &b in &work {
+            ahead[b] = true;
+        }
+        while let Some(b) = work.pop() {
+            for &p in &preds[b] {
+                if !ahead[p] {
+                    ahead[p] = true;
+                    work.push(p);
+                }
+            }
+        }
+        // The bank at a block's start: 0 at the entry, a join where several edges meet (or a
+        // block that is its own predecessor) ahead of an exchange, else its one predecessor's
+        // at its end (any value past the last exchange: nothing reads it).
+        let mut bank_in: Vec<Option<V>> = vec![None; n];
+        let mut bank_out: Vec<Option<V>> = vec![None; n];
+        let mut joins = Vec::new();
+        for &b in &rpo {
+            if b == 0 {
+                bank_in[b] = Some(zero);
+            } else if preds[b].len() > 1 || preds[b] == [b] {
+                bank_in[b] = Some(if ahead[b] {
+                    joins.push(b);
+                    self.phi(b, i32t)
+                } else {
+                    zero
+                });
+            }
+        }
+        for &b in &rpo {
+            let mut bank = match bank_in[b] {
+                Some(v) => v,
+                None => bank_out[preds[b][0]].expect("a single predecessor comes first in reverse postorder"),
+            };
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut kept = Vec::with_capacity(body.len() + 2);
+            for id in body {
+                if trailing_syncs.contains(&id) {
+                    dropped += 1;
+                    continue;
+                }
+                kept.push(id);
+                if bank_adds.contains(&id)
+                    && let Op::Bin(Bin::Add, pair, _, _) = self.insts[id as usize].op
+                {
+                    self.insts[id as usize].op = Op::Bin(Bin::Add, pair, bank, 0);
+                    let next = self.insts.len() as u32;
+                    self.insts.push(Inst {
+                        ty: i32t,
+                        op: Op::Bin(Bin::Xor, bank, k_stride, 0),
+                    });
+                    kept.push(next);
+                    bank = V::Inst(next);
+                }
+            }
+            self.blocks[b].body = kept;
+            bank_out[b] = Some(bank);
+        }
+        for b in joins {
+            let phi = bank_in[b].expect("a join");
+            let incoming = preds[b]
+                .iter()
+                .map(|&p| (bank_out[p].expect("a reachable predecessor"), p))
+                .collect();
+            self.set_phi(phi, incoming);
+        }
+        dropped
+    }
+
+
+
+    fn ty(&mut self, def: TypeDef) -> Ty {
+        if let Some(&t) = self.type_ids.get(&def) {
+            return Ty(t);
+        }
+        let t = Ty(self.types.len() as u32);
+        match def {
+            TypeDef::Void => self.ty_void = Some(t),
+            TypeDef::Int(1) => self.ty_i1 = Some(t),
+            TypeDef::Int(8) => self.ty_i8 = Some(t),
+            TypeDef::Int(32) => self.ty_i32 = Some(t),
+            TypeDef::Float => self.ty_f32 = Some(t),
+            _ => {}
+        }
+        self.types.push(def.clone());
+        self.type_ids.insert(def, t.0);
+        t
+    }
+
+    pub fn void(&mut self) -> Ty {
+        if let Some(t) = self.ty_void {
+            return t;
+        }
+        self.ty(TypeDef::Void)
+    }
+    pub fn int(&mut self, bits: u32) -> Ty {
+        match bits {
+            1 => {
+                if let Some(t) = self.ty_i1 {
+                    return t;
+                }
+            }
+            8 => {
+                if let Some(t) = self.ty_i8 {
+                    return t;
+                }
+            }
+            32 => {
+                if let Some(t) = self.ty_i32 {
+                    return t;
+                }
+            }
+            _ => {}
+        }
+        self.ty(TypeDef::Int(bits))
+    }
+    pub fn float(&mut self) -> Ty {
+        if let Some(t) = self.ty_f32 {
+            return t;
+        }
+        self.ty(TypeDef::Float)
+    }
+    pub fn double(&mut self) -> Ty {
+        self.ty(TypeDef::Double)
+    }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
+    }
+    pub fn ptr(&mut self, to: Ty) -> Ty {
+        self.ty(TypeDef::Ptr(to, 0))
+    }
+    pub fn ptr_in(&mut self, to: Ty, space: u32) -> Ty {
+        self.ty(TypeDef::Ptr(to, space))
+    }
+    pub fn vector(&mut self, n: u32, of: Ty) -> Ty {
+        self.ty(TypeDef::Vector(n, of))
+    }
+
+    pub fn array(&mut self, n: u32, of: Ty) -> Ty {
+        self.ty(TypeDef::Array(n, of))
+    }
+    pub fn named_struct(&mut self, name: &str, fields: Vec<Ty>) -> Ty {
+        self.ty(TypeDef::Struct(Some(name.into()), fields))
+    }
+    pub fn func_ty(&mut self, ret: Ty, params: Vec<Ty>) -> Ty {
+        self.ty(TypeDef::Func(ret, params))
+    }
+
+    fn is_void(&self, t: Ty) -> bool {
+        self.types[t.0 as usize] == TypeDef::Void
+    }
+
+    fn constant(&mut self, ty: Ty, c: Const) -> V {
+        let key = (ty, c);
+        if let Some(&i) = self.const_ids.get(&key) {
+            return V::Const(i);
+        }
+        let i = self.consts.len() as u32;
+        self.consts.push(key.clone());
+        self.const_ids.insert(key, i);
+        V::Const(i)
+    }
+
+    pub fn int_const(&mut self, ty: Ty, v: i64) -> V {
+        self.constant(ty, Const::Int(v))
+    }
+    pub fn i32(&mut self, v: u32) -> V {
+        let t = self.int(32);
+        self.int_const(t, i64::from(v as i32))
+    }
+    #[cfg_attr(not(feature = "host"), allow(dead_code))]
+    pub fn i16(&mut self, v: u16) -> V {
+        let t = self.int(16);
+        self.int_const(t, i64::from(v as i16))
+    }
+    pub fn i8(&mut self, v: u8) -> V {
+        let t = self.int(8);
+        self.int_const(t, i64::from(v as i8))
+    }
+    pub fn bool(&mut self, v: bool) -> V {
+        let t = self.int(1);
+        self.int_const(t, -i64::from(v))
+    }
+    #[cfg_attr(not(feature = "host"), allow(dead_code))]
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Half(bits))
+    }
+    pub fn f32(&mut self, bits: u32) -> V {
+        let t = self.float();
+        self.constant(t, Const::Float(bits))
+    }
+    pub fn f32_constant_bits(&self, v: V) -> Option<u32> {
+        if !matches!(self.types[self.type_of(v).0 as usize], TypeDef::Float) {
+            return None;
+        }
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, x)
+                    if matches!(self.types[self.type_of(x).0 as usize], TypeDef::Int(32)) =>
+                {
+                    self.int_value(x).map(|bits| bits as u32)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    pub fn undef(&mut self, ty: Ty) -> V {
+        self.constant(ty, Const::Undef)
+    }
+    /// A constant struct or array of constants.
+    pub fn aggregate(&mut self, ty: Ty, fields: &[V]) -> V {
+        let ids = fields
+            .iter()
+            .map(|f| match f {
+                V::Const(i) => *i,
+                _ => panic!("aggregate of a non-constant"),
+            })
+            .collect();
+        self.constant(ty, Const::Aggregate(ids))
+    }
+
+    /// The value of an integer constant; `None` for anything else.
+    pub fn int_value(&self, v: V) -> Option<i64> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Int(x) => Some(x),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The IEEE 754 bit pattern of an f32 constant; `None` for anything else.
+    pub fn float_bits(&self, v: V) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The IEEE 754 bit pattern of an f16 constant; `None` for anything else.
+    pub fn half_bits(&self, v: V) -> Option<u16> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Half(bits) => Some(bits),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+
+    pub(crate) fn mark_legacy_mul_guard(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.legacy_mul_guards.push(i);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mark_fmad_candidate(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.fmad_candidates.push(i);
+        }
+    }
+
+    pub(crate) fn mark_loop_limit_guard(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.loop_limit_guards.push(i);
+        }
+    }
+
+    pub(crate) fn set_pixel(&mut self, pixel: bool) {
+        self.pixel = pixel;
+    }
+
+    pub(crate) fn block_count(&self) -> usize {
+        self.blocks.len()
     }
 
     #[cfg(all(test, windows))]
@@ -756,25 +1015,6 @@ impl Module {
             let mask = if store { self.int_value(*args.last()?) } else { None };
             Some((name, props, mask))
         })
-    }
-
-    /// Each `cbufferLoadLegacy` on `handle`, before any clean-up: its constant row, and the
-    /// value added to that row if the row is `row + value` (`None` for a constant row).
-    #[cfg(test)]
-    pub(super) fn cbuffer_rows(&self, handle: V) -> Vec<(i64, Option<V>)> {
-        self.insts.iter().filter_map(|inst| {
-            let Op::Call(func, args) = &inst.op else { return None };
-            if !self.funcs[*func as usize].name.starts_with("dx.op.cbufferLoadLegacy.") || args.get(1) != Some(&handle) {
-                return None;
-            }
-            let row = *args.get(2)?;
-            if let Some(r) = self.int_value(row) {
-                return Some((r, None));
-            }
-            let V::Inst(i) = row else { return None };
-            let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op else { return None };
-            Some((self.int_value(a)?, Some(b)))
-        }).collect()
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).
@@ -850,6 +1090,46 @@ impl Module {
         V::Global(self.globals.len() as u32 - 1)
     }
 
+    /// Byte size of all group-shared allocations as serialized in the module.
+    pub(crate) fn group_shared_bytes(&self) -> u32 {
+        self.globals.iter().filter(|g| g.space == 3).map(|g| {
+            let TypeDef::Array(n, elem) = self.types[g.ty.0 as usize] else {
+                unreachable!("group shared memory is emitted as a dword array");
+            };
+            assert_eq!(self.types[elem.0 as usize], TypeDef::Int(32));
+            n * 4
+        }).sum()
+    }
+
+    pub(crate) fn resolve_lds_state(&self) -> LdsState {
+        let mut found: Option<(u32, u32)> = None;
+        for (idx, g) in self.globals.iter().enumerate() {
+            if g.space != 3 {
+                continue;
+            }
+            if found.is_some() || g.init.is_some() || g.name != "lds" {
+                return LdsState::Unsupported;
+            }
+            let TypeDef::Array(len, elem_ty) = self.types[g.ty.0 as usize] else {
+                return LdsState::Unsupported;
+            };
+            if len == 0 || self.types[elem_ty.0 as usize] != TypeDef::Int(32) {
+                return LdsState::Unsupported;
+            }
+            if self.types[g.ptr.0 as usize] != TypeDef::Ptr(g.ty, 3) {
+                return LdsState::Unsupported;
+            }
+            found = Some((idx as u32, len));
+        }
+        match found {
+            None => LdsState::Absent,
+            Some((idx, dwords)) => LdsState::Valid {
+                global: V::Global(idx),
+                dwords,
+            },
+        }
+    }
+
     /// An internal constant global initialised with the constant `init`.
     pub fn constant_global(&mut self, name: &str, init: V) -> V {
         let V::Const(i) = init else {
@@ -895,7 +1175,134 @@ impl Module {
 
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
-        self.push(block, ty, Op::Bin(op, a, b))
+        self.push(block, ty, Op::Bin(op, a, b, 0))
+    }
+    pub fn bin_fmf(&mut self, block: usize, op: Bin, a: V, b: V, fmf: u8) -> V {
+        let ty = self.type_of(a);
+        self.push(block, ty, Op::Bin(op, a, b, fmf))
+    }
+    pub fn bin_flags(&mut self, block: usize, op: Bin, a: V, b: V, flags: u8) -> V {
+        let ty = self.type_of(a);
+        self.push(block, ty, Op::Bin(op, a, b, flags))
+    }
+    pub fn mark_whole_quad(&mut self, block: usize) {
+        self.whole_quad.insert(block);
+    }
+    pub(crate) fn proven_most(&self, v: V) -> Option<u32> {
+        self.proven_most_within(v, 12, &Cell::new(PROOF_VISITS))
+    }
+    fn proven_most_within(&self, v: V, depth: u8, visits: &Cell<u32>) -> Option<u32> {
+        visits.set(visits.get().checked_sub(1)?);
+        if let Some((bits, k)) = self.int_k(v) {
+            return (bits <= 32).then_some(k as u32);
+        }
+        let V::Inst(i) = v else { return None };
+        let inst = &self.insts[i as usize];
+        if self.int_bits(inst.ty)? > 32 {
+            return None;
+        }
+        let next = depth.checked_sub(1)?;
+        let at = |x: V| self.proven_most_within(x, next, visits);
+        let lower = |x: Option<u32>, y: Option<u32>| match (x, y) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        };
+        let amount = |x: V| self.known_int(x, visits).map(|k| k & 31);
+        match &inst.op {
+            Op::Bin(Bin::And, a, b, _) => lower(at(*a), at(*b)),
+            Op::Bin(Bin::Or | Bin::Xor, a, b, _) => {
+                Some(u32::MAX.checked_shr(at(*a)?.max(at(*b)?).leading_zeros()).unwrap_or(0))
+            }
+            Op::Bin(Bin::Add, a, b, _) => at(*a)?.checked_add(at(*b)?),
+            Op::Bin(Bin::Mul, a, b, _) => at(*a)?.checked_mul(at(*b)?),
+            Op::Bin(Bin::Shl, a, b, _) => {
+                let (most, by) = (at(*a)?, amount(*b)?);
+                (most.leading_zeros() >= by).then(|| most << by)
+            }
+            Op::Bin(Bin::LShr, a, b, _) => Some(at(*a).unwrap_or(u32::MAX) >> amount(*b).unwrap_or(0)),
+            Op::Bin(Bin::UDiv, a, b, _) => {
+                let by = self.known_int(*b, visits).filter(|&by| by != 0)?;
+                Some(at(*a).unwrap_or(u32::MAX) / by)
+            }
+            Op::Bin(Bin::URem, a, b, _) => {
+                let by = self.known_int(*b, visits).filter(|&by| by != 0)?;
+                lower(at(*a), Some(by - 1))
+            }
+            Op::Cast(Cast::Bitcast, a) => at(*a),
+            Op::Cast(Cast::ZExt, a) => {
+                let bits = self.int_bits(self.type_of(*a))?;
+                lower(at(*a), (bits < 32).then(|| (1u32 << bits) - 1))
+            }
+            Op::Select(_, a, b) => Some(at(*a)?.max(at(*b)?)),
+            Op::Call(_, args) => match self.int_sum(*args.first()?)? {
+                39 => Some(at(args[1])?.max(at(args[2])?)),
+                40 => lower(at(args[1]), at(args[2])),
+                52 => Some(u32::MAX.checked_shr(32 - amount(args[1])?).unwrap_or(0)),
+                93 => Some(65_535 * 1024 + 1023),
+                94 => Some(65_535),
+                95 | 96 => Some(1023),
+                111 => Some(127),
+                117 => at(args[1]),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn known_int(&self, v: V, visits: &Cell<u32>) -> Option<u32> {
+        visits.set(visits.get().checked_sub(1)?);
+        if let Some((bits, k)) = self.int_k(v) {
+            return (bits <= 32).then_some(k as u32);
+        }
+        let V::Inst(i) = v else { return None };
+        let inst = &self.insts[i as usize];
+        if self.int_bits(inst.ty)? != 32 {
+            return None;
+        }
+        match inst.op {
+            Op::Bin(Bin::And, a, b, _) => Some(self.known_int(a, visits)? & self.known_int(b, visits)?),
+            Op::Bin(Bin::Add, a, b, _) => Some(self.known_int(a, visits)?.wrapping_add(self.known_int(b, visits)?)),
+            _ => None,
+        }
+    }
+    pub(crate) fn add_operands(&self, v: V) -> Option<(V, V)> {
+        let V::Inst(i) = v else { return None };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Add, a, b, _) => Some((a, b)),
+            _ => None,
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn call_operand(&self, call: V, n: usize) -> Option<V> {
+        let V::Inst(i) = call else { return None };
+        let Op::Call(_, args) = &self.insts[i as usize].op else { return None };
+        args.get(n).copied()
+    }
+    #[cfg(test)]
+    pub(crate) fn offset_given(&self, v: V, given: &dyn Fn(V) -> Option<u32>) -> Option<u32> {
+        if let Some(value) = given(v) {
+            return Some(value);
+        }
+        if let Some(k) = self.int_sum(v) {
+            return Some(k);
+        }
+        let V::Inst(i) = v else { return None };
+        let at = |x: V| self.offset_given(x, given);
+        match &self.insts[i as usize].op {
+            Op::Bin(Bin::Add, a, b, _) => Some(at(*a)?.wrapping_add(at(*b)?)),
+            Op::Call(_, args) if self.int_sum(args[0]) == Some(40) => Some(at(args[1])?.min(at(args[2])?)),
+            _ => None,
+        }
+    }
+    pub(crate) fn int_sum(&self, v: V) -> Option<u32> {
+        self.int_sum_depth(v, 8)
+    }
+    fn int_sum_depth(&self, v: V, depth: u8) -> Option<u32> {
+        if let Some((32, k)) = self.int_k(v) {
+            return Some(k as u32);
+        }
+        let next = depth.checked_sub(1)?;
+        let (a, b) = self.add_operands(v)?;
+        Some(self.int_sum_depth(a, next)?.wrapping_add(self.int_sum_depth(b, next)?))
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -911,8 +1318,13 @@ impl Module {
     pub fn extract(&mut self, block: usize, agg: V, index: u32) -> V {
         let ty = match &self.types[self.type_of(agg).0 as usize] {
             TypeDef::Struct(_, f) => f[index as usize],
-            TypeDef::Array(_, t) => *t,
-            t => panic!("extractvalue from {t:?}"),
+            TypeDef::Array(n, t) if index < *n => *t,
+            TypeDef::Vector(n, t) if index < *n => {
+                let elem = *t;
+                self.i32(index);
+                elem
+            }
+            t => panic!("invalid extraction of element {index} from {t:?}"),
         };
         self.push(block, ty, Op::Extract(agg, index))
     }
@@ -973,6 +1385,25 @@ impl Module {
         let V::Inst(i) = phi else { panic!() };
         self.insts[i as usize].op = Op::Phi(incoming);
     }
+    // Move the outgoing edges along with the suffix, preserving successor phis.
+    fn split_tail(&mut self, block: usize, pos: usize) -> usize {
+        let tail = self.new_block();
+        self.blocks[tail].body = self.blocks[block].body.split_off(pos);
+        self.blocks[tail].term = self.blocks[block].term.take();
+        for &s in successors(self.blocks[tail].term).iter() {
+            for &id in &self.blocks[s].phis {
+                if let Op::Phi(inc) = &mut self.insts[id as usize].op {
+                    for (_, p) in inc {
+                        if *p == block {
+                            *p = tail;
+                        }
+                    }
+                }
+            }
+        }
+        tail
+    }
+
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
     }
@@ -1031,62 +1462,6 @@ impl Module {
         live
     }
 
-    // amd-only: begin
-    /// [`super::amd::JOIN_EDGES`]: leaves out the blocks with no instruction that only branch
-    /// on (the lowering gives every forward edge into a join a block of its own, for what it
-    /// computes on that edge; most compute nothing). The block before goes straight on, and
-    /// the joins after name it. No instruction moves, so every lane computes what it did. A
-    /// block stays where the one before reaches the target already (one block cannot give a
-    /// join two values), and so does the entry. A block left out has no way in, and
-    /// [`Self::write`] leaves such blocks out.
-    // Adapted: see docs/credits.md.
-    pub fn skip_empty_edges(&mut self) {
-        let n = self.blocks.len();
-        let mut reached = vec![false; n];
-        let mut work = if n > 0 { vec![0usize] } else { Vec::new() };
-        while let Some(b) = work.pop() {
-            if !std::mem::replace(&mut reached[b], true) {
-                work.extend(successors(self.blocks[b].term).iter().copied());
-            }
-        }
-        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for b in (0..n).filter(|&b| reached[b]) {
-            for &s in successors(self.blocks[b].term).iter() {
-                preds[s].push(b);
-            }
-        }
-        for empty in 1..n {
-            let blk = &self.blocks[empty];
-            let (true, Some(Term::Br(target))) = (reached[empty] && blk.phis.is_empty() && blk.body.is_empty(), blk.term)
-            else {
-                continue;
-            };
-            let [before] = preds[empty][..] else { continue };
-            if target == empty || before == empty || successors(self.blocks[before].term).contains(&target) {
-                continue;
-            }
-            let on = |b: usize| if b == empty { target } else { b };
-            self.blocks[before].term = match self.blocks[before].term {
-                Some(Term::Br(t)) => Some(Term::Br(on(t))),
-                Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, on(t), on(f))),
-                other => other,
-            };
-            for &phi in &self.blocks[target].phis {
-                if let Op::Phi(incoming) = &mut self.insts[phi as usize].op {
-                    for (_, from) in incoming.iter_mut().filter(|(_, from)| *from == empty) {
-                        *from = before;
-                    }
-                }
-            }
-            preds[empty].clear();
-            for from in preds[target].iter_mut().filter(|from| **from == empty) {
-                *from = before;
-            }
-            self.blocks[empty].term = Some(Term::Ret);
-        }
-    }
-
-    // amd-only: end
     /// Gives every loop one latch ([`Self::split_shared_latches`],
     /// [`Self::unify_latches`]) and changes nothing else: no value is
     /// rerouted or left undefined. dxil-spirv's structurizer (vkd3d-proton
@@ -1271,118 +1646,54 @@ impl Module {
         (rpo, preds, idom)
     }
 
-    /// Double-buffered exchange dwords (`LEONIDA_PINGPONG_EXCHANGE`, `lower.rs`): each
-    /// instruction of `bank_adds` is `pair + 0`, the first exchange dword of a console wave in
-    /// one exchange of its two host waves. It becomes `pair + bank`, where `bank` alternates
-    /// between 0 and `stride` at every such instruction along every path (a join at a block
-    /// with several predecessors, loop headers included), and the barriers of `trailing_syncs`
-    /// (the one after each exchange's loads) are left out.
-    ///
-    /// Exact: two exchanges that write the same bank have an exchange of the other bank
-    /// between them on every path, and the group barrier between that one's stores and its
-    /// loads is passed by every thread only after each has read the earlier exchange. That
-    /// barrier orders the earlier reads before the later stores, as the barrier left out did.
-    /// Every writer of the exchange dwords must be in `bank_adds`, and every exchange's
-    /// trailing barrier in `trailing_syncs` only if its base is.
-    ///
-    /// How many barriers it left out (none where it changed nothing).
-    ///
-    /// Adapted from skuza-oss/vodka v0.7.2, GPL-3.0-or-later.
-    pub(crate) fn ping_pong_exchanges(
-        &mut self,
-        stride: u32,
-        bank_adds: &std::collections::HashSet<u32>,
-        trailing_syncs: &std::collections::HashSet<u32>,
-    ) -> usize {
-        if stride == 0 || bank_adds.is_empty() || self.blocks.is_empty() {
-            return 0;
+    /// Whether any instruction emitted from reachable blocks uses `half` or `i16`.
+    pub fn uses_16bit(&self) -> bool {
+        let is_16 = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
+        if !self.types.iter().any(|t| matches!(t, TypeDef::Half | TypeDef::Int(16))) {
+            return false;
         }
-        let (rpo, preds, _) = self.analyze();
-        // (an entry block that is also a loop's has no bank to start from)
-        if rpo.is_empty() || !preds[0].is_empty() {
-            return 0;
+        let live = self.live();
+        let mut seen = vec![false; self.blocks.len()];
+        let mut stack = vec![0usize];
+        if !seen.is_empty() {
+            seen[0] = true;
         }
-        let mut dropped = 0;
-        let n = self.blocks.len();
-        let i32t = self.int(32);
-        let zero = self.i32(0);
-        let k_stride = self.i32(stride);
-        // The blocks from which an exchange can still be reached (their own included): past
-        // the others no bank is read, and their joins get no phi.
-        let mut ahead = vec![false; n];
-        let mut work: Vec<usize> = (0..n)
-            .filter(|&b| self.blocks[b].body.iter().any(|i| bank_adds.contains(i)))
-            .collect();
-        for &b in &work {
-            ahead[b] = true;
-        }
-        while let Some(b) = work.pop() {
-            for &p in &preds[b] {
-                if !ahead[p] {
-                    ahead[p] = true;
-                    work.push(p);
+        while let Some(b) = stack.pop() {
+            for &s in successors(self.blocks[b].term).iter() {
+                if !seen[s] {
+                    seen[s] = true;
+                    stack.push(s);
                 }
             }
         }
-        // The bank at a block's start: 0 at the entry, a join where several edges meet (or a
-        // block that is its own predecessor) ahead of an exchange, else its one predecessor's
-        // at its end (any value past the last exchange: nothing reads it).
-        let mut bank_in: Vec<Option<V>> = vec![None; n];
-        let mut bank_out: Vec<Option<V>> = vec![None; n];
-        let mut joins = Vec::new();
-        for &b in &rpo {
-            if b == 0 {
-                bank_in[b] = Some(zero);
-            } else if preds[b].len() > 1 || preds[b] == [b] {
-                bank_in[b] = Some(if ahead[b] {
-                    joins.push(b);
-                    self.phi(b, i32t)
-                } else {
-                    zero
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !seen[b] {
+                continue;
+            }
+            for &i in blk.phis.iter().filter(|&&i| live[i as usize]).chain(&blk.body) {
+                let inst = &self.insts[i as usize];
+                if is_16(inst.ty) {
+                    return true;
+                }
+                let mut found = false;
+                for_each_operand(&inst.op, |v| {
+                    found |= is_16(self.type_of(v));
                 });
-            }
-        }
-        for &b in &rpo {
-            let mut bank = match bank_in[b] {
-                Some(v) => v,
-                None => bank_out[preds[b][0]].expect("a single predecessor comes first in reverse postorder"),
-            };
-            let body = std::mem::take(&mut self.blocks[b].body);
-            let mut kept = Vec::with_capacity(body.len() + 2);
-            for id in body {
-                if trailing_syncs.contains(&id) {
-                    dropped += 1;
-                    continue;
-                }
-                kept.push(id);
-                if bank_adds.contains(&id)
-                    && let Op::Bin(Bin::Add, pair, _) = self.insts[id as usize].op
-                {
-                    self.insts[id as usize].op = Op::Bin(Bin::Add, pair, bank);
-                    let next = self.insts.len() as u32;
-                    self.insts.push(Inst {
-                        ty: i32t,
-                        op: Op::Bin(Bin::Xor, bank, k_stride),
-                    });
-                    kept.push(next);
-                    bank = V::Inst(next);
+                if found {
+                    return true;
                 }
             }
-            self.blocks[b].body = kept;
-            bank_out[b] = Some(bank);
         }
-        for b in joins {
-            let phi = bank_in[b].expect("a join");
-            let incoming = preds[b]
-                .iter()
-                .map(|&p| (bank_out[p].expect("a reachable predecessor"), p))
-                .collect();
-            self.set_phi(phi, incoming);
-        }
-        dropped
+        false
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn write(&self) -> Vec<u8> {
+        let has_16 = self.types.iter().any(|t| matches!(t, TypeDef::Half | TypeDef::Int(16)));
+        self.write_with(has_16)
+    }
+
+    pub fn write_with(&self, native_16bit_layout: bool) -> Vec<u8> {
         let est_words = self
             .insts
             .len()
@@ -1426,9 +1737,11 @@ impl Module {
                 TypeDef::Void => w.record(2, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
+                TypeDef::Vector(n, e) => w.record(12, &[u64::from(*n), u64::from(e.0)]),
                 TypeDef::Struct(name, fields) => {
                     r.clear();
                     r.push(0);
@@ -1452,11 +1765,12 @@ impl Module {
         w.exit();
 
         w.record_bytes(2, &[], b"dxil-ms-dx");
-        w.record_bytes(
-            3,
-            &[],
-            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-        );
+        let datalayout: &[u8] = if native_16bit_layout {
+            b"e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+        } else {
+            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+        };
+        w.record_bytes(3, &[], datalayout);
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
             // [type, address space << 2 | explicit type | constant, init id
@@ -1517,6 +1831,7 @@ impl Module {
             match c {
                 Const::Undef => w.record(3, &[]),
                 Const::Int(v) => w.record(4, &[signed(*v)]),
+                Const::Half(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
                     r.clear();
@@ -1680,11 +1995,24 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b, fmf) => {
+                        if *fmf != 0 {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, u64::from(*fmf)]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
-                    Op::Extract(a, idx) => w.record(26, &[rel(*a), u64::from(*idx)]),
+                    Op::Extract(a, idx) => {
+                        if matches!(self.types[self.type_of(*a).0 as usize], TypeDef::Vector(..)) {
+                            let index = self.const_ids[&(self.ty_i32.unwrap(), Const::Int(i64::from(*idx)))];
+                            w.record(6, &[rel(*a), rel(V::Const(index))]);
+                        } else {
+                            w.record(26, &[rel(*a), u64::from(*idx)]);
+                        }
+                    }
                     Op::Call(f, args) => {
                         r.clear();
                         r.extend([0, 1 << 15, u64::from(self.funcs[*f as usize].ty.0)]);
@@ -1738,6 +2066,8 @@ impl Module {
     }
 }
 
+const PROOF_VISITS: u32 = 1 << 14;
+
 const MODULE_BLOCK: u64 = 8;
 const PARAMATTR_BLOCK: u64 = 9;
 const PARAMATTR_GROUP_BLOCK: u64 = 10;
@@ -1748,9 +2078,9 @@ const METADATA_BLOCK: u64 = 15;
 const TYPE_BLOCK: u64 = 17;
 
 /// Calls `f` with every value `op` reads, in operand order.
-fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
+pub(self) fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
     match op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+        Op::Bin(_, a, b, _) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             f(*a);
             f(*b);
         }
@@ -1771,7 +2101,7 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
 
 fn map_operands(op: &mut Op, mut f: impl FnMut(&mut V)) {
     match op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+        Op::Bin(_, a, b, _) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             f(a);
             f(b);
         }
@@ -1803,7 +2133,7 @@ impl std::ops::Deref for Succs {
     }
 }
 
-fn successors(term: Option<Term>) -> Succs {
+pub(self) fn successors(term: Option<Term>) -> Succs {
     match term {
         Some(Term::Br(t)) => Succs { to: [t, 0], len: 1 },
         Some(Term::CondBr(_, t, f)) => Succs { to: [t, f], len: 2 },
@@ -1938,48 +2268,50 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    // amd-only: begin
 
-    /// Empty blocks that only branch on go, and the joins after name the block before; one
-    /// beside an edge straight into its target stays, as that block cannot give the join two
-    /// values.
     #[test]
-    fn empty_edges_into_a_join_are_left_out() {
+    fn proven_most_bounds_integer_arithmetic_and_nothing_built_of_floats() {
         let mut m = Module::default();
-        let (i32t, void) = (m.int(32), m.void());
-        let f_ty = m.func_ty(i32t, vec![i32t, i32t]);
-        let f = m.function("dx.op.synthetic", f_ty, Some(Attr::ReadNone), false);
-        let main_ty = m.func_ty(void, vec![]);
-        m.function("main", main_ty, None, true);
-        let [entry, empty, full, after, join, beside, end] = std::array::from_fn(|_| m.new_block());
-        let (zero, one) = (m.i32(0), m.i32(1));
-        let c = m.cmp(entry, pred::EQ, zero, one);
-        m.terminate(entry, Term::CondBr(c, empty, full));
-        m.terminate(empty, Term::Br(join));
-        let x = m.call(full, f, vec![zero, one]);
-        m.terminate(full, Term::Br(after));
-        m.terminate(after, Term::Br(join));
-        let first = m.phi(join, i32t);
-        m.set_phi(first, vec![(zero, empty), (x, after)]);
-        m.terminate(join, Term::CondBr(c, beside, end));
-        m.terminate(beside, Term::Br(end));
-        let second = m.phi(end, i32t);
-        m.set_phi(second, vec![(first, beside), (one, join)]);
-        m.call(end, f, vec![second, first]);
-        m.terminate(end, Term::Ret);
-        m.skip_empty_edges();
-        let to = |m: &Module, b: usize| successors(m.blocks[b].term).to_vec();
-        assert_eq!([to(&m, entry), to(&m, full)], [vec![join, full], vec![join]]);
-        assert_eq!([to(&m, join), to(&m, beside)], [vec![beside, end], vec![end]]);
-        let from = |m: &Module, phi: V| -> Vec<usize> {
-            let V::Inst(i) = phi else { panic!("a join is an instruction") };
-            let Op::Phi(incoming) = &m.insts[i as usize].op else { panic!("a join") };
-            incoming.iter().map(|&(_, b)| b).collect()
-        };
-        assert_eq!([from(&m, first), from(&m, second)], [vec![entry, full], vec![beside, join]]);
-        let _ = m.write();
+        let b = m.new_block();
+        let (i32t, i8t, f32t) = (m.int(32), m.int(8), m.float());
+        let one = m.f32(0x3F80_0000);
+        let x = m.cast(b, Cast::Bitcast, one, i32t);
+        let [mask, k4, k8, k16, near] = [0xFFFF, 4, 8, 16, 0xFFFF_0001].map(|v| m.i32(v));
+        let low = m.bin(b, Bin::And, x, mask);
+        let shifted = m.bin(b, Bin::Shl, low, k4);
+        let past = m.bin(b, Bin::Shl, shifted, k16);
+        let wraps = m.bin(b, Bin::Add, low, near);
+        let top = m.bin(b, Bin::LShr, x, k8);
+        let byte = m.cast(b, Cast::Trunc, x, i8t);
+        let widened = m.cast(b, Cast::ZExt, byte, i32t);
+        let float = m.cast(b, Cast::Bitcast, low, f32t);
+        let sum = m.bin(b, Bin::Add, float, float);
+        let back = m.cast(b, Cast::Bitcast, sum, i32t);
+        let bounds = [x, low, shifted, past, wraps, top, widened, back].map(|v| m.proven_most(v));
+        assert_eq!(bounds, [None, Some(0xFFFF), Some(0xF_FFF0), None, None, Some(0xFF_FFFF), Some(0xFF), None]);
+        let by_unknown = [Bin::LShr, Bin::Shl, Bin::UDiv, Bin::URem].map(|op| m.bin(b, op, low, x));
+        assert_eq!(by_unknown.map(|v| m.proven_most(v)), [Some(0xFFFF), None, None, None]);
+        let by_known = [(Bin::UDiv, low, k8), (Bin::URem, x, k16)].map(|(op, a, k)| m.bin(b, op, a, k));
+        assert_eq!(by_known.map(|v| m.proven_most(v)), [Some(0x1FFF), Some(15)]);
     }
-    // amd-only: end
+
+    #[test]
+    fn proven_most_gives_up_at_once_on_a_shared_value_added_to_itself_35_times() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let [one, two, low5, mask] = [1, 2, 31, 0xFFFF].map(|v| m.i32(v));
+        let doubled = (0..35).fold(one, |d, _| m.bin(b, Bin::Add, d, d));
+        let past = m.bin(b, Bin::Add, doubled, two);
+        let by = m.bin(b, Bin::And, past, low5);
+        let shifted = m.bin(b, Bin::LShr, mask, by);
+        assert_eq!(m.proven_most(shifted), Some(0xFFFF));
+        assert_eq!(m.proven_most(doubled), None);
+        let few = (0..10).fold(one, |d, _| m.bin(b, Bin::Add, d, d));
+        let by_few = m.bin(b, Bin::And, few, low5);
+        let few_past = m.bin(b, Bin::Add, by_few, two);
+        let exact = m.bin(b, Bin::LShr, mask, few_past);
+        assert_eq!([few, exact].map(|v| m.proven_most(v)), [Some(1024), Some(0x3FFF)]);
+    }
 
     #[test]
     fn writer_record_bytes_and_finish_match_reference() {
@@ -2055,6 +2387,49 @@ mod tests {
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
     }
+
+    // amd-only: begin
+
+    /// Empty blocks that only branch on go, and the joins after name the block before; one
+    /// beside an edge straight into its target stays, as that block cannot give the join two
+    /// values.
+    #[test]
+    fn empty_edges_into_a_join_are_left_out() {
+        let mut m = Module::default();
+        let (i32t, void) = (m.int(32), m.void());
+        let f_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let f = m.function("dx.op.synthetic", f_ty, Some(Attr::ReadNone), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, empty, full, after, join, beside, end] = std::array::from_fn(|_| m.new_block());
+        let (zero, one) = (m.i32(0), m.i32(1));
+        let c = m.cmp(entry, pred::EQ, zero, one);
+        m.terminate(entry, Term::CondBr(c, empty, full));
+        m.terminate(empty, Term::Br(join));
+        let x = m.call(full, f, vec![zero, one]);
+        m.terminate(full, Term::Br(after));
+        m.terminate(after, Term::Br(join));
+        let first = m.phi(join, i32t);
+        m.set_phi(first, vec![(zero, empty), (x, after)]);
+        m.terminate(join, Term::CondBr(c, beside, end));
+        m.terminate(beside, Term::Br(end));
+        let second = m.phi(end, i32t);
+        m.set_phi(second, vec![(first, beside), (one, join)]);
+        m.call(end, f, vec![second, first]);
+        m.terminate(end, Term::Ret);
+        m.skip_empty_edges();
+        let to = |m: &Module, b: usize| successors(m.blocks[b].term).to_vec();
+        assert_eq!([to(&m, entry), to(&m, full)], [vec![join, full], vec![join]]);
+        assert_eq!([to(&m, join), to(&m, beside)], [vec![beside, end], vec![end]]);
+        let from = |m: &Module, phi: V| -> Vec<usize> {
+            let V::Inst(i) = phi else { panic!("a join is an instruction") };
+            let Op::Phi(incoming) = &m.insts[i as usize].op else { panic!("a join") };
+            incoming.iter().map(|&(_, b)| b).collect()
+        };
+        assert_eq!([from(&m, first), from(&m, second)], [vec![entry, full], vec![beside, join]]);
+        let _ = m.write();
+    }
+    // amd-only: end
     /// A hand-made module for `ping_pong_exchanges` (`LEONIDA_PINGPONG_EXCHANGE`): exchanges
     /// as the lowering makes them (`pair + 0`, a store, a barrier, a load, a trailing barrier).
     struct Exchanges {
@@ -2149,7 +2524,7 @@ mod tests {
                     .collect();
                 vals.extend(phis);
                 for &i in &m.blocks[b].body {
-                    if let Op::Bin(op, x, y) = m.insts[i as usize].op {
+                    if let Op::Bin(op, x, y, 0) = m.insts[i as usize].op {
                         let (x, y) = (value(&vals, x), value(&vals, y));
                         let r = match op {
                             Bin::Add => x.wrapping_add(y),

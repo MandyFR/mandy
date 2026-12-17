@@ -2917,13 +2917,14 @@ pub(crate) fn native_16bit_ops() -> Option<bool> {
 }
 
 /// Reads the host device's native 16-bit shader operations once and says
-/// when they are missing. Only shader replacements compiled with 16-bit
-/// types need them (the translation never emits such code), so this is no
-/// startup gate: each such replacement is refused at its program's first use
-/// and the translation runs in its place (`crate::shader_replace::apply`).
+/// when they are missing. The translation uses them only where they are there
+/// (`leonida_shader::emit::host_native_16bit`), and a shader replacement compiled
+/// with 16-bit types is refused at its program's first use, the translation
+/// running in its place (`crate::shader_replace::apply`): this is no startup gate.
 fn note_native_16bit(device: &ID3D12Device) {
     let supported = native_16bit_supported(device);
     let _ = NATIVE_16BIT.set(supported);
+    leonida_shader::emit::set_host_native_16bit(supported == Some(true));
     if supported == Some(false) {
         tracing::warn!("{}", native_16bit_missing(on_wine()));
     }

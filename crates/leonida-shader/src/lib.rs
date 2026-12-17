@@ -7,6 +7,7 @@
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
 pub mod bvh;
+pub(crate) mod det;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
@@ -77,6 +78,7 @@ pub fn all_sources() -> &'static [&'static str] {
 // amd-key: pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
+        include_str!("det.rs"),
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         // amd-only: begin
@@ -85,6 +87,22 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/groups.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/d2.rs"),
+        include_str!("emit/bitcode/mesh_fold.rs"),
+        include_str!("emit/bitcode/opt/bitcode_passes.rs"),
+        include_str!("emit/bitcode/opt/bounded_loops.rs"),
+        include_str!("emit/bitcode/opt/flm3.rs"),
+        include_str!("emit/bitcode/opt/flm_bounds.rs"),
+        include_str!("emit/bitcode/opt/gfx_flow.rs"),
+        include_str!("emit/bitcode/opt/guarded_facts.rs"),
+        include_str!("emit/bitcode/opt/mesh_fold_v2.rs"),
+        include_str!("emit/bitcode/opt/pressure.rs"),
+        include_str!("emit/bitcode/opt/trial.rs"),
+        include_str!("emit/bitcode/pass.rs"),
+        include_str!("emit/bitcode/reuse.rs"),
+        include_str!("emit/bitcode/uniform_analysis.rs"),
+        include_str!("emit/bitcode/uniformity.rs"),
+        include_str!("emit/bitcode/verify.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/halves.rs"),
@@ -93,10 +111,12 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mod.rs"),
+        include_str!("emit/passes.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/threading.rs"),
+        include_str!("emit/tune.rs"),
         include_str!("emit/wave.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),
@@ -134,6 +154,7 @@ pub fn scoped_sources() -> &'static [&'static str] {
 pub fn aux_sources() -> &'static [&'static str] {
     &[
         include_str!("emit/bitcode/line.rs"),
+        include_str!("emit/bitcode/opt/own_tests.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/hpairs_tests.rs"),
@@ -154,6 +175,23 @@ pub const SWITCHES: &[&str] = &[
     "LEONIDA_LEGACY_MUL",
     "LEONIDA_PINGPONG_EXCHANGE",
     "LEONIDA_HALF_PAIRS",
+    "LEONIDA_BOUNDED_LOOPS",
+    "LEONIDA_FLM3",
+    "LEONIDA_FLM_FMAD",
+    "LEONIDA_LEGACY_MUL_ZERO_SIGN",
+    "LEONIDA_SHADER_SINK_LCA",
+    "LEONIDA_SHADER_D2",
+    "LEONIDA_MESH_FOLD",
+    "LEONIDA_MESH_FOLD_V2",
+    "LEONIDA_MESH_FOLD_DYN",
+    "LEONIDA_NATIVE_F16",
+    "LEONIDA_NATIVE_F16_EXT",
+    "LEONIDA_DEMAND_SINK",
+    "LEONIDA_UNIFORM_VIEWID",
+    "LEONIDA_PRESSURE_HOIST",
+    "LEONIDA_PRESSURE_V2",
+    "LEONIDA_F16_INTRINSIC",
+    "LEONIDA_LICM_CBUF",
 ];
 
 /// What a kept translation's key takes of switch `name` (one of [`SWITCHES`]) set to `value`, on a

@@ -119,10 +119,12 @@ pub mod host;
 mod lower;
 mod made;
 mod own_bits;
+pub mod passes;
 mod rect;
 mod sampler;
 mod shader;
 mod threading;
+pub(crate) mod tune;
 pub mod validator;
 mod wave;
 
@@ -136,6 +138,7 @@ pub use amd::{host_amd, host_rdna2, rdna2_device, set_host_amd, set_host_rdna2};
 pub use shader::SLOT_STRIDE_CBV;
 // amd-only: end
 pub use lower::{host_float_bits, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
+pub use passes::{host_native_16bit, set_host_native_16bit};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANT_WINDOW, CONSTANT_WINDOWS, CONSTANTS_IN_HEAP, SINGLE_SLOTS, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
