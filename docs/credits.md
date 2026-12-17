@@ -330,6 +330,10 @@ What Mandy takes from each project, file by file. The short list is in the READM
   (`LEONIDA_DSTORAGE_STORE_ZLIB`, `LEONIDA_DSTORAGE_ZLIB_CAP_MB`, `crates/leonida-hle/src/modules/dstorage/store.rs`):
   their own budget, the key's place, the smallest size kept and the tests. The drive's free space kept (10 GiB) is this
   tree's.
+  Its `9ae1b88`, `7fc23cf` and `658fe2e` are the source of the unused staging slots of ended threads given back
+  (`LEONIDA_STAGE_EXITED_THREADS`, `sweep_mines` in `descriptor/stage.rs`), of the bounds on the spatial audio
+  fallback's passes (`LEONIDA_AUDIO_FALLBACK_GUARD`, `crates/leonida-hle/src/spatial_fallback.rs`) and of the reports
+  of a lost device that wait for no lock (`try_snapshot` in `host.rs`, `near_heaps`), with their tests.
 - **[TrustNo1/Darner](https://github.com/TrustNo1/Darner)** (GPL-3.0-or-later): its `f5456b63` is the source of the
   non-uniform handles of views picked by a first-lane read that helper lanes have their own value of
   (`LEONIDA_HELPER_HANDLES`, `Lower::helper_address` in `crates/leonida-shader/src/emit/lower.rs`) and of its test.
