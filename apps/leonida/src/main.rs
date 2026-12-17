@@ -170,6 +170,10 @@ enum Command {
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
+        /// Fail if any program neither translates nor has a replacement in use, or is a listed
+        /// ray program that kept its structure walks. To run before a release.
+        #[arg(long)]
+        strict: bool,
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
@@ -376,6 +380,7 @@ fn main() -> Result<()> {
             validate,
             pipelines,
             list,
+            strict,
             jobs,
         } => {
             // `LEONIDA_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
@@ -383,7 +388,7 @@ fn main() -> Result<()> {
             if let Some(n) = view_limit_from_env(std::env::var("LEONIDA_VIEW_LIMIT").ok().as_deref()) {
                 leonida_hle::translate_as_host(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
+            translate::run(paths, validate, pipelines, list, strict, jobs.map(std::num::NonZeroUsize::get))
         }
         #[cfg(windows)]
         Command::PipelineRecipes(RecipesCommand::Export { out, dirs }) => recipes::export(&out, &dirs),

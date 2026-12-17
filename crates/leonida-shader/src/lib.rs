@@ -40,7 +40,7 @@ pub enum ShaderError {
 
 /// Subsystem sources included per-program via [`emit::rules_for`] rather than
 /// hashing them into every shader's global key (`emit/rayquery.rs` and
-/// `emit/sites/plan.rs` for inline ray-query sites, `emit/alike.rs` for
+/// `emit/sites/derive.rs` for inline ray-query sites, `emit/alike.rs` for
 /// `by_hash::ALIKE`, `emit/own_bits.rs` for wave64 CS > 32 threads on wave32
 /// hosts, `emit/bitcode/pairs.rs` for `Rule::LanePairs`, `emit/intersect.rs`
 /// for BVH ray-intersection opcodes, `emit/lower/perm.rs` for `v_perm_b32` /
@@ -48,7 +48,7 @@ pub enum ShaderError {
 pub(crate) const SCOPED_ALIKE: &str = include_str!("emit/alike.rs");
 pub(crate) const SCOPED_OWN_BITS: &str = include_str!("emit/own_bits.rs");
 pub(crate) const SCOPED_RAYQUERY: &str = include_str!("emit/rayquery.rs");
-pub(crate) const SCOPED_SITES_PLAN: &str = include_str!("emit/sites/plan.rs");
+pub(crate) const SCOPED_SITES_DERIVE: &str = include_str!("emit/sites/derive.rs");
 pub(crate) const SCOPED_PAIRS: &str = include_str!("emit/bitcode/pairs.rs");
 pub(crate) const SCOPED_INTERSECT: &str = include_str!("emit/intersect.rs");
 pub(crate) const SCOPED_PERM: &str = include_str!("emit/lower/perm.rs");
@@ -60,7 +60,8 @@ pub(crate) const SCOPED_COUNTED: &str = include_str!("emit/counted.rs");
 /// 4436f8f1).
 ///
 /// Excluded here (all verified in `tests/sources.rs`):
-/// - Data files of rules by hash (`emit/by_hash/*.rs`, `emit/sites/table.rs`):
+/// - Data files of rules by hash (`emit/by_hash/*.rs`, `emit/sites/table.rs`,
+///   `emit/sites/table/*.rs`):
 ///   keyed per program via [`emit::rules_for`].
 /// - Scoped subsystem implementations ([`scoped_sources`]): keyed per matching
 ///   program inside [`emit::rules_for`].
@@ -117,6 +118,7 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
+        include_str!("emit/sites/local.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/tune.rs"),
         include_str!("emit/wave.rs"),
@@ -141,7 +143,7 @@ pub fn scoped_sources() -> &'static [&'static str] {
         SCOPED_ALIKE,
         SCOPED_OWN_BITS,
         SCOPED_RAYQUERY,
-        SCOPED_SITES_PLAN,
+        SCOPED_SITES_DERIVE,
         SCOPED_PAIRS,
         SCOPED_INTERSECT,
         SCOPED_PERM,

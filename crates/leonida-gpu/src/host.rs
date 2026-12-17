@@ -4047,6 +4047,12 @@ fn create() -> windows::core::Result<Host> {
         let amd = vendor == Some(0x1002);
         let rdna2 = amd && desc.as_ref().is_some_and(|d| leonida_shader::emit::rdna2_device(d.DeviceId));
         leonida_shader::emit::set_host_amd(amd);
+        // And whether it takes ray queries, and an Intel card's guard around the committed
+        // hit's getters: the listed structure walks (`leonida_shader::emit::sites`).
+        leonida_shader::emit::sites::set_host_rt(
+            raytracing_tier(&device).is_none_or(|t| t >= D3D12_RAYTRACING_TIER_1_1.0),
+            vendor == Some(0x8086),
+        );
         leonida_shader::emit::set_host_rdna2(rdna2);
         if amd {
             let forms: Vec<String> = leonida_shader::emit::amd::forms()

@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 /// `emit/sites/table.rs`): each program's key takes its own entries, not
 /// the translator's.
 const DATA_ENTRIES: &str = "// The entries of ";
+/// The first line of each program's own file of sites.
+const SITE_ENTRY: &str = "// One entry of `sites::TABLE`";
 
 /// Whether `name` (relative to `src`, `/`-separated) is a module its parent
 /// declares only for tests: `#[cfg(test)]` on the line before `mod <stem>;`.
@@ -55,7 +57,7 @@ const SCOPED: &[&str] = &[
     "emit/lower/perm.rs",
     "emit/own_bits.rs",
     "emit/rayquery.rs",
-    "emit/sites/plan.rs",
+    "emit/sites/derive.rs",
 ];
 const AUX: &[&str] = &[
     "emit/bitcode/line.rs",
@@ -89,9 +91,11 @@ fn sources_holds_every_source_but_the_data_entries_once() {
         let in_core = core.iter().any(|s| *s == text);
         let in_scoped = scoped.iter().any(|s| *s == text);
         let in_aux = aux.iter().any(|s| *s == text);
-        if text.starts_with(DATA_ENTRIES) {
+        if text.starts_with(DATA_ENTRIES) || name.starts_with("emit/sites/table/") {
             assert!(
-                name.starts_with("emit/by_hash/") || name == "emit/sites/table.rs",
+                name.starts_with("emit/by_hash/")
+                    || name == "emit/sites/table.rs"
+                    || (name.starts_with("emit/sites/table/") && text.starts_with(SITE_ENTRY)),
                 "{name}: data entries outside `emit/by_hash/` and `emit/sites/table.rs`"
             );
             assert!(
@@ -156,6 +160,7 @@ fn core_reaches_scoped_only_at_known_sites() {
             || AUX.contains(&name.as_str())
             || name.starts_with("emit/by_hash/")
             || name == "emit/sites/table.rs"
+            || name.starts_with("emit/sites/table/")
         {
             continue;
         }
@@ -176,8 +181,8 @@ fn core_reaches_scoped_only_at_known_sites() {
                 || trimmed.contains("self.perm_dynamic(")
                 || trimmed.contains(".pair_lanes(")
                 || trimmed.contains("dx_code(")
-                || trimmed.contains("mod plan;")
-                || trimmed.contains("plan::")
+                || trimmed.contains("mod derive;")
+                || trimmed.contains("derive::")
             {
                 actual_refs.push((name.clone(), trimmed.to_owned()));
             }
@@ -202,9 +207,11 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "Ok(x) => self.perm_constant(a, b, x),"),
         ("emit/lower.rs", "Err(sv) => self.perm_dynamic(a, b, sv),"),
         ("emit/shader.rs", "self.m.pair_lanes(counter)?;"),
-        ("emit/sites.rs", "mod plan;"),
-        ("emit/sites.rs", "pub(crate) use plan::note;"),
-        ("emit/sites.rs", "plan::substituted(c, native, p)"),
+        ("emit/sites/local.rs", "let text = super::super::derive::rust(e);"),
+        ("emit/sites/local.rs", "let text = super::super::derive::rust(&super::super::LISTED[0]);"),
+        ("emit/sites.rs", "mod derive;"),
+        ("emit/sites.rs", "derive::dump(hash, p);"),
+        ("emit/sites.rs", "for line in derive::report(hash, native, p) {"),
     ]
     .into_iter()
     .map(|(f, s)| (f.to_owned(), s.to_owned()))
@@ -273,8 +280,8 @@ fn core_reaches_scoped_only_at_known_sites() {
         vec!["struct OpenQuery", "fn synthetic"]
     );
     assert_eq!(
-        extract_exports("emit/sites/plan.rs"),
-        vec!["fn substituted", "fn note"]
+        extract_exports("emit/sites/derive.rs"),
+        vec!["struct Found", "fn find", "fn dump", "struct Query", "struct Committed", "fn report", "fn rust"]
     );
     assert_eq!(
         extract_exports("emit/bitcode/pairs.rs"),

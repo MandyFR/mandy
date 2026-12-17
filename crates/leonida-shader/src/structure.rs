@@ -104,6 +104,9 @@ pub struct Bools {
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
+    /// Nodes past which the conditions overflow: [`MAX_NODES`], or more for the proof of the ray
+    /// sites ([`structure_rt_sites`]).
+    node_limit: usize,
 }
 
 /// The tables below have small integer keys; SipHash dominated run time.
@@ -140,6 +143,10 @@ impl Hasher for Fx {
 
 const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
+/// A whole-program ray site proof can need more nodes than the translation does after the walks
+/// are replaced ([`structure_rt_sites`]).
+const MAX_RT_NODES: usize = 1 << 25;
+const RT_NODES_PER_BLOCK_PAIR: usize = 8;
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
@@ -156,13 +163,16 @@ pub struct Meets {
 /// `MAX_NODES`); the hash bits above them tell most other nodes apart without reading them.
 const NODE_BITS: u32 = MAX_NODES.trailing_zeros();
 const _: () = assert!(MAX_NODES.is_power_of_two() && NODE_BITS < 32);
+/// [`NODE_BITS`] of a [`Bools`] with a larger limit.
+const RT_NODE_BITS: u32 = MAX_RT_NODES.trailing_zeros();
+const _: () = assert!(MAX_RT_NODES.is_power_of_two() && RT_NODE_BITS < 32);
 /// Slots in a fresh `unique` table; it doubles when more than half full.
 const UNIQUE_MIN: usize = 1 << 8;
 
 /// The hash of a node (variable, low, high) for [`Bools::unique`]: its low bits pick the
 /// first slot to look at, its top bits go into the slot.
 #[inline]
-fn unique_hash(v: u32, lo: Bool, hi: Bool) -> u64 {
+fn unique_hash<const NODE_BITS: u32>(v: u32, lo: Bool, hi: Bool) -> u64 {
     // (node numbers fit in `NODE_BITS`; a variable past the bits left only shares a hash)
     let k = u64::from(lo.0) | u64::from(hi.0) << NODE_BITS | u64::from(v) << (2 * NODE_BITS);
     // MurmurHash3's finalizer: every bit of the key moves every bit of the hash.
@@ -173,7 +183,7 @@ fn unique_hash(v: u32, lo: Bool, hi: Bool) -> u64 {
 
 /// The slot of node `b` of hash `h` in [`Bools::unique`].
 #[inline]
-fn unique_slot(h: u64, b: Bool) -> u32 {
+fn unique_slot<const NODE_BITS: u32>(h: u64, b: Bool) -> u32 {
     ((h >> (32 + NODE_BITS)) as u32) << NODE_BITS | b.0
 }
 
@@ -205,6 +215,7 @@ impl Bools {
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
+            node_limit: MAX_NODES,
         }
     }
 
@@ -225,6 +236,7 @@ impl Bools {
     /// the root (here, it is the other way round).
     fn reversed(&self) -> Self {
         let mut b = Bools::new();
+        b.node_limit = self.node_limit;
         b.atoms = self.atoms.iter().rev().copied().collect();
         b.born = self.born.iter().rev().copied().collect();
         b.ids = b.atoms.iter().enumerate().map(|(v, &a)| (a, v as u32)).collect();
@@ -242,6 +254,7 @@ impl Bools {
             born: self.born.clone(),
             ids: self.ids.clone(),
             overflow: self.overflow,
+            node_limit: self.node_limit,
         }
     }
 
@@ -306,11 +319,20 @@ impl Bools {
     }
 
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
+        if self.node_limit == MAX_NODES {
+            self.mk_in::<NODE_BITS>(v, lo, hi)
+        } else {
+            self.mk_in::<RT_NODE_BITS>(v, lo, hi)
+        }
+    }
+
+    #[inline]
+    fn mk_in<const NODE_BITS: u32>(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
         if lo == hi {
             return lo;
         }
-        let h = unique_hash(v, lo, hi);
-        let tag = unique_slot(h, Bool::FALSE);
+        let h = unique_hash::<NODE_BITS>(v, lo, hi);
+        let tag = unique_slot::<NODE_BITS>(h, Bool::FALSE);
         let mask = self.unique.len() - 1;
         let mut at = h as usize & mask;
         loop {
@@ -324,7 +346,7 @@ impl Bools {
             }
             at = (at + 1) & mask;
         }
-        if self.nodes.len() >= MAX_NODES {
+        if self.nodes.len() >= self.node_limit {
             // The caller fails once it sees `overflow`.
             self.overflow = true;
             return Bool::FALSE;
@@ -332,25 +354,25 @@ impl Bools {
         let b = Bool(self.nodes.len() as u32);
         self.nodes.push((v, lo, hi));
         if 2 * (self.nodes.len() - 2) > self.unique.len() {
-            self.remake_unique(2 * self.unique.len());
+            self.remake_unique::<NODE_BITS>(2 * self.unique.len());
         } else {
-            self.unique[at] = unique_slot(h, b);
+            self.unique[at] = unique_slot::<NODE_BITS>(h, b);
         }
         b
     }
 
     /// `unique` made again, with `slots` slots, from `nodes`.
-    fn remake_unique(&mut self, slots: usize) {
+    fn remake_unique<const NODE_BITS: u32>(&mut self, slots: usize) {
         self.unique.clear();
         self.unique.resize(slots, 0);
         let mask = slots - 1;
         for (b, &(v, lo, hi)) in self.nodes.iter().enumerate().skip(2) {
-            let h = unique_hash(v, lo, hi);
+            let h = unique_hash::<NODE_BITS>(v, lo, hi);
             let mut at = h as usize & mask;
             while self.unique[at] != 0 {
                 at = (at + 1) & mask;
             }
-            self.unique[at] = unique_slot(h, Bool(b as u32));
+            self.unique[at] = unique_slot::<NODE_BITS>(h, Bool(b as u32));
         }
     }
 
@@ -803,21 +825,19 @@ pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Struct
             *slot = true;
         }
     }
-    loop {
-        let execs = l.masks_in_order();
-        let cond = l.paths()?;
-        let (wrong, new_derived) = l.check_joins(&cond);
-        if l.b.overflow {
-            return Err(TOO_LARGE);
-        }
-        if wrong.is_empty() && new_derived.is_empty() {
-            return l.finish(&execs, &cond);
-        }
-        l.unresolved.extend(wrong);
-        l.derived_phis.extend(new_derived);
-        l.reset();
-    }
+    l.settle()
 }
+
+/// Structures the original walks for the ray site proof (`emit::sites`), with capacity sized for
+/// the combined lane-liveness checks across all the walks. Lowering keeps the ordinary budget.
+pub(crate) fn structure_rt_sites(program: &Program) -> Result<Structured, ShaderError> {
+    let _zone = leonida_tracy::zone!("shader: structurise RT sites");
+    let blocks = program.blocks.len();
+    let mut lanes = Lanes::new(program)?;
+    lanes.b.node_limit = blocks.saturating_mul(blocks).saturating_mul(RT_NODES_PER_BLOCK_PAIR).clamp(MAX_NODES, MAX_RT_NODES);
+    lanes.settle()
+}
+
 
 /// A lane mask by the values of its low and high dword (both the low one in
 /// wave32).
@@ -911,6 +931,24 @@ struct SopMasks {
 const MAX_ROUNDS: usize = 256;
 
 impl<'a> Lanes<'a> {
+    /// The passes of [`structure_wide`] until every join holds.
+    fn settle(mut self) -> Result<Structured, ShaderError> {
+        loop {
+            let execs = self.masks_in_order();
+            let cond = self.paths()?;
+            let (wrong, new_derived) = self.check_joins(&cond);
+            if self.b.overflow {
+                return Err(TOO_LARGE);
+            }
+            if wrong.is_empty() && new_derived.is_empty() {
+                return self.finish(&execs, &cond);
+            }
+            self.unresolved.extend(wrong);
+            self.derived_phis.extend(new_derived);
+            self.reset();
+        }
+    }
+
     fn new(p: &'a Program) -> Result<Self, ShaderError> {
         let blocks = &p.blocks;
         let order = crate::ir::reverse_postorder(blocks);
@@ -2025,7 +2063,7 @@ mod tests {
         for &slot in b.unique.iter().filter(|&&s| s != 0) {
             let n = (slot & ((1 << NODE_BITS) - 1)) as usize;
             let (v, lo, hi) = b.nodes[n];
-            let want = unique_slot(unique_hash(v, lo, hi), Bool(n as u32));
+            let want = unique_slot::<NODE_BITS>(unique_hash::<NODE_BITS>(v, lo, hi), Bool(n as u32));
             assert_eq!(slot, want, "node {n} mistagged");
             let again = std::mem::replace(&mut held[n], true);
             assert!(!again, "node {n} held twice");

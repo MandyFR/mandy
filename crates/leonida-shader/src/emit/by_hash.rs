@@ -545,9 +545,9 @@ fn scoped_own_bits_digest() -> &'static [u8; 32] {
     scoped_digest(&DIGEST, crate::SCOPED_OWN_BITS)
 }
 
-fn scoped_sites_plan_digest() -> &'static [u8; 32] {
+fn scoped_sites_derive_digest() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_SITES_PLAN)
+    scoped_digest(&DIGEST, crate::SCOPED_SITES_DERIVE)
 }
 
 fn scoped_pairs_digest() -> &'static [u8; 32] {
@@ -581,7 +581,7 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
 
 /// The rules by hash and optional subsystem sources that apply to `container`,
 /// as one digest (tags 1–7 for rules/tables, and tags 11–17 for scoped
-/// subsystems: `rayquery.rs` + `sites/plan.rs` for `sites`, `alike.rs` for
+/// subsystems: `rayquery.rs` + `sites/derive.rs` for `sites`, `alike.rs` for
 /// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
 /// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32,
 /// `intersect.rs` for BVH ops, `lower/perm.rs` for `v_perm_b32`/`v_movrel*`,
@@ -629,7 +629,7 @@ fn rules_digest(
         r,
         host_wave32,
         scoped_rayquery_digest(),
-        scoped_sites_plan_digest(),
+        scoped_sites_derive_digest(),
         scoped_alike_digest(),
         scoped_own_bits_digest(),
         scoped_pairs_digest(),
@@ -648,7 +648,7 @@ fn rules_digest_with_scoped(
     r: Rules,
     host_wave32: bool,
     scoped_rayquery: &[u8; 32],
-    scoped_sites_plan: &[u8; 32],
+    scoped_sites_derive: &[u8; 32],
     scoped_alike: &[u8; 32],
     scoped_own_bits: &[u8; 32],
     scoped_pairs: &[u8; 32],
@@ -746,7 +746,7 @@ fn rules_digest_with_scoped(
         push_tag!(6);
         any = true;
     }
-    // (tag 7 + tag 11 for scoped `emit/rayquery.rs` and `emit/sites/plan.rs`)
+    // (tag 7 + tag 11 for scoped `emit/rayquery.rs` and `emit/sites/derive.rs`)
     let has_site = super::sites::feed(h, &mut f);
     if has_site {
         #[cfg(test)]
@@ -755,7 +755,9 @@ fn rules_digest_with_scoped(
         }
         push_tag!(11);
         f.bytes(scoped_rayquery);
-        f.bytes(scoped_sites_plan);
+        f.bytes(scoped_sites_derive);
+        f.bool(super::sites::skip_procedural());
+        f.bool(super::sites::committed_guard());
         any = true;
     }
     if l.alike {
@@ -1117,7 +1119,7 @@ mod tests {
 
         let ref_out = eval(&base);
         // Expected changed indices when each scoped module digest flips:
-        // 0:rayquery -> [0], 1:sites/plan -> [0], 2:alike -> [1], 3:own_bits -> [2],
+        // 0:rayquery -> [0], 1:sites/derive -> [0], 2:alike -> [1], 3:own_bits -> [2],
         // 4:pairs -> [3], 5:intersect -> [4], 6:perm -> [5], 7:counted -> [0, 6]
         let expected: [&[usize]; 8] = [&[0], &[0], &[1], &[2], &[3], &[4], &[5], &[0, 6]];
         for (slot, want_changed) in expected.iter().enumerate() {

@@ -85,6 +85,9 @@ struct Tally {
     lds_meetings: [usize; 2],
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
+    /// What `--strict` fails on, one line each: programs that neither translate nor have a
+    /// replacement in use, and ray programs of the sites table whose structure walks were kept.
+    broken: Vec<String>,
     /// With `--list`: one line per program and outcome.
     list: bool,
     lines: Vec<String>,
@@ -156,6 +159,7 @@ impl Tally {
             *self.exports.entry(k).or_default() += n;
         }
         self.lines.extend(other.lines);
+        self.broken.extend(other.broken);
         for (reason, (n, example)) in other.failed {
             self.failed.entry(reason).or_insert((0, example)).0 += n;
         }
@@ -173,6 +177,7 @@ pub fn run(
     validate: bool,
     pipelines: bool,
     list: bool,
+    strict: bool,
     jobs: Option<usize>,
 ) -> Result<()> {
     let paths = crate::default_paths(paths)?;
@@ -333,6 +338,22 @@ pub fn run(
     if let Some(line) = emit::mesh_exact_summary() {
         println!("{line}");
     }
+    if strict {
+        strict_verdict(t.programs, t.broken)?;
+    }
+    Ok(())
+}
+
+/// `--strict`: an error, which makes the command fail, unless programs were found and none is
+/// broken ([`Tally::broken`]).
+fn strict_verdict(programs: usize, mut broken: Vec<String>) -> Result<()> {
+    anyhow::ensure!(programs > 0, "strict: no shader program was found, nothing was checked");
+    broken.sort();
+    for line in &broken {
+        println!("BROKEN  {line}");
+    }
+    anyhow::ensure!(broken.is_empty(), "strict: {} of {programs} programs would not run as they should", broken.len());
+    println!("strict       {programs} programs, none refused");
     Ok(())
 }
 
@@ -534,8 +555,14 @@ fn translate_program(
     let mut emitted = false;
     match leonida_shader::spill::build(p) {
         Ok(program) => {
+            emit::sites::report_offline(container, p, &program);
             // Listed structure walks as host ray queries, as the layer translates them.
-            let program = emit::sites::substituted(container, p, &program).unwrap_or(program);
+            let program = emit::sites::substituted(container, p, &program).unwrap_or_else(|| {
+                if emit::sites::host_ray_queries() && u64::from_str_radix(hash, 16).is_ok_and(emit::sites::listed) {
+                    t.broken.push(format!("{} {:?}  listed ray program kept its structure walks", example(), p.stage));
+                }
+                program
+            });
             t.translated += 1;
             t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
             // Per-lane descriptors are traced on the per-lane form; its
@@ -663,7 +690,10 @@ fn translate_program(
                 }
                 check(shader, t, checks, label);
             }
-            None => shader_replace::untranslated(hash, stage),
+            None => {
+                shader_replace::untranslated(hash, stage);
+                t.broken.push(format!("{} {:?}  does not translate and has no replacement", example(), p.stage));
+            }
         }
     }
     emitted
@@ -945,6 +975,18 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// as other LEONIDA switches do.
 fn host_max_wave_from_env(value: Option<&str>) -> Option<u32> {
     value.and_then(|value| value.trim().parse().ok())
+}
+
+#[cfg(test)]
+mod strict_tests {
+    use super::strict_verdict;
+
+    #[test]
+    fn strict_fails_on_any_broken_program_and_on_an_empty_corpus() {
+        assert!(strict_verdict(2, Vec::new()).is_ok());
+        assert!(strict_verdict(0, Vec::new()).is_err());
+        assert!(strict_verdict(2, vec!["a Cs  does not translate and has no replacement".into()]).is_err());
+    }
 }
 
 #[cfg(test)]
