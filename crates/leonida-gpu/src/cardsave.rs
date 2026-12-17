@@ -90,5 +90,12 @@ fn parts() -> Vec<String> {
         crate::sparse::early(),
         crate::rt::tables_trimmed(),
     );
-    vec![placed, copies, scratch, structures, chunks]
+    let [placed_n, placed_bytes, refused_n, refused_bytes] = crate::cardmem::admitted();
+    let admitted = format!(
+        "copies of title memory: {placed_n} asks of {} let on the card and {refused_n} of {} kept in the PC's memory \
+         since the start",
+        mb(placed_bytes),
+        mb(refused_bytes),
+    );
+    vec![placed, copies, admitted, scratch, structures, chunks]
 }
