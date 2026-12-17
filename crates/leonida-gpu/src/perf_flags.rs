@@ -452,6 +452,14 @@ pub(crate) fn sparse_fast_idle() -> bool {
     env_asked(&ON, "LEONIDA_SPARSE_FAST_IDLE", "idle chunks unmapped sooner over the budget")
 }
 
+/// Whether the pieces of whole pages of streamed memory given back leave the
+/// index a page at once instead of one by one
+/// (`LEONIDA_PIECES_PAGE_RELEASE`, `crate::pieces`; off by default).
+pub(crate) fn pieces_page_release() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_PIECES_PAGE_RELEASE", "pieces of whole pages leave the index at once")
+}
+
 /// Whether descriptor record readers use 4,096 hashed stripes and sleep on
 /// the stripe's word (`WaitOnAddress`) after 32 spins, instead of 64 stripes
 /// and 2,048 spins then 1 ms sleeps (`LEONIDA_DESCRIPTOR_READ_PARK`,
