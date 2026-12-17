@@ -349,52 +349,52 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
         key: "flight_throttle_up",
         aliases: &["flightthrottleup"],
-        default_text: "none",
+        default_text: "W, NUMADD",
     },
     ControlMeta {
         key: "flight_throttle_down",
         aliases: &["flightthrottledown"],
-        default_text: "none",
+        default_text: "S, NUMSUBTRACT",
     },
     ControlMeta {
         key: "flight_yaw_left",
         aliases: &["flightyawleft"],
-        default_text: "none",
+        default_text: "A, NUM7",
     },
     ControlMeta {
         key: "flight_yaw_right",
         aliases: &["flightyawright"],
-        default_text: "none",
+        default_text: "D, NUM9",
     },
     ControlMeta {
         key: "flight_pitch_down",
         aliases: &["flightpitchdown"],
-        default_text: "none",
+        default_text: "NUM8, I",
     },
     ControlMeta {
         key: "flight_pitch_up",
         aliases: &["flightpitchup"],
-        default_text: "none",
+        default_text: "NUM5, K",
     },
     ControlMeta {
         key: "flight_roll_left",
         aliases: &["flightrollleft"],
-        default_text: "none",
+        default_text: "NUM4, J",
     },
     ControlMeta {
         key: "flight_roll_right",
         aliases: &["flightrollright"],
-        default_text: "none",
+        default_text: "NUM6, L",
     },
     ControlMeta {
         key: "flight_fire",
         aliases: &["flightfire"],
-        default_text: "none",
+        default_text: "SPACE, NUM0",
     },
     ControlMeta {
         key: "flight_gear",
         aliases: &["flightgear"],
-        default_text: "none",
+        default_text: "G",
     },
 ];
 
@@ -891,6 +891,22 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     let optional_keys = |names: &[&str]| -> Vec<u8> {
         key_for(names, 0).into_iter().filter(|&vk| vk != 0).collect()
     };
+    // A file that names no pilot-seat flight key (Modern, or a Custom layout
+    // made before them) flies on the Classic PC keys, so a plane takes WASD out
+    // of the box. Once the file names one, it is the whole flight layout.
+    let names_flight = custom
+        .keys()
+        .any(|key| key.starts_with("flight") && key != "flight_mouse" && key != "flightmouse");
+    let flight_keys = |names: &[&str]| -> Vec<u8> {
+        if names_flight {
+            return optional_keys(names);
+        }
+        CLASSIC_PRESET
+            .iter()
+            .find(|(key, _)| *key == names[0])
+            .map(|(_, value)| value.split(',').filter_map(|part| parse_vk(part.trim())).filter(|&vk| vk != 0).collect())
+            .unwrap_or_default()
+    };
 
     Bindings {
         buttons,
@@ -910,16 +926,16 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         left_drag_vks: optional_keys(&["left_stick_drag"]),
         right_drag_vks: optional_keys(&["right_stick_drag"]),
         flight: FlightBinds {
-            throttle_up: optional_keys(&["flight_throttle_up", "flightthrottleup"]),
-            throttle_down: optional_keys(&["flight_throttle_down", "flightthrottledown"]),
-            yaw_left: optional_keys(&["flight_yaw_left", "flightyawleft"]),
-            yaw_right: optional_keys(&["flight_yaw_right", "flightyawright"]),
-            pitch_down: optional_keys(&["flight_pitch_down", "flightpitchdown"]),
-            pitch_up: optional_keys(&["flight_pitch_up", "flightpitchup"]),
-            roll_left: optional_keys(&["flight_roll_left", "flightrollleft"]),
-            roll_right: optional_keys(&["flight_roll_right", "flightrollright"]),
-            fire: optional_keys(&["flight_fire", "flightfire"]),
-            gear: optional_keys(&["flight_gear", "flightgear"]),
+            throttle_up: flight_keys(&["flight_throttle_up", "flightthrottleup"]),
+            throttle_down: flight_keys(&["flight_throttle_down", "flightthrottledown"]),
+            yaw_left: flight_keys(&["flight_yaw_left", "flightyawleft"]),
+            yaw_right: flight_keys(&["flight_yaw_right", "flightyawright"]),
+            pitch_down: flight_keys(&["flight_pitch_down", "flightpitchdown"]),
+            pitch_up: flight_keys(&["flight_pitch_up", "flightpitchup"]),
+            roll_left: flight_keys(&["flight_roll_left", "flightrollleft"]),
+            roll_right: flight_keys(&["flight_roll_right", "flightrollright"]),
+            fire: flight_keys(&["flight_fire", "flightfire"]),
+            gear: flight_keys(&["flight_gear", "flightgear"]),
         },
     }
 }
@@ -4236,9 +4252,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn modern_default_binds_no_flight_or_drag_keys() {
+    fn modern_default_flies_on_wasd_and_binds_no_drag_keys() {
         let b = build_bindings(&HashMap::new());
-        assert!(!b.flight.any());
+        assert_eq!(b.flight, build_bindings(&preset_entries(Profile::Classic)).flight);
         assert!(b.left_drag_vks.is_empty() && b.right_drag_vks.is_empty());
         // An explicitly selected Modern PC profile can omit its bindings.
         assert_eq!(infer_profile(&parse_ini_text("profile = modern\n")), Profile::Modern);
@@ -4271,7 +4287,13 @@ pub(crate) mod tests {
         assert_eq!(b.right_drag_vks, vec![b'R', 0x06]);
         for k in PRESET_ADDITIONS {
             assert!(CLASSIC_PRESET.iter().any(|&(n, _)| n == *k), "{k} is not in the preset");
-            assert!(CONTROLS.iter().any(|m| m.key == *k && m.default_text == "none"), "{k}: unbound by default");
+            let meta = CONTROLS.iter().find(|m| m.key == *k).expect("a control");
+            let preset = CLASSIC_PRESET.iter().find(|&&(n, _)| n == *k).map(|&(_, v)| v);
+            if k.starts_with("flight_") {
+                assert_eq!(Some(meta.default_text), preset, "{k}: flies on the Classic keys by default");
+            } else {
+                assert_eq!(meta.default_text, "none", "{k}: unbound by default");
+            }
         }
     }
 
@@ -4293,7 +4315,10 @@ pub(crate) mod tests {
         // An edited old binding is still Custom; additions are not forced on Custom.
         old.insert("jump".to_owned(), "J".to_owned());
         assert_eq!(infer_profile(&old), Profile::Custom);
-        assert!(!build_bindings(&with_preset_additions(&old, Profile::Custom)).flight.any());
+        let custom = build_bindings(&with_preset_additions(&old, Profile::Custom));
+        assert!(custom.left_drag_vks.is_empty() && custom.right_drag_vks.is_empty());
+        // Its flight keys are the default ones (it names none).
+        assert_eq!(custom.flight, build_bindings(&preset_entries(Profile::Classic)).flight);
         // A flight key the user cleared is respected (not refilled): Custom.
         let mut cleared = preset_entries(Profile::Classic);
         cleared.insert("profile".to_owned(), "classic".to_owned());
@@ -5591,6 +5616,26 @@ pub(crate) mod tests {
             MockOsGuard::take_ops(),
             vec![MockOsOp::Unclip, MockOsOp::ShowCursor]
         );
+    }
+
+    #[test]
+    fn flight_keys_default_to_wasd_in_every_profile_and_none_unbinds_them() {
+        // Modern (no binding keys) and a Custom file without flight keys both fly on WASD.
+        for text in ["profile = modern\n", "profile = custom\njump = V\n"] {
+            let cfg = build_bindings(&parse_ini_text(text));
+            assert_eq!(cfg.flight.throttle_up, vec![b'W', 0x6B], "{text}");
+            assert_eq!(cfg.flight.yaw_left, vec![b'A', 0x67], "{text}");
+            assert_eq!(cfg.flight.pitch_down, vec![0x68, b'I'], "{text}");
+            assert_eq!(cfg.flight.gear, vec![b'G'], "{text}");
+        }
+        // `flight_mouse` is an option, not a flight key.
+        let cfg = build_bindings(&parse_ini_text("flight_mouse = 1\n"));
+        assert_eq!(cfg.flight.throttle_up, vec![b'W', 0x6B]);
+        // A file that names a flight key is the whole flight layout, `none` included.
+        let cfg = build_bindings(&parse_ini_text("flight_throttle_up = none\nflight_yaw_left = Q\n"));
+        assert!(cfg.flight.throttle_up.is_empty());
+        assert_eq!(cfg.flight.yaw_left, vec![b'Q']);
+        assert!(cfg.flight.yaw_right.is_empty());
     }
 
     #[test]
