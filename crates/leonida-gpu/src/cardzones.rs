@@ -567,6 +567,10 @@ pub(crate) const WAIT_COPY: u8 = 1;
 pub(crate) const WAIT_OTHER: u8 = 2;
 /// The compute queue's, for the relay's fetch of card copies.
 pub(crate) const WAIT_FETCH: u8 = 4;
+/// For the bus writer's fence (`LEONIDA_BUSWRITE_GPU_WAIT`).
+pub(crate) const WAIT_WRITER: u8 = 8;
+/// The combinations of `WAIT_` bits the sums by waits keep apart.
+const WAIT_KINDS: usize = 16;
 
 /// The waits (`WAIT_`) put on each host queue since a submission's first
 /// lists were last sent to it.
@@ -588,6 +592,7 @@ fn behind_name(behind: u8) -> &'static str {
         WAIT_COPY => "behind a wait for the copy queue",
         WAIT_OTHER => "behind a wait for the other queue",
         WAIT_FETCH => "behind a wait for the relay's fetch",
+        WAIT_WRITER => "behind a wait for the bus writer",
         _ => "behind waits of several kinds",
     }
 }
@@ -862,14 +867,14 @@ struct Gaps {
     /// Before a submission's first list, from when it was sent; and by the
     /// waits put on the queue ahead of the submission (`WAIT_` bits).
     sent: Sum,
-    sent_behind: [Sum; 8],
+    sent_behind: [Sum; WAIT_KINDS],
     /// Of `sent_behind`, the stretches before a submission sent less than
     /// [`SENT_LATE_MS`] before the list ahead of it ended, or after: what
     /// the queue was told to wait for may still have been running.
-    sent_late: [Sum; 8],
+    sent_late: [Sum; WAIT_KINDS],
     /// By the same waits: how long a submission had been sent when the
     /// list ahead of it ended, of those sent before that.
-    sent_lead: [Sum; 8],
+    sent_lead: [Sum; WAIT_KINDS],
     /// Before a submission's first list, when it was sent not read.
     unknown: Sum,
     /// `inside` and `sent`, by the last kind of work before the stretch.
@@ -917,7 +922,7 @@ fn between(queue: usize, late: u64) -> Gaps {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
                 gaps.unsent.add(cut - spans.reach);
                 gaps.sent.add(s.start - cut);
-                let behind = usize::from(s.sent.behind & 7);
+                let behind = usize::from(s.sent.behind) % WAIT_KINDS;
                 gaps.sent_behind[behind].add(s.start - cut);
                 let lead = spans.reach.saturating_sub(s.sent.clock);
                 gaps.sent_lead[behind].add(lead);
@@ -1106,8 +1111,26 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
 
 #[cfg(test)]
 mod name_tests {
-    use super::{AFTER_UPSCALER, START};
+    use super::{AFTER_UPSCALER, Gaps, START, WAIT_COPY, WAIT_FETCH, WAIT_OTHER, WAIT_WRITER, behind_name};
     use crate::ffx::Library;
+
+    /// A wait for the bus writer has a bit of its own, apart from the
+    /// others, and a name; the sums by waits hold every combination.
+    #[test]
+    fn a_wait_for_the_bus_writer_has_its_own_bit_and_name() {
+        assert_eq!(WAIT_WRITER, 8);
+        for other in [WAIT_COPY, WAIT_OTHER, WAIT_FETCH] {
+            assert_eq!(WAIT_WRITER & other, 0);
+        }
+        assert_eq!(behind_name(WAIT_WRITER), "behind a wait for the bus writer");
+        assert_eq!(behind_name(WAIT_WRITER | WAIT_COPY), "behind waits of several kinds");
+        let all = usize::from(WAIT_COPY | WAIT_OTHER | WAIT_FETCH | WAIT_WRITER);
+        let gaps = Gaps::default();
+        assert!(gaps.sent_behind.len() > all && gaps.sent_late.len() > all && gaps.sent_lead.len() > all);
+        let code = include_str!("cardzones.rs").replace("\r\n", "\n");
+        // (Split, so that this line does not count itself.)
+        assert_eq!(code.matches(concat!("let behind = usize::from(s.sent.behind)", " % WAIT_KINDS;")).count(), 1, "every bit kept");
+    }
 
     /// The card's time is summed by a mark's name: two kinds of work under
     /// one name are one row, and a name changed changes the rows a report

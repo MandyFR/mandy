@@ -7324,7 +7324,7 @@ mod tests {
             let sends = test_sends();
             tx.send(at_submission(|| in_place_or_pushed(&sends, Some(writer), copy, &copy.card, src, 16))).unwrap();
         });
-        let up = rx.recv_timeout(std::time::Duration::from_millis(500)).expect("back while the writer is held: nothing waited");
+        let up = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("back while the writer is held: nothing waited");
         assert_eq!((up, writer.pushed()), (Up::Pushed, 2), "the submission's upload was pushed");
         copy.go();
         writer.wait_for(2);
@@ -7351,7 +7351,7 @@ mod tests {
             tx.send(at_submission(|| spans_in_place_or_pushed(&sends, Some(writer), copy, &copy.card, src, &[(0, 4), (8, 16)])))
                 .unwrap();
         });
-        let up = rx.recv_timeout(std::time::Duration::from_millis(500)).expect("back while the writer is held: nothing waited");
+        let up = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("back while the writer is held: nothing waited");
         assert_eq!((up, writer.pushed()), (Up::Pushed, 3), "a job each span");
         copy.go();
         writer.wait_for(3);
@@ -7370,9 +7370,49 @@ mod tests {
         drop(sends);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(at_submission_after(Some(writer), || writer.done())).unwrap());
-        assert_eq!(rx.recv_timeout(std::time::Duration::from_millis(500)).expect("begun while the writer is held"), 0);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("begun while the writer is held"), 0);
         copy.go();
         writer.wait_for(1);
+    }
+
+    /// A fence that takes every signal (the queues waiting on it are not
+    /// the tests' concern here).
+    struct AnyFence;
+
+    impl crate::buswrite::Signaller for AnyFence {
+        fn signal(&self, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn gone(&self, _: &str) {}
+    }
+
+    /// With GPU waits for the writer (`LEONIDA_BUSWRITE_GPU_WAIT`) a
+    /// submission's own upload is pushed too, and nothing is waited for
+    /// here: the queues wait for the writer's fence.
+    #[test]
+    fn with_gpu_waits_a_submissions_own_upload_is_pushed_and_nothing_is_waited() {
+        let writer: &'static crate::buswrite::Writer = Box::leak(Box::new(crate::buswrite::Writer::new(1 << 20)));
+        assert!(writer.gpu_fence(Box::new(AnyFence), crate::buswrite::WATCH));
+        let (copy, memory) = HeldCopy::leaked(16);
+        let title: &'static mut [u8] = Box::leak(vec![1u8; 16].into_boxed_slice());
+        let src = title.as_ptr() as usize;
+        let sends = test_sends();
+        assert_eq!(in_place_or_pushed(&sends, Some(writer), copy, &copy.card, src, 16), Up::Pushed, "a close: pushed");
+        drop(sends);
+        copy.wait_read();
+        // SAFETY: the writer read its job's bytes already; the next job reads them once let go.
+        unsafe { std::ptr::write_bytes(title.as_ptr() as *mut u8, 2, 16) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let sends = test_sends();
+            tx.send(at_submission(|| in_place_or_pushed(&sends, Some(writer), copy, &copy.card, src, 16))).unwrap();
+        });
+        let up = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("back while the writer is held: nothing waited");
+        assert_eq!((up, writer.pushed()), (Up::Pushed, 2));
+        copy.go();
+        writer.wait_for(2);
+        assert!(memory.iter().all(|&b| b == 2), "the newer bytes last: {memory:?}");
     }
 
     /// Guard: a push the writer refuses is still written here once the

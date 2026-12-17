@@ -169,6 +169,9 @@ pub(crate) struct Minute {
     /// What the host copies' bus writer did (`crate::buswrite::Counts`,
     /// in its order).
     bus: [u64; 9],
+    /// The host queues' GPU waits for it (`LEONIDA_BUSWRITE_GPU_WAIT`, the
+    /// rest of `crate::buswrite::Counts`, in its order).
+    bus_gpu: [u64; 9],
     /// The takes of the copies' lock that found it held
     /// (`crate::shadow::sends_waits_taken`, in its order).
     sends_waits: [u64; 5],
@@ -187,6 +190,7 @@ impl Minute {
             owned: [0; 5],
             submit: [0; crate::submitpath::COUNTS],
             bus: [0; 9],
+            bus_gpu: [0; 9],
             sends_waits: [0; 5],
         }
     }
@@ -236,11 +240,34 @@ impl Minute {
     /// What the host copies' bus writer did since its counts were last
     /// taken (`crate::buswrite::HOST_COPIES`).
     pub(crate) fn add_bus(&mut self, bus: crate::buswrite::Counts) {
-        let crate::buswrite::Counts { jobs, bytes, refused, failed, busy, asked, behind, waited, longest } = bus;
+        let crate::buswrite::Counts {
+            jobs,
+            bytes,
+            refused,
+            failed,
+            busy,
+            asked,
+            behind,
+            waited,
+            longest,
+            placed_graphics,
+            placed_compute,
+            met,
+            signals,
+            signal_ns,
+            lag_ns,
+            lag_longest,
+            taken_over,
+            failed_signals,
+        } = bus;
         for (sum, n) in self.bus.iter_mut().zip([jobs, bytes, refused, failed, busy, asked, behind, waited]) {
             *sum += n;
         }
         self.bus[8] = self.bus[8].max(longest);
+        let gpu = [placed_graphics, placed_compute, met, signals, signal_ns, lag_ns, lag_longest, taken_over, failed_signals];
+        for (i, (sum, n)) in self.bus_gpu.iter_mut().zip(gpu).enumerate() {
+            *sum = if i == 6 { (*sum).max(n) } else { *sum + n };
+        }
     }
 
     /// One second's takes of the copies' lock that found it held
@@ -269,6 +296,7 @@ impl Minute {
             && self.fed == [0; FED]
             && self.owned == [0; 5]
             && self.bus == [0; 9]
+            && self.bus_gpu == [0; 9]
             && self.sends_waits == [0; 5]
             // (The sends' time alone, read at every submission, is not
             // something to say.)
@@ -418,6 +446,23 @@ impl Minute {
                 n(asked),
                 ms(waited),
                 longest as f64 / 1e6,
+            ));
+        }
+        if self.bus_gpu != [0; 9] {
+            let [graphics, compute, met, signals, signal_ns, lag, lag_longest, taken_over, failed] = self.bus_gpu;
+            line.push_str(&format!(
+                "\n  GPU waits for the bus writer (LEONIDA_BUSWRITE_GPU_WAIT): {:.2} a frame put on host queues (graphics {:.2}, \
+                 compute {:.2}), {:.2} found it there\n  \
+                 it reached them {:.3} ms a frame after they were put, the longest {:.3} ms; {:.1} signals ({:.3} ms), \
+                 {taken_over} taken over, {failed} signals failed",
+                n(graphics + compute),
+                n(graphics),
+                n(compute),
+                n(met),
+                ms(lag),
+                lag_longest as f64 / 1e6,
+                n(signals),
+                ms(signal_ns),
             ));
         }
         {
@@ -1065,6 +1110,7 @@ mod tests {
             behind: 45,
             waited: 6_000_000,
             longest: 1_250_000,
+            ..Default::default()
         });
         let line = minute.line("").expect("the writer's figures are something to say");
         assert!(
@@ -1081,7 +1127,18 @@ mod tests {
         );
         let mut wide = Minute::new();
         wide.add(1.0, 1.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
-        wide.add_bus(crate::buswrite::Counts { jobs: 12_345, bytes: 123_456_789_000, refused: 12_345, failed: 12_345, busy: 123_456_789, asked: 12_345, behind: 12_345, waited: 123_456_789, longest: 123_456_789 });
+        wide.add_bus(crate::buswrite::Counts {
+            jobs: 12_345,
+            bytes: 123_456_789_000,
+            refused: 12_345,
+            failed: 12_345,
+            busy: 123_456_789,
+            asked: 12_345,
+            behind: 12_345,
+            waited: 123_456_789,
+            longest: 123_456_789,
+            ..Default::default()
+        });
         let line = wide.line("").expect("a line");
         assert!(line.lines().all(|l| l.len() <= 200), "{line}");
         assert!(!a_minute().line("").expect("a line").contains("bus writer"), "absent while the writer did nothing");
@@ -1117,6 +1174,57 @@ mod tests {
         let from = code.find("\nfn second_into(").expect("second_into");
         let body = &code[from..from + code[from..].find("\n}\n").expect("its end")];
         assert_eq!(body.matches("minute.add_sends_waits(crate::shadow::sends_waits_taken());").count(), 1, "{body}");
+    }
+
+    /// The GPU waits for the bus writer (`LEONIDA_BUSWRITE_GPU_WAIT`) have
+    /// two rows of their own after the writer's: the waits put per frame on
+    /// each host queue and those that found it there, how long after their
+    /// waits it reached them and the longest (kept across seconds, not
+    /// summed), its signals, takeovers and failed signals; absent while
+    /// zero; within a line's length with wide figures.
+    #[test]
+    fn the_gpu_waits_for_the_bus_writer_have_rows_of_their_own() {
+        let mut minute = Minute::new();
+        minute.add(1.0, 100.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        minute.add_bus(crate::buswrite::Counts { jobs: 100, ..Default::default() });
+        assert!(!minute.line("").expect("a line").contains("GPU waits"), "absent while zero");
+        minute.add_bus(crate::buswrite::Counts {
+            placed_graphics: 40,
+            placed_compute: 5,
+            met: 300,
+            signals: 30,
+            signal_ns: 900_000,
+            lag_ns: 2_000_000,
+            lag_longest: 400_000,
+            ..Default::default()
+        });
+        minute.add_bus(crate::buswrite::Counts { placed_graphics: 10, signals: 20, lag_ns: 1_000_000, lag_longest: 250_000, taken_over: 1, ..Default::default() });
+        let line = minute.line("").expect("a line");
+        assert!(
+            line.contains(
+                "\n  GPU waits for the bus writer (LEONIDA_BUSWRITE_GPU_WAIT): 0.55 a frame put on host queues (graphics 0.50, \
+                 compute 0.05), 3.00 found it there\n  \
+                 it reached them 0.030 ms a frame after they were put, the longest 0.400 ms; 0.5 signals (0.009 ms), \
+                 1 taken over, 0 signals failed"
+            ),
+            "{line}"
+        );
+        let mut wide = Minute::new();
+        wide.add(1.0, 1.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        wide.add_bus(crate::buswrite::Counts {
+            placed_graphics: 123_456,
+            placed_compute: 123_456,
+            met: 123_456,
+            signals: 123_456,
+            signal_ns: 123_456_789_000,
+            lag_ns: 123_456_789_000,
+            lag_longest: 123_456_789_000,
+            taken_over: 123_456,
+            failed_signals: 123_456,
+            ..Default::default()
+        });
+        let line = wide.line("").expect("a line");
+        assert!(line.lines().all(|l| l.len() <= 200), "{line}");
     }
 
     /// Of two seconds' writer counts, the minute keeps the longer wait as

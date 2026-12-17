@@ -107,8 +107,15 @@ pub(crate) struct Host {
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
     /// Per host queue, the bus writer's mark it is behind
-    /// ([`Host::behind_writer`]).
+    /// ([`Host::behind_writer`]). With waits on the CPU it spares only the
+    /// second wait of one submission (card_before's copies, then its lists):
+    /// a later submission's mark is a later job's. With waits put on the
+    /// queues it also spares a later submission on the same queue whose mark
+    /// the queue waits for already.
     writer_waited: Mutex<[u64; 2]>,
+    /// The bus writer's fence, where host queues wait on it
+    /// (`LEONIDA_BUSWRITE_GPU_WAIT`, `crate::buswrite::WriterFence`).
+    writer_fence: Option<ID3D12Fence>,
     /// Signalled on the graphics queue behind each send that maps chunks
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -675,16 +682,64 @@ fn copy_take(send: CopySend, early: bool) -> CopyTake {
     }
 }
 
-/// [`Host::behind_writer`]'s choice: whether host queue `queue` must go
-/// behind the bus writer's mark `mark`, given the marks each queue is
-/// behind already (`waited`). When it must, the submitting thread waits for
-/// the mark on the CPU, so every queue is behind it from then on (noted).
-fn writer_wait(waited: &mut [u64; 2], queue: usize, mark: u64) -> bool {
-    if mark <= waited[queue] {
+/// [`Host::behind_writer`]'s first choice: whether host queue `queue` must
+/// go behind the bus writer's mark `mark`, given the marks each queue is
+/// behind already (`waited`).
+fn writer_due(waited: &[u64; 2], queue: usize, mark: u64) -> bool {
+    mark > waited[queue]
+}
+
+/// Host queue `queue` is behind the bus writer's mark `mark` from now on
+/// (`waited` noted, never lowered). On the CPU (`cpu`: waited for there,
+/// or found landed) every queue is: whatever any thread sends after is
+/// behind the bytes. A wait put on a queue puts that queue alone behind it.
+fn writer_noted(waited: &mut [u64; 2], queue: usize, mark: u64, cpu: bool) {
+    if cpu {
+        *waited = waited.map(|w| w.max(mark));
+    } else {
+        waited[queue] = waited[queue].max(mark);
+    }
+}
+
+/// [`Host::behind_writer`] over `writer`, the queues' marks (`waited`) and
+/// the way a wait goes on a queue (`put`; `None`: on the CPU): true where a
+/// wait was put on `queue`. `waited` is held across the wait and noted only
+/// once `queue` is behind `mark` ([`writer_noted`]): a wait that unwinds
+/// notes nothing. With `put`, a mark the writer has not got to gets a wait
+/// on the queue (`crate::buswrite::Writer::wanted`); one that cannot be put
+/// is made on the CPU (said once).
+fn writer_behind(
+    writer: &crate::buswrite::Writer,
+    waited: &Mutex<[u64; 2]>,
+    queue: usize,
+    mark: crate::buswrite::Mark,
+    put: Option<&dyn Fn(usize, u64) -> Result<(), String>>,
+) -> bool {
+    let mut held = waited.lock().unwrap_or_else(|e| e.into_inner());
+    if !writer_due(&held, queue, mark.value) {
         return false;
     }
-    *waited = waited.map(|w| w.max(mark));
-    true
+    let on_queue = match put {
+        None => {
+            writer.wait_for(mark.value);
+            false
+        }
+        Some(_) if writer.wanted(mark) => false,
+        Some(put) => match put(queue, mark.value) {
+            Ok(()) => true,
+            Err(e) => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::warn!("a host queue could not be told to wait for the bus writer ({e}): the submitting thread waits"));
+                writer.wait_for(mark.value);
+                false
+            }
+        },
+    };
+    writer_noted(&mut held, queue, mark.value, !on_queue);
+    if on_queue {
+        writer.placed(queue);
+    }
+    on_queue
 }
 
 /// [`Host::behind_copies`]'s choice: the copy queue's fence value a host
@@ -1057,6 +1112,8 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 
 #[cfg(test)]
 mod graphics_queue_calls_tests {
+    use std::sync::Mutex;
+
     /// Byte ranges of `source` inside the parentheses of each call of
     /// `name(`.
     fn call_spans(source: &str, name: &str) -> Vec<(usize, usize)> {
@@ -1346,21 +1403,25 @@ mod graphics_queue_calls_tests {
     }
 
     /// Where a submission took the bus writer's mark, its lists go behind
-    /// the writer right before they are sent, on either path: sent ahead
-    /// (`late`), before the queues' order is held (a wait on the CPU would
-    /// hold it) and before the lists go; waited for, after the wait for the
-    /// copy queue and before the lists go.
+    /// the writer right before they are sent, on either path. Sent ahead
+    /// (`late`): a wait on the CPU first thing, before the queues' order is
+    /// held (it would hold it); a wait put on the queue next to the wait for
+    /// the copy queue, inside that order, right before the lists (a wait on
+    /// the CPU made already leaves nothing to do there). Waited for: after
+    /// the wait for the copy queue and before the lists go.
     #[test]
     fn the_lists_go_behind_the_writer_where_they_are_sent_on_either_path() {
         let body = &host_fn_lf("submit<'a>");
         let mark = once(body, "let writer = crate::buswrite::before_lists();");
         let card = once(body, "let card = self.card_before(runs, &back, flown, writer);");
-        let late = once(body, "\n            if let Some(mark) = writer {\n                self.behind_writer(queue, mark);\n            }\n");
+        let cpu = once(body, "\n            if let Some(mark) = writer\n                && !self.writer_on_gpu()\n            {\n                self.behind_writer(queue, mark);\n            }\n");
         let execute = once(body, "let signalled = crate::submitzones::host(|| {");
         let ordered = once(body, "let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());\n                    self.behind_fetch();");
+        let copies_late = once(body, "\n                self.behind_copies(queue);\n");
+        let gpu = once(body, "\n                if let Some(mark) = writer {\n                    self.behind_writer(queue, mark);\n                }\n");
         let sent = once(body, "let sent = self.send_groups(&mut submitted, queue, &lists, &ends);");
-        assert!(mark < card && card < late && late < execute && execute < ordered && ordered < sent, "sent ahead");
-        let before: Vec<&str> = body[..late].lines().rev().map(str::trim).filter(|l| !l.starts_with("//")).take(2).collect();
+        assert!(mark < card && card < cpu && cpu < execute && execute < ordered && ordered < copies_late && copies_late < gpu && gpu < sent, "sent ahead");
+        let before: Vec<&str> = body[..cpu].lines().rev().map(str::trim).filter(|l| !l.starts_with("//")).take(2).collect();
         assert_eq!(before, ["if late {", "}"], "on the path sent ahead, first thing");
         let copies = once(body, "\n        self.behind_copies(crate::queues::GRAPHICS);\n");
         let sync = once(body, "\n        if let Some(mark) = writer {\n            self.behind_writer(crate::queues::GRAPHICS, mark);\n        }\n");
@@ -1368,44 +1429,300 @@ mod graphics_queue_calls_tests {
         assert!(sent < copies && copies < sync && sync < lists, "waited for");
     }
 
+    /// The submission's mark is bound once and never changed on its way to
+    /// the sends: a `writer` set to none while its open uses were pushed
+    /// would let its lists read copies before their bytes land.
+    #[test]
+    fn the_submissions_mark_is_bound_once_and_reaches_every_send() {
+        let body = &host_fn_lf("submit<'a>");
+        assert_eq!(body.matches("let writer").count(), 1, "one binding, no shadowing");
+        assert_eq!(body.matches(" writer = ").count(), 1, "never set again");
+        assert_eq!(body.matches("let mut writer").count(), 0);
+        assert_eq!(body.matches("Some(mark) = writer").count(), 3, "the three sites of the lists");
+        let card = &host_fn_lf("card_before");
+        assert_eq!(card.matches("Some(mark) = writer").count(), 2, "card_before's two sites");
+        assert_eq!(card.matches(" writer = ").count(), 0);
+    }
+
     /// card_before's copies between host copies may read or write a host
     /// copy the bus writer writes in place: the graphics queue, which runs
-    /// them, goes behind the writer's mark first, before the queues' order
-    /// is held.
+    /// them, goes behind the writer's mark first. A wait on the CPU is made
+    /// before the queues' order is held; a wait put on the queue right
+    /// before the copies are recorded and sent, after the send-up of copies
+    /// in the card's memory (which reads none), so that is not held behind
+    /// the writer.
     #[test]
     fn card_befores_copies_go_behind_the_writer_on_the_graphics_queue() {
         let body = &host_fn_lf("card_before");
         assert!(body.starts_with("fn card_before(&self, _runs: &[&HostList], back: &[Declared], flown: bool, writer: Option<crate::buswrite::Mark>)"), "{}", &body[..120]);
         let copies = once(body, "let copies = CARD_COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));");
-        let wait = once(body, "if !copies.is_empty()\n            && let Some(mark) = writer\n        {\n            self.behind_writer(crate::queues::GRAPHICS, mark);\n        }");
+        let cpu = once(body, "if !copies.is_empty()\n            && let Some(mark) = writer\n            && !self.writer_on_gpu()\n        {\n            self.behind_writer(crate::queues::GRAPHICS, mark);\n        }");
         let ordered = once(body, "let mut order = late().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));");
-        assert!(copies < wait && wait < ordered);
+        let send_up = once(body, "\"layer: card copies brought up to date\"");
+        let gpu = once(body, "        if !copies.is_empty() {\n            if let Some(mark) = writer {\n                self.behind_writer(crate::queues::GRAPHICS, mark);\n            }\n");
+        let recorded = once(body, "\"layer: copies between card copies\"");
+        assert!(copies < cpu && cpu < ordered && ordered < send_up && send_up < gpu && gpu < recorded);
     }
 
-    /// A queue goes behind the bus writer's mark only past what it was
-    /// behind already ([`writer_wait`]); then the submitting thread waits.
+    /// Every send of lists to a host queue in host.rs says how it stands to
+    /// the bus writer: right behind it (the sites where a submission's lists
+    /// and card_before's copies go, [`Host::behind_writer`]), or reading no
+    /// host copy written in place. A new send says which, or this fails.
     #[test]
-    fn a_writer_wait_is_made_only_past_what_the_queue_is_behind() {
+    fn every_send_to_a_queue_says_how_it_stands_to_the_bus_writer() {
+        let host = include_str!("host.rs").replace("\r\n", "\n");
+        let lines: Vec<&str> = host.lines().collect();
+        let call = format!("{}(", "ExecuteCommandLists");
+        let (mut behind, mut none, mut missing) = (Vec::new(), 0, Vec::new());
+        for (i, line) in lines.iter().enumerate() {
+            if !line.contains(&call) || line.trim_start().starts_with("//") {
+                continue;
+            }
+            let note = lines[i.saturating_sub(4)..i].iter().rev().map(|l| l.trim()).find(|l| l.starts_with("// buswrite: "));
+            match note {
+                Some(n) if n.starts_with("// buswrite: reads no host copy written in place") => none += 1,
+                Some(n) if n.starts_with("// buswrite: behind the bus writer's mark") => {
+                    let f = lines[..i].iter().rev().find_map(|l| l.trim_start().strip_prefix("fn ").or_else(|| l.trim_start().strip_prefix("pub(crate) fn ")));
+                    behind.push(f.and_then(|f| f.split('(').next()).unwrap_or("?").to_string());
+                }
+                _ => missing.push(i + 1),
+            }
+        }
+        assert!(missing.is_empty(), "sends that do not say how they stand to the bus writer, host.rs lines {missing:?}");
+        assert_eq!(behind, ["card_before", "send_lists", "send_groups"], "the sends behind the writer's mark");
+        assert_eq!(none, 12, "the sends that read no host copy written in place");
+    }
+
+    /// `behind_writer` puts the queue's wait through the writer's fence
+    /// only while GPU waits are on ([`Host::writer_on_gpu`]), through
+    /// [`writer_behind`], and marks the queue for the card's times where it
+    /// put one.
+    #[test]
+    fn behind_writer_puts_a_wait_on_the_queue_only_with_gpu_waits_on() {
         let body = host_fn("behind_writer");
-        let held = once(body, "let mut waited = self.writer_waited.lock().unwrap_or_else(|e| e.into_inner());");
-        let chosen = once(body, "if writer_wait(&mut waited, queue, mark.value) {");
-        let waits = once(body, "crate::buswrite::HOST_COPIES.wait_for(mark.value);");
-        assert!(held < chosen && chosen < waits);
+        let fence = once(body, "let fence = self.writer_fence.as_ref().filter(|_| self.writer_on_gpu());");
+        let put = once(body, &format!("q.{}(fence, value)", "Wait"));
+        let behind = once(body, "if writer_behind(&crate::buswrite::HOST_COPIES, &self.writer_waited, queue, mark, put) {");
+        let zone = once(body, "crate::cardzones::behind(queue, crate::cardzones::WAIT_WRITER);");
+        assert!(fence < put && put < behind && behind < zone);
+        once(host_fn("writer_on_gpu"), "self.writer_fence.is_some() && crate::buswrite::HOST_COPIES.gpu_waits()");
     }
 
-    /// [`writer_wait`]: once per mark and queue; a wait on the CPU puts every
-    /// queue behind the mark (a compute submission whose card_before copies
-    /// waited does not wait again for its lists).
+    /// [`writer_due`] and [`writer_noted`] on the CPU: once waited for,
+    /// every queue is behind the mark (a compute submission whose
+    /// card_before copies waited does not wait again for its lists), and
+    /// never behind less after.
     #[test]
-    fn a_queue_goes_behind_the_writer_once_per_mark_and_a_wait_on_the_cpu_covers_both() {
+    fn a_wait_on_the_cpu_puts_every_queue_behind_the_mark() {
         use crate::queues::{COMPUTE, GRAPHICS};
         let mut waited = [0u64; 2];
-        assert!(super::writer_wait(&mut waited, GRAPHICS, 5), "card_before's copies");
+        assert!(super::writer_due(&waited, GRAPHICS, 5), "card_before's copies");
+        super::writer_noted(&mut waited, GRAPHICS, 5, true);
         assert_eq!(waited, [5, 5], "every queue behind it");
-        assert!(!super::writer_wait(&mut waited, COMPUTE, 5), "the compute lists: behind it already");
-        assert!(!super::writer_wait(&mut waited, GRAPHICS, 3), "an older mark");
-        assert!(super::writer_wait(&mut waited, COMPUTE, 7), "a later mark");
-        assert_eq!(waited, [7, 7]);
+        assert!(!super::writer_due(&waited, COMPUTE, 5), "the compute lists: behind it already");
+        assert!(!super::writer_due(&waited, GRAPHICS, 3), "an older mark");
+        assert!(super::writer_due(&waited, COMPUTE, 7), "a later mark");
+        super::writer_noted(&mut waited, COMPUTE, 7, true);
+        super::writer_noted(&mut waited, GRAPHICS, 6, true);
+        assert_eq!(waited, [7, 7], "never behind less");
+    }
+
+    /// A wait put on one queue puts that queue alone behind the mark: a
+    /// later submission on the other queue still waits (a sync submission's
+    /// wait on the graphics queue does not spare a compute one).
+    #[test]
+    fn a_wait_put_on_a_queue_puts_that_queue_alone_behind_the_writer() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        let mut queued = [0u64; 2];
+        assert!(super::writer_due(&queued, GRAPHICS, 5));
+        super::writer_noted(&mut queued, GRAPHICS, 5, false);
+        assert_eq!(queued, [5, 0], "the graphics queue alone");
+        assert!(super::writer_due(&queued, COMPUTE, 5), "the compute queue waits too");
+        super::writer_noted(&mut queued, COMPUTE, 5, false);
+        assert!(!super::writer_due(&queued, COMPUTE, 5), "once");
+        super::writer_noted(&mut queued, COMPUTE, 4, false);
+        assert_eq!(queued, [5, 5], "never behind less");
+    }
+
+    /// A fence that takes every signal, for [`writer_behind`]'s tests.
+    struct AnyFence;
+
+    impl crate::buswrite::Signaller for AnyFence {
+        fn signal(&self, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn gone(&self, _: &str) {}
+    }
+
+    /// A destination held shut until the test opens it (whose drop panics
+    /// where asked).
+    struct Held {
+        open: (Mutex<bool>, std::sync::Condvar),
+        panics: bool,
+    }
+
+    impl Held {
+        fn new(panics: bool) -> std::sync::Arc<Held> {
+            std::sync::Arc::new(Held { open: (Mutex::new(false), std::sync::Condvar::new()), panics })
+        }
+
+        fn open(&self) {
+            *self.open.0.lock().unwrap() = true;
+            self.open.1.notify_all();
+        }
+    }
+
+    impl crate::buswrite::Dest for Held {
+        fn put(&self, _: usize, _: usize, _: usize) -> bool {
+            let mut open = self.open.0.lock().unwrap();
+            while !*open {
+                open = self.open.1.wait(open).unwrap();
+            }
+            true
+        }
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            if self.panics && !std::thread::panicking() {
+                panic!("a destination whose drop panics (test)");
+            }
+        }
+    }
+
+    fn a_writer() -> &'static crate::buswrite::Writer {
+        Box::leak(Box::new(crate::buswrite::Writer::new(1 << 20)))
+    }
+
+    fn held_job(w: &'static crate::buswrite::Writer, held: &std::sync::Arc<Held>) -> crate::buswrite::Mark {
+        w.push(crate::buswrite::Job { dest: held.clone(), at: 0, src: 0, len: 1 }).ok().expect("queued");
+        w.mark().expect("held: a mark")
+    }
+
+    /// On the CPU, whichever queue asks first, neither goes on before the
+    /// writer landed the mark: the second waits for the first's wait, not
+    /// for a note of it.
+    #[test]
+    fn on_the_cpu_no_queue_goes_on_before_the_writer_landed_the_mark() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        let w = a_writer();
+        let waited: &'static Mutex<[u64; 2]> = Box::leak(Box::new(Mutex::new([0; 2])));
+        let held = Held::new(false);
+        let mark = held_job(w, &held);
+        let (tx, rx) = std::sync::mpsc::channel();
+        for queue in [GRAPHICS, COMPUTE] {
+            let tx = tx.clone();
+            std::thread::spawn(move || tx.send((queue, super::writer_behind(w, waited, queue, mark, None))).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "neither went on while the job is held");
+        held.open();
+        for _ in 0..2 {
+            let (_, put) = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("on once landed");
+            assert!(!put, "no wait put on a queue");
+        }
+        assert!(w.done() >= mark.value);
+        assert_eq!(*waited.lock().unwrap(), [mark.value; 2]);
+    }
+
+    /// With GPU waits each queue gets its own wait for the mark, once; a
+    /// landed mark puts none; a wait that cannot be put is made on the CPU,
+    /// which puts every queue behind the mark.
+    #[test]
+    fn with_gpu_waits_each_queue_gets_its_own_wait_once_and_a_failed_one_waits_on_the_cpu() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        let w = a_writer();
+        assert!(w.gpu_fence(Box::new(AnyFence), crate::buswrite::WATCH));
+        let waited: &'static Mutex<[u64; 2]> = Box::leak(Box::new(Mutex::new([0; 2])));
+        let held = Held::new(false);
+        let mark = held_job(w, &held);
+        let calls: &'static Mutex<Vec<(usize, u64)>> = Box::leak(Box::new(Mutex::new(Vec::new())));
+        let put = |queue: usize, value: u64| -> Result<(), String> {
+            calls.lock().unwrap().push((queue, value));
+            Ok(())
+        };
+        assert!(super::writer_behind(w, waited, GRAPHICS, mark, Some(&put)), "the graphics queue waits");
+        assert!(super::writer_behind(w, waited, COMPUTE, mark, Some(&put)), "so does the compute queue");
+        assert!(!super::writer_behind(w, waited, COMPUTE, mark, Some(&put)), "once");
+        assert_eq!(*calls.lock().unwrap(), [(GRAPHICS, mark.value), (COMPUTE, mark.value)]);
+        assert_eq!(*waited.lock().unwrap(), [mark.value; 2]);
+        let c = w.taken();
+        assert_eq!((c.placed_graphics, c.placed_compute), (1, 1), "{c:?}");
+        held.open();
+        w.wait_for(mark.value);
+        // Landed: no wait put.
+        let other: &'static Mutex<[u64; 2]> = Box::leak(Box::new(Mutex::new([0; 2])));
+        assert!(!super::writer_behind(w, other, GRAPHICS, mark, Some(&put)));
+        assert_eq!(calls.lock().unwrap().len(), 2, "no wait put for a landed mark");
+        // A wait that cannot be put: made on the CPU.
+        let again = Held::new(false);
+        let later = held_job(w, &again);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let fails = |_: usize, _: u64| -> Result<(), String> { Err("a wait that cannot be put (test)".into()) };
+            tx.send(super::writer_behind(w, waited, COMPUTE, later, Some(&fails))).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "waited for on the CPU");
+        again.open();
+        assert!(!rx.recv_timeout(std::time::Duration::from_secs(5)).expect("on once landed"));
+        assert_eq!(*waited.lock().unwrap(), [later.value; 2], "every queue behind it");
+    }
+
+    /// A wait on the CPU that unwinds (here: what a stopped writer left has
+    /// a destination whose drop panics, on the waiting thread) puts no
+    /// queue behind the mark: the next asks again.
+    #[test]
+    fn a_wait_that_unwinds_puts_no_queue_behind_the_mark() {
+        use crate::queues::GRAPHICS;
+        let w = a_writer();
+        let waited: &'static Mutex<[u64; 2]> = Box::leak(Box::new(Mutex::new([0; 2])));
+        let first = Held::new(false);
+        held_job(w, &first);
+        // The writer's thread stops on the first of these (its drop panics there, the
+        // job holding the last reference); the second is left for the wait, whose drop
+        // panics on the waiting thread.
+        for _ in 0..2 {
+            let dest = Held::new(true);
+            dest.open();
+            w.push(crate::buswrite::Job { dest, at: 0, src: 0, len: 1 }).ok().expect("queued");
+        }
+        let mark = w.mark().expect("held: a mark");
+        first.open();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::writer_behind(w, waited, GRAPHICS, mark, None)));
+        assert!(unwound.is_err(), "the wait unwound");
+        assert_eq!(*waited.lock().unwrap_or_else(|e| e.into_inner()), [0, 0], "no queue noted behind the mark");
+    }
+
+    /// The writer's fence is made only with both switches (never in
+    /// diagnostics builds, which ask neither), and a fence that cannot be
+    /// made, or a watch that cannot start, never fails the host: the
+    /// submissions then wait at their sends on the CPU.
+    #[test]
+    fn the_writers_fence_is_made_only_with_both_switches_and_never_fails_the_host() {
+        let create = &host_fn_lf("create");
+        let guard = once(
+            create,
+            "!cfg!(feature = \"diagnostics\")\n            && crate::perf_flags::hostcopy_inplace_async()\n            && crate::perf_flags::buswrite_gpu_wait()",
+        );
+        let made = once(create, "device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok()");
+        let given = once(create, ".filter(|f| crate::buswrite::HOST_COPIES.gpu_fence(Box::new(crate::buswrite::WriterFence(f.clone())), crate::buswrite::WATCH))");
+        let fallback = once(create, "crate::buswrite::HOST_COPIES.wait_at_send();\n            }\n            fence");
+        assert!(guard < made && made < given && given < fallback);
+        once(create, "            writer_fence,\n");
+    }
+
+    /// A host submission not finished after 5 s says where the bus writer
+    /// is, on either kind of build: a queue waiting for it would otherwise
+    /// be told of as unfinished lists.
+    #[test]
+    fn a_host_submission_not_finished_after_5_s_says_where_the_bus_writer_is() {
+        let body = &host_fn_lf("submit<'a>");
+        let warned: Vec<&str> = body.lines().filter(|l| l.contains("\"host submission: not finished after 5 s")).collect();
+        assert_eq!(warned.len(), 2, "{warned:?}");
+        for w in warned {
+            assert!(w.contains("bus_writer = %crate::buswrite::HOST_COPIES.state(),"), "{w}");
+        }
     }
 
     /// Submissions wait for the bus writer at their sends only where
@@ -1417,15 +1734,17 @@ mod graphics_queue_calls_tests {
         let create = &host_fn_lf("create");
         let guard = once(
             create,
-            "if !cfg!(feature = \"diagnostics\")\n            && crate::perf_flags::buswrite_wait_at_send()\n            && crate::perf_flags::hostcopy_inplace_async()\n        {\n            crate::buswrite::HOST_COPIES.wait_at_send();\n        }",
+            "if !cfg!(feature = \"diagnostics\")\n            && crate::perf_flags::hostcopy_inplace_async()\n            && crate::perf_flags::buswrite_wait_at_send()\n        {\n            crate::buswrite::HOST_COPIES.wait_at_send();\n        }",
         );
-        assert_eq!(create.matches("wait_at_send()").count(), 2, "the switch and the call, nowhere else");
+        assert_eq!(create.matches("buswrite_wait_at_send()").count(), 1, "the switch asked there alone");
         let _ = guard;
     }
 
     /// A submission's own uploads of objects its lists used under an open
     /// write lock are marked as such (`crate::shadow::at_submission`): the
-    /// bus writer does not take them, the submitting thread writes them.
+    /// bus writer does not take them, the submitting thread writes them
+    /// (unless the submission waits for the writer at its sends:
+    /// `LEONIDA_BUSWRITE_WAIT_AT_SEND`, `LEONIDA_BUSWRITE_GPU_WAIT`).
     #[test]
     fn the_submissions_open_use_uploads_are_marked_as_its_own() {
         let host = include_str!("host.rs").replace("\r\n", "\n");
@@ -4193,6 +4512,26 @@ fn create() -> windows::core::Result<Host> {
             ..Default::default()
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        // Where asked, host queues wait for the bus writer on a fence it
+        // signals ([`Host::behind_writer`]), not the submitting thread on the
+        // CPU; only with the writer, which diagnostics builds never use (nor
+        // ask its switches). A fence that cannot be made, or a watch that
+        // cannot be started, never fails the host: the submissions wait for
+        // the writer at their sends on the CPU (said).
+        let writer_fence = if !cfg!(feature = "diagnostics")
+            && crate::perf_flags::hostcopy_inplace_async()
+            && crate::perf_flags::buswrite_gpu_wait()
+        {
+            let fence = device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok();
+            let fence = fence.filter(|f| crate::buswrite::HOST_COPIES.gpu_fence(Box::new(crate::buswrite::WriterFence(f.clone())), crate::buswrite::WATCH));
+            if fence.is_none() {
+                tracing::warn!("host queues cannot wait for the bus writer on a fence (none made, or no watch): submissions wait for it at their sends");
+                crate::buswrite::HOST_COPIES.wait_at_send();
+            }
+            fence
+        } else {
+            None
+        };
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -4261,8 +4600,8 @@ fn create() -> windows::core::Result<Host> {
         // them; only with the writer, which diagnostics builds never use
         // (nor ask its switches).
         if !cfg!(feature = "diagnostics")
-            && crate::perf_flags::buswrite_wait_at_send()
             && crate::perf_flags::hostcopy_inplace_async()
+            && crate::perf_flags::buswrite_wait_at_send()
         {
             crate::buswrite::HOST_COPIES.wait_at_send();
         }
@@ -4283,6 +4622,7 @@ fn create() -> windows::core::Result<Host> {
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
             writer_waited: Mutex::new([0; 2]),
+            writer_fence,
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -9651,6 +9991,7 @@ impl Host {
                     let cmd: ID3D12CommandList = list.cast()?;
                     self.with_queue(crate::queues::GRAPHICS, |q| {
                         crate::pagein::gate(q);
+                        // buswrite: reads no host copy written in place (readback objects' copies never are)
                         q.ExecuteCommandLists(&[Some(cmd)])
                     });
                     Ok(())
@@ -9744,6 +10085,7 @@ impl Host {
                     let cmd: ID3D12CommandList = list.cast()?;
                     self.with_queue(crate::queues::GRAPHICS, |q| {
                         crate::pagein::gate(q);
+                        // buswrite: reads no host copy written in place (readback objects' copies never are)
                         q.ExecuteCommandLists(&[Some(cmd)])
                     });
                     Ok(())
@@ -9794,6 +10136,7 @@ impl Host {
             crate::submitzones::host(|| -> windows::core::Result<()> {
                 list.Close()?;
                 crate::pagein::gate(&self.copy_queue);
+                // buswrite: reads no host copy written in place (a copy slab holds none)
                 self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                 Ok(())
             })
@@ -9964,6 +10307,7 @@ impl Host {
                         }
                         list.Close()?;
                         crate::pagein::gate(&self.copy_queue);
+                        // buswrite: reads no host copy written in place (upload memory into copies a send is queued for: one written in place queues none)
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })
@@ -9997,6 +10341,7 @@ impl Host {
                     emit_run(&list, r_idx, &mut local);
                     list.Close()?;
                     crate::pagein::gate(&self.copy_queue);
+                    // buswrite: reads no host copy written in place (upload memory into copies a send is queued for: one written in place queues none)
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })
@@ -10076,15 +10421,32 @@ impl Host {
     /// Host queue `queue` runs nothing sent to it from here on before the
     /// bus writer landed every job up to `mark`, the submission's mark
     /// (`crate::buswrite::before_lists`, where submissions wait at their
-    /// sends, `LEONIDA_BUSWRITE_WAIT_AT_SEND`): unless the queue is behind it
-    /// already ([`writer_wait`]), the submitting thread waits for it here.
-    /// Called under the submission lock, right before what reads the copies
-    /// goes to the queue.
+    /// sends: `LEONIDA_BUSWRITE_WAIT_AT_SEND`, `LEONIDA_BUSWRITE_GPU_WAIT`),
+    /// unless the queue is behind it already ([`writer_behind`]). With GPU
+    /// waits on ([`Host::writer_on_gpu`]) a wait for the writer's fence goes
+    /// on the queue where the writer has not got there, marked for the
+    /// card's times ([`crate::cardzones::WAIT_WRITER`]); otherwise the
+    /// submitting thread waits here. Called under the submission lock, right
+    /// before what reads the copies goes to the queue; a wait put on the
+    /// graphics queue holds back whatever any thread sends to it after,
+    /// until the writer got there (the writer's watch bounds that).
     fn behind_writer(&self, queue: usize, mark: crate::buswrite::Mark) {
-        let mut waited = self.writer_waited.lock().unwrap_or_else(|e| e.into_inner());
-        if writer_wait(&mut waited, queue, mark.value) {
-            crate::buswrite::HOST_COPIES.wait_for(mark.value);
+        let _zone = leonida_tracy::zone!("behind the bus writer");
+        let fence = self.writer_fence.as_ref().filter(|_| self.writer_on_gpu());
+        // SAFETY: our queue and the writer's fence, at a value the writer
+        // (or its watch) signals once it landed that far.
+        let on_queue = fence.map(|fence| move |queue: usize, value: u64| self.with_queue(queue, |q| unsafe { q.Wait(fence, value) }).map_err(|e| e.to_string()));
+        let put = on_queue.as_ref().map(|f| f as &dyn Fn(usize, u64) -> Result<(), String>);
+        if writer_behind(&crate::buswrite::HOST_COPIES, &self.writer_waited, queue, mark, put) {
+            crate::cardzones::behind(queue, crate::cardzones::WAIT_WRITER);
         }
+    }
+
+    /// Whether host queues wait for the bus writer on its fence now
+    /// (`LEONIDA_BUSWRITE_GPU_WAIT`): made, and its GPU waits not turned off
+    /// (a failed signal, the watch's takeover).
+    fn writer_on_gpu(&self) -> bool {
+        self.writer_fence.is_some() && crate::buswrite::HOST_COPIES.gpu_waits()
     }
 
     /// Ahead of submission `number`'s lists and of everything else of it:
@@ -10138,6 +10500,7 @@ impl Host {
             // SAFETY: a closed list on our queue.
             self.with_queue(crate::queues::GRAPHICS, |q| unsafe {
                 crate::pagein::gate(q);
+                // buswrite: reads no host copy written in place (texture uploads)
                 q.ExecuteCommandLists(&[Some(list)])
             });
             Ok(())
@@ -10154,6 +10517,7 @@ impl Host {
             // SAFETY: closed lists on our queue.
             self.with_queue(crate::queues::GRAPHICS, |q| unsafe {
                 crate::pagein::gate(q);
+                // buswrite: reads no host copy written in place (texture uploads)
                 q.ExecuteCommandLists(&ahead.lists)
             });
         });
@@ -10839,10 +11203,12 @@ impl Host {
         // They may read or write a host copy the bus writer writes in place
         // (a taken buffer's, a buffer object's): where the submission took
         // the writer's mark, the graphics queue, which runs them, goes
-        // behind it first ([`Host::behind_writer`]), before the order of the
-        // queue is held (a wait on the CPU would hold it too).
+        // behind it first ([`Host::behind_writer`]): on the CPU here, before
+        // the order of the queue is held (it would hold it too); a wait put
+        // on the queue right before they are recorded, below.
         if !copies.is_empty()
             && let Some(mark) = writer
+            && !self.writer_on_gpu()
         {
             self.behind_writer(crate::queues::GRAPHICS, mark);
         }
@@ -10980,6 +11346,7 @@ impl Host {
                         let cmd: ID3D12CommandList = list.cast()?;
                         self.with_queue(crate::queues::GRAPHICS, |q| {
                             crate::pagein::gate(q);
+                            // buswrite: reads no host copy written in place (copies in the card's own memory)
                             q.ExecuteCommandLists(&[Some(cmd)])
                         });
                         Ok(())
@@ -10998,8 +11365,13 @@ impl Host {
         // source, or its destination): the copies between host copies,
         // behind the flights' shader writes (the graphics queue's by its
         // order, the compute queue's by the wait above), ahead of the
-        // submission's lists.
+        // submission's lists; and behind the bus writer's mark (nothing left
+        // to do if the thread waited for it above), after the send-up, which
+        // reads no copy it writes.
         if !copies.is_empty() {
+            if let Some(mark) = writer {
+                self.behind_writer(crate::queues::GRAPHICS, mark);
+            }
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list for copies between host copies on the card"));
             };
@@ -11022,6 +11394,7 @@ impl Host {
                         let cmd: ID3D12CommandList = list.cast()?;
                         self.with_queue(crate::queues::GRAPHICS, |q| {
                             crate::pagein::gate(q);
+                            // buswrite: behind the bus writer's mark (Host::behind_writer above)
                             q.ExecuteCommandLists(&[Some(cmd)])
                         });
                         Ok(())
@@ -11275,6 +11648,7 @@ impl Host {
                 list.Close()?;
                 self.with_queue(crate::queues::GRAPHICS, |graphics| -> windows::core::Result<()> {
                     crate::pagein::gate(graphics);
+                    // buswrite: reads no host copy written in place (a texture read back)
                     graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
                     graphics.Signal(fence, sent)
                 })?;
@@ -11426,6 +11800,7 @@ impl Host {
                 );
                 self.with_queue(crate::queues::GRAPHICS, |graphics| -> windows::core::Result<()> {
                     crate::pagein::gate(graphics);
+                    // buswrite: reads no host copy written in place (pieces of copies in the card's own memory)
                     graphics.ExecuteCommandLists(&lists);
                     graphics.Signal(&fence, sent)
                 })?;
@@ -11868,6 +12243,7 @@ impl Host {
                     let cmd: ID3D12CommandList = list.cast()?;
                     self.with_queue(crate::queues::GRAPHICS, |q| {
                         crate::pagein::gate(q);
+                        // buswrite: reads no host copy written in place (copies in the card's own memory)
                         q.ExecuteCommandLists(&[Some(cmd)])
                     });
                     self.card_sent(crate::queues::GRAPHICS);
@@ -12071,6 +12447,7 @@ impl Host {
             // SAFETY: closed lists and our queue.
             self.with_queue(queue, |q| unsafe {
                 crate::pagein::gate(q);
+                // buswrite: behind the bus writer's mark where its lists read host copies (the waited path, send_groups: Host::behind_writer); the present's own copy reads textures
                 q.ExecuteCommandLists(lists)
             });
         }
@@ -12109,6 +12486,7 @@ impl Host {
             // SAFETY: closed lists and our queue.
             self.with_queue(queue, |q| unsafe {
                 crate::pagein::gate(q);
+                // buswrite: behind the bus writer's mark (Host::submit's sends: Host::behind_writer)
                 q.ExecuteCommandLists(&lists[start..end])
             });
             marks.push(self.signal(submitted, queue)?);
@@ -12586,6 +12964,7 @@ impl Host {
         // SAFETY: a closed list, our queue and the caller's fence.
         self.with_queue(crate::queues::GRAPHICS, |queue| unsafe {
             crate::pagein::gate(queue);
+            // buswrite: reads no host copy written in place (frame generation's textures)
             queue.ExecuteCommandLists(&[Some(list.cast()?)]);
             queue.Signal(fence, value)
         })?;
@@ -13281,9 +13660,12 @@ impl Host {
             crate::deferrec::joined(started);
         }
         if late {
-            // Behind the bus writer's mark, before the order of the queues is
-            // held (a wait on the CPU would hold it too).
-            if let Some(mark) = writer {
+            // Behind the bus writer's mark: a wait on the CPU here, before the
+            // order of the queues is held (it would hold it too); a wait put
+            // on the queue below, next to the wait for the copy queue.
+            if let Some(mark) = writer
+                && !self.writer_on_gpu()
+            {
                 self.behind_writer(queue, mark);
             }
             crate::submitzones::to(crate::submitzones::Place::Execute);
@@ -13303,6 +13685,11 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
+                // And behind the bus writer's mark (nothing left to do if the
+                // thread waited for it above).
+                if let Some(mark) = writer {
+                    self.behind_writer(queue, mark);
+                }
                 let sent = self.send_groups(&mut submitted, queue, &lists, &ends);
                 if held > 0
                     && let Ok((marks, last)) = &sent
@@ -13430,7 +13817,7 @@ impl Host {
                         #[cfg(feature = "diagnostics")]
                         if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
                             let held = if timing_on() { &runs[i..=i] } else { &runs[..] };
-                            tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
+                            tracing::warn!(lists = held.len(), submission = this_submission, bus_writer = %crate::buswrite::HOST_COPIES.state(), "host submission: not finished after 5 s; its lists follow");
                             for (n, run) in held.iter().enumerate() {
                                 let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
                                 let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
@@ -13450,7 +13837,7 @@ impl Host {
                             match WaitSlice::from_win32(WaitForSingleObject(self.event, 5000)) {
                                 WaitSlice::Signaled => {}
                                 WaitSlice::TimedOut => {
-                                    tracing::warn!(submission = this_submission, "host submission: not finished after 5 s");
+                                    tracing::warn!(submission = this_submission, bus_writer = %crate::buswrite::HOST_COPIES.state(), "host submission: not finished after 5 s");
                                     wait_long(self.event, "a host submission");
                                     tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
                                 }

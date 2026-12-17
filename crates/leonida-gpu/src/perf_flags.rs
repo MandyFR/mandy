@@ -288,6 +288,15 @@ pub(crate) fn buswrite_wait_at_send() -> bool {
     env_asked(&ON, "LEONIDA_BUSWRITE_WAIT_AT_SEND", "host submissions wait for the bus writer where their lists are sent")
 }
 
+/// Whether host queues wait for the bus writer on a fence it signals
+/// (`LEONIDA_BUSWRITE_GPU_WAIT`, `crate::buswrite`), where host submissions
+/// would wait for it at their sends, instead of the submitting thread on
+/// the CPU; off by default, nothing without [`hostcopy_inplace_async`].
+pub(crate) fn buswrite_gpu_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_BUSWRITE_GPU_WAIT", "host queues wait for the bus writer on its fence")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1151,12 +1160,13 @@ mod tests {
     /// environment, as above).
     #[test]
     fn the_switches_left_out_of_the_measured_settings_are_off() {
-        let flags: [(&str, fn() -> bool); 5] = [
+        let flags: [(&str, fn() -> bool); 6] = [
             ("LEONIDA_OPT_FENCE_WAIT", super::opt_fence_wait),
             ("LEONIDA_COPY_SLAB_REUSE", super::copy_slab_reuse),
             ("LEONIDA_COPY_BATCH_BARRIERS", super::copy_batch_barriers),
             ("LEONIDA_COPY_EARLY", super::copy_early),
             ("LEONIDA_BUSWRITE_WAIT_AT_SEND", super::buswrite_wait_at_send),
+            ("LEONIDA_BUSWRITE_GPU_WAIT", super::buswrite_gpu_wait),
         ];
         for (var, flag) in flags {
             if std::env::var_os(var).is_none() {
