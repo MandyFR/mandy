@@ -95,6 +95,8 @@ export const LAUNCH_FIELDS: readonly LaunchField[] = [
     unit: 'GB',
   },
   { key: 'mfgUnlocker', label: 'settings.advanced.mfgDll.label', control: 'dll' },
+  { key: 'ultimateEdition', label: 'settings.advanced.ultimate.label', control: 'toggle' },
+  { key: 'viceCityPack', label: 'settings.advanced.vicecity.label', control: 'toggle' },
   {
     key: 'advanced',
     label: 'settings.advanced.raw.label',

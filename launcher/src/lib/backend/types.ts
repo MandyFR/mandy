@@ -19,6 +19,8 @@ export interface LaunchOptions {
   skipIntro: boolean
   streamBudget: number | null
   cardBudget: number | null
+  ultimateEdition: boolean
+  viceCityPack: boolean
   dlssPreset: string
   /** `default` (nothing passed: the game's own textures), `auto-soft` or `auto` (LEONIDA_MIP_BIAS). */
   textureSharpness: string

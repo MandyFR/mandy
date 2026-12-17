@@ -513,6 +513,17 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     for (name, value) in dlss_nr_env(root, &paths.game_dir) {
         child.env(name, value);
     }
+    // The store add-ons the player has, as their store ids: the game's XStore then answers them licensed.
+    let owned = [
+        (launch.ultimate_edition, "9PN4LLBR8RCH"),
+        (launch.vice_city_pack, "9PLVSSH8849X"),
+    ]
+    .into_iter()
+    .filter_map(|(owned, id)| owned.then_some(id))
+    .collect::<Vec<_>>();
+    if !owned.is_empty() {
+        child.env("LEONIDA_OWNED", owned.join(","));
+    }
     child.env("LEONIDA_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
     // Nothing is passed for the game's own textures.
     if launch.texture_sharpness != DEFAULT {
@@ -3032,7 +3043,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 .get_envs()
                 .filter_map(|(key, value)| Some((key.to_string_lossy().into_owned(), value?.to_string_lossy().into_owned())))
                 .collect();
-            for dead in ["LEONIDA_RT", "LEONIDA_ULTRAWIDE", "LEONIDA_OWNED", "LEONIDA_DLSS_INT8", "LEONIDA_OVERLAY_THEME"] {
+            for dead in ["LEONIDA_RT", "LEONIDA_ULTRAWIDE", "LEONIDA_DLSS_INT8", "LEONIDA_OVERLAY_THEME"] {
                 assert!(!env.contains_key(dead), "{dead}");
             }
             env.get("LEONIDA_MIP_BIAS").cloned()
@@ -3044,6 +3055,26 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert_eq!(bias(&config).as_deref(), Some("auto"));
         config.launch.advanced = "LEONIDA_MIP_BIAS=-0.5".into();
         assert_eq!(bias(&config).as_deref(), Some("-0.5"));
+    }
+
+    /// Ultimate Edition and Vice City Pack go as LEONIDA_OWNED, their store ids, only when ticked: with both off
+    /// nothing is passed and the game's XStore answers no add-on.
+    #[test]
+    fn play_passes_the_owned_addons_only_when_ticked() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut config, root) = play_config(temp.path());
+        let owned = |config: &Config| {
+            let child = prepare_command(config, &root, Kind::Play).unwrap();
+            child
+                .get_envs()
+                .find(|(key, _)| key.to_str() == Some("LEONIDA_OWNED"))
+                .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(owned(&config), None, "no box ticked: nothing is passed");
+        config.launch.ultimate_edition = true;
+        assert_eq!(owned(&config).as_deref(), Some("9PN4LLBR8RCH"));
+        config.launch.vice_city_pack = true;
+        assert_eq!(owned(&config).as_deref(), Some("9PN4LLBR8RCH,9PLVSSH8849X"));
     }
 
     /// A PLAY config on a temporary game folder, and the launcher folder to start it from.

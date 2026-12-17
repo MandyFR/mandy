@@ -53,7 +53,7 @@ describe('the tabs', () => {
       graphics: ['display', 'image', 'post_processing'],
       upscaling: ['upscaling', 'frame_generation'],
       paths: ['language', 'in_game', 'appearance', 'folders', 'driver'],
-      advanced: ['engine', 'overrides', 'launch_options'],
+      advanced: ['engine', 'editions', 'launch_options'],
     })
   })
   test('every section has rows and a title id', () => {

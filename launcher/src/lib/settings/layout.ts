@@ -332,7 +332,9 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
       own('vramBudget', launch('cardBudget'), 'number', { label: 'settings.advanced.vramBudget.label' }),
       own('dsCache', launch('dstorageCacheGb'), 'number', { label: 'settings.advanced.dsCache.label' }),
     ]),
-    section('overrides', 'settings.advanced.section.overrides', [
+    section('editions', 'settings.advanced.section.editions', [
+      own('ultimate', launch('ultimateEdition'), 'switch', { label: 'settings.advanced.ultimate.label' }),
+      own('vicecity', launch('viceCityPack'), 'switch', { label: 'settings.advanced.vicecity.label' }),
       own('mfgDll', launch('mfgUnlocker'), 'path', { label: 'settings.advanced.mfgDll.label' }),
       own('replDir', path('shaderReplace'), 'path', { label: 'settings.advanced.replDir.label' }),
     ]),
