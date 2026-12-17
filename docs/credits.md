@@ -342,5 +342,6 @@ What Mandy takes from each project, file by file. The short list is in the READM
   (`emit/tune.rs`) and of the interpreter that tests them, and the mesh programs' own vertex and
   primitive counts (`LEONIDA_MESH_EXACT`, `emit/meshexact.rs` and `emit/meshcounts.rs`), the legacy products without their zero test
   with the programs that keep it (`LEONIDA_FLM3`), the native 16-bit operations (`LEONIDA_NATIVE_F16`) and the wave sums
-  through group memory after a loop each lane leaves on its own (`LEONIDA_JOINED_SCANS`). Kept from here: the forms for AMD hosts, the branches on plain
+  through group memory after a loop each lane leaves on its own (`LEONIDA_JOINED_SCANS`), and 22 of the rules by program
+  in `emit/by_hash/whole.rs` (its last three groups). Kept from here: the forms for AMD hosts, the branches on plain
   conditions, the grouped raw reads and the double-buffered exchanges. Left out: its passes that are off there.
