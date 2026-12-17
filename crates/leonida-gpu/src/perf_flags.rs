@@ -267,12 +267,13 @@ pub(crate) fn hostcopy_inplace() -> bool {
 /// `crate::buswrite`): a close or a first use pushes a job and goes on, the
 /// writer reads the title's bytes when it gets to it, and each host
 /// submission waits, before its lists go, for every job pushed before it.
-/// Off by default until measured in game, `1` turns it on; nothing without
+/// On by default (measured in game: no frame slower, the title's threads
+/// freed of the closes' writes), `0` turns it off; nothing without
 /// [`hostcopy_inplace`]. Diagnostics builds write at the title's events
 /// all the same (their check hashes the bytes there).
 pub(crate) fn hostcopy_inplace_async() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_asked(&ON, "LEONIDA_HOSTCOPY_INPLACE_ASYNC", "host copies written in place by the bus writer's thread, not at the title's events")
+    env_default_on(&ON, "LEONIDA_HOSTCOPY_INPLACE_ASYNC", "host copies written in place by the bus writer's thread, not at the title's events")
 }
 
 #[inline]
@@ -1020,13 +1021,6 @@ mod tests {
     }
 
     #[test]
-    fn host_copies_go_to_the_bus_writer_only_when_asked_for() {
-        if std::env::var_os("LEONIDA_HOSTCOPY_INPLACE_ASYNC").is_none() {
-            assert!(!super::hostcopy_inplace_async(), "LEONIDA_HOSTCOPY_INPLACE_ASYNC is off by default");
-        }
-    }
-
-    #[test]
     fn a_fix_that_acts_often_is_said_less_and_less() {
         let said: Vec<u64> = (1..=300).filter(|&n| super::worth_saying(n)).collect();
         assert_eq!(said, [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128, 256]);
@@ -1079,7 +1073,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 50] = [
+        let flags: [(&str, fn() -> bool); 51] = [
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
             ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
@@ -1102,6 +1096,7 @@ mod tests {
             ("LEONIDA_FED_INPLACE_AVX2", super::fed_inplace_avx2),
             ("LEONIDA_FED_INPLACE", super::fed_inplace),
             ("LEONIDA_HOSTCOPY_INPLACE", super::hostcopy_inplace),
+            ("LEONIDA_HOSTCOPY_INPLACE_ASYNC", super::hostcopy_inplace_async),
             ("LEONIDA_OPT_PAGER_PARK", super::opt_pager_park),
             ("LEONIDA_MIPS_READ_POOL", super::mips_read_pool),
             ("LEONIDA_CARD_HEAP_KINDS", super::card_heap_kinds),

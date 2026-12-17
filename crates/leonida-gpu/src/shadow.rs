@@ -7112,12 +7112,13 @@ mod tests {
         assert!(memory[200..].iter().all(|&b| b == 0xAA));
     }
 
-    /// Host copies go to the bus writer only where the switch asks; the two
-    /// places that write a copy's upload in place go through the choice.
+    /// Host copies go to the bus writer unless the switch turns it off, and
+    /// never in diagnostics builds; the two places that write a copy's
+    /// upload in place go through the choice.
     #[test]
-    fn host_copies_go_to_the_bus_writer_only_where_asked() {
+    fn host_copies_go_to_the_bus_writer_unless_turned_off() {
         if std::env::var_os("LEONIDA_HOSTCOPY_INPLACE_ASYNC").is_none() {
-            assert!(host_copy_writer().is_none(), "off unless asked");
+            assert_eq!(host_copy_writer().is_some(), !cfg!(feature = "diagnostics"), "on unless turned off, never in diagnostics builds");
         }
         let source = include_str!("shadow.rs").replace("\r\n", "\n");
         let from = source.find("\nfn upload_in_place(").expect("the function");
