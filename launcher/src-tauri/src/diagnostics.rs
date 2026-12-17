@@ -437,7 +437,6 @@ pub fn info_text(version: &str, pc: &PcFacts, config: &Config, values: &Values, 
     lines.push(format!("Frame generation: {}", setting(values, "frame_generation")));
     let resolution = if launch.resolution != DEFAULT { launch.resolution.as_str() } else { setting(values, "resolution") };
     lines.push(format!("Resolution: {resolution}"));
-    lines.push(format!("Ray tracing: {}", launch.rt));
     lines.push(format!("Texture detail: {}", setting(values, "texture_detail")));
     if launch.dlss_preset != DEFAULT {
         lines.push(format!("DLSS preset: {}", launch.dlss_preset));
@@ -826,7 +825,6 @@ mod tests {
             "Upscaler: dlss (quality)",
             "Frame generation: 2x",
             "Resolution: default",
-            "Ray tracing: hardware",
             r"Advanced options: LEONIDA_X=C:\Users\<user>\x",
             "Diagnostic mode: on for the next PLAY",
             "Game folder found: no",

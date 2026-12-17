@@ -57,7 +57,7 @@ describe('tabModifiedCount', () => {
     const config = testConfig()
     config.launch.console = 'series-s'
     config.launch.skipIntro = false
-    config.launch.subrenderWorkers = 4
+    config.launch.subrenderWorkers = 6
     const ctx = context({
       config,
       values: { upscaler: 'dlss', frame_rate: '60' },
@@ -95,7 +95,7 @@ describe('tabModifiedCount', () => {
 
   test('the Advanced tab adds the definitions no row shows (not the launch-only ones) and counts a raw options text once', () => {
     const config = testConfig()
-    config.launch.subrenderWorkers = 4
+    config.launch.subrenderWorkers = 6
     config.launch.advanced = ' LEONIDA_A=1 '
     const ctx: RowContext = {
       ...context({ config, values: { first_person: 'on', texture_quality: 'high', frame_rate: '60', taa: '1' } }),
@@ -134,10 +134,10 @@ describe('rowState', () => {
   })
 
   test('a number option that is empty reads as an empty text and is at its default', () => {
-    expect(rowState(row('mipBias'), context())).toMatchObject({ value: '', isDefault: true })
+    expect(rowState(row('streamBudget'), context())).toMatchObject({ value: '', isDefault: true })
     const config = testConfig()
-    config.launch.mipBias = -0.5
-    expect(rowState(row('mipBias'), context({ config }))).toMatchObject({ value: -0.5, isDefault: false })
+    config.launch.streamBudget = 512
+    expect(rowState(row('streamBudget'), context({ config }))).toMatchObject({ value: 512, isDefault: false })
   })
 
   test('the raw launch options count as changed only when they hold more than blanks', () => {

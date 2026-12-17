@@ -9,7 +9,7 @@ describe('the launch options a quick row may write', () => {
   })
 
   test('a switch, a number or an unset number is not: a control’s text must never land in it', () => {
-    expect(isTextLaunchKey('ultrawide', TEST_LAUNCH)).toBe(false)
+    expect(isTextLaunchKey('skipIntro', TEST_LAUNCH)).toBe(false)
     expect(isTextLaunchKey('subrenderWorkers', TEST_LAUNCH)).toBe(false)
     expect(isTextLaunchKey('streamBudget', TEST_LAUNCH)).toBe(false)
   })

@@ -38,14 +38,9 @@ const defaultLaunch: LaunchOptions = {
   skipIntro: true,
   streamBudget: null,
   cardBudget: null,
-  ultimateEdition: false,
-  viceCityPack: false,
   dlssPreset: 'default',
-  dlssInt8: 'off',
-  rt: 'hardware',
-  mipBias: null,
+  textureSharpness: 'default',
   subrenderWorkers: 8,
-  ultrawide: false,
   dstorageCacheGb: null,
   useMfgUnlocker: false,
   mfgUnlocker: '',
@@ -97,7 +92,7 @@ describe('isTitleModified / isLaunchModified / isFieldModified', () => {
     expect(isFieldModified(state({}, {}, [def('gamma')]), 'gamma')).toBe(false)
   })
   test('a launch-only definition, or no definition, falls to the launch options', () => {
-    expect(isFieldModified(state({ ultrawide: true }), 'ultrawide')).toBe(true)
+    expect(isFieldModified(state({ textureSharpness: 'auto' }), 'textureSharpness')).toBe(true)
     expect(
       isFieldModified(state({ skipIntro: false }, {}, [def('skipIntro', { launchOnly: true })]), 'skipIntro'),
     ).toBe(true)
@@ -191,7 +186,6 @@ describe('getFieldDimState', () => {
       'upscaler_mode',
       'upscaler_sharpening',
       'dlssPreset',
-      'dlssInt8',
       'ray_reconstruction',
       'upscaler_sharpener',
       'frame_generator',
@@ -208,7 +202,7 @@ describe('getFieldDimState', () => {
     expect(dim('upscaler_mode', { upscaler: 'dlss' }).disabled).toBe(false)
   })
   test('the DLSS-only settings are dimmed with the upscaler off or on FSR', () => {
-    for (const key of ['dlssPreset', 'ray_reconstruction', 'dlssInt8']) {
+    for (const key of ['dlssPreset', 'ray_reconstruction']) {
       expect(dim(key, { upscaler: 'off' })).toEqual({ disabled: true, reason: 'dlss-only' })
       expect(dim(key, { upscaler: 'fsr' })).toEqual({ disabled: true, reason: 'dlss-only' })
       expect(dim(key, { upscaler: 'dlss' }).disabled).toBe(false)
@@ -415,7 +409,7 @@ describe('applyMfgDefault (once per PC)', () => {
 })
 
 describe('runtimeNeeded (the one rule for the packages a card uses)', () => {
-  const ids = ['agility', 'sdl', 'fsr', 'dlss', 'dlss-rr', 'dlss-int8', 'streamline', 'mfg']
+  const ids = ['agility', 'sdl', 'fsr', 'dlss', 'dlss-rr', 'streamline', 'mfg']
   const needed = (name: string | null) => ids.filter((id) => runtimeNeeded(id, name === null ? null : gpu(name)))
 
   test('an RTX 4070 uses all but the MFG Unlocker', () => {
@@ -425,7 +419,6 @@ describe('runtimeNeeded (the one rule for the packages a card uses)', () => {
       'fsr',
       'dlss',
       'dlss-rr',
-      'dlss-int8',
       'streamline',
     ])
   })
@@ -436,7 +429,7 @@ describe('runtimeNeeded (the one rule for the packages a card uses)', () => {
     expect(needed('AMD Radeon RX 7900 XTX')).toEqual(['agility', 'sdl', 'fsr'])
   })
   test('a card not known yet counts as NVIDIA without the MFG Unlocker', () => {
-    expect(needed(null)).toEqual(['agility', 'sdl', 'fsr', 'dlss', 'dlss-rr', 'dlss-int8', 'streamline'])
+    expect(needed(null)).toEqual(['agility', 'sdl', 'fsr', 'dlss', 'dlss-rr', 'streamline'])
   })
 })
 
@@ -451,7 +444,7 @@ describe('autoInstallIds (legacy autoInstallRuntimes)', () => {
     mismatched: [],
   })
   // runtimes.rs's packages, all missing.
-  const all = ['agility', 'sdl', 'dlss', 'dlss-rr', 'dlss-int8', 'fsr', 'streamline', 'mfg'].map((id) => pkg(id))
+  const all = ['agility', 'sdl', 'dlss', 'dlss-rr', 'fsr', 'streamline', 'mfg'].map((id) => pkg(id))
 
   test('an RTX 30 gets every missing package, the MFG Unlocker included', () => {
     expect(autoInstallIds(all, gpu('NVIDIA GeForce RTX 3090'))).toEqual([
@@ -459,7 +452,6 @@ describe('autoInstallIds (legacy autoInstallRuntimes)', () => {
       'sdl',
       'dlss',
       'dlss-rr',
-      'dlss-int8',
       'fsr',
       'streamline',
       'mfg',
@@ -472,7 +464,6 @@ describe('autoInstallIds (legacy autoInstallRuntimes)', () => {
       'sdl',
       'dlss',
       'dlss-rr',
-      'dlss-int8',
       'fsr',
       'streamline',
     ])
@@ -483,7 +474,7 @@ describe('autoInstallIds (legacy autoInstallRuntimes)', () => {
   })
 
   test('a card not known yet counts as NVIDIA, but the MFG Unlocker waits for an RTX 20/30 name', () => {
-    const expected = ['agility', 'sdl', 'dlss', 'dlss-rr', 'dlss-int8', 'fsr', 'streamline']
+    const expected = ['agility', 'sdl', 'dlss', 'dlss-rr', 'fsr', 'streamline']
     expect(autoInstallIds(all, null)).toEqual(expected)
     expect(autoInstallIds(all, gpu(null))).toEqual(expected)
   })

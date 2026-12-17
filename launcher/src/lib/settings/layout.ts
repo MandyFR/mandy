@@ -1,5 +1,6 @@
 import type { Definition, LaunchOptions, Paths } from '../backend/types'
 import type { MessageId } from '../i18n/index.svelte'
+import { WORKERS } from './fields'
 
 /**
  * The tabs of the mockup's SETTINGS page, in nav order. The mockup's Keybinds tab is gone: the keys are set in the game's
@@ -187,7 +188,6 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
           ],
         },
       ),
-      own('ultrawide', launch('ultrawide'), 'switch', { label: 'settings.graphics.ultrawide.label' }),
       row('frame_rate', setting('frame_rate'), 'segmented'),
     ]),
     section('image', 'settings.graphics.section.image', [
@@ -224,28 +224,6 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
           options: [
             opt('default', 'settings.upscaling.dlssPreset.option.default'),
             ...['M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A'].map((letter) => opt(letter)),
-          ],
-        },
-      ),
-      own(
-        'dlssInt8',
-        launch('dlssInt8'),
-        'select',
-        {
-          label: 'settings.upscaling.dlssInt8.label',
-          hint: 'settings.upscaling.dlssInt8.hint',
-          off: 'settings.upscaling.dlssInt8.off',
-        },
-        {
-          dimWhen: NOT_DLSS,
-          options: [
-            opt('off', 'settings.upscaling.dlssInt8.option.off'),
-            opt('auto-precision', 'settings.upscaling.dlssInt8.option.auto_precision'),
-            opt('auto-performance', 'settings.upscaling.dlssInt8.option.auto_performance'),
-            opt('m-int8', 'settings.upscaling.dlssInt8.option.m_int8'),
-            opt('m-perf', 'settings.upscaling.dlssInt8.option.m_perf'),
-            opt('l-int8', 'settings.upscaling.dlssInt8.option.l_int8'),
-            opt('l-perf', 'settings.upscaling.dlssInt8.option.l_perf'),
           ],
         },
       ),
@@ -331,35 +309,34 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
   advanced: [
     section('engine', 'settings.advanced.section.engine', [
       own(
-        'rt',
-        launch('rt'),
-        'segmented',
-        { label: 'settings.advanced.rt.label' },
-        {
-          options: [
-            opt('hardware', 'settings.advanced.rt.option.hardware'),
-            opt('off', 'settings.advanced.rt.option.off'),
-          ],
-        },
-      ),
-      own(
         'workers',
         launch('subrenderWorkers'),
         'select',
         { label: 'settings.advanced.workers.label' },
-        { options: Array.from({ length: 16 }, (_, i) => opt(String(i + 1))) },
+        { options: WORKERS.map((count) => opt(count)) },
       ),
       row('taa', setting('taa'), 'segmented'),
       row('sync_interval', setting('sync_interval'), 'segmented'),
       row('renderScale', setting('scaling_mode'), 'select'),
-      own('mipBias', launch('mipBias'), 'number', { label: 'settings.advanced.mipBias.label' }),
+      // The game adds the bias to its textures' sampling while DLSS or FSR scales the picture up (LEONIDA_MIP_BIAS).
+      own(
+        'textureSharpness',
+        launch('textureSharpness'),
+        'segmented',
+        { label: 'settings.advanced.textureSharpness.label', hint: 'settings.advanced.textureSharpness.hint' },
+        {
+          options: [
+            opt('default', 'settings.advanced.textureSharpness.option.default'),
+            opt('auto-soft', 'settings.advanced.textureSharpness.option.auto_soft'),
+            opt('auto', 'settings.advanced.textureSharpness.option.auto'),
+          ],
+        },
+      ),
       own('streamBudget', launch('streamBudget'), 'number', { label: 'settings.advanced.streamBudget.label' }),
       own('vramBudget', launch('cardBudget'), 'number', { label: 'settings.advanced.vramBudget.label' }),
       own('dsCache', launch('dstorageCacheGb'), 'number', { label: 'settings.advanced.dsCache.label' }),
     ]),
-    section('editions', 'settings.advanced.section.editions', [
-      own('ultimate', launch('ultimateEdition'), 'switch', { label: 'settings.advanced.ultimate.label' }),
-      own('vicecity', launch('viceCityPack'), 'switch', { label: 'settings.advanced.vicecity.label' }),
+    section('overrides', 'settings.advanced.section.overrides', [
       own('mfgDll', launch('mfgUnlocker'), 'path', { label: 'settings.advanced.mfgDll.label' }),
       own('replDir', path('shaderReplace'), 'path', { label: 'settings.advanced.replDir.label' }),
     ]),

@@ -179,12 +179,10 @@
   const unit = $derived.by(() => {
     if (field?.unit === 'MB') return t('settings.unit.mb')
     if (field?.unit === 'GB') return t('settings.unit.gb')
-    return field?.key === 'mipBias' ? t('settings.unit.levels') : ''
+    return ''
   })
   const placeholder = $derived(
-    f1 !== null
-      ? t('settings.f1.number', { value: f1 })
-      : (field?.placeholder ?? (field?.key === 'mipBias' ? '0' : t('settings.number.placeholder'))),
+    f1 !== null ? t('settings.f1.number', { value: f1 }) : (field?.placeholder ?? t('settings.number.placeholder')),
   )
 
   function commitNumber(event: Event): void {

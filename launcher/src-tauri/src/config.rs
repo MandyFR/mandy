@@ -36,6 +36,10 @@ pub struct Paths {
     pub shader_replace: PathBuf,
 }
 
+/// The recording threads the game takes (`apps/leonida/src/subrender.rs`): its own 5, up to 8. It reads any other count
+/// as 5, with a warning.
+const WORKERS: std::ops::RangeInclusive<u8> = 5..=8;
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LaunchOptions {
@@ -44,14 +48,11 @@ pub struct LaunchOptions {
     pub skip_intro: bool,
     pub stream_budget: Option<u64>,
     pub card_budget: Option<u64>,
-    pub ultimate_edition: bool,
-    pub vice_city_pack: bool,
     pub dlss_preset: String,
-    pub dlss_int8: String,
-    pub rt: String,
-    pub mip_bias: Option<f32>,
+    /// "default" (the game's own textures), "auto-soft" or "auto" (sharper ones with an upscaler): LEONIDA_MIP_BIAS.
+    pub texture_sharpness: String,
+    /// The game's recording threads, one of [`WORKERS`].
     pub subrender_workers: u8,
-    pub ultrawide: bool,
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
@@ -72,14 +73,9 @@ impl Default for LaunchOptions {
             skip_intro: false,
             stream_budget: None,
             card_budget: None,
-            ultimate_edition: false,
-            vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
-            dlss_int8: "off".into(),
-            rt: "hardware".into(),
-            mip_bias: None,
+            texture_sharpness: DEFAULT.into(),
             subrender_workers: 8,
-            ultrawide: false,
             dstorage_cache_gb: None,
             use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
@@ -197,6 +193,12 @@ impl Config {
                     config.language.clear();
                     changed = true;
                 }
+                // A count an earlier launcher offered and the game never took: the nearest it takes.
+                let workers = config.launch.subrender_workers.clamp(*WORKERS.start(), *WORKERS.end());
+                if workers != config.launch.subrender_workers {
+                    config.launch.subrender_workers = workers;
+                    changed = true;
+                }
                 // A saved config without the game's folder: look for it once more (a copy added since).
                 if config.paths.game_dir.as_os_str().is_empty()
                     && let Some(dir) = search.find()
@@ -262,20 +264,10 @@ impl Config {
         );
         ensure!(
             matches!(
-                options.dlss_int8.as_str(),
-                "off"
-                    | "auto-precision"
-                    | "auto-performance"
-                    | "m-int8"
-                    | "m-perf"
-                    | "l-int8"
-                    | "l-perf"
+                options.texture_sharpness.as_str(),
+                "default" | "auto-soft" | "auto"
             ),
-            "Choose a supported DLSS INT8 mode"
-        );
-        ensure!(
-            matches!(options.rt.as_str(), "hardware" | "off"),
-            "Choose a ray tracing mode"
+            "Choose a texture sharpness"
         );
         ensure!(
             matches!(options.display_mode.as_str(), "default" | "borderless" | "windowed"),
@@ -286,12 +278,8 @@ impl Config {
             "Choose an HDR mode"
         );
         ensure!(
-            options.mip_bias.is_none_or(f32::is_finite),
-            "Mip bias must be a finite number"
-        );
-        ensure!(
-            (1..=16).contains(&options.subrender_workers),
-            "Subrender workers must be between 1 and 16"
+            WORKERS.contains(&options.subrender_workers),
+            "Subrender workers must be between 5 and 8"
         );
         for (label, value) in [
             ("Stream budget", options.stream_budget),
@@ -670,29 +658,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dlss_int8_defaults_to_off_and_validates_modes() {
-        let mut config: Config =
-            serde_json::from_str(r#"{"launch": {"dlssPreset": "K"}}"#).unwrap();
-        assert_eq!(config.launch.dlss_int8, "off");
-        for mode in [
-            "off",
-            "auto-precision",
-            "auto-performance",
-            "m-int8",
-            "m-perf",
-            "l-int8",
-            "l-perf",
-        ] {
-            config.launch.dlss_int8 = mode.into();
+    fn texture_sharpness_is_the_games_own_by_default_and_takes_three_values() {
+        let mut config: Config = serde_json::from_str(r#"{"launch": {"dlssPreset": "K"}}"#).unwrap();
+        assert_eq!(config.launch.texture_sharpness, "default");
+        for value in ["default", "auto-soft", "auto"] {
+            config.launch.texture_sharpness = value.into();
             config.validate().unwrap();
         }
-        config.launch.dlss_int8 = "unsupported".into();
-        assert_eq!(
-            config.validate().unwrap_err().to_string(),
-            "Choose a supported DLSS INT8 mode"
-        );
+        config.launch.texture_sharpness = "-1.5".into();
+        assert_eq!(config.validate().unwrap_err().to_string(), "Choose a texture sharpness");
     }
 
+    /// The options that did nothing in the game (2.0.8) are gone: a config that has them loads, with its other values,
+    /// and is saved back without them; a count of recording threads the game does not take comes to the nearest.
+    #[test]
+    fn an_older_config_with_the_dead_options_loads_and_drops_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        let dead = r#""ultimateEdition": true, "viceCityPack": true, "dlssInt8": "m-int8", "rt": "off", "mipBias": -0.5, "ultrawide": true"#;
+        for (saved, workers) in [(12, 8), (3, 5), (6, 6)] {
+            let launch = format!(r#"{{"launch": {{"console": "series-x", "subrenderWorkers": {saved}, {dead}}}}}"#);
+            fs::write(&path, launch).unwrap();
+            let config = Config::load(dir.path()).unwrap();
+            assert_eq!(config.launch.console, "series-x");
+            assert_eq!(config.launch.subrender_workers, workers, "{saved}");
+            config.save(dir.path()).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            for key in ["ultimateEdition", "viceCityPack", "dlssInt8", "\"rt\"", "mipBias", "ultrawide"] {
+                assert!(!text.contains(key), "{key} in {text}");
+            }
+        }
+    }
 
     /// DLSS 5 (Neural Rendering) is the game's `neural_rendering` in settings.ini now (shared with its F1 menu): the
     /// switch an older launcher kept in launcher-config.json (`dlssNr`) is read without error, ignored, and not saved.

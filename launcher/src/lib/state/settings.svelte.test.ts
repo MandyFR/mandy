@@ -10,14 +10,9 @@ const launch: LaunchOptions = {
   skipIntro: true,
   streamBudget: null,
   cardBudget: null,
-  ultimateEdition: false,
-  viceCityPack: false,
   dlssPreset: 'default',
-  dlssInt8: 'off',
-  rt: 'hardware',
-  mipBias: null,
+  textureSharpness: 'default',
   subrenderWorkers: 8,
-  ultrawide: false,
   dstorageCacheGb: null,
   useMfgUnlocker: false,
   mfgUnlocker: '',
@@ -153,10 +148,10 @@ describe('the starting state', () => {
     expect(store.config.launch.displayMode).toBe('default')
     expect(store.config.launch.hdr).toBe('default')
     expect(store.modifiedCount('graphics')).toBe(0)
-    store.setLaunch('ultrawide', true)
+    store.setLaunch('textureSharpness', 'auto')
     await store.flush()
     const saved = commands.saveConfig.mock.calls[0]![0] as Config
-    expect(saved.launch).toMatchObject({ displayMode: 'default', hdr: 'default', ultrawide: true })
+    expect(saved.launch).toMatchObject({ displayMode: 'default', hdr: 'default', textureSharpness: 'auto' })
   })
 })
 
@@ -412,10 +407,10 @@ describe('setLaunch', () => {
       .mockRejectedValueOnce(new BackendError('save_config', 'Disk full'))
       .mockResolvedValue(undefined)
     const { store } = setup({ saveConfig })
-    store.setLaunch('ultrawide', true)
+    store.setLaunch('textureSharpness', 'auto')
     await store.flush()
     expect(store.error).toBe('Disk full')
-    store.setLaunch('ultrawide', false)
+    store.setLaunch('textureSharpness', 'default')
     await store.flush()
     expect(saveConfig).toHaveBeenCalledTimes(2)
     expect(store.error).toBeNull()
@@ -430,10 +425,10 @@ describe('saves', () => {
       .mockResolvedValue(undefined)
     const { store } = setup({ saveConfig })
     expect(store.saves).toBe(0)
-    store.setLaunch('ultrawide', true)
+    store.setLaunch('textureSharpness', 'auto')
     await store.flush()
     expect(store.saves).toBe(0)
-    store.setLaunch('ultrawide', false)
+    store.setLaunch('textureSharpness', 'default')
     await store.flush()
     expect(store.saves).toBe(1)
     store.setValue('upscaler', 'dlss')
@@ -446,7 +441,7 @@ describe('errors of the two write queues', () => {
   test('a settings.ini write that succeeds does not clear the error of a config.json write that failed', async () => {
     const saveConfig = vi.fn().mockRejectedValueOnce(new BackendError('save_config', 'Disk full'))
     const { store } = setup({ saveConfig })
-    store.setLaunch('ultrawide', true)
+    store.setLaunch('textureSharpness', 'auto')
     await vi.advanceTimersByTimeAsync(0)
     expect(store.error).toBe('Disk full')
     store.setValue('upscaler', 'dlss')
@@ -460,7 +455,7 @@ describe('errors of the two write queues', () => {
     store.setValue('upscaler', 'dlss')
     await store.flush()
     expect(store.error).toBe('Locked')
-    store.setLaunch('ultrawide', true)
+    store.setLaunch('textureSharpness', 'auto')
     await store.flush()
     expect(store.error).toBe('Locked')
   })
@@ -470,12 +465,12 @@ describe('errors of the two write queues', () => {
       .mockRejectedValueOnce(new BackendError('save_config', 'Disk full'))
       .mockResolvedValue(undefined)
     const { store } = setup({ saveConfig })
-    store.setLaunch('ultrawide', true)
+    store.setLaunch('textureSharpness', 'auto')
     await store.flush()
     store.setValue('upscaler', 'dlss')
     await store.flush()
     expect(store.error).toBe('Disk full')
-    store.setLaunch('ultrawide', false)
+    store.setLaunch('textureSharpness', 'default')
     await store.flush()
     expect(store.error).toBeNull()
   })
@@ -727,7 +722,7 @@ describe('flush', () => {
     const gate = deferred()
     const { store } = setup({ saveConfig: vi.fn(() => gate.promise) })
     await store.flush()
-    store.setLaunch('rt', 'off')
+    store.setLaunch('textureSharpness', 'auto')
     let done = false
     void store.flush().then(() => (done = true))
     await vi.advanceTimersByTimeAsync(0)

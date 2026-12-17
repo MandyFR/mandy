@@ -19,14 +19,11 @@ export interface LaunchOptions {
   skipIntro: boolean
   streamBudget: number | null
   cardBudget: number | null
-  ultimateEdition: boolean
-  viceCityPack: boolean
   dlssPreset: string
-  dlssInt8: string
-  rt: string
-  mipBias: number | null
+  /** `default` (nothing passed: the game's own textures), `auto-soft` or `auto` (LEONIDA_MIP_BIAS). */
+  textureSharpness: string
+  /** The game's recording threads, 5 to 8. */
   subrenderWorkers: number
-  ultrawide: boolean
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string

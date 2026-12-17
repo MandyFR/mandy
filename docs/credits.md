@@ -301,9 +301,9 @@ What Mandy takes from each project, file by file. The short list is in the READM
   in `crates/leonida-gpu/d3d12ma/` with its licence and notices.
 - The files the launcher downloads when a setting needs them come from their publishers' own releases, under their
   own licences, and are not in this repository: Microsoft's Direct3D 12 Agility SDK, NVIDIA's DLSS, Streamline and
-  `nvngx_dlssnr.dll` (from NVIDIA's RTX Remix release), AMD's FidelityFX, Intel's XeSS and SDL3. Two community tools
-  come from their authors' own GitHub releases, not from NVIDIA: MFG Unlocker (`dashdogy/MFG-Unlocker`), the DLSS
-  INT8 accelerator (`sdli1995/dlssg_for_sm86`) and, only on request, the unsigned openNR build of `nvngx_dlssnr.dll`
+  `nvngx_dlssnr.dll` (from NVIDIA's RTX Remix release), AMD's FidelityFX, Intel's XeSS and SDL3. Two community files
+  come from their authors' own GitHub releases, not from NVIDIA: MFG Unlocker (`dashdogy/MFG-Unlocker`) and, only on
+  request, the unsigned openNR build of `nvngx_dlssnr.dll`
   for RTX 20/30/40 cards, from the `NR-v0.10.11` release of `ShyVortex/dlss-unlocked`.
 - **[larp-more-better/larp-more-better](https://github.com/larp-more-better/larp-more-better)** v0.6.3
   (GPL-3.0-or-later) is the source of four switches: the written pages of buffer objects

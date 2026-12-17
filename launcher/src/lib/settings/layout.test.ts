@@ -53,7 +53,7 @@ describe('the tabs', () => {
       graphics: ['display', 'image', 'post_processing'],
       upscaling: ['upscaling', 'frame_generation'],
       paths: ['language', 'in_game', 'appearance', 'folders', 'driver'],
-      advanced: ['engine', 'editions', 'launch_options'],
+      advanced: ['engine', 'overrides', 'launch_options'],
     })
   })
   test('every section has rows and a title id', () => {
@@ -146,8 +146,7 @@ describe('the rows', () => {
     // PS5 Pro is no console the backend knows: the Series X with one line of settings.ini (`graphicsPreset`).
     expect(values('console')).toEqual([...LAUNCH_FIELDS.find((f) => f.key === 'console')!.choices!, 'ps5-pro'])
     expect(values('dlssPreset')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'dlssPreset')!.choices)
-    expect(values('dlssInt8')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'dlssInt8')!.choices)
-    expect(values('rt')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'rt')!.choices)
+    expect(values('textureSharpness')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'textureSharpness')!.choices)
     expect(values('displayMode')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'displayMode')!.choices)
     expect(values('hdr')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'hdr')!.choices)
     expect(values('workers')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'subrenderWorkers')!.choices)
@@ -178,7 +177,6 @@ describe('dependencies', () => {
       'upscaler_mode',
       'upscaler_sharpening',
       'dlssPreset',
-      'dlssInt8',
       'frame_generator',
     ])
   })
@@ -205,7 +203,6 @@ describe('dependencies', () => {
             'upscaler_mode',
             'upscaler_sharpening',
             'dlssPreset',
-            'dlssInt8',
             'frame_generator',
             'useMfgUnlocker',
           ]) {

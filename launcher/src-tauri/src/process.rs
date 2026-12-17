@@ -310,15 +310,6 @@ fn mfg_menu_marked_seen(text: &str) -> Option<String> {
     Some(lines.join("\r\n") + "\r\n")
 }
 
-fn overlay_theme_env(theme: &config::Theme) -> String {
-    let mut parts = Vec::with_capacity(1 + theme.colors.len());
-    parts.push(theme.preset.clone());
-    for (key, value) in &theme.colors {
-        parts.push(format!("{key}={value}"));
-    }
-    parts.join(";")
-}
-
 /// The launcher's language for the game's menu and overlay (LEONIDA_LANGUAGE, as Mandy passed it): only a language
 /// chosen in the launcher (Auto lets the game read Windows' itself), and only while the game's own Language
 /// (settings.ini, the F1 menu) is at its default, so a choice made in the game wins. Each launcher language is one of
@@ -488,7 +479,6 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     if let Some(dir) = resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess_fg.dll") {
         child.env("LEONIDA_XESS_PATH", dir);
     }
-    child.env("LEONIDA_OVERLAY_THEME", overlay_theme_env(&config.theme));
 
     let launch = &config.launch;
     if let Some(mfg) = resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
@@ -523,33 +513,10 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     for (name, value) in dlss_nr_env(root, &paths.game_dir) {
         child.env(name, value);
     }
-    if launch.dlss_int8 != "off" {
-        let dir = resolve_runtime_dir(root, &paths.game_dir, "dlss-int8", "dlssg_sm86.dll")
-            .unwrap_or_else(|| root.join("dlss-int8"));
-        child
-            .env("LEONIDA_DLSS_INT8", &launch.dlss_int8)
-            .env("LEONIDA_DLSS_INT8_DIR", dir);
-    }
-    let owned = [
-        (launch.ultimate_edition, "9PN4LLBR8RCH"),
-        (launch.vice_city_pack, "9PLVSSH8849X"),
-    ]
-    .into_iter()
-    .filter_map(|(owned, id)| owned.then_some(id))
-    .collect::<Vec<_>>();
-    if !owned.is_empty() {
-        child.env("LEONIDA_OWNED", owned.join(","));
-    }
-
-    child
-        .env("LEONIDA_RT", &launch.rt)
-        .env(
-            "LEONIDA_SUBRENDER_WORKERS",
-            launch.subrender_workers.to_string(),
-        )
-        .env("LEONIDA_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
-    if let Some(bias) = launch.mip_bias {
-        child.env("LEONIDA_MIP_BIAS", bias.to_string());
+    child.env("LEONIDA_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
+    // Nothing is passed for the game's own textures.
+    if launch.texture_sharpness != DEFAULT {
+        child.env("LEONIDA_MIP_BIAS", &launch.texture_sharpness);
     }
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LEONIDA_DSTORAGE_CACHE_GB", cap.to_string());
@@ -3059,42 +3026,30 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert_eq!(language(&config).as_deref(), Some("pt"));
     }
 
+    /// The texture sharpness goes as LEONIDA_MIP_BIAS only when chosen, and a value typed in the advanced options wins;
+    /// nothing the game does not read is passed.
     #[test]
-    fn play_sets_dlss_int8_environment_only_when_enabled() {
+    fn play_passes_the_texture_sharpness_only_when_chosen() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("launcher");
-        let game = temp.path().join("game");
-        let runtime = game.join("bin").join("dlss-int8");
-        fs::create_dir_all(&runtime).unwrap();
-        fs::write(runtime.join("dlssg_sm86.dll"), b"marker").unwrap();
-        fs::write(game.join(GAME_EXE), b"exe").unwrap();
-        let mut config = Config {
-            paths: config::Paths {
-                game_dir: game,
-                leonida_exe: root.join("leonida.exe"),
-                data_dir: temp.path().join("data"),
-                cache_dir: temp.path().join("cache"),
-                ..Default::default()
-            },
-            ..Default::default()
+        let (mut config, root) = play_config(temp.path());
+        let bias = |config: &Config| {
+            let child = prepare_command(config, &root, Kind::Play).unwrap();
+            let env: std::collections::HashMap<_, _> = child
+                .get_envs()
+                .filter_map(|(key, value)| Some((key.to_string_lossy().into_owned(), value?.to_string_lossy().into_owned())))
+                .collect();
+            for dead in ["LEONIDA_RT", "LEONIDA_ULTRAWIDE", "LEONIDA_OWNED", "LEONIDA_DLSS_INT8", "LEONIDA_OVERLAY_THEME"] {
+                assert!(!env.contains_key(dead), "{dead}");
+            }
+            env.get("LEONIDA_MIP_BIAS").cloned()
         };
-
-        let child = prepare_command(&config, &root, Kind::Play).unwrap();
-        assert!(child.get_envs().all(|(key, value)| {
-            !key.to_string_lossy().starts_with("LEONIDA_DLSS_INT8") || value.is_none()
-        }));
-
-        config.launch.dlss_int8 = "m-int8".into();
-        let child = prepare_command(&config, &root, Kind::Play).unwrap();
-        let env: std::collections::HashMap<_, _> = child.get_envs().collect();
-        assert_eq!(
-            env[std::ffi::OsStr::new("LEONIDA_DLSS_INT8")],
-            Some(std::ffi::OsStr::new("m-int8"))
-        );
-        assert_eq!(
-            env[std::ffi::OsStr::new("LEONIDA_DLSS_INT8_DIR")],
-            Some(runtime.as_os_str())
-        );
+        assert_eq!(bias(&config), None);
+        config.launch.texture_sharpness = "auto-soft".into();
+        assert_eq!(bias(&config).as_deref(), Some("auto-soft"));
+        config.launch.texture_sharpness = "auto".into();
+        assert_eq!(bias(&config).as_deref(), Some("auto"));
+        config.launch.advanced = "LEONIDA_MIP_BIAS=-0.5".into();
+        assert_eq!(bias(&config).as_deref(), Some("-0.5"));
     }
 
     /// A PLAY config on a temporary game folder, and the launcher folder to start it from.

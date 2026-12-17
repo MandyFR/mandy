@@ -276,9 +276,7 @@ export class SettingsStore {
   }
 
   /**
-   * The theme, for the launcher and the game: the game gets the preset with the colours of config.json
-   * (LEONIDA_OVERLAY_THEME), so the colours an older launcher's palette editor saved go, or they would stay in F1 and F3
-   * over the theme picked here.
+   * The launcher's theme. The colours an older launcher's palette editor saved go: nothing reads them any more.
    */
   setTheme(id: ThemeId): void {
     this.#config.theme = { preset: THEME_PRESET[id], colors: {} }

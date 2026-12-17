@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { t } from '../../lib/i18n/index.svelte'
-  import { getFieldDimState, settingValue, streamlineWanting } from '../../lib/settings/rules'
+  import { settingValue, streamlineWanting } from '../../lib/settings/rules'
   import { messageOf } from '../../lib/util'
   import { useStores } from '../../lib/state/context'
   import Button from '../../lib/ui/Button.svelte'
@@ -12,13 +12,6 @@
   onMount(() => {
     if (!runtimes.checked) void runtimes.refresh()
   })
-  const int8Missing = $derived(
-    runtimes.checked &&
-      settings.config.launch.dlssInt8 !== 'off' &&
-      !getFieldDimState('dlssInt8', settings.values).disabled &&
-      runtimes.packages.some((pkg) => pkg.id === 'dlss-int8' && pkg.status === 'Missing'),
-  )
-
   // DLSS frame generation on an RTX 40 or 50: the game takes NVIDIA Streamline for it by itself, if it is there.
   const streamlineMissing = $derived(
     runtimes.checked && streamlineWanting(settings.values, hardware.current, runtimes.packages),
@@ -43,23 +36,6 @@
     }
   }
 </script>
-
-{#if int8Missing}
-  {@const name = t('settings.upscaling.runtime.int8')}
-  <div class="callout" role="note">
-    <span>{t('settings.upscaling.runtime.body', { name })}</span>
-    <span class="acts">
-      <Button
-        variant="primary"
-        small
-        disabled={runtimes.busy || !settings.config.paths.leonidaExe}
-        onclick={() => void runtimes.install('dlss-int8')}
-      >
-        {t('settings.upscaling.runtime.install', { name })}
-      </Button>
-    </span>
-  </div>
-{/if}
 
 {#if streamlineMissing}
   <div class="callout" role="note" data-testid="streamline-callout">

@@ -7,7 +7,6 @@
   "DLSS upscaling and frame generation for GeForce RTX.": "DLSS upscaling and frame generation for GeForce RTX.",
   "Every file of the package is there with its size.": "Every file of the package is there with its size.",
   "FSR upscaling and universal 2× frame generation for any Direct3D 12 GPU.": "FSR upscaling and universal 2× frame generation for any Direct3D 12 GPU.",
-  "Hardware INT8 Tensor Core acceleration for DLSS SR & Ray Reconstruction on GeForce RTX 20/30 (sdli1995/dlssg_for_sm86).": "Hardware INT8 Tensor Core acceleration for DLSS SR & Ray Reconstruction on GeForce RTX 20/30 (sdli1995/dlssg_for_sm86).",
   "High performance": "High performance",
   "Intel XeSS frame generation with XeLL (libxess_fg.dll, libxell.dll), from Intel's release: 2× on NVIDIA and AMD, up to 4× on Intel Arc. Downloaded only when XeFG is the frame generator; under Intel's licence (LICENSE.txt).": "Intel XeSS frame generation with XeLL (libxess_fg.dll, libxell.dll), from Intel's release: 2× on NVIDIA and AMD, up to 4× on Intel Arc. Downloaded only when XeFG is the frame generator; under Intel's licence (LICENSE.txt).",
   "Microsoft’s Direct3D 12 runtime.": "Microsoft’s Direct3D 12 runtime.",
