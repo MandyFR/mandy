@@ -425,6 +425,84 @@ pub(crate) fn stream_budget_elastic() -> bool {
     env_default_on(&ON, "LEONIDA_STREAM_BUDGET_ELASTIC", "elastic streamed pool budget on a small card")
 }
 
+/// Whether ray-tracing builds and structure copies that title calls record
+/// one after another, of one level and on different memory, run beside each
+/// other on the card (`LEONIDA_RT_PARALLEL_BLAS`; off unless asked for): the
+/// wait behind a call is put off until a command needs it
+/// (`crate::barriers::Recorder`). From another port (docs/credits.md).
+pub(crate) fn rt_parallel_blas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_RT_PARALLEL_BLAS", "ray-tracing builds of one level beside each other")
+}
+
+/// Whether the wait behind a buffer copy on the card is put off, and, where
+/// the next command is another such copy, made one with the wait ahead of it
+/// (`LEONIDA_COPY_BATCH_BARRIERS`; off unless asked for). From another port
+/// (docs/credits.md).
+pub(crate) fn copy_batch_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_COPY_BATCH_BARRIERS", "one wait between buffer copies in a row")
+}
+
+/// Whether a dispatch behind a barrier that ends a dispatch's writes waits
+/// for them alone, the draws' wait put off to the next command that is no
+/// dispatch (`LEONIDA_DISPATCH_SCOPES`; off unless asked for; acts on the
+/// barriers `LEONIDA_DEEP_BARRIERS` puts off). From another port
+/// (docs/credits.md).
+pub(crate) fn dispatch_scopes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_DISPATCH_SCOPES", "dispatches wait for dispatches, the draws' wait put off")
+}
+
+/// Whether the indirect dispatches that can pass the most groups of one
+/// dimension run in as many parts as the picture's size can fill, in place
+/// of four always (`LEONIDA_SMART_SPLIT`; off unless asked for;
+/// `crate::indirect` `parts_of`). From another port (docs/credits.md).
+pub(crate) fn smart_split() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_SMART_SPLIT", "large indirect dispatches in as many parts as the picture needs")
+}
+
+/// How far the waits of the title's barriers and of the layer's buffer
+/// copies are narrowed (`LEONIDA_DEEP_BARRIERS`; off unless asked for). `1`:
+/// what the DirectX specification shows to order the same work
+/// (`crate::barriers`, "Narrower waits"). `2`: a texture barrier from one
+/// read to another in one layout is left out too, whatever stages read. From
+/// another port (docs/credits.md).
+pub(crate) fn deep_barriers() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let level = deep_level(std::env::var_os("LEONIDA_DEEP_BARRIERS").as_deref());
+        tracing::info!(level, "perf: narrower waits of the title's barriers (LEONIDA_DEEP_BARRIERS)");
+        level
+    })
+}
+
+/// The level a value of `LEONIDA_DEEP_BARRIERS` asks for.
+fn deep_level(value: Option<&std::ffi::OsStr>) -> u8 {
+    match value.and_then(|v| v.to_str()).map(str::trim) {
+        Some("2") => 2,
+        _ => u8::from(flag_asked(value)),
+    }
+}
+
+/// Whether top levels are built for a fast build in place of a fast trace
+/// (`LEONIDA_RT_FAST_BUILD_TLAS`; off unless asked for): they are built anew
+/// every frame. From another port (docs/credits.md).
+pub(crate) fn rt_fast_build_tlas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_RT_FAST_BUILD_TLAS", "top levels built for a fast build")
+}
+
+/// Whether bottom levels that take no updates are built for a fast trace
+/// whatever the title asks (`LEONIDA_RT_PREFER_STATIC_TRACE`; off unless asked
+/// for): they are built once and traced every frame. From another port
+/// (docs/credits.md).
+pub(crate) fn rt_prefer_static_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_RT_PREFER_STATIC_TRACE", "bottom levels without updates built for a fast trace")
+}
+
 /// Whether a build is checked again when it is recorded against the bytes the
 /// call placed it in, in a committed block of the title's structure memory as
 /// in a reserved one (`crate::rt` `build_write_size`; on by default, `0` checks
@@ -472,7 +550,7 @@ pub(crate) fn worth_saying(n: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_on_value, flag_asked, flag_on, source};
+    use super::{deep_level, default_on_value, flag_asked, flag_on, source};
     use std::ffi::OsStr;
 
     #[test]
@@ -497,6 +575,13 @@ mod tests {
         assert!(!flag_asked(None));
         for v in ["", "0", "off", "no", "2"] {
             assert!(!flag_asked(Some(OsStr::new(v))), "{v:?} should leave it off");
+        }
+    }
+
+    #[test]
+    fn narrower_barriers_have_two_levels_and_are_off_unless_asked_for() {
+        for (value, level) in [(None, 0), (Some("0"), 0), (Some("off"), 0), (Some("1"), 1), (Some(" on "), 1), (Some("2 "), 2), (Some("3"), 0)] {
+            assert_eq!(deep_level(value.map(OsStr::new)), level, "{value:?}");
         }
     }
 

@@ -182,6 +182,16 @@ What Mandy takes from each project, file by file. The short list is in the READM
   descriptions read from title memory in one read each, in place first (`crates/leonida-gpu/src/rt/opt.rs`, `Records` and
   `read_bytes` in `crates/leonida-gpu/src/rt.rs`, `crates/leonida-gpu/src/bvh.rs`; `LEONIDA_RT_PREBUILD_MEMO`, `LEONIDA_RT_ONE_READ`, `LEONIDA_RT_FAST_READ`),
   taken nearly as written there with their tests; the switches, off by default, and the counts' line are written here.
+  its `a712fff` (v0.6.2) is the source of the work on the card's waits in `crates/leonida-gpu/src/barriers.rs`,
+  `crates/leonida-gpu/src/barriers/recorder.rs` and `crates/leonida-gpu/src/rt.rs`: ray-tracing builds and structure
+  copies beside each other, with the wait behind them put off (`LEONIDA_RT_PARALLEL_BLAS`), and what they are built for
+  (`LEONIDA_RT_FAST_BUILD_TLAS`, `LEONIDA_RT_PREFER_STATIC_TRACE`); one wait between
+  buffer copies in a row (`LEONIDA_COPY_BATCH_BARRIERS`); the title's barriers
+  joined and narrowed (`LEONIDA_DEEP_BARRIERS`, `LEONIDA_DISPATCH_SCOPES`). Its flush ahead of each
+  place that records a command is made here by the list itself (`Recorder`), and the stages, the tests and the device
+  tests are written here.
+  The parts of large indirect dispatches by the picture's size (`LEONIDA_SMART_SPLIT`,
+  `crates/leonida-gpu/src/indirect.rs`) come from the same source.
 - **Kestrel** (GPL-3.0), version 0.15: the early send of the copies queued before a submission to the copy queue
   (`LEONIDA_COPY_EARLY`, `crates/leonida-gpu/src/host.rs` `Host::copy_early`), reimplemented on our submission path.
 - **[larp-more-better/larp-more-better](https://github.com/larp-more-better/larp-more-better)** (GPL-3.0-or-later),

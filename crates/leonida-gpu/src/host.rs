@@ -3748,10 +3748,10 @@ fn lately_place(address: usize, places: usize) -> usize {
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
-    pub(crate) list: ID3D12GraphicsCommandList,
-    /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
-    /// (`crate::barriers`): cast once when the list is made.
-    pub(crate) list7: ID3D12GraphicsCommandList7,
+    /// The D3D12 list, with the barriers it still owes
+    /// (`crate::barriers::Recorder`): any command recorded through it has
+    /// them recorded first.
+    pub(crate) list: crate::barriers::Recorder,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -8461,8 +8461,7 @@ impl Host {
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
             Ok(HostList {
-                list,
-                list7,
+                list: crate::barriers::Recorder::new(list, list7),
                 deferred: Mutex::default(),
                 held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
                 read_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
@@ -12940,6 +12939,7 @@ impl HostList {
     fn clear(&self) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
+        self.list.forget();
         {
             let mut deferred = self.deferred();
             deferred.clear();
@@ -21375,8 +21375,7 @@ pub(crate) mod pix_test_support {
         let list = unsafe { ID3D12GraphicsCommandList::from_raw(raw.cast()) };
         let list7 = unsafe { ID3D12GraphicsCommandList7::from_raw(raw.cast()) };
         let host_list = HostList {
-            list,
-            list7,
+            list: crate::barriers::Recorder::new(list, list7),
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             read_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),

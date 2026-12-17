@@ -1318,6 +1318,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         refused: Mutex::new(None),
         fsr,
     };
+    crate::indirect::renders([ctx.max_render, ctx.max_upscale]);
     tracing::info!(
         upscaler = name(upscaler),
         flags = format_args!("{:#x}", ctx.flags),
