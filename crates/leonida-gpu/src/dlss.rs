@@ -223,6 +223,16 @@ pub fn ask_scale(scale: f64) {
 /// its request is the byte at `request`.
 pub fn reset_hooked(request: usize) {
     RESET_REQUEST.store(request, Relaxed);
+    // Before the title starts: its first samplers come before its first
+    // frame reset.
+    tell_mip_bias(asked_for());
+}
+
+/// Tells the samplers' bias (`crate::mip_bias`) the scale `choice` renders
+/// at, or that no upscaler answers.
+fn tell_mip_bias(choice: u64) {
+    let active = wanted() && NOT_USED.get().is_none() && upscaler_of(choice) != OWN;
+    crate::mip_bias::set_scale(active.then(|| f32::from_bits(choice as u32)));
 }
 
 /// The begin of the render thread's frames is hooked
@@ -325,6 +335,7 @@ pub(crate) fn on() -> bool {
 pub fn resetting() {
     crate::slotfree::frame_reset();
     let asked = asked_for();
+    tell_mip_bias(asked);
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
         tracing::info!(

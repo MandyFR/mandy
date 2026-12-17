@@ -884,6 +884,13 @@ pub(crate) fn bufobj_written_pages() -> bool {
         && env_asked(&ON, "LEONIDA_BUFOBJ_WRITTEN_PAGES", "a buffer object's written pages go up at a lock's close, not all of it")
 }
 
+/// Whether a console sampler's secondary level bias is added to its first, as
+/// the console does (off by default: it was left out, and changes the image).
+pub(crate) fn secondary_mip_bias() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_SECONDARY_MIP_BIAS", "the console samplers' secondary mip bias is added")
+}
+
 /// Whether the compaction's textures are chosen and their new places made on
 /// a thread of the layer's own (`crate::mips` `compaction`; off by default),
 /// not on the submitting thread under the submission lock.
