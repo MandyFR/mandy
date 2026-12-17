@@ -769,7 +769,9 @@ pub fn unlocking(lock: Lock) {
         crate::bufobj::lock_closing(&object);
         let began = std::time::Instant::now();
         let how = crate::shadow::object_written(&object);
-        crate::submitpath::closed(began.elapsed());
+        if matches!(how, crate::bufobj::Closed::Sent) {
+            crate::submitpath::closed(began.elapsed());
+        }
         crate::bufobj::closed(&object, how);
         return;
     }
@@ -796,7 +798,9 @@ pub fn unlocking(lock: Lock) {
     if seen.is_some() && is_taken(&resource) {
         let began = std::time::Instant::now();
         let now = crate::shadow::taken_written(resource.memory as u64);
-        crate::submitpath::closed(began.elapsed());
+        if now == Some(true) {
+            crate::submitpath::closed(began.elapsed());
+        }
         if registry_on()
             && let Some(b) = registry().get_mut(&resource.memory)
         {

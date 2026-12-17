@@ -12553,9 +12553,6 @@ impl Host {
         held: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         sendprep::begin();
-        // This thread submits: its write-lock closes count on the
-        // submitters' line too (`crate::submitpath`).
-        crate::submitpath::submitting();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -12986,6 +12983,9 @@ impl Host {
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
+        // Their time on this thread (`crate::submitpath`), set beside the
+        // in-place writes that replace them.
+        let sends_began = std::time::Instant::now();
         if crate::perf_flags::opt_copy_batch() {
             self.small_and_heap_send(this_submission);
         } else {
@@ -13002,12 +13002,14 @@ impl Host {
         // The clears of copies made since the uploads were taken: before the
         // layer's own copies on the host queues and before the lists.
         self.flush_slab_zeros(this_submission);
+        crate::submitpath::sends_took(sends_began.elapsed());
         // Written in place the fed heap queued nothing for the sends
         // above: its writes in flight are met here
         // (`crate::heapfeed::before_lists`; one load where it is fed by
-        // copies).
-        crate::heapfeed::before_lists();
+        // copies). The lists are reached just before (`crate::submitpath`):
+        // the time since this thread's last enqueue, without that wait.
         crate::submitpath::lists_reached();
+        crate::heapfeed::before_lists();
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.
