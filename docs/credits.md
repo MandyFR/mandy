@@ -288,9 +288,12 @@ What Mandy takes from each project, file by file. The short list is in the READM
 - [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors, and the forks whose commits the
   code names where it takes them: [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
   [DexNom/VIctory](https://github.com/DexNom/VIctory),
-  [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD) and the cool_fox renderer.
+  [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD) and the cool_fox renderer. The pads
+  written down and played back (`LEONIDA_INPUT_RECORD`, `LEONIDA_INPUT_REPLAY`,
+  `crates/leonida-hle/src/modules/gameinput/tape.rs`) are adapted from trustno1-coder/VIctory-NVIDIA `1082df39e`.
 - [Darner](https://git.gtahub.st/TrustNo1/Darner) by TrustNo1 (GPL-3.0-or-later): among others the `nv-profile`
-  command (`crates/leonida-gpu/src/nvprofile.rs`) and the low-commit warning (`crates/leonida-gpu/src/low_commit.rs`);
+  command (`crates/leonida-gpu/src/nvprofile.rs`), the low-commit warning (`crates/leonida-gpu/src/low_commit.rs`) and
+  the mouse turning the camera without the stick (`LEONIDA_MOUSE_CAMERA`);
   the files name the Darner commits they follow.
 - [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (MIT): AMD's address library as Mesa ships it, followed by the
   texture layouts (`crates/leonida-formats/src/texture.rs`), and the GFX10 opcode names
@@ -358,6 +361,14 @@ What Mandy takes from each project, file by file. The short list is in the READM
   `dstorage/store.rs`), and its v0.7.6 of the samplers' level bias with an upscaler (`LEONIDA_MIP_BIAS`, off by
   default, `crates/leonida-gpu/src/mip_bias.rs`) and of the console samplers' secondary level bias added to the first
   (`LEONIDA_SECONDARY_MIP_BIAS`, `level_bias` in `crates/leonida-gpu/src/sampler.rs`), with their tests.
+  Its v0.7.3 is also the source of the extra DirectStorage workers of a burst (`LEONIDA_DSTORAGE_BURST`, off,
+  `crates/leonida-hle/src/modules/dstorage.rs`), of the recording threads held to the processors
+  (`LEONIDA_SUBRENDER_BY_CORES`, off, `by_cores` in `apps/leonida/src/subrender.rs`), of the emptied heaps of placed
+  buffers released later (`LEONIDA_HEAP_DEFER_RELEASE`, off, `crates/leonida-gpu/src/heapreap.rs`) and of the mip
+  handles looked up under a shared lock (`LEONIDA_MIPS_SHARED_READ`, off, `crates/leonida-gpu/src/mips.rs`), adapted.
+- The launcher downloads NVIDIA's `nvngx_latewarp.dll` (Reflex 2 Frame Warp), only on request, from the release
+  `latewarp-310.7` of `skuza-oss/vodka-runtimes`, with the SHA-256 that project's launcher pins; NVIDIA's signature
+  is checked too.
 - **[TrustNo1/Darner](https://github.com/TrustNo1/Darner)** (GPL-3.0-or-later): its `f5456b63` is the source of the
   non-uniform handles of views picked by a first-lane read that helper lanes have their own value of
   (`LEONIDA_HELPER_HANDLES`, `Lower::helper_address` in `crates/leonida-shader/src/emit/lower.rs`) and of its test.

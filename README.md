@@ -51,7 +51,7 @@ testers found it on 2026-12-13.
 
 | | |
 |---|---|
-| First start | the shader preparation with an empty cache, measured on 2026-12-13: about 22 minutes on an RTX 3090 with an i9-13900K, about 92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600 ([details](docs/pipeline-recipes.md)). Later starts take seconds |
+| First start | the shader preparation with an empty cache can take about 30 minutes on a mid-range card. Measured on 2026-12-13: about 22 minutes on an RTX 3090 with an i9-13900K, about 92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600 ([details](docs/pipeline-recipes.md)). Later starts take seconds |
 | What works | loading a save into the open world; walking and driving; keyboard and mouse, Xbox and PlayStation pads, each with its own button prompts ([controls](docs/controls-and-input.md)) |
 | Players' reports | RTX 4060 Laptop: about 20 to 29 frames a second (a player's first report of 2.0.2, 2026-12-14; settings not stated) |
 | Goal | a steady 30 rendered frames a second. **Not reached yet**: the frame rate is what most of the work goes into |
@@ -123,7 +123,7 @@ On its first start the launcher:
   Paths*);
 - **prepares the shaders before the first game**. This step is required: `leonida.exe` translates the game's shaders
   and compiles every pipeline of the list shipped with it (`pipeline-recipes.bin`) before the game starts, with a
-  progress bar under PLAY. Measured on this version with an empty cache: about 22 minutes on an RTX 3090 with an
+  progress bar under PLAY. It can take about 30 minutes on a mid-range card. Measured with an empty cache: about 22 minutes on an RTX 3090 with an
   i9-13900K, about 92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600. The time depends mostly on the processor: let it finish, it
   is not stuck. It is
   done once, and again after a graphics driver update (compiled pipelines are kept per driver) or a Mandy update

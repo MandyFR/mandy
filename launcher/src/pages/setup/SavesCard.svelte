@@ -43,7 +43,7 @@
       case 'mandyCopy':
         return t('setup.saves.copy', { when: format(source.copied, false) })
       case 'vodka':
-        return 'VODKA'
+        return t('setup.saves.other_port')
       default:
         return source.label
     }

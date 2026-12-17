@@ -112,7 +112,8 @@ describe('the shaders row', () => {
 
   test('not compiled yet: a recommendation with a compile action', () => {
     const row = rowOf('shaders', { prepare: 'not_prepared' })
-    expect(row).toMatchObject({ tone: 'rec', detail: 'Not compiled yet', action: { kind: 'compile' }, progress: null })
+    expect(row).toMatchObject({ tone: 'rec', detail: 'Not compiled yet: can take about 30 min on a mid-range card' })
+    expect(row).toMatchObject({ action: { kind: 'compile' }, progress: null })
     expect(row.title).toBe('Shaders')
   })
 

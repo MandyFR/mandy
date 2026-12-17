@@ -40,12 +40,12 @@ Two possibilities:
 
 ### 5. Do I still need NVIDIA Profile Inspector? Why did Profile Inspector not stop my crashes?
 - **With Mandy's `leonida.exe`:** **No** — just run `& "C:\path\to\Leonida\bin\leonida.exe" nv-profile --mb 2048` (or `1024` on 8 GB GPUs) once from an **Administrator PowerShell**.
-- **Why manual Profile Inspector failed for many people:** Early guides copied from older builds told users to add `victory.exe` in step 10 instead of **`leonida.exe`**! Because the executable is named **`leonida.exe`**, adding `victory.exe` leaves `leonida.exe` at the default 512 MiB heap (our startup `[advisor]` warns you if `leonida.exe` is still at 512 MiB).
+- **Why manual Profile Inspector failed for many people:** Early guides copied from older builds told users to add another program's name in step 10 instead of **`leonida.exe`**! Because the executable is named **`leonida.exe`**, any other name leaves `leonida.exe` at the default 512 MiB heap (our startup `[advisor]` warns you if `leonida.exe` is still at 512 MiB).
 - **Manual NVIDIA Profile Inspector steps (if using stock `leonida.exe`):**
   1. Open `nvidiaProfileInspector.exe`, click **Create new profile** (sun/star icon), name it `leonida`.
   2. Enable the **Show unknown settings** filter icon (top bar) so hidden driver hex keys appear.
   3. Find **`0x001ABC0F`** and set it to **`0x80000000`** (2 GB, for 12 GB+ GPUs) or **`0x40000000`** (1 GB, for 8–10 GB GPUs).
-  4. Click **Add application to current profile** and select **`Leonida\bin\leonida.exe`** *(NOT `victory.exe`!)*.
+  4. Click **Add application to current profile** and select **`Leonida\bin\leonida.exe`** *(no other name)*.
   5. Click **Apply changes** (top right).
 - **If an NVIDIA device-removal crash persists after correcting the shader heap:** follow the [D3D12 device-removal diagnostics](troubleshooting-and-crashes.md#2-detailed-fixes-for-common-errors). `LEONIDA_D3D12_DRED=1` records the command list and faulting GPU address. In older logs, `no breadcrumbs (0x887A0004)` means DRED data was unavailable; it is not necessarily the device-removal reason.
 
@@ -73,7 +73,7 @@ Two possibilities:
 
 ### 8. Copying saves crashed Leonida or started a new game from scratch!
 - **Started from scratch:** The active profile directory is normally `Leonida\data\7952987A\` when using the bundled `series-s.cmd` / `series-x.cmd` launchers, which set `LEONIDA_DATA_DIR` to the package's `data` folder. For a custom launcher, check its `LEONIDA_DATA_DIR`; `leonida.exe config` prints the effective `data_dir` when run in the same environment. If `LEONIDA_DATA_DIR` is unset, the Windows default is `%LOCALAPPDATA%\leonida\data`. Copy **both** `saves\` **and** `storage\` into that profile directory, with no extra nested folder.
-- **Crashed on launch after copying:** Do **NOT** copy `settings.ini` or `temp\` from Darner/VIctory — only copy the **`saves`** and **`storage`** folders! Delete `Leonida\data\7952987A\settings.ini` if you accidentally copied another port's settings file.
+- **Crashed on launch after copying:** Do **NOT** copy `settings.ini` or `temp\` from another port — only copy the **`saves`** and **`storage`** folders! Delete `Leonida\data\7952987A\settings.ini` if you accidentally copied another port's settings file.
 
 ---
 

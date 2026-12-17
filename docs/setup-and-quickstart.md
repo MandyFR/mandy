@@ -80,7 +80,7 @@ Since **v1.1.8 (#852)**, `leonida.exe` automatically prefers high-performance ha
 > **Prefer separate one-click launchers for KB+M, Xbox, and PlayStation gamepads?** See [docs/launchers/README.md](launchers/README.md) for pure-ASCII `.bat` templates with matching on-screen prompts (`keys` / `xbox` / `playstation` + DualSense adaptive triggers).
 
 ### Step 5 — The First Start Prepares the Pipelines
-Before the game window opens the first time, `leonida.exe` translates the game's shaders, puts the pipeline recipes shipped with it (`pipeline-recipes.bin`) into your pipeline book and makes every pipeline of it, in processes of its own (`leonida.exe first-start`); the console or the launcher shows the progress. It is done once per shipped list, and again for a new translation or driver, a leonida build that names compiled pipelines otherwise, or other replacement shaders (a folder `LEONIDA_SHADER_REPLACE` names; none by default): after a translation or replacement change that pass goes over the whole list again and compiles only what has no compiled file; after a driver update it compiles the whole list again (compiled pipelines are kept per driver). After a session in which the game met pipelines the list did not hold, the next start makes those before the game (`pipelines: the game met pipelines while playing that are not made yet`). When nothing is due, the start says `pipelines: the list was made before, nothing to make` and goes on. In the game, only a pipeline the list never saw is compiled, when the game first needs it; it is written in your book for the next start. The first start needs `pipeline-recipes.bin` beside `leonida.exe`: without it, it does nothing.
+Before the game window opens the first time, `leonida.exe` translates the game's shaders, puts the pipeline recipes shipped with it (`pipeline-recipes.bin`) into your pipeline book and makes every pipeline of it, in processes of its own (`leonida.exe first-start`); the console or the launcher shows the progress. It can take about 30 minutes on a mid-range card. It is done once per shipped list, and again for a new translation or driver, a leonida build that names compiled pipelines otherwise, or other replacement shaders (a folder `LEONIDA_SHADER_REPLACE` names; none by default): after a translation or replacement change that pass goes over the whole list again and compiles only what has no compiled file; after a driver update it compiles the whole list again (compiled pipelines are kept per driver). After a session in which the game met pipelines the list did not hold, the next start makes those before the game (`pipelines: the game met pipelines while playing that are not made yet`). When nothing is due, the start says `pipelines: the list was made before, nothing to make` and goes on. In the game, only a pipeline the list never saw is compiled, when the game first needs it; it is written in your book for the next start. The first start needs `pipeline-recipes.bin` beside `leonida.exe`: without it, it does nothing.
 
 Right after the title starts, it lands on its idle screen, which can look like a plain grey screen that waits for a **Start** press — that is expected, not a hang. Press **Enter** (keyboard) or **Start**/**A** (controller) to continue to the title menu.
 
@@ -95,14 +95,13 @@ Right after the title starts, it lands on its idle screen, which can look like a
 
 ---
 
-## 4. Migrating Game Saves (Darner / VIctory / FoxHound ↔ Leonida)
+## 4. Migrating Game Saves (from or to another port)
 
-Saves are **100% compatible** across Darner, VIctory, FoxHound, and Leonida because they all use the same Xbox save container format — **as long as you copy BOTH `saves` and `storage` into the exact folder level**:
+Saves are **100% compatible** between Leonida and the other ports of the game that use the same Xbox save container format — **as long as you copy BOTH `saves` and `storage` into the exact folder level**:
 
 1. **Close the game completely.**
 2. Open your source save directory:
-   - **Darner:** `%LOCALAPPDATA%\darner\data\7952987A\`
-   - **VIctory / FoxHound:** `%LOCALAPPDATA%\victory\data\7952987A\`
+   - the `7952987A` folder in the other port's data folder, often `%LOCALAPPDATA%\<its name>\data\7952987A\`
 3. Copy **both** the **`saves`** folder and the **`storage`** folder.
 4. Paste both folders into the active data directory's `7952987A` folder:
    - **Bundled-launcher example** (`series-s.cmd` / `series-x.cmd`): `Leonida\data\7952987A\saves\` and `Leonida\data\7952987A\storage\`, because those launchers set `LEONIDA_DATA_DIR` to the package's `data` folder.
@@ -165,8 +164,7 @@ On RTX 40 Ada and RTX 50 Blackwell, `LEONIDA_MFG_UNLOCKER=1` enables leonida's b
    - `<exe dir>\..\mfg\` (for example `Leonida\mfg\`)
    - `%LOCALAPPDATA%\leonida\mfg\`
    - `%LOCALAPPDATA%\leonida\mfg-unlocker\`
-   - `%LOCALAPPDATA%\darner\mfg\`
-   - `%LOCALAPPDATA%\darner\mfg-unlocker\`
+   - the same two folders another port keeps under `%LOCALAPPDATA%`
    - then `<exe dir>\winmm.dll` (beside `leonida.exe`)
 
    Or set `LEONIDA_MFG_UNLOCKER_DLL` to the full path of that DLL (this alone is enough; `LEONIDA_MFG_UNLOCKER=1` is then not required). A `winmm.dll` beside `leonida.exe` is also the delay-loaded proxy; if that file is already loaded, it is reused as the unlocker.

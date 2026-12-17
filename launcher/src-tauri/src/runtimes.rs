@@ -294,7 +294,7 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "dlss-latewarp",
         title: "NVIDIA Reflex 2 Frame Warp 310.7",
-        detail: "NVIDIA's nvngx_latewarp.dll, used only by Frame Warp (off by default, F1 > Frames). Downloaded from a third-party repository (skuza-oss/vodka-runtimes), not from NVIDIA or Mandy; its SHA-256 and NVIDIA signature are checked. Downloaded only on request.",
+        detail: "NVIDIA's nvngx_latewarp.dll, used only by Frame Warp (off by default, F1 > Frames). Downloaded from a third-party repository, not from NVIDIA or Mandy; its SHA-256 and NVIDIA signature are checked. Downloaded only on request.",
         folder: "dlss",
         source: Source::Files {
             base: "https://github.com/skuza-oss/vodka-runtimes/releases/download/latewarp-310.7",
