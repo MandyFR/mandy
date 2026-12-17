@@ -1327,6 +1327,57 @@ static TABLES: AtomicU64 = AtomicU64::new(0);
 /// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
 static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
 
+/// With `LEONIDA_RT_TRIM_TABLES`, once a second: a change of bottom levels
+/// can be followed by a long gap with no top-level build. No list can take
+/// the old [`Live`] then, but the cache still holds its position ranges, slab
+/// ranges and spans. It is let go if it was obsolete at the previous sweep
+/// already, so that ordinary rebuilds replace it; retired, and the lists and
+/// top levels that use it hold their own references ([`Holds`]).
+pub(crate) fn trim_live_tables() {
+    static PREVIOUS: AtomicU64 = AtomicU64::new(0);
+    if !crate::perf_flags::rt_trim_tables() {
+        return;
+    }
+    if let Some(old) = take_stale_tables(&LIVE, BOTTOMS.load(Ordering::Acquire), &PREVIOUS) {
+        crate::host::retire(old);
+        TABLES_TRIMMED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Tables let go by [`trim_live_tables`] since the start.
+static TABLES_TRIMMED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn tables_trimmed() -> u64 {
+    TABLES_TRIMMED.load(Ordering::Relaxed)
+}
+
+/// The table kept in `cache` if it was made before the count `previous` of
+/// the last call; `current` is kept for the next.
+fn take_stale_tables<T>(cache: &Mutex<Option<(u64, T)>>, current: u64, previous: &AtomicU64) -> Option<T> {
+    let cutoff = previous.swap(current, Ordering::Relaxed).min(current);
+    // Skip a busy cache: a rebuild holds it.
+    let mut kept = cache.try_lock().ok()?;
+    kept.take_if(|(at, _)| *at < cutoff).map(|(_, live)| live)
+}
+
+#[cfg(test)]
+#[test]
+fn stale_tables_go_at_the_second_sweep_and_a_recording_keeps_its_own() {
+    let cache = Mutex::new(Some((5, Arc::new(1))));
+    let previous = AtomicU64::new(0);
+    let recording = cache.lock().unwrap().as_ref().unwrap().1.clone();
+    assert!(take_stale_tables(&cache, 5, &previous).is_none());
+    assert!(take_stale_tables(&cache, 5, &previous).is_none(), "current");
+    assert!(take_stale_tables(&cache, 6, &previous).is_none(), "obsolete since the last sweep only");
+    {
+        let _busy = cache.lock().unwrap();
+        assert!(take_stale_tables(&cache, 6, &previous).is_none());
+    }
+    let old = take_stale_tables(&cache, 6, &previous).unwrap();
+    assert!(Arc::ptr_eq(&old, &recording));
+    assert!(take_stale_tables(&cache, 7, &previous).is_none(), "empty");
+}
+
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {

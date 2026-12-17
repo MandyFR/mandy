@@ -84,5 +84,11 @@ fn parts() -> Vec<String> {
         mb(from),
         mb(to),
     );
-    vec![placed, copies, scratch, structures]
+    let chunks = format!(
+        "{} idle chunks unmapped early (LEONIDA_SPARSE_FAST_IDLE), {} tables of bottom levels let go \
+         (LEONIDA_RT_TRIM_TABLES)",
+        crate::sparse::early(),
+        crate::rt::tables_trimmed(),
+    );
+    vec![placed, copies, scratch, structures, chunks]
 }

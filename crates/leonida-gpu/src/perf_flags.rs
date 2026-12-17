@@ -437,6 +437,21 @@ pub(crate) fn rt_compact_prebuilt() -> bool {
     env_asked(&ON, "LEONIDA_RT_COMPACT_PREBUILT", "prebuilt ray-tracing structures compacted")
 }
 
+/// Whether the cached table of bottom levels goes once obsolete for a second
+/// or two (`LEONIDA_RT_TRIM_TABLES`, `crate::rt`; off by default).
+pub(crate) fn rt_trim_tables() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_RT_TRIM_TABLES", "obsolete tables of bottom levels let go")
+}
+
+/// Whether an idle chunk of a reserved buffer is unmapped after half a second
+/// instead of two while the card is over its budget
+/// (`LEONIDA_SPARSE_FAST_IDLE`, `crate::sparse`; off by default).
+pub(crate) fn sparse_fast_idle() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_SPARSE_FAST_IDLE", "idle chunks unmapped sooner over the budget")
+}
+
 /// Whether descriptor record readers use 4,096 hashed stripes and sleep on
 /// the stripe's word (`WaitOnAddress`) after 32 spins, instead of 64 stripes
 /// and 2,048 spins then 1 ms sleeps (`LEONIDA_DESCRIPTOR_READ_PARK`,
