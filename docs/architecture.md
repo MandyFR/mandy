@@ -89,6 +89,18 @@ per-lane branches, and vector instructions keep a guard only where a lane can re
 (`v_readfirstlane_b32`) is traced to the per-lane value that gives each lane its own, and accessed with a non-uniform
 heap index. `leonida translate` runs every shader it finds through these and lists what they cannot handle yet.
 
+Before a release, with the game's folder (a few minutes; it needs no card):
+
+```powershell
+$env:LEONIDA_SHADER_REPLACE = '0'; $env:LEONIDA_HOST_NVIDIA = '1'; $env:LEONIDA_HOST_MAX_WAVE = '32'
+leonida.exe translate <game folder> --validate --strict
+```
+
+`--strict` ends in an error, with a `BROKEN` line each, if a program neither translates nor has a replacement in use,
+or if a ray program of the sites table (`crates/leonida-shader/src/emit/sites`) kept the
+console's structure walks; the passes of such a program would be skipped, or slow, in the game. What the validator refuses
+is counted by reason above it, and does not make the command fail.
+
 Hand-written replacements for some shaders live in [`shaders/replace`](../shaders/replace) and ship beside
 `leonida.exe` as `shader-replace\`. Which sources make up the translation's cache key is listed in
 `leonida_shader::sources()` (`crates/leonida-shader/src/lib.rs`): a change there invalidates the players' translated

@@ -353,14 +353,24 @@ pub fn track(
         out.waterfall.compares.extend(proof.compares);
         out.waterfall.reads.extend(proof.reads);
     }
-    // Unproven, an offset read stays the first lane's (one uniform entry),
-    // which is what the hardware reads outside a waterfall loop.
+    // Outside a proven waterfall, an offset stays wave-uniform unless the RT
+    // site checker proved these descriptor picks can be read per lane.
+    let rt_site = (!offset_at.is_empty()).then(|| crate::emit::sites::first_synthetic(p)).flatten();
     for (block, (accesses, mut reads, loads)) in offset_at {
         reads.sort_unstable();
         reads.dedup();
         if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
             out.waterfall.compares.extend(proof.compares);
             out.waterfall.reads.extend(proof.reads);
+            out.waterfall.loads.extend(loads);
+        } else if rt_site.is_some_and(|site| reads.iter().all(|&v| {
+            t.defs[v.0 as usize].is_some_and(|at| {
+                let read = t.inst(at);
+                read.name() == "v_readfirstlane_b32"
+                    && crate::emit::sites::own_lane_read(site, read.machine.offset)
+            })
+        })) {
+            out.waterfall.reads.extend(reads);
             out.waterfall.loads.extend(loads);
         }
     }

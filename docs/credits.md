@@ -332,6 +332,12 @@ What Mandy takes from each project, file by file. The short list is in the READM
 - **dilih's fork of larpcity/larp** (GPL-3.0-or-later), version 1.4.2 (`3cce948`): 64-bit integer compares and the
   carry of `v_mad_u64_u32` made dword by dword (`LEONIDA_DWORD_COMPARES`, `Lower::compare64`), which it credits to Tom
   Stefanou (`1c7f13e89`) and DILIH (`79c0c93f9`). Written here: one function for both, and the test over every compare.
+- **[larp-more-better/larp-more-better](https://github.com/larp-more-better/larp-more-better)** v0.6.3
+  (GPL-3.0-or-later): the sites of the ray programs' structure walks (`crates/leonida-shader/src/emit/sites.rs`,
+  `emit/sites/`, 64 programs and 397 sites, with the site finder and the tests), their lowering to host ray queries
+  (`emit/rayquery.rs`), the box test's slack (`emit/intersect.rs`, `bvh.rs`), the larger budget of the sites' proof
+  (`structure_rt_sites` in `structure.rs`) and the lane's own descriptor picks (`resource.rs`), renamed. Left out: the
+  triangle positions of shader model 6.10. Written here: the cache key's parts and `leonida translate --strict`.
 - **larp-more-better** (GPL-3.0-or-later), version 0.6.2 (`a712fff`): read for what it does on AMD cards; its copy
   queue without a global barrier on them is the same rule as `LEONIDA_COPY_QUEUE_BARRIER`. The card's own maximum,
   minimum and conversion to 16 bits there (`LEONIDA_OWN_FLOATS`, `max_min_in` and `f16_bits` in

@@ -29,6 +29,7 @@ fn relative(path: &Path) -> String {
 /// (`leonida_shader::emit::rules_for`).
 fn exempt(relative: &str) -> bool {
     relative == "emit/sites/table.rs"
+        || relative.starts_with("emit/sites/table/")
         || (relative.starts_with("emit/by_hash/") && relative.ends_with(".rs"))
 }
 
