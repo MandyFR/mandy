@@ -226,7 +226,7 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
     // into it.
     let list = unsafe { &*this.cast::<List>() };
     (list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()))
-        .map(|h| h.list.as_raw() as usize)
+        .map(|h| h.list.address())
         .collect()
 }
 
@@ -1895,12 +1895,18 @@ extern "system" fn clear_rtv(
     #[cfg(feature = "diagnostics")]
     crate::passrec::clear(list, record.resource as usize, || format!("colour to {color:?}, {count} rectangles"));
     const RENDER_TARGET: u32 = 0x4;
+    uses(list, record.resource, RENDER_TARGET);
+    if list.list.note_clear_colour(|| crate::deferrec::ClearColour {
+        texture: texture.clone(),
+        desc: record.desc(),
+        colour: *color,
+        rects: rects.map(<[_]>::to_vec),
+    }) {
+        return;
+    }
     let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
-    unsafe {
-        uses(list, record.resource, RENDER_TARGET);
-        list.list.ClearRenderTargetView(rtv, color, rects);
-    }
+    unsafe { list.list.ClearRenderTargetView(rtv, color, rects) };
 }
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
@@ -1948,6 +1954,16 @@ extern "system" fn clear_dsv(
     uses(list, record.resource, DEPTH_WRITE);
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    if list.list.note_clear_depth(|| crate::deferrec::ClearDepth {
+        texture: texture.clone(),
+        desc: record.depth_desc(),
+        flags: D3D12_CLEAR_FLAGS(flags as i32 & 3),
+        depth,
+        stencil,
+        rects: rects.map(<[_]>::to_vec),
+    }) {
+        return;
     }
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.

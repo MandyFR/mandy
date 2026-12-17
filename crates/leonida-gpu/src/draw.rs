@@ -3325,6 +3325,8 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
         self.targets.clear();
+        // (Noted for a thread of ours, the views are made by that thread.)
+        let mut noted = list.list.noting().then(crate::deferrec::TargetSet::default);
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
         for record in &self.target_views {
@@ -3339,14 +3341,20 @@ impl State {
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
                 if let Some(desc) = null {
-                    rtvs.push(host.rtv(rtvs.len() as u32, None, Some(&desc)));
+                    match &mut noted {
+                        Some(set) => set.colours.push((None, Some(desc))),
+                        None => rtvs.push(host.rtv(rtvs.len() as u32, None, Some(&desc))),
+                    }
                 }
                 continue;
             };
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
+            match &mut noted {
+                Some(set) => set.colours.push((Some(texture.clone()), record.desc())),
+                None => rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref())),
+            }
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
@@ -3356,9 +3364,18 @@ impl State {
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
+            if let Some(set) = &mut noted {
+                set.depth = Some((texture.clone(), record.depth_desc()));
+                return None;
+            }
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
+        if let Some(set) = noted {
+            list.list.targets(set);
+            self.scratch.rtvs = rtvs;
+            return;
+        }
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -3512,8 +3529,7 @@ impl State {
         } else {
             // The title set none: none of ours stays set (the depth target
             // of the pass that draws a twin into its depth plane).
-            // SAFETY: an open list.
-            unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
+            list.list.targets(crate::deferrec::TargetSet::default());
         }
         if self.topology_set {
             emit_topology(list, self.topology);
@@ -5832,8 +5848,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
+            && {
+                {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     #[cfg(not(feature = "diagnostics"))]
@@ -5846,7 +5862,7 @@ impl State {
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
                     let _work = crate::phasework::enter(crate::phasework::Kind::CardDraw);
                     // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
+                    unsafe { list.list.DispatchMesh(x, 1, 1) };
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
@@ -5856,7 +5872,6 @@ impl State {
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
-                Err(_) => false,
             };
         self.queried(list, ran);
         if !ran {

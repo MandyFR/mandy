@@ -4209,7 +4209,7 @@ impl PlanePass {
 /// nothing of the title's after it, or has the title's state set again
 /// (`HostList::pass_state_left`).
 fn record_plane_pass(
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::barriers::Recorder,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
 ) {
@@ -4276,7 +4276,7 @@ fn record_plane_pass(
                 },
                 ..Default::default()
             };
-            let target = host.dsv(depth, Some(&target));
+            let target = crate::deferrec::TargetSet { colours: Vec::new(), depth: Some((depth.clone(), Some(target))) };
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
             let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: pass.cpu + (slot * pass.step) as usize,
@@ -4291,7 +4291,7 @@ fn record_plane_pass(
                     .CreateShaderResourceView(plane, Some(&view), cpu);
                 crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
                 list.SetGraphicsRootDescriptorTable(0, gpu);
-                list.OMSetRenderTargets(0, None, false, Some(&target));
+                list.targets(target);
                 list.RSSetViewports(&[D3D12_VIEWPORT {
                     TopLeftX: 0.0,
                     TopLeftY: 0.0,
@@ -4342,7 +4342,7 @@ fn twin_copy_indices(sub: [u32; 6], mips: u32, slices: u32) -> Vec<u32> {
 /// copies as they are; or, for the twin of a stencil plane, that plane
 /// alone and whole, through the twin's buffer.
 fn record_twin_copy(
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::barriers::Recorder,
     depth: &crate::resource::HostTexture,
     twin: &crate::resource::Twin,
     sub: [u32; 6],
@@ -11644,7 +11644,7 @@ impl Host {
         crate::poolheap::send(self);
         self.object_send(number, &mut submitted);
         let from = submitted[crate::queues::GRAPHICS];
-        let real = list.list.cast().ok();
+        let real = list.list.to_send();
         let copy_sent = real.is_some();
         let compute_before = self.present_compute_cutoff(&submitted);
         let mut touch = Touch { from, ..Touch::default() };
@@ -11951,6 +11951,9 @@ impl Host {
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
+        // With `LEONIDA_DEFERRED_RECORD`, the lists to wait for before the
+        // send, and their places in `lists`.
+        let mut recorded_late: Vec<(usize, &HostList)> = Vec::new();
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         #[cfg(feature = "diagnostics")]
         let mut first_use_lists: Vec<&HostList> = Vec::new();
@@ -12034,9 +12037,16 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                let real = list.list.cast().ok();
+                // (A list a thread of ours may still be recording is taken
+                // just before the send, its place kept.)
+                let real = if crate::deferrec::on() {
+                    recorded_late.push((lists.len(), *list));
+                    None
+                } else {
+                    list.list.to_send()
+                };
                 #[cfg(feature = "diagnostics")]
-                if real.is_some() && crate::texture_first_use::enabled() {
+                if (real.is_some() || crate::deferrec::on()) && crate::texture_first_use::enabled() {
                     first_use_lists.push(list);
                 }
                 lists.push(real);
@@ -12213,6 +12223,21 @@ impl Host {
         } else {
             None
         };
+        if !recorded_late.is_empty() {
+            let started = std::time::Instant::now();
+            if crate::deferrec::helps() && recorded_late.len() > 1 {
+                // What no thread has begun on is made here, the most first:
+                // the threads of ours take the rest meanwhile.
+                let waiting: Vec<usize> = recorded_late.iter().map(|(_, list)| list.list.waiting()).collect();
+                for at in crate::deferrec::longest_first(&waiting) {
+                    recorded_late[at].1.list.help();
+                }
+            }
+            for (at, list) in recorded_late {
+                lists[at] = list.list.to_send();
+            }
+            crate::deferrec::joined(started);
+        }
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
@@ -12600,8 +12625,8 @@ impl Host {
             let mut node = crumbs.pHeadAutoBreadcrumbNode;
             while let Some(p) = node.as_ref() {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
-                let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
-                let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
+                let ours = p.pCommandList.as_ref().map(|l| l.as_raw() as usize);
+                let index = runs.iter().position(|r| Some(r.list.address()) == ours);
                 progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
                 node = p.pNext;
             }
@@ -12616,8 +12641,8 @@ impl Host {
                         "; a list stopped at command {done} of {} (op {})",
                         p.BreadcrumbCount, history[done as usize].0
                     ));
-                    let list = p.pCommandList.as_ref().map(|l| l.as_raw());
-                    let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
+                    let list = p.pCommandList.as_ref().map(|l| l.as_raw() as usize);
+                    let run = runs.iter().find(|r| Some(r.list.address()) == list);
                     // The k-th marker command is the k-th note.
                     let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
                         let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
@@ -12876,13 +12901,19 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
-        // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
-            fail(format_args!(
+        // (Closed by a thread of ours with `LEONIDA_DEFERRED_RECORD`, which
+        // tells the allocator then; a failure ends the run at the submission.)
+        let closer = || {
+            let leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+            leases[LEASE_LIST].as_ref().and_then(|lease| lease.closer())
+        };
+        match self.list.close(closer) {
+            Ok(true) => {}
+            Ok(false) => self.closed_side(LEASE_LIST),
+            Err(e) => fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
-            ));
+            )),
         }
-        self.closed_side(LEASE_LIST);
     }
 
     /// Opens the list for recording on one of this thread's allocators,
@@ -12905,9 +12936,10 @@ impl HostList {
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
     pub(crate) fn open(&self) {
-        if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
+        if let Err(e) = self.open_side(LEASE_LIST, self.list.to_reset()) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        self.list.opened();
     }
 
     /// Once the list's last submission finished, with the list closed: what
@@ -13338,11 +13370,11 @@ impl HostList {
         let Some(plane) = &twin.plane else { return };
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
-            crate::barriers::record_textures(&self.list, &[write]);
+            self.list.textures(&[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
             record_plane_pass(&self.list, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
-            crate::barriers::record_textures(&self.list, &[back]);
+            self.list.textures(&[back]);
         });
         self.pass_state.store(true, Ordering::Relaxed);
     }
@@ -13568,8 +13600,11 @@ impl HostList {
     }
 
     /// Marks this host list as title-owned so `Host::submit` may skip it when untouched.
+    /// Its calls may then be made by threads of ours (`crate::deferrec`).
     pub(crate) fn mark_title(&mut self) {
         self.title = true;
+        let is_open = self.leases.get_mut().unwrap_or_else(|e| e.into_inner())[LEASE_LIST].is_some();
+        self.list.defer(is_open);
     }
 
     /// Whether this host list is owned by a title command list (`crate::list`).
@@ -14205,12 +14240,11 @@ impl HostList {
         Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
     }
 
-    /// The budget's words in the card's own memory, if the list can zero
-    /// them itself (`WriteBufferImmediate`). The clamp charges them with
+    /// The budget's words in the card's own memory, which the list zeroes
+    /// itself (`WriteBufferImmediate`). The clamp charges them with
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
         let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -14220,9 +14254,6 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
-            return;
-        };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
@@ -14237,7 +14268,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            self.list.write_immediate(&zeros);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,

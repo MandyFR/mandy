@@ -2910,6 +2910,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
             let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
             // (What the list owes is recorded below, where this copy needs it: `raw`.)
+            let _direct = l.list.section();
             let Ok(l4) = l.list.raw().cast::<ID3D12GraphicsCommandList4>() else {
                 gone(m, dest);
                 return false;
@@ -3864,6 +3865,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let _work = crate::phasework::enter(crate::phasework::Kind::Structures);
     // (`raw`: what the list owes is recorded where these builds need it, below; every command
     // ahead of them goes through `l.list`, which records it first.)
+    let _direct = l.list.section();
     let Ok(l4) = l.list.raw().cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {

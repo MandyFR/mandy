@@ -1010,6 +1010,7 @@ pub(crate) fn record(ngx: &Ngx, list: &HostList, state: &mut crate::draw::State,
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "DLSS neural rendering (ours), over DLSS's output".to_owned());
     let Some(feature) = current(ngx, host, size) else { return };
+    let _direct = list.list.section();
     let l = &list.list;
     let pictures = [(output, typed(desc.Format)), (&feature.shown, PICTURE), (&feature.reworked, PICTURE)];
     writes_done(l);
