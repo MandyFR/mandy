@@ -727,6 +727,15 @@ pub(crate) fn mips_shows_together() -> bool {
     env_asked(&ON, "LEONIDA_MIPS_SHOWS_TOGETHER", "the mip handles a submission shows told under one lock each, not handle by handle")
 }
 
+/// Whether the title's automatic streamed pool budget on a card of 7 to
+/// under 10 GiB is three fifths of the card's, at most 4,000 MiB (the
+/// budgets of its categories with it), not a third (`crate::pager`
+/// `auto_stream_budget`; off by default). Read where that budget is set.
+pub(crate) fn stream_budget_fifths() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_STREAM_BUDGET_FIFTHS", "the automatic streamed pool budget of an 8 GB card is three fifths of it, not a third")
+}
+
 /// Whether the layer's own texture uploads ahead of a submission (texture
 /// objects', the mip handles', the texture events') go to the graphics queue
 /// in the same `ExecuteCommandLists` call as the title's lists
