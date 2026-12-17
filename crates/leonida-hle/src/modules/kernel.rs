@@ -449,12 +449,19 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
 /// priority on the Boat route"): standing still 28.55 against 26.95
 /// frames/s, moving onto the bridge 19.07 against 21.31 with a p99 of
 /// 271 against 123 ms, both intervals including zero and every moving run
-/// compiling pipelines; audio gaps up to 90 ms against 20 ms.
+/// compiling pipelines. Its audio captures (one run an arm, the longest
+/// silence standing still): 90 ms held at normal, 20 ms at "highest", 60 ms
+/// on that day's main, where nothing was held; on the bridge 50, 50 and 40.
+/// The title decodes Opus and runs its convolutions on threads of its own
+/// that ask for priority too: `LEONIDA_AUDIO_TITLE_PRIORITY` gives it to
+/// those alone (`super::audiothreads`).
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     // The title sees the last error the host's call leaves, not one of the
     // switch's first read or of the log.
     let error = host::last_error();
-    let given = priority_given(priority, priority_cap());
+    let capped = priority_given(priority, priority_cap());
+    let id = host::thread_id(thread);
+    let given = asked_priority(&mut asked_priorities(), id, priority, capped);
     host::set_last_error(error);
     let done = host::set_thread_priority(thread, given);
     if done != 0 && given != priority {
@@ -476,6 +483,55 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 /// The title's thread priority requests held at normal, and set, since the
 /// start (one the host refused is not counted).
 static PRIORITY_HELD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// What the cap knows of the title's threads, by thread id.
+#[derive(Default)]
+struct Asked {
+    /// The priority a thread asked for and did not get.
+    held: std::collections::HashMap<u32, i32>,
+    /// Threads that make sound and keep what they ask
+    /// (`LEONIDA_AUDIO_TITLE_PRIORITY`).
+    audio: std::collections::HashSet<u32>,
+}
+
+fn asked_priorities() -> std::sync::MutexGuard<'static, Asked> {
+    static ASKED: std::sync::OnceLock<std::sync::Mutex<Asked>> = std::sync::OnceLock::new();
+    ASKED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The priority thread `id` gets for `asked`, `capped` being the cap's word:
+/// a thread that makes sound gets what it asks, and what another is refused
+/// is kept for the day it makes some.
+fn asked_priority(threads: &mut Asked, id: u32, asked: i32, capped: i32) -> i32 {
+    if capped == asked || threads.audio.contains(&id) {
+        threads.held.remove(&id);
+        return asked;
+    }
+    threads.held.insert(id, asked);
+    capped
+}
+
+/// The calling title thread makes sound (`super::audiothreads`): the priority
+/// it asked for and did not get, if any, which it gets now with `give`. (A
+/// thread's id may have been another's: its first request, which comes
+/// before its first block, has replaced what was kept then.)
+pub(crate) fn audio_priority(give: bool) -> Option<i32> {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId};
+    // SAFETY: no arguments.
+    let (id, thread) = unsafe { (GetCurrentThreadId(), GetCurrentThread()) };
+    let mut threads = asked_priorities();
+    let held = threads.held.get(&id).copied();
+    if !give {
+        return held;
+    }
+    threads.audio.insert(id);
+    threads.held.remove(&id);
+    drop(threads);
+    if let Some(asked) = held {
+        host::set_thread_priority(thread, asked);
+    }
+    held
+}
 
 /// The priority a title thread gets for `asked`, with the cap `on`:
 /// "above normal" (1) and "highest" (2) become normal (0); others as asked.
@@ -993,6 +1049,21 @@ mod priority_tests {
 #[cfg(test)]
 mod tests {
     use super::{host_abort_line, wide_to_code_page};
+
+    #[test]
+    fn a_thread_that_makes_sound_keeps_the_priority_it_asks() {
+        use super::{Asked, asked_priority};
+        let mut threads = Asked::default();
+        assert_eq!(asked_priority(&mut threads, 7, 2, 0), 0);
+        assert_eq!(threads.held.get(&7), Some(&2));
+        // Another request that is not held replaces it.
+        assert_eq!(asked_priority(&mut threads, 7, -1, -1), -1);
+        assert!(threads.held.is_empty());
+        threads.audio.insert(7);
+        assert_eq!(asked_priority(&mut threads, 7, 2, 0), 2);
+        assert_eq!(asked_priority(&mut threads, 8, 2, 0), 0);
+        assert_eq!(threads.held.len(), 1);
+    }
 
     #[test]
     fn host_abort_line_names_both_ways_the_process_ends() {
