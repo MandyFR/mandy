@@ -2,8 +2,8 @@ import type { Commands } from '../backend/commands'
 import type { Bootstrap, Config, Definition, Hardware, LaunchOptions, Paths, Values } from '../backend/types'
 import { i18n, pickLanguage, t, type Lang } from '../i18n/index.svelte'
 import { SETTINGS_LAYOUT, unplacedDefinitions, type SettingsTabId } from '../settings/layout'
-import { PICTURE_PRESET, PS5_PRO } from '../settings/profile'
-import { applyMfgDefault, mfgUnlockerMenuWrite, mfgUnlockerWrites } from '../settings/rules'
+import { DLSS_PRESET, PICTURE_PRESET, PS5_PRO, ps5ProWrites } from '../settings/profile'
+import { applyMfgDefault, mfgUnlockerMenuWrite, mfgUnlockerWrites, settingValue } from '../settings/rules'
 import { tabModifiedCount } from './settingsView'
 import { CHECKED_AT_START } from './setupRules'
 import { THEME_PRESET, themeFromPreset, type ThemeId } from './theme'
@@ -173,10 +173,11 @@ export class SettingsStore {
 
   /**
    * A launch option: saved with config.json. The resolution is written into settings.ini too, where the game's F1 menu
-   * keeps it (`#followResolution`). A console chosen is that console alone: the PS5 Pro preset goes.
+   * keeps it (`#followResolution`). A console chosen is that console alone: the PS5 Pro preset goes, with what it set.
    */
   setLaunch<K extends keyof LaunchOptions>(key: K, value: LaunchOptions[K]): void {
     this.#config.launch[key] = value
+    if (key === 'console') this.#undoPs5Pro()
     void this.#saveConfig()
     if (key === 'resolution') this.setValue(RESOLUTION, String(value))
     if (key === 'console' && PICTURE_PRESET in this.values) this.setValue(PICTURE_PRESET, 'default')
@@ -184,11 +185,43 @@ export class SettingsStore {
 
   /**
    * The "Graphics preset" row: a console, or PS5 Pro, the Series X with the game's picture preset on (`graphicsPreset`).
-   * Nothing else is written, so a console chosen again gives back the player's settings as they were.
+   * PS5 Pro also sets the upscaler, frame generation, Reflex and the frame-rate cap (`ps5ProWrites`), where the player sees
+   * them and may change them; a console chosen again puts back what they were, save what was changed since.
    */
-  setGraphicsPreset(preset: string): void {
+  setGraphicsPreset(preset: string, hardware?: Pick<Hardware, 'gpu' | 'vendor' | 'series'> | null): void {
     this.setLaunch('console', preset === PS5_PRO ? 'series-x' : preset)
-    if (preset === PS5_PRO) this.setValue(PICTURE_PRESET, PS5_PRO)
+    if (preset !== PS5_PRO) return
+    this.setValue(PICTURE_PRESET, PS5_PRO)
+    const replaced: { before: Values; wrote: Values } = { before: {}, wrote: {} }
+    for (const [key, value] of Object.entries(ps5ProWrites(hardware))) {
+      const before = this.#ps5ProValue(key)
+      if (before === value) continue
+      replaced.before[key] = before
+      replaced.wrote[key] = value
+      this.#setPs5ProValue(key, value)
+    }
+    this.#config.ps5ProReplaced = replaced
+    void this.#saveConfig()
+  }
+
+  #ps5ProValue(key: string): string {
+    return key === DLSS_PRESET ? this.#config.launch.dlssPreset : settingValue(this.values, key)
+  }
+
+  /** (A launch option is saved by the caller.) */
+  #setPs5ProValue(key: string, value: string): void {
+    if (key === DLSS_PRESET) this.#config.launch.dlssPreset = value
+    else this.setValue(key, value)
+  }
+
+  /** Puts back what PS5 Pro replaced, save what is no longer as it wrote it. The caller saves the config. */
+  #undoPs5Pro(): void {
+    const replaced = this.#config.ps5ProReplaced
+    if (!replaced) return
+    this.#config.ps5ProReplaced = null
+    for (const [key, value] of Object.entries(replaced.wrote)) {
+      if (this.#ps5ProValue(key) === value) this.#setPs5ProValue(key, replaced.before[key] ?? 'default')
+    }
   }
 
   /**
@@ -334,6 +367,10 @@ export class SettingsStore {
     }
 
     let launchChanged = false
+    if (launchKeys.includes('console') && this.#config.ps5ProReplaced) {
+      this.#undoPs5Pro()
+      launchChanged = true
+    }
     const changes: Values = {}
     for (const key of launchKeys) {
       if (this.#config.launch[key] === this.#defaultLaunch[key]) continue

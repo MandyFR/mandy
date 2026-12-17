@@ -326,54 +326,83 @@ pub const PICTURE_PRESET: &str = "picture_preset";
 /// the player's keeps it, and nothing of the preset is written into the
 /// settings file, so without the preset everything is as it was.
 ///
-/// The values are a choice made by hand (docs/credits.md), not read from a
-/// PS5 Pro nor from the title's data. The Series X values are known for part
-/// of them only; where the title's own value is higher than the one here, it
-/// stays (`leonida_hle::settings::applying`).
+/// The values are another project's preset of that name, all of them
+/// (docs/credits.md), not read from a PS5 Pro nor from the title's data. Each
+/// takes the place of the title's own, a higher one too
+/// (`leonida_hle::settings::applying`): the Series X has 4 (its Custom level)
+/// for water and volumetrics, and asynchronous compute on.
 ///
-/// Left out on purpose: what the Series X has already (mirrors, soft shadows,
-/// water lighting, tinted see-through shadows, two high-detail vehicles, the
-/// sun's ray-traced shadows at Low); what would lower it (`water_quality` and
-/// `volumetrics_quality`, 4 on the console; `async_compute_enabled`, on there;
-/// people's textures, ultra even on the Series S); what is reported to break
-/// the picture (the sun's screen-space shadows, `rt_directional_shadows`,
-/// `rt_local_shadows`, `tree_quality`, `imposter_quality` and
-/// `alpha_transmission` above the console's); and `map_msaa`, which no run has
-/// shown to work on this layer.
+/// What that preset sets outside the title's settings (the upscaler, frame
+/// generation, Reflex, the frame rate) the launcher writes when it is chosen
+/// there, as settings of the player's (`launcher/src/lib/settings/profile.ts`).
 pub const PS5_PRO: &[(&str, &str)] = &[
+    // Never checked in a run on this layer: this line alone takes it out.
+    ("map_msaa", "on"),
     ("directional_shadow_quality", "high"),
     ("local_shadow_quality", "high"),
     ("shadow_alpha_shadow_quality", "high"),
+    ("shadow_alpha_tinted_shadows", "on"),
     ("shadow_grass_shadows", "high"),
     ("shadow_long_shadows", "on"),
+    ("shadow_particle_shadows", "on"),
+    ("shadow_soft_shadows", "high"),
+    // Reported to break the picture above the console's 0.
+    ("directional_screen_space_shadow_quality", "2"),
     ("bvh_quality", "ultra"),
+    ("rt_directional_shadows", "low"),
+    ("rt_dynamic_shadows", "on"),
     ("rt_lod_light_shadows", "on"),
     ("global_illumination_quality", "high"),
     ("reflection_quality", "high"),
+    ("mirror_quality", "high"),
     ("lighting_quality", "high"),
+    ("volumetrics_quality", "medium"),
     ("volumetrics_lighting_quality", "medium"),
     ("volumetrics_raymarch_resolution_unclamped", "on"),
     ("subsurface_scatter_quality", "high"),
     ("particle_quality", "high"),
     ("pom_quality", "high"),
     ("tessellation", "high"),
+    ("tree_tessellation_enabled", "off"),
     ("timecycle_quality", "medium"),
+    ("water_quality", "high"),
+    ("water_lighting_quality", "high"),
     ("water_simulation_quality", "high"),
     ("water_surface_wave_sim_quality", "high"),
     ("fur_display_quality", "high"),
     ("hair_gpu_memory_budget", "high"),
     ("hair_simulation_quality", "high"),
-    ("vehicle_texture_limit", "ultra"),
-    ("weapon_texture_limit", "medium"),
+    ("decal_quality", "high"),
+    ("deepsurface_quality", "high"),
+    ("damage_models_enabled", "on"),
+    ("decoration_texture_shift", "0"),
+    // (No reader of it was found in the title.)
+    ("texture_quality", "high"),
     ("texture_streaming_quality", "medium"),
+    ("people_texture_limit", "high"),
+    ("people_props_texture_limit", "high"),
+    ("vehicle_texture_limit", "ultra"),
+    ("vehicle_hd_count", "2"),
+    ("weapon_texture_limit", "medium"),
+    ("motion_blur", "on"),
+    ("scaling_mode", "1/1"),
+    ("vrs_enabled", "off"),
+    ("async_compute_enabled", "off"),
 ];
 
 /// The options of [`PS5_PRO`] the title keeps in a settings file of its own
 /// (`storage\settings\settings.xml`, its switches and numbers, not its
-/// quality levels), where it may have saved the preset's value, with the value
-/// both consoles have (read in that file, Series X and Series S, 1.0.2.1).
-pub const PS5_PRO_KEPT_BY_TITLE: &[(&str, &str)] =
-    &[("shadow_long_shadows", "off"), ("rt_lod_light_shadows", "off"), ("volumetrics_raymarch_resolution_unclamped", "off")];
+/// quality levels), where it may have saved the preset's value, with the
+/// console's own value (read in that file, 1.0.2.1). The preset's other
+/// switches and numbers have the console's own value.
+pub const PS5_PRO_KEPT_BY_TITLE: &[(&str, &str)] = &[
+    ("shadow_long_shadows", "off"),
+    ("rt_lod_light_shadows", "off"),
+    ("volumetrics_raymarch_resolution_unclamped", "off"),
+    ("directional_screen_space_shadow_quality", "0"),
+    ("async_compute_enabled", "on"),
+    ("map_msaa", "off"),
+];
 
 /// The current key of a renamed option's old key; none for any other key.
 pub fn renamed_key(key: &str) -> Option<&'static str> {
@@ -442,7 +471,8 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        // (Unlimited: 1 ms to the title; the layer's frame clock paces by 240 at most, `leonida_gpu::frame::MAX_CAP`.)
+        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("unlimited", 1000.0)],
         when: When::Now,
         env: Some("LEONIDA_FRAME_RATE"),
     },
@@ -922,17 +952,15 @@ mod ps5_pro_tests {
     }
 
     /// Every key is an option of the title's own with that value, once, by its
-    /// current name, and of a kind where a higher number is the better picture.
+    /// current name.
     #[test]
     fn every_key_and_value_of_the_preset_is_in_the_table() {
         for (n, &(key, text)) in PS5_PRO.iter().enumerate() {
-            let v = value(key, text);
+            value(key, text);
             assert!(PS5_PRO[..n].iter().all(|(k, _)| *k != key), "{key} twice");
             assert_eq!(renamed_key(key), None, "{key} is an old name");
             let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
             assert!(matches!(s.target, Target::Field { .. }), "{key} is not the title's");
-            assert!(s.choices == QUALITY || s.choices == SWITCH, "{key} is neither a quality nor a switch");
-            assert!(v > 0.0, "{key}: the preset turns nothing off");
         }
     }
 
@@ -943,37 +971,41 @@ mod ps5_pro_tests {
         assert!(PS5_PRO.iter().all(|(k, _)| *k != PICTURE_PRESET));
     }
 
-    /// Nothing the player picks for himself, nothing known to break the
-    /// picture, nothing that lowers a Series X value that is known.
+    /// What the player picks for himself is the launcher's to write, and what
+    /// the preset leaves at default stays out.
     #[test]
-    fn the_preset_leaves_the_players_choices_and_the_broken_ones() {
+    fn the_preset_leaves_the_players_choices_and_the_defaults() {
         for key in [
             "resolution", "frame_rate", "upscaler", "upscaler_mode", "upscaler_sharpening", "frame_generation",
-            "frame_generator", "reflex", "texture_detail", "motion_blur", "rt_directional_shadows", "rt_local_shadows",
-            "rt_dynamic_shadows", "tree_quality", "imposter_quality", "tree_tessellation_enabled", "alpha_transmission",
-            "directional_screen_space_shadow_quality", "water_quality", "volumetrics_quality", "async_compute_enabled",
-            "people_texture_limit", "people_props_texture_limit", "map_msaa",
+            "frame_generator", "reflex", "texture_detail", "rt_local_shadows", "tree_quality", "imposter_quality",
+            "alpha_transmission",
         ] {
             assert!(SETTINGS.iter().any(|s| s.key == key), "{key} is no option");
             assert!(PS5_PRO.iter().all(|(k, _)| *k != key), "{key} is in the preset");
         }
-        assert!(value("global_illumination_quality", "high") < value("global_illumination_quality", "ultra"));
-        // The Series X has High here (read in a run).
-        assert!(PS5_PRO.contains(&("bvh_quality", "ultra")));
     }
 
-    /// The switches and numbers of the preset are the ones the title can have
-    /// saved: each has the consoles' own value.
+    /// A switch or number of the preset that is not the console's own has the
+    /// console's beside it, for the title may have saved it.
     #[test]
     fn what_the_title_saves_of_the_preset_has_its_own_value() {
         for &(key, text) in PS5_PRO_KEPT_BY_TITLE {
-            let ours = PS5_PRO.iter().find(|(k, _)| *k == key).unwrap_or_else(|| panic!("{key} is not in the preset"));
-            assert!(value(key, text) < value(key, ours.1), "{key}");
+            let own = value(key, text);
+            // (Not in the preset: one taken out of it since, which an earlier run may have saved.)
+            if let Some(ours) = PS5_PRO.iter().find(|(k, _)| *k == key) {
+                assert_ne!(own, value(key, ours.1), "{key}");
+            }
         }
+        // The console's own already (read in the title's file).
+        let same = [
+            "shadow_alpha_tinted_shadows", "shadow_particle_shadows", "rt_dynamic_shadows", "tree_tessellation_enabled",
+            "damage_models_enabled", "motion_blur", "vrs_enabled",
+        ];
         for &(key, _) in PS5_PRO {
             let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
             let saved = matches!(s.target, Target::Field { kind: Kind::Bool | Kind::F32 | Kind::U32, .. });
-            assert_eq!(saved, PS5_PRO_KEPT_BY_TITLE.iter().any(|(k, _)| *k == key), "{key}");
+            let kept = PS5_PRO_KEPT_BY_TITLE.iter().any(|(k, _)| *k == key);
+            assert_eq!(saved, kept || same.contains(&key), "{key}");
         }
     }
 }

@@ -228,9 +228,10 @@ What Mandy takes from each project, file by file. The short list is in the READM
   `LEONIDA_MIPS_SEND_WAVES`, `crates/leonida-gpu/src/mipwaves.rs`, written here), and the exchanges told under
   one lock (its `handles_sent`; `LEONIDA_MIPS_SHOWS_TOGETHER`, written here), and the streamed textures' compaction
   on a thread (its `compact_soon`; `LEONIDA_TEX_COMPACT_THREAD`, `crates/leonida-gpu/src/mips.rs`).
-- **[larp-more-better](https://git.gtahub.st)** (GPL-3.0-or-later), version 0.6.2, source commit `a712fff`: the idea and
-  most of the values of the picture preset "PS5 Pro" (`PS5_PRO` in `crates/leonida-game/src/settings.rs`), read from
-  its launcher preset of that name. What was left out and how it is applied are our own
+- **[larp-more-better](https://git.gtahub.st)** (GPL-3.0-or-later), version 0.6.2, source commit `a712fff`, and 0.6.3: the idea
+  and the values of the picture preset "PS5 Pro" (`PS5_PRO` in `crates/leonida-game/src/settings.rs`) and what the
+  launcher sets with it (`ps5ProWrites` in `launcher/src/lib/settings/profile.ts`), read from its launcher preset of
+  that name. How it is applied and taken back is our own
   ([recommended-settings.md](recommended-settings.md#the-ps5-pro-preset)). Also the holds on two picture settings above
   which the picture breaks, with their variables, reasons and tests (`held`, `clamp_ultra_setting` in
   `crates/leonida-hle/src/settings.rs`), and the guard on local ray-traced shadows raised during a run.

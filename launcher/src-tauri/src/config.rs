@@ -126,6 +126,18 @@ pub struct Config {
     /// saved before the notice existed reads false.
     #[serde(rename = "savesOffered")]
     pub saves_offered: bool,
+    /// What choosing PS5 Pro replaced, kept by the window (`SettingsStore.setGraphicsPreset`) to put it back when
+    /// another console is chosen; none while PS5 Pro is not on.
+    #[serde(rename = "ps5ProReplaced", skip_serializing_if = "Option::is_none")]
+    pub ps5_pro_replaced: Option<Replaced>,
+}
+
+/// Settings a choice wrote, by key, each with the value it had before.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Replaced {
+    pub before: settings::Values,
+    pub wrote: settings::Values,
 }
 
 impl Config {
@@ -827,6 +839,19 @@ mod tests {
             Config::load(dir.path()).unwrap().theme.colors["accent"],
             "#333333"
         );
+    }
+
+    /// What PS5 Pro replaced is kept over a restart of the launcher, and a config without it has none.
+    #[test]
+    fn what_ps5_pro_replaced_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(dir.path());
+        config.save(dir.path()).unwrap();
+        assert!(!fs::read_to_string(dir.path().join("launcher-config.json")).unwrap().contains("ps5ProReplaced"));
+        let of = |value: &str| settings::Values::from([("upscaler".into(), value.into())]);
+        config.ps5_pro_replaced = Some(Replaced { before: of("fsr"), wrote: of("dlss") });
+        config.save(dir.path()).unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap().ps5_pro_replaced, config.ps5_pro_replaced);
     }
 
     /// A config an older launcher saved, with the bindings file path it kept (`paths.bindings`, gone since the keys

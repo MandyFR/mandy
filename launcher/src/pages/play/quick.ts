@@ -36,7 +36,7 @@ const SHORT_LISTS: Record<string, readonly string[]> = {
   upscaler_mode: ['default', 'native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'],
   frame_generation: ['off', '2x', '3x', '4x'],
   frame_generator: ['default', 'dlss', 'fsr'],
-  frame_rate: ['default', '30', '40', '60'],
+  frame_rate: ['default', '30', '40', '60', 'unlimited'],
 }
 
 /** The launch options that hold text. */

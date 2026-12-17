@@ -544,6 +544,7 @@ fn display_choice(target: Target, text: &str) -> String {
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "unlimited" => Some("menu.choice.unlimited"),
         "ps5-pro" => return "PS5 Pro".to_owned(),
         _ => None,
     };
@@ -1313,7 +1314,6 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let mut ours = Vec::new();
-    let mut kept = Vec::new();
     for o in &mut s.opts {
         if o.def.key == "lod_scale" {
             lod_want(o.written());
@@ -1323,18 +1323,7 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) {
             continue;
         };
         if first {
-            let title = o.own.unwrap_or(was);
-            o.title = Some(title);
-            // The preset never lowers the title's own value (4, its Custom
-            // level, is above them all).
-            if let Some(v) = o.preset
-                && title > v
-            {
-                if o.written() == Some(v) {
-                    kept.push(format!("{} {}", o.def.key, o.number(title)));
-                }
-                o.preset = None;
-            }
+            o.title = Some(o.own.unwrap_or(was));
             // A value kept above what holds the option, now that the title's
             // own is known: the menu shows what runs. The file keeps its line.
             o.wanted = o.within_hold(o.wanted, Free::now());
@@ -1386,9 +1375,6 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
-        if !kept.is_empty() {
-            println!("picture preset PS5 Pro: the title's own is higher and stays: {}", kept.join(", "));
-        }
     }
 }
 
@@ -1538,7 +1524,7 @@ mod tests {
         let caps: Vec<u32> = SETTINGS
             .iter()
             .filter(|s| s.key == "frame_rate")
-            .flat_map(|s| s.choices.iter().map(|c| c.value as u32))
+            .flat_map(|s| s.choices.iter().filter(|c| c.text != "unlimited").map(|c| c.value as u32))
             .collect();
         let highest = *caps.iter().max().expect("frame_rate has choices");
         assert!(highest <= MAX_CAP, "the clock paces every cap the settings offer");
@@ -1799,11 +1785,11 @@ mod tests {
         (after, s)
     }
 
-    /// Where the title's own value is higher than the preset's it stays (its
-    /// Custom level, 4, too); a lower one is raised.
+    /// The preset's value takes the title's place, where that one is higher too
+    /// (its Custom level, 4), and the player's takes the preset's.
     #[test]
-    fn the_preset_never_lowers_the_titles_own_value() {
-        let mut opts = options_with(&[(PICTURE_PRESET, "ps5-pro")]);
+    fn the_preset_has_its_value_whatever_the_titles_own() {
+        let mut opts = options_with(&[(PICTURE_PRESET, "ps5-pro"), ("reflection_quality", "ultra")]);
         take_preset(&mut opts, true, false);
         let title = [
             ("timecycle_quality", 3.0),
@@ -1812,10 +1798,11 @@ mod tests {
             ("local_shadow_quality", 0.0),
             ("rt_directional_shadows", 0.0),
             ("water_quality", 4.0),
+            ("async_compute_enabled", 1.0),
+            ("reflection_quality", 1.0),
         ];
         let (after, s) = applied(opts, &title);
-        assert_eq!(after, [3.0, 4.0, 3.0, 2.0, 0.0, 4.0]);
-        assert_eq!(s.opts[at(&s.opts, "timecycle_quality")].preset, None);
+        assert_eq!(after, [1.0, 1.0, 3.0, 2.0, 0.0, 2.0, 0.0, 3.0]);
         assert_eq!(s.opts[at(&s.opts, "bvh_quality")].title, Some(2.0), "the console's own is still known");
     }
 
@@ -1824,16 +1811,29 @@ mod tests {
     /// player asked for nothing. A PC the preset never ran on is left alone.
     #[test]
     fn a_switch_the_title_saved_from_the_preset_goes_back_to_the_consoles() {
-        let saved: Vec<(&str, f64)> = PS5_PRO_KEPT_BY_TITLE.iter().map(|(key, _)| (*key, 1.0)).collect();
+        let all = options();
+        let number = |key: &str, text: &str| {
+            let def = all[at(&all, key)].def;
+            def.choices[parse(def, text).flatten().expect("a value of the option")].value
+        };
+        // (One the preset no longer has is as the console has it.)
+        let ours = |key: &str, own: &str| PS5_PRO.iter().find(|(k, _)| *k == key).map_or(number(key, own), |(_, text)| number(key, text));
+        let saved: Vec<(&str, f64)> = PS5_PRO_KEPT_BY_TITLE.iter().map(|&(key, own)| (key, ours(key, own))).collect();
+        let presets: Vec<f64> = saved.iter().map(|(_, v)| *v).collect();
+        let consoles: Vec<f64> = PS5_PRO_KEPT_BY_TITLE.iter().map(|&(key, own)| number(key, own)).collect();
+        assert_ne!(presets, consoles);
         let run = |values: &[(&str, &str)], ran_before: bool| {
             let mut opts = options_with(values);
             take_preset(&mut opts, true, ran_before);
             applied(opts, &saved).0
         };
-        assert_eq!(run(&[], true), [0.0, 0.0, 0.0]);
-        assert_eq!(run(&[("shadow_long_shadows", "on")], true), [1.0, 0.0, 0.0]);
-        assert_eq!(run(&[], false), [1.0, 1.0, 1.0]);
-        assert_eq!(run(&[(PICTURE_PRESET, "ps5-pro")], true), [1.0, 1.0, 1.0]);
+        assert_eq!(run(&[], true), consoles);
+        let mut chosen = consoles.clone();
+        chosen[0] = 1.0;
+        assert_eq!(PS5_PRO_KEPT_BY_TITLE[0], ("shadow_long_shadows", "off"));
+        assert_eq!(run(&[("shadow_long_shadows", "on")], true), chosen);
+        assert_eq!(run(&[], false), presets);
+        assert_eq!(run(&[(PICTURE_PRESET, "ps5-pro")], true), presets);
     }
 
     #[test]

@@ -253,36 +253,80 @@ describe('defaultLaunch', () => {
 describe('setGraphicsPreset', () => {
   const player = { reflection_quality: 'low', upscaler: 'dlss', upscaler_mode: 'balanced', frame_generation: '3x' }
 
-  test('PS5 Pro writes its own line alone, and the console the player had gives everything back', async () => {
+  const card = { gpu: 'NVIDIA GeForce RTX 4070' }
+  const on = {
+    reflection_quality: 'low',
+    upscaler: 'dlss',
+    upscaler_mode: 'quality',
+    frame_generation: '2x',
+    frame_generator: 'dlss',
+    frame_rate: 'unlimited',
+    reflex: 'boost',
+    picture_preset: 'ps5-pro',
+  }
+
+  test('PS5 Pro writes what it sets, and the console the player had gives everything back', async () => {
     const file: Values = { ...player }
     const { store } = setup({}, {}, file)
     await store.loadValues()
     const before = { ...store.config.launch }
     expect(before.console).toBe('series-s')
 
-    store.setGraphicsPreset('ps5-pro')
+    store.setGraphicsPreset('ps5-pro', card)
     await store.flush()
-    expect(store.config.launch).toEqual({ ...before, console: 'series-x' })
-    expect(file).toEqual({ ...player, picture_preset: 'ps5-pro' })
+    expect(store.config.launch).toEqual({ ...before, console: 'series-x', dlssPreset: 'K' })
+    expect(file).toEqual(on)
 
-    store.setGraphicsPreset('series-s')
+    store.setGraphicsPreset('series-s', card)
     await store.flush()
     expect(store.config.launch).toEqual(before)
     expect(file).toEqual(player)
+    expect(store.config.ps5ProReplaced).toBeNull()
   })
 
-  test('from the Series X and back: the same', async () => {
+  test('what the player changed since PS5 Pro stays when he leaves it', async () => {
     const file: Values = { ...player }
     const { store } = setup({}, {}, file)
     await store.loadValues()
-    store.setGraphicsPreset('series-x')
-    store.setGraphicsPreset('ps5-pro')
+    store.setGraphicsPreset('ps5-pro', card)
+    store.setValue('upscaler_mode', 'performance')
+    store.setValue('reflex', 'default')
+    store.setLaunch('dlssPreset', 'M')
+    store.setGraphicsPreset('series-x', card)
     await store.flush()
-    expect(file).toEqual({ ...player, picture_preset: 'ps5-pro' })
-    store.setGraphicsPreset('series-x')
+    expect(store.config.launch).toMatchObject({ console: 'series-x', dlssPreset: 'M' })
+    expect(file).toEqual({ ...player, upscaler_mode: 'performance' })
+  })
+
+  test('chosen twice, or left from the game’s F1 menu in between, it still gives back the player’s own', async () => {
+    const file: Values = { ...player }
+    const { store } = setup({}, {}, file)
+    await store.loadValues()
+    store.setGraphicsPreset('ps5-pro', card)
     await store.flush()
-    expect(store.config.launch.console).toBe('series-x')
+    delete file.picture_preset
+    await store.loadValues()
+    store.setGraphicsPreset('ps5-pro', card)
+    await store.flush()
+    expect(file).toEqual(on)
+    store.setGraphicsPreset('series-x', card)
+    await store.flush()
     expect(file).toEqual(player)
+  })
+
+  test('what it replaced is saved with config.json, and given back after a restart of the launcher', async () => {
+    const file: Values = { ...player }
+    const first = setup({}, {}, file)
+    await first.store.loadValues()
+    first.store.setGraphicsPreset('ps5-pro', card)
+    await first.store.flush()
+    const saved = first.commands.saveConfig.mock.calls.at(-1)![0]
+    const { store } = setup({}, { config: saved }, file)
+    await store.loadValues()
+    store.setGraphicsPreset('series-x', card)
+    await store.flush()
+    expect(file).toEqual(player)
+    expect(store.config.launch.dlssPreset).toBe('default')
   })
 
   test('a console set anywhere else (the recommended settings) ends the preset too', async () => {
@@ -294,12 +338,13 @@ describe('setGraphicsPreset', () => {
     expect(file).toEqual({})
   })
 
-  test('Reset on Graphics ends it, and it counts as one change until then', async () => {
+  test('Reset on Graphics ends it, with what it set', async () => {
     const file: Values = {}
     const { store } = setup({}, {}, file)
-    store.setGraphicsPreset('ps5-pro')
+    store.setGraphicsPreset('ps5-pro', card)
     await store.flush()
-    expect(store.modifiedCount('graphics')).toBe(1)
+    // The preset, and the frame-rate cap.
+    expect(store.modifiedCount('graphics')).toBe(2)
     expect(store.modifiedCount('advanced')).toBe(0)
     await store.resetTab('graphics')
     expect(store.config.launch.console).toBe('series-s')

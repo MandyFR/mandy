@@ -33,7 +33,7 @@ function fakeStores() {
 describe('commitRow sends a change to the store its source names', () => {
   test.each([
     ['skipIntro', true, ['setLaunch', 'skipIntro', true]],
-    ['console', 'ps5-pro', ['setGraphicsPreset', 'ps5-pro']],
+    ['console', 'ps5-pro', ['setGraphicsPreset', 'ps5-pro', CARD]],
     ['workers', '6', ['setLaunch', 'subrenderWorkers', 6]],
     ['streamBudget', null, ['setLaunch', 'streamBudget', null]],
     ['streamBudget', 512, ['setLaunch', 'streamBudget', 512]],

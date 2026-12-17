@@ -185,7 +185,7 @@ describe('a change goes to the store of its source', () => {
     expect(setLaunch).toHaveBeenLastCalledWith('skipIntro', !on)
   })
 
-  test('the graphics preset: PS5 Pro says what it is, keeps the other settings, and a console takes it off', async () => {
+  test('the graphics preset: PS5 Pro says what it also sets, keeps the other settings, and a console takes it off', async () => {
     const save = vi.fn(async (_dir: string, changes: Record<string, string>) => changes)
     await open({ values: { mirror_quality: 'low' }, commands: { saveSettings: save } as never })
     const row = () => within(rowOf('Graphics preset'))
@@ -197,10 +197,20 @@ describe('a change goes to the store of its source', () => {
     ).toEqual(['Series S', 'Series X', 'PS5 Pro'])
     await user.click(row().getByRole('radio', { name: 'PS5 Pro' }))
     expect(row().getByRole('radio', { name: 'PS5 Pro' })).toBeChecked()
-    expect(rowOf('Graphics preset')).toHaveTextContent('not measured on a PS5 Pro')
+    expect(rowOf('Graphics preset')).toHaveTextContent('PS5 Pro also sets DLSS Quality and 2× frame generation.')
     expect(rowOf('Graphics preset')).not.toHaveTextContent('less than 12 GB')
     expect(stores.settings.config.launch.console).toBe('series-x')
-    expect(stores.settings.values).toEqual({ mirror_quality: 'low', picture_preset: 'ps5-pro' })
+    expect(stores.settings.values).toEqual({
+      mirror_quality: 'low',
+      picture_preset: 'ps5-pro',
+      upscaler: 'dlss',
+      upscaler_mode: 'quality',
+      frame_generation: '2x',
+      frame_generator: 'fsr',
+      frame_rate: 'unlimited',
+      reflex: 'boost',
+    })
+    expect(stores.settings.config.launch.dlssPreset).toBe('K')
     await user.click(row().getByRole('radio', { name: 'Series X' }))
     expect(row().getByRole('radio', { name: 'Series X' })).toBeChecked()
     expect(stores.settings.values).toEqual({ mirror_quality: 'low' })

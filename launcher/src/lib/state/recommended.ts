@@ -83,9 +83,9 @@ export async function applyRecommended(
   reco: Recommended | null,
 ): Promise<void> {
   if (!reco) return
-  const misses = recommendedMisses(reco, settings.config, settings.values)
   for (const item of reco.advised) {
-    if (!(item.key in misses)) continue
+    // Asked at each one: the console, the first, may have put back what PS5 Pro had replaced.
+    if (currentOf(item, settings.config, settings.values) === item.value) continue
     if (item.kind === 'launch') settings.setLaunch(item.key as 'console', item.value)
     else settings.setValue(item.key, item.value)
   }

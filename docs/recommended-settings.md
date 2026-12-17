@@ -70,30 +70,44 @@ kept) and notes `recommend_prompt = done`; `--decline` only notes `recommend_pro
 
 "PS5 Pro" in the launcher (beside Series S and Series X) and in F1 (Display, *Picture preset*) is the Series X console
 with `picture_preset = ps5-pro` in `settings.ini`. It is **not measured on a PS5 Pro and not read from the title's
-data**: it is a set of higher values picked by hand ([credits.md](credits.md)). The table is `PS5_PRO` in
+data**: its values are another project's preset of that name ([credits.md](credits.md)). The table is `PS5_PRO` in
 `crates/leonida-game/src/settings.rs`.
 
 - It fills the options left at `default` and writes none of them, so a value of the player's always wins and leaving
   the preset gives everything back.
 - It is read at the start, and only on the Series X console.
-- It never lowers the title's own value: at the title's first settings apply, an option whose own value is higher
-  keeps it. `play.log` lists every value it raised with the title's own beside it (`ours put in: ...`), and those it
-  left (`picture preset PS5 Pro: the title's own is higher and stays: ...`).
-- The title saves three of the switches in a file of its own (`storage\settings\settings.xml`). After a run with the
-  preset (`picture_preset_ran` in `menu_style.ini`), a run without it puts the consoles' own values back.
-- The upscaler, frame generation, frame rate and output size are left to the player.
+- Its value takes the place of the title's own, a higher one too. `play.log` lists every value it put in with the
+  title's own beside it (`ours put in: ...`).
+- The title saves some of the switches and numbers in a file of its own (`storage\settings\settings.xml`). After a run
+  with the preset (`picture_preset_ran` in `menu_style.ini`), a run without it puts the consoles' own values back
+  (`PS5_PRO_KEPT_BY_TITLE`).
 
-| Raised | To | Series X's own, where it is known |
+Chosen in the launcher, it also writes these settings, which show there and stay the player's to change: DLSS at
+*Quality* with preset K (FSR at *Quality* on a card without DLSS), frame generation 2x (DLSS's on an RTX 40 or 50, FSR's
+on any other card), Reflex *Boost* (NVIDIA) and no frame-rate cap (the frame clock still paces by 240 a second at most).
+Series X or Series S chosen again puts back what each of them was, except one changed since. Chosen in F1, it sets the
+picture alone.
+
+| Option | Value | Series X's own, where it is known |
 | --- | --- | --- |
 | `bvh_quality` | ultra | high |
 | `rt_lod_light_shadows`, `shadow_long_shadows`, `volumetrics_raymarch_resolution_unclamped` | on | off |
-| `directional_shadow_quality`, `local_shadow_quality`, `shadow_alpha_shadow_quality`, `shadow_grass_shadows` | high | |
-| `global_illumination_quality`, `reflection_quality`, `lighting_quality`, `subsurface_scatter_quality` | high | |
-| `particle_quality`, `pom_quality`, `tessellation`, `fur_display_quality` | high | |
+| `map_msaa` | on | off; never checked in a run on this layer |
+| `directional_screen_space_shadow_quality` | 2 | 0; reported to break the picture above it |
+| `async_compute_enabled` | off | on |
+| `water_quality` | high | 4, above high |
+| `volumetrics_quality` | medium | 4, above medium |
+| `directional_shadow_quality`, `local_shadow_quality`, `shadow_alpha_shadow_quality`, `shadow_grass_shadows`, `shadow_soft_shadows` | high | |
+| `global_illumination_quality`, `reflection_quality`, `mirror_quality`, `lighting_quality`, `subsurface_scatter_quality` | high | |
+| `particle_quality`, `pom_quality`, `tessellation`, `fur_display_quality`, `decal_quality`, `deepsurface_quality` | high | |
 | `hair_gpu_memory_budget`, `hair_simulation_quality` | high | |
-| `water_simulation_quality`, `water_surface_wave_sim_quality` | high | |
+| `water_lighting_quality`, `water_simulation_quality`, `water_surface_wave_sim_quality` | high | |
+| `people_texture_limit`, `people_props_texture_limit` | high | people's: ultra |
+| `texture_quality` | high | no reader of it was found in the title |
 | `vehicle_texture_limit` | ultra | |
 | `weapon_texture_limit`, `texture_streaming_quality`, `timecycle_quality`, `volumetrics_lighting_quality` | medium | |
+| `scaling_mode` | 1/1 | only without an upscaler |
+| `rt_directional_shadows` low, `rt_dynamic_shadows` on, `shadow_alpha_tinted_shadows` on, `shadow_particle_shadows` on, `vehicle_hd_count` 2, `damage_models_enabled` on, `motion_blur` on, `decoration_texture_shift` 0, `tree_tessellation_enabled` off, `vrs_enabled` off | as written | the same |
 
 Its cost and its picture have not been measured yet. On a card under 12 GB the launcher and F1 say it may be too
 heavy; it is still offered.

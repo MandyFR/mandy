@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest'
-import { PICTURE_PRESET, PS5_PRO, graphicsPreset, ps5ProTooHeavy } from './profile'
+import { PICTURE_PRESET, PS5_PRO, graphicsPreset, ps5ProTooHeavy, ps5ProWrites } from './profile'
 
 describe('graphicsPreset', () => {
   const on = { [PICTURE_PRESET]: PS5_PRO }
@@ -10,6 +10,22 @@ describe('graphicsPreset', () => {
   test('on a Series S the game does not use the preset, so the row says Series S', () => {
     expect(graphicsPreset({ console: 'series-s' }, on)).toBe('series-s')
   })
+})
+
+describe('ps5ProWrites', () => {
+  const writes = (gpu: string | null) => ps5ProWrites({ gpu })
+  const dlss = { upscaler: 'dlss', dlssPreset: 'K', reflex: 'boost' }
+  const all = { upscaler_mode: 'quality', frame_generation: '2x', frame_rate: 'unlimited' }
+  test.each(['NVIDIA GeForce RTX 4070 Laptop GPU', 'NVIDIA GeForce RTX 5090'])('%s: DLSS for both', (gpu) => {
+    expect(writes(gpu)).toEqual({ ...all, ...dlss, frame_generator: 'dlss' })
+  })
+  test.each(['NVIDIA GeForce RTX 3090', 'NVIDIA GeForce RTX 2060'])('%s: DLSS, and FSR frame generation', (gpu) => {
+    expect(writes(gpu)).toEqual({ ...all, ...dlss, frame_generator: 'fsr' })
+  })
+  test.each(['AMD Radeon RX 7900 XTX', 'NVIDIA GeForce GTX 1080 Ti', 'Intel(R) Arc(TM) B580 Graphics', null])(
+    '%s: FSR for both, and nothing of NVIDIA’s',
+    (gpu) => expect(writes(gpu)).toEqual({ ...all, upscaler: 'fsr', frame_generator: 'fsr' }),
+  )
 })
 
 describe('ps5ProTooHeavy', () => {

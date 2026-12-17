@@ -22,7 +22,7 @@ export function commitRow(stores: Stores, row: LayoutRow, input: RowInput): void
         return
       }
       if (source.key === 'console') {
-        stores.settings.setGraphicsPreset(String(input))
+        stores.settings.setGraphicsPreset(String(input), stores.hardware.current)
         return
       }
       const value = source.key === 'subrenderWorkers' ? Number(input) : input

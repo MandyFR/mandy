@@ -4,7 +4,7 @@
   import { LAUNCH_FIELDS } from '../../lib/settings/fields'
   import type { LayoutOption, LayoutRow } from '../../lib/settings/layout'
   import { holdOf, offeredUnder } from '../../lib/settings/holds'
-  import { PS5_PRO, ps5ProTooHeavy } from '../../lib/settings/profile'
+  import { PS5_PRO, hasDlss, ps5ProTooHeavy } from '../../lib/settings/profile'
   import {
     advancedWrongParts,
     isNvidiaOrUnknown,
@@ -87,7 +87,7 @@
   const ps5Pro = $derived(
     row.id === 'console' && current.value === PS5_PRO
       ? [
-          t('settings.graphics.console.ps5_pro.hint'),
+          t('settings.graphics.console.ps5_pro.hint', { upscaler: hasDlss(stores.hardware.current) ? 'DLSS' : 'FSR' }),
           ...(ps5ProTooHeavy(stores.hardware.current) ? [t('settings.graphics.console.ps5_pro.memory')] : []),
         ].join(' ')
       : null,
