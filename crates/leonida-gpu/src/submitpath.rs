@@ -352,16 +352,34 @@ mod tests {
         );
     }
 
-    /// The title's submission held whole drops its thread's mark before it
-    /// returns.
+    /// A submission its queue holds whole (it waits for a fence) drops its
+    /// thread's mark where that is decided (`submit_cut`): none of its lists
+    /// reaches the host's submission on this thread.
     #[test]
     fn the_titles_held_submission_drops_the_mark() {
         let code = include_str!("queue.rs").replace("\r\n", "\n");
-        assert_eq!(
-            code.matches("        if kept {\n            crate::submitpath::lists_held();\n            return;\n        }\n").count(),
-            1
-        );
-        assert_eq!(code.matches("crate::submitpath::lists_held()").count(), 1);
+        let from = code.find("\nfn submit_cut(").expect("submit_cut");
+        let body = &code[from..from + code[from..].find("\n}\n").expect("its end")];
+        let first = body.find("let first = ").expect("what runs at once");
+        let dropped = body
+            .find("    if first == 0 {\n        // Held whole")
+            .expect("held whole: the mark dropped");
+        let sent = body.find("host.execute").expect("what runs at once is sent");
+        assert!(first < dropped && dropped < sent, "{body}");
+        assert_eq!(code.matches("crate::submitpath::lists_held()").count(), 1, "once, in submit_cut");
+    }
+
+    /// The lists a thread reached take its enqueue mark; without a mark
+    /// nothing is taken.
+    #[test]
+    fn the_lists_reached_take_this_threads_mark() {
+        reset_here();
+        enqueue_ended();
+        assert!(ENQUEUED.get().is_some(), "marked");
+        lists_reached();
+        assert!(ENQUEUED.get().is_none(), "taken");
+        lists_reached();
+        assert!(ENQUEUED.get().is_none(), "nothing to take");
     }
 
     /// A close counts on the submitters' line only on a thread that handed

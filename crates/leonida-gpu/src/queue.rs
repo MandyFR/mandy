@@ -298,6 +298,11 @@ fn submit_cut(this: This, lists: &[This]) {
     } else {
         0
     };
+    if first == 0 {
+        // Held whole: its lists run later, maybe on another thread, so this
+        // thread's enqueue mark is dropped (`crate::submitpath`).
+        crate::submitpath::lists_held();
+    }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(this as usize, || {
         let named: Vec<String> = lists
@@ -809,7 +814,6 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             format!("SUBMIT queue kind {kind:?} held {kept} lists {named:?}")
         });
         if kept {
-            crate::submitpath::lists_held();
             return;
         }
         let host_lists: Vec<_> = lists
