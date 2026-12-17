@@ -565,6 +565,13 @@ pub(crate) fn stage_exited_threads() -> bool {
     env_asked(&ON, "LEONIDA_STAGE_EXITED_THREADS", "unused staging slots of ended threads given back")
 }
 
+/// Whether a submission takes off the pieces' waiting uploads only the bytes
+/// it sends (`LEONIDA_PIECES_ROOM_SPLIT`, `crate::pieces`; off by default).
+pub(crate) fn pieces_room_split() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_PIECES_ROOM_SPLIT", "pieces' uploads being prepared stay counted across a submission")
+}
+
 /// Whether the pieces of whole pages of streamed memory given back leave the
 /// index a page at once instead of one by one
 /// (`LEONIDA_PIECES_PAGE_RELEASE`, `crate::pieces`; off by default).

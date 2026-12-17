@@ -342,6 +342,12 @@ What Mandy takes from each project, file by file. The short list is in the READM
   (`LEONIDA_AUDIO_FAST_CORES`, `LEONIDA_AUDIO_HIGH_QOS`, `LEONIDA_AUDIO_MMCSS`, `modules/audiothreads.rs`), here for the
   XMA decoder and the title's own threads, this tree having no Opus or convolution workers. Written here: the priority
   given back to the title's threads that make sound (`LEONIDA_AUDIO_TITLE_PRIORITY`) and the count of holes.
+  Of its storage layer too (`2475487`, `d494eb0`), with the tests: decoded zlib requests kept in memory, inflated into
+  memory that is not initialised (`LEONIDA_INFLATE_CACHE_MB`), and failed reads tried again (`LEONIDA_DSTORAGE_RETRY`),
+  both in `dstorage/inflate_cache.rs`; the buffers used again (`LEONIDA_DSTORAGE_SCRATCH`, `dstorage/scratch.rs`, itself
+  after eyyun's work in larpcity/larp); the workers' priority by the read (`LEONIDA_DSTORAGE_PRIORITY`, `dstorage.rs`),
+  here from below the title's threads up; and unmappings of empty ranges (`LEONIDA_XMEM_EMPTY_CLEAR`, `xmem.rs`). Of its
+  `f5377c8`, the room uploads take while they are prepared (`LEONIDA_PIECES_ROOM_SPLIT`, `pieces.rs`).
 - **[TrustNo1/Darner](https://github.com/TrustNo1/Darner)** (GPL-3.0-or-later): its `f5456b63` is the source of the
   non-uniform handles of views picked by a first-lane read that helper lanes have their own value of
   (`LEONIDA_HELPER_HANDLES`, `Lower::helper_address` in `crates/leonida-shader/src/emit/lower.rs`) and of its test.

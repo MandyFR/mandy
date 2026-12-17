@@ -18,6 +18,7 @@ leonida-menu.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
 libdeflater.workspace = true
+libdeflate-sys.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 leonida-tracy.workspace = true
