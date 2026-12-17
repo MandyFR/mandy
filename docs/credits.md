@@ -334,6 +334,14 @@ What Mandy takes from each project, file by file. The short list is in the READM
   (`LEONIDA_STAGE_EXITED_THREADS`, `sweep_mines` in `descriptor/stage.rs`), of the bounds on the spatial audio
   fallback's passes (`LEONIDA_AUDIO_FALLBACK_GUARD`, `crates/leonida-hle/src/spatial_fallback.rs`) and of the reports
   of a lost device that wait for no lock (`try_snapshot` in `host.rs`, `near_heaps`), with their tests.
+  Of `658fe2e` too, the descriptor slots that let go of the alias pool's past placements (`LEONIDA_ALIAS_LET_GO`,
+  `poolheap.rs`), and of `7fc23cf` the report of heap corruption made without the heap (`heap_report` in
+  `crates/leonida-loader/src/crash.rs`), with their tests. Written here: the longer wait before a slot is tried again,
+  and the guard of the lists named on two queues at once (`LEONIDA_LIST_TAKE_GUARD`), whose need its lists show.
+  Its `db5079b` is the source of the audio threads' processors, power class and "Pro Audio" class
+  (`LEONIDA_AUDIO_FAST_CORES`, `LEONIDA_AUDIO_HIGH_QOS`, `LEONIDA_AUDIO_MMCSS`, `modules/audiothreads.rs`), here for the
+  XMA decoder and the title's own threads, this tree having no Opus or convolution workers. Written here: the priority
+  given back to the title's threads that make sound (`LEONIDA_AUDIO_TITLE_PRIORITY`) and the count of holes.
 - **[TrustNo1/Darner](https://github.com/TrustNo1/Darner)** (GPL-3.0-or-later): its `f5456b63` is the source of the
   non-uniform handles of views picked by a first-lane read that helper lanes have their own value of
   (`LEONIDA_HELPER_HANDLES`, `Lower::helper_address` in `crates/leonida-shader/src/emit/lower.rs`) and of its test.

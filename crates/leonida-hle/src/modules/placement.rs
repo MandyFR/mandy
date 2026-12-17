@@ -482,6 +482,14 @@ fn bind(thread: *mut c_void, side: Side) {
     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
 }
 
+/// Binds the calling thread, one that decodes sound, where the title's threads
+/// run (`super::audiothreads`). Whether there is such a place and the host did.
+pub(crate) fn bind_audio() -> bool {
+    let Some(mask) = bound_to() else { return false };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    set(current_thread(), mask) != 0
+}
+
 fn current_thread() -> *mut c_void {
     host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
 }

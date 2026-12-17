@@ -2039,6 +2039,7 @@ fn sweep() {
     crate::copyslab::sweep();
     coldspare::trim_idle_bind_spares();
     crate::rt::trim_live_tables();
+    crate::poolheap::trim_layouts();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -12580,6 +12581,16 @@ impl Host {
         let mut submitted = held.unwrap_or_else(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
+        if crate::poolheap::reset_due() {
+            // Frames gone by say nothing of the card: both queues are
+            // settled before any slot is written, and this submission has
+            // not started.
+            self.settle(&mut submitted, WHY_SYNC);
+            if let Some(keys) = crate::poolheap::reset_views() {
+                let slots = crate::descriptor::unmake_reset_views(&keys);
+                tracing::info!(views = keys.len(), slots, "alias pool: slots of a past placement made null (LEONIDA_ALIAS_LET_GO)");
+            }
+        }
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
