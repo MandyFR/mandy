@@ -1740,9 +1740,10 @@ mod gpu {
                 assert_eq!(got, n * a + (n - 1) * b, "{label}, amd forms {amd}, {n} iterations");
             });
             // A loop the limit stops (4,096 in a compute program) ends: the store after it is
-            // reached on an AMD host, and not where the limit returns from the program.
+            // reached, the limit being met in the loop's one exit on either host
+            // (`lower::guard_exits` where the form is off).
             run_cases(&shader, &[[1_000_000, 1, 0, 0]], |label, _, got| {
-                assert_eq!(got, if amd { 4096 } else { 0 }, "{label}, amd forms {amd}, the limit");
+                assert_eq!(got, 4096, "{label}, amd forms {amd}, the limit");
             });
         }
     }

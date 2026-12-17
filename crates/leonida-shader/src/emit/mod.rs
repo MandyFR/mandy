@@ -1145,7 +1145,9 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
+        passes::with_sound_legacy_muls(by_hash::sound_legacy_muls(c), || lower::lower(&parts))
+    })?;
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,

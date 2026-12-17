@@ -22,7 +22,7 @@ fn switch_word(value: Option<&str>) -> Option<bool> {
 /// Declares a switch: its function, the function that runs a closure with it set on this thread
 /// (tests compare both ways), its variable and its default.
 macro_rules! switch {
-    ($(#[$doc:meta])* $name:ident, $with:ident, $var:literal, $default:literal) => {
+    ($(#[$doc:meta])* $name:ident, $with:ident, $var:literal, $default:expr) => {
         $(#[$doc])*
         pub(crate) fn $name() -> bool {
             switches::$name.get().unwrap_or_else(|| {
@@ -49,7 +49,7 @@ mod switches {
         bounded_loops_enabled flm3_enabled flm_fmad_enabled legacy_mul_zero_sign_enabled sink_lca shader_d2
         mesh_workgroup_fold_enabled mesh_workgroup_fold_v2_enabled mesh_fold_dyn_enabled native_f16_asked
         native_f16_ext_enabled demand_sink_enabled uniform_viewid_enabled pressure_hoist_enabled
-        pressure_v2_enabled f16_intrinsic
+        pressure_v2_enabled f16_intrinsic joined_scans
     }
 }
 
@@ -61,8 +61,9 @@ switch!(
     /// `LEONIDA_FLM3`: not exact. The zero test of the console's legacy multiply (`0 * x = 0`) is
     /// left out where no infinity or NaN is seen to reach it, with inputs, constants, textures and
     /// buffers supposed finite; the programs of `by_hash::sound_legacy_muls` keep it unless bounds
-    /// prove it useless.
-    flm3_enabled, with_flm3, "LEONIDA_FLM3", false
+    /// prove it useless. (Off in the unit tests, which compare exact forms, but where one
+    /// asks for it.)
+    flm3_enabled, with_flm3, "LEONIDA_FLM3", !cfg!(test)
 );
 switch!(
     /// `LEONIDA_FLM_FMAD`: the bounds of [`with_sound_legacy_muls`] for every program.
@@ -125,10 +126,17 @@ switch!(
     /// `LEONIDA_F16_INTRINSIC`: a 32-bit value narrowed to 16 bits and widened again is folded.
     f16_intrinsic, with_f16_intrinsic, "LEONIDA_F16_INTRINSIC", false
 );
+switch!(
+    /// `LEONIDA_JOINED_SCANS`: a compute loop each lane leaves on its own meets its iteration
+    /// limit in its one exit, the wave sums and prefixes after such a loop go through group
+    /// memory, and group memory addresses made from the group's number stay in bounds
+    /// (`lower::guard_exits`, `lower::scan_blocks`, `lower::group_derived`).
+    joined_scans, with_joined_scans, "LEONIDA_JOINED_SCANS", true
+);
 
 /// The variables of this module, for [`crate::SWITCHES`].
 #[cfg(test)]
-pub(crate) const NAMES: [&str; 16] = [
+pub(crate) const NAMES: [&str; 17] = [
     "LEONIDA_BOUNDED_LOOPS",
     "LEONIDA_FLM3",
     "LEONIDA_FLM_FMAD",
@@ -145,6 +153,7 @@ pub(crate) const NAMES: [&str; 16] = [
     "LEONIDA_PRESSURE_HOIST",
     "LEONIDA_PRESSURE_V2",
     "LEONIDA_F16_INTRINSIC",
+    "LEONIDA_JOINED_SCANS",
 ];
 
 /// Runs `f` with legacy multiplies translated soundly when `on`: zero tests left out only over
