@@ -254,9 +254,11 @@ pub(crate) fn fed_inplace() -> bool {
 /// object's) are made in card memory the CPU maps and written in place at the
 /// title's events, with no upload memory and no copy-queue copy
 /// (`LEONIDA_HOSTCOPY_INPLACE`, `crate::shadow`; on by default, `0` turns it
-/// off). 1 GiB alive at most, and only with room on the card; otherwise copies
-/// as before. The idea is from the same two ports as [`fed_inplace`]'s (see
-/// docs/credits.md); written anew here.
+/// off); with [`hostcopy_inplace_async`] (on by default) the bus writer's
+/// thread writes them instead, after the event and before the next
+/// submission's lists. 1 GiB alive at most, and only with room on the card;
+/// otherwise copies as before. The idea is from the same two ports as
+/// [`fed_inplace`]'s (see docs/credits.md); written anew here.
 pub(crate) fn hostcopy_inplace() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_default_on(&ON, "LEONIDA_HOSTCOPY_INPLACE", "buffer objects' and taken buffers' copies written in place in card memory the CPU maps")
@@ -267,10 +269,11 @@ pub(crate) fn hostcopy_inplace() -> bool {
 /// `crate::buswrite`): a close or a first use pushes a job and goes on, the
 /// writer reads the title's bytes when it gets to it, and each host
 /// submission waits, before its lists go, for every job pushed before it.
-/// On by default (measured in game: no frame slower, the title's threads
-/// freed of the closes' writes), `0` turns it off; nothing without
-/// [`hostcopy_inplace`]. Diagnostics builds write at the title's events
-/// all the same (their check hashes the bytes there).
+/// On by default (measured in game: no slower, the title's threads spend
+/// less time on closes, the writer's thread took that work), `0` turns it
+/// off; nothing without [`hostcopy_inplace`]. Diagnostics builds write at
+/// the title's events all the same (their check hashes the bytes there)
+/// and do not read the switch (`crate::shadow`'s `host_copy_writer`).
 pub(crate) fn hostcopy_inplace_async() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_default_on(&ON, "LEONIDA_HOSTCOPY_INPLACE_ASYNC", "host copies written in place by the bus writer's thread, not at the title's events")

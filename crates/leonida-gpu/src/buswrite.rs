@@ -344,6 +344,18 @@ pub(crate) static HOST_COPIES: Writer = Writer::new(64 << 20);
 /// Before a host submission's lists go (`Host::submit`, after the fed
 /// heap's writes in flight are met): every job pushed to [`HOST_COPIES`]
 /// before now is on the bus. One load while nothing was ever pushed.
+///
+/// No work of the layer's own that goes to the card before this wait, nor
+/// the relay's fetch, reads or writes a host copy written in place. The
+/// submission's earlier sends (the pieces', the texture events' and the
+/// mips' uploads, the uploads queued for host copies, the fed heap's copies,
+/// the copy slabs' clears) copy upload memory into textures and into copies
+/// that are not written in place: a copy written in place queues no send
+/// (`crate::shadow`'s `upload_in_place` and `spans_up`), and its maker never
+/// places it in a copy slab. The relay's fetch and the card's compares read
+/// only copies in the card's own memory (`Shadow::carded`), which only a
+/// mirrored title buffer is (`crate::shadow`'s
+/// `host_copies_in_place_are_never_copies_in_the_cards_memory`).
 pub(crate) fn before_lists() {
     HOST_COPIES.wait_for_pushed();
 }

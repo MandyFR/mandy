@@ -7282,6 +7282,24 @@ mod tests {
         assert!(!body.contains("spans_in_place(&sends"), "no write that skips the choice:\n{body}");
     }
 
+    /// A host copy written in place (a taken buffer's, a buffer object's:
+    /// the bus writer writes it after the title's event) is never a copy in
+    /// the card's own memory (`Shadow::carded`), the only kind the relay's
+    /// fetch and the card's compares read: a copy's card side is made and
+    /// set in `mirrored` alone, the maker of title buffers' copies, which
+    /// writes nothing in place (`crate::buswrite::before_lists`).
+    #[test]
+    fn host_copies_in_place_are_never_copies_in_the_cards_memory() {
+        let source = include_str!("shadow.rs").replace("\r\n", "\n");
+        // (Split, so that these lines do not count themselves.)
+        let (made, set) = (concat!("Card", " {"), concat!(".card", " = "));
+        assert_eq!((source.matches(made).count(), source.matches(set).count()), (2, 1), "the struct, one card side made, one set");
+        let from = source.find("\nfn mirrored(").expect("the maker of title buffers' copies");
+        let body = &source[from..from + source[from..].find("\n}\n").expect("its end")];
+        assert_eq!((body.matches(made).count(), body.matches(set).count()), (1, 1), "made and set there:\n{body}");
+        assert!(!body.contains("inplace"), "a title buffer's copy is never written in place:\n{body}");
+    }
+
     /// The first upload of a copy written in place cuts no upload memory
     /// and wants none made; another copy's is cut as before (here: wanted,
     /// the test's upload memory has none).
