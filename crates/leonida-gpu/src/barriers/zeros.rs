@@ -1,5 +1,5 @@
 //! What the console's discard leaves of a texture, given to the host copies
-//! that share the alias pool's memory (`LEONIDA_DISCARD_ZERO`, on by default).
+//! that share the alias pool's memory (`LEONIDA_DISCARD_ZERO`, off by default).
 //!
 //! A texture the title takes out of the undefined layout with the discard
 //! flag, straight into a layout its shaders read or read and write, is given

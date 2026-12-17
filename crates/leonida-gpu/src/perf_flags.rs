@@ -591,10 +591,11 @@ pub(crate) fn alias_hdr_apart() -> bool {
 
 /// Whether a texture of the shared alias pool the title takes into use with
 /// discard, for its shaders to read, is given zeros (`LEONIDA_DISCARD_ZERO`,
-/// `crate::barriers`; on by default, `0` turns it off).
+/// `crate::barriers`; off by default: 3 to 4 % of the frame rate on an RTX 4070
+/// Laptop, with the HDR textures already kept apart by `LEONIDA_ALIAS_OWN`).
 pub(crate) fn discard_zero() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_default_on(&ON, "LEONIDA_DISCARD_ZERO", "the alias pool's textures given zeros at the title's discards")
+    env_asked(&ON, "LEONIDA_DISCARD_ZERO", "the alias pool's textures given zeros at the title's discards")
 }
 
 /// Whether the takings of submitted lists' host sides exclude each other
