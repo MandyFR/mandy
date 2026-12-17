@@ -106,7 +106,7 @@ choose **More info**, then **Run anyway**.
   install Mandy into `C:\Mandy` (or a `Mandy` folder where you choose, on another drive for example), then downloads the release's
   `mandy-win64.zip`, checks it against the release's SHA-256, extracts it there and starts again from there.
 - **Or `mandy-win64.zip`.** Download it and **extract the whole archive** into a folder of its own (not into the
-  game's folder): `mandy-launcher.exe`, `leonida.exe`, the `shader-replace` folder and the other files must stay
+  game's folder): `mandy-launcher.exe`, `leonida.exe` and the other files must stay
   together. Then run **`mandy-launcher.exe`**. On its first start it offers to install itself, with those files,
   into `C:\Mandy` (or a `Mandy` folder where you choose) and starts again from there. Your saves and the shader
   cache stay in the launcher's own folder under `AppData`, not in the install folder. Started from
@@ -222,8 +222,8 @@ place yourself ([docs/environment-variables.md](docs/environment-variables.md) n
 
 1. Download **`mandy-win64.zip`** from the
    [releases page](https://clearfieldswimming.com/leonida/mandy/releases/latest) and extract it into a folder of its
-   own. Besides the launcher it holds `leonida.exe`, `pipeline-recipes.bin` (the shipped pipeline list), the
-   `shader-replace` folder and Microsoft's Visual C++ runtime DLLs (`vcruntime140.dll`, `vcruntime140_1.dll`,
+   own. Besides the launcher it holds `leonida.exe`, `pipeline-recipes.bin` (the shipped pipeline list)
+   and Microsoft's Visual C++ runtime DLLs (`vcruntime140.dll`, `vcruntime140_1.dll`,
    `msvcp140.dll`), which must stay beside `leonida.exe`. Without the launcher you can ignore `mandy-launcher.exe`.
 2. Prepare the shaders, once (this is the step the launcher runs before the first game; see above for its length):
 
@@ -259,7 +259,7 @@ cargo build --release --locked -p leonida          # target\release\leonida.exe
 ```
 
 The build also compiles the replacement shaders of [`shaders/replace`](shaders/replace) into
-`target\shader-replace`, where `leonida.exe` finds them when it is run from the repository root, and the first start
+`target\shader-replace` (used only where `LEONIDA_SHADER_REPLACE` names that folder), and the first start
 finds `pipeline-recipes.bin` at the root of the source tree it was built from. Then run `first-start` and `run` as
 above with `target\release\leonida.exe`. `cargo build --profile diag -p leonida --features diagnostics` builds the
 diagnostics variant (debug-level logs, frame capture).

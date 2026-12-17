@@ -2,10 +2,10 @@
 
 HLSL of our own for title programs whose translation is the wrong shape: written by hand, or made from
 the translation (below, "From a translation"). Each file here,
-`<hash>.<stage>.hlsl`, compiles to `target/shader-replace/<hash>.<stage>.dxil`; every run uses the compiled
-container in place of the translator's code for that program. The layer finds that folder from its executable's
-place (or `shader-replace` beside it, a distribution's), and `LEONIDA_SHADER_REPLACE=<folder, as a Windows path>`
-names another. The mechanism, the folder's lookup and what it checks: `crates/leonida-gpu/src/shader_replace.rs`.
+`<hash>.<stage>.hlsl`, compiles to `target/shader-replace/<hash>.<stage>.dxil`; a run with
+`LEONIDA_SHADER_REPLACE=<folder, as a Windows path>` uses the compiled container in place of the translator's code for
+that program. Without the variable no shader is replaced, and no release holds these files. Seven of them write the
+shadows in a form the translations no longer read. The mechanism and what it checks: `crates/leonida-gpu/src/shader_replace.rs`.
 
 - `<hash>`: the program's 16 lower-case hex digits as the layer's log prints them (`hash=` in "first bind",
   "shader translated").
@@ -19,7 +19,7 @@ Include `view_heap_layout.hlsli` for the null slot, title view limit and shared 
 writes the 1,000,000-slot DXIL to the replacement directory and the 2,097,152-slot DXIL to its
 `heap-2097152/` subdirectory. The loader selects the variant using the active heap size and shares the
 base file's binding declarations with the wide variant. If any installed replacement lacks a usable
-wide variant, the layer uses the 1,000,000-slot heap for the whole run. When packaging a build, copy
+wide variant, the layer uses the 1,000,000-slot heap for the whole run. When copying them elsewhere, copy
 the entire `target/shader-replace/` tree, including the subdirectory and the binding declarations.
 
 Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of

@@ -1263,7 +1263,7 @@ mod tests {
     /// between two starts makes nothing again: the note's id is the list's hash, the book's fingerprint (the
     /// translation, which takes in only the translator's own switches, `leonida_shader::SWITCHES`, and the host; the
     /// driver), the naming hash (source files) and the replacement shaders' digest (the files of the folder
-    /// `LEONIDA_SHADER_REPLACE` names or the exe's, or that it is `0`), none of which reads the environment otherwise.
+    /// `LEONIDA_SHADER_REPLACE` names, or that it names none), none of which reads the environment otherwise.
     /// Each start is a process of its own with the id's parts as the product computes them ([`Real`]'s identity and
     /// naming; the blobs taken as kept). A translation switch changed alone does make it again: the check can fail.
     /// (Beta's warm manifest held every `LEONIDA_` variable but a deny-list, and such a variable re-ran the first start:

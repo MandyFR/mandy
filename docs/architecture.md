@@ -101,8 +101,8 @@ or if a ray program of the sites table (`crates/leonida-shader/src/emit/sites`) 
 console's structure walks; the passes of such a program would be skipped, or slow, in the game. What the validator refuses
 is counted by reason above it, and does not make the command fail.
 
-Hand-written replacements for some shaders live in [`shaders/replace`](../shaders/replace) and ship beside
-`leonida.exe` as `shader-replace\`. Which sources make up the translation's cache key is listed in
+Hand-written replacements for some shaders live in [`shaders/replace`](../shaders/replace). No release
+holds them and none is used unless `LEONIDA_SHADER_REPLACE` names their compiled folder (`target\shader-replace`). Which sources make up the translation's cache key is listed in
 `leonida_shader::sources()` (`crates/leonida-shader/src/lib.rs`): a change there invalidates the players' translated
 shaders ([releases.md](releases.md) has the `NONE` / `PARTIAL` / `FULL` labels).
 

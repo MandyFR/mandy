@@ -4,7 +4,7 @@ Mandy releases are on this repository's [releases page](https://clearfieldswimmi
 release holds:
 
 - **`mandy-win64.zip`**: the Mandy launcher (`mandy-launcher.exe`), the game's runtime (`leonida.exe`), the shipped
-  pipeline list (`pipeline-recipes.bin`), the compiled replacement shaders (`shader-replace/`), Microsoft's Visual C++
+  pipeline list (`pipeline-recipes.bin`), Microsoft's Visual C++
   runtime DLLs and the licence. Extract it into a folder of its own and run `mandy-launcher.exe`
   ([README](../README.md#installing-with-the-mandy-launcher)).
 - **`SHA256SUMS.txt`**: the SHA-256 of the zip, which the launcher checks before it installs an update.

@@ -353,6 +353,14 @@ fn launch_resolution<'a>(config: &'a Config, data_dir: &Path, writes: bool) -> O
     (!kept).then_some(wanted)
 }
 
+/// Whether two paths name one folder (as Windows gives them where both are there, else as written, case aside).
+fn same_folder(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+    }
+}
+
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let mut child = prepare_env(config, root, kind)?;
     if kind != Kind::Play {
@@ -432,7 +440,13 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
 
     config::validate_path("gameDir", &paths.game_dir)?;
     config::validate_path("cacheDir", &paths.cache_dir)?;
-    config::validate_path("shaderReplace", &paths.shader_replace)?;
+    // No shader is replaced unless the player chose a folder. The one beside leonida.exe is not one to choose: it is
+    // what a release before 2.0.8 left there, and its shaders no longer go with the game's others.
+    let shader_replace = Some(&paths.shader_replace)
+        .filter(|dir| !dir.as_os_str().is_empty() && !same_folder(dir, &root.join("shader-replace")));
+    if let Some(dir) = shader_replace {
+        config::validate_path("shaderReplace", dir)?;
+    }
 
     if writes {
         fs::create_dir_all(&paths.cache_dir).context("Creating the shader cache directory")?;
@@ -440,27 +454,9 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     child
         .env("LEONIDA_GAME_DIR", &paths.game_dir)
         .env("LEONIDA_CACHE_DIR", run_cache_dir(config));
-    let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-    let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
-        if !paths.shader_replace.is_dir() {
-            anyhow::bail!(
-                "The configured shader-replace folder does not exist: {}. Extract the full mandy-win64.zip archive or fix Shader Replacements in Settings -> Advanced.",
-                paths.shader_replace.display()
-            );
-        }
-        Some(paths.shader_replace.clone())
-    } else {
-        [root.join("shader-replace"), source_shaders]
-            .into_iter()
-            .find(|path| path.is_dir())
-    };
-    let Some(dir) = shader_replace else {
-        anyhow::bail!(
-            "Missing 'shader-replace' folder next to leonida.exe ({}). Extract the full mandy-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
-            root.join("shader-replace").display()
-        );
-    };
-    child.env("LEONIDA_SHADER_REPLACE", dir);
+    if let Some(dir) = shader_replace {
+        child.env("LEONIDA_SHADER_REPLACE", dir);
+    }
     // The data folder for the shader step too: a custom one holds the pipeline cache PLAY reads, so first-start
     // must fill that one, not the default.
     config::ensure_set("dataDir", &paths.data_dir)?;
@@ -3125,13 +3121,13 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
     }
 
-    /// A launcher folder (`bin`, with shader-replace), a game folder with its executable and a data folder under
+    /// A launcher folder (`bin`), a game folder with its executable and a data folder under
     /// `temp`, and the config naming them.
     fn fixture(temp: &Path) -> (PathBuf, PathBuf, PathBuf, Config) {
         let root = temp.join("bin");
         let game = temp.join("game");
         let data = temp.join("data");
-        for dir in [&game, &data, &root.join("shader-replace")] {
+        for dir in [&game, &data, &root] {
             fs::create_dir_all(dir).unwrap();
         }
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -3467,13 +3463,37 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         found
     }
 
+    /// PLAY and the shader step name no folder of replacement shaders, with the one an older release left beside
+    /// leonida.exe or without it, unless the player chose another.
+    #[test]
+    fn no_shader_is_replaced_unless_a_folder_was_chosen() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _, _, mut config) = fixture(temp.path());
+        let said = |config: &Config, kind| env_value(&prepare_command(config, &root, kind).unwrap(), "LEONIDA_SHADER_REPLACE");
+        assert_eq!(said(&config, Kind::Play), None, "no folder");
+        let left = root.join("shader-replace");
+        fs::create_dir_all(&left).unwrap();
+        fs::write(left.join("0011.compute.dxil"), b"dxil").unwrap();
+        for chosen in [PathBuf::new(), left] {
+            config.paths.shader_replace = chosen;
+            assert_eq!(said(&config, Kind::Play), None);
+            assert_eq!(said(&config, Kind::Shaders), None);
+        }
+        let own = temp.path().join("mine");
+        config.paths.shader_replace = own.clone();
+        assert!(prepare_command(&config, &root, Kind::Play).is_err(), "a chosen folder that is not there is said");
+        fs::create_dir_all(&own).unwrap();
+        assert_eq!(said(&config, Kind::Play), Some(own.to_string_lossy().into_owned()));
+        assert_eq!(said(&config, Kind::Shaders), Some(own.to_string_lossy().into_owned()));
+    }
+
     #[test]
     fn questions_write_nothing_play_does() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("bin");
         let game = temp.path().join("game");
         let data = temp.path().join("data");
-        for dir in [&game, &data, &root.join("shader-replace"), &root.join("mfg"), &root.join("streamline")] {
+        for dir in [&game, &data, &root.join("mfg"), &root.join("streamline")] {
             fs::create_dir_all(dir).unwrap();
         }
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -3515,7 +3535,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let root = temp.path().join("bin");
         let game = temp.path().join("game");
         let data = temp.path().join("data");
-        for dir in [&game, &data, &root.join("shader-replace")] {
+        for dir in [&game, &data, &root] {
             fs::create_dir_all(dir).unwrap();
         }
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -3564,7 +3584,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let root = temp.path().join("bin");
         let game = temp.path().join("game");
         let data = temp.path().join("data");
-        for dir in [&game, &data, &root.join("shader-replace")] {
+        for dir in [&game, &data, &root] {
             fs::create_dir_all(dir).unwrap();
         }
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -3601,7 +3621,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let game = temp.path().join("game");
         let data = temp.path().join("data");
         let other = temp.path().join("other cache");
-        for dir in [&game, &data, &root.join("shader-replace")] {
+        for dir in [&game, &data, &root] {
             fs::create_dir_all(dir).unwrap();
         }
         fs::write(game.join(GAME_EXE), b"exe").unwrap();

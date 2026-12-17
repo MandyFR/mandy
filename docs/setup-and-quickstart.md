@@ -8,12 +8,10 @@
 
 To run the game, you need **two things**:
 1. **Your unpacked game folder** containing `game_scarlett_master.exe`, the `.rpf` archives (`appdata0.rpf`, `common.rpf`, `levels.rpf`, etc.), and `data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes).
-2. **The full Leonida runtime folder** (which includes `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\dlss\`, `bin\fsr\`, and `bin\shader-replace\`).
+2. **The full Leonida runtime folder** (which includes `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\dlss\` and `bin\fsr\`).
 
 > [!WARNING]
 > **Download a `...-FULL.zip` release package (not "Source code (zip)")!**
-> Running `leonida.exe` outside a `Leonida\bin\` folder without `shader-replace\` will fail immediately with:
-> `Error: no replacement shaders: none of these folders exists: ...\shader-replace`
 > Download the **`...-FULL.zip`** for your channel from [**Releases**](https://git.leonida.now/leonida/mandy/releases/latest) for a first install, or extract **`...-UPDATE.zip`** over an existing `Leonida\` folder to update without losing saves or caches.
 
 Expected `Leonida\` folder layout:
@@ -34,8 +32,7 @@ Leonida\
     ├── dlss\               (DLSS; can also hold the Streamline DLLs)
     ├── streamline\         (optional — NVIDIA Streamline: sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll; needed by MFG Unlocker, also what DLSS frame generation uses by default on RTX 40/50)
     ├── fsr\
-    ├── mfg\                (optional — MFG Unlocker winmm.dll, alternative to Leonida\mfg\)
-    └── shader-replace\
+    └── mfg\                (optional — MFG Unlocker winmm.dll, alternative to Leonida\mfg\)
 ```
 
 ---
@@ -83,7 +80,7 @@ Since **v1.1.8 (#852)**, `leonida.exe` automatically prefers high-performance ha
 > **Prefer separate one-click launchers for KB+M, Xbox, and PlayStation gamepads?** See [docs/launchers/README.md](launchers/README.md) for pure-ASCII `.bat` templates with matching on-screen prompts (`keys` / `xbox` / `playstation` + DualSense adaptive triggers).
 
 ### Step 5 — The First Start Prepares the Pipelines
-Before the game window opens the first time, `leonida.exe` translates the game's shaders, puts the pipeline recipes shipped with it (`pipeline-recipes.bin`) into your pipeline book and makes every pipeline of it, in processes of its own (`leonida.exe first-start`); the console or the launcher shows the progress. It is done once per shipped list, and again for a new translation or driver, a leonida build that names compiled pipelines otherwise, or other replacement shaders (the files of `bin\shader-replace`, which an update can change): after a translation or replacement change that pass goes over the whole list again and compiles only what has no compiled file; after a driver update it compiles the whole list again (compiled pipelines are kept per driver). After a session in which the game met pipelines the list did not hold, the next start makes those before the game (`pipelines: the game met pipelines while playing that are not made yet`). When nothing is due, the start says `pipelines: the list was made before, nothing to make` and goes on. In the game, only a pipeline the list never saw is compiled, when the game first needs it; it is written in your book for the next start. The first start needs `pipeline-recipes.bin` beside `leonida.exe`: without it, it does nothing.
+Before the game window opens the first time, `leonida.exe` translates the game's shaders, puts the pipeline recipes shipped with it (`pipeline-recipes.bin`) into your pipeline book and makes every pipeline of it, in processes of its own (`leonida.exe first-start`); the console or the launcher shows the progress. It is done once per shipped list, and again for a new translation or driver, a leonida build that names compiled pipelines otherwise, or other replacement shaders (a folder `LEONIDA_SHADER_REPLACE` names; none by default): after a translation or replacement change that pass goes over the whole list again and compiles only what has no compiled file; after a driver update it compiles the whole list again (compiled pipelines are kept per driver). After a session in which the game met pipelines the list did not hold, the next start makes those before the game (`pipelines: the game met pipelines while playing that are not made yet`). When nothing is due, the start says `pipelines: the list was made before, nothing to make` and goes on. In the game, only a pipeline the list never saw is compiled, when the game first needs it; it is written in your book for the next start. The first start needs `pipeline-recipes.bin` beside `leonida.exe`: without it, it does nothing.
 
 Right after the title starts, it lands on its idle screen, which can look like a plain grey screen that waits for a **Start** press — that is expected, not a hang. Press **Enter** (keyboard) or **Start**/**A** (controller) to continue to the title menu.
 
@@ -145,7 +142,7 @@ Leonida does not require an external launcher, but if you want to build and laun
    }
    ```
 4. To skip the intro video as the package's `series-x.cmd` / `series-s.cmd` do, end `launchArgs` with ` -- -skipToIIS`: `"launchArgs": "run \"{gameExe}\" --execute -- -skipToIIS"` (everything after `--` goes to the game). Leave it out to keep the intro.
-5. Note that when launching outside `Leonida\bin\`, you must also point `LEONIDA_SHADER_REPLACE`, `LEONIDA_DLSS_PATH`, and `LEONIDA_FSR_PATH` to the folders from the Leonida runtime package.
+5. Note that when launching outside `Leonida\bin\`, you must also point `LEONIDA_DLSS_PATH` and `LEONIDA_FSR_PATH` to the folders from the Leonida runtime package.
 
 ---
 
