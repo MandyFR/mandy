@@ -4324,13 +4324,17 @@ fn spans_up(shadow: &Arc<Shadow>, spans: &[(usize, usize)], bytes: u64) {
     let start = shadow.start as usize;
     if let Some(card) = &shadow.inplace {
         let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        let wrote = spans_in_place(&sends, card, start, spans);
+        let up = spans_in_place_or_pushed(&sends, host_copy_writer(), shadow, card, start, spans);
         drop(sends);
         crate::bufobj::counted(crate::bufobj::Sent::Close, bytes);
-        IN_PLACE[0].fetch_add(1, Ordering::Relaxed);
-        IN_PLACE[1].fetch_add(bytes, Ordering::Relaxed);
-        if !wrote {
-            IN_PLACE[4].fetch_add(1, Ordering::Relaxed);
+        // Written at the title's event (here) only: the bus writer's own
+        // line counts what was pushed.
+        if up != Up::Pushed {
+            IN_PLACE[0].fetch_add(1, Ordering::Relaxed);
+            IN_PLACE[1].fetch_add(bytes, Ordering::Relaxed);
+            if up == Up::Outside {
+                IN_PLACE[4].fetch_add(1, Ordering::Relaxed);
+            }
         }
         return;
     }
@@ -4371,6 +4375,38 @@ fn spans_up(shadow: &Arc<Shadow>, spans: &[(usize, usize)], bytes: u64) {
             }
         }
     }
+}
+
+/// [`spans_in_place`], or, given a `writer`, a job for each span pushed
+/// under [`OWNED_SENDS`] (`held`), as [`in_place_or_pushed`] does for a
+/// whole copy. From the first span the writer refuses on, the spans are
+/// written here, once the writer got past every job pushed before.
+fn spans_in_place_or_pushed<D: crate::buswrite::Dest + 'static>(
+    held: &Sends,
+    writer: Option<&'static crate::buswrite::Writer>,
+    dest: &Arc<D>,
+    card: &crate::cardwrite::CardBytes,
+    start: usize,
+    spans: &[(usize, usize)],
+) -> Up {
+    let mut rest = spans;
+    if let Some(writer) = writer {
+        if spans.iter().any(|&(_, end)| end > card.len()) {
+            return if spans_in_place(held, card, start, spans) { Up::Here } else { Up::Outside };
+        }
+        while let Some((&(from, end), after)) = rest.split_first() {
+            let dest: Arc<dyn crate::buswrite::Dest> = dest.clone();
+            if writer.push(crate::buswrite::Job { dest, at: from, src: start + from, len: end - from }).is_err() {
+                break;
+            }
+            rest = after;
+        }
+        if rest.is_empty() {
+            return Up::Pushed;
+        }
+        writer.wait_for_pushed();
+    }
+    if spans_in_place(held, card, start, rest) { Up::Here } else { Up::Outside }
 }
 
 /// [`in_place`] of the spans of title memory at `start` alone.
@@ -6899,6 +6935,72 @@ mod tests {
         let from = source.find("\nfn host_copy_writer(").expect("the choice");
         let body = &source[from..from + source[from..].find("\n}\n").expect("its end")];
         assert!(body.contains("crate::perf_flags::hostcopy_inplace_async()") && body.contains("&crate::buswrite::HOST_COPIES"), "{body}");
+    }
+
+    /// With a bus writer, a close's written spans are a job each: on the
+    /// copy where they lie once the writer got there, nothing written or
+    /// fenced on this thread, the rest of the copy left alone.
+    #[test]
+    fn spans_go_to_the_bus_writer_when_there_is_one() {
+        let sends = test_sends();
+        let writer: &'static crate::buswrite::Writer = Box::leak(Box::new(crate::buswrite::Writer::new(1 << 20)));
+        let title: Vec<u8> = (0..20_000u32).map(|i| (i * 5 + 1) as u8).collect();
+        let (copy, memory) = test_copy(20_000);
+        let before = crate::cardwrite::FENCES.get();
+        let spans = [(0, 100), (4096, 8192)];
+        assert_eq!(spans_in_place_or_pushed(&sends, Some(writer), &copy, &copy.0, title.as_ptr() as usize, &spans), Up::Pushed);
+        assert_eq!(writer.pushed(), 2, "a job each");
+        writer.wait_for(2);
+        assert_eq!(crate::cardwrite::FENCES.get(), before, "nothing written or fenced here");
+        for (i, &b) in memory.iter().enumerate() {
+            let sent = i < 100 || (4096..8192).contains(&i);
+            assert_eq!(b, if sent { title[i] } else { 0xAA }, "byte {i}");
+        }
+    }
+
+    /// From the span the writer refuses on, the spans are written here, only
+    /// once the writer got past the ones pushed (here held between their
+    /// read and their stores): all land, the pushed ones first.
+    #[test]
+    fn spans_the_bus_writer_refuses_are_written_here_after_it() {
+        let writer: &'static crate::buswrite::Writer = Box::leak(Box::new(crate::buswrite::Writer::new(100)));
+        let memory: &'static mut [u8] = Box::leak(vec![0xAAu8; 20_000].into_boxed_slice());
+        // SAFETY: the test's own bytes, alive for the run, written through the mapping alone.
+        let card = unsafe { crate::cardwrite::CardBytes::new(memory.as_mut_ptr(), 20_000) }.expect("a mapping");
+        let copy: &'static Arc<HeldCopy> = Box::leak(Box::new(Arc::new(HeldCopy {
+            card,
+            read: (Mutex::new(false), std::sync::Condvar::new()),
+            go: (Mutex::new(false), std::sync::Condvar::new()),
+        })));
+        let title: &'static [u8] = Box::leak((0..20_000u32).map(|i| (i * 3 + 7) as u8).collect::<Vec<u8>>().into_boxed_slice());
+        let src = title.as_ptr() as usize;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let sends = test_sends();
+            let spans = [(0, 100), (4096, 8192), (10_000, 10_010)];
+            tx.send(spans_in_place_or_pushed(&sends, Some(writer), copy, &copy.card, src, &spans)).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "refused, it waits for the pushed span first");
+        assert_eq!(writer.pushed(), 1, "the first span only");
+        *copy.go.0.lock().unwrap() = true;
+        copy.go.1.notify_all();
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("written once the writer got past it"), Up::Here);
+        assert_eq!(writer.taken().refused, 1);
+        for (i, &b) in memory.iter().enumerate() {
+            let sent = i < 100 || (4096..8192).contains(&i) || (10_000..10_010).contains(&i);
+            assert_eq!(b, if sent { title[i] } else { 0xAA }, "byte {i}");
+        }
+    }
+
+    /// The written spans of a copy in place go through the choice of the bus
+    /// writer, as whole uploads do.
+    #[test]
+    fn spans_in_place_go_through_the_bus_writer_choice() {
+        let source = include_str!("shadow.rs").replace("\r\n", "\n");
+        let from = source.find("\nfn spans_up(").expect("the function");
+        let body = &source[from..from + source[from..].find("\n}\n").expect("its end")];
+        assert!(body.contains("spans_in_place_or_pushed(&sends, host_copy_writer(), shadow, card, start, spans)"), "{body}");
+        assert!(!body.contains("spans_in_place(&sends"), "no write that skips the choice:\n{body}");
     }
 
     /// The first upload of a copy written in place cuts no upload memory
