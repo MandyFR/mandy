@@ -284,3 +284,15 @@ What Mandy takes from each project, file by file. The short list is in the READM
   mark moved behind the uploads sent with the lists, what a read needs of the list asked again when a view is used
   again, and the counts. Its pass over the view heap finds the slots a change names by a range index of its own
   (`WatchIndex`), which showed ours was worth having without the looks ahead (`LEONIDA_VIEW_PASS_INDEX`).
+- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** v0.7.7 (GPL-3.0-or-later), by skuza and its contributors,
+  is the source of ten switches of the recording and submitting threads, off by default, with its tests: a table's
+  records read together (`LEONIDA_TABLE_READ_BATCH`, `crates/leonida-gpu/src/descriptor.rs`), staged slots by record
+  (`LEONIDA_STAGED_MEMO`, `draw/stagedmemo.rs`), transient tables' lists found again (`LEONIDA_TRANSIENT_TABLES`,
+  `draw/transient.rs`), raw views used again and their buffers held once (`LEONIDA_TABLE_RAW_CACHE`,
+  `LEONIDA_RAW_VIEW_HOLD`, `draw/rawviews.rs`), no wait for a staged view another thread makes
+  (`LEONIDA_ENTRY_BUSY_DIRECT`, `descriptor/stage.rs`), a list's next host list taken at its reset
+  (`LEONIDA_LIST_SPARE_LAZY`, `list.rs`), the card's clock on the host's own signals (`LEONIDA_CARD_CLOCK_SHARED`,
+  `host.rs`), a submission sent in groups as they are prepared (`LEONIDA_SEND_AS_PREPARED`, `host/sendprep.rs`) and
+  the views of slots made again together (`LEONIDA_REMAKE_BATCH`, `descriptor/host/remake.rs`). Written here: what each
+  stands under in this tree's lists, the comparison of a table's list found with one built
+  (`LEONIDA_TRANSIENT_TABLES=probe`), and a submission kept whole where a buffer object is under an open write lock.
