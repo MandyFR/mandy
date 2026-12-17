@@ -314,6 +314,8 @@ mod gpu {
             static_samplers: Vec::new(),
             samplers: l.samplers,
             root_cbvs: l.root_cbvs,
+            table_lists: l.table_lists,
+            root_constants: l.root_constants,
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: res.root_indexed_views.clone(),
@@ -1164,6 +1166,8 @@ mod gpu {
             samplers: Vec::new(),
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
+            table_lists: Vec::new(),
+            root_constants: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: vec![0],
             root_indexed_views: Vec::new(),
@@ -3087,6 +3091,8 @@ mod gpu {
             static_samplers: Vec::new(),
             samplers: l.samplers,
             root_cbvs: l.root_cbvs,
+            table_lists: l.table_lists,
+            root_constants: l.root_constants,
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: res.root_indexed_views.clone(),
@@ -3933,5 +3939,19 @@ mod image_rule_tests {
             "expected disjoint constant-offset LDS accesses to leave out meetings, got {:?}",
             low.lds_meetings
         );
+    }
+
+    /// With its tables in the root, a program reads the word of an entry at a fixed place through
+    /// the list's root constant buffer, and no list through a raw view.
+    #[test]
+    fn a_fixed_entry_is_read_through_the_root() {
+        let w = mubuf_store_raw(0, 3, 0);
+        let (plain, _) = lower_cs_wave64(&w, 0, Lowering::default());
+        crate::emit::shader::ROOT_TABLES_TEST.set(Some(true));
+        let (rooted, _) = lower_cs_wave64(&w, 0, Lowering::default());
+        crate::emit::shader::ROOT_TABLES_TEST.set(None);
+        assert_eq!((plain.table_lists.len(), plain.root_srvs.contains(&crate::emit::SLOT_TABLES)), (0, true));
+        assert_eq!((rooted.table_lists, rooted.root_srvs.contains(&crate::emit::SLOT_TABLES)), (vec![1], false));
+        assert!(rooted.root_constants.is_empty(), "the table names no constants");
     }
 }

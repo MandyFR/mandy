@@ -372,6 +372,8 @@ What Mandy takes from each project, file by file. The short list is in the READM
   (`one_wave_lds_meetings`), and the meetings two host waves leave out between fills and accesses at constant
   addresses (`lds_merged`), the shifts of raw views in the words of table lists (`PACKED_SHIFT_BITS`), and two console
   lanes to a thread where a console wave run in halves would wait or race (`Lowered::unsafe_split`).
+  Compute programs' table lists and constants in their root (`select_root_constants`) follow its selection; the host's
+  side is written here (`State::root_lists` in `crates/leonida-gpu/src/draw.rs`).
 - **larp-more-better** (GPL-3.0-or-later), version 0.6.2 (`a712fff`): read for what it does on AMD cards; its copy
   queue without a global barrier on them is the same rule as `LEONIDA_COPY_QUEUE_BARRIER`. The card's own maximum,
   minimum and conversion to 16 bits there (`LEONIDA_OWN_FLOATS`, `max_min_in` and `f16_bits` in

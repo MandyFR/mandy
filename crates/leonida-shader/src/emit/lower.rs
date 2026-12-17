@@ -85,6 +85,9 @@ pub(crate) struct Lowered {
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
+    /// See [`super::HostShader::table_lists`].
+    pub table_lists: Vec<u8>,
+    pub root_constants: Vec<super::RootConstants>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
     /// See [`super::HostShader::half_views`].
@@ -899,6 +902,10 @@ struct Lower<'a> {
     submerged_pixel_uv: Option<(Value, Value)>,
     /// `by_hash::DECAL_FINITE_MATH`: 0 off, 1 guard `rsq`/`sqrt`, 2 guard `rsq`/`sqrt`/`rcp`.
     decal_finite_math: u8,
+    /// The constants read through root constant buffers ([`select_root_constants`]), and of each
+    /// register read so far, its handle and its constants' first row there.
+    root_constants: std::collections::BTreeMap<(u8, u16), super::RootConstants>,
+    root_rows: HashMap<u8, (V, V)>,
     ray_queries: HashMap<u32, rayquery::OpenQuery>,
     /// The ordinal of a site of the program, where its walks are substituted
     /// ([`super::sites::first_synthetic`]).
@@ -2899,6 +2906,195 @@ struct LdsLeft {
     exit: Vec<bool>,
 }
 
+/// The entry of a table a descriptor is loaded from at a place fixed in the code: the table's root
+/// parameter and the entry (one a list in the root shows, [`super::shader::TABLE_LIST_SPACE`]).
+fn static_table_entry_of(
+    native: &NativeProgram,
+    scalar: &HashMap<Site, Address>,
+    waterfall_loads: &[Site],
+    src: &Source,
+) -> Option<(u8, u16)> {
+    let Source::Loaded { load, first } = src else {
+        return None;
+    };
+    if waterfall_loads.contains(load) {
+        return None;
+    }
+    let a = scalar.get(load)?;
+    if a.dynamic.is_some() {
+        return None;
+    }
+    let rp = native.layout.get(a.param)?;
+    if rp.root != RootType::Table {
+        return None;
+    }
+    let total = a.offset.checked_add(4 * u32::from(*first))?;
+    if (total & 31) != 0 {
+        return None;
+    }
+    let entry = total >> 5;
+    if entry >= super::shader::TABLE_LIST_WORDS {
+        return None;
+    }
+    Some((rp.slot, entry as u16))
+}
+
+/// What the program's list of used resources says of such a descriptor.
+fn used_kind_of<'a>(
+    native: &'a NativeProgram,
+    scalar: &HashMap<Site, Address>,
+    src: &Source,
+) -> Option<&'a crate::UsedResource> {
+    let Source::Loaded { load, first } = src else {
+        return None;
+    };
+    let a = scalar.get(load)?;
+    if a.dynamic.is_some() {
+        return None;
+    }
+    let rp = native.layout.get(a.param)?;
+    if rp.root != RootType::Table {
+        return None;
+    }
+    let total = a.offset.checked_add(4 * u32::from(*first))?;
+    let dword = total / 4;
+    native
+        .used
+        .iter()
+        .filter(|u| {
+            u.root == RootType::Table
+                && u.user_data == rp.user_data
+                && u.table_offset_dwords <= dword
+        })
+        .max_by_key(|u| u.table_offset_dwords)
+}
+
+/// The constant views of tables a compute program reads through root constant buffers
+/// ([`super::shader::RootConstants`]), by table and entry: those it reads at most places, as many
+/// as its root has room for. Only views that every use reads as constants.
+fn select_root_constants(
+    x: &Parts<'_>,
+    descriptors: &HashMap<(Site, bool), &Source>,
+    scalar: &HashMap<Site, Address>,
+) -> std::collections::BTreeMap<(u8, u16), super::RootConstants> {
+    use std::collections::BTreeMap;
+    let mut out = BTreeMap::new();
+    if x.native.stage != HwStage::Cs || !super::root_tables() {
+        return out;
+    }
+    #[derive(Default)]
+    struct Cand {
+        load_sites: u32,
+        dword_count: u32,
+        max_bytes: u32,
+    }
+
+    let mut disqualified: std::collections::BTreeSet<(u8, u16)> = std::collections::BTreeSet::new();
+    let mut cands: BTreeMap<(u8, u16), Cand> = BTreeMap::new();
+
+    for (b, block) in x.p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            let site = (b, i);
+            let Some(&src) = descriptors.get(&(site, false)) else {
+                continue;
+            };
+            let Some(key) = static_table_entry_of(x.native, scalar, &x.res.waterfall.loads, src) else {
+                continue;
+            };
+            let used = used_kind_of(x.native, scalar, src);
+            if !used.is_some_and(|u| u.kind == ResourceType::Cbv) {
+                disqualified.insert(key);
+                continue;
+            }
+            match &inst.fields {
+                Fields::Image { .. } => {
+                    disqualified.insert(key);
+                }
+                Fields::Buffer { .. } => {
+                    let name = inst.name();
+                    if name.contains("store") || name.contains("atomic") {
+                        disqualified.insert(key);
+                    }
+                }
+                Fields::Smem {
+                    data: Some(Operand::Scalar { .. }),
+                    offset,
+                    soffset,
+                    ..
+                } => {
+                    let Some(rest) = inst.name().strip_prefix("s_buffer_load_dword") else {
+                        continue;
+                    };
+                    let count = match rest {
+                        "" => 1u32,
+                        "x2" => 2,
+                        "x4" => 4,
+                        "x8" => 8,
+                        "x16" => 16,
+                        _ => continue,
+                    };
+                    if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+                        continue;
+                    }
+                    let base = *offset as u32;
+                    if (base & 3) != 0 {
+                        continue;
+                    }
+                    let Some(end) = base.checked_add(4 * count) else {
+                        continue;
+                    };
+                    if end == 0 || end > super::shader::ROOT_CONSTANTS_END {
+                        continue;
+                    }
+                    let c = cands.entry(key).or_default();
+                    c.load_sites += 1;
+                    c.dword_count += count;
+                    c.max_bytes = c.max_bytes.max(end);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut ranked: Vec<((u8, u16), Cand)> = cands
+        .into_iter()
+        .filter(|(k, c)| !disqualified.contains(k) && c.load_sites > 0 && c.max_bytes > 0)
+        .collect();
+    if ranked.is_empty() {
+        return out;
+    }
+    ranked.sort_by(|a, b| {
+        b.1.load_sites
+            .cmp(&a.1.load_sites)
+            .then_with(|| b.1.dword_count.cmp(&a.1.dword_count))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    // The root's 64 dwords: the user data (with room for the host's own), the title's root views,
+    // the lists of its tables, and 14 for the views and tables of the layer.
+    let first = if crate::spill::is_spilled(x.native) { 16 } else { 0 };
+    let mut user = 0u32;
+    let (mut views, mut tables) = (0u32, std::collections::BTreeSet::new());
+    for p in &x.native.layout {
+        match p.root {
+            RootType::Constants => user = user.max((u32::from(p.user_data) + p.sgprs).saturating_sub(first)),
+            RootType::Table => {
+                user = user.max((u32::from(p.user_data) + 1).saturating_sub(first));
+                tables.insert(p.slot);
+            }
+            RootType::Descriptor => views += 1,
+            _ => {}
+        }
+    }
+    let lists = tables.len().min(super::shader::TABLE_LISTS_MOST) as u32;
+    let taken = (user + 4).next_multiple_of(4) + 2 * (views + lists) + 14;
+    let room = (64u32.saturating_sub(taken) / 2) as usize;
+    for (reg, ((table, entry), cand)) in ranked.into_iter().take(room.min(super::shader::ROOT_CONSTANTS_MOST)).enumerate() {
+        out.insert((table, entry), super::RootConstants { table, entry, reg: reg as u8, end: cand.max_bytes });
+    }
+    out
+}
+
 /// What an instruction is to the order of LDS accesses ([`lds_left_out`]).
 #[derive(PartialEq)]
 enum LdsUse {
@@ -4695,6 +4891,8 @@ impl<'a> Lower<'a> {
             submerged_volume_columns: super::by_hash::current_lowering().submerged_volume_columns,
             submerged_pixel_uv: None,
             decal_finite_math: super::by_hash::current_lowering().decal_finite_math,
+            root_constants: select_root_constants(x, &fixed.descriptors, &fixed.scalar),
+            root_rows: HashMap::new(),
             ray_queries: HashMap::new(),
             rt_site: super::sites::first_synthetic(p),
             user_zero: None,
@@ -5545,6 +5743,8 @@ impl<'a> Lower<'a> {
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
+        let table_lists = self.s.table_lists.iter().map(|r| r.0).collect();
+        let root_constants = self.s.root_constants.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
@@ -5602,6 +5802,8 @@ impl<'a> Lower<'a> {
             wave_size,
             cmp_samplers,
             root_cbvs,
+            table_lists,
+            root_constants,
             root_srvs,
             root_uavs,
             half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
@@ -10566,6 +10768,35 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        // A table's constants at a place fixed in the code, through a root constant buffer.
+        if extra.is_none()
+            && matches!(soffset, Operand::Scalar { code: NULL, .. })
+            && let at = *offset as u32
+            && at.is_multiple_of(4)
+            && let Some(key) = static_table_entry_of(self.x.native, &self.scalar, &self.x.res.waterfall.loads, src)
+            && let Some(&of) = self.root_constants.get(&key)
+            && at.checked_add(4 * count).is_some_and(|end| end <= of.end)
+        {
+            self.note_constants(src, Some(at + 4 * count));
+            let (h, first) = self.root_rows(of);
+            let mut rows: HashMap<u32, V> = HashMap::new();
+            for k in 0..count {
+                let byte = at + 4 * k;
+                let row = match rows.get(&(byte >> 4)) {
+                    Some(&r) => r,
+                    None => {
+                        let row = self.s.m.i32(byte >> 4);
+                        let row = if byte >> 4 == 0 { first } else { self.s.m.bin(c, Bin::Add, row, first) };
+                        let r = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, row]);
+                        rows.insert(byte >> 4, r);
+                        r
+                    }
+                };
+                let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         // A buffer the program picks from the view heap by an index it
         // computes (`ResourceHeap`) has no used-resource entry, and the
         // heap holds a buffer view there, not a constant buffer: read as
@@ -12297,6 +12528,22 @@ impl<'a> Lower<'a> {
         self.s.m.select(self.cur, in_heap, offset, shift)
     }
 
+    /// The handle of the constants `of`, and the row they begin at there
+    /// ([`super::shader::USER_CONSTANT_ROWS`]), made in the entry block.
+    fn root_rows(&mut self, of: super::RootConstants) -> (V, V) {
+        if let Some(&found) = self.root_rows.get(&of.reg) {
+            return found;
+        }
+        let rows = self.host_word(RootType::Other(super::shader::USER_CONSTANT_ROWS), 0, 0);
+        let h = self.s.root_constants_handle(of);
+        let entry = self.s.entry;
+        let (at, keep) = (self.s.m.i32(4 * u32::from(of.reg)), self.s.m.i32(15));
+        let first = self.s.m.bin(entry, Bin::LShr, rows, at);
+        let first = self.s.m.bin(entry, Bin::And, first, keep);
+        self.root_rows.insert(of.reg, (h, first));
+        (h, first)
+    }
+
     /// A table list's word without the shift it may hold ([`super::shader::PACKED_SHIFT_BITS`]).
     fn without_shift(&mut self, word: V) -> V {
         let keep = self.s.m.i32(!super::shader::PACKED_SHIFT_BITS);
@@ -12462,6 +12709,23 @@ impl<'a> Lower<'a> {
             Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
         };
+        // A table's entry at a place fixed in a compute program's code: its word, through a root
+        // constant buffer.
+        if root == RootType::Table
+            && !sampler
+            && self.x.native.stage == HwStage::Cs
+            && a.dynamic.is_none()
+            && super::root_tables()
+            && let Some(at) = a.offset.checked_add(4 * u32::from(first)).filter(|at| at.is_multiple_of(32))
+            && at / 32 < super::shader::TABLE_LIST_WORDS
+            && let slot = self.x.native.layout[a.param].slot
+            && (self.s.table_lists.len() < super::shader::TABLE_LISTS_MOST || self.s.table_lists.iter().any(|t| t.0 == slot))
+        {
+            let h = self.s.table_list_handle(slot);
+            let row = self.s.m.i32(at / 32 >> 2);
+            let r = self.s.op(self.cur, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, row]);
+            return Ok(self.s.m.extract(self.cur, r, at / 32 & 3));
+        }
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Smem {
             base,

@@ -1159,6 +1159,8 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
+        table_lists: Vec::new(),
+        root_constants: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),

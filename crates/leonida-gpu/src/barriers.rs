@@ -894,7 +894,7 @@ impl Read {
     /// (vkd3d-proton's mapping of the two has both already; D3D12 does not
     /// promise it.)
     fn widen(&mut self) {
-        self.widen_with(leonida_shader::emit::constants_cbv());
+        self.widen_with(leonida_shader::emit::constants_as_cbv());
     }
 
     /// [`Self::widen`] under the bits `bits` of `LEONIDA_CONSTANTS_CBV`.

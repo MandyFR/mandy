@@ -269,6 +269,8 @@ pub(super) fn shader(
         static_samplers: Vec::new(),
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,
+        table_lists: l.table_lists,
+        root_constants: l.root_constants,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: Vec::new(),

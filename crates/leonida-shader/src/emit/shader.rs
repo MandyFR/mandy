@@ -20,6 +20,65 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 
+/// Where a compute program's table lists are bound as root constant buffers ([`root_tables`]):
+/// `b<root parameter of the table>` in this space, word `k` of the list at dword `k`.
+pub const TABLE_LIST_SPACE: u32 = 3;
+/// Where the constants its tables name are ([`RootConstants`]): `b<reg>` in this space.
+pub const ROOT_CONSTANTS_SPACE: u32 = 2;
+/// The words of a list such a buffer shows (64 KiB).
+pub const TABLE_LIST_WORDS: u32 = 1 << 14;
+/// The tables, and the constant views, a program has in its root at most.
+pub const TABLE_LISTS_MOST: usize = 4;
+pub const ROOT_CONSTANTS_MOST: usize = 8;
+/// The end of the bytes read through such a view: with up to 15 rows before them, in 64 KiB.
+pub const ROOT_CONSTANTS_END: u32 = 65_280;
+
+/// A table's constant view a compute program reads through a root constant buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootConstants {
+    /// The table's root parameter, and the view's entry in it.
+    pub table: u8,
+    pub entry: u16,
+    /// `b<reg>` in [`ROOT_CONSTANTS_SPACE`].
+    pub reg: u8,
+    /// The end of the bytes the program reads, at places fixed in its code.
+    pub end: u32,
+}
+
+/// `RootType::Other` code of a user-data dword the host computes: four bits per [`RootConstants`]
+/// register, the rows of 16 bytes its constants begin after the root view's address (which lies
+/// on 256 bytes).
+pub const USER_CONSTANT_ROWS: u32 = 0x10b;
+
+/// [`constants_cbv`], with [`CBV_VIEWS`] also where compute programs read constants through root
+/// constant buffers ([`root_tables`]): what the host's barriers before a read must take in.
+pub fn constants_as_cbv() -> u32 {
+    constants_cbv() | if root_tables() { CBV_VIEWS } else { 0 }
+}
+
+/// Whether compute programs read their table lists, and the constants those name, through root
+/// constant buffers where the code fixes the place: unless `LEONIDA_ROOT_TABLES` is `0` or
+/// replacement shaders are used ([`set_replacements_used`]).
+pub fn root_tables() -> bool {
+    #[cfg(test)]
+    if let Some(on) = ROOT_TABLES_TEST.get() {
+        return on;
+    }
+    // (unit tests bind a program's lists and constants themselves, the way they are read without)
+    if cfg!(test) {
+        return false;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| !std::env::var("LEONIDA_ROOT_TABLES").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")))
+        && !REPLACEMENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: what [`root_tables`] answers on this thread.
+    pub(crate) static ROOT_TABLES_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
@@ -599,6 +658,9 @@ pub(crate) struct Shader {
     pub cmp_samplers: u64,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
+    /// The table lists and constants read through root constant buffers ([`root_tables`]).
+    pub table_lists: Vec<(u8, V)>,
+    pub root_constants: Vec<(RootConstants, V)>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
@@ -695,6 +757,8 @@ impl Shader {
             samplers: 0,
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
+            table_lists: Vec::new(),
+            root_constants: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             flags: 0,
@@ -916,6 +980,37 @@ impl Shader {
         );
         let h = self.annotate(block, h, 13, 65536);
         self.root_cbvs.push((slot, h));
+        h
+    }
+
+    /// The handle of the root constant buffer `b<reg>` in `space`, made in the entry block.
+    fn cbv_in(&mut self, space: u32, reg: u8) -> V {
+        let r = self.m.i32(u32::from(reg));
+        let bind = [r, r, self.m.i32(space), self.m.i8(2)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        self.annotate(block, h, 13, 65536)
+    }
+
+    /// The handle of the list of the table at root parameter `slot` ([`TABLE_LIST_SPACE`]).
+    pub fn table_list_handle(&mut self, slot: u8) -> V {
+        if let Some(&(_, h)) = self.table_lists.iter().find(|r| r.0 == slot) {
+            return h;
+        }
+        let h = self.cbv_in(TABLE_LIST_SPACE, slot);
+        self.table_lists.push((slot, h));
+        h
+    }
+
+    /// The handle of the constants `of` ([`ROOT_CONSTANTS_SPACE`]).
+    pub fn root_constants_handle(&mut self, of: RootConstants) -> V {
+        if let Some(&(_, h)) = self.root_constants.iter().find(|r| r.0.reg == of.reg) {
+            return h;
+        }
+        let h = self.cbv_in(ROOT_CONSTANTS_SPACE, of.reg);
+        self.root_constants.push((of, h));
         h
     }
 
@@ -1331,6 +1426,8 @@ impl Shader {
         if self.user_data > 0
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
+            || !self.table_lists.is_empty()
+            || !self.root_constants.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
         {
@@ -1364,12 +1461,17 @@ impl Shader {
             let ty = self.m.named_struct("RootCbv", vec![blob]);
             let p = self.m.ptr(ty);
             let u = self.m.undef(p);
-            for (slot, _) in self.root_cbvs.clone() {
+            let in_space = |space: u32| move |reg: u8| (space, reg);
+            let cbvs_of: Vec<(u32, u8)> = (self.root_cbvs.iter().map(|r| r.0).map(in_space(ROOT_CBV_SPACE)))
+                .chain(self.root_constants.iter().map(|r| r.0.reg).map(in_space(ROOT_CONSTANTS_SPACE)))
+                .chain(self.table_lists.iter().map(|r| r.0).map(in_space(TABLE_LIST_SPACE)))
+                .collect();
+            for (space, slot) in cbvs_of {
                 let ops = vec![
                     Some(i32c(&mut self, cbv_list.len() as u32)),
                     Some(self.m.md_value(u)),
                     Some(empty),
-                    Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                    Some(i32c(&mut self, space)),
                     Some(i32c(&mut self, u32::from(slot))),
                     Some(i32c(&mut self, 1)),
                     Some(i32c(&mut self, 65536)),
@@ -1378,7 +1480,7 @@ impl Shader {
                 cbv_list.push(Some(self.m.md_node(ops)));
                 bindings.push(Binding {
                     kind: 2,
-                    space: ROOT_CBV_SPACE,
+                    space,
                     register: u32::from(slot),
                     dxil_kind: 13,
                 });
@@ -1562,6 +1664,15 @@ impl Shader {
         // A pixel shader with an SV_StencilRef output (as DXC collects it).
         if self.pixel && self.outputs.iter().any(|o| o.kind == 20) {
             self.flags |= flags::STENCIL_REF;
+        }
+        // The flag of raw buffers goes by the views declared, as the validator has it: not by
+        // those picked from the heap (a compute program may then declare none: `root_tables`),
+        // nor by a ray-tracing structure.
+        let declared = !self.root_uavs.is_empty() || self.root_srvs.iter().any(|&(slot, _)| !super::sites::is_rtas_slot(slot));
+        if declared {
+            self.flags |= flags::RAW_BUFFERS;
+        } else {
+            self.flags &= !flags::RAW_BUFFERS;
         }
         // Entry properties: shader flags (tag 0), geometry state (1),
         // thread-group size (4), wave size (11).

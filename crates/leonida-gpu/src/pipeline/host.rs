@@ -389,6 +389,10 @@ pub(crate) struct Stage {
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
+    /// The lists of its tables, and constants they name, it reads through root constant buffers
+    /// (`leonida_shader::emit::root_tables`): (table, or register) and our root parameter.
+    pub(crate) table_lists: Vec<(u8, u32)>,
+    pub(crate) root_constants: Vec<(leonida_shader::emit::RootConstants, u32)>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
@@ -412,6 +416,8 @@ pub(crate) struct Stage {
 pub(crate) struct Plan {
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
+    /// It reads some through root constant buffers, which lie on 256 bytes.
+    pub(crate) table_lists: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
@@ -537,7 +543,8 @@ impl Plan {
             })
             .collect();
         Plan {
-            lists: host.root_srvs.contains(&SLOT_TABLES),
+            lists: host.root_srvs.contains(&SLOT_TABLES) || !host.table_lists.is_empty() || !host.root_constants.is_empty(),
+            table_lists: !host.table_lists.is_empty(),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
@@ -802,6 +809,8 @@ impl HostPipeline {
                 shader: shader.clone(),
                 user_data,
                 root_cbvs: Vec::new(),
+                table_lists: Vec::new(),
+                root_constants: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| leonida_shader::emit::sites::is_rtas_slot(s))
@@ -819,6 +828,27 @@ impl HostPipeline {
             if dwords > 0 && stage.user_data.is_none() {
                 stage.user_data = Some((params.len() as u32, dwords));
                 params.push(user_data_param(dwords, visibility));
+            }
+            for (space, register) in (t.table_lists.iter().map(|&slot| (leonida_shader::emit::TABLE_LIST_SPACE, slot)))
+                .chain(t.root_constants.iter().map(|c| (leonida_shader::emit::ROOT_CONSTANTS_SPACE, c.reg)))
+            {
+                let param = params.len() as u32;
+                if space == leonida_shader::emit::TABLE_LIST_SPACE {
+                    stage.table_lists.push((register, param));
+                } else {
+                    stage.root_constants.extend(t.root_constants.iter().filter(|c| c.reg == register).map(|&c| (c, param)));
+                }
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: u32::from(register),
+                            RegisterSpace: space,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
             }
             for (slots, kind, out) in [
                 (

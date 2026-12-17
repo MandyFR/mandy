@@ -520,6 +520,12 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// The card's address of each such chunk, and of the constants at each single slot made a raw
+    /// view of them, with the bytes from there to their buffer's end.
+    chunk_gpus: crate::host::FastMap<usize, u64>,
+    constant_places: crate::host::FastMap<u32, (u64, u64)>,
+    /// What [`leonida_shader::emit::USER_CONSTANT_ROWS`] reads in the stage being bound.
+    constant_rows: u32,
     /// With `LEONIDA_LIST_BYTE_VIEWS`, the list's views of the fed heap's
     /// bytes ([`State::view_entry`]): per view heap and record words, the
     /// single slot. They go with the singles ([`State::single`]).
@@ -826,6 +832,9 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    /// [`State::table_lists`]: the root constant buffers of a stage that reads its tables' lists,
+    /// and constants they name, so: by our root parameter, their address.
+    roots: Vec<(u32, u64)>,
     /// [`State::stand`]: the records of a table's entries, read together.
     records: Vec<[u64; 4]>,
 }
@@ -833,7 +842,7 @@ struct Scratch {
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, records } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, roots, records } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -842,6 +851,7 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        roots.reuse();
         records.reuse();
     }
 }
@@ -913,6 +923,8 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        self.chunk_gpus.clear();
+        self.constant_places.clear();
         self.byte_views.clear();
         self.table_const_raw_srv.clear();
         self.tables_gone = true;
@@ -1062,6 +1074,8 @@ struct Reads<'a> {
     named: &'a [Option<ResourceType>],
     bits: &'a [u64],
     picks: &'a [u32],
+    /// The stage reads the list through a root constant buffer: a new one lies on 256 bytes.
+    rooted: bool,
 }
 
 impl Reads<'_> {
@@ -2470,6 +2484,29 @@ fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 }
 
 #[cfg(test)]
+mod root_constants_tests {
+    use super::root_constants_at;
+
+    /// The view lies on 256 bytes at or before the constants, its first row theirs; constants
+    /// whose reads could pass the last 64 KiB piece their buffer has memory in are refused.
+    #[test]
+    fn a_root_view_begins_at_its_constants_and_stays_in_mapped_memory() {
+        let base = 0x1_2345_0000u64;
+        for at in [0u64, 16, 240, 256, 0x1230] {
+            let (gpu, row) = root_constants_at(base + at, 0x10000 - at, 64).unwrap();
+            assert!(gpu.is_multiple_of(256) && row < 16);
+            assert_eq!(gpu + u64::from(row) * 16, base + at);
+        }
+        // The buffer ends 32 bytes on, in the middle of a piece: the rest of the piece is memory.
+        assert!(root_constants_at(base + 0x100, 32, 0x400).is_some());
+        // It ends with its piece.
+        assert!(root_constants_at(base + 0xFF00, 0x100, 0x100).is_some());
+        assert!(root_constants_at(base + 0xFF00, 0x100, 0x104).is_none());
+        assert!(root_constants_at(base, 0, 16).is_none());
+    }
+}
+
+#[cfg(test)]
 mod joined_in_place_tests {
     use super::joined;
 
@@ -2920,6 +2957,46 @@ macro_rules! once {
     }};
 }
 
+/// The words between the starts of two lists read through root constant buffers (256 bytes).
+const ROOT_LIST_WORDS: usize = 64;
+
+/// The root view of constants at `gpu`, of which a program reads the first `end` bytes: its
+/// address, on 256 bytes, and the row of 16 bytes the constants begin at there. `room`: the bytes
+/// from `gpu` to the end of their buffer. None where a read could pass the 64 KiB piece of memory
+/// the buffer ends in (a root view has no bounds).
+fn root_constants_at(gpu: u64, room: u64, end: u32) -> Option<(u64, u32)> {
+    let mapped = (gpu + room).next_multiple_of(1 << 16);
+    if room == 0 || gpu + u64::from(end).next_multiple_of(16) > mapped {
+        once!(room, end, "root constants: a program reads past the buffer its constants lie in, it reads zeros");
+        return None;
+    }
+    Some((gpu & !255, ((gpu & 255) / 16) as u32))
+}
+
+/// 64 KiB of zeros, and a list of null slots (`null`) as long, for root constant buffers with
+/// nothing to show: their addresses. Made once.
+fn root_fills(null: u32) -> Option<(u64, u64)> {
+    static MADE: std::sync::OnceLock<Option<(ID3D12Resource, u64, u32)>> = std::sync::OnceLock::new();
+    const BYTES: usize = 1 << 16;
+    let &(_, gpu, of) = MADE
+        .get_or_init(|| {
+            let (buffer, to) = crate::host::host()?.upload_buffer(crate::hostmem::Pool::Bind, 2 * BYTES as u64)?;
+            crate::host::name(&buffer, || "root constant buffers: zeros, and a list of null slots".into());
+            // SAFETY: a mapped buffer of `2 * BYTES` bytes nothing else uses yet.
+            let gpu = unsafe {
+                std::ptr::write_bytes(to, 0, BYTES);
+                std::slice::from_raw_parts_mut(to.add(BYTES).cast::<u32>(), BYTES / 4).fill(null);
+                buffer.GetGPUVirtualAddress()
+            };
+            Some((buffer, gpu, null))
+        })
+        .as_ref()?;
+    if of != null {
+        once!(of, null, "root constant buffers: two view heaps end their title slots at different null slots");
+    }
+    Some((gpu, gpu + BYTES as u64))
+}
+
 /// The scratch (or vertex-range) size `rects * factor * stride`, refusing
 /// overflow instead of wrapping: a wrapped size would hand the GPU a tiny
 /// buffer for a huge draw.
@@ -3064,6 +3141,9 @@ impl State {
             lent,
             singles,
             list_views,
+            chunk_gpus,
+            constant_places,
+            constant_rows,
             byte_views,
             table_const_raw_srv,
             tables_gone,
@@ -3139,6 +3219,9 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        chunk_gpus.reuse();
+        constant_places.reuse();
+        *constant_rows = 0;
         byte_views.reuse();
         table_const_raw_srv.reuse();
         *tables_gone = false;
@@ -3742,6 +3825,9 @@ impl State {
         if kind == USER_QUAD_MASK {
             return self.quad_bits;
         }
+        if kind == leonida_shader::emit::USER_CONSTANT_ROWS {
+            return self.constant_rows;
+        }
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
@@ -4166,7 +4252,7 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
-                match self.table_lists(list, t, plan, compute, &mut made) {
+                match self.table_lists(list, t, stage, compute, &mut made) {
                     Some(view) => Some(view),
                     None => {
                         made.clear();
@@ -4330,6 +4416,14 @@ impl State {
                     // SAFETY: an open list; the address is in live memory.
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
+            }
+            if !stage.table_lists.is_empty() || !stage.root_constants.is_empty() {
+                let roots = std::mem::take(&mut self.scratch.roots);
+                for &(param, gpu) in &roots {
+                    // SAFETY: an open list; the list's scratch memory, memory it holds or ours.
+                    unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                }
+                self.scratch.roots = roots;
             }
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
@@ -6107,7 +6201,7 @@ impl State {
         &mut self,
         list: &HostList,
         t: &crate::pipeline::Translated,
-        plan: &crate::pipeline::host::Plan,
+        stage: &crate::pipeline::host::Stage,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
@@ -6121,7 +6215,7 @@ impl State {
         words.clear();
         starts.clear();
         let lists = (&mut words, &mut starts, &mut selected);
-        let handle = self.stage_lists(list, t, plan, compute, made, lists);
+        let handle = self.stage_lists(list, t, stage, compute, made, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
@@ -6152,12 +6246,15 @@ impl State {
         &mut self,
         list: &HostList,
         t: &crate::pipeline::Translated,
-        plan: &crate::pipeline::host::Plan,
+        stage: &crate::pipeline::host::Stage,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
         (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         let _work = crate::phasework::enter(crate::phasework::Kind::Tables);
+        let plan = &stage.plan;
+        // Lists read through root constant buffers lie on 256 bytes each.
+        let rooted = plan.table_lists;
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let Some(heap) = (match self.heaps[0] {
@@ -6261,7 +6358,7 @@ impl State {
                 }
                 &selected[..]
             };
-            let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
+            let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks, rooted };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
@@ -6293,7 +6390,8 @@ impl State {
                          slot"
                     );
                 }
-                let start = words.len();
+                let start = if rooted { words.len().next_multiple_of(ROOT_LIST_WORDS) } else { words.len() };
+                words.resize(start, host.title_null());
                 words.extend_from_slice(&built.words);
                 words.resize(start + len.max(reach as usize), host.title_null());
                 // Each twin made readable as the kind the layout names its
@@ -6354,7 +6452,7 @@ impl State {
         }
         // The stage's own lists, together.
         if !words.is_empty() {
-            let (chunk, offset) = self.put(list, heap_key, host, words)?;
+            let (chunk, offset) = self.put(list, heap_key, host, words, rooted)?;
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
@@ -6369,13 +6467,16 @@ impl State {
         // lists in the first chunk, then those in the second.
         let mut target = starts.iter().find(|p| matches!(p.source, Source::Own(_))).unwrap_or(&starts[0]).chunk;
         for _ in 0..3 {
-            let away: usize = starts.iter().filter(|p| p.chunk != target).map(|p| p.len).sum();
+            // (with root constant buffers, also those not on their 256 bytes, each with room to the next)
+            let apart = |p: &Placed| p.chunk != target || rooted && !p.offset.is_multiple_of(4 * ROOT_LIST_WORDS as u64);
+            let room = |len: usize| if rooted { len.next_multiple_of(ROOT_LIST_WORDS) } else { len };
+            let away: usize = starts.iter().filter(|p| apart(p)).map(|p| room(p.len)).sum();
             if away == 0 {
                 break;
             }
-            let (chunk, offset, to) = self.place(list, heap_key, host, away)?;
+            let (chunk, offset, to) = self.place(list, heap_key, host, away, rooted)?;
             let mut at = 0;
-            for p in starts.iter_mut().filter(|p| p.chunk != target) {
+            for p in starts.iter_mut().filter(|p| apart(p)) {
                 {
                     let from: &[u32] = match p.source {
                         Source::Table(table) => &self.built_ref(compute, table).words,
@@ -6392,7 +6493,7 @@ impl State {
                     (built.chunk, built.offset) = (p.chunk, p.offset);
                     crate::tablefill::add(crate::tablefill::N::Copied, 1);
                 }
-                at += p.len;
+                at += room(p.len);
             }
             target = chunk;
         }
@@ -6415,6 +6516,9 @@ impl State {
                 return None;
             }
         };
+        if !stage.table_lists.is_empty() || !stage.root_constants.is_empty() {
+            self.root_lists(stage, host, compute, if lone { &[] } else { &starts[..] }, words)?;
+        }
         if !lone {
             made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
         }
@@ -6664,7 +6768,7 @@ impl State {
             }
             built.owe();
             if changed {
-                (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+                (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words, reads.rooted)?;
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
@@ -6730,7 +6834,7 @@ impl State {
             }
             built.owe();
             if changed {
-                let Some(place) = self.put(list, heap_key, host, &built.words) else {
+                let Some(place) = self.put(list, heap_key, host, &built.words, reads.rooted) else {
                     built.made = false;
                     return None;
                 };
@@ -6981,10 +7085,16 @@ impl State {
         heap_key: usize,
         host: &crate::descriptor::host::HostHeap,
         n: usize,
+        rooted: bool,
     ) -> Option<(usize, u64, *mut u32)> {
         // (The chunk's buffer is lent for this call, not counted: the list
         // holds the chunk until its reset, `HostList::scratch_view`.)
-        let Some((buffer, offset, to)) = list.scratch_words(n) else {
+        let place = if rooted {
+            list.scratch_view(4 * n as u64).map(|(buffer, offset, _, to)| (buffer, offset, to.cast::<u32>()))
+        } else {
+            list.scratch_words(n)
+        };
+        let Some((buffer, offset, to)) = place else {
             once!("draw: dropped, no scratch memory for a stage's table lists");
             return None;
         };
@@ -6995,8 +7105,55 @@ impl State {
             let width = unsafe { buffer.GetDesc() }.Width;
             self.write_raw_srv(host, view, &buffer, 0, width);
             self.list_views.insert((heap_key, chunk), view);
+            // SAFETY: a live buffer.
+            self.chunk_gpus.insert(chunk, unsafe { buffer.GetGPUVirtualAddress() });
         }
         Some((chunk, offset, to))
+    }
+
+    /// The root constant buffers of `stage`, whose tables' lists `starts` places: the lists
+    /// themselves, and the constants its words name (into `Scratch::roots`), with the rows those
+    /// begin at ([`State::constant_rows`]). A table the title did not set reads as a list of null
+    /// slots, a view that is no constant one as zeros. `words`: the stage's own lists.
+    fn root_lists(
+        &mut self,
+        stage: &crate::pipeline::host::Stage,
+        host: &crate::descriptor::host::HostHeap,
+        compute: bool,
+        starts: &[Placed],
+        words: &[u32],
+    ) -> Option<()> {
+        let mut roots = std::mem::take(&mut self.scratch.roots);
+        roots.clear();
+        let mut rows = 0;
+        let (zeros, nulls) = root_fills(host.title_null())?;
+        for &(slot, param) in &stage.table_lists {
+            let at = starts.iter().find(|p| p.slot == slot && p.len != 0).and_then(|p| Some(self.chunk_gpus.get(&p.chunk)? + p.offset));
+            roots.push((param, at.unwrap_or(nulls)));
+        }
+        for &(of, param) in &stage.root_constants {
+            let word = starts.iter().find(|p| p.slot == of.table).and_then(|p| {
+                let list = match p.source {
+                    Source::Table(at) => &self.built_ref(compute, at).words,
+                    Source::Own(start) => &words[start..start + p.len],
+                };
+                list.get(usize::from(of.entry)).copied()
+            });
+            let place = match word {
+                None => None,
+                Some(w) if w & leonida_shader::emit::CONSTANTS_IN_HEAP != 0 => crate::heapfeed::card_place().map(|(gpu, len)| {
+                    let offset = u64::from(w & !leonida_shader::emit::CONSTANTS_IN_HEAP) * 16;
+                    (gpu + offset, len.saturating_sub(offset))
+                }),
+                Some(w) => self.constant_places.get(&w).copied(),
+            };
+            let (gpu, row) = place.and_then(|(gpu, room)| root_constants_at(gpu, room, of.end)).unwrap_or((zeros, 0));
+            roots.push((param, gpu));
+            rows |= row << (4 * u32::from(of.reg));
+        }
+        self.constant_rows = rows;
+        self.scratch.roots = roots;
+        Some(())
     }
 
     /// `words` written into `list`'s scratch memory ([`State::place`]):
@@ -7007,8 +7164,9 @@ impl State {
         heap_key: usize,
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
+        rooted: bool,
     ) -> Option<(usize, u64)> {
-        let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
+        let (chunk, offset, to) = self.place(list, heap_key, host, words.len(), rooted)?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
         unsafe { write_words(host, words, to) };
@@ -7270,6 +7428,11 @@ impl State {
                         crate::phasework::count(crate::phasework::Count::ConstantViews, 1);
                         let index = state.single(heap_key, host)?;
                         state.write_raw_srv(host, index, &buffer, offset, len);
+                        if leonida_shader::emit::root_tables() {
+                            // SAFETY: a live buffer.
+                            let (gpu, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+                            state.constant_places.insert(index, (gpu + offset, width.saturating_sub(offset)));
+                        }
                         if leonida_shader::emit::constants_cbv_views() {
                             host.constants_at(index + 1, &buffer, offset, size);
                         }
@@ -9384,7 +9547,7 @@ mod tests {
             let named = vec![None; n as usize];
             let read: Vec<u64> = (0..words).map(|_| next()).collect();
             let picks: Vec<u32> = (0..n).filter(|_| next() % 20 == 0).collect();
-            let reads = Reads { named: &named, bits: &read, picks: &picks };
+            let reads = Reads { named: &named, bits: &read, picks: &picks, rooted: false };
             // None (in two forms), some in the last word alone, or many; or every entry.
             let bits: Vec<u64> = match round % 4 {
                 0 => Vec::new(),

@@ -1229,7 +1229,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let buffers = barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         });
-        let (uav, global) = crate::barriers::buffer_waits(buffers, leonida_shader::emit::constants_cbv());
+        let (uav, global) = crate::barriers::buffer_waits(buffers, leonida_shader::emit::constants_as_cbv());
         if uav {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]

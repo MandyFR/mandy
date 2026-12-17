@@ -145,7 +145,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANT_WINDOW, CONSTANT_WINDOWS, CONSTANTS_IN_HEAP, SINGLE_SLOTS, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, constant_window_slot, heap_view_slot, set_view_heap_limit, set_view_title_limit, CBV_HEAP_UNGUARDED, CBV_RAW_GROUPS, CBV_UNGUARDED, CBV_VIEWS, CONSTANTS_CBV_DEFAULT, IN_HEAP_UNITS, SHIFT_MASK, constants_cbv, constants_cbv_for, constants_cbv_views, view_heap_limit, view_title_limit, null_constants_slot, PACKED_SHIFT_BITS, pack_shift, packed_shifts, set_replacements_used,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, constant_window_slot, heap_view_slot, set_view_heap_limit, set_view_title_limit, CBV_HEAP_UNGUARDED, CBV_RAW_GROUPS, CBV_UNGUARDED, CBV_VIEWS, CONSTANTS_CBV_DEFAULT, IN_HEAP_UNITS, SHIFT_MASK, constants_cbv, constants_cbv_for, constants_cbv_views, view_heap_limit, view_title_limit, null_constants_slot, PACKED_SHIFT_BITS, pack_shift, packed_shifts, set_replacements_used, ROOT_CONSTANTS_SPACE, RootConstants, TABLE_LIST_SPACE, TABLE_LIST_WORDS, USER_CONSTANT_ROWS, constants_as_cbv, root_tables,
 };
 pub use shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, mesh_report_cell};
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -264,6 +264,11 @@ pub struct HostShader {
     /// Root CBVs the shader reads: root parameter indices, each bound as
     /// `b<index>` in [`ROOT_CBV_SPACE`].
     pub root_cbvs: Vec<u8>,
+    /// The tables (root parameters) whose lists a compute program reads through root constant
+    /// buffers in [`TABLE_LIST_SPACE`], and the constants those name it reads so
+    /// ([`ROOT_CONSTANTS_SPACE`]).
+    pub table_lists: Vec<u8>,
+    pub root_constants: Vec<RootConstants>,
     /// Root SRVs (raw buffers) the shader reads: `t<index>` in
     /// [`ROOT_CBV_SPACE`].
     pub root_srvs: Vec<u8>,
@@ -461,6 +466,8 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
+        table_lists: Vec::new(),
+        root_constants: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
@@ -644,7 +651,8 @@ fn emit_forms(
 ) -> Result<HostShader, ShaderError> {
     UNSAFE_SPLITS.with_borrow_mut(Vec::clear);
     let chosen = choose_form(c, native, p, st, io, res)?;
-    let split = UNSAFE_SPLITS.with_borrow(|of| !of.is_empty() && of.contains(blake3::hash(&chosen.dxil).as_bytes()));
+    // (a form chosen by hand for the program stands: `by_hash::Rule`)
+    let split = by_hash::rule(c).is_none() && UNSAFE_SPLITS.with_borrow(|of| !of.is_empty() && of.contains(blake3::hash(&chosen.dxil).as_bytes()));
     if !split {
         return Ok(chosen);
     }
@@ -1279,6 +1287,8 @@ fn emit_program(
             .collect(),
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,
+        table_lists: l.table_lists,
+        root_constants: l.root_constants,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
