@@ -22,6 +22,10 @@ What Mandy takes from each project, file by file. The short list is in the READM
   `2447376` (Juliano Laranjeira), the readback items' copies between layout barriers (`LEONIDA_COPY_LAYOUTS`,
   `list.rs`). Written here: the sets that keep the indices' kinds, the layout of one subresource at a point of a list,
   the switches, the parts of the translation's key only AMD hosts take, and the tests.
+  Its v0.6.3 (GPL-3.0-or-later) is the source of the alias pool's textures given zeros at the title's discards
+  (`LEONIDA_DISCARD_ZERO`, `crates/leonida-gpu/src/barriers/zeros.rs`) and of the two rules of the pool's layout off by
+  default (`LEONIDA_ALIAS_OVERLAP_LIMIT`, `LEONIDA_ALIAS_HDR_APART`, `crates/leonida-gpu/src/poolheap/apart.rs`), with
+  their tests. Written here: the switches, the clears through our recorded lists, and what the rules cost in the log.
 - **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only), by ivall and the XCL team: the decoder of the console
   CPU's instructions and the emulation of those a PC's CPU lacks (`crates/leonida-loader/src/console_insn.rs`)
   are based on its work, and its Direct3D 12 work was read for how the title behaves under another layer.
@@ -82,7 +86,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   `0585b40` (v0.7.1), GPL-3.0-or-later, are the source of the alias pool's formats kept apart (on by default since
   2.0.5, `crates/leonida-gpu/src/poolheap.rs`): the shoreline's RGBA32F and R11G11B10 pair kept apart where it
   overlaps in part (rison1337, its #443), the HDR textures of different formats kept apart in tiles (adwen-007, its
-  #729), and the formats kept on their own (`LEONIDA_ALIAS_OWN`, off by default here) with the layout made again
+  #729), and the formats kept on their own (`LEONIDA_ALIAS_OWN`, on by default since 2.1.0) with the layout made again
   without them where that leaves no heap or no room (its `AliasPolicy`, after clancy-larp `adae0edb`). Written here:
   the rules over our page spans and `shares`, the room check on what the list costs, the log line with each rule's
   heap, and the tests.

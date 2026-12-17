@@ -1320,6 +1320,12 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// For a title texture's host copy: it lies in the alias pool's heap,
+    /// where others may have written since the title last used it
+    /// (`crate::poolheap`), and the colour the title clears it to, if it
+    /// named one when it made it.
+    pooled: bool,
+    clear_colour: Option<[f32; 4]>,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -1830,6 +1836,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             );
         }
         let mut host = HostTexture::new(texture, layout);
+        host.pooled = at != 0 && crate::poolheap::pooled(&host.texture);
+        if host.pooled && !clear.is_null() && !crate::barriers::typeless(r.desc.format) {
+            // SAFETY: the title passes a whole clear value: a format, then
+            // four floats for a colour target.
+            let value = unsafe { clear.cast::<[u32; 5]>().read_unaligned() };
+            let colour = [value[1], value[2], value[3], value[4]].map(f32::from_bits);
+            host.clear_colour = colour.iter().all(|c| c.is_finite()).then_some(colour);
+        }
         host.filled = fills(&r.desc);
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
@@ -2140,6 +2154,8 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
+            pooled: false,
+            clear_colour: None,
         }
     }
 
@@ -2161,6 +2177,16 @@ impl HostTexture {
         HOST_TEXTURES[1].fetch_sub(own.bytes, Relaxed);
         own.bytes = 0;
         own
+    }
+
+    /// Whether it shares the alias pool's heap ([`HostTexture::pooled`]).
+    pub(crate) fn pooled(&self) -> bool {
+        self.pooled
+    }
+
+    /// The colour the title clears it to ([`HostTexture::clear_colour`]).
+    pub(crate) fn clear_colour(&self) -> Option<[f32; 4]> {
+        self.clear_colour
     }
 
     /// The state it rests in, if it is a texture of the layer's own

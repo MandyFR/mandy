@@ -104,6 +104,8 @@ use windows::core::Interface;
 use crate::host::HostList;
 
 mod recorder;
+mod zeros;
+pub(crate) use zeros::typeless;
 pub(crate) use recorder::{ComputePass, Recorder, Stamped};
 use recorder::plain;
 
@@ -757,6 +759,9 @@ pub(crate) struct Read {
     /// (`crate::host::HostList::stated`): its place in `copies`, and
     /// whether the entry goes to a layout the title writes it in.
     says: Vec<(usize, bool)>,
+    /// The entries that take a texture of the alias pool's heap into use and
+    /// give it zeros ([`zeros`]).
+    zeroed: zeros::Picks,
     /// The entries that take a depth texture with a colour twin into
     /// UNORDERED_ACCESS (true) or out of it: the texture's place in
     /// `copies`, its twin and the entry's subresource range. The twin is
@@ -792,6 +797,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.textures.clear();
     read.copies.clear();
     read.says.clear();
+    read.zeroed.clear();
     read.twins.clear();
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
@@ -1016,6 +1022,7 @@ impl Read {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
+        let zeros = self.zeroed.entry(self.textures.len(), r.layout, r.flags, &copy);
         self.textures.push(Texture {
             sync: [before.2, after.2],
             access: [before.1, after.1],
@@ -1024,7 +1031,7 @@ impl Read {
             sub: r.sub,
             flags: r.flags,
         });
-        self.says.push((at, written_layout(r.layout[1])));
+        self.says.push((at, zeros || written_layout(r.layout[1])));
     }
 
     fn keep(&mut self, g: Global) {
@@ -1593,7 +1600,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
-        if read.deep > 0 {
+        // (Left out entries would move the others' places, and one left out
+        // may be what ends a picked texture's chain.)
+        let zeros = !read.zeroed.is_empty();
+        if read.deep > 0 && !zeros {
             recorder::title_call(refine(&mut read.textures, read.deep));
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
@@ -1602,7 +1612,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            if read.deep > 0 && read.twins.is_empty() {
+            if zeros {
+                zeros::record_zeroed(&list.list, &mut read.kept, &mut read.textures, &read.zeroed);
+            } else if read.deep > 0 && read.twins.is_empty() {
                 list.list.owe(&read.kept, &read.textures);
             } else {
                 list.list.barrier(&read.kept, &read.textures);

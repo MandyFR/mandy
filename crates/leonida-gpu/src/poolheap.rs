@@ -95,15 +95,18 @@
 //!   RGBA16F and RGBA32F, written as targets or unordered views, share no
 //!   tile unless they cover the same title bytes, all of them;
 //! - a member of a format of `LEONIDA_ALIAS_OWN` (a list of DXGI format
-//!   numbers, none by default; `26` for `R11G11B10_FLOAT`) shares with no
+//!   numbers, `26`, `R11G11B10_FLOAT`, by default; `none`) shares with no
 //!   other member: a whole-page overlap may still destroy the last frame's
-//!   scene colour the title keeps in it. Off by default: with `26`, the
+//!   scene colour the title keeps in it. Without it, vivid green outlines at
+//!   night on what stands before the water (152 MiB took them away on an
+//!   RTX 4070 Laptop 8 GB at 1440p). With `26`, the
 //!   three rules cost 340.7 MiB of heap on an RTX 5070 Ti with the pool
 //!   shared (488 pairs of this one against 8 for the two above) and 244.5
 //!   MiB on an RTX 4070 Laptop 8 GB at 4K Performance (382 against 3), a
 //!   card already 300-600 MB over its budget there: what a small card
 //!   shares the pool to save (the bytes of each rule not split then; the
-//!   line now gives them). Where the list leaves no heap, or what it
+//!   line now gives them), so it was off from 2.0.5 to 2.0.7. Where the
+//!   list leaves no heap, or what a list given by name
 //!   costs over the layout without it does not fit in the card's room (with
 //!   the heaps of the layouts it replaces; always where the system gives no
 //!   figures), the layout is made again without it ([`lay_out`],
@@ -111,6 +114,22 @@
 //!
 //! The first layout's line says at `INFO` how many pairs each rule kept
 //! apart and the heap each costs against the layout before it.
+//!
+//! **What a member keeps** ([`apart`], off unless asked for). Two members that share
+//! one page share it alone: the title may write one and then read what the
+//! other holds on its further pages. The layouts above let them overlap past
+//! it (a whole one over the whole of the smaller, a copy's tiles past its
+//! pages over any tile of what shares with it), and the further pages came out
+//! with the first one's bytes: vivid outlines at night on what stands before
+//! the water. With `LEONIDA_ALIAS_OVERLAP_LIMIT` a pair overlaps by the title
+//! bytes it has in common at most, in tiles page by page on the pages both
+//! cover whole; with `LEONIDA_ALIAS_HDR_APART` the smaller of two textures of
+//! different HDR formats that do not cover the same pages alike shares with no
+//! member. Each takes the place of the rules above it goes further than (the
+//! pairs overlapping in part on a page; the shoreline's and the HDR
+//! textures'); the list of `LEONIDA_ALIAS_OWN` holds with them. The memory
+//! they cost is in the first layout's line. What a texture taken into use
+//! holds of the member before it is `crate::barriers`' (`LEONIDA_DISCARD_ZERO`).
 //!
 //! **Tiles and the queues** (why no queue reaches a tile before it is
 //! mapped). A reserved copy is made on whichever thread asks for it, and
@@ -186,6 +205,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_TILED_RESOURCES_TIER_3, ID3D12Heap, ID3D12Resource,
 };
 
+mod apart;
+
 const PAGE: usize = 64 << 10;
 
 /// A title object at an address of the pool.
@@ -213,6 +234,8 @@ struct Place {
     /// In tiles (module comment, "Tiles"): the heap tile of each of its
     /// tiles; `None`: placed whole at `offset`.
     tiles: Option<Arc<[u32]>>,
+    /// Its copy must have exactly those tiles ([`apart::Laid::exact`]).
+    exact: bool,
 }
 
 /// Where a member's host copy goes ([`texture`], [`buffer`]).
@@ -543,12 +566,23 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
+/// The private data a resource holds its heap by ([`hold`]).
+// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
+const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
+/// Whether `resource` lies in a heap it holds ([`hold`]): of a texture, the
+/// alias pool's.
+pub(crate) fn pooled(resource: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a plain query; only the size is asked for.
+    let asked = unsafe { resource.GetPrivateData(&KEY, &mut size, None) };
+    asked.is_ok() && size != 0
+}
+
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
     match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
@@ -794,6 +828,14 @@ fn tiles_for(count: u32, laid_out: &[u32]) -> Option<&[u32]> {
     laid_out.get(..count as usize)
 }
 
+/// Whether the member at `address` laid out on `tiles` needs all of them
+/// ([`Place::exact`]).
+fn exact_at(address: usize, tiles: &Arc<[u32]>) -> bool {
+    let g = state();
+    let places = g.iter().flat_map(|s| &s.layouts).filter_map(|l| l.places.get(&address));
+    places.into_iter().any(|p| p.exact && p.tiles.as_ref().is_some_and(|t| Arc::ptr_eq(t, tiles)))
+}
+
 /// The reserved copy `resource` of the member at `address`
 /// ([`Where::Tiled`]) gets its tiles mapped to `heap`'s tiles `tiles` names,
 /// on the graphics queue ahead of anything that may use it ([`send`], module
@@ -806,7 +848,8 @@ pub(crate) fn map(address: usize, resource: &ID3D12Resource, heap: &ID3D12Heap, 
     // SAFETY: a plain query on a live reserved resource; only the count is
     // asked for.
     unsafe { host.device.GetResourceTiling(resource, Some(&mut count), None, None, None, 0, std::ptr::null_mut()) };
-    let Some(mine) = tiles_for(count, tiles).filter(|_| hold(resource, heap)) else {
+    let fits = count as usize == tiles.len() || !exact_at(address, tiles);
+    let Some(mine) = tiles_for(count, tiles).filter(|_| fits && hold(resource, heap)) else {
         COUNT[TILED_REFUSED].fetch_add(1, Relaxed);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -990,11 +1033,8 @@ fn kept_apart(spans: &[&[Span]], shares: &mut [Vec<bool>]) -> usize {
 
 /// The formats whose members share with no other (module comment, "Formats
 /// kept apart"): `LEONIDA_ALIAS_OWN`, DXGI format numbers above 0
-/// separated by commas or spaces; not set or empty, none. Off by default
-/// (module comment): with `26` the rules by format cost 244.5 to 340.7 MiB
-/// of heap, nearly all their pairs this list's, what an 8 GB card shares
-/// the pool to save; the rules aimed at the shoreline's fringe hold
-/// without it. Adapted from
+/// separated by commas or spaces; not set, [`Own::DEFAULT`]; empty or an off
+/// word, none. Adapted from
 /// skuza-oss/vodka 0585b40 (GPL-3.0-or-later, its `AliasPolicy`; see the
 /// README's credits).
 #[derive(Clone, Debug, PartialEq)]
@@ -1003,12 +1043,24 @@ struct Own {
     /// The words of the switch that are no format: not a number, 0 or
     /// below (said once, left out).
     rejected: Vec<String>,
+    /// Not given by name: the picture needs it, so what it costs does not
+    /// take it away ([`lay_out`]), only a heap that cannot be made.
+    by_default: bool,
 }
 
 impl Own {
+    /// `R11G11B10_FLOAT`.
+    const DEFAULT: i32 = 26;
+
     fn parse(value: Option<&str>) -> Self {
+        let Some(value) = value else {
+            return Self { formats: vec![Self::DEFAULT], rejected: Vec::new(), by_default: true };
+        };
+        if ["0", "off", "false", "no", "none"].iter().any(|off| value.trim().eq_ignore_ascii_case(off)) {
+            return Self { formats: Vec::new(), rejected: Vec::new(), by_default: false };
+        }
         let (mut formats, mut rejected) = (Vec::new(), Vec::new());
-        for word in value.unwrap_or("").split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()) {
+        for word in value.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()) {
             match word.parse::<i32>() {
                 Ok(format) if format > 0 => {
                     if !formats.contains(&format) {
@@ -1018,7 +1070,7 @@ impl Own {
                 _ => rejected.push(word.to_owned()),
             }
         }
-        Self { formats, rejected }
+        Self { formats, rejected, by_default: false }
     }
 
     fn current() -> &'static Self {
@@ -1311,7 +1363,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let own = Own::current();
     let any_own = members.range(range.0..range.1).any(|(_, m)| own.formats.contains(&m.desc.Format.0));
     with_own_or_without(own, any_own, |formats| {
-        lay_out_with(members, range, placement, formats, (!formats.is_empty()).then_some(replaced))
+        lay_out_with(members, range, placement, formats, (!formats.is_empty() && !own.by_default).then_some(replaced))
     })
 }
 
@@ -1438,8 +1490,10 @@ fn lay_out_with(
     // the format rules below hold in both.) With
     // `LEONIDA_CARD_TIMES` the layout is made without the rule too, for
     // what it costs.
-    let as_title = (tiled && crate::cardzones::times()).then(|| shares.clone());
-    let apart = if tiled {
+    let rules = apart::Rules::current();
+    let as_pages = rules.any().then(|| shares.clone());
+    let as_title = (tiled && !rules.any() && crate::cardzones::times()).then(|| shares.clone());
+    let apart = if tiled && !rules.limit {
         let spans: Vec<&[Span]> = ones.iter().map(|o| o.spans.as_slice()).collect();
         kept_apart(&spans, &mut shares)
     } else {
@@ -1452,13 +1506,13 @@ fn lay_out_with(
     // of its formats, the layout is made without the list too, for what it
     // costs against the card's room ([`keeps_own`]).
     let first_line = !FORMAT_SAID.load(Relaxed);
-    let by_format = first_line || crate::cardzones::times();
+    let by_format = (first_line || crate::cardzones::times()) && !rules.any();
     let room = room.filter(|_| ones.iter().any(|o| own.contains(&o.desc.Format.0)));
     let formed: Vec<Formed> = ones.iter().map(|o| Formed { desc: o.desc, bytes: o.bytes, spans: &o.spans }).collect();
     let mut layers = Layers { before: by_format.then(|| shares.clone()), ..Layers::default() };
-    let shore = kept_apart_by(&formed, Rule::Shore, tiled, &mut shares);
+    let shore = if rules.hdr { 0 } else { kept_apart_by(&formed, Rule::Shore, tiled, &mut shares) };
     layers.after_shore = by_format.then(|| shares.clone());
-    let hdr = kept_apart_by(&formed, Rule::Hdr, tiled, &mut shares);
+    let hdr = if rules.hdr { 0 } else { kept_apart_by(&formed, Rule::Hdr, tiled, &mut shares) };
     layers.after_hdr = (by_format || room.is_some()).then(|| shares.clone());
     let format_apart = FormatApart { shore, hdr, own: kept_apart_by(&formed, Rule::Own(own), tiled, &mut shares) };
     // Heap bytes each rule costs (`by_format`), and the list alone (`room`).
@@ -1472,6 +1526,25 @@ fn lay_out_with(
     let mut uses = None;
     // Heap tiles the rule costs (`LEONIDA_CARD_TIMES`).
     let mut apart_cost: Option<i64> = None;
+    // What the two rules of [`apart`] cost over the layout without them, and the
+    // members the HDR one keeps on their own.
+    let mut keeps: Option<(usize, i64)> = None;
+    let mut exact = vec![false; ones.len()];
+    let bytes = |tops: &[(u64, u64)]| tops.iter().map(|&(top, alignment)| heap_bytes(top, alignment) as i64).sum::<i64>();
+    let items: Vec<apart::Item> = ones
+        .iter()
+        .map(|o| apart::Item {
+            address: o.address,
+            desc: o.desc,
+            bytes: o.bytes,
+            size: o.size,
+            alignment: o.alignment,
+            heap: o.heap,
+            whole: o.whole,
+            pages: &o.pages,
+            spans: &o.spans,
+        })
+        .collect();
     let laid = if tiled {
         // Tiles (module comment): one heap, a tile for each of the title's
         // pages.
@@ -1484,14 +1557,41 @@ fn lay_out_with(
                 pages: o.pages.clone(),
             })
             .collect();
-        let laid = tiles::lay_out(&input, &shares);
+        let laid = if rules.any() {
+            let full = apart::lay_out(&items, &mut shares, rules, true, heaps_n);
+            own_cost = layers.after_hdr.as_ref().filter(|_| room.is_some()).map(|before| {
+                bytes(&full.tops) - bytes(&apart::lay_out(&items, &mut before.clone(), rules, true, heaps_n).tops)
+            });
+            // Without them, as before: the pairs in part, then the shoreline's
+            // and the HDR textures'.
+            let cost = as_pages.clone().filter(|_| first_line || crate::cardzones::times()).map_or(0, |mut before| {
+                let spans: Vec<&[Span]> = ones.iter().map(|o| o.spans.as_slice()).collect();
+                kept_apart(&spans, &mut before);
+                kept_apart_by(&formed, Rule::Shore, true, &mut before);
+                kept_apart_by(&formed, Rule::Hdr, true, &mut before);
+                kept_apart_by(&formed, Rule::Own(own), true, &mut before);
+                bytes(&full.tops) - i64::from(tiles::lay_out(&input, &before).top) * PAGE as i64
+            });
+            keeps = Some((full.isolated, cost));
+            exact = full.exact;
+            tiles::Laid {
+                whole: full.offsets.iter().map(|&at| (at / PAGE as u64) as u32).collect(),
+                maps: full.maps,
+                top: (full.tops[0].0 / PAGE as u64) as u32,
+                work: 0,
+            }
+        } else {
+            tiles::lay_out(&input, &shares)
+        };
         // Sound by construction; checked in every build all the same, as a
         // tile under two members that do not share would show one's bytes
         // scrambled by the other's writes: the placed layout instead.
         if tiles::sound(&input, &shares, &laid) {
             let tiles_of = |shares: &[Vec<bool>]| i64::from(tiles::lay_out(&input, shares).top);
             let full = i64::from(laid.top);
-            (format_cost, own_cost) = format_costs(full * PAGE as i64, |shares| tiles_of(shares) * PAGE as i64, &layers);
+            if !rules.any() {
+                (format_cost, own_cost) = format_costs(full * PAGE as i64, |shares| tiles_of(shares) * PAGE as i64, &layers);
+            }
             if let Some(as_title) = &as_title {
                 // The rule's own cost: before the rules by format.
                 let before = layers.before.as_deref().map_or(full, tiles_of);
@@ -1535,9 +1635,23 @@ fn lay_out_with(
         tiled = false;
         let blocks: Vec<Block> =
             ones.iter().map(|o| Block { address: o.address, size: o.size, alignment: o.alignment, heap: o.heap }).collect();
-        (offsets, tops) = pack_placed(&blocks, &shares, heaps_n);
-        let bytes = |tops: &[(u64, u64)]| tops.iter().map(|&(top, alignment)| heap_bytes(top, alignment) as i64).sum::<i64>();
-        (format_cost, own_cost) = format_costs(bytes(&tops), |shares| bytes(&pack_placed(&blocks, shares, heaps_n).1), &layers);
+        if rules.any() {
+            let full = apart::lay_out(&items, &mut shares, rules, false, heaps_n);
+            own_cost = layers.after_hdr.as_ref().filter(|_| room.is_some()).map(|before| {
+                bytes(&full.tops) - bytes(&apart::lay_out(&items, &mut before.clone(), rules, false, heaps_n).tops)
+            });
+            let cost = as_pages.filter(|_| first_line || crate::cardzones::times()).map_or(0, |mut before| {
+                kept_apart_by(&formed, Rule::Shore, false, &mut before);
+                kept_apart_by(&formed, Rule::Own(own), false, &mut before);
+                bytes(&full.tops) - bytes(&pack_placed(&blocks, &before, heaps_n).1)
+            });
+            keeps = Some((full.isolated, cost));
+            (offsets, tops) = (full.offsets, full.tops);
+        } else {
+            (offsets, tops) = pack_placed(&blocks, &shares, heaps_n);
+            (format_cost, own_cost) =
+                format_costs(bytes(&tops), |shares| bytes(&pack_placed(&blocks, shares, heaps_n).1), &layers);
+        }
     }
     // With a list and a member of its formats: kept only where what it
     // costs fits in the card's room, else made again without it.
@@ -1633,7 +1747,15 @@ fn lay_out_with(
     };
     // By format: the pairs, the list, and the heap they cost where it was
     // measured.
-    let by_format_text = format_text(format_apart, own, format_cost);
+    let mut by_format_text = format_text(format_apart, own, format_cost);
+    if let Some((isolated, cost)) = keeps {
+        by_format_text.push_str(&format!(
+            "; overlaps held to the common title bytes: {}, {isolated} HDR textures overlapping in part on their own, \
+             {:.1} MiB of heap for both (LEONIDA_ALIAS_OVERLAP_LIMIT, LEONIDA_ALIAS_HDR_APART)",
+            if rules.limit { "on" } else { "off" },
+            cost as f64 / f64::from(1 << 20),
+        ));
+    }
     let text = format!(
         "alias pool: {:#x}+{:#x} laid out on the host in {}: {}; {} members of {} with pages under them ({} placed \
          whole), in {} heap(s), members overlapping only where the title has them share a page{apart_text}{by_format_text}",
@@ -1657,7 +1779,7 @@ fn lay_out_with(
         .iter()
         .zip(tile_maps)
         .enumerate()
-        .map(|(i, (o, tiles))| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc, tiles }))
+        .map(|(i, (o, tiles))| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc, tiles, exact: exact[i] }))
         .collect();
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let id = NEXT_ID.fetch_add(1, Relaxed);
@@ -2147,7 +2269,7 @@ mod let_go_tests {
     }
 
     fn layout(id: u64, placement: u64) -> Layout {
-        let place = Place { heap: 0, offset: 0, desc: buffer_desc(PAGE as u64), tiles: None };
+        let place = Place { heap: 0, offset: 0, desc: buffer_desc(PAGE as u64), tiles: None, exact: false };
         Layout {
             id,
             range: (0, PAGE),
@@ -2952,9 +3074,9 @@ mod format_tests {
     #[test]
     fn a_member_of_a_format_kept_on_its_own_shares_with_none() {
         // Off by default; 26 as asked.
-        assert_eq!(Own::parse(None), Own { formats: Vec::new(), rejected: Vec::new() });
+        assert_eq!(Own::parse(None), Own { formats: vec![DXGI_FORMAT_R11G11B10_FLOAT.0], rejected: Vec::new(), by_default: true });
         let own = Own::parse(Some("26"));
-        assert_eq!(own, Own { formats: vec![DXGI_FORMAT_R11G11B10_FLOAT.0], rejected: Vec::new() });
+        assert_eq!(own, Own { formats: vec![DXGI_FORMAT_R11G11B10_FLOAT.0], rejected: Vec::new(), by_default: false });
         // An R11G11B10 target over the same bytes as a colour target and a
         // buffer-like member on one of its pages: apart from both, even
         // overlapping whole; the two others still share.
@@ -2977,8 +3099,10 @@ mod format_tests {
     #[test]
     fn an_empty_list_keeps_no_format_on_its_own() {
         let none = Own::parse(Some(""));
-        assert_eq!(none, Own { formats: Vec::new(), rejected: Vec::new() });
-        assert_eq!(none, Own::parse(None));
+        assert_eq!(none, Own { formats: Vec::new(), rejected: Vec::new(), by_default: false });
+        for off in ["0", " none ", "OFF"] {
+            assert_eq!(none, Own::parse(Some(off)), "{off}");
+        }
         assert_eq!(Own::parse(Some(" 26, 10 2 26")).formats, vec![26, 10, 2]);
         // Words that are no format above 0 are left out and kept to be said.
         let typo = Own::parse(Some("0, -3 R11 26;"));
@@ -3013,7 +3137,7 @@ mod format_tests {
         assert_eq!(tried.len(), 1);
         // No list (the default): made once, as asked.
         let mut tried = Vec::new();
-        assert!(matches!(with_own_or_without(&Own::parse(None), true, attempt(&mut tried)), Ok(7)));
+        assert!(matches!(with_own_or_without(&Own::parse(Some("")), true, attempt(&mut tried)), Ok(7)));
         assert_eq!(tried, vec![Vec::<i32>::new()]);
         // A layout put off (busy) is not made again here.
         let mut calls = 0;

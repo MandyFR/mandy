@@ -573,6 +573,30 @@ pub(crate) fn alias_let_go() -> bool {
     env_default_on(&ON, "LEONIDA_ALIAS_LET_GO", "descriptor slots let go of the alias pool's past placements")
 }
 
+/// Whether two members of the shared alias pool overlap in its heap by no more
+/// than the title bytes they have in common (`LEONIDA_ALIAS_OVERLAP_LIMIT`,
+/// `crate::poolheap`; off unless asked for).
+pub(crate) fn alias_overlap_limit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_ALIAS_OVERLAP_LIMIT", "the alias pool's members overlap by their common title bytes at most")
+}
+
+/// Whether textures of different HDR formats that overlap in part in the shared
+/// alias pool are kept apart (`LEONIDA_ALIAS_HDR_APART`, `crate::poolheap`; off
+/// unless asked for).
+pub(crate) fn alias_hdr_apart() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_ALIAS_HDR_APART", "the alias pool's HDR textures overlapping in part kept apart")
+}
+
+/// Whether a texture of the shared alias pool the title takes into use with
+/// discard, for its shaders to read, is given zeros (`LEONIDA_DISCARD_ZERO`,
+/// `crate::barriers`; on by default, `0` turns it off).
+pub(crate) fn discard_zero() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_DISCARD_ZERO", "the alias pool's textures given zeros at the title's discards")
+}
+
 /// Whether the takings of submitted lists' host sides exclude each other
 /// (`LEONIDA_LIST_TAKE_GUARD`, `crate::list`; on by default, `0` turns it off).
 pub(crate) fn list_take_guard() -> bool {
