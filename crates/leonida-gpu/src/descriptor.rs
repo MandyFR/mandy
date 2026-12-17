@@ -271,11 +271,25 @@ pub(crate) fn view_slot_returning(handle: u64) {
 /// since; a submission's drain: a slot that shows a loaded handle whose
 /// levels it sent), as `by` makes it.
 pub(crate) fn remake(handle: u64, by: host::By) {
+    remake_in(handle, by, None);
+}
+
+fn remake_in(handle: u64, by: host::By, batch: Option<&mut host::remake::RemakeBatch>) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
     if let Some(Some(host)) = heap.host.get() {
-        host.remake(index, handle, by);
+        host.remake(index, handle, by, batch);
+    }
+}
+
+/// [`remake`] of every slot of `handles` in order; with
+/// `LEONIDA_REMAKE_BATCH`, a view several of them show is made once
+/// (`host::remake`).
+pub(crate) fn remake_batch(handles: &[u64], by: host::By) {
+    let mut batch = (handles.len() > 1 && crate::perf_flags::remake_batch()).then(host::remake::RemakeBatch::new);
+    for &handle in handles {
+        remake_in(handle, by, batch.as_mut());
     }
 }
 
@@ -2012,7 +2026,7 @@ fn placed_record(handle: u64, view: View) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {
-        host.remake(index, handle, host::By::Write);
+        host.remake(index, handle, host::By::Write, None);
         return;
     }
     mirror(handle, host::By::Write);

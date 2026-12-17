@@ -820,6 +820,16 @@ pub(crate) fn card_clock_shared() -> bool {
     env_asked(&ON, "LEONIDA_CARD_CLOCK_SHARED", "the card's clock goes by the host's own signals")
 }
 
+/// Whether the slots a drain makes again for the mip handles it sent copy a
+/// view several of them show from one made once
+/// (`crate::descriptor::host::remake`; off by default). Ported from a GPL-3.0
+/// port (see docs/credits.md).
+#[inline]
+pub(crate) fn remake_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_REMAKE_BATCH", "a view several slots made again show is made once and copied")
+}
+
 /// Whether the layer's own texture uploads ahead of a submission (texture
 /// objects', the mip handles', the texture events') go to the graphics queue
 /// in the same `ExecuteCommandLists` call as the title's lists

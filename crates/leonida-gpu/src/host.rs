@@ -10261,18 +10261,14 @@ impl Host {
             for (handle, _) in shows {
                 let slots = crate::texevents::slots_showing_batch(&[handle]);
                 crate::mips::remade(slots.len() as u64);
-                for slot in slots {
-                    crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-                }
+                crate::descriptor::remake_batch(&slots, crate::descriptor::host::By::Drain);
             }
             return;
         }
         let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
-        for slot in slots {
-            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-        }
+        crate::descriptor::remake_batch(&slots, crate::descriptor::host::By::Drain);
     }
 
     /// Ahead of submission `number`'s lists: the uploads of
