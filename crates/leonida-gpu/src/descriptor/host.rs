@@ -278,7 +278,10 @@ static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
 /// For device-removed reports: where host GPU address `va` lies against
 /// the host descriptor heaps.
 pub(crate) fn near_heaps(va: u64) -> String {
-    let ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    // Never waited for: the thread that holds it may be the one that fails.
+    let Some(ranges) = GPU_RANGES.try_lock().ok().map(|r| r.clone()) else {
+        return "; descriptor heap ranges unavailable".into();
+    };
     let mut text = String::new();
     for &(start, bytes, step, sampler) in ranges.iter() {
         let kind = if sampler { "sampler" } else { "view" };
@@ -4711,6 +4714,12 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fault_lookup_skips_a_busy_heap_registry() {
+        let _busy = GPU_RANGES.lock().unwrap();
+        assert!(near_heaps(1).contains("unavailable"));
+    }
 
     /// The translator states the host's view shifts in the code as at most
     /// `leonida_shader::emit::SHIFT_MASK` (`LEONIDA_CONSTANTS_CBV` bit 8,

@@ -2094,15 +2094,7 @@ static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
 
 thread_local! {
     static MINE: Arc<Mutex<Mine>> = {
-        let mine = Arc::new(Mutex::new(Mine {
-            slots: Vec::new(),
-            set: FrameSet::new(),
-            framed_in: 0,
-            fallback: Map::default(),
-            made: 0,
-            heap: Vec::new(),
-            heap_told: u64::MAX,
-        }));
+        let mine = Arc::new(Mutex::new(Mine::new()));
         MINES.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
         mine
     };
@@ -2115,6 +2107,23 @@ fn with_mine<R>(f: impl FnOnce(&mut Mine) -> R) -> R {
 }
 
 impl Mine {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            set: FrameSet::new(),
+            framed_in: 0,
+            fallback: Map::default(),
+            made: 0,
+            heap: Vec::new(),
+            heap_told: u64::MAX,
+        }
+    }
+
+    /// Whether its thread made no view for long enough that its set ends.
+    fn idle(&self, frame: u64) -> bool {
+        frame >= self.framed_in + 4 * SWEEP_FRAMES
+    }
+
     /// Before a view of per-frame memory is made or looked for: another set
     /// at a new frame, and the graphics heap's runs as told.
     fn begin(&mut self) {
@@ -2403,15 +2412,66 @@ pub(crate) fn sweep() {
     if !retired.is_empty() {
         retire_all(retired);
     }
-    // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    sweep_mines(&MINES, frame, crate::perf_flags::stage_exited_threads(), |slots| {
+        if let Some(heap) = heap() {
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).append(slots);
+        }
+    });
+}
+
+/// Threads that make views of per-frame memory no more: their sets end.
+/// With `exited` (`LEONIDA_STAGE_EXITED_THREADS`) a thread that ended also
+/// leaves the registry, and the slots it took and never used go to
+/// `recycle`; without it they stay with its entry for the run.
+///
+/// Only slots no view was ever made in go straight back: no list can name
+/// one. Those with a view go as ever, by the set's own end ([`FrameSet`]'s
+/// drop, [`retire`]), behind every list that may name them. An entry is
+/// taken only when the registry holds the last reference to it: the thread's
+/// own went with the thread, and an earlier sweep's clone holds one too.
+/// Source: `docs/credits.md`.
+fn sweep_mines(registry: &Mutex<Vec<Arc<Mutex<Mine>>>>, frame: u64, exited: bool, mut recycle: impl FnMut(&mut Vec<u32>)) {
+    let (mines, gone) = {
+        let mut all = registry.lock().unwrap_or_else(|e| e.into_inner());
+        let gone: Vec<_> = if exited {
+            all.extract_if(.., |m| {
+                // (The exclusive look is for entries no thread has.)
+                if Arc::strong_count(m) != 1 {
+                    return false;
+                }
+                let Some(m) = Arc::get_mut(m) else { return false };
+                let mine = m.get_mut().unwrap_or_else(|e| e.into_inner());
+                mine.made == 0 || mine.idle(frame)
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
+        (all.clone(), gone)
+    };
+    // The set is dropped outside the registry's lock.
+    for mine in gone {
+        let mut mine = mine.lock().unwrap_or_else(|e| e.into_inner());
+        EXITED[0].fetch_add(1, Relaxed);
+        let slots = EXITED[1].fetch_add(mine.slots.len() as u64, Relaxed) + mine.slots.len() as u64;
+        let threads = EXITED[0].load(Relaxed);
+        if threads.is_power_of_two() {
+            tracing::info!(threads, slots, "staged views: unused slots of ended threads given back so far (LEONIDA_STAGE_EXITED_THREADS)");
+        }
+        if !mine.slots.is_empty() {
+            recycle(&mut mine.slots);
+        }
+    }
     for mine in mines {
         let Ok(mut mine) = mine.try_lock() else { continue };
-        if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
+        if mine.idle(frame) {
             mine.next_set(frame);
         }
     }
 }
+
+/// Entries of ended threads let go by [`sweep_mines`], and their slots.
+static EXITED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// What [`carry`] made of a placed buffer view named whole in its record,
 /// at the title's call: bytes of the fed heap, or why not.
@@ -2830,6 +2890,55 @@ mod tests {
         let listed = changes_in(before, after).expect("a change just told is in the history");
         assert!(listed.contains(&(start, end)));
         assert_eq!(changes_in(after, after), Some(Vec::new()));
+    }
+
+    #[test]
+    fn exited_threads_return_unused_slots_once_outside_the_registry_lock() {
+        let registry = Mutex::new(Vec::new());
+        let mut free = Vec::new();
+        let earlier_sweep = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    thread_local! {
+                        static OWNER: Arc<Mutex<Mine>> = Arc::new(Mutex::new(Mine::new()));
+                    }
+                    OWNER.with(|mine| {
+                        registry.lock().unwrap().push(mine.clone());
+                        mine.lock().unwrap().slots.extend(0..BLOCK);
+                    });
+                    sweep_mines(&registry, 100, true, |_| panic!("the thread still owns its slots"));
+                    registry.lock().unwrap().clone()
+                })
+                .join()
+                .unwrap()
+        });
+        sweep_mines(&registry, 104, true, |_| panic!("another sweep still holds the entry"));
+        drop(earlier_sweep);
+        sweep_mines(&registry, 106, false, |_| panic!("the switch is off"));
+        assert_eq!(registry.lock().unwrap().len(), 1);
+        sweep_mines(&registry, 108, true, |slots| {
+            assert!(registry.try_lock().unwrap().is_empty());
+            free.append(slots);
+        });
+        sweep_mines(&registry, 112, true, |_| panic!("slots given back twice"));
+        assert_eq!(free, (0..BLOCK).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn an_exited_thread_keeps_its_set_until_idle() {
+        let mut mine = Mine::new();
+        mine.framed_in = 10;
+        mine.made = 1;
+        mine.slots.push(5);
+        let serial = mine.set.serial;
+        let registry = Mutex::new(vec![Arc::new(Mutex::new(mine))]);
+        let idle = 10 + 4 * SWEEP_FRAMES;
+        sweep_mines(&registry, idle - 1, true, |_| panic!("set still recent"));
+        assert_eq!(registry.lock().unwrap()[0].lock().unwrap().set.serial, serial);
+        let mut free = Vec::new();
+        sweep_mines(&registry, idle, true, |slots| free.append(slots));
+        assert_eq!(free, [5]);
+        assert!(registry.lock().unwrap().is_empty());
     }
 
     #[cfg(feature = "diagnostics")]

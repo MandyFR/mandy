@@ -541,6 +541,14 @@ pub(crate) fn sparse_fast_idle() -> bool {
     env_asked(&ON, "LEONIDA_SPARSE_FAST_IDLE", "idle chunks unmapped sooner over the budget")
 }
 
+/// Whether the staging slots a thread took and never used go back once it
+/// ended (`LEONIDA_STAGE_EXITED_THREADS`, `crate::descriptor::stage`; off by
+/// default: they stay taken for the run).
+pub(crate) fn stage_exited_threads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_STAGE_EXITED_THREADS", "unused staging slots of ended threads given back")
+}
+
 /// Whether the pieces of whole pages of streamed memory given back leave the
 /// index a page at once instead of one by one
 /// (`LEONIDA_PIECES_PAGE_RELEASE`, `crate::pieces`; off by default).

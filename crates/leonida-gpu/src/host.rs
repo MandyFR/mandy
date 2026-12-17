@@ -2651,6 +2651,14 @@ pub(crate) fn submitting_now() -> String {
     )
 }
 
+/// A copy of what `lock` holds, or `None` where another thread (or this one)
+/// holds it: a report of a lost device runs inside submissions and on threads
+/// that hold locks. Source: `docs/credits.md`.
+fn try_snapshot<T, U>(lock: &Mutex<T>, copy: impl FnOnce(&T) -> U) -> Option<U> {
+    let guard = lock.try_lock().ok()?;
+    Some(copy(&guard))
+}
+
 /// What was going on when the host device went: whether a submission was
 /// on the card, the pipeline creations running,
 /// and the trail.
@@ -2684,7 +2692,12 @@ pub(crate) fn removal_context() -> String {
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
-    let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
+    // Never waited for: the thread that holds it may be the one that fails,
+    // or wait for something it holds.
+    let Some(trail) = try_snapshot(&TRAIL, Clone::clone) else {
+        text.push_str("; object trail unavailable");
+        return text;
+    };
     let _ = write!(text, "; the last {} things done, newest last:", trail.len());
     for (at, thread, what) in trail.iter() {
         let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
