@@ -217,6 +217,11 @@ std::arch::global_asm!(
     "vzeroupper",
     "mov eax, 1",
     "ret",
+    ".globl leonida_read_in_place_fast_guard",
+    "leonida_read_in_place_fast_guard:",
+    "vzeroupper",
+    "mov eax, 2",
+    "ret",
     ".seh_endproc",
     // The wide copy ([`copy_known_wide`]): a leaf, no stack use. `rcx`
     // destination, `rdx` source, `r8` length.
@@ -381,6 +386,8 @@ unsafe extern "C" {
     static leonida_read_in_place_fast_at: u8;
     static leonida_read_in_place_fast_end: u8;
     static leonida_read_in_place_fast_fault: u8;
+    /// Where it goes on from a guard page.
+    static leonida_read_in_place_fast_guard: u8;
 }
 
 /// How the reads in place go (`LEONIDA_GUEST_READ_FAST`, read once).
@@ -410,7 +417,8 @@ fn copy_mode() -> CopyBy {
 }
 
 /// Copies `len` bytes from `src` to `dst` by the routine the switch picks;
-/// 0 if done, 1 if a page faulted, as [`leonida_read_in_place`].
+/// 0 if done, 1 if a page faulted, 2 if it met a guard page, as
+/// [`leonida_read_in_place`].
 ///
 /// # Safety
 /// As [`leonida_read_in_place`]: `dst` is writable for `len` bytes, the
@@ -583,11 +591,15 @@ fn install() {
             let fast_end = std::ptr::addr_of!(leonida_read_in_place_fast_end) as usize;
             if rip >= fast_at && rip < fast_end {
                 // As below, for a copy instruction of the fast routine: a guard page
-                // has its guard put back, and the kernel's read then fails there.
+                // has its guard put back and a return of its own.
                 if guard && r.NumberParameters >= 2 {
                     rearm_guard(r.ExceptionInformation[1]);
                 }
-                context.Rip = std::ptr::addr_of!(leonida_read_in_place_fast_fault) as u64;
+                context.Rip = if guard {
+                    std::ptr::addr_of!(leonida_read_in_place_fast_guard) as u64
+                } else {
+                    std::ptr::addr_of!(leonida_read_in_place_fast_fault) as u64
+                };
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             // Only a fault on our own copy instruction is ours; a guard page

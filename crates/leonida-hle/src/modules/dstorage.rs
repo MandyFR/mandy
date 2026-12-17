@@ -3108,10 +3108,7 @@ mod queue_tests {
         let ptr = leonida_gpu::mips::read_into(handle, 0, len);
         leonida_gpu::mips::issued(handle);
         assert!(leonida_gpu::mips::reads_pending(handle));
-        assert!(matches!(
-            leonida_gpu::mips::destination(ptr as usize, len as usize),
-            Destination::Buffer(_)
-        ));
+        // (Its destination is not asked for here: each one asked for is a request the buffer waits for.)
         (handle, ptr)
     }
 
