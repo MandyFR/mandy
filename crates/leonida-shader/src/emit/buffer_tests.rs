@@ -3742,6 +3742,9 @@ mod image_rule_tests {
     const fn vop3(op: u32, vdst: u32, src0: u32, src1: u32, src2: u32) -> [u32; 2] {
         [0xD400_0000 | (op << 16) | vdst, (src2 << 18) | (src1 << 9) | src0]
     }
+    const fn ds(op: u32, addr: u32, data0: u32, vdst: u32, off0: u32, off1: u32) -> [u32; 2] {
+        [0xD800_0000 | op << 18 | off1 << 8 | off0, vdst << 24 | data0 << 8 | addr]
+    }
     const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
         0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
     }
@@ -3909,5 +3912,25 @@ mod image_rule_tests {
         assert_eq!(c0, 0, "default lowering must not emit decal finite guards");
         assert!(c1 >= 3, "decal_finite_math=1 must guard rsq and sqrt (got {c1})");
         assert!(c2 > c1, "decal_finite_math=2 must also guard rcp (got {c2} vs {c1})");
+    }
+
+    #[test]
+    fn lds_constant_dwords_apart_drop_redundant_meetings() {
+        let mut w = vec![
+            vop1(0x01, 1, int(0)),
+            vop1(0x01, 2, v(0)),
+        ];
+        w.extend(ds(13, 1, 2, 0, 0, 0));
+        w.extend(ds(13, 1, 2, 0, 4, 0));
+        w.extend(ds(54, 1, 0, 4, 8, 0));
+        w.push(vop1(0x01, 3, int(0)));
+        w.extend(mubuf_store_raw(4, 3, 0));
+        let (low, _) = lower_cs_wave64(&w, 64, Lowering::default());
+        assert_eq!(low.wave_size, Some(32));
+        assert!(
+            low.lds_meetings[1] >= 2,
+            "expected disjoint constant-offset LDS accesses to leave out meetings, got {:?}",
+            low.lds_meetings
+        );
     }
 }
