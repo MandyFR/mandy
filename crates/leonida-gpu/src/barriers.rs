@@ -104,7 +104,7 @@ use windows::core::Interface;
 use crate::host::HostList;
 
 mod recorder;
-pub(crate) use recorder::Recorder;
+pub(crate) use recorder::{ComputePass, Recorder, Stamped};
 use recorder::plain;
 
 // D3D12_BARRIER_SYNC bits.
@@ -249,7 +249,7 @@ pub(crate) struct Texture {
     pub(crate) sync: [u32; 2],
     pub(crate) access: [u32; 2],
     pub(crate) layout: [u32; 2],
-    resource: *mut core::ffi::c_void,
+    pub(crate) resource: *mut core::ffi::c_void,
     pub(crate) sub: [u32; 6],
     flags: u32,
 }
@@ -1491,7 +1491,7 @@ pub(crate) fn card_copy_before_on(list: &ID3D12GraphicsCommandList) {
 
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
-fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+pub(crate) fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {

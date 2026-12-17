@@ -28,18 +28,27 @@
 //!   (`LEONIDA_COPY_BATCH_BARRIERS`: [`Recorder::owe_copy`]);
 //! - ahead of a dispatch, the draws' part of a wait for a dispatch's writes
 //!   (`LEONIDA_DISPATCH_SCOPES`: [`Pending::settle_for_dispatch`]).
+//!
+//! With `LEONIDA_DEFERRED_RECORD` the calls on a list of the title's, these
+//! barriers among them, are noted and made by a thread of ours
+//! (`crate::deferrec`). Every method here that records asks for that first
+//! ([`Recorder::note`]); [`Recorder::deref`] and [`Recorder::raw`] give the
+//! list itself, so they have what is noted made and end the noting for the
+//! list. A call made often on a title list wants a method of its own here.
 
 #![allow(non_snake_case)] // the D3D12 methods passed on keep their names
 
 use std::ffi::c_void;
 use std::ops::Deref;
+use std::panic::Location;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::Param;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::core::Interface;
 
 use super::{
     ACCESS_COMMON, ACCESS_CONSTANT_BUFFER, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_INDEX_BUFFER, ACCESS_INDIRECT_ARGUMENT,
@@ -48,6 +57,7 @@ use super::{
     SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_COPY_RTAS, SYNC_NON_PIXEL_SHADING, SYNC_NONE, SYNC_PIXEL_SHADING,
     SYNC_VERTEX_SHADING, Texture, record, stages,
 };
+use crate::deferrec::{self, Arg, Chunk, Command, Pipe, Stream};
 #[allow(unused_imports)] // named in the documentation
 use crate::host::HostList;
 
@@ -431,30 +441,163 @@ pub(crate) struct Recorder {
     /// to a command while nothing is.
     armed: AtomicBool,
     pending: Mutex<Pending>,
+    /// What notes the calls on a list of the title's for a thread of ours
+    /// (`LEONIDA_DEFERRED_RECORD`); none on any other, or with the switch off.
+    stream: Option<Arc<Stream>>,
 }
 
-/// The D3D12 list with nothing owed: what is owed is recorded first.
+/// The D3D12 list with nothing owed: what is owed is recorded first, and
+/// calls are made directly from here.
 impl Deref for Recorder {
     type Target = ID3D12GraphicsCommandList;
 
     #[inline]
+    #[track_caller]
     fn deref(&self) -> &ID3D12GraphicsCommandList {
         self.settle();
-        &self.raw
+        self.raw()
     }
 }
 
-/// A call passed on with nothing recorded ahead of it: it only sets state.
+/// With nothing owed: the thread at work on the list, if any, is waited for
+/// before the list goes.
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        if let Some(stream) = &self.stream {
+            stream.let_go();
+        }
+    }
+}
+
+/// Calls passed on with nothing recorded ahead of them (they only set
+/// state), or noted as the command given (`|chunk|` copies arrays in).
 macro_rules! state {
-    ($($name:ident($($arg:ident: $kind:ty),*);)*) => {
+    ($($name:ident($($arg:ident: $kind:ty),*) => |$chunk:ident| $command:expr;)*) => {
         $(
             #[inline]
             pub(crate) unsafe fn $name(&self, $($arg: $kind),*) {
+                if self.note(|$chunk| $command) {
+                    return;
+                }
                 // SAFETY: the caller's.
                 unsafe { self.raw.$name($($arg),*) }
             }
         )*
     };
+}
+
+/// Calls that record work: what is owed goes first.
+macro_rules! work {
+    ($($name:ident($($arg:ident: $kind:ty),*) => |$chunk:ident| $command:expr;)*) => {
+        $(
+            #[inline]
+            pub(crate) unsafe fn $name(&self, $($arg: $kind),*) {
+                self.settle();
+                if self.note(|$chunk| $command) {
+                    return;
+                }
+                // SAFETY: the caller's.
+                unsafe { self.raw.$name($($arg),*) }
+            }
+        )*
+    };
+}
+
+/// The calls of a compute pass of ours, for code that records one into a
+/// list of the title's or one of ours.
+pub(crate) trait ComputePass {
+    /// # Safety
+    /// As `ID3D12GraphicsCommandList`'s methods of these names.
+    unsafe fn bind_pass(&self, root: &ID3D12RootSignature, pipeline: &ID3D12PipelineState);
+    /// # Safety
+    /// As above.
+    unsafe fn pass_srv(&self, param: u32, address: u64);
+    /// # Safety
+    /// As above.
+    unsafe fn pass_uav(&self, param: u32, address: u64);
+    /// # Safety
+    /// As above.
+    unsafe fn pass_constants(&self, param: u32, values: &[u32]);
+    /// # Safety
+    /// As above.
+    unsafe fn pass_dispatch(&self, x: u32, y: u32, z: u32);
+}
+
+macro_rules! compute_pass {
+    ($($list:ty),*) => {
+        $(
+            impl ComputePass for $list {
+                unsafe fn bind_pass(&self, root: &ID3D12RootSignature, pipeline: &ID3D12PipelineState) {
+                    // SAFETY: the caller's.
+                    unsafe {
+                        self.SetComputeRootSignature(root);
+                        self.SetPipelineState(pipeline);
+                    }
+                }
+                unsafe fn pass_srv(&self, param: u32, address: u64) {
+                    // SAFETY: the caller's.
+                    unsafe { self.SetComputeRootShaderResourceView(param, address) }
+                }
+                unsafe fn pass_uav(&self, param: u32, address: u64) {
+                    // SAFETY: the caller's.
+                    unsafe { self.SetComputeRootUnorderedAccessView(param, address) }
+                }
+                unsafe fn pass_constants(&self, param: u32, values: &[u32]) {
+                    // SAFETY: the caller's.
+                    unsafe { self.SetComputeRoot32BitConstants(param, values.len() as u32, values.as_ptr().cast(), 0) }
+                }
+                unsafe fn pass_dispatch(&self, x: u32, y: u32, z: u32) {
+                    // SAFETY: the caller's.
+                    unsafe { self.Dispatch(x, y, z) }
+                }
+            }
+        )*
+    };
+}
+compute_pass!(ID3D12GraphicsCommandList, Recorder);
+
+/// The calls that take a list's timestamps (`crate::cardzones`). They order
+/// nothing: what a recorder owes stays owed.
+pub(crate) trait Stamped {
+    /// # Safety
+    /// An open list; `index` is in `heap`.
+    unsafe fn stamp(&self, heap: &ID3D12QueryHeap, index: u32);
+    /// # Safety
+    /// An open list; the first `count` stamps were taken, and fit in `to` at `at`.
+    unsafe fn stamps_out(&self, heap: &ID3D12QueryHeap, count: u32, to: &ID3D12Resource, at: u64);
+}
+
+impl Stamped for ID3D12GraphicsCommandList {
+    unsafe fn stamp(&self, heap: &ID3D12QueryHeap, index: u32) {
+        // SAFETY: the caller's.
+        unsafe { self.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, index) }
+    }
+    unsafe fn stamps_out(&self, heap: &ID3D12QueryHeap, count: u32, to: &ID3D12Resource, at: u64) {
+        // SAFETY: the caller's.
+        unsafe { self.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count, to, at) }
+    }
+}
+
+impl Stamped for Recorder {
+    unsafe fn stamp(&self, heap: &ID3D12QueryHeap, index: u32) {
+        if !self.note(|_| Command::QueryEnd(heap.clone(), D3D12_QUERY_TYPE_TIMESTAMP, index)) {
+            // SAFETY: the caller's.
+            unsafe { self.raw.stamp(heap, index) }
+        }
+    }
+    unsafe fn stamps_out(&self, heap: &ID3D12QueryHeap, count: u32, to: &ID3D12Resource, at: u64) {
+        if !self.note(|_| Command::QueryResolve {
+            heap: heap.clone(),
+            kind: D3D12_QUERY_TYPE_TIMESTAMP,
+            first: 0,
+            count,
+            to: to.clone(),
+            at,
+        }) {
+            // SAFETY: the caller's.
+            unsafe { self.raw.stamps_out(heap, count, to, at) }
+        }
+    }
 }
 
 // SAFETY: the textures `pending` borrows are held by the list that owes the
@@ -464,15 +607,143 @@ unsafe impl Send for Pending {}
 
 impl Recorder {
     pub(crate) fn new(raw: ID3D12GraphicsCommandList, list7: ID3D12GraphicsCommandList7) -> Recorder {
-        Recorder { raw, list7, armed: AtomicBool::new(false), pending: Mutex::default() }
+        Recorder { raw, list7, armed: AtomicBool::new(false), pending: Mutex::default(), stream: None }
     }
 
-    /// The D3D12 list as it is, whatever is owed: for marks and timestamps,
-    /// and for code between [`Recorder::rt_batch`] and
-    /// [`Recorder::rt_batch_done`].
+    /// The list is one of the title's: with `LEONIDA_DEFERRED_RECORD`, its
+    /// calls are noted each time it is opened ([`Recorder::opened`]), from now
+    /// if it `is_open`.
+    pub(crate) fn defer(&mut self, is_open: bool) {
+        if deferrec::on() && self.stream.is_none() {
+            self.defer_always();
+            if is_open {
+                self.opened();
+            }
+        }
+    }
+
+    fn defer_always(&mut self) {
+        self.stream = Some(Stream::new(self.list7.clone()));
+    }
+
+    /// The list was opened.
+    pub(crate) fn opened(&self) {
+        if let Some(stream) = &self.stream {
+            stream.begin();
+        }
+    }
+
+    /// Notes a call for a thread of ours; false where the caller makes it.
     #[inline]
-    pub(crate) fn raw(&self) -> &ID3D12GraphicsCommandList {
+    fn note(&self, make: impl FnOnce(&mut Chunk) -> Command) -> bool {
+        match &self.stream {
+            Some(stream) => stream.note(make),
+            None => false,
+        }
+    }
+
+    /// Whether calls are noted now.
+    pub(crate) fn noting(&self) -> bool {
+        self.stream.as_ref().is_some_and(|s| s.noting())
+    }
+
+    /// The list itself is needed for a while, through here or by what
+    /// [`Recorder::raw`] gives, which is not kept behind what this returns
+    /// ([`Stream::pause`]).
+    #[track_caller]
+    pub(crate) fn section(&self) -> Option<deferrec::Section> {
+        let site = Location::caller();
+        self.stream.as_ref().and_then(|s| s.pause(site))
+    }
+
+    /// Closes the list: what is owed, what is noted, then `Close`. Noted too
+    /// where calls are (`closer` then gives what is dropped behind the real
+    /// close, and true comes back); a failure is told by
+    /// [`Recorder::finished`].
+    pub(crate) fn close(&self, closer: impl FnOnce() -> Option<crate::allocators::Closer>) -> windows::core::Result<bool> {
+        self.settle();
+        if let Some(stream) = &self.stream {
+            if stream.closes_later() {
+                stream.close(closer());
+                return Ok(true);
+            }
+            self.joined(stream.join());
+        }
+        // SAFETY: our open list, with nothing left to make.
+        unsafe { self.raw.Close() }.map(|()| false)
+    }
+
+    /// Returns once every command and the close are made; ends the run where
+    /// that failed.
+    pub(crate) fn finished(&self) {
+        if let Some(stream) = &self.stream {
+            self.joined(stream.join());
+        }
+    }
+
+    fn joined(&self, result: Result<(), deferrec::Broken>) {
+        match result {
+            Ok(()) => {}
+            Err(deferrec::Broken::Close(e)) => crate::host::fail(format_args!(
+                "a host command list did not close ({e}): a command recorded into it was invalid"
+            )),
+            Err(deferrec::Broken::Panicked) => {
+                crate::host::fail(format_args!("a thread recording a host command list for the title panicked"))
+            }
+        }
+    }
+
+    /// The closed list, to be sent.
+    pub(crate) fn to_send(&self) -> Option<ID3D12CommandList> {
+        self.finished();
+        self.raw.cast().ok()
+    }
+
+    /// The list for its reset, its last recording cleared
+    /// ([`Recorder::forget`]).
+    pub(crate) fn to_reset(&self) -> &ID3D12GraphicsCommandList {
         &self.raw
+    }
+
+    /// The list's address, to tell it from others: asked with no wait, also
+    /// by a report on a lost device.
+    pub(crate) fn address(&self) -> usize {
+        self.raw.as_raw() as usize
+    }
+
+    /// Commands of the closed list no thread has begun on.
+    pub(crate) fn waiting(&self) -> usize {
+        self.stream.as_ref().map_or(0, |s| s.waiting())
+    }
+
+    /// Makes them here.
+    pub(crate) fn help(&self) {
+        if let Some(stream) = &self.stream {
+            stream.help();
+        }
+    }
+
+    /// The D3D12 list as it is, whatever is owed: for code between
+    /// [`Recorder::rt_batch`] and [`Recorder::rt_batch_done`]. Calls are made
+    /// directly from here, or until the [`Recorder::section`] around ends.
+    #[inline]
+    #[track_caller]
+    pub(crate) fn raw(&self) -> &ID3D12GraphicsCommandList {
+        if let Some(stream) = &self.stream {
+            stream.native(Location::caller());
+        }
+        &self.raw
+    }
+
+    /// One `Barrier` call, made or noted.
+    fn emit(&self, globals: &[Global], textures: &[Texture]) {
+        let noted = self.note(|_| match (globals, textures) {
+            ([one], []) => Command::Global(*one),
+            _ => Command::Barriers(Box::new(deferrec::Enhanced::new(globals, textures))),
+        });
+        if !noted {
+            record(&self.list7, globals, textures);
+        }
     }
 
     fn pending(&self) -> MutexGuard<'_, Pending> {
@@ -484,6 +755,9 @@ impl Recorder {
     pub(crate) fn forget(&self) {
         if self.armed.swap(false, Ordering::Relaxed) {
             self.pending().clear();
+        }
+        if let Some(stream) = &self.stream {
+            self.joined(stream.clear());
         }
     }
 
@@ -498,14 +772,14 @@ impl Recorder {
     #[cold]
     fn settle_now(&self) {
         self.armed.store(false, Ordering::Relaxed);
-        self.pending().settle(&mut |globals, textures| record(&self.list7, globals, textures));
+        self.pending().settle(&mut |globals, textures| self.emit(globals, textures));
     }
 
     #[cold]
     fn settle_for_dispatch(&self) {
         let owes = self
             .pending()
-            .settle_for_dispatch(&mut |globals, textures| record(&self.list7, globals, textures));
+            .settle_for_dispatch(&mut |globals, textures| self.emit(globals, textures));
         self.armed.store(owes, Ordering::Relaxed);
     }
 
@@ -521,6 +795,9 @@ impl Recorder {
                 self.settle_now();
             }
         }
+        if self.note(|_| Command::Dispatch(x, y, z)) {
+            return;
+        }
         // SAFETY: the caller's.
         unsafe { self.raw.Dispatch(x, y, z) }
     }
@@ -529,7 +806,15 @@ impl Recorder {
     /// empty), behind what is owed.
     pub(super) fn barrier(&self, globals: &[Global], textures: &[Texture]) {
         self.settle();
-        record(&self.list7, globals, textures);
+        self.emit(globals, textures);
+    }
+
+    /// [`Recorder::barrier`] of texture barriers of the layer's own alone
+    /// (nothing for none).
+    pub(crate) fn textures(&self, barriers: &[Texture]) {
+        if !barriers.is_empty() {
+            self.barrier(&[], barriers);
+        }
     }
 
     /// A title's barrier call of `globals` and `textures` (not both empty):
@@ -572,7 +857,7 @@ impl Recorder {
             return false;
         }
         self.armed.store(false, Ordering::Relaxed);
-        record(&self.list7, &[COPY_NEXT], &[]);
+        self.emit(&[COPY_NEXT], &[]);
         true
     }
 
@@ -613,7 +898,7 @@ impl Recorder {
     /// once, beside what is owed: that is behind batches this one does not
     /// meet.
     pub(crate) fn rt_between(&self) {
-        record(&self.list7, &[RT_BETWEEN], &[]);
+        self.emit(&[RT_BETWEEN], &[]);
     }
 
     /// The wait behind builds, recorded at once ([`RT_AFTER`]).
@@ -622,61 +907,174 @@ impl Recorder {
     }
 
     state! {
-        IASetPrimitiveTopology(topology: D3D_PRIMITIVE_TOPOLOGY);
-        IASetIndexBuffer(view: Option<*const D3D12_INDEX_BUFFER_VIEW>);
-        IASetVertexBuffers(first: u32, views: Option<&[D3D12_VERTEX_BUFFER_VIEW]>);
-        RSSetViewports(viewports: &[D3D12_VIEWPORT]);
-        RSSetScissorRects(rects: &[RECT]);
-        OMSetBlendFactor(factor: Option<&[f32; 4]>);
-        OMSetStencilRef(reference: u32);
-        OMSetRenderTargets(
-            count: u32,
-            targets: Option<*const D3D12_CPU_DESCRIPTOR_HANDLE>,
-            range: bool,
-            depth: Option<*const D3D12_CPU_DESCRIPTOR_HANDLE>
-        );
-        SetDescriptorHeaps(heaps: &[Option<ID3D12DescriptorHeap>]);
-        SetComputeRootDescriptorTable(param: u32, table: D3D12_GPU_DESCRIPTOR_HANDLE);
-        SetGraphicsRootDescriptorTable(param: u32, table: D3D12_GPU_DESCRIPTOR_HANDLE);
-        SetComputeRoot32BitConstant(param: u32, value: u32, at: u32);
-        SetComputeRoot32BitConstants(param: u32, count: u32, values: *const c_void, at: u32);
-        SetGraphicsRoot32BitConstants(param: u32, count: u32, values: *const c_void, at: u32);
-        SetComputeRootConstantBufferView(param: u32, address: u64);
-        SetGraphicsRootConstantBufferView(param: u32, address: u64);
-        SetComputeRootShaderResourceView(param: u32, address: u64);
-        SetGraphicsRootShaderResourceView(param: u32, address: u64);
-        SetComputeRootUnorderedAccessView(param: u32, address: u64);
-        SetGraphicsRootUnorderedAccessView(param: u32, address: u64);
-        SetMarker(metadata: u32, data: Option<*const c_void>, size: u32);
-        BeginEvent(metadata: u32, data: Option<*const c_void>, size: u32);
-        EndEvent();
+        IASetPrimitiveTopology(topology: D3D_PRIMITIVE_TOPOLOGY) => |_c| Command::Topology(topology.0);
+        // SAFETY (the three below): the caller's, readable for the call.
+        IASetIndexBuffer(view: Option<*const D3D12_INDEX_BUFFER_VIEW>) => |_c| Command::IndexBuffer(view.map(|v| unsafe { *v }));
+        IASetVertexBuffers(first: u32, views: Option<&[D3D12_VERTEX_BUFFER_VIEW]>) => |c| {
+            Command::VertexBuffers(first, views.map(|v| c.stash(v)))
+        };
+        RSSetViewports(viewports: &[D3D12_VIEWPORT]) => |c| Command::Viewports(c.stash(viewports));
+        RSSetScissorRects(rects: &[RECT]) => |c| Command::Scissors(c.stash(rects));
+        OMSetBlendFactor(factor: Option<&[f32; 4]>) => |_c| Command::BlendFactor(factor.copied());
+        OMSetStencilRef(reference: u32) => |_c| Command::StencilRef(reference);
+        SetComputeRootDescriptorTable(param: u32, table: D3D12_GPU_DESCRIPTOR_HANDLE) => |_c| {
+            Command::View(Pipe::Compute, Arg::Table, param, table.ptr)
+        };
+        SetGraphicsRootDescriptorTable(param: u32, table: D3D12_GPU_DESCRIPTOR_HANDLE) => |_c| {
+            Command::View(Pipe::Graphics, Arg::Table, param, table.ptr)
+        };
+        SetComputeRoot32BitConstant(param: u32, value: u32, at: u32) => |_c| Command::Word(Pipe::Compute, param, value, at);
+        SetComputeRoot32BitConstants(param: u32, count: u32, values: *const c_void, at: u32) => |c| {
+            Command::Constants(Pipe::Compute, param, unsafe { c.stash_raw(values.cast(), count as usize * 4, count) }, at)
+        };
+        SetGraphicsRoot32BitConstants(param: u32, count: u32, values: *const c_void, at: u32) => |c| {
+            Command::Constants(Pipe::Graphics, param, unsafe { c.stash_raw(values.cast(), count as usize * 4, count) }, at)
+        };
+        SetComputeRootConstantBufferView(param: u32, address: u64) => |_c| Command::View(Pipe::Compute, Arg::Cbv, param, address);
+        SetGraphicsRootConstantBufferView(param: u32, address: u64) => |_c| Command::View(Pipe::Graphics, Arg::Cbv, param, address);
+        SetComputeRootShaderResourceView(param: u32, address: u64) => |_c| Command::View(Pipe::Compute, Arg::Srv, param, address);
+        SetGraphicsRootShaderResourceView(param: u32, address: u64) => |_c| Command::View(Pipe::Graphics, Arg::Srv, param, address);
+        SetComputeRootUnorderedAccessView(param: u32, address: u64) => |_c| Command::View(Pipe::Compute, Arg::Uav, param, address);
+        SetGraphicsRootUnorderedAccessView(param: u32, address: u64) => |_c| Command::View(Pipe::Graphics, Arg::Uav, param, address);
+        SetPipelineState(pipeline: &ID3D12PipelineState) => |_c| Command::Pipeline(pipeline.clone());
+        SetComputeRootSignature(root: &ID3D12RootSignature) => |_c| Command::Root(Pipe::Compute, root.clone());
+        SetGraphicsRootSignature(root: &ID3D12RootSignature) => |_c| Command::Root(Pipe::Graphics, root.clone());
+        SetMarker(metadata: u32, data: Option<*const c_void>, size: u32) => |c| {
+            let bytes = data.map_or((std::ptr::NonNull::dangling().as_ptr(), 0), |d| (d.cast_mut().cast::<u8>(), size));
+            Command::Marker(metadata, unsafe { c.stash_raw(bytes.0, bytes.1 as usize, bytes.1) }, bytes.1)
+        };
+        BeginEvent(metadata: u32, data: Option<*const c_void>, size: u32) => |c| {
+            let bytes = data.map_or((std::ptr::NonNull::dangling().as_ptr(), 0), |d| (d.cast_mut().cast::<u8>(), size));
+            Command::EventBegin(metadata, unsafe { c.stash_raw(bytes.0, bytes.1 as usize, bytes.1) }, bytes.1)
+        };
+        EndEvent() => |_c| Command::EventEnd;
+    }
+
+    work! {
+        DrawInstanced(count: u32, instances: u32, first: u32, first_instance: u32) => |_c| {
+            Command::Draw(count, instances, first, first_instance)
+        };
+        DrawIndexedInstanced(count: u32, instances: u32, first: u32, base: i32, first_instance: u32) => |_c| {
+            Command::DrawIndexed(count, instances, first, base, first_instance)
+        };
+        ExecuteIndirect(
+            signature: &ID3D12CommandSignature,
+            most: u32,
+            args: &ID3D12Resource,
+            at: u64,
+            count: Option<&ID3D12Resource>,
+            count_at: u64
+        ) => |_c| Command::Indirect { signature: signature.clone(), most, args: args.clone(), at, count: count.cloned(), count_at };
+        ResourceBarrier(barriers: &[D3D12_RESOURCE_BARRIER]) => |_c| {
+            Command::Legacy(Box::new(deferrec::OwnedBarriers::new(barriers)))
+        };
+        CopyBufferRegion(to: &ID3D12Resource, at: u64, from: &ID3D12Resource, offset: u64, len: u64) => |_c| {
+            Command::Copy(to.clone(), at, from.clone(), offset, len)
+        };
+        CopyResource(to: &ID3D12Resource, from: &ID3D12Resource) => |_c| Command::CopyResource(to.clone(), from.clone());
+        // SAFETY (below): the caller's, readable for the call and of live resources.
+        CopyTextureRegion(
+            to: *const D3D12_TEXTURE_COPY_LOCATION,
+            x: u32,
+            y: u32,
+            z: u32,
+            from: *const D3D12_TEXTURE_COPY_LOCATION,
+            area: Option<*const D3D12_BOX>
+        ) => |_c| Command::CopyTexture(Box::new(unsafe { deferrec::OwnedCopy::new(to, [x, y, z], from, area) }));
+        ResolveSubresource(to: &ID3D12Resource, to_sub: u32, from: &ID3D12Resource, from_sub: u32, format: DXGI_FORMAT) => |_c| {
+            Command::Resolve(to.clone(), to_sub, from.clone(), from_sub, format)
+        };
+        BeginQuery(heap: &ID3D12QueryHeap, kind: D3D12_QUERY_TYPE, index: u32) => |_c| Command::QueryBegin(heap.clone(), kind, index);
+        EndQuery(heap: &ID3D12QueryHeap, kind: D3D12_QUERY_TYPE, index: u32) => |_c| Command::QueryEnd(heap.clone(), kind, index);
+        ResolveQueryData(heap: &ID3D12QueryHeap, kind: D3D12_QUERY_TYPE, first: u32, count: u32, to: &ID3D12Resource, at: u64) => |_c| {
+            Command::QueryResolve { heap: heap.clone(), kind, first, count, to: to.clone(), at }
+        };
+    }
+
+    /// The descriptor heaps: one of views, one of samplers, or one of them.
+    #[inline]
+    pub(crate) unsafe fn SetDescriptorHeaps(&self, heaps: &[Option<ID3D12DescriptorHeap>]) {
+        debug_assert!(heaps.len() <= 2, "a list has one heap of each shader-visible kind");
+        let noted = self.note(|_| {
+            let mut two = [None, None];
+            let n = heaps.len().min(2);
+            two[..n].clone_from_slice(&heaps[..n]);
+            Command::Heaps(two, n as u8)
+        });
+        if !noted {
+            // SAFETY: the caller's.
+            unsafe { self.raw.SetDescriptorHeaps(heaps) }
+        }
     }
 
     #[inline]
-    pub(crate) unsafe fn SetPipelineState(&self, pipeline: impl Param<ID3D12PipelineState>) {
-        // SAFETY: the caller's.
-        unsafe { self.raw.SetPipelineState(pipeline) }
+    pub(crate) unsafe fn DispatchMesh(&self, x: u32, y: u32, z: u32) {
+        self.settle();
+        if !self.note(|_| Command::Mesh(x, y, z)) {
+            // SAFETY: the caller's.
+            unsafe { self.list7.DispatchMesh(x, y, z) }
+        }
     }
 
-    #[inline]
-    pub(crate) unsafe fn SetComputeRootSignature(&self, root: impl Param<ID3D12RootSignature>) {
-        // SAFETY: the caller's.
-        unsafe { self.raw.SetComputeRootSignature(root) }
-    }
-
-    #[inline]
-    pub(crate) unsafe fn SetGraphicsRootSignature(&self, root: impl Param<ID3D12RootSignature>) {
-        // SAFETY: the caller's.
-        unsafe { self.raw.SetGraphicsRootSignature(root) }
+    /// `WriteBufferImmediate` in its default mode.
+    pub(crate) unsafe fn write_immediate(&self, writes: &[D3D12_WRITEBUFFERIMMEDIATE_PARAMETER]) {
+        self.settle();
+        if !self.note(|c| Command::Immediate(c.stash(writes))) {
+            // SAFETY: the caller's.
+            unsafe { self.list7.WriteBufferImmediate(writes.len() as u32, writes.as_ptr(), None) }
+        }
     }
 
     /// Only on a device that supports depth bounds.
     #[inline]
     pub(crate) unsafe fn OMSetDepthBounds(&self, min: f32, max: f32) {
+        if !self.note(|_| Command::DepthBounds(min, max)) {
+            // SAFETY: the caller's.
+            unsafe { self.list7.OMSetDepthBounds(min, max) }
+        }
+    }
+
+    /// The render targets of `set`, or none: the one way to set targets that
+    /// notes them. Their views are made by who makes the call.
+    pub(crate) fn targets(&self, set: deferrec::TargetSet) {
+        let mut set = Some(set);
+        if !self.note(|_| Command::Targets(Box::new(set.take().unwrap_or_default())))
+            && let Some(set) = set
+        {
+            set.record(&self.raw);
+        }
+    }
+
+    /// Render targets by descriptors made for the call: never noted, since
+    /// the descriptors are made anew by the next.
+    #[track_caller]
+    pub(crate) unsafe fn OMSetRenderTargets(
+        &self,
+        count: u32,
+        targets: Option<*const D3D12_CPU_DESCRIPTOR_HANDLE>,
+        range: bool,
+        depth: Option<*const D3D12_CPU_DESCRIPTOR_HANDLE>,
+    ) {
         // SAFETY: the caller's.
-        unsafe { self.list7.OMSetDepthBounds(min, max) }
+        unsafe { self.raw().OMSetRenderTargets(count, targets, range, depth) }
+    }
+
+    /// Notes the clear `clear` gives of a colour target; false where calls
+    /// are made directly, and the caller makes it.
+    pub(crate) fn note_clear_colour(&self, clear: impl FnOnce() -> deferrec::ClearColour) -> bool {
+        self.settle();
+        self.note(|_| Command::ClearColour(Box::new(clear())))
+    }
+
+    /// [`Recorder::note_clear_colour`] for a depth target.
+    pub(crate) fn note_clear_depth(&self, clear: impl FnOnce() -> deferrec::ClearDepth) -> bool {
+        self.settle();
+        self.note(|_| Command::ClearDepth(Box::new(clear())))
     }
 }
+
+#[cfg(test)]
+mod deferred_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1319,8 +1717,8 @@ mod device_dispatch_tests {
     /// every shader is owed ([`Recorder::owe`]), another dispatch is recorded with that wait
     /// split ([`Recorder::settle_for_dispatch`]), and a draw's pixels read counter `n`, behind
     /// what is owed, or with it forgotten (`whole` false: the witness). How many draws saw a
-    /// counter not yet full.
-    fn wrong_draws(device: &ID3D12Device, root: &ID3D12RootSignature, whole: bool) -> u32 {
+    /// counter not yet full. `noted`: the lists are recorded by threads of ours (`crate::deferrec`).
+    fn wrong_draws(device: &ID3D12Device, root: &ID3D12RootSignature, whole: bool, noted: bool) -> u32 {
         let n = u64::from(PAIRS * LISTS);
         let common = || buffer(device, D3D12_HEAP_TYPE_DEFAULT, n * 4, D3D12_RESOURCE_STATE_COMMON);
         let (counters, found, other) = (common(), common(), common());
@@ -1329,7 +1727,18 @@ mod device_dispatch_tests {
         // SAFETY: live buffers.
         let [counters_at, found_at, other_at] = [&counters, &found, &other].map(|b| unsafe { b.GetGPUVirtualAddress() });
         run(device, LISTS, |l, list, list7| {
-            let recorder = Recorder::new(list.clone(), list7.clone());
+            let mut recorder = Recorder::new(list.clone(), list7.clone());
+            if noted {
+                recorder.defer_always();
+                recorder.opened();
+            }
+            // A dispatch whatever is owed.
+            let dispatch = |x: u32| {
+                if !recorder.note(|_| Command::Dispatch(x, 1, 1)) {
+                    // SAFETY: an open list with everything set.
+                    unsafe { recorder.raw().Dispatch(x, 1, 1) };
+                }
+            };
             // SAFETY: an open list; live objects, held through the run.
             unsafe {
                 recorder.SetComputeRootSignature(root);
@@ -1344,7 +1753,7 @@ mod device_dispatch_tests {
                     recorder.SetPipelineState(&write);
                     recorder.SetComputeRoot32BitConstant(0, slot, 0);
                     recorder.SetComputeRootUnorderedAccessView(1, counters_at);
-                    recorder.raw().Dispatch(GROUPS, 1, 1);
+                    dispatch(GROUPS);
                     let shaders = Global {
                         sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
                         access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
@@ -1355,13 +1764,15 @@ mod device_dispatch_tests {
                         recorder.forget();
                     }
                     recorder.SetComputeRootUnorderedAccessView(1, other_at);
-                    recorder.raw().Dispatch(1, 1, 1);
+                    dispatch(1);
                     recorder.SetPipelineState(&read);
                     recorder.SetGraphicsRoot32BitConstants(0, 1, (&raw const slot).cast(), 0);
                     // (through the recorder: the draws' part is recorded here)
                     recorder.DrawInstanced(3, 1, 0, 0);
                 }
             }
+            assert_eq!(recorder.noting(), noted, "a call left the buffer");
+            recorder.finished();
         });
         wrong_dwords(device, &found, n, 0xffff_ffff - EXPECTED)
     }
@@ -1374,13 +1785,14 @@ mod device_dispatch_tests {
     #[ignore = "requires D3D12 (device test)"]
     fn draws_behind_dispatches_in_a_row_read_what_the_first_one_wrote() {
         for (name, _, device, root) in devices() {
-            let (early, wrong) = (wrong_draws(&device, &root, false), wrong_draws(&device, &root, true));
+            let (early, wrong) = (wrong_draws(&device, &root, false, false), wrong_draws(&device, &root, true, false));
             eprintln!(
                 "{name}: of {} draws, {wrong} read a counter early behind the wait put off, {early} with that part \
                  forgotten (the witness, said and not judged)",
                 PAIRS * LISTS
             );
             assert_eq!(wrong, 0, "{name}");
+            assert_eq!(wrong_draws(&device, &root, true, true), 0, "{name}: recorded by threads of ours");
         }
     }
 }

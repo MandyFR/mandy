@@ -444,6 +444,24 @@ pub(crate) fn copy_batch_barriers() -> bool {
     env_asked(&ON, "LEONIDA_COPY_BATCH_BARRIERS", "one wait between buffer copies in a row")
 }
 
+/// Whether the calls on the title's host lists are noted and made by threads
+/// of ours while the title records on (`LEONIDA_DEFERRED_RECORD`,
+/// `crate::deferrec`; off unless asked for). From another port
+/// (docs/credits.md).
+pub(crate) fn deferred_record() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_DEFERRED_RECORD", "the title's host lists recorded on threads of ours")
+}
+
+/// With [`deferred_record`], whether a list is noted again behind a
+/// ray-tracing build or an upscaler
+/// (`LEONIDA_DEFERRED_RESUME`; off unless asked for: the rest of that list is
+/// then recorded where it is).
+pub(crate) fn deferred_resume() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_DEFERRED_RESUME", "a host list noted again behind a build or an upscaler")
+}
+
 /// Whether a dispatch behind a barrier that ends a dispatch's writes waits
 /// for them alone, the draws' wait put off to the next command that is no
 /// dispatch (`LEONIDA_DISPATCH_SCOPES`; off unless asked for; acts on the

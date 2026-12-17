@@ -572,6 +572,7 @@ pub(crate) fn report() {
     }
     tracing::info!("{}", text(&totals, &passes, &phases));
     crate::phasework::report(frames);
+    crate::deferrec::report(frames);
 }
 
 #[cfg(test)]

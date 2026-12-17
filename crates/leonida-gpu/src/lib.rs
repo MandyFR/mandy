@@ -91,6 +91,7 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod drivercache;
+mod deferrec;
 mod perf_flags;
 mod viewahead;
 mod viewpass;

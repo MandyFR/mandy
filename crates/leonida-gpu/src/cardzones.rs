@@ -95,6 +95,7 @@
 //! close in [`PROBE_EVERY`] reads its timestamps back twice with a
 //! timestamp between, and the report scales what the first took.
 
+use crate::barriers::Stamped;
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -102,7 +103,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
-    D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12GraphicsCommandList, ID3D12QueryHeap,
     ID3D12Resource,
 };
@@ -291,7 +292,7 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
         // (A timestamp orders nothing: what the list owes stays owed.)
-        marked(list.list.raw(), &list.zones, key, scope, name());
+        marked(&list.list, &list.zones, key, scope, name());
     }
 }
 
@@ -303,7 +304,7 @@ pub(crate) fn own(list: &HostList, name: &'static str) {
 
 /// A mark of `zones`, the marks of `list`, open.
 fn marked(
-    list: &ID3D12GraphicsCommandList,
+    list: &impl Stamped,
     zones: &OnList,
     key: u64,
     scope: Option<&'static str>,
@@ -328,7 +329,7 @@ fn marked(
     let at = m.marks.len() as u32;
     if let Some(stamps) = &m.stamps {
         // SAFETY: an open list and its own heap.
-        unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+        unsafe { list.stamp(&stamps.heap, at) };
     }
     m.marks.push(Mark { scope, name });
 }
@@ -339,11 +340,12 @@ pub(crate) fn close(list: &HostList) {
     if !on() {
         return;
     }
+    list.list.settle();
     close_on(&list.list, &list.zones);
 }
 
 /// [`close`] of `list`, whose marks are `zones`.
-fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
+fn close_on(list: &impl Stamped, zones: &OnList) {
     let mut m = zones.marks();
     let count = m.marks.len() as u32;
     if !m.on || count == 0 {
@@ -358,13 +360,13 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     let probed = times() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
     // SAFETY: an open list, its own heap and read-back buffer.
     unsafe {
-        list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
+        list.stamp(&stamps.heap, count);
         if probed {
             let half = u64::from(stamps.count) * 8;
-            list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, &stamps.back, half);
-            list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count + 1);
+            list.stamps_out(&stamps.heap, count + 1, &stamps.back, half);
+            list.stamp(&stamps.heap, count + 1);
         }
-        list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1 + u32::from(probed), &stamps.back, 0);
+        list.stamps_out(&stamps.heap, count + 1 + u32::from(probed), &stamps.back, 0);
     }
     (m.closed, m.probed) = (count as usize + 1, probed);
 }
