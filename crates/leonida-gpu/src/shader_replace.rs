@@ -292,6 +292,8 @@ pub fn open() -> Result<(), String> {
                 return Ok(HashMap::new());
             };
             tracing::info!(folder = %dir.display(), "shader replacements: the folder taken");
+            // They take a table list's word as a slot alone.
+            leonida_shader::emit::set_replacements_used();
             // Before the files load: an edit while reading changes this, so it fails closed.
             let _ = READ_IDENTITY.set(folder_identity(&dir));
             read(&dir).map(compact)

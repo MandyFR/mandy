@@ -95,6 +95,8 @@ fn build() -> &'static [u8; 32] {
         // (`LEONIDA_HALF_PAIRS` by the level it gives on this host: its default follows the host's card
         // and whether it runs under Wine, known once the host is made)
         hash.update(&switches(|name| std::env::var_os(name), leonida_shader::emit::hpairs::default_on()));
+        // And whether a table list's words hold the shifts of raw views.
+        hash.update(&[u8::from(leonida_shader::emit::packed_shifts())]);
         // And which clean-up passes ran over the translated code.
         hash.update(&leonida_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()

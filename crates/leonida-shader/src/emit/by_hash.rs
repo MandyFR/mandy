@@ -1339,6 +1339,21 @@ mod tests {
         assert_eq!(lds_bytes(&s_endpgm_s_nop, &header), 1536);
     }
 
+    /// A list's word holds its slot and the shift of the slot's raw view; one that names bytes by
+    /// their place, and one whose slot shows no raw view, are left as they are.
+    #[test]
+    fn a_word_holds_the_shift_of_its_slot() {
+        use crate::emit::{BYTES_IN_HEAP, PACKED_SHIFT_BITS, SHIFT_STRUCTURE, pack_shift};
+        for slot in [0, 606_783, 999_999, (1 << 21) - 1] {
+            for shift in [0, 4, 8, 12] {
+                let word = pack_shift(slot, |s| if s == slot { shift } else { 99 });
+                assert_eq!((word & !PACKED_SHIFT_BITS, word >> 27 & 12), (slot, shift));
+            }
+            assert_eq!(pack_shift(slot, |_| SHIFT_STRUCTURE), slot);
+        }
+        assert_eq!(pack_shift(BYTES_IN_HEAP | 42, |_| 12), BYTES_IN_HEAP | 42);
+    }
+
     /// The programs of the shadow atlas, the submerged volume, the decals and the sun shadow's
     /// pyramid reach the lowering, each with a key of its own.
     #[test]

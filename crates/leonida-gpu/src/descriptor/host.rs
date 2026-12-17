@@ -1339,6 +1339,13 @@ impl HostHeap {
         self.shifts.as_ref().map(|s| &s.1.buffer)
     }
 
+    /// The bytes the view at host slot `index` begins early by, as the table of shifts has it.
+    #[inline]
+    pub(crate) fn shift_of(&self, index: u32) -> u32 {
+        let held = self.shifts.as_ref().and_then(|s| s.1.held.get(index as usize));
+        held.map_or(0, |h| u32::from(h.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
     /// Host slot `index` now holds a view that begins `shift` bytes before
     /// the console's view it was made from (0: any view but a raw buffer
     /// view made so; see the field). Written with the slot's descriptor,

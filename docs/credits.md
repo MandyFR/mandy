@@ -370,7 +370,8 @@ What Mandy takes from each project, file by file. The short list is in the READM
   programs (`emit/by_hash/code.rs`) with the LDS two of them take, four more programs of `IDLE_LDS_READS`,
   `IDLE_RAW_LOADS`, and the meeting of a one-wave group before it reads what a branch wrote
   (`one_wave_lds_meetings`), and the meetings two host waves leave out between fills and accesses at constant
-  addresses (`lds_merged`).
+  addresses (`lds_merged`), the shifts of raw views in the words of table lists (`PACKED_SHIFT_BITS`), and two console
+  lanes to a thread where a console wave run in halves would wait or race (`Lowered::unsafe_split`).
 - **larp-more-better** (GPL-3.0-or-later), version 0.6.2 (`a712fff`): read for what it does on AMD cards; its copy
   queue without a global barrier on them is the same rule as `LEONIDA_COPY_QUEUE_BARRIER`. The card's own maximum,
   minimum and conversion to 16 bits there (`LEONIDA_OWN_FLOATS`, `max_min_in` and `f16_bits` in

@@ -1182,6 +1182,26 @@ impl Own {
     }
 }
 
+/// Writes a table list's words to `to` as shaders read them: a word that names a slot with the
+/// shift of the slot's raw view (`leonida_shader::emit::PACKED_SHIFT_BITS`). The words the lists are
+/// kept and compared by have none. A slot a list names shows the view it was made of until the list
+/// ends, and a raw view's shift is its title address's (`raw_window`), so it holds as long.
+///
+/// # Safety
+///
+/// `to` has room for the words, and nothing else writes there.
+#[inline]
+unsafe fn write_words(host: &crate::descriptor::host::HostHeap, words: &[u32], to: *mut u32) {
+    if !leonida_shader::emit::packed_shifts() {
+        // SAFETY: the caller's.
+        return unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+    }
+    for (i, &word) in words.iter().enumerate() {
+        // SAFETY: the caller's.
+        unsafe { to.add(i).write(leonida_shader::emit::pack_shift(word, |slot| host.shift_of(slot))) };
+    }
+}
+
 /// An entry of a list ([`State::list_entry`]): its word, whether its
 /// memory's work is owed again at its next use, how long the work done
 /// stands, and what the word is.
@@ -6364,7 +6384,7 @@ impl State {
                     // SAFETY: room for `away` words at `to`, of the list's
                     // scratch memory, which nothing else writes; `at` and
                     // the list's length are within it.
-                    unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(at), p.len) };
+                    unsafe { write_words(host, &from[..p.len], to.add(at)) };
                 }
                 (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
                 if let Source::Table(table) = p.source {
@@ -6991,7 +7011,7 @@ impl State {
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
-        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+        unsafe { write_words(host, words, to) };
         Some((chunk, offset))
     }
 

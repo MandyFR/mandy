@@ -97,6 +97,11 @@ pub(crate) struct Lowered {
     pub slot_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
+    /// A console wave run as two host waves that meet in a loop each lane leaves on its own (one
+    /// half may wait there for the other for ever), or that each make several group-memory
+    /// counter operations that return the old value (their orders may then differ from one
+    /// counter to the next, where the console's one wave has one order).
+    pub unsafe_split: bool,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -650,7 +655,7 @@ struct Lower<'a> {
     strides: HashMap<(usize, Site, u8), V>,
     /// View shifts read from the host's table by heap slot
     /// ([`super::shader::SLOT_SHIFTS`]), by block and descriptor load.
-    shifts: HashMap<(usize, Site, u8), V>,
+    shifts: HashMap<(usize, Site, u8, bool), V>,
     /// Where a table's constant view's constants are read
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), TableConstants>,
@@ -5544,6 +5549,20 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        let split_wave = self.halves.is_some()
+            || (self.x.native.wave64
+                && host_uses_wave32()
+                && !LANE_PAIRS.get()
+                && wave_size != Some(64)
+                && matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 32));
+        // (loops not known, with an indirect exit: taken to be such)
+        let loop_barriers = split_wave
+            && !self.meets.is_empty()
+            && own_loop_blocks(self.x.st).is_none_or(|blocks| self.meets.iter().any(|&b| blocks.get(b) == Some(&true)));
+        let split_counters = self.halves.is_some()
+            && self.split_lds
+            && super::one_console_wave(self.x.native)
+            && super::has_multi_returning_lds_counters(self.x.p);
         let mesh_shape = self.mesh_shape_now();
         // A wave64 program's ray query with a candidate body: its lanes go around the loop of
         // `Proceed` each as often as its query has candidates, so the two host waves of a
@@ -5588,6 +5607,7 @@ impl<'a> Lower<'a> {
             half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
             half_accesses: self.half_accesses,
             lds_meetings: self.lds_counts,
+            unsafe_split: loop_barriers || split_counters,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
             dxil,
@@ -10575,7 +10595,7 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
-            let shift = self.view_shift(src)?;
+            let shift = self.view_shift(src, false)?;
             let mut raw = Vec::new();
             for k in 0..count {
                 let b = self.cur;
@@ -10640,7 +10660,7 @@ impl<'a> Lower<'a> {
             }
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
-            let shift = self.view_shift(src)?;
+            let shift = self.view_shift(src, false)?;
             for k in 0..count {
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
@@ -10995,7 +11015,7 @@ impl<'a> Lower<'a> {
                 // Not the bytes the host's raw view begins early by
                 // (`view_shift`; a null view counts none).
                 if props.0 & 0xFF == 11
-                    && let Some(shift) = self.view_shift(&src)?
+                    && let Some(shift) = self.view_shift(&src, false)?
                 {
                     let i32t = self.s.t.i32;
                     let most = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, shift]);
@@ -11730,9 +11750,13 @@ impl<'a> Lower<'a> {
         }
         if props != (11, 0) {
             self.note_slot(src);
+            // (a texture's slot has no shift; typed, raw and structured buffers: shapes 10 to 12)
+            if matches!(props.0 & 0xFF, 10..=12) && super::shader::packed_shifts() && self.through_tables(src, false) {
+                return self.without_shift(index);
+            }
             return index;
         }
-        if self.through_tables(src, false) { self.in_heap(index).1 } else { index }
+        if self.through_tables(src, false) { self.in_heap(index, true).1 } else { index }
     }
 
     /// Whether the dwords the descriptor load `inst` at `site` writes are
@@ -11800,14 +11824,17 @@ impl<'a> Lower<'a> {
     /// byte at which they begin in the heap view (the low 28 bits, in units
     /// of 16 bytes; the low 26 with `CBV_RAW_GROUPS`, which hold every offset
     /// the host names), which means nothing otherwise.
-    fn in_heap(&mut self, entry: V) -> (V, V, V) {
+    /// `buffer`: the entry may be a raw view's, whose word then holds its shift
+    /// ([`super::shader::PACKED_SHIFT_BITS`]), left out of the slot.
+    fn in_heap(&mut self, entry: V, buffer: bool) -> (V, V, V) {
         let c = self.cur;
         let zero = self.s.m.i32(0);
         let top = self.s.m.i32(31);
         let flag = self.s.m.bin(c, Bin::LShr, entry, top);
         let in_heap = self.s.m.cmp(c, pred::NE, flag, zero);
         let heap_view = self.s.m.i32(super::shader::heap_view_slot());
-        let slot = self.s.m.select(c, in_heap, heap_view, entry);
+        let named = if buffer && super::shader::packed_shifts() { self.without_shift(entry) } else { entry };
+        let slot = self.s.m.select(c, in_heap, heap_view, named);
         // (The shift drops the flag: offsets are below 2^32 bytes.) With `CBV_RAW_GROUPS`, the
         // host's bound on the units stated in the code ([`super::shader::IN_HEAP_UNITS`]: every
         // offset the host names keeps its bits), so that offsets past it are proven below 2^32.
@@ -11904,7 +11931,9 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let zero = self.s.m.i32(0);
-        let (in_heap, slot, offset) = self.in_heap(entry);
+        // (an entry whose record is a buffer's: as constant buffer views its slot is past those of
+        // the constants, with its shift or without, and reads zeros)
+        let (in_heap, slot, offset) = self.in_heap(entry, super::shader::program_cbv() & super::shader::CBV_VIEWS == 0);
         let at = self.s.m.select(c, in_heap, offset, zero);
         let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
         // With `CBV_VIEWS`, also a constant buffer view of them (for an entry
@@ -12214,16 +12243,18 @@ impl<'a> Lower<'a> {
     /// by the heap slot the handle is made from, in the current block. None
     /// for root views (their bias is [`Self::root_bias`]) and constant
     /// descriptors.
-    fn view_shift(&mut self, src: &Source) -> Result<Option<V>, Why> {
+    ///
+    /// `uav`: an unordered access view's, whose word always names a slot.
+    fn view_shift(&mut self, src: &Source, uav: bool) -> Result<Option<V>, Why> {
         let index = match src {
             Source::Built { .. } | Source::Constant(_) => return Ok(None),
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first);
+                let key = (self.cur, *load, *first, uav);
                 if let Some(&v) = self.shifts.get(&key) {
                     return Ok(Some(v));
                 }
                 let index = self.heap_index(*load, *first, false)?;
-                let v = self.listed_shift(src, index);
+                let v = self.listed_shift(src, index, uav);
                 self.shifts.insert(key, v);
                 return Ok(Some(v));
             }
@@ -12233,20 +12264,43 @@ impl<'a> Lower<'a> {
                 self.lane_heap_index(src, false)?
             }
         };
-        Ok(Some(self.listed_shift(src, index)))
+        Ok(Some(self.listed_shift(src, index, uav)))
     }
 
     /// [`Self::view_shift`] of `index`, the word of `src`: of a view read
     /// through a table's list, the offset of its bytes in the heap view
     /// where the word names them there ([`Self::in_heap`]), as the raw
     /// handle of [`Self::listed`] is then the heap view's.
-    fn listed_shift(&mut self, src: &Source, index: V) -> V {
+    ///
+    /// The shift of a slot is in the word itself ([`super::shader::PACKED_SHIFT_BITS`]), but for a
+    /// view picked between a table's and the view heap's, whose own index has none.
+    fn listed_shift(&mut self, src: &Source, index: V, uav: bool) -> V {
         if !self.through_tables(src, false) {
             return self.shift_at(index);
         }
-        let (in_heap, _, offset) = self.in_heap(index);
-        let shift = self.shift_at(index);
+        let shift = if !super::shader::packed_shifts() {
+            self.shift_at(index)
+        } else if self.through_tables(src, true) {
+            let c = self.cur;
+            let (at, keep) = (self.s.m.i32(super::shader::PACKED_SHIFT_AT), self.s.m.i32(12));
+            let v = self.s.m.bin(c, Bin::LShr, index, at);
+            let v = self.s.m.bin(c, Bin::And, v, keep);
+            if uav {
+                return v;
+            }
+            v
+        } else {
+            let slot = self.without_shift(index);
+            self.shift_at(slot)
+        };
+        let (in_heap, _, offset) = self.in_heap(index, true);
         self.s.m.select(self.cur, in_heap, offset, shift)
+    }
+
+    /// A table list's word without the shift it may hold ([`super::shader::PACKED_SHIFT_BITS`]).
+    fn without_shift(&mut self, word: V) -> V {
+        let keep = self.s.m.i32(!super::shader::PACKED_SHIFT_BITS);
+        self.s.m.bin(self.cur, Bin::And, word, keep)
     }
 
     /// The dword of the host's table of view shifts at heap slot `index`
@@ -16916,7 +16970,7 @@ impl<'a> Lower<'a> {
         // no stride the code or the host knows, and stops below.)
         if (!typed || format.is_some())
             && index.is_none()
-            && let Some(shift) = self.view_shift(src)?
+            && let Some(shift) = self.view_shift(src, uav)?
         {
             off = self.shifted(off, shift);
         }

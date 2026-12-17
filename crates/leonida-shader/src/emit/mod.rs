@@ -145,7 +145,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANT_WINDOW, CONSTANT_WINDOWS, CONSTANTS_IN_HEAP, SINGLE_SLOTS, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, constant_window_slot, heap_view_slot, set_view_heap_limit, set_view_title_limit, CBV_HEAP_UNGUARDED, CBV_RAW_GROUPS, CBV_UNGUARDED, CBV_VIEWS, CONSTANTS_CBV_DEFAULT, IN_HEAP_UNITS, SHIFT_MASK, constants_cbv, constants_cbv_for, constants_cbv_views, view_heap_limit, view_title_limit, null_constants_slot,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, constant_window_slot, heap_view_slot, set_view_heap_limit, set_view_title_limit, CBV_HEAP_UNGUARDED, CBV_RAW_GROUPS, CBV_UNGUARDED, CBV_VIEWS, CONSTANTS_CBV_DEFAULT, IN_HEAP_UNITS, SHIFT_MASK, constants_cbv, constants_cbv_for, constants_cbv_views, view_heap_limit, view_title_limit, null_constants_slot, PACKED_SHIFT_BITS, pack_shift, packed_shifts, set_replacements_used,
 };
 pub use shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, mesh_report_cell};
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -624,8 +624,41 @@ pub fn emit(
     })
 }
 
-/// [`emit`]: the forms tried.
+thread_local! {
+    /// The forms lowered on this thread for the program at hand that split a console wave where
+    /// its halves must not be apart ([`lower::Lowered::unsafe_split`]), by the BLAKE3 of their DXIL.
+    static UNSAFE_SPLITS: std::cell::RefCell<Vec<[u8; 32]>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`emit`]: the form the program takes ([`choose_form`]), or, where that one runs a console wave
+/// as two host waves that wait for each other in a loop each lane leaves on its own, or that race
+/// on group-memory counters, the program with two console lanes to a thread ([`lane_pairs`]):
+/// one host wave is then the console's. The first form stays where the pairs refuse the program.
 fn emit_forms(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    UNSAFE_SPLITS.with_borrow_mut(Vec::clear);
+    let chosen = choose_form(c, native, p, st, io, res)?;
+    let split = UNSAFE_SPLITS.with_borrow(|of| !of.is_empty() && of.contains(blake3::hash(&chosen.dxil).as_bytes()));
+    if !split {
+        return Ok(chosen);
+    }
+    let _rules = by_hash::enter(by_hash::rules(c));
+    let _hash = by_hash::enter_hash(by_hash::hash(c));
+    let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    match lane_pairs(c, native, p) {
+        Ok((paired, wave)) if wave != Some(64) => Ok(paired),
+        _ => Ok(chosen),
+    }
+}
+
+/// [`emit_forms`]: the forms tried.
+fn choose_form(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -1055,6 +1088,80 @@ fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<
     r
 }
 
+/// Whether `native`'s thread group is one console wave of 64 lanes.
+fn one_console_wave(native: &NativeProgram) -> bool {
+    native.wave64
+        && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+}
+
+/// Returning LDS counter/exchange/CAS/append/consume operations whose ordering
+/// across two 32-lane halves of one 64-lane console wave can interleave when
+/// executed more than once.
+pub(super) fn is_returning_lds_counter(name: &str) -> bool {
+    matches!(
+        name,
+        "ds_add_rtn_u32"
+            | "ds_sub_rtn_u32"
+            | "ds_rsub_rtn_u32"
+            | "ds_inc_rtn_u32"
+            | "ds_dec_rtn_u32"
+            | "ds_add_rtn_u64"
+            | "ds_sub_rtn_u64"
+            | "ds_rsub_rtn_u64"
+            | "ds_inc_rtn_u64"
+            | "ds_dec_rtn_u64"
+            | "ds_wrxchg_rtn_b32"
+            | "ds_wrxchg_rtn_b64"
+            | "ds_wrxchg2_rtn_b32"
+            | "ds_wrxchg2_rtn_b64"
+            | "ds_wrxchg2st64_rtn_b32"
+            | "ds_wrxchg2st64_rtn_b64"
+            | "ds_cmpst_rtn_b32"
+            | "ds_cmpst_rtn_b64"
+            | "ds_cmpst_rtn_f32"
+            | "ds_cmpst_rtn_f64"
+            | "ds_condxchg32_rtn_b64"
+            | "ds_append"
+            | "ds_consume"
+            | "ds_ordered_count"
+    )
+}
+
+/// Whether block `start` can run again after itself.
+fn block_in_loop(p: &ir::Program, start: usize) -> bool {
+    let mut seen = vec![false; p.blocks.len()];
+    let mut stack = p.blocks[start].exit.successors().to_vec();
+    while let Some(b) = stack.pop() {
+        if b == start {
+            return true;
+        }
+        if !seen[b] {
+            seen[b] = true;
+            stack.extend(p.blocks[b].exit.successors());
+        }
+    }
+    false
+}
+
+/// Whether `p` can execute two or more returning LDS counter/exchange atomics
+/// dynamically (either >= 2 static ops, or a single op in a loop block).
+pub(super) fn has_multi_returning_lds_counters(p: &ir::Program) -> bool {
+    let mut first_block = None;
+    let mut count = 0usize;
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for inst in &blk.insts {
+            if is_returning_lds_counter(inst.name()) {
+                count += 1;
+                if count >= 2 {
+                    return true;
+                }
+                first_block = Some(b);
+            }
+        }
+    }
+    first_block.is_some_and(|b| block_in_loop(p, b))
+}
+
 /// The translated program, and the wave size it requires of the host.
 fn emit_program(
     c: &Container,
@@ -1151,6 +1258,9 @@ fn emit_program(
         })
     })?;
     let wave_size = l.wave_size;
+    if l.unsafe_split {
+        UNSAFE_SPLITS.with_borrow_mut(|of| of.push(*blake3::hash(&l.dxil).as_bytes()));
+    }
     let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,

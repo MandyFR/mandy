@@ -3549,7 +3549,8 @@ mod gpu {
                 if std::ptr::eq(b, &memory) {
                     (0..len / 4).for_each(|i| words.add(i as usize).write(constant_at(i)));
                 } else if std::ptr::eq(b, &lists) {
-                    words.write(entry);
+                    // (a word that names the pair's slot holds its view's shift, as the host writes it)
+                    words.write(super::super::pack_shift(entry, |slot| if slot == PAIR { shift } else { 0 }));
                 } else {
                     words.add(PAIR as usize).write(shift);
                 }

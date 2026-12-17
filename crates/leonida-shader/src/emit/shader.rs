@@ -232,6 +232,41 @@ pub const CBV_HEAP_UNGUARDED: u32 = 4;
 /// (`docs/design.md`, "Bit 8"). `LEONIDA_CONSTANTS_CBV=7` turns it off alone.
 pub const CBV_RAW_GROUPS: u32 = 8;
 
+/// Bits 29 and 30 of a table list's word ([`SLOT_TABLES`]) that names a heap slot, with
+/// [`packed_shifts`]: the bytes the slot's raw view begins early by (0, 4, 8 or 12) over 4. A
+/// program that reads buffers through tables then needs no read of [`SLOT_SHIFTS`] for them.
+pub const PACKED_SHIFT_BITS: u32 = 3 << 29;
+/// How far right such a word is shifted for `& 12` to leave the bytes.
+pub(super) const PACKED_SHIFT_AT: u32 = 27;
+
+/// `word` (a list's, as the host keeps it) with the shift of its slot's raw view, `shift_of`, in
+/// [`PACKED_SHIFT_BITS`]. A word that names bytes by their place in the heap view is left alone,
+/// and so is one whose slot shows no raw view (a texture, a structure's mark).
+#[inline]
+pub fn pack_shift(word: u32, shift_of: impl FnOnce(u32) -> u32) -> u32 {
+    if word & BYTES_IN_HEAP != 0 {
+        return word;
+    }
+    word | (shift_of(word) & 12) << PACKED_SHIFT_AT
+}
+
+static REPLACEMENTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says that replacement shaders are used, which take a list's word as the slot alone:
+/// [`packed_shifts`] is then off. Before the first translation.
+pub fn set_replacements_used() {
+    REPLACEMENTS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host puts the shifts of raw views into the words of table lists
+/// ([`PACKED_SHIFT_BITS`]) and translations take them from there: unless
+/// `LEONIDA_PACKED_SHIFTS` is `0` or replacement shaders are used ([`set_replacements_used`]).
+pub fn packed_shifts() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| !std::env::var("LEONIDA_PACKED_SHIFTS").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")))
+        && !REPLACEMENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// With [`CBV_RAW_GROUPS`]: the bits of a dword of the host's table of view shifts
 /// ([`SLOT_SHIFTS`]) a program keeps. The host writes 0, 4, 8 or 12 there (`leonida-gpu`
 /// `descriptor/host.rs` `raw_window`: a raw view's start below the title's on 16 bytes, from a
