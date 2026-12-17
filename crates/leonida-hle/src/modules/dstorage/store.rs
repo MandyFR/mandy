@@ -27,6 +27,15 @@
 //! store stops taking entries at `LEONIDA_DSTORAGE_CACHE_GB` of data
 //! (256 by default), or sooner when storing more would leave its drive
 //! with less than [`KEEP_FREE`] free ([`Room`]).
+//!
+//! With `LEONIDA_DSTORAGE_STORE_ZLIB` (off by default) plain zlib requests
+//! from a file of [`ZLIB_STORE_MIN_BYTES`] or more are kept too, in the same
+//! two files. They have a budget of their own, `LEONIDA_DSTORAGE_ZLIB_CAP_MB`
+//! (8192 by default), which takes nothing from BCPack's, and the drive's
+//! [`KEEP_FREE`] holds for both. A record is served only after its key, path
+//! and CRC are checked, so a wrong one costs a decode, never wrong bytes. The
+//! folder can be deleted whenever the program is not running: either file
+//! missing starts a new store, and the title's files are read again.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -61,6 +70,10 @@ const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 256 << 20;
 const DEFAULT_CAP_GB: u64 = 256;
+/// Plain zlib requests below this destination size are not kept: a lookup
+/// and a larger read can cost more than inflating the source.
+const ZLIB_STORE_MIN_BYTES: u32 = 16 * 1024;
+const DEFAULT_ZLIB_CAP_MB: u64 = 8192;
 /// What the store leaves free on its drive: the rest of the cache, the
 /// logs and a page file on the same drive need room too, and a full drive
 /// fails far from the store.
@@ -142,7 +155,14 @@ type IndexMap = HashMap<Key, Loc, BuildHasherDefault<KeyHasher>>;
 
 struct Store {
     data: PathBuf,
+    /// Most bytes of BCPack records, the file's header included.
     cap: u64,
+    /// Most bytes of plain zlib records.
+    zlib_cap: u64,
+    /// Bytes of plain zlib records in the data file, superseded ones
+    /// included. Only the writer updates it; a producer reads it to skip
+    /// the copy of a record that cannot fit, and the writer checks again.
+    zlib_bytes: AtomicU64,
     /// By the exact 48-byte request key: where the entry's data record is.
     index: RwLock<IndexMap>,
     queue: Mutex<VecDeque<Entry>>,
@@ -154,9 +174,21 @@ impl Store {
         Self {
             data: dir.join("data.bin"),
             cap,
+            zlib_cap: DEFAULT_ZLIB_CAP_MB << 20,
+            zlib_bytes: AtomicU64::new(0),
             index: RwLock::new(IndexMap::default()),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
+        }
+    }
+
+    /// Whether a record of `len` bytes under `key` fits its kind's budget,
+    /// with the data ending at `end` and `zlib_bytes` of it plain zlib.
+    fn fits(&self, key: &Key, len: u64, end: u64, zlib_bytes: u64) -> bool {
+        if key.plain_zlib() {
+            zlib_bytes.saturating_add(len) <= self.zlib_cap
+        } else {
+            end.saturating_sub(zlib_bytes).saturating_add(len) <= self.cap
         }
     }
 }
@@ -189,6 +221,43 @@ fn parse_cap_bytes(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_CAP_GB)
         .saturating_mul(1 << 30)
+}
+
+fn parse_zlib_cap_bytes(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_ZLIB_CAP_MB)
+        .saturating_mul(1 << 20)
+}
+
+/// `LEONIDA_DSTORAGE_STORE_ZLIB`: plain zlib requests are kept and served
+/// too; off by default, read once.
+fn store_zlib_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_DSTORAGE_STORE_ZLIB"))
+}
+
+/// Plain zlib requests served from the store and the bytes of them, and
+/// entries stored, since the start.
+static ZLIB_HITS: AtomicU64 = AtomicU64::new(0);
+static ZLIB_HIT_BYTES: AtomicU64 = AtomicU64::new(0);
+static ZLIB_STORED: AtomicU64 = AtomicU64::new(0);
+
+/// An INFO line at the first plain zlib requests looked up, then each
+/// power of two.
+fn count_zlib_lookup() {
+    static LOOKUPS: AtomicU64 = AtomicU64::new(0);
+    let n = LOOKUPS.fetch_add(1, Relaxed) + 1;
+    if n == 1 || n >= 1024 && n.is_power_of_two() {
+        tracing::info!(
+            lookups = n,
+            served = ZLIB_HITS.load(Relaxed),
+            served_mb = ZLIB_HIT_BYTES.load(Relaxed) >> 20,
+            stored = ZLIB_STORED.load(Relaxed),
+            over_cap = OVER_CAP.load(Relaxed),
+            writer_queue_full = DROPPED.load(Relaxed),
+            "dstorage store: plain zlib requests so far (LEONIDA_DSTORAGE_STORE_ZLIB)"
+        );
+    }
 }
 
 /// Disables further writes and drops any queued entries under `store.queue`'s
@@ -225,7 +294,8 @@ fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Entry) -> bool {
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
     let cap = parse_cap_bytes(std::env::var("LEONIDA_DSTORAGE_CACHE_GB").ok().as_deref());
-    let store = Store::new(&dir, cap);
+    let mut store = Store::new(&dir, cap);
+    store.zlib_cap = parse_zlib_cap_bytes(std::env::var("LEONIDA_DSTORAGE_ZLIB_CAP_MB").ok().as_deref());
     if STORE.set(store).is_err() {
         return;
     }
@@ -387,7 +457,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let index_len = index.metadata()?.len();
     let whole = (index_len - HEADER) as usize / INDEX_RECORD;
     let mut map = IndexMap::with_capacity_and_hasher(whole, Default::default());
-    let (mut data_end, mut bad) = (HEADER, 0u64);
+    let (mut data_end, mut bad, mut zlib_bytes) = (HEADER, 0u64, 0u64);
     let mut chunk = vec![0u8; INDEX_CHUNK_RECORDS.min(whole.max(1)) * INDEX_RECORD];
     let mut remaining = whole;
     let mut at = HEADER;
@@ -412,6 +482,10 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
                 continue;
             }
             let key = Key(record[..KEY].try_into().unwrap_or([0; KEY]));
+            // Superseded records count too: their bytes stay in the file.
+            if key.plain_zlib() {
+                zlib_bytes = zlib_bytes.saturating_add(loc.record_len());
+            }
             // A later record of a key (one stored again after a bad read) wins.
             map.insert(key, loc);
             data_end = data_end.max(loc.offset + loc.record_len());
@@ -427,12 +501,16 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         data.set_len(data_end)?;
     }
     ENTRIES.store(map.len() as u64, Relaxed);
+    store.zlib_bytes.store(zlib_bytes, Relaxed);
     DATA_END.store(data_end, Relaxed);
     tracing::info!(
         dir = %dir.display(),
         entries = map.len(),
         mb = data_end >> 20,
         cap_gb = store.cap >> 30,
+        zlib_mb = zlib_bytes >> 20,
+        zlib_cap_mb = store.zlib_cap >> 20,
+        zlib = store_zlib_on(),
         bad_records = bad,
         torn_index_bytes = index_len - index_end,
         unindexed_data_bytes = data_len - data_end,
@@ -476,7 +554,8 @@ fn append_entry(
         len,
         crc: zlib_rs::crc32::crc32(0, bytes),
     };
-    if files.data_end.saturating_add(loc.record_len()) > store.cap {
+    let zlib_bytes = store.zlib_bytes.load(Relaxed);
+    if !store.fits(&entry.key, loc.record_len(), files.data_end, zlib_bytes) {
         return Ok(WriteOutcome::OverCap);
     }
     let head_len = RECORD_HEAD + entry.path.len();
@@ -509,6 +588,10 @@ fn append_entry(
         index.insert(entry.key, loc);
         index.len()
     };
+    if entry.key.plain_zlib() {
+        store.zlib_bytes.store(zlib_bytes + loc.record_len(), Relaxed);
+        ZLIB_STORED.fetch_add(1, Relaxed);
+    }
     STORED.fetch_add(1, Relaxed);
     STORED_BYTES.fetch_add(u64::from(loc.len), Relaxed);
     ENTRIES.store(entries as u64, Relaxed);
@@ -621,6 +704,8 @@ fn append_batch(
     let mut placed: Vec<(Key, Loc)> = Vec::with_capacity(fresh.len());
     let mut end = files.data_end;
     let mut stored_bytes = 0u64;
+    let mut zlib_bytes = store.zlib_bytes.load(Relaxed);
+    let mut zlib_stored = 0u64;
     for entry in fresh {
         let bytes = &entry.bytes.0;
         let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
@@ -633,8 +718,8 @@ fn append_batch(
             len,
             crc: zlib_rs::crc32::crc32(0, bytes),
         };
-        if end.saturating_add(loc.record_len()) > store.cap {
-            if !FULL.swap(true, Relaxed) {
+        if !store.fits(&entry.key, loc.record_len(), end, zlib_bytes) {
+            if !entry.key.plain_zlib() && !FULL.swap(true, Relaxed) {
                 tracing::debug!(
                     cap_gb = store.cap >> 30,
                     "dstorage store: full (LEONIDA_DSTORAGE_CACHE_GB); nothing more is stored"
@@ -660,6 +745,10 @@ fn append_batch(
         }
         index_buf.extend_from_slice(&index_record(&entry.key, &loc));
         end += loc.record_len();
+        if entry.key.plain_zlib() {
+            zlib_bytes += loc.record_len();
+            zlib_stored += 1;
+        }
         stored_bytes += u64::from(loc.len);
         placed.push((entry.key, loc));
     }
@@ -672,6 +761,8 @@ fn append_batch(
     write_all_at(&files.index, index_buf, files.index_end)?;
     files.data_end = end;
     files.index_end += index_buf.len() as u64;
+    store.zlib_bytes.store(zlib_bytes, Relaxed);
+    ZLIB_STORED.fetch_add(zlib_stored, Relaxed);
     let stored = placed.len() as u64;
     let entries = {
         let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
@@ -795,7 +886,7 @@ fn write(store: &Store, files: Files) {
                 DUPLICATES.fetch_add(1, Relaxed);
             }
             Ok(WriteOutcome::OverCap) => {
-                if !FULL.swap(true, Relaxed) {
+                if !entry.key.plain_zlib() && !FULL.swap(true, Relaxed) {
                     tracing::debug!(
                         cap_gb = store.cap >> 30,
                         "dstorage store: full (LEONIDA_DSTORAGE_CACHE_GB); nothing more is stored"
@@ -855,10 +946,18 @@ impl Hash for Key {
 }
 
 impl Key {
+    /// Whether the key is a plain zlib request's: its last word holds the
+    /// zlib bit and the BCPack format.
+    fn plain_zlib(&self) -> bool {
+        self.0[44..] == (ZLIB as u32).to_le_bytes()
+    }
+
     fn of(file: &FileId, request: &Request) -> Key {
         let mut key = [0u8; KEY];
         let decoding = request.options & (ZLIB | BCPACK);
-        let intermediate = if decoding & ZLIB != 0 { request.intermediate_size } else { 0 };
+        // Only two stages have a size between them (plain zlib's field
+        // decides nothing and would split equal requests).
+        let intermediate = if decoding & ZLIB != 0 && decoding & BCPACK != 0 { request.intermediate_size } else { 0 };
         let words = [file.path_hash, file.size, file.time, request.offset];
         for (i, w) in words.iter().enumerate() {
             key[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
@@ -879,10 +978,17 @@ pub(crate) struct Wanted<'a> {
 
 /// The store's interest in a request: a BCPack request (with or without
 /// zlib) from a file the store can tell apart, while the store is open.
-/// zlib alone is not stored: its inflate is a small part of the requests'
-/// time, and a hit would read more bytes than the source it saves.
+/// Plain zlib only with `LEONIDA_DSTORAGE_STORE_ZLIB`, and only from
+/// [`ZLIB_STORE_MIN_BYTES`]: a hit reads more bytes than the source it saves.
 pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
-    if request.options & BCPACK == 0 {
+    wanted_with(request, file, store_zlib_on())
+}
+
+fn wanted_with<'a>(request: &Request, file: Option<&'a FileId>, zlib: bool) -> Option<Wanted<'a>> {
+    let bcpack = request.options & BCPACK != 0;
+    let plain_zlib =
+        zlib && !bcpack && request.options & ZLIB != 0 && request.destination_size >= ZLIB_STORE_MIN_BYTES;
+    if !bcpack && !plain_zlib {
         return None;
     }
     match STATE.load(Acquire) {
@@ -997,6 +1103,9 @@ impl Wanted<'_> {
     }
 
     fn get_from(&self, store: &Store) -> Option<Stored> {
+        if self.key.plain_zlib() {
+            count_zlib_lookup();
+        }
         let Some(loc) = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied() else {
             MISSES.fetch_add(1, Relaxed);
             return None;
@@ -1005,6 +1114,10 @@ impl Wanted<'_> {
             Ok(stored) => {
                 HITS.fetch_add(1, Relaxed);
                 HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
+                if self.key.plain_zlib() {
+                    ZLIB_HITS.fetch_add(1, Relaxed);
+                    ZLIB_HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
+                }
                 Some(stored)
             }
             Err(Unread::NoReader) => {
@@ -1064,6 +1177,18 @@ impl Wanted<'_> {
             return None;
         }
         if FULL.load(Relaxed) {
+            OVER_CAP.fetch_add(1, Relaxed);
+            return None;
+        }
+        if self.key.plain_zlib()
+            && let Some(store) = STORE.get()
+            && !store.fits(
+                &self.key,
+                (RECORD_HEAD + self.file.path.len() + bytes.len()) as u64,
+                0,
+                store.zlib_bytes.load(Relaxed),
+            )
+        {
             OVER_CAP.fetch_add(1, Relaxed);
             return None;
         }
@@ -1128,7 +1253,7 @@ pub(crate) fn report() {
     };
     let mb = |b: u64| b as f64 / 1e6;
     tracing::debug!(
-        "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
+        "dstorage store ({state}): requests served {} ({:.1} MB), not found {}, bad entries {}, \
          not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
          already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
          {:.2} GB; checked {}, different {}",
@@ -1259,6 +1384,134 @@ mod tests {
         }
     }
 
+    fn zlib_request(offset: u64, len: u32) -> Request {
+        Request {
+            options: ZLIB,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: len,
+            source: std::ptr::null(),
+            offset,
+            source_size: len / 2,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    fn zlib_entry(file: &FileId, offset: u64, payload: Vec<u8>) -> Entry {
+        let mut entry = make_entry(file, offset, payload);
+        entry.key = Key::of(file, &zlib_request(offset, entry.bytes.0.len() as u32));
+        entry
+    }
+
+    #[test]
+    fn plain_zlib_key_is_distinct_from_bcpack_and_ignores_intermediate_size() {
+        let file = fake_file("test.rpf");
+        let mut req = zlib_request(7, 1 << 16);
+        let plain = Key::of(&file, &req);
+        assert!(plain.plain_zlib());
+        req.intermediate_size = 99;
+        assert!(plain == Key::of(&file, &req));
+        for format in 1..=15 {
+            for zlib in [0, ZLIB] {
+                req.options = (format << 1) | zlib;
+                let key = Key::of(&file, &req);
+                assert!(!key.plain_zlib() && key != plain);
+                // Two stages keep the size between them, as before.
+                assert_eq!(key.0[36..40], if zlib != 0 { 99u32 } else { 0 }.to_le_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn plain_zlib_is_wanted_only_with_the_switch_from_a_file_and_not_small() {
+        let file = fake_file("test.rpf");
+        let req = zlib_request(0, ZLIB_STORE_MIN_BYTES);
+        let was = STATE.swap(READY, Release);
+        assert!(wanted_with(&req, Some(&file), false).is_none());
+        assert!(wanted_with(&req, Some(&file), true).is_some());
+        assert!(wanted_with(&req, None, true).is_none());
+        assert!(wanted_with(&zlib_request(0, ZLIB_STORE_MIN_BYTES - 1), Some(&file), true).is_none());
+        let memory = Request { options: ZLIB | MEMORY_SOURCE, ..zlib_request(0, ZLIB_STORE_MIN_BYTES) };
+        assert!(wanted_with(&memory, Some(&file), true).is_none());
+        STATE.store(was, Release);
+    }
+
+    #[test]
+    fn zlib_cap_survives_reload_and_leaves_the_entire_bcpack_budget_available() {
+        for batched in [false, true] {
+            let dir = TempDir::new("zlib-cap");
+            let file = fake_file("assets.rpf");
+            let payload = vec![7u8; ZLIB_STORE_MIN_BYTES as usize];
+            let record = (RECORD_HEAD + file.path.len() + payload.len()) as u64;
+            let new_store = || Store { zlib_cap: record, ..Store::new(&dir.0, HEADER + 2 * record) };
+            let append = |store: &Store, files: &mut Files, entries: &[Entry]| {
+                if batched {
+                    append_batch(store, files, entries, &mut Vec::new(), &mut Vec::new()).unwrap();
+                } else {
+                    for entry in entries {
+                        append_entry(store, files, entry, &mut Vec::new()).unwrap();
+                    }
+                }
+            };
+            let store = new_store();
+            let mut files = load(&store, &dir.0).unwrap();
+            let batch = [
+                zlib_entry(&file, 1, payload.clone()),
+                zlib_entry(&file, 2, payload.clone()),
+                make_entry(&file, 3, payload.clone()),
+            ];
+            append(&store, &mut files, &batch);
+            assert_eq!(store.zlib_bytes.load(Relaxed), record);
+            assert_eq!(files.data_end, HEADER + 2 * record);
+            drop(files);
+
+            let store = new_store();
+            let mut files = load(&store, &dir.0).unwrap();
+            assert_eq!(store.zlib_bytes.load(Relaxed), record);
+            let more = [
+                zlib_entry(&file, 2, payload.clone()),
+                make_entry(&file, 4, payload.clone()),
+                make_entry(&file, 5, payload.clone()),
+            ];
+            append(&store, &mut files, &more);
+            assert_eq!(files.data_end, HEADER + 3 * record, "BCPack had its whole budget, and no more");
+            for (key, there) in [
+                (batch[0].key, true),
+                (batch[1].key, false),
+                (batch[2].key, true),
+                (more[1].key, true),
+                (more[2].key, false),
+            ] {
+                let hit = Wanted { key, file: &file }.get_from(&store);
+                assert_eq!(hit.map(|h| h.bytes() == payload), there.then_some(true));
+            }
+        }
+    }
+
+    #[test]
+    fn a_store_with_one_file_deleted_starts_again_and_a_corrupt_record_is_not_served() {
+        let dir = TempDir::new("zlib-delete");
+        let file = fake_file("assets.rpf");
+        let payload = vec![9u8; ZLIB_STORE_MIN_BYTES as usize];
+        let entry = zlib_entry(&file, 1, payload.clone());
+        let wanted = || Wanted { key: entry.key, file: &file };
+        let store = Store::new(&dir.0, 1 << 30);
+        let mut files = load(&store, &dir.0).unwrap();
+        append_entry(&store, &mut files, &entry, &mut Vec::new()).unwrap();
+        assert!(wanted().get_from(&store).is_some_and(|h| h.bytes() == payload));
+        write_all_at(&files.data, &[0xff], files.data_end - 1).unwrap();
+        assert!(wanted().get_from(&store).is_none());
+        drop(files);
+        std::fs::remove_file(dir.0.join("index.bin")).unwrap();
+        let store = Store::new(&dir.0, 1 << 30);
+        let mut files = load(&store, &dir.0).unwrap();
+        assert_eq!((files.data_end, store.zlib_bytes.load(Relaxed)), (HEADER, 0));
+        append_entry(&store, &mut files, &entry, &mut Vec::new()).unwrap();
+        assert!(wanted().get_from(&store).is_some_and(|h| h.bytes() == payload));
+    }
+
     #[test]
     fn a_batch_stops_before_its_byte_cap_and_a_large_entry_goes_alone() {
         let file = fake_file("batch.rpf");
@@ -1361,6 +1614,10 @@ mod tests {
 
     #[test]
     fn cap_parsing_saturates_without_overflow() {
+        assert_eq!(parse_zlib_cap_bytes(None), 8 << 30);
+        assert_eq!(parse_zlib_cap_bytes(Some("0")), 0);
+        assert_eq!(parse_zlib_cap_bytes(Some(" 64 ")), 64 << 20);
+        assert_eq!(parse_zlib_cap_bytes(Some("18446744073709551615")), u64::MAX);
         assert_eq!(parse_cap_bytes(None), DEFAULT_CAP_GB << 30);
         assert_eq!(parse_cap_bytes(Some("0")), 0);
         assert_eq!(parse_cap_bytes(Some(" 64 ")), 64 << 30);
