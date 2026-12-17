@@ -541,6 +541,13 @@ pub(crate) fn sparse_fast_idle() -> bool {
     env_asked(&ON, "LEONIDA_SPARSE_FAST_IDLE", "idle chunks unmapped sooner over the budget")
 }
 
+/// Whether the takings of submitted lists' host sides exclude each other
+/// (`LEONIDA_LIST_TAKE_GUARD`, `crate::list`; off by default).
+pub(crate) fn list_take_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_LIST_TAKE_GUARD", "submitted lists' host sides taken by one queue at a time")
+}
+
 /// Whether the staging slots a thread took and never used go back once it
 /// ended (`LEONIDA_STAGE_EXITED_THREADS`, `crate::descriptor::stage`; off by
 /// default: they stay taken for the run).

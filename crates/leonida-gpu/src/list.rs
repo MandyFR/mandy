@@ -394,6 +394,19 @@ fn spare_list() -> Option<crate::host::HostList> {
     })
 }
 
+/// With `LEONIDA_LIST_TAKE_GUARD`, held while a submission looks at the host
+/// sides of title lists and while it takes them. The title submits some lists
+/// again and again with no reset between (its pipeline syncs); two of its
+/// threads may name one on two queues at once, and nothing else keeps the
+/// taking on one queue ([`detach`], [`detach_parts`]: the list's host side is
+/// replaced) apart from the look or the taking on the other. Lock order: the
+/// submission lock first, then this one; nothing is waited for under it.
+static TAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn take_guard() -> Option<std::sync::MutexGuard<'static, ()>> {
+    crate::perf_flags::list_take_guard().then(|| TAKING.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// The host side of title list `list` for a submission that takes it. With
 /// `LEONIDA_LIST_SPARE_LAZY` (`lazy`) the list is left without one until its
 /// next reset, which takes a spare; a list submitted again with no reset
@@ -731,6 +744,7 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// it has no wait and its host lists are in the entry being filled;
 /// otherwise the second naming is dropped (logged once).
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+    let _taking = take_guard();
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its host lists are (entry, places), or none
     // for a list with a wait.
@@ -835,6 +849,7 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+    let _taking = take_guard();
     let mut taken: Vec<Detached> = Vec::new();
     // The lists taken, with the places of their host lists in `taken`.
     let mut seen: Vec<(This, Vec<usize>)> = Vec::new();

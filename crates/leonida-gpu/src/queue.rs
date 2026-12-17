@@ -290,6 +290,7 @@ fn submit_cut(this: This, lists: &[This]) {
         return;
     };
     let first = if lock(&queue(this).held).is_empty() {
+        let _taking = crate::list::take_guard();
         lists
             .iter()
             .position(|&l| crate::list::cut_list(l))
