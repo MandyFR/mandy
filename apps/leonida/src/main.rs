@@ -17,11 +17,14 @@ mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod jobpool;
+mod join_wake;
 #[cfg(test)]
 mod launcher_contract;
 mod mips;
 mod mods;
 mod out;
+mod phasesample;
 mod player;
 mod pieces;
 #[cfg(windows)]
@@ -167,6 +170,10 @@ enum Command {
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
+        /// Fail if any program neither translates nor has a replacement in use, or is a listed
+        /// ray program that kept its structure walks. To run before a release.
+        #[arg(long)]
+        strict: bool,
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
@@ -341,7 +348,7 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 fn main() -> Result<()> {
     agility::choose();
     leonida_core::logging::init();
-    #[cfg(feature = "pgo-gen")]
+    #[cfg(pgo_gen)]
     pgo_dump::start();
     leonida_tracy::thread_name("leonida-main");
     leonida_tracy::wait_for_profiler();
@@ -373,6 +380,7 @@ fn main() -> Result<()> {
             validate,
             pipelines,
             list,
+            strict,
             jobs,
         } => {
             // `LEONIDA_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
@@ -380,7 +388,7 @@ fn main() -> Result<()> {
             if let Some(n) = view_limit_from_env(std::env::var("LEONIDA_VIEW_LIMIT").ok().as_deref()) {
                 leonida_hle::translate_as_host(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
+            translate::run(paths, validate, pipelines, list, strict, jobs.map(std::num::NonZeroUsize::get))
         }
         #[cfg(windows)]
         Command::PipelineRecipes(RecipesCommand::Export { out, dirs }) => recipes::export(&out, &dirs),
@@ -1079,8 +1087,10 @@ mod view_limit_tests {
 /// The instrumented build of `scripts/build_dist_pgo.ps1`: the profile
 /// runtime writes its counters only at a normal exit, and the bench ends the
 /// game by force, so a thread writes them every 30 s (each write replaces the
-/// file with the counts so far; `LLVM_PROFILE_FILE` names it).
-#[cfg(feature = "pgo-gen")]
+/// file with the counts so far; `LLVM_PROFILE_FILE` names it). A `--cfg` of
+/// that script, not a feature: a feature changes the names of every function
+/// of this crate, and the final build then finds no profile for them.
+#[cfg(pgo_gen)]
 mod pgo_dump {
     unsafe extern "C" {
         fn __llvm_profile_write_file() -> i32;

@@ -45,8 +45,8 @@ version was that version's default and is read as auto.
   frames a second) without one generated frame since the start, the own path takes over on the same device, and
   `streamline\no-frames.txt` in the data folder keeps it for the next starts, for one driver, one Streamline and one
   build of Mandy; it is deleted once Streamline generates again. Without the window's focus Streamline generates
-  nothing and no cycle is made; after 30 s so since the start, the own path takes over until the next start. The same
-  after 600 presents that had its inputs and at which it was never on (Reflex, a call or its options refused). The own path is DLSS's,
+  nothing and no cycle is made; after 5 s so, the own path has the frames until the focus is back. For the rest of the
+  run, and not kept, after 600 presents that had its inputs and at which it was never on (Reflex, a call or its options refused). The own path is DLSS's,
   or FSR's 2x where DLSS cannot generate by itself: an RTX 20/30 whose MFG Unlocker shows nothing. Only for a path
   nobody named, never with OptiScaler.
 - **3x and up on an RTX 40**, with the built-in MFG Unlocker, go through Streamline too. DLSS-G refuses more frames

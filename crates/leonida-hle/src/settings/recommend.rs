@@ -1792,6 +1792,8 @@ mod tests {
                     title: None,
                     env: None,
                     auto: None,
+                    preset: None,
+                    own: None,
                 })
                 .collect(),
             menu: menu::Menu::default(),

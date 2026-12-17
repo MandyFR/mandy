@@ -30,7 +30,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **NVIDIA, removal minutes into play with the shader heap already set:** the log line `no breadcrumbs (... 0x887A0004)` in older builds is *not* the reason (it only means device-removed data was off); the reason is the `0x887A0005` after it. To find which part of the layer goes with the removal, run one change at a time from a `cmd` window in the `Leonida` folder, each until it crashes or clearly outlasts the usual time:
   1. Enable `LEONIDA_D3D12_DRED=1` and confirm that `play.log` says `device-removed data on`. Attach that log, including the submission count, breadcrumbs and any fault address. If the breadcrumbs are `[]` and no address is reported, the cause is still unknown. On NVIDIA, include the shader heap size reported at startup.
   2. `set LEONIDA_BYTE_VIEWS=0` — buffer views by element instead of the 1.620 byte-offset views.
-  3. `set LEONIDA_SHADER_REPLACE=0` — no replacement shaders (first start rebuilds the affected pipelines).
+  3. If `LEONIDA_SHADER_REPLACE` is set, unset it — no replacement shaders, the default (first start rebuilds the affected pipelines).
   Then `series-s.cmd`. The first switch that makes the removal go away names the suspect. The log also names Windows' TDR settings (`TdrLevel`, `TdrDelay`, `TdrDdiDelay`), and warns when a GPU hang would freeze the PC or blue-screen it instead of ending the run with a device removal.
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
@@ -61,8 +61,8 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   - On 8 GB cards and smaller, leonida plans with 512 MB less than the system's budget by default (`LEONIDA_VRAM_MARGIN_MB`; `play.log`: `card memory margin: ...`). Its effect is not measured yet.
 
 ### D. `Error: no replacement shaders: none of these folders exists`
-- **Cause:** You ran `leonida.exe` outside the Leonida runtime folder. (A source build run from `target\release\` finds `target\shader-replace` on its own; with a custom `CARGO_TARGET_DIR`, set `LEONIDA_SHADER_REPLACE` to the repository's `target\shader-replace`.)
-- **Fix:** Copy `leonida.exe` into your full Leonida package's **`Leonida\bin\`** folder (right beside `shader-replace\`, `dlss\`, and `fsr\`), and start the game via `series-s.cmd` or `series-x.cmd`. To run a source build's `target\release\leonida.exe` in place, see [Running a source build in place](../README.md#running-a-source-build-in-place) for the other runtime files.
+- **Cause:** A version before 2.1.0 without its `shader-replace` folder. Since 2.1.0 no shader is replaced unless `LEONIDA_SHADER_REPLACE` names a folder, and none is looked for; a `shader-replace` folder an older version left is not read and can be deleted.
+- **Fix:** Update, or put the older version's whole package back. To run a source build's `target\release\leonida.exe` in place, see [Running a source build in place](../README.md#running-a-source-build-in-place) for the other runtime files.
 
 ### E. Command Prompt Opens and Closes Immediately
 - **Cause:** Either `configure.cmd` was never run (`no game-dir.txt`), `game-dir.txt` points to the wrong folder (no `game_scarlett_master.exe`), `options.ini` has an invalid value (`frame_rate` only accepts `30`, `40`, or `60`), or you double-clicked `leonida.exe` directly.

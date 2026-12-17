@@ -314,6 +314,8 @@ mod gpu {
             static_samplers: Vec::new(),
             samplers: l.samplers,
             root_cbvs: l.root_cbvs,
+            table_lists: l.table_lists,
+            root_constants: l.root_constants,
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: res.root_indexed_views.clone(),
@@ -1164,6 +1166,8 @@ mod gpu {
             samplers: Vec::new(),
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
+            table_lists: Vec::new(),
+            root_constants: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: vec![0],
             root_indexed_views: Vec::new(),
@@ -1647,6 +1651,145 @@ mod gpu {
         }
     }
 
+    // amd-only: begin
+    /// `LEONIDA_DWORD_COMPARES`: every 64-bit compare, and the carry of `v_mad_u64_u32`, gives
+    /// on the host what it gives here, with the form on an AMD host has and without, where the
+    /// two sides share a dword too.
+    #[test]
+    fn dword_compares_of_64_bit_integers_are_exact() {
+        let edges = [0, 1, 2, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFE, 0xFFFF_FFFF];
+        let mut cases = Vec::new();
+        for a in edges {
+            for b in edges {
+                for c in edges {
+                    cases.push([a, b, c, 5]);
+                    cases.push([a, b, c, a]);
+                }
+            }
+        }
+        let wide = |lo: u32, hi: u32| u64::from(hi) << 32 | u64::from(lo);
+        let vop3 = |op: u32, dst: u32, carry: u32, src: [u16; 3]| {
+            [0x35 << 26 | op << 16 | carry << 8 | dst, u32::from(src[2]) << 18 | u32::from(src[1]) << 9 | u32::from(src[0])]
+        };
+        // v_cndmask_b32_e64 v0, 0, 1, s[20:21]'s low half: the compare's result as a number.
+        let as_number = vop3(0x101, 0, 0, [128, 129, 20]);
+        type Holds = fn(u64, u64) -> bool;
+        let compares: [(u32, Holds); 12] = [
+            (0xA1, |a, b| (a as i64) < b as i64),
+            (0xA2, |a, b| a == b),
+            (0xA3, |a, b| a as i64 <= b as i64),
+            (0xA4, |a, b| a as i64 > b as i64),
+            (0xA5, |a, b| a != b),
+            (0xA6, |a, b| a as i64 >= b as i64),
+            (0xE1, |a, b| a < b),
+            (0xE2, |a, b| a == b),
+            (0xE3, |a, b| a <= b),
+            (0xE4, |a, b| a > b),
+            (0xE5, |a, b| a != b),
+            (0xE6, |a, b| a >= b),
+        ];
+        for amd in [false, true] {
+            crate::emit::amd::TEST_HOST_AMD.set(Some(amd));
+            // v[1:2] against v[2:3]: v2 is the high dword of one and the low one of the other.
+            let built = compares.map(|(op, holds)| {
+                let mut body = vop3(op, 20, 0, [vgpr(1), vgpr(2), 0]).to_vec();
+                body.extend(as_number);
+                (op, holds, build_valu_cs(&body))
+            });
+            // v[6:7] = v1 * v2 + v[2:3], its carry in s20: the addend shares v2.
+            let mut body = vop3(0x176, 6, 20, [vgpr(1), vgpr(2), vgpr(2)]).to_vec();
+            body.extend(as_number);
+            let carry = build_valu_cs(&body);
+            crate::emit::amd::TEST_HOST_AMD.set(None);
+            for (op, holds, shader) in &built {
+                run_cases(shader, &cases, |label, [a, b, c, d], got| {
+                    let want = u32::from(holds(wide(a, b), wide(b, c)));
+                    assert_eq!(got, want, "{label}, amd forms {amd}, op {op:#x}, {:#x?}", [a, b, c, d]);
+                });
+            }
+            run_cases(&carry, &cases, |label, [a, b, c, d], got| {
+                let want = (u64::from(a) * u64::from(b)).overflowing_add(wide(b, c)).1;
+                assert_eq!(got, u32::from(want), "{label}, amd forms {amd}, carry, {:#x?}", [a, b, c, d]);
+            });
+        }
+    }
+
+    /// `LEONIDA_LOOP_EXIT`: a loop that leaves from its middle, with a last block that only
+    /// jumps back, gives the same with its limit met in its own exit (an AMD host) and in that
+    /// last block; past the limit a lane goes on after the loop there.
+    #[test]
+    fn a_latch_behind_a_branch_is_counted_by_the_branch_on_an_amd_host() {
+        let v_add_v0 = |v: u8| 0x25 << 25 | u32::from(v) << 9 | 0x100;
+        let sopp = |op: u32, rel: i16| 0xBF80_0000 | op << 16 | u32::from(rel as u16);
+        // v0 = 0, s20 = 0; loop: v0 += v2; s20 += 1; leave if s20 >= s0; v0 += v3; back
+        let body = [
+            vop1(0x01, 0, 128),
+            s_mov_b32(20, 0x80),
+            v_add_v0(2),
+            0x8000_0000 | 20 << 16 | 129 << 8 | 20,
+            0xBF00_0000 | 0x09 << 16 | 20,
+            sopp(5, 2),
+            v_add_v0(3),
+            sopp(2, -6),
+        ];
+        let cases: Vec<[u32; 4]> = [0u32, 1, 2, 3, 7, 100, 4000].iter().map(|&n| [n, 3, 10_000, 0]).collect();
+        for amd in [false, true] {
+            crate::emit::amd::TEST_HOST_AMD.set(Some(amd));
+            lower::LATCHES_COUNTED.set(0);
+            let shader = build_valu_cs(&body);
+            crate::emit::amd::TEST_HOST_AMD.set(None);
+            assert_eq!(lower::LATCHES_COUNTED.get(), u32::from(amd));
+            run_cases(&shader, &cases, |label, [n, a, b, _], got| {
+                let n = n.max(1);
+                assert_eq!(got, n * a + (n - 1) * b, "{label}, amd forms {amd}, {n} iterations");
+            });
+            // A loop the limit stops (4,096 in a compute program) ends: the store after it is
+            // reached, the limit being met in the loop's one exit on either host
+            // (`lower::guard_exits` where the form is off).
+            run_cases(&shader, &[[1_000_000, 1, 0, 0]], |label, _, got| {
+                assert_eq!(got, 4096, "{label}, amd forms {amd}, the limit");
+            });
+        }
+    }
+
+    /// `LEONIDA_OWN_FLOATS`: on an AMD host the maximum and minimum of two floats, and the
+    /// conversion to 16 bits toward zero, give what they give elsewhere, but for the sign of a
+    /// zero of two (this card's own order, where it is not an AMD one).
+    #[test]
+    fn the_hosts_own_max_min_and_narrowing_give_the_same_numbers() {
+        let on_host = |amd: bool, body: &[u32]| {
+            crate::emit::amd::TEST_HOST_AMD.set(Some(amd));
+            let shader = build_valu_cs(body);
+            crate::emit::amd::TEST_HOST_AMD.set(None);
+            shader
+        };
+        let floats: Vec<u32> = [0.0f32, 1.0, 0.5, 2.0, 1e-5, 6.1e-5, 5.97e-8, 0.333_333_34, 65504.0, 65519.9, 65520.0, 1e6, f32::INFINITY]
+            .iter()
+            .flat_map(|x| [x.to_bits(), (-x).to_bits()])
+            .chain((0..200u32).map(|k| 0x3300_0000 + k * 0x0015_4321))
+            .collect();
+        let pairs: Vec<[u32; 4]> =
+            floats.iter().step_by(5).flat_map(|&a| floats.iter().step_by(7).map(move |&b| [a, b, 0, 0])).collect();
+        for (op, max) in [(0x10u32, true), (0x0F, false)] {
+            let body = [op << 25 | 2 << 9 | 0x101];
+            assert_ne!(on_host(true, &body).dxil, on_host(false, &body).dxil);
+            run_cases(&on_host(true, &body), &pairs, |label, [a, b, ..], got| {
+                let (a, b) = (f32::from_bits(a), f32::from_bits(b));
+                let want = if max { a.max(b) } else { a.min(b) };
+                assert_eq!(f32::from_bits(got), want, "{label}, max {max}, {a} {b}");
+            });
+        }
+        // s_round_mode: 16-bit values toward zero; v_cvt_f16_f32 v0, v1
+        let body = [0xBF80_0000 | 0x24 << 16 | 0xC, vop1(0x0A, 0, vgpr(1))];
+        let cases: Vec<[u32; 4]> = floats.iter().map(|&x| [x, 0, 0, 0]).collect();
+        for amd in [false, true] {
+            run_cases(&on_host(amd, &body), &cases, |label, [x, ..], got| {
+                assert_eq!(got & 0xFFFF, lower::f16_bits_reference(x, true), "{label}, amd forms {amd}, {x:#x}");
+            });
+        }
+    }
+
+    // amd-only: end
     const VCC_LO: u32 = 106;
     const EXEC_LO: u32 = 126;
     /// VOPC `v_cmp_eq_u32 vcc_lo, k, v0` (`k` an inline constant 0..=64; v0: the thread's id).
@@ -2948,6 +3091,8 @@ mod gpu {
             static_samplers: Vec::new(),
             samplers: l.samplers,
             root_cbvs: l.root_cbvs,
+            table_lists: l.table_lists,
+            root_constants: l.root_constants,
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: res.root_indexed_views.clone(),
@@ -3410,7 +3555,8 @@ mod gpu {
                 if std::ptr::eq(b, &memory) {
                     (0..len / 4).for_each(|i| words.add(i as usize).write(constant_at(i)));
                 } else if std::ptr::eq(b, &lists) {
-                    words.write(entry);
+                    // (a word that names the pair's slot holds its view's shift, as the host writes it)
+                    words.write(super::super::pack_shift(entry, |slot| if slot == PAIR { shift } else { 0 }));
                 } else {
                     words.add(PAIR as usize).write(shift);
                 }
@@ -3581,3 +3727,231 @@ mod gpu {
     }
 }
 
+
+/// The image rules by hash, on small programs: what each changes, and nothing while it is off.
+#[cfg(test)]
+mod image_rule_tests {
+    use super::super::by_hash::{Lowering, enter_lowering};
+    use super::super::lower::{self, Lowered, Parts, TEST_HOST_WAVE32};
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+        UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | vdst << 17 | op << 9 | src0
+    }
+    const fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
+        (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0
+    }
+    const fn vop3(op: u32, vdst: u32, src0: u32, src1: u32, src2: u32) -> [u32; 2] {
+        [0xD400_0000 | (op << 16) | vdst, (src2 << 18) | (src1 << 9) | src0]
+    }
+    const fn ds(op: u32, addr: u32, data0: u32, vdst: u32, off0: u32, off1: u32) -> [u32; 2] {
+        [0xD800_0000 | op << 18 | off1 << 8 | off0, vdst << 24 | data0 << 8 | addr]
+    }
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+    const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+        [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25]
+    }
+    const fn mubuf_store_raw(vdata: u8, _vaddr: u8, _srsrc: u8) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18,
+            0x80 << 24 | ((20u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+    const fn v(n: u32) -> u32 {
+        256 + n
+    }
+    const fn int(n: u32) -> u32 {
+        128 + n
+    }
+
+    fn lower_cs_wave64(words: &[u32], lds_bytes: u32, lowering: Lowering) -> (Lowered, Vec<String>) {
+        lower_cs_wave64_threads(words, lds_bytes, [64, 1, 1], lowering)
+    }
+
+    fn lower_cs_wave64_threads(
+        words: &[u32],
+        lds_bytes: u32,
+        threads: [u32; 3],
+        lowering: Lowering,
+    ) -> (Lowered, Vec<String>) {
+        let mut full = vec![s_mov_b32(5, 0x80)];
+        full.extend_from_slice(&s_load_dwordx4(20, 4));
+        full.extend_from_slice(words);
+        full.push(S_ENDPGM);
+        let code: Vec<u8> = full.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let blocks = lds_bytes.div_ceil(512);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 32,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    slot: 0,
+                    user_data: 0,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    slot: 1,
+                    user_data: 4,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                slot: 1,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1 | (blocks << 15),
+                threads,
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, true, 32).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let io_info = io::raise(&p, &native).expect("io");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+        let _guard = enter_lowering(lowering);
+        let prev = TEST_HOST_WAVE32.replace(Some(true));
+        let (result, ops) = super::super::shader::recording(|| {
+            lower::lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io_info,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+        });
+        TEST_HOST_WAVE32.set(prev);
+        (result.expect("lower"), ops)
+    }
+
+    #[test]
+    fn shadow_atlas_ir_rewrites_store_and_read_layout_only_when_enabled() {
+        // Anchored visibility pack: v_fma_f32(63.0, vis, 0.5) -> v_cvt_u32_f32 -> v_lshl_or_b32(cls, 6, val)
+        let mut w = vec![
+            vop1(0x01, 8, int(3)),
+            vop1(0x01, 7, 240), // v7 = 0.5f
+        ];
+        w.extend(vop3(0x14b, 7, 255, v(7), 240));
+        w.push(63.0f32.to_bits());
+        w.push(vop1(0x07, 7, v(7))); // v_cvt_u32_f32 v7, v7
+        w.extend(vop3(0x36f, 7, v(8), int(6), v(7)));
+        w.push(vop2(0x1b, 6, 7, int(63)));
+        w.extend(vop3(0x148, 5, v(7), int(6), int(2)));
+        w.push(vop2(0x25, 2, 5, v(6)));
+        w.push(vop1(0x01, 3, int(0)));
+        w.extend(mubuf_store_raw(2, 3, 0));
+
+        let (plain, _) = lower_cs_wave64(&w, 0, Lowering::default());
+        let (rewritten, _) = lower_cs_wave64(
+            &w,
+            0,
+            Lowering { shadow_atlas: true, ..Lowering::default() },
+        );
+        assert_ne!(
+            plain.dxil, rewritten.dxil,
+            "shadow_atlas IR rule must transform anchored pack/unpack layout from class<<6|val to val<<2|(class&3)"
+        );
+    }
+
+    #[test]
+    fn shadow_atlas_ir_ignores_unanchored_shift_six() {
+        let mut w = vec![
+            vop1(0x01, 8, int(3)),
+            vop2(0x25, 7, 0, int(5)),
+        ];
+        w.extend(vop3(0x36f, 7, v(8), int(6), v(7)));
+        w.push(vop1(0x01, 2, v(7)));
+        w.push(vop1(0x01, 3, int(0)));
+        w.extend(mubuf_store_raw(2, 3, 0));
+
+        let (plain, _) = lower_cs_wave64(&w, 0, Lowering::default());
+        let (checked, _) = lower_cs_wave64(
+            &w,
+            0,
+            Lowering { shadow_atlas: true, ..Lowering::default() },
+        );
+        assert_eq!(
+            plain.dxil, checked.dxil,
+            "unanchored v_lshl_or_b32 *, 6, * must not be rewritten by shadow_atlas"
+        );
+    }
+
+    #[test]
+    fn decal_finite_math_guards_emit_is_special_float_only_when_enabled() {
+        let mut w = vec![
+            vop1(0x2e, 2, v(0)),
+            vop1(0x33, 4, v(2)),
+            vop1(0x2a, 5, v(4)),
+            vop1(0x01, 3, int(0)),
+        ];
+        w.extend(mubuf_store_raw(5, 3, 0));
+
+        let (_, ops0) = lower_cs_wave64(&w, 0, Lowering::default());
+        let (_, ops1) = lower_cs_wave64(&w, 0, Lowering { decal_finite_math: 1, ..Lowering::default() });
+        let (_, ops2) = lower_cs_wave64(&w, 0, Lowering { decal_finite_math: 2, ..Lowering::default() });
+        let c0 = ops0.iter().filter(|o| o.contains("isSpecialFloat")).count();
+        let c1 = ops1.iter().filter(|o| o.contains("isSpecialFloat")).count();
+        let c2 = ops2.iter().filter(|o| o.contains("isSpecialFloat")).count();
+        assert_eq!(c0, 0, "default lowering must not emit decal finite guards");
+        assert!(c1 >= 3, "decal_finite_math=1 must guard rsq and sqrt (got {c1})");
+        assert!(c2 > c1, "decal_finite_math=2 must also guard rcp (got {c2} vs {c1})");
+    }
+
+    #[test]
+    fn lds_constant_dwords_apart_drop_redundant_meetings() {
+        let mut w = vec![
+            vop1(0x01, 1, int(0)),
+            vop1(0x01, 2, v(0)),
+        ];
+        w.extend(ds(13, 1, 2, 0, 0, 0));
+        w.extend(ds(13, 1, 2, 0, 4, 0));
+        w.extend(ds(54, 1, 0, 4, 8, 0));
+        w.push(vop1(0x01, 3, int(0)));
+        w.extend(mubuf_store_raw(4, 3, 0));
+        let (low, _) = lower_cs_wave64(&w, 64, Lowering::default());
+        assert_eq!(low.wave_size, Some(32));
+        assert!(
+            low.lds_meetings[1] >= 2,
+            "expected disjoint constant-offset LDS accesses to leave out meetings, got {:?}",
+            low.lds_meetings
+        );
+    }
+
+    /// With its tables in the root, a program reads the word of an entry at a fixed place through
+    /// the list's root constant buffer, and no list through a raw view.
+    #[test]
+    fn a_fixed_entry_is_read_through_the_root() {
+        let w = mubuf_store_raw(0, 3, 0);
+        let (plain, _) = lower_cs_wave64(&w, 0, Lowering::default());
+        crate::emit::shader::ROOT_TABLES_TEST.set(Some(true));
+        let (rooted, _) = lower_cs_wave64(&w, 0, Lowering::default());
+        crate::emit::shader::ROOT_TABLES_TEST.set(None);
+        assert_eq!((plain.table_lists.len(), plain.root_srvs.contains(&crate::emit::SLOT_TABLES)), (0, true));
+        assert_eq!((rooted.table_lists, rooted.root_srvs.contains(&crate::emit::SLOT_TABLES)), (vec![1], false));
+        assert!(rooted.root_constants.is_empty(), "the table names no constants");
+    }
+}

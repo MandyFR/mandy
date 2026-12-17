@@ -27,11 +27,13 @@ pub mod recommend;
 mod share;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use leonida_game::hooks::SettingsManager;
-use leonida_game::settings::{BLOCK_SIZE, Kind, Neural, SETTINGS, Setting, Target, When, size, size_of};
+use leonida_game::settings::{
+    BLOCK_SIZE, Kind, Neural, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target, When, size, size_of,
+};
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, MouseAct, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP,
@@ -65,15 +67,46 @@ struct Opt {
     /// ([`auto_output`]); `None` for the other options and where the
     /// monitor is not known.
     auto: Option<f64>,
+    /// What this run's picture preset gives the option while it is at
+    /// `default` ([`PS5_PRO`], [`take_preset`]).
+    preset: Option<f64>,
+    /// The console's own value, where the title may have saved the preset's in
+    /// its own settings file in an earlier run ([`PS5_PRO_KEPT_BY_TITLE`]).
+    own: Option<f64>,
 }
 
 impl Opt {
+    /// How many of its choices, in their order, the menu shows: those above
+    /// what holds the option ([`held`]) are left out.
+    fn shown(&self) -> usize {
+        match self.most(Free::now()) {
+            Some(most) => self.def.choices.iter().take_while(|c| c.value <= most).count(),
+            None => self.def.choices.len(),
+        }
+    }
+
+    /// The most the option is let to have; none where nothing holds it.
+    fn most(&self, free: Free) -> Option<f64> {
+        held(self.def.key, self.title, free).map(|(most, ..)| most)
+    }
+
+    /// `pick`, brought down to the highest choice [`held`] lets the option
+    /// have; the log says it ([`clamp_ultra_setting`]).
+    fn within_hold(&self, pick: Pick, free: Free) -> Pick {
+        let asked = pick.map(|i| self.def.choices[i].value)?;
+        match clamp_ultra_setting(self.def.key, Some(asked), self.title, free) {
+            Some(most) if most < asked => self.def.choices.iter().rposition(|c| c.value <= most),
+            _ => pick,
+        }
+    }
+
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
         self.env
             .as_ref()
             .map(|e| e.1)
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
+            .or(self.preset)
             .or(self.auto)
     }
 
@@ -103,6 +136,7 @@ impl Opt {
     fn text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
+            None if let Some(v) = self.preset => format!("default (PS5 Pro {})", self.number(v)),
             None if let Some(v) = self.auto => format!("default (auto {})", self.number(v)),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
             None => match self.title {
@@ -116,6 +150,9 @@ impl Opt {
     fn display_text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => display_choice(self.def.target, self.def.choices[i].text),
+            None if let Some(v) = self.preset => {
+                format!("PS5 Pro ({})", display_choice(self.def.target, &self.number(v)))
+            }
             None if let Some(v) = self.auto => {
                 format!("{} ({})", display_choice(self.def.target, "auto"), self.number(v))
             }
@@ -131,7 +168,8 @@ impl Opt {
             }
             None => {
                 let title_word = leonida_core::i18n::text("menu.value.title");
-                match self.title {
+                let most = self.most(Free::now()).unwrap_or(f64::INFINITY);
+                match self.title.map(|v| v.min(most)) {
                     Some(v) => format!("{title_word} ({})", self.number(v)),
                     None => title_word.to_owned(),
                 }
@@ -186,6 +224,73 @@ static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// The holds lifted by the player's variables ([`held`]), each set to `1`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Free {
+    local: bool,
+    gi_ultra: bool,
+}
+
+impl Free {
+    /// `LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL` and `LEONIDA_RT_GI_ULTRA`, read
+    /// once.
+    fn now() -> Free {
+        static FREE: OnceLock<Free> = OnceLock::new();
+        *FREE.get_or_init(|| {
+            let on = |var: &str| std::env::var(var).is_ok_and(|v| v.trim() == "1");
+            Free { local: on("LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL"), gi_ultra: on("LEONIDA_RT_GI_ULTRA") }
+        })
+    }
+}
+
+/// The most the option `key` is let to have, above which the title's picture
+/// is reported to break, why, and the variable that lets it run; `None`:
+/// nothing holds it. `title` is the title's own value, the most of
+/// `rt_local_shadows` (not held while it is not known). The menu and the
+/// launcher do not show what is above; only the log says it.
+///
+/// - `rt_local_shadows`: above the title's own, lamps cast blocky tiles.
+/// - `global_illumination_quality`: at Ultra, white fog outdoors.
+fn held(key: &str, title: Option<f64>, free: Free) -> Option<(f64, &'static str, &'static str)> {
+    match key {
+        "rt_local_shadows" if !free.local => {
+            title.map(|most| (most, "local lights cast blocky tiles above it", "LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL"))
+        }
+        "global_illumination_quality" if !free.gi_ultra => {
+            Some((2.0, "above it outdoor white fog appears", "LEONIDA_RT_GI_ULTRA"))
+        }
+        _ => None,
+    }
+}
+
+/// What goes into the title for the option `key`: `written`, ours (`None`:
+/// the title's own stays), brought down to what [`held`] lets it have. Said in
+/// the log once for each option.
+fn clamp_ultra_setting(key: &str, written: Option<f64>, title: Option<f64>, free: Free) -> Option<f64> {
+    let Some((most, why, var)) = held(key, title, free) else { return written };
+    if !written.or(title).is_some_and(|v| v > most) {
+        return written;
+    }
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|k| k == key) {
+        said.push(key.to_owned());
+        println!("settings       {key} held at {most}: {why} ({var}=1 lets it run)");
+    }
+    Some(most)
+}
+
+/// `rt_local_shadows` was at Low at the title's first apply: the title sizes
+/// its pool by it then, once, and a higher value later in the run reads past
+/// that pool, which ends the title ([`within_local_pool`]).
+static RT_LOCAL_STARTED_LOW: AtomicBool = AtomicBool::new(false);
+
+/// `v` for the option `key`, with `rt_local_shadows` left at Low for the rest
+/// of a run that `started_low`.
+fn within_local_pool(key: &str, v: Option<f64>, started_low: bool) -> Option<f64> {
+    if key == "rt_local_shadows" && started_low && v.is_some_and(|v| v > 0.0) { Some(0.0) } else { v }
+}
 
 pub(super) fn menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
@@ -335,6 +440,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        Target::PicturePreset => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "default" => Some(0.0),
+            "1" | "ps5-pro" => Some(1.0),
+            _ => None,
+        },
         Target::NvapiCvv | Target::Trainer => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -365,11 +475,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
 fn ours(target: Target, value: Option<f64>) {
     use leonida_gpu::reflex::{self, Mode};
     match target {
-        Target::Reflex => reflex::set(match value {
-            Some(0.0) => Mode::Off,
-            Some(2.0) => Mode::Boost,
-            _ => Mode::On,
-        }),
+        Target::Reflex => match value {
+            Some(0.0) => reflex::set(Mode::Off),
+            Some(2.0) => reflex::set(Mode::Boost),
+            Some(_) => reflex::set(Mode::On),
+            None => reflex::set_auto(),
+        },
         Target::FrameGeneration => {
             leonida_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
@@ -406,6 +517,8 @@ fn ours(target: Target, value: Option<f64>) {
             };
             leonida_core::i18n::set_language(tag);
         }
+        // Taken at the start ([`take_preset`]).
+        Target::PicturePreset => {}
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -432,6 +545,8 @@ fn display_choice(target: Target, text: &str) -> String {
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "unlimited" => Some("menu.choice.unlimited"),
+        "ps5-pro" => return "PS5 Pro".to_owned(),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| leonida_core::i18n::text(k).to_owned())
@@ -453,9 +568,12 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => leonida_gpu::dlssfg::status(),
         Target::TextureDetail => leonida_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => leonida_gpu::nvapi::status(),
-        Target::Language | Target::FirstPerson | Target::Trainer | Target::Field { .. } | Target::OutputSize { .. } => {
-            String::new()
-        }
+        Target::PicturePreset
+        | Target::Language
+        | Target::FirstPerson
+        | Target::Trainer
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -699,6 +817,8 @@ pub fn load(path: PathBuf) {
             title: None,
             env: env(def),
             auto: None,
+            preset: None,
+            own: None,
         })
         .collect();
     // What `default` gives the output size: worked out whatever the file
@@ -741,11 +861,16 @@ pub fn load(path: PathBuf) {
         }
     }
     for o in &mut opts {
+        // (One held at the title's own value waits for it: `apply_to`.)
+        o.wanted = o.within_hold(o.wanted, Free::now());
         o.running = o.wanted;
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
         }
     }
+    let series_x = crate::console::current() == crate::console::Console::SeriesX;
+    let ran_before = menu_value(&path, PRESET_RAN).is_some();
+    let preset = take_preset(&mut opts, series_x, ran_before);
     let set: Vec<String> = opts
         .iter()
         .filter(|o| o.wanted.is_some())
@@ -794,7 +919,7 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
-    *state() = Some(State {
+    let mut loaded = State {
         path,
         file,
         opts,
@@ -802,13 +927,69 @@ pub fn load(path: PathBuf) {
         manager: None,
         live: false,
         applied: false,
-    });
+    };
+    match preset {
+        Preset::None => {}
+        Preset::NotHere => println!("picture preset PS5 Pro: not used, it is for the Series X console"),
+        Preset::Ps5Pro(n) => {
+            println!("picture preset PS5 Pro: {n} of {} options, those left at default", PS5_PRO.len());
+            if !ran_before {
+                menu::set_value(&mut loaded, PRESET_RAN, Some("1"));
+            }
+        }
+    }
+    *state() = Some(loaded);
     leonida_gpu::on_alt_enter(alt_enter_switched);
     #[cfg(windows)]
     {
         leonida_gpu::on_presenter_message(Some(
             crate::modules::gameinput::mouse::handle_window_message,
         ));
+    }
+}
+
+/// The key of the menu's own file that says a run had the picture preset on:
+/// the title may have saved some of its values ([`PS5_PRO_KEPT_BY_TITLE`]).
+const PRESET_RAN: &str = "picture_preset_ran";
+
+/// What the picture preset does in this run.
+#[derive(Debug, PartialEq, Eq)]
+enum Preset {
+    None,
+    /// Chosen, but the console is the Series S.
+    NotHere,
+    /// On, and how many options it gives a value: those left at `default`.
+    Ps5Pro(usize),
+}
+
+/// The option's number for a text of the preset's tables.
+fn preset_value(def: &Setting, table: &[(&str, &str)]) -> Option<f64> {
+    let (_, text) = table.iter().find(|(key, _)| *key == def.key)?;
+    parse(def, text)?.map(|i| def.choices[i].value)
+}
+
+/// Gives every option what this run's picture preset has for it, beneath the
+/// player's own values ([`Opt::written`]), and the console's own value where
+/// the title may have saved the preset's in a run before (`ran_before`).
+/// Neither the options' values nor the settings file are changed, so a start
+/// without the preset is as the player left it.
+fn take_preset(opts: &mut [Opt], series_x: bool, ran_before: bool) -> Preset {
+    let asked = opts
+        .iter()
+        .find(|o| o.def.target == Target::PicturePreset)
+        .and_then(Opt::written)
+        .is_some_and(|v| v != 0.0);
+    let on = asked && series_x;
+    let mut given = 0;
+    for o in opts {
+        o.preset = if on { preset_value(o.def, PS5_PRO) } else { None };
+        o.own = if on || ran_before { preset_value(o.def, PS5_PRO_KEPT_BY_TITLE) } else { None };
+        given += usize::from(o.preset.is_some() && o.env.is_none() && o.running.is_none());
+    }
+    match (asked, on) {
+        (false, _) => Preset::None,
+        (true, false) => Preset::NotHere,
+        (true, true) => Preset::Ps5Pro(given),
     }
 }
 
@@ -1052,6 +1233,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::PicturePreset
             | Target::FirstPerson
             | Target::Trainer
             | Target::Language => None,
@@ -1103,6 +1285,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::PicturePreset
             | Target::FirstPerson
             | Target::Trainer
             | Target::Language => {}
@@ -1118,8 +1301,17 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
 pub unsafe fn applying(block: *mut u8) {
-    let mut guard = state();
-    let Some(s) = guard.as_mut() else { return };
+    if let Some(s) = state().as_mut() {
+        // SAFETY: the caller's.
+        unsafe { apply_to(s, block) };
+    }
+}
+
+/// [`applying`], with the settings `s`.
+///
+/// # Safety
+/// As [`applying`].
+unsafe fn apply_to(s: &mut State, block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let mut ours = Vec::new();
@@ -1131,12 +1323,25 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        if first {
+            o.title = Some(o.own.unwrap_or(was));
+            // A value kept above what holds the option, now that the title's
+            // own is known: the menu shows what runs. The file keeps its line.
+            o.wanted = o.within_hold(o.wanted, Free::now());
+            o.running = o.within_hold(o.running, Free::now());
+        }
+        let asked = o.written().or(o.own.filter(|own| *own != was));
+        let mut value = clamp_ultra_setting(o.def.key, asked, o.title, Free::now());
+        if o.def.key == "rt_local_shadows" {
+            if first {
+                RT_LOCAL_STARTED_LOW.store(value.unwrap_or(was) <= 0.0, Ordering::Relaxed);
+            } else {
+                value = within_local_pool(o.def.key, value, RT_LOCAL_STARTED_LOW.load(Ordering::Relaxed));
+            }
+        }
+        match value {
             None => o.title = Some(was),
             Some(v) => {
-                if first {
-                    o.title = Some(was);
-                }
                 // SAFETY: as above, and writable (the caller).
                 unsafe { put(block, o.def.target, v) };
                 if first {
@@ -1153,6 +1358,13 @@ pub unsafe fn applying(block: *mut u8) {
                     );
                 }
             }
+        }
+    }
+    // The cap now in the block, ours or the title's: the frame clock's.
+    for o in s.opts.iter().filter(|o| o.def.key == "frame_rate") {
+        // SAFETY: the caller's block.
+        if let Some(cap) = unsafe { get(block, o.def.target) } {
+            leonida_gpu::frame::set_cap(cap as u32);
         }
     }
     if first {
@@ -1239,8 +1451,11 @@ pub unsafe fn asking(manager: usize) {
         };
         o.running = pick;
         if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let asked = pick.map(|i| o.def.choices[i].value).or(o.preset)
+            && let Some(v) = clamp_ultra_setting(o.def.key, asked, o.title, Free::now()).or(o.title)
         {
+            let started_low = RT_LOCAL_STARTED_LOW.load(Ordering::Relaxed);
+            let v = within_local_pool(o.def.key, Some(v), started_low).unwrap_or(v);
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
@@ -1295,12 +1510,32 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 
-    use leonida_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
+    use leonida_game::settings::{
+        BLOCK_SIZE, PICTURE_PRESET, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target, size_of,
+    };
 
     use super::{
-        Opt, Pick, State, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
-        parse, put, state,
+        Opt, Pick, Preset, State, apply_to, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu, parse,
+        put, state, take_preset,
     };
+
+    #[test]
+    fn the_interval_asked_at_start_is_the_one_the_highest_cap_gives() {
+        use leonida_gpu::frame::{MAX_CAP, SIXTIETH};
+        let caps: Vec<u32> = SETTINGS
+            .iter()
+            .filter(|s| s.key == "frame_rate")
+            .flat_map(|s| s.choices.iter().filter(|c| c.text != "unlimited").map(|c| c.value as u32))
+            .collect();
+        let highest = *caps.iter().max().expect("frame_rate has choices");
+        assert!(highest <= MAX_CAP, "the clock paces every cap the settings offer");
+        // The title asks for a sixtieth at start (rounded to a microsecond):
+        // never other than what the settings' highest cap gives.
+        let from_cap = std::time::Duration::from_nanos(1_000_000_000 / u64::from(highest));
+        let gap = SIXTIETH.abs_diff(from_cap);
+        assert_eq!(highest, 60);
+        assert!(gap < std::time::Duration::from_micros(1), "{gap:?}");
+    }
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
@@ -1405,6 +1640,8 @@ mod tests {
                     title: None,
                     env: None,
                     auto: None,
+                    preset: None,
+                    own: None,
                 }],
                 menu: menu::Menu::default(),
                 manager: None,
@@ -1425,6 +1662,253 @@ mod tests {
         assert_eq!(apply(None), (Some(TITLE), Some(TITLE)));
         for (i, c) in taa.choices.iter().enumerate() {
             assert_eq!(apply(Some(i)), (Some(c.value), Some(TITLE)), "taa {}", c.text);
+        }
+    }
+
+    fn options() -> Vec<Opt> {
+        SETTINGS
+            .iter()
+            .map(|def| Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+                auto: None,
+                preset: None,
+                own: None,
+            })
+            .collect()
+    }
+
+    fn at(opts: &[Opt], key: &str) -> usize {
+        opts.iter().position(|o| o.def.key == key).unwrap_or_else(|| panic!("{key} is no option"))
+    }
+
+    /// The options as a start reads them from a file that gives `values`.
+    fn options_with(values: &[(&str, &str)]) -> Vec<Opt> {
+        let mut opts = options();
+        for (key, text) in values {
+            let i = at(&opts, key);
+            opts[i].wanted = parse(opts[i].def, text).unwrap_or_else(|| panic!("{key} has no {text}"));
+            opts[i].running = opts[i].wanted;
+        }
+        opts
+    }
+
+    fn written(opts: &[Opt]) -> Vec<Option<f64>> {
+        opts.iter().map(Opt::written).collect()
+    }
+
+    /// The preset is beneath the player's values: it gives the options left at
+    /// default theirs, changes no other, and a start without it is what it was.
+    #[test]
+    fn the_picture_preset_fills_only_the_defaults_and_goes_without_a_trace() {
+        let player = [("reflection_quality", "low"), ("gamma", "18"), ("upscaler_mode", "balanced"), ("frame_generation", "3x")];
+        let mut before = options_with(&player);
+        assert_eq!(take_preset(&mut before, true, false), Preset::None);
+
+        let mut with: Vec<(&str, &str)> = player.to_vec();
+        with.push((PICTURE_PRESET, "ps5-pro"));
+        let mut on = options_with(&with);
+        assert_eq!(take_preset(&mut on, true, false), Preset::Ps5Pro(PS5_PRO.len() - 1), "all but the player's reflections");
+        for (o, was) in on.iter().zip(&before) {
+            let ours = PS5_PRO.iter().find(|(key, _)| *key == o.def.key);
+            match ours {
+                _ if o.def.key == PICTURE_PRESET => {}
+                Some((key, text)) if *key != "reflection_quality" => {
+                    let i = parse(o.def, text).flatten().expect("a value of the option");
+                    assert_eq!(o.written(), Some(o.def.choices[i].value), "{key}");
+                    assert_eq!(o.wanted, None, "{key}: the option itself stays at default");
+                }
+                _ => assert_eq!(o.written(), was.written(), "{}", o.def.key),
+            }
+        }
+
+        // Back to the Series X, and to the Series S: everything as before.
+        let mut off = options_with(&player);
+        assert_eq!(take_preset(&mut off, true, true), Preset::None);
+        assert_eq!(written(&off), written(&before));
+        let mut series_s = options_with(&with);
+        assert_eq!(take_preset(&mut series_s, false, true), Preset::NotHere);
+        let preset = at(&series_s, PICTURE_PRESET);
+        series_s[preset].running = None;
+        assert_eq!(written(&series_s), written(&before));
+    }
+
+    /// What the menu writes when the preset is chosen and left again: its own
+    /// line alone.
+    #[test]
+    fn choosing_the_preset_in_the_menu_writes_its_own_line_alone() {
+        let dir = std::env::temp_dir().join(format!("leonida-picture-preset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let text = "[picture]\ngamma = 18\npicture_preset = default\n\n[untested]\nreflection_quality = low ; mine\n";
+        let mut s = state_of(options_with(&[("gamma", "18"), ("reflection_quality", "low")]));
+        s.path = dir.join("settings.ini");
+        s.file = file::File::parse(text);
+        let o = at(&s.opts, PICTURE_PRESET);
+        menu::change(&mut s, o, Some(0));
+        let on = std::fs::read_to_string(&s.path).expect("written");
+        menu::change(&mut s, o, None);
+        let off = std::fs::read_to_string(&s.path).expect("written");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(on, text.replace("picture_preset = default", "picture_preset = ps5-pro"));
+        assert_eq!(off, text);
+    }
+
+    fn state_of(opts: Vec<Opt>) -> State {
+        State {
+            path: PathBuf::new(),
+            file: file::File::parse(""),
+            opts,
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    /// A block as the title fills it, given to its first apply: what it has
+    /// after, by key.
+    fn applied(opts: Vec<Opt>, title: &[(&str, f64)]) -> (Vec<f64>, State) {
+        let mut s = state_of(opts);
+        let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = copy.as_mut_ptr().cast::<u8>();
+        // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+        let after = unsafe {
+            for (key, v) in title {
+                put(block, s.opts[at(&s.opts, key)].def.target, *v);
+            }
+            apply_to(&mut s, block);
+            title.iter().map(|(key, _)| get(block, s.opts[at(&s.opts, key)].def.target).expect("the title's")).collect()
+        };
+        (after, s)
+    }
+
+    /// The preset's value takes the title's place, where that one is higher too
+    /// (its Custom level, 4), and the player's takes the preset's.
+    #[test]
+    fn the_preset_has_its_value_whatever_the_titles_own() {
+        let mut opts = options_with(&[(PICTURE_PRESET, "ps5-pro"), ("reflection_quality", "ultra")]);
+        take_preset(&mut opts, true, false);
+        let title = [
+            ("timecycle_quality", 3.0),
+            ("volumetrics_lighting_quality", 4.0),
+            ("bvh_quality", 2.0),
+            ("local_shadow_quality", 0.0),
+            ("rt_directional_shadows", 0.0),
+            ("water_quality", 4.0),
+            ("async_compute_enabled", 1.0),
+            ("reflection_quality", 1.0),
+        ];
+        let (after, s) = applied(opts, &title);
+        assert_eq!(after, [1.0, 1.0, 3.0, 2.0, 0.0, 2.0, 0.0, 3.0]);
+        assert_eq!(s.opts[at(&s.opts, "bvh_quality")].title, Some(2.0), "the console's own is still known");
+    }
+
+    /// The title may have saved the preset's switches in its own file: a later
+    /// run without the preset puts the console's back, and only where the
+    /// player asked for nothing. A PC the preset never ran on is left alone.
+    #[test]
+    fn a_switch_the_title_saved_from_the_preset_goes_back_to_the_consoles() {
+        let all = options();
+        let number = |key: &str, text: &str| {
+            let def = all[at(&all, key)].def;
+            def.choices[parse(def, text).flatten().expect("a value of the option")].value
+        };
+        // (One the preset no longer has is as the console has it.)
+        let ours = |key: &str, own: &str| PS5_PRO.iter().find(|(k, _)| *k == key).map_or(number(key, own), |(_, text)| number(key, text));
+        let saved: Vec<(&str, f64)> = PS5_PRO_KEPT_BY_TITLE.iter().map(|&(key, own)| (key, ours(key, own))).collect();
+        let presets: Vec<f64> = saved.iter().map(|(_, v)| *v).collect();
+        let consoles: Vec<f64> = PS5_PRO_KEPT_BY_TITLE.iter().map(|&(key, own)| number(key, own)).collect();
+        assert_ne!(presets, consoles);
+        let run = |values: &[(&str, &str)], ran_before: bool| {
+            let mut opts = options_with(values);
+            take_preset(&mut opts, true, ran_before);
+            applied(opts, &saved).0
+        };
+        assert_eq!(run(&[], true), consoles);
+        let mut chosen = consoles.clone();
+        chosen[0] = 1.0;
+        assert_eq!(PS5_PRO_KEPT_BY_TITLE[0], ("shadow_long_shadows", "off"));
+        assert_eq!(run(&[("shadow_long_shadows", "on")], true), chosen);
+        assert_eq!(run(&[], false), presets);
+        assert_eq!(run(&[(PICTURE_PRESET, "ps5-pro")], true), presets);
+    }
+
+    #[test]
+    fn local_shadows_are_held_at_the_titles_value_and_the_other_options_are_free() {
+        use super::{Free, clamp_ultra_setting};
+        let none = Free::default();
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), Some(0.0), none), Some(0.0));
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(1.0), Some(2.0), none), Some(1.0));
+        // At default and with the title's not known: as asked.
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", None, Some(3.0), none), None);
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), None, none), Some(3.0));
+        let local = Free { local: true, ..none };
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), Some(0.0), local), Some(3.0));
+        for key in [
+            "rt_directional_shadows",
+            "tree_quality",
+            "imposter_quality",
+            "alpha_transmission",
+            "shadow_soft_shadows",
+            "directional_shadow_quality",
+        ] {
+            assert_eq!(clamp_ultra_setting(key, Some(3.0), Some(0.0), none), Some(3.0), "{key}");
+        }
+    }
+
+    /// A value kept above a hold comes down to it, and the menu offers none
+    /// above; an option nothing holds keeps both.
+    #[test]
+    fn a_kept_value_above_a_hold_comes_down_and_is_not_shown() {
+        let keys = ["global_illumination_quality", "rt_local_shadows", "tree_quality"];
+        let opts = options_with(&keys.map(|key| (key, "ultra")));
+        let (after, s) = applied(opts, &keys.map(|key| (key, 1.0)));
+        assert_eq!(after, [2.0, 1.0, 3.0]);
+        let now = |key: &str| {
+            let o = &s.opts[at(&s.opts, key)];
+            (o.wanted.map(|i| o.def.choices[i].text), o.running == o.wanted, o.shown())
+        };
+        assert_eq!(now("global_illumination_quality"), (Some("high"), true, 3));
+        assert_eq!(now("rt_local_shadows"), (Some("medium"), true, 2));
+        assert_eq!(now("tree_quality"), (Some("ultra"), true, 4));
+    }
+
+    #[test]
+    fn gi_ultra_stays_clamped_at_high_unless_opted_in() {
+        use super::{Free, clamp_ultra_setting};
+        let gi = |written, title, gi_ultra| {
+            clamp_ultra_setting("global_illumination_quality", written, title, Free { gi_ultra, ..Free::default() })
+        };
+        assert_eq!(gi(Some(3.0), Some(2.0), false), Some(2.0));
+        assert_eq!(gi(None, Some(3.0), false), Some(2.0));
+        assert_eq!(gi(Some(2.0), Some(2.0), false), Some(2.0));
+        assert_eq!(gi(Some(1.0), Some(2.0), false), Some(1.0));
+        assert_eq!(gi(None, Some(2.0), false), None);
+        assert_eq!(gi(Some(3.0), Some(2.0), true), Some(3.0));
+    }
+
+    #[test]
+    fn the_local_shadows_are_not_raised_in_a_run_that_started_at_low() {
+        use super::within_local_pool;
+        assert_eq!(within_local_pool("rt_local_shadows", Some(2.0), true), Some(0.0));
+        assert_eq!(within_local_pool("rt_local_shadows", Some(2.0), false), Some(2.0));
+        assert_eq!(within_local_pool("rt_local_shadows", None, true), None);
+        assert_eq!(within_local_pool("local_shadow_quality", Some(2.0), true), Some(2.0));
+    }
+
+    /// The PS5 Pro preset asks for nothing that is held.
+    #[test]
+    fn the_preset_stays_within_the_holds() {
+        use super::{Free, held, preset_value};
+        for def in SETTINGS {
+            let Some(v) = preset_value(def, PS5_PRO) else { continue };
+            if let Some((most, ..)) = held(def.key, Some(0.0), Free::default()) {
+                assert!(v <= most, "{}: {v} above {most}", def.key);
+            }
         }
     }
 

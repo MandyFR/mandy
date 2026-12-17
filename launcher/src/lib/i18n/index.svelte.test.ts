@@ -29,6 +29,12 @@ const tables = {
   de: {},
   es: {},
   pt: {},
+  ru: {
+    'test.apples.one': '{n} яблоко',
+    'test.apples.few': '{n} яблока',
+    'test.apples.many': '{n} яблок',
+    'test.apples.other': '{n} яблока',
+  },
 }
 const backendTables = { fr: { 'Raw label': 'Libellé brut', 'Done in {n} s': 'Fini en {n} s' } }
 
@@ -46,8 +52,8 @@ afterEach(() => {
 
 describe('constants', () => {
   test('languages and locales', () => {
-    expect(LANGS).toEqual(['en', 'fr', 'de', 'es', 'pt'])
-    expect(LOCALES).toEqual({ en: 'en-US', fr: 'fr-FR', es: 'es-ES', pt: 'pt-BR', de: 'de-DE' })
+    expect(LANGS).toEqual(['en', 'fr', 'de', 'es', 'pt', 'ru'])
+    expect(LOCALES).toEqual({ en: 'en-US', fr: 'fr-FR', es: 'es-ES', pt: 'pt-BR', de: 'de-DE', ru: 'ru-RU' })
   })
 })
 
@@ -120,6 +126,23 @@ describe('tn', () => {
     expect(tn('test.apples', 0)).toBe('0 pomme')
     expect(tn('test.apples', 1)).toBe('1 pomme')
     expect(tn('test.apples', 2)).toBe('2 pommes')
+  })
+
+  test.each([
+    [0, '0 яблок'],
+    [1, '1 яблоко'],
+    [2, '2 яблока'],
+    [5, '5 яблок'],
+    [11, '11 яблок'],
+    [21, '21 яблоко'],
+    [22, '22 яблока'],
+    [25, '25 яблок'],
+    [111, '111 яблок'],
+    [1.5, '1,5 яблока'],
+  ])('ru: %d takes its own form (one, few, many, other)', (count, text) => {
+    const { i18n, tn } = make()
+    i18n.setLang('ru')
+    expect(tn('test.apples', count)).toBe(text)
   })
 
   test('a category without a form falls back to other, and {n} uses the locale format', () => {
@@ -216,6 +239,8 @@ describe('pickLanguage', () => {
     expect(pickLanguage('xx', ['fr'])).toBe('fr')
     expect(pickLanguage('', ['ja-JP', 'es-MX', 'fr'])).toBe('es')
     expect(pickLanguage('', ['PT-br'])).toBe('pt')
+    expect(pickLanguage('', ['ru-RU', 'en-US'])).toBe('ru')
+    expect(pickLanguage('ru', ['fr'])).toBe('ru')
     expect(pickLanguage('', [])).toBe('en')
   })
 })

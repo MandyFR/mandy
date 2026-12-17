@@ -20,7 +20,10 @@ JetBrains Mono). Nothing is loaded from the network.
   `6f6376c6ed2960ea8a963cd7387ec9d76e3f629125bc33d1fdcd7eb7012f7bbf`), unchanged. `OFL-JetBrainsMono.txt` is the
   `OFL.txt` of that archive.
 
-## Known gap
+## Known gaps
 
 Neither family has U+202F (narrow no-break space, used in French before `:` `;` `?` `!`); the browser takes that
 glyph from the next font of the stack.
+
+The Archivo subset has no Cyrillic: Russian text takes `system-ui` (Segoe UI on Windows), the next font of the stack, while
+digits and Latin names in it stay in Archivo. JetBrains Mono has Cyrillic.

@@ -78,6 +78,24 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
+/// The same with the card over its budget (`LEONIDA_SPARSE_FAST_IDLE`).
+const PRESSURE_IDLE_US: u64 = 500_000;
+
+/// How long a chunk stands idle now: [`IDLE_US`], or [`PRESSURE_IDLE_US`]
+/// with the switch `on` while the card is over its budget, asked only where
+/// the `oldest` idle chunk (its start) would go by it.
+fn idle_timeout(on: bool, now: u64, oldest: Option<u64>, over_budget: impl FnOnce() -> bool) -> u64 {
+    let due = |at: u64| now.saturating_sub(at) >= PRESSURE_IDLE_US;
+    if on && oldest.is_some_and(due) && over_budget() { PRESSURE_IDLE_US } else { IDLE_US }
+}
+
+/// Chunks unmapped before [`IDLE_US`] since the start.
+static EARLY: AtomicU64 = AtomicU64::new(0);
+
+/// For `crate::cardsave`: the chunks unmapped early since the start.
+pub(crate) fn early() -> u64 {
+    EARLY.load(Ordering::Relaxed)
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -471,13 +489,18 @@ struct Op {
 
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
-/// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
+/// [`idle_timeout`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
     if !PENDING.load(Ordering::Acquire) {
         return;
     }
     let now = crate::host::now_us();
+    let fast = crate::perf_flags::sparse_fast_idle();
+    // (the card's figures take locks of their own: not under the registry's)
+    let oldest = if fast { registry().idle.front().map(|f| f.0) } else { None };
+    let idle_us =
+        idle_timeout(fast, now, oldest, || crate::cardmem::figures().is_some_and(|f| f.over_budget()));
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -505,7 +528,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at + idle_us > now {
                 break;
             }
             idle.pop_front();
@@ -517,6 +540,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
+            EARLY.fetch_add(u64::from(at + IDLE_US > now), Ordering::Relaxed);
             let class = e.class as usize;
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
@@ -674,5 +698,22 @@ mod span_tests {
     fn overflowing_span_end_saturates_at_buffer_end() {
         assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::{IDLE_US, PRESSURE_IDLE_US, idle_timeout};
+
+    #[test]
+    fn the_idle_time_shortens_only_with_the_switch_and_over_the_budget() {
+        let at = 100;
+        let of = |on, age, over| idle_timeout(on, at + age, Some(at), || over);
+        assert_eq!(idle_timeout(false, at + IDLE_US, Some(at), || unreachable!()), IDLE_US);
+        assert_eq!(idle_timeout(true, at, None, || unreachable!()), IDLE_US);
+        assert_eq!(idle_timeout(true, at + PRESSURE_IDLE_US - 1, Some(at), || unreachable!()), IDLE_US);
+        assert_eq!(of(true, PRESSURE_IDLE_US, false), IDLE_US);
+        assert_eq!(of(true, PRESSURE_IDLE_US, true), PRESSURE_IDLE_US);
+        assert_eq!(of(true, IDLE_US, false), IDLE_US);
     }
 }

@@ -19,20 +19,17 @@ export interface LaunchOptions {
   skipIntro: boolean
   streamBudget: number | null
   cardBudget: number | null
-  ultimateEdition: boolean
-  viceCityPack: boolean
   dlssPreset: string
-  dlssInt8: string
-  rt: string
-  mipBias: number | null
+  /** `default` (nothing passed: the game's own textures), `auto-soft` or `auto` (LEONIDA_MIP_BIAS). */
+  textureSharpness: string
+  /** The game's recording threads, 5 to 8. */
   subrenderWorkers: number
-  ultrawide: boolean
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
   /** `default` (nothing passed: the game keeps its own choice, F1 or Alt+Enter), `borderless` or `windowed`. */
   displayMode: string
-  /** `default` (nothing passed: the game decides), `on` or `off` (LEONIDA_HDR=1 or 0). */
+  /** `off` (the game's default) or `on` (LEONIDA_HDR=1). */
   hdr: string
   /** Mandy's advanced options: LEONIDA_* variables, NAME=value separated by ; or new lines. */
   advanced: string
@@ -47,7 +44,7 @@ export interface Config {
   paths: Paths
   launch: LaunchOptions
   theme: Theme
-  /** The launcher's language (en, fr, es, pt, de), "" to follow Windows'. */
+  /** The launcher's language (en, fr, es, pt, de, ru), "" to follow Windows'. */
   language: string
   /**
    * The first start asked whether to make the Desktop and Start menu shortcuts, whatever the answer: not asked again. An
@@ -64,6 +61,11 @@ export interface Config {
    * without it reads false.
    */
   savesOffered?: boolean
+  /**
+   * What choosing PS5 Pro replaced, by key (a settings.ini key, or `dlssPreset`): the values before and the ones it wrote.
+   * Absent while it is not on.
+   */
+  ps5ProReplaced?: { before: Values; wrote: Values } | null
 }
 
 /**
@@ -208,13 +210,14 @@ export type ModKind = 'menu' | 'camera' | 'picture' | 'scripts' | 'multiplayer' 
 /** Where a mod is (mods.rs `State`): byHand is a mod whose files are there without the launcher's record of them. */
 export type ModState = 'notInstalled' | 'installed' | 'update' | 'changed' | 'byHand'
 
-/** A catalogue text in the launcher's five languages. */
+/** A catalogue text in the launcher's six languages. */
 export interface ModTexts {
   en: string
   fr: string
   de: string
   es: string
   pt: string
+  ru: string
 }
 
 export interface ModStatus {

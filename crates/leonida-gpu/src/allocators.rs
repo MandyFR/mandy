@@ -83,6 +83,25 @@ impl Lease {
     }
 }
 
+impl Lease {
+    /// The list will be closed by another thread: dropping what this gives,
+    /// behind the close, is [`Lease::closed`]. The lease is kept until the
+    /// list is closed, as for any recording.
+    pub(crate) fn closer(&self) -> Option<Closer> {
+        self.recording.swap(false, Relaxed).then(|| Closer(self.pooled.clone()))
+    }
+}
+
+/// Held while a thread of ours has still to close a list ([`Lease::closer`]):
+/// the list's allocator takes no other until it is dropped.
+pub(crate) struct Closer(Arc<Pooled>);
+
+impl Drop for Closer {
+    fn drop(&mut self) {
+        lock(&self.0).recording = false;
+    }
+}
+
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut state = lock(&self.pooled);
@@ -99,6 +118,23 @@ impl Drop for Lease {
 
 fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
     pooled.state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// An allocator in memory claimed by a list, and whether another could claim
+/// it.
+#[cfg(test)]
+pub(crate) fn lease_for_tests() -> (Lease, Arc<dyn Fn() -> bool + Send + Sync>) {
+    // (Never called: it is neither reset nor let go.)
+    // SAFETY: a pointer is all a `ManuallyDrop`ped object nobody calls needs.
+    let allocator = unsafe { <ID3D12CommandAllocator as windows::core::Interface>::from_raw(std::ptr::dangling_mut()) };
+    let pooled = Arc::new(Pooled {
+        allocator,
+        kind: DIRECT,
+        state: Mutex::new(State { leases: 1, recording: true, taken: true, frame: 0 }),
+    });
+    std::mem::forget(pooled.clone());
+    let free = { let pooled = pooled.clone(); Arc::new(move || !lock(&pooled).recording) };
+    (Lease { pooled, recording: AtomicBool::new(true) }, free)
 }
 
 /// Allocators reset, with no list recorded from them, by kind.

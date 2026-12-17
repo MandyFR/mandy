@@ -202,9 +202,36 @@ pub(crate) fn ready() -> bool {
     FG_READY.load(Acquire)
 }
 
-/// [`GAVE_UP`].
+/// Another generator has the presents: [`GAVE_UP`], or [`LENT`].
 pub(crate) fn gave_up() -> bool {
-    GAVE_UP.load(Acquire)
+    GAVE_UP.load(Acquire) || LENT.load(Acquire)
+}
+
+/// Streamline has its presents back, at `now`: its frame generation is turned
+/// on anew, so no cycle is needed. The cycles it was through before it lent
+/// them stay counted, or a player who looks away every few seconds would keep
+/// one that never generates; but it has its cooldown to show a frame first.
+fn woken(state: &mut State, now: std::time::Instant) {
+    (state.stuck, state.unfocused_since) = (0, None);
+    state.last_retry = state.last_retry.map(|_| now);
+    QUIET.store(0, Relaxed);
+}
+
+/// Streamline lent its presents to another generator while the window is
+/// without the focus, where it generates nothing ([`out_of_sight`]); it has
+/// them back with the focus ([`focus_back`]).
+static LENT: AtomicBool = AtomicBool::new(false);
+
+/// Before a present in window `hwnd`: Streamline takes the presents it lent
+/// back once the window has the focus.
+pub(crate) fn focus_back(hwnd: windows::Win32::Foundation::HWND) {
+    if LENT.load(Acquire) && has_focus(hwnd) {
+        LENT.store(false, Release);
+        if let Some(state) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            woken(state, std::time::Instant::now());
+        }
+        tracing::info!("frame generation: the window has the focus again; Streamline generates DLSS's frames again");
+    }
 }
 
 /// The highest multiplier Streamline takes on this card (2: 2x), while it is
@@ -408,6 +435,8 @@ fn load_and_init() -> Result<(), String> {
     };
     let framegen = supported(abi::FEATURE_DLSS_G, "DLSS Frame Generation");
     let reflex = supported(abi::FEATURE_REFLEX, "Reflex");
+    // (Here, not once the device is in: what fails there is when it helps.)
+    log_plugins();
     tracing::info!(
         library = %path.display(),
         adapter = adapter.as_ref().map_or("?", |a| a.0.as_str()),
@@ -678,6 +707,20 @@ fn log_version(sl: &Sl, feature: u32, name: &str) {
     let code = unsafe { (sl.get_feature_version)(feature, &mut version) };
     if code == 0 {
         tracing::info!(streamline = %version.version_sl, ngx = %version.version_ngx, "Streamline: {name} loaded");
+    }
+}
+
+/// Where each of Streamline's plugins was loaded from, and its version:
+/// Streamline takes NVIDIA's own copies (`ProgramData\NVIDIA\NGX\models`,
+/// put there by the driver's updates) over those of its folder.
+fn log_plugins() {
+    let dlss = crate::dlss::model_folder().map(PathBuf::from);
+    let ours = plugin_search_paths(&dir().unwrap_or_default(), dlss.as_deref());
+    for name in PLUGINS {
+        let Some(path) = crate::dlssfg::loaded_from(name) else { continue };
+        let version = crate::dlssfg::file_version_at(&path).map(|[a, b, c, d]| format!("{a}.{b}.{c}.{d}"));
+        let own = path.parent().is_some_and(|from| ours.iter().any(|dir| same_path(dir, from)));
+        tracing::info!(path = %path.display(), version = version.as_deref().unwrap_or("?"), own, "Streamline: {name}");
     }
 }
 
@@ -1080,6 +1123,16 @@ fn refused(quiet: u32, optiscaler: bool) -> bool {
 }
 
 /// What to do about [`refused`], for the log and the menu's status.
+/// What to do where DLSS-G generates nothing ([`refused`]): the unlocker's
+/// cards have their own way out.
+fn refused_advice() -> &'static str {
+    if crate::mfg::arch() == crate::mfg::Arch::AmpereTuring || crate::mfg::external_loaded() {
+        REFUSED_ADVICE
+    } else {
+        "another generator takes over where one can; the FSR frame generator can be picked too: docs/frame-generation.md"
+    }
+}
+
 const REFUSED_ADVICE: &str = "with MFG Unlocker on an RTX 20/30 card add OptiScaler (FGInput=dlssg, FGOutput=xefg), or pick the FSR frame generator and remove the unlocker: docs/frame-generation.md";
 
 /// Whether the frame's inputs are tagged valid only now, on the present's
@@ -1654,13 +1707,19 @@ pub(crate) fn after_present(hwnd: windows::Win32::Foundation::HWND) {
         );
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
-    let (quiet, say) = quiet_step(QUIET.load(Relaxed), state.num_frames_actually_presented);
+    // (Without the focus it generates nothing, and that is no fault.)
+    let (quiet, say) = if focused {
+        quiet_step(QUIET.load(Relaxed), state.num_frames_actually_presented)
+    } else {
+        (QUIET.load(Relaxed), false)
+    };
     QUIET.store(quiet, Relaxed);
     if say && refused(quiet, crate::mfg::optiscaler().is_some()) {
         tracing::warn!(
             presents = quiet,
             external_unlocker = crate::mfg::external_loaded(),
-            "Streamline: DLSS Frame Generation is on, but no generated frame was shown: the generator did not start; {REFUSED_ADVICE}"
+            "Streamline: DLSS Frame Generation is on, but no generated frame was shown: the generator did not start; {}",
+            refused_advice()
         );
     }
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
@@ -1829,8 +1888,9 @@ fn never_on(state: &mut State, wanted: u32, cycle: bool) -> bool {
 }
 
 /// Presents without the focus and without a generated frame, this long in a
-/// row, before Streamline gives way ([`out_of_sight`]).
-const UNFOCUSED_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+/// row, before Streamline lends them ([`out_of_sight`]): a glance at another
+/// window changes nothing.
+pub(crate) const UNFOCUSED_FOR: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether the window has been without the focus for [`UNFOCUSED_FOR`] with
 /// frame generation on and one frame shown a present: Streamline generates
@@ -1844,11 +1904,18 @@ fn out_of_sight(state: &mut State, shown: u32, focused: bool, now: std::time::In
     now.duration_since(*state.unfocused_since.get_or_insert(now)) >= UNFOCUSED_FOR
 }
 
-/// Whether the window `hwnd` has the focus (or no window has).
+/// Whether Streamline lends its presents while the window is without the
+/// focus: as [`gives_up`], and though it generated before.
+fn lends(facts: GiveUp) -> bool {
+    facts.automatic && !facts.helper && facts.own_path
+}
+
+/// Whether the window `hwnd` has the focus. (No window has it while the
+/// screen is locked: not a Streamline that fails.)
 fn has_focus(hwnd: windows::Win32::Foundation::HWND) -> bool {
     // SAFETY: a plain query.
     let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-    foreground.0.is_null() || foreground == hwnd
+    foreground == hwnd
 }
 
 fn give_up_facts(state: &State) -> GiveUp {
@@ -1860,34 +1927,77 @@ fn give_up_facts(state: &State) -> GiveUp {
     }
 }
 
-fn watch_stuck(state: &mut State, shown: u32, status: u32, focused: bool, now: std::time::Instant) {
+/// What [`watch_stuck`] does after a present.
+#[derive(Debug, PartialEq, Eq)]
+enum Act {
+    Nothing,
+    /// Off for one present, on again at the next.
+    Cycle(Stuck),
+    /// Another generator has the frames until the focus is back.
+    Lend,
+    /// Another generator has them for the rest of the run; `keep`: and the
+    /// next start goes by it.
+    GiveUp { keep: bool },
+}
+
+/// The rule of [`watch_stuck`], one present more: `facts` and `automatic`
+/// ([`choice::automatic`]) of the run, `rearm` ([`rearm_allowed`]).
+#[allow(clippy::too_many_arguments)] // one present's figures
+fn act(
+    state: &mut State,
+    shown: u32,
+    status: u32,
+    focused: bool,
+    now: std::time::Instant,
+    facts: GiveUp,
+    automatic: bool,
+    rearm: bool,
+) -> Act {
     // (Not short-circuited: the focus is noted at every present.)
     let was_unfocused = std::mem::replace(&mut state.unfocused, !focused);
     let regained = focused && was_unfocused;
     let away = out_of_sight(state, shown, focused, now);
     let step = stuck_step(state, shown, focused, regained, now);
-    if !away && (step == Stuck::Fine || (!rearm_allowed() && step != Stuck::Regained)) {
-        return;
-    }
-    let facts = give_up_facts(state);
-    if gives_up(&step, facts) {
-        GAVE_UP.store(true, Release);
-        fell_back(Fallback::NoFrames);
-        // (Only [`pick`] goes by it: for MFG Unlocker, Streamline is asked
-        // again at each start.)
-        if choice::automatic() {
-            choice::remember();
-        }
-        return;
-    }
     if away {
-        // Not kept for the next start: with the focus it may well generate.
-        if gives_up(&Stuck::Rearm(0), facts) {
-            GAVE_UP.store(true, Release);
-            fell_back(Fallback::Unfocused);
+        if !lends(facts) {
+            return Act::Nothing;
         }
-        return;
+        state.unfocused_since = None;
+        return Act::Lend;
     }
+    if step == Stuck::Fine || (!rearm && step != Stuck::Regained) {
+        return Act::Nothing;
+    }
+    if gives_up(&step, facts) {
+        // (Only [`pick`] goes by what is kept: for MFG Unlocker, Streamline is
+        // asked again at each start. A status says what refused it, such as
+        // an HDR format: a setting, not this PC.)
+        return Act::GiveUp { keep: automatic && status == 0 };
+    }
+    Act::Cycle(step)
+}
+
+fn watch_stuck(state: &mut State, shown: u32, status: u32, focused: bool, now: std::time::Instant) {
+    let facts = give_up_facts(state);
+    let step = match act(state, shown, status, focused, now, facts, choice::automatic(), rearm_allowed()) {
+        Act::Nothing => return,
+        Act::Lend => {
+            LENT.store(true, Release);
+            tracing::info!(
+                "frame generation: the window is without the focus, where Streamline generates nothing; another generator has the frames until it is back"
+            );
+            return;
+        }
+        Act::GiveUp { keep } => {
+            GAVE_UP.store(true, Release);
+            fell_back(Fallback::NoFrames);
+            if keep {
+                choice::remember();
+            }
+            return;
+        }
+        Act::Cycle(step) => step,
+    };
     // Off at the next present, on at the one after ([`present_step`]).
     state.rearm_pending = true;
     REARMS.fetch_add(1, Relaxed);
@@ -1956,7 +2066,7 @@ pub(crate) fn status() -> Option<String> {
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut said = match state.as_ref() {
         Some(s) if s.on && refused(QUIET.load(Relaxed), crate::mfg::optiscaler().is_some()) => {
-            format("status.fg_sl_quiet", &[&(s.generated + 1)]) + " " + REFUSED_ADVICE + "."
+            format("status.fg_sl_quiet", &[&(s.generated + 1)]) + " " + refused_advice() + "."
         }
         // (What is shown, never only what was asked.)
         Some(s) if s.on => format("status.fg_sl_active", &[&FG_PER.load(Relaxed)]),
@@ -2215,6 +2325,80 @@ mod tests {
         }
     }
 
+    /// Runs of presents through the whole rule: what is done, and how often.
+    #[test]
+    fn a_run_of_presents_ends_in_the_right_hands() {
+        let facts = GiveUp { automatic: true, generated_once: false, helper: false, own_path: true };
+        let t = std::time::Instant::now();
+        // `n` presents at 20 a second from second `from` on.
+        let run = |state: &mut State, from: u32, n: u32, shown: u32, status: u32, focused: bool, facts: GiveUp, automatic: bool, rearm: bool| {
+            (0..n)
+                .map(|i| act(state, shown, status, focused, t + std::time::Duration::from_millis(u64::from(from) * 1000 + u64::from(i) * 50), facts, automatic, rearm))
+                .filter(|a| *a != Act::Nothing)
+                .collect::<Vec<_>>()
+        };
+        let cycles = || (1..=STUCK_TRIES).map(|n| Act::Cycle(Stuck::Rearm(n))).collect::<Vec<_>>();
+        // Mute with the focus: three cycles, then given up, kept only where
+        // Streamline was picked for the card and said nothing was wrong.
+        for (status, automatic, keep) in [(0, true, true), (0, false, false), (4, true, false)] {
+            let mut state = State::default();
+            let done = run(&mut state, 0, 600, 1, status, true, facts, automatic, true);
+            assert_eq!(done[..4], cycles().into_iter().chain([Act::GiveUp { keep }]).collect::<Vec<_>>()[..], "{status} {automatic}");
+        }
+        // A backend that was named, or no other generator: cycles for ever.
+        for other in [GiveUp { automatic: false, ..facts }, GiveUp { own_path: false, ..facts }] {
+            let done = run(&mut State::default(), 0, 2000, 1, 0, true, other, true, true);
+            assert!(done.len() > 4 && done.iter().all(|a| matches!(a, Act::Cycle(_))), "{done:?}");
+        }
+        // Cycles turned off (LEONIDA_SL_REARM=0): nothing is done with the focus.
+        assert_eq!(run(&mut State::default(), 0, 2000, 1, 0, true, facts, true, false), []);
+        // Without the focus: lent once after its time, cycles allowed or not,
+        // though it generated before; nothing where none can take them.
+        let before = GiveUp { generated_once: true, ..facts };
+        for (f, rearm) in [(facts, true), (before, true), (before, false)] {
+            let mut state = State::default();
+            assert_eq!(run(&mut state, 0, 100, 1, 0, false, f, true, rearm), []);
+            assert_eq!(run(&mut state, 5, 1, 1, 0, false, f, true, rearm), [Act::Lend]);
+            // Back: one cycle to wake it, whatever LEONIDA_SL_REARM says.
+            assert_eq!(run(&mut state, 6, 1, 1, 0, true, f, true, rearm), [Act::Cycle(Stuck::Regained)]);
+        }
+        assert_eq!(run(&mut State::default(), 0, 400, 1, 0, false, GiveUp { own_path: false, ..facts }, true, true), []);
+        // Generating: nothing, ever.
+        assert_eq!(run(&mut State::default(), 0, 2000, 2, 0, true, before, true, true), []);
+    }
+
+    /// Cycled out before it lent its presents, Streamline is not given up at
+    /// the first one it has back, nor kept for ever.
+    #[test]
+    fn back_from_lending_it_has_its_cooldown_to_show_a_frame() {
+        let facts = GiveUp { automatic: true, generated_once: false, helper: false, own_path: true };
+        let t = std::time::Instant::now();
+        let at = |ms: u64| t + std::time::Duration::from_millis(ms);
+        let mut state = State::default();
+        // Three cycles with the focus, then five seconds without it.
+        let cycles = (0..STUCK_AFTER * STUCK_TRIES).filter(|&i| act(&mut state, 1, 0, true, at(u64::from(i) * 50), facts, true, true) != Act::Nothing);
+        assert_eq!(cycles.count(), STUCK_TRIES as usize);
+        let from = u64::from(STUCK_AFTER * STUCK_TRIES) * 50;
+        assert_eq!(act(&mut state, 1, 0, false, at(from), facts, true, true), Act::Nothing);
+        assert_eq!(act(&mut state, 1, 0, false, at(from + 5000), facts, true, true), Act::Lend);
+        // Half a minute lent, with DLSS-G off: the focus seen back there.
+        state.unfocused = false;
+        let back = from + 35_000;
+        woken(&mut state, at(back));
+        let mut given_up = None;
+        for i in 0..2000 {
+            match act(&mut state, 1, 0, true, at(back + i * 50), facts, true, true) {
+                Act::Nothing => {}
+                done => {
+                    given_up = Some((i * 50, done));
+                    break;
+                }
+            }
+        }
+        // Its cooldown to show one frame, and no more.
+        assert_eq!(given_up, Some((STUCK_COOLDOWN.as_millis() as u64, Act::GiveUp { keep: true })));
+    }
+
     #[test]
     fn it_gives_way_where_it_is_never_on_though_the_inputs_are_there() {
         let mut state = State { had_inputs: true, ..State::default() };
@@ -2243,15 +2427,25 @@ mod tests {
         let at = |s: u64| t + std::time::Duration::from_secs(s);
         let mut state = State::default();
         assert!(!out_of_sight(&mut state, 1, false, at(0)));
-        assert!(!out_of_sight(&mut state, 1, false, at(29)));
-        assert!(out_of_sight(&mut state, 1, false, at(30)));
+        assert!(!out_of_sight(&mut state, 1, false, at(4)));
+        assert!(out_of_sight(&mut state, 1, false, at(5)));
         // The focus, or a generated frame, starts it anew.
         for (n, (shown, focused)) in [(1, true), (2, false)].into_iter().enumerate() {
             let at = |s: u64| at(100 * n as u64 + s);
             assert!(!out_of_sight(&mut state, shown, focused, at(31)));
             assert!(!out_of_sight(&mut state, 1, false, at(32)));
-            assert!(!out_of_sight(&mut state, 1, false, at(61)));
-            assert!(out_of_sight(&mut state, 1, false, at(62)));
+            assert!(!out_of_sight(&mut state, 1, false, at(36)));
+            assert!(out_of_sight(&mut state, 1, false, at(37)));
+        }
+        // One that generated before lends too, and gives up never.
+        let facts = GiveUp { automatic: true, generated_once: true, helper: false, own_path: true };
+        assert!(lends(facts) && !gives_up(&Stuck::Rearm(0), facts));
+        for other in [
+            GiveUp { automatic: false, ..facts },
+            GiveUp { helper: true, ..facts },
+            GiveUp { own_path: false, ..facts },
+        ] {
+            assert!(!lends(other), "{other:?}");
         }
     }
 

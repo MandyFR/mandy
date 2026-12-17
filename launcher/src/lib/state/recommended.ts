@@ -83,9 +83,9 @@ export async function applyRecommended(
   reco: Recommended | null,
 ): Promise<void> {
   if (!reco) return
-  const misses = recommendedMisses(reco, settings.config, settings.values)
   for (const item of reco.advised) {
-    if (!(item.key in misses)) continue
+    // Asked at each one: the console, the first, may have put back what PS5 Pro had replaced.
+    if (currentOf(item, settings.config, settings.values) === item.value) continue
     if (item.kind === 'launch') settings.setLaunch(item.key as 'console', item.value)
     else settings.setValue(item.key, item.value)
   }
@@ -104,7 +104,7 @@ export function advisedLabel(key: string, value: string): string {
   return tId(choiceId(key, value), UPSCALERS[value] ?? value)
 }
 
-/** The advice in one line: "Series S · Textures −2 levels · DLSS Quality · FG DLSS 2× · Reflex". */
+/** The advice in one line: "Series S · Textures −2 levels · DLSS Quality (K by default) · FG DLSS 2× · Reflex". */
 export function recommendedLine(reco: Recommended): string {
   const of = (key: string): string | undefined => reco.advised.find((item) => item.key === key)?.value
   const parts: string[] = []
@@ -114,7 +114,11 @@ export function recommendedLine(reco: Recommended): string {
   if (texture) parts.push(t('settings.reco.textures', { value: advisedLabel('texture_detail', texture) }))
   const upscaler = of('upscaler')
   const mode = of('upscaler_mode')
-  if (upscaler && mode) parts.push(`${advisedLabel('upscaler', upscaler)} ${advisedLabel('upscaler_mode', mode)}`)
+  if (upscaler && mode) {
+    const name = `${advisedLabel('upscaler', upscaler)} ${advisedLabel('upscaler_mode', mode)}`
+    // The render preset is not part of the advice: the game's default, K, unless the player picked another.
+    parts.push(upscaler === 'dlss' ? t('settings.reco.dlss', { value: name }) : name)
+  }
   const generation = of('frame_generation')
   const generator = of('frame_generator')
   if (generation && generator) {

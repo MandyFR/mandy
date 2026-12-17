@@ -942,6 +942,9 @@ struct Taken {
     blocks: usize,
     takes: u32,
     partial_takes: u32,
+    /// When the mixer took the ring's last block, until one is written again
+    /// (`super::audiothreads::xma_gap`).
+    emptied: Option<Instant>,
 }
 
 /// The mixer's read command must not wait for decoding: it only takes
@@ -1233,6 +1236,11 @@ impl Xma {
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
         context.set_field(9, 0, 5, read);
+        // (The write position is the ring's end: the two meet where it is
+        // empty after a read. A voice whose input has ended runs out so too.)
+        if blocks > 0 && read == context.field(0, 27, 5) % size && context.field(0, 20, 2) != 0 {
+            taken.emptied = Some(Instant::now());
+        }
         if blocks > 0 {
             context.set_field(1, 31, 1, 1);
         }
@@ -1396,7 +1404,10 @@ fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>) ->
 /// Recheck the live read position. A mixer read during decoding may have
 /// freed room, so using the snapshot here could lose that update.
 fn publish(context: Context, size: u32, write: u32, ring: &Mutex<Taken>) {
-    let _ring = lock(ring);
+    let mut taken = lock(ring);
+    if let Some(emptied) = taken.emptied.take() {
+        super::audiothreads::xma_gap(emptied);
+    }
     context.set_field(0, 27, 5, write);
     // Keep our read-offset wrap fix too: an out-of-range read block must
     // not leave a looping stream filling forever.
@@ -1629,6 +1640,7 @@ fn wake_decoder() {
                     // SAFETY: this thread's own priority.
                     unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                 }
+                super::audiothreads::decoder_thread();
                 let mut busy = Vec::new();
                 loop {
                     DIRTY.store(false, Ordering::SeqCst);

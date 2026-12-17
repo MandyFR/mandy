@@ -26,10 +26,9 @@ describe('PATH_FIELDS (legacy pathFields)', () => {
 describe('LAUNCH_FIELDS (legacy launchFields)', () => {
   test('keep the legacy controls', () => {
     expect(field('console').control).toBe('segmented')
-    expect(field('rt').control).toBe('segmented')
     expect(field('useMfgUnlocker').control).toBe('toggle')
     expect(field('subrenderWorkers').control).toBe('select')
-    expect(field('mipBias').control).toBe('decimal')
+    expect(field('textureSharpness').control).toBe('segmented')
     expect(field('streamBudget')).toMatchObject({ control: 'integer', min: 1, unit: 'MB' })
     expect(field('cardBudget')).toMatchObject({ control: 'integer', min: 1, unit: 'MB' })
     expect(field('dstorageCacheGb')).toMatchObject({ control: 'integer', min: 0, unit: 'GB' })
@@ -39,14 +38,15 @@ describe('LAUNCH_FIELDS (legacy launchFields)', () => {
   test('choices are the ones the backend validates (config.rs)', () => {
     expect(field('console').choices).toEqual(['series-s', 'series-x'])
     expect(accepted('console').sort()).toEqual([...field('console').choices!].sort())
-    expect(accepted('rt').sort()).toEqual([...field('rt').choices!].sort())
     expect(accepted('dlss_preset').sort()).toEqual([...field('dlssPreset').choices!].sort())
-    expect(accepted('dlss_int8').sort()).toEqual([...field('dlssInt8').choices!].sort())
+    expect(accepted('texture_sharpness').sort()).toEqual([...field('textureSharpness').choices!].sort())
     expect(field('displayMode')).toMatchObject({ control: 'segmented', choices: ['default', 'borderless', 'windowed'] })
-    expect(field('hdr')).toMatchObject({ control: 'segmented', choices: ['default', 'on', 'off'] })
+    expect(field('hdr')).toMatchObject({ control: 'segmented', choices: ['off', 'on'] })
     expect(accepted('display_mode').sort()).toEqual([...field('displayMode').choices!].sort())
     expect(accepted('hdr').sort()).toEqual([...field('hdr').choices!].sort())
-    expect(field('subrenderWorkers').choices).toEqual(Array.from({ length: 16 }, (_, i) => String(i + 1)))
+    const workers = /const WORKERS: [^=]*= (\d+)\.\.=(\d+);/.exec(config)!
+    const [from, to] = [Number(workers[1]), Number(workers[2])]
+    expect(field('subrenderWorkers').choices).toEqual(Array.from({ length: to - from + 1 }, (_, i) => String(from + i)))
   })
   test('placeholders', () => {
     expect(field('dstorageCacheGb').placeholder).toBe('256')

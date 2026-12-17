@@ -319,6 +319,7 @@ pub extern "system" fn XApuEnqueueCommand(
         }
         NOTIFY => {}
         PROCESS => {
+            super::audiothreads::title_thread("Opus");
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match slot {

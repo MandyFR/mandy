@@ -73,7 +73,7 @@ export function getFieldDimState(key: string, values: Values): { disabled: boole
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
     if (upscaler === 'off') return { disabled: true, reason: 'upscaler-off' }
   }
-  if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
+  if (key === 'dlssPreset' || key === 'ray_reconstruction') {
     if (upscaler === 'off' || upscaler === 'fsr') return { disabled: true, reason: 'dlss-only' }
   }
   if (key === 'upscaler_sharpener') {
@@ -120,6 +120,11 @@ export function advancedWrongParts(text: string): string[] {
  */
 export function advancedCacheDir(text: string): string {
   return parseAdvanced(text).values.get('LEONIDA_CACHE_DIR') ?? ''
+}
+
+/** The value a variable of the advanced options has for a run (the last one passed); '' when it is not there. */
+export function advancedValue(text: string, name: string): string {
+  return parseAdvanced(text).values.get(name)?.trim() ?? ''
 }
 
 /** What the rules below know a card by. */

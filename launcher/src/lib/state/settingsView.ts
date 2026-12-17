@@ -1,7 +1,9 @@
 import type { Config, Definition, LaunchOptions, Values } from '../backend/types'
 import { t, tId, type MessageId } from '../i18n/index.svelte'
 import { choiceId } from '../settings/choices'
+import { holdOf, shownUnder } from '../settings/holds'
 import { SETTINGS_LAYOUT, isDimmed, unplacedDefinitions, type LayoutRow, type SettingsTabId } from '../settings/layout'
+import { graphicsPreset } from '../settings/profile'
 import { f1Choice } from '../settings/rules'
 import type { ThemeId } from './theme'
 
@@ -39,15 +41,24 @@ export function uiSizeOption(size: number | 'auto'): string {
   return size === 'auto' ? 'auto' : String(Math.round(size * 100))
 }
 
+/** A game setting's value as the page shows it: the file's, brought down to what holds it (`holdOf`). */
+function shownSetting(key: string, ctx: RowContext): string {
+  return shownUnder(holdOf(key, ctx.config.launch.advanced), ctx.values[key] ?? 'default')
+}
+
 /** The value of a row and whether it is the default (paths, buttons and unreadable sources are never "changed"). */
 function valueAndDefault(row: LayoutRow, ctx: RowContext): { value: RowValue; isDefault: boolean } {
   const { source } = row
   switch (source.kind) {
     case 'setting': {
-      const value = ctx.values[source.key] ?? 'default'
+      const value = shownSetting(source.key, ctx)
       return { value, isDefault: value === 'default' }
     }
     case 'launch': {
+      if (source.key === 'console') {
+        const value = graphicsPreset(ctx.config.launch, ctx.values)
+        return { value, isDefault: value === ctx.defaultLaunch.console }
+      }
       const current = ctx.config.launch[source.key]
       const value = current === null ? '' : current
       if (source.key === 'advanced') return { value, isDefault: String(current).trim() === '' }
@@ -104,7 +115,7 @@ export function tabModifiedCount(tab: SettingsTabId, ctx: RowContext): number {
   }
   if (tab === 'advanced') {
     count += unplacedDefinitions([...ctx.definitions]).filter(
-      (definition) => !definition.launchOnly && (ctx.values[definition.key] ?? 'default') !== 'default',
+      (definition) => !definition.launchOnly && shownSetting(definition.key, ctx) !== 'default',
     ).length
   }
   return count

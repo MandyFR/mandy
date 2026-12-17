@@ -187,6 +187,23 @@ impl Host {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             });
         }
+        // The lists and constants read through root constant buffers (one compute stage's).
+        for &(s, _) in stages {
+            let lists = s.table_lists.iter().map(|&r| (super::TABLE_LIST_SPACE, r));
+            for (space, r) in lists.chain(s.root_constants.iter().map(|c| (super::ROOT_CONSTANTS_SPACE, c.reg))) {
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: u32::from(r),
+                            RegisterSpace: space,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+            }
+        }
         let mut samplers = Vec::new();
         for &(s, vis) in stages {
             for (n, d) in s.static_samplers.iter().enumerate() {
@@ -606,6 +623,8 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
+        table_lists: Vec::new(),
+        root_constants: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),

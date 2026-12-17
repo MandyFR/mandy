@@ -36,6 +36,10 @@ pub struct Paths {
     pub shader_replace: PathBuf,
 }
 
+/// The recording threads the game takes (`apps/leonida/src/subrender.rs`): its own 5, up to 8. It reads any other count
+/// as 5, with a warning.
+const WORKERS: std::ops::RangeInclusive<u8> = 5..=8;
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LaunchOptions {
@@ -44,20 +48,17 @@ pub struct LaunchOptions {
     pub skip_intro: bool,
     pub stream_budget: Option<u64>,
     pub card_budget: Option<u64>,
-    pub ultimate_edition: bool,
-    pub vice_city_pack: bool,
     pub dlss_preset: String,
-    pub dlss_int8: String,
-    pub rt: String,
-    pub mip_bias: Option<f32>,
+    /// "default" (the game's own textures), "auto-soft" or "auto" (sharper ones with an upscaler): LEONIDA_MIP_BIAS.
+    pub texture_sharpness: String,
+    /// The game's recording threads, one of [`WORKERS`].
     pub subrender_workers: u8,
-    pub ultrawide: bool,
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
     /// "default" (the game's own choice: F1, Alt+Enter), "borderless" or "windowed": LEONIDA_DISPLAY_MODE.
     pub display_mode: String,
-    /// "default" (the game decides), "on" or "off": LEONIDA_HDR.
+    /// "off" (the game's default: nothing passed) or "on": LEONIDA_HDR=1.
     pub hdr: String,
     /// Mandy's advanced options: LEONIDA_* variables as NAME=value, separated by ; or new lines, passed last at
     /// PLAY (they win over the launcher's own).
@@ -72,19 +73,14 @@ impl Default for LaunchOptions {
             skip_intro: false,
             stream_budget: None,
             card_budget: None,
-            ultimate_edition: false,
-            vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
-            dlss_int8: "off".into(),
-            rt: "hardware".into(),
-            mip_bias: None,
+            texture_sharpness: DEFAULT.into(),
             subrender_workers: 8,
-            ultrawide: false,
             dstorage_cache_gb: None,
             use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
             display_mode: DEFAULT.into(),
-            hdr: DEFAULT.into(),
+            hdr: "off".into(),
             advanced: String::new(),
         }
     }
@@ -108,7 +104,7 @@ impl Default for Theme {
 
 /// The languages the launcher's window is translated into (launcher/src/lib/i18n/locales/<code>.json; English is the
 /// source text). The game takes each of them as LEONIDA_LANGUAGE too (pt as its pt-BR).
-pub const LANGUAGES: &[&str] = &["en", "fr", "es", "pt", "de"];
+pub const LANGUAGES: &[&str] = &["en", "fr", "es", "pt", "de", "ru"];
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
@@ -130,6 +126,18 @@ pub struct Config {
     /// saved before the notice existed reads false.
     #[serde(rename = "savesOffered")]
     pub saves_offered: bool,
+    /// What choosing PS5 Pro replaced, kept by the window (`SettingsStore.setGraphicsPreset`) to put it back when
+    /// another console is chosen; none while PS5 Pro is not on.
+    #[serde(rename = "ps5ProReplaced", skip_serializing_if = "Option::is_none")]
+    pub ps5_pro_replaced: Option<Replaced>,
+}
+
+/// Settings a choice wrote, by key, each with the value it had before.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Replaced {
+    pub before: settings::Values,
+    pub wrote: settings::Values,
 }
 
 impl Config {
@@ -197,6 +205,17 @@ impl Config {
                     config.language.clear();
                     changed = true;
                 }
+                // "Game default", a choice until 2.1.0, was the same as "off" in the game.
+                if config.launch.hdr == DEFAULT {
+                    config.launch.hdr = "off".into();
+                    changed = true;
+                }
+                // A count an earlier launcher offered and the game never took: the nearest it takes.
+                let workers = config.launch.subrender_workers.clamp(*WORKERS.start(), *WORKERS.end());
+                if workers != config.launch.subrender_workers {
+                    config.launch.subrender_workers = workers;
+                    changed = true;
+                }
                 // A saved config without the game's folder: look for it once more (a copy added since).
                 if config.paths.game_dir.as_os_str().is_empty()
                     && let Some(dir) = search.find()
@@ -262,36 +281,22 @@ impl Config {
         );
         ensure!(
             matches!(
-                options.dlss_int8.as_str(),
-                "off"
-                    | "auto-precision"
-                    | "auto-performance"
-                    | "m-int8"
-                    | "m-perf"
-                    | "l-int8"
-                    | "l-perf"
+                options.texture_sharpness.as_str(),
+                "default" | "auto-soft" | "auto"
             ),
-            "Choose a supported DLSS INT8 mode"
-        );
-        ensure!(
-            matches!(options.rt.as_str(), "hardware" | "off"),
-            "Choose a ray tracing mode"
+            "Choose a texture sharpness"
         );
         ensure!(
             matches!(options.display_mode.as_str(), "default" | "borderless" | "windowed"),
             "Choose a display mode"
         );
         ensure!(
-            matches!(options.hdr.as_str(), "default" | "on" | "off"),
+            matches!(options.hdr.as_str(), "off" | "on"),
             "Choose an HDR mode"
         );
         ensure!(
-            options.mip_bias.is_none_or(f32::is_finite),
-            "Mip bias must be a finite number"
-        );
-        ensure!(
-            (1..=16).contains(&options.subrender_workers),
-            "Subrender workers must be between 1 and 16"
+            WORKERS.contains(&options.subrender_workers),
+            "Subrender workers must be between 5 and 8"
         );
         for (label, value) in [
             ("Stream budget", options.stream_budget),
@@ -399,7 +404,28 @@ pub fn data_dir(path: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// What a path the launcher needs and that was never chosen says: which one, and where it is chosen ({exe}: `GAME_EXE`).
+/// The front end translates them (`<lang>.backend.json`; scripts/check_i18n.py reads them here) and offers a button to
+/// that page for any text with "is not set. Choose it in Settings" (`missingPath` in src/lib/state/playView.ts).
+const NOT_SET: &[(&str, &str)] = &[
+    ("gameDir", "Your GTA VI folder is not set. Choose it in Settings → Game & Paths: the folder that contains {exe}."),
+    ("leonidaExe", "leonida.exe (Mandy core) is not set. Choose it in Settings → Game & Paths."),
+    ("dataDir", "The data folder (saves and settings) is not set. Choose it in Settings → Game & Paths."),
+    ("cacheDir", "The shader cache folder is not set. Choose it in Settings → Game & Paths."),
+];
+
+/// Refuses an empty path the launcher needs, by name (`NOT_SET`).
+pub fn ensure_set(key: &str, path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty()
+        && let Some((_, text)) = NOT_SET.iter().find(|(name, _)| *name == key)
+    {
+        anyhow::bail!(text.replace("{exe}", GAME_EXE));
+    }
+    Ok(())
+}
+
 pub fn validate_path(key: &str, path: &Path) -> Result<()> {
+    ensure_set(key, path)?;
     match key {
         "gameDir" => {
             ensure!(
@@ -649,29 +675,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dlss_int8_defaults_to_off_and_validates_modes() {
-        let mut config: Config =
-            serde_json::from_str(r#"{"launch": {"dlssPreset": "K"}}"#).unwrap();
-        assert_eq!(config.launch.dlss_int8, "off");
-        for mode in [
-            "off",
-            "auto-precision",
-            "auto-performance",
-            "m-int8",
-            "m-perf",
-            "l-int8",
-            "l-perf",
-        ] {
-            config.launch.dlss_int8 = mode.into();
+    fn texture_sharpness_is_the_games_own_by_default_and_takes_three_values() {
+        let mut config: Config = serde_json::from_str(r#"{"launch": {"dlssPreset": "K"}}"#).unwrap();
+        assert_eq!(config.launch.texture_sharpness, "default");
+        for value in ["default", "auto-soft", "auto"] {
+            config.launch.texture_sharpness = value.into();
             config.validate().unwrap();
         }
-        config.launch.dlss_int8 = "unsupported".into();
-        assert_eq!(
-            config.validate().unwrap_err().to_string(),
-            "Choose a supported DLSS INT8 mode"
-        );
+        config.launch.texture_sharpness = "-1.5".into();
+        assert_eq!(config.validate().unwrap_err().to_string(), "Choose a texture sharpness");
     }
 
+    /// The options that did nothing in the game (2.1.0) are gone: a config that has them loads, with its other values,
+    /// and is saved back without them; a count of recording threads the game does not take comes to the nearest.
+    #[test]
+    fn an_older_config_with_the_dead_options_loads_and_drops_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        let dead = r#""ultimateEdition": true, "viceCityPack": true, "dlssInt8": "m-int8", "rt": "off", "mipBias": -0.5, "ultrawide": true"#;
+        for (saved, workers) in [(12, 8), (3, 5), (6, 6)] {
+            let launch = format!(r#"{{"launch": {{"console": "series-x", "hdr": "default", "subrenderWorkers": {saved}, {dead}}}}}"#);
+            fs::write(&path, launch).unwrap();
+            let config = Config::load(dir.path()).unwrap();
+            assert_eq!(config.launch.console, "series-x");
+            assert_eq!(config.launch.subrender_workers, workers, "{saved}");
+            assert_eq!(config.launch.hdr, "off", "Game default was off in the game");
+            config.save(dir.path()).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            for key in ["ultimateEdition", "viceCityPack", "dlssInt8", "\"rt\"", "mipBias", "ultrawide"] {
+                assert!(!text.contains(key), "{key} in {text}");
+            }
+        }
+    }
 
     /// DLSS 5 (Neural Rendering) is the game's `neural_rendering` in settings.ini now (shared with its F1 menu): the
     /// switch an older launcher kept in launcher-config.json (`dlssNr`) is read without error, ignored, and not saved.
@@ -691,15 +726,15 @@ mod tests {
     }
 
     #[test]
-    fn display_mode_and_hdr_read_as_game_default_when_missing_and_validate_their_choices() {
+    fn display_mode_and_hdr_read_as_the_games_default_when_missing_and_validate_their_choices() {
         // A config saved before the two rows existed.
         let mut config: Config =
             serde_json::from_str(r#"{"launch": {"console": "series-x"}}"#).unwrap();
         assert_eq!(config.launch.display_mode, "default");
-        assert_eq!(config.launch.hdr, "default");
+        assert_eq!(config.launch.hdr, "off");
         let json = serde_json::to_value(&config.launch).unwrap();
         assert_eq!(json["displayMode"], "default");
-        assert_eq!(json["hdr"], "default");
+        assert_eq!(json["hdr"], "off");
         for mode in ["default", "borderless", "windowed"] {
             config.launch.display_mode = mode.into();
             config.validate().unwrap();
@@ -707,7 +742,7 @@ mod tests {
         config.launch.display_mode = "fullscreen".into();
         assert_eq!(config.validate().unwrap_err().to_string(), "Choose a display mode");
         config.launch.display_mode = "default".into();
-        for hdr in ["default", "on", "off"] {
+        for hdr in ["off", "on"] {
             config.launch.hdr = hdr.into();
             config.validate().unwrap();
         }
@@ -740,6 +775,26 @@ mod tests {
     }
 
     #[test]
+    fn a_path_never_chosen_is_named_with_where_to_choose_it() {
+        let said = |key: &str, path: &str| validate_path(key, Path::new(path)).unwrap_err().to_string();
+        assert_eq!(
+            said("gameDir", ""),
+            "Your GTA VI folder is not set. Choose it in Settings → Game & Paths: the folder that contains game_scarlett_master.exe."
+        );
+        for (key, name) in [("leonidaExe", "leonida.exe"), ("dataDir", "data folder"), ("cacheDir", "shader cache folder")] {
+            let text = said(key, "");
+            assert!(text.contains(name), "{text}");
+            assert!(text.contains("is not set. Choose it in Settings → Game & Paths"), "{text}");
+        }
+        // A relative one keeps its own words, and an optional one may stay empty.
+        for key in ["gameDir", "leonidaExe", "dataDir", "cacheDir"] {
+            assert_eq!(said(key, "game"), "Choose an absolute path", "{key}");
+        }
+        validate_path("shaderReplace", Path::new("")).unwrap();
+        validate_path("mfgUnlocker", Path::new("")).unwrap();
+    }
+
+    #[test]
     fn language_is_kept_validated_and_an_unknown_one_follows_windows() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::initial(dir.path());
@@ -757,7 +812,7 @@ mod tests {
         let path = dir.path().join("launcher-config.json");
         let text = fs::read_to_string(&path)
             .unwrap()
-            .replace("\"language\": \"de\"", "\"language\": \"xx\"");
+            .replace("\"language\": \"ru\"", "\"language\": \"xx\"");
         fs::write(&path, text).unwrap();
         assert_eq!(Config::load(dir.path()).unwrap().language, "");
     }
@@ -784,6 +839,19 @@ mod tests {
             Config::load(dir.path()).unwrap().theme.colors["accent"],
             "#333333"
         );
+    }
+
+    /// What PS5 Pro replaced is kept over a restart of the launcher, and a config without it has none.
+    #[test]
+    fn what_ps5_pro_replaced_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(dir.path());
+        config.save(dir.path()).unwrap();
+        assert!(!fs::read_to_string(dir.path().join("launcher-config.json")).unwrap().contains("ps5ProReplaced"));
+        let of = |value: &str| settings::Values::from([("upscaler".into(), value.into())]);
+        config.ps5_pro_replaced = Some(Replaced { before: of("fsr"), wrote: of("dlss") });
+        config.save(dir.path()).unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap().ps5_pro_replaced, config.ps5_pro_replaced);
     }
 
     /// A config an older launcher saved, with the bindings file path it kept (`paths.bindings`, gone since the keys

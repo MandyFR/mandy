@@ -46,7 +46,7 @@ pub enum Kind {
     World,
 }
 
-/// A text in the launcher's five languages.
+/// A text in the launcher's six languages.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Texts {
@@ -55,6 +55,7 @@ pub struct Texts {
     pub de: String,
     pub es: String,
     pub pt: String,
+    pub ru: String,
 }
 
 /// Where a part of an archive goes: `from` names a file (its path in the archive, or the end of that path after
@@ -761,7 +762,7 @@ mod tests {
 
     fn texts() -> Texts {
         let text = || "Sample".to_owned();
-        Texts { en: text(), fr: text(), de: text(), es: text(), pt: text() }
+        Texts { en: text(), fr: text(), de: text(), es: text(), pt: text(), ru: text() }
     }
 
     fn entry(id: &str, assets: Vec<Asset>) -> Mod {
@@ -896,7 +897,9 @@ mod tests {
             );
             assert!(entry.repo.starts_with("https://github.com/") && !entry.repo.ends_with('/'), "{}", entry.repo);
             let d = &entry.description;
-            for (lang, text) in [("en", &d.en), ("fr", &d.fr), ("de", &d.de), ("es", &d.es), ("pt", &d.pt)] {
+            for (lang, text) in
+                [("en", &d.en), ("fr", &d.fr), ("de", &d.de), ("es", &d.es), ("pt", &d.pt), ("ru", &d.ru)]
+            {
                 assert!(text.trim().len() > 20, "{} has no {lang} description", entry.id);
             }
             assert!(!entry.assets.is_empty(), "{}", entry.id);
@@ -931,8 +934,8 @@ mod tests {
         let names = [concat!("la", "rp"), concat!("dar", "ner"), concat!("vic", "tory")];
         for entry in catalogue().unwrap() {
             let d = &entry.description;
-            let mut texts =
-                vec![&entry.id, &entry.name, &entry.author, &entry.version, &entry.repo, &d.en, &d.fr, &d.de, &d.es, &d.pt];
+            let mut texts = vec![&entry.id, &entry.name, &entry.author, &entry.version, &entry.repo];
+            texts.extend([&d.en, &d.fr, &d.de, &d.es, &d.pt, &d.ru]);
             texts.extend(entry.needs.iter());
             for asset in &entry.assets {
                 texts.push(&asset.name);

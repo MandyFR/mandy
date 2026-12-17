@@ -131,11 +131,22 @@ pub(crate) struct Shadow {
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
+    /// The copy's bytes in card memory the CPU maps, to be written and
+    /// never read (`crate::cardwrite`): the fed heap's with
+    /// `LEONIDA_FED_INPLACE`; a buffer object's and a taken buffer's (no
+    /// readback object's, none of the alias pool's) with
+    /// `LEONIDA_HOSTCOPY_INPLACE` ([`mapped_host_copy`]). `data` stays
+    /// null: no reader of copies finds a CPU pointer here. Dropped with the
+    /// copy, never cloned out of it: the mapping holds its buffer.
+    inplace: Option<crate::cardwrite::CardBytes>,
     /// Of such a copy: a buffer object the CPU writes and the GPU only
     /// reads (`crate::bufobj`). Shaped as the copy of memory the GPU owns,
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Of such a copy, with `LEONIDA_BUFOBJ_WRITTEN_PAGES`: what its last
+    /// close asked the write watch ([`Pages`]).
+    pages: Pages,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -425,6 +436,141 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MAPPED[0].fetch_sub(size, Ordering::Relaxed);
     } else {
         MAPPED[1].fetch_add(1, Ordering::Relaxed);
+    }
+    made
+}
+
+/// The most bytes of host copies alive in card memory the CPU maps
+/// (`LEONIDA_HOSTCOPY_INPLACE`): past it copies are made and fed as before.
+const HOSTCOPY_INPLACE_MOST: u64 = 1 << 30;
+
+/// Bytes of such copies alive (on 64 KiB each): counted when one is made
+/// ([`mapped_host_copy`]), given back when it is dropped
+/// (`impl Drop for Shadow`).
+pub(crate) static HOSTCOPY_LIVE: crate::cardwrite::Live = crate::cardwrite::Live::new();
+
+/// Such copies made since the start, and those not made by reason.
+pub(crate) static HOSTCOPY_INPLACE: crate::cardwrite::Tally = crate::cardwrite::Tally::new();
+
+/// Which host copy is asked for in card memory the CPU maps.
+#[derive(Clone, Copy)]
+enum MappedCopy {
+    /// A buffer object's ([`Shadow::uploaded_copy`]); `reuse`: its range in
+    /// a shared heap may have been placed before. Such a range is zeroed
+    /// when the buffer is placed, but for its first `first` bytes: those
+    /// the copy's first upload writes, under [`OWNED_SENDS`] taken before
+    /// the copy is stored where another thread finds it ([`first_sends`],
+    /// [`upload_in_place`]). 0 where no such upload follows.
+    Object { reuse: bool, first: u64 },
+    /// A taken buffer's ([`Shadow::owned_copy`]).
+    Taken,
+}
+
+/// Whether [`Shadow::owned_copy`] asks for its copy in card memory the CPU
+/// maps: of a taken buffer (`taken`; no window, no other memory the GPU
+/// owns: nothing uploads to those) that is no readback object (`readback`:
+/// its uploads go on the graphics queue behind their writers, as before).
+fn taken_in_place(taken: bool, readback: bool) -> bool {
+    taken && !readback
+}
+
+/// With `asked` (`LEONIDA_HOSTCOPY_INPLACE`): a host copy's buffer of
+/// `size` bytes (on 64 KiB) in card memory the CPU maps, its mapping
+/// (written, never read: `crate::cardwrite`), and its place in a shared
+/// heap if it has one. Zeroed, but for the bytes a buffer object's copy
+/// says its first upload writes, in a range placed before
+/// ([`MappedCopy::Object`]). `None`, counted by reason and said the first
+/// time, where it is not to be there (`crate::cardwrite::route`: no such
+/// heaps, the NVAPI route, Wine, past [`HOSTCOPY_INPLACE_MOST`] alive, no
+/// room on the card) or the host refused: the caller makes the copy as
+/// before. The bytes are counted alive ([`HOSTCOPY_LIVE`]) until the copy
+/// that takes the mapping is dropped (`impl Drop for Shadow`): the caller
+/// puts it in a copy with nothing that can fail in between.
+fn mapped_host_copy(
+    asked: bool,
+    size: u64,
+    kind: MappedCopy,
+) -> Option<(ID3D12Resource, crate::cardwrite::CardBytes, Option<crate::ownedslab::Placed>)> {
+    mapped_host_copy_capped(asked, size, kind, HOSTCOPY_INPLACE_MOST)
+}
+
+/// [`mapped_host_copy`] with `most`, the most bytes of such copies alive (a
+/// test hands a cap of its own to see each refusal).
+fn mapped_host_copy_capped(
+    asked: bool,
+    size: u64,
+    kind: MappedCopy,
+    most: u64,
+) -> Option<(ID3D12Resource, crate::cardwrite::CardBytes, Option<crate::ownedslab::Placed>)> {
+    if !asked {
+        return None;
+    }
+    let host = host()?;
+    let (reuse, written, enhanced) = match kind {
+        MappedCopy::Object { reuse, first } => (reuse, first, false),
+        MappedCopy::Taken => (false, 0, true),
+    };
+    let room = || crate::cardmem::may_place(size);
+    counted_mapped(&HOSTCOPY_LIVE, &HOSTCOPY_INPLACE, size, most, host.card_mapped_kind(), crate::host::on_wine(), room, || {
+        // Each kind by the creation call it has outside card memory the
+        // CPU maps, so its barrier model is the same: placed with other
+        // such copies when small, else committed.
+        crate::ownedslab::mapped_copy(size, reuse, written, enhanced).map(|(buffer, card, placed)| (buffer, card, Some(placed))).or_else(|| {
+            let committed = if enhanced {
+                host.owned_title_buffer_mapped(size)
+            } else {
+                host.uav_buffer_mapped(crate::hostmem::Pool::Copies, size)
+            };
+            committed.map(|(buffer, card)| (buffer, card, None))
+        })
+    })
+}
+
+/// What `make` makes, a host copy of `size` bytes in card memory the CPU
+/// maps, counted around it: asked only where the copy may be there
+/// (`crate::cardwrite::route` with the host's `kind` of such memory and
+/// `wine`, then `most` bytes alive at most in `live`, then `room` on the
+/// card), its bytes counted alive in `live` from the cap's answer on.
+/// `None`, counted in `tally` by reason and said the first time, where it
+/// may not be there or `make` made nothing (the host refused the heap, the
+/// buffer or the mapping): the bytes the cap counted are then given back,
+/// whichever of the two came after it. The counts and the host's answers
+/// are the caller's, so that a test sees each way out with its own.
+#[allow(clippy::too_many_arguments)]
+fn counted_mapped<T>(
+    live: &crate::cardwrite::Live,
+    tally: &crate::cardwrite::Tally,
+    size: u64,
+    most: u64,
+    kind: Option<crate::cardwrite::MappedKind>,
+    wine: bool,
+    room: impl FnOnce() -> bool,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    use crate::cardwrite::Refused;
+    let refuse = |why: Refused| {
+        if tally.refused(why) {
+            tracing::info!(
+                size,
+                "host copies: one not made in card memory the CPU maps ({}): made and fed as before (said once)",
+                why.words()
+            );
+        }
+    };
+    if let Err(why) = crate::cardwrite::route(kind, wine, || live.reserve(size, most), room) {
+        // The cap passed and counted the bytes; the room then refused them.
+        if why == Refused::NoRoom {
+            live.release(size);
+        }
+        refuse(why);
+        return None;
+    }
+    let made = make();
+    if made.is_none() {
+        live.release(size);
+        refuse(Refused::Host);
+    } else {
+        tally.made(size);
     }
     made
 }
@@ -1487,6 +1633,11 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        // A host copy in card memory the CPU maps (not the fed heap, which
+        // is not counted there): its bytes are no longer alive.
+        if self.host_copy_in_place() {
+            HOSTCOPY_LIVE.release(self.len.next_multiple_of(1 << 16));
+        }
         let window = self.window;
         if self.mapped {
             MAPPED[0].fetch_sub(self.len, Ordering::Relaxed);
@@ -1893,8 +2044,19 @@ impl Shadow {
             self.owned_use(list, address, len, ask);
             return;
         }
-        let len = len.min(self.start + self.len - address);
-        list.defer_refresh(self, address as usize, len as usize, ask);
+        let (address, len) = self.refreshed_range(address, len);
+        list.defer_refresh(self, address, len, ask);
+    }
+
+    /// The range (address, bytes) [`Shadow::refresh`] of `len` bytes at
+    /// `address` brings up to date: what of them the copy has.
+    pub(crate) fn refreshed_range(&self, address: u64, len: u64) -> (usize, usize) {
+        (address as usize, len.min(self.start + self.len - address) as usize)
+    }
+
+    /// Whether the copy is a buffer object's (`crate::bufobj`).
+    pub(crate) fn of_object(&self) -> bool {
+        self.uploaded.is_some()
     }
 
     /// Diagnostics (the bind path's repeat check, `crate::draw`): whether
@@ -1985,6 +2147,12 @@ impl Shadow {
         })
     }
 
+    /// A copy of nothing, for a bench of what asks for copies.
+    #[cfg(test)]
+    pub(crate) fn for_bench(buffer: ID3D12Resource, data: *mut u8, start: u64, len: u64) -> Shadow {
+        Shadow::new(buffer, data, 0, start, len)
+    }
+
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -2019,7 +2187,9 @@ impl Shadow {
             pieces: false,
             fed: false,
             lines: None,
+            inplace: None,
             uploaded: None,
+            pages: Pages::default(),
             readback: None,
             held: Default::default(),
             slab: None,
@@ -2062,6 +2232,13 @@ impl Shadow {
     /// placed in a heap shared with other such copies, in a range never
     /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
+        Shadow::owned_copy_asked(start, len, window, crate::perf_flags::hostcopy_inplace())
+    }
+
+    /// [`Shadow::owned_copy`] with `inplace`, whether a taken buffer's copy
+    /// is asked for in card memory the CPU maps (a test asks without the
+    /// switch).
+    fn owned_copy_asked(start: u64, len: u64, window: bool, inplace: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|place| {
             let buffer = match &place {
@@ -2080,10 +2257,29 @@ impl Shadow {
             }
             buffer
         });
+        let mut slab = None;
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        let readback = if taken { crate::copyback::readbacks::of(start as usize, len as usize) } else { None };
+        let mut card = None;
+        // A taken buffer that is no readback object and was not placed in
+        // the alias pool's heap: in card memory the CPU maps when asked and
+        // possible (`LEONIDA_HOSTCOPY_INPLACE`), zeroed as a committed
+        // buffer is. A buffer of the alias pool whose placement there was
+        // refused (`crate::poolheap::refused`) comes here like any other:
+        // it gets a copy of its own, as it did before this arm, fed by
+        // uploads then and written in place now if it is a taken buffer.
+        let pooled = pooled.or_else(|| {
+            if !taken_in_place(taken, readback.is_some()) {
+                return None;
+            }
+            let (buffer, bytes, placed) = mapped_host_copy(inplace, size, MappedCopy::Taken)?;
+            slab = placed;
+            card = Some(bytes);
+            Some(buffer)
+        });
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
-        let mut slab = None;
-        let pooled = pooled.or_else(|| {
+        let pooled = pooled.or_else(|| crate::copyslab::owned_buffer(size)).or_else(|| {
             let (heap, offset, placed) = crate::ownedslab::place(size)?;
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
@@ -2103,7 +2299,8 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        shadow.inplace = card;
+        shadow.taken = taken;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {
@@ -2112,7 +2309,7 @@ impl Shadow {
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
             TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
-            shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
+            shadow.readback = readback;
         }
         tracing::trace!(
             start = format_args!("{start:#x}"),
@@ -2141,9 +2338,41 @@ impl Shadow {
     /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
     /// its bytes go up from title memory through the feed. Not counted with
     /// the copies of memory the GPU owns.
-    fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
+    ///
+    /// With `inplace` (`LEONIDA_FED_INPLACE`) and a host that allows it, the
+    /// heap is one of card memory the CPU maps and the copy keeps the
+    /// buffer's mapping ([`Shadow::inplace`]): the feed writes there. Else
+    /// as before.
+    fn fed_copy(start: u64, len: u64, inplace: bool) -> Option<Shadow> {
+        Shadow::fed_copy_capped(start, len, inplace, crate::heapfeed::INPLACE_MOST)
+    }
+
+    /// [`Shadow::fed_copy`] with `most`, the most bytes of the heap made in
+    /// card memory the CPU maps (a test hands a cap of its own to see the
+    /// copy made as before).
+    fn fed_copy_capped(start: u64, len: u64, inplace: bool, most: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        let mapped = if inplace {
+            host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size, LEAD, most, &crate::heapfeed::INPLACE)
+        } else {
+            None
+        };
+        let (buffer, heap, card) = match mapped {
+            Some((buffer, heap, card)) => (buffer, heap, Some(card)),
+            None => {
+                // (Info: the switch is on by default, and many PCs have no such memory.)
+                if inplace {
+                    tracing::info!(
+                        "the fed graphics heap: LEONIDA_FED_INPLACE is on and its card buffer is not in card memory the \
+                         CPU maps; fed by copies as before ({})",
+                        crate::heapfeed::INPLACE.words()
+                    );
+                }
+                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+                (buffer, heap, None)
+            }
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2152,6 +2381,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.fed = true;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
+        shadow.inplace = card;
         Some(shadow)
     }
 
@@ -2226,6 +2456,25 @@ impl Shadow {
         self.fed
     }
 
+    /// The copy's bytes in card memory the CPU maps, if it was made there:
+    /// lent to the fed heap's first fill, which keeps a clone for the feed
+    /// to write in place instead of queueing copies. Asked with the token
+    /// only that fill can make (`crate::heapfeed::FirstFill`): the fed copy
+    /// is held by many (`crate::heapfeed::holding`, `copy_holding`), and
+    /// none of them gets a writer out of it.
+    pub(crate) fn inplace(&self, _: &crate::heapfeed::FirstFill) -> Option<&crate::cardwrite::CardBytes> {
+        self.inplace.as_ref()
+    }
+
+    /// Whether this is a buffer object's or a taken buffer's copy in card
+    /// memory the CPU maps (`LEONIDA_HOSTCOPY_INPLACE`, [`mapped_host_copy`]):
+    /// its uploads are written in place ([`upload_in_place`]) and its bytes
+    /// are counted alive ([`HOSTCOPY_LIVE`]). Not the fed heap, which keeps
+    /// such a mapping too and is written by the feed.
+    fn host_copy_in_place(&self) -> bool {
+        self.inplace.is_some() && !self.fed
+    }
+
     /// Whether what shaders write stays in the host buffer with nothing to
     /// declare, compare or copy back: the fed heap (its card buffer holds
     /// the card's writes alone).
@@ -2259,20 +2508,48 @@ impl Shadow {
     /// Its range in a shared heap may have been placed before (`reuse`,
     /// `crate::ownedslab::card_copy`): its first upload then sends the
     /// whole buffer ([`first_len`]).
+    ///
+    /// With `LEONIDA_HOSTCOPY_INPLACE` and a host that allows it, the buffer
+    /// is in card memory the CPU maps and the copy keeps its mapping
+    /// ([`mapped_host_copy`]): its uploads are written in place.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>, reuse: bool) -> Option<Shadow> {
+        Shadow::uploaded_copy_asked(object, reuse, crate::perf_flags::hostcopy_inplace())
+    }
+
+    /// [`Shadow::uploaded_copy`] with `inplace`, whether the copy is asked
+    /// for in card memory the CPU maps (a test asks without the switch).
+    fn uploaded_copy_asked(object: Arc<crate::bufobj::Object>, reuse: bool, inplace: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        // Placed with other copies with `LEONIDA_SHADOW_SLABS`, else
-        // committed (`crate::ownedslab::card_copy`; timed, `crate::stallcost`).
-        let (buffer, slab) = crate::stallcost::timed(crate::stallcost::Kind::CopyBuffer, || {
+        // Timed and counted once a copy (`crate::stallcost`), wherever it
+        // is made.
+        let (buffer, slab, card) = crate::stallcost::timed(crate::stallcost::Kind::CopyBuffer, || {
+            // In card memory the CPU maps when asked and possible
+            // (`LEONIDA_HOSTCOPY_INPLACE`).
+            if let Some((buffer, card, placed)) = mapped_host_copy(inplace, size, MappedCopy::Object { reuse, first: len }) {
+                crate::stallcost::count(if placed.is_some() {
+                    crate::stallcost::Count::Placed
+                } else {
+                    crate::stallcost::Count::Committed
+                });
+                return Some((buffer, placed, Some(card)));
+            }
+            // Cleared by the card where its range was placed before, ahead of
+            // its first upload (`crate::copyslab`).
+            if let Some(buffer) = crate::copyslab::uploaded_buffer(size) {
+                crate::stallcost::count(crate::stallcost::Count::Placed);
+                return Some((buffer, None, None));
+            }
+            // Placed with other copies with `LEONIDA_SHADOW_SLABS`, else
+            // committed (`crate::ownedslab::card_copy`).
             match crate::ownedslab::card_copy(size, reuse) {
                 Some((buffer, placed)) => {
                     crate::stallcost::count(crate::stallcost::Count::Placed);
-                    Some((buffer, Some(placed)))
+                    Some((buffer, Some(placed), None))
                 }
                 None => {
                     crate::stallcost::count(crate::stallcost::Count::Committed);
-                    Some((host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None))
+                    Some((host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None))
                 }
             }
         })?;
@@ -2284,6 +2561,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.uploaded = Some(object);
         shadow.slab = slab;
+        shadow.inplace = card;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -3910,12 +4188,199 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
             .filter(|s| s.uploaded.is_some())
     };
     match shadow {
+        Some(shadow) if crate::perf_flags::bufobj_written_pages() => written_pages_up(&shadow),
         Some(shadow) => {
             owned_upload(&shadow, Upload::Written);
             crate::bufobj::Closed::Sent
         }
         None => crate::bufobj::Closed::BeforeUse,
     }
+}
+
+/// Which of a buffer object's pages its copy lacks, for
+/// `LEONIDA_BUFOBJ_WRITTEN_PAGES` ([`written_pages_up`]).
+#[derive(Default)]
+struct Pages {
+    /// The asking (`crate::watch::written_spans`) whose later writes the
+    /// copy lacks: 0 before the first close, which sends the whole object;
+    /// [`NOT_ASKED`] for memory that is not write-watched, whose closes all
+    /// do. Locked from the asking until the upload is queued (or written in
+    /// place): two closes send their pages in the order they asked.
+    since: Mutex<u64>,
+    /// An upload did not go up for want of upload memory ([`no_upload`]):
+    /// the next close sends the whole object.
+    missed: std::sync::atomic::AtomicBool,
+}
+
+const NOT_ASKED: u64 = u64::MAX;
+
+/// What a close sends of an object of `len` bytes: all of it, or spans.
+#[derive(Debug, PartialEq, Eq)]
+enum Closing {
+    Whole,
+    Nothing,
+    /// The spans, sorted and apart, and their bytes.
+    Spans(Vec<(usize, usize)>, u64),
+}
+
+impl Pages {
+    /// What the close under way sends, `since` this copy's under its lock
+    /// and `ask` the asking from it. The spans only while they are under
+    /// three quarters of the object: past that one copy of it costs less.
+    fn closing(
+        &self,
+        since: &mut u64,
+        len: u64,
+        ask: impl FnOnce(u64) -> Option<(u64, Vec<(usize, usize)>)>,
+    ) -> Closing {
+        if self.missed.swap(false, Ordering::AcqRel) && *since != NOT_ASKED {
+            *since = 0;
+        }
+        if *since == NOT_ASKED {
+            return Closing::Whole;
+        }
+        let Some((now, spans)) = ask(*since) else {
+            *since = NOT_ASKED;
+            return Closing::Whole;
+        };
+        if std::mem::replace(since, now) == 0 {
+            return Closing::Whole;
+        }
+        let bytes: u64 = spans.iter().map(|&(a, b)| (b - a) as u64).sum();
+        if bytes == 0 {
+            Closing::Nothing
+        } else if bytes * 4 >= len * 3 {
+            Closing::Whole
+        } else {
+            Closing::Spans(spans, bytes)
+        }
+    }
+}
+
+/// Closes by [`written_pages_up`] since the last line: that sent the whole
+/// object, nothing, spans; the spans, their bytes, and the bytes of those
+/// objects they left out (nothing sent: all).
+static PAGES_UP: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// [`PAGES_UP`] a frame, with the logged report.
+pub(crate) fn written_pages_line(frames: f64) {
+    if frames <= 0.0 || !crate::perf_flags::bufobj_written_pages() {
+        return;
+    }
+    let [whole, nothing, partial, spans, bytes, spared] = PAGES_UP.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "buffer objects' written pages (LEONIDA_BUFOBJ_WRITTEN_PAGES), per frame over {frames:.0} frames: {whole:.1} closes sent \
+         the whole object, {nothing:.1} nothing (no page written), {partial:.1} pages alone: {spans:.1} spans of {:.2} MB; {:.2} MB \
+         left out",
+        bytes / 1048576.0,
+        spared / 1048576.0
+    );
+}
+
+/// A close of a write lock on the buffer object of the copy `shadow`, with
+/// `LEONIDA_BUFOBJ_WRITTEN_PAGES`: the pages written since the last close
+/// go up, the rest the copy holds already. The whole object at its first
+/// close, where no asking is to compare with; where its memory is not
+/// write-watched; and after an upload that did not go up.
+///
+/// Each upload holds the bytes as they are after its asking, and a write
+/// after that asking is the next one's: what the copy lacks is always in
+/// the pages the next asking names. What the card reads when is as before:
+/// the spans go in one section of [`OWNED_SENDS`] to the same queue, in the
+/// order of the closes, ahead of the same submission.
+/// Adapted from a GPL-3.0 port (see docs/credits.md).
+fn written_pages_up(shadow: &Arc<Shadow>) -> crate::bufobj::Closed {
+    let mut since = shadow.pages.since.lock().unwrap_or_else(|e| e.into_inner());
+    let what = shadow.pages.closing(&mut since, shadow.len, |since| {
+        crate::watch::written_spans(shadow.start as usize, shadow.len as usize, since)
+    });
+    let count = |i: usize, n: u64| PAGES_UP[i].fetch_add(n, Ordering::Relaxed);
+    match what {
+        Closing::Whole => {
+            count(0, 1);
+            owned_upload(shadow, Upload::Written);
+            crate::bufobj::Closed::Sent
+        }
+        Closing::Nothing => {
+            count(1, 1);
+            count(5, shadow.len);
+            crate::bufobj::Closed::Unwritten
+        }
+        Closing::Spans(spans, bytes) => {
+            count(2, 1);
+            count(3, spans.len() as u64);
+            count(4, bytes);
+            count(5, shadow.len - bytes);
+            spans_up(shadow, &spans, bytes);
+            crate::bufobj::Closed::Sent
+        }
+    }
+}
+
+/// [`owned_upload`] of `spans` of the buffer object's copy `shadow` alone
+/// (sorted, apart, relative to its start, `bytes` in all): one piece of
+/// upload memory for all of them, or written in place.
+fn spans_up(shadow: &Arc<Shadow>, spans: &[(usize, usize)], bytes: u64) {
+    let start = shadow.start as usize;
+    if let Some(card) = &shadow.inplace {
+        let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let wrote = spans_in_place(&sends, card, start, spans);
+        drop(sends);
+        crate::bufobj::counted(crate::bufobj::Sent::Close, bytes);
+        IN_PLACE[0].fetch_add(1, Ordering::Relaxed);
+        IN_PLACE[1].fetch_add(bytes, Ordering::Relaxed);
+        if !wrote {
+            IN_PLACE[4].fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
+    let mut made: Option<crate::staging::Made> = None;
+    loop {
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        match sends.staging.cut_from(bytes, &mut made) {
+            Ok(crate::staging::Piece { buffer: upload, offset, data, arena }) => {
+                // SAFETY: the upload memory's mapping, `bytes` bytes at least.
+                let mut into = unsafe { std::slice::from_raw_parts_mut(data, bytes as usize) };
+                let mut offset = offset;
+                for &(a, b) in spans {
+                    let (dst, rest) = std::mem::take(&mut into).split_at_mut(b - a);
+                    into = rest;
+                    if !crate::host::read_title((start + a) as *const u8, dst) {
+                        dst.fill(0);
+                    }
+                    let len = dst.len() as u64;
+                    sends.sends.push(OwnedSend { copy: shadow.clone(), upload: upload.clone(), offset, at: a as u64, len, arena });
+                    offset += len;
+                }
+                OWNED_WAITING.store(true, Ordering::Release);
+                drop(sends);
+                drop(made);
+                crate::bufobj::counted(crate::bufobj::Sent::Close, bytes);
+                return;
+            }
+            Err(want) => {
+                drop(sends);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        no_upload(shadow);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// [`in_place`] of the spans of title memory at `start` alone.
+fn spans_in_place(_held: &Sends, card: &crate::cardwrite::CardBytes, start: usize, spans: &[(usize, usize)]) -> bool {
+    let mut wrote = true;
+    for &(a, b) in spans {
+        wrote &= card.write_title(a, start + a, b - a) != crate::cardwrite::Wrote::Outside;
+    }
+    crate::cardwrite::fence();
+    wrote
 }
 
 /// The taken buffer at `start` (`crate::wcheap`) closed a write lock: the
@@ -4010,12 +4475,14 @@ pub(crate) enum Upload {
 
 /// An upload of title memory to a copy in the card's memory, waiting for
 /// the next submission ([`owned_sends`]): the caller copies `len` bytes
-/// from `offset` in `upload` to the start of `copy` ahead of the
-/// submission's lists.
+/// from `offset` in `upload` to `at` in `copy` ahead of the submission's
+/// lists.
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
+    /// 0 but for a buffer object's pages sent alone ([`spans_up`]).
+    pub(crate) at: u64,
     pub(crate) len: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
@@ -4050,12 +4517,101 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     }
 }
 
-/// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
+/// Whether [`OWNED_SENDS`] may hold any, or a copy's first upload written
+/// in place may be under way under that lock ([`first_sends`], which
+/// queues nothing): asked at every submission, which then takes the lock
+/// ([`owned_sends`]) and so goes after the uploads queued and after that
+/// write and its fence.
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Uploads of taken buffers' bytes since the start, by [`Upload`]: count
 /// and bytes each, then those that found no upload buffer.
 pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Since the last time they were taken ([`in_place_taken`]): uploads
+/// written in place of buffer objects and their bytes, of taken buffers
+/// and their bytes, and uploads that did not fit their mapping (never
+/// expected: a mapping is its buffer's length, the copy's or more).
+static IN_PLACE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// [`IN_PLACE`], taken (`crate::copyshare`'s minute line).
+pub(crate) fn in_place_taken() -> [u64; 5] {
+    IN_PLACE.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
+}
+
+/// `len` bytes of title memory at `src` into a copy's mapping `card`, under
+/// [`OWNED_SENDS`] (`_held`: a later write holds later bytes, whichever
+/// threads write), then the store fence, before that lock is let go. A
+/// source that cannot be read goes in as zeros, as into upload memory.
+/// False if the bytes do not fit the mapping (nothing written). The
+/// mapping is written and never read (`crate::cardwrite`).
+fn in_place(_held: &Sends, card: &crate::cardwrite::CardBytes, src: usize, len: usize) -> bool {
+    let wrote = card.write_title(0, src, len) != crate::cardwrite::Wrote::Outside;
+    crate::cardwrite::fence();
+    wrote
+}
+
+/// [`owned_upload_held`] for a copy in card memory the CPU maps
+/// ([`Shadow::host_copy_in_place`]): its bytes go from title memory
+/// straight into it under [`OWNED_SENDS`] (`sends`, let go here after the
+/// store fence), with the counts an upload has. Nothing is queued: no
+/// submission sends anything for it or goes behind the copy queue on its
+/// account. Diagnostics builds' check hashes what goes up: taken beside
+/// first and written from there (the mapping is never read).
+///
+/// The mapping is borrowed from the copy, never cloned out of it: a clone
+/// would keep the buffer, and its card memory, after the copy is let go.
+fn upload_in_place(sends: std::sync::MutexGuard<'static, Sends>, shadow: &Arc<Shadow>, why: Upload) {
+    let Some(card) = &shadow.inplace else {
+        drop(sends);
+        no_upload(shadow);
+        return;
+    };
+    debug_assert!(shadow.readback.is_none(), "a readback object's copy is never made in card memory the CPU maps");
+    let (src, len) = (shadow.start as usize, shadow.len as usize);
+    let wrote = match &shadow.uploaded {
+        Some(object) => {
+            let sent = match why {
+                Upload::First => crate::bufobj::Sent::First,
+                Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+            };
+            #[cfg(feature = "diagnostics")]
+            {
+                let mut beside = vec![0u8; len];
+                if !crate::host::read_title(src as *const u8, &mut beside) {
+                    beside.fill(0);
+                }
+                crate::bufobj::sent(object, sent, &beside);
+                let wrote = card.write(0, &beside);
+                crate::cardwrite::fence();
+                wrote
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                let _ = object;
+                crate::bufobj::counted(sent, len as u64);
+                in_place(&sends, card, src, len)
+            }
+        }
+        None => {
+            if !matches!(why, Upload::Readback) {
+                let i = why as usize * 2;
+                OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+                OWNED_UPLOADS[i + 1].fetch_add(len as u64, Ordering::Relaxed);
+            }
+            in_place(&sends, card, src, len)
+        }
+    };
+    // After the fence: the bytes are on the bus before another writer, or
+    // a submission that waited for this lock, goes on.
+    drop(sends);
+    let i = if shadow.uploaded.is_some() { 0 } else { 2 };
+    IN_PLACE[i].fetch_add(1, Ordering::Relaxed);
+    IN_PLACE[i + 1].fetch_add(len as u64, Ordering::Relaxed);
+    if !wrote {
+        IN_PLACE[4].fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// [`OWNED_SENDS`] taken for a copy's first upload ([`Upload::First`]) by
 /// [`lookup`], with the piece of upload memory cut for it: under the table's
@@ -4088,6 +4644,15 @@ pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 
 /// find waits for, is held while this waits for an upload under way on
 /// another thread (a cut and a read of title memory), at a copy's first use
 /// only; this copy's own bytes are read with the table let go.
+///
+/// A copy written in place ([`Shadow::host_copy_in_place`]) has no piece
+/// cut ([`first_piece`]: never `Err`, no upload memory is wanted) and
+/// queues nothing: the caller's [`owned_upload_held`] writes its first
+/// bytes straight into its mapping, under this lock, after the table is
+/// let go. Submissions are told all the same that an upload waits: the one
+/// that finds the copy takes this lock before its lists go and so waits
+/// for those bytes, as it would wait to take a queued upload; it then
+/// finds nothing to send.
 fn first_sends(
     copy: &Shadow,
     made: &mut Option<crate::staging::Made>,
@@ -4096,15 +4661,36 @@ fn first_sends(
     // The bytes the first upload sends ([`first_len`]), counted once: the
     // piece is cut for them and `owned_upload_held` sends them.
     let sent = first_len(copy);
-    let piece = sends.staging.cut_from(sent, made)?;
+    let piece = first_piece(&mut sends, copy.host_copy_in_place(), sent, made)?;
+    // Also for a copy written in place, which queues nothing: the
+    // submission that finds the copy then takes this lock before its lists
+    // go ([`owned_sends`]), and so waits for the copy's first bytes, which
+    // are written under it ([`upload_in_place`]).
     OWNED_WAITING.store(true, Ordering::Release);
     Ok((sends, Cut { piece, sent }))
+}
+
+/// The piece of upload memory a first upload of `sent` bytes is cut
+/// ([`first_sends`]); none, and nothing wanted, for a copy written in place
+/// (`in_place`, [`Shadow::host_copy_in_place`]).
+fn first_piece(
+    sends: &mut Sends,
+    in_place: bool,
+    sent: u64,
+    made: &mut Option<crate::staging::Made>,
+) -> Result<Option<crate::staging::Piece>, crate::staging::Want> {
+    if in_place {
+        return Ok(None);
+    }
+    sends.staging.cut_from(sent, made).map(Some)
 }
 
 /// A piece of upload memory cut for an upload of `sent` bytes: what
 /// [`owned_upload_held`] sends, and no more than the piece holds.
 struct Cut {
-    piece: crate::staging::Piece,
+    /// None for a copy written in place ([`Shadow::host_copy_in_place`]):
+    /// no upload memory is cut for it.
+    piece: Option<crate::staging::Piece>,
     sent: u64,
 }
 
@@ -4115,13 +4701,22 @@ struct Cut {
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
+///
+/// A copy in card memory the CPU maps ([`Shadow::host_copy_in_place`]) is
+/// written in place in that section instead ([`upload_in_place`]): no
+/// upload memory, nothing queued.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    if shadow.host_copy_in_place() {
+        let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        owned_upload_held(sends, Cut { piece: None, sent: shadow.len }, shadow, why);
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
-                owned_upload_held(sends, Cut { piece, sent: shadow.len }, shadow, why);
+                owned_upload_held(sends, Cut { piece: Some(piece), sent: shadow.len }, shadow, why);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
                 return;
@@ -4170,6 +4765,7 @@ fn made_again_fresh<O, H>(uploaded: Option<&O>, slab: Option<&crate::ownedslab::
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
 /// did not go up (counted; said once).
 fn no_upload(shadow: &Shadow) {
+    shadow.pages.missed.store(true, Ordering::Release);
     if shadow.uploaded.is_some() {
         crate::bufobj::no_upload();
     } else if OWNED_UPLOADS[4].fetch_add(1, Ordering::Relaxed) == 0 {
@@ -4195,6 +4791,14 @@ fn owned_upload_held(mut sends: std::sync::MutexGuard<'static, Sends>, cut: Cut,
         !shadow.fed && !shadow.pieces,
         "an owned upload into the fed heap's or a pieces' copy: the early copy send would reorder it"
     );
+    let Some(piece) = piece else {
+        // No piece is cut only for a copy written in place. (Its range, if
+        // placed before, was zeroed past the object when its buffer was
+        // placed, `crate::ownedslab::mapped_copy`: nothing to zero here,
+        // and a first upload writes the object's bytes, all of them.)
+        upload_in_place(sends, shadow, why);
+        return;
+    };
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // A range placed before: the bytes past the object go up as zeros.
     if sent > len {
@@ -4249,7 +4853,7 @@ fn owned_upload_held(mut sends: std::sync::MutexGuard<'static, Sends>, cut: Cut,
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: sent, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at: 0, len: sent, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -5078,7 +5682,7 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
         crate::heapfeed::beside(start, len);
         return None;
     }
-    let fed = Shadow::fed_copy(from, to - from).map(Arc::new);
+    let fed = Shadow::fed_copy(from, to - from, crate::perf_flags::fed_inplace()).map(Arc::new);
     if let Some(fed) = &fed
         && crate::heapfeed::fill(fed)
     {
@@ -5558,6 +6162,726 @@ mod tests {
         assert!(advance_whole_stamp(&whole_at, u64::MAX));
         assert!(!advance_whole_stamp(&whole_at, u64::MAX - 1));
         assert!(!advance_whole_stamp(&whole_at, u64::MAX));
+    }
+
+    /// With the switch asked and a host that has GPU_UPLOAD heaps (not
+    /// under Wine), the fed heap's copy holds its bytes in card memory the
+    /// CPU maps, of the buffer's size, and still has no CPU pointer of the
+    /// old kind; without the switch it is as before.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device; run only when no game is running"]
+    fn the_fed_heaps_copy_is_mapped_only_when_asked_and_possible() {
+        let host = host().expect("a D3D12 device");
+        let possible =
+            host.card_mapped_kind() == Some(crate::cardwrite::MappedKind::GpuUpload) && !crate::host::on_wine();
+        println!("card memory the CPU maps: {:?}; in place possible: {possible}", host.card_mapped_kind());
+        // An address of no meaning: the copy's memory is never touched here.
+        let (start, len) = (0x40_0000_0000u64, (3u64 << 20) + 100);
+        let made = || tallied(&crate::heapfeed::INPLACE.words(), "made");
+        let before = made();
+        let alive = HOSTCOPY_LIVE.bytes();
+        let plain = Shadow::fed_copy(start, len, false).expect("the fed copy");
+        assert!(plain.inplace.is_none());
+        assert_eq!(made(), before, "not asked: nothing is counted");
+        let asked = Shadow::fed_copy(start, len, true).expect("the fed copy, in place asked");
+        assert_eq!(asked.inplace.is_some(), possible, "{}", crate::heapfeed::INPLACE.words());
+        assert_eq!(made() - before, u64::from(possible), "what was made is counted: {}", crate::heapfeed::INPLACE.words());
+        if let Some(card) = &asked.inplace {
+            assert_eq!(card.len() as u64, len.next_multiple_of(1 << 16));
+        }
+        for copy in [&plain, &asked] {
+            assert!(copy.fed() && copy.has_grids() && copy.data.is_null());
+            assert!(!copy.host_copy_in_place(), "the fed heap's copy is no host copy counted under the host copies' cap");
+        }
+        // The fed heap's mapping is not among the host copies' bytes alive:
+        // letting the copy go gives none of them back (a count below zero
+        // would refuse every host copy from then on, as past the cap).
+        assert_eq!(HOSTCOPY_LIVE.bytes(), alive, "making the fed copies counts no host copy's bytes");
+        drop((plain, asked));
+        assert_eq!(HOSTCOPY_LIVE.bytes(), alive, "the fed copies' drop gives no host copy's bytes back");
+        crate::cardwrite::tests::no_debug_layer_error("the fed copies", &host.device);
+    }
+
+    /// What `Shadow::owned_copy` asks before it makes a copy in card memory
+    /// the CPU maps: a taken buffer, and no readback object.
+    #[test]
+    fn only_a_taken_buffer_that_is_no_readback_object_is_made_mapped() {
+        assert!(taken_in_place(true, false));
+        assert!(!taken_in_place(true, true), "a readback object's uploads go on the graphics queue: as before");
+        assert!(!taken_in_place(false, false), "other memory the GPU owns, a window: nothing uploads to it");
+        assert!(!taken_in_place(false, true));
+    }
+
+    /// The cap of host copies alive in card memory the CPU maps is 1 GiB, as
+    /// the switch's row and its text say (docs/environment-variables.md,
+    /// `crate::perf_flags::hostcopy_inplace`): 1 GiB is counted, one byte
+    /// more is not.
+    #[test]
+    fn at_most_one_gib_of_host_copies_is_alive_in_card_memory_the_cpu_maps() {
+        assert_eq!(HOSTCOPY_INPLACE_MOST, 1 << 30);
+        let live = crate::cardwrite::Live::new();
+        assert!(live.reserve(1 << 30, HOSTCOPY_INPLACE_MOST) && !live.reserve(1, HOSTCOPY_INPLACE_MOST));
+    }
+
+    /// Without the switch no host copy is made in card memory the CPU maps
+    /// and nothing is counted (no host is asked for either).
+    #[test]
+    fn no_host_copy_is_made_mapped_when_not_asked() {
+        let before = (HOSTCOPY_LIVE.bytes(), HOSTCOPY_INPLACE.words());
+        assert!(mapped_host_copy(false, 64 << 10, MappedCopy::Taken).is_none());
+        assert!(mapped_host_copy(false, 64 << 10, MappedCopy::Object { reuse: true, first: 0 }).is_none());
+        assert!(mapped_host_copy(false, 2 << 20, MappedCopy::Object { reuse: false, first: 0 }).is_none());
+        assert_eq!((HOSTCOPY_LIVE.bytes(), HOSTCOPY_INPLACE.words()), before, "nothing counted");
+    }
+
+    /// What is counted around the making of a host copy in card memory the
+    /// CPU maps, the host's answers and the makers being the test's own: a
+    /// copy made is counted, with its bytes alive; one the host does not
+    /// make (no heap, no buffer, no mapping) gives back the bytes the cap
+    /// counted and is counted "refused by the host"; so does one the card
+    /// has no room for; one past the cap counts no byte; and where the
+    /// host has no such memory, or under Wine, neither the cap, the room
+    /// nor the makers are asked.
+    #[test]
+    fn a_host_copy_not_made_mapped_gives_its_bytes_back_and_is_counted_by_reason() {
+        use crate::cardwrite::{Live, MappedKind, Tally};
+        let (live, tally) = (Live::new(), Tally::new());
+        let gpu = Some(MappedKind::GpuUpload);
+        let size = 64u64 << 10;
+        let count = |what: &str| tallied(&tally.words(), what);
+        assert_eq!(counted_mapped(&live, &tally, size, 1 << 20, gpu, false, || true, || Some(7)), Some(7));
+        assert_eq!((live.bytes(), count("made")), (size, 1), "made: counted, its bytes alive");
+        // The host makes nothing: the bytes the cap counted are given back.
+        let made: Option<u8> = counted_mapped(&live, &tally, size, 1 << 20, gpu, false, || true, || None);
+        assert_eq!(made, None);
+        assert_eq!(live.bytes(), size, "refused by the host: what the cap counted is given back");
+        assert_eq!((count("refused by the host"), count("made")), (1, 1), "{}", tally.words());
+        // No room on the card: the makers are not asked, the bytes are given back.
+        let made: Option<u8> = counted_mapped(&live, &tally, size, 1 << 20, gpu, false, || false, || unreachable!());
+        assert_eq!((made, live.bytes(), count("no room on the card")), (None, size, 1), "{}", tally.words());
+        // One byte past the cap: nothing counted alive, neither the room nor the makers asked.
+        let made: Option<u8> =
+            counted_mapped(&live, &tally, size, 2 * size - 1, gpu, false, || unreachable!(), || unreachable!());
+        assert_eq!((made, live.bytes(), count("past the cap")), (None, size, 1), "{}", tally.words());
+        // At the cap itself: made.
+        assert_eq!(counted_mapped(&live, &tally, size, 2 * size, gpu, false, || true, || Some(8)), Some(8));
+        assert_eq!((live.bytes(), count("made")), (2 * size, 2));
+        // No such memory, the NVAPI route, Wine: nothing asked, nothing alive.
+        for (kind, wine, what) in [
+            (None, false, "no card memory the CPU maps"),
+            (Some(MappedKind::Cvv), false, "the NVAPI route only"),
+            (gpu, true, "under Wine"),
+        ] {
+            let made: Option<u8> = counted_mapped(&live, &tally, size, u64::MAX, kind, wine, || unreachable!(), || unreachable!());
+            assert_eq!((made, live.bytes(), count(what)), (None, 2 * size, 1), "{}", tally.words());
+        }
+        assert_eq!(count("made"), 2, "{}", tally.words());
+    }
+
+    /// With the switch asked and a host that has GPU_UPLOAD heaps: a taken
+    /// buffer's copy and a buffer object's are made in card memory the CPU
+    /// maps, small ones in one shared heap and large ones committed; the
+    /// card reads what is written through their mappings; the bytes alive
+    /// are counted, given back by a refusal after the cap and by the copy's
+    /// drop. Without the switch nothing is made here.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device; run only when no game is running"]
+    fn host_copies_are_made_mapped_only_when_asked_and_possible() {
+        let host = host().expect("a D3D12 device");
+        match host.adapter_ids() {
+            Some((vendor, device)) => println!("host: adapter vendor {vendor:#06x}, device {device:#06x}"),
+            None => println!("host: no adapter description"),
+        }
+        let possible =
+            host.card_mapped_kind() == Some(crate::cardwrite::MappedKind::GpuUpload) && !crate::host::on_wine();
+        println!("card memory the CPU maps: {:?}; in place possible: {possible}", host.card_mapped_kind());
+        assert!(mapped_host_copy(false, 64 << 10, MappedCopy::Taken).is_none());
+        let before = HOSTCOPY_LIVE.bytes();
+        let made_before = tallied(&HOSTCOPY_INPLACE.words(), "made");
+        let mut made_here = 0;
+        for (size, kind) in [
+            (64u64 << 10, MappedCopy::Taken),
+            (64 << 10, MappedCopy::Object { reuse: false, first: 0 }),
+            (64 << 10, MappedCopy::Object { reuse: true, first: 0 }),
+            (2 << 20, MappedCopy::Taken),
+            (2 << 20, MappedCopy::Object { reuse: false, first: 0 }),
+        ] {
+            let alive = HOSTCOPY_LIVE.bytes();
+            let card_buffers = || [4, 5].map(|i| crate::host::MADE[i].load(Ordering::Relaxed));
+            let [count, bytes] = card_buffers();
+            let made = mapped_host_copy(true, size, kind);
+            assert_eq!(made.is_some(), possible, "{size} bytes: {}", HOSTCOPY_INPLACE.words());
+            let Some((buffer, card, placed)) = made else { continue };
+            made_here += 1;
+            // A buffer of its own is counted among the card buffers made, as
+            // it is outside card memory the CPU maps (the memory line); one
+            // placed in a shared heap is not, there as here.
+            let own = if placed.is_some() { [count, bytes] } else { [count + 1, bytes + size] };
+            assert_eq!(card_buffers(), own, "{size} bytes, placed {}: the card buffers made", placed.is_some());
+            assert_eq!(HOSTCOPY_LIVE.bytes(), alive + size, "its bytes are counted alive");
+            assert_eq!(card.len() as u64, size);
+            assert_eq!(placed.is_some(), size <= 1 << 20 && crate::perf_flags::shadow_slabs(), "small copies share a heap");
+            let bytes: Vec<u8> = (0..size as usize).map(|i| (i * 13 + 5) as u8).collect();
+            assert!(card.write(0, &bytes));
+            crate::cardwrite::fence();
+            // SAFETY: live objects of the host's device; the list is waited for.
+            let held = unsafe { crate::cardwrite::tests::card_holds(&host.device, &buffer, 0, size) };
+            assert!(held == bytes, "{size} bytes: the card did not read what was written through the mapping");
+            println!("{size} bytes, placed {}: the card read what was written through the mapping", placed.is_some());
+            HOSTCOPY_LIVE.release(size);
+        }
+        assert_eq!(HOSTCOPY_LIVE.bytes(), before, "what the test made is given back");
+        assert_eq!(tallied(&HOSTCOPY_INPLACE.words(), "made"), made_before + made_here, "{}", HOSTCOPY_INPLACE.words());
+        if possible {
+            // One byte past the cap: refused, nothing counted alive.
+            let size = 128u64 << 10;
+            let words = HOSTCOPY_INPLACE.words();
+            assert!(mapped_host_copy_capped(true, size, MappedCopy::Taken, HOSTCOPY_LIVE.bytes() + size - 1).is_none());
+            let after = HOSTCOPY_INPLACE.words();
+            assert_eq!(tallied(&after, "past the cap"), tallied(&words, "past the cap") + 1, "{after}");
+            assert_eq!(HOSTCOPY_LIVE.bytes(), before, "past the cap: nothing counted");
+            // More than any card holds, the cap out of the way: the cap
+            // counted the bytes, the room refused them, they are given back.
+            assert!(mapped_host_copy_capped(true, 1 << 44, MappedCopy::Object { reuse: false, first: 0 }, u64::MAX).is_none());
+            let last = HOSTCOPY_INPLACE.words();
+            assert_eq!(tallied(&last, "no room on the card"), tallied(&after, "no room on the card") + 1, "{last}");
+            assert_eq!(HOSTCOPY_LIVE.bytes(), before, "no room: what the cap counted is given back");
+            assert_eq!(tallied(&last, "made"), made_before + made_here, "{last}");
+            // A copy holding such a mapping gives its bytes back when it goes.
+            let len = (64u64 << 10) - 100;
+            let (buffer, card, _) = mapped_host_copy(true, 64 << 10, MappedCopy::Taken).expect("a mapped copy");
+            assert_eq!(HOSTCOPY_LIVE.bytes(), before + (64 << 10));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            // An address of no meaning: the copy's memory is never touched here.
+            let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, 0x40_0000_0000, len);
+            shadow.owned = true;
+            OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_add(64 << 10, Ordering::Relaxed);
+            shadow.inplace = Some(card);
+            drop(shadow);
+            assert_eq!(HOSTCOPY_LIVE.bytes(), before, "the copy's drop gives its bytes back");
+        } else {
+            // This host's own reason, counted: the path the 3090 never takes.
+            let words = HOSTCOPY_INPLACE.words();
+            println!("not possible here: {words}");
+            assert_eq!(tallied(&words, "made"), made_before);
+        }
+        println!("host copies in card memory the CPU maps: {}", HOSTCOPY_INPLACE.words());
+        crate::cardwrite::tests::no_debug_layer_error("mapped host copies", &host.device);
+    }
+
+    /// On a device with GPU_UPLOAD heaps, with ranges placed again
+    /// (`LEONIDA_SHADOW_SLAB_REUSE`): the range of a buffer object's copy
+    /// in the mapped set's heaps comes back only when the host destroys the
+    /// copy's buffer (not when the copy lets go of its place); the copy
+    /// placed there next, after its first use, shows the card its object's
+    /// bytes and zeros past them, none of the bytes the copy before left.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device; run only when no game is running"]
+    fn a_mapped_range_placed_again_waits_for_its_buffer_and_shows_none_of_the_copy_before() {
+        let host = host().expect("a D3D12 device");
+        match host.adapter_ids() {
+            Some((vendor, device)) => println!("host: adapter vendor {vendor:#06x}, device {device:#06x}"),
+            None => println!("host: no adapter description"),
+        }
+        let possible =
+            host.card_mapped_kind() == Some(crate::cardwrite::MappedKind::GpuUpload) && !crate::host::on_wine();
+        println!("card memory the CPU maps: {:?}; in place possible: {possible}", host.card_mapped_kind());
+        if !possible || !crate::perf_flags::shadow_slabs() || !crate::perf_flags::shadow_slab_reuse() {
+            println!("skipped: no card memory the CPU maps here, or no shared heaps, or no range placed again");
+            return;
+        }
+        let size = 1u64 << 20;
+        // No zero among the object's bytes.
+        let title: Vec<u8> = (0..size as u32 - 300).map(|i| (i * 7 + 3) as u8 | 1).collect();
+        let (start, len) = (title.as_ptr() as u64, title.len() as u64);
+        let object = || crate::bufobj::Object::new(start as usize, len as usize, 0, 0, crate::bufobj::Heap::WcHeap, false, false);
+        let make = |reuse: bool| {
+            let copy = Shadow::uploaded_copy_asked(object(), reuse, true).expect("a buffer object's copy, in place asked");
+            assert!(copy.host_copy_in_place() && copy.slab.is_some(), "1 MiB: placed in the mapped set's heaps");
+            Arc::new(copy)
+        };
+        let holds = |copy: &Shadow, from: u64, len: u64| {
+            // SAFETY: live objects of the host's device; the list is waited for.
+            unsafe { crate::cardwrite::tests::card_holds(&host.device, &copy.buffer, from, len) }
+        };
+        fn place(copy: &Shadow) -> &crate::ownedslab::Placed {
+            copy.slab.as_ref().expect("placed")
+        }
+        let alive = HOSTCOPY_LIVE.bytes();
+        let _ = owned_sends(0);
+        // Seventeen copies of 1 MiB in fresh ranges: three in a row of them share one 16 MiB heap. The one in
+        // the middle is let go: with a copy alive on each side, its range comes back alone, joined to no other.
+        let mut copies: Vec<Arc<Shadow>> = (0..17).map(|_| make(false)).collect();
+        assert!(copies.iter().all(|c| !place(c).again()), "asked without `reuse`: fresh ranges only");
+        let at = (1..16)
+            .find(|&i| {
+                let [a, b, c] = [i - 1, i, i + 1].map(|k| place(&copies[k]));
+                a.same_heap(b) && b.same_heap(c) && a.offset() + size == b.offset() && b.offset() + size == c.offset()
+            })
+            .expect("three neighbours in one heap");
+        let before = Arc::try_unwrap(copies.remove(at)).ok().expect("held here alone");
+        let neighbour = copies[at].clone();
+        // The copy before leaves no zero in its whole buffer.
+        let left = vec![0xEEu8; size as usize];
+        assert!(before.inplace.as_ref().expect("its mapping").write(0, &left));
+        crate::cardwrite::fence();
+        assert!(holds(&before, 0, size) == left);
+        let offset = place(&before).offset();
+        let buffer = before.buffer.clone();
+        let [placed, _] = crate::ownedslab::mapped_counts();
+        drop(before);
+        assert_eq!(HOSTCOPY_LIVE.bytes(), alive + 16 * size, "the copy's bytes are no longer alive");
+        assert_eq!(
+            crate::ownedslab::mapped_counts()[0],
+            placed,
+            "its range waits for its buffer, which a holder (here; in the game a list or a view slot) still has"
+        );
+        drop(buffer);
+        assert_eq!(
+            crate::ownedslab::mapped_counts()[0],
+            placed - size,
+            "the range came back when the host destroyed the buffer (no submission is running: retired at once)"
+        );
+        // Copies that may take a range placed before, until one takes that range.
+        let again = (0..40)
+            .find_map(|_| {
+                let copy = make(true);
+                let there = place(&copy).again() && place(&copy).same_heap(place(&neighbour)) && place(&copy).offset() == offset;
+                if !there {
+                    copies.push(copy);
+                    return None;
+                }
+                Some(copy)
+            })
+            .expect("the range let go is placed again");
+        // Its first use, as `lookup` makes it.
+        let (sends, cut) = first_sends(&again, &mut None).ok().expect("no upload memory is wanted");
+        owned_upload_held(sends, cut, &again, Upload::First);
+        assert!(owned_sends(0).is_empty(), "nothing for a submission to send");
+        assert!(holds(&again, 0, len) == title, "the card did not read the first use's bytes");
+        let past = holds(&again, len, size - len);
+        assert!(past.iter().all(|&b| b == 0), "past the object: {} bytes of the copy before", past.iter().filter(|&&b| b != 0).count());
+        println!("a range placed again: it waited for its buffer; the card read the object's bytes and zeros past them");
+        drop((again, neighbour, copies));
+        assert_eq!(HOSTCOPY_LIVE.bytes(), alive, "every copy's bytes are given back");
+        let _ = in_place_taken();
+        crate::cardwrite::tests::no_debug_layer_error("a mapped range placed again", &host.device);
+    }
+
+    /// A copy asked for in card memory the CPU maps and refused there is
+    /// made by its maker as before, and fed as before: past the cap, a
+    /// buffer object's copy and a taken buffer's exist, hold no mapping,
+    /// count nothing alive, and a close queues a send for a submission.
+    /// Where it is possible, the taken buffer's maker, asked with room
+    /// under the cap, makes its copy mapped and a close writes it in place.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device; run only when no game is running"]
+    fn a_host_copy_refused_in_card_memory_the_cpu_maps_is_made_and_fed_as_before() {
+        let host = host().expect("a D3D12 device");
+        match host.adapter_ids() {
+            Some((vendor, device)) => println!("host: adapter vendor {vendor:#06x}, device {device:#06x}"),
+            None => println!("host: no adapter description"),
+        }
+        let possible =
+            host.card_mapped_kind() == Some(crate::cardwrite::MappedKind::GpuUpload) && !crate::host::on_wine();
+        println!("card memory the CPU maps: {:?}; in place possible: {possible}", host.card_mapped_kind());
+        let title: Vec<u8> = (0..70_000u32).map(|i| (i * 11 + 1) as u8).collect();
+        let (start, len) = (title.as_ptr() as u64, title.len() as u64);
+        let object = || crate::bufobj::Object::new(start as usize, len as usize, 0, 0, crate::bufobj::Heap::WcHeap, false, false);
+        let holds = |copy: &Shadow, from: u64, len: u64| {
+            // SAFETY: live objects of the host's device; the list is waited for.
+            unsafe { crate::cardwrite::tests::card_holds(&host.device, &copy.buffer, from, len) }
+        };
+        let refusals = || {
+            let words = HOSTCOPY_INPLACE.words();
+            let all: u64 = ["no card memory the CPU maps", "the NVAPI route only", "under Wine", "past the cap", "no room on the card", "refused by the host"]
+                .iter()
+                .map(|what| tallied(&words, what))
+                .sum();
+            (all, tallied(&words, "past the cap"), tallied(&words, "made"))
+        };
+        // A close of `copy` queues one send of its bytes for a submission, and writes nothing in place.
+        let fed_as_before = |copy: &Arc<Shadow>, what: &str| {
+            let _ = owned_sends(0);
+            let _ = in_place_taken();
+            owned_upload(copy, Upload::Written);
+            assert!(owned_sends_waiting(), "{what}: a submission is told an upload waits");
+            let sends = owned_sends(0);
+            assert_eq!(sends.len(), 1, "{what}: a close queues a send, as before");
+            assert!(Arc::ptr_eq(&sends[0].copy, copy) && sends[0].len == len, "{what}: of this copy's bytes");
+            assert_eq!(in_place_taken(), [0; 5], "{what}: nothing written in place");
+        };
+        let alive = HOSTCOPY_LIVE.bytes();
+        // The cap is reached: what is left under it is counted alive for the time of each making.
+        let left = HOSTCOPY_INPLACE_MOST - alive;
+        let at_the_cap = |make: &dyn Fn() -> Option<Shadow>| {
+            assert!(HOSTCOPY_LIVE.reserve(left, HOSTCOPY_INPLACE_MOST));
+            let copy = make();
+            HOSTCOPY_LIVE.release(left);
+            copy
+        };
+        // A buffer object's copy.
+        let before = refusals();
+        let copy = at_the_cap(&|| Shadow::uploaded_copy_asked(object(), true, true));
+        let copy = Arc::new(copy.expect("refused in card memory the CPU maps: the buffer object's copy is made as before"));
+        let after = refusals();
+        assert!(!copy.host_copy_in_place() && copy.inplace.is_none() && copy.uploaded() && copy.data.is_null());
+        assert_eq!((after.0, after.2), (before.0 + 1, before.2), "one refusal counted, nothing made: {}", HOSTCOPY_INPLACE.words());
+        if possible {
+            assert_eq!(after.1, before.1 + 1, "past the cap: {}", HOSTCOPY_INPLACE.words());
+        }
+        assert_eq!(HOSTCOPY_LIVE.bytes(), alive, "nothing counted alive");
+        fed_as_before(&copy, "a buffer object's copy");
+        drop(copy);
+        assert_eq!(HOSTCOPY_LIVE.bytes(), alive, "its drop gives nothing back: nothing was counted");
+        // A taken buffer's copy, by its maker: the test's bytes are a taken buffer for the time of the test.
+        assert!(crate::regions::take(start as usize, len as usize));
+        let plain = Shadow::owned_copy_asked(start, len, false, false).expect("a taken buffer's copy");
+        assert!(plain.taken && plain.inplace.is_none(), "not asked: as before");
+        drop(plain);
+        let before = refusals();
+        let copy = at_the_cap(&|| Shadow::owned_copy_asked(start, len, false, true));
+        let copy = Arc::new(copy.expect("refused in card memory the CPU maps: the taken buffer's copy is made as before"));
+        let after = refusals();
+        assert!(copy.taken && !copy.host_copy_in_place() && copy.inplace.is_none());
+        assert_eq!((after.0, after.2), (before.0 + 1, before.2), "one refusal counted, nothing made: {}", HOSTCOPY_INPLACE.words());
+        if possible {
+            assert_eq!(after.1, before.1 + 1, "past the cap: {}", HOSTCOPY_INPLACE.words());
+        }
+        assert_eq!(HOSTCOPY_LIVE.bytes(), alive, "nothing counted alive");
+        fed_as_before(&copy, "a taken buffer's copy");
+        drop(copy);
+        // With room under the cap, the same maker makes it mapped where that is possible.
+        let before = refusals();
+        let copy = Arc::new(Shadow::owned_copy_asked(start, len, false, true).expect("a taken buffer's copy, in place asked"));
+        assert_eq!(copy.host_copy_in_place(), possible, "{}", HOSTCOPY_INPLACE.words());
+        if possible {
+            assert!(copy.taken && copy.readback.is_none() && copy.data.is_null());
+            assert_eq!(refusals().2, before.2 + 1, "made: {}", HOSTCOPY_INPLACE.words());
+            assert_eq!(HOSTCOPY_LIVE.bytes(), alive + len.next_multiple_of(1 << 16));
+            let _ = in_place_taken();
+            owned_upload(&copy, Upload::Written);
+            assert!(!owned_sends_waiting() && owned_sends(0).is_empty(), "a close in place leaves nothing waiting");
+            assert_eq!(in_place_taken(), [0, 0, 1, len, 0]);
+            assert!(holds(&copy, 0, len) == title, "the card did not read the close's bytes");
+            println!("a taken buffer's copy by its maker: mapped, a close written in place, the card read it");
+        }
+        drop(copy);
+        assert!(crate::regions::untake(start as usize));
+        assert_eq!(HOSTCOPY_LIVE.bytes(), alive, "every copy's bytes are given back");
+        println!("refused past the cap: a buffer object's copy and a taken buffer's were made and fed as before");
+        println!("host copies in card memory the CPU maps: {}", HOSTCOPY_INPLACE.words());
+        crate::cardwrite::tests::no_debug_layer_error("host copies refused", &host.device);
+    }
+
+    fn test_sends() -> Sends {
+        Sends {
+            sends: Vec::new(),
+            staging: crate::staging::Staging::new("upload memory of a test", crate::bufobj::upload_memory),
+        }
+    }
+
+    /// A copy in card memory the CPU maps gets title memory's bytes in
+    /// place, under the sends' lock, with a store fence; nothing is added
+    /// to the sends waiting for a submission; a source that cannot be read
+    /// goes in as zeros, as into upload memory.
+    #[test]
+    fn an_upload_in_place_writes_the_copy_and_queues_no_send() {
+        let sends = test_sends();
+        let title: Vec<u8> = (0..5000u32).map(|i| (i * 11 + 1) as u8).collect();
+        let mut memory = vec![0xAAu8; 65536];
+        // SAFETY: the test's own bytes, written by this thread only.
+        let card = unsafe { crate::cardwrite::CardBytes::new(memory.as_mut_ptr(), memory.len()) }.expect("a mapping");
+        let before = crate::cardwrite::FENCES.get();
+        assert!(in_place(&sends, &card, title.as_ptr() as usize, title.len()));
+        assert_eq!(crate::cardwrite::FENCES.get(), before + 1, "the store fence, before the lock is let go");
+        assert_eq!(&memory[..5000], &title[..]);
+        assert!(memory[5000..].iter().all(|&b| b == 0xAA));
+        // (Nothing is queued: `in_place` borrows the sends and cannot add
+        // to them. That no submission finds a send is the device test's,
+        // `an_upload_in_place_reaches_the_card_and_queues_no_send`.)
+        assert!(in_place(&sends, &card, 16, 64), "the null page: zeros, as into upload memory");
+        assert_eq!(&memory[..64], &[0; 64]);
+        assert_eq!(&memory[64..5000], &title[64..]);
+        assert!(!in_place(&sends, &card, title.as_ptr() as usize, 65537), "longer than the copy: nothing written");
+        assert_eq!(&memory[..64], &[0; 64]);
+        assert!(memory[5000..].iter().all(|&b| b == 0xAA));
+        assert_eq!(crate::cardwrite::FENCES.get(), before + 3, "a fence each time, whatever was written");
+    }
+
+    /// The first close sends the whole object, the next ones what was
+    /// written since, and after an upload that did not go up the whole
+    /// object again; memory that is not write-watched always goes up whole.
+    #[test]
+    fn a_close_sends_what_was_written_since_the_last() {
+        let pages = Pages::default();
+        let mut since = 0;
+        let ask = |now: u64, spans: &[(usize, usize)]| {
+            let spans = spans.to_vec();
+            move |_: u64| Some((now, spans))
+        };
+        assert_eq!(pages.closing(&mut since, 65536, ask(7, &[])), Closing::Whole, "nothing to compare with");
+        assert_eq!(since, 7);
+        assert_eq!(pages.closing(&mut since, 65536, ask(8, &[])), Closing::Nothing);
+        let two = [(0, 4096), (8192, 12288)];
+        assert_eq!(pages.closing(&mut since, 65536, ask(9, &two)), Closing::Spans(two.to_vec(), 8192));
+        assert_eq!(pages.closing(&mut since, 65536, ask(10, &[(0, 49152)])), Closing::Whole, "three quarters of it");
+        assert_eq!(since, 10);
+        pages.missed.store(true, Ordering::Release);
+        let asked = std::cell::Cell::new(1);
+        let closing = pages.closing(&mut since, 65536, |from| {
+            asked.set(from);
+            Some((11, Vec::new()))
+        });
+        assert_eq!((closing, asked.get(), since), (Closing::Whole, 0, 11), "its pages are not known to be up");
+        assert_eq!(pages.closing(&mut since, 65536, ask(12, &[])), Closing::Nothing, "and then they are");
+        assert_eq!(pages.closing(&mut since, 65536, |_| None), Closing::Whole);
+        assert_eq!(since, NOT_ASKED);
+        pages.missed.store(true, Ordering::Release);
+        assert_eq!(pages.closing(&mut since, 65536, |_| unreachable!("not asked again")), Closing::Whole);
+    }
+
+    /// Spans written in place take title memory's bytes where they lie and
+    /// leave the rest of the copy, with one store fence for them all.
+    #[test]
+    fn spans_in_place_leave_the_rest() {
+        let sends = test_sends();
+        let title: Vec<u8> = (0..20_000u32).map(|i| (i * 7 + 3) as u8).collect();
+        let mut memory = vec![0xAAu8; 20_000];
+        // SAFETY: the test's own bytes, written by this thread only.
+        let card = unsafe { crate::cardwrite::CardBytes::new(memory.as_mut_ptr(), memory.len()) }.expect("a mapping");
+        let before = crate::cardwrite::FENCES.get();
+        assert!(spans_in_place(&sends, &card, title.as_ptr() as usize, &[(0, 100), (4096, 8192), (19_999, 20_000)]));
+        assert_eq!(crate::cardwrite::FENCES.get(), before + 1);
+        for (i, &b) in memory.iter().enumerate() {
+            let sent = i < 100 || (4096..8192).contains(&i) || i == 19_999;
+            assert_eq!(b, if sent { title[i] } else { 0xAA }, "byte {i}");
+        }
+        assert!(!spans_in_place(&sends, &card, title.as_ptr() as usize, &[(0, 1), (20_000, 20_001)]), "past the copy");
+    }
+
+    /// The first upload of a copy written in place cuts no upload memory
+    /// and wants none made; another copy's is cut as before (here: wanted,
+    /// the test's upload memory has none).
+    #[test]
+    fn a_first_upload_in_place_cuts_no_upload_memory() {
+        let mut sends = test_sends();
+        assert!(matches!(first_piece(&mut sends, true, 5000, &mut None), Ok(None)));
+        assert!(matches!(first_piece(&mut sends, true, 64 << 20, &mut None), Ok(None)), "whatever its size");
+        assert!(first_piece(&mut sends, false, 5000, &mut None).is_err(), "upload memory is wanted for any other copy");
+    }
+
+    /// A first upload tells submissions that one waits also when it is
+    /// written in place: the submission that finds the copy then takes the
+    /// sends' lock before its lists go, and so waits for the copy's first
+    /// bytes, as it waits for a queued upload.
+    #[test]
+    fn a_first_upload_in_place_still_makes_submissions_wait_for_it() {
+        let source = include_str!("shadow.rs").replace("\r\n", "\n");
+        let from = source.find("\nfn first_sends(").expect("the function");
+        let body = &source[from..from + source[from..].find("\n}\n").expect("its end")];
+        let locked = body.find("let mut sends = OWNED_SENDS.lock()").expect("the sends' lock is taken");
+        let piece = body
+            .find("let piece = first_piece(&mut sends, copy.host_copy_in_place(), sent, made)?;")
+            .expect("the piece, or none for a copy written in place");
+        // At the function's own depth: under no condition.
+        let waiting = body.find("\n    OWNED_WAITING.store(true, Ordering::Release);\n").expect("submissions are told, whatever the copy");
+        assert!(locked < piece && piece < waiting, "{body}");
+        let between = body[piece..waiting].lines().filter(|l| !l.trim_start().starts_with("//"));
+        assert!(!between.into_iter().any(|l| l.contains("return")), "no way out between them:\n{body}");
+        assert!(body[waiting..].contains("Ok((sends, Cut { piece, sent }))"), "the lock goes on held:\n{body}");
+    }
+
+    /// On a device with GPU_UPLOAD heaps: a buffer object's copy made with
+    /// the switch asked, and a taken buffer's, get title memory's bytes in
+    /// place at a first use and at a close; the card reads them with no
+    /// submission taking an upload; the counts are an upload's; what is
+    /// past the object reads zeros.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device; run only when no game is running"]
+    fn an_upload_in_place_reaches_the_card_and_queues_no_send() {
+        let host = host().expect("a D3D12 device");
+        match host.adapter_ids() {
+            Some((vendor, device)) => println!("host: adapter vendor {vendor:#06x}, device {device:#06x}"),
+            None => println!("host: no adapter description"),
+        }
+        let possible =
+            host.card_mapped_kind() == Some(crate::cardwrite::MappedKind::GpuUpload) && !crate::host::on_wine();
+        println!("card memory the CPU maps: {:?}; in place possible: {possible}", host.card_mapped_kind());
+        let mut title: Vec<u8> = (0..70_000u32).map(|i| (i * 11 + 1) as u8).collect();
+        let (start, len, size) = (title.as_ptr() as u64, title.len() as u64, 128u64 << 10);
+        let object = || crate::bufobj::Object::new(start as usize, len as usize, 0, 0, crate::bufobj::Heap::WcHeap, false, false);
+        let alive = HOSTCOPY_LIVE.bytes();
+        // Not asked: as before, whatever the host has.
+        let plain = Shadow::uploaded_copy_asked(object(), true, false).expect("a buffer object's copy");
+        assert!(!plain.host_copy_in_place() && plain.inplace.is_none());
+        assert_eq!(HOSTCOPY_LIVE.bytes(), alive);
+        drop(plain);
+        let copy = Arc::new(Shadow::uploaded_copy_asked(object(), true, true).expect("a buffer object's copy, in place asked"));
+        assert_eq!(copy.host_copy_in_place(), possible, "{}", HOSTCOPY_INPLACE.words());
+        if !possible {
+            println!("skipped: no card memory the CPU maps here, the copy was made as before and nothing was written in place");
+            return;
+        }
+        assert!(copy.data.is_null() && copy.uploaded());
+        assert_eq!(HOSTCOPY_LIVE.bytes(), alive + size);
+        // A taken buffer's copy, put together by hand (the maker's own is
+        // in `a_host_copy_refused_in_card_memory_the_cpu_maps_is_made_and_fed_as_before`).
+        let by_hand = || {
+            let (buffer, card, placed) = mapped_host_copy(true, size, MappedCopy::Taken).expect("a taken buffer's copy");
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut taken = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+            taken.owned = true;
+            taken.taken = true;
+            taken.slab = placed;
+            taken.inplace = Some(card);
+            OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+            TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
+            Arc::new(taken)
+        };
+        let one_heap = |object: &Shadow, taken: &Shadow| match (&object.slab, &taken.slab) {
+            (Some(object), Some(taken)) => object.same_heap(taken),
+            _ => false,
+        };
+        let (mut copy, mut taken) = (copy, by_hand());
+        // The two kinds, made by two creation calls, alive in one heap of
+        // the mapped set at the same time: what the uploads below, and the
+        // card's reads, are then made on. Two copies made one after the
+        // other share a heap unless the first took a heap's last range: a
+        // second pair then does.
+        if crate::perf_flags::shadow_slabs() {
+            assert!(copy.slab.is_some() && taken.slab.is_some(), "128 KiB: both placed in the mapped set's heaps");
+            if !one_heap(&copy, &taken) {
+                copy = Arc::new(Shadow::uploaded_copy_asked(object(), true, true).expect("a buffer object's copy, in place asked"));
+                taken = by_hand();
+            }
+            assert!(one_heap(&copy, &taken), "a buffer object's copy and a taken buffer's, alive in one heap");
+            println!("a buffer object's copy (placed by the legacy call) and a taken buffer's (placed with no initial layout) are alive in one GPU_UPLOAD heap");
+        } else {
+            println!("no shared heaps (LEONIDA_SHADOW_SLABS=0): both copies are committed, the two kinds share no heap here");
+        }
+        assert_eq!(HOSTCOPY_LIVE.bytes(), alive + 2 * size);
+        assert!(taken.host_copy_in_place());
+        let holds = |copy: &Shadow, from: u64, len: u64| {
+            // SAFETY: live objects of the host's device; the list is waited for.
+            unsafe { crate::cardwrite::tests::card_holds(&host.device, &copy.buffer, from, len) }
+        };
+        let _ = in_place_taken();
+        let _ = owned_sends(0);
+        // The buffer object's first use, as `lookup` makes it.
+        let fences = crate::cardwrite::FENCES.get();
+        let counted = crate::bufobj::uploads_counted();
+        let (sends, cut) = first_sends(&copy, &mut None).ok().expect("no upload memory is wanted");
+        assert!(cut.piece.is_none(), "no upload memory cut");
+        assert!(owned_sends_waiting(), "a submission that finds the copy waits for the sends' lock");
+        owned_upload_held(sends, cut, &copy, Upload::First);
+        // (Also in a diagnostics build, where the bytes are taken beside first.)
+        assert_eq!(crate::cardwrite::FENCES.get(), fences + 1, "the store fence ran, once");
+        assert!(owned_sends(0).is_empty(), "nothing for a submission to send");
+        assert!(holds(&copy, 0, len) == title, "the card did not read the first use's bytes");
+        assert!(holds(&copy, len, size - len).iter().all(|&b| b == 0), "past the object: zeros");
+        assert_eq!(in_place_taken(), [1, len, 0, 0, 0]);
+        let [first_uses, first_bytes, closes, close_bytes] = counted;
+        assert_eq!(
+            crate::bufobj::uploads_counted(),
+            [first_uses + 1, first_bytes + len, closes, close_bytes],
+            "counted as a buffer object's first use, as an upload's"
+        );
+        // A write lock's close on each, with other bytes in title memory.
+        for byte in title.iter_mut() {
+            *byte = byte.wrapping_mul(3).wrapping_add(7);
+        }
+        let closes = OWNED_UPLOADS[Upload::Written as usize * 2].load(Ordering::Relaxed);
+        let fences = crate::cardwrite::FENCES.get();
+        let counted = crate::bufobj::uploads_counted();
+        owned_upload(&copy, Upload::Written);
+        owned_upload(&taken, Upload::Written);
+        assert_eq!(crate::cardwrite::FENCES.get(), fences + 2, "a store fence a close");
+        let [first_uses, first_bytes, object_closes, close_bytes] = counted;
+        assert_eq!(
+            crate::bufobj::uploads_counted(),
+            [first_uses, first_bytes, object_closes + 1, close_bytes + len],
+            "the buffer object's close is counted as a close, the taken buffer's is not a buffer object's"
+        );
+        assert!(!owned_sends_waiting() && owned_sends(0).is_empty(), "a close in place leaves nothing waiting");
+        assert!(holds(&copy, 0, len) == title, "the card did not read the close's bytes (a buffer object)");
+        assert!(holds(&taken, 0, len) == title, "the card did not read the close's bytes (a taken buffer)");
+        assert!(holds(&taken, len, size - len).iter().all(|&b| b == 0), "past the taken buffer: zeros");
+        assert_eq!(in_place_taken(), [1, len, 1, len, 0]);
+        assert_eq!(OWNED_UPLOADS[Upload::Written as usize * 2].load(Ordering::Relaxed), closes + 1, "counted as a taken buffer's upload");
+        drop((copy, taken));
+        assert_eq!(HOSTCOPY_LIVE.bytes(), alive, "both copies' bytes are given back");
+        println!("uploads in place: the card read a first use's and two closes' bytes; nothing was queued for a submission");
+        crate::cardwrite::tests::no_debug_layer_error("uploads in place", &host.device);
+    }
+
+    /// The count before ` what` in a tally's words (`crate::cardwrite::Tally::words`).
+    fn tallied(words: &str, what: &str) -> u64 {
+        let at = words.find(&format!(" {what}")).expect("the words name it");
+        words[..at].rsplit(|c: char| !c.is_ascii_digit()).next().expect("a count").parse().expect("a number")
+    }
+
+    /// What `LEONIDA_FED_INPLACE` falls back on. A heap past the caller's
+    /// cap, or one the card has no room for, is not made in card memory the
+    /// CPU maps, and the refusal is counted by its reason; one at the cap
+    /// is made and counted. A fed copy asked in place and refused is made
+    /// as before, to be fed by copies.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device; run only when no game is running"]
+    fn a_fed_heap_refused_in_card_memory_the_cpu_maps_is_counted_and_made_as_before() {
+        use crate::cardwrite::Tally;
+        use crate::hostmem::Pool;
+        let host = host().expect("a D3D12 device");
+        let possible =
+            host.card_mapped_kind() == Some(crate::cardwrite::MappedKind::GpuUpload) && !crate::host::on_wine();
+        println!("card memory the CPU maps: {:?}; in place possible: {possible}", host.card_mapped_kind());
+        let size = 3u64 << 20;
+        let reasons =
+            ["no card memory the CPU maps", "the NVAPI route only", "under Wine", "past the cap", "no room on the card", "refused by the host"];
+        let refusals = |words: &str| reasons.map(|why| tallied(words, why));
+        if possible {
+            // One byte past the cap.
+            let tally = Tally::new();
+            assert!(host.uav_buffer_in_mapped_heap(Pool::FedHeap, size, LEAD, LEAD + size - 1, &tally).is_none());
+            assert_eq!((tallied(&tally.words(), "made"), refusals(&tally.words())), (0, [0, 0, 0, 1, 0, 0]), "{}", tally.words());
+            // At the cap itself.
+            let tally = Tally::new();
+            let made = host.uav_buffer_in_mapped_heap(Pool::FedHeap, size, LEAD, LEAD + size, &tally);
+            assert!(made.is_some(), "{}", tally.words());
+            assert!(tally.words().starts_with("1 made (3 MiB); "), "{}", tally.words());
+            assert_eq!(refusals(&tally.words()), [0; 6], "{}", tally.words());
+            drop(made);
+            // More than any card holds: the room is refused before the host is asked.
+            let tally = Tally::new();
+            assert!(host.uav_buffer_in_mapped_heap(Pool::FedHeap, 1 << 44, LEAD, u64::MAX, &tally).is_none());
+            assert_eq!((tallied(&tally.words(), "made"), refusals(&tally.words())), (0, [0, 0, 0, 0, 1, 0]), "{}", tally.words());
+        } else {
+            // This host's own reason, counted once: the path the 3090 never takes.
+            let tally = Tally::new();
+            assert!(host.uav_buffer_in_mapped_heap(Pool::FedHeap, size, LEAD, u64::MAX, &tally).is_none());
+            assert_eq!(tallied(&tally.words(), "made"), 0, "{}", tally.words());
+            assert_eq!(refusals(&tally.words()).iter().sum::<u64>(), 1, "{}", tally.words());
+        }
+        // The fed copy itself, asked in place with its cap at nothing: made as before.
+        let before = crate::heapfeed::INPLACE.words();
+        // An address of no meaning: the copy's memory is never touched here.
+        let (start, len) = (0x40_0000_0000u64, (3u64 << 20) + 100);
+        let copy = Shadow::fed_copy_capped(start, len, true, 0).expect("the fed copy, made as before");
+        assert!(copy.inplace.is_none(), "past its cap: not in card memory the CPU maps");
+        assert!(copy.fed() && copy.has_grids() && copy.data.is_null());
+        let after = crate::heapfeed::INPLACE.words();
+        assert_eq!(tallied(&after, "made"), tallied(&before, "made"), "{after}");
+        assert_eq!(refusals(&after).iter().sum::<u64>(), refusals(&before).iter().sum::<u64>() + 1, "one refusal counted: {after}");
+        if possible {
+            assert_eq!(tallied(&after, "past the cap"), tallied(&before, "past the cap") + 1, "{after}");
+        }
+        println!("the fed heap's tally after a refusal: {after}");
+        crate::cardwrite::tests::no_debug_layer_error("the refusals and the fallback", &host.device);
     }
 }
 

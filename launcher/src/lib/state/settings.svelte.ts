@@ -2,7 +2,8 @@ import type { Commands } from '../backend/commands'
 import type { Bootstrap, Config, Definition, Hardware, LaunchOptions, Paths, Values } from '../backend/types'
 import { i18n, pickLanguage, t, type Lang } from '../i18n/index.svelte'
 import { SETTINGS_LAYOUT, unplacedDefinitions, type SettingsTabId } from '../settings/layout'
-import { applyMfgDefault, mfgUnlockerMenuWrite, mfgUnlockerWrites } from '../settings/rules'
+import { DLSS_PRESET, PICTURE_PRESET, PS5_PRO, ps5ProWrites } from '../settings/profile'
+import { applyMfgDefault, mfgUnlockerMenuWrite, mfgUnlockerWrites, settingValue } from '../settings/rules'
 import { tabModifiedCount } from './settingsView'
 import { CHECKED_AT_START } from './setupRules'
 import { THEME_PRESET, themeFromPreset, type ThemeId } from './theme'
@@ -172,12 +173,55 @@ export class SettingsStore {
 
   /**
    * A launch option: saved with config.json. The resolution is written into settings.ini too, where the game's F1 menu
-   * keeps it (`#followResolution`).
+   * keeps it (`#followResolution`). A console chosen is that console alone: the PS5 Pro preset goes, with what it set.
    */
   setLaunch<K extends keyof LaunchOptions>(key: K, value: LaunchOptions[K]): void {
     this.#config.launch[key] = value
+    if (key === 'console') this.#undoPs5Pro()
     void this.#saveConfig()
     if (key === 'resolution') this.setValue(RESOLUTION, String(value))
+    if (key === 'console' && PICTURE_PRESET in this.values) this.setValue(PICTURE_PRESET, 'default')
+  }
+
+  /**
+   * The "Graphics preset" row: a console, or PS5 Pro, the Series X with the game's picture preset on (`graphicsPreset`).
+   * PS5 Pro also sets the upscaler, frame generation, Reflex and the frame-rate cap (`ps5ProWrites`), where the player sees
+   * them and may change them; a console chosen again puts back what they were, save what was changed since.
+   */
+  setGraphicsPreset(preset: string, hardware?: Pick<Hardware, 'gpu' | 'vendor' | 'series'> | null): void {
+    this.setLaunch('console', preset === PS5_PRO ? 'series-x' : preset)
+    if (preset !== PS5_PRO) return
+    this.setValue(PICTURE_PRESET, PS5_PRO)
+    const replaced: { before: Values; wrote: Values } = { before: {}, wrote: {} }
+    for (const [key, value] of Object.entries(ps5ProWrites(hardware))) {
+      const before = this.#ps5ProValue(key)
+      if (before === value) continue
+      replaced.before[key] = before
+      replaced.wrote[key] = value
+      this.#setPs5ProValue(key, value)
+    }
+    this.#config.ps5ProReplaced = replaced
+    void this.#saveConfig()
+  }
+
+  #ps5ProValue(key: string): string {
+    return key === DLSS_PRESET ? this.#config.launch.dlssPreset : settingValue(this.values, key)
+  }
+
+  /** (A launch option is saved by the caller.) */
+  #setPs5ProValue(key: string, value: string): void {
+    if (key === DLSS_PRESET) this.#config.launch.dlssPreset = value
+    else this.setValue(key, value)
+  }
+
+  /** Puts back what PS5 Pro replaced, save what is no longer as it wrote it. The caller saves the config. */
+  #undoPs5Pro(): void {
+    const replaced = this.#config.ps5ProReplaced
+    if (!replaced) return
+    this.#config.ps5ProReplaced = null
+    for (const [key, value] of Object.entries(replaced.wrote)) {
+      if (this.#ps5ProValue(key) === value) this.#setPs5ProValue(key, replaced.before[key] ?? 'default')
+    }
   }
 
   /**
@@ -265,9 +309,7 @@ export class SettingsStore {
   }
 
   /**
-   * The theme, for the launcher and the game: the game gets the preset with the colours of config.json
-   * (LEONIDA_OVERLAY_THEME), so the colours an older launcher's palette editor saved go, or they would stay in F1 and F3
-   * over the theme picked here.
+   * The launcher's theme. The colours an older launcher's palette editor saved go: nothing reads them any more.
    */
   setTheme(id: ThemeId): void {
     this.#config.theme = { preset: THEME_PRESET[id], colors: {} }
@@ -325,6 +367,10 @@ export class SettingsStore {
     }
 
     let launchChanged = false
+    if (launchKeys.includes('console') && this.#config.ps5ProReplaced) {
+      this.#undoPs5Pro()
+      launchChanged = true
+    }
     const changes: Values = {}
     for (const key of launchKeys) {
       if (this.#config.launch[key] === this.#defaultLaunch[key]) continue
@@ -333,6 +379,7 @@ export class SettingsStore {
       // Kept in settings.ini too (`setLaunch`).
       if (key === 'resolution') changes[RESOLUTION] = this.#defaultLaunch.resolution
     }
+    if (launchKeys.includes('console') && PICTURE_PRESET in values) changes[PICTURE_PRESET] = 'default'
     if (launchChanged) void this.#saveConfig()
 
     for (const key of settingKeys) {

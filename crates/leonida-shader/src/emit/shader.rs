@@ -20,6 +20,65 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 
+/// Where a compute program's table lists are bound as root constant buffers ([`root_tables`]):
+/// `b<root parameter of the table>` in this space, word `k` of the list at dword `k`.
+pub const TABLE_LIST_SPACE: u32 = 3;
+/// Where the constants its tables name are ([`RootConstants`]): `b<reg>` in this space.
+pub const ROOT_CONSTANTS_SPACE: u32 = 2;
+/// The words of a list such a buffer shows (64 KiB).
+pub const TABLE_LIST_WORDS: u32 = 1 << 14;
+/// The tables, and the constant views, a program has in its root at most.
+pub const TABLE_LISTS_MOST: usize = 4;
+pub const ROOT_CONSTANTS_MOST: usize = 8;
+/// The end of the bytes read through such a view: with up to 15 rows before them, in 64 KiB.
+pub const ROOT_CONSTANTS_END: u32 = 65_280;
+
+/// A table's constant view a compute program reads through a root constant buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootConstants {
+    /// The table's root parameter, and the view's entry in it.
+    pub table: u8,
+    pub entry: u16,
+    /// `b<reg>` in [`ROOT_CONSTANTS_SPACE`].
+    pub reg: u8,
+    /// The end of the bytes the program reads, at places fixed in its code.
+    pub end: u32,
+}
+
+/// `RootType::Other` code of a user-data dword the host computes: four bits per [`RootConstants`]
+/// register, the rows of 16 bytes its constants begin after the root view's address (which lies
+/// on 256 bytes).
+pub const USER_CONSTANT_ROWS: u32 = 0x10b;
+
+/// [`constants_cbv`], with [`CBV_VIEWS`] also where compute programs read constants through root
+/// constant buffers ([`root_tables`]): what the host's barriers before a read must take in.
+pub fn constants_as_cbv() -> u32 {
+    constants_cbv() | if root_tables() { CBV_VIEWS } else { 0 }
+}
+
+/// Whether compute programs read their table lists, and the constants those name, through root
+/// constant buffers where the code fixes the place: unless `LEONIDA_ROOT_TABLES` is `0` or
+/// replacement shaders are used ([`set_replacements_used`]).
+pub fn root_tables() -> bool {
+    #[cfg(test)]
+    if let Some(on) = ROOT_TABLES_TEST.get() {
+        return on;
+    }
+    // (unit tests bind a program's lists and constants themselves, the way they are read without)
+    if cfg!(test) {
+        return false;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| !std::env::var("LEONIDA_ROOT_TABLES").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")))
+        && !REPLACEMENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: what [`root_tables`] answers on this thread.
+    pub(crate) static ROOT_TABLES_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
@@ -46,6 +105,14 @@ pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
 
+// amd-only: begin
+/// The [`SLOT_STRIDES`] dword of a constant buffer view on an AMD host
+/// ([`super::amd::HEAP_KINDS`]), so that it is told from a texture or an empty slot (0).
+/// This value survives the stride mask, leaves both format flags clear,
+/// and lies above the D3D12 maximum buffer element stride (2048).
+pub const SLOT_STRIDE_CBV: u32 = VIEW_STRIDE_BITS;
+
+// amd-only: end
 /// The root SRV `t<SLOT_SHIFTS>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads a buffer through a descriptor from a table or the view heap: a raw
 /// buffer of [`SLOT_STRIDES_COUNT`] dwords the host keeps, dword `i` the
@@ -224,6 +291,41 @@ pub const CBV_HEAP_UNGUARDED: u32 = 4;
 /// (`docs/design.md`, "Bit 8"). `LEONIDA_CONSTANTS_CBV=7` turns it off alone.
 pub const CBV_RAW_GROUPS: u32 = 8;
 
+/// Bits 29 and 30 of a table list's word ([`SLOT_TABLES`]) that names a heap slot, with
+/// [`packed_shifts`]: the bytes the slot's raw view begins early by (0, 4, 8 or 12) over 4. A
+/// program that reads buffers through tables then needs no read of [`SLOT_SHIFTS`] for them.
+pub const PACKED_SHIFT_BITS: u32 = 3 << 29;
+/// How far right such a word is shifted for `& 12` to leave the bytes.
+pub(super) const PACKED_SHIFT_AT: u32 = 27;
+
+/// `word` (a list's, as the host keeps it) with the shift of its slot's raw view, `shift_of`, in
+/// [`PACKED_SHIFT_BITS`]. A word that names bytes by their place in the heap view is left alone,
+/// and so is one whose slot shows no raw view (a texture, a structure's mark).
+#[inline]
+pub fn pack_shift(word: u32, shift_of: impl FnOnce(u32) -> u32) -> u32 {
+    if word & BYTES_IN_HEAP != 0 {
+        return word;
+    }
+    word | (shift_of(word) & 12) << PACKED_SHIFT_AT
+}
+
+static REPLACEMENTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says that replacement shaders are used, which take a list's word as the slot alone:
+/// [`packed_shifts`] is then off. Before the first translation.
+pub fn set_replacements_used() {
+    REPLACEMENTS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host puts the shifts of raw views into the words of table lists
+/// ([`PACKED_SHIFT_BITS`]) and translations take them from there: unless
+/// `LEONIDA_PACKED_SHIFTS` is `0` or replacement shaders are used ([`set_replacements_used`]).
+pub fn packed_shifts() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| !std::env::var("LEONIDA_PACKED_SHIFTS").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")))
+        && !REPLACEMENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// With [`CBV_RAW_GROUPS`]: the bits of a dword of the host's table of view shifts
 /// ([`SLOT_SHIFTS`]) a program keeps. The host writes 0, 4, 8 or 12 there (`leonida-gpu`
 /// `descriptor/host.rs` `raw_window`: a raw view's start below the title's on 16 bytes, from a
@@ -352,6 +454,37 @@ pub fn loop_report_read(d: [u32; 4]) -> Option<(u64, u32)> {
     (d[3] == d[0] ^ d[1] ^ d[2] ^ LOOP_REPORT_MARK).then(|| (u64::from(d[0]) << 32 | u64::from(d[1]), d[2]))
 }
 
+/// Buckets of the mesh count report's buffer ([`mesh_report_slot`]): a
+/// group adds to bucket `group id & 63`, which keeps the atomics apart.
+pub const MESH_REPORT_BUCKETS: u32 = 64;
+/// Dwords of one bucket of the mesh count report: the cells of
+/// [`mesh_report_cell`], the rest unused.
+pub const MESH_REPORT_DWORDS: u32 = 16;
+
+/// The cells of a bucket of the mesh count report (`LEONIDA_MESH_EXACT=report`
+/// or `verify`, [`super::mesh_exact`]).
+pub mod mesh_report_cell {
+    pub const GROUPS: u32 = 0;
+    pub const VERTICES: u32 = 1;
+    pub const VERTICES_DECLARED: u32 = 2;
+    pub const PRIMITIVES: u32 = 3;
+    pub const PRIMITIVES_DECLARED: u32 = 4;
+    pub const OVER_MAX: u32 = 5;
+    pub const UNEQUAL: u32 = 6;
+    pub const CUT_PRIMITIVES: u32 = 7;
+    pub const CUT_VERTICES: u32 = 8;
+    pub const CUT_INDICES: u32 = 9;
+    pub const FALLBACK_GROUPS: u32 = 10;
+    #[allow(dead_code)]
+    pub const USED: u32 = 11;
+}
+
+/// The view-heap slot of the mesh count report's buffer: the loop report's
+/// ([`loop_report_slot`]), which the host shows for the one or the other.
+pub fn mesh_report_slot() -> u32 {
+    loop_report_slot()
+}
+
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the
@@ -421,6 +554,11 @@ pub const USER_ZERO: u32 = 0x10a;
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    /// 16-bit types, as the next says native ones.
+    pub const LOW_PRECISION: u64 = 1 << 5;
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
+    /// Native 16-bit operations.
+    pub const NATIVE_16BIT: u64 = LOW_PRECISION | NATIVE_LOW_PRECISION;
     pub const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
@@ -520,6 +658,9 @@ pub(crate) struct Shader {
     pub cmp_samplers: u64,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
+    /// The table lists and constants read through root constant buffers ([`root_tables`]).
+    pub table_lists: Vec<(u8, V)>,
+    pub root_constants: Vec<(RootConstants, V)>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
@@ -616,6 +757,8 @@ impl Shader {
             samplers: 0,
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
+            table_lists: Vec::new(),
+            root_constants: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             flags: 0,
@@ -641,16 +784,28 @@ impl Shader {
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
+            (Some(g), Some(64), None) if g % 64 == 0 => g,
+            _ => return Err("lane pairs: not a compute program of whole 64-lane waves"),
         };
         let counter = if group > 64 {
-            self.lds_dwords = 1;
-            Some((self.lds(), 0, mode))
+            if self.lds_dwords >= 8192 {
+                return Err("lane pairs: group shared memory full");
+            }
+            let (lds, slot) = if self.lds.is_some() {
+                let arr = self.m.array(1, self.t.i32);
+                self.lds_dwords += 1;
+                (self.m.global("pairs", arr, 3), 0)
+            } else {
+                let slot = self.lds_dwords;
+                self.lds_dwords += 1;
+                (self.lds(), slot)
+            };
+            Some((lds, slot, mode))
         } else {
             None
         };
         self.m.pair_lanes(counter)?;
+        self.m.lane_pairs = true;
         self.threads = Some([group / 2, 1, 1]);
         self.wave_size = Some(32);
         self.flags |= flags::WAVE_OPS;
@@ -667,6 +822,22 @@ impl Shader {
         let g = self.m.global("lds", arr, 3);
         self.lds = Some(g);
         g
+    }
+
+    /// Takes the group memory as the clean-up passes left it.
+    fn sync_lds_global(&mut self) {
+        match self.m.resolve_lds_state() {
+            super::bitcode::LdsState::Valid { global, dwords } => {
+                self.lds = Some(global);
+                self.lds_dwords = dwords;
+            }
+            super::bitcode::LdsState::Absent => {
+                if self.lds.take().is_some() {
+                    self.lds_dwords = 0;
+                }
+            }
+            super::bitcode::LdsState::Unsupported => {}
+        }
     }
 
     /// For [`CBV_HEAP_UNGUARDED`]: whether `args` of `rawBufferLoad` or
@@ -812,6 +983,37 @@ impl Shader {
         h
     }
 
+    /// The handle of the root constant buffer `b<reg>` in `space`, made in the entry block.
+    fn cbv_in(&mut self, space: u32, reg: u8) -> V {
+        let r = self.m.i32(u32::from(reg));
+        let bind = [r, r, self.m.i32(space), self.m.i8(2)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        self.annotate(block, h, 13, 65536)
+    }
+
+    /// The handle of the list of the table at root parameter `slot` ([`TABLE_LIST_SPACE`]).
+    pub fn table_list_handle(&mut self, slot: u8) -> V {
+        if let Some(&(_, h)) = self.table_lists.iter().find(|r| r.0 == slot) {
+            return h;
+        }
+        let h = self.cbv_in(TABLE_LIST_SPACE, slot);
+        self.table_lists.push((slot, h));
+        h
+    }
+
+    /// The handle of the constants `of` ([`ROOT_CONSTANTS_SPACE`]).
+    pub fn root_constants_handle(&mut self, of: RootConstants) -> V {
+        if let Some(&(_, h)) = self.root_constants.iter().find(|r| r.0.reg == of.reg) {
+            return h;
+        }
+        let h = self.cbv_in(ROOT_CONSTANTS_SPACE, of.reg);
+        self.root_constants.push((of, h));
+        h
+    }
+
     /// The handle of the root SRV (a raw buffer) of root parameter `slot`.
     pub fn root_srv_handle(&mut self, slot: u8) -> V {
         if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == slot) {
@@ -859,6 +1061,13 @@ impl Shader {
         let h = self.annotate(block, h, 16, 0);
         self.flags |= flags::RAW_BUFFERS | flags::RAYTRACING_TIER_1_1;
         self.root_srvs.push((slot, h));
+        h
+    }
+
+    /// The acceleration structure in a directly indexed descriptor heap slot.
+    pub fn rtas_heap_handle(&mut self, block: usize, index: V) -> V {
+        let h = self.heap_handle(block, index, false, false, (16, 0));
+        self.flags |= flags::RAYTRACING_TIER_1_1;
         h
     }
 
@@ -940,6 +1149,14 @@ impl Shader {
         props: (u32, u32),
     ) -> V {
         // amd-only: begin
+        // (an RX 6000 card: one program's indices are each lane's own, `super::amd::JOINED_INDEX`)
+        let nonuniform = nonuniform
+            || super::amd::joined_index(
+                super::by_hash::current_hash(),
+                self.m.int_value(index).is_some(),
+                super::amd::host_rdna2(),
+                &super::amd::JOINED_INDEX,
+            );
         // a pixel program's index alike in every lane, not a constant: read from the first
         // lane, on an AMD host (`super::amd::HEAP_FIRST_LANE`)
         let index = if super::amd::first_lane_index(
@@ -1007,6 +1224,16 @@ impl Shader {
         self.annotate(block, h, props0, props.1)
     }
 
+    /// The mesh count report's buffer ([`mesh_report_slot`]) as a writable raw buffer.
+    pub fn mesh_report_handle(&mut self, block: usize) -> V {
+        let slot = self.m.i32(mesh_report_slot());
+        let (s, n) = (self.m.bool(false), self.m.bool(false));
+        let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
+        h
+    }
+
     /// Stores, in `block`, the loop report's entry of the loop at console
     /// offset `offset` of program `hash` ([`loop_report_entry`]) through the
     /// view at [`loop_report_slot`]. Every lane that gets here stores the
@@ -1053,17 +1280,116 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    /// `LEONIDA_MESH_FOLD` and `LEONIDA_MESH_FOLD_V2`: on Wave32 hosts, folds a 64/96/128-lane mesh shader whose lanes never interact
+    /// into a single 32-lane warp looping `threads / 32` times, then hoists every-iteration
+    /// lane-free reads into block 0.
+    pub(crate) fn try_fold_mesh_wave32(&mut self, passes: u32) -> bool {
+        use super::tune::MeshFoldMode;
+        let tune_mf = super::tune::current_tune().and_then(|tv| tv.mesh_fold);
+        let enable_fold = match tune_mf {
+            Some(MeshFoldMode::Off) => false,
+            Some(MeshFoldMode::V1 | MeshFoldMode::V1DynTrip | MeshFoldMode::V2UniformHoist) => true,
+            None => super::passes::mesh_workgroup_fold_enabled(),
+        };
+        if passes & super::bitcode::opt::FOLD == 0
+            || !enable_fold
+            || !super::host_uses_wave32()
+        {
+            return false;
+        }
+        let Some(mesh) = self.mesh else {
+            return false;
+        };
+        if mesh.topology != 2 || self.lds_dwords != 0 || self.lds.is_some() {
+            return false;
+        }
+        if self.wave_size.is_some_and(|w| w != 32) {
+            return false;
+        }
+        let Some([threads, 1, 1]) = self.threads else {
+            return false;
+        };
+        if threads <= 32 || threads % 32 != 0 || threads > 128 {
+            return false;
+        }
+        let fold_passes = threads / 32;
+        if let Some((preheader, header, latch)) = self.m.fold_mesh_wave32_ex(fold_passes, self.t.i32) {
+            let do_v2 = match tune_mf {
+                Some(MeshFoldMode::V2UniformHoist) => true,
+                Some(MeshFoldMode::Off | MeshFoldMode::V1 | MeshFoldMode::V1DynTrip) => false,
+                None => super::passes::mesh_workgroup_fold_v2_enabled(),
+            };
+            if do_v2 {
+                self.m.hoist_folded_mesh_reads_at(preheader, header, latch);
+            }
+            if super::passes::mesh_fold_dyn() {
+                let post = passes
+                    & (super::bitcode::opt::FOLD
+                        | super::bitcode::opt::DEAD
+                        | super::bitcode::opt::LOADS);
+                if post != 0 {
+                    self.m.optimise_cleanup(post);
+                }
+            }
+            self.threads = Some([32, 1, 1]);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The clean-up passes ([`super::bitcode::opt`]) before anything is declared about the code: a
+    /// feature whose last use they removed must not be declared (the validator compares the flags
+    /// with what the code uses). Returns the passes that ran.
+    pub(crate) fn optimise_for_finish(&mut self) -> u32 {
+        use super::bitcode::opt;
+        let mut passes = super::shader_opt() & opt::MODULE;
+        if passes == 0 {
+            return 0;
+        }
+        if super::passes::shader_d2() {
+            passes |= opt::D2;
+        }
+        let ctx = opt::OptContext {
+            is_compute: self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none(),
+            is_mesh: self.mesh.is_some(),
+            threads: self.threads,
+            wave_size: self.wave_size,
+            host_wave: if super::host_uses_wave32() { 32 } else { 64 },
+            title_lds_dwords: self.lds_dwords,
+            total_lds_dwords: self.lds_dwords,
+        };
+        self.m.set_pixel(self.pixel);
+        let cfg = super::bitcode::pass::PassConfig::resolve(passes);
+        self.m.run_passes(&cfg, &ctx);
+        self.sync_lds_global();
+        let exact = self.m.exact_mesh_counts
+            && !self.m.lane_pairs
+            && self.mesh.is_some_and(|mesh| mesh.topology == 2)
+            && passes & opt::FOLD != 0;
+        let folded = self.try_fold_mesh_wave32(passes);
+        if folded {
+            self.m.verify_after("fold_mesh_wave32");
+        }
+        // Motion runs after folding and never changes thread count or broadcasts.
+        if exact
+            && !folded
+            && self.threads == Some([128, 1, 1])
+            && self.lds_dwords == 0
+            && cfg.early_counts
+            && self.m.checked_rewrite(|m| m.early_mesh_counts())
+        {
+            self.m.optimise_cleanup(passes & (opt::DEAD | opt::FOLD));
+            self.m.verify_after("early_mesh_counts");
+        }
+        passes
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
-        // The clean-up, before anything is declared about the code: a
-        // feature whose last use it removed must not be declared (the
-        // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
-        if passes != 0 {
-            self.m.optimise(passes);
-        }
+        let passes = self.optimise_for_finish();
         // One raw load for adjacent dwords (`CBV_RAW_GROUPS`), after the clean-up has made one
         // value of each handle and offset term; the loads and terms it leaves unread go after.
         if program_cbv() & CBV_RAW_GROUPS != 0
@@ -1081,10 +1407,14 @@ impl Shader {
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+                (flags::NATIVE_16BIT, used.native_16bit),
             ] {
                 if !used {
                     self.flags &= !flag;
                 }
+            }
+            if used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
             }
         }
         let mut resources = None;
@@ -1096,6 +1426,8 @@ impl Shader {
         if self.user_data > 0
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
+            || !self.table_lists.is_empty()
+            || !self.root_constants.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
         {
@@ -1129,12 +1461,17 @@ impl Shader {
             let ty = self.m.named_struct("RootCbv", vec![blob]);
             let p = self.m.ptr(ty);
             let u = self.m.undef(p);
-            for (slot, _) in self.root_cbvs.clone() {
+            let in_space = |space: u32| move |reg: u8| (space, reg);
+            let cbvs_of: Vec<(u32, u8)> = (self.root_cbvs.iter().map(|r| r.0).map(in_space(ROOT_CBV_SPACE)))
+                .chain(self.root_constants.iter().map(|r| r.0.reg).map(in_space(ROOT_CONSTANTS_SPACE)))
+                .chain(self.table_lists.iter().map(|r| r.0).map(in_space(TABLE_LIST_SPACE)))
+                .collect();
+            for (space, slot) in cbvs_of {
                 let ops = vec![
                     Some(i32c(&mut self, cbv_list.len() as u32)),
                     Some(self.m.md_value(u)),
                     Some(empty),
-                    Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                    Some(i32c(&mut self, space)),
                     Some(i32c(&mut self, u32::from(slot))),
                     Some(i32c(&mut self, 1)),
                     Some(i32c(&mut self, 65536)),
@@ -1143,7 +1480,7 @@ impl Shader {
                 cbv_list.push(Some(self.m.md_node(ops)));
                 bindings.push(Binding {
                     kind: 2,
-                    space: ROOT_CBV_SPACE,
+                    space,
                     register: u32::from(slot),
                     dxil_kind: 13,
                 });
@@ -1310,6 +1647,12 @@ impl Shader {
             self.m.named_md("dx.viewIdState", vec![view_node]);
         }
 
+        let native_16bit = self.m.uses_16bit();
+        if native_16bit {
+            self.flags |= flags::NATIVE_16BIT;
+        } else {
+            self.flags &= !flags::NATIVE_16BIT;
+        }
         let sigs = if graphics {
             let ins = self.signature_md(self.inputs.clone());
             let outs = self.signature_md(self.outputs.clone());
@@ -1321,6 +1664,15 @@ impl Shader {
         // A pixel shader with an SV_StencilRef output (as DXC collects it).
         if self.pixel && self.outputs.iter().any(|o| o.kind == 20) {
             self.flags |= flags::STENCIL_REF;
+        }
+        // The flag of raw buffers goes by the views declared, as the validator has it: not by
+        // those picked from the heap (a compute program may then declare none: `root_tables`),
+        // nor by a ray-tracing structure.
+        let declared = !self.root_uavs.is_empty() || self.root_srvs.iter().any(|&(slot, _)| !super::sites::is_rtas_slot(slot));
+        if declared {
+            self.flags |= flags::RAW_BUFFERS;
+        } else {
+            self.flags &= !flags::RAW_BUFFERS;
         }
         // Entry properties: shader flags (tag 0), geometry state (1),
         // thread-group size (4), wave size (11).
@@ -1397,6 +1749,11 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        // amd-only: begin
+        if super::amd::JOIN_EDGES.on() {
+            self.m.skip_empty_edges();
+        }
+        // amd-only: end
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
@@ -1406,7 +1763,8 @@ impl Shader {
                 all.push(self.m.raw_loads());
             }
         });
-        let bitcode = self.m.write();
+        self.m.verify_after("final");
+        let bitcode = self.m.write_with(native_16bit);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
@@ -1452,6 +1810,9 @@ impl Shader {
         }
         if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
             features |= 0x10_0000;
+        }
+        if native_16bit {
+            features |= 0x4_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);
@@ -1570,7 +1931,7 @@ mod tests {
         let four = s.m.i32(4);
         let mask = s.m.i8(15);
         let i32t = s.t.i32;
-        let res_ret = s.t.res_ret;
+        let res_ret = s.m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
         let voidt = s.t.void;
         let mut acc = zero;
         for step in 0..16u32 {
@@ -1761,7 +2122,8 @@ mod tests {
                 let mut s = Shader::new(false);
                 s.threads = Some([64, 1, 1]);
                 let b = s.entry;
-                let (h_srv, h_uav) = (s.root_srv_handle(0), s.root_uav_handle(1));
+                // (views the program can write: the clean-up itself joins the reads of one it cannot)
+                let (h_srv, h_uav) = (s.root_uav_handle(0), s.root_uav_handle(1));
                 let (iu, fu) = (s.m.undef(s.t.i32), s.m.undef(s.t.f32));
                 let (one, four) = (s.m.i8(1), s.m.i32(4));
                 let (res_ret, voidt) = (s.t.res_ret, s.t.void);

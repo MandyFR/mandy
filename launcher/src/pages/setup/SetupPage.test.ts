@@ -940,7 +940,7 @@ describe('Saves', () => {
     expect(rows).toHaveLength(4)
     expect(within(list).getByRole('radio', { name: /^Leonida-old/ })).toBeInTheDocument()
     expect(within(list).getByRole('radio', { name: /Mandy 1\.5/ })).toBeInTheDocument()
-    expect(within(list).getByRole('radio', { name: /^VODKA/ })).toBeInTheDocument()
+    expect(within(list).getByRole('radio', { name: /^Another port/ })).toBeInTheDocument()
     expect(within(list).getByRole('radio', { name: /^Mandy 2, copy of / })).toBeInTheDocument()
     // The newest story save's title, when its header reads, comes first; its source's name and date under it. The
     // count and the folder are in the row's tooltip only, so the row stays short.

@@ -6,7 +6,7 @@
 #        builds an instrumented exe into <Out>\instrumented\leonida.exe
 #   2. play a few minutes with that exe (the bench route, 1440p and 4K), with
 #        LLVM_PROFILE_FILE=<Out>\profiles\leonida-%p.profraw
-#      the `pgo-gen` feature writes the counters every 30 s, so a game ended
+#      the `pgo_gen` cfg writes the counters every 30 s, so a game ended
 #      by force still leaves its profile
 #   3. .\scripts\build_dist_pgo.ps1 -Phase Optimize
 #        merges the profiles and builds <Out>\final\leonida.exe
@@ -38,8 +38,8 @@ try {
         New-Item -ItemType Directory -Force -Path $profiles | Out-Null
         Get-ChildItem -Path $profiles -Filter '*.profraw' -ErrorAction SilentlyContinue | Remove-Item -Force
         $env:CARGO_TARGET_DIR = Join-Path $TargetBase 'target-pgo-gen'
-        $env:RUSTFLAGS = "-Cprofile-generate=$profiles"
-        & cargo build --profile dist -p leonida --features pgo-gen
+        $env:CARGO_ENCODED_RUSTFLAGS = "-Cprofile-generate=$profiles", '--cfg=pgo_gen', '-Ctarget-cpu=x86-64-v3' -join [char]0x1f
+        & cargo build --profile dist -p leonida
         if ($LASTEXITCODE -ne 0) { throw 'instrumented build failed' }
         $dest = Join-Path $Out 'instrumented'
         New-Item -ItemType Directory -Force -Path $dest | Out-Null
@@ -48,13 +48,14 @@ try {
         Write-Host "play with: LLVM_PROFILE_FILE=$profiles\leonida-%p.profraw"
     }
     else {
-        $raw = @(Get-ChildItem -Path $profiles -Filter '*.profraw' -ErrorAction SilentlyContinue)
+        # The game's only: the build's own tools, instrumented too, leave `default_*.profraw` there.
+        $raw = @(Get-ChildItem -Path $profiles -Filter 'leonida-*.profraw' -ErrorAction SilentlyContinue)
         if ($raw.Count -eq 0) { throw "no .profraw in ${profiles}: play with the instrumented exe first" }
         $profdata = Find-ProfData
         & $profdata merge -o $merged @($raw | ForEach-Object { $_.FullName })
         if ($LASTEXITCODE -ne 0) { throw 'llvm-profdata merge failed' }
         $env:CARGO_TARGET_DIR = Join-Path $TargetBase 'target-pgo-use'
-        $env:RUSTFLAGS = "-Cprofile-use=$merged -Cllvm-args=-pgo-warn-missing-function"
+        $env:CARGO_ENCODED_RUSTFLAGS = "-Cprofile-use=$merged", '-Cllvm-args=-pgo-warn-missing-function', '-Ctarget-cpu=x86-64-v3' -join [char]0x1f
         & cargo build --profile dist -p leonida
         if ($LASTEXITCODE -ne 0) { throw 'optimized build failed' }
         $dest = Join-Path $Out 'final'
@@ -64,6 +65,6 @@ try {
     }
 }
 finally {
-    Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+    Remove-Item Env:CARGO_ENCODED_RUSTFLAGS, Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
     Pop-Location
 }

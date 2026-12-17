@@ -263,6 +263,27 @@ fn small_card(physical: u64) -> bool {
     physical != 0 && physical < LARGE_CARD_MEMORY
 }
 
+/// Whether the host's card is small ([`small_card`]), asked of it once; false
+/// while there is no host.
+pub(crate) fn small_host_card() -> bool {
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&small) = SMALL.get() {
+        return small;
+    }
+    let Some(host) = crate::host::host_if_initialized() else { return false };
+    *SMALL.get_or_init(|| small_card(host.adapter_memory()))
+}
+
+/// Whether the card's budget is under [`SHARE_UNDER`] (8 GB cards), by the
+/// first figures there are and then for the run.
+pub(crate) fn tight_budget() -> bool {
+    static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match TIGHT.get() {
+        Some(&tight) => tight,
+        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.unplanned < SHARE_UNDER)),
+    }
+}
+
 /// The budget planned with for a system budget of `system` bytes, on a card
 /// found `small` ([`small_card`]), with a margin of `margin` bytes: `system`
 /// less `margin`, never under 2 GiB nor over `system`; on other cards (or
@@ -476,13 +497,87 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// before its textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
+///
+/// `LEONIDA_COPY_ADMIT_RESERVE_MB` lowers that line on a tight card
+/// ([`copy_placement_cap`]): the copies refused are made in the PC's memory,
+/// as they are past the line without it, and hold the same bytes.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let cap = f.budget / 10 * 8;
+    let cap = copy_reserve().map_or(cap, |asked| {
+        copy_placement_cap(f.unplanned, crate::dlssfg::generated_each() > 0, asked).min(cap)
+    });
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= cap;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
+    let i = if may { 0 } else { 2 };
+    ADMITTED[i].fetch_add(1, Relaxed);
+    ADMITTED[i + 1].fetch_add(bytes, Relaxed);
     may
+}
+
+/// Copies admitted in the card's memory since the start and their bytes, then
+/// those refused and theirs ([`may_place`]; a copy refused may ask again).
+static ADMITTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// For `crate::cardsave`: [`ADMITTED`].
+pub(crate) fn admitted() -> [u64; 4] {
+    std::array::from_fn(|i| ADMITTED[i].load(Relaxed))
+}
+
+/// `LEONIDA_COPY_ADMIT_RESERVE_MB`, in bytes: `None` unset, empty, `0` or a
+/// word that is no number; `Some(None)` for `auto` (the line's own choice).
+fn copy_reserve() -> Option<Option<u64>> {
+    static ASKED: std::sync::OnceLock<Option<Option<u64>>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let asked = parse_copy_reserve(std::env::var("LEONIDA_COPY_ADMIT_RESERVE_MB").ok().as_deref());
+        if let Some(reserve) = asked {
+            tracing::info!(
+                reserve_mb = reserve.map(|b| b >> 20),
+                "card memory: copies of title memory go to the card under a lower line on a tight card \
+                 (LEONIDA_COPY_ADMIT_RESERVE_MB)"
+            );
+        }
+        asked
+    })
+}
+
+fn parse_copy_reserve(value: Option<&str>) -> Option<Option<u64>> {
+    match value?.trim() {
+        v if v.eq_ignore_ascii_case("auto") => Some(None),
+        v => v.parse::<u64>().ok().filter(|&mb| mb != 0).map(|mb| Some(mb.saturating_mul(1 << 20))),
+    }
+}
+
+/// The card use under which a copy is placed on the card, for a `budget`
+/// before a small card's margin: the placement reserve is apart from texture
+/// pressure and compaction. With no `reserve` said: none on a card that is
+/// not tight, 768 MB with frame generation on, else 512.
+fn copy_placement_cap(budget: u64, frame_generation: bool, reserve: Option<u64>) -> u64 {
+    let room = match reserve {
+        Some(bytes) => bytes,
+        None if budget >= SHARE_UNDER => 0,
+        None if frame_generation => 768 << 20,
+        None => 512 << 20,
+    };
+    (budget / 10 * 8).saturating_sub(room).max(budget / 2)
+}
+
+#[cfg(test)]
+#[test]
+fn the_copies_line_is_lower_only_on_a_tight_card_or_where_said() {
+    for off in [None, Some(""), Some("0"), Some("no")] {
+        assert_eq!(parse_copy_reserve(off), None, "{off:?}");
+    }
+    assert_eq!(parse_copy_reserve(Some(" Auto ")), Some(None));
+    assert_eq!(parse_copy_reserve(Some("256")), Some(Some(256 << 20)));
+    let tight = 7_000 << 20;
+    assert_eq!(copy_placement_cap(tight, false, None), (5_600 - 512) << 20);
+    assert_eq!(copy_placement_cap(tight, true, None), (5_600 - 768) << 20);
+    assert_eq!(copy_placement_cap(tight, true, Some(256 << 20)), (5_600 - 256) << 20);
+    assert_eq!(copy_placement_cap(tight, true, Some(u64::MAX)), tight / 2, "never under half the budget");
+    assert_eq!(copy_placement_cap(20_000 << 20, true, None), 16_000 << 20);
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -787,6 +882,12 @@ fn host_card() -> Option<CardMemory> {
     let mb = host.adapter_memory() >> 20;
     let uma = host.is_uma()?;
     (mb != 0).then_some(CardMemory { mb, uma })
+}
+
+/// The card's own memory in MiB, for a default that goes by the card; `None` before the host is made, or where it is
+/// not known.
+pub fn card_mb() -> Option<u64> {
+    host_card().map(|c| c.mb)
 }
 
 /// The heaps' settings for the run, read once at their first use (the first

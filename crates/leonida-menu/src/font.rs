@@ -234,6 +234,32 @@ fn dots(c: u8) -> [u8; 7] {
     }
 }
 
+/// [`Dots`] that can make any other character too, as a full box, and notes
+/// which it was asked for.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct Asked(pub std::sync::Arc<std::sync::Mutex<String>>);
+
+#[cfg(test)]
+impl FontSource for Asked {
+    fn atlas(&self, face: Face, px: u32) -> Atlas {
+        Dots.atlas(face, px)
+    }
+
+    fn glyphs(&self, _face: Face, px: u32, chars: &[char]) -> Vec<(char, Glyph)> {
+        self.0.lock().unwrap().extend(chars);
+        let full = Glyph {
+            width: px,
+            height: px,
+            left: 0,
+            top: px as i32,
+            advance: px as i32,
+            alpha: vec![255; (px * px) as usize],
+        };
+        chars.iter().map(|&c| (c, full.clone())).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

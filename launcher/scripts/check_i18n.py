@@ -1,6 +1,6 @@
 """Checks the launcher's language files in src/lib/i18n/locales against the code that uses them.
 
-Message ids (en.json is the source; fr, de, es and pt carry the same ids):
+Message ids (en.json is the source; fr, de, es, pt and ru carry the same ids):
   * every id the code asks for with t('id') or tn('base', n) exists (tn needs base.one and base.other);
   * an id nothing uses is reported, unless it sits under a DYNAMIC_PREFIXES entry (ids built at runtime);
   * the ids the Rust sources imply exist: setting.<key>.label / .hint and a choice id per choice (settings.rs),
@@ -8,16 +8,17 @@ Message ids (en.json is the source; fr, de, es and pt carry the same ids):
   * the other way round, a setting./check./crash./note. id whose source is gone is reported (a setting key settings.rs
     does not define, a check id no Check::new has, a crash code that is not a CrashReason variant, a note id that is not
     a key of NOTE_PREFIXES in src/lib/state/progress.ts);
-  * every language has the same keys and the same {placeholders} as en; a plural form needs its .other.
+  * every language has the same keys and the same {placeholders} as en; a plural form needs its .other,
+    and the extra forms of the language (EXTRA_PLURAL_FORMS: Russian needs .few and .many beside .one and .other).
 Backend texts (the English sentences the Rust side sends without a stable id, translated by tBackend: the runtimes'
-details, the PC checks' facts and fixed details): each one is a key of every
+details, the PC checks' facts and fixed details, the paths never chosen): each one is a key of every
 <lang>.backend.json (en.backend.json too, where each text is its own key), and the tables hold nothing else.
 French typography is checked on fr.json and fr.backend.json:
 a no-break space (U+00A0 or U+202F) before : ; ? ! and inside « », and the apostrophe is U+2019.
 
     python launcher/scripts/check_i18n.py
 
-Prints one line per problem and exits 1, or prints "i18n ok: <N> ids, 5 languages" and exits 0. Standard library only.
+Prints one line per problem and exits 1, or prints "i18n ok: <N> ids, 6 languages" and exits 0. Standard library only.
 """
 
 import json
@@ -30,13 +31,16 @@ LAUNCHER = os.path.dirname(HERE)
 REPO = os.path.dirname(LAUNCHER)
 
 SOURCE_LANGUAGE = "en"
-TRANSLATIONS = ("fr", "de", "es", "pt")
+TRANSLATIONS = ("fr", "de", "es", "pt", "ru")
 LANGUAGES = (SOURCE_LANGUAGE,) + TRANSLATIONS
 
 # Ids built at runtime (backend keys, crash kinds, notes): the code never spells them out, so they are not "unused".
 DYNAMIC_PREFIXES = ("setting.", "check.", "crash.", "note.")
 
 PLURAL_FORMS = ("zero", "one", "two", "few", "many", "other")
+# The plural forms a language needs beyond the .one and .other of en.json (its CLDR categories). Its .one is also said of
+# 21, 31..., so there {n} cannot be left out of it.
+EXTRA_PLURAL_FORMS = {"ru": ("few", "many")}
 NO_BREAK_SPACES = (" ", " ")
 BS = chr(92)
 
@@ -45,6 +49,7 @@ SETTINGS_RS = "crates/leonida-game/src/settings.rs"
 RUNTIMES_RS = "launcher/src-tauri/src/runtimes.rs"
 PCSETUP_RS = "launcher/src-tauri/src/pcsetup.rs"
 PROCESS_RS = "launcher/src-tauri/src/process.rs"
+CONFIG_RS = "launcher/src-tauri/src/config.rs"
 PROGRESS_TS = "src/lib/state/progress.ts"  # relative to the launcher folder
 # A crash id the front end builds itself (the precompile's access violation), with no CrashReason variant.
 FRONT_END_CRASH_IDS = ("crash.prepare.access_violation",)
@@ -318,7 +323,7 @@ def check_unknown_dynamic_ids(launcher, repo):
 
 def backend_texts(repo):
     """{English text: 'source'}: the backend text that has no stable id, as the old checker extracted it (the runtimes'
-    details, the PC checks' fixed details and Measured / Expected templates). Check titles and fixes, setting labels,
+    details, the PC checks' fixed details and Measured / Expected templates, config.rs's NOT_SET). Check titles and fixes, setting labels,
     hints and choices are message ids; layer_default values are shown as they are."""
     texts = {}
     runtimes = read(os.path.join(repo, *RUNTIMES_RS.split("/")))
@@ -332,10 +337,22 @@ def backend_texts(repo):
         text = unescape_rust(m.group(1))
         if re.search(r"[A-Za-z]", re.sub(r"\{\w+\}", "", text)):  # one made of placeholders only has nothing to translate
             texts.setdefault(text, PCSETUP_RS)
+    config = read(os.path.join(repo, *CONFIG_RS.split("/")))
+    exe = re.search(r"const GAME_EXE: &str = " + RUST_STR, config)
+    table = re.search(r"const NOT_SET: [^=]*= &\[(.*?)\n\];", config, re.S)
+    for m in re.finditer(RUST_STR + r",\s*" + RUST_STR, table.group(1) if table else ""):
+        texts.setdefault(unescape_rust(m.group(2)).replace("{exe}", exe.group(1) if exe else "{exe}"), CONFIG_RS)
     return texts
 
 
 # ---------------------------------------------------------------------------------------------------- the checks
+
+
+def extra_plural_keys(lang, en):
+    """{key: the English .other it stands beside} of the plural forms lang needs and English does not have. A plural
+    family is a .one with its .other: crash.other alone is no plural."""
+    bases = [split[0] for split in map(plural_split, en) if split and split[1] == "one" and split[0] + ".other" in en]
+    return {"%s.%s" % (base, form): base + ".other" for base in bases for form in EXTRA_PLURAL_FORMS.get(lang, ())}
 
 
 def check_languages_share_keys(launcher):
@@ -348,9 +365,10 @@ def check_languages_share_keys(launcher):
         table = tables.get(lang)
         if table is None:
             continue
-        for key in sorted(set(en) - set(table)):
+        expected = set(en) | set(extra_plural_keys(lang, en))
+        for key in sorted(expected - set(table)):
             problems.append("%s.json: missing %r" % (lang, key))
-        for key in sorted(set(table) - set(en)):
+        for key in sorted(set(table) - expected):
             problems.append("%s.json: %r is not in en.json" % (lang, key))
     return problems
 
@@ -371,9 +389,15 @@ def check_placeholders(launcher):
         return []
     problems = []
     for lang in TRANSLATIONS:
+        extra = extra_plural_keys(lang, en)
         for key, text in tables.get(lang, {}).items():
-            if key in en and not same_placeholders(key, en[key], text):
-                problems.append("%s.json: placeholders differ for %r: %r -> %r" % (lang, key, en[key], text))
+            split = plural_split(key)
+            if split and split[1] == "one" and lang in EXTRA_PLURAL_FORMS and split[0] + ".other" in en:
+                source = split[0] + ".other"
+            else:
+                source = extra.get(key, key)
+            if source in en and not same_placeholders(source, en[source], text):
+                problems.append("%s.json: placeholders differ for %r: %r -> %r" % (lang, key, en[source], text))
     return problems
 
 

@@ -7,6 +7,7 @@ import en from '../i18n/locales/en.json'
 import es from '../i18n/locales/es.json'
 import fr from '../i18n/locales/fr.json'
 import pt from '../i18n/locales/pt.json'
+import ru from '../i18n/locales/ru.json'
 import { choiceId } from './choices'
 import { LAUNCH_FIELDS, PATH_FIELDS } from './fields'
 import { getFieldDimState } from './rules'
@@ -52,7 +53,7 @@ describe('the tabs', () => {
       graphics: ['display', 'image', 'post_processing'],
       upscaling: ['upscaling', 'frame_generation'],
       paths: ['language', 'in_game', 'appearance', 'folders', 'driver'],
-      advanced: ['engine', 'editions', 'launch_options'],
+      advanced: ['engine', 'overrides', 'launch_options'],
     })
   })
   test('every section has rows and a title id', () => {
@@ -95,14 +96,14 @@ describe('the rows', () => {
     expect(app.map((r) => r.source.key)).toEqual(['language', 'uiSize', 'theme'])
     expect(app.find((r) => r.source.key === 'theme')!.control).toBe('themes')
   })
-  test('Display mode and HDR are segmented launch rows of Graphics › Display, after the preset, Game default first', () => {
+  test('Display mode and HDR are segmented launch rows of Graphics › Display, after the preset, the game’s default first', () => {
     const display = SETTINGS_LAYOUT.graphics.find((section) => section.id === 'display')!.rows
     expect(display.slice(0, 3).map((r) => r.id)).toEqual(['console', 'displayMode', 'hdr'])
     const [, mode, hdr] = display
     expect(mode).toMatchObject({ source: { kind: 'launch', key: 'displayMode' }, control: 'segmented' })
     expect(hdr).toMatchObject({ source: { kind: 'launch', key: 'hdr' }, control: 'segmented' })
     expect(mode!.options!.map((o) => o.value)).toEqual(['default', 'borderless', 'windowed'])
-    expect(hdr!.options!.map((o) => o.value)).toEqual(['default', 'on', 'off'])
+    expect(hdr!.options!.map((o) => o.value)).toEqual(['off', 'on'])
     expect([mode!.hint, hdr!.hint]).toEqual(['settings.graphics.displayMode.hint', 'settings.graphics.hdr.hint'])
   })
   test('the trainer menu (F4) is the setting row of Game & Paths › In game, off by default in settings.rs', () => {
@@ -128,7 +129,7 @@ describe('the rows', () => {
       else expect(row.options, `${tab}/${row.id}`).toBeUndefined()
     }
   })
-  test('option ids follow settings.<tab>.<id>.option.<slug> with the slug rule of choiceId, and are in the five languages', () => {
+  test('option ids follow settings.<tab>.<id>.option.<slug> with the slug rule of choiceId, and are in the six languages', () => {
     const slug = (value: string) => choiceId('x', value).replace('setting.x.choice.', '')
     for (const { tab, row } of allRows) {
       for (const option of row.options ?? []) {
@@ -142,14 +143,14 @@ describe('the rows', () => {
   test('the options carry the values the backend accepts', () => {
     const byId = Object.fromEntries(allRows.map(({ row }) => [row.id, row]))
     const values = (id: string) => byId[id]!.options!.map((o) => o.value)
-    expect(values('console')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'console')!.choices)
+    // PS5 Pro is no console the backend knows: the Series X with one line of settings.ini (`graphicsPreset`).
+    expect(values('console')).toEqual([...LAUNCH_FIELDS.find((f) => f.key === 'console')!.choices!, 'ps5-pro'])
     expect(values('dlssPreset')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'dlssPreset')!.choices)
-    expect(values('dlssInt8')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'dlssInt8')!.choices)
-    expect(values('rt')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'rt')!.choices)
+    expect(values('textureSharpness')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'textureSharpness')!.choices)
     expect(values('displayMode')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'displayMode')!.choices)
     expect(values('hdr')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'hdr')!.choices)
     expect(values('workers')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'subrenderWorkers')!.choices)
-    expect(values('language')).toEqual(['', 'en', 'fr', 'es', 'pt', 'de'])
+    expect(values('language')).toEqual(['', 'en', 'fr', 'es', 'pt', 'de', 'ru'])
     expect(values('uiSize')).toEqual(['auto', '90', '100', '115', '130'])
     expect(values('resolution')[0]).toBe('default')
   })
@@ -176,7 +177,6 @@ describe('dependencies', () => {
       'upscaler_mode',
       'upscaler_sharpening',
       'dlssPreset',
-      'dlssInt8',
       'frame_generator',
     ])
   })
@@ -203,7 +203,6 @@ describe('dependencies', () => {
             'upscaler_mode',
             'upscaler_sharpening',
             'dlssPreset',
-            'dlssInt8',
             'frame_generator',
             'useMfgUnlocker',
           ]) {
@@ -266,7 +265,7 @@ describe('unplacedDefinitions', () => {
 })
 
 describe('texts', () => {
-  const tables = { en, fr, de, es, pt } as Record<string, Record<string, string>>
+  const tables = { en, fr, de, es, pt, ru } as Record<string, Record<string, string>>
   const referenced = (): string[] => {
     const ids: string[] = []
     for (const { row } of allRows) {
@@ -279,7 +278,7 @@ describe('texts', () => {
     return ids
   }
 
-  test('every id the data references is in the five languages', () => {
+  test('every id the data references is in the six languages', () => {
     for (const id of referenced()) {
       for (const [lang, table] of Object.entries(tables)) expect(Object.hasOwn(table, id), `${lang}: ${id}`).toBe(true)
     }
@@ -311,19 +310,18 @@ describe('texts', () => {
     )
     expect(en['setting.upscaler_mode.off']).toBe('Only when an upscaler is on')
   })
-  test('Display mode and HDR say that Game default keeps the game’s own choice and a choice here wins', () => {
+  test('Display mode says that Game default keeps the game’s own choice and a choice here wins; HDR is off or on', () => {
     expect(en['settings.graphics.displayMode.option.default']).toBe('Game default')
     expect(en['settings.graphics.displayMode.hint']).toBe(
       '“Game default” keeps the choice you make in the game (F1 or Alt+Enter). “Borderless” or “Windowed” here always wins over it. Applies at the next start.',
     )
-    expect(en['settings.graphics.hdr.option.default']).toBe('Game default')
     expect(en['settings.graphics.hdr.hint']).toBe(
-      'HDR10 needs Windows HDR on an HDR display; otherwise the game stays SDR. With “Game default” the game decides; “On” or “Off” here always wins. Applies at the next start.',
+      'HDR10 needs Windows HDR on an HDR display; otherwise the game stays SDR. Applies at the next start.',
     )
   })
-  test('de, es and pt are empty only where English is empty, for every referenced id', () => {
+  test('de, es, pt and ru are empty only where English is empty, for every referenced id', () => {
     for (const id of referenced()) {
-      for (const table of [de, es, pt]) {
+      for (const table of [de, es, pt, ru]) {
         expect(table[id as keyof typeof table] === '', id).toBe(en[id as keyof typeof en] === '')
       }
     }

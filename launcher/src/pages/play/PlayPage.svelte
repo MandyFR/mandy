@@ -142,6 +142,7 @@
         reachedPlaying={run.reachedPlaying}
         onconsole={openConsole}
         onexport={exportLogs}
+        onpaths={() => navigate('settings', 'paths')}
         ondismiss={() => {
           run.dismiss()
           void focusPlay()

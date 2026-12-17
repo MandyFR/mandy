@@ -310,15 +310,6 @@ fn mfg_menu_marked_seen(text: &str) -> Option<String> {
     Some(lines.join("\r\n") + "\r\n")
 }
 
-fn overlay_theme_env(theme: &config::Theme) -> String {
-    let mut parts = Vec::with_capacity(1 + theme.colors.len());
-    parts.push(theme.preset.clone());
-    for (key, value) in &theme.colors {
-        parts.push(format!("{key}={value}"));
-    }
-    parts.join(";")
-}
-
 /// The launcher's language for the game's menu and overlay (LEONIDA_LANGUAGE, as Mandy passed it): only a language
 /// chosen in the launcher (Auto lets the game read Windows' itself), and only while the game's own Language
 /// (settings.ini, the F1 menu) is at its default, so a choice made in the game wins. Each launcher language is one of
@@ -351,6 +342,14 @@ fn launch_resolution<'a>(config: &'a Config, data_dir: &Path, writes: bool) -> O
             .inspect_err(|error| eprintln!("could not keep the resolution in settings.ini: {error:#}"))
             .is_ok();
     (!kept).then_some(wanted)
+}
+
+/// Whether two paths name one folder (as Windows gives them where both are there, else as written, case aside).
+fn same_folder(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+    }
 }
 
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
@@ -432,7 +431,13 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
 
     config::validate_path("gameDir", &paths.game_dir)?;
     config::validate_path("cacheDir", &paths.cache_dir)?;
-    config::validate_path("shaderReplace", &paths.shader_replace)?;
+    // No shader is replaced unless the player chose a folder. The one beside leonida.exe is not one to choose: it is
+    // what a release before 2.1.0 left there, and its shaders no longer go with the game's others.
+    let shader_replace = Some(&paths.shader_replace)
+        .filter(|dir| !dir.as_os_str().is_empty() && !same_folder(dir, &root.join("shader-replace")));
+    if let Some(dir) = shader_replace {
+        config::validate_path("shaderReplace", dir)?;
+    }
 
     if writes {
         fs::create_dir_all(&paths.cache_dir).context("Creating the shader cache directory")?;
@@ -440,29 +445,12 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     child
         .env("LEONIDA_GAME_DIR", &paths.game_dir)
         .env("LEONIDA_CACHE_DIR", run_cache_dir(config));
-    let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-    let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
-        if !paths.shader_replace.is_dir() {
-            anyhow::bail!(
-                "The configured shader-replace folder does not exist: {}. Extract the full mandy-win64.zip archive or fix Shader Replacements in Settings -> Advanced.",
-                paths.shader_replace.display()
-            );
-        }
-        Some(paths.shader_replace.clone())
-    } else {
-        [root.join("shader-replace"), source_shaders]
-            .into_iter()
-            .find(|path| path.is_dir())
-    };
-    let Some(dir) = shader_replace else {
-        anyhow::bail!(
-            "Missing 'shader-replace' folder next to leonida.exe ({}). Extract the full mandy-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
-            root.join("shader-replace").display()
-        );
-    };
-    child.env("LEONIDA_SHADER_REPLACE", dir);
+    if let Some(dir) = shader_replace {
+        child.env("LEONIDA_SHADER_REPLACE", dir);
+    }
     // The data folder for the shader step too: a custom one holds the pipeline cache PLAY reads, so first-start
     // must fill that one, not the default.
+    config::ensure_set("dataDir", &paths.data_dir)?;
     let data = config::data_dir(&paths.data_dir)?;
     child.env("LEONIDA_DATA_DIR", &data);
     if kind == Kind::Shaders {
@@ -491,7 +479,6 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     if let Some(dir) = resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess_fg.dll") {
         child.env("LEONIDA_XESS_PATH", dir);
     }
-    child.env("LEONIDA_OVERLAY_THEME", overlay_theme_env(&config.theme));
 
     let launch = &config.launch;
     if let Some(mfg) = resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
@@ -505,9 +492,13 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
         {
             eprintln!("could not write {}: {error}", ini.display());
         }
+    } else if launch.use_mfg_unlocker {
+        // On, and no file of it: an RTX 40's unlocker is built into the game and needs none, but waits to be asked.
+        // On an RTX 20/30 the game then says the file is missing.
+        child.env("LEONIDA_MFG_UNLOCKER", "1");
     } else if mfg_off_said(launch, &settings::load_menu(&data)) {
         // The player's "off" is said to the game: it finds an unlocker in `mfg\` by itself and would turn it on
-        // for an RTX 20/30 otherwise. (Left unset when it is on but not found: the game reports that.)
+        // for an RTX 20/30 otherwise.
         child.env("LEONIDA_MFG_UNLOCKER", "0");
     }
     if let Some(size) = launch_resolution(config, &data, writes) {
@@ -522,33 +513,10 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     for (name, value) in dlss_nr_env(root, &paths.game_dir) {
         child.env(name, value);
     }
-    if launch.dlss_int8 != "off" {
-        let dir = resolve_runtime_dir(root, &paths.game_dir, "dlss-int8", "dlssg_sm86.dll")
-            .unwrap_or_else(|| root.join("dlss-int8"));
-        child
-            .env("LEONIDA_DLSS_INT8", &launch.dlss_int8)
-            .env("LEONIDA_DLSS_INT8_DIR", dir);
-    }
-    let owned = [
-        (launch.ultimate_edition, "9PN4LLBR8RCH"),
-        (launch.vice_city_pack, "9PLVSSH8849X"),
-    ]
-    .into_iter()
-    .filter_map(|(owned, id)| owned.then_some(id))
-    .collect::<Vec<_>>();
-    if !owned.is_empty() {
-        child.env("LEONIDA_OWNED", owned.join(","));
-    }
-
-    child
-        .env("LEONIDA_RT", &launch.rt)
-        .env(
-            "LEONIDA_SUBRENDER_WORKERS",
-            launch.subrender_workers.to_string(),
-        )
-        .env("LEONIDA_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
-    if let Some(bias) = launch.mip_bias {
-        child.env("LEONIDA_MIP_BIAS", bias.to_string());
+    child.env("LEONIDA_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
+    // Nothing is passed for the game's own textures.
+    if launch.texture_sharpness != DEFAULT {
+        child.env("LEONIDA_MIP_BIAS", &launch.texture_sharpness);
     }
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LEONIDA_DSTORAGE_CACHE_GB", cap.to_string());
@@ -556,19 +524,13 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     if let Some(language) = language {
         child.env("LEONIDA_LANGUAGE", language);
     }
-    // Display mode and HDR only when chosen here: a variable set makes the game hold the option fixed, so at "default"
-    // nothing is passed and the choice made in the game (F1, Alt+Enter) is kept.
+    // The display mode only when chosen here: a variable set makes the game hold the option fixed, so at "default"
+    // nothing is passed and the choice made in the game (F1, Alt+Enter) is kept. HDR is off in the game unless asked.
     if let mode @ ("borderless" | "windowed") = launch.display_mode.as_str() {
         child.env("LEONIDA_DISPLAY_MODE", mode);
     }
-    match launch.hdr.as_str() {
-        "on" => {
-            child.env("LEONIDA_HDR", "1");
-        }
-        "off" => {
-            child.env("LEONIDA_HDR", "0");
-        }
-        _ => {}
+    if launch.hdr == "on" {
+        child.env("LEONIDA_HDR", "1");
     }
     // The advanced options last, so a variable typed there wins over the launcher's own (as in Mandy). The cache
     // folder is set above already, from them too (`run_cache_dir`: an empty one is not passed).
@@ -3058,42 +3020,30 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert_eq!(language(&config).as_deref(), Some("pt"));
     }
 
+    /// The texture sharpness goes as LEONIDA_MIP_BIAS only when chosen, and a value typed in the advanced options wins;
+    /// nothing the game does not read is passed.
     #[test]
-    fn play_sets_dlss_int8_environment_only_when_enabled() {
+    fn play_passes_the_texture_sharpness_only_when_chosen() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("launcher");
-        let game = temp.path().join("game");
-        let runtime = game.join("bin").join("dlss-int8");
-        fs::create_dir_all(&runtime).unwrap();
-        fs::write(runtime.join("dlssg_sm86.dll"), b"marker").unwrap();
-        fs::write(game.join(GAME_EXE), b"exe").unwrap();
-        let mut config = Config {
-            paths: config::Paths {
-                game_dir: game,
-                leonida_exe: root.join("leonida.exe"),
-                data_dir: temp.path().join("data"),
-                cache_dir: temp.path().join("cache"),
-                ..Default::default()
-            },
-            ..Default::default()
+        let (mut config, root) = play_config(temp.path());
+        let bias = |config: &Config| {
+            let child = prepare_command(config, &root, Kind::Play).unwrap();
+            let env: std::collections::HashMap<_, _> = child
+                .get_envs()
+                .filter_map(|(key, value)| Some((key.to_string_lossy().into_owned(), value?.to_string_lossy().into_owned())))
+                .collect();
+            for dead in ["LEONIDA_RT", "LEONIDA_ULTRAWIDE", "LEONIDA_OWNED", "LEONIDA_DLSS_INT8", "LEONIDA_OVERLAY_THEME"] {
+                assert!(!env.contains_key(dead), "{dead}");
+            }
+            env.get("LEONIDA_MIP_BIAS").cloned()
         };
-
-        let child = prepare_command(&config, &root, Kind::Play).unwrap();
-        assert!(child.get_envs().all(|(key, value)| {
-            !key.to_string_lossy().starts_with("LEONIDA_DLSS_INT8") || value.is_none()
-        }));
-
-        config.launch.dlss_int8 = "m-int8".into();
-        let child = prepare_command(&config, &root, Kind::Play).unwrap();
-        let env: std::collections::HashMap<_, _> = child.get_envs().collect();
-        assert_eq!(
-            env[std::ffi::OsStr::new("LEONIDA_DLSS_INT8")],
-            Some(std::ffi::OsStr::new("m-int8"))
-        );
-        assert_eq!(
-            env[std::ffi::OsStr::new("LEONIDA_DLSS_INT8_DIR")],
-            Some(runtime.as_os_str())
-        );
+        assert_eq!(bias(&config), None);
+        config.launch.texture_sharpness = "auto-soft".into();
+        assert_eq!(bias(&config).as_deref(), Some("auto-soft"));
+        config.launch.texture_sharpness = "auto".into();
+        assert_eq!(bias(&config).as_deref(), Some("auto"));
+        config.launch.advanced = "LEONIDA_MIP_BIAS=-0.5".into();
+        assert_eq!(bias(&config).as_deref(), Some("-0.5"));
     }
 
     /// A PLAY config on a temporary game folder, and the launcher folder to start it from.
@@ -3124,13 +3074,13 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
     }
 
-    /// A launcher folder (`bin`, with shader-replace), a game folder with its executable and a data folder under
+    /// A launcher folder (`bin`), a game folder with its executable and a data folder under
     /// `temp`, and the config naming them.
     fn fixture(temp: &Path) -> (PathBuf, PathBuf, PathBuf, Config) {
         let root = temp.join("bin");
         let game = temp.join("game");
         let data = temp.join("data");
-        for dir in [&game, &data, &root.join("shader-replace")] {
+        for dir in [&game, &data, &root] {
             fs::create_dir_all(dir).unwrap();
         }
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -3217,15 +3167,13 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
     }
 
     #[test]
-    fn hdr_is_passed_only_when_chosen_in_the_launcher() {
+    fn hdr_is_passed_only_when_on() {
         let temp = tempfile::tempdir().unwrap();
         let (mut config, root) = play_config(temp.path());
-        assert_eq!(config.launch.hdr, "default");
+        assert_eq!(config.launch.hdr, "off");
         assert_eq!(passed(&config, &root, "LEONIDA_HDR"), None);
-        for (hdr, value) in [("on", "1"), ("off", "0")] {
-            config.launch.hdr = hdr.into();
-            assert_eq!(passed(&config, &root, "LEONIDA_HDR").as_deref(), Some(value), "{hdr}");
-        }
+        config.launch.hdr = "on".into();
+        assert_eq!(passed(&config, &root, "LEONIDA_HDR").as_deref(), Some("1"));
         config.launch.hdr = "1".into();
         assert_eq!(passed(&config, &root, "LEONIDA_HDR"), None);
     }
@@ -3235,7 +3183,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let temp = tempfile::tempdir().unwrap();
         let (mut config, root) = play_config(temp.path());
         config.launch.advanced = "LEONIDA_DISPLAY_MODE=borderless; LEONIDA_HDR=0".into();
-        for (mode, hdr) in [("windowed", "on"), ("default", "default")] {
+        for (mode, hdr) in [("windowed", "on"), ("default", "off")] {
             config.launch.display_mode = mode.into();
             config.launch.hdr = hdr.into();
             assert_eq!(passed(&config, &root, "LEONIDA_DISPLAY_MODE").as_deref(), Some("borderless"), "{mode}");
@@ -3375,10 +3323,10 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         assert_eq!(env_value(&child, "LEONIDA_MFG_UNLOCKER").as_deref(), Some("0"));
 
-        // On but not found (no Streamline here): left unset, the game reports it.
+        // On without a file (no Streamline here, or an RTX 40, whose unlocker is built into the game): said too.
         config.launch.use_mfg_unlocker = true;
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
-        assert_eq!(env_value(&child, "LEONIDA_MFG_UNLOCKER"), None);
+        assert_eq!(env_value(&child, "LEONIDA_MFG_UNLOCKER").as_deref(), Some("1"));
 
         // Off in the launcher, on in the game's F1 menu: the F1 choice stands, nothing is said over it.
         config.launch.use_mfg_unlocker = false;
@@ -3466,13 +3414,37 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         found
     }
 
+    /// PLAY and the shader step name no folder of replacement shaders, with the one an older release left beside
+    /// leonida.exe or without it, unless the player chose another.
+    #[test]
+    fn no_shader_is_replaced_unless_a_folder_was_chosen() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _, _, mut config) = fixture(temp.path());
+        let said = |config: &Config, kind| env_value(&prepare_command(config, &root, kind).unwrap(), "LEONIDA_SHADER_REPLACE");
+        assert_eq!(said(&config, Kind::Play), None, "no folder");
+        let left = root.join("shader-replace");
+        fs::create_dir_all(&left).unwrap();
+        fs::write(left.join("0011.compute.dxil"), b"dxil").unwrap();
+        for chosen in [PathBuf::new(), left] {
+            config.paths.shader_replace = chosen;
+            assert_eq!(said(&config, Kind::Play), None);
+            assert_eq!(said(&config, Kind::Shaders), None);
+        }
+        let own = temp.path().join("mine");
+        config.paths.shader_replace = own.clone();
+        assert!(prepare_command(&config, &root, Kind::Play).is_err(), "a chosen folder that is not there is said");
+        fs::create_dir_all(&own).unwrap();
+        assert_eq!(said(&config, Kind::Play), Some(own.to_string_lossy().into_owned()));
+        assert_eq!(said(&config, Kind::Shaders), Some(own.to_string_lossy().into_owned()));
+    }
+
     #[test]
     fn questions_write_nothing_play_does() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("bin");
         let game = temp.path().join("game");
         let data = temp.path().join("data");
-        for dir in [&game, &data, &root.join("shader-replace"), &root.join("mfg"), &root.join("streamline")] {
+        for dir in [&game, &data, &root.join("mfg"), &root.join("streamline")] {
             fs::create_dir_all(dir).unwrap();
         }
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -3514,7 +3486,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let root = temp.path().join("bin");
         let game = temp.path().join("game");
         let data = temp.path().join("data");
-        for dir in [&game, &data, &root.join("shader-replace")] {
+        for dir in [&game, &data, &root] {
             fs::create_dir_all(dir).unwrap();
         }
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -3563,7 +3535,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let root = temp.path().join("bin");
         let game = temp.path().join("game");
         let data = temp.path().join("data");
-        for dir in [&game, &data, &root.join("shader-replace")] {
+        for dir in [&game, &data, &root] {
             fs::create_dir_all(dir).unwrap();
         }
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -3600,7 +3572,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let game = temp.path().join("game");
         let data = temp.path().join("data");
         let other = temp.path().join("other cache");
-        for dir in [&game, &data, &root.join("shader-replace")] {
+        for dir in [&game, &data, &root] {
             fs::create_dir_all(dir).unwrap();
         }
         fs::write(game.join(GAME_EXE), b"exe").unwrap();

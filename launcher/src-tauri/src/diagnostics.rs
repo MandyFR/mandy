@@ -428,14 +428,15 @@ pub fn info_text(version: &str, pc: &PcFacts, config: &Config, values: &Values, 
     if pc.ram_gb > 0.0 {
         lines.push(format!("RAM: {:.0} GB", pc.ram_gb));
     }
-    lines.push(format!("Profile: {}", console_label(&launch.console)));
+    // PS5 Pro: the Series X with the game's picture preset on (the window's `graphicsPreset`).
+    let ps5_pro = launch.console == "series-x" && setting(values, "picture_preset") == "ps5-pro";
+    lines.push(format!("Profile: {}", if ps5_pro { "PS5 Pro (Series X)" } else { console_label(&launch.console) }));
     let upscaler = setting(values, "upscaler");
     let mode = setting(values, "upscaler_mode");
     lines.push(if mode == DEFAULT { format!("Upscaler: {upscaler}") } else { format!("Upscaler: {upscaler} ({mode})") });
     lines.push(format!("Frame generation: {}", setting(values, "frame_generation")));
     let resolution = if launch.resolution != DEFAULT { launch.resolution.as_str() } else { setting(values, "resolution") };
     lines.push(format!("Resolution: {resolution}"));
-    lines.push(format!("Ray tracing: {}", launch.rt));
     lines.push(format!("Texture detail: {}", setting(values, "texture_detail")));
     if launch.dlss_preset != DEFAULT {
         lines.push(format!("DLSS preset: {}", launch.dlss_preset));
@@ -824,7 +825,6 @@ mod tests {
             "Upscaler: dlss (quality)",
             "Frame generation: 2x",
             "Resolution: default",
-            "Ray tracing: hardware",
             r"Advanced options: LEONIDA_X=C:\Users\<user>\x",
             "Diagnostic mode: on for the next PLAY",
             "Game folder found: no",

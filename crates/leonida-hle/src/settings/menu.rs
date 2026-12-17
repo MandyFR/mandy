@@ -669,6 +669,8 @@ pub(super) fn neural_on(def: &leonida_game::settings::Setting) -> Pick {
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
+    // (An import or a preset may ask for more than holds the option.)
+    let to = opt.within_hold(to, super::Free::now());
     if opt.wanted == to {
         return;
     }

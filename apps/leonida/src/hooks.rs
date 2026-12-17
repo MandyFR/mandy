@@ -14,7 +14,7 @@ static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
 static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
 static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
-/// Installs the native fence wait on the supported retail build unless disabled via LEONIDA_OPT_FENCE_WAIT=0.
+/// Installs the native fence wait on the supported retail build where LEONIDA_OPT_FENCE_WAIT=1 asks for it.
 pub fn fence_wait(blake3_hex: &str, base: usize) {
     if !leonida_hle::opt_fence_wait() {
         return;
@@ -1428,7 +1428,7 @@ extern "system" fn stream_pass(pool: usize) -> u64 {
     original(pool)
 }
 
-/// With `LEONIDA_OPT_PAGER_PARK=1`: the title's streaming thread waits where
+/// With `LEONIDA_OPT_PAGER_PARK` (on by default): the title's streaming thread waits where
 /// it would spin for memory its pool's budget refuses. Call before the title
 /// runs, after [`stream_pager`].
 pub fn stream_park(blake3_hex: &str, base: usize) {
@@ -1472,17 +1472,20 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = leonida_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = leonida_hle::cardzones::title_records(names.map(|n| n.0));
+    let job = leonida_gpu::phasestats::job_start(id);
     let result = original(phase);
+    leonida_gpu::phasestats::job_end(job);
     leonida_hle::cardzones::title_records(before);
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// In a build that is a profiler's client, or with the phases' counters
+/// on (`LEONIDA_PHASE_STATS=1`): detours the title's call of a render
+/// phase in the image at `base`, if it is a build we have it for, so the
+/// zones of the card's time are grouped by the phase whose work they are
+/// and each phase's jobs are counted. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !leonida_tracy::ON {
+    if !leonida_tracy::ON && !leonida_gpu::phasestats::on() {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
@@ -1629,38 +1632,135 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[repr(align(64))]
+struct AlignedMutex(std::sync::Mutex<()>);
+static GLOBAL_TABLE_SHARDS: [AlignedMutex; 64] =
+    [const { AlignedMutex(std::sync::Mutex::new(())) }; 64];
+/// For each block, the blocks bound inside its own bind so far, as a mask: the orders the shards were asked for in.
+static GLOBAL_TABLE_NESTED: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+/// Those orders make a loop, so two threads could wait for each other: one lock for all blocks from then on.
+static GLOBAL_TABLE_LOOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 thread_local! {
     /// This thread is inside a bind that holds the lock (a block's setter
     /// may bind another block).
     static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Bitmask of `GLOBAL_TABLE_SHARDS` currently held by this thread (prevents reentrant deadlock).
+    static HELD_GLOBAL_SHARDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// In place of `desc_global_table_bind_gfx_q(context, block)` and
-/// `desc_global_table_bind_compute_q(context, block)`: the function, with
-/// one thread at a time in it while the block's byte says its table is not
-/// written this frame. The first thread rewrites the table and sets the
-/// byte; the others wait, find the byte set and bind the address alone, so
-/// no thread rewrites a table that another already records draws from
-/// (`leonida_game::hooks::GlobalTables`). A bind that finds the byte set
-/// takes no lock: the byte is set after the last entry is written.
-///
-/// The title takes no lock here: two threads that find the byte clear both
-/// rewrite the table, and a rewrite first writes the entry of the render
-/// slot's state as the null view and then puts a view of a fresh copy
-/// there. The console's card reads the entries when the lists run, after
-/// every rewrite; the layer reads them as each draw is recorded
-/// (`leonida_gpu` `table_lists`), where a draw on one thread met another
-/// thread's rewrite and read that entry as null for one frame.
-fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
-    // SAFETY: the function as it was, two integer arguments.
-    let original: extern "system" fn(u64, u64) -> u64 =
-        unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
-    let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+/// `LEONIDA_LOCK_SHARD` (on by default, `0` turns it off): a lock to each
+/// block instead of one for all of them, so a thread waits only for the table
+/// it is about to bind.
+fn lock_shard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = lock_shard_from(std::env::var("LEONIDA_LOCK_SHARD").ok().as_deref());
+        if on {
+            tracing::info!("global tables: a lock to each block (LEONIDA_LOCK_SHARD)");
+        }
+        on
+    })
+}
+
+fn lock_shard_from(value: Option<&str>) -> bool {
+    !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "false" | "off" | "no"))
+}
+
+struct ShardMaskGuard {
+    bit: u64,
+}
+
+impl Drop for ShardMaskGuard {
+    fn drop(&mut self) {
+        let _ = HELD_GLOBAL_SHARDS.try_with(|m| m.set(m.get() & !self.bit));
+    }
+}
+
+struct InsideGuard {
+    entered: bool,
+}
+
+impl Drop for InsideGuard {
+    fn drop(&mut self) {
+        if self.entered {
+            GLOBAL_TABLE_INSIDE.set(false);
+        }
+    }
+}
+
+#[inline]
+fn global_block_written(index: usize) -> bool {
+    let ok = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
         // SAFETY: the title's array of a byte per block, in its image.
         && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    if ok {
+        std::sync::atomic::fence(Ordering::Acquire);
+    }
+    ok
+}
+
+/// Notes in `nested` that `index` is bound inside the blocks of `held`; whether that closes a loop.
+fn nested_bind_loops(nested: &[std::sync::atomic::AtomicU64; 64], held: u64, index: usize) -> bool {
+    let mut new = 0u64;
+    for outer in (0..64).filter(|outer| held >> outer & 1 != 0) {
+        // `SeqCst`, here and below: of two threads that each note half of a loop, one sees both halves.
+        if nested[outer].load(Ordering::Relaxed) >> index & 1 == 0
+            && nested[outer].fetch_or(1 << index, Ordering::SeqCst) >> index & 1 == 0
+        {
+            new |= 1 << outer;
+            tracing::info!("global tables: block {index} is bound inside block {outer}");
+        }
+    }
+    if new == 0 {
+        return false;
+    }
+    // Every block bound, at any depth, inside `index`.
+    let (mut inside, mut todo) = (0u64, 1u64 << index);
+    while todo != 0 {
+        let block = todo.trailing_zeros() as usize;
+        todo &= todo - 1;
+        let more = nested[block].load(Ordering::SeqCst) & !inside;
+        inside |= more;
+        todo |= more;
+    }
+    inside & new != 0
+}
+
+fn acquire_global_shard(
+    shard: usize,
+    index: usize,
+    count_contention: bool,
+) -> std::sync::MutexGuard<'static, ()> {
+    let lock = &GLOBAL_TABLE_SHARDS[shard].0;
+    match lock.try_lock() {
+        Ok(held) => held,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            if count_contention {
+                let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+                if waited.is_power_of_two() {
+                    tracing::debug!(
+                        "global tables: a frame's first bind found another thread in block {index} {waited} times so far, of {} \
+                         first binds",
+                        GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
+                    );
+                }
+            }
+            lock.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+}
+
+/// One lock for all blocks; a bind inside another takes none.
+fn global_table_bound_one_lock(
+    piece: bool,
+    index: usize,
+    context: u64,
+    block: u64,
+    original: extern "system" fn(u64, u64) -> u64,
+) -> u64 {
+    if GLOBAL_TABLE_INSIDE.get() || global_block_written(index) && !(piece && crate::subrender::split::lost_block(index)) {
         return original(context, block);
     }
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
@@ -1679,11 +1779,100 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    let _inside = InsideGuard { entered: true };
     GLOBAL_TABLE_INSIDE.set(true);
-    let result = original(context, block);
-    GLOBAL_TABLE_INSIDE.set(false);
+    let result = if piece {
+        crate::subrender::split::block_bound(context as usize, index, global_block_written(index), || original(context, block))
+    } else {
+        original(context, block)
+    };
+    drop(_inside);
     drop(held);
     result
+}
+
+/// In place of `desc_global_table_bind_gfx_q(context, block)` and
+/// `desc_global_table_bind_compute_q(context, block)`: the function, with
+/// one thread at a time in it while the block's byte says its table is not
+/// written this frame. The first thread rewrites the table and sets the
+/// byte; the others wait, find the byte set and bind the address alone, so
+/// no thread rewrites a table that another already records draws from
+/// (`leonida_game::hooks::GlobalTables`). A bind that finds the byte set
+/// takes no lock: the byte is set after the last entry is written.
+///
+/// The title takes no lock here: two threads that find the byte clear both
+/// rewrite the table, and a rewrite first writes the entry of the render
+/// slot's state as the null view and then puts a view of a fresh copy
+/// there. The console's card reads the entries when the lists run, after
+/// every rewrite; the layer reads them as each draw is recorded
+/// (`leonida_gpu` `table_lists`), where a draw on one thread met another
+/// thread's rewrite and read that entry as null for one frame.
+fn global_table_bound_with_mode(
+    sharded: bool,
+    piece: bool,
+    index: usize,
+    context: u64,
+    block: u64,
+    original: extern "system" fn(u64, u64) -> u64,
+) -> u64 {
+    // Only shard when the build's block table has <= 64 blocks (retail Scarlett has 62) and `index < 64`: a lock
+    // to each block, shared by no two.
+    let block_count = GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed);
+    if !sharded || block_count > 64 || index >= 64 || GLOBAL_TABLE_LOOP.load(Ordering::Acquire) {
+        return global_table_bound_one_lock(piece, index, context, block, original);
+    }
+
+    // A piece of a split render phase (`crate::subrender::split`) may have to bind a block already written again.
+    let again = || piece && crate::subrender::split::lost_block(index);
+    if global_block_written(index) && !again() {
+        return original(context, block);
+    }
+    let shard = index & 63;
+    let bit = 1u64 << shard;
+    let held_mask = HELD_GLOBAL_SHARDS.get();
+    if held_mask & bit != 0 {
+        return original(context, block);
+    }
+    // A block bound inside another waits for its lock with the other's held: if the orders make a loop, two threads
+    // could wait for each other for ever. The thread that closes the loop, seen before it waits, and every later
+    // bind take the one lock instead, whose holder waits for no shard. Whoever binds in that order later holds the
+    // outer block's shard after that thread did, so it sees the flag.
+    if held_mask != 0 {
+        if nested_bind_loops(&GLOBAL_TABLE_NESTED, held_mask, index) && !GLOBAL_TABLE_LOOP.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                "global tables: blocks bound inside each other make a loop (block {index}, inside {held_mask:#x}): one \
+                 lock for all from now on (LEONIDA_LOCK_SHARD)"
+            );
+        }
+        if GLOBAL_TABLE_LOOP.load(Ordering::Acquire) {
+            return global_table_bound_one_lock(piece, index, context, block, original);
+        }
+    }
+    let held = acquire_global_shard(shard, index, true);
+    if global_block_written(index) && !again() {
+        drop(held);
+        return original(context, block);
+    }
+    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    HELD_GLOBAL_SHARDS.set(held_mask | bit);
+    let _mask_guard = ShardMaskGuard { bit };
+    // As with the one lock: what a piece binds inside another block's bind is the title's own doing.
+    let result = if piece && held_mask == 0 {
+        crate::subrender::split::block_bound(context as usize, index, global_block_written(index), || original(context, block))
+    } else {
+        original(context, block)
+    };
+    drop(_mask_guard);
+    drop(held);
+    result
+}
+
+fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
+    // SAFETY: the function as it was, two integer arguments.
+    let original: extern "system" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
+    let index = block as u32 as usize;
+    global_table_bound_with_mode(lock_shard_enabled(), N == 0 && crate::subrender::split::watches_blocks(), index, context, block, original)
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
@@ -1732,6 +1921,10 @@ fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
     // nothing, and `rax` is passed back as it comes.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(TABLE_FILLS[N].load(Ordering::Acquire)) };
+    if N == 0 {
+        // SAFETY: the fill's own arguments.
+        unsafe { crate::subrender::split::table_read(block as usize, layout as usize) };
+    }
     let result = original(block, layout, table);
     leonida_hle::tablefill::filled(table, layout);
     result
@@ -3212,7 +3405,87 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{FENCE_WAIT_TIMEOUT_MS, fence_reached, map_upscaler_mode, should_report_audio_change};
+    use super::{
+        FENCE_WAIT_TIMEOUT_MS, GLOBAL_TABLE_LOOP, GLOBAL_TABLE_WRITTEN, HELD_GLOBAL_SHARDS, Ordering, fence_reached,
+        global_table_bound_with_mode, lock_shard_from, map_upscaler_mode, nested_bind_loops, should_report_audio_change,
+    };
+
+    #[test]
+    fn sharded_global_table_reentrant_same_and_distinct_shards_do_not_deadlock() {
+        extern "system" fn leaf(_c: u64, b: u64) -> u64 {
+            b.wrapping_add(1)
+        }
+        extern "system" fn nested_same_and_other(c: u64, b: u64) -> u64 {
+            let same = global_table_bound_with_mode(true, false, b as usize, c, b, leaf);
+            let other = global_table_bound_with_mode(true, false, 11, c, 11, leaf);
+            same + other
+        }
+        let written = [0u8; 128];
+        GLOBAL_TABLE_WRITTEN[0].store(written.as_ptr() as usize, Ordering::Relaxed);
+        GLOBAL_TABLE_WRITTEN[1].store(62, Ordering::Relaxed);
+        let r = global_table_bound_with_mode(true, false, 7, 0, 7, nested_same_and_other);
+        assert_eq!(r, 8 + 12);
+        assert_eq!(HELD_GLOBAL_SHARDS.get(), 0);
+        // A thread inside one block's bind holds up no bind of another block.
+        static INSIDE: std::sync::Barrier = std::sync::Barrier::new(2);
+        extern "system" fn stays(_c: u64, b: u64) -> u64 {
+            INSIDE.wait();
+            INSIDE.wait();
+            b
+        }
+        let held = std::thread::spawn(|| global_table_bound_with_mode(true, false, 3, 0, 3, stays));
+        INSIDE.wait();
+        assert_eq!(global_table_bound_with_mode(true, false, 4, 0, 4, leaf), 5);
+        INSIDE.wait();
+        assert_eq!(held.join().unwrap(), 3);
+        // Two threads, each in one block's bind, bind the other's block: a loop, and neither waits for ever.
+        static BOTH: std::sync::Barrier = std::sync::Barrier::new(2);
+        extern "system" fn crosses(c: u64, b: u64) -> u64 {
+            BOTH.wait();
+            global_table_bound_with_mode(true, false, (b ^ 1) as usize, c, b ^ 1, leaf)
+        }
+        assert!(!GLOBAL_TABLE_LOOP.load(Ordering::Relaxed));
+        let (done, ends) = std::sync::mpsc::channel();
+        for block in [20u64, 21] {
+            let done = done.clone();
+            std::thread::spawn(move || done.send(global_table_bound_with_mode(true, false, block as usize, 0, block, crosses)));
+        }
+        let mut both = [0; 2].map(|_| ends.recv_timeout(std::time::Duration::from_secs(20)).expect("a thread waits for ever"));
+        both.sort_unstable();
+        assert_eq!(both, [21, 22]);
+        assert!(GLOBAL_TABLE_LOOP.load(Ordering::Relaxed));
+        // Builds with > 64 blocks fall back cleanly to the unsharded global lock.
+        GLOBAL_TABLE_WRITTEN[1].store(128, Ordering::Relaxed);
+        let r2 = global_table_bound_with_mode(true, false, 7, 0, 7, leaf);
+        assert_eq!(r2, 8);
+        GLOBAL_TABLE_WRITTEN[1].store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn blocks_bound_inside_each_other_are_seen_to_loop() {
+        let nested = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+        let bound = |held: &[usize], index| nested_bind_loops(&nested, held.iter().fold(0, |m, b| m | 1 << b), index);
+        assert!(!bound(&[1], 2));
+        assert!(!bound(&[2], 3));
+        assert!(!bound(&[1, 2], 3));
+        assert!(!bound(&[1, 63], 0));
+        assert!(!bound(&[2], 0));
+        // 3 binds 1, which binds 2, which binds 3. Said once: the order is known then.
+        assert!(bound(&[3], 1));
+        assert!(!bound(&[3], 1));
+        assert!(bound(&[0], 63));
+    }
+
+    #[test]
+    fn the_lock_to_each_block_is_the_default() {
+        for no in ["0", " off ", "FALSE", "no"] {
+            assert!(!lock_shard_from(Some(no)), "{no}");
+        }
+        for yes in [None, Some(""), Some("1"), Some(" on ")] {
+            assert!(lock_shard_from(yes), "{yes:?}");
+        }
+    }
+
     use std::sync::atomic::AtomicBool;
 
     #[test]

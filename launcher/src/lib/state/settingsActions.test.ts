@@ -18,6 +18,7 @@ function fakeStores() {
   const stores = {
     settings: {
       setLaunch: record('setLaunch'),
+      setGraphicsPreset: record('setGraphicsPreset'),
       setMfgUnlocker: record('setMfgUnlocker'),
       setValue: record('setValue'),
       setLanguage: record('setLanguage'),
@@ -31,11 +32,12 @@ function fakeStores() {
 
 describe('commitRow sends a change to the store its source names', () => {
   test.each([
-    ['ultrawide', true, ['setLaunch', 'ultrawide', true]],
-    ['console', 'series-s', ['setLaunch', 'console', 'series-s']],
-    ['workers', '12', ['setLaunch', 'subrenderWorkers', 12]],
-    ['mipBias', null, ['setLaunch', 'mipBias', null]],
-    ['mipBias', -0.5, ['setLaunch', 'mipBias', -0.5]],
+    ['skipIntro', true, ['setLaunch', 'skipIntro', true]],
+    ['console', 'ps5-pro', ['setGraphicsPreset', 'ps5-pro', CARD]],
+    ['workers', '6', ['setLaunch', 'subrenderWorkers', 6]],
+    ['streamBudget', null, ['setLaunch', 'streamBudget', null]],
+    ['streamBudget', 512, ['setLaunch', 'streamBudget', 512]],
+    ['textureSharpness', 'auto-soft', ['setLaunch', 'textureSharpness', 'auto-soft']],
     ['raw', 'LEONIDA_A=1', ['setLaunch', 'advanced', 'LEONIDA_A=1']],
     ['frame_rate', '30', ['setValue', 'frame_rate', '30']],
     ['gamma', 'default', ['setValue', 'gamma', 'default']],

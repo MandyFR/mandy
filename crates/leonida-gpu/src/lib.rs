@@ -35,9 +35,13 @@ mod heaps;
 mod heapreap;
 mod sparse;
 pub mod cardmem;
+mod cardwrite;
 mod hostmem;
+mod copyshare;
 mod poolheap;
 mod ownedslab;
+mod cardsave;
+mod copyslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -45,10 +49,14 @@ mod passes;
 pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
+mod mipwaves;
+mod mip_bias;
 pub mod mips;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
+/// The presents' own queue, for leonida's own frame generation.
+mod show_queue;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
 mod shows;
 /// Diagnostics: the slots a material's texture-index table names, by what each names.
@@ -83,11 +91,16 @@ mod copystat;
 /// own in.
 #[cfg(feature = "diagnostics")]
 pub use copystat::Counting;
+pub use list::order_behind_earlier;
 pub mod descriptor;
 pub mod device;
 mod draw;
 mod drivercache;
+mod deferrec;
+#[cfg(any(test, pgo_gen))]
+mod pgo_gate;
 mod perf_flags;
+mod viewahead;
 mod viewpass;
 pub use perf_flags::{mips_read_pool, opt_fence_wait, opt_pager_park};
 mod pagein;
@@ -97,6 +110,9 @@ pub mod fence;
 pub mod frame;
 mod finals;
 pub mod cardzones;
+pub mod phaseorder;
+pub mod phasestats;
+pub mod phasework;
 mod fillclose;
 mod formatviews;
 mod halves;
@@ -109,6 +125,8 @@ mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
+#[cfg(feature = "diagnostics")]
+mod meshreport;
 pub(crate) mod fg_notice;
 mod low_commit;
 #[cfg(windows)]

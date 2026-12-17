@@ -37,6 +37,7 @@ impl Module {
                     // (an i1 `true` is -1: a select tests bit 0)
                     &Const::Int(x) => x as u32,
                     &Const::Float(bits) => bits,
+                    Const::Half(_) => panic!("a 16-bit operand"),
                     Const::Undef => 0,
                     Const::Aggregate(_) => panic!("an aggregate operand"),
                 });
@@ -53,7 +54,7 @@ impl Module {
             _ => 32,
         };
         let step = match self.insts[i as usize].op.clone() {
-            Op::Bin(op, a, b) => {
+            Op::Bin(op, a, b, _) => {
                 let (fa, a, b) = (float(a), self.line_arg(input, a, steps, done), self.line_arg(input, b, steps, done));
                 if fa { Step::Float(op, a, b) } else { Step::Int(op, a, b) }
             }
@@ -274,6 +275,7 @@ impl Line {
                         Cast::FpToSi => operand(a) as i32 as u32,
                         Cast::UiToFp => result(a as f32),
                         Cast::SiToFp => result(a as i32 as f32),
+                        Cast::FpTrunc | Cast::FpExt => panic!("a 16-bit conversion"),
                     }
                 }
                 Step::Cmp(p, a, b) => {

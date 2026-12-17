@@ -10,19 +10,14 @@ const launch: LaunchOptions = {
   skipIntro: true,
   streamBudget: null,
   cardBudget: null,
-  ultimateEdition: false,
-  viceCityPack: false,
   dlssPreset: 'default',
-  dlssInt8: 'off',
-  rt: 'hardware',
-  mipBias: null,
+  textureSharpness: 'default',
   subrenderWorkers: 8,
-  ultrawide: false,
   dstorageCacheGb: null,
   useMfgUnlocker: false,
   mfgUnlocker: '',
   displayMode: 'default',
-  hdr: 'default',
+  hdr: 'off',
   advanced: '',
 }
 
@@ -143,7 +138,7 @@ describe('the starting state', () => {
     b.config.theme.preset = 'obsidian'
     expect(new SettingsStore({ commands: setup().commands as never }, b).theme).toBe('ocean')
   })
-  test('a config saved before Display mode and HDR reads them as Game default, and the next write carries them', async () => {
+  test('a config saved before Display mode and HDR reads them at their defaults, and the next write carries them', async () => {
     const { commands } = setup()
     const b = boot()
     const older = b.config.launch as Partial<LaunchOptions>
@@ -151,12 +146,12 @@ describe('the starting state', () => {
     delete older.hdr
     const store = new SettingsStore({ commands: commands as never }, b)
     expect(store.config.launch.displayMode).toBe('default')
-    expect(store.config.launch.hdr).toBe('default')
+    expect(store.config.launch.hdr).toBe('off')
     expect(store.modifiedCount('graphics')).toBe(0)
-    store.setLaunch('ultrawide', true)
+    store.setLaunch('textureSharpness', 'auto')
     await store.flush()
     const saved = commands.saveConfig.mock.calls[0]![0] as Config
-    expect(saved.launch).toMatchObject({ displayMode: 'default', hdr: 'default', ultrawide: true })
+    expect(saved.launch).toMatchObject({ displayMode: 'default', hdr: 'off', textureSharpness: 'auto' })
   })
 })
 
@@ -164,13 +159,13 @@ describe('Display mode and HDR', () => {
   test('a choice is a launch option saved with config.json, and counts as a change of Graphics', async () => {
     const { store, commands } = setup()
     store.setLaunch('displayMode', 'windowed')
-    store.setLaunch('hdr', 'off')
+    store.setLaunch('hdr', 'on')
     await store.flush()
     const saved = commands.saveConfig.mock.calls.at(-1)![0] as Config
-    expect(saved.launch).toMatchObject({ displayMode: 'windowed', hdr: 'off' })
+    expect(saved.launch).toMatchObject({ displayMode: 'windowed', hdr: 'on' })
     expect(store.modifiedCount('graphics')).toBe(2)
     await store.resetTab('graphics')
-    expect(store.config.launch).toMatchObject({ displayMode: 'default', hdr: 'default' })
+    expect(store.config.launch).toMatchObject({ displayMode: 'default', hdr: 'off' })
   })
 })
 
@@ -252,6 +247,109 @@ describe('defaultLaunch', () => {
     store.setLaunch('console', 'series-x')
     expect(store.defaultLaunch).toEqual(launch)
     expect(store.defaultLaunch.console).toBe('series-s')
+  })
+})
+
+describe('setGraphicsPreset', () => {
+  const player = { reflection_quality: 'low', upscaler: 'dlss', upscaler_mode: 'balanced', frame_generation: '3x' }
+
+  const card = { gpu: 'NVIDIA GeForce RTX 4070' }
+  const on = {
+    reflection_quality: 'low',
+    upscaler: 'dlss',
+    upscaler_mode: 'quality',
+    frame_generation: '2x',
+    frame_generator: 'dlss',
+    frame_rate: 'unlimited',
+    reflex: 'boost',
+    picture_preset: 'ps5-pro',
+  }
+
+  test('PS5 Pro writes what it sets, and the console the player had gives everything back', async () => {
+    const file: Values = { ...player }
+    const { store } = setup({}, {}, file)
+    await store.loadValues()
+    const before = { ...store.config.launch }
+    expect(before.console).toBe('series-s')
+
+    store.setGraphicsPreset('ps5-pro', card)
+    await store.flush()
+    expect(store.config.launch).toEqual({ ...before, console: 'series-x', dlssPreset: 'K' })
+    expect(file).toEqual(on)
+
+    store.setGraphicsPreset('series-s', card)
+    await store.flush()
+    expect(store.config.launch).toEqual(before)
+    expect(file).toEqual(player)
+    expect(store.config.ps5ProReplaced).toBeNull()
+  })
+
+  test('what the player changed since PS5 Pro stays when he leaves it', async () => {
+    const file: Values = { ...player }
+    const { store } = setup({}, {}, file)
+    await store.loadValues()
+    store.setGraphicsPreset('ps5-pro', card)
+    store.setValue('upscaler_mode', 'performance')
+    store.setValue('reflex', 'default')
+    store.setLaunch('dlssPreset', 'M')
+    store.setGraphicsPreset('series-x', card)
+    await store.flush()
+    expect(store.config.launch).toMatchObject({ console: 'series-x', dlssPreset: 'M' })
+    expect(file).toEqual({ ...player, upscaler_mode: 'performance' })
+  })
+
+  test('chosen twice, or left from the game’s F1 menu in between, it still gives back the player’s own', async () => {
+    const file: Values = { ...player }
+    const { store } = setup({}, {}, file)
+    await store.loadValues()
+    store.setGraphicsPreset('ps5-pro', card)
+    await store.flush()
+    delete file.picture_preset
+    await store.loadValues()
+    store.setGraphicsPreset('ps5-pro', card)
+    await store.flush()
+    expect(file).toEqual(on)
+    store.setGraphicsPreset('series-x', card)
+    await store.flush()
+    expect(file).toEqual(player)
+  })
+
+  test('what it replaced is saved with config.json, and given back after a restart of the launcher', async () => {
+    const file: Values = { ...player }
+    const first = setup({}, {}, file)
+    await first.store.loadValues()
+    first.store.setGraphicsPreset('ps5-pro', card)
+    await first.store.flush()
+    const saved = first.commands.saveConfig.mock.calls.at(-1)![0]
+    const { store } = setup({}, { config: saved }, file)
+    await store.loadValues()
+    store.setGraphicsPreset('series-x', card)
+    await store.flush()
+    expect(file).toEqual(player)
+    expect(store.config.launch.dlssPreset).toBe('default')
+  })
+
+  test('a console set anywhere else (the recommended settings) ends the preset too', async () => {
+    const file: Values = { picture_preset: 'ps5-pro' }
+    const { store } = setup({}, {}, file)
+    await store.loadValues()
+    store.setLaunch('console', 'series-s')
+    await store.flush()
+    expect(file).toEqual({})
+  })
+
+  test('Reset on Graphics ends it, with what it set', async () => {
+    const file: Values = {}
+    const { store } = setup({}, {}, file)
+    store.setGraphicsPreset('ps5-pro', card)
+    await store.flush()
+    // The preset, and the frame-rate cap.
+    expect(store.modifiedCount('graphics')).toBe(2)
+    expect(store.modifiedCount('advanced')).toBe(0)
+    await store.resetTab('graphics')
+    expect(store.config.launch.console).toBe('series-s')
+    expect(file).toEqual({})
+    expect(store.modifiedCount('graphics')).toBe(0)
   })
 })
 
@@ -354,10 +452,10 @@ describe('setLaunch', () => {
       .mockRejectedValueOnce(new BackendError('save_config', 'Disk full'))
       .mockResolvedValue(undefined)
     const { store } = setup({ saveConfig })
-    store.setLaunch('ultrawide', true)
+    store.setLaunch('textureSharpness', 'auto')
     await store.flush()
     expect(store.error).toBe('Disk full')
-    store.setLaunch('ultrawide', false)
+    store.setLaunch('textureSharpness', 'default')
     await store.flush()
     expect(saveConfig).toHaveBeenCalledTimes(2)
     expect(store.error).toBeNull()
@@ -372,10 +470,10 @@ describe('saves', () => {
       .mockResolvedValue(undefined)
     const { store } = setup({ saveConfig })
     expect(store.saves).toBe(0)
-    store.setLaunch('ultrawide', true)
+    store.setLaunch('textureSharpness', 'auto')
     await store.flush()
     expect(store.saves).toBe(0)
-    store.setLaunch('ultrawide', false)
+    store.setLaunch('textureSharpness', 'default')
     await store.flush()
     expect(store.saves).toBe(1)
     store.setValue('upscaler', 'dlss')
@@ -388,7 +486,7 @@ describe('errors of the two write queues', () => {
   test('a settings.ini write that succeeds does not clear the error of a config.json write that failed', async () => {
     const saveConfig = vi.fn().mockRejectedValueOnce(new BackendError('save_config', 'Disk full'))
     const { store } = setup({ saveConfig })
-    store.setLaunch('ultrawide', true)
+    store.setLaunch('textureSharpness', 'auto')
     await vi.advanceTimersByTimeAsync(0)
     expect(store.error).toBe('Disk full')
     store.setValue('upscaler', 'dlss')
@@ -402,7 +500,7 @@ describe('errors of the two write queues', () => {
     store.setValue('upscaler', 'dlss')
     await store.flush()
     expect(store.error).toBe('Locked')
-    store.setLaunch('ultrawide', true)
+    store.setLaunch('textureSharpness', 'auto')
     await store.flush()
     expect(store.error).toBe('Locked')
   })
@@ -412,12 +510,12 @@ describe('errors of the two write queues', () => {
       .mockRejectedValueOnce(new BackendError('save_config', 'Disk full'))
       .mockResolvedValue(undefined)
     const { store } = setup({ saveConfig })
-    store.setLaunch('ultrawide', true)
+    store.setLaunch('textureSharpness', 'auto')
     await store.flush()
     store.setValue('upscaler', 'dlss')
     await store.flush()
     expect(store.error).toBe('Disk full')
-    store.setLaunch('ultrawide', false)
+    store.setLaunch('textureSharpness', 'default')
     await store.flush()
     expect(store.error).toBeNull()
   })
@@ -669,7 +767,7 @@ describe('flush', () => {
     const gate = deferred()
     const { store } = setup({ saveConfig: vi.fn(() => gate.promise) })
     await store.flush()
-    store.setLaunch('rt', 'off')
+    store.setLaunch('textureSharpness', 'auto')
     let done = false
     void store.flush().then(() => (done = true))
     await vi.advanceTimersByTimeAsync(0)

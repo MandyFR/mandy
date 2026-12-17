@@ -21,7 +21,7 @@ export const PATH_FIELDS: readonly PathField[] = [
   { key: 'shaderReplace', label: 'settings.advanced.replDir.label', optional: true, advanced: true },
 ]
 
-export type LaunchControl = 'segmented' | 'select' | 'toggle' | 'integer' | 'decimal' | 'dll' | 'text'
+export type LaunchControl = 'segmented' | 'select' | 'toggle' | 'integer' | 'dll' | 'text'
 
 /** A launch option (legacy `launchFields`); the texts are the ids of the layout row that shows it. */
 export interface LaunchField {
@@ -37,7 +37,8 @@ export interface LaunchField {
   max?: number
 }
 
-const workers = Array.from({ length: 16 }, (_, i) => String(i + 1))
+/** The counts the game takes (config.rs `WORKERS`). */
+export const WORKERS = ['5', '6', '7', '8'] as const
 
 export const LAUNCH_FIELDS: readonly LaunchField[] = [
   {
@@ -59,11 +60,9 @@ export const LAUNCH_FIELDS: readonly LaunchField[] = [
     label: 'settings.graphics.hdr.label',
     hint: 'settings.graphics.hdr.hint',
     control: 'segmented',
-    choices: ['default', 'on', 'off'],
+    choices: ['off', 'on'],
   },
   { key: 'resolution', label: 'settings.graphics.resolution.label', control: 'select' },
-  { key: 'ultrawide', label: 'settings.graphics.ultrawide.label', control: 'toggle' },
-  { key: 'rt', label: 'settings.advanced.rt.label', control: 'segmented', choices: ['hardware', 'off'] },
   {
     key: 'useMfgUnlocker',
     label: 'settings.upscaling.useMfgUnlocker.label',
@@ -71,7 +70,7 @@ export const LAUNCH_FIELDS: readonly LaunchField[] = [
     control: 'toggle',
   },
   { key: 'skipIntro', label: 'settings.paths.skipIntro.label', control: 'toggle' },
-  { key: 'subrenderWorkers', label: 'settings.advanced.workers.label', control: 'select', choices: workers },
+  { key: 'subrenderWorkers', label: 'settings.advanced.workers.label', control: 'select', choices: WORKERS },
   {
     key: 'dlssPreset',
     label: 'settings.upscaling.dlssPreset.label',
@@ -79,13 +78,12 @@ export const LAUNCH_FIELDS: readonly LaunchField[] = [
     choices: ['default', 'M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A'],
   },
   {
-    key: 'dlssInt8',
-    label: 'settings.upscaling.dlssInt8.label',
-    hint: 'settings.upscaling.dlssInt8.hint',
-    control: 'select',
-    choices: ['off', 'auto-precision', 'auto-performance', 'm-int8', 'm-perf', 'l-int8', 'l-perf'],
+    key: 'textureSharpness',
+    label: 'settings.advanced.textureSharpness.label',
+    hint: 'settings.advanced.textureSharpness.hint',
+    control: 'segmented',
+    choices: ['default', 'auto-soft', 'auto'],
   },
-  { key: 'mipBias', label: 'settings.advanced.mipBias.label', control: 'decimal' },
   { key: 'streamBudget', label: 'settings.advanced.streamBudget.label', control: 'integer', min: 1, unit: 'MB' },
   { key: 'cardBudget', label: 'settings.advanced.vramBudget.label', control: 'integer', min: 1, unit: 'MB' },
   {
@@ -97,8 +95,6 @@ export const LAUNCH_FIELDS: readonly LaunchField[] = [
     unit: 'GB',
   },
   { key: 'mfgUnlocker', label: 'settings.advanced.mfgDll.label', control: 'dll' },
-  { key: 'ultimateEdition', label: 'settings.advanced.ultimate.label', control: 'toggle' },
-  { key: 'viceCityPack', label: 'settings.advanced.vicecity.label', control: 'toggle' },
   {
     key: 'advanced',
     label: 'settings.advanced.raw.label',

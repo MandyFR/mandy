@@ -77,6 +77,21 @@
 //! (DirectX-Specs `D3D12EnhancedBarriers.md`). The layer orders only what it
 //! writes itself, the clamp's scratch ([`Wait::ClampAfter`]).
 //!
+//! # Narrower waits
+//!
+//! With `LEONIDA_DEEP_BARRIERS` (from another port, docs/credits.md; off
+//! unless asked for) the card waits less at the title's barriers:
+//! - calls with no command between them are one `Barrier` call
+//!   ([`Recorder::owe`]), where one orders all that the calls in turn do;
+//! - a texture barrier from a read to the same read (stages, accesses and
+//!   layout alike) is left out, and one out of a target's layout waits for
+//!   the target's stage alone ([`refine`]);
+//! - an entry of a depth texture with a twin waits for any access only where
+//!   shaders may use the twin ([`twin_used`]);
+//! - the waits around a buffer copy on the card, and the one behind a legacy
+//!   barrier that names a buffer, leave out the stages that use no buffer
+//!   ([`BUFFERS_BEFORE_COPY`], [`BUFFERS_AFTER_COPY`], [`BUFFERS`]).
+//!
 //! With diagnostics each call and each wait of the layer's own is a line of
 //! the frame dump's ops file, and the diagnostics report counts them.
 
@@ -88,16 +103,31 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+mod recorder;
+mod zeros;
+pub(crate) use zeros::typeless;
+pub(crate) use recorder::{ComputePass, Recorder, Stamped};
+use recorder::plain;
+
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
+const SYNC_DRAW: u32 = 0x2;
+const SYNC_INDEX_INPUT: u32 = 0x4;
+const SYNC_VERTEX_SHADING: u32 = 0x8;
+const SYNC_PIXEL_SHADING: u32 = 0x10;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
+const SYNC_RENDER_TARGET: u32 = 0x40;
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
 const SYNC_RAYTRACING: u32 = 0x100;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
 const SYNC_CLEAR_UNORDERED_ACCESS_VIEW: u32 = 0x8000;
+const SYNC_BUILD_RTAS: u32 = 0x80_0000;
+const SYNC_COPY_RTAS: u32 = 0x100_0000;
+const SYNC_SPLIT: u32 = 0x8000_0000;
 /// The syncs D3D12 allows with CONSTANT_BUFFER access (DirectX-Specs
 /// `D3D12EnhancedBarriers.md`, "Access Bits Barrier Sync Compatibility"):
 /// ALL, DRAW, VERTEX_SHADING, PIXEL_SHADING, COMPUTE_SHADING, ALL_SHADING;
@@ -111,13 +141,20 @@ const SYNC_SHADING: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x80 | 0x1000 | 0x2000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
+const ACCESS_VERTEX_BUFFER: u32 = 0x1;
 const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
 const ACCESS_INDEX_BUFFER: u32 = 0x4;
+const ACCESS_RENDER_TARGET: u32 = 0x8;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
+const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
+const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
+const ACCESS_RTAS_READ: u32 = 0x4000;
+const ACCESS_RTAS_WRITE: u32 = 0x8000;
+const ACCESS_SHADING_RATE_SOURCE: u32 = 0x1_0000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
@@ -214,7 +251,7 @@ pub(crate) struct Texture {
     pub(crate) sync: [u32; 2],
     pub(crate) access: [u32; 2],
     pub(crate) layout: [u32; 2],
-    resource: *mut core::ffi::c_void,
+    pub(crate) resource: *mut core::ffi::c_void,
     pub(crate) sub: [u32; 6],
     flags: u32,
 }
@@ -342,6 +379,42 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
+/// What a copy of a subresource of a title texture (`crate::list::copy_into_block`) needs from
+/// the barriers, by the layout the subresource has at that point of the list (`None` where the
+/// texture has no such subresource).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyBracket {
+    /// No subresource of the texture: no copy is recorded.
+    Invalid,
+    /// Its layout already holds the copy's read: no layout barrier.
+    Unbracketed,
+    /// Its layout must be taken to COPY_SOURCE (from this one) and back.
+    Around(u32),
+}
+
+pub(crate) fn copy_bracket(layout: Option<u32>) -> CopyBracket {
+    match layout {
+        None => CopyBracket::Invalid,
+        Some(layout) if holds(layout, ACCESS_COPY_SOURCE) => CopyBracket::Unbracketed,
+        Some(layout) => CopyBracket::Around(layout),
+    }
+}
+
+/// `LEONIDA_COPY_LAYOUTS`: a readback item's copy of a texture (the phone's photographs) takes
+/// the level to a layout the copy may read it in, and back ([`copy_bracket`]). The title
+/// records the copy as one of memory, with no such barrier, which the console does not need.
+/// On by default on an AMD card, whose targets are compressed until a barrier says otherwise:
+/// the copy read black there, another port found. NVIDIA's driver reads them in any layout.
+pub(crate) fn copy_layouts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        leonida_shader::emit::amd::form_on(
+            leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_COPY_LAYOUTS").ok().as_deref()),
+            leonida_shader::emit::host_amd(),
+        )
+    })
+}
+
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
@@ -431,6 +504,70 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
 pub(crate) struct Global {
     pub(crate) sync: [u32; 2],
     pub(crate) access: [u32; 2],
+}
+
+/// Each access with the stages D3D12 allows it with, beside ALL (DirectX-Specs
+/// `D3D12EnhancedBarriers.md`, "Access Bits Barrier Sync Compatibility").
+/// NON_PIXEL_SHADING stands for VERTEX_SHADING and COMPUTE_SHADING
+/// ("Aggregate Synchronization Scopes").
+#[cfg(test)]
+const STAGES: [(u32, u32); 18] = {
+    const DRAW: u32 = 0x2;
+    const INDEX_INPUT: u32 = 0x4;
+    const VERTEX: u32 = 0x8 | 0x2000 | SYNC_ALL_SHADING | DRAW;
+    const PIXEL: u32 = 0x10 | SYNC_ALL_SHADING | DRAW;
+    const COMPUTE: u32 = SYNC_COMPUTE_SHADING | 0x2000 | SYNC_ALL_SHADING;
+    const EMIT: u32 = 0x4000;
+    const RTAS: u32 = COMPUTE | SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS;
+    [
+        // VERTEX_BUFFER, CONSTANT_BUFFER, INDEX_BUFFER, RENDER_TARGET.
+        (0x1, VERTEX),
+        (ACCESS_CONSTANT_BUFFER, VERTEX | PIXEL | COMPUTE),
+        (ACCESS_INDEX_BUFFER, INDEX_INPUT | DRAW),
+        (0x8, 0x40 | DRAW),
+        (
+            ACCESS_UNORDERED_ACCESS,
+            VERTEX | PIXEL | COMPUTE | SYNC_RAYTRACING | SYNC_CLEAR_UNORDERED_ACCESS_VIEW | EMIT,
+        ),
+        (ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL | DRAW),
+        // DEPTH_STENCIL_READ.
+        (0x40, SYNC_DEPTH_STENCIL | DRAW),
+        (ACCESS_SHADER_RESOURCE, VERTEX | PIXEL | COMPUTE | SYNC_RAYTRACING | SYNC_BUILD_RTAS),
+        // STREAM_OUTPUT.
+        (0x100, VERTEX),
+        (ACCESS_INDIRECT_ARGUMENT, SYNC_EXECUTE_INDIRECT),
+        (ACCESS_COPY_DEST, SYNC_COPY),
+        (ACCESS_COPY_SOURCE, SYNC_COPY),
+        // RESOLVE_DEST, RESOLVE_SOURCE.
+        (0x1000, 0x400),
+        (0x2000, 0x400),
+        (ACCESS_RTAS_READ, RTAS | EMIT),
+        (ACCESS_RTAS_WRITE, RTAS),
+        // SHADING_RATE_SOURCE.
+        (0x1_0000, 0x10 | SYNC_ALL_SHADING),
+        (ACCESS_NO_ACCESS, u32::MAX),
+    ]
+};
+
+/// Whether D3D12 takes `sync` and `access` as one side of a barrier: ALL
+/// and NONE alone, NONE with no access only, every access with a stage it is
+/// allowed with ([`STAGES`]), and every stage with one of its accesses (a list
+/// with a barrier that names INDEX_INPUT and EXECUTE_INDIRECT beside accesses
+/// of other stages only does not close: measured, `device_copy_source_tests`).
+#[cfg(test)]
+fn pair_allowed(sync: u32, access: u32) -> bool {
+    if sync == SYNC_NONE {
+        return access == ACCESS_NO_ACCESS;
+    }
+    if sync & SYNC_ALL != 0 {
+        return sync == SYNC_ALL;
+    }
+    let named = || STAGES.iter().filter(|&&(a, _)| access & a != 0);
+    access == ACCESS_NO_ACCESS
+        || access == ACCESS_COMMON
+        || (access & ACCESS_NO_ACCESS == 0
+            && named().all(|&(_, stages)| sync & stages != 0)
+            && sync & !named().fold(0, |all, &(_, stages)| all | stages) == 0)
 }
 
 /// What a group of an unknown type or an entry with a value outside the
@@ -622,6 +759,9 @@ pub(crate) struct Read {
     /// (`crate::host::HostList::stated`): its place in `copies`, and
     /// whether the entry goes to a layout the title writes it in.
     says: Vec<(usize, bool)>,
+    /// The entries that take a texture of the alias pool's heap into use and
+    /// give it zeros ([`zeros`]).
+    zeroed: zeros::Picks,
     /// The entries that take a depth texture with a colour twin into
     /// UNORDERED_ACCESS (true) or out of it: the texture's place in
     /// `copies`, its twin and the entry's subresource range. The twin is
@@ -629,6 +769,8 @@ pub(crate) struct Read {
     /// texture what the twin holds ahead of the second (not where the
     /// other layout is UNDEFINED: nothing is held).
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    /// The level of `LEONIDA_DEEP_BARRIERS`, 0 off.
+    deep: u8,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -655,6 +797,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.textures.clear();
     read.copies.clear();
     read.says.clear();
+    read.zeroed.clear();
     read.twins.clear();
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
@@ -757,7 +900,7 @@ impl Read {
     /// (vkd3d-proton's mapping of the two has both already; D3D12 does not
     /// promise it.)
     fn widen(&mut self) {
-        self.widen_with(leonida_shader::emit::constants_cbv());
+        self.widen_with(leonida_shader::emit::constants_as_cbv());
     }
 
     /// [`Self::widen`] under the bits `bits` of `LEONIDA_CONSTANTS_CBV`.
@@ -869,7 +1012,9 @@ impl Read {
             // entry does not name: its sync and access also as a global
             // barrier, which orders the twin's writes and reads as the
             // entry orders the depth texture's.
-            self.take(Global { sync: r.sync, access: r.access });
+            if self.deep == 0 || twin_used(r) {
+                self.take(Global { sync: r.sync, access: r.access });
+            }
             let [from, to] = r.layout;
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 self.twins.push((true, at, twin, r.sub));
@@ -877,6 +1022,7 @@ impl Read {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
+        let zeros = self.zeroed.entry(self.textures.len(), r.layout, r.flags, &copy);
         self.textures.push(Texture {
             sync: [before.2, after.2],
             access: [before.1, after.1],
@@ -885,7 +1031,7 @@ impl Read {
             sub: r.sub,
             flags: r.flags,
         });
-        self.says.push((at, written_layout(r.layout[1])));
+        self.says.push((at, zeros || written_layout(r.layout[1])));
     }
 
     fn keep(&mut self, g: Global) {
@@ -1028,6 +1174,157 @@ const CARD_COPY_WAIT: Global = Global {
     access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
 };
 
+/// The stages that read or write a buffer: all but the depth, target and
+/// resolve ones. (The layer draws with no predicate and no stream output.)
+const BUFFER_STAGES: u32 = SYNC_INDEX_INPUT
+    | SYNC_ALL_SHADING
+    | SYNC_COPY
+    | SYNC_EXECUTE_INDIRECT
+    | SYNC_CLEAR_UNORDERED_ACCESS_VIEW
+    | SYNC_BUILD_RTAS
+    | SYNC_COPY_RTAS;
+
+/// [`Wait::CopyBefore`] with `LEONIDA_DEEP_BARRIERS`: [`COPY_SOURCE_WAIT`] with
+/// the stages that use a buffer before in place of ALL (the fetches of indices
+/// and of indirect arguments named by their reads: D3D12 refuses a stage with
+/// no access of its own, the list does not close). The layer's copies on
+/// the card that wait here have a buffer at one end at least, which is what
+/// the wait is for; a texture at the other end is ordered by the title's
+/// barrier that takes it to the copy's layout (the module's notes).
+const BUFFERS_BEFORE_COPY: Global = Global {
+    sync: [BUFFER_STAGES, SYNC_COPY],
+    access: [
+        ACCESS_UNORDERED_ACCESS
+            | ACCESS_COPY_DEST
+            | ACCESS_RTAS_WRITE
+            | ACCESS_INDEX_BUFFER
+            | ACCESS_INDIRECT_ARGUMENT,
+        ACCESS_COPY_SOURCE | ACCESS_COPY_DEST,
+    ],
+};
+
+/// [`Wait::CopyAfter`] with `LEONIDA_DEEP_BARRIERS`: the copy before, every
+/// access a buffer has after.
+const BUFFERS_AFTER_COPY: Global = Global {
+    sync: [SYNC_COPY, BUFFER_STAGES],
+    access: [
+        ACCESS_COPY_SOURCE | ACCESS_COPY_DEST,
+        ACCESS_VERTEX_BUFFER
+            | ACCESS_CONSTANT_BUFFER
+            | ACCESS_INDEX_BUFFER
+            | ACCESS_UNORDERED_ACCESS
+            | ACCESS_SHADER_RESOURCE
+            | ACCESS_INDIRECT_ARGUMENT
+            | ACCESS_COPY_SOURCE
+            | ACCESS_COPY_DEST
+            | ACCESS_RTAS_READ
+            | ACCESS_RTAS_WRITE,
+    ],
+};
+
+/// [`FULL`] with `LEONIDA_DEEP_BARRIERS`, behind a title's legacy barrier that
+/// names a buffer ([`buffer_wait`]): every stage that uses a buffer on both
+/// sides, its writes before and every access it has after. The same call's
+/// textures have their own barriers ([`title_transition`]).
+const BUFFERS: Global = Global {
+    sync: [BUFFER_STAGES, BUFFER_STAGES],
+    access: [BUFFERS_BEFORE_COPY.access[0], BUFFERS_AFTER_COPY.access[1]],
+};
+
+/// The stages `sync` stands for, the ones its aggregate stages hold among
+/// them (DirectX-Specs, "Aggregate Synchronization Scopes"; RAYTRACING is in
+/// ALL only).
+const fn stages(sync: u32) -> u32 {
+    if sync & SYNC_ALL != 0 {
+        return u32::MAX;
+    }
+    let mut all = sync;
+    if sync & SYNC_DRAW != 0 {
+        all |= SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_DEPTH_STENCIL | SYNC_RENDER_TARGET;
+    }
+    if sync & SYNC_ALL_SHADING != 0 {
+        all |= SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_NON_PIXEL_SHADING;
+    }
+    if sync & SYNC_NON_PIXEL_SHADING != 0 {
+        all |= SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING;
+    }
+    all
+}
+
+/// Whether texture barrier `t` orders nothing the barriers around it do not:
+/// it keeps its texture in one layout, between reads.
+///
+/// At level 1 the same stages read on both sides, and after nothing that was
+/// not read before: what wrote the texture is ordered before those reads by
+/// the barrier that ended the writes (whose other side, in the title's
+/// statement, is this one's first), and a write after them waits for the same
+/// stages, as this barrier's second side names them too.
+///
+/// At level 2 other stages may read after: the barrier that ended the writes
+/// named the first ones only, so the specification orders the new readers
+/// behind the writes through this barrier alone; cards that end a write by
+/// waiting for its stage and clearing the caches all shaders share need no
+/// more, which is not a promise of D3D12's.
+fn reads_again(t: &Texture, level: u8) -> bool {
+    const READS: u32 = ACCESS_SHADER_RESOURCE
+        | ACCESS_DEPTH_STENCIL_READ
+        | ACCESS_COPY_SOURCE
+        | ACCESS_RESOLVE_SOURCE
+        | ACCESS_SHADING_RATE_SOURCE;
+    t.flags == 0
+        && t.layout[0] == t.layout[1]
+        && t.layout[0] != LAYOUT_UNDEFINED
+        && t.access.iter().all(|&a| a != ACCESS_COMMON && a & !READS == 0)
+        && t.sync.iter().all(|&s| s != SYNC_NONE && s & SYNC_SPLIT == 0)
+        && (level >= 2 || (stages(t.sync[0]) == stages(t.sync[1]) && t.access[1] & !t.access[0] == 0))
+}
+
+/// The title's texture barriers `textures` with those that order nothing
+/// left out ([`reads_again`]), and with the target's or the depth test's stage
+/// alone before where they end its writes: what the texture was written with
+/// in that layout, by draws and by clears (DirectX-Specs, RENDER_TARGET and
+/// DEPTH_STENCIL: "Synchronize against ... Clear"); work ahead of those writes
+/// was ordered before them by the barrier into the layout. How many were left
+/// out and how many narrowed.
+fn refine(textures: &mut Vec<Texture>, level: u8) -> [u32; 2] {
+    let before = textures.len();
+    textures.retain(|t| !reads_again(t, level));
+    let mut narrowed = 0;
+    for t in textures.iter_mut() {
+        let stage = match (t.layout[0], t.access[0]) {
+            (LAYOUT_RENDER_TARGET, ACCESS_RENDER_TARGET) => SYNC_RENDER_TARGET,
+            (LAYOUT_DEPTH_STENCIL_WRITE, a)
+                if a & ACCESS_DEPTH_STENCIL_WRITE != 0
+                    && a & !(ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ) == 0 =>
+            {
+                SYNC_DEPTH_STENCIL
+            }
+            _ => continue,
+        };
+        // (Into the undefined layout: the next texture in that memory waits for what this names.)
+        if t.sync[0] != stage && stages(t.sync[0]) & stage != 0 && plain(t) {
+            t.sync[0] = stage;
+            narrowed += 1;
+        }
+    }
+    [(before - textures.len()) as u32, narrowed]
+}
+
+/// Whether an entry `r` of a depth texture with a colour twin needs the
+/// global barrier that orders the twin's uses (the module's notes): shaders
+/// use the twin as unordered access, in that layout, and the copies between
+/// the two stand at the entries into and out of it. An entry between the
+/// depth texture's other layouts names all it orders itself.
+fn twin_used(r: &TextureRecord) -> bool {
+    const SHADERS: u32 = SYNC_ALL | SYNC_DRAW | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING;
+    let unordered = |l: u32| matches!(l, LAYOUT_UNORDERED_ACCESS | 18 | 20 | 24 | 26);
+    (0..2).any(|i| {
+        unordered(r.layout[i])
+            || r.access[i] != ACCESS_NO_ACCESS && r.access[i] & ACCESS_UNORDERED_ACCESS != 0
+            || r.layout[i] == LAYOUT_COMMON && r.access[i] == ACCESS_COMMON && r.sync[i] & SHADERS != 0
+    })
+}
+
 /// A wait of the layer's own: what follows it, and why.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
@@ -1076,6 +1373,13 @@ impl Wait {
     /// arguments behind it found them in all 4,096 cases on the same card
     /// (4,095 of 4,096 did not, with no barrier).
     fn global(self) -> Global {
+        if crate::perf_flags::deep_barriers() > 0 {
+            match self {
+                Wait::CopyBefore => return BUFFERS_BEFORE_COPY,
+                Wait::CopyAfter => return BUFFERS_AFTER_COPY,
+                _ => {}
+            }
+        }
         self.global_with(crate::perf_flags::copy_source_barrier())
     }
 
@@ -1125,6 +1429,35 @@ impl Wait {
     }
 }
 
+/// [`Wait::CopyBefore`] on `list`, ahead of one buffer copy that
+/// [`wait_behind_copy`] follows on every path. With
+/// `LEONIDA_COPY_BATCH_BARRIERS`, behind another such copy with no command
+/// between, the wait between the two alone ([`Recorder::next_copy`]).
+pub(crate) fn wait_ahead_of_copy(list: &HostList) {
+    if crate::perf_flags::copy_batch_barriers() && list.list.next_copy() {
+        list.noted_barrier();
+        #[cfg(feature = "diagnostics")]
+        {
+            list.note_op(|| format!("wait (ours, between two copies): global {}", recorder::COPY_NEXT.text()));
+            recorded(list, stats::SITE_COPY_BETWEEN);
+            crate::passes::by(stats::SITE_COPY_BETWEEN);
+        }
+        return;
+    }
+    wait(list, Wait::CopyBefore);
+}
+
+/// [`Wait::CopyAfter`] on `list`, behind the copy [`wait_ahead_of_copy`] was
+/// ahead of; with `LEONIDA_COPY_BATCH_BARRIERS` put off to the next command.
+pub(crate) fn wait_behind_copy(list: &HostList) {
+    if crate::perf_flags::copy_batch_barriers() {
+        list.noted_barrier();
+        list.list.owe_copy(Wait::CopyAfter.global());
+    } else {
+        wait(list, Wait::CopyAfter);
+    }
+}
+
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
@@ -1142,7 +1475,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    list.list.barrier(&[wait.global()], &[]);
 }
 
 /// Before a copy on the card from a buffer the list's shaders, or those of
@@ -1201,7 +1534,7 @@ pub(crate) fn card_copy_before_on(list: &ID3D12GraphicsCommandList) {
 
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
-fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+pub(crate) fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1239,6 +1572,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
+        read.deep = crate::perf_flags::deep_barriers();
         self::read(count, groups, read);
         read.widen();
         read.host_access();
@@ -1266,13 +1600,25 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
+        // (Left out entries would move the others' places, and one left out
+        // may be what ends a picked texture's chain.)
+        let zeros = !read.zeroed.is_empty();
+        if read.deep > 0 && !zeros {
+            recorder::title_call(refine(&mut read.textures, read.deep));
+        }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             if !read.kept.is_empty() {
                 list.noted_barrier();
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
+            if zeros {
+                zeros::record_zeroed(&list.list, &mut read.kept, &mut read.textures, &read.zeroed);
+            } else if read.deep > 0 && read.twins.is_empty() {
+                list.list.owe(&read.kept, &read.textures);
+            } else {
+                list.list.barrier(&read.kept, &read.textures);
+            }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1332,12 +1678,13 @@ pub(crate) fn buffer_waits(named_buffer: bool, bits: u32) -> (bool, Option<Globa
 /// [`buffer_waits`]' global barrier `global` on `list`, behind the legacy
 /// barriers of the title's call.
 pub(crate) fn buffer_wait(list: &HostList, global: Global) {
+    let global = if global == FULL && crate::perf_flags::deep_barriers() > 0 { BUFFERS } else { global };
     #[cfg(feature = "diagnostics")]
     {
         list.note_op(|| format!("wait (ours, after a title barrier on buffers): global {}", global.text()));
         other_barrier(list);
     }
-    record(&list.list7, &[global], &[]);
+    list.list.barrier(&[global], &[]);
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
@@ -1346,7 +1693,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    record(&list.list7, &[FULL], &[]);
+    list.list.barrier(&[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
@@ -2110,6 +2457,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn copy_bracket_separates_held_and_unheld_layouts_from_invalid() {
+        assert_eq!(copy_bracket(None), CopyBracket::Invalid);
+        for layout in [LAYOUT_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_GENERIC_READ] {
+            assert_eq!(copy_bracket(Some(layout)), CopyBracket::Unbracketed, "{layout}");
+        }
+        for layout in [LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS, LAYOUT_COPY_DEST, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED] {
+            assert_eq!(copy_bracket(Some(layout)), CopyBracket::Around(layout), "{layout}");
+        }
+    }
+
+    #[test]
     fn sync_none_is_kept_only_with_no_access() {
         let cases = [
             (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, false),
@@ -2142,6 +2500,105 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    fn texture(sync: [u32; 2], access: [u32; 2], layout: [u32; 2]) -> Texture {
+        Texture { sync, access, layout, resource: std::ptr::null_mut(), sub: WHOLE, flags: 0 }
+    }
+
+    /// A read in one layout behind the same read orders nothing; one of other
+    /// stages does (it holds the new stage behind the writes, and the next
+    /// writes behind the old one), and goes at level 2 only.
+    #[test]
+    fn only_a_barrier_between_the_same_reads_is_left_out_at_level_1() {
+        const PIXEL: u32 = SYNC_PIXEL_SHADING;
+        const READ: u32 = ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE;
+        let read = |sync, access| texture(sync, access, [LAYOUT_GENERIC_READ; 2]);
+        let same = read([PIXEL | SYNC_COPY; 2], [READ; 2]);
+        let fewer_accesses = read([PIXEL | SYNC_COPY; 2], [READ, ACCESS_SHADER_RESOURCE]);
+        for level in [1, 2] {
+            assert!(reads_again(&same, level));
+            assert!(reads_again(&fewer_accesses, level));
+        }
+        for others in [
+            read([PIXEL, SYNC_COMPUTE_SHADING], [READ; 2]),
+            read([PIXEL | SYNC_COMPUTE_SHADING, PIXEL], [READ; 2]),
+            read([PIXEL; 2], [ACCESS_SHADER_RESOURCE, READ]),
+        ] {
+            assert!(!reads_again(&others, 1));
+            assert!(reads_again(&others, 2));
+        }
+        // Writes, another layout, a discard, any access, or no access: never.
+        for kept in [
+            texture([SYNC_COMPUTE_SHADING; 2], [ACCESS_UNORDERED_ACCESS; 2], [LAYOUT_UNORDERED_ACCESS; 2]),
+            texture([PIXEL; 2], [READ; 2], [LAYOUT_GENERIC_READ, LAYOUT_COPY_SOURCE]),
+            Texture { flags: 1, ..same },
+            texture([SYNC_ALL; 2], [ACCESS_COMMON; 2], [LAYOUT_GENERIC_READ; 2]),
+            read([PIXEL; 2], [ACCESS_NO_ACCESS, READ]),
+            texture([PIXEL; 2], [READ; 2], [LAYOUT_UNDEFINED; 2]),
+            read([SYNC_SPLIT, PIXEL], [READ; 2]),
+        ] {
+            assert!(!reads_again(&kept, 2), "{:x?} {:x?} {:x?}", kept.sync, kept.access, kept.layout);
+        }
+    }
+
+    #[test]
+    fn a_target_s_writes_are_waited_for_at_their_stage_alone() {
+        let out = |sync, access, from| texture([sync, SYNC_PIXEL_SHADING], [access, ACCESS_SHADER_RESOURCE], [from, LAYOUT_GENERIC_READ]);
+        let depth = ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ;
+        let mut barriers = vec![
+            out(SYNC_ALL, ACCESS_RENDER_TARGET, LAYOUT_RENDER_TARGET),
+            out(SYNC_DRAW, depth, LAYOUT_DEPTH_STENCIL_WRITE),
+            out(SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET, LAYOUT_RENDER_TARGET),
+            // Any access, another layout's, into the undefined layout: as stated.
+            out(SYNC_ALL, ACCESS_COMMON, LAYOUT_RENDER_TARGET),
+            out(SYNC_ALL, ACCESS_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS),
+            texture([SYNC_ALL, SYNC_NONE], [ACCESS_RENDER_TARGET, ACCESS_NO_ACCESS], [LAYOUT_RENDER_TARGET, LAYOUT_UNDEFINED]),
+        ];
+        assert_eq!(refine(&mut barriers, 1), [0, 2]);
+        let before: Vec<u32> = barriers.iter().map(|t| t.sync[0]).collect();
+        assert_eq!(before, [SYNC_RENDER_TARGET, SYNC_DEPTH_STENCIL, SYNC_RENDER_TARGET, SYNC_ALL, SYNC_ALL, SYNC_ALL]);
+    }
+
+    #[test]
+    fn a_twin_is_waited_for_only_where_shaders_may_use_it() {
+        let entry = |layout, access, sync| TextureRecord { sync, access, layout, resource: 0, sub: WHOLE, flags: 0, _pad: 0 };
+        let (write, read) = (LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_SHADER_RESOURCE);
+        let drawn = entry(
+            [write, read],
+            [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE],
+            [SYNC_DEPTH_STENCIL, SYNC_PIXEL_SHADING],
+        );
+        assert!(!twin_used(&drawn), "depth drawn, then sampled");
+        for layout in [LAYOUT_UNORDERED_ACCESS, 18, 20] {
+            assert!(twin_used(&entry([write, layout], drawn.access, drawn.sync)), "into {layout}");
+            assert!(twin_used(&entry([layout, read], drawn.access, drawn.sync)), "out of {layout}");
+        }
+        assert!(twin_used(&entry([LAYOUT_COMMON, read], [ACCESS_COMMON, ACCESS_SHADER_RESOURCE], [SYNC_ALL, SYNC_PIXEL_SHADING])));
+        assert!(!twin_used(&entry(
+            [LAYOUT_COMMON, write],
+            [ACCESS_NO_ACCESS, ACCESS_DEPTH_STENCIL_WRITE],
+            [SYNC_NONE, SYNC_DEPTH_STENCIL]
+        )));
+    }
+
+    /// The narrowed waits around a buffer copy are ones D3D12 takes, hold
+    /// what the wide ones do for buffers, and name any access on no side.
+    #[test]
+    fn the_narrowed_waits_around_a_copy_are_barriers_d3d12_takes() {
+        for (g, wide) in [
+            (BUFFERS_BEFORE_COPY, COPY_SOURCE_WAIT),
+            (BUFFERS_AFTER_COPY, Wait::CopyAfter.global_with(true)),
+            (BUFFERS, FULL),
+        ] {
+            assert!(g.global_takes());
+            for side in 0..2 {
+                assert!(pair_allowed(g.sync[side], g.access[side]), "{g:?} side {side}");
+                assert_ne!(g.access[side], ACCESS_COMMON);
+                assert!(wide.access[side] & !g.access[side] == 0, "{g:?} side {side}");
+                assert!(stages(g.sync[side]) & !stages(wide.sync[side]) == 0);
+            }
+        }
     }
 
     #[test]
@@ -2310,24 +2767,30 @@ mod device_barrier_tests {
         }
         let non_pixel = D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32;
         let read = ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER;
-        let cases: [(&str, Vec<Global>, bool); 5] = [
+        let cases: [(&str, Vec<Global>, bool); 9] = [
             ("ALL_SHADING", vec![Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, read] }], false),
             ("NON_PIXEL_SHADING", vec![Global { sync: [SYNC_COMPUTE_SHADING, non_pixel], access: [ACCESS_UNORDERED_ACCESS, read] }], false),
             ("legacy UAV barrier, then FULL", vec![FULL], true),
             // The waits around copies of `LEONIDA_COPY_SOURCE_BARRIER`.
             ("legacy UAV barrier, then CopyBefore", vec![super::Wait::CopyBefore.global_with(true)], true),
             ("legacy UAV barrier, then CardCopyBefore", vec![super::Wait::CardCopyBefore.global_with(true)], true),
+            // Those of `LEONIDA_DEEP_BARRIERS` and `LEONIDA_RT_PARALLEL_BLAS`.
+            ("buffers before a copy", vec![super::BUFFERS_BEFORE_COPY], false),
+            ("buffers after a copy", vec![super::BUFFERS_AFTER_COPY], false),
+            ("legacy UAV barrier, then buffers", vec![super::BUFFERS], true),
+            ("around ray-tracing builds", super::recorder::RT_WAITS.to_vec(), false),
         ];
         let refused = Global { sync: [SYNC_ALL, SYNC_ALL], access: [0x20, ACCESS_SHADER_RESOURCE] };
         let mut ran = 0;
         // SAFETY: plain D3D12 and DXGI calls with valid out pointers.
         unsafe {
-            let mut debug: Option<ID3D12Debug> = None;
-            let layer = D3D12GetDebugInterface(&mut debug).is_ok() && debug.is_some();
-            if let Some(debug) = &debug {
-                debug.EnableDebugLayer();
-            }
-            eprintln!("debug layer: {}", if layer { "on" } else { "not available (no Graphics Tools): the runtime's own checks only" });
+            // Turned on once in the process, and not once a device exists
+            // (that would remove it): `crate::cardwrite::tests`.
+            let layer = crate::cardwrite::tests::debug_layer_before_device(true);
+            eprintln!(
+                "debug layer: {}",
+                if layer { "on" } else { "not on (no Graphics Tools, or a device was made before without it): the runtime's own checks only" }
+            );
             let dxgi: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("DXGI");
             let adapters: [(&str, Option<IDXGIAdapter>); 2] =
                 [("hardware", dxgi.EnumAdapters(0).ok()), ("WARP", dxgi.EnumWarpAdapter().ok())];
@@ -2385,8 +2848,8 @@ mod device_copy_source_tests {
 
     /// Groups of 64 threads a dispatch adds 1 to its counter with, and pixels of the draw's
     /// 64 x 64 viewport: what each copy must read.
-    const GROUPS: u32 = 64;
-    const EXPECTED: u32 = 64 * GROUPS;
+    pub(super) const GROUPS: u32 = 64;
+    pub(super) const EXPECTED: u32 = 64 * GROUPS;
     /// Write-then-copy pairs a list, and lists a case: a counter of its own for each pair.
     const PAIRS: u32 = 1024;
     const LISTS: u32 = 16;
@@ -2459,7 +2922,7 @@ mod device_copy_source_tests {
         }
     }
 
-    fn buffer(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+    pub(super) fn buffer(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
         let props = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -2478,7 +2941,7 @@ mod device_copy_source_tests {
         made.expect("a buffer")
     }
 
-    fn shader(source: &str, target: windows::core::PCSTR) -> Vec<u8> {
+    pub(super) fn shader(source: &str, target: windows::core::PCSTR) -> Vec<u8> {
         crate::host::compile(source, windows::core::s!("main"), target).expect("a shader of the test compiles")
     }
 
@@ -2486,7 +2949,7 @@ mod device_copy_source_tests {
         D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() }
     }
 
-    fn compute_pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, code: &[u8]) -> ID3D12PipelineState {
+    pub(super) fn compute_pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, code: &[u8]) -> ID3D12PipelineState {
         // SAFETY: the description borrows live objects and bytes through the call.
         unsafe {
             device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -2501,7 +2964,12 @@ mod device_copy_source_tests {
     /// A pipeline that draws a triangle over the viewport with no target, its pixels adding to
     /// a counter (raster writes, as a title's pixel shader writes an unordered access view).
     fn raster_pipeline(device: &ID3D12Device, root: &ID3D12RootSignature) -> ID3D12PipelineState {
-        let (vs, ps) = (shader(RASTER_VERTICES, windows::core::s!("vs_5_1")), shader(RASTER_PIXELS, windows::core::s!("ps_5_1")));
+        raster_pipeline_of(device, root, RASTER_PIXELS)
+    }
+
+    /// [`raster_pipeline`] with the pixels of `pixels`.
+    pub(super) fn raster_pipeline_of(device: &ID3D12Device, root: &ID3D12RootSignature, pixels: &str) -> ID3D12PipelineState {
+        let (vs, ps) = (shader(RASTER_VERTICES, windows::core::s!("vs_5_1")), shader(pixels, windows::core::s!("ps_5_1")));
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer, the root signature outlives the call.
             pRootSignature: unsafe { std::mem::transmute_copy(root) },
@@ -2532,7 +3000,7 @@ mod device_copy_source_tests {
     }
 
     /// Runs one list after another on a new queue, then waits for them.
-    fn run(device: &ID3D12Device, lists: u32, mut record: impl FnMut(u32, &ID3D12GraphicsCommandList, &ID3D12GraphicsCommandList7)) {
+    pub(super) fn run(device: &ID3D12Device, lists: u32, mut record: impl FnMut(u32, &ID3D12GraphicsCommandList, &ID3D12GraphicsCommandList7)) {
         // SAFETY: plain D3D12 calls on objects made here; the lists are kept until their run
         // was waited for.
         unsafe {
@@ -2561,7 +3029,7 @@ mod device_copy_source_tests {
     }
 
     /// The dwords of `buffer` (`n`) other than `expected`, read back behind [`FULL`].
-    fn wrong_dwords(device: &ID3D12Device, buffer: &ID3D12Resource, n: u64, expected: u32) -> u32 {
+    pub(super) fn wrong_dwords(device: &ID3D12Device, buffer: &ID3D12Resource, n: u64, expected: u32) -> u32 {
         let back = self::buffer(device, D3D12_HEAP_TYPE_READBACK, n * 4, D3D12_RESOURCE_STATE_COPY_DEST);
         run(device, 1, |_, list, list7| {
             super::record(list7, &[FULL], &[]);
@@ -2672,7 +3140,7 @@ mod device_copy_source_tests {
 
     /// The default adapter and WARP, each with its device and a root signature of a constant,
     /// an unordered access view and a shader resource view (root views).
-    fn devices() -> Vec<(String, bool, ID3D12Device, ID3D12RootSignature)> {
+    pub(super) fn devices() -> Vec<(String, bool, ID3D12Device, ID3D12RootSignature)> {
         let mut out = Vec::new();
         // SAFETY: plain D3D12 and DXGI calls with valid out pointers.
         unsafe {
@@ -2736,6 +3204,8 @@ mod device_copy_source_tests {
             Between::LegacyUavThen("2.0.6's CopyBefore", Wait::CopyBefore.global_with(true)),
             Between::LegacyUavThen("CardCopyBefore", Wait::CardCopyBefore.global_with(true)),
             Between::Only("CardCopyBefore", Wait::CardCopyBefore.global_with(true)),
+            Between::Only("LEONIDA_DEEP_BARRIERS's CopyBefore", super::BUFFERS_BEFORE_COPY),
+            Between::LegacyUavThen("LEONIDA_DEEP_BARRIERS's wait for a buffer", super::BUFFERS),
         ];
         let witnesses = [
             Between::Nothing,
@@ -2801,10 +3271,15 @@ mod device_copy_source_tests {
                 witness(&name, nvidia && *indirect, "nothing", wrong, of);
                 let wrong = wrong_reads(&device, &root, pso, *indirect, Between::Only("FULL", FULL));
                 eprintln!("{name}, FULL (a reference, counted): {wrong} of {of} reads early");
-                let between = Between::Only("CopyAfter", Wait::CopyAfter.global());
-                let wrong = wrong_reads(&device, &root, pso, *indirect, between);
-                eprintln!("{name}, {}: {wrong} of {of} reads early", between.name());
-                assert_eq!(wrong, 0, "{name}, {}: reads found the copied bytes not yet there", between.name());
+                for between in [
+                    Between::Only("CopyAfter", Wait::CopyAfter.global_with(true)),
+                    Between::Only("LEONIDA_DEEP_BARRIERS's CopyAfter", super::BUFFERS_AFTER_COPY),
+                    Between::Only("LEONIDA_DEEP_BARRIERS's wait for a buffer", super::BUFFERS),
+                ] {
+                    let wrong = wrong_reads(&device, &root, pso, *indirect, between);
+                    eprintln!("{name}, {}: {wrong} of {of} reads early", between.name());
+                    assert_eq!(wrong, 0, "{name}, {}: reads found the copied bytes not yet there", between.name());
+                }
             }
         }
     }

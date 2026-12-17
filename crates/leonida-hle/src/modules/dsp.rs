@@ -157,6 +157,8 @@ pub struct Stream {
     channels: u32,
     status: Box<Status>,
     convolution: Option<ConvolutionState>,
+    /// When its last block came.
+    last: Option<std::time::Instant>,
 }
 
 /// One block of work.
@@ -270,6 +272,7 @@ pub extern "system" fn XDspActivate(
             result: S_OK,
         }),
         convolution: ConvolutionState::from_desc(desc),
+        last: None,
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -303,6 +306,12 @@ pub extern "system" fn XDspSubmitCommand(
     }
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
+    super::audiothreads::title_thread("convolution");
+    if stream.frames as usize == BLOCK_SIZE
+        && let Some(last) = stream.last.replace(std::time::Instant::now())
+    {
+        super::audiothreads::mixer_gap(last);
+    }
     if !command.output.is_null() {
         if let Some(conv) = stream.convolution.as_mut()
             && !command.input.is_null()

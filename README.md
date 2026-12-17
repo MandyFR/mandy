@@ -51,7 +51,7 @@ testers found it on 2026-12-13.
 
 | | |
 |---|---|
-| First start | the shader preparation with an empty cache, measured on 2026-12-13: about 22 minutes on an RTX 3090 with an i9-13900K, about 92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600 ([details](docs/pipeline-recipes.md)). Later starts take seconds |
+| First start | the shader preparation with an empty cache can take about 30 minutes on a mid-range card. Measured on 2026-12-13: about 22 minutes on an RTX 3090 with an i9-13900K, about 92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600 ([details](docs/pipeline-recipes.md)). Later starts take seconds |
 | What works | loading a save into the open world; walking and driving; keyboard and mouse, Xbox and PlayStation pads, each with its own button prompts ([controls](docs/controls-and-input.md)) |
 | Players' reports | RTX 4060 Laptop: about 20 to 29 frames a second (a player's first report of 2.0.2, 2026-12-14; settings not stated) |
 | Goal | a steady 30 rendered frames a second. **Not reached yet**: the frame rate is what most of the work goes into |
@@ -106,7 +106,7 @@ choose **More info**, then **Run anyway**.
   install Mandy into `C:\Mandy` (or a `Mandy` folder where you choose, on another drive for example), then downloads the release's
   `mandy-win64.zip`, checks it against the release's SHA-256, extracts it there and starts again from there.
 - **Or `mandy-win64.zip`.** Download it and **extract the whole archive** into a folder of its own (not into the
-  game's folder): `mandy-launcher.exe`, `leonida.exe`, the `shader-replace` folder and the other files must stay
+  game's folder): `mandy-launcher.exe`, `leonida.exe` and the other files must stay
   together. Then run **`mandy-launcher.exe`**. On its first start it offers to install itself, with those files,
   into `C:\Mandy` (or a `Mandy` folder where you choose) and starts again from there. Your saves and the shader
   cache stay in the launcher's own folder under `AppData`, not in the install folder. Started from
@@ -123,7 +123,7 @@ On its first start the launcher:
   Paths*);
 - **prepares the shaders before the first game**. This step is required: `leonida.exe` translates the game's shaders
   and compiles every pipeline of the list shipped with it (`pipeline-recipes.bin`) before the game starts, with a
-  progress bar under PLAY. Measured on this version with an empty cache: about 22 minutes on an RTX 3090 with an
+  progress bar under PLAY. It can take about 30 minutes on a mid-range card. Measured with an empty cache: about 22 minutes on an RTX 3090 with an
   i9-13900K, about 92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600. The time depends mostly on the processor: let it finish, it
   is not stuck. It is
   done once, and again after a graphics driver update (compiled pipelines are kept per driver) or a Mandy update
@@ -159,9 +159,9 @@ Five pages, in the order of the top bar:
     which the launcher downloads only when you click *Download*, from NVIDIA's RTX Remix 1.6.1 release (557 MB
     downloaded, 254 MB kept), and checks by size, SHA-256 and NVIDIA's signature. It has not been tested with frame
     generation yet;
-  - graphics, display and ray tracing options, the language (English, French, Spanish, Portuguese, German), the
-    folders (game, `leonida.exe`, data, cache), *Skip intro movies*, the look of the launcher, and *Clear
-    shader cache*.
+  - graphics, display and ray tracing options, the language (English, French, Spanish, Portuguese, German,
+    Russian), the folders (game, `leonida.exe`, data, cache), *Skip intro movies*, the look of the launcher, and
+    *Clear shader cache*.
 
   The NVIDIA, AMD and Intel files these options need (DLSS, FidelityFX, XeSS, Streamline...) are not in the
   repository: the launcher downloads each from its publisher's own release when it is needed, and checks every file
@@ -222,8 +222,8 @@ place yourself ([docs/environment-variables.md](docs/environment-variables.md) n
 
 1. Download **`mandy-win64.zip`** from the
    [releases page](https://clearfieldswimming.com/leonida/mandy/releases/latest) and extract it into a folder of its
-   own. Besides the launcher it holds `leonida.exe`, `pipeline-recipes.bin` (the shipped pipeline list), the
-   `shader-replace` folder and Microsoft's Visual C++ runtime DLLs (`vcruntime140.dll`, `vcruntime140_1.dll`,
+   own. Besides the launcher it holds `leonida.exe`, `pipeline-recipes.bin` (the shipped pipeline list)
+   and Microsoft's Visual C++ runtime DLLs (`vcruntime140.dll`, `vcruntime140_1.dll`,
    `msvcp140.dll`), which must stay beside `leonida.exe`. Without the launcher you can ignore `mandy-launcher.exe`.
 2. Prepare the shaders, once (this is the step the launcher runs before the first game; see above for its length):
 
@@ -259,7 +259,7 @@ cargo build --release --locked -p leonida          # target\release\leonida.exe
 ```
 
 The build also compiles the replacement shaders of [`shaders/replace`](shaders/replace) into
-`target\shader-replace`, where `leonida.exe` finds them when it is run from the repository root, and the first start
+`target\shader-replace` (used only where `LEONIDA_SHADER_REPLACE` names that folder), and the first start
 finds `pipeline-recipes.bin` at the root of the source tree it was built from. Then run `first-start` and `run` as
 above with `target\release\leonida.exe`. `cargo build --profile diag -p leonida --features diagnostics` builds the
 diagnostics variant (debug-level logs, frame capture).

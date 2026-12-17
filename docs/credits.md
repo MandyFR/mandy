@@ -6,9 +6,34 @@ What Mandy takes from each project, file by file. The short list is in the READM
   gamingwithhomie and the people its own credits name, itself based on CNF's original source (commit
   `1c2a608`) and on [VIctory](https://github.com/Marvisak/VIctory): the whole layer of this branch comes from
   its `v1.3.0` release (`f2d29fe`), renamed. Used with its maintainer's written agreement.
+- **larp-more-better** v0.6.2 (GPL-3.0-or-later), a fork of larpcity/larp: its write-combined heap commit on demand
+  with a bounded LRU of kept pages and the commit made outside the lock is the source of `LEONIDA_WC_KEEP` and
+  `LEONIDA_WC_DEMAND_FAST` (`crates/leonida-gpu/src/wcdemand.rs`), with its tests, adapted: both switches are off
+  by default here, and the span arithmetic is checked against overflow.
+  For AMD cards, from its later commits (GPL-3.0-or-later): `1759379` and `c17045a` (SnakeD, gamingwithhomie), the
+  index of a size query's non-uniform heap handle kept apart by the clean-up passes (`LEONIDA_HEAP_INDICES_APART`,
+  `crates/leonida-shader/src/emit/bitcode/opt.rs`; VODKA has it too); `ca64b8f` (ambrosia-works, after cool_fox's
+  `1e316ad` and `6becc5f`), the empty blocks between a loop's exits and their join left out (`LEONIDA_JOIN_EDGES`,
+  `emit/bitcode.rs`) and the iteration limit met in a loop's own exit (`LEONIDA_LOOP_EXIT`, `Lower::latch_behind` in
+  `emit/lower.rs`); `4f8d396` (SnakeD), every stage's root constants ahead of the root
+  views and root access denied to the stages a pipeline has not (`LEONIDA_AMD_ROOT`,
+  `crates/leonida-gpu/src/pipeline/host.rs`); `cf59e51` (mynzjerko), no global barrier on the copy queue
+  (`LEONIDA_COPY_QUEUE_BARRIER`, `host.rs`), found also by larp-more-better and by dilih's fork after LarpCeption; and
+  `2447376` (Juliano Laranjeira), the readback items' copies between layout barriers (`LEONIDA_COPY_LAYOUTS`,
+  `list.rs`). Written here: the sets that keep the indices' kinds, the layout of one subresource at a point of a list,
+  the switches, the parts of the translation's key only AMD hosts take, and the tests.
+  Its v0.6.3 (GPL-3.0-or-later) is the source of the alias pool's textures given zeros at the title's discards
+  (`LEONIDA_DISCARD_ZERO`, `crates/leonida-gpu/src/barriers/zeros.rs`) and of the two rules of the pool's layout off by
+  default (`LEONIDA_ALIAS_OVERLAP_LIMIT`, `LEONIDA_ALIAS_HDR_APART`, `crates/leonida-gpu/src/poolheap/apart.rs`), with
+  their tests. Written here: the switches, the clears through our recorded lists, and what the rules cost in the log.
 - **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only), by ivall and the XCL team: the decoder of the console
   CPU's instructions and the emulation of those a PC's CPU lacks (`crates/leonida-loader/src/console_insn.rs`)
   are based on its work, and its Direct3D 12 work was read for how the title behaves under another layer.
+- **larp-more-better** (GPL-3.0-or-later), by cuddlyblanket: its `v0.6.2` (`a712fff`) is the source of the mirrors'
+  constants bound again in the piece of the lighting phase that draws them (`rebind_mirror_cbvs` in
+  `apps/leonida/src/subrender/split.rs`, its `rebind_deferred_mirror_cbvs`), without which mirrors are black, and
+  its notes of what did not pay (a split of phase 25, whose doubled prologue cost more than it gained) were read for
+  what is split here.
 - **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), by skuza: the desktop launcher in
   `launcher/` comes from its `v0.4.13` launcher, renamed and put in Mandy's look. Its Streamline path at `926b76c`
   is the model of leonida's Streamline backend (`crates/leonida-gpu/src/slfg.rs`, `LEONIDA_FG_BACKEND=streamline`):
@@ -61,7 +86,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   `0585b40` (v0.7.1), GPL-3.0-or-later, are the source of the alias pool's formats kept apart (on by default since
   2.0.5, `crates/leonida-gpu/src/poolheap.rs`): the shoreline's RGBA32F and R11G11B10 pair kept apart where it
   overlaps in part (rison1337, its #443), the HDR textures of different formats kept apart in tiles (adwen-007, its
-  #729), and the formats kept on their own (`LEONIDA_ALIAS_OWN`, off by default here) with the layout made again
+  #729), and the formats kept on their own (`LEONIDA_ALIAS_OWN`, on by default since 2.1.0) with the layout made again
   without them where that leaves no heap or no room (its `AliasPolicy`, after clancy-larp `adae0edb`). Written here:
   the rules over our page spans and `shares`, the room check on what the list costs, the log line with each rule's
   heap, and the tests.
@@ -102,6 +127,37 @@ What Mandy takes from each project, file by file. The short list is in the READM
   precompile never ends, Navi 33's `0x73F0` kept on the list (`glass_known_good`, `LEONIDA_AMD_GLASS_PREPASS=1`
   puts it back, `crates/leonida-gpu/src/pipeline/make.rs`).
   Its `7e28100` (v0.7.1, work of VGLALALA): branches on a negated condition made plain (`emit/bitcode/opt.rs`).
+  Its `0585b40` (v0.7.1), adapting ka1qux's clancy-larp `d2050385`: the view handles of one compute program marked
+  non-uniform on RX 6000 cards (`LEONIDA_JOINED_INDEX`, `emit/amd.rs`); and, in its `v0.7.6` form (hodenbaer, its
+  #1489, after LeagueRaINi and VGLALALA), the repeated test after a search in people's skinning
+  (`LEONIDA_REPEATED_TEST`, `Module::fold_repeated_test` in `emit/bitcode/opt.rs`, written again on our dominator tree).
+  The same version, after lemonteaau's `larp-amd` #209 and VGLALALA's `vodka-rdna` `1d86ea3`: buffer reads by heap index
+  only where the slot holds that kind of view (`LEONIDA_HEAP_KINDS`, `heap_load_kind` and `raw_heap_load_guard` in
+  `emit/lower.rs`, `stride_word` in `crates/leonida-gpu/src/descriptor/host.rs`) and the freed buffer views held for the
+  lists in flight (`LEONIDA_HOLD_FREED_BUFFERS`, `Holds` in `crates/leonida-gpu/src/slotfree.rs`), with their tests; our
+  heap pass leaves a held slot as it is (`crates/leonida-gpu/src/draw.rs`).
+  The same version's RX 7600M XT (`0x73F0`) not taken for an RX 6000 card (`rdna2_device`).
+  Its `0f331e0` (v0.7.6, GPL-3.0-or-later) is the source of the long render phases started first
+  (`LEONIDA_PHASES_LONG_FIRST`, on by default since 2.1.0, `apps/leonida/src/subrender/longfirst.rs`): the choice of the
+  longest ready task at the moment a recording thread takes one (its `lpt_worker_lock_and_pick`), the phases' moving
+  average (`ema_blend`) and the two threads that keep the title's order (`hoist_room`), adapted. Written here: the
+  margin between near equals, the keyed table, the order kept for the view heap's buffer pass
+  (`crates/leonida-gpu/src/phaseorder.rs`), the raised priority as a guard (`LEONIDA_PHASE_PRIORITY`, after its idea
+  of a boost for the lighting phase) and the model of the title's queue in the tests.
+  Its `0f331e0` with the fixes of `6fe66ca` (GPL-3.0-or-later, the fixes with lixonik, its #2784) is also the source of
+  the lighting phase recorded in two to four pieces and phase 11 in two (`LEONIDA_PHASE_SPLIT`,
+  `LEONIDA_PHASE_SPLIT_11`, off by default, `apps/leonida/src/subrender/split.rs`), taken nearly as written there: the
+  cuts, the pieces as phases of the title's list, the jumped-to stubs and their rollback, the byte checks, the pieces in
+  flight, what a later piece is given at its start, the wait at mark 46, the cleared render-target flag and most of the
+  tests. The idea and the cuts come from `cuddlyblanket/larp-frontier` and `cuddlyblanket/larp-more-better`. Written
+  here: the last piece held until the first is past `title+0x15b5a86` and, ahead of the batch renderer, until both are
+  done; the frames with the nested scene kept whole; phase 11's first piece ended by the phase's last step; the barrier
+  at each seam; the shared tables' names made up for (`block_bound`); the names the pieces lack (`split/names.rs`); the
+  model of what the pieces share in every order.
+  Its `ad61e45` (v0.7.0, GPL-3.0-or-later) is the source of the guard around the AMD driver's shader compiler
+  (`crates/leonida-gpu/src/pipeline/compiler_guard.rs` and `.c`, `LEONIDA_COMPILER_GUARD`), which VODKA credits to
+  iceboerg00's `larp-amd` (`fdfe2bd`, GPL-3.0) through VGLALALA's `vodka-rdna` (`bbd26617`): the creation alone under
+  structured exception handling in C, and the filter for a read near address 0 by `amdxc64.dll`, adapted.
   Its `926b76c` is the source of NVIDIA Reflex 2 Frame Warp (`crates/leonida-gpu/src/framewarp.rs` and
   `framewarp/`, `LEONIDA_FRAME_WARP`, off by default): the camera predictor and its tests, the NGX feature 15
   evaluation, the mirrored margins, the distortion field for DLSS frame generation and the resets on a cut, a menu
@@ -129,13 +185,107 @@ What Mandy takes from each project, file by file. The short list is in the READM
   generation (XeFG with XeLL, `crates/leonida-gpu/src/xefg.rs`) is ported from its `crates/jaxe-gpu/src/xefg.rs`.
   Intel's XeSS SDK DLLs are not part of this repository: the launcher downloads them from Intel's release, under
   Intel's own licence.
+- **[larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better)** (GPL-3.0-or-later): its v0.6.2 is the
+  source of the workers woken as the title's main thread waits (`LEONIDA_JOIN_WAKE`) and of that
+  thread's raised priority (`LEONIDA_MAIN_PRIORITY`, off by default) (`apps/leonida/src/join_wake.rs`): the idea,
+  the places in the title, the layout of its job pools and the spill into the linked one, adapted. Written here: the
+  count of the waits and of their time.
+  Its v0.6.3 is the source of the mesh programs' own vertex and primitive counts (`LEONIDA_MESH_EXACT`,
+  `meshexact.rs` and `meshcounts.rs` in `crates/leonida-shader/src/emit`), with the report and verify modes. Written
+  here: the report's reading in `crates/leonida-gpu/src/meshreport.rs`.
 - **[a76374915-coder/smoothlarp](https://github.com/a76374915-coder/smoothlarp)** (GPL-3.0), a fork of
   larpcity/larp: its `1cfbb4d` is the source of the fallback when a pipeline cache file cannot be renamed into place
   (`crates/leonida-gpu/src/pipeline/blobs.rs`, `crates/leonida-gpu/src/pipeline/library.rs`).
-- **[Kosko4578/yotikz](https://github.com/Kosko4578/yotikz)** (GPL-3.0): its `10f0735e7` is the source of the heap buffer
-  views pass shared out to scoped threads (`crates/leonida-gpu/src/viewpass.rs`, `LEONIDA_VIEW_PASS_THREADS`).
+- **[Kosko4578/yotikz](https://github.com/Kosko4578/yotikz)** (GPL-3.0-or-later): its `10f0735e7` is the source of
+  the heap buffer views pass shared out to scoped threads (`crates/leonida-gpu/src/viewpass.rs`,
+  `LEONIDA_VIEW_PASS_THREADS`).
+- **[ka1qux/clancy-larp](https://github.com/ka1qux/clancy-larp)** (GPL-3.0-or-later): its `71d13b05b0` is the source
+  of the mip handles' send finding each texture of a burst through a map of their addresses, in place of a look
+  through every one before it (`crate::mips::first_seen`, `Host::mips_send` in `crates/leonida-gpu/src/host.rs`);
+  the parity test and the time on the frame-rate line are written here.
+- **[larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better)** (GPL-3.0-or-later), a fork of `larpcity/larp`:
+  its `a712fff` (v0.6.2) is the source of the lock to each of the title's shared tables of views
+  (`global_table_bound_with_mode`, `LEONIDA_LOCK_SHARD`, `apps/leonida/src/hooks.rs`), taken nearly as written there with its test.
+- **[RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot)** (GPL-3.0-or-later), its
+  `crates/larp-gpu/src/viewpass.rs` and `heappass.rs` of 1.4.2, and **larp-more-better** v0.6.2 (GPL-3.0-or-later),
+  its `crates/larp-gpu/src/heapahead.rs`, both after dsvk/bandaid's `heapahead.rs`, and LarpCeption for the copies
+  held as one set: the idea of doing the heap buffer views pass's work at the present, on a thread of its own, and of
+  handing its copies to the list together (`LEONIDA_VIEW_PASS_AHEAD`, `crates/leonida-gpu/src/viewahead.rs`). No code
+  is taken: there the pass goes into a list of its own sent ahead; here it stays in the list that takes it.
+  its `a712fff` (v0.6.2) is the source of ray tracing's prebuild sizes kept by the shape of the inputs and of its
+  descriptions read from title memory in one read each, in place first (`crates/leonida-gpu/src/rt/opt.rs`, `Records` and
+  `read_bytes` in `crates/leonida-gpu/src/rt.rs`, `crates/leonida-gpu/src/bvh.rs`; `LEONIDA_RT_PREBUILD_MEMO`, `LEONIDA_RT_ONE_READ`, `LEONIDA_RT_FAST_READ`),
+  taken nearly as written there with their tests; the switches and the counts' line are written here.
+  its `a712fff` (v0.6.2) is the source of the work on the card's waits in `crates/leonida-gpu/src/barriers.rs`,
+  `crates/leonida-gpu/src/barriers/recorder.rs` and `crates/leonida-gpu/src/rt.rs`: ray-tracing builds and structure
+  copies beside each other, with the wait behind them put off (`LEONIDA_RT_PARALLEL_BLAS`), and what they are built for
+  (`LEONIDA_RT_FAST_BUILD_TLAS`, `LEONIDA_RT_PREFER_STATIC_TRACE`); one wait between
+  buffer copies in a row (`LEONIDA_COPY_BATCH_BARRIERS`); the title's barriers
+  joined and narrowed (`LEONIDA_DEEP_BARRIERS`, `LEONIDA_DISPATCH_SCOPES`). Its flush ahead of each
+  place that records a command is made here by the list itself (`Recorder`), and the stages, the tests and the device
+  tests are written here.
+  The parts of large indirect dispatches by the picture's size (`LEONIDA_SMART_SPLIT`,
+  `crates/leonida-gpu/src/indirect.rs`) come from the same source.
+  larp-more-better v0.6.2 is also where the idea comes from that a mip handle's change of texture is no change for the
+  buffers' kept copies (its `stage::mips_changed`; `LEONIDA_MIPS_SEQ_APART`), reimplemented as a count of its own,
+  and the copies of those handles recorded in waves between barriers (its `emit_mips_waves`;
+  `LEONIDA_MIPS_SEND_WAVES`, `crates/leonida-gpu/src/mipwaves.rs`, written here), and the exchanges told under
+  one lock (its `handles_sent`; `LEONIDA_MIPS_SHOWS_TOGETHER`, written here), and the streamed textures' compaction
+  on a thread (its `compact_soon`; `LEONIDA_TEX_COMPACT_THREAD`, `crates/leonida-gpu/src/mips.rs`).
+- **[larp-more-better](https://git.gtahub.st)** (GPL-3.0-or-later), version 0.6.2, source commit `a712fff`, and 0.6.3: the idea
+  and the values of the picture preset "PS5 Pro" (`PS5_PRO` in `crates/leonida-game/src/settings.rs`) and what the
+  launcher sets with it (`ps5ProWrites` in `launcher/src/lib/settings/profile.ts`), read from its launcher preset of
+  that name. How it is applied and taken back is our own
+  ([recommended-settings.md](recommended-settings.md#the-ps5-pro-preset)). Also the holds on two picture settings above
+  which the picture breaks, with their variables, reasons and tests (`held`, `clamp_ultra_setting` in
+  `crates/leonida-hle/src/settings.rs`), and the guard on local ray-traced shadows raised during a run.
 - **Kestrel** (GPL-3.0), version 0.15: the early send of the copies queued before a submission to the copy queue
   (`LEONIDA_COPY_EARLY`, `crates/leonida-gpu/src/host.rs` `Host::copy_early`), reimplemented on our submission path.
+- **[larp-more-better/larp-more-better](https://github.com/larp-more-better/larp-more-better)** (GPL-3.0-or-later),
+  v0.6.2 (`a712fff`): its `V2_DESC_FAST` is the source of the descriptor paths without a lock
+  (`LEONIDA_DESC_FAST`, `crates/leonida-gpu/src/descriptor/desc_fast.rs`): the ring of host copy
+  changes read by sequence numbers in place of the mutex-guarded log (`stage.rs`), the atomic bitmap that hands out a
+  view heap's dynamic slots (`host.rs`) and their tests, adapted. Written here: the switch, the counts and the minute's
+  INFO line, the bound on how far back one view's check looks with `LEONIDA_STREAM_HISTORY`, and the test of a slot
+  given back and taken again.
+  v0.6.2 (`a712fff`): its `W4_GUEST_READ_FAST` is the source of the AVX2 copy of title memory read in place
+  (`LEONIDA_GUEST_READ_FAST`, `crates/leonida-gpu/src/safecopy.rs`): the routine for every length
+  (heads of 1, 2, 4, 8 and 16 bytes to a 32 byte boundary, 4 x 32 bytes a turn, the tail), the range of its copy
+  instructions in the fault handler and the tests of its bytes and of its faults, adapted. Written here: the switch,
+  the counts and the minute's INFO line, and the test that the plain and the fast copy agree.
+- **Kelvaroq** (GPL-3.0-or-later), by the Kelvaroq contributors, `0.3.1-test.46` (`233b89f`): the calls on the title's
+  host lists written down and made by threads of the layer's (`LEONIDA_DEFERRED_RECORD`, off by default,
+  `crates/leonida-gpu/src/deferrec.rs`), from its `deferred_record.rs`, `recording.rs` and `record_workers.rs`: the
+  stream of a list with its two sides, the chunks of 256 commands, who makes them (`Owner`), the help of a waiting
+  submission, the longest list first, the raised thread, the sections recorded directly and the owned forms of
+  barriers, texture copies and targets. Written here: the place they hold in our recorder (`Recorder`, so that no call
+  site changes and one that has no method is recorded directly), the commands it has no counterpart for (indirect
+  executions, clears, queries, markers and immediate writes as commands of their own), the allocator's `Closer`, the
+  panic and drop paths, the counts' line and the tests.
+- **Card memory** (`LEONIDA_CARD_HEAP_KINDS`, `LEONIDA_COPY_SLAB_REUSE`, `LEONIDA_BIND_SPARE_TRIM`,
+  `LEONIDA_RT_COMPACT_PREBUILT`, `LEONIDA_RT_TRIM_TABLES`, `LEONIDA_SPARSE_FAST_IDLE`,
+  `LEONIDA_COPY_ADMIT_RESERVE_MB`, `LEONIDA_PIECES_PAGE_RELEASE`): from
+  [skuza-oss/vodka](https://github.com/skuza-oss/vodka) v0.7.7 (`41441a0`, `7132b81`, `f6426ea`, `6cf4b1b`, `a88725f`,
+  `658fe2e`, `f5377c8`, GPL-3.0-or-later). `copyslab.rs` and `host/coldspare.rs` are its code and tests with the names
+  changed; the compaction of prebuilt structures follows its design on the structure records here, itself adapted by
+  VODKA from ka1qux's Clancy (`0d66ded8f507`). VODKA credits the small heaps and the fixed chunks to LarpCity (#5691,
+  #5692).
+- **[Kosko4578/yotikz](https://github.com/Kosko4578/yotikz)** and
+  **[ka1qux/clancy-larp](https://github.com/ka1qux/clancy-larp)** (GPL-3.0-or-later): the idea of writing the fed
+  graphics heap's announced ranges in place into a `GPU_UPLOAD` buffer instead of sending copies
+  (`LEONIDA_FED_INPLACE`, `crates/leonida-gpu/src/cardwrite.rs`, `crates/leonida-gpu/src/heapfeed.rs`), and the
+  host copies of buffer objects and of taken buffers likewise (`LEONIDA_HOSTCOPY_INPLACE`,
+  `crates/leonida-gpu/src/shadow.rs`). The idea only: written anew here, no code taken.
+- **[larp-more-better/larp-more-better](https://github.com/larp-more-better/larp-more-better)**
+  (GPL-3.0-or-later): its `v0.6.2` (`a712fff`) is the source of four things: the count of fed-heap writes in
+  flight that each send to the copy queue and each host submission waits out (`LEONIDA_FED_INPLACE_WAIT`), the fed
+  heap's writes made outside the feed's lock, into upload memory (`LEONIDA_FED_STAGE_UNLOCKED`) and in place
+  (`LEONIDA_FED_INPLACE_UNLOCKED`, `crates/leonida-gpu/src/heapfeed.rs`), the enqueue's batch shared with helper
+  threads, with its tests (`LEONIDA_FED_INPLACE_HELPERS`, `crates/leonida-gpu/src/heapfeed/fastcopy.rs`), and the
+  aligned AVX2 copy into write-combined memory, with two of its tests (`LEONIDA_FED_INPLACE_AVX2`,
+  `crates/leonida-gpu/src/safecopy.rs`); written here: the switches, the counters, the store fence kept before a
+  write leaves the count, the settle at a change of the card's own ranges, the write-only mapping the helpers go
+  through and the other tests.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
   name replaced by this one's throughout the code.
 - Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this
@@ -143,9 +293,12 @@ What Mandy takes from each project, file by file. The short list is in the READM
 - [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors, and the forks whose commits the
   code names where it takes them: [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
   [DexNom/VIctory](https://github.com/DexNom/VIctory),
-  [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD) and the cool_fox renderer.
+  [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD) and the cool_fox renderer. The pads
+  written down and played back (`LEONIDA_INPUT_RECORD`, `LEONIDA_INPUT_REPLAY`,
+  `crates/leonida-hle/src/modules/gameinput/tape.rs`) are adapted from trustno1-coder/VIctory-NVIDIA `1082df39e`.
 - [Darner](https://git.gtahub.st/TrustNo1/Darner) by TrustNo1 (GPL-3.0-or-later): among others the `nv-profile`
-  command (`crates/leonida-gpu/src/nvprofile.rs`) and the low-commit warning (`crates/leonida-gpu/src/low_commit.rs`);
+  command (`crates/leonida-gpu/src/nvprofile.rs`), the low-commit warning (`crates/leonida-gpu/src/low_commit.rs`) and
+  the mouse turning the camera without the stick (`LEONIDA_MOUSE_CAMERA`);
   the files name the Darner commits they follow.
 - [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (MIT): AMD's address library as Mesa ships it, followed by the
   texture layouts (`crates/leonida-formats/src/texture.rs`), and the GFX10 opcode names
@@ -156,7 +309,103 @@ What Mandy takes from each project, file by file. The short list is in the READM
   in `crates/leonida-gpu/d3d12ma/` with its licence and notices.
 - The files the launcher downloads when a setting needs them come from their publishers' own releases, under their
   own licences, and are not in this repository: Microsoft's Direct3D 12 Agility SDK, NVIDIA's DLSS, Streamline and
-  `nvngx_dlssnr.dll` (from NVIDIA's RTX Remix release), AMD's FidelityFX, Intel's XeSS and SDL3. Two community tools
-  come from their authors' own GitHub releases, not from NVIDIA: MFG Unlocker (`dashdogy/MFG-Unlocker`), the DLSS
-  INT8 accelerator (`sdli1995/dlssg_for_sm86`) and, only on request, the unsigned openNR build of `nvngx_dlssnr.dll`
+  `nvngx_dlssnr.dll` (from NVIDIA's RTX Remix release), AMD's FidelityFX, Intel's XeSS and SDL3. Two community files
+  come from their authors' own GitHub releases, not from NVIDIA: MFG Unlocker (`dashdogy/MFG-Unlocker`) and, only on
+  request, the unsigned openNR build of `nvngx_dlssnr.dll`
   for RTX 20/30/40 cards, from the `NR-v0.10.11` release of `ShyVortex/dlss-unlocked`.
+- **[larp-more-better/larp-more-better](https://github.com/larp-more-better/larp-more-better)** v0.6.3
+  (GPL-3.0-or-later) is the source of four switches: the written pages of buffer objects
+  (`LARP_BUFOBJ_DIRTY_UPLOAD`, here `LEONIDA_BUFOBJ_WRITTEN_PAGES`, `crates/leonida-gpu/src/watch.rs`, `shadow.rs`),
+  the layer's texture uploads in one call with the title's lists (`LARP_WDDM_BATCH`, here `LEONIDA_SENDS_WITH_LISTS`,
+  `host.rs`), three fifths of an 8 GB card for the streamed pool (`auto_stream_budget`, here
+  `LEONIDA_STREAM_BUDGET_FIFTHS`, `pager.rs`) and a list's views of the fed heap's bytes used again
+  (`LARP_DRAW_BYTE_VIEWS_CACHE`, here `LEONIDA_LIST_BYTE_VIEWS`, `draw.rs`). Written here: the whole object again
+  after an upload that did not go up, the written pages of copies in card memory the CPU maps, the compute queue's
+  mark moved behind the uploads sent with the lists, what a read needs of the list asked again when a view is used
+  again, and the counts. Its pass over the view heap finds the slots a change names by a range index of its own
+  (`WatchIndex`), which showed ours was worth having without the looks ahead (`LEONIDA_VIEW_PASS_INDEX`).
+- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), v0.7.7: the HLSL sources of twenty
+  replacement shaders under `shaders/replace` (foliage, pedestrian mesh, full-screen vertex, sort and light
+  programs) and their five includes. `0aa7934094794dbf` there is adapted from iws322112, LarpCity #183, by way of
+  lucasreis1 and vodka-rdna #51.
+- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** v0.7.7 (GPL-3.0-or-later), by skuza and its contributors,
+  is the source of ten switches of the recording and submitting threads, with its tests: a table's
+  records read together (`LEONIDA_TABLE_READ_BATCH`, `crates/leonida-gpu/src/descriptor.rs`), staged slots by record
+  (`LEONIDA_STAGED_MEMO`, `draw/stagedmemo.rs`), transient tables' lists found again (`LEONIDA_TRANSIENT_TABLES`,
+  `draw/transient.rs`), raw views used again and their buffers held once (`LEONIDA_TABLE_RAW_CACHE`,
+  `LEONIDA_RAW_VIEW_HOLD`, `draw/rawviews.rs`), no wait for a staged view another thread makes
+  (`LEONIDA_ENTRY_BUSY_DIRECT`, `descriptor/stage.rs`), a list's next host list taken at its reset
+  (`LEONIDA_LIST_SPARE_LAZY`, `list.rs`), the card's clock on the host's own signals (`LEONIDA_CARD_CLOCK_SHARED`,
+  `host.rs`), a submission sent in groups as they are prepared (`LEONIDA_SEND_AS_PREPARED`, `host/sendprep.rs`) and
+  the views of slots made again together (`LEONIDA_REMAKE_BATCH`, `descriptor/host/remake.rs`). Written here: what each
+  stands under in this tree's lists, the comparison of a table's list found with one built
+  (`LEONIDA_TRANSIENT_TABLES=probe`), and a submission kept whole where a buffer object is under an open write lock.
+  Its `2475487` is the source of the plain zlib reads kept across runs in the storage layer's store
+  (`LEONIDA_DSTORAGE_STORE_ZLIB`, `LEONIDA_DSTORAGE_ZLIB_CAP_MB`, `crates/leonida-hle/src/modules/dstorage/store.rs`):
+  their own budget, the key's place, the smallest size kept and the tests. The drive's free space kept (10 GiB) is this
+  tree's.
+  Its `9ae1b88`, `7fc23cf` and `658fe2e` are the source of the unused staging slots of ended threads given back
+  (`LEONIDA_STAGE_EXITED_THREADS`, `sweep_mines` in `descriptor/stage.rs`), of the bounds on the spatial audio
+  fallback's passes (`LEONIDA_AUDIO_FALLBACK_GUARD`, `crates/leonida-hle/src/spatial_fallback.rs`) and of the reports
+  of a lost device that wait for no lock (`try_snapshot` in `host.rs`, `near_heaps`), with their tests.
+  Of `658fe2e` too, the descriptor slots that let go of the alias pool's past placements (`LEONIDA_ALIAS_LET_GO`,
+  `poolheap.rs`), and of `7fc23cf` the report of heap corruption made without the heap (`heap_report` in
+  `crates/leonida-loader/src/crash.rs`), with their tests. Written here: the longer wait before a slot is tried again,
+  and the guard of the lists named on two queues at once (`LEONIDA_LIST_TAKE_GUARD`), whose need its lists show.
+  Its `db5079b` is the source of the audio threads' processors, power class and "Pro Audio" class
+  (`LEONIDA_AUDIO_FAST_CORES`, `LEONIDA_AUDIO_HIGH_QOS`, `LEONIDA_AUDIO_MMCSS`, `modules/audiothreads.rs`), here for the
+  XMA decoder and the title's own threads, this tree having no Opus or convolution workers. Written here: the priority
+  given back to the title's threads that make sound (`LEONIDA_AUDIO_TITLE_PRIORITY`) and the count of holes.
+  Of its storage layer too (`2475487`, `d494eb0`), with the tests: decoded zlib requests kept in memory, inflated into
+  memory that is not initialised (`LEONIDA_INFLATE_CACHE_MB`), and failed reads tried again (`LEONIDA_DSTORAGE_RETRY`),
+  both in `dstorage/inflate_cache.rs`; the buffers used again (`LEONIDA_DSTORAGE_SCRATCH`, `dstorage/scratch.rs`, itself
+  after eyyun's work in larpcity/larp); the workers' priority by the read (`LEONIDA_DSTORAGE_PRIORITY`, `dstorage.rs`),
+  here from below the title's threads up; and unmappings of empty ranges (`LEONIDA_XMEM_EMPTY_CLEAR`, `xmem.rs`). Of its
+  `f5377c8`, the room uploads take while they are prepared (`LEONIDA_PIECES_ROOM_SPLIT`, `pieces.rs`).
+  Its v0.7.3 is the source of the store's entries written in batches, with the tests (`LEONIDA_DSTORAGE_STORE_BATCH`,
+  `dstorage/store.rs`), and its v0.7.6 of the samplers' level bias with an upscaler (`LEONIDA_MIP_BIAS`, off by
+  default, `crates/leonida-gpu/src/mip_bias.rs`) and of the console samplers' secondary level bias added to the first
+  (`LEONIDA_SECONDARY_MIP_BIAS`, `level_bias` in `crates/leonida-gpu/src/sampler.rs`), with their tests.
+  Its v0.7.3 is also the source of the extra DirectStorage workers of a burst (`LEONIDA_DSTORAGE_BURST`, off,
+  `crates/leonida-hle/src/modules/dstorage.rs`), of the recording threads held to the processors
+  (`LEONIDA_SUBRENDER_BY_CORES`, off, `by_cores` in `apps/leonida/src/subrender.rs`), of the emptied heaps of placed
+  buffers released later (`LEONIDA_HEAP_DEFER_RELEASE`, off, `crates/leonida-gpu/src/heapreap.rs`) and of the mip
+  handles looked up under a shared lock (`LEONIDA_MIPS_SHARED_READ`, off, `crates/leonida-gpu/src/mips.rs`), adapted.
+- The launcher downloads NVIDIA's `nvngx_latewarp.dll` (Reflex 2 Frame Warp), only on request, from the release
+  `latewarp-310.7` of `skuza-oss/vodka-runtimes`, with the SHA-256 that project's launcher pins; NVIDIA's signature
+  is checked too.
+- **[TrustNo1/Darner](https://github.com/TrustNo1/Darner)** (GPL-3.0-or-later): its `f5456b63` is the source of the
+  non-uniform handles of views picked by a first-lane read that helper lanes have their own value of
+  (`LEONIDA_HELPER_HANDLES`, `Lower::helper_address` in `crates/leonida-shader/src/emit/lower.rs`) and of its test.
+- **dilih's fork of larpcity/larp** (GPL-3.0-or-later), version 1.4.2 (`3cce948`): 64-bit integer compares and the
+  carry of `v_mad_u64_u32` made dword by dword (`LEONIDA_DWORD_COMPARES`, `Lower::compare64`), which it credits to Tom
+  Stefanou (`1c7f13e89`) and DILIH (`79c0c93f9`). Written here: one function for both, and the test over every compare.
+- **[larp-more-better/larp-more-better](https://github.com/larp-more-better/larp-more-better)** v0.6.3
+  (GPL-3.0-or-later): the sites of the ray programs' structure walks (`crates/leonida-shader/src/emit/sites.rs`,
+  `emit/sites/`, 64 programs and 397 sites, with the site finder and the tests), their lowering to host ray queries
+  (`emit/rayquery.rs`), the box test's slack (`emit/intersect.rs`, `bvh.rs`), the larger budget of the sites' proof
+  (`structure_rt_sites` in `structure.rs`) and the lane's own descriptor picks (`resource.rs`), renamed. Left out: the
+  triangle positions of shader model 6.10. Written here: the cache key's parts and `leonida translate --strict`.
+  Also from it, with their tests: the local shadow atlas' layout, the submerged volume's columns, the decals' finite
+  math and the point samples that round (`SHADOW_ATLAS_LAYOUT`, `SUBMERGED_VOLUME_COLUMNS`, `DECAL_FINITE_MATH`,
+  `ROUNDED_POINT_SAMPLES` in `emit/by_hash.rs`, and what they do in `emit/lower.rs`), the code rules of twelve more
+  programs (`emit/by_hash/code.rs`) with the LDS two of them take, four more programs of `IDLE_LDS_READS`,
+  `IDLE_RAW_LOADS`, and the meeting of a one-wave group before it reads what a branch wrote
+  (`one_wave_lds_meetings`), and the meetings two host waves leave out between fills and accesses at constant
+  addresses (`lds_merged`), the shifts of raw views in the words of table lists (`PACKED_SHIFT_BITS`), and two console
+  lanes to a thread where a console wave run in halves would wait or race (`Lowered::unsafe_split`).
+  Compute programs' table lists and constants in their root (`select_root_constants`) follow its selection; the host's
+  side is written here (`State::root_lists` in `crates/leonida-gpu/src/draw.rs`).
+- **larp-more-better** (GPL-3.0-or-later), version 0.6.2 (`a712fff`): read for what it does on AMD cards; its copy
+  queue without a global barrier on them is the same rule as `LEONIDA_COPY_QUEUE_BARRIER`. The card's own maximum,
+  minimum and conversion to 16 bits there (`LEONIDA_OWN_FLOATS`, `max_min_in` and `f16_bits` in
+  `crates/leonida-shader/src/emit/lower.rs`) are its `max_min` and `f16_bits`.
+  Its version 0.6.3 is the source of the clean-up passes over a finished shader and of their checks
+  (`crates/leonida-shader/src/emit/bitcode/`: `opt.rs` and `opt/`, `d2.rs`, `mesh_fold.rs`, `pass.rs`, `reuse.rs`,
+  `uniformity.rs`, `uniform_analysis.rs`, `verify.rs`, and `pairs.rs`' group memory), of the programs they treat apart
+  (`emit/tune.rs`) and of the interpreter that tests them, and the mesh programs' own vertex and
+  primitive counts (`LEONIDA_MESH_EXACT`, `emit/meshexact.rs` and `emit/meshcounts.rs`), the legacy products without their zero test
+  with the programs that keep it (`LEONIDA_FLM3`), the native 16-bit operations (`LEONIDA_NATIVE_F16`) and the wave sums
+  through group memory after a loop each lane leaves on its own (`LEONIDA_JOINED_SCANS`), and 22 of the rules by program
+  in `emit/by_hash/whole.rs` (its last three groups). Kept from here: the forms for AMD hosts, the branches on plain
+  conditions, the grouped raw reads and the double-buffered exchanges. Left out: its passes that are off there.

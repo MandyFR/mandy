@@ -49,10 +49,11 @@ pub fn host_rdna2() -> bool {
 /// Whether the PCI device id of an AMD adapter is a discrete RDNA 2 chip: Navi 21
 /// (`0x73A0`-`0x73BF`), Navi 22 (`0x73C0`-`0x73DF`), Navi 23 (`0x73E0`-`0x73FF`) and
 /// Navi 24 (`0x7420`-`0x743F`), the ranges the public PCI id lists give those chips.
-/// RDNA 1 (Navi 10-14) is below them, RDNA 3 starts with Navi 31 at `0x7440`; the
-/// RDNA 2 graphics of the APUs have ids of their own and are not counted.
+/// RDNA 1 (Navi 10-14) is below them, RDNA 3 starts with Navi 31 at `0x7440`, but for
+/// `0x73F0` (RX 7600M XT, a Navi 33 among Navi 23's ids); the RDNA 2 graphics of the APUs
+/// have ids of their own and are not counted.
 pub fn rdna2_device(device: u32) -> bool {
-    matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)
+    matches!(device, 0x73A0..=0x73EF | 0x73F1..=0x73FF | 0x7420..=0x743F)
 }
 
 /// A switch's word: `Some(true)` for `1`/`on`/`true`/`yes`, `Some(false)` for
@@ -172,9 +173,122 @@ pub static NO_LIVE_QUADS: AmdForm = AmdForm::new("LEONIDA_NO_LIVE_QUADS");
 /// leaves at the kill. On by default on AMD cards but RX 6000 ones, where it was not run.
 pub static KILLS_GO_ON: AmdForm = AmdForm::beside_rdna2("LEONIDA_KILLS_GO_ON");
 
+/// `LEONIDA_HEAP_INDICES_APART`: the clean-up passes keep the index of a heap handle marked
+/// non-uniform and an equal index of one that is not as two values
+/// (`bitcode/opt.rs` `IndexKinds`). A buffer's size query has a handle of its own, non-uniform,
+/// beside the uniform one of its loads (`lower.rs` `size_view_handle`), because `amdxc64.dll`
+/// faults (a read of address 8, at `+0x861b9f` with Adrenalin 26.11) on a `getDimensions` that
+/// shares the loads' handle; the passes then made the two handles' indices one value, with
+/// which the same compiler faults again: 22 compute programs on an RX 9070 XT, another port
+/// found, and none with the two kept apart.
+// Adapted: see docs/credits.md.
+pub static HEAP_INDICES_APART: AmdForm = AmdForm::new("LEONIDA_HEAP_INDICES_APART");
+
+/// `LEONIDA_HELPER_HANDLES`: in a pixel program, the handle of a view whose descriptor address
+/// is made of a first-lane read that helper lanes take their own value of
+/// (`lower.rs` `Lower::helper_reads_own`) is marked non-uniform, as its index may differ
+/// between lanes; nor is the index read from the wave's first lane then ([`HEAP_FIRST_LANE`]).
+/// Taken for one lane's view by AMD's compiler, the device was lost on an RX 9070 XT, another
+/// port found. NVIDIA's compiler reads each lane's own index either way.
+// Adapted: see docs/credits.md.
+pub static HELPER_HANDLES: AmdForm = AmdForm::new("LEONIDA_HELPER_HANDLES");
+
+/// `LEONIDA_DWORD_COMPARES`: 64-bit integers are compared by their dwords, the high ones
+/// first (`lower.rs` `Lower::compare64`: `v_cmp_*_u64`, `v_cmp_*_i64` and the carry of
+/// `v_mad_u64_u32`), not as one 64-bit compare, which AMD's D3D12 compiler orders as if the
+/// dwords were swapped where the two sides share one: wrong in 124 of 324 cases on an RX 7900
+/// XT and on an RX 9070, other ports measured, where WARP and NVIDIA are right. Both forms
+/// give the same for every value.
+// Adapted: see docs/credits.md.
+pub static DWORD_COMPARES: AmdForm = AmdForm::new("LEONIDA_DWORD_COMPARES");
+
+/// `LEONIDA_JOIN_EDGES`: the blocks with no instruction that only branch on are left out of
+/// the module (`bitcode.rs` `Module::skip_empty_edges`), so that a loop whose exits all lead
+/// to one join has one exit, as DXC writes it. AMD's compiler joined the lanes of each empty
+/// exit behind flags of their own and kept more values live: 144 vector registers against 72
+/// in one compute program and 96 against 45 in another on an RX 7900 XT, another port
+/// measured; a program with fewer runs more waves at once. No instruction moves.
+pub static JOIN_EDGES: AmdForm = AmdForm::new("LEONIDA_JOIN_EDGES");
+
+/// `LEONIDA_JOINED_INDEX`: on an RX 6000 card, every view handle of the compute program
+/// [`JOINED_INDEX_PROGRAM`] whose index is not a constant is marked non-uniform. It picks its
+/// views behind a per-lane branch whose sides meet again; two other ports mark its indices so
+/// on RDNA 2, where the driver's compiler otherwise gave every lane one lane's view. Marking
+/// an index that is alike in every lane changes no result. `1` asks it on any card.
+// Adapted: see docs/credits.md.
+pub static JOINED_INDEX: AmdForm = AmdForm::new("LEONIDA_JOINED_INDEX");
+
+/// The program [`JOINED_INDEX`] is for.
+const JOINED_INDEX_PROGRAM: u64 = 0x3e28_ebd6_128b_d351;
+
+/// Whether an index of the program `hash`, a `constant` or not, is marked non-uniform by
+/// `form` ([`JOINED_INDEX`]) on a host that is an RX 6000 card (`rdna2`) or not.
+pub(super) fn joined_index(hash: u64, constant: bool, rdna2: bool, form: &AmdForm) -> bool {
+    hash == JOINED_INDEX_PROGRAM && !constant && (form.asked() == Some(true) || rdna2 && form.on())
+}
+
+/// `LEONIDA_REPEATED_TEST`: in the compute program [`REPEATED_TEST_PROGRAM`] (the skinning of
+/// people with their velocity), a branch on "the list is empty", asked a second time where a
+/// search of that list has found a record, goes its one possible way
+/// (`bitcode/opt.rs` `Module::fold_repeated_test`). The branch is decided by then, so no
+/// result changes; on RDNA 3 cards AMD's compiler could take its wrong side and the people's
+/// geometry went wrong, two other ports found.
+pub static REPEATED_TEST: AmdForm = AmdForm::new("LEONIDA_REPEATED_TEST");
+
+/// The program [`REPEATED_TEST`] is for.
+pub(super) const REPEATED_TEST_PROGRAM: u64 = 0xdd24_ff46_af3a_e6ee;
+
+/// Whether `form` ([`REPEATED_TEST`]) takes the program `hash`.
+pub(super) fn repeated_test(hash: u64, form: &AmdForm) -> bool {
+    hash == REPEATED_TEST_PROGRAM && form.on()
+}
+
+/// `LEONIDA_LOOP_EXIT`: a loop whose last block only jumps back meets its iteration limit
+/// (`lower.rs` `LOOP_LIMIT`) in the branch before that block and leaves through the loop's own
+/// exit (`Lower::latch_behind`), where its latch had a way out of the program. For that way
+/// out inside each loop, AMD's compiler kept the whole program's values through its loops: 256
+/// vector registers and spills to memory in a ray tracing gather on an RX 7900 XT, 144
+/// without, another port measured. A lane that meets the limit (a loop that never ends) goes
+/// on after the loop instead of leaving the program; every other lane computes what it did.
+pub static LOOP_EXIT: AmdForm = AmdForm::new("LEONIDA_LOOP_EXIT");
+
+/// `LEONIDA_HEAP_KINDS`: a read of a buffer the program picks from the view heap by an index
+/// it computes runs only where the slot holds a view of that kind (`lower.rs`
+/// `heap_load_kind`, `raw_heap_load_guard`), and gives zero elsewhere; the host marks the slots
+/// of constant buffers in its table for that ([`super::shader::SLOT_STRIDE_CBV`]). Without it
+/// a slot of a texture, or an empty one, is read as a constant buffer, and raw loads run
+/// whatever the slot holds: a Radeon can fault on an image's descriptor read as a buffer's,
+/// other ports found. On the console, and on NVIDIA cards, such a read gives nothing.
+// Adapted: see docs/credits.md.
+pub static HEAP_KINDS: AmdForm = AmdForm::new("LEONIDA_HEAP_KINDS");
+
+/// `LEONIDA_OWN_FLOATS`: `v_max_f32`, `v_min_f32` and the conversion to 16 bits rounded toward
+/// zero are the host's own instructions, as they come. An AMD card has the console's: its
+/// maximum and minimum put -0 below +0, and `f32tof16` rounds toward zero, so the five or so
+/// operations that order two zeros, and the conversion made by hand, are not needed there,
+/// another port found. What it could show, if a driver made something else of the two: the
+/// sign of a zero, or a last bit of a 16-bit value.
+// Adapted: see docs/credits.md.
+pub static OWN_FLOATS: AmdForm = AmdForm::new("LEONIDA_OWN_FLOATS");
+
 /// Every form of this module ([`forms`]).
-static FORMS: [&AmdForm; 6] =
-    [&COHERENT_VIEWS, &HEAP_FIRST_LANE, &BVH_FENCES, &WAVE32_RETRY, &NO_LIVE_QUADS, &KILLS_GO_ON];
+static FORMS: [&AmdForm; 15] = [
+    &COHERENT_VIEWS,
+    &HEAP_FIRST_LANE,
+    &BVH_FENCES,
+    &WAVE32_RETRY,
+    &NO_LIVE_QUADS,
+    &KILLS_GO_ON,
+    &HEAP_INDICES_APART,
+    &HELPER_HANDLES,
+    &DWORD_COMPARES,
+    &JOIN_EDGES,
+    &JOINED_INDEX,
+    &REPEATED_TEST,
+    &LOOP_EXIT,
+    &HEAP_KINDS,
+    &OWN_FLOATS,
+];
 
 /// The forms of this module, for the translation cache's key and the log.
 pub fn forms() -> &'static [&'static AmdForm] {
@@ -278,9 +392,9 @@ mod tests {
         for id in [0x73A5, 0x73AF, 0x73BF, 0x73DF, 0x73FF, 0x73EF, 0x743F, 0x7422, 0x73A0, 0x7420] {
             assert!(rdna2_device(id), "{id:#06x}");
         }
-        // RX 5700 XT (RDNA 1), 7900 XTX, 7800 XT, 7600 (RDNA 3), 9070 XT (RDNA 4), an
-        // APU's graphics, and the ids just outside the ranges.
-        for id in [0x731F, 0x744C, 0x747E, 0x7480, 0x7550, 0x164E, 0x739F, 0x7400, 0x741F, 0x7440] {
+        // RX 5700 XT (RDNA 1), 7900 XTX, 7800 XT, 7600, 7600M XT (RDNA 3), 9070 XT
+        // (RDNA 4), an APU's graphics, and the ids just outside the ranges.
+        for id in [0x731F, 0x744C, 0x747E, 0x7480, 0x73F0, 0x7550, 0x164E, 0x739F, 0x7400, 0x741F, 0x7440] {
             assert!(!rdna2_device(id), "{id:#06x}");
         }
     }
@@ -330,6 +444,19 @@ mod tests {
         assert!(!first_lane_index(true, true, false, false, true));
         assert!(!first_lane_index(true, false, true, false, true));
         assert!(!first_lane_index(true, false, false, true, true));
+    }
+
+    #[test]
+    fn only_one_programs_variable_indices_are_marked_and_on_rx_6000_cards_only() {
+        static FORM: AmdForm = AmdForm::new("LEONIDA_TEST_JOINED_INDEX_UNSET");
+        TEST_HOST_AMD.set(Some(true));
+        assert!(joined_index(JOINED_INDEX_PROGRAM, false, true, &FORM));
+        assert!(!joined_index(JOINED_INDEX_PROGRAM, true, true, &FORM), "a constant index");
+        assert!(!joined_index(JOINED_INDEX_PROGRAM, false, false, &FORM), "another AMD card");
+        assert!(!joined_index(JOINED_INDEX_PROGRAM + 1, false, true, &FORM), "another program");
+        TEST_HOST_AMD.set(Some(false));
+        assert!(!joined_index(JOINED_INDEX_PROGRAM, false, false, &FORM), "another host");
+        TEST_HOST_AMD.set(None);
     }
 
     /// The marks: a part goes, a key line comes back with its indentation, the rest stays as

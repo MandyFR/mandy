@@ -7,6 +7,7 @@
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
 pub mod bvh;
+pub(crate) mod det;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
@@ -39,7 +40,7 @@ pub enum ShaderError {
 
 /// Subsystem sources included per-program via [`emit::rules_for`] rather than
 /// hashing them into every shader's global key (`emit/rayquery.rs` and
-/// `emit/sites/plan.rs` for inline ray-query sites, `emit/alike.rs` for
+/// `emit/sites/derive.rs` for inline ray-query sites, `emit/alike.rs` for
 /// `by_hash::ALIKE`, `emit/own_bits.rs` for wave64 CS > 32 threads on wave32
 /// hosts, `emit/bitcode/pairs.rs` for `Rule::LanePairs`, `emit/intersect.rs`
 /// for BVH ray-intersection opcodes, `emit/lower/perm.rs` for `v_perm_b32` /
@@ -47,7 +48,7 @@ pub enum ShaderError {
 pub(crate) const SCOPED_ALIKE: &str = include_str!("emit/alike.rs");
 pub(crate) const SCOPED_OWN_BITS: &str = include_str!("emit/own_bits.rs");
 pub(crate) const SCOPED_RAYQUERY: &str = include_str!("emit/rayquery.rs");
-pub(crate) const SCOPED_SITES_PLAN: &str = include_str!("emit/sites/plan.rs");
+pub(crate) const SCOPED_SITES_DERIVE: &str = include_str!("emit/sites/derive.rs");
 pub(crate) const SCOPED_PAIRS: &str = include_str!("emit/bitcode/pairs.rs");
 pub(crate) const SCOPED_INTERSECT: &str = include_str!("emit/intersect.rs");
 pub(crate) const SCOPED_PERM: &str = include_str!("emit/lower/perm.rs");
@@ -59,7 +60,8 @@ pub(crate) const SCOPED_COUNTED: &str = include_str!("emit/counted.rs");
 /// 4436f8f1).
 ///
 /// Excluded here (all verified in `tests/sources.rs`):
-/// - Data files of rules by hash (`emit/by_hash/*.rs`, `emit/sites/table.rs`):
+/// - Data files of rules by hash (`emit/by_hash/*.rs`, `emit/sites/table.rs`,
+///   `emit/sites/table/*.rs`):
 ///   keyed per program via [`emit::rules_for`].
 /// - Scoped subsystem implementations ([`scoped_sources`]): keyed per matching
 ///   program inside [`emit::rules_for`].
@@ -77,6 +79,7 @@ pub fn all_sources() -> &'static [&'static str] {
 // amd-key: pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
+        include_str!("det.rs"),
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         // amd-only: begin
@@ -85,6 +88,22 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/groups.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/d2.rs"),
+        include_str!("emit/bitcode/mesh_fold.rs"),
+        include_str!("emit/bitcode/opt/bitcode_passes.rs"),
+        include_str!("emit/bitcode/opt/bounded_loops.rs"),
+        include_str!("emit/bitcode/opt/flm3.rs"),
+        include_str!("emit/bitcode/opt/flm_bounds.rs"),
+        include_str!("emit/bitcode/opt/gfx_flow.rs"),
+        include_str!("emit/bitcode/opt/guarded_facts.rs"),
+        include_str!("emit/bitcode/opt/mesh_fold_v2.rs"),
+        include_str!("emit/bitcode/opt/pressure.rs"),
+        include_str!("emit/bitcode/opt/trial.rs"),
+        include_str!("emit/bitcode/pass.rs"),
+        include_str!("emit/bitcode/reuse.rs"),
+        include_str!("emit/bitcode/uniform_analysis.rs"),
+        include_str!("emit/bitcode/uniformity.rs"),
+        include_str!("emit/bitcode/verify.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/halves.rs"),
@@ -92,11 +111,16 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/lmul.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
+        include_str!("emit/meshcounts.rs"),
+        include_str!("emit/meshexact.rs"),
         include_str!("emit/mod.rs"),
+        include_str!("emit/passes.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
+        include_str!("emit/sites/local.rs"),
         include_str!("emit/threading.rs"),
+        include_str!("emit/tune.rs"),
         include_str!("emit/wave.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),
@@ -119,7 +143,7 @@ pub fn scoped_sources() -> &'static [&'static str] {
         SCOPED_ALIKE,
         SCOPED_OWN_BITS,
         SCOPED_RAYQUERY,
-        SCOPED_SITES_PLAN,
+        SCOPED_SITES_DERIVE,
         SCOPED_PAIRS,
         SCOPED_INTERSECT,
         SCOPED_PERM,
@@ -134,6 +158,7 @@ pub fn scoped_sources() -> &'static [&'static str] {
 pub fn aux_sources() -> &'static [&'static str] {
     &[
         include_str!("emit/bitcode/line.rs"),
+        include_str!("emit/bitcode/opt/own_tests.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/hpairs_tests.rs"),
@@ -148,12 +173,31 @@ pub fn aux_sources() -> &'static [&'static str] {
 pub const SWITCHES: &[&str] = &[
     "LEONIDA_LOOP_REPORT",
     "LEONIDA_MESH_EDGE_FLAGS",
+    "LEONIDA_MESH_EXACT",
     "LEONIDA_SHADER_LOOP_LIMIT",
     "LEONIDA_SHADER_OPT",
     "LEONIDA_CONSTANTS_CBV",
     "LEONIDA_LEGACY_MUL",
     "LEONIDA_PINGPONG_EXCHANGE",
     "LEONIDA_HALF_PAIRS",
+    "LEONIDA_BOUNDED_LOOPS",
+    "LEONIDA_FLM3",
+    "LEONIDA_FLM_FMAD",
+    "LEONIDA_LEGACY_MUL_ZERO_SIGN",
+    "LEONIDA_SHADER_SINK_LCA",
+    "LEONIDA_SHADER_D2",
+    "LEONIDA_MESH_FOLD",
+    "LEONIDA_MESH_FOLD_V2",
+    "LEONIDA_MESH_FOLD_DYN",
+    "LEONIDA_NATIVE_F16",
+    "LEONIDA_NATIVE_F16_EXT",
+    "LEONIDA_DEMAND_SINK",
+    "LEONIDA_UNIFORM_VIEWID",
+    "LEONIDA_PRESSURE_HOIST",
+    "LEONIDA_PRESSURE_V2",
+    "LEONIDA_F16_INTRINSIC",
+    "LEONIDA_JOINED_SCANS",
+    "LEONIDA_LICM_CBUF",
 ];
 
 /// What a kept translation's key takes of switch `name` (one of [`SWITCHES`]) set to `value`, on a

@@ -389,6 +389,10 @@ pub(crate) struct Stage {
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
+    /// The lists of its tables, and constants they name, it reads through root constant buffers
+    /// (`leonida_shader::emit::root_tables`): (table, or register) and our root parameter.
+    pub(crate) table_lists: Vec<(u8, u32)>,
+    pub(crate) root_constants: Vec<(leonida_shader::emit::RootConstants, u32)>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
@@ -412,6 +416,8 @@ pub(crate) struct Stage {
 pub(crate) struct Plan {
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
+    /// It reads some through root constant buffers, which lie on 256 bytes.
+    pub(crate) table_lists: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
@@ -537,7 +543,8 @@ impl Plan {
             })
             .collect();
         Plan {
-            lists: host.root_srvs.contains(&SLOT_TABLES),
+            lists: host.root_srvs.contains(&SLOT_TABLES) || !host.table_lists.is_empty() || !host.root_constants.is_empty(),
+            table_lists: !host.table_lists.is_empty(),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
@@ -681,7 +688,8 @@ fn with_rect_fallback<T>(
     }
     let (made, gs) = match made {
         // Not after the device is gone: without the stage it fails as well.
-        Err(ref e) if gs && !super::blobs::device_lost(e.code()) => {
+        // Nor after a fault of the driver's compiler.
+        Err(ref e) if gs && !super::blobs::device_lost(e.code()) && !super::compiler_guard::faulted(e.code()) => {
             retrying();
             (make(false), false)
         }
@@ -783,31 +791,60 @@ impl HostPipeline {
         let mut bound = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places = Vec::new();
-        for &(shader, visibility, form) in &stages {
+        // On an AMD card every stage's user data first (`amd_root`): the loop below finds its own.
+        let amd_root = amd_root();
+        let first = if amd_root {
+            let wanted: Vec<(u32, D3D12_SHADER_VISIBILITY)> = stages
+                .iter()
+                .map(|&(s, visibility, form)| Some((translation(s, form)?.host.user_data_dwords(), visibility)))
+                .collect::<Option<_>>()?;
+            user_data_first(&mut params, &wanted)
+        } else {
+            vec![None; stages.len()]
+        };
+        for (&(shader, visibility, form), user_data) in stages.iter().zip(first) {
             let translated = translation(shader, form)?;
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
-                user_data: None,
+                user_data,
                 root_cbvs: Vec::new(),
+                table_lists: Vec::new(),
+                root_constants: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| leonida_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(leonida_shader::emit::sites::listed),
-                heap_structures: crate::shader_replace::heap_structures(&shader.hash),
+                heap_structures: if translated.replaced {
+                    crate::shader_replace::heap_structures(&shader.hash)
+                } else {
+                    t.root_srvs.iter().any(|&s| leonida_shader::emit::sites::is_rtas_slot(s))
+                        && u64::from_str_radix(&shader.hash, 16).is_ok_and(leonida_shader::emit::sites::heap_views)
+                },
                 form,
                 plan: Plan::of(translated),
             };
             let dwords = t.user_data_dwords();
-            if dwords > 0 {
+            if dwords > 0 && stage.user_data.is_none() {
                 stage.user_data = Some((params.len() as u32, dwords));
+                params.push(user_data_param(dwords, visibility));
+            }
+            for (space, register) in (t.table_lists.iter().map(|&slot| (leonida_shader::emit::TABLE_LIST_SPACE, slot)))
+                .chain(t.root_constants.iter().map(|c| (leonida_shader::emit::ROOT_CONSTANTS_SPACE, c.reg)))
+            {
+                let param = params.len() as u32;
+                if space == leonida_shader::emit::TABLE_LIST_SPACE {
+                    stage.table_lists.push((register, param));
+                } else {
+                    stage.root_constants.extend(t.root_constants.iter().filter(|c| c.reg == register).map(|&c| (c, param)));
+                }
                 params.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        Constants: D3D12_ROOT_CONSTANTS {
-                            ShaderRegister: 0,
-                            RegisterSpace: USER_DATA_SPACE,
-                            Num32BitValues: dwords,
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: u32::from(register),
+                            RegisterSpace: space,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
                         },
                     },
                     ShaderVisibility: visibility,
@@ -910,7 +947,13 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let denied = if amd_root && compute.is_none() {
+            let visible: Vec<D3D12_SHADER_VISIBILITY> = stages.iter().map(|s| s.1).collect();
+            denied_stages(&visible)
+        } else {
+            D3D12_ROOT_SIGNATURE_FLAG_NONE
+        };
+        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some(), denied) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
@@ -948,7 +991,7 @@ impl HostPipeline {
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
-                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                    super::compiler_guard::compute(&host.device, &with_cached(&desc, cached, |d, c| d.CachedPSO = c))
                 },
             );
             let pso = match made {
@@ -1099,7 +1142,7 @@ impl HostPipeline {
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
-                    host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                    super::compiler_guard::graphics(&host.device, &with_cached(desc, cached, |d, c| d.CachedPSO = c))
                 },
             )
         };
@@ -1264,7 +1307,7 @@ fn stream_pipeline<S>(
         Some(name),
         |cached| match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device2.CreatePipelineState(&desc) },
+            None => unsafe { super::compiler_guard::stream(device2, &desc) },
             Some(_) => {
                 let mut with = Cached {
                     // SAFETY: subobjects of plain data and borrowed
@@ -1277,7 +1320,7 @@ fn stream_pipeline<S>(
                     pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                 };
                 // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device2.CreatePipelineState(&desc) }
+                unsafe { super::compiler_guard::stream(device2, &desc) }
             }
         },
     )
@@ -1445,13 +1488,93 @@ fn code_slice(t: Option<&Translated>) -> &[u8] {
     t.map_or(&[], |t| &t.host.dxil[..])
 }
 
+/// Whether a pipeline's root signature is laid out for AMD's hardware, on an AMD card by
+/// default (`LEONIDA_AMD_ROOT` `0` or `1` says otherwise on any card): every stage's user
+/// data, root constants that change per draw, before any root view, and root access denied to
+/// the stages a graphics pipeline has not. A Radeon takes a root signature's first dwords in
+/// registers each stage starts with and reads the rest from memory ("spilled"); the order is
+/// what AMD's D3D12 guide asks for, and a denied stage's registers need not be written.
+/// The pipelines draw the same: only the parameters' numbers change, and the serialized root
+/// signature is part of a pipeline's name on disk, so another card's pipelines keep theirs.
+// Adapted: see docs/credits.md.
+fn amd_root() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        leonida_shader::emit::amd::form_on(
+            leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_AMD_ROOT").ok().as_deref()),
+            leonida_shader::emit::host_amd(),
+        )
+    })
+}
+
+/// The root parameter of a stage's `dwords` of user data.
+fn user_data_param(dwords: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0,
+                RegisterSpace: USER_DATA_SPACE,
+                Num32BitValues: dwords,
+            },
+        },
+        ShaderVisibility: visibility,
+    }
+}
+
+/// Adds the user data of every stage of `stages` (its dwords, its visibility) to `params`, a
+/// stage without any left out; each stage's parameter and dwords.
+fn user_data_first(
+    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+    stages: &[(u32, D3D12_SHADER_VISIBILITY)],
+) -> Vec<Option<(u32, u32)>> {
+    stages
+        .iter()
+        .map(|&(dwords, visibility)| {
+            (dwords > 0).then(|| {
+                params.push(user_data_param(dwords, visibility));
+                (params.len() as u32 - 1, dwords)
+            })
+        })
+        .collect()
+}
+
+/// The flags that deny root access to the stages a graphics pipeline of the stages `visible`
+/// has not. A geometry stage keeps it: the one that makes a rectangle's corners
+/// (`rect_list_gs`) is added after the root signature is made.
+fn denied_stages(visible: &[D3D12_SHADER_VISIBILITY]) -> D3D12_ROOT_SIGNATURE_FLAGS {
+    [
+        (D3D12_SHADER_VISIBILITY_VERTEX, D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS),
+        (D3D12_SHADER_VISIBILITY_HULL, D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS),
+        (D3D12_SHADER_VISIBILITY_DOMAIN, D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS),
+        (D3D12_SHADER_VISIBILITY_AMPLIFICATION, D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS),
+        (D3D12_SHADER_VISIBILITY_MESH, D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS),
+        (D3D12_SHADER_VISIBILITY_PIXEL, D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS),
+    ]
+    .into_iter()
+    .filter(|(stage, _)| !visible.contains(stage))
+    .fold(D3D12_ROOT_SIGNATURE_FLAG_NONE, |flags, (_, deny)| flags | deny)
+}
+
 // Leonida (this base): `pub(super)`, as Mandy's (`super::library`'s test makes one).
 pub(super) fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
+    denied: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    let bytes = serialized(params, samplers, compute, denied)?;
+    Ok((cached_root(device, &bytes)?, bytes))
+}
+
+/// The bytes of [`root_signature`]'s.
+fn serialized(
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+    denied: D3D12_ROOT_SIGNATURE_FLAGS,
+) -> windows::core::Result<Vec<u8>> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1467,7 +1590,8 @@ pub(super) fn root_signature(
                 pStaticSamplers: samplers.as_ptr(),
                 Flags: input
                     | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+                    | denied,
             },
         },
     };
@@ -1489,7 +1613,7 @@ pub(super) fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((cached_root(device, bytes)?, bytes.to_vec()))
+        Ok(bytes.to_vec())
     }
 }
 

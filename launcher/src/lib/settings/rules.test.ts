@@ -38,19 +38,14 @@ const defaultLaunch: LaunchOptions = {
   skipIntro: true,
   streamBudget: null,
   cardBudget: null,
-  ultimateEdition: false,
-  viceCityPack: false,
   dlssPreset: 'default',
-  dlssInt8: 'off',
-  rt: 'hardware',
-  mipBias: null,
+  textureSharpness: 'default',
   subrenderWorkers: 8,
-  ultrawide: false,
   dstorageCacheGb: null,
   useMfgUnlocker: false,
   mfgUnlocker: '',
   displayMode: 'default',
-  hdr: 'default',
+  hdr: 'off',
   advanced: '',
 }
 
@@ -97,7 +92,7 @@ describe('isTitleModified / isLaunchModified / isFieldModified', () => {
     expect(isFieldModified(state({}, {}, [def('gamma')]), 'gamma')).toBe(false)
   })
   test('a launch-only definition, or no definition, falls to the launch options', () => {
-    expect(isFieldModified(state({ ultrawide: true }), 'ultrawide')).toBe(true)
+    expect(isFieldModified(state({ textureSharpness: 'auto' }), 'textureSharpness')).toBe(true)
     expect(
       isFieldModified(state({ skipIntro: false }, {}, [def('skipIntro', { launchOnly: true })]), 'skipIntro'),
     ).toBe(true)
@@ -191,7 +186,6 @@ describe('getFieldDimState', () => {
       'upscaler_mode',
       'upscaler_sharpening',
       'dlssPreset',
-      'dlssInt8',
       'ray_reconstruction',
       'upscaler_sharpener',
       'frame_generator',
@@ -208,7 +202,7 @@ describe('getFieldDimState', () => {
     expect(dim('upscaler_mode', { upscaler: 'dlss' }).disabled).toBe(false)
   })
   test('the DLSS-only settings are dimmed with the upscaler off or on FSR', () => {
-    for (const key of ['dlssPreset', 'ray_reconstruction', 'dlssInt8']) {
+    for (const key of ['dlssPreset', 'ray_reconstruction']) {
       expect(dim(key, { upscaler: 'off' })).toEqual({ disabled: true, reason: 'dlss-only' })
       expect(dim(key, { upscaler: 'fsr' })).toEqual({ disabled: true, reason: 'dlss-only' })
       expect(dim(key, { upscaler: 'dlss' }).disabled).toBe(false)
@@ -415,19 +409,11 @@ describe('applyMfgDefault (once per PC)', () => {
 })
 
 describe('runtimeNeeded (the one rule for the packages a card uses)', () => {
-  const ids = ['agility', 'sdl', 'fsr', 'dlss', 'dlss-rr', 'dlss-int8', 'streamline', 'mfg']
+  const ids = ['agility', 'sdl', 'fsr', 'dlss', 'streamline', 'mfg']
   const needed = (name: string | null) => ids.filter((id) => runtimeNeeded(id, name === null ? null : gpu(name)))
 
   test('an RTX 4070 uses all but the MFG Unlocker', () => {
-    expect(needed('NVIDIA GeForce RTX 4070')).toEqual([
-      'agility',
-      'sdl',
-      'fsr',
-      'dlss',
-      'dlss-rr',
-      'dlss-int8',
-      'streamline',
-    ])
+    expect(needed('NVIDIA GeForce RTX 4070')).toEqual(['agility', 'sdl', 'fsr', 'dlss', 'streamline'])
   })
   test('an RTX 3090 uses all of them', () => {
     expect(needed('NVIDIA GeForce RTX 3090')).toEqual(ids)
@@ -436,7 +422,7 @@ describe('runtimeNeeded (the one rule for the packages a card uses)', () => {
     expect(needed('AMD Radeon RX 7900 XTX')).toEqual(['agility', 'sdl', 'fsr'])
   })
   test('a card not known yet counts as NVIDIA without the MFG Unlocker', () => {
-    expect(needed(null)).toEqual(['agility', 'sdl', 'fsr', 'dlss', 'dlss-rr', 'dlss-int8', 'streamline'])
+    expect(needed(null)).toEqual(['agility', 'sdl', 'fsr', 'dlss', 'streamline'])
   })
 })
 
@@ -451,15 +437,13 @@ describe('autoInstallIds (legacy autoInstallRuntimes)', () => {
     mismatched: [],
   })
   // runtimes.rs's packages, all missing.
-  const all = ['agility', 'sdl', 'dlss', 'dlss-rr', 'dlss-int8', 'fsr', 'streamline', 'mfg'].map((id) => pkg(id))
+  const all = ['agility', 'sdl', 'dlss', 'fsr', 'streamline', 'mfg'].map((id) => pkg(id))
 
   test('an RTX 30 gets every missing package, the MFG Unlocker included', () => {
     expect(autoInstallIds(all, gpu('NVIDIA GeForce RTX 3090'))).toEqual([
       'agility',
       'sdl',
       'dlss',
-      'dlss-rr',
-      'dlss-int8',
       'fsr',
       'streamline',
       'mfg',
@@ -467,15 +451,7 @@ describe('autoInstallIds (legacy autoInstallRuntimes)', () => {
   })
 
   test('an RTX 40 gets the NVIDIA packages but not the MFG Unlocker', () => {
-    expect(autoInstallIds(all, gpu('NVIDIA GeForce RTX 4070'))).toEqual([
-      'agility',
-      'sdl',
-      'dlss',
-      'dlss-rr',
-      'dlss-int8',
-      'fsr',
-      'streamline',
-    ])
+    expect(autoInstallIds(all, gpu('NVIDIA GeForce RTX 4070'))).toEqual(['agility', 'sdl', 'dlss', 'fsr', 'streamline'])
   })
 
   test('a card that is not NVIDIA gets no DLSS, Streamline or MFG package', () => {
@@ -483,7 +459,7 @@ describe('autoInstallIds (legacy autoInstallRuntimes)', () => {
   })
 
   test('a card not known yet counts as NVIDIA, but the MFG Unlocker waits for an RTX 20/30 name', () => {
-    const expected = ['agility', 'sdl', 'dlss', 'dlss-rr', 'dlss-int8', 'fsr', 'streamline']
+    const expected = ['agility', 'sdl', 'dlss', 'fsr', 'streamline']
     expect(autoInstallIds(all, null)).toEqual(expected)
     expect(autoInstallIds(all, gpu(null))).toEqual(expected)
   })

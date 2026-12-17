@@ -221,6 +221,7 @@ impl Pending {
             // Leonida (Mandy's `Pending::make`): the misses met are this title pipeline's
             // (`super::library::making_title`), and a long making is noted (`slow-pipelines.txt`).
             let began = Instant::now();
+            let _running = super::compiler_guard::making();
             let made = super::library::making_title(&self.key, || match &self.base {
                 None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
                 Some(base) => {
@@ -233,6 +234,10 @@ impl Pending {
                     made
                 }
             });
+            // The AMD driver's compiler faulted on it and was caught: listed, not made again.
+            if super::compiler_guard::take_fault() {
+                super::guard::note_faulted(&self.key);
+            }
             // (A pipeline passed over makes nothing: no time to note.)
             if !super::library::naming() {
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);

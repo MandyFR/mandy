@@ -765,6 +765,38 @@ pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// `LEONIDA_MIPS_SEND_HASH=0`: `Host::mips_send` looks through the textures of
+/// a send for each op, as before [`first_seen`]. To measure it; on otherwise.
+pub(crate) fn send_hashed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LEONIDA_MIPS_SEND_HASH").is_none_or(|v| leonida_core::switch::value_on("LEONIDA_MIPS_SEND_HASH", Some(&v)))
+    })
+}
+
+/// The place in `list` of the entry for `key`, `list` kept in the order the
+/// keys were first found (`Host::mips_send`: the textures of one send, keyed
+/// by their `Arc`'s address, which `list` holds alive): `at` says where each
+/// key is, so a burst of thousands of ops finds each texture at once, not by
+/// a look through every one before it (the square of the textures). A key
+/// not there yet gets `make`'s entry at the end; one `make` has none for is
+/// not recorded, and is asked again at its next op, as the look through did.
+/// Adapted from a GPL-3.0 port (see docs/credits.md).
+pub(crate) fn first_seen<T>(
+    list: &mut Vec<T>,
+    at: &mut crate::host::FastMap<usize, usize>,
+    key: usize,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<usize> {
+    if let Some(&i) = at.get(&key) {
+        return Some(i);
+    }
+    let entry = make()?;
+    at.insert(key, list.len());
+    list.push(entry);
+    Some(list.len() - 1)
+}
+
 /// The record of `handle`, or the premise its use breaks: not of a
 /// handle's shape or never handed out ([`UNKNOWN`]), released ([`STALE`]).
 fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
@@ -2534,55 +2566,109 @@ fn compaction() {
         return;
     }
     let start = std::time::Instant::now();
-    compaction_pass(mode);
+    if crate::perf_flags::tex_compact_thread() {
+        // (Where the thread could not be made, no pass is.)
+        if publish_ready() && new_frame() {
+            compact_soon();
+        }
+    } else {
+        compaction_pass(mode);
+    }
     window_tick(mode, start.elapsed());
+}
+
+/// Whether no pass was asked for this frame yet; one is now.
+fn new_frame() -> bool {
+    let next = crate::frame::current() + 1;
+    COMPACT_FRAME.swap(next, Relaxed) != next
+}
+
+// With `LEONIDA_TEX_COMPACT_THREAD` (on by default) the pass's first two steps, the choice
+// and the new places (up to [`COMPACT_TIME`] of allocator and device calls),
+// are a thread's of ours, outside the submission lock; a submission asks for
+// a pass once a frame and publishes what the last one placed. Nothing of the
+// two steps rests on that lock: the choice is made under the handles' lock,
+// the placements show nothing, and the publication checks each texture again
+// ([`still_movable`]), as it does for placements a held lock left waiting.
+// One pass at a time: the thread makes no new one while placements wait.
+
+static COMPACT_DUE: Mutex<bool> = Mutex::new(false);
+static COMPACT_TOLD: std::sync::Condvar = std::sync::Condvar::new();
+
+fn compact_soon() {
+    static THREAD: std::sync::Once = std::sync::Once::new();
+    THREAD.call_once(|| {
+        let worker = || {
+            crate::host::frame_thread();
+            loop {
+                let mut due = COMPACT_DUE.lock().unwrap_or_else(|e| e.into_inner());
+                while !*due {
+                    due = COMPACT_TOLD.wait(due).unwrap_or_else(|e| e.into_inner());
+                }
+                *due = false;
+                drop(due);
+                if READY.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                    compaction_places(compact_mode());
+                }
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("leonida-tex-compact".into()).spawn(worker) {
+            tracing::warn!(error = %e, "streamed textures: no thread for the compaction, none is made (LEONIDA_TEX_COMPACT_THREAD)");
+        }
+    });
+    *COMPACT_DUE.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    COMPACT_TOLD.notify_one();
 }
 
 fn compaction_pass(mode: Compact) {
     // A pass's placements that found the handles' lock held go first; while
     // they wait, no new pass places more.
-    if !publish_ready() {
+    if !publish_ready() || !new_frame() {
         return;
     }
-    let next = crate::frame::current() + 1;
-    if COMPACT_FRAME.swap(next, Relaxed) == next {
-        return;
+    if compaction_places(mode) {
+        publish_ready();
     }
+}
+
+/// A pass's choice and its textures' new places, left in [`READY`] for
+/// [`publish_ready`]: whether there are any.
+fn compaction_places(mode: Compact) -> bool {
     let figures = crate::cardmem::figures().map(|f| (f.used, f.reserve(), f.target()));
     if !compact_pressed(mode, figures) {
-        return;
+        return false;
     }
     let guarded = guarded();
     if guarded {
-        let Some([_, pooled, taken]) = crate::texheap::pools_held() else { return };
+        let Some([_, pooled, taken]) = crate::texheap::pools_held() else { return false };
         if !guard_lets(pooled, taken, card_over(figures)) {
             COMPACTED[6].fetch_add(1, Relaxed);
-            return;
+            return false;
         }
     }
     let (sparse, room) = match read_listing(crate::texheap::sparse(COMPACT_HEAPS)) {
-        Listing::NoSparse => return,
+        Listing::NoSparse => return false,
         Listing::NoRoom => {
             COMPACTED[5].fetch_add(1, Relaxed);
-            return;
+            return false;
         }
         Listing::Pass(sparse, room) => (sparse, room),
     };
 
-    let Some(host) = crate::host::host() else { return };
-    let Some(order) = choose(&sparse) else { return };
+    let Some(host) = crate::host::host() else { return false };
+    let Some(order) = choose(&sparse) else { return false };
     let budget = if guarded { PassBudget::guarded(room) } else { PassBudget::new(room) };
     let placed = place_moves(host, order, budget.within(COMPACT_TIME));
     if placed.is_empty() {
-        return;
+        return false;
     }
+    // (Before they are there: a submission that finds them asks their age.)
+    READY_FRAME.store(crate::frame::current(), Relaxed);
     let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
     // Only a pass that found it empty ([`publish_ready`] above) gets here.
     debug_assert!(ready.is_empty());
     *ready = placed;
-    drop(ready);
-    READY_FRAME.store(crate::frame::current(), Relaxed);
-    publish_ready();
+    true
 }
 
 /// What the 5 s line of the compaction says, since its last line: the
@@ -4324,19 +4410,22 @@ thread_local! {
         const { std::cell::RefCell::new(VecDeque::new()) };
 }
 
-/// The drain sent the uploads queued ahead of `handle`'s exchange
-/// (`Host::mips_send`, after its list is on the graphics queue): a loaded
-/// handle's levels are read on the card from here on ([`level_image`]),
-/// and its upload memory goes.
-pub(crate) fn sent(handle: u64) {
-    with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
-            l.unsent = None;
-            l.sent = true;
-        }
-    });
+/// The drain sent the uploads queued ahead of the exchanges of `handles`
+/// (`Host::mips_send`, after its list is on the graphics queue, `Ahead`):
+/// a loaded handle's levels are read on the card from here on
+/// ([`level_image`]), and its upload memory goes. The handles' lock is
+/// taken once for them all.
+pub(crate) fn all_sent(handles: impl Iterator<Item = u64>) {
+    with_mips(|m| handles.for_each(|handle| sent_in(m, handle)));
+}
+
+fn sent_in(m: &mut Mips, handle: u64) {
+    if let Ok(r) = record(m, handle)
+        && let Some(l) = r.loaded.as_mut()
+    {
+        l.unsent = None;
+        l.sent = true;
+    }
 }
 
 /// A reader's plain image of title level `level` of loaded handle
@@ -5137,5 +5226,137 @@ mod read_pool_tests {
         assert_eq!(after[8..16], [0xBB; 8]);
         assert_eq!(after[16..], [0; 48]);
         drop(memory);
+    }
+}
+
+#[cfg(test)]
+mod first_seen_tests {
+    use super::first_seen;
+    use crate::host::FastMap;
+
+    /// A texture of the simulated send: its key and the state it is in.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Entry {
+        key: usize,
+        state: u32,
+    }
+
+    enum Op {
+        Upload(usize),
+        Copy(usize, usize),
+        Shows(usize),
+    }
+
+    /// The find `Host::mips_send` had before: a look through every entry.
+    fn linear(list: &mut Vec<Entry>, key: usize, make: impl FnOnce() -> Option<Entry>) -> Option<usize> {
+        if let Some(i) = list.iter().position(|e| e.key == key) {
+            return Some(i);
+        }
+        list.push(make()?);
+        Some(list.len() - 1)
+    }
+
+    /// A small fixed generator, so a failure is the same every run.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self, n: u64) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 33) % n) as usize
+        }
+    }
+
+    /// `Host::mips_send`'s walk over `ops` with `find`: every barrier (key,
+    /// from, to), copy and show in the order recorded, then each texture to
+    /// its resting state in first-seen order; and the entries at the end.
+    /// A key in `absent` has no texture its first `absent[key]` asks (the
+    /// host had no memory for it then), and is skipped like the send does.
+    type Make<'a> = &'a mut dyn FnMut() -> Option<Entry>;
+    type Find<'a> = &'a mut dyn FnMut(&mut Vec<Entry>, usize, Make<'_>) -> Option<usize>;
+
+    fn walk(
+        ops: &[Op],
+        absent: &[u32],
+        mut find: impl FnMut(&mut Vec<Entry>, usize, Make<'_>) -> Option<usize>,
+    ) -> (Vec<String>, Vec<Entry>) {
+        let mut asks = vec![0u32; absent.len()];
+        let mut seen: Vec<Entry> = Vec::new();
+        let mut trace = Vec::new();
+        let mut get = |seen: &mut Vec<Entry>, key: usize, find: Find<'_>| {
+            let mut make = || {
+                asks[key] += 1;
+                (asks[key] > absent[key]).then(|| Entry { key, state: (key % 3) as u32 })
+            };
+            find(seen, key, &mut make)
+        };
+        fn move_to(seen: &mut [Entry], i: usize, state: u32, trace: &mut Vec<String>) {
+            if seen[i].state != state {
+                trace.push(format!("barrier {} {}->{}", seen[i].key, seen[i].state, state));
+                seen[i].state = state;
+            }
+        }
+        for op in ops {
+            match *op {
+                Op::Upload(into) => {
+                    let Some(i) = get(&mut seen, into, &mut find) else { continue };
+                    move_to(&mut seen, i, 10, &mut trace);
+                    trace.push(format!("upload {into} at {i}"));
+                }
+                Op::Copy(from, into) => {
+                    let f = get(&mut seen, from, &mut find);
+                    let i = get(&mut seen, into, &mut find);
+                    let (Some(f), Some(i)) = (f, i) else { continue };
+                    move_to(&mut seen, f, 11, &mut trace);
+                    move_to(&mut seen, i, 10, &mut trace);
+                    trace.push(format!("copy {from}->{into} at {f}->{i}"));
+                }
+                Op::Shows(key) => {
+                    let _ = get(&mut seen, key, &mut find);
+                    trace.push(format!("shows {key}"));
+                }
+            }
+        }
+        for i in 0..seen.len() {
+            let rest = 20 + (seen[i].key % 2) as u32;
+            move_to(&mut seen, i, rest, &mut trace);
+        }
+        (trace, seen)
+    }
+
+    /// The map finds what the look through found, in the same order, over
+    /// generated sends: keys repeated, copies between them, keys with no
+    /// texture at first (asked again later, and then recorded), empty sends.
+    #[test]
+    fn the_map_finds_what_the_look_through_found() {
+        let mut rng = Lcg(0x5EED);
+        for round in 0..400 {
+            let keys = 1 + rng.next(if round % 4 == 0 { 3 } else { 60 });
+            let len = rng.next(300);
+            let absent: Vec<u32> = (0..keys).map(|_| if rng.next(5) == 0 { 1 + rng.next(3) as u32 } else { 0 }).collect();
+            let ops: Vec<Op> = (0..len)
+                .map(|_| match rng.next(4) {
+                    0 | 1 => Op::Upload(rng.next(keys as u64)),
+                    2 => Op::Copy(rng.next(keys as u64), rng.next(keys as u64)),
+                    _ => Op::Shows(rng.next(keys as u64)),
+                })
+                .collect();
+            let old = walk(&ops, &absent, |seen, key, make| linear(seen, key, make));
+            let mut at = FastMap::default();
+            let new = walk(&ops, &absent, |seen, key, make| first_seen(seen, &mut at, key, make));
+            assert_eq!(old, new, "round {round}: {keys} keys, {len} ops");
+            assert_eq!(at.len(), new.1.len(), "round {round}: one place per entry");
+        }
+    }
+
+    /// A key with no texture is not recorded: asked again at its next op,
+    /// it lands after the keys found in between.
+    #[test]
+    fn a_key_with_nothing_is_asked_again() {
+        let mut list = Vec::new();
+        let mut at = FastMap::default();
+        assert_eq!(first_seen(&mut list, &mut at, 7, || None::<u32>), None);
+        assert_eq!(first_seen(&mut list, &mut at, 3, || Some(3)), Some(0));
+        assert_eq!(first_seen(&mut list, &mut at, 7, || Some(7)), Some(1));
+        assert_eq!(first_seen(&mut list, &mut at, 3, || panic!("already there")), Some(0));
+        assert_eq!(list, [3, 7]);
     }
 }

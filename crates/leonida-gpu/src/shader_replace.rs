@@ -1,16 +1,14 @@
 //! Our own compiled shaders in place of the translator's output, chosen by
 //! the title program's hash (the binding contract: `shaders/replace/README.md`).
 //!
-//! The folder ([`folder`]) is `LEONIDA_SHADER_REPLACE=<folder>` when that is
-//! set, else the first that exists of `shader-replace` in the executable's
-//! folder (a distribution's layout), then the build tree's
-//! `target\shader-replace`, where the build compiles the replacements
-//! ([`candidates`] lists them). The folder taken is logged, with any other set
-//! that exists beside it, so a package's older shaders shadowing a local build
-//! are visible instead of inferred (#2918).
-//! `leonida run` and `translate` stop at their start, with the folders
-//! they looked for, when none is found or it cannot be read ([`open`]):
-//! the programs the layer runs are those with their replacements.
+//! The folder is the one `LEONIDA_SHADER_REPLACE=<folder>` names, and there is
+//! none unless it names one: every shader is then the translation's. A
+//! `shader-replace` folder beside the executable (the packages before 2.1.0
+//! had one, and an update leaves it) is not read: several of its files write
+//! the shadows in a form the translations no longer read.
+//! `leonida run` and `translate` stop at their start when the folder named
+//! cannot be read ([`open`]): the programs the layer runs are those with
+//! their replacements.
 //!
 //! The folder holds `<hash>.<stage>.dxil`: the 16 hex digits the layer
 //! prints for a program, and `vertex`, `pixel`, `compute` or `mesh`. Only
@@ -191,11 +189,12 @@ static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 
 /// What identifies the replacements this run uses, for the first start's id
 /// (`pipeline::precompile::replacements`, which the first start's naming
-/// takes): whether they are switched off, whether and why the folder was not
+/// takes): whether there are none (`LEONIDA_SHADER_REPLACE` unset or `0`, the
+/// same id), whether and why the folder was not
 /// read, and what it holds ([`READ_IDENTITY`]).
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    hash.update(&[u8::from(switched_off())]);
+    hash.update(&[u8::from(folder().is_none())]);
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");
@@ -282,34 +281,26 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     entry(hash, stage).and_then(pick_heap_variant)
 }
 
-/// Reads the folder, once. Called at the start of `leonida run` and
-/// `translate`, before any program is translated; each stops on the error,
-/// which names the folders looked for.
+/// Reads the folder `LEONIDA_SHADER_REPLACE` names, if it names one, once.
+/// Called at the start of `leonida run` and `translate`, before any program
+/// is translated; each stops on the error, which names the folder.
 pub fn open() -> Result<(), String> {
     FOLDER
         .get_or_init(|| {
-            if switched_off() {
-                tracing::info!(
-                    "shader replacements: off (LEONIDA_SHADER_REPLACE=0), every shader is the translation's"
-                );
+            let Some(dir) = folder() else {
+                tracing::info!("shader replacements: none (LEONIDA_SHADER_REPLACE names no folder), every shader is the translation's");
                 return Ok(HashMap::new());
-            }
-            folder().and_then(|dir| {
-                // Before the files load: an edit while reading changes this, so it fails closed.
-                let _ = READ_IDENTITY.set(folder_identity(&dir));
-                read(&dir).map(compact)
-            })
+            };
+            tracing::info!(folder = %dir.display(), "shader replacements: the folder taken");
+            // They take a table list's word as a slot alone.
+            leonida_shader::emit::set_replacements_used();
+            // Before the files load: an edit while reading changes this, so it fails closed.
+            let _ = READ_IDENTITY.set(folder_identity(&dir));
+            read(&dir).map(compact)
         })
         .as_ref()
         .map(|_| ())
         .map_err(Clone::clone)
-}
-
-/// `LEONIDA_SHADER_REPLACE=0` (or `off`): no replacement is read and every
-/// shader is the translation's, to tell a fault that goes with a
-/// replacement from one that does not without moving the folder.
-fn switched_off() -> bool {
-    std::env::var("LEONIDA_SHADER_REPLACE").is_ok_and(|v| off_value(&v))
 }
 
 /// Whether a `LEONIDA_SHADER_REPLACE` value is an off value: `0`, `off` or
@@ -323,13 +314,19 @@ fn off_value(value: &str) -> bool {
 /// The folder a `LEONIDA_SHADER_REPLACE` value names, the spaces around it
 /// left out: a cmd line's `set X=<folder> && ...` keeps the one before
 /// `&&`, no Windows name ends in a space, and the folder with it could not
-/// be read, which stopped `leonida run` at the start. Spaces alone name none
-/// (the default folders are looked for, as when it is unset).
+/// be read, which stopped `leonida run` at the start. Spaces alone and the
+/// off values ([`off_value`]) name none.
 fn named_folder(value: &std::ffi::OsStr) -> Option<PathBuf> {
     match value.to_str() {
-        Some(text) => Some(text.trim()).filter(|t| !t.is_empty()).map(PathBuf::from),
+        Some(text) => Some(text.trim()).filter(|t| !t.is_empty() && !off_value(t)).map(PathBuf::from),
         None => Some(PathBuf::from(value)),
     }
+}
+
+/// The replacements' folder: the one `LEONIDA_SHADER_REPLACE` names; `None`:
+/// no shader is replaced.
+fn folder() -> Option<PathBuf> {
+    std::env::var_os("LEONIDA_SHADER_REPLACE").as_deref().and_then(named_folder)
 }
 
 /// The usable files, read by [`open`] at the start.
@@ -345,84 +342,25 @@ pub(super) fn missing_wide_variants() -> usize {
         .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
 }
 
-/// The replacements' folder: `LEONIDA_SHADER_REPLACE` when set (and not
-/// [`switched_off`]), else the
-/// first that exists of [`candidates`].
-fn folder() -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os("LEONIDA_SHADER_REPLACE").as_deref().and_then(named_folder) {
-        return Ok(dir);
-    }
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
-    let at = exe.parent().unwrap_or(Path::new("."));
-    let looked = candidates(at);
-    let taken = first_folder(&looked).ok_or_else(|| {
-        let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
-        format!(
-            "no replacement shaders: none of these folders exists: {} (LEONIDA_SHADER_REPLACE=<folder> names another)",
-            looked.join(", ")
-        )
-    })?;
-    // #2918: a set that lost, or that the search path never reached, was invisible.
-    tracing::info!(folder = %taken.display(), "shader replacements: the folder taken");
-    let cwd = std::env::current_dir().ok();
-    let others = other_sets(&taken, &looked, cwd.as_deref());
-    if !others.is_empty() {
-        let others: Vec<String> = others.iter().map(|d| d.display().to_string()).collect();
-        tracing::info!(
-            folders = %others.join(", "),
-            "shader replacements: these other sets exist and are not the one taken"
-        );
-    }
-    Ok(taken)
-}
+/// The programs whose replacement writes or reads the shadow atlas in the
+/// layout before the translations' (`leonida_shader::emit::by_hash`): beside
+/// them it spoils the picture. Their files are never used, a folder named or
+/// not: the scripts of older packages still name theirs.
+const OLD_SHADOW_ATLAS: [&str; 7] = [
+    "002e93a6cc2aa355",
+    "07c93bfb77fecebb",
+    "0e64f14fae060d04",
+    "96ccb14ef981fd85",
+    "b1eb5db361c10621",
+    "c07823591d4c66c0",
+    "dbdbf36298727135",
+];
 
-/// Where the replacements' folder is looked for, in order, from the
-/// executable's folder `at`: beside the executable (a distribution's
-/// layout), then the build tree's `target\shader-replace`, which `build.rs`
-/// writes: one level up from `target\<profile>\` (a plain `cargo build`,
-/// as the README builds) and two levels up from `target\<target>\<profile>\`
-/// (a build with `--target`). `build.rs` writes only `target\shader-replace`,
-/// so the folder one level up is tried only when it is `target`: under
-/// `--target` it is `target\<target>`, and a stale `shader-replace` left
-/// there must not win over the real one.
-fn candidates(at: &Path) -> Vec<PathBuf> {
-    let up = at.parent().filter(|d| d.file_name().is_some_and(|n| n.eq_ignore_ascii_case("target")));
-    [Some(at), up, at.parent().and_then(Path::parent)]
-        .into_iter()
-        .flatten()
-        .map(|d| d.join("shader-replace"))
-        .collect()
-}
-
-/// The first of `looked` that is a folder.
-fn first_folder(looked: &[PathBuf]) -> Option<PathBuf> {
-    looked.iter().find(|d| d.is_dir()).cloned()
-}
-
-/// The sets that exist and are not `taken`: the candidates after it, and the
-/// checkout's own build output when the working directory `cwd` is a
-/// repository root -- a set a package's layout never searches, which is the
-/// one #2918's report was shadowed by. Named in the log only: the folder
-/// taken stays [`first_folder`]'s, so a distribution's install is never
-/// overridden by whichever checkout the shell happens to be in.
-fn other_sets(taken: &Path, looked: &[PathBuf], cwd: Option<&Path>) -> Vec<PathBuf> {
-    let mut others: Vec<PathBuf> =
-        looked.iter().filter(|dir| dir.as_path() != taken && dir.is_dir()).cloned().collect();
-    let built = cwd
-        .and_then(checkout_build_output)
-        .filter(|built| built != taken && !others.contains(built));
-    if let Some(built) = built {
-        others.push(built);
-    }
-    others
-}
-
-/// A checkout's own `target\shader-replace`, when `cwd` is the repository root
-/// (`Cargo.toml` beside it). `build.rs` writes that folder.
-fn checkout_build_output(cwd: &Path) -> Option<PathBuf> {
-    let built = cwd.join("target").join("shader-replace");
-    (cwd.join("Cargo.toml").is_file() && built.is_dir()).then_some(built)
+/// Whether a file of a replacements' folder is for a program of
+/// [`OLD_SHADOW_ATLAS`] (its container, or a declaration beside it).
+fn old_shadow_atlas(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    name.split_once('.').is_some_and(|(hash, _)| OLD_SHADOW_ATLAS.iter().any(|old| hash.eq_ignore_ascii_case(old)))
 }
 
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
@@ -434,6 +372,16 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     paths.sort();
     // The names as this pass saw them, for the warning below (no second listing).
     let names = file_names(&paths);
+    let (old, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| old_shadow_atlas(p));
+    if !old.is_empty() {
+        tracing::warn!(
+            folder = %dir.display(),
+            "shader replacements: {} files of programs whose replacement has the older layout of the shadow atlas are \
+             not used ({}); the translations are",
+            old.len(),
+            file_names(&old).join(", ")
+        );
+    }
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
@@ -602,7 +550,7 @@ fn nothing_usable(usable: usize, names: &[String]) -> Option<String> {
         )
     } else {
         "no usable replacement in the folder: every program runs as translated, and ray traced shadows and \
-         reflections are missing (LEONIDA_SHADER_REPLACE=0 is the way to run without them on purpose)"
+         reflections are missing (LEONIDA_SHADER_REPLACE unset or 0 is the way to run without them on purpose)"
             .to_owned()
     })
 }
@@ -1211,6 +1159,8 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
+        table_lists: Vec::new(),
+        root_constants: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
@@ -1325,86 +1275,38 @@ pub(crate) fn report() {
 mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
 
-    #[test]
-    fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
-        use std::path::Path;
-        let repo = Path::new("repo");
-        let target = repo.join("target");
-        // `cargo build --release -p leonida`: target\release\leonida.exe, and build.rs
-        // writes target\shader-replace, one level up.
-        let plain = target.join("release");
-        assert_eq!(
-            super::candidates(&plain),
-            vec![
-                plain.join("shader-replace"),
-                target.join("shader-replace"),
-                repo.join("shader-replace"),
-            ]
-        );
-        // `--target x86_64-pc-windows-msvc`: target\<target>\release\leonida.exe,
-        // two levels up, as before, and not target\<target>\shader-replace,
-        // which the build never writes.
-        let explicit = target.join("x86_64-pc-windows-msvc").join("release");
-        assert_eq!(super::candidates(&explicit), vec![explicit.join("shader-replace"), target.join("shader-replace")]);
+    /// A container the reader takes: a compute program of no instruction and a `PSV0` of no binding.
+    fn empty_compute() -> Vec<u8> {
+        let words = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let dxil = words(&[0x5_0066, 7, u32::from_le_bytes(*b"DXIL"), 0x106, 16, 4, u32::from_le_bytes(*b"BC\xC0\xDE")]);
+        let psv = words(&[0, 0]);
+        let mut bytes = b"DXBC".to_vec();
+        bytes.extend_from_slice(&[0; 16]);
+        let first = 40u32;
+        let second = first + 8 + dxil.len() as u32;
+        bytes.extend_from_slice(&words(&[1, second + 8 + psv.len() as u32, 2, first, second]));
+        for (name, part) in [(b"DXIL", &dxil), (b"PSV0", &psv)] {
+            bytes.extend_from_slice(name);
+            bytes.extend_from_slice(&words(&[part.len() as u32]));
+            bytes.extend_from_slice(part);
+        }
+        bytes
     }
 
+    /// The files with the older layout of the shadow atlas are left out of a folder that is named, and they alone.
     #[test]
-    fn a_stale_target_triple_shader_replace_does_not_win_over_the_build_output() {
-        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let repo = std::env::temp_dir().join(format!("leonida-shader-replace-order-{}-{unique}", std::process::id()));
-        let triple = repo.join("target").join("x86_64-pc-windows-msvc");
-        let built = repo.join("target").join("shader-replace");
-        std::fs::create_dir_all(triple.join("shader-replace")).unwrap();
-        std::fs::create_dir_all(triple.join("release")).unwrap();
-        std::fs::create_dir_all(&built).unwrap();
-        let found = super::first_folder(&super::candidates(&triple.join("release")));
-        std::fs::remove_dir_all(&repo).unwrap();
-        assert_eq!(found, Some(built));
-    }
-
-    #[test]
-    fn the_sets_that_lose_or_are_never_searched_are_named_and_the_taken_one_is_not() {
-        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("leonida-shader-replace-others-{}-{unique}", std::process::id()));
-        let repo = root.join("repo");
-        let package_bin = root.join("Leonida").join("bin");
-        let packaged = package_bin.join("shader-replace");
-        let sibling = root.join("Leonida").join("shader-replace");
-        let built = repo.join("target").join("shader-replace");
-        std::fs::create_dir_all(&packaged).unwrap();
-        std::fs::create_dir_all(&sibling).unwrap();
-        std::fs::create_dir_all(&built).unwrap();
-        std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
-        let looked = vec![packaged.clone(), sibling.clone()];
-        // Started from the checkout: its build output is named although the
-        // search path never reached it, and the candidates after `taken` too.
-        let from_checkout = super::other_sets(&packaged, &looked, Some(&repo));
-        // Started from a package: nothing of the checkout is named.
-        let from_package = super::other_sets(&packaged, &looked, Some(&package_bin));
-        // A build output that is already a candidate is not named twice.
-        let candidate_copy = super::other_sets(&packaged, &looked, Some(&repo));
-        let deduplicated = super::other_sets(&built, &[packaged.clone(), built.clone()], Some(&repo));
-        // Every set is the taken one: nothing to say.
-        let alone = super::other_sets(&packaged, std::slice::from_ref(&packaged), None);
-        std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(from_checkout, vec![sibling.clone(), built.clone()]);
-        assert_eq!(from_package, vec![sibling.clone()]);
-        assert_eq!(candidate_copy, from_checkout);
-        assert_eq!(deduplicated, vec![packaged]);
-        assert!(alone.is_empty());
-    }
-
-    #[test]
-    fn no_set_that_exists_is_reported_as_none() {
-        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("leonida-shader-replace-none-{}-{unique}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let looked = vec![root.join("bin").join("shader-replace"), root.join("target").join("shader-replace")];
-        let taken = super::first_folder(&looked);
-        let others = super::other_sets(&root, &looked, Some(&root));
-        std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(taken, None);
-        assert!(others.is_empty());
+    fn the_older_shadow_atlas_files_of_a_named_folder_are_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let container = empty_compute();
+        let kept = "0000000000000001";
+        for hash in super::OLD_SHADOW_ATLAS.into_iter().chain([kept]) {
+            std::fs::write(dir.path().join(format!("{hash}.compute.dxil")), &container).unwrap();
+        }
+        // The container by itself is a usable one.
+        super::load(&dir.path().join(format!("{}.compute.dxil", super::OLD_SHADOW_ATLAS[0]))).map(|_| ()).unwrap();
+        let files = super::read(dir.path()).unwrap();
+        assert_eq!(files.keys().map(|(hash, _)| hash.as_str()).collect::<Vec<_>>(), [kept]);
+        assert!(super::old_shadow_atlas(std::path::Path::new("C07823591D4C66C0.compute.views")));
     }
 
     #[test]
@@ -1560,8 +1462,10 @@ mod env_tests {
         // before `&&`; Windows names never end in a space.
         assert_eq!(named_folder(OsStr::new(r"D:\leonida\shader-replace ")), Some(PathBuf::from(r"D:\leonida\shader-replace")));
         assert_eq!(named_folder(OsStr::new(r"D:\leonida\shader-replace")), Some(PathBuf::from(r"D:\leonida\shader-replace")));
-        // Only spaces: as if unset, the default folders are looked for.
-        assert_eq!(named_folder(OsStr::new("  ")), None);
+        // Only spaces, or an off value: as if unset, no shader is replaced.
+        for none in ["  ", "", "0", " OFF ", "none"] {
+            assert_eq!(named_folder(OsStr::new(none)), None, "{none:?}");
+        }
     }
 }
 

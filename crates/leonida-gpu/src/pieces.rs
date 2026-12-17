@@ -133,7 +133,7 @@ const OWN: u64 = LARGE / 2;
 /// (a mapping is an operation on the graphics queue, which the copy queue
 /// then waits for: `Host::copies_behind_tiles`), small against what a
 /// buffer holds.
-const CHUNK: u64 = 4 << 20;
+pub(crate) const CHUNK: u64 = 4 << 20;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -296,7 +296,13 @@ struct State {
     resting: VecDeque<(u64, Rest)>,
     /// Copies waiting for the next submission, and their bytes.
     copies: Vec<crate::host::CopyUp>,
-    bytes: u64,
+    queued: u64,
+    /// Bytes that producers have taken room for and are still writing to
+    /// upload memory. They do not leave with a submission: without
+    /// `LEONIDA_PIECES_ROOM_SPLIT` one that began meanwhile forgets them, so
+    /// more than [`MOST`] could wait, and their cancelling then took room
+    /// others had.
+    preparing: u64,
     upload: Option<Upload>,
     next_id: u64,
     large_made: u64,
@@ -343,6 +349,25 @@ impl State {
             let Some(there) = self.by_system.get(&part) else { continue };
             found.extend(there.iter().copied().filter(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b))));
         }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    /// The caller releases every returned address under the same lock.
+    /// Every piece indexed in a fully returned page overlaps the release.
+    /// Take its list once instead of filtering it again for each piece.
+    /// `release` still removes crossing pieces from neighbouring pages.
+    fn take_for_release(&mut self, a: usize, b: usize) -> Vec<u64> {
+        if !a.is_multiple_of(REACH) || !b.is_multiple_of(REACH) {
+            return self.meeting(a, b);
+        }
+        let mut pages = (a / REACH..b / REACH).filter_map(|part| self.by_system.remove(&part));
+        let mut found = pages.next().unwrap_or_default();
+        for page in pages {
+            found.extend(page);
+        }
+        // Match meeting's order and release a piece spanning pages only once.
         found.sort_unstable();
         found.dedup();
         found
@@ -794,12 +819,11 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if len == 0 {
         return;
     }
-    wait_for_room(len as u64);
+    let mut reservation = wait_for_room(len as u64);
     let upload = upload(len as u64);
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
@@ -811,7 +835,8 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
+        // (The reservation's end takes this lock.)
+        drop(g);
         return;
     };
     let (to, offset_in) = to;
@@ -823,16 +848,78 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         at: offset_in + at,
         len: len as u64,
     });
+    reservation.commit(s);
     HAS_COPIES.store(true, Ordering::Release);
+}
+
+impl State {
+    fn outstanding(&self) -> u64 {
+        self.preparing.saturating_add(self.queued)
+    }
+
+    fn busy(&self, len: u64) -> bool {
+        let pending = self.outstanding();
+        pending != 0 && pending.saturating_add(len) > MOST
+    }
+
+    /// The copies that wait, and whether room was made; with `split` only the
+    /// bytes of those copies leave the count.
+    fn drain_uploads(&mut self, split: bool) -> (Vec<crate::host::CopyUp>, bool) {
+        let mut made = std::mem::take(&mut self.queued);
+        if !split {
+            made += std::mem::take(&mut self.preparing);
+        }
+        (std::mem::take(&mut self.copies), made != 0)
+    }
+}
+
+/// Room taken for an upload being prepared: counted with the copies once
+/// [`Reservation::commit`]ted, given back otherwise (no upload memory, a piece
+/// gone meanwhile, a panic). Declared before the state's last lock in
+/// [`go_up`], so it ends after it. Source: `docs/credits.md`.
+struct Reservation<'a> {
+    state: &'a Mutex<Option<State>>,
+    drained: &'a Condvar,
+    len: u64,
+}
+
+impl Reservation<'_> {
+    fn commit(&mut self, s: &mut State) {
+        s.preparing = s.preparing.saturating_sub(self.len);
+        s.queued += std::mem::take(&mut self.len);
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = g.as_mut() {
+            s.preparing = s.preparing.saturating_sub(self.len);
+        }
+        drop(g);
+        self.drained.notify_all();
+    }
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
 /// took them (at most a second, counted); then counts `len` with them.
-fn wait_for_room(len: u64) {
-    let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
+fn wait_for_room(len: u64) -> Reservation<'static> {
+    reserve(&STATE, &DRAINED, len, || add(WAITS, 1))
+}
+
+fn reserve<'a>(
+    state: &'a Mutex<Option<State>>,
+    drained: &'a Condvar,
+    len: u64,
+    on_wait: impl FnOnce(),
+) -> Reservation<'a> {
+    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.busy(len));
     if busy(&g) {
-        add(WAITS, 1);
+        on_wait();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
         while busy(&g) {
             let left = until.saturating_duration_since(std::time::Instant::now());
@@ -840,16 +927,11 @@ fn wait_for_room(len: u64) {
                 add(WAIT_TIMEOUTS, 1);
                 break;
             }
-            g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+            g = drained.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    g.get_or_insert_with(State::default).bytes += len;
-}
-
-fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
-    }
+    g.get_or_insert_with(State::default).preparing += len;
+    Reservation { state, drained, len }
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
@@ -863,15 +945,13 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     let mut g = state();
     let Some(s) = g.as_mut() else { return Vec::new() };
     let settled_drop = s.settle();
-    let copies = std::mem::take(&mut s.copies);
+    let (copies, drained) = s.drain_uploads(crate::perf_flags::pieces_room_split());
     HAS_COPIES.store(false, Ordering::Release);
-    let had = s.bytes;
-    s.bytes = 0;
     drop(g);
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
     }
-    if had != 0 {
+    if drained {
         DRAINED.notify_all();
     }
     copies
@@ -922,9 +1002,101 @@ pub(crate) fn released(system: usize, len: usize) {
     }
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    for address in s.meeting(system, system + len.max(1)) {
+    let (a, b) = (system, system + len.max(1));
+    let met = if crate::perf_flags::pieces_page_release() { s.take_for_release(a, b) } else { s.meeting(a, b) };
+    for address in met {
         s.release(address);
         add(RELEASED, 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn insert(s: &mut State, address: u64, system: usize, used: usize) {
+        s.pieces.insert(
+            address,
+            Piece {
+                id: address,
+                slot: 0,
+                offset: address,
+                len: (used as u64).max(1).next_multiple_of(UNIT),
+                system,
+                used,
+                object: address as usize,
+                bind: 0,
+                kind: Kind::Placed,
+                written: false,
+                span: None,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            },
+        );
+        s.by_object.insert(address as usize, address);
+        for part in system / REACH..=(system + used.max(1) - 1) / REACH {
+            s.by_system.entry(part).or_default().push(address);
+        }
+    }
+
+    #[test]
+    fn whole_pages_are_taken_once_in_address_order() {
+        let mut s = State::default();
+        insert(&mut s, 3 * UNIT, REACH - 1, 2);
+        insert(&mut s, UNIT, 2 * REACH - 1, 2);
+        insert(&mut s, 2 * UNIT, 2 * REACH, 0);
+        insert(&mut s, 4 * UNIT, 3 * REACH, 1);
+        let expected = s.meeting(REACH, 3 * REACH);
+        assert_eq!(expected, [UNIT, 2 * UNIT, 3 * UNIT]);
+        let taken = s.take_for_release(REACH, 3 * REACH);
+        assert_eq!(taken, expected);
+        assert!(!s.by_system.contains_key(&1));
+        assert!(!s.by_system.contains_key(&2));
+        assert_eq!(s.by_system[&0], [3 * UNIT]);
+        for address in taken {
+            s.release(address);
+        }
+        assert!(!s.by_system.contains_key(&0));
+        assert_eq!(s.by_system[&3], [4 * UNIT]);
+        assert_eq!(s.by_object.len(), 1);
+        let units: Vec<_> = s
+            .resting
+            .iter()
+            .map(|(_, rest)| match rest {
+                Rest::Units(_, first, _, _) => *first,
+                Rest::Own(_) => panic!("expected a piece of the shared buffer"),
+            })
+            .collect();
+        assert_eq!(units, [1, 2, 3]);
+    }
+
+    #[test]
+    fn partial_page_release_preserves_unrelated_pieces() {
+        let mut s = State::default();
+        insert(&mut s, UNIT, 0, 4096);
+        insert(&mut s, 32 * UNIT, 4096, 4096);
+        insert(&mut s, 64 * UNIT, 8192, 4096);
+        assert_eq!(s.take_for_release(0, 4096), [UNIT]);
+        assert_eq!(s.take_for_release(8192, REACH), [64 * UNIT]);
+        assert_eq!(s.take_for_release(4096, 8192), [32 * UNIT]);
+        assert_eq!(s.by_system[&0], [UNIT, 32 * UNIT, 64 * UNIT]);
+    }
+
+    #[test]
+    fn dense_and_empty_pages_select_the_same_pieces_as_meeting() {
+        let mut s = State::default();
+        for i in (0..2048).rev() {
+            insert(&mut s, (i as u64 + 1) * UNIT, REACH + 32 * i, 32);
+        }
+        let expected = s.meeting(0, 3 * REACH);
+        assert_eq!(expected.len(), 2048);
+        assert_eq!(s.take_for_release(0, 3 * REACH), expected);
+        assert!(s.by_system.is_empty());
+        for address in expected {
+            s.release(address);
+        }
+        assert_eq!(s.resting.len(), 2048);
+        assert!(s.take_for_release(0, 3 * REACH).is_empty());
     }
 }
 
@@ -1393,7 +1565,7 @@ pub(crate) fn report(frames: f64) {
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
             s.resting.len(),
-            s.bytes,
+            s.outstanding(),
         )
     });
     tracing::debug!(
@@ -1547,6 +1719,71 @@ pub(crate) fn report(frames: f64) {
         );
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    #[test]
+    fn submission_only_releases_queued_bytes_while_a_producer_prepares() {
+        let state = Mutex::new(None);
+        let drained = Condvar::new();
+        let slow = reserve(&state, &drained, 192 << 20, || unreachable!());
+        let mut fast = reserve(&state, &drained, 64 << 20, || unreachable!());
+        {
+            let mut g = state.lock().unwrap();
+            let s = g.as_mut().unwrap();
+            fast.commit(s);
+            assert_eq!(s.outstanding(), MOST);
+            assert!(s.busy(1));
+            assert!(s.drain_uploads(true).1);
+            assert!(!s.drain_uploads(true).1);
+            assert_eq!(s.outstanding(), 192 << 20);
+            assert!(!s.busy(64 << 20) && s.busy((64 << 20) + 1) && s.busy(u64::MAX));
+        }
+        drop(fast);
+        drop(slow);
+        assert_eq!(state.lock().unwrap().as_ref().unwrap().outstanding(), 0);
+    }
+
+    #[test]
+    fn without_the_split_a_submission_forgets_what_is_prepared() {
+        let state = Mutex::new(None);
+        let drained = Condvar::new();
+        let slow = reserve(&state, &drained, 8, || unreachable!());
+        assert!(state.lock().unwrap().as_mut().unwrap().drain_uploads(false).1);
+        assert_eq!(state.lock().unwrap().as_ref().unwrap().outstanding(), 0);
+        drop(slow);
+        assert_eq!(state.lock().unwrap().as_ref().unwrap().outstanding(), 0);
+    }
+
+    #[test]
+    fn a_reservation_given_back_wakes_a_waiting_producer_even_on_a_panic() {
+        for panics in [false, true] {
+            let state = Mutex::new(None);
+            let drained = Condvar::new();
+            let (waiting, ready) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let held = reserve(&state, &drained, MOST, || unreachable!());
+                let next = scope.spawn(|| {
+                    let at = std::time::Instant::now();
+                    let _next = reserve(&state, &drained, 1, || waiting.send(()).unwrap());
+                    at.elapsed()
+                });
+                ready.recv().unwrap();
+                let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let _held = held;
+                    if panics {
+                        panic!("while preparing");
+                    }
+                }));
+                assert_eq!(ended.is_err(), panics);
+                assert!(next.join().unwrap() < std::time::Duration::from_millis(900));
+            });
+            assert_eq!(state.lock().unwrap().as_ref().unwrap().outstanding(), 0);
         }
     }
 }

@@ -77,7 +77,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*see", "*export", "*import", "*recommend", "*restart"]),
+            ("look.section.menu", &["*see", "*export", "*import", "*recommend", "picture_preset", "*restart"]),
         ],
     ),
     (
@@ -292,7 +292,7 @@ fn t(key: &str) -> &str {
 /// the help lists them; none for a row whose value is not chosen here.
 pub(super) fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].shown() + 1, menu::index(s.opts[o].wanted))),
         Item::Layout => Some((LAYOUTS.len(), layout_now())),
         Item::Heap => {
             let now = super::extra::asked().or(super::extra::heap().flatten());
@@ -591,7 +591,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 Some(var) => s.menu.note = Some(leonida_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
                 None => {
-                    let count = s.opts[o].def.choices.len() + 1;
+                    let count = s.opts[o].shown() + 1;
                     let now = menu::index(s.opts[o].wanted);
                     let step = |i: usize| if back { (i + count - 1) % count } else { (i + 1) % count };
                     // Past what the row does not offer (XeSS frame generation's
@@ -794,7 +794,7 @@ pub(super) fn view(s: &State) -> View {
                         }
                         None => {
                             let values: Vec<String> = std::iter::once(opt.display_text(None))
-                                .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
+                                .chain((0..opt.shown()).map(|i| opt.display_text(Some(i))))
                                 .collect();
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
@@ -904,17 +904,26 @@ pub(super) fn view(s: &State) -> View {
             // "Default (Leonida): DLSS ...", the value known after a colon.
             let detail = shown.strip_prefix(short).map(str::trim).and_then(|d| d.strip_prefix('(')).and_then(|d| d.strip_suffix(')'));
             let default_text = match detail {
+                _ if opt.preset.is_some() => shown.clone(),
                 Some(d) if !d.is_empty() => format!("{whose}: {d}"),
                 _ => whose.to_owned(),
             };
             let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            options.extend((0..opt.shown()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
             let mut notes = Vec::new();
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);
                 notes.push(leonida_core::i18n::format("look.res.output", &[&format!("{w} × {h}")]));
                 if unused(s, opt) {
                     notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
+                }
+            }
+            if opt.def.target == leonida_game::settings::Target::PicturePreset {
+                if menu::series_s(s) {
+                    notes.push(t("look.ps5_pro.series_x").to_owned());
+                }
+                if too_heavy(super::recommend::hardware().vram_mb) {
+                    notes.push(t("look.ps5_pro.memory").to_owned());
                 }
             }
             match (&opt.env, opt.def.env) {
@@ -969,6 +978,12 @@ pub(super) fn view(s: &State) -> View {
             no: upper(t("look.reset.no"), chinese),
         },
     }
+}
+
+/// Whether the PS5 Pro preset may be too heavy for a card of `vram_mb` MiB:
+/// one under 12 GB (a 12 GB card reports a little less). 0 is not known.
+fn too_heavy(vram_mb: u64) -> bool {
+    (1..11_500).contains(&vram_mb)
 }
 
 fn opt_of<'a>(s: &'a State, key: &str) -> Option<&'a super::Opt> {

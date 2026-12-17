@@ -290,6 +290,7 @@ fn submit_cut(this: This, lists: &[This]) {
         return;
     };
     let first = if lock(&queue(this).held).is_empty() {
+        let _taking = crate::list::take_guard();
         lists
             .iter()
             .position(|&l| crate::list::cut_list(l))
@@ -316,8 +317,13 @@ fn submit_cut(this: This, lists: &[This]) {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
-        let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        // (In two or three groups where the switch says so:
+        // `crate::host::sendprep`.)
+        let on = crate::queues::for_kind(queue(this).kind);
+        if !crate::host::sendprep::execute(host, &lists[..first], on) {
+            let (taken, order) = crate::list::detach(&lists[..first]);
+            host.execute_late(taken, order, on, [0; 2]);
+        }
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -1179,6 +1185,7 @@ extern "system" fn present(
     leonida_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    crate::viewahead::kick();
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]

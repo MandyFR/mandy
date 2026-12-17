@@ -101,7 +101,7 @@ describe('the shipped catalogue', () => {
     mods: { id: string; name: string; kind: string; repo: string; description: Record<string, string> }[]
   }
 
-  test('every mod has its text in the five languages and a kind the page knows', () => {
+  test('every mod has its text in the six languages and a kind the page knows', () => {
     for (const mod of catalogue.mods) {
       for (const lang of LANGS) expect(mod.description[lang]?.trim().length, `${mod.id} ${lang}`).toBeGreaterThan(20)
       expect(['menu', 'camera', 'picture', 'scripts', 'world', 'multiplayer']).toContain(mod.kind)

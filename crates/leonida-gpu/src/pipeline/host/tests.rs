@@ -183,6 +183,8 @@ fn translated_as(
             samplers: Vec::new(),
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
+            table_lists: Vec::new(),
+            root_constants: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
@@ -417,4 +419,71 @@ fn each_topology_type_picks_the_forms_of_its_stages() {
         (Plain, Some(QuadMasked)),
         "no graphics state"
     );
+}
+
+/// On an AMD card the user data of both stages comes first, each stage's parameter its own;
+/// a stage without user data has none and takes no place.
+#[test]
+fn user_data_goes_ahead_of_every_root_view() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let (vs, ps) = (D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL);
+    let mut params = Vec::new();
+    assert_eq!(super::user_data_first(&mut params, &[(12, vs), (20, ps)]), [Some((0, 12)), Some((1, 20))]);
+    assert_eq!(params.len(), 2);
+    for (param, (dwords, visibility)) in params.iter().zip([(12, vs), (20, ps)]) {
+        assert_eq!(param.ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+        assert_eq!(param.ShaderVisibility, visibility);
+        // SAFETY: the type above names the member.
+        assert_eq!(unsafe { param.Anonymous.Constants.Num32BitValues }, dwords);
+    }
+    let mut params = Vec::new();
+    assert_eq!(super::user_data_first(&mut params, &[(0, vs), (7, ps)]), [None, Some((0, 7))]);
+    assert_eq!(params.len(), 1);
+}
+
+/// The stages a pipeline has keep their root access, and so does a geometry stage (added
+/// after the root signature); every other is denied.
+#[test]
+fn only_the_stages_a_pipeline_has_not_are_denied_the_root() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let (vs, ms, ps) = (D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL);
+    let never = D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS;
+    let (no_vs, no_ms, no_ps) = (
+        D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS,
+        D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS,
+        D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS,
+    );
+    assert_eq!(super::denied_stages(&[vs, ps]), never | no_ms);
+    assert_eq!(super::denied_stages(&[vs]), never | no_ms | no_ps);
+    assert_eq!(super::denied_stages(&[ms, ps]), never | no_vs);
+    assert_eq!(super::denied_stages(&[ms]), never | no_vs | no_ps);
+    let geometry = D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS;
+    assert_eq!(super::denied_stages(&[vs]) & geometry, D3D12_ROOT_SIGNATURE_FLAG_NONE);
+}
+
+/// D3D12 takes both layouts of one pipeline's parameters, as two root signatures.
+#[test]
+fn the_amd_root_signature_serializes_and_differs() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let view = |visibility| D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                ShaderRegister: 1,
+                RegisterSpace: super::ROOT_CBV_SPACE,
+                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+            },
+        },
+        ShaderVisibility: visibility,
+    };
+    let (vs, ps) = (D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL);
+    let plain = [super::user_data_param(12, vs), view(vs), super::user_data_param(20, ps), view(ps)];
+    let mut amd = Vec::new();
+    super::user_data_first(&mut amd, &[(12, vs), (20, ps)]);
+    amd.extend([view(vs), view(ps)]);
+    let plain = super::serialized(&plain, &[], false, D3D12_ROOT_SIGNATURE_FLAG_NONE).expect("serialized");
+    let amd = super::serialized(&amd, &[], false, super::denied_stages(&[vs, ps])).expect("serialized");
+    assert_ne!(plain, amd);
 }

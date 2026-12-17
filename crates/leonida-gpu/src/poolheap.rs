@@ -95,15 +95,18 @@
 //!   RGBA16F and RGBA32F, written as targets or unordered views, share no
 //!   tile unless they cover the same title bytes, all of them;
 //! - a member of a format of `LEONIDA_ALIAS_OWN` (a list of DXGI format
-//!   numbers, none by default; `26` for `R11G11B10_FLOAT`) shares with no
+//!   numbers, `26`, `R11G11B10_FLOAT`, by default; `none`) shares with no
 //!   other member: a whole-page overlap may still destroy the last frame's
-//!   scene colour the title keeps in it. Off by default: with `26`, the
+//!   scene colour the title keeps in it. Without it, vivid green outlines at
+//!   night on what stands before the water (152 MiB took them away on an
+//!   RTX 4070 Laptop 8 GB at 1440p). With `26`, the
 //!   three rules cost 340.7 MiB of heap on an RTX 5070 Ti with the pool
 //!   shared (488 pairs of this one against 8 for the two above) and 244.5
 //!   MiB on an RTX 4070 Laptop 8 GB at 4K Performance (382 against 3), a
 //!   card already 300-600 MB over its budget there: what a small card
 //!   shares the pool to save (the bytes of each rule not split then; the
-//!   line now gives them). Where the list leaves no heap, or what it
+//!   line now gives them), so it was off from 2.0.5 to 2.0.7. Where the
+//!   list leaves no heap, or what a list given by name
 //!   costs over the layout without it does not fit in the card's room (with
 //!   the heaps of the layouts it replaces; always where the system gives no
 //!   figures), the layout is made again without it ([`lay_out`],
@@ -111,6 +114,22 @@
 //!
 //! The first layout's line says at `INFO` how many pairs each rule kept
 //! apart and the heap each costs against the layout before it.
+//!
+//! **What a member keeps** ([`apart`], off unless asked for). Two members that share
+//! one page share it alone: the title may write one and then read what the
+//! other holds on its further pages. The layouts above let them overlap past
+//! it (a whole one over the whole of the smaller, a copy's tiles past its
+//! pages over any tile of what shares with it), and the further pages came out
+//! with the first one's bytes: vivid outlines at night on what stands before
+//! the water. With `LEONIDA_ALIAS_OVERLAP_LIMIT` a pair overlaps by the title
+//! bytes it has in common at most, in tiles page by page on the pages both
+//! cover whole; with `LEONIDA_ALIAS_HDR_APART` the smaller of two textures of
+//! different HDR formats that do not cover the same pages alike shares with no
+//! member. Each takes the place of the rules above it goes further than (the
+//! pairs overlapping in part on a page; the shoreline's and the HDR
+//! textures'); the list of `LEONIDA_ALIAS_OWN` holds with them. The memory
+//! they cost is in the first layout's line. What a texture taken into use
+//! holds of the member before it is `crate::barriers`' (`LEONIDA_DISCARD_ZERO`).
 //!
 //! **Tiles and the queues** (why no queue reaches a tile before it is
 //! mapped). A reserved copy is made on whichever thread asks for it, and
@@ -168,7 +187,7 @@
 //! is reserved by asking: a copy made and let go unused (another thread's
 //! was stored first) leaves nothing behind.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
@@ -186,6 +205,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_TILED_RESOURCES_TIER_3, ID3D12Heap, ID3D12Resource,
 };
 
+mod apart;
+
 const PAGE: usize = 64 << 10;
 
 /// A title object at an address of the pool.
@@ -193,6 +214,9 @@ struct Member {
     /// The object (several may be made at one address; the last is the
     /// member).
     object: usize,
+    /// The layout that gave this object a place ([`Layout::id`]), with
+    /// `LEONIDA_ALIAS_LET_GO`.
+    layout: Option<u64>,
     /// The end of its title memory.
     end: usize,
     /// Its host copy's description (a buffer's: its bytes on 64 KiB), and
@@ -210,6 +234,8 @@ struct Place {
     /// In tiles (module comment, "Tiles"): the heap tile of each of its
     /// tiles; `None`: placed whole at `offset`.
     tiles: Option<Arc<[u32]>>,
+    /// Its copy must have exactly those tiles ([`apart::Laid::exact`]).
+    exact: bool,
 }
 
 /// Where a member's host copy goes ([`texture`], [`buffer`]).
@@ -223,6 +249,8 @@ pub(crate) enum Where {
 
 /// A reservation's layout.
 struct Layout {
+    /// Its number, never another's.
+    id: u64,
     range: (usize, usize),
     /// Which placement of the pool it is of
     /// (`crate::regions::pool_placements`).
@@ -234,6 +262,9 @@ struct Layout {
     /// In tiles: which heap tiles live members' copies are mapped to
     /// ([`map`], [`gone`]), for the count of tiles in use.
     uses: Option<tiles::Uses>,
+    /// With `LEONIDA_ALIAS_LET_GO`, the views of its members the title
+    /// released: entry and generation, never a resource or a hold on one.
+    released: HashSet<u64>,
 }
 
 #[derive(Default)]
@@ -244,6 +275,10 @@ struct State {
     /// Reservations (with their placement) no heap could be made for: not
     /// tried again.
     refused: Vec<(usize, usize, u64)>,
+    /// With `LEONIDA_ALIAS_LET_GO`: objects out of `members` that the title
+    /// has not released yet, by object and address, with their layout.
+    late: HashMap<(usize, usize), u64>,
+    reset: ResetViews,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for State {}
@@ -252,6 +287,174 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// Past placements let go (`LEONIDA_ALIAS_LET_GO`, on by default).
+//
+// A copy placed in the pool's heap holds the heap ([`hold`]), and a slot of a
+// title heap holds the resource it shows until it is made again. After the
+// title placed its pool anew (a frame reset: another resolution, say), slots
+// it does not write again go on holding copies of the placement before, and
+// with them its whole heap. Here the views of the pool's objects are noted as
+// the title releases the objects ([`gone`], before their views expire); once
+// their layout is over, the slots that still show them are made null
+// (`crate::descriptor::unmake_reset_views`).
+//
+// **Why no list reads a slot made null.** A slot is touched only if the view
+// it was made from has expired (the title released the object) and it was not
+// made again since, asked under the lock every making holds. The views wait
+// three frames, for lists recorded before the reset to reach the queues, and
+// the host queues are settled under the submission lock before any slot is
+// written. A slot another holds (`crate::texevents::linger_over`) is tried
+// again later. Source: `docs/credits.md`.
+
+impl State {
+    fn add_member(&mut self, address: usize, member: Member, track: bool) {
+        if let Some(old) = self.members.insert(address, member)
+            && track
+            && let Some(id) = old.layout
+        {
+            self.late.insert((old.object, address), id);
+        }
+    }
+
+    /// `layout` is made: each of its places is its member's.
+    fn publish(&mut self, layout: Layout) {
+        for address in layout.places.keys() {
+            if let Some(member) = self.members.get_mut(address) {
+                member.layout = Some(layout.id);
+            }
+        }
+        self.layouts.push(layout);
+    }
+
+    /// The layout `object` at `address` had its place in, the object being
+    /// released.
+    fn remove_member(&mut self, object: usize, address: usize) -> Option<u64> {
+        if let Some(id) = self.late.remove(&(object, address)) {
+            return Some(id);
+        }
+        self.members.get(&address).filter(|m| m.object == object)?;
+        self.members.remove(&address)?.layout
+    }
+
+    fn release_views(&mut self, id: u64, keys: Vec<u64>, frame: u64) {
+        if let Some(layout) = self.layouts.iter_mut().find(|l| l.id == id) {
+            layout.released.extend(keys);
+        } else {
+            // Its layout went before, or while the views were looked up.
+            self.reset.enqueue(keys, frame);
+        }
+    }
+
+    /// The layouts of other placements than `placement`, and of reservations
+    /// not in `ranges`, to `retired`; their released views wait to be let go.
+    fn prune(&mut self, placement: u64, ranges: &[(usize, usize)], frame: u64, retired: &mut Vec<Layout>) {
+        self.refused.retain(|r| r.2 == placement && ranges.contains(&(r.0, r.1)));
+        for i in (0..self.layouts.len()).rev() {
+            let layout = &self.layouts[i];
+            if layout.placement == placement && ranges.contains(&layout.range) {
+                continue;
+            }
+            let mut layout = self.layouts.swap_remove(i);
+            for &address in layout.places.keys() {
+                if self.members.get(&address).is_some_and(|m| m.layout == Some(layout.id))
+                    && let Some(old) = self.members.remove(&address)
+                {
+                    self.late.insert((old.object, address), layout.id);
+                }
+            }
+            self.reset.enqueue(layout.released.drain(), frame);
+            retired.push(layout);
+        }
+    }
+}
+
+/// Keys from retired layouts only. As in slotfree, allow three submit
+/// frames for lists recorded before a reset to reach the queues. The host
+/// must still drain those queues before changing any shader-visible slot.
+#[derive(Default)]
+struct ResetViews {
+    after: u64,
+    keys: HashSet<u64>,
+}
+
+impl ResetViews {
+    fn enqueue(&mut self, keys: impl IntoIterator<Item = u64>, frame: u64) {
+        let mut keys = keys.into_iter();
+        if let Some(first) = keys.next() {
+            self.keys.insert(first);
+            self.keys.extend(keys);
+            // Even a duplicate arrival needs its full recording grace period.
+            self.after = self.after.max(frame.saturating_add(3));
+        }
+    }
+
+    fn take(&mut self, frame: u64, (started, finished): (u64, u64)) -> Option<HashSet<u64>> {
+        if self.keys.is_empty() || frame < self.after || started != finished {
+            return None;
+        }
+        Some(std::mem::take(self).keys)
+    }
+}
+
+/// Fast negative check at each submission. Only written under STATE.
+static RESET_AFTER: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn reset_due() -> bool {
+    let after = RESET_AFTER.load(Acquire);
+    after != 0 && crate::frame::current() >= after
+}
+
+/// Under the submission lock after settling. Another reset may have
+/// extended the wait since reset_due, so recheck while taking the keys.
+pub(crate) fn reset_views() -> Option<HashSet<u64>> {
+    let mut g = state();
+    let keys = g.as_mut()?.reset.take(crate::frame::current(), crate::host::submissions())?;
+    RESET_AFTER.store(0, Release);
+    Some(keys)
+}
+
+/// Frames before slots that could not be let go are tried again.
+const RETRY_FRAMES: u64 = 120;
+
+/// Called only after releasing every heap's slot locks.
+pub(crate) fn retry_views(keys: HashSet<u64>) {
+    if keys.is_empty() {
+        return;
+    }
+    let mut g = state();
+    let s = g.get_or_insert_with(State::default);
+    // Later than a first try: each try settles the host queues, and a slot
+    // held for long would ask for one every few frames.
+    s.reset.enqueue(keys, crate::frame::current().saturating_add(RETRY_FRAMES));
+    RESET_AFTER.store(s.reset.after, Release);
+}
+
+/// Once a second: a placement can be over with no copy asked of the next.
+pub(crate) fn trim_layouts() {
+    if !crate::perf_flags::alias_let_go() {
+        return;
+    }
+    let mut retired = Vec::new();
+    let mut g = state();
+    let Some(s) = g.as_mut() else { return };
+    if s.layouts.is_empty() && s.refused.is_empty() {
+        return;
+    }
+    let (placement, ranges) = crate::regions::pool_snapshot();
+    s.prune(placement, &ranges, crate::frame::current(), &mut retired);
+    RESET_AFTER.store(s.reset.after, Release);
+    drop(g);
+    said_let_go(retired.len());
+    drop(retired);
+}
+
+/// Says the layouts let go.
+fn said_let_go(layouts: usize) {
+    if layouts != 0 {
+        tracing::info!(layouts, "alias pool: past placements let go (LEONIDA_ALIAS_LET_GO)");
+    }
 }
 
 // Since the start.
@@ -301,15 +504,16 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
     if crate::regions::pool_range_of(address).is_none() {
         return;
     }
-    state().get_or_insert_with(State::default).members.insert(address, Member { object, end, desc, casts });
+    let member = Member { object, layout: None, end, desc, casts };
+    state().get_or_insert_with(State::default).add_member(address, member, crate::perf_flags::alias_let_go());
 }
 
 /// `object` at `address` ended.
 pub(crate) fn gone(object: usize, address: usize) {
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    if s.members.get(&address).is_some_and(|m| m.object == object) {
-        s.members.remove(&address);
+    let placed_in = if s.members.get(&address).is_some_and(|m| m.object == object) {
+        let id = s.remove_member(object, address);
         // Its copy's tiles no longer count as in use (the copy itself goes
         // when the host lets it go).
         for layout in &mut s.layouts {
@@ -320,6 +524,19 @@ pub(crate) fn gone(object: usize, address: usize) {
                 uses.unmap(address);
             }
         }
+        id
+    } else {
+        s.remove_member(object, address)
+    };
+    let Some(id) = placed_in.filter(|_| crate::perf_flags::alias_let_go()) else { return };
+    // The table of views is never asked under this lock.
+    drop(g);
+    let keys = crate::descriptor::pool_view_keys(object);
+    if !keys.is_empty()
+        && let Some(s) = state().as_mut()
+    {
+        s.release_views(id, keys, crate::frame::current());
+        RESET_AFTER.store(s.reset.after, Release);
     }
 }
 
@@ -349,12 +566,23 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
+/// The private data a resource holds its heap by ([`hold`]).
+// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
+const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
+/// Whether `resource` lies in a heap it holds ([`hold`]): of a texture, the
+/// alias pool's.
+pub(crate) fn pooled(resource: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a plain query; only the size is asked for.
+    let asked = unsafe { resource.GetPrivateData(&KEY, &mut size, None) };
+    asked.is_ok() && size != 0
+}
+
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
     match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
@@ -407,13 +635,20 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
         // Their heaps go with their last resources: room for the new one
         // ([`keeps_own`]).
         let replaced: u64 = s.layouts.iter().filter(|l| !kept(l)).map(|l| l.held).sum();
-        s.layouts.retain(kept);
+        if crate::perf_flags::alias_let_go() {
+            let mut retired = Vec::new();
+            s.prune(placement, &live, crate::frame::current(), &mut retired);
+            RESET_AFTER.store(s.reset.after, Release);
+            said_let_go(retired.len());
+        } else {
+            s.layouts.retain(kept);
+        }
         s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
         if s.refused.contains(&(range.0, range.1, placement)) {
             return None;
         }
         match lay_out(&s.members, range, placement, replaced) {
-            Ok(layout) => s.layouts.push(layout),
+            Ok(layout) => s.publish(layout),
             Err(Why::Busy) => {
                 COUNT[BUSY].fetch_add(1, Relaxed);
                 return None;
@@ -593,6 +828,14 @@ fn tiles_for(count: u32, laid_out: &[u32]) -> Option<&[u32]> {
     laid_out.get(..count as usize)
 }
 
+/// Whether the member at `address` laid out on `tiles` needs all of them
+/// ([`Place::exact`]).
+fn exact_at(address: usize, tiles: &Arc<[u32]>) -> bool {
+    let g = state();
+    let places = g.iter().flat_map(|s| &s.layouts).filter_map(|l| l.places.get(&address));
+    places.into_iter().any(|p| p.exact && p.tiles.as_ref().is_some_and(|t| Arc::ptr_eq(t, tiles)))
+}
+
 /// The reserved copy `resource` of the member at `address`
 /// ([`Where::Tiled`]) gets its tiles mapped to `heap`'s tiles `tiles` names,
 /// on the graphics queue ahead of anything that may use it ([`send`], module
@@ -605,7 +848,8 @@ pub(crate) fn map(address: usize, resource: &ID3D12Resource, heap: &ID3D12Heap, 
     // SAFETY: a plain query on a live reserved resource; only the count is
     // asked for.
     unsafe { host.device.GetResourceTiling(resource, Some(&mut count), None, None, None, 0, std::ptr::null_mut()) };
-    let Some(mine) = tiles_for(count, tiles).filter(|_| hold(resource, heap)) else {
+    let fits = count as usize == tiles.len() || !exact_at(address, tiles);
+    let Some(mine) = tiles_for(count, tiles).filter(|_| fits && hold(resource, heap)) else {
         COUNT[TILED_REFUSED].fetch_add(1, Relaxed);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -789,11 +1033,8 @@ fn kept_apart(spans: &[&[Span]], shares: &mut [Vec<bool>]) -> usize {
 
 /// The formats whose members share with no other (module comment, "Formats
 /// kept apart"): `LEONIDA_ALIAS_OWN`, DXGI format numbers above 0
-/// separated by commas or spaces; not set or empty, none. Off by default
-/// (module comment): with `26` the rules by format cost 244.5 to 340.7 MiB
-/// of heap, nearly all their pairs this list's, what an 8 GB card shares
-/// the pool to save; the rules aimed at the shoreline's fringe hold
-/// without it. Adapted from
+/// separated by commas or spaces; not set, [`Own::DEFAULT`]; empty or an off
+/// word, none. Adapted from
 /// skuza-oss/vodka 0585b40 (GPL-3.0-or-later, its `AliasPolicy`; see the
 /// README's credits).
 #[derive(Clone, Debug, PartialEq)]
@@ -802,12 +1043,24 @@ struct Own {
     /// The words of the switch that are no format: not a number, 0 or
     /// below (said once, left out).
     rejected: Vec<String>,
+    /// Not given by name: the picture needs it, so what it costs does not
+    /// take it away ([`lay_out`]), only a heap that cannot be made.
+    by_default: bool,
 }
 
 impl Own {
+    /// `R11G11B10_FLOAT`.
+    const DEFAULT: i32 = 26;
+
     fn parse(value: Option<&str>) -> Self {
+        let Some(value) = value else {
+            return Self { formats: vec![Self::DEFAULT], rejected: Vec::new(), by_default: true };
+        };
+        if ["0", "off", "false", "no", "none"].iter().any(|off| value.trim().eq_ignore_ascii_case(off)) {
+            return Self { formats: Vec::new(), rejected: Vec::new(), by_default: false };
+        }
         let (mut formats, mut rejected) = (Vec::new(), Vec::new());
-        for word in value.unwrap_or("").split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()) {
+        for word in value.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()) {
             match word.parse::<i32>() {
                 Ok(format) if format > 0 => {
                     if !formats.contains(&format) {
@@ -817,7 +1070,7 @@ impl Own {
                 _ => rejected.push(word.to_owned()),
             }
         }
-        Self { formats, rejected }
+        Self { formats, rejected, by_default: false }
     }
 
     fn current() -> &'static Self {
@@ -1110,7 +1363,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let own = Own::current();
     let any_own = members.range(range.0..range.1).any(|(_, m)| own.formats.contains(&m.desc.Format.0));
     with_own_or_without(own, any_own, |formats| {
-        lay_out_with(members, range, placement, formats, (!formats.is_empty()).then_some(replaced))
+        lay_out_with(members, range, placement, formats, (!formats.is_empty() && !own.by_default).then_some(replaced))
     })
 }
 
@@ -1237,8 +1490,10 @@ fn lay_out_with(
     // the format rules below hold in both.) With
     // `LEONIDA_CARD_TIMES` the layout is made without the rule too, for
     // what it costs.
-    let as_title = (tiled && crate::cardzones::times()).then(|| shares.clone());
-    let apart = if tiled {
+    let rules = apart::Rules::current();
+    let as_pages = rules.any().then(|| shares.clone());
+    let as_title = (tiled && !rules.any() && crate::cardzones::times()).then(|| shares.clone());
+    let apart = if tiled && !rules.limit {
         let spans: Vec<&[Span]> = ones.iter().map(|o| o.spans.as_slice()).collect();
         kept_apart(&spans, &mut shares)
     } else {
@@ -1251,13 +1506,13 @@ fn lay_out_with(
     // of its formats, the layout is made without the list too, for what it
     // costs against the card's room ([`keeps_own`]).
     let first_line = !FORMAT_SAID.load(Relaxed);
-    let by_format = first_line || crate::cardzones::times();
+    let by_format = (first_line || crate::cardzones::times()) && !rules.any();
     let room = room.filter(|_| ones.iter().any(|o| own.contains(&o.desc.Format.0)));
     let formed: Vec<Formed> = ones.iter().map(|o| Formed { desc: o.desc, bytes: o.bytes, spans: &o.spans }).collect();
     let mut layers = Layers { before: by_format.then(|| shares.clone()), ..Layers::default() };
-    let shore = kept_apart_by(&formed, Rule::Shore, tiled, &mut shares);
+    let shore = if rules.hdr { 0 } else { kept_apart_by(&formed, Rule::Shore, tiled, &mut shares) };
     layers.after_shore = by_format.then(|| shares.clone());
-    let hdr = kept_apart_by(&formed, Rule::Hdr, tiled, &mut shares);
+    let hdr = if rules.hdr { 0 } else { kept_apart_by(&formed, Rule::Hdr, tiled, &mut shares) };
     layers.after_hdr = (by_format || room.is_some()).then(|| shares.clone());
     let format_apart = FormatApart { shore, hdr, own: kept_apart_by(&formed, Rule::Own(own), tiled, &mut shares) };
     // Heap bytes each rule costs (`by_format`), and the list alone (`room`).
@@ -1271,6 +1526,25 @@ fn lay_out_with(
     let mut uses = None;
     // Heap tiles the rule costs (`LEONIDA_CARD_TIMES`).
     let mut apart_cost: Option<i64> = None;
+    // What the two rules of [`apart`] cost over the layout without them, and the
+    // members the HDR one keeps on their own.
+    let mut keeps: Option<(usize, i64)> = None;
+    let mut exact = vec![false; ones.len()];
+    let bytes = |tops: &[(u64, u64)]| tops.iter().map(|&(top, alignment)| heap_bytes(top, alignment) as i64).sum::<i64>();
+    let items: Vec<apart::Item> = ones
+        .iter()
+        .map(|o| apart::Item {
+            address: o.address,
+            desc: o.desc,
+            bytes: o.bytes,
+            size: o.size,
+            alignment: o.alignment,
+            heap: o.heap,
+            whole: o.whole,
+            pages: &o.pages,
+            spans: &o.spans,
+        })
+        .collect();
     let laid = if tiled {
         // Tiles (module comment): one heap, a tile for each of the title's
         // pages.
@@ -1283,14 +1557,41 @@ fn lay_out_with(
                 pages: o.pages.clone(),
             })
             .collect();
-        let laid = tiles::lay_out(&input, &shares);
+        let laid = if rules.any() {
+            let full = apart::lay_out(&items, &mut shares, rules, true, heaps_n);
+            own_cost = layers.after_hdr.as_ref().filter(|_| room.is_some()).map(|before| {
+                bytes(&full.tops) - bytes(&apart::lay_out(&items, &mut before.clone(), rules, true, heaps_n).tops)
+            });
+            // Without them, as before: the pairs in part, then the shoreline's
+            // and the HDR textures'.
+            let cost = as_pages.clone().filter(|_| first_line || crate::cardzones::times()).map_or(0, |mut before| {
+                let spans: Vec<&[Span]> = ones.iter().map(|o| o.spans.as_slice()).collect();
+                kept_apart(&spans, &mut before);
+                kept_apart_by(&formed, Rule::Shore, true, &mut before);
+                kept_apart_by(&formed, Rule::Hdr, true, &mut before);
+                kept_apart_by(&formed, Rule::Own(own), true, &mut before);
+                bytes(&full.tops) - i64::from(tiles::lay_out(&input, &before).top) * PAGE as i64
+            });
+            keeps = Some((full.isolated, cost));
+            exact = full.exact;
+            tiles::Laid {
+                whole: full.offsets.iter().map(|&at| (at / PAGE as u64) as u32).collect(),
+                maps: full.maps,
+                top: (full.tops[0].0 / PAGE as u64) as u32,
+                work: 0,
+            }
+        } else {
+            tiles::lay_out(&input, &shares)
+        };
         // Sound by construction; checked in every build all the same, as a
         // tile under two members that do not share would show one's bytes
         // scrambled by the other's writes: the placed layout instead.
         if tiles::sound(&input, &shares, &laid) {
             let tiles_of = |shares: &[Vec<bool>]| i64::from(tiles::lay_out(&input, shares).top);
             let full = i64::from(laid.top);
-            (format_cost, own_cost) = format_costs(full * PAGE as i64, |shares| tiles_of(shares) * PAGE as i64, &layers);
+            if !rules.any() {
+                (format_cost, own_cost) = format_costs(full * PAGE as i64, |shares| tiles_of(shares) * PAGE as i64, &layers);
+            }
             if let Some(as_title) = &as_title {
                 // The rule's own cost: before the rules by format.
                 let before = layers.before.as_deref().map_or(full, tiles_of);
@@ -1334,9 +1635,23 @@ fn lay_out_with(
         tiled = false;
         let blocks: Vec<Block> =
             ones.iter().map(|o| Block { address: o.address, size: o.size, alignment: o.alignment, heap: o.heap }).collect();
-        (offsets, tops) = pack_placed(&blocks, &shares, heaps_n);
-        let bytes = |tops: &[(u64, u64)]| tops.iter().map(|&(top, alignment)| heap_bytes(top, alignment) as i64).sum::<i64>();
-        (format_cost, own_cost) = format_costs(bytes(&tops), |shares| bytes(&pack_placed(&blocks, shares, heaps_n).1), &layers);
+        if rules.any() {
+            let full = apart::lay_out(&items, &mut shares, rules, false, heaps_n);
+            own_cost = layers.after_hdr.as_ref().filter(|_| room.is_some()).map(|before| {
+                bytes(&full.tops) - bytes(&apart::lay_out(&items, &mut before.clone(), rules, false, heaps_n).tops)
+            });
+            let cost = as_pages.filter(|_| first_line || crate::cardzones::times()).map_or(0, |mut before| {
+                kept_apart_by(&formed, Rule::Shore, false, &mut before);
+                kept_apart_by(&formed, Rule::Own(own), false, &mut before);
+                bytes(&full.tops) - bytes(&pack_placed(&blocks, &before, heaps_n).1)
+            });
+            keeps = Some((full.isolated, cost));
+            (offsets, tops) = (full.offsets, full.tops);
+        } else {
+            (offsets, tops) = pack_placed(&blocks, &shares, heaps_n);
+            (format_cost, own_cost) =
+                format_costs(bytes(&tops), |shares| bytes(&pack_placed(&blocks, shares, heaps_n).1), &layers);
+        }
     }
     // With a list and a member of its formats: kept only where what it
     // costs fits in the card's room, else made again without it.
@@ -1432,7 +1747,15 @@ fn lay_out_with(
     };
     // By format: the pairs, the list, and the heap they cost where it was
     // measured.
-    let by_format_text = format_text(format_apart, own, format_cost);
+    let mut by_format_text = format_text(format_apart, own, format_cost);
+    if let Some((isolated, cost)) = keeps {
+        by_format_text.push_str(&format!(
+            "; overlaps held to the common title bytes: {}, {isolated} HDR textures overlapping in part on their own, \
+             {:.1} MiB of heap for both (LEONIDA_ALIAS_OVERLAP_LIMIT, LEONIDA_ALIAS_HDR_APART)",
+            if rules.limit { "on" } else { "off" },
+            cost as f64 / f64::from(1 << 20),
+        ));
+    }
     let text = format!(
         "alias pool: {:#x}+{:#x} laid out on the host in {}: {}; {} members of {} with pages under them ({} placed \
          whole), in {} heap(s), members overlapping only where the title has them share a page{apart_text}{by_format_text}",
@@ -1456,9 +1779,11 @@ fn lay_out_with(
         .iter()
         .zip(tile_maps)
         .enumerate()
-        .map(|(i, (o, tiles))| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc, tiles }))
+        .map(|(i, (o, tiles))| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc, tiles, exact: exact[i] }))
         .collect();
-    Ok(Layout { range, placement, heaps, held, places, uses })
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Relaxed);
+    Ok(Layout { id, range, placement, heaps, held, places, uses, released: HashSet::new() })
 }
 
 /// A member as the placed layout sees it.
@@ -1932,6 +2257,89 @@ pub(crate) mod tiles {
         pub(crate) fn tiles(&self) -> u32 {
             self.refs.len() as u32
         }
+    }
+}
+
+#[cfg(test)]
+mod let_go_tests {
+    use super::*;
+
+    fn member_of(object: usize, layout: u64) -> Member {
+        Member { object, layout: Some(layout), end: PAGE, desc: buffer_desc(PAGE as u64), casts: Box::new([]) }
+    }
+
+    fn layout(id: u64, placement: u64) -> Layout {
+        let place = Place { heap: 0, offset: 0, desc: buffer_desc(PAGE as u64), tiles: None, exact: false };
+        Layout {
+            id,
+            range: (0, PAGE),
+            placement,
+            heaps: Vec::new(),
+            held: 0,
+            places: HashMap::from([(0, place)]),
+            uses: None,
+            released: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn rapid_resets_and_retries_extend_grace_even_for_duplicate_keys() {
+        let mut reset = ResetViews::default();
+        let next = (1 << 32) | 11;
+        reset.enqueue([11, next], 10);
+        reset.enqueue([11, 11], 12);
+        reset.enqueue([next], 11);
+        assert!(reset.take(14, (60, 60)).is_none());
+        assert_eq!(reset.take(15, (60, 60)), Some(HashSet::from([11, next])));
+        reset.enqueue([11], u64::MAX - 1);
+        assert!(reset.take(u64::MAX - 1, (61, 61)).is_none());
+        assert_eq!(reset.take(u64::MAX, (61, 61)), Some(HashSet::from([11])));
+    }
+
+    #[test]
+    fn a_cut_retires_without_another_placement_and_late_drop_starts_new_grace() {
+        let mut s = State::default();
+        let mut retired = Vec::new();
+        let mut member = member_of(17, 7);
+        member.layout = None;
+        s.add_member(0, member, true);
+        s.publish(layout(7, 1));
+        assert_eq!(s.members[&0].layout, Some(7));
+        s.release_views(7, vec![42, 42], 9);
+        s.prune(1, &[(0, PAGE)], 10, &mut retired);
+        assert!(retired.is_empty() && s.reset.keys.is_empty());
+        s.prune(1, &[(0, PAGE - 1)], 11, &mut retired);
+        assert_eq!(retired.len(), 1);
+        assert!(s.layouts.is_empty());
+        assert_eq!(s.reset.take(14, (30, 30)), Some(HashSet::from([42])));
+        let id = s.remove_member(17, 0).unwrap();
+        assert!(s.remove_member(17, 0).is_none());
+        s.release_views(id, vec![43], 15);
+        assert!(s.reset.take(17, (35, 35)).is_none());
+        assert_eq!(s.reset.take(18, (35, 35)), Some(HashSet::from([43])));
+    }
+
+    #[test]
+    fn replacement_and_eviction_during_lookup_cannot_capture_the_new_layout() {
+        let mut s = State::default();
+        s.layouts.push(layout(1, 1));
+        s.add_member(0, member_of(10, 1), true);
+        s.add_member(0, member_of(11, 1), true);
+        let id = s.remove_member(10, 0).unwrap();
+        assert_eq!(s.members[&0].object, 11);
+        // STATE is unlocked for descriptor lookup. Even the address and
+        // placement of a newly published layout can match the old ones.
+        s.prune(1, &[], 7, &mut Vec::new());
+        s.layouts.push(layout(2, 1));
+        s.add_member(0, member_of(12, 2), true);
+        s.release_views(id, vec![100], 8);
+        assert_eq!(s.remove_member(11, 0), Some(1));
+        assert!(s.remove_member(11, 0).is_none());
+        assert_eq!(s.remove_member(12, 0), Some(2));
+        s.release_views(2, vec![200], 9);
+        assert_eq!(s.layouts[0].released, HashSet::from([200]));
+        assert_eq!(s.reset.keys, HashSet::from([100]));
+        assert!(s.late.is_empty());
     }
 }
 
@@ -2666,9 +3074,9 @@ mod format_tests {
     #[test]
     fn a_member_of_a_format_kept_on_its_own_shares_with_none() {
         // Off by default; 26 as asked.
-        assert_eq!(Own::parse(None), Own { formats: Vec::new(), rejected: Vec::new() });
+        assert_eq!(Own::parse(None), Own { formats: vec![DXGI_FORMAT_R11G11B10_FLOAT.0], rejected: Vec::new(), by_default: true });
         let own = Own::parse(Some("26"));
-        assert_eq!(own, Own { formats: vec![DXGI_FORMAT_R11G11B10_FLOAT.0], rejected: Vec::new() });
+        assert_eq!(own, Own { formats: vec![DXGI_FORMAT_R11G11B10_FLOAT.0], rejected: Vec::new(), by_default: false });
         // An R11G11B10 target over the same bytes as a colour target and a
         // buffer-like member on one of its pages: apart from both, even
         // overlapping whole; the two others still share.
@@ -2691,8 +3099,10 @@ mod format_tests {
     #[test]
     fn an_empty_list_keeps_no_format_on_its_own() {
         let none = Own::parse(Some(""));
-        assert_eq!(none, Own { formats: Vec::new(), rejected: Vec::new() });
-        assert_eq!(none, Own::parse(None));
+        assert_eq!(none, Own { formats: Vec::new(), rejected: Vec::new(), by_default: false });
+        for off in ["0", " none ", "OFF"] {
+            assert_eq!(none, Own::parse(Some(off)), "{off}");
+        }
         assert_eq!(Own::parse(Some(" 26, 10 2 26")).formats, vec![26, 10, 2]);
         // Words that are no format above 0 are left out and kept to be said.
         let typo = Own::parse(Some("0, -3 R11 26;"));
@@ -2727,7 +3137,7 @@ mod format_tests {
         assert_eq!(tried.len(), 1);
         // No list (the default): made once, as asked.
         let mut tried = Vec::new();
-        assert!(matches!(with_own_or_without(&Own::parse(None), true, attempt(&mut tried)), Ok(7)));
+        assert!(matches!(with_own_or_without(&Own::parse(Some("")), true, attempt(&mut tried)), Ok(7)));
         assert_eq!(tried, vec![Vec::<i32>::new()]);
         // A layout put off (busy) is not made again here.
         let mut calls = 0;

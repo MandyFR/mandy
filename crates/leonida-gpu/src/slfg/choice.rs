@@ -106,7 +106,9 @@ static TITLE: AtomicBool = AtomicBool::new(false);
 
 /// `LEONIDA_FG_BACKEND` names a backend: the player's choice stands.
 pub(super) fn named() -> bool {
-    std::env::var("LEONIDA_FG_BACKEND").is_ok_and(|v| !v.trim().is_empty())
+    // (Asked at every present; the variable is set before the first.)
+    static NAMED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NAMED.get_or_init(|| std::env::var("LEONIDA_FG_BACKEND").is_ok_and(|v| !v.trim().is_empty()))
 }
 
 pub(super) fn automatic() -> bool {
@@ -248,8 +250,6 @@ pub(crate) enum Fallback {
     Failed(String),
     /// It ran and showed no generated frame.
     NoFrames,
-    /// It ran without the focus and showed no generated frame.
-    Unfocused,
     /// It ran and its frame generation was never on: a call refused.
     NeverOn,
 }
@@ -266,9 +266,6 @@ pub(crate) fn fell_back(why: Fallback) {
         Fallback::NoFrames => tracing::warn!(
             "frame generation: Streamline showed no generated frame, off-and-on cycles included; DLSS frame generation goes through leonida's own path (NGX) from here on"
         ),
-        Fallback::Unfocused => tracing::warn!(
-            "frame generation: the window is without the focus and Streamline shows no generated frame there; DLSS frame generation goes through leonida's own path (NGX) until the next start"
-        ),
         Fallback::NeverOn => tracing::warn!(
             "frame generation: Streamline's never turned on though the frames had its inputs (its lines above say why); DLSS frame generation goes through leonida's own path (NGX) until the next start"
         ),
@@ -284,7 +281,7 @@ pub(crate) fn gave_way() -> Option<crate::fg_notice::Why> {
     use crate::fg_notice::Why;
     match FALLBACK.lock().unwrap_or_else(|e| e.into_inner()).as_ref()? {
         Fallback::Missing(_) => Some(Why::NoFiles),
-        Fallback::Failed(_) | Fallback::NoFrames | Fallback::Unfocused | Fallback::NeverOn => Some(Why::GaveWay),
+        Fallback::Failed(_) | Fallback::NoFrames | Fallback::NeverOn => Some(Why::GaveWay),
         // Nothing is wrong: said in the menu alone.
         Fallback::Remembered | Fallback::NextStart => None,
     }
@@ -304,7 +301,6 @@ pub(crate) fn note() -> Option<String> {
         Fallback::NextStart => text("status.fg_sl_next_start").to_owned(),
         Fallback::Failed(reason) => format("status.fg_sl_failed", &[&reason]),
         Fallback::NoFrames => text("status.fg_sl_no_frames").to_owned(),
-        Fallback::Unfocused => text("status.fg_sl_unfocused").to_owned(),
         Fallback::NeverOn => format("status.fg_sl_failed", &[&"its frame generation never turned on"]),
     })
 }
@@ -319,7 +315,9 @@ fn kept_file() -> Option<PathBuf> {
 /// What a kept failure holds for: the card's driver, Streamline's files in
 /// `dir` and this build. Another of any of them, and it is forgotten.
 fn versions(dir: &Path) -> String {
-    let mut out = format!("build {}\ndriver {}\n", crate::host::build_name(), super::driver().unwrap_or_default());
+    // (The version too: released builds have all been "dev".)
+    let version = option_env!("LEONIDA_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    let mut out = format!("build {} {version}\ndriver {}\n", crate::host::build_name(), super::driver().unwrap_or_default());
     for file in [super::INTERPOSER, super::PLUGINS[1], crate::dlssfg::DLSSG_FILE] {
         let version = crate::dlssfg::file_version_at(&dir.join(file)).unwrap_or_default();
         out.push_str(&format!("{file} {}.{}.{}.{}\n", version[0], version[1], version[2], version[3]));

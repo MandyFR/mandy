@@ -7,7 +7,7 @@
 //! pixels out.
 
 use crate::font::Face;
-use crate::i18n::{Lang, tr_in};
+use crate::i18n::{Lang, letters, tr_in};
 use crate::paint::Layers;
 use crate::style::{Canvas, Rect, Rgba, Type, baseline, colour, fit};
 
@@ -331,6 +331,7 @@ pub fn layers(canvas: Canvas, scale: f32) -> Layers {
 pub fn paint_pill(data: &PillData, height: u32, fonts: &mut Type) -> Canvas {
     let s = scale(height);
     let px = |v: f32| (v * s).round() as u32;
+    fonts.want(letters(data.lang));
     let [number, text, chip] = fonts.atlases([
         (Face::Bold, px(PILL_NUMBER_PX)),
         (Face::Body, px(PILL_TEXT_PX)),
@@ -417,6 +418,7 @@ const BANNER_INK: Rgba = [0xff, 0xff, 0xff, 0xff];
 /// tracing that costs frames is on (whatever F3 shows).
 pub fn paint_diag_banner(lang: Lang, height: u32, fonts: &mut Type) -> Canvas {
     let s = scale(height);
+    fonts.want(letters(lang));
     let [text] = fonts.atlases([(Face::Bold, (BANNER_PX * s).round() as u32)]);
     let words = tr_in(lang, DIAG_TEXT);
     let lead = BANNER_PAD * s + 2.0 * BANNER_DOT * s + BANNER_GAP * s;
@@ -600,6 +602,7 @@ pub fn paint_panel(data: &PanelData, height: u32, fonts: &mut Type) -> Canvas {
     use panel::*;
     let s = panel_scale(data, height);
     let px = |v: f32| (v * s).round() as u32;
+    fonts.want(letters(data.lang));
     let [title, mono, value, unit, small, row, detail, head] = fonts.atlases([
         (Face::Bold, px(TITLE_PX)),
         (Face::Mono, px(MONO_PX)),
@@ -1009,6 +1012,41 @@ mod tests {
         assert_eq!(c.at(0, 0)[3], 0);
         assert!(c.at(c.w / 2, 2)[3] > 200);
         assert_eq!(paint_diag_banner(Lang::Fr, 2160, &mut fonts).h, 60);
+    }
+
+    #[test]
+    fn russian_letters_are_made_before_the_overlays_are_painted() {
+        let pill = PillData {
+            fps: 32.0,
+            per: 2,
+            badges: Vec::new(),
+            shaders_left: 3,
+            lang: Lang::Ru,
+        };
+        let panel = PanelData {
+            lang: Lang::Ru,
+            ..Default::default()
+        };
+        type Paint<'a> = &'a dyn Fn(&mut Type);
+        let painters: [Paint; 3] = [
+            &|f| drop(paint_pill(&pill, 1080, f)),
+            &|f| drop(paint_panel(&panel, 1080, f)),
+            &|f| drop(paint_diag_banner(Lang::Ru, 1080, f)),
+        ];
+        for paint in painters {
+            let source = crate::font::Asked::default();
+            paint(&mut Type::new(Box::new(source.clone())));
+            let asked = source.0.lock().unwrap();
+            assert!(asked.contains('Я') && asked.contains('ё'), "{asked}");
+        }
+        // A language whose letters every atlas holds asks for nothing.
+        let source = crate::font::Asked::default();
+        drop(paint_diag_banner(
+            Lang::De,
+            1080,
+            &mut Type::new(Box::new(source.clone())),
+        ));
+        assert!(source.0.lock().unwrap().is_empty());
     }
 
     #[test]

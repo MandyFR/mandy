@@ -1068,7 +1068,7 @@ pub(crate) fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(O
     let installed_mandy_exe = entries.iter().any(|(rel, _)| rel == Path::new("mandy.exe"));
 
     // Replace mandy.exe first so if an external game process holds a lock we abort cleanly
-    // before touching shader-replace/ or the launcher executable.
+    // before touching the other files or the launcher executable.
     entries.sort_by_key(|(rel, _)| if rel == Path::new("mandy.exe") { 0 } else { 1 });
 
     for (rel, bytes) in entries {
@@ -1164,6 +1164,9 @@ mod tests {
         assert!(is_newer("0.1.1", "0.2.0"));
         assert!(is_newer("0.1.1", "v0.2.0"));
         assert!(is_newer("0.2.9", "0.2.10"));
+        assert!(is_newer("2.0.7", "2.1.0"));
+        assert!(is_newer("2.0.7", "v2.1.0"));
+        assert!(!is_newer("2.1.0", "2.0.7"));
         assert!(is_newer("0.2.0-beta.1", "0.2.0"));
         assert!(!is_newer("0.2.0", "0.2.0"));
         assert!(!is_newer("0.2.0", "0.1.9"));
@@ -1860,6 +1863,8 @@ mod tests {
             assert_eq!(allowed_release_entry(name), Some(PathBuf::from(name)), "{name}");
         }
         assert!(!names.contains(&"mandy.exe"));
+        // No replacement shaders since 2.1.0: the game reads none unless it is told to.
+        assert!(!script.contains("shader-replace/"), "the release holds no shader-replace");
         assert!(script.contains("\"$hash  $AssetName`n\""), "SHA256SUMS.txt line");
         let line = format!("{}  {ASSET_NAME}\n", "ab".repeat(32));
         assert_eq!(parse_checksum(&line, ASSET_NAME), Some("ab".repeat(32)));
@@ -1893,6 +1898,7 @@ mod tests {
             assert!(names.iter().any(|n| n == required), "{required} missing: {names:?}");
         }
         assert!(!names.iter().any(|n| n.eq_ignore_ascii_case("mandy.exe")), "{names:?}");
+        assert!(!names.iter().any(|n| n.starts_with("shader-replace/")), "{names:?}");
 
         let install = tempfile::tempdir().unwrap();
         let (launcher, installed_mandy_exe) = apply_archive(File::open(&zip_path).unwrap(), install.path()).unwrap();

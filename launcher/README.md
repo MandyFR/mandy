@@ -13,7 +13,7 @@ the same tag on both. `scripts/make-release.ps1` makes them:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File launcher\scripts\make-release.ps1 `
-  -Launcher <Mandy.exe> -Leonida <leonida.exe> -Recipes <pipeline-recipes.bin> -ShaderReplace <repo>\target\shader-replace -Out <folder> [-Runtime <folder>]
+  -Launcher <Mandy.exe> -Leonida <leonida.exe> -Recipes <pipeline-recipes.bin> -Out <folder> [-Runtime <folder>]
 ```
 
 - The zip holds only names the updater extracts, at its root: `mandy-launcher.exe` (the launcher, which the updater

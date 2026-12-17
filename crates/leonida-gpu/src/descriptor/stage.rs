@@ -126,7 +126,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -244,11 +244,23 @@ fn heap() -> Option<&'static Heap> {
     REGION.get()
 }
 
+/// The region's first slot in its view heap, and how many slots it has.
+#[inline]
+pub(crate) fn region() -> Option<(u32, u32)> {
+    heap().map(|heap| (heap.base, heap.slots))
+}
+
 /// The staging slot heap slot `index` is, numbered from 0 (`crate::draw`'s
 /// bits per slot); none outside the region.
 pub(crate) fn numbered(index: u32) -> Option<usize> {
-    let heap = heap()?;
-    index.checked_sub(heap.base).filter(|&n| n < heap.slots).map(|n| n as usize)
+    let (base, slots) = region()?;
+    numbered_in(base, slots, index)
+}
+
+/// [`numbered`] in a region of `slots` slots from `base` on ([`region`]).
+#[inline]
+pub(crate) fn numbered_in(base: u32, slots: u32, index: u32) -> Option<usize> {
+    index.checked_sub(base).filter(|&n| n < slots).map(|n| n as usize)
 }
 
 /// Where staging slot `slot` is.
@@ -596,6 +608,14 @@ impl Drop for Live {
 /// the last [`LOG`] of them as (count after it, start, end).
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
+/// With `LEONIDA_DESC_FAST`, the same log as a ring read without a lock
+/// ([`super::desc_fast::AtomicChangeRing`]) in place of [`CHANGES`]; its
+/// sequence is published to [`SEQ`] under the ring's writer lock.
+static RING: LazyLock<super::desc_fast::AtomicChangeRing> =
+    LazyLock::new(|| super::desc_fast::AtomicChangeRing::with_capacity(log_len()));
+/// Of [`SEQ`]'s changes, those of title memory: not those told for a mip
+/// handle, whose bit 62 no address has (`crate::mips::HANDLE`).
+static MEMORY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The host copy that answers for addresses in `[start, end)` may be
 /// another from now on (`crate::shadow`): the staged buffer views there
@@ -607,11 +627,21 @@ pub(crate) fn changed(start: u64, end: u64) {
     if end <= start {
         return;
     }
-    {
+    if super::desc_fast::env_enabled() {
+        // Under the ring's writer lock: the counts are in order.
+        RING.push_with_seq(start, end, &SEQ);
+        // After the push: who read the count before it finds the change in the ring.
+        if !crate::mips::is_handle(start) {
+            MEMORY_SEQ.fetch_add(1, SeqCst);
+        }
+    } else {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
+        if !crate::mips::is_handle(start) {
+            MEMORY_SEQ.fetch_add(1, SeqCst);
+        }
         if log.len() >= log_len() {
             log.pop_front();
         }
@@ -717,6 +747,27 @@ pub(crate) fn seq() -> u64 {
     SEQ.load(SeqCst)
 }
 
+/// The count an answer for title *memory* (a vertex, index, constant or
+/// other buffer's copy, found by its address) stands by: [`seq`], or with
+/// `LEONIDA_MIPS_SEQ_APART=1` the count of the changes of memory alone. A
+/// change told for a mip handle is of one texture in the place of another:
+/// no range of memory meets it, and no copy of a buffer is another for it.
+/// The title's streaming tells some tens a frame, and each emptied what
+/// every recording thread had kept. Taken and compared as [`seq`] is.
+pub(crate) fn memory_seq() -> u64 {
+    if crate::perf_flags::mips_seq_apart() { MEMORY_SEQ.load(SeqCst) } else { seq() }
+}
+
+/// [`changes_in`] without those told for mip handles, which no buffer's
+/// memory meets (all of them with `LEONIDA_MIPS_SEQ_APART` off).
+pub(crate) fn memory_changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
+    let mut changes = changes_in(after, upto)?;
+    if crate::perf_flags::mips_seq_apart() {
+        changes.retain(|c| !crate::mips::is_handle(c.0));
+    }
+    Some(changes)
+}
+
 /// The changes told with counts in `(after, upto]` as (start, end); `None`
 /// if the log no longer has them all. With `upto` a count read before a
 /// copy was found ([`seq`]), the changes that copy does not show are those
@@ -724,6 +775,9 @@ pub(crate) fn seq() -> u64 {
 pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
     if upto <= after {
         return Some(Vec::new());
+    }
+    if super::desc_fast::env_enabled() {
+        return RING.changes_in(after, upto);
     }
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
     if crate::perf_flags::stream_history() {
@@ -750,6 +804,12 @@ pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (
 /// Whether a change told after `stamp` met `[start, end)`; true too if the
 /// log no longer has them all.
 pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
+    if super::desc_fast::env_enabled() {
+        // As the long log below: a view whose stamp is more than
+        // [`MET_LOOK`] changes old counts as met.
+        return (crate::perf_flags::stream_history() && RING.seq().saturating_sub(stamp) > MET_LOOK)
+            || RING.met_since(stamp, (start, end));
+    }
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
     if crate::perf_flags::stream_history() {
         return met_in_long(&log, stamp, (start, end));
@@ -1510,6 +1570,59 @@ fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64,
     old
 }
 
+/// Looks at an entry's lock another thread has before the bind makes its own
+/// view ([`entry_turn`]).
+const ENTRY_SPINS: usize = 96;
+
+enum EntryTurn<'a> {
+    Held(std::sync::MutexGuard<'a, Option<Arc<Kept>>>),
+    Answered(*const Kept),
+    Busy,
+}
+
+/// The entry's lock, waited for; or with `direct` (`LEONIDA_ENTRY_BUSY_DIRECT`)
+/// the view its maker publishes meanwhile, or neither after [`ENTRY_SPINS`]
+/// looks. Only a live list can use an answer read without the entry lock.
+/// Ported from a GPL-3.0 port (see docs/credits.md).
+fn entry_turn(e: &Entry, generation: u32, words: Option<u64>, direct: bool) -> EntryTurn<'_> {
+    if !direct {
+        return EntryTurn::Held(e.kept.lock().unwrap_or_else(|p| p.into_inner()));
+    }
+    for spin in 0..ENTRY_SPINS {
+        match e.kept.try_lock() {
+            Ok(g) => return EntryTurn::Held(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => return EntryTurn::Held(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        // The maker stores the place before publishing the key.
+        if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, words) {
+            return EntryTurn::Answered(kept);
+        }
+        if spin == ENTRY_SPINS / 2 {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+    EntryTurn::Busy
+}
+
+fn table_answer(e: &Entry, kept: *const Kept) -> Got {
+    touch(&e.used, now());
+    Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
+}
+
+/// A contended maker keeps exclusive publication rights. This list uses
+/// its own slot, just as when there is no free staging slot.
+fn busy_entry(view: Option<View>) -> Got {
+    count(N::EntryBusy);
+    match view {
+        Some(view) if is_other(&view) => Got::Other(view),
+        Some(view) => Got::Direct(view),
+        None => Got::Gone,
+    }
+}
+
 /// The kept view of table entry `i` at `generation`, found or made now.
 fn take_kept(i: u32, generation: u32) -> Got {
     let now = now();
@@ -1529,7 +1642,11 @@ fn take_kept(i: u32, generation: u32) -> Got {
         return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
     }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = match entry_turn(e, generation, None, crate::perf_flags::entry_busy_direct()) {
+        EntryTurn::Held(held) => held,
+        EntryTurn::Answered(kept) => return table_answer(e, kept),
+        EntryTurn::Busy => return busy_entry(view_at(i, generation)),
+    };
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, None)) {
         touch(&e.used, now);
@@ -1602,7 +1719,11 @@ fn take_entry(r: &Record, make: bool) -> Got {
         return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
     }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = match entry_turn(e, generation, Some(words), crate::perf_flags::entry_busy_direct()) {
+        EntryTurn::Held(held) => held,
+        EntryTurn::Answered(kept) => return table_answer(e, kept),
+        EntryTurn::Busy => return busy_entry(make.then(|| view_at(r.i, r.generation)).flatten()),
+    };
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, Some(words))) {
         touch(&e.used, now);
@@ -1973,15 +2094,7 @@ static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
 
 thread_local! {
     static MINE: Arc<Mutex<Mine>> = {
-        let mine = Arc::new(Mutex::new(Mine {
-            slots: Vec::new(),
-            set: FrameSet::new(),
-            framed_in: 0,
-            fallback: Map::default(),
-            made: 0,
-            heap: Vec::new(),
-            heap_told: u64::MAX,
-        }));
+        let mine = Arc::new(Mutex::new(Mine::new()));
         MINES.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
         mine
     };
@@ -1994,6 +2107,23 @@ fn with_mine<R>(f: impl FnOnce(&mut Mine) -> R) -> R {
 }
 
 impl Mine {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            set: FrameSet::new(),
+            framed_in: 0,
+            fallback: Map::default(),
+            made: 0,
+            heap: Vec::new(),
+            heap_told: u64::MAX,
+        }
+    }
+
+    /// Whether its thread made no view for long enough that its set ends.
+    fn idle(&self, frame: u64) -> bool {
+        frame >= self.framed_in + 4 * SWEEP_FRAMES
+    }
+
     /// Before a view of per-frame memory is made or looked for: another set
     /// at a new frame, and the graphics heap's runs as told.
     fn begin(&mut self) {
@@ -2282,15 +2412,66 @@ pub(crate) fn sweep() {
     if !retired.is_empty() {
         retire_all(retired);
     }
-    // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    sweep_mines(&MINES, frame, crate::perf_flags::stage_exited_threads(), |slots| {
+        if let Some(heap) = heap() {
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).append(slots);
+        }
+    });
+}
+
+/// Threads that make views of per-frame memory no more: their sets end.
+/// With `exited` (`LEONIDA_STAGE_EXITED_THREADS`) a thread that ended also
+/// leaves the registry, and the slots it took and never used go to
+/// `recycle`; without it they stay with its entry for the run.
+///
+/// Only slots no view was ever made in go straight back: no list can name
+/// one. Those with a view go as ever, by the set's own end ([`FrameSet`]'s
+/// drop, [`retire`]), behind every list that may name them. An entry is
+/// taken only when the registry holds the last reference to it: the thread's
+/// own went with the thread, and an earlier sweep's clone holds one too.
+/// Source: `docs/credits.md`.
+fn sweep_mines(registry: &Mutex<Vec<Arc<Mutex<Mine>>>>, frame: u64, exited: bool, mut recycle: impl FnMut(&mut Vec<u32>)) {
+    let (mines, gone) = {
+        let mut all = registry.lock().unwrap_or_else(|e| e.into_inner());
+        let gone: Vec<_> = if exited {
+            all.extract_if(.., |m| {
+                // (The exclusive look is for entries no thread has.)
+                if Arc::strong_count(m) != 1 {
+                    return false;
+                }
+                let Some(m) = Arc::get_mut(m) else { return false };
+                let mine = m.get_mut().unwrap_or_else(|e| e.into_inner());
+                mine.made == 0 || mine.idle(frame)
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
+        (all.clone(), gone)
+    };
+    // The set is dropped outside the registry's lock.
+    for mine in gone {
+        let mut mine = mine.lock().unwrap_or_else(|e| e.into_inner());
+        EXITED[0].fetch_add(1, Relaxed);
+        let slots = EXITED[1].fetch_add(mine.slots.len() as u64, Relaxed) + mine.slots.len() as u64;
+        let threads = EXITED[0].load(Relaxed);
+        if threads.is_power_of_two() {
+            tracing::info!(threads, slots, "staged views: unused slots of ended threads given back so far (LEONIDA_STAGE_EXITED_THREADS)");
+        }
+        if !mine.slots.is_empty() {
+            recycle(&mut mine.slots);
+        }
+    }
     for mine in mines {
         let Ok(mut mine) = mine.try_lock() else { continue };
-        if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
+        if mine.idle(frame) {
             mine.next_set(frame);
         }
     }
 }
+
+/// Entries of ended threads let go by [`sweep_mines`], and their slots.
+static EXITED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// What [`carry`] made of a placed buffer view named whole in its record,
 /// at the title's call: bytes of the fed heap, or why not.
@@ -2459,7 +2640,10 @@ enum N {
     /// Views kept by address a change met at its event ([`changed`]): each
     /// moved [`MOVED`].
     MetPlaced = 41,
-    End = 42,
+    /// Entries another thread was making the view of, left to it
+    /// ([`busy_entry`]).
+    EntryBusy = 42,
+    End = 43,
 }
 
 #[cfg(feature = "diagnostics")]
@@ -2565,7 +2749,7 @@ pub(crate) fn line(frames: f64) {
     tracing::debug!(
         "  staged views per frame: {:.0} kept views made (table entries' buffer views {:.0} and texture views {:.0}, \
          placed buffer views {:.0} and placed texture views {:.0} kept by address, the title's null views {:.0}), {:.0} \
-         made at a single slot (no staging slot), {:.0} refused by their making (shader views of textures {:.0} and of \
+         made at a single slot (no staging slot), {:.1} busy entries, {:.0} refused by their making (shader views of textures {:.0} and of \
          buffers {:.0}, unordered views of textures {:.0} and of buffers {:.0}, placed buffer views {:.0}, placed \
          texture views {:.0}), {:.0} records naming no view; {:.1} changes and {:.1} releases of resources with views \
          told ({:.1} of the changes outside the memory of all views of per-frame memory; the changes searched {:.1} size \
@@ -2583,6 +2767,7 @@ pub(crate) fn line(frames: f64) {
         per(N::Made + 3),
         per(N::Nulls.into()),
         per(N::Direct.into()),
+        per(N::EntryBusy.into()),
         refused as f64 / frames,
         per(N::Refused + 0),
         per(N::Refused + 1),
@@ -2691,6 +2876,71 @@ mod tests {
         })
     }
 
+    /// The changes told are found again by the log or the ring alike
+    /// (`LEONIDA_DESC_FAST`): by their counts, and by the range they meet.
+    #[test]
+    fn a_change_told_is_met_and_listed_by_the_log_or_the_ring() {
+        let (start, end) = (0x7E57_0000_0000_0100, 0x7E57_0000_0000_0108);
+        let before = seq();
+        changed(start, end);
+        let after = seq();
+        assert!(after > before);
+        assert!(met_since(before, (start + 4, start + 5)));
+        assert!(met_since(before, (start - 4, start + 1)));
+        let listed = changes_in(before, after).expect("a change just told is in the history");
+        assert!(listed.contains(&(start, end)));
+        assert_eq!(changes_in(after, after), Some(Vec::new()));
+    }
+
+    #[test]
+    fn exited_threads_return_unused_slots_once_outside_the_registry_lock() {
+        let registry = Mutex::new(Vec::new());
+        let mut free = Vec::new();
+        let earlier_sweep = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    thread_local! {
+                        static OWNER: Arc<Mutex<Mine>> = Arc::new(Mutex::new(Mine::new()));
+                    }
+                    OWNER.with(|mine| {
+                        registry.lock().unwrap().push(mine.clone());
+                        mine.lock().unwrap().slots.extend(0..BLOCK);
+                    });
+                    sweep_mines(&registry, 100, true, |_| panic!("the thread still owns its slots"));
+                    registry.lock().unwrap().clone()
+                })
+                .join()
+                .unwrap()
+        });
+        sweep_mines(&registry, 104, true, |_| panic!("another sweep still holds the entry"));
+        drop(earlier_sweep);
+        sweep_mines(&registry, 106, false, |_| panic!("the switch is off"));
+        assert_eq!(registry.lock().unwrap().len(), 1);
+        sweep_mines(&registry, 108, true, |slots| {
+            assert!(registry.try_lock().unwrap().is_empty());
+            free.append(slots);
+        });
+        sweep_mines(&registry, 112, true, |_| panic!("slots given back twice"));
+        assert_eq!(free, (0..BLOCK).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn an_exited_thread_keeps_its_set_until_idle() {
+        let mut mine = Mine::new();
+        mine.framed_in = 10;
+        mine.made = 1;
+        mine.slots.push(5);
+        let serial = mine.set.serial;
+        let registry = Mutex::new(vec![Arc::new(Mutex::new(mine))]);
+        let idle = 10 + 4 * SWEEP_FRAMES;
+        sweep_mines(&registry, idle - 1, true, |_| panic!("set still recent"));
+        assert_eq!(registry.lock().unwrap()[0].lock().unwrap().set.serial, serial);
+        let mut free = Vec::new();
+        sweep_mines(&registry, idle, true, |slots| free.append(slots));
+        assert_eq!(free, [5]);
+        assert!(registry.lock().unwrap().is_empty());
+    }
+
     #[cfg(feature = "diagnostics")]
     #[test]
     #[ignore = "requires a D3D12 device and its own process for the staging heap"]
@@ -2748,6 +2998,33 @@ mod tests {
         assert_eq!(shown(), [None; 2], "free kept and per-frame slots still show a resource");
     }
 
+    /// What a change for a mip handle is to the kept answers for memory:
+    /// nothing, and a change of memory beside it is told as ever.
+    #[test]
+    fn a_handles_change_is_no_change_of_memory() {
+        let handle = crate::mips::HANDLE | 0x0BAD_0017;
+        let memory = 0x7FF0_0000_1000u64;
+        assert!(crate::mips::is_handle(handle) && !crate::mips::is_handle(memory));
+        // (Other tests tell changes of memory meanwhile: the log says which
+        // are ours.)
+        let before = seq();
+        changed(handle, handle + 1);
+        changed(memory, memory + 64);
+        let told = changes_in(before, seq()).expect("a short log");
+        assert!(told.contains(&(handle, handle + 1)) && told.contains(&(memory, memory + 64)));
+        assert!(met_since(before, (handle, handle + 1)) && met_since(before, (memory + 8, memory + 16)));
+        let of_memory = || changes_in(before, seq()).unwrap().iter().filter(|c| !crate::mips::is_handle(c.0)).count() as u64;
+        // (The log is read before the count and after it: it has every
+        // change the count has.)
+        let first = of_memory();
+        let memories = MEMORY_SEQ.load(SeqCst);
+        changed(handle, handle + 1);
+        let now = MEMORY_SEQ.load(SeqCst);
+        assert!(now - memories <= of_memory() - first, "the handle's change was counted as memory's");
+        changed(memory, memory + 64);
+        assert!(MEMORY_SEQ.load(SeqCst) > memories);
+    }
+
     fn init_page(table: &Table, page_idx: usize) {
         let _ = table.0[page_idx].get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
     }
@@ -2771,6 +3048,49 @@ mod tests {
                 .insert(idx, 1, a, b);
         }
         *e.kept.lock().unwrap() = Some(fake_kept(key_val, range));
+    }
+
+    #[test]
+    fn a_busy_entry_gives_a_direct_view_and_publishes_nothing() {
+        let e = Entry::default();
+        let held = e.kept.lock().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert!(matches!(entry_turn(&e, 3, None, true), EntryTurn::Busy)));
+        });
+        assert!(held.is_none() && e.view.load(Acquire).is_null() && e.key.load(Acquire) == 0);
+        let view = View::Shader(0, None);
+        assert!(matches!(busy_entry(Some(view.clone())), Got::Direct(v) if v == view));
+        assert!(matches!(busy_entry(Some(View::Constant(1, 2))), Got::Other(_)));
+        assert!(matches!(busy_entry(None), Got::Gone));
+    }
+
+    #[test]
+    fn a_view_published_while_waiting_is_taken_staged() {
+        let e = Entry::default();
+        let mut held = e.kept.lock().unwrap();
+        assert!(kept_answering(&e, e.key.load(Acquire), 3, None).is_none());
+        // Publish after the fast miss but keep the maker lock through the retry.
+        let key = 3u64 << 32;
+        let kept = fake_kept(key | 7, None);
+        assert!(put_kept(&e, &mut held, &kept, key, 1).is_none());
+        let EntryTurn::Answered(answer) = entry_turn(&e, 3, None, true) else { panic!("publication missed") };
+        assert!(matches!(table_answer(&e, answer), Got::Staged(t) if t.index() == 0 && !t.made));
+        assert!(matches!(entry_turn(&e, 3, Some(key | 8), true), EntryTurn::Busy));
+    }
+
+    #[test]
+    fn a_poisoned_entry_lock_is_taken() {
+        let e = Entry::default();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _held = e.kept.lock().unwrap();
+                panic!("maker unwound");
+            }))
+            .is_err()
+        );
+        for direct in [false, true] {
+            assert!(matches!(entry_turn(&e, 1, None, direct), EntryTurn::Held(_)));
+        }
     }
 
     #[test]

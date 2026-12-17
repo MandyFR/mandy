@@ -41,18 +41,32 @@
 //! a free range of a heap kept before a new heap is made. The CPU maps the
 //! shared heaps, so a range placed again there is zeroed through the
 //! mapping before the copy is handed out. A buffer object's copy placed
-//! again is not zeroed here: its first upload, queued before any list can
-//! find the copy, sends the whole range with its tail past the object
-//! zeroed, and a copy whose first upload finds no upload memory is made
-//! again in a fresh range (`crate::shadow`), so the card never reads
-//! another copy's bytes. The copies of memory the GPU owns ([`place`]) are
-//! not placed again.
+//! again in the card's memory ([`card_copy`]) is not zeroed here: its
+//! first upload, queued before any list can find the copy, sends the whole
+//! range with its tail past the object zeroed, and a copy whose first
+//! upload finds no upload memory is made again in a fresh range
+//! (`crate::shadow`), so the card never reads another copy's bytes. One
+//! placed again in card memory the CPU maps ([`mapped_copy`], below) is
+//! zeroed here, through its mapping, past the bytes its first upload
+//! writes in place: that upload cuts no upload memory, so it is never left
+//! out. The copies of memory the GPU owns placed in heaps of their own
+//! ([`place`]) are not placed again.
 //!
 //! **Other copies** (`LEONIDA_SHADOW_SLABS`, on by default; `0` turns it off). The copies of
 //! buffer objects in the card's memory and the copies the CPU maps (title
 //! buffers, loose windows) of 1 MiB or less are placed the same way, each
 //! kind in heaps and counts of its own, at the residency priority their
 //! committed buffers had ([`card_copy`], [`shared_copy`]).
+//!
+//! **Copies written in place** (`LEONIDA_HOSTCOPY_INPLACE`, on by default;
+//! with `LEONIDA_SHADOW_SLABS`). A fourth set of heaps, in card memory the
+//! CPU maps (`GPU_UPLOAD`), with counts of its own, holds the copies of 1
+//! MiB or less that `crate::shadow` writes in place ([`mapped_copy`]): here
+//! two kinds share the heaps, buffer objects' copies and taken buffers',
+//! each made by the creation call it has elsewhere. A taken buffer's copy
+//! takes a fresh range only (it has no first upload to count on); the
+//! range it leaves comes back like any other of the set and may be placed
+//! again by a buffer object's copy, zeroed as said above.
 //!
 //! **Counts** ([`counts_line`], on the `zoom stalls` line): per set, the
 //! copies placed in a fresh range, placed again, and left to commit, and
@@ -173,6 +187,18 @@ impl<H: 'static> Placed<H> {
     /// (`crate::shadow`'s first upload of a buffer object's copy).
     pub(crate) fn again(&self) -> bool {
         self.again
+    }
+
+    /// For the tests: whether `other` is a place in the same heap.
+    #[cfg(test)]
+    pub(crate) fn same_heap(&self, other: &Placed<H>) -> bool {
+        Arc::ptr_eq(&self.book, &other.book)
+    }
+
+    /// For the tests: the place's first byte in its heap.
+    #[cfg(test)]
+    pub(crate) fn offset(&self) -> u64 {
+        self.at
     }
 
     /// The range, to go back when what takes it is dropped (the copy's
@@ -532,6 +558,22 @@ static SHARED_COUNTS: Counts = Counts {
 static CARD: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&CARD_COUNTS, Some(retire_freed)));
 static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&SHARED_COUNTS, Some(retire_freed)));
 
+/// The heaps of the copies written in place (`LEONIDA_HOSTCOPY_INPLACE`,
+/// [`mapped_copy`]): card memory the CPU maps, with counts of their own.
+static MAPPED_COUNTS: Counts = Counts {
+    live: AtomicU64::new(0),
+    kept: AtomicU64::new(0),
+};
+static MAPPED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&MAPPED_COUNTS, Some(retire_freed)));
+
+/// Of the mapped set: the bytes of the ranges placed and not yet back in
+/// their heaps (copies alive, and ranges waiting for the card to be done
+/// with a buffer let go), and the bytes of the heaps kept for them
+/// (`crate::copyshare`'s minute line).
+pub(crate) fn mapped_counts() -> [u64; 2] {
+    [MAPPED_COUNTS.live.load(Relaxed), MAPPED_COUNTS.kept.load(Relaxed)]
+}
+
 /// Which heaps a buffer is placed in.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -541,12 +583,15 @@ enum Set {
     Card,
     /// Copies the CPU maps (`LEONIDA_SHADOW_SLABS`).
     Shared,
+    /// Copies in card memory the CPU maps, written in place
+    /// (`LEONIDA_HOSTCOPY_INPLACE`, with `LEONIDA_SHADOW_SLABS`).
+    Mapped,
 }
 
 /// Per set (`Set as usize`): copies placed in a fresh range, placed again,
 /// refused past [`LARGEST`], at the limit, by the host; since the last
 /// [`counts_line`].
-static TALLY: [[AtomicU64; 5]; 3] = [const { [const { AtomicU64::new(0) }; 5] }; 3];
+static TALLY: [[AtomicU64; 5]; 4] = [const { [const { AtomicU64::new(0) }; 5] }; 4];
 
 /// Counts where a copy of `set` went.
 fn tally(set: Set, outcome: Result<bool, Refusal>) {
@@ -560,18 +605,31 @@ fn tally(set: Set, outcome: Result<bool, Refusal>) {
     TALLY[set as usize][i].fetch_add(1, Relaxed);
 }
 
+/// The bytes alive and of the heaps kept, of the copies of memory the GPU
+/// owns and of buffer objects' copies in the card's memory.
+pub(crate) fn card_slabs() -> [[u64; 2]; 2] {
+    [&COUNTS, &CARD_COUNTS].map(|c| [c.live.load(Relaxed), c.kept.load(Relaxed)])
+}
+
+/// Counts a copy placed by `crate::copyslab` with these: of memory the GPU
+/// owns (`owned`) or a buffer object's, in a range placed before (`again`).
+pub(crate) fn placed_elsewhere(owned: bool, again: bool) {
+    tally(if owned { Set::Owned } else { Set::Card }, Ok(again));
+}
+
 /// The counts since the last call, for the `zoom stalls` line: per set the
 /// copies placed fresh / placed again / committed, then the refusals by
 /// reason; started again from 0.
 pub(crate) fn counts_line() -> String {
-    let t: [[u64; 5]; 3] = std::array::from_fn(|s| std::array::from_fn(|i| TALLY[s][i].swap(0, Relaxed)));
+    let t: [[u64; 5]; 4] = std::array::from_fn(|s| std::array::from_fn(|i| TALLY[s][i].swap(0, Relaxed)));
     let set = |s: usize| format!("{}/{}/{}", t[s][0], t[s][1], t[s][2] + t[s][3] + t[s][4]);
     let sum = |i: usize| t.iter().map(|s| s[i]).sum::<u64>();
     format!(
-        "per set placed/again/committed: card {}, shared {}, owned {}; refused: {} past 1 MiB, {} at the limit, {} by the host",
+        "per set placed/again/committed: card {}, shared {}, owned {}, mapped {}; refused: {} past 1 MiB, {} at the limit, {} by the host",
         set(Set::Card as usize),
         set(Set::Shared as usize),
         set(Set::Owned as usize),
+        set(Set::Mapped as usize),
         sum(2),
         sum(3),
         sum(4),
@@ -688,6 +746,78 @@ pub(crate) fn shared_copy(size: u64) -> Option<(windows::Win32::Graphics::Direct
     Some((buffer, data, placed))
 }
 
+/// With `LEONIDA_SHADOW_SLABS`, the buffer of a host copy of `size` bytes
+/// in card memory the CPU maps (`GPU_UPLOAD`), placed in a heap shared with
+/// other such copies and mapped whole, with its mapping (written, never
+/// read: `crate::cardwrite`): `enhanced` as `Host::owned_title_buffer`
+/// makes a taken buffer's copy (no initial layout), else as
+/// `Host::uav_buffer_from` makes a buffer object's. Zeroed: a fresh range
+/// of a heap made zeroed, or, with `reuse` and `LEONIDA_SHADOW_SLAB_REUSE`,
+/// a range placed before and zeroed here through the mapping, with a store
+/// fence (the buffer placed there before was destroyed, and the card done
+/// with it, before the range came back; nothing else holds this buffer
+/// yet). Of such a range the first `written` bytes are left as they are:
+/// the caller says so only for bytes the copy's first upload writes before
+/// anything can find the copy (`crate::shadow`'s first use of a buffer
+/// object's copy), so that they do not cross the bus twice; 0 zeroes the
+/// whole buffer. Without `reuse` it takes a fresh range only. `None` as
+/// [`card_copy`]'s: the caller commits it.
+pub(crate) fn mapped_copy(
+    size: u64,
+    reuse: bool,
+    written: u64,
+    enhanced: bool,
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, crate::cardwrite::CardBytes, Placed)> {
+    if size == 0 || !crate::perf_flags::shadow_slabs() {
+        return None;
+    }
+    if size > LARGEST {
+        tally(Set::Mapped, Err(Refusal::Size));
+        return None;
+    }
+    let on = crate::perf_flags::shadow_slab_reuse();
+    let spot = MAPPED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .place_with(size, on, reuse, || make(Set::Mapped));
+    let Spot { heap, at, mut placed, again } = match spot {
+        Ok(spot) => spot,
+        Err(r) => {
+            tally(Set::Mapped, Err(r));
+            return None;
+        }
+    };
+    let mapped = crate::host::host()
+        .and_then(|host| if enhanced { host.owned_title_buffer(size, Some((&heap, at))) } else { host.uav_buffer_from(&heap, at, size) })
+        // As `card_copy`'s: the buffer holds its heap and its range. On a
+        // refusal the buffer goes here, and its place with it.
+        .filter(|buffer| crate::poolheap::hold(buffer, &heap) && attach(buffer, &mut placed))
+        .and_then(|buffer| crate::cardwrite::map_whole(&buffer).map(|card| (buffer, card)));
+    let Some((buffer, card)) = mapped else {
+        tally(Set::Mapped, Err(Refusal::Host));
+        return None;
+    };
+    zero_placed_again(&placed, &card, written);
+    tally(Set::Mapped, Ok(again));
+    crate::host::note_buffer("unordered access, mapped", &buffer, size);
+    Some((buffer, card, placed))
+}
+
+/// Zeroes, through `card`, the mapping of the buffer at `placed` (the
+/// buffer's own length, the copy's size or more), what a range placed
+/// before still holds of the copy before it, from byte `written` to the
+/// mapping's last, then runs the store fence: before the buffer is handed
+/// out. Nothing for a fresh range (zeroed already, by the host). Written,
+/// never read (`crate::cardwrite`).
+fn zero_placed_again<H: 'static>(placed: &Placed<H>, card: &crate::cardwrite::CardBytes, written: u64) {
+    if !placed.again() {
+        return;
+    }
+    let from = usize::try_from(written).map_or(card.len(), |written| written.min(card.len()));
+    card.zero(from, card.len() - from);
+    crate::cardwrite::fence();
+}
+
 /// Zeroes the `size` bytes at `data`, the mapping of the buffer at
 /// `placed`, if its range was placed before (a fresh range is zeroed
 /// already, by the host).
@@ -703,10 +833,11 @@ unsafe fn zero_again<H: 'static>(placed: &Placed<H>, data: *mut u8, size: u64) {
 
 /// The properties of a heap of `set`: the card's memory, or for
 /// [`Set::Shared`] the PC's memory with write-back pages, as
-/// `Host::shared_buffer`'s committed buffers.
+/// `Host::shared_buffer`'s committed buffers, or for [`Set::Mapped`] card
+/// memory the CPU maps.
 fn properties(set: Set) -> D3D12_HEAP_PROPERTIES {
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0,
+        D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_MEMORY_POOL_L0,
     };
     match set {
         Set::Owned | Set::Card => D3D12_HEAP_PROPERTIES {
@@ -719,6 +850,10 @@ fn properties(set: Set) -> D3D12_HEAP_PROPERTIES {
             MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
             ..Default::default()
         },
+        Set::Mapped => D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+            ..Default::default()
+        },
     }
 }
 
@@ -728,6 +863,7 @@ fn make(set: Set) -> Option<ID3D12Heap> {
         Set::Owned => &COUNTS,
         Set::Card => &CARD_COUNTS,
         Set::Shared => &SHARED_COUNTS,
+        Set::Mapped => &MAPPED_COUNTS,
     };
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
@@ -739,7 +875,7 @@ fn make(set: Set) -> Option<ID3D12Heap> {
     // SAFETY: plain creation.
     let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.as_ref().ok().and(heap) else {
-        static SAID: [std::sync::Once; 3] = [const { std::sync::Once::new() }; 3];
+        static SAID: [std::sync::Once; 4] = [const { std::sync::Once::new() }; 4];
         SAID[set as usize].call_once(|| {
             tracing::warn!(error = ?made.err(), ?set, "host copies: no heap to place them in: each is made on its own (said once)")
         });
@@ -750,7 +886,7 @@ fn make(set: Set) -> Option<ID3D12Heap> {
     // `Host::shared_buffer`); the owned copies' heaps keep the default.
     match set {
         Set::Owned => {}
-        Set::Card => {
+        Set::Card | Set::Mapped => {
             crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
         }
         Set::Shared => {
@@ -762,6 +898,7 @@ fn make(set: Set) -> Option<ID3D12Heap> {
             Set::Owned => "host copies of memory the GPU owns",
             Set::Card => "host copies of buffer objects",
             Set::Shared => "host copies the CPU maps",
+            Set::Mapped => "host copies written in place",
         }
         .to_owned()
     });
@@ -839,6 +976,74 @@ mod tests {
             assert!(card_copy(ALIGN, true).is_none());
             assert!(shared_copy(ALIGN).is_none());
         }
+    }
+
+    /// The mapped set's heaps are card memory the CPU maps, with counts of
+    /// their own; nothing is placed for no bytes or past the largest size;
+    /// the counts line names the set.
+    #[test]
+    fn the_mapped_set_is_card_memory_the_cpu_maps_and_counts_apart() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_GPU_UPLOAD;
+        assert_eq!(properties(Set::Mapped).Type, D3D12_HEAP_TYPE_GPU_UPLOAD);
+        assert!(!std::ptr::eq(&MAPPED_COUNTS, &CARD_COUNTS));
+        assert!(!std::ptr::eq(&MAPPED_COUNTS, &SHARED_COUNTS));
+        assert!(!std::ptr::eq(&MAPPED_COUNTS, &COUNTS));
+        assert!(mapped_copy(0, true, 0, false).is_none());
+        assert!(mapped_copy(LARGEST + 1, true, 0, true).is_none());
+        tally(Set::Mapped, Ok(false));
+        // (Other tests may count meanwhile: only the shape is checked.)
+        assert!(counts_line().contains("mapped "));
+        // The other sets keep their rows of the counts.
+        assert_eq!((Set::Owned as usize, Set::Card as usize, Set::Shared as usize, Set::Mapped as usize), (0, 1, 2, 3));
+    }
+
+    /// A range placed before is zeroed through the mapping past what the
+    /// copy's first upload writes, with a store fence; a fresh range (the
+    /// host's zeros) is left alone, and nothing is written through the
+    /// mapping for it.
+    #[test]
+    fn a_range_placed_again_is_zeroed_past_what_its_first_upload_writes() {
+        let mapping = |memory: &mut Vec<u8>| {
+            // SAFETY: the test's own bytes, written by this thread only.
+            unsafe { crate::cardwrite::CardBytes::new(memory.as_mut_ptr(), memory.len()) }.expect("a mapping")
+        };
+        let fences = crate::cardwrite::FENCES.get();
+        let mut fresh = vec![0xAAu8; 4096];
+        zero_placed_again(&placed_for_tests(false), &mapping(&mut fresh), 100);
+        assert!(fresh.iter().all(|&b| b == 0xAA), "a fresh range: nothing to zero");
+        assert_eq!(crate::cardwrite::FENCES.get(), fences, "and nothing stored");
+        let mut again = vec![0xAAu8; 4096];
+        zero_placed_again(&placed_for_tests(true), &mapping(&mut again), 100);
+        assert!(again[..100].iter().all(|&b| b == 0xAA), "what the first upload writes is not written twice");
+        assert!(again[100..].iter().all(|&b| b == 0), "all the rest of the buffer, to its last byte");
+        assert_eq!(crate::cardwrite::FENCES.get(), fences + 1, "the store fence, before the buffer is handed out");
+        let mut whole = vec![0xAAu8; 4096];
+        zero_placed_again(&placed_for_tests(true), &mapping(&mut whole), 0);
+        assert!(whole.iter().all(|&b| b == 0), "no first upload said: the whole buffer");
+        let mut past = vec![0xAAu8; 4096];
+        zero_placed_again(&placed_for_tests(true), &mapping(&mut past), 5000);
+        assert!(past.iter().all(|&b| b == 0xAA), "a first upload of the whole mapping or more: nothing left to zero");
+    }
+
+    /// `mapped_copy` hands the range to the buffer placed in it (so the
+    /// range comes back when the host destroys the buffer, not when the
+    /// copy lets go of its place), then maps the buffer, and zeroes a range
+    /// placed before ahead of handing the buffer out.
+    #[test]
+    fn a_mapped_copy_hands_its_range_to_its_buffer_and_is_zeroed_before_it_is_handed_out() {
+        let source = include_str!("ownedslab.rs").replace("\r\n", "\n");
+        let from = source.find("\npub(crate) fn mapped_copy(").expect("the function");
+        let body = &source[from..from + source[from..].find("\n}\n").expect("its end")];
+        let at = |what: &str| {
+            assert_eq!(body.matches(what).count(), 1, "`{what}` once in:\n{body}");
+            body.find(what).unwrap()
+        };
+        let held = at(".filter(|buffer| crate::poolheap::hold(buffer, &heap) && attach(buffer, &mut placed))");
+        let mapped = at("crate::cardwrite::map_whole(&buffer)");
+        // At the function's own depth: under no condition of its own.
+        let zeroed = at("\n    zero_placed_again(&placed, &card, written);\n");
+        let out = at("Some((buffer, card, placed))");
+        assert!(held < mapped && mapped < zeroed && zeroed < out, "{body}");
     }
 
     #[test]
@@ -928,6 +1133,9 @@ mod tests {
         let lock = |m: &'static Mutex<Slabs<ID3D12Heap>>| m.lock().unwrap_or_else(|e| e.into_inner()).defer.is_some();
         assert!(lock(&CARD));
         assert!(lock(&SHARED));
+        // The mapped set too (`LEONIDA_HOSTCOPY_INPLACE`): without it every
+        // range let go would be lost to its heap.
+        assert!(lock(&MAPPED));
         assert!(!lock(&SLABS));
     }
 
@@ -1349,7 +1557,7 @@ mod tests {
         tally(Set::Card, Err(Refusal::Limit));
         let line = counts_line();
         // (Other tests may count meanwhile: only the shape is checked.)
-        assert!(line.contains("card ") && line.contains("shared ") && line.contains("owned "), "{line}");
+        assert!(line.contains("card ") && line.contains("shared ") && line.contains("owned ") && line.contains("mapped "), "{line}");
         assert!(line.contains("at the limit") && line.contains("past 1 MiB") && line.contains("by the host"), "{line}");
     }
 }

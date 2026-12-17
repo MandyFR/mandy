@@ -87,12 +87,18 @@ fn build() -> &'static [u8; 32] {
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`leonida_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(leonida_shader::emit::host_nvidia())]);
+        // And whether it has 16-bit operations of its own (`leonida_shader::emit::passes::native_f16`).
+        hash.update(&[u8::from(leonida_shader::emit::host_native_16bit())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
         // (`LEONIDA_HALF_PAIRS` by the level it gives on this host: its default follows the host's card
         // and whether it runs under Wine, known once the host is made)
         hash.update(&switches(|name| std::env::var_os(name), leonida_shader::emit::hpairs::default_on()));
+        // And whether a table list's words hold the shifts of raw views.
+        hash.update(&[u8::from(leonida_shader::emit::packed_shifts())]);
+        // And whether compute programs have them, and their constants, in their root.
+        hash.update(&[u8::from(leonida_shader::emit::root_tables())]);
         // And which clean-up passes ran over the translated code.
         hash.update(&leonida_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
@@ -337,9 +343,15 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, v);
         }
     }
-    for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs] {
+    for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs, &s.table_lists] {
         word(&mut out, slots.len() as u32);
         out.extend(slots);
+    }
+    word(&mut out, s.root_constants.len() as u32);
+    for c in &s.root_constants {
+        for value in [u32::from(c.table), u32::from(c.entry), u32::from(c.reg), c.end] {
+            word(&mut out, value);
+        }
     }
     word(&mut out, s.root_indexed_views.len() as u32);
     for view in &s.root_indexed_views {
@@ -431,6 +443,17 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     let root_cbvs = r.list()?;
     let root_srvs = r.list()?;
     let root_uavs = r.list()?;
+    let table_lists = r.list()?;
+    let n = r.word()? as usize;
+    let mut root_constants = Vec::with_capacity(n.min(16));
+    for _ in 0..n {
+        root_constants.push(leonida_shader::emit::RootConstants {
+            table: u8::try_from(r.word()?).ok()?,
+            entry: u16::try_from(r.word()?).ok()?,
+            reg: u8::try_from(r.word()?).ok()?,
+            end: r.word()?,
+        });
+    }
     let n = r.word()? as usize;
     let mut root_indexed_views = Vec::with_capacity(n.min(256));
     for _ in 0..n {
@@ -473,6 +496,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_cbvs,
         root_srvs,
         root_uavs,
+        table_lists,
+        root_constants,
         root_indexed_views,
         half_views,
         half_accesses,
@@ -549,6 +574,8 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             samplers: Vec::new(),
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
+            table_lists: Vec::new(),
+            root_constants: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
@@ -613,6 +640,8 @@ pub(crate) fn stub_translation(tag: u8) -> HostShader {
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
+        table_lists: Vec::new(),
+        root_constants: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),

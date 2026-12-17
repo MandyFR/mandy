@@ -87,6 +87,35 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     })
 }
 
+/// Compute programs that get more LDS than their header allocates
+/// (`native::ComputeIo::lds_bytes`): (the length and the FNV-1a of the program's code as
+/// stored, the bytes of thread-group shared memory the program has on the host). For code that
+/// [`CODE`] changes, on every host, to keep more in LDS than the title's build of the program
+/// does, and keyed as those rules are so that the two cannot part: the lowering takes an LDS
+/// address to be inside the program's LDS (the shortcut at `lower`'s `ds_*` instructions). What
+/// each program keeps there: with the entries.
+const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+/// [`LDS_BYTES`]' entry for a program's code as stored.
+fn lds_rule(code: &[u8]) -> Option<u32> {
+    let len = code.len();
+    if !LDS_BYTES.iter().any(|e| e.0 == len) {
+        return None;
+    }
+    lds_rule_for_key(len, code_key(code))
+}
+
+/// [`lds_rule`] of a program whose code has `len` bytes and [`code_key`] `fnv`.
+fn lds_rule_for_key(len: usize, fnv: u64) -> Option<u32> {
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+}
+
+/// The LDS of a compute program, in bytes: [`LDS_BYTES`]' for its code (as stored), or what
+/// its header allocates.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    lds_rule(code).unwrap_or_else(|| cs.lds_bytes())
+}
+
 /// What is overridden for one program. The default overrides nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Rules {
@@ -132,6 +161,77 @@ pub(super) fn rules(c: &Container) -> Rules {
         return Rules::default();
     };
     row.2
+}
+
+/// The programs whose legacy multiplies are translated soundly
+/// ([`super::passes::with_sound_legacy_muls`]) where `LEONIDA_FLM3` is on: they multiply zero
+/// factors read from memory with HDR values that can be infinite (bloom, spatial and temporal
+/// filters, screen probes, shadow masks and their denoising, the final gathers of global
+/// illumination, two decal programs), and went wrong in another port without the zero test.
+// Adapted: see docs/credits.md.
+const SOUND_LEGACY_MULS: &[u64] = &[
+    0x03546d9c50d82518,
+    0x0a5ecfee6b79e13b,
+    0x0b922bb75dab88ed,
+    0x0ea6fac38d096770,
+    0x1069ceb574bc92ca,
+    0x16a299aaa23d8bfb,
+    0x17e736204a05a105,
+    0x24da8a76ee9d2bda,
+    0x27eda70a9b51b1b7,
+    0x2c3592e9bbad543f,
+    0x2d16a9b30ad8b6bb,
+    0x2da4beb386509b77,
+    0x2dc364df5d3278b8,
+    0x2f0101814913d7df,
+    0x2fc5d11ece80c884,
+    0x34992f2b65a789a5,
+    0x349b369241a4a2c0,
+    0x34fb51b8a0312e82,
+    0x3e55d5ea47dbcfb1,
+    0x4031c6c05fa7ec48,
+    0x441c0b3940ddfa2d,
+    0x488b12f581b37bfc,
+    0x5053352ac4370ca1,
+    0x51b2cf55e244b3f5,
+    0x53f242cb822600f4,
+    0x559fb027c6d5b1db,
+    0x58eaf4a171102e0a,
+    0x5964b734c70b91eb,
+    0x5cf00dc39042edaf,
+    0x63381c3250b287fa,
+    0x6547aeeef562cc81,
+    0x6fad2980c2774c90,
+    0x71883e40620a567a,
+    0x773e5dd5d74eba77,
+    0x78f54f95839e3adf,
+    0x81c535cf85fd9fd5,
+    0x84cab312955c0693,
+    0x8cb27ccf2d50c606,
+    0x93cbd0fbe56c13e3,
+    0x940c2635dc1312f4,
+    0x9a33a94e28209a2f,
+    0xa1f08b8b7d514a39,
+    0xaa234683ca380edb,
+    0xac0a990d1e4100f9,
+    0xb8b848e6fed7f700,
+    0xb92705a8d54e0bdc,
+    0xb96880482a17f632,
+    0xc256ba4a5ae07ebe,
+    0xc4183d3cbee28e8e,
+    0xc89f7bd38af4f529,
+    0xca51795af843817e,
+    0xd101b70715dbf2ce,
+    0xdce085c07b9414b6,
+    0xdf5831eb7400953d,
+    0xe57ca0144ecd8f70,
+    0xefb3e6d88a347c60,
+    0xff6fdf23ce0b9048,
+];
+
+/// Whether the legacy multiplies of `c` are translated soundly ([`SOUND_LEGACY_MULS`]).
+pub(super) fn sound_legacy_muls(c: &Container) -> bool {
+    SOUND_LEGACY_MULS.binary_search(&hash(c)).is_ok()
 }
 
 thread_local! {
@@ -324,6 +424,51 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs whose point samples through an immediate sampler that rounds (truncation bit clear)
+/// move their coordinates up by 1/512 of a texel, half the 1/256 grid read back on PC RDNA2 (the
+/// console's own is not measured), so the host reads the texel that grid rounds to at an edge
+/// (`lower`, `point_rounds`). Each entry's comment says which samples read at texel edges and
+/// what reading the texel before them breaks.
+const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+
+/// The translated local shadow-atlas programs whose byte layout is rewritten in IR from
+/// `class << 6 | value` to `value << 2 | class` so all nine shadow-atlas shaders stay
+/// layout-consistent with the two `code.rs` translated writers (0xeb9a057a81d18c42,
+/// 0xe6ac855a4cddb16d).
+const SHADOW_ATLAS_LAYOUT: &[u64] = &[
+    0x002e_93a6_cc2a_a355,
+    0x07c9_3bfb_77fe_cebb,
+    0x0e64_f14f_ae06_0d04,
+    0x96cc_b14e_f981_fd85,
+    0xdbdb_f362_9872_7135,
+    0xb1eb_5db3_61c1_0621,
+    0xc078_2359_1d4c_66c0,
+];
+
+/// Submerged volume transmission compute pass that partitions 3D volume XY columns by dispatch
+/// group using shared half-open cell boundaries for non-native render/volume aspect ratios.
+const SUBMERGED_VOLUME_COLUMNS: u64 = 0x926c_46ba_b3b8_6bd6;
+
+/// Decal passes that guard transcendental reciprocals and square roots against non-finite outputs:
+/// `1` guards `v_rsq_f32`/`v_sqrt_f32`; `2` also guards `v_rcp_f32`.
+const DECAL_FINITE_MATH: &[(u64, u8)] = &[
+    (0xb968_8048_2a17_f632, 1),
+    (0xc418_3d3c_bee2_8e8e, 2),
+];
+
+/// Programs whose raw buffer loads by lanes outside EXEC stay at byte 0
+/// (`lower::with_idle_raw_loads`): such a lane's address register holds anything.
+const IDLE_RAW_LOADS: &[u64] = include!("by_hash/idle_raw_loads.rs");
+
+/// Whether the program in `c` is one of [`IDLE_RAW_LOADS`].
+pub(super) fn idle_raw_loads(c: &Container) -> bool {
+    idle_raw_loads_of(hash(c))
+}
+
+fn idle_raw_loads_of(h: u64) -> bool {
+    IDLE_RAW_LOADS.contains(&h)
+}
+
 /// Programs whose scalar buffer reads (`s_buffer_load_dword*`) of a table's SRV at an offset
 /// the code computes must stop at the title's view (`Lower::smem`): each such entry is taken
 /// as a slot alone (`HostShader::slot_views`), so the host binds a raw view with the title's
@@ -351,10 +496,18 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`ROUNDED_POINT_SAMPLES`].
+    pub rounded_points: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// [`SHADOW_ATLAS_LAYOUT`]: rewrite shadow-atlas packing/unpacking to `value << 2 | class`.
+    pub shadow_atlas: bool,
+    /// [`SUBMERGED_VOLUME_COLUMNS`]: partition 3D volume XY columns by dispatch group.
+    pub submerged_volume_columns: bool,
+    /// [`DECAL_FINITE_MATH`]: 0 off, 1 guard `rsq`/`sqrt`, 2 guard `rsq`/`sqrt`/`rcp`.
+    pub decal_finite_math: u8,
 }
 
 /// The lowering details of the program in `c`.
@@ -372,10 +525,17 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+        uint_buffer: matches!(
+            h,
+            0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272 | 0xeae3498e6553afa8 | 0xb8f3f7979d6bbc50
+        )
             .then_some((4, 480)),
+        shadow_atlas: SHADOW_ATLAS_LAYOUT.contains(&h),
+        submerged_volume_columns: h == SUBMERGED_VOLUME_COLUMNS,
+        decal_finite_math: DECAL_FINITE_MATH.iter().find(|e| e.0 == h).map_or(0, |e| e.1),
     }
 }
 
@@ -391,8 +551,12 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            rounded_points: false,
             bounded_scalar_reads: false,
             uint_buffer: None,
+            shadow_atlas: false,
+            submerged_volume_columns: false,
+            decal_finite_math: 0,
         }) };
 }
 
@@ -474,9 +638,9 @@ fn scoped_own_bits_digest() -> &'static [u8; 32] {
     scoped_digest(&DIGEST, crate::SCOPED_OWN_BITS)
 }
 
-fn scoped_sites_plan_digest() -> &'static [u8; 32] {
+fn scoped_sites_derive_digest() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_SITES_PLAN)
+    scoped_digest(&DIGEST, crate::SCOPED_SITES_DERIVE)
 }
 
 fn scoped_pairs_digest() -> &'static [u8; 32] {
@@ -510,7 +674,7 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
 
 /// The rules by hash and optional subsystem sources that apply to `container`,
 /// as one digest (tags 1–7 for rules/tables, and tags 11–17 for scoped
-/// subsystems: `rayquery.rs` + `sites/plan.rs` for `sites`, `alike.rs` for
+/// subsystems: `rayquery.rs` + `sites/derive.rs` for `sites`, `alike.rs` for
 /// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
 /// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32,
 /// `intersect.rs` for BVH ops, `lower/perm.rs` for `v_perm_b32`/`v_movrel*`,
@@ -558,7 +722,7 @@ fn rules_digest(
         r,
         host_wave32,
         scoped_rayquery_digest(),
-        scoped_sites_plan_digest(),
+        scoped_sites_derive_digest(),
         scoped_alike_digest(),
         scoped_own_bits_digest(),
         scoped_pairs_digest(),
@@ -577,7 +741,7 @@ fn rules_digest_with_scoped(
     r: Rules,
     host_wave32: bool,
     scoped_rayquery: &[u8; 32],
-    scoped_sites_plan: &[u8; 32],
+    scoped_sites_derive: &[u8; 32],
     scoped_alike: &[u8; 32],
     scoped_own_bits: &[u8; 32],
     scoped_pairs: &[u8; 32],
@@ -610,6 +774,12 @@ fn rules_digest_with_scoped(
         f.bool(*every_host);
         any = true;
     }
+    // [`LDS_BYTES`], by the same key
+    if let Some(bytes) = program.and_then(|p| lds_rule(&p.code)) {
+        push_tag!(23);
+        f.u32(bytes);
+        any = true;
+    }
     // [`TABLE`], by the code's key
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
@@ -640,7 +810,8 @@ fn rules_digest_with_scoped(
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, uint_buffer,
+            rounded_points, bounded_scalar_reads, uint_buffer, shadow_atlas, submerged_volume_columns,
+            decal_finite_math,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -665,17 +836,34 @@ fn rules_digest_with_scoped(
         if bounded_scalar_reads {
             f.u64(9);
         }
+        if rounded_points {
+            f.u64(10);
+        }
+        if shadow_atlas {
+            f.u64(19);
+        }
+        if submerged_volume_columns {
+            f.u64(20);
+        }
+        if decal_finite_math != 0 {
+            f.u64(21);
+            f.u8(decal_finite_math);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
         push_tag!(5);
         any = true;
     }
+    if idle_raw_loads_of(h) {
+        push_tag!(22);
+        any = true;
+    }
     if stripped_gone_of(h) {
         push_tag!(6);
         any = true;
     }
-    // (tag 7 + tag 11 for scoped `emit/rayquery.rs` and `emit/sites/plan.rs`)
+    // (tag 7 + tag 11 for scoped `emit/rayquery.rs` and `emit/sites/derive.rs`)
     let has_site = super::sites::feed(h, &mut f);
     if has_site {
         #[cfg(test)]
@@ -684,7 +872,9 @@ fn rules_digest_with_scoped(
         }
         push_tag!(11);
         f.bytes(scoped_rayquery);
-        f.bytes(scoped_sites_plan);
+        f.bytes(scoped_sites_derive);
+        f.bool(super::sites::skip_procedural());
+        f.bool(super::sites::committed_guard());
         any = true;
     }
     if l.alike {
@@ -780,6 +970,11 @@ impl Feed {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_programs_of_sound_legacy_products_are_sorted() {
+        assert!(super::SOUND_LEGACY_MULS.is_sorted_by(|a, b| a < b));
+    }
+
     use super::*;
 
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
@@ -822,7 +1017,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 7);
+        assert_eq!(aux.len(), 8);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -1041,7 +1236,7 @@ mod tests {
 
         let ref_out = eval(&base);
         // Expected changed indices when each scoped module digest flips:
-        // 0:rayquery -> [0], 1:sites/plan -> [0], 2:alike -> [1], 3:own_bits -> [2],
+        // 0:rayquery -> [0], 1:sites/derive -> [0], 2:alike -> [1], 3:own_bits -> [2],
         // 4:pairs -> [3], 5:intersect -> [4], 6:perm -> [5], 7:counted -> [0, 6]
         let expected: [&[usize]; 8] = [&[0], &[0], &[1], &[2], &[3], &[4], &[5], &[0, 6]];
         for (slot, want_changed) in expected.iter().enumerate() {
@@ -1121,6 +1316,59 @@ mod tests {
         assert_eq!(w64_flip, w64_base);
     }
 
+    /// An entry of [`LDS_BYTES`] goes with code [`CODE`] replaces on every host (the header's
+    /// LDS is right for the title's own code), in a header's 512-byte steps and inside the
+    /// 32 KiB a host group may have.
+    #[test]
+    fn lds_bytes_go_with_replaced_code() {
+        for &(len, fnv, bytes) in LDS_BYTES {
+            assert!(
+                CODE.iter().any(|r| r.len == len && r.fnv == fnv && r.every_host),
+                "{len} bytes, {fnv:#018x}: LDS for code no rule of CODE replaces on every host"
+            );
+            assert!(
+                bytes.is_multiple_of(512) && bytes <= 32 * 1024,
+                "{fnv:#018x}: {bytes} bytes of LDS"
+            );
+            assert_eq!(LDS_BYTES.iter().filter(|e| e.0 == len && e.1 == fnv).count(), 1);
+            assert_eq!(lds_rule_for_key(len, fnv), Some(bytes));
+        }
+        let s_endpgm_s_nop = [0x00, 0x00, 0x81, 0xBF, 0x00, 0x00, 0x80, 0xBF];
+        assert_eq!(lds_rule(&s_endpgm_s_nop), None);
+        let header = crate::native::ComputeIo { rsrc2: 3 << 15, threads: [8, 8, 1] };
+        assert_eq!(lds_bytes(&s_endpgm_s_nop, &header), 1536);
+    }
+
+    /// A list's word holds its slot and the shift of the slot's raw view; one that names bytes by
+    /// their place, and one whose slot shows no raw view, are left as they are.
+    #[test]
+    fn a_word_holds_the_shift_of_its_slot() {
+        use crate::emit::{BYTES_IN_HEAP, PACKED_SHIFT_BITS, SHIFT_STRUCTURE, pack_shift};
+        for slot in [0, 606_783, 999_999, (1 << 21) - 1] {
+            for shift in [0, 4, 8, 12] {
+                let word = pack_shift(slot, |s| if s == slot { shift } else { 99 });
+                assert_eq!((word & !PACKED_SHIFT_BITS, word >> 27 & 12), (slot, shift));
+            }
+            assert_eq!(pack_shift(slot, |_| SHIFT_STRUCTURE), slot);
+        }
+        assert_eq!(pack_shift(BYTES_IN_HEAP | 42, |_| 12), BYTES_IN_HEAP | 42);
+    }
+
+    /// The programs of the shadow atlas, the submerged volume, the decals and the sun shadow's
+    /// pyramid reach the lowering, each with a key of its own.
+    #[test]
+    fn the_image_rules_reach_the_lowering() {
+        assert_eq!(SHADOW_ATLAS_LAYOUT.len(), 7);
+        assert!(SHADOW_ATLAS_LAYOUT.iter().all(|&h| lowering_of(h).shadow_atlas));
+        assert!(lowering_of(SUBMERGED_VOLUME_COLUMNS).submerged_volume_columns);
+        assert!(DECAL_FINITE_MATH.iter().all(|&(h, n)| lowering_of(h).decal_finite_math == n));
+        assert!(ROUNDED_POINT_SAMPLES.iter().all(|&h| lowering_of(h).rounded_points));
+        assert_eq!(lowering_of(0), Lowering::default());
+        for h in SHADOW_ATLAS_LAYOUT.iter().chain(ROUNDED_POINT_SAMPLES).chain(IDLE_RAW_LOADS).chain([&SUBMERGED_VOLUME_COLUMNS]) {
+            assert_ne!(rules_digest(*h, None, Rules::default(), false, None), rules_digest(0, None, Rules::default(), false, None));
+        }
+    }
+
     #[test]
     fn digest_injective_over_tables() {
         let mut all_hashes: Vec<u64> = WHOLE
@@ -1157,6 +1405,7 @@ mod tests {
                 let eq_vals = rule_of(h1) == rule_of(h2)
                     && lowering_of(h1) == lowering_of(h2)
                     && idle_lds_reads_of(h1) == idle_lds_reads_of(h2)
+                    && idle_raw_loads_of(h1) == idle_raw_loads_of(h2)
                     && stripped_gone_of(h1) == stripped_gone_of(h2)
                     && site_digest(h1) == site_digest(h2);
                 assert_eq!(d1 == d2, eq_vals, "digest equality mismatch for {h1:#018x} vs {h2:#018x}");
