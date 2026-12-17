@@ -1112,7 +1112,8 @@ mod tests {
             .env_remove("LEONIDA_WARM_LIBRARY")
             .env_remove("LEONIDA_HALF_PAIRS");
         for (key, value) in extra {
-            command.env(key, value);
+            // (An empty value: the variable is not set.)
+            if value.is_empty() { command.env_remove(key) } else { command.env(key, value) };
         }
         let out = output_retried(&mut command).unwrap_or_else(|e| panic!("{mode}: the test program did not start: {e}"));
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -1301,7 +1302,10 @@ mod tests {
     /// bytes in each make the list again (the replaced pipelines' blobs are named from their code: they are made before
     /// the title, not in the game), and so does switching them off; the same files in a folder moved elsewhere, or
     /// named in another spelling, make nothing. The book's fingerprint, which the precompile's marks follow, stays the
-    /// same throughout: a replacement update makes only the renamed blobs, not the whole list. Each start is a process
+    /// same whatever the folder holds: a replacement update makes only the renamed blobs, not the whole list. It is
+    /// another one with a folder than without, on purpose: the compute programs' tables leave their root while
+    /// replacements are used (`leonida_shader::emit::root_tables`). Without a folder it is the usual one, whether the
+    /// variable is unset or `0`, and one after the other makes nothing. Each start is a process
     /// of its own with the id's parts as the product computes them ([`Real`]'s identity and naming; the blobs taken as
     /// kept); the reader refuses these bytes with a warning, and the folder's files count all the same.
     #[test]
@@ -1351,6 +1355,8 @@ mod tests {
         let spelled = format!("{}/", elsewhere.replace('\\', "/"));
         run("the same folder spelled otherwise", &[("LEONIDA_SHADER_REPLACE", spelled.as_str())]);
         run("switched off", &[("LEONIDA_SHADER_REPLACE", "0")]);
+        run("no folder named", &[("LEONIDA_SHADER_REPLACE", "")]);
+        run("the folder named again", &[("LEONIDA_SHADER_REPLACE", elsewhere.as_str())]);
         let _ = std::fs::remove_dir_all(&root);
         let said: Vec<(&str, &str)> = starts.iter().map(|(what, made, _)| (*what, made.as_str())).collect();
         assert_eq!(
@@ -1366,11 +1372,31 @@ mod tests {
                 ("the same files moved elsewhere", "nothing"),
                 ("the same folder spelled otherwise", "nothing"),
                 ("switched off", "make"),
+                ("no folder named", "nothing"),
+                // (Its list was made above, and is still noted.)
+                ("the folder named again", "nothing"),
             ]
         );
+        let (without, with): (Vec<_>, Vec<_>) =
+            starts.iter().partition(|(what, ..)| matches!(*what, "switched off" | "no folder named"));
         assert!(
-            starts.iter().all(|(_, _, fingerprint)| *fingerprint == starts[0].2),
-            "the replacement shaders changed the book's fingerprint, which the precompile's marks follow: {starts:?}"
+            with.iter().all(|(_, _, fingerprint)| *fingerprint == with[0].2),
+            "what the folder holds changed the book's fingerprint, which the precompile's marks follow: {starts:?}"
+        );
+        // The usual fingerprint: the one of a PC that never had a folder. One named there for the first time makes the
+        // list again.
+        let never = sides_root("no-replacements");
+        let added = never.join("shader-replace");
+        std::fs::create_dir_all(&added).unwrap();
+        std::fs::write(added.join(first), b"one").unwrap();
+        let text = side_output(&never, "real-id", "made", &[("LEONIDA_SHADER_REPLACE", "")]);
+        let named = side_output(&never, "real-id", "made", &[]);
+        let _ = std::fs::remove_dir_all(&never);
+        assert!(named.lines().any(|l| l.trim() == "made make"), "a folder named for the first time: {named}");
+        let usual = text.lines().find_map(|l| l.strip_prefix("fingerprint ")).expect("a fingerprint line").trim();
+        assert!(
+            without.iter().all(|(_, _, fingerprint)| fingerprint == usual),
+            "a start without a folder has the usual fingerprint, {usual}: {starts:?}"
         );
     }
 
