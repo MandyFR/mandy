@@ -102,7 +102,9 @@ fn enqueue_ended_into(count: &Counts, now: Instant) {
 /// The calling thread's submission reached its lists (before
 /// `crate::heapfeed::before_lists`, which in place may wait).
 pub(crate) fn lists_reached() {
-    lists_reached_into(&COUNT, Instant::now());
+    if ENQUEUED.get().is_some() {
+        lists_reached_into(&COUNT, Instant::now());
+    }
 }
 
 /// The calling thread's title submission was held whole (its lists run

@@ -6171,6 +6171,7 @@ mod tests {
     #[test]
     #[ignore = "GPU: needs a D3D12 device; run only when no game is running"]
     fn the_fed_heaps_copy_is_mapped_only_when_asked_and_possible() {
+        let _one = crate::cardwrite::tests::one_device_test();
         let host = host().expect("a D3D12 device");
         let possible =
             host.card_mapped_kind() == Some(crate::cardwrite::MappedKind::GpuUpload) && !crate::host::on_wine();
@@ -6287,6 +6288,7 @@ mod tests {
     #[test]
     #[ignore = "GPU: needs a D3D12 device; run only when no game is running"]
     fn host_copies_are_made_mapped_only_when_asked_and_possible() {
+        let _one = crate::cardwrite::tests::one_device_test();
         let host = host().expect("a D3D12 device");
         match host.adapter_ids() {
             Some((vendor, device)) => println!("host: adapter vendor {vendor:#06x}, device {device:#06x}"),
@@ -6380,6 +6382,7 @@ mod tests {
     #[test]
     #[ignore = "GPU: needs a D3D12 device; run only when no game is running"]
     fn a_mapped_range_placed_again_waits_for_its_buffer_and_shows_none_of_the_copy_before() {
+        let _one = crate::cardwrite::tests::one_device_test();
         let host = host().expect("a D3D12 device");
         match host.adapter_ids() {
             Some((vendor, device)) => println!("host: adapter vendor {vendor:#06x}, device {device:#06x}"),
@@ -6479,6 +6482,7 @@ mod tests {
     #[test]
     #[ignore = "GPU: needs a D3D12 device; run only when no game is running"]
     fn a_host_copy_refused_in_card_memory_the_cpu_maps_is_made_and_fed_as_before() {
+        let _one = crate::cardwrite::tests::one_device_test();
         let host = host().expect("a D3D12 device");
         match host.adapter_ids() {
             Some((vendor, device)) => println!("host: adapter vendor {vendor:#06x}, device {device:#06x}"),
@@ -6702,6 +6706,7 @@ mod tests {
     #[test]
     #[ignore = "GPU: needs a D3D12 device; run only when no game is running"]
     fn an_upload_in_place_reaches_the_card_and_queues_no_send() {
+        let _one = crate::cardwrite::tests::one_device_test();
         let host = host().expect("a D3D12 device");
         match host.adapter_ids() {
             Some((vendor, device)) => println!("host: adapter vendor {vendor:#06x}, device {device:#06x}"),
@@ -6834,6 +6839,7 @@ mod tests {
     #[test]
     #[ignore = "GPU: needs a D3D12 device; run only when no game is running"]
     fn a_fed_heap_refused_in_card_memory_the_cpu_maps_is_counted_and_made_as_before() {
+        let _one = crate::cardwrite::tests::one_device_test();
         use crate::cardwrite::Tally;
         use crate::hostmem::Pool;
         let host = host().expect("a D3D12 device");

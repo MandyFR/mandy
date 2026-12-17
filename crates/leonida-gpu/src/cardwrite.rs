@@ -1197,6 +1197,15 @@ pub(crate) mod tests {
         }
     }
 
+    /// The device tests one at a time: they read and set process-wide
+    /// counts (copies alive, writes in place, sends queued), so two at once
+    /// would see each other's. Held for the test's length; a failed test
+    /// does not keep the others out.
+    pub(crate) fn one_device_test() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// References held on `resource`, this call's own left out.
     unsafe fn references(resource: &ID3D12Resource) -> u32 {
         let unknown: windows::core::IUnknown = resource.cast().expect("IUnknown");
@@ -1213,6 +1222,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "GPU: needs a D3D12 device with GPU_UPLOAD heaps; run only when no game is running"]
     fn a_mapping_keeps_its_buffer_alive() {
+        let _one = crate::cardwrite::tests::one_device_test();
         const LEAD: u64 = 1 << 16;
         const SIZE: u64 = 4 << 20;
         let mut ran = 0;
@@ -1268,6 +1278,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "GPU: needs a D3D12 device with GPU_UPLOAD heaps; run only when no game is running"]
     fn the_card_reads_what_was_written_through_the_mapping() {
+        let _one = crate::cardwrite::tests::one_device_test();
         const LEAD: u64 = 2 << 16;
         const SIZE: u64 = 64 << 20;
         const AT: usize = (1 << 20) + 12;

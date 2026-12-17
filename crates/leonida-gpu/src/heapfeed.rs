@@ -5786,6 +5786,7 @@ mod tests {
         #[test]
         #[ignore = "GPU: needs a D3D12 device with GPU_UPLOAD heaps; run only when no game is running"]
         fn the_card_reads_what_the_wide_copy_the_unlocked_write_and_a_shared_batch_wrote() {
+            let _one = crate::cardwrite::tests::one_device_test();
             use crate::cardwrite::tests::{card_holds, devices, gpu_upload, no_debug_layer_error};
             const SIZE: u64 = 16 << 20;
             static FLIGHT: WritesInFlight = WritesInFlight::new();
