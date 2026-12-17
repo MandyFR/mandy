@@ -502,9 +502,13 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
         {
             eprintln!("could not write {}: {error}", ini.display());
         }
+    } else if launch.use_mfg_unlocker {
+        // On, and no file of it: an RTX 40's unlocker is built into the game and needs none, but waits to be asked.
+        // On an RTX 20/30 the game then says the file is missing.
+        child.env("LEONIDA_MFG_UNLOCKER", "1");
     } else if mfg_off_said(launch, &settings::load_menu(&data)) {
         // The player's "off" is said to the game: it finds an unlocker in `mfg\` by itself and would turn it on
-        // for an RTX 20/30 otherwise. (Left unset when it is on but not found: the game reports that.)
+        // for an RTX 20/30 otherwise.
         child.env("LEONIDA_MFG_UNLOCKER", "0");
     }
     if let Some(size) = launch_resolution(config, &data, writes) {
@@ -3372,10 +3376,10 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         assert_eq!(env_value(&child, "LEONIDA_MFG_UNLOCKER").as_deref(), Some("0"));
 
-        // On but not found (no Streamline here): left unset, the game reports it.
+        // On without a file (no Streamline here, or an RTX 40, whose unlocker is built into the game): said too.
         config.launch.use_mfg_unlocker = true;
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
-        assert_eq!(env_value(&child, "LEONIDA_MFG_UNLOCKER"), None);
+        assert_eq!(env_value(&child, "LEONIDA_MFG_UNLOCKER").as_deref(), Some("1"));
 
         // Off in the launcher, on in the game's F1 menu: the F1 choice stands, nothing is said over it.
         config.launch.use_mfg_unlocker = false;
