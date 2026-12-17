@@ -270,9 +270,6 @@ impl Writer {
             }
         }
         let stop = Stop(self, std::cell::Cell::new((0, 0)));
-        if crate::perf_flags::buswrite_above_normal() {
-            above_normal();
-        }
         loop {
             let (seq, job) = {
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -292,18 +289,6 @@ impl Writer {
             // were told: a wait does not pay for its teardown.
             drop(job);
         }
-    }
-}
-
-/// The calling thread at above-normal priority
-/// (`LEONIDA_BUSWRITE_ABOVE_NORMAL`): the writer is on the submissions'
-/// path, and the title's threads should not keep it off a core.
-fn above_normal() {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
-        // SAFETY: the pseudo-handle of the calling thread.
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
     }
 }
 
@@ -693,28 +678,29 @@ mod tests {
         assert!(c.longest <= c.waited);
     }
 
-    /// The calling thread is at above-normal priority after it, and the
-    /// writer's thread asks for it, under its switch, before its first job.
+    /// The writer's thread runs its jobs at the priority it started with
+    /// (normal): raised above normal, it made its waits and the frames'
+    /// tails longer on an RTX 3090 at 2560x1440 output, DLSS Performance.
     #[test]
-    fn above_normal_raises_the_calling_threads_priority_and_the_writer_asks_for_it() {
+    fn the_writers_thread_runs_its_jobs_at_normal_priority() {
         #[cfg(windows)]
         {
-            use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
-            let got = std::thread::spawn(|| {
-                above_normal();
-                // SAFETY: the pseudo-handle of the calling thread.
-                unsafe { GetThreadPriority(GetCurrentThread()) }
-            })
-            .join()
-            .expect("the thread");
-            assert_eq!(got, THREAD_PRIORITY_ABOVE_NORMAL);
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_NORMAL};
+            /// A destination that notes the priority of the thread that writes.
+            struct Priority(Mutex<Option<i32>>);
+            impl Dest for Priority {
+                fn put(&self, _: usize, _: usize, _: usize) -> bool {
+                    // SAFETY: the pseudo-handle of the calling thread.
+                    *self.0.lock().unwrap() = Some(unsafe { GetThreadPriority(GetCurrentThread()) });
+                    true
+                }
+            }
+            let w = a_writer(1 << 20);
+            let seen = Arc::new(Priority(Mutex::new(None)));
+            let seq = w.push(Job { dest: seen.clone(), at: 0, src: 0, len: 1 }).ok().expect("pushed");
+            w.wait_for(seq);
+            assert_eq!(*seen.0.lock().unwrap(), Some(THREAD_PRIORITY_NORMAL));
         }
-        let code = include_str!("buswrite.rs").replace("\r\n", "\n");
-        let from = code.find("\n    fn serve(").expect("serve");
-        let body = &code[from..from + code[from..].find("\n    }\n").expect("its end")];
-        let asked = body.find("if crate::perf_flags::buswrite_above_normal() {\n            above_normal();").expect("asked");
-        let first = body.find("loop {").expect("the jobs' loop");
-        assert!(asked < first, "{body}");
     }
 
     /// The host submission's wait is the host copies' writer's.
