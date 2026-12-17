@@ -190,23 +190,6 @@ const PACKAGES: &[Package] = &[
         signer: None,
     },
     Package {
-        id: "dlss-rr",
-        title: "NVIDIA DLSS Ray Reconstruction 310.9.16",
-        detail: "DLSS Ray Reconstruction denoiser (nvngx_dlssd.dll) for GeForce RTX.",
-        folder: "dlss",
-        source: Source::Files {
-            base: "https://github.com/NVIDIA/DLSS/raw/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel",
-        },
-        members: &[Member::new(
-            "nvngx_dlssd.dll",
-            "",
-            "b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee",
-        )],
-        on_request: false,
-        license: None,
-        signer: None,
-    },
-    Package {
         id: "fsr",
         title: "AMD FidelityFX 2.4.0",
         detail: "FSR upscaling and universal 2× frame generation for any Direct3D 12 GPU.",

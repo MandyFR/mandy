@@ -3,7 +3,6 @@
   "At the driver's 512 MiB: the game fills it and the device is lost (0x887A0005). PLAY asks to raise it.": "Com os 512 MiB padrão do driver, o jogo enche o cache e o dispositivo é perdido (0x887A0005). JOGAR pede para aumentar.",
   "Choose the game folder in Settings → Game & Paths first.": "Escolha primeiro a pasta do jogo em Configurações → Jogo e pastas.",
   "Could not be read.": "Não foi possível ler.",
-  "DLSS Ray Reconstruction denoiser (nvngx_dlssd.dll) for GeForce RTX.": "Redutor de ruído DLSS Ray Reconstruction (nvngx_dlssd.dll) para GeForce RTX.",
   "DLSS upscaling and frame generation for GeForce RTX.": "Upscaling e geração de quadros DLSS para GeForce RTX.",
   "Every file of the package is there with its size.": "Todos os arquivos do pacote estão presentes, com o tamanho certo.",
   "FSR upscaling and universal 2× frame generation for any Direct3D 12 GPU.": "Upscaling FSR e geração de quadros 2× universal para qualquer GPU Direct3D 12.",

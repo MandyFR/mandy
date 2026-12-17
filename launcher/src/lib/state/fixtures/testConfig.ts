@@ -13,7 +13,7 @@ export const TEST_LAUNCH: LaunchOptions = {
   useMfgUnlocker: false,
   mfgUnlocker: '',
   displayMode: 'default',
-  hdr: 'default',
+  hdr: 'off',
   advanced: '',
 }
 

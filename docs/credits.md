@@ -134,7 +134,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   heap pass leaves a held slot as it is (`crates/leonida-gpu/src/draw.rs`).
   The same version's RX 7600M XT (`0x73F0`) not taken for an RX 6000 card (`rdna2_device`).
   Its `0f331e0` (v0.7.6, GPL-3.0-or-later) is the source of the long render phases started first
-  (`LEONIDA_PHASES_LONG_FIRST`, on by default since 2.0.8, `apps/leonida/src/subrender/longfirst.rs`): the choice of the
+  (`LEONIDA_PHASES_LONG_FIRST`, on by default since 2.1.0, `apps/leonida/src/subrender/longfirst.rs`): the choice of the
   longest ready task at the moment a recording thread takes one (its `lpt_worker_lock_and_pick`), the phases' moving
   average (`ema_blend`) and the two threads that keep the title's order (`hoist_room`), adapted. Written here: the
   margin between near equals, the keyed table, the order kept for the view heap's buffer pass

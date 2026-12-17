@@ -310,7 +310,7 @@ pub(crate) fn opt_barrier_coalesce() -> bool {
 
 /// Whether to install the detour of the title's spinning fence wait on
 /// supported builds (`LEONIDA_OPT_FENCE_WAIT`; off by default, `1` turns it
-/// on: the settings measured for version 2.0.8 leave the title's own wait).
+/// on: the settings measured for version 2.1.0 leave the title's own wait).
 pub fn opt_fence_wait() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_asked(&ON, "LEONIDA_OPT_FENCE_WAIT", "title fence wait on WaitOnAddress")
@@ -922,7 +922,7 @@ pub(crate) fn bufobj_written_pages() -> bool {
 
 /// Whether a console sampler's secondary level bias is added to its first, as
 /// the console does (`LEONIDA_SECONDARY_MIP_BIAS`, `crate::sampler`; on by
-/// default, `0` leaves it out, as before 2.0.8).
+/// default, `0` leaves it out, as before 2.1.0).
 pub(crate) fn secondary_mip_bias() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_default_on(&ON, "LEONIDA_SECONDARY_MIP_BIAS", "the console samplers' secondary mip bias is added")

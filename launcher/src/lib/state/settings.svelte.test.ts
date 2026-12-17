@@ -17,7 +17,7 @@ const launch: LaunchOptions = {
   useMfgUnlocker: false,
   mfgUnlocker: '',
   displayMode: 'default',
-  hdr: 'default',
+  hdr: 'off',
   advanced: '',
 }
 
@@ -138,7 +138,7 @@ describe('the starting state', () => {
     b.config.theme.preset = 'obsidian'
     expect(new SettingsStore({ commands: setup().commands as never }, b).theme).toBe('ocean')
   })
-  test('a config saved before Display mode and HDR reads them as Game default, and the next write carries them', async () => {
+  test('a config saved before Display mode and HDR reads them at their defaults, and the next write carries them', async () => {
     const { commands } = setup()
     const b = boot()
     const older = b.config.launch as Partial<LaunchOptions>
@@ -146,12 +146,12 @@ describe('the starting state', () => {
     delete older.hdr
     const store = new SettingsStore({ commands: commands as never }, b)
     expect(store.config.launch.displayMode).toBe('default')
-    expect(store.config.launch.hdr).toBe('default')
+    expect(store.config.launch.hdr).toBe('off')
     expect(store.modifiedCount('graphics')).toBe(0)
     store.setLaunch('textureSharpness', 'auto')
     await store.flush()
     const saved = commands.saveConfig.mock.calls[0]![0] as Config
-    expect(saved.launch).toMatchObject({ displayMode: 'default', hdr: 'default', textureSharpness: 'auto' })
+    expect(saved.launch).toMatchObject({ displayMode: 'default', hdr: 'off', textureSharpness: 'auto' })
   })
 })
 
@@ -159,13 +159,13 @@ describe('Display mode and HDR', () => {
   test('a choice is a launch option saved with config.json, and counts as a change of Graphics', async () => {
     const { store, commands } = setup()
     store.setLaunch('displayMode', 'windowed')
-    store.setLaunch('hdr', 'off')
+    store.setLaunch('hdr', 'on')
     await store.flush()
     const saved = commands.saveConfig.mock.calls.at(-1)![0] as Config
-    expect(saved.launch).toMatchObject({ displayMode: 'windowed', hdr: 'off' })
+    expect(saved.launch).toMatchObject({ displayMode: 'windowed', hdr: 'on' })
     expect(store.modifiedCount('graphics')).toBe(2)
     await store.resetTab('graphics')
-    expect(store.config.launch).toMatchObject({ displayMode: 'default', hdr: 'default' })
+    expect(store.config.launch).toMatchObject({ displayMode: 'default', hdr: 'off' })
   })
 })
 

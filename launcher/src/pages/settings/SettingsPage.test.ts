@@ -242,8 +242,8 @@ describe('a change goes to the store of its source', () => {
     expect(setLaunch).toHaveBeenLastCalledWith('resolution', '2560x1440')
     await goTab(/^Advanced/)
     await user.click(within(rowOf('Subrender workers')).getByRole('combobox'))
-    await user.click(screen.getByRole('option', { name: '6' }))
-    expect(setLaunch).toHaveBeenLastCalledWith('subrenderWorkers', 6)
+    await user.click(screen.getByRole('option', { name: '7' }))
+    expect(setLaunch).toHaveBeenLastCalledWith('subrenderWorkers', 7)
   })
 
   test('setting: a segmented control writes the definition value, Auto writes default', async () => {
@@ -709,9 +709,12 @@ describe('Display mode and HDR', () => {
 
   test('sit in Graphics › Display at Game default, unchanged, with their hints', async () => {
     await open()
-    for (const label of ['Display mode', 'HDR']) {
+    for (const [label, value] of [
+      ['Display mode', 'Game default'],
+      ['HDR', 'Off'],
+    ] as const) {
       const row = rowOf(label)
-      expect(within(row).getByRole('radio', { name: 'Game default' })).toBeChecked()
+      expect(within(row).getByRole('radio', { name: value })).toBeChecked()
       expect(row).not.toHaveAttribute('data-changed')
     }
     expect(
@@ -722,19 +725,19 @@ describe('Display mode and HDR', () => {
     expect(within(rowOf('HDR')).getByRole('radio', { name: 'On' })).not.toBeChecked()
   })
 
-  test('a choice is written to the launch options of config.json: Windowed and Off, then Borderless, and HDR back to Game default writes default and is no longer marked', async () => {
+  test('a choice is written to the launch options of config.json: Windowed and On, then Borderless, and HDR back to Off is no longer marked', async () => {
     await open()
     const user = userEvent.setup()
     await user.click(within(rowOf('Display mode')).getByRole('radio', { name: 'Windowed' }))
-    await user.click(within(rowOf('HDR')).getByRole('radio', { name: 'Off' }))
+    await user.click(within(rowOf('HDR')).getByRole('radio', { name: 'On' }))
     await stores.settings.flush()
-    expect(lastSaved()?.launch).toMatchObject({ displayMode: 'windowed', hdr: 'off' })
+    expect(lastSaved()?.launch).toMatchObject({ displayMode: 'windowed', hdr: 'on' })
     expect(rowOf('Display mode')).toHaveAttribute('data-changed', 'true')
     expect(rowOf('HDR')).toHaveAttribute('data-changed', 'true')
     await user.click(within(rowOf('Display mode')).getByRole('radio', { name: 'Borderless' }))
-    await user.click(within(rowOf('HDR')).getByRole('radio', { name: 'Game default' }))
+    await user.click(within(rowOf('HDR')).getByRole('radio', { name: 'Off' }))
     await stores.settings.flush()
-    expect(lastSaved()?.launch).toMatchObject({ displayMode: 'borderless', hdr: 'default' })
+    expect(lastSaved()?.launch).toMatchObject({ displayMode: 'borderless', hdr: 'off' })
     expect(rowOf('HDR')).not.toHaveAttribute('data-changed')
   })
 })

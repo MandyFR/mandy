@@ -45,7 +45,7 @@ const defaultLaunch: LaunchOptions = {
   useMfgUnlocker: false,
   mfgUnlocker: '',
   displayMode: 'default',
-  hdr: 'default',
+  hdr: 'off',
   advanced: '',
 }
 
@@ -409,7 +409,7 @@ describe('applyMfgDefault (once per PC)', () => {
 })
 
 describe('runtimeNeeded (the one rule for the packages a card uses)', () => {
-  const ids = ['agility', 'sdl', 'fsr', 'dlss', 'dlss-rr', 'streamline', 'mfg']
+  const ids = ['agility', 'sdl', 'fsr', 'dlss', 'streamline', 'mfg']
   const needed = (name: string | null) => ids.filter((id) => runtimeNeeded(id, name === null ? null : gpu(name)))
 
   test('an RTX 4070 uses all but the MFG Unlocker', () => {
@@ -418,7 +418,6 @@ describe('runtimeNeeded (the one rule for the packages a card uses)', () => {
       'sdl',
       'fsr',
       'dlss',
-      'dlss-rr',
       'streamline',
     ])
   })
@@ -429,7 +428,7 @@ describe('runtimeNeeded (the one rule for the packages a card uses)', () => {
     expect(needed('AMD Radeon RX 7900 XTX')).toEqual(['agility', 'sdl', 'fsr'])
   })
   test('a card not known yet counts as NVIDIA without the MFG Unlocker', () => {
-    expect(needed(null)).toEqual(['agility', 'sdl', 'fsr', 'dlss', 'dlss-rr', 'streamline'])
+    expect(needed(null)).toEqual(['agility', 'sdl', 'fsr', 'dlss', 'streamline'])
   })
 })
 
@@ -444,14 +443,13 @@ describe('autoInstallIds (legacy autoInstallRuntimes)', () => {
     mismatched: [],
   })
   // runtimes.rs's packages, all missing.
-  const all = ['agility', 'sdl', 'dlss', 'dlss-rr', 'fsr', 'streamline', 'mfg'].map((id) => pkg(id))
+  const all = ['agility', 'sdl', 'dlss', 'fsr', 'streamline', 'mfg'].map((id) => pkg(id))
 
   test('an RTX 30 gets every missing package, the MFG Unlocker included', () => {
     expect(autoInstallIds(all, gpu('NVIDIA GeForce RTX 3090'))).toEqual([
       'agility',
       'sdl',
       'dlss',
-      'dlss-rr',
       'fsr',
       'streamline',
       'mfg',
@@ -463,7 +461,6 @@ describe('autoInstallIds (legacy autoInstallRuntimes)', () => {
       'agility',
       'sdl',
       'dlss',
-      'dlss-rr',
       'fsr',
       'streamline',
     ])
@@ -474,7 +471,7 @@ describe('autoInstallIds (legacy autoInstallRuntimes)', () => {
   })
 
   test('a card not known yet counts as NVIDIA, but the MFG Unlocker waits for an RTX 20/30 name', () => {
-    const expected = ['agility', 'sdl', 'dlss', 'dlss-rr', 'fsr', 'streamline']
+    const expected = ['agility', 'sdl', 'dlss', 'fsr', 'streamline']
     expect(autoInstallIds(all, null)).toEqual(expected)
     expect(autoInstallIds(all, gpu(null))).toEqual(expected)
   })

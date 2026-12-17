@@ -29,7 +29,7 @@ export interface LaunchOptions {
   mfgUnlocker: string
   /** `default` (nothing passed: the game keeps its own choice, F1 or Alt+Enter), `borderless` or `windowed`. */
   displayMode: string
-  /** `default` (nothing passed: the game decides), `on` or `off` (LEONIDA_HDR=1 or 0). */
+  /** `off` (the game's default) or `on` (LEONIDA_HDR=1). */
   hdr: string
   /** Mandy's advanced options: LEONIDA_* variables, NAME=value separated by ; or new lines. */
   advanced: string

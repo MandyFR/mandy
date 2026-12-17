@@ -1164,6 +1164,9 @@ mod tests {
         assert!(is_newer("0.1.1", "0.2.0"));
         assert!(is_newer("0.1.1", "v0.2.0"));
         assert!(is_newer("0.2.9", "0.2.10"));
+        assert!(is_newer("2.0.7", "2.1.0"));
+        assert!(is_newer("2.0.7", "v2.1.0"));
+        assert!(!is_newer("2.1.0", "2.0.7"));
         assert!(is_newer("0.2.0-beta.1", "0.2.0"));
         assert!(!is_newer("0.2.0", "0.2.0"));
         assert!(!is_newer("0.2.0", "0.1.9"));
@@ -1860,7 +1863,7 @@ mod tests {
             assert_eq!(allowed_release_entry(name), Some(PathBuf::from(name)), "{name}");
         }
         assert!(!names.contains(&"mandy.exe"));
-        // No replacement shaders since 2.0.8: the game reads none unless it is told to.
+        // No replacement shaders since 2.1.0: the game reads none unless it is told to.
         assert!(!script.contains("shader-replace/"), "the release holds no shader-replace");
         assert!(script.contains("\"$hash  $AssetName`n\""), "SHA256SUMS.txt line");
         let line = format!("{}  {ASSET_NAME}\n", "ab".repeat(32));

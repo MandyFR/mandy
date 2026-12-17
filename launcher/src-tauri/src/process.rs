@@ -432,7 +432,7 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     config::validate_path("gameDir", &paths.game_dir)?;
     config::validate_path("cacheDir", &paths.cache_dir)?;
     // No shader is replaced unless the player chose a folder. The one beside leonida.exe is not one to choose: it is
-    // what a release before 2.0.8 left there, and its shaders no longer go with the game's others.
+    // what a release before 2.1.0 left there, and its shaders no longer go with the game's others.
     let shader_replace = Some(&paths.shader_replace)
         .filter(|dir| !dir.as_os_str().is_empty() && !same_folder(dir, &root.join("shader-replace")));
     if let Some(dir) = shader_replace {
@@ -524,19 +524,13 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     if let Some(language) = language {
         child.env("LEONIDA_LANGUAGE", language);
     }
-    // Display mode and HDR only when chosen here: a variable set makes the game hold the option fixed, so at "default"
-    // nothing is passed and the choice made in the game (F1, Alt+Enter) is kept.
+    // The display mode only when chosen here: a variable set makes the game hold the option fixed, so at "default"
+    // nothing is passed and the choice made in the game (F1, Alt+Enter) is kept. HDR is off in the game unless asked.
     if let mode @ ("borderless" | "windowed") = launch.display_mode.as_str() {
         child.env("LEONIDA_DISPLAY_MODE", mode);
     }
-    match launch.hdr.as_str() {
-        "on" => {
-            child.env("LEONIDA_HDR", "1");
-        }
-        "off" => {
-            child.env("LEONIDA_HDR", "0");
-        }
-        _ => {}
+    if launch.hdr == "on" {
+        child.env("LEONIDA_HDR", "1");
     }
     // The advanced options last, so a variable typed there wins over the launcher's own (as in Mandy). The cache
     // folder is set above already, from them too (`run_cache_dir`: an empty one is not passed).
@@ -3173,15 +3167,13 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
     }
 
     #[test]
-    fn hdr_is_passed_only_when_chosen_in_the_launcher() {
+    fn hdr_is_passed_only_when_on() {
         let temp = tempfile::tempdir().unwrap();
         let (mut config, root) = play_config(temp.path());
-        assert_eq!(config.launch.hdr, "default");
+        assert_eq!(config.launch.hdr, "off");
         assert_eq!(passed(&config, &root, "LEONIDA_HDR"), None);
-        for (hdr, value) in [("on", "1"), ("off", "0")] {
-            config.launch.hdr = hdr.into();
-            assert_eq!(passed(&config, &root, "LEONIDA_HDR").as_deref(), Some(value), "{hdr}");
-        }
+        config.launch.hdr = "on".into();
+        assert_eq!(passed(&config, &root, "LEONIDA_HDR").as_deref(), Some("1"));
         config.launch.hdr = "1".into();
         assert_eq!(passed(&config, &root, "LEONIDA_HDR"), None);
     }
@@ -3191,7 +3183,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let temp = tempfile::tempdir().unwrap();
         let (mut config, root) = play_config(temp.path());
         config.launch.advanced = "LEONIDA_DISPLAY_MODE=borderless; LEONIDA_HDR=0".into();
-        for (mode, hdr) in [("windowed", "on"), ("default", "default")] {
+        for (mode, hdr) in [("windowed", "on"), ("default", "off")] {
             config.launch.display_mode = mode.into();
             config.launch.hdr = hdr.into();
             assert_eq!(passed(&config, &root, "LEONIDA_DISPLAY_MODE").as_deref(), Some("borderless"), "{mode}");

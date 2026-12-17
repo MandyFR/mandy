@@ -3,7 +3,6 @@
   "At the driver's 512 MiB: the game fills it and the device is lost (0x887A0005). PLAY asks to raise it.": "512 МиБ, значение драйвера: игра его заполняет, и происходит потеря устройства (0x887A0005). Кнопка «ИГРАТЬ» предложит его увеличить.",
   "Choose the game folder in Settings → Game & Paths first.": "Сначала выберите папку игры: Настройки → Игра и папки.",
   "Could not be read.": "Не удалось прочитать.",
-  "DLSS Ray Reconstruction denoiser (nvngx_dlssd.dll) for GeForce RTX.": "Шумоподавитель DLSS Ray Reconstruction (nvngx_dlssd.dll) для GeForce RTX.",
   "DLSS upscaling and frame generation for GeForce RTX.": "Апскейл и генерация кадров DLSS для GeForce RTX.",
   "Every file of the package is there with its size.": "Все файлы пакета на месте, их размеры верны.",
   "FSR upscaling and universal 2× frame generation for any Direct3D 12 GPU.": "Апскейл FSR и универсальная генерация кадров 2× для любого GPU с Direct3D 12.",

@@ -58,7 +58,7 @@ pub struct LaunchOptions {
     pub mfg_unlocker: PathBuf,
     /// "default" (the game's own choice: F1, Alt+Enter), "borderless" or "windowed": LEONIDA_DISPLAY_MODE.
     pub display_mode: String,
-    /// "default" (the game decides), "on" or "off": LEONIDA_HDR.
+    /// "off" (the game's default: nothing passed) or "on": LEONIDA_HDR=1.
     pub hdr: String,
     /// Mandy's advanced options: LEONIDA_* variables as NAME=value, separated by ; or new lines, passed last at
     /// PLAY (they win over the launcher's own).
@@ -80,7 +80,7 @@ impl Default for LaunchOptions {
             use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
             display_mode: DEFAULT.into(),
-            hdr: DEFAULT.into(),
+            hdr: "off".into(),
             advanced: String::new(),
         }
     }
@@ -193,6 +193,11 @@ impl Config {
                     config.language.clear();
                     changed = true;
                 }
+                // "Game default", a choice until 2.1.0, was the same as "off" in the game.
+                if config.launch.hdr == DEFAULT {
+                    config.launch.hdr = "off".into();
+                    changed = true;
+                }
                 // A count an earlier launcher offered and the game never took: the nearest it takes.
                 let workers = config.launch.subrender_workers.clamp(*WORKERS.start(), *WORKERS.end());
                 if workers != config.launch.subrender_workers {
@@ -274,7 +279,7 @@ impl Config {
             "Choose a display mode"
         );
         ensure!(
-            matches!(options.hdr.as_str(), "default" | "on" | "off"),
+            matches!(options.hdr.as_str(), "off" | "on"),
             "Choose an HDR mode"
         );
         ensure!(
@@ -669,7 +674,7 @@ mod tests {
         assert_eq!(config.validate().unwrap_err().to_string(), "Choose a texture sharpness");
     }
 
-    /// The options that did nothing in the game (2.0.8) are gone: a config that has them loads, with its other values,
+    /// The options that did nothing in the game (2.1.0) are gone: a config that has them loads, with its other values,
     /// and is saved back without them; a count of recording threads the game does not take comes to the nearest.
     #[test]
     fn an_older_config_with_the_dead_options_loads_and_drops_them() {
@@ -677,11 +682,12 @@ mod tests {
         let path = dir.path().join("launcher-config.json");
         let dead = r#""ultimateEdition": true, "viceCityPack": true, "dlssInt8": "m-int8", "rt": "off", "mipBias": -0.5, "ultrawide": true"#;
         for (saved, workers) in [(12, 8), (3, 5), (6, 6)] {
-            let launch = format!(r#"{{"launch": {{"console": "series-x", "subrenderWorkers": {saved}, {dead}}}}}"#);
+            let launch = format!(r#"{{"launch": {{"console": "series-x", "hdr": "default", "subrenderWorkers": {saved}, {dead}}}}}"#);
             fs::write(&path, launch).unwrap();
             let config = Config::load(dir.path()).unwrap();
             assert_eq!(config.launch.console, "series-x");
             assert_eq!(config.launch.subrender_workers, workers, "{saved}");
+            assert_eq!(config.launch.hdr, "off", "Game default was off in the game");
             config.save(dir.path()).unwrap();
             let text = fs::read_to_string(&path).unwrap();
             for key in ["ultimateEdition", "viceCityPack", "dlssInt8", "\"rt\"", "mipBias", "ultrawide"] {
@@ -708,15 +714,15 @@ mod tests {
     }
 
     #[test]
-    fn display_mode_and_hdr_read_as_game_default_when_missing_and_validate_their_choices() {
+    fn display_mode_and_hdr_read_as_the_games_default_when_missing_and_validate_their_choices() {
         // A config saved before the two rows existed.
         let mut config: Config =
             serde_json::from_str(r#"{"launch": {"console": "series-x"}}"#).unwrap();
         assert_eq!(config.launch.display_mode, "default");
-        assert_eq!(config.launch.hdr, "default");
+        assert_eq!(config.launch.hdr, "off");
         let json = serde_json::to_value(&config.launch).unwrap();
         assert_eq!(json["displayMode"], "default");
-        assert_eq!(json["hdr"], "default");
+        assert_eq!(json["hdr"], "off");
         for mode in ["default", "borderless", "windowed"] {
             config.launch.display_mode = mode.into();
             config.validate().unwrap();
@@ -724,7 +730,7 @@ mod tests {
         config.launch.display_mode = "fullscreen".into();
         assert_eq!(config.validate().unwrap_err().to_string(), "Choose a display mode");
         config.launch.display_mode = "default".into();
-        for hdr in ["default", "on", "off"] {
+        for hdr in ["off", "on"] {
             config.launch.hdr = hdr.into();
             config.validate().unwrap();
         }

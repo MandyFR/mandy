@@ -3,7 +3,7 @@
 //!
 //! The folder is the one `LEONIDA_SHADER_REPLACE=<folder>` names, and there is
 //! none unless it names one: every shader is then the translation's. A
-//! `shader-replace` folder beside the executable (the packages before 2.0.8
+//! `shader-replace` folder beside the executable (the packages before 2.1.0
 //! had one, and an update leaves it) is not read: several of its files write
 //! the shadows in a form the translations no longer read.
 //! `leonida run` and `translate` stop at their start when the folder named

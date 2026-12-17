@@ -41,7 +41,7 @@ describe('LAUNCH_FIELDS (legacy launchFields)', () => {
     expect(accepted('dlss_preset').sort()).toEqual([...field('dlssPreset').choices!].sort())
     expect(accepted('texture_sharpness').sort()).toEqual([...field('textureSharpness').choices!].sort())
     expect(field('displayMode')).toMatchObject({ control: 'segmented', choices: ['default', 'borderless', 'windowed'] })
-    expect(field('hdr')).toMatchObject({ control: 'segmented', choices: ['default', 'on', 'off'] })
+    expect(field('hdr')).toMatchObject({ control: 'segmented', choices: ['off', 'on'] })
     expect(accepted('display_mode').sort()).toEqual([...field('displayMode').choices!].sort())
     expect(accepted('hdr').sort()).toEqual([...field('hdr').choices!].sort())
     const workers = /const WORKERS: [^=]*= (\d+)\.\.=(\d+);/.exec(config)!

@@ -3,7 +3,6 @@
   "At the driver's 512 MiB: the game fills it and the device is lost (0x887A0005). PLAY asks to raise it.": "At the driver's 512 MiB: the game fills it and the device is lost (0x887A0005). PLAY asks to raise it.",
   "Choose the game folder in Settings → Game & Paths first.": "Choose the game folder in Settings → Game & Paths first.",
   "Could not be read.": "Could not be read.",
-  "DLSS Ray Reconstruction denoiser (nvngx_dlssd.dll) for GeForce RTX.": "DLSS Ray Reconstruction denoiser (nvngx_dlssd.dll) for GeForce RTX.",
   "DLSS upscaling and frame generation for GeForce RTX.": "DLSS upscaling and frame generation for GeForce RTX.",
   "Every file of the package is there with its size.": "Every file of the package is there with its size.",
   "FSR upscaling and universal 2× frame generation for any Direct3D 12 GPU.": "FSR upscaling and universal 2× frame generation for any Direct3D 12 GPU.",

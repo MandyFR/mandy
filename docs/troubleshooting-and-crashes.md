@@ -61,7 +61,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   - On 8 GB cards and smaller, leonida plans with 512 MB less than the system's budget by default (`LEONIDA_VRAM_MARGIN_MB`; `play.log`: `card memory margin: ...`). Its effect is not measured yet.
 
 ### D. `Error: no replacement shaders: none of these folders exists`
-- **Cause:** A version before 2.0.8 without its `shader-replace` folder. Since 2.0.8 no shader is replaced unless `LEONIDA_SHADER_REPLACE` names a folder, and none is looked for; a `shader-replace` folder an older version left is not read and can be deleted.
+- **Cause:** A version before 2.1.0 without its `shader-replace` folder. Since 2.1.0 no shader is replaced unless `LEONIDA_SHADER_REPLACE` names a folder, and none is looked for; a `shader-replace` folder an older version left is not read and can be deleted.
 - **Fix:** Update, or put the older version's whole package back. To run a source build's `target\release\leonida.exe` in place, see [Running a source build in place](../README.md#running-a-source-build-in-place) for the other runtime files.
 
 ### E. Command Prompt Opens and Closes Immediately

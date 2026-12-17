@@ -3,7 +3,6 @@
   "At the driver's 512 MiB: the game fills it and the device is lost (0x887A0005). PLAY asks to raise it.": "À 512 MiB, la valeur du pilote : le jeu la remplit et le périphérique est perdu (0x887A0005). JOUER propose de l’augmenter.",
   "Choose the game folder in Settings → Game & Paths first.": "Choisissez d’abord le dossier du jeu dans Réglages → Jeu et dossiers.",
   "Could not be read.": "Lecture impossible.",
-  "DLSS Ray Reconstruction denoiser (nvngx_dlssd.dll) for GeForce RTX.": "Débruiteur DLSS Ray Reconstruction (nvngx_dlssd.dll) pour GeForce RTX.",
   "DLSS upscaling and frame generation for GeForce RTX.": "Upscaling et génération d’images DLSS pour GeForce RTX.",
   "Every file of the package is there with its size.": "Tous les fichiers du paquet sont présents, à la bonne taille.",
   "FSR upscaling and universal 2× frame generation for any Direct3D 12 GPU.": "Upscaling FSR et génération d’images 2× universelle pour tout GPU Direct3D 12.",

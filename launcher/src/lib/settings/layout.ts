@@ -164,9 +164,8 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         { label: 'settings.graphics.hdr.label', hint: 'settings.graphics.hdr.hint' },
         {
           options: [
-            opt('default', 'settings.graphics.hdr.option.default'),
-            opt('on', 'settings.graphics.hdr.option.on'),
             opt('off', 'settings.graphics.hdr.option.off'),
+            opt('on', 'settings.graphics.hdr.option.on'),
           ],
         },
       ),
