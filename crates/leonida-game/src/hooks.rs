@@ -1301,6 +1301,21 @@ pub struct FenceWait {
     pub default_compare: usize,
 }
 
+/// The frame task graph's pool of parallel-for batch contexts (`apps/leonida` `jobpool.rs`):
+/// scaled at boot so that heavy frames do not run out of them and stop at the `int3` at title+0x8F67E7.
+#[derive(Debug, Clone, Copy)]
+pub struct JobPool {
+    pub size_lookup: CallSite,
+    pub lookup: usize,
+    pub hash: u32,
+    pub default: u32,
+    pub pool: usize,
+    pub element_size_at: usize,
+    pub count_at: usize,
+    pub in_use_at: usize,
+    pub element_size: u32,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1342,6 +1357,7 @@ pub struct Hooks {
     pub range_allocator: Option<RangeAllocator>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
+    pub job_pool: Option<JobPool>,
     pub viewports: Option<Viewports>,
     /// `xmem_alloc_wc_256_or_break(size) -> address`: a block of ray-tracing structure memory
     /// from the write-combined heap (it calls `xmem_alloc_bvh_q(size, 1)` and breaks on a null
@@ -1775,6 +1791,18 @@ const HOOKS: &[Hooks] = &[Hooks {
         perspective: 0x6D0,
     }),
     subrender: Some(&crate::subrender::SUBRENDER),
+    job_pool: Some(JobPool {
+        // `call sub_1450CEF40` at title+0x5ADA160 in `sub_145ADA140`.
+        size_lookup: CallSite { rva: 0x5AD_A160, bytes: [0xE8, 0xDB, 0x4D, 0x5F, 0xFF] },
+        lookup: 0x50C_EF40,
+        hash: 0x2B86_8553,
+        default: 1,
+        pool: 0x99A_AD38,
+        element_size_at: 0x8,
+        count_at: 0xC,
+        in_use_at: 0x10,
+        element_size: 0x9660,
+    }),
     capacities: Some(Capacities {
         wc_heap: [(0x618_6268, 0x4FD0_0000), (0x618_62B8, 0x8970_0000)],
         wc_heap_allocator: 0x71C_2808,
