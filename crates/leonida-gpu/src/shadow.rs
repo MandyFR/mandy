@@ -4541,7 +4541,8 @@ pub(crate) fn in_place_taken() -> [u64; 5] {
 
 /// `len` bytes of title memory at `src` into a copy's mapping `card`, under
 /// [`OWNED_SENDS`] (`_held`: a later write holds later bytes, whichever
-/// threads write), then the store fence, before that lock is let go. A
+/// threads write; with the bus writer, [`in_place_or_pushed`] keeps that
+/// true), then the store fence, before that lock is let go. A
 /// source that cannot be read goes in as zeros, as into upload memory.
 /// False if the bytes do not fit the mapping (nothing written). The
 /// mapping is written and never read (`crate::cardwrite`).
@@ -4558,13 +4559,25 @@ fn host_copy_writer() -> Option<&'static crate::buswrite::Writer> {
     (crate::perf_flags::hostcopy_inplace_async() && !cfg!(feature = "diagnostics")).then_some(&crate::buswrite::HOST_COPIES)
 }
 
+/// Where an upload in place went ([`in_place_or_pushed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Up {
+    /// Written on this thread, and fenced.
+    Here,
+    /// Pushed to the bus writer, which writes it later.
+    Pushed,
+    /// Not written: the bytes do not fit the copy's mapping.
+    Outside,
+}
+
 /// [`in_place`], or, given a `writer`, a job for its thread pushed under
 /// [`OWNED_SENDS`] (`held`), so in the order of the uploads: the writer
 /// reads `len` bytes of title memory at `src` when it gets to the job and
 /// writes them at the start of `dest`'s mapping, and the next submission's
 /// lists go after it (`crate::buswrite::before_lists`). A push the writer
-/// refuses is written here. Whether the bytes were written or pushed;
-/// false: they do not fit `card` (nothing written).
+/// refuses is written here once the writer got past every job pushed before
+/// (all under this lock): an older job of the same copy, whose bytes the
+/// writer may have read already, then never lands over the newer ones.
 fn in_place_or_pushed<D: crate::buswrite::Dest + 'static>(
     held: &Sends,
     writer: Option<&'static crate::buswrite::Writer>,
@@ -4572,17 +4585,18 @@ fn in_place_or_pushed<D: crate::buswrite::Dest + 'static>(
     card: &crate::cardwrite::CardBytes,
     src: usize,
     len: usize,
-) -> bool {
+) -> Up {
     if let Some(writer) = writer {
         if len > card.len() {
-            return false;
+            return Up::Outside;
         }
         let dest: Arc<dyn crate::buswrite::Dest> = dest.clone();
         if writer.push(crate::buswrite::Job { dest, at: 0, src, len }).is_ok() {
-            return true;
+            return Up::Pushed;
         }
+        writer.wait_for_pushed();
     }
-    in_place(held, card, src, len)
+    if in_place(held, card, src, len) { Up::Here } else { Up::Outside }
 }
 
 /// `len` bytes of title memory at `src` to offset `at` of `card`, through
@@ -4619,7 +4633,7 @@ fn upload_in_place(sends: std::sync::MutexGuard<'static, Sends>, shadow: &Arc<Sh
     };
     debug_assert!(shadow.readback.is_none(), "a readback object's copy is never made in card memory the CPU maps");
     let (src, len) = (shadow.start as usize, shadow.len as usize);
-    let wrote = match &shadow.uploaded {
+    let up = match &shadow.uploaded {
         Some(object) => {
             let sent = match why {
                 Upload::First => crate::bufobj::Sent::First,
@@ -4634,7 +4648,7 @@ fn upload_in_place(sends: std::sync::MutexGuard<'static, Sends>, shadow: &Arc<Sh
                 crate::bufobj::sent(object, sent, &beside);
                 let wrote = card.write(0, &beside);
                 crate::cardwrite::fence();
-                wrote
+                if wrote { Up::Here } else { Up::Outside }
             }
             #[cfg(not(feature = "diagnostics"))]
             {
@@ -4653,13 +4667,19 @@ fn upload_in_place(sends: std::sync::MutexGuard<'static, Sends>, shadow: &Arc<Sh
         }
     };
     // After the fence: the bytes are on the bus before another writer, or
-    // a submission that waited for this lock, goes on.
+    // a submission that waited for this lock, goes on. Pushed, they are in
+    // the writer's order (the push is under this lock), and the next
+    // submission waits for them (`crate::buswrite::before_lists`).
     drop(sends);
-    let i = if shadow.uploaded.is_some() { 0 } else { 2 };
-    IN_PLACE[i].fetch_add(1, Ordering::Relaxed);
-    IN_PLACE[i + 1].fetch_add(len as u64, Ordering::Relaxed);
-    if !wrote {
-        IN_PLACE[4].fetch_add(1, Ordering::Relaxed);
+    // Written at the title's event (here) only: the bus writer's own line
+    // counts what was pushed.
+    if up != Up::Pushed {
+        let i = if shadow.uploaded.is_some() { 0 } else { 2 };
+        IN_PLACE[i].fetch_add(1, Ordering::Relaxed);
+        IN_PLACE[i + 1].fetch_add(len as u64, Ordering::Relaxed);
+        if up == Up::Outside {
+            IN_PLACE[4].fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -6744,7 +6764,7 @@ mod tests {
         let title: Vec<u8> = (0..5000u32).map(|i| (i * 7 + 3) as u8).collect();
         let (copy, memory) = test_copy(65536);
         let before = crate::cardwrite::FENCES.get();
-        assert!(in_place_or_pushed(&sends, Some(writer), &copy, &copy.0, title.as_ptr() as usize, title.len()));
+        assert_eq!(in_place_or_pushed(&sends, Some(writer), &copy, &copy.0, title.as_ptr() as usize, title.len()), Up::Pushed);
         assert_eq!(writer.pushed(), 1, "pushed");
         writer.wait_for(1);
         assert_eq!(crate::cardwrite::FENCES.get(), before, "nothing written, nor fenced, on this thread");
@@ -6761,14 +6781,78 @@ mod tests {
         let title: Vec<u8> = (0..3000u32).map(|i| (i * 5 + 1) as u8).collect();
         let (copy, memory) = test_copy(4096);
         let before = crate::cardwrite::FENCES.get();
-        assert!(in_place_or_pushed(&sends, Some(full), &copy, &copy.0, title.as_ptr() as usize, title.len()));
+        assert_eq!(in_place_or_pushed(&sends, Some(full), &copy, &copy.0, title.as_ptr() as usize, title.len()), Up::Here);
         assert_eq!((full.pushed(), full.taken().refused), (0, 1), "refused");
         assert_eq!(crate::cardwrite::FENCES.get(), before + 1, "written and fenced here");
         assert_eq!(&memory[..3000], &title[..]);
         let (other, written) = test_copy(4096);
-        assert!(in_place_or_pushed(&sends, None, &other, &other.0, title.as_ptr() as usize, title.len()));
+        assert_eq!(in_place_or_pushed(&sends, None, &other, &other.0, title.as_ptr() as usize, title.len()), Up::Here);
         assert_eq!(crate::cardwrite::FENCES.get(), before + 2, "no writer: here");
         assert_eq!(&written[..3000], &title[..]);
+    }
+
+    /// A test's copy whose job reads the title's bytes, then waits for the
+    /// test before it writes them: a writer preempted between its read and
+    /// its stores.
+    struct HeldCopy {
+        card: crate::cardwrite::CardBytes,
+        read: (Mutex<bool>, std::sync::Condvar),
+        go: (Mutex<bool>, std::sync::Condvar),
+    }
+
+    impl crate::buswrite::Dest for HeldCopy {
+        fn put(&self, at: usize, src: usize, len: usize) -> bool {
+            let mut bytes = vec![0u8; len];
+            // SAFETY: the test's own source, alive for the run.
+            bytes.copy_from_slice(unsafe { std::slice::from_raw_parts(src as *const u8, len) });
+            *self.read.0.lock().unwrap() = true;
+            self.read.1.notify_all();
+            let mut go = self.go.0.lock().unwrap();
+            while !*go {
+                go = self.go.1.wait(go).unwrap();
+            }
+            drop(go);
+            self.card.write(at, &bytes)
+        }
+    }
+
+    /// A push the writer refuses is written here only once the writer got
+    /// past every job pushed before it: an older job of the same copy, read
+    /// before the title wrote the copy again, never lands over the newer
+    /// bytes.
+    #[test]
+    fn a_refused_upload_is_written_here_only_after_the_writer_got_past_the_older_ones() {
+        let writer: &'static crate::buswrite::Writer = Box::leak(Box::new(crate::buswrite::Writer::new(16)));
+        let memory: &'static mut [u8] = Box::leak(vec![0u8; 16].into_boxed_slice());
+        // SAFETY: the test's own bytes, alive for the run, written through the mapping alone.
+        let card = unsafe { crate::cardwrite::CardBytes::new(memory.as_mut_ptr(), 16) }.expect("a mapping");
+        let copy: &'static Arc<HeldCopy> = Box::leak(Box::new(Arc::new(HeldCopy {
+            card,
+            read: (Mutex::new(false), std::sync::Condvar::new()),
+            go: (Mutex::new(false), std::sync::Condvar::new()),
+        })));
+        let title: &'static mut [u8] = Box::leak(vec![1u8; 16].into_boxed_slice());
+        let src = title.as_ptr() as usize;
+        let sends = test_sends();
+        assert_eq!(in_place_or_pushed(&sends, Some(writer), copy, &copy.card, src, 16), Up::Pushed);
+        let mut read = copy.read.0.lock().unwrap();
+        while !*read {
+            read = copy.read.1.wait(read).unwrap();
+        }
+        drop(read);
+        // The title writes the copy again and closes it; the writer is full.
+        // SAFETY: the writer read its job's bytes already and reads no more.
+        unsafe { std::ptr::write_bytes(title.as_ptr() as *mut u8, 2, 16) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let sends = test_sends();
+            tx.send(in_place_or_pushed(&sends, Some(writer), copy, &copy.card, src, 16)).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "refused, it waits for the older job first");
+        *copy.go.0.lock().unwrap() = true;
+        copy.go.1.notify_all();
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("written once the writer got past it"), Up::Here);
+        assert!(memory.iter().all(|&b| b == 2), "the newer bytes last: {memory:?}");
     }
 
     /// An upload longer than its copy's mapping is neither pushed nor
@@ -6779,7 +6863,7 @@ mod tests {
         let writer: &'static crate::buswrite::Writer = Box::leak(Box::new(crate::buswrite::Writer::new(1 << 20)));
         let title = vec![7u8; 4097];
         let (copy, memory) = test_copy(4096);
-        assert!(!in_place_or_pushed(&sends, Some(writer), &copy, &copy.0, title.as_ptr() as usize, title.len()));
+        assert_eq!(in_place_or_pushed(&sends, Some(writer), &copy, &copy.0, title.as_ptr() as usize, title.len()), Up::Outside);
         assert_eq!(writer.pushed(), 0, "not pushed");
         assert!(memory.iter().all(|&b| b == 0xAA), "nothing written");
     }

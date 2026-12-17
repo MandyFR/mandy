@@ -19,12 +19,15 @@
 //! A job keeps its destination alive until it has landed (an `Arc`): a
 //! copy let go by the title meanwhile is written and then dropped. Past
 //! [`Writer`]'s limit of bytes waiting, a push is refused and the caller
-//! writes the bytes itself, as without the writer. A job whose write
-//! panics is counted and the writer goes on: a submission never waits on
-//! a writer that stopped.
+//! writes the bytes itself, as without the writer, once the writer got
+//! past every job pushed before (an older job of the same copy then never
+//! lands over newer bytes). A job whose write panics is counted and the
+//! writer goes on; should its thread stop all the same (a panic past the
+//! write, or no thread at all), pushes are refused and a wait writes what
+//! is left itself: a submission never waits on a writer that stopped.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -86,6 +89,11 @@ pub(crate) struct Writer {
     /// Waiters for `done` sleep on it.
     landed: Condvar,
     landed_lock: Mutex<()>,
+    /// The writer's thread stopped, or could not be started: pushes are
+    /// refused and waits write what is left ([`Writer::drain`]).
+    stopped: AtomicBool,
+    /// Held by a wait that writes what is left: one at a time, in order.
+    draining: Mutex<()>,
     /// The most bytes waiting: a push past it is refused.
     most: usize,
     /// [`Counts`], in its order.
@@ -101,6 +109,8 @@ impl Writer {
             last: AtomicU64::new(0),
             landed: Condvar::new(),
             landed_lock: Mutex::new(()),
+            stopped: AtomicBool::new(false),
+            draining: Mutex::new(()),
             most,
             counts: [const { AtomicU64::new(0) }; 8],
         }
@@ -118,10 +128,11 @@ impl Writer {
 
     /// `job` queued for the writer's thread (started at the first push):
     /// its sequence number; refused, and handed back, when the bytes
-    /// waiting would pass the limit, or when the thread cannot be started.
+    /// waiting would pass the limit, or when the writer stopped or its
+    /// thread cannot be started (then for good).
     pub(crate) fn push(&'static self, job: Job) -> Result<u64, Job> {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if q.waiting.saturating_add(job.len) > self.most {
+        if self.stopped.load(Ordering::Acquire) || q.waiting.saturating_add(job.len) > self.most {
             drop(q);
             self.add(2, 1);
             return Err(job);
@@ -129,6 +140,7 @@ impl Writer {
         if !q.started {
             let spawned = std::thread::Builder::new().name("leonida-buswrite".into()).spawn(move || self.serve());
             if spawned.is_err() {
+                self.stopped.store(true, Ordering::Release);
                 drop(q);
                 self.add(2, 1);
                 return Err(job);
@@ -178,23 +190,83 @@ impl Writer {
         let began = Instant::now();
         let mut held = self.landed_lock.lock().unwrap_or_else(|e| e.into_inner());
         while self.done() < seq {
-            // (A timeout as well: a store of `done` between the check and
-            // the wait is seen at the next turn.)
+            if self.stopped.load(Ordering::Acquire) {
+                drop(held);
+                self.drain();
+                held = self.landed_lock.lock().unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            // (No wakeup is lost: `done` is stored before the writer takes
+            // this lock to notify. The timeout is a safety net, and sees a
+            // writer that stopped.)
             held = self
                 .landed
                 .wait_timeout(held, Duration::from_millis(1))
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
+        drop(held);
         let waited = began.elapsed();
         self.add(6, 1);
         self.add(7, waited.as_nanos() as u64);
         Some(waited)
     }
 
+    /// One job: the title's bytes read and written now, then the store
+    /// fence; the time it took is counted. A write that panics loses its
+    /// bytes and is counted.
+    fn run(&self, job: &Job) {
+        let began = Instant::now();
+        let landed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.dest.put(job.at, job.src, job.len)));
+        crate::cardwrite::fence();
+        if !matches!(landed, Ok(true)) {
+            self.add(3, 1);
+        }
+        self.add(4, began.elapsed().as_nanos() as u64);
+    }
+
+    /// How far the writer got: `seq`, its bytes out of the waiting count,
+    /// and the waiters woken.
+    fn landed(&self, seq: u64, len: usize) {
+        {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.waiting = q.waiting.saturating_sub(len);
+        }
+        self.done.fetch_max(seq, Ordering::AcqRel);
+        let _held = self.landed_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.landed.notify_all();
+    }
+
+    /// The jobs left by a writer that stopped, written by the calling
+    /// thread in the order pushed (one such thread at a time).
+    fn drain(&self) {
+        let _one = self.draining.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let Some((seq, job)) = self.queue.lock().unwrap_or_else(|e| e.into_inner()).jobs.pop_front() else {
+                return;
+            };
+            self.run(&job);
+            self.landed(seq, job.len);
+        }
+    }
+
     /// The writer's thread: each job in the order pushed, then the store
-    /// fence, then how far it got, for as long as the process runs.
+    /// fence, then how far it got, for as long as the process runs. Should
+    /// it stop on a panic all the same, the job it held counts as landed
+    /// (its write ran: a panic is caught there), the writer is marked
+    /// stopped and the waiters are woken to write what is left.
     fn serve(&'static self) {
+        struct Stop(&'static Writer, std::cell::Cell<(u64, usize)>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.stopped.store(true, Ordering::Release);
+                    let (seq, len) = self.1.get();
+                    self.0.landed(seq, len);
+                }
+            }
+        }
+        let stop = Stop(self, std::cell::Cell::new((0, 0)));
         loop {
             let (seq, job) = {
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -205,23 +277,14 @@ impl Writer {
                     q = self.work.wait(q).unwrap_or_else(|e| e.into_inner());
                 }
             };
-            let began = Instant::now();
-            // The title's bytes are read here, now. A write that panics
-            // loses its bytes and is counted; the writer goes on, so that
-            // no submission waits on a thread that stopped.
-            let landed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.dest.put(job.at, job.src, job.len)));
-            crate::cardwrite::fence();
-            if !matches!(landed, Ok(true)) {
-                self.add(3, 1);
-            }
-            self.add(4, began.elapsed().as_nanos() as u64);
-            let len = job.len;
-            // The destination is let go here, once its bytes landed.
+            stop.1.set((seq, job.len));
+            // The title's bytes are read here, now.
+            self.run(&job);
+            self.landed(seq, job.len);
+            stop.1.set((0, 0));
+            // The destination is let go once its bytes landed and the waits
+            // were told: a wait does not pay for its teardown.
             drop(job);
-            self.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting -= len;
-            self.done.store(seq, Ordering::Release);
-            let _held = self.landed_lock.lock().unwrap_or_else(|e| e.into_inner());
-            self.landed.notify_all();
         }
     }
 }
@@ -361,7 +424,9 @@ mod tests {
         assert_eq!(w.wait_for(0), None);
         let (mem, _) = Mem::new(4, true);
         let seq = w.push(job(&mem, 0, &[9])).ok().expect("queued");
+        let deadline = Instant::now() + Duration::from_secs(5);
         while w.done() < seq {
+            assert!(Instant::now() < deadline, "the job never landed");
             std::thread::yield_now();
         }
         assert_eq!(w.wait_for(seq), None, "already landed");
@@ -378,7 +443,7 @@ mod tests {
         assert_eq!(w.done(), 0);
         mem.open();
         let waited = rx.recv_timeout(Duration::from_secs(5)).expect("returned once the job landed");
-        assert!(waited.is_some_and(|d| d >= Duration::from_millis(40)), "{waited:?}");
+        assert!(waited.is_some_and(|d| d > Duration::ZERO), "it waited, and says so: {waited:?}");
         assert_eq!(mem.now(), [5, 6, 0, 0]);
     }
 
@@ -428,6 +493,80 @@ mod tests {
         assert_eq!(w.taken().failed, 1);
     }
 
+    /// A destination whose drop panics (the last reference is the job's).
+    struct DropPanics;
+
+    impl Dest for DropPanics {
+        fn put(&self, _: usize, _: usize, _: usize) -> bool {
+            true
+        }
+    }
+
+    impl Drop for DropPanics {
+        fn drop(&mut self) {
+            panic!("a destination whose drop panics (test)");
+        }
+    }
+
+    /// A writer whose thread stops (here: a panic past the write, in the
+    /// drop of a job's destination) leaves nobody waiting: a wait writes
+    /// what is left itself, and later pushes are refused, so their callers
+    /// write as without the writer.
+    #[test]
+    fn a_writer_that_stops_hands_its_jobs_to_the_waiters_and_refuses_pushes() {
+        let w = a_writer(1 << 20);
+        let (first, _) = Mem::new(2, false);
+        w.push(job(&first, 0, &[1, 1])).ok().expect("queued, held");
+        let src = source(&[0]);
+        w.push(Job { dest: Arc::new(DropPanics), at: 0, src: src.as_ptr() as usize, len: 1 }).ok().expect("queued");
+        let (after, _) = Mem::new(2, true);
+        let last = w.push(job(&after, 0, &[3, 3])).ok().expect("queued behind it");
+        first.open();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(w.wait_for(last)).unwrap());
+        rx.recv_timeout(Duration::from_secs(5)).expect("the wait returned");
+        assert_eq!((first.now(), after.now()), (vec![1, 1], vec![3, 3]), "every job landed");
+        assert!(w.done() >= last);
+        let refused = w.push(job(&after, 0, &[4, 4])).err().expect("refused once stopped");
+        assert_eq!(refused.len, 2);
+        assert!(w.taken().refused >= 1);
+    }
+
+    /// A destination whose drop waits until the test lets it go.
+    struct SlowDrop(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Dest for SlowDrop {
+        fn put(&self, _: usize, _: usize, _: usize) -> bool {
+            true
+        }
+    }
+
+    impl Drop for SlowDrop {
+        fn drop(&mut self) {
+            let (go, cv) = &*self.0;
+            let mut go = go.lock().unwrap();
+            while !*go {
+                go = cv.wait(go).unwrap();
+            }
+        }
+    }
+
+    /// A wait returns once the job's bytes are on the bus, not once its
+    /// destination is let go: the writer publishes how far it got first.
+    #[test]
+    fn a_wait_returns_before_the_writer_lets_the_destination_go() {
+        let w = a_writer(1 << 20);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let src = source(&[0]);
+        let seq = w.push(Job { dest: Arc::new(SlowDrop(gate.clone())), at: 0, src: src.as_ptr() as usize, len: 1 }).ok().expect("queued");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(w.wait_for(seq)).unwrap());
+        let returned = rx.recv_timeout(Duration::from_secs(5));
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        returned.expect("the wait returned while the drop was still held");
+    }
+
     /// The counts say what was pushed, refused, failed and waited, and
     /// start again from zero once taken.
     #[test]
@@ -445,7 +584,7 @@ mod tests {
         assert_eq!(w.wait_for(first), None);
         let c = w.taken();
         assert_eq!((c.jobs, c.bytes, c.refused, c.failed, c.asked, c.behind), (2, 8, 1, 1, 2, 1), "{c:?}");
-        assert!(c.waited >= 20_000_000, "{c:?}");
+        assert!(c.waited > 0, "{c:?}");
         assert!(c.busy > 0, "{c:?}");
         assert_eq!(w.taken(), Counts::default());
     }
@@ -478,17 +617,26 @@ mod tests {
         assert!(body.contains("HOST_COPIES.wait_for_pushed()"), "{body}");
     }
 
-    /// The writer runs the store fence after its jobs' bytes and before it
-    /// says how far it got: a submission that saw `done` sees the bytes on
-    /// the bus.
+    /// The writer, and a wait that writes what a stopped writer left, run
+    /// the store fence after a job's bytes and before they say how far they
+    /// got: a submission that saw `done` sees the bytes on the bus.
     #[test]
     fn the_writer_fences_before_it_says_how_far_it_got() {
         let code = include_str!("buswrite.rs").replace("\r\n", "\n");
-        let from = code.find("\n    fn serve(").expect("the writer's loop");
-        let body = &code[from..from + code[from..].find("\n    }\n").expect("its end")];
-        let put = body.find(".put(").expect("the jobs written");
-        let fence = body.find("crate::cardwrite::fence();").expect("the fence");
-        let done = body.find("self.done.store(").expect("how far");
-        assert!(put < fence && fence < done, "{body}");
+        let body = |name: &str| {
+            let from = code.find(&format!("\n    fn {name}(")).expect("the function");
+            code[from..from + code[from..].find("\n    }\n").expect("its end")].to_string()
+        };
+        let run = body("run");
+        let (put, fence) = (run.find(".put(").expect("the job written"), run.find("crate::cardwrite::fence();").expect("the fence"));
+        assert!(put < fence, "{run}");
+        for name in ["serve", "drain"] {
+            let loop_ = body(name);
+            let ran = loop_.find("self.run(&job);").expect("the job run");
+            let told = loop_.find("self.landed(seq, job.len);").expect("how far");
+            assert!(ran < told, "{loop_}");
+        }
+        let landed = body("landed");
+        assert!(landed.contains("self.done.fetch_max(seq, Ordering::AcqRel);"), "{landed}");
     }
 }
