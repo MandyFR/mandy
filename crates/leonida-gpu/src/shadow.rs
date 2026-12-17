@@ -144,6 +144,9 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Of such a copy, with `LEONIDA_BUFOBJ_WRITTEN_PAGES`: what its last
+    /// close asked the write watch ([`Pages`]).
+    pages: Pages,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -2186,6 +2189,7 @@ impl Shadow {
             lines: None,
             inplace: None,
             uploaded: None,
+            pages: Pages::default(),
             readback: None,
             held: Default::default(),
             slab: None,
@@ -4183,12 +4187,199 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
             .filter(|s| s.uploaded.is_some())
     };
     match shadow {
+        Some(shadow) if crate::perf_flags::bufobj_written_pages() => written_pages_up(&shadow),
         Some(shadow) => {
             owned_upload(&shadow, Upload::Written);
             crate::bufobj::Closed::Sent
         }
         None => crate::bufobj::Closed::BeforeUse,
     }
+}
+
+/// Which of a buffer object's pages its copy lacks, for
+/// `LEONIDA_BUFOBJ_WRITTEN_PAGES` ([`written_pages_up`]).
+#[derive(Default)]
+struct Pages {
+    /// The asking (`crate::watch::written_spans`) whose later writes the
+    /// copy lacks: 0 before the first close, which sends the whole object;
+    /// [`NOT_ASKED`] for memory that is not write-watched, whose closes all
+    /// do. Locked from the asking until the upload is queued (or written in
+    /// place): two closes send their pages in the order they asked.
+    since: Mutex<u64>,
+    /// An upload did not go up for want of upload memory ([`no_upload`]):
+    /// the next close sends the whole object.
+    missed: std::sync::atomic::AtomicBool,
+}
+
+const NOT_ASKED: u64 = u64::MAX;
+
+/// What a close sends of an object of `len` bytes: all of it, or spans.
+#[derive(Debug, PartialEq, Eq)]
+enum Closing {
+    Whole,
+    Nothing,
+    /// The spans, sorted and apart, and their bytes.
+    Spans(Vec<(usize, usize)>, u64),
+}
+
+impl Pages {
+    /// What the close under way sends, `since` this copy's under its lock
+    /// and `ask` the asking from it. The spans only while they are under
+    /// three quarters of the object: past that one copy of it costs less.
+    fn closing(
+        &self,
+        since: &mut u64,
+        len: u64,
+        ask: impl FnOnce(u64) -> Option<(u64, Vec<(usize, usize)>)>,
+    ) -> Closing {
+        if self.missed.swap(false, Ordering::AcqRel) && *since != NOT_ASKED {
+            *since = 0;
+        }
+        if *since == NOT_ASKED {
+            return Closing::Whole;
+        }
+        let Some((now, spans)) = ask(*since) else {
+            *since = NOT_ASKED;
+            return Closing::Whole;
+        };
+        if std::mem::replace(since, now) == 0 {
+            return Closing::Whole;
+        }
+        let bytes: u64 = spans.iter().map(|&(a, b)| (b - a) as u64).sum();
+        if bytes == 0 {
+            Closing::Nothing
+        } else if bytes * 4 >= len * 3 {
+            Closing::Whole
+        } else {
+            Closing::Spans(spans, bytes)
+        }
+    }
+}
+
+/// Closes by [`written_pages_up`] since the last line: that sent the whole
+/// object, nothing, spans; the spans, their bytes, and the bytes of those
+/// objects they left out (nothing sent: all).
+static PAGES_UP: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// [`PAGES_UP`] a frame, with the logged report.
+pub(crate) fn written_pages_line(frames: f64) {
+    if frames <= 0.0 || !crate::perf_flags::bufobj_written_pages() {
+        return;
+    }
+    let [whole, nothing, partial, spans, bytes, spared] = PAGES_UP.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "buffer objects' written pages (LEONIDA_BUFOBJ_WRITTEN_PAGES), per frame over {frames:.0} frames: {whole:.1} closes sent \
+         the whole object, {nothing:.1} nothing (no page written), {partial:.1} pages alone: {spans:.1} spans of {:.2} MB; {:.2} MB \
+         left out",
+        bytes / 1048576.0,
+        spared / 1048576.0
+    );
+}
+
+/// A close of a write lock on the buffer object of the copy `shadow`, with
+/// `LEONIDA_BUFOBJ_WRITTEN_PAGES`: the pages written since the last close
+/// go up, the rest the copy holds already. The whole object at its first
+/// close, where no asking is to compare with; where its memory is not
+/// write-watched; and after an upload that did not go up.
+///
+/// Each upload holds the bytes as they are after its asking, and a write
+/// after that asking is the next one's: what the copy lacks is always in
+/// the pages the next asking names. What the card reads when is as before:
+/// the spans go in one section of [`OWNED_SENDS`] to the same queue, in the
+/// order of the closes, ahead of the same submission.
+/// Adapted from a GPL-3.0 port (see docs/credits.md).
+fn written_pages_up(shadow: &Arc<Shadow>) -> crate::bufobj::Closed {
+    let mut since = shadow.pages.since.lock().unwrap_or_else(|e| e.into_inner());
+    let what = shadow.pages.closing(&mut since, shadow.len, |since| {
+        crate::watch::written_spans(shadow.start as usize, shadow.len as usize, since)
+    });
+    let count = |i: usize, n: u64| PAGES_UP[i].fetch_add(n, Ordering::Relaxed);
+    match what {
+        Closing::Whole => {
+            count(0, 1);
+            owned_upload(shadow, Upload::Written);
+            crate::bufobj::Closed::Sent
+        }
+        Closing::Nothing => {
+            count(1, 1);
+            count(5, shadow.len);
+            crate::bufobj::Closed::Unwritten
+        }
+        Closing::Spans(spans, bytes) => {
+            count(2, 1);
+            count(3, spans.len() as u64);
+            count(4, bytes);
+            count(5, shadow.len - bytes);
+            spans_up(shadow, &spans, bytes);
+            crate::bufobj::Closed::Sent
+        }
+    }
+}
+
+/// [`owned_upload`] of `spans` of the buffer object's copy `shadow` alone
+/// (sorted, apart, relative to its start, `bytes` in all): one piece of
+/// upload memory for all of them, or written in place.
+fn spans_up(shadow: &Arc<Shadow>, spans: &[(usize, usize)], bytes: u64) {
+    let start = shadow.start as usize;
+    if let Some(card) = &shadow.inplace {
+        let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let wrote = spans_in_place(&sends, card, start, spans);
+        drop(sends);
+        crate::bufobj::counted(crate::bufobj::Sent::Close, bytes);
+        IN_PLACE[0].fetch_add(1, Ordering::Relaxed);
+        IN_PLACE[1].fetch_add(bytes, Ordering::Relaxed);
+        if !wrote {
+            IN_PLACE[4].fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
+    let mut made: Option<crate::staging::Made> = None;
+    loop {
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        match sends.staging.cut_from(bytes, &mut made) {
+            Ok(crate::staging::Piece { buffer: upload, offset, data, arena }) => {
+                // SAFETY: the upload memory's mapping, `bytes` bytes at least.
+                let mut into = unsafe { std::slice::from_raw_parts_mut(data, bytes as usize) };
+                let mut offset = offset;
+                for &(a, b) in spans {
+                    let (dst, rest) = std::mem::take(&mut into).split_at_mut(b - a);
+                    into = rest;
+                    if !crate::host::read_title((start + a) as *const u8, dst) {
+                        dst.fill(0);
+                    }
+                    let len = dst.len() as u64;
+                    sends.sends.push(OwnedSend { copy: shadow.clone(), upload: upload.clone(), offset, at: a as u64, len, arena });
+                    offset += len;
+                }
+                OWNED_WAITING.store(true, Ordering::Release);
+                drop(sends);
+                drop(made);
+                crate::bufobj::counted(crate::bufobj::Sent::Close, bytes);
+                return;
+            }
+            Err(want) => {
+                drop(sends);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        no_upload(shadow);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// [`in_place`] of the spans of title memory at `start` alone.
+fn spans_in_place(_held: &Sends, card: &crate::cardwrite::CardBytes, start: usize, spans: &[(usize, usize)]) -> bool {
+    let mut wrote = true;
+    for &(a, b) in spans {
+        wrote &= card.write_title(a, start + a, b - a) != crate::cardwrite::Wrote::Outside;
+    }
+    crate::cardwrite::fence();
+    wrote
 }
 
 /// The taken buffer at `start` (`crate::wcheap`) closed a write lock: the
@@ -4283,12 +4474,14 @@ pub(crate) enum Upload {
 
 /// An upload of title memory to a copy in the card's memory, waiting for
 /// the next submission ([`owned_sends`]): the caller copies `len` bytes
-/// from `offset` in `upload` to the start of `copy` ahead of the
-/// submission's lists.
+/// from `offset` in `upload` to `at` in `copy` ahead of the submission's
+/// lists.
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
+    /// 0 but for a buffer object's pages sent alone ([`spans_up`]).
+    pub(crate) at: u64,
     pub(crate) len: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
@@ -4571,6 +4764,7 @@ fn made_again_fresh<O, H>(uploaded: Option<&O>, slab: Option<&crate::ownedslab::
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
 /// did not go up (counted; said once).
 fn no_upload(shadow: &Shadow) {
+    shadow.pages.missed.store(true, Ordering::Release);
     if shadow.uploaded.is_some() {
         crate::bufobj::no_upload();
     } else if OWNED_UPLOADS[4].fetch_add(1, Ordering::Relaxed) == 0 {
@@ -4658,7 +4852,7 @@ fn owned_upload_held(mut sends: std::sync::MutexGuard<'static, Sends>, cut: Cut,
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: sent, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at: 0, len: sent, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -6414,6 +6608,57 @@ mod tests {
         assert_eq!(&memory[..64], &[0; 64]);
         assert!(memory[5000..].iter().all(|&b| b == 0xAA));
         assert_eq!(crate::cardwrite::FENCES.get(), before + 3, "a fence each time, whatever was written");
+    }
+
+    /// The first close sends the whole object, the next ones what was
+    /// written since, and after an upload that did not go up the whole
+    /// object again; memory that is not write-watched always goes up whole.
+    #[test]
+    fn a_close_sends_what_was_written_since_the_last() {
+        let pages = Pages::default();
+        let mut since = 0;
+        let ask = |now: u64, spans: &[(usize, usize)]| {
+            let spans = spans.to_vec();
+            move |_: u64| Some((now, spans))
+        };
+        assert_eq!(pages.closing(&mut since, 65536, ask(7, &[])), Closing::Whole, "nothing to compare with");
+        assert_eq!(since, 7);
+        assert_eq!(pages.closing(&mut since, 65536, ask(8, &[])), Closing::Nothing);
+        let two = [(0, 4096), (8192, 12288)];
+        assert_eq!(pages.closing(&mut since, 65536, ask(9, &two)), Closing::Spans(two.to_vec(), 8192));
+        assert_eq!(pages.closing(&mut since, 65536, ask(10, &[(0, 49152)])), Closing::Whole, "three quarters of it");
+        assert_eq!(since, 10);
+        pages.missed.store(true, Ordering::Release);
+        let asked = std::cell::Cell::new(1);
+        let closing = pages.closing(&mut since, 65536, |from| {
+            asked.set(from);
+            Some((11, Vec::new()))
+        });
+        assert_eq!((closing, asked.get(), since), (Closing::Whole, 0, 11), "its pages are not known to be up");
+        assert_eq!(pages.closing(&mut since, 65536, ask(12, &[])), Closing::Nothing, "and then they are");
+        assert_eq!(pages.closing(&mut since, 65536, |_| None), Closing::Whole);
+        assert_eq!(since, NOT_ASKED);
+        pages.missed.store(true, Ordering::Release);
+        assert_eq!(pages.closing(&mut since, 65536, |_| unreachable!("not asked again")), Closing::Whole);
+    }
+
+    /// Spans written in place take title memory's bytes where they lie and
+    /// leave the rest of the copy, with one store fence for them all.
+    #[test]
+    fn spans_in_place_leave_the_rest() {
+        let sends = test_sends();
+        let title: Vec<u8> = (0..20_000u32).map(|i| (i * 7 + 3) as u8).collect();
+        let mut memory = vec![0xAAu8; 20_000];
+        // SAFETY: the test's own bytes, written by this thread only.
+        let card = unsafe { crate::cardwrite::CardBytes::new(memory.as_mut_ptr(), memory.len()) }.expect("a mapping");
+        let before = crate::cardwrite::FENCES.get();
+        assert!(spans_in_place(&sends, &card, title.as_ptr() as usize, &[(0, 100), (4096, 8192), (19_999, 20_000)]));
+        assert_eq!(crate::cardwrite::FENCES.get(), before + 1);
+        for (i, &b) in memory.iter().enumerate() {
+            let sent = i < 100 || (4096..8192).contains(&i) || i == 19_999;
+            assert_eq!(b, if sent { title[i] } else { 0xAA }, "byte {i}");
+        }
+        assert!(!spans_in_place(&sends, &card, title.as_ptr() as usize, &[(0, 1), (20_000, 20_001)]), "past the copy");
     }
 
     /// The first upload of a copy written in place cuts no upload memory

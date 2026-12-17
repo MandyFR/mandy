@@ -727,6 +727,17 @@ pub(crate) fn mips_shows_together() -> bool {
     env_asked(&ON, "LEONIDA_MIPS_SHOWS_TOGETHER", "the mip handles a submission shows told under one lock each, not handle by handle")
 }
 
+/// Whether a closed write lock on a buffer object sends up the pages written
+/// since the last one only (`crate::shadow::object_written`; off by default),
+/// not the whole object. Not in diagnostics builds, whose check hashes the
+/// whole object as it goes up.
+#[inline]
+pub(crate) fn bufobj_written_pages() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !cfg!(feature = "diagnostics")
+        && env_asked(&ON, "LEONIDA_BUFOBJ_WRITTEN_PAGES", "a buffer object's written pages go up at a lock's close, not all of it")
+}
+
 /// Whether the compaction's textures are chosen and their new places made on
 /// a thread of the layer's own (`crate::mips` `compaction`; off by default),
 /// not on the submitting thread under the submission lock.
