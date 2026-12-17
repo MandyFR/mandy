@@ -26,8 +26,10 @@ use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
 pub(crate) mod stagedmemo;
+pub(crate) mod transient;
 
 use stagedmemo::{StagedMemo, StagedScope};
+use transient::{TransientMode, TransientTableCache};
 
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
@@ -484,6 +486,9 @@ pub(crate) struct State {
     /// The staged slots of the records the list's tables named lately
     /// (`LEONIDA_STAGED_MEMO`).
     staged_memo: StagedMemo,
+    /// The lists of transient tables bound lately, by their records
+    /// (`LEONIDA_TRANSIENT_TABLES`).
+    transient_tables: TransientTableCache,
     /// Root UAVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none, 0) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -869,6 +874,7 @@ impl State {
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
         self.mark_used();
+        self.transient_tables.invalidate();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -3020,6 +3026,7 @@ impl State {
             live,
             seen,
             staged_memo: _,
+            transient_tables,
             root_uav_slots,
             table_slots,
             persistent,
@@ -3083,6 +3090,7 @@ impl State {
         held.reuse();
         live.end();
         seen.clear();
+        transient_tables.invalidate();
         root_uav_slots.reuse();
         // (Kept with bounded vectors' room: a list reset forgets them.)
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
@@ -6416,14 +6424,18 @@ impl State {
         // The entries with a record: those in the heap ([`entries_in`]).
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
-        let batch = crate::perf_flags::table_read_batch();
+        let mode = transient::transient_mode();
+        let batch = crate::perf_flags::table_read_batch() || mode != TransientMode::Off;
         // The records read together, in the entries' order, while `read` says
         // so (the vector goes back to the scratch at each normal end).
         let mut records = std::mem::take(&mut self.scratch.records);
         let mut read = false;
         let handle = |k: u32| table + u64::from(k) * 32;
         let _work = (!stands).then(|| crate::phasework::enter(crate::phasework::Kind::TableMade));
-        if !stands {
+        'made: {
+            if stands {
+                break 'made;
+            }
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
             // fill: it stood when this fill was bound, in the same part of
@@ -6480,6 +6492,38 @@ impl State {
             if batch {
                 capture_records(table, in_heap, &built.entries, &mut records);
                 read = true;
+            }
+            // The list of an earlier fill with the same records, where it
+            // stands (`transient`).
+            let mut again = None;
+            if mode != TransientMode::Off && layout != 0 {
+                let mut found = None;
+                if staged_here
+                    && transient::looked_for(count, built.entries.len())
+                    && let Some(region) = crate::descriptor::stage::region()
+                {
+                    let scope = StagedScope {
+                        heap_key,
+                        list_id: list.id(),
+                        live_serial: self.live.serial(),
+                        moved: now.moved,
+                        seq: crate::descriptor::stage::seq(),
+                    };
+                    self.transient_tables.sync(self.part, scope);
+                    let hash = TransientTableCache::hash(layout, count, &built.entries, &records);
+                    found = self.transient_tables.lookup(hash, layout, count, &built.entries, &records);
+                    let words = match (&found, mode) {
+                        (Some(saved), TransientMode::Probe) => Some(saved.words.clone()),
+                        _ => None,
+                    };
+                    again = Some((hash, region, words));
+                }
+                let counter = if found.is_some() { &transient::TRANSIENT_TABLE_HITS } else { &transient::TRANSIENT_TABLE_MISSES };
+                counter.fetch_add(1, Ordering::Relaxed);
+                if let Some(saved) = found.filter(|_| mode == TransientMode::Reuse) {
+                    built.copy_standing(saved);
+                    break 'made;
+                }
             }
             let could = from_before;
             let from_before = from_before
@@ -6586,6 +6630,14 @@ impl State {
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
             (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+            if let Some((hash, region, words)) = again {
+                match words {
+                    Some(found) => transient::compare(&found, &built.words),
+                    // Retain the original counts and owed bits. A later hit may
+                    // repeat a check, but cannot assume this draw completed it.
+                    None => self.transient_tables.remember(hash, built, region, host.title_null(), &self.seen),
+                }
+            }
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
             crate::phasework::count(Count::Entries, built.entries.len() as u32);

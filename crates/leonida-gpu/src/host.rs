@@ -17140,6 +17140,7 @@ impl Meter {
             sends_spared_line(line_frames);
             crate::draw::byte_views_line(line_frames);
             crate::draw::stagedmemo::line(line_frames);
+            crate::draw::transient::line(line_frames);
             self.intervals_line();
             self.stalls.line(crate::pipeline::making(), pipelines_made());
             #[cfg(feature = "diagnostics")]
