@@ -620,7 +620,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, parse_sleep_enabled, paused_for_xefg};
+    use super::{AUTO, Mode, chosen, parse_sleep_enabled, paused_for_xefg};
 
     /// Two latency sleepers fight: NVIDIA Reflex pauses while Intel's XeSS
     /// frame generation presents (with its XeLL), unless both are asked for.
