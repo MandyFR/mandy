@@ -755,6 +755,16 @@ pub(crate) fn list_byte_views() -> bool {
     env_asked(&ON, "LEONIDA_LIST_BYTE_VIEWS", "a list's views of the fed heap's bytes are used again by its later binds")
 }
 
+/// Whether a table's list is built from its records read once and together
+/// (`crate::descriptor::read_records_table_batch`; off by default), not each
+/// up to three times one by one. Ported from a GPL-3.0 port (see
+/// docs/credits.md).
+#[inline]
+pub(crate) fn table_read_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_TABLE_READ_BATCH", "a table's records read once and together for its list")
+}
+
 /// Whether the layer's own texture uploads ahead of a submission (texture
 /// objects', the mip handles', the texture events') go to the graphics queue
 /// in the same `ExecuteCommandLists` call as the title's lists
