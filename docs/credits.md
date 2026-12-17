@@ -284,3 +284,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   mark moved behind the uploads sent with the lists, what a read needs of the list asked again when a view is used
   again, and the counts. Its pass over the view heap finds the slots a change names by a range index of its own
   (`WatchIndex`), which showed ours was worth having without the looks ahead (`LEONIDA_VIEW_PASS_INDEX`).
+- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), v0.7.7: the HLSL sources of twenty
+  replacement shaders under `shaders/replace` (foliage, pedestrian mesh, full-screen vertex, sort and light
+  programs) and their five includes. `0aa7934094794dbf` there is adapted from iws322112, LarpCity #183, by way of
+  lucasreis1 and vodka-rdna #51.
