@@ -579,7 +579,9 @@ impl HostHeap {
         let fixed = if leonida_shader::emit::constants_cbv_views() && !sampler {
             // (the heap view, the loop report's, the constants' windows and the null constants)
             leonida_shader::emit::null_constants_slot() - leonida_shader::emit::heap_view_slot() + 1
-        } else if cfg!(feature = "diagnostics") && leonida_shader::emit::loop_report() {
+        } else if cfg!(feature = "diagnostics")
+            && (leonida_shader::emit::loop_report() || leonida_shader::emit::mesh_exact().counts())
+        {
             2
         } else {
             1

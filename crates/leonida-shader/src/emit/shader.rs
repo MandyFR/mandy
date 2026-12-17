@@ -360,6 +360,37 @@ pub fn loop_report_read(d: [u32; 4]) -> Option<(u64, u32)> {
     (d[3] == d[0] ^ d[1] ^ d[2] ^ LOOP_REPORT_MARK).then(|| (u64::from(d[0]) << 32 | u64::from(d[1]), d[2]))
 }
 
+/// Buckets of the mesh count report's buffer ([`mesh_report_slot`]): a
+/// group adds to bucket `group id & 63`, which keeps the atomics apart.
+pub const MESH_REPORT_BUCKETS: u32 = 64;
+/// Dwords of one bucket of the mesh count report: the cells of
+/// [`mesh_report_cell`], the rest unused.
+pub const MESH_REPORT_DWORDS: u32 = 16;
+
+/// The cells of a bucket of the mesh count report (`LEONIDA_MESH_EXACT=report`
+/// or `verify`, [`super::mesh_exact`]).
+pub mod mesh_report_cell {
+    pub const GROUPS: u32 = 0;
+    pub const VERTICES: u32 = 1;
+    pub const VERTICES_DECLARED: u32 = 2;
+    pub const PRIMITIVES: u32 = 3;
+    pub const PRIMITIVES_DECLARED: u32 = 4;
+    pub const OVER_MAX: u32 = 5;
+    pub const UNEQUAL: u32 = 6;
+    pub const CUT_PRIMITIVES: u32 = 7;
+    pub const CUT_VERTICES: u32 = 8;
+    pub const CUT_INDICES: u32 = 9;
+    pub const FALLBACK_GROUPS: u32 = 10;
+    #[allow(dead_code)]
+    pub const USED: u32 = 11;
+}
+
+/// The view-heap slot of the mesh count report's buffer: the loop report's
+/// ([`loop_report_slot`]), which the host shows for the one or the other.
+pub fn mesh_report_slot() -> u32 {
+    loop_report_slot()
+}
+
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the
@@ -1043,6 +1074,16 @@ impl Shader {
         let props0 = if self.coherent_views && props0 & 0x1000 != 0 { props0 | 0x4000 } else { props0 };
         // amd-only: end
         self.annotate(block, h, props0, props.1)
+    }
+
+    /// The mesh count report's buffer ([`mesh_report_slot`]) as a writable raw buffer.
+    pub fn mesh_report_handle(&mut self, block: usize) -> V {
+        let slot = self.m.i32(mesh_report_slot());
+        let (s, n) = (self.m.bool(false), self.m.bool(false));
+        let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
+        h
     }
 
     /// Stores, in `block`, the loop report's entry of the loop at console

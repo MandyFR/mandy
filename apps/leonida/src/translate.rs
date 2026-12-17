@@ -330,6 +330,9 @@ pub fn run(
     for (reason, (n, example)) in failed {
         println!("  {n:>7}  {reason}  (e.g. {example})");
     }
+    if let Some(line) = emit::mesh_exact_summary() {
+        println!("{line}");
+    }
     Ok(())
 }
 

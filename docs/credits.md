@@ -210,5 +210,6 @@ What Mandy takes from each project, file by file. The short list is in the READM
   Its version 0.6.3 is the source of the clean-up passes over a finished shader and of their checks
   (`crates/leonida-shader/src/emit/bitcode/`: `opt.rs` and `opt/`, `d2.rs`, `mesh_fold.rs`, `pass.rs`, `reuse.rs`,
   `uniformity.rs`, `uniform_analysis.rs`, `verify.rs`, and `pairs.rs`' group memory), of the programs they treat apart
-  (`emit/tune.rs`) and of the interpreter that tests them. Kept from here: the forms for AMD hosts, the branches on plain
+  (`emit/tune.rs`) and of the interpreter that tests them, and the mesh programs' own vertex and
+  primitive counts (`LEONIDA_MESH_EXACT`, `emit/meshexact.rs` and `emit/meshcounts.rs`). Kept from here: the forms for AMD hosts, the branches on plain
   conditions, the grouped raw reads and the double-buffered exchanges. Left out: its passes that are off there.
