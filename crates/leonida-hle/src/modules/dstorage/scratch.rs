@@ -1,6 +1,6 @@
 //! The buffers a request reads its source into and inflates its first stage
 //! into, used again by the worker's next request (`LEONIDA_DSTORAGE_SCRATCH`,
-//! off by default: each request makes its own, zeroed). A worker keeps one of
+//! on by default; with `0` each request makes its own, zeroed). A worker keeps one of
 //! each, [`RETAIN_CAP`] bytes together at most. Only the part a request asked
 //! for is shown to it, and a read that does not fill it fails the request.
 //! Source: `docs/credits.md`.
@@ -15,7 +15,7 @@ fn pooled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     cfg!(test)
         || *ON.get_or_init(|| {
-            let on = leonida_core::switch::on("LEONIDA_DSTORAGE_SCRATCH");
+            let on = leonida_core::switch::on_by_default("LEONIDA_DSTORAGE_SCRATCH");
             if on {
                 tracing::info!("dstorage: read and inflate buffers are used again (LEONIDA_DSTORAGE_SCRATCH)");
             }

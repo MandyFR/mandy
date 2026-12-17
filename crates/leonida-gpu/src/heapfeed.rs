@@ -24,7 +24,7 @@
 //! the CPU maps, `crate::cardwrite`): they go straight into the card
 //! buffer, and the store fence runs before the lock is let go ([`Held`]).
 //! Nothing is queued, so no submission sends a copy, waits for one or
-//! takes the feed's lock. By default nothing of the feed then orders an
+//! takes the feed's lock. Alone, nothing of the feed then orders an
 //! announcement against a submission: a list finds an announced range on
 //! the card because the title announces a range before it submits the
 //! lists that read it, and the fence has put the stores on the bus before
@@ -1751,7 +1751,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         WIDE.store(mode.wide, Ordering::Release);
         feed.wide = mode.wide;
         if asked.avx2 && in_place && !mode.wide {
-            tracing::info!("the fed graphics heap: the wide copy was asked (LEONIDA_FED_INPLACE_AVX2) and the processor has no AVX2: not in force");
+            tracing::info!("the fed graphics heap: the wide copy is on (LEONIDA_FED_INPLACE_AVX2) and the processor has no AVX2: not in force");
         }
         // The announcing threads' clone of the mapping, written out here
         // and nowhere else; the card's own ranges as they are, first.

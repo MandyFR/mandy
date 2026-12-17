@@ -14,7 +14,7 @@ static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
 static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
 static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
-/// Installs the native fence wait on the supported retail build unless disabled via LEONIDA_OPT_FENCE_WAIT=0.
+/// Installs the native fence wait on the supported retail build where LEONIDA_OPT_FENCE_WAIT=1 asks for it.
 pub fn fence_wait(blake3_hex: &str, base: usize) {
     if !leonida_hle::opt_fence_wait() {
         return;
@@ -1428,7 +1428,7 @@ extern "system" fn stream_pass(pool: usize) -> u64 {
     original(pool)
 }
 
-/// With `LEONIDA_OPT_PAGER_PARK=1`: the title's streaming thread waits where
+/// With `LEONIDA_OPT_PAGER_PARK` (on by default): the title's streaming thread waits where
 /// it would spin for memory its pool's budget refuses. Call before the title
 /// runs, after [`stream_pager`].
 pub fn stream_park(blake3_hex: &str, base: usize) {
@@ -1649,21 +1649,22 @@ thread_local! {
     static HELD_GLOBAL_SHARDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// `LEONIDA_LOCK_SHARD` (`1`): a lock to each block instead of one for all of
-/// them, so a thread waits only for the table it is about to bind.
+/// `LEONIDA_LOCK_SHARD` (on by default, `0` turns it off): a lock to each
+/// block instead of one for all of them, so a thread waits only for the table
+/// it is about to bind.
 fn lock_shard_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = lock_shard_from(std::env::var("LEONIDA_LOCK_SHARD").ok().as_deref());
         if on {
-            tracing::info!("global tables: a lock to each block (LEONIDA_LOCK_SHARD=1)");
+            tracing::info!("global tables: a lock to each block (LEONIDA_LOCK_SHARD)");
         }
         on
     })
 }
 
 fn lock_shard_from(value: Option<&str>) -> bool {
-    matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "true" | "on" | "yes"))
+    !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "false" | "off" | "no"))
 }
 
 struct ShardMaskGuard {
@@ -3476,12 +3477,12 @@ mod tests {
     }
 
     #[test]
-    fn the_lock_to_each_block_is_asked_for() {
-        for no in [None, Some(""), Some("0"), Some("off"), Some("2")] {
-            assert!(!lock_shard_from(no), "{no:?}");
+    fn the_lock_to_each_block_is_the_default() {
+        for no in ["0", " off ", "FALSE", "no"] {
+            assert!(!lock_shard_from(Some(no)), "{no}");
         }
-        for yes in ["1", " on ", "TRUE", "yes"] {
-            assert!(lock_shard_from(Some(yes)), "{yes}");
+        for yes in [None, Some(""), Some("1"), Some(" on ")] {
+            assert!(lock_shard_from(yes), "{yes:?}");
         }
     }
 

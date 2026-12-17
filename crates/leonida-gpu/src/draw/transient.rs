@@ -1,5 +1,5 @@
 //! The lists of the transient tables a title's list bound lately, kept by
-//! their records (`LEONIDA_TRANSIENT_TABLES`): a new fill with the records of
+//! their records (`LEONIDA_TRANSIENT_TABLES`, on by default): a new fill with the records of
 //! one of the last 64 takes that one's list, words, places and owed work,
 //! where it lies. The list before at the same root slot answers a fill whose
 //! records changed little (`State::stand`); this answers draws that go back
@@ -44,6 +44,10 @@ pub(super) fn transient_mode() -> TransientMode {
 /// and `shows` at every build of a list.
 fn mode_of(value: Option<&str>, diagnostics: bool) -> TransientMode {
     let value = value.map(str::trim).unwrap_or("");
+    if value.is_empty() {
+        // The default. (Diagnostics builds would compare every list: only when asked.)
+        return if diagnostics { TransientMode::Off } else { TransientMode::Reuse };
+    }
     let says = |words: &[&str]| words.iter().any(|w| value.eq_ignore_ascii_case(w));
     if says(&["probe", "check"]) {
         TransientMode::Probe
@@ -261,8 +265,12 @@ mod tests {
 
     #[test]
     fn the_switch_reads() {
-        for v in [None, Some(""), Some("0"), Some("off"), Some("no")] {
+        for v in [Some("0"), Some("off"), Some("no")] {
             assert_eq!(mode_of(v, false), TransientMode::Off);
+            assert_eq!(mode_of(v, true), TransientMode::Off);
+        }
+        for v in [None, Some(""), Some(" ")] {
+            assert_eq!(mode_of(v, false), TransientMode::Reuse, "the default");
             assert_eq!(mode_of(v, true), TransientMode::Off);
         }
         assert_eq!(mode_of(Some(" 1 "), false), TransientMode::Reuse);

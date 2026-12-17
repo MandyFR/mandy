@@ -1,4 +1,4 @@
-//! `LEONIDA_JOIN_WAKE` (off; `count`, `1`): the title's main thread, as it starts to wait for the
+//! `LEONIDA_JOIN_WAKE` (`1`, the default; `count`; `0`: off): the title's main thread, as it starts to wait for the
 //! jobs of a frame, looks at whether jobs are queued while workers nobody has woken sleep.
 //!
 //! The title's job workers sleep one by one, each on its own event, with a word beside it that says
@@ -105,9 +105,9 @@ enum Mode {
 /// `LEONIDA_JOIN_WAKE`'s value; `None` for one that is no value of it.
 fn parse(value: Option<&str>) -> Option<Mode> {
     Some(match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("" | "0" | "off" | "false" | "no") => Mode::Off,
+        Some("0" | "off" | "false" | "no") => Mode::Off,
         Some("count") => Mode::Count,
-        Some("1" | "on" | "true" | "yes") => Mode::Wake,
+        None | Some("" | "1" | "on" | "true" | "yes") => Mode::Wake,
         Some(_) => return None,
     })
 }
@@ -474,8 +474,11 @@ mod tests {
 
     #[test]
     fn the_values_read_as_documented() {
-        for off in [None, Some(""), Some("0"), Some(" OFF ")] {
-            assert_eq!(parse(off), Some(Mode::Off));
+        for off in ["0", " OFF ", "false", "no"] {
+            assert_eq!(parse(Some(off)), Some(Mode::Off));
+        }
+        for unset in [None, Some("")] {
+            assert_eq!(parse(unset), Some(Mode::Wake), "the default");
         }
         assert_eq!(parse(Some("Count")), Some(Mode::Count));
         assert_eq!(parse(Some("1")), Some(Mode::Wake));

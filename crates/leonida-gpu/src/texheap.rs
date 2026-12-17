@@ -409,16 +409,18 @@ pub(crate) fn pools_held() -> Option<[u64; 3]> {
 pub(crate) const THIN_MILLI: u32 = 500;
 
 /// The heaps the compaction empties hold at most this much, in thousandths of
-/// their size: [`THIN_MILLI`], or the percentage `LEONIDA_TEX_COMPACT_FILL`
-/// says (51 to 90). On an RTX 4070 Laptop 8 GB past its target, 24 to 28 heaps
-/// of 32 MB stood with 250 to 430 MB free among them and passes every frame
-/// gave none back: heaps 55 to 70 % full are above the half, and only their
-/// emptier neighbours were looked at. A texture still moves only into a heap
-/// fuller than its own (`relocate`), so nothing goes back and forth.
+/// their size: the percentage `LEONIDA_TEX_COMPACT_FILL` says (51 to 90,
+/// anything else the half, [`THIN_MILLI`]); unset, [`SMALL_CARD_MILLI`] on a
+/// small card (`crate::cardmem::small_host_card`), the half on others. On an
+/// RTX 4070 Laptop 8 GB past its target, 24 to 28 heaps of 32 MB stood with 250
+/// to 430 MB free among them and passes every frame gave none back: heaps 55 to
+/// 70 % full are above the half, and only their emptier neighbours were looked
+/// at. A texture still moves only into a heap fuller than its own (`relocate`),
+/// so nothing goes back and forth.
 fn emptied_milli() -> u32 {
     static MILLI: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *MILLI.get_or_init(|| {
-        let milli = fill_milli(std::env::var("LEONIDA_TEX_COMPACT_FILL").ok().as_deref());
+        let milli = fill_milli(std::env::var("LEONIDA_TEX_COMPACT_FILL").ok().as_deref(), crate::cardmem::small_host_card);
         if milli != THIN_MILLI {
             tracing::info!(percent = milli / 10, "streamed textures: the compaction empties heaps up to this full (LEONIDA_TEX_COMPACT_FILL)");
         }
@@ -426,9 +428,16 @@ fn emptied_milli() -> u32 {
     })
 }
 
-fn fill_milli(value: Option<&str>) -> u32 {
+/// [`emptied_milli`] on a small card: what was measured on an 8 GB one.
+const SMALL_CARD_MILLI: u32 = 700;
+
+fn fill_milli(value: Option<&str>, small_card: impl FnOnce() -> bool) -> u32 {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return if small_card() { SMALL_CARD_MILLI } else { THIN_MILLI };
+    };
     value
-        .and_then(|v| v.trim().parse::<u32>().ok())
+        .parse::<u32>()
+        .ok()
         .filter(|percent| (51..=90).contains(percent))
         .map_or(THIN_MILLI, |percent| percent * 10)
 }
@@ -531,12 +540,18 @@ mod tests {
     }
 
     #[test]
-    fn the_fill_emptied_is_half_unless_a_percentage_above_it_is_said() {
-        for off in [None, Some(""), Some("0"), Some("50"), Some("91"), Some("on")] {
-            assert_eq!(fill_milli(off), THIN_MILLI, "{off:?}");
+    fn the_fill_emptied_goes_by_the_card_unless_it_is_said() {
+        for unset in [None, Some(""), Some(" ")] {
+            assert_eq!(fill_milli(unset, || true), 700, "a small card: {unset:?}");
+            assert_eq!(fill_milli(unset, || false), THIN_MILLI, "a large card: {unset:?}");
         }
-        assert_eq!(fill_milli(Some(" 70 ")), 700);
-        assert_eq!(fill_milli(Some("90")), 900);
+        for small in [true, false] {
+            for off in ["0", "off", "50", "91", "on"] {
+                assert_eq!(fill_milli(Some(off), || small), THIN_MILLI, "{off:?}");
+            }
+            assert_eq!(fill_milli(Some(" 70 "), || small), 700);
+            assert_eq!(fill_milli(Some("90"), || small), 900);
+        }
     }
 
     #[test]

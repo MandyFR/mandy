@@ -25,7 +25,7 @@
 //!    then virtual/unknown) ahead of broken/virtual ones, and retries the
 //!    title's initializer on each viable candidate until one succeeds.
 //!
-//! With `LEONIDA_AUDIO_FALLBACK_GUARD` (off by default): the title calls the
+//! With `LEONIDA_AUDIO_FALLBACK_GUARD` (on by default, `0` turns it off): the title calls the
 //! initializer again every 100 ms for as long as no output starts (a playback
 //! device being removed, such as a controller's headset jack). A pass that
 //! recovers nothing is then not repeated for [`RECOVERY_BACKOFF`], two passes
@@ -179,12 +179,12 @@ where
     ret
 }
 
-/// `LEONIDA_AUDIO_FALLBACK_GUARD`: the bounds on recovery passes; off by
+/// `LEONIDA_AUDIO_FALLBACK_GUARD`: the bounds on recovery passes; on by
 /// default, read once.
 fn guarded() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = leonida_core::switch::on("LEONIDA_AUDIO_FALLBACK_GUARD");
+        let on = leonida_core::switch::on_by_default("LEONIDA_AUDIO_FALLBACK_GUARD");
         if on {
             tracing::info!("audio: spatial fallback passes are bounded (LEONIDA_AUDIO_FALLBACK_GUARD)");
         }

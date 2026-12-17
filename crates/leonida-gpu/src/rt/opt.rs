@@ -1,5 +1,5 @@
-//! Ray tracing's savings of CPU time, each behind a switch of its own, off by default until
-//! measured in game (`1` turns one on):
+//! Ray tracing's savings of CPU time, each behind a switch of its own, on by default but
+//! `LEONIDA_RT_FAST_READ` (`0` turns one off):
 //!
 //! - `LEONIDA_RT_PREBUILD_MEMO` ([`prebuild_known`], [`prebuild_asked`]): the device's
 //!   prebuild sizes of a structure, kept by the shape of its inputs (level, flags, counts,

@@ -550,7 +550,7 @@ fn counted_mapped<T>(
     use crate::cardwrite::Refused;
     let refuse = |why: Refused| {
         if tally.refused(why) {
-            tracing::warn!(
+            tracing::info!(
                 size,
                 "host copies: one not made in card memory the CPU maps ({}): made and fed as before (said once)",
                 why.words()
@@ -2362,8 +2362,9 @@ impl Shadow {
             Some((buffer, heap, card)) => (buffer, heap, Some(card)),
             None => {
                 if inplace {
-                    tracing::warn!(
-                        "the fed graphics heap: LEONIDA_FED_INPLACE was asked and its card buffer is not in card memory the \
+                    // (Info: the switch is on by default, and many PCs have no such memory.)
+                    tracing::info!(
+                        "the fed graphics heap: LEONIDA_FED_INPLACE is on and its card buffer is not in card memory the \
                          CPU maps; fed by copies as before ({})",
                         crate::heapfeed::INPLACE.words()
                     );

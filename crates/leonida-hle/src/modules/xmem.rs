@@ -1169,12 +1169,12 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
 }
 
 /// `LEONIDA_XMEM_EMPTY_CLEAR`: an unmapping of a range that shows no page
-/// returns at once, without the wait for reads in place; off by default,
+/// returns at once, without the wait for reads in place; on by default,
 /// read once.
 fn empty_clears() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = leonida_core::switch::on("LEONIDA_XMEM_EMPTY_CLEAR");
+        let on = leonida_core::switch::on_by_default("LEONIDA_XMEM_EMPTY_CLEAR");
         if on {
             tracing::info!("xmem: unmappings of ranges that show no page return at once (LEONIDA_XMEM_EMPTY_CLEAR)");
         }

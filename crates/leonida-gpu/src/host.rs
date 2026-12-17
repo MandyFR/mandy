@@ -1379,19 +1379,19 @@ mod graphics_queue_calls_tests {
     #[test]
     fn the_in_place_switch_reaches_the_feed_and_the_lines_that_say_it() {
         let perf = include_str!("perf_flags.rs");
-        once(fn_text(perf, "fed_inplace"), "env_asked(&ON, \"LEONIDA_FED_INPLACE\", ");
+        once(fn_text(perf, "fed_inplace"), "env_default_on(&ON, \"LEONIDA_FED_INPLACE\", ");
         let shadow = include_str!("shadow.rs");
         once(fn_text(shadow, "fed_for"), "Shadow::fed_copy(from, to - from, crate::perf_flags::fed_inplace())");
         once(fn_text(shadow, "fed_copy"), "Shadow::fed_copy_capped(start, len, inplace, crate::heapfeed::INPLACE_MOST)");
         // A refusal with the switch asked is said, with the count by reason, before the copy is made as before.
         let capped = fn_text(shadow, "fed_copy_capped");
-        let asked = once(capped, "tracing::warn!(");
+        let asked = once(capped, "tracing::info!(");
         let before = capped[..asked].trim_end();
         assert!(before.ends_with("if inplace {") && !before.ends_with("= if inplace {"), "said only when the switch was asked");
         let said = once(capped, "crate::heapfeed::INPLACE.words()");
         let as_before = once(capped, "host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?");
         assert!(asked < said && said < as_before);
-        once(capped, "LEONIDA_FED_INPLACE was asked and its card buffer is not in card memory the");
+        once(capped, "LEONIDA_FED_INPLACE is on and its card buffer is not in card memory the");
         let heapfeed = include_str!("heapfeed.rs");
         let fill = fn_text(heapfeed, "fill");
         let learnt = once(fill, "feed.inplace = shadow.inplace(&FirstFill(())).cloned();");
@@ -1420,7 +1420,7 @@ mod graphics_queue_calls_tests {
     #[test]
     fn the_host_copy_switch_reaches_the_copies_their_uploads_and_the_line_that_says_it() {
         let perf = include_str!("perf_flags.rs");
-        once(fn_text(perf, "hostcopy_inplace"), "env_asked(&ON, \"LEONIDA_HOSTCOPY_INPLACE\", ");
+        once(fn_text(perf, "hostcopy_inplace"), "env_default_on(&ON, \"LEONIDA_HOSTCOPY_INPLACE\", ");
         let shadow = include_str!("shadow.rs");
         once(
             fn_text(shadow, "uploaded_copy"),
@@ -1515,11 +1515,11 @@ mod graphics_queue_calls_tests {
         for (switch, read) in [
             (
                 "hostcopy_inplace",
-                "env_asked(&ON, \"LEONIDA_HOSTCOPY_INPLACE\", \"buffer objects' and taken buffers' copies written in place in card memory the CPU maps\")",
+                "env_default_on(&ON, \"LEONIDA_HOSTCOPY_INPLACE\", \"buffer objects' and taken buffers' copies written in place in card memory the CPU maps\")",
             ),
             (
                 "fed_inplace",
-                "env_asked(&ON, \"LEONIDA_FED_INPLACE\", \"the fed graphics heap written in place in card memory the CPU maps\")",
+                "env_default_on(&ON, \"LEONIDA_FED_INPLACE\", \"the fed graphics heap written in place in card memory the CPU maps\")",
             ),
         ] {
             let whole = tight(&format!("fn {switch}() -> bool {{ static ON: OnceLock<bool> = OnceLock::new(); {read}"));

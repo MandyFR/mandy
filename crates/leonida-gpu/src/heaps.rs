@@ -42,7 +42,7 @@
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
 //! submission may use it.
 //!
-//! **The card's heaps by use** (`LEONIDA_CARD_HEAP_KINDS`, off by default).
+//! **The card's heaps by use** (`LEONIDA_CARD_HEAP_KINDS`, on by default).
 //! Without it every piece in the card's memory comes from one pool of heaps
 //! of [`HEAP`]: the buffers a frame makes and lets go lie beside chunks that
 //! stand for minutes (ray tracing's structures, streamed geometry), one

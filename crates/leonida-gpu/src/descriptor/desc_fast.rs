@@ -1,4 +1,4 @@
-//! The descriptor paths without a lock (`LEONIDA_DESC_FAST`, off by default):
+//! The descriptor paths without a lock (`LEONIDA_DESC_FAST`, on by default):
 //! the log of host copy changes as a ring read by sequence numbers
 //! ([`AtomicChangeRing`], `super::stage`), and the dynamic slots of a view
 //! heap as a bitmap taken with atomic operations ([`AtomicSlotPool`],

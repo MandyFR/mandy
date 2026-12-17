@@ -17,7 +17,7 @@
 //! no neighbour shares are given back ([`freeing`]). The process then
 //! holds what the title has allocated, not the console's worst case.
 //!
-//! Two switches, both off by default (the paths above are then as they were):
+//! Two switches, both on by default (with `0` the paths above are as they were):
 //! `LEONIDA_WC_KEEP` keeps the pages a free would give back committed, up to
 //! an LRU budget in MiB, so that the next allocation over them asks the host
 //! for nothing; `LEONIDA_WC_DEMAND_FAST` takes the commit of an allocation
@@ -467,8 +467,8 @@ pub(crate) fn figures() -> Option<([u64; 4], [f64; 4])> {
 
 fn parse_keep_budget(raw: Option<&str>) -> usize {
     let mib = match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("" | "0" | "off" | "false" | "no") => 0,
-        Some("1" | "on" | "true" | "yes") => 64,
+        Some("0" | "off" | "false" | "no") => 0,
+        None | Some("" | "1" | "on" | "true" | "yes") => 64,
         Some(value) => value
             .parse::<u64>()
             .ok()
@@ -478,9 +478,8 @@ fn parse_keep_budget(raw: Option<&str>) -> usize {
     (mib as usize) << 20
 }
 
-/// Bytes of freed pages kept committed at most (`LEONIDA_WC_KEEP`): 0, off,
-/// unless it says `1`, `on`, `true` or `yes` (64 MiB) or a number of MiB
-/// from 2 to 256.
+/// Bytes of freed pages kept committed at most (`LEONIDA_WC_KEEP`): 64 MiB,
+/// or the number of MiB it says, from 2 to 256; 0 turns it off.
 fn keep_budget_bytes() -> usize {
     static BUDGET: OnceLock<usize> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -903,11 +902,11 @@ mod keep_tests {
     use super::*;
 
     #[test]
-    fn keep_budget_is_off_unless_asked_for() {
+    fn keep_budget_is_64_mib_unless_said_otherwise() {
         for (raw, mib) in [
-            (None, 0),
-            (Some(""), 0),
-            (Some(" "), 0),
+            (None, 64),
+            (Some(""), 64),
+            (Some(" "), 64),
             (Some("0"), 0),
             (Some("OFF"), 0),
             (Some("false"), 0),

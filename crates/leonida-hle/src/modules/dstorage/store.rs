@@ -28,7 +28,7 @@
 //! (256 by default), or sooner when storing more would leave its drive
 //! with less than [`KEEP_FREE`] free ([`Room`]).
 //!
-//! With `LEONIDA_DSTORAGE_STORE_ZLIB` (off by default) plain zlib requests
+//! With `LEONIDA_DSTORAGE_STORE_ZLIB` (on by default) plain zlib requests
 //! from a file of [`ZLIB_STORE_MIN_BYTES`] or more are kept too, in the same
 //! two files. They have a budget of their own, `LEONIDA_DSTORAGE_ZLIB_CAP_MB`
 //! (8192 by default), which takes nothing from BCPack's, and the drive's
@@ -230,10 +230,10 @@ fn parse_zlib_cap_bytes(raw: Option<&str>) -> u64 {
 }
 
 /// `LEONIDA_DSTORAGE_STORE_ZLIB`: plain zlib requests are kept and served
-/// too; off by default, read once.
+/// too; on by default, read once.
 fn store_zlib_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_DSTORAGE_STORE_ZLIB"))
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_DSTORAGE_STORE_ZLIB"))
 }
 
 /// Plain zlib requests served from the store and the bytes of them, and
@@ -614,7 +614,7 @@ fn index_record(key: &Key, loc: &Loc) -> [u8; INDEX_RECORD] {
     record
 }
 
-// Batched writes (`LEONIDA_DSTORAGE_STORE_BATCH`, off by default).
+// Batched writes (`LEONIDA_DSTORAGE_STORE_BATCH`, on by default).
 //
 // The writer takes up to [`BATCH_ENTRIES`] queued entries and
 // [`BATCH_BYTES`] of payload at once (one larger entry goes alone, so it
@@ -628,11 +628,11 @@ fn index_record(key: &Key, loc: &Loc) -> [u8; INDEX_RECORD] {
 // writer's (test `a_batch_writes_the_same_bytes_as_one_by_one`).
 // Adapted from skuza-oss/vodka v0.7.3, GPL-3.0-or-later.
 
-/// `LEONIDA_DSTORAGE_STORE_BATCH`: batched writes (comment above); off by
+/// `LEONIDA_DSTORAGE_STORE_BATCH`: batched writes (comment above); on by
 /// default, read once.
 fn batch_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_DSTORAGE_STORE_BATCH"))
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_DSTORAGE_STORE_BATCH"))
 }
 
 /// Batches written and the entries they held, since the start.

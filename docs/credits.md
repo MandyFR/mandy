@@ -183,7 +183,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   Intel's own licence.
 - **[larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better)** (GPL-3.0-or-later): its v0.6.2 is the
   source of the workers woken as the title's main thread waits (`LEONIDA_JOIN_WAKE`) and of that
-  thread's raised priority (`LEONIDA_MAIN_PRIORITY`), both off by default (`apps/leonida/src/join_wake.rs`): the idea,
+  thread's raised priority (`LEONIDA_MAIN_PRIORITY`, off by default) (`apps/leonida/src/join_wake.rs`): the idea,
   the places in the title, the layout of its job pools and the spill into the linked one, adapted. Written here: the
   count of the waits and of their time.
   Its v0.6.3 is the source of the mesh programs' own vertex and primitive counts (`LEONIDA_MESH_EXACT`,
@@ -211,7 +211,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   its `a712fff` (v0.6.2) is the source of ray tracing's prebuild sizes kept by the shape of the inputs and of its
   descriptions read from title memory in one read each, in place first (`crates/leonida-gpu/src/rt/opt.rs`, `Records` and
   `read_bytes` in `crates/leonida-gpu/src/rt.rs`, `crates/leonida-gpu/src/bvh.rs`; `LEONIDA_RT_PREBUILD_MEMO`, `LEONIDA_RT_ONE_READ`, `LEONIDA_RT_FAST_READ`),
-  taken nearly as written there with their tests; the switches, off by default, and the counts' line are written here.
+  taken nearly as written there with their tests; the switches and the counts' line are written here.
   its `a712fff` (v0.6.2) is the source of the work on the card's waits in `crates/leonida-gpu/src/barriers.rs`,
   `crates/leonida-gpu/src/barriers/recorder.rs` and `crates/leonida-gpu/src/rt.rs`: ray-tracing builds and structure
   copies beside each other, with the wait behind them put off (`LEONIDA_RT_PARALLEL_BLAS`), and what they are built for
@@ -232,13 +232,13 @@ What Mandy takes from each project, file by file. The short list is in the READM
   (`LEONIDA_COPY_EARLY`, `crates/leonida-gpu/src/host.rs` `Host::copy_early`), reimplemented on our submission path.
 - **[larp-more-better/larp-more-better](https://github.com/larp-more-better/larp-more-better)** (GPL-3.0-or-later),
   v0.6.2 (`a712fff`): its `V2_DESC_FAST` is the source of the descriptor paths without a lock
-  (`LEONIDA_DESC_FAST`, off by default, `crates/leonida-gpu/src/descriptor/desc_fast.rs`): the ring of host copy
+  (`LEONIDA_DESC_FAST`, `crates/leonida-gpu/src/descriptor/desc_fast.rs`): the ring of host copy
   changes read by sequence numbers in place of the mutex-guarded log (`stage.rs`), the atomic bitmap that hands out a
   view heap's dynamic slots (`host.rs`) and their tests, adapted. Written here: the switch, the counts and the minute's
   INFO line, the bound on how far back one view's check looks with `LEONIDA_STREAM_HISTORY`, and the test of a slot
   given back and taken again.
   v0.6.2 (`a712fff`): its `W4_GUEST_READ_FAST` is the source of the AVX2 copy of title memory read in place
-  (`LEONIDA_GUEST_READ_FAST`, off by default, `crates/leonida-gpu/src/safecopy.rs`): the routine for every length
+  (`LEONIDA_GUEST_READ_FAST`, `crates/leonida-gpu/src/safecopy.rs`): the routine for every length
   (heads of 1, 2, 4, 8 and 16 bytes to a 32 byte boundary, 4 x 32 bytes a turn, the tail), the range of its copy
   instructions in the fault handler and the tests of its bytes and of its faults, adapted. Written here: the switch,
   the counts and the minute's INFO line, and the test that the plain and the fast copy agree.
@@ -300,7 +300,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   INT8 accelerator (`sdli1995/dlssg_for_sm86`) and, only on request, the unsigned openNR build of `nvngx_dlssnr.dll`
   for RTX 20/30/40 cards, from the `NR-v0.10.11` release of `ShyVortex/dlss-unlocked`.
 - **[larp-more-better/larp-more-better](https://github.com/larp-more-better/larp-more-better)** v0.6.3
-  (GPL-3.0-or-later) is the source of four switches, off by default: the written pages of buffer objects
+  (GPL-3.0-or-later) is the source of four switches: the written pages of buffer objects
   (`LARP_BUFOBJ_DIRTY_UPLOAD`, here `LEONIDA_BUFOBJ_WRITTEN_PAGES`, `crates/leonida-gpu/src/watch.rs`, `shadow.rs`),
   the layer's texture uploads in one call with the title's lists (`LARP_WDDM_BATCH`, here `LEONIDA_SENDS_WITH_LISTS`,
   `host.rs`), three fifths of an 8 GB card for the streamed pool (`auto_stream_budget`, here
@@ -315,7 +315,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   programs) and their five includes. `0aa7934094794dbf` there is adapted from iws322112, LarpCity #183, by way of
   lucasreis1 and vodka-rdna #51.
 - **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** v0.7.7 (GPL-3.0-or-later), by skuza and its contributors,
-  is the source of ten switches of the recording and submitting threads, off by default, with its tests: a table's
+  is the source of ten switches of the recording and submitting threads, with its tests: a table's
   records read together (`LEONIDA_TABLE_READ_BATCH`, `crates/leonida-gpu/src/descriptor.rs`), staged slots by record
   (`LEONIDA_STAGED_MEMO`, `draw/stagedmemo.rs`), transient tables' lists found again (`LEONIDA_TRANSIENT_TABLES`,
   `draw/transient.rs`), raw views used again and their buffers held once (`LEONIDA_TABLE_RAW_CACHE`,
@@ -348,6 +348,10 @@ What Mandy takes from each project, file by file. The short list is in the READM
   after eyyun's work in larpcity/larp); the workers' priority by the read (`LEONIDA_DSTORAGE_PRIORITY`, `dstorage.rs`),
   here from below the title's threads up; and unmappings of empty ranges (`LEONIDA_XMEM_EMPTY_CLEAR`, `xmem.rs`). Of its
   `f5377c8`, the room uploads take while they are prepared (`LEONIDA_PIECES_ROOM_SPLIT`, `pieces.rs`).
+  Its v0.7.3 is the source of the store's entries written in batches, with the tests (`LEONIDA_DSTORAGE_STORE_BATCH`,
+  `dstorage/store.rs`), and its v0.7.6 of the samplers' level bias with an upscaler (`LEONIDA_MIP_BIAS`, off by
+  default, `crates/leonida-gpu/src/mip_bias.rs`) and of the console samplers' secondary level bias added to the first
+  (`LEONIDA_SECONDARY_MIP_BIAS`, `level_bias` in `crates/leonida-gpu/src/sampler.rs`), with their tests.
 - **[TrustNo1/Darner](https://github.com/TrustNo1/Darner)** (GPL-3.0-or-later): its `f5456b63` is the source of the
   non-uniform handles of views picked by a first-lane read that helper lanes have their own value of
   (`LEONIDA_HELPER_HANDLES`, `Lower::helper_address` in `crates/leonida-shader/src/emit/lower.rs`) and of its test.

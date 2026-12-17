@@ -34,7 +34,7 @@
 //!   (`crate::titleviews::shown`), asked while the mapping holds still, for
 //!   every reader ([`read`] says why such a view is readable).
 //!
-//! With `LEONIDA_GUEST_READ_FAST` (off by default) the copy is an AVX2
+//! With `LEONIDA_GUEST_READ_FAST` (on by default) the copy is an AVX2
 //! routine for every length instead (ported from a GPL-3.0 port, see
 //! docs/credits.md): the destination is brought to a 32 byte boundary by
 //! heads of 1, 2, 4, 8 and 16 bytes, 4 x 32 bytes are moved a turn and the

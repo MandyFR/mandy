@@ -9,8 +9,10 @@
 //! better ones, and a host has kinds: cores with a larger shared cache, or
 //! cores of a faster class.
 //!
-//! `LEONIDA_CORES` says what is done:
-//! - `fast`, the default: the threads that run the title are bound to the
+//! `LEONIDA_CORES` says what is done; unset, `free` on a hybrid processor
+//! (cores of two classes or more) and `fast` on the others, which binds only
+//! where the cores' shared caches differ or are several:
+//! - `fast`: the threads that run the title are bound to the
 //!   host's better cores ([`better`]), with the layer's threads that do a
 //!   frame's work beside them, and the title's masks are not passed on: the
 //!   host's scheduler spreads those threads over those cores. Every other
@@ -244,20 +246,32 @@ enum Mode {
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = parse_mode(std::env::var_os("LEONIDA_CORES").as_deref());
+        let mode = parse_mode(std::env::var_os("LEONIDA_CORES").as_deref(), || {
+            classed_cores().is_ok_and(|cores| hybrid(&cores))
+        });
         if mode == Mode::Free {
-            tracing::info!("thread placement: LEONIDA_CORES=free; nothing is bound");
+            tracing::info!("thread placement: free (LEONIDA_CORES); nothing is bound");
         }
         mode
     })
 }
 
+/// Whether the host's cores (class, processors) are of more than one class.
+fn hybrid(cores: &[(u8, u64)]) -> bool {
+    cores.iter().any(|core| core.0 != cores[0].0)
+}
+
 /// `LEONIDA_CORES` (`fast`, `title` or `free`), as [`leonida_core::switch::word`]
-/// reads it: anything else is [`Mode::Fast`].
-fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
+/// reads it. Anything else is the default: [`Mode::Free`] on a `hybrid`
+/// processor (measured on Intel's, where the title's threads then use the
+/// efficiency cores too), else [`Mode::Fast`] (a processor with several
+/// caches was not measured free).
+fn parse_mode(value: Option<&std::ffi::OsStr>, hybrid: impl FnOnce() -> bool) -> Mode {
     match leonida_core::switch::word_in("LEONIDA_CORES", value, &["fast", "title", "free"]) {
         Some("title") => Mode::Title,
         Some("free") => Mode::Free,
+        Some("fast") => Mode::Fast,
+        _ if hybrid() => Mode::Free,
         _ => Mode::Fast,
     }
 }
@@ -727,7 +741,7 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::{
-        CONSOLE_PROCESSORS, CREATE_SUSPENDED, Mode, ecores_on, largest_cache_mask, parse_mode,
+        CONSOLE_PROCESSORS, CREATE_SUSPENDED, Mode, ecores_on, hybrid, largest_cache_mask, parse_mode,
         resume_created_thread, slower_cores, wide,
     };
     use std::ffi::c_void;
@@ -778,8 +792,7 @@ mod tests {
 
     #[test]
     fn cores_mode_reads_each_word_whatever_its_case() {
-        let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
-        assert_eq!(parse_mode(None), Mode::Fast, "unset");
+        let mode = |v: &str| parse_mode(Some(OsStr::new(v)), || unreachable!("asked: {v}"));
         assert_eq!(mode("fast"), Mode::Fast);
         assert_eq!(mode("title"), Mode::Title);
         assert_eq!(mode("free"), Mode::Free);
@@ -788,11 +801,15 @@ mod tests {
     }
 
     #[test]
-    fn cores_mode_reads_empty_and_other_values_as_fast() {
-        let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
-        for value in ["", " ", "fre", "freely", "1"] {
-            assert_eq!(mode(value), Mode::Fast, "{value:?}");
+    fn cores_mode_goes_by_the_processor_when_unset_or_not_a_word_of_it() {
+        for value in [None, Some(""), Some(" "), Some("fre"), Some("freely"), Some("1")] {
+            let value = value.map(OsStr::new);
+            assert_eq!(parse_mode(value, || true), Mode::Free, "hybrid: {value:?}");
+            assert_eq!(parse_mode(value, || false), Mode::Fast, "one kind of core: {value:?}");
         }
+        assert!(hybrid(&[(1, 0b11), (1, 0b1100), (0, 0b1_0000)]));
+        assert!(!hybrid(&[(0, 0b11), (0, 0b1100)]));
+        assert!(!hybrid(&[]));
     }
 
     #[test]

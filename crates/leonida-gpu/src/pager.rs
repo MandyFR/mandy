@@ -181,7 +181,8 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 }
 
 /// The pool budget to lower the title's to: the launch's own where it asked
-/// for one, else — on a card whose dedicated memory is under 10 GiB — a
+/// for one, else — on a card whose dedicated memory is under 10 GiB — three
+/// fifths on an 8 GB card ([`stream_budget_of`]), on the others a
 /// third of the smaller of that and the process's current card budget
 /// (before a small card's margin, `crate::cardmem`, [`process_budget`]),
 /// else none (the title's stands). The classification is by the adapter's
@@ -194,7 +195,13 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// staying near the 2500 MB the setup guide recommends there.
 /// [`lower_budget`] still only ever lowers.
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
-    stream_budget_of(asked, process_budget, physical, crate::perf_flags::stream_budget_fifths)
+    stream_budget_of(asked, process_budget, physical, || crate::perf_flags::stream_budget_fifths(physical))
+}
+
+/// A third of the smaller of the process's card budget and the adapter's
+/// dedicated memory.
+fn third(process_budget: u64, physical: u64) -> u64 {
+    (process_budget.min(physical) / 3) & !0xFFFF
 }
 
 /// With `LEONIDA_STREAM_BUDGET_FIFTHS` ([`stream_budget_of`]): the smallest
@@ -219,12 +226,12 @@ fn stream_budget_of(asked: u64, process_budget: u64, physical: u64, fifths: impl
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    let card = process_budget.min(physical);
     if physical >= FIFTHS_FROM && process_budget != 0 && fifths() {
+        let card = process_budget.min(physical);
         let least = FIFTHS_LEAST.min(process_budget / 2);
         return (card / 5 * 3).min(FIFTHS_MOST).max(least).min(process_budget / 3 * 2) & !0xFFFF;
     }
-    (card / 3) & !0xFFFF
+    third(process_budget, physical)
 }
 
 /// The process's card budget [`auto_stream_budget`] goes by, in bytes (0:
@@ -310,7 +317,7 @@ fn lower_budget() {
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
-    let from = elastic_arm(launch, asked, own);
+    let from = elastic_arm(launch, asked, own, asked > third(process, physical));
     BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
@@ -1482,10 +1489,11 @@ fn elastic_bounds(from: u8, on: bool, floor: u64, own: u64) -> Option<[u64; 2]> 
 /// The budget `floor` replaced the title's own `own` (bytes), for the
 /// launch's ask `launch` (0: none): the elastic budget is armed between them
 /// where it is automatic for a small card ([`elastic_bounds`]) and not
-/// switched off. The switch is read only there. Where the budget came from
-/// ([`lowered_from`]).
-fn elastic_arm(launch: u64, floor: u64, own: u64) -> u8 {
-    let on = || crate::perf_flags::stream_budget_elastic();
+/// switched off (by default it is over three fifths, `fifths`:
+/// `crate::perf_flags::stream_budget_elastic`). The switch is read only
+/// there. Where the budget came from ([`lowered_from`]).
+fn elastic_arm(launch: u64, floor: u64, own: u64, fifths: bool) -> u8 {
+    let on = || crate::perf_flags::stream_budget_elastic(fifths);
     let (from, armed) = lowered_from(&ELASTIC, launch, on, floor, own);
     let Some([floor, ceiling]) = armed else { return from };
     // The refusals before the first armed frame are not that frame's.
@@ -1881,6 +1889,10 @@ mod tests {
         assert_eq!(of(0, 6 << 30, 6 << 30), 2 << 30, "a smaller card keeps its third");
         assert_eq!(of(0, 16 << 30, 16 << 30), 0);
         assert_eq!(of(0, 0, 8 << 30), 0, "no figures");
+        // What tells `elastic_arm` the three fifths are in force: always over the third.
+        for process in [1000, 3000, 4600, 6000, 7180, 9000] {
+            assert!(of(0, process * MIB, 8 << 30) > third(process * MIB, 8 << 30), "{process} MB");
+        }
         let unread = || -> bool { unreachable!("the switch is read only for such a card") };
         assert_eq!(stream_budget_of(0, 6 << 30, 6 << 30, unread), 2 << 30);
         assert_eq!(stream_budget_of(0, 16 << 30, 16 << 30, unread), 0);

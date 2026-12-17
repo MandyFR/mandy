@@ -1,5 +1,5 @@
 //! Prebuilt bottom levels compacted behind the card's back
-//! (`LEONIDA_RT_COMPACT_PREBUILT`, off by default).
+//! (`LEONIDA_RT_COMPACT_PREBUILT`, on by default on NVIDIA cards).
 //!
 //! A prebuilt structure (a rehydrate's, [`Lease`]) stands as long as the
 //! streamed resource it came in, at the size the host asks before it has

@@ -58,7 +58,7 @@
 //! kind in heaps and counts of its own, at the residency priority their
 //! committed buffers had ([`card_copy`], [`shared_copy`]).
 //!
-//! **Copies written in place** (`LEONIDA_HOSTCOPY_INPLACE`, off by default;
+//! **Copies written in place** (`LEONIDA_HOSTCOPY_INPLACE`, on by default;
 //! with `LEONIDA_SHADOW_SLABS`). A fourth set of heaps, in card memory the
 //! CPU maps (`GPU_UPLOAD`), with counts of its own, holds the copies of 1
 //! MiB or less that `crate::shadow` writes in place ([`mapped_copy`]): here

@@ -2583,7 +2583,7 @@ fn new_frame() -> bool {
     COMPACT_FRAME.swap(next, Relaxed) != next
 }
 
-// With `LEONIDA_TEX_COMPACT_THREAD=1` the pass's first two steps, the choice
+// With `LEONIDA_TEX_COMPACT_THREAD` (on by default) the pass's first two steps, the choice
 // and the new places (up to [`COMPACT_TIME`] of allocator and device calls),
 // are a thread's of ours, outside the submission lock; a submission asks for
 // a pass once a frame and publishes what the last one placed. Nothing of the

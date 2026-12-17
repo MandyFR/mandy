@@ -7,7 +7,7 @@
 //! those are audio threads too ([`title_thread`]), whatever else the title
 //! meant them for.
 //!
-//! Switches, each off by default and read once:
+//! Switches, read once, each on by default (`0` turns it off) but the last:
 //! - `LEONIDA_AUDIO_TITLE_PRIORITY`: a title thread that decodes or convolves
 //!   gets the priority it asked for, where `LEONIDA_TITLE_PRIORITY_CAP` held
 //!   it at normal. The cap is for the title's job threads, which spin above
@@ -17,7 +17,7 @@
 //!   do (`super::placement`), not on a hybrid processor's efficiency cores.
 //! - `LEONIDA_AUDIO_HIGH_QOS`: Windows never slows the audio threads down to
 //!   save power (EcoQoS), as it may with a window that is not in front.
-//! - `LEONIDA_AUDIO_MMCSS`: the XMA decoder, and the title's audio threads that
+//! - `LEONIDA_AUDIO_MMCSS` (off by default): the XMA decoder, and the title's audio threads that
 //!   run at time-critical, join the "Pro Audio" class. On a small processor it
 //!   can take the time of threads the sound waits for.
 //!
@@ -31,11 +31,11 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 macro_rules! switch {
-    ($fn:ident, $name:literal, $what:literal) => {
+    ($fn:ident, $read:ident, $name:literal, $what:literal) => {
         pub(crate) fn $fn() -> bool {
             static ON: OnceLock<bool> = OnceLock::new();
             *ON.get_or_init(|| {
-                let on = leonida_core::switch::on($name);
+                let on = leonida_core::switch::$read($name);
                 if on {
                     tracing::info!(concat!("audio: ", $what, " (", $name, ")"));
                 }
@@ -45,10 +45,10 @@ macro_rules! switch {
     };
 }
 
-switch!(title_priority, "LEONIDA_AUDIO_TITLE_PRIORITY", "the title's threads that decode keep the priority they asked for");
-switch!(fast_cores, "LEONIDA_AUDIO_FAST_CORES", "the XMA decoder runs on the title's processors");
-switch!(high_qos, "LEONIDA_AUDIO_HIGH_QOS", "audio threads are kept out of the power-saving class");
-switch!(mmcss, "LEONIDA_AUDIO_MMCSS", "audio threads join the Pro Audio class");
+switch!(title_priority, on_by_default, "LEONIDA_AUDIO_TITLE_PRIORITY", "the title's threads that decode keep the priority they asked for");
+switch!(fast_cores, on_by_default, "LEONIDA_AUDIO_FAST_CORES", "the XMA decoder runs on the title's processors");
+switch!(high_qos, on_by_default, "LEONIDA_AUDIO_HIGH_QOS", "audio threads are kept out of the power-saving class");
+switch!(mmcss, on, "LEONIDA_AUDIO_MMCSS", "audio threads join the Pro Audio class");
 
 /// Takes the calling thread out of Windows' power-saving class. Whether the
 /// host did.

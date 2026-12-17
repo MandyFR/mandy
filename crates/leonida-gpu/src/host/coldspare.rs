@@ -1,5 +1,5 @@
 //! The lists' scratch chunks no list holds, bounded and given back when cold
-//! (`LEONIDA_BIND_SPARE_TRIM`, off by default).
+//! (`LEONIDA_BIND_SPARE_TRIM`, on by default).
 //!
 //! Without it up to 128 MiB of them are kept for the whole run
 //! (`super::SPARE_MOST`), most of it in the card's memory. Here at most

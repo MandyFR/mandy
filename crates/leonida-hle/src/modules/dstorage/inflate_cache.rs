@@ -1,10 +1,10 @@
 //! Decoded plain zlib requests kept in memory for a while
-//! (`LEONIDA_INFLATE_CACHE_MB`: megabytes, or `auto` by the PC's memory; off
-//! by default). Turning the camera asks for the same compressed blocks again
+//! (`LEONIDA_INFLATE_CACHE_MB`: megabytes, `0` for none; `auto`, the
+//! default: by the PC's memory). Turning the camera asks for the same compressed blocks again
 //! and again. Looked at before the store on disk (`super::store`).
 //!
 //! And what a failed plain zlib request from a file tries before it fails
-//! (`LEONIDA_DSTORAGE_RETRY`, off by default): the record read again through
+//! (`LEONIDA_DSTORAGE_RETRY`, on by default): the record read again through
 //! the file's own handle and inflated apart, with the four bytes after it
 //! where a 64 KiB record of an archive lacks its checksum's end. Only a whole
 //! stream whose checksum holds turns a failure into a success.
@@ -198,10 +198,9 @@ fn budget_mb(ram: Option<u64>) -> usize {
 const MOST_MB: usize = 1024;
 
 fn asked_mb(value: Option<&str>, ram_gib: impl FnOnce() -> Option<u64>) -> usize {
-    match value.map(str::trim) {
-        Some(v) if v.eq_ignore_ascii_case("auto") => budget_mb(ram_gib()),
-        Some(v) => v.parse::<usize>().unwrap_or(0).min(MOST_MB),
-        None => 0,
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) if !v.eq_ignore_ascii_case("auto") => v.parse::<usize>().unwrap_or(0).min(MOST_MB),
+        _ => budget_mb(ram_gib()),
     }
 }
 
@@ -210,7 +209,7 @@ pub(super) fn retries() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     cfg!(test)
         || *ON.get_or_init(|| {
-            let on = leonida_core::switch::on("LEONIDA_DSTORAGE_RETRY");
+            let on = leonida_core::switch::on_by_default("LEONIDA_DSTORAGE_RETRY");
             if on {
                 tracing::info!("dstorage: failed plain reads are tried once more (LEONIDA_DSTORAGE_RETRY)");
             }
@@ -951,7 +950,10 @@ pub(super) mod tests {
         cache.insert(key(3), Arc::new(vec![0; 9]), 8, &mut Vec::new());
         assert!(cache.get(&key(1)).is_some());
         assert_eq!(budget_mb(Some(8)), 0);
-        assert_eq!(asked_mb(None, || unreachable!()), 0);
+        assert_eq!(asked_mb(None, || Some(32)), 256);
+        assert_eq!(asked_mb(Some(""), || None), 0);
+        assert_eq!(asked_mb(Some("0"), || unreachable!()), 0);
+        assert_eq!(asked_mb(Some("off"), || unreachable!()), 0);
         assert_eq!(asked_mb(Some("many"), || unreachable!()), 0);
         assert_eq!(asked_mb(Some("99999"), || unreachable!()), MOST_MB);
         assert_eq!(asked_mb(Some(" auto "), || Some(32)), 256);

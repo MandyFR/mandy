@@ -10,8 +10,8 @@
 //!
 //! Ported from a GPL-3.0 port (see docs/credits.md).
 //!
-//! `LEONIDA_SEND_AS_PREPARED` is off by default: `1` or `on` splits, `report`
-//! times proposed cuts in a single submission.
+//! `LEONIDA_SEND_AS_PREPARED` is on by default and splits; `0` or `off` turns
+//! it off, `report` times proposed cuts in a single submission.
 //! `LEONIDA_SEND_AS_PREPARED_PARTS` allows two or three groups. The default three
 //! target a quarter, a quarter and a half of the batch's preparation weight.
 //! `LEONIDA_SEND_AS_PREPARED_MAX_INFLIGHT` keeps batches whole at two outstanding
@@ -72,11 +72,7 @@ const MAX_TRIES: usize = 4;
 fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let m = match std::env::var("LEONIDA_SEND_AS_PREPARED").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-            "1" | "on" | "true" | "yes" => LIVE,
-            "report" => REPORT,
-            _ => OFF,
-        };
+        let m = mode_of(&std::env::var("LEONIDA_SEND_AS_PREPARED").unwrap_or_default());
         if m != OFF {
             FIRST_FRAME.store(crate::frame::current(), Relaxed);
             tracing::info!(
@@ -94,6 +90,15 @@ fn mode() -> u8 {
         }
         m
     })
+}
+
+/// The mode a value says; empty: not set, the default.
+fn mode_of(value: &str) -> u8 {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "1" | "on" | "true" | "yes" => LIVE,
+        "report" => REPORT,
+        _ => OFF,
+    }
 }
 
 fn name(m: u8) -> &'static str {

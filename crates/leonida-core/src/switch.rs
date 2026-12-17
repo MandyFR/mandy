@@ -17,6 +17,17 @@ pub fn on(name: &str) -> bool {
     value_on(name, std::env::var_os(name).as_deref())
 }
 
+/// Read the switch `name` from the environment, for one that is on by
+/// default: on when unset or empty, else as [`on`].
+pub fn on_by_default(name: &str) -> bool {
+    value_on_by_default(name, std::env::var_os(name).as_deref())
+}
+
+/// [`on_by_default`] of a value already read.
+fn value_on_by_default(name: &str, value: Option<&OsStr>) -> bool {
+    value.is_none_or(|v| v.to_string_lossy().trim().is_empty()) || value_on(name, value)
+}
+
 /// Read a switch from a value already read, as [`on`] does; `name` is only
 /// for the warning. For a reader that decides what unset means itself.
 pub fn value_on(name: &str, value: Option<&OsStr>) -> bool {
@@ -78,7 +89,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, said, value_on, word_in};
+    use super::{Said, said, value_on, value_on_by_default, word_in};
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
@@ -129,6 +140,17 @@ mod tests {
         assert!(!on(Some("")), "empty");
         assert!(on(Some("1")), "\"1\"");
         assert!(on(Some("garbage")), "an unknown word reads as on");
+    }
+
+    #[test]
+    fn a_switch_on_by_default_is_off_for_an_off_word_alone() {
+        let on = |value: Option<&str>| value_on_by_default("LEONIDA_TEST", value.map(OsStr::new));
+        for value in [None, Some(""), Some(" "), Some("1"), Some("on"), Some("garbage")] {
+            assert!(on(value), "{value:?}");
+        }
+        for value in ["0", "off", "FALSE", " no "] {
+            assert!(!on(Some(value)), "{value:?}");
+        }
     }
 
     const WORDS: &[&str] = &["fast", "title", "free"];

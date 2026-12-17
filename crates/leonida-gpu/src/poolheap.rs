@@ -266,7 +266,7 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-// Past placements let go (`LEONIDA_ALIAS_LET_GO`, off by default).
+// Past placements let go (`LEONIDA_ALIAS_LET_GO`, on by default).
 //
 // A copy placed in the pool's heap holds the heap ([`hold`]), and a slot of a
 // title heap holds the resource it shows until it is made again. After the

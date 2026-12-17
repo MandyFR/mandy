@@ -914,7 +914,7 @@ mod tests_support {
     pub(super) const PANIC_TAG: u64 = 0x5041_4E49_4300_0001;
 }
 
-// The workers' priority (`LEONIDA_DSTORAGE_PRIORITY`, off by default).
+// The workers' priority (`LEONIDA_DSTORAGE_PRIORITY`, on by default).
 //
 // Workers run below the title's threads, whatever waits: on a processor the
 // frame fills, a read the title needs soon waits behind all of them. With the
@@ -929,7 +929,7 @@ fn priorities() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     cfg!(test)
         || *ON.get_or_init(|| {
-            let on = leonida_core::switch::on("LEONIDA_DSTORAGE_PRIORITY");
+            let on = leonida_core::switch::on_by_default("LEONIDA_DSTORAGE_PRIORITY");
             if on {
                 tracing::info!("dstorage: workers' priority by the read they run (LEONIDA_DSTORAGE_PRIORITY)");
             }

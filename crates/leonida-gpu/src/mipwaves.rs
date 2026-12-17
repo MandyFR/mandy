@@ -1,4 +1,4 @@
-//! The mip handles' copies in waves (`LEONIDA_MIPS_SEND_WAVES=1`, off by
+//! The mip handles' copies in waves (`LEONIDA_MIPS_SEND_WAVES`, on by
 //! default): which of `Host::mips_send`'s copies, in their order, one barrier
 //! call serves.
 //!

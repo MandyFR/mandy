@@ -1,5 +1,5 @@
 //! The title's streaming thread waits where it would spin, while the pool
-//! is at its budget (`LEONIDA_OPT_PAGER_PARK=1`; off by default: it spins).
+//! is at its budget (`LEONIDA_OPT_PAGER_PARK`; on by default; with `0` it spins).
 //!
 //! **The spin.** Read in the title's code: its streaming thread runs one
 //! loop. Each turn begins with a pass over the loads that want memory
