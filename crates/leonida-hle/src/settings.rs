@@ -1155,6 +1155,13 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    // The cap now in the block, ours or the title's: the frame clock's.
+    for o in s.opts.iter().filter(|o| o.def.key == "frame_rate") {
+        // SAFETY: the caller's block.
+        if let Some(cap) = unsafe { get(block, o.def.target) } {
+            leonida_gpu::frame::set_cap(cap as u32);
+        }
+    }
     if first {
         println!(
             "settings       the title's first settings apply: {}",
@@ -1301,6 +1308,24 @@ mod tests {
         Opt, Pick, State, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
         parse, put, state,
     };
+
+    #[test]
+    fn the_interval_asked_at_start_is_the_one_the_highest_cap_gives() {
+        use leonida_gpu::frame::{MAX_CAP, SIXTIETH};
+        let caps: Vec<u32> = SETTINGS
+            .iter()
+            .filter(|s| s.key == "frame_rate")
+            .flat_map(|s| s.choices.iter().map(|c| c.value as u32))
+            .collect();
+        let highest = *caps.iter().max().expect("frame_rate has choices");
+        assert!(highest <= MAX_CAP, "the clock paces every cap the settings offer");
+        // The title asks for a sixtieth at start (rounded to a microsecond):
+        // never other than what the settings' highest cap gives.
+        let from_cap = std::time::Duration::from_nanos(1_000_000_000 / u64::from(highest));
+        let gap = SIXTIETH.abs_diff(from_cap);
+        assert_eq!(highest, 60);
+        assert!(gap < std::time::Duration::from_micros(1), "{gap:?}");
+    }
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
