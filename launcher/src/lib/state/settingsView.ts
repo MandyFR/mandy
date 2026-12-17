@@ -2,6 +2,7 @@ import type { Config, Definition, LaunchOptions, Values } from '../backend/types
 import { t, tId, type MessageId } from '../i18n/index.svelte'
 import { choiceId } from '../settings/choices'
 import { SETTINGS_LAYOUT, isDimmed, unplacedDefinitions, type LayoutRow, type SettingsTabId } from '../settings/layout'
+import { graphicsPreset } from '../settings/profile'
 import { f1Choice } from '../settings/rules'
 import type { ThemeId } from './theme'
 
@@ -48,6 +49,10 @@ function valueAndDefault(row: LayoutRow, ctx: RowContext): { value: RowValue; is
       return { value, isDefault: value === 'default' }
     }
     case 'launch': {
+      if (source.key === 'console') {
+        const value = graphicsPreset(ctx.config.launch, ctx.values)
+        return { value, isDefault: value === ctx.defaultLaunch.console }
+      }
       const current = ctx.config.launch[source.key]
       const value = current === null ? '' : current
       if (source.key === 'advanced') return { value, isDefault: String(current).trim() === '' }

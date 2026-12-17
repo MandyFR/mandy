@@ -228,6 +228,12 @@ What Mandy takes from each project, file by file. The short list is in the READM
   `LEONIDA_MIPS_SEND_WAVES`, `crates/leonida-gpu/src/mipwaves.rs`, written here), and the exchanges told under
   one lock (its `handles_sent`; `LEONIDA_MIPS_SHOWS_TOGETHER`, written here), and the streamed textures' compaction
   on a thread (its `compact_soon`; `LEONIDA_TEX_COMPACT_THREAD`, `crates/leonida-gpu/src/mips.rs`).
+- **[larp-more-better](https://git.gtahub.st)** (GPL-3.0-or-later), version 0.6.2, source commit `a712fff`: the idea and
+  most of the values of the picture preset "PS5 Pro" (`PS5_PRO` in `crates/leonida-game/src/settings.rs`), read from
+  its launcher preset of that name. What was left out and how it is applied are our own
+  ([recommended-settings.md](recommended-settings.md#the-ps5-pro-preset)). Also the holds on six picture settings above
+  which the picture breaks, with their variables, reasons and tests (`held`, `clamp_ultra_setting` in
+  `crates/leonida-hle/src/settings.rs`), and the guard on local ray-traced shadows raised during a run.
 - **Kestrel** (GPL-3.0), version 0.15: the early send of the copies queued before a submission to the copy queue
   (`LEONIDA_COPY_EARLY`, `crates/leonida-gpu/src/host.rs` `Host::copy_early`), reimplemented on our submission path.
 - **[larp-more-better/larp-more-better](https://github.com/larp-more-better/larp-more-better)** (GPL-3.0-or-later),

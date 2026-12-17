@@ -65,3 +65,35 @@ line of the table for this PC: `key`, `file` (`settings.ini` or `menu_style.ini`
 
 `--apply` writes the lines with `change: true` to `settings.ini` and `menu_style.ini` beside it (every other line
 kept) and notes `recommend_prompt = done`; `--decline` only notes `recommend_prompt = never`.
+
+## The PS5 Pro preset
+
+"PS5 Pro" in the launcher (beside Series S and Series X) and in F1 (Display, *Picture preset*) is the Series X console
+with `picture_preset = ps5-pro` in `settings.ini`. It is **not measured on a PS5 Pro and not read from the title's
+data**: it is a set of higher values picked by hand ([credits.md](credits.md)). The table is `PS5_PRO` in
+`crates/leonida-game/src/settings.rs`.
+
+- It fills the options left at `default` and writes none of them, so a value of the player's always wins and leaving
+  the preset gives everything back.
+- It is read at the start, and only on the Series X console.
+- It never lowers the title's own value: at the title's first settings apply, an option whose own value is higher
+  keeps it. `play.log` lists every value it raised with the title's own beside it (`ours put in: ...`), and those it
+  left (`picture preset PS5 Pro: the title's own is higher and stays: ...`).
+- The title saves three of the switches in a file of its own (`storage\settings\settings.xml`). After a run with the
+  preset (`picture_preset_ran` in `menu_style.ini`), a run without it puts the consoles' own values back.
+- The upscaler, frame generation, frame rate and output size are left to the player.
+
+| Raised | To | Series X's own, where it is known |
+| --- | --- | --- |
+| `bvh_quality` | ultra | high |
+| `rt_lod_light_shadows`, `shadow_long_shadows`, `volumetrics_raymarch_resolution_unclamped` | on | off |
+| `directional_shadow_quality`, `local_shadow_quality`, `shadow_alpha_shadow_quality`, `shadow_grass_shadows` | high | |
+| `global_illumination_quality`, `reflection_quality`, `lighting_quality`, `subsurface_scatter_quality` | high | |
+| `particle_quality`, `pom_quality`, `tessellation`, `fur_display_quality` | high | |
+| `hair_gpu_memory_budget`, `hair_simulation_quality` | high | |
+| `water_simulation_quality`, `water_surface_wave_sim_quality` | high | |
+| `vehicle_texture_limit` | ultra | |
+| `weapon_texture_limit`, `texture_streaming_quality`, `timecycle_quality`, `volumetrics_lighting_quality` | medium | |
+
+Its cost and its picture have not been measured yet. On a card under 12 GB the launcher and F1 say it may be too
+heavy; it is still offered.

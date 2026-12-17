@@ -10,6 +10,7 @@
     xefgTwoTimesOnly,
     xefgWrites,
   } from '../../lib/settings/rules'
+  import { PS5_PRO, ps5ProTooHeavy } from '../../lib/settings/profile'
   import Button from '../../lib/ui/Button.svelte'
   import Drawer from '../../lib/ui/Drawer.svelte'
   import Segmented from '../../lib/ui/Segmented.svelte'
@@ -60,7 +61,9 @@
     const row = QUICK_ROWS.find((r) => r.id === id)
     if (!row) return
     const { source } = row
-    if (source.kind === 'launch' && isTextLaunchKey(source.key, config.launch)) settings.setLaunch(source.key, value)
+    if (id === 'console') settings.setGraphicsPreset(value)
+    else if (source.kind === 'launch' && isTextLaunchKey(source.key, config.launch))
+      settings.setLaunch(source.key, value)
     else if (source.kind === 'setting') {
       const more = xefgWrites(source.key, value, values, hardware.current)
       settings.setValue(source.key, value)
@@ -97,6 +100,9 @@
           <div class="l">
             <b>{t(row.label)}</b>
             {#if dim && row.off}<span>{t(row.off)}</span>{/if}
+            {#if row.id === 'console' && value === PS5_PRO && ps5ProTooHeavy(hardware.current)}
+              <span>{t('settings.graphics.console.ps5_pro.memory')}</span>
+            {/if}
           </div>
           <div class="ctl" inert={dim}>
             {#if row.control === 'select'}

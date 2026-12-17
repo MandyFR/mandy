@@ -122,6 +122,11 @@ export function advancedCacheDir(text: string): string {
   return parseAdvanced(text).values.get('LEONIDA_CACHE_DIR') ?? ''
 }
 
+/** The value a variable of the advanced options has for a run (the last one passed); '' when it is not there. */
+export function advancedValue(text: string, name: string): string {
+  return parseAdvanced(text).values.get(name)?.trim() ?? ''
+}
+
 /** What the rules below know a card by. */
 type Card = Pick<Hardware, 'gpu' | 'vendor' | 'series'>
 

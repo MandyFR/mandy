@@ -21,6 +21,10 @@ export function commitRow(stores: Stores, row: LayoutRow, input: RowInput): void
         stores.settings.setMfgUnlocker(Boolean(input), stores.hardware.current)
         return
       }
+      if (source.key === 'console') {
+        stores.settings.setGraphicsPreset(String(input))
+        return
+      }
       const value = source.key === 'subrenderWorkers' ? Number(input) : input
       stores.settings.setLaunch(source.key, value as LaunchOptions[typeof source.key])
       return

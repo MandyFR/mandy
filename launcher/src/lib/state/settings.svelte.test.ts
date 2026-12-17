@@ -255,6 +255,64 @@ describe('defaultLaunch', () => {
   })
 })
 
+describe('setGraphicsPreset', () => {
+  const player = { reflection_quality: 'low', upscaler: 'dlss', upscaler_mode: 'balanced', frame_generation: '3x' }
+
+  test('PS5 Pro writes its own line alone, and the console the player had gives everything back', async () => {
+    const file: Values = { ...player }
+    const { store } = setup({}, {}, file)
+    await store.loadValues()
+    const before = { ...store.config.launch }
+    expect(before.console).toBe('series-s')
+
+    store.setGraphicsPreset('ps5-pro')
+    await store.flush()
+    expect(store.config.launch).toEqual({ ...before, console: 'series-x' })
+    expect(file).toEqual({ ...player, picture_preset: 'ps5-pro' })
+
+    store.setGraphicsPreset('series-s')
+    await store.flush()
+    expect(store.config.launch).toEqual(before)
+    expect(file).toEqual(player)
+  })
+
+  test('from the Series X and back: the same', async () => {
+    const file: Values = { ...player }
+    const { store } = setup({}, {}, file)
+    await store.loadValues()
+    store.setGraphicsPreset('series-x')
+    store.setGraphicsPreset('ps5-pro')
+    await store.flush()
+    expect(file).toEqual({ ...player, picture_preset: 'ps5-pro' })
+    store.setGraphicsPreset('series-x')
+    await store.flush()
+    expect(store.config.launch.console).toBe('series-x')
+    expect(file).toEqual(player)
+  })
+
+  test('a console set anywhere else (the recommended settings) ends the preset too', async () => {
+    const file: Values = { picture_preset: 'ps5-pro' }
+    const { store } = setup({}, {}, file)
+    await store.loadValues()
+    store.setLaunch('console', 'series-s')
+    await store.flush()
+    expect(file).toEqual({})
+  })
+
+  test('Reset on Graphics ends it, and it counts as one change until then', async () => {
+    const file: Values = {}
+    const { store } = setup({}, {}, file)
+    store.setGraphicsPreset('ps5-pro')
+    await store.flush()
+    expect(store.modifiedCount('graphics')).toBe(1)
+    expect(store.modifiedCount('advanced')).toBe(0)
+    await store.resetTab('graphics')
+    expect(store.config.launch.console).toBe('series-s')
+    expect(file).toEqual({})
+    expect(store.modifiedCount('graphics')).toBe(0)
+  })
+})
+
 describe('loadValues', () => {
   test('reads settings.ini through the data folder', async () => {
     const { store, commands } = setup({ loadSettings: vi.fn(async () => ({ upscaler: 'dlss' })) })
