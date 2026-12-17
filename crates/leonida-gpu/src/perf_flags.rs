@@ -162,6 +162,95 @@ pub(crate) fn rt_fast_read() -> bool {
     env_asked(&ON, "LEONIDA_RT_FAST_READ", "ray tracing reads of title memory in place first")
 }
 
+/// Whether an announcement of the fed graphics heap writes its bytes into
+/// upload memory after it has let the feed's lock go, having reserved the
+/// memory and queued the copy under it, so that the title's threads no
+/// longer wait for each other's copies; each send to the copy queue then
+/// waits for the writes reserved before it (`LEONIDA_FED_STAGE_UNLOCKED`,
+/// `crate::heapfeed`; off by default until measured in game, `1` turns it
+/// on). Only where the heap is fed by copies, and not with the heap check.
+/// Adapted from a GPL-3.0-or-later port (see docs/credits.md).
+pub(crate) fn fed_stage_unlocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_FED_STAGE_UNLOCKED", "the fed heap's copies written into upload memory outside the feed's lock")
+}
+
+/// Whether, where the fed graphics heap is written in place, each host
+/// submission waits ahead of its lists for the writes in place that began
+/// before it, and for their store fence (`LEONIDA_FED_INPLACE_WAIT`,
+/// `crate::heapfeed::before_lists`; off by default until measured in game,
+/// `1` turns it on). Only with [`fed_inplace`] in force. Adapted from a
+/// GPL-3.0-or-later port (see docs/credits.md).
+pub(crate) fn fed_inplace_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_FED_INPLACE_WAIT", "host submissions wait for the fed heap's writes in place that began before them")
+}
+
+/// Whether, where the fed graphics heap is written in place, an
+/// announcement writes its bytes with no lock of the feed's, each thread at
+/// once, counted in flight so that a host submission and a change of the
+/// card's own ranges wait for it (`LEONIDA_FED_INPLACE_UNLOCKED`,
+/// `crate::heapfeed`; off by default until measured in game, `1` turns it
+/// on). Only with [`fed_inplace`] in force and without the heap check; it
+/// brings [`fed_inplace_wait`] with it. Adapted from a GPL-3.0-or-later
+/// port (see docs/credits.md).
+pub(crate) fn fed_inplace_unlocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_FED_INPLACE_UNLOCKED", "the fed heap's writes in place made outside the feed's lock")
+}
+
+/// Whether, where the fed graphics heap is written in place, the ranges an
+/// enqueue of the title's lists announces are written as one batch shared
+/// between the enqueueing thread and helper threads, all landed and
+/// fenced before the enqueue goes on (`LEONIDA_FED_INPLACE_HELPERS`,
+/// `crate::heapfeed::written_all`; `LEONIDA_FED_INPLACE_HELPER_THREADS`
+/// helpers, 2 unless set, 8 at most; off by default until measured in
+/// game, `1` turns it on). Only with [`fed_inplace`] in force and without
+/// the heap check; it brings [`fed_inplace_unlocked`] and
+/// [`fed_inplace_wait`] with it. Adapted from a GPL-3.0-or-later port (see
+/// docs/credits.md).
+pub(crate) fn fed_inplace_helpers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_FED_INPLACE_HELPERS", "the enqueue's in-place writes of the fed heap shared with helper threads")
+}
+
+/// Whether, where the fed graphics heap is written in place, its bytes go
+/// into the card buffer by a copy of 32-byte moves, 128 bytes a turn, the
+/// destination on a 32-byte line, instead of one string-move instruction
+/// (`LEONIDA_FED_INPLACE_AVX2`, `crate::safecopy::copy_known_wide`; off by
+/// default until measured in game, `1` turns it on). Only with
+/// [`fed_inplace`] in force and a processor with AVX2. Adapted from a
+/// GPL-3.0-or-later port (see docs/credits.md).
+pub(crate) fn fed_inplace_avx2() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_FED_INPLACE_AVX2", "the fed heap's writes in place by the wide AVX2 copy")
+}
+
+/// Whether the fed graphics heap's card buffer is made in card memory the
+/// CPU maps and written in place at the title's announcements, with no
+/// upload memory, no copy-queue copy and no wait for one
+/// (`LEONIDA_FED_INPLACE`, `crate::heapfeed`, `Shadow::fed_copy`; off by
+/// default until measured in game, `1` turns it on). Where the host cannot
+/// (`crate::cardwrite::route`), the heap is fed by copies as before. The
+/// idea is from two GPL-3.0-or-later ports (see docs/credits.md); written
+/// anew here.
+pub(crate) fn fed_inplace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_FED_INPLACE", "the fed graphics heap written in place in card memory the CPU maps")
+}
+
+/// Whether the host copies of buffer objects and of taken buffers (no
+/// readback object's) are made in card memory the CPU maps and written in
+/// place at the title's events, with no upload memory and no copy-queue
+/// copy (`LEONIDA_HOSTCOPY_INPLACE`, `crate::shadow`; off by default until
+/// measured in game, `1` turns it on). 1 GiB alive at most, and only with
+/// room on the card; otherwise copies as before. The idea is from the same
+/// two ports as [`fed_inplace`]'s (see docs/credits.md); written anew here.
+pub(crate) fn hostcopy_inplace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_HOSTCOPY_INPLACE", "buffer objects' and taken buffers' copies written in place in card memory the CPU maps")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -657,6 +746,69 @@ pub(crate) fn worth_saying(n: u64) -> bool {
 mod tests {
     use super::{deep_level, default_on_value, flag_asked, flag_on, source};
     use std::ffi::OsStr;
+
+    /// The in-place switches are off when their variable is not set (read
+    /// from the environment, so only when the test process left it unset).
+    #[test]
+    fn the_fed_heap_is_written_in_place_only_when_asked_for() {
+        if std::env::var_os("LEONIDA_FED_INPLACE").is_none() {
+            assert!(!super::fed_inplace(), "LEONIDA_FED_INPLACE is off by default");
+        }
+    }
+
+    #[test]
+    fn the_stage_switch_is_off_unless_asked_for() {
+        if std::env::var_os("LEONIDA_FED_STAGE_UNLOCKED").is_none() {
+            assert!(!super::fed_stage_unlocked(), "LEONIDA_FED_STAGE_UNLOCKED is off by default");
+        }
+    }
+
+    #[test]
+    fn the_fed_heaps_wait_is_off_unless_asked_for() {
+        if std::env::var_os("LEONIDA_FED_INPLACE_WAIT").is_none() {
+            assert!(!super::fed_inplace_wait(), "LEONIDA_FED_INPLACE_WAIT is off by default");
+        }
+    }
+
+    #[test]
+    fn the_fed_heaps_unlocked_writes_are_off_unless_asked_for() {
+        if std::env::var_os("LEONIDA_FED_INPLACE_UNLOCKED").is_none() {
+            assert!(!super::fed_inplace_unlocked(), "LEONIDA_FED_INPLACE_UNLOCKED is off by default");
+        }
+    }
+
+    #[test]
+    fn the_fed_heaps_helpers_are_off_unless_asked_for() {
+        if std::env::var_os("LEONIDA_FED_INPLACE_HELPERS").is_none() {
+            assert!(!super::fed_inplace_helpers(), "LEONIDA_FED_INPLACE_HELPERS is off by default");
+        }
+    }
+
+    /// (The values the other port's switch test holds, against ours.)
+    #[test]
+    fn flag_parsing_defaults_off_and_accepts_case_insensitive_opt_in() {
+        assert!(!flag_asked(None));
+        for on in ["1", "true", "on", "yes", "TRUE", "ON", "YES"] {
+            assert!(flag_asked(Some(OsStr::new(on))), "value={on:?}");
+        }
+        for off in ["0", "false", "off", "no", "FALSE", "OFF", "NO", "", "bogus"] {
+            assert!(!flag_asked(Some(OsStr::new(off))), "value={off:?}");
+        }
+    }
+
+    #[test]
+    fn the_fed_heaps_wide_copy_is_off_unless_asked_for() {
+        if std::env::var_os("LEONIDA_FED_INPLACE_AVX2").is_none() {
+            assert!(!super::fed_inplace_avx2(), "LEONIDA_FED_INPLACE_AVX2 is off by default");
+        }
+    }
+
+    #[test]
+    fn host_copies_are_written_in_place_only_when_asked_for() {
+        if std::env::var_os("LEONIDA_HOSTCOPY_INPLACE").is_none() {
+            assert!(!super::hostcopy_inplace(), "LEONIDA_HOSTCOPY_INPLACE is off by default");
+        }
+    }
 
     #[test]
     fn a_fix_that_acts_often_is_said_less_and_less() {

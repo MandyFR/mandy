@@ -7,22 +7,48 @@
 //! which is the layer's only copy of it (`crate::shadow`, the fed heap).
 //! Its whole range goes up once when it is made ([`fill`]). After that the
 //! title-side hooks call [`written`] with each range the title announces:
-//! the bytes are taken from title memory into upload memory at once, on the
-//! caller's thread, and a copy of them into the card buffer is queued.
-//! Ahead of every host submission the copies queued so far go to the copy
-//! queue (`crate::host`, `Host::copy_send`), and the submission's queue
-//! waits for them (`Host::behind_copies`). Nothing comes back from the card
-//! and nothing is compared: the card's own writes live in the card buffer
-//! alone, and the ranges the card alone writes (the title's frame heaps 4
-//! and 5, [`cards_own`]) are never a copy's destination.
+//! the bytes are taken from title memory at once, on the caller's thread,
+//! under the feed's lock, one of two ways.
+//!
+//! Fed by copies (the default): they go into upload memory and a copy of
+//! them into the card buffer is queued. Ahead of every host submission the
+//! copies queued so far go to the copy queue (`crate::host`,
+//! `Host::copy_send`), and the submission's queue waits for them
+//! (`Host::behind_copies`). With `LEONIDA_FED_STAGE_UNLOCKED` the lock
+//! covers the reserve of the upload memory and the queueing of the copy
+//! alone: the bytes are taken once it is let go, and a send to the copy
+//! queue waits for the copies it took that are still being written
+//! ([`WritesInFlight`], [`drained`]).
+//!
+//! Written in place (`LEONIDA_FED_INPLACE`, the card buffer in card memory
+//! the CPU maps, `crate::cardwrite`): they go straight into the card
+//! buffer, and the store fence runs before the lock is let go ([`Held`]).
+//! Nothing is queued, so no submission sends a copy, waits for one or
+//! takes the feed's lock. By default nothing of the feed then orders an
+//! announcement against a submission: a list finds an announced range on
+//! the card because the title announces a range before it submits the
+//! lists that read it, and the fence has put the stores on the bus before
+//! the announcing thread goes on. With `LEONIDA_FED_INPLACE_WAIT` a
+//! submission also waits, ahead of its lists, for every write in place
+//! that began before it and for its fence ([`before_lists`]). With
+//! `LEONIDA_FED_INPLACE_UNLOCKED` the announcing threads write at once,
+//! with no lock of the feed's, each in the count of writes in flight and
+//! fenced before it leaves it ([`write_unlocked`]); the wait comes with
+//! it, and a change of the card's own ranges waits the same way
+//! ([`cards_own`]).
+//!
+//! Either way nothing comes back from the card and nothing is compared:
+//! the card's own writes live in the card buffer alone, and the ranges the
+//! card alone writes (the title's frame heaps 4 and 5, [`cards_own`]) are
+//! never written from title memory.
 //!
 //! The feed knows nothing of the title's structures: the hooks turn the
 //! title's calls into byte ranges.
 //!
 //! The feed's lock protects what the feed holds; upload memory is made with
-//! no lock held, since every submission takes the lock, and the range it
-//! was made for is worked out again under the lock before it is cut
-//! (`Feed`).
+//! no lock held, since a submission with copies queued takes the lock, and
+//! the range it was made for is worked out again under the lock before it
+//! is cut (`Feed`).
 //!
 //! Diagnostics builds, `LEONIDA_HEAP_CHECK=1`: the feed keeps a model in
 //! the PC's memory of every byte it queued, the first fill's included, and
@@ -35,7 +61,11 @@
 //! the heap the list's binds read, the transient pool's included: a
 //! difference there is bytes a list is sent to read that had not gone up
 //! as they are, announced after the list or written after their
-//! announcement.
+//! announcement. That comparison takes the feed's lock at each list's
+//! submission. Written in place, a release build never does: a run with
+//! the check orders announcements against submissions where a run without
+//! it does not, and so does not show a list sent while an announcement is
+//! half written.
 //!
 //! Such a difference is one of three things, which the submission alone
 //! cannot tell apart: bytes the title wrote for the list's frame and
@@ -51,14 +81,16 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
+
+mod fastcopy;
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +143,14 @@ static HOOKED: AtomicBool = AtomicBool::new(false);
 /// Whether the heap is not fed: said once, at the first ask for its title
 /// buffer that finds it cannot be ([`feeding`], [`refused`]).
 static NOT_FED: AtomicBool = AtomicBool::new(false);
+
+/// The most bytes of a fed heap made in card memory the CPU maps
+/// (`LEONIDA_FED_INPLACE`): a larger one is fed by copies.
+pub(crate) const INPLACE_MOST: u64 = 1 << 30;
+
+/// With `LEONIDA_FED_INPLACE`: whether the card buffer was made in card
+/// memory the CPU maps, or why not (`Shadow::fed_copy`).
+pub(crate) static INPLACE: crate::cardwrite::Tally = crate::cardwrite::Tally::new();
 
 /// The title-side hooks are all in: announcements will come. Without this
 /// the heap is not fed.
@@ -211,8 +251,8 @@ struct Heap {
 /// bytes were taken, whatever threads announce.
 ///
 /// The lock protects what the feed holds; the host's calls that make memory
-/// (upload memory, `crate::staging`) are made with no lock held, since every
-/// submission takes this lock ([`send`]). Where a range needs upload memory
+/// (upload memory, `crate::staging`) are made with no lock held, since a
+/// submission with copies queued takes this lock ([`send`]). Where a range needs upload memory
 /// not yet made, the announcement lets the lock go, has it made, takes the
 /// lock again and goes on from that range ([`written`], [`fill`]).
 struct Feed {
@@ -222,6 +262,33 @@ struct Feed {
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
+    /// The card buffer's bytes in card memory the CPU maps, set at the
+    /// first fill: ranges are written there and no copy is queued
+    /// ([`Feed::queue`]). A clone of the fed copy's (`Shadow::inplace`),
+    /// taken by [`fill`] alone ([`FirstFill`]): the feed is the mapping's
+    /// one writer, under its lock, or with `LEONIDA_FED_INPLACE_UNLOCKED`
+    /// the announcing threads are, each in the count of writes in flight,
+    /// through one more clone that [`fill`] makes ([`UNLOCKED`]). The fed copy `heap.shadow` holds the
+    /// card buffer for the run ([`FED`]), and the clone holds the buffer
+    /// itself, so the bytes are mapped for as long as the feed writes.
+    inplace: Option<crate::cardwrite::CardBytes>,
+    /// Whether this section of the lock wrote in place and has not run its
+    /// store fence yet ([`Held`]).
+    unfenced: bool,
+    /// What this section of the lock wrote in place, as [`WROTE`] counts
+    /// it: added there when the section ends ([`Held`]), or taken by the
+    /// first fill ([`Feed::first_fill`]). Then, of its writes of
+    /// [`TIMED_LEAST`] bytes or more, the bytes and the nanoseconds of the
+    /// write alone.
+    wrote: [u64; 5],
+    /// This section's place in the count of writes in flight
+    /// ([`IN_FLIGHT`]), from its first write in place until its store
+    /// fence has run ([`Held`]): a submission that begins meanwhile finds
+    /// it ([`before_lists`]).
+    entered: Option<InFlightGuard>,
+    /// [`Mode::wide`]: the sections' writes in place go in by the wide
+    /// copy.
+    wide: bool,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -233,20 +300,43 @@ struct Feed {
     /// to the announcements that cover them.
     #[cfg(feature = "diagnostics")]
     follow: Follow,
+    /// With the check: the pages lists in flight read ([`InFlight`]).
+    #[cfg(feature = "diagnostics")]
+    inflight: InFlight,
+    /// With the check: where [`Feed::note_rewrite`] takes an announced
+    /// range's title bytes to compare them, kept from one announcement to
+    /// the next (it is as long as the longest range compared so far).
+    #[cfg(feature = "diagnostics")]
+    census: Vec<u8>,
 }
 
-static FEED: Mutex<Feed> = Mutex::new(Feed {
-    heap: None,
-    queued: Vec::new(),
-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
-    cards_own: Vec::new(),
-    #[cfg(feature = "diagnostics")]
-    regions: Vec::new(),
-    #[cfg(feature = "diagnostics")]
-    model: None,
-    #[cfg(feature = "diagnostics")]
-    follow: Follow::new(),
-});
+impl Feed {
+    const fn empty() -> Feed {
+        Feed {
+            heap: None,
+            queued: Vec::new(),
+            staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+            cards_own: Vec::new(),
+            inplace: None,
+            unfenced: false,
+            wrote: [0; 5],
+            entered: None,
+            wide: false,
+            #[cfg(feature = "diagnostics")]
+            regions: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            model: None,
+            #[cfg(feature = "diagnostics")]
+            follow: Follow::new(),
+            #[cfg(feature = "diagnostics")]
+            inflight: InFlight::new(),
+            #[cfg(feature = "diagnostics")]
+            census: Vec::new(),
+        }
+    }
+}
+
+static FEED: Mutex<Feed> = Mutex::new(Feed::empty());
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -266,8 +356,916 @@ pub(crate) fn check_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_HEAP_CHECK").is_some_and(|v| v == "1"))
 }
 
-fn feed() -> std::sync::MutexGuard<'static, Feed> {
-    FEED.lock().unwrap_or_else(|e| e.into_inner())
+/// The fed heap's writes in flight, counted in two slots: a write enters
+/// the slot the epoch names and leaves it when it is done; whoever must go
+/// after the writes that began before it flips the epoch and waits until
+/// the slot it left is empty, so it waits for none that began after.
+/// Adapted from a GPL-3.0-or-later port (see docs/credits.md).
+struct WritesInFlight {
+    /// Its low bit is the slot writes enter now. Flipped with `SeqCst`.
+    epoch: AtomicUsize,
+    shards: [InFlightShard; IN_FLIGHT_SHARDS],
+    /// What a waiter blocks on ([`WritesInFlight::wait`]), and how many do.
+    wait_mtx: Mutex<()>,
+    wait_cv: Condvar,
+    waiters: AtomicUsize,
+    /// One flip-and-wait at a time ([`WritesInFlight::settle`]), without
+    /// ever holding a writer back.
+    drain: Mutex<()>,
+}
+
+/// 16 cache-line-padded per-thread shards of the count, so that writers on
+/// several threads at once each update a line of their own.
+const IN_FLIGHT_SHARDS: usize = 16;
+
+#[repr(align(128))]
+struct InFlightShard([AtomicUsize; 2]);
+
+static NEXT_IN_FLIGHT_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+/// The shard this thread counts on (process-wide, whichever count).
+#[inline]
+fn my_inflight_shard() -> usize {
+    thread_local! {
+        static IDX: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+    IDX.with(|c| {
+        let i = c.get();
+        if i != usize::MAX {
+            i
+        } else {
+            let assigned = NEXT_IN_FLIGHT_SHARD.fetch_add(1, Ordering::Relaxed) & (IN_FLIGHT_SHARDS - 1);
+            c.set(assigned);
+            assigned
+        }
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test has happen once on this thread between an entry's first
+    /// read of the slot and its place in the count
+    /// ([`WritesInFlight::enter`]).
+    static BETWEEN_LOOKS: std::cell::Cell<Option<fn(&WritesInFlight)>> = const { std::cell::Cell::new(None) };
+}
+
+/// A write in flight: it leaves the count when this is dropped.
+struct InFlightGuard {
+    flight: &'static WritesInFlight,
+    slot: usize,
+    shard: usize,
+}
+
+impl Drop for InFlightGuard {
+    #[inline]
+    fn drop(&mut self) {
+        // `SeqCst` pairs with `waiters.fetch_add(1, SeqCst)` in `wait` so a
+        // waking thread can never miss a sleeping waiter.
+        let prev = self.flight.shards[self.shard].0[self.slot].fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 && self.flight.waiters.load(Ordering::SeqCst) != 0 {
+            let _g = self.flight.wait_mtx.lock().unwrap_or_else(|e| e.into_inner());
+            self.flight.wait_cv.notify_all();
+        }
+    }
+}
+
+impl WritesInFlight {
+    const fn new() -> WritesInFlight {
+        WritesInFlight {
+            epoch: AtomicUsize::new(0),
+            shards: [const { InFlightShard([const { AtomicUsize::new(0) }; 2]) }; IN_FLIGHT_SHARDS],
+            wait_mtx: Mutex::new(()),
+            wait_cv: Condvar::new(),
+            waiters: AtomicUsize::new(0),
+            drain: Mutex::new(()),
+        }
+    }
+
+    /// The slot writes enter now.
+    #[inline]
+    fn slot(&self) -> usize {
+        self.epoch.load(Ordering::Acquire) & 1
+    }
+
+    /// A writer that holds no lock enters: the slot is read, the count
+    /// added, and the slot read again; if a flip came between, the writer
+    /// leaves and enters anew. So a writer whose entry came back was in
+    /// the count of its slot before any flip that left that slot.
+    #[inline]
+    fn enter(&'static self) -> InFlightGuard {
+        loop {
+            let slot = self.epoch.load(Ordering::Acquire) & 1;
+            #[cfg(test)]
+            if let Some(between) = BETWEEN_LOOKS.take() {
+                between(self);
+            }
+            let g = self.enter_at(slot);
+            if (self.epoch.load(Ordering::SeqCst) & 1) == slot {
+                return g;
+            }
+            drop(g);
+        }
+    }
+
+    /// A writer enters at `slot`, with no second look. Only for a caller
+    /// that read [`WritesInFlight::slot`] under the feed's lock and is
+    /// still under it, where [`WritesInFlight::flip`] is made too: no flip
+    /// can come between the read and the add.
+    #[inline]
+    fn enter_at(&'static self, slot: usize) -> InFlightGuard {
+        // `SeqCst` pairs with `epoch.fetch_xor(1, SeqCst)` and `any`'s
+        // `SeqCst` load for the lock-free Dekker handoff.
+        let shard = my_inflight_shard();
+        self.shards[shard].0[slot].fetch_add(1, Ordering::SeqCst);
+        InFlightGuard { flight: self, slot, shard }
+    }
+
+    /// Whether a write is in `slot`.
+    #[inline]
+    fn any(&self, slot: usize) -> bool {
+        self.shards.iter().any(|s| s.0[slot].load(Ordering::SeqCst) != 0)
+    }
+
+    /// Writes enter the other slot from now on; the answer is the slot
+    /// they entered until now, to wait out ([`WritesInFlight::wait`]).
+    #[inline]
+    fn flip(&self) -> usize {
+        self.epoch.fetch_xor(1, Ordering::SeqCst) & 1
+    }
+
+    /// Waits for every write in `slot` to finish: whether one was found,
+    /// and the nanoseconds waited (the clock is read only when one was).
+    /// A short spin, then it blocks on a condition variable: a loop that
+    /// gave its time slice away could not give it to a writer of lower
+    /// priority, and would starve it.
+    #[inline]
+    fn wait(&self, slot: usize) -> (bool, u64) {
+        if !self.any(slot) {
+            return (false, 0);
+        }
+        let began = std::time::Instant::now();
+        let waited = || (true, (began.elapsed().as_nanos() as u64).max(1));
+        for _ in 0..64 {
+            std::hint::spin_loop();
+            if !self.any(slot) {
+                return waited();
+            }
+        }
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let mut g = self.wait_mtx.lock().unwrap_or_else(|e| e.into_inner());
+        while self.any(slot) {
+            g = self.wait_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(g);
+        self.waiters.fetch_sub(1, Ordering::Release);
+        waited()
+    }
+
+    /// One flip and what it found, for a caller that holds no lock of the
+    /// feed's: with `wait`, whether a write was in the slot left and the
+    /// nanoseconds waited for it; without, whether a write is in flight in
+    /// either slot (one not waited for outlives flips), and 0.
+    fn settle(&self, wait: bool) -> (bool, u64) {
+        let _drain = self.drain.lock().unwrap_or_else(|e| e.into_inner());
+        let old = self.flip();
+        if wait {
+            return self.wait(old);
+        }
+        (self.any(old) || self.any(old ^ 1), 0)
+    }
+}
+
+/// The feed's lock, held. When it is let go after a range was written in
+/// place, the store fence runs first (`crate::cardwrite::fence`): the
+/// stores are in write-combining buffers until then, and the fence puts
+/// them on the bus before any later store of this thread, so before the
+/// next holder of the lock writes and before the announcing thread goes
+/// on. That is all it orders. Written in place no submission takes this
+/// lock (nothing is queued, [`queued`] stays false): a list is sent after
+/// an announcement because the title announces a range before it submits
+/// the lists that read it, and the check's census counts where bytes
+/// change under a list already sent ([`InFlight`]). `drop` runs before
+/// the guard inside is dropped, so the fence is under the lock; what the
+/// section wrote in place is counted then ([`WROTE`]). A section that
+/// writes in place is in the count of writes in flight from its first
+/// write until that fence has run ([`Feed::entered`]): each host
+/// submission counts whether it found one ([`before_lists`]), and waits
+/// for it with `LEONIDA_FED_INPLACE_WAIT`, for none without.
+struct Held(std::sync::MutexGuard<'static, Feed>);
+
+impl std::ops::Deref for Held {
+    type Target = Feed;
+    fn deref(&self) -> &Feed {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Feed {
+        &mut self.0
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if std::mem::take(&mut self.0.unfenced) {
+            crate::cardwrite::fence();
+            // Out of the count of writes in flight, after the fence: a
+            // submission that waited for this section finds its stores on
+            // the bus.
+            drop(self.0.entered.take());
+            for (count, wrote) in WROTE.iter().zip(std::mem::take(&mut self.0.wrote)) {
+                if wrote > 0 {
+                    count.fetch_add(wrote, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
+fn feed() -> Held {
+    Held(FEED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Since the last frame line: the lock sections of announcements that
+/// found the feed's lock held and waited for it, and the nanoseconds they
+/// waited; then those among them that were writes of the layer's own
+/// ([`Event::Layer`], made on the submitting thread), and theirs. Apart
+/// from [`COUNTS`], whose lines every announcement writes.
+static WAITED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The locks a [`feed_waited`] found held, as it goes to block on one: a
+/// test sees its caller blocked by it.
+#[cfg(test)]
+static BLOCKED_ON: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// `lock` taken, and the time waited for it if it was held: tried first,
+/// and when it is free no clock is read.
+fn feed_waited(lock: &'static Mutex<Feed>) -> (Held, Option<std::time::Duration>) {
+    match lock.try_lock() {
+        Ok(feed) => return (Held(feed), None),
+        Err(std::sync::TryLockError::Poisoned(e)) => return (Held(e.into_inner()), None),
+        Err(std::sync::TryLockError::WouldBlock) => {}
+    }
+    #[cfg(test)]
+    BLOCKED_ON.lock().unwrap_or_else(|e| e.into_inner()).push(lock as *const Mutex<Feed> as usize);
+    let began = std::time::Instant::now();
+    let feed = Held(lock.lock().unwrap_or_else(|e| e.into_inner()));
+    (feed, Some(began.elapsed()))
+}
+
+/// An announcement of `event` waited `waited` for the feed's lock
+/// ([`WAITED`]).
+fn lock_waited(event: Event, waited: std::time::Duration) {
+    let ns = waited.as_nanos() as u64;
+    WAITED[0].fetch_add(1, Ordering::Relaxed);
+    WAITED[1].fetch_add(ns, Ordering::Relaxed);
+    if event == Event::Layer {
+        WAITED[2].fetch_add(1, Ordering::Relaxed);
+        WAITED[3].fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
+/// Whether the heap is written in place (its card buffer is in card memory
+/// the CPU maps), set by [`fill`] before the heap's range is published:
+/// asked at every host submission ([`before_lists`]).
+static IN_PLACE: AtomicBool = AtomicBool::new(false);
+
+/// Whether a host submission waits for the in-place writes that began
+/// before it ([`before_lists`], [`Mode::wait`]), set by [`fill`] before the
+/// heap's range is published.
+static WAIT: AtomicBool = AtomicBool::new(false);
+
+/// Ahead of a host submission's lists, once its sends to the copy queue
+/// are made: written in place, the fed heap queues nothing, so no send
+/// meets its writes; the count of writes in flight is flipped here
+/// instead, and what was found goes to [`MET`], as a send's does. With
+/// `LEONIDA_FED_INPLACE_WAIT` the submission then waits, blocking, until
+/// every write in place that began before the flip has ended and fenced:
+/// its lists are prepared and sent after those bytes are on the card. The
+/// wait is under the submission lock, as a send's wait for the feed's lock
+/// is where the heap is fed by copies; nothing a writer does between its
+/// entry and its leaving takes that lock. Nothing where the heap is fed by
+/// copies or not made (one load).
+pub(crate) fn before_lists() {
+    lists_met(&IN_FLIGHT, IN_PLACE.load(Ordering::Relaxed), WAIT.load(Ordering::Relaxed));
+}
+
+/// [`before_lists`] of `flight`, the heap written `in_place` or not, with
+/// the `wait` or without.
+fn lists_met(flight: &WritesInFlight, in_place: bool, wait: bool) {
+    if !in_place {
+        return;
+    }
+    let (found, ns) = flight.settle(wait);
+    MET[0].fetch_add(1, Ordering::Relaxed);
+    if found {
+        MET[1].fetch_add(1, Ordering::Relaxed);
+        MET[2].fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
+/// The card buffer's mapping for announcements that write with no lock of
+/// the feed's ([`Mode::unlocked`]); set: that is how the heap is written.
+/// A clone of the feed's own ([`Feed::inplace`]), made by [`fill`] alone,
+/// once, before the heap's range is published.
+static UNLOCKED: OnceLock<crate::cardwrite::CardBytes> = OnceLock::new();
+
+/// The ranges the card alone writes, for writers that hold no lock: bumped
+/// whenever they change ([`cards_published`]), so that each writer's
+/// thread refreshes its own snapshot once a change and not at each write.
+static CARDS_GEN: AtomicU64 = AtomicU64::new(0);
+static CARDS_SNAP: Mutex<Option<Arc<[(usize, usize)]>>> = Mutex::new(None);
+
+thread_local! {
+    static CARDS_HERE: std::cell::RefCell<(u64, Arc<[(usize, usize)]>)> =
+        std::cell::RefCell::new((0, Arc::from([] as [(usize, usize); 0])));
+}
+
+/// The card's own ranges are `own` from now on, for the writers that hold
+/// no lock. Called under the feed's lock, which orders two changes.
+fn cards_published(own: &[(usize, usize)]) {
+    *CARDS_SNAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::from(own));
+    // (`SeqCst`, as the load: a writer that enters the count after the
+    // flip that follows a change reads the generation after this.)
+    CARDS_GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Calls `f` with this thread's snapshot of the card's own ranges, taken
+/// anew if they changed since ([`cards_published`]), without the feed's
+/// lock and without touching the shared count of the snapshot's holders.
+/// Adapted from a GPL-3.0-or-later port (see docs/credits.md).
+#[inline]
+fn with_cards_own_here<R>(f: impl FnOnce(&[(usize, usize)]) -> R) -> R {
+    let generation = CARDS_GEN.load(Ordering::SeqCst);
+    CARDS_HERE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.0 != generation {
+            let snap = CARDS_SNAP
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| Arc::from([] as [(usize, usize); 0]));
+            *slot = (generation, snap);
+        }
+        f(&slot.1)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test has an unlocked writer do between its last write and
+    /// its fence ([`write_unlocked`]), on the writer's thread.
+    static BEFORE_FENCE: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+
+/// Title bytes `[from, to)` of the heap that starts at `start`, but the
+/// card's own ranges `own`, straight into the card buffer's mapping with
+/// no lock of the feed's held, by a writer that is in the count of writes
+/// in flight (`guard`: entered before `own` was read, so that a change of
+/// the card's own ranges that this writer did not see waits for it,
+/// [`cards_own`]). The store fence runs before the writer leaves the
+/// count: a submission that waited for it finds the stores on the bus.
+/// The counts are added once, after.
+///
+/// Two announcements of the same bytes made at the same moment by two
+/// threads leave either's read on the card (`noted`: counted with
+/// `LEONIDA_CARD_TIMES`, [`note`]). Adapted from a GPL-3.0-or-later port
+/// (see docs/credits.md), which runs no fence here.
+#[allow(clippy::too_many_arguments)]
+fn write_unlocked(
+    card: &crate::cardwrite::CardBytes,
+    guard: InFlightGuard,
+    noted: Option<Notes>,
+    wide: bool,
+    own: &[(usize, usize)],
+    start: usize,
+    from: usize,
+    to: usize,
+    event: Event,
+) {
+    use crate::cardwrite::Wrote;
+    let noted = noted.map(|notes| (notes, notes.begin(from, to)));
+    let (mut pieces, mut kept, mut faulted) = (0u64, 0usize, 0u64);
+    let mut wrote = [0u64; 5];
+    for (a, b) in outside(from, to, own) {
+        let len = b - a;
+        let began = (len >= TIMED_LEAST).then(std::time::Instant::now);
+        let how = if wide { card.write_known_wide(a - start, a, len) } else { card.write_known(a - start, a, len) };
+        let took = began.map(|began| began.elapsed().as_nanos() as u64);
+        pieces += 1;
+        kept += len;
+        match how {
+            Wrote::Outside => wrote[2] += 1,
+            how => {
+                faulted += u64::from(how != Wrote::Whole);
+                wrote[0] += 1;
+                wrote[1] += len as u64;
+                if let Some(took) = took {
+                    wrote[3] += len as u64;
+                    wrote[4] += took.max(1);
+                }
+            }
+        }
+    }
+    if pieces > 0 {
+        #[cfg(test)]
+        if let Some(stop) = BEFORE_FENCE.get() {
+            stop();
+        }
+        // Kept: the stores are on the bus before this writer leaves the
+        // count, whatever the leaving itself does to the buffers.
+        crate::cardwrite::fence();
+    }
+    if let Some((notes, shard)) = noted {
+        notes.end(shard);
+    }
+    drop(guard);
+    for (count, wrote) in WROTE.iter().zip(wrote) {
+        if wrote > 0 {
+            count.fetch_add(wrote, Ordering::Relaxed);
+        }
+    }
+    if pieces > 0 {
+        count(2 * event as usize, pieces);
+        count(2 * event as usize + 1, kept as u64);
+    }
+    if faulted > 0 {
+        count(FAULTED, faulted);
+    }
+    if kept < to - from {
+        count(REFUSED, 1);
+        count(REFUSED + 1, (to - from - kept) as u64);
+    }
+}
+
+/// [`Mode::helpers`], set by [`fill`] before the heap's range is
+/// published.
+static HELPERS: AtomicBool = AtomicBool::new(false);
+
+/// [`Mode::wide`], set by [`fill`] before the heap's range is published,
+/// for the writers that hold no lock (the lock's sections read
+/// [`Feed::wide`]).
+static WIDE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the processor has AVX2 (asked once, at the first fill).
+fn has_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// A batch's copier: the feed's own write of a piece, by the wide copy
+/// where that is in force, each piece `noted` while it is written where
+/// overlaps are counted.
+fn copier_of(wide: bool, noted: bool) -> fastcopy::Copier {
+    match (wide, noted) {
+        (false, false) => in_place_copy,
+        (true, false) => in_place_copy_wide,
+        (false, true) => in_place_copy_noted,
+        (true, true) => in_place_copy_wide_noted,
+    }
+}
+
+/// [`in_place_copy`] of a piece noted while it is written, on the line of
+/// the thread that writes it (the enqueueing thread or a helper), so that
+/// the overlaps counted with `LEONIDA_CARD_TIMES` hold a batch's pieces
+/// as they hold a single unlocked write ([`Notes`]).
+fn in_place_copy_noted(card: &crate::cardwrite::CardBytes, at: usize, src: usize, len: usize) -> crate::cardwrite::Wrote {
+    let shard = NOTES.begin(src, src + len);
+    let how = card.write_known(at, src, len);
+    NOTES.end(shard);
+    how
+}
+
+/// [`in_place_copy_noted`] by the wide copy.
+fn in_place_copy_wide_noted(card: &crate::cardwrite::CardBytes, at: usize, src: usize, len: usize) -> crate::cardwrite::Wrote {
+    let shard = NOTES.begin(src, src + len);
+    let how = card.write_known_wide(at, src, len);
+    NOTES.end(shard);
+    how
+}
+
+/// [`in_place_copy`] by the wide copy.
+fn in_place_copy_wide(card: &crate::cardwrite::CardBytes, at: usize, src: usize, len: usize) -> crate::cardwrite::Wrote {
+    card.write_known_wide(at, src, len)
+}
+
+/// Whether an enqueue's announcements are to be handed over as one batch
+/// ([`written_all`]): false until the heap is made that way, and the hooks
+/// then announce one by one, as without the switch.
+pub fn helpers_on() -> bool {
+    HELPERS.load(Ordering::Relaxed)
+}
+
+/// Since the last frame line: batches of an enqueue shared with the
+/// helper threads and their bytes; batches written by their own thread
+/// alone (too small, one piece, a shared page, the pool busy) and theirs.
+static BATCHES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn batched(shared: bool, bytes: usize) {
+    batched_into(&BATCHES, shared, bytes);
+}
+
+/// A batch of `bytes` counted in `batches` ([`BATCHES`]): shared, or
+/// written by its own thread alone.
+fn batched_into(batches: &[AtomicU64; 4], shared: bool, bytes: usize) {
+    let at = if shared { 0 } else { 2 };
+    batches[at].fetch_add(1, Ordering::Relaxed);
+    batches[at + 1].fetch_add(bytes as u64, Ordering::Relaxed);
+}
+
+/// [`written`] of each range in turn. With `LEONIDA_FED_INPLACE_HELPERS`
+/// in force, a batch of at least [`fastcopy::MIN_BYTES`] bytes is written
+/// by this thread and the helper threads together, every byte landed and
+/// fenced before it returns. The hooks call it for the ranges of one
+/// enqueue, on the thread that enqueues. Adapted from a GPL-3.0-or-later
+/// port (see docs/credits.md).
+pub fn written_all(ranges: &[(usize, usize, Event)]) {
+    let direct = routed(ranges, |r| helpers_on() && on() && written_direct_all(r), written);
+    if !direct {
+        batched(false, batch_bytes(ranges));
+    }
+}
+
+/// `ranges` offered whole to `shared`; if it does not take them, each to
+/// `each`, in order. Whether `shared` took them.
+fn routed(ranges: &[(usize, usize, Event)], shared: impl FnOnce(&[(usize, usize, Event)]) -> bool, mut each: impl FnMut(usize, usize, Event)) -> bool {
+    if shared(ranges) {
+        return true;
+    }
+    for &(address, len, event) in ranges {
+        each(address, len, event);
+    }
+    false
+}
+
+fn batch_bytes(ranges: &[(usize, usize, Event)]) -> usize {
+    ranges.iter().fold(0usize, |sum, r| sum.saturating_add(r.1))
+}
+
+/// Whether a batch of `bytes` is written as one: the heap made (`stop`),
+/// written with no lock (`mapped`), unchecked, and at least `min` bytes.
+fn shares(stop: usize, mapped: bool, checking: bool, bytes: usize, min: usize) -> bool {
+    stop != 0 && mapped && !checking && bytes >= min
+}
+
+/// The batch written with no lock, if it is to be ([`shares`]); false:
+/// nothing was done, and the caller announces each range.
+fn written_direct_all(ranges: &[(usize, usize, Event)]) -> bool {
+    let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let Some(card) = UNLOCKED.get() else { return false };
+    if !shares(stop, true, false, batch_bytes(ranges), fastcopy::MIN_BYTES) {
+        return false;
+    }
+    // One write in flight for the whole batch, entered before the card's
+    // own ranges are read ([`write_unlocked`]); the helpers do not enter:
+    // they are done before this thread leaves.
+    let guard = IN_FLIGHT.enter();
+    let tally = |at: usize, n: u64| {
+        if at >= WROTE_AT {
+            WROTE[at - WROTE_AT].fetch_add(n, Ordering::Relaxed);
+        } else {
+            count(at, n);
+        }
+    };
+    let (shared, bytes) =
+        with_cards_own_here(|own| batch_into(card, guard, fastcopy::shared(), fastcopy::MIN_BYTES, own, (start, stop), ranges, copier_of(WIDE.load(Ordering::Relaxed), crate::cardzones::times()), tally));
+    batched(shared == Some(true), bytes);
+    true
+}
+
+/// [`written_direct_all`] with everything it takes from the process: the
+/// answer is whether the batch was shared and a helper wrote some of it
+/// (`None`: written by this thread, piece by piece), and its bytes.
+#[allow(clippy::too_many_arguments)]
+fn batch_into(
+    card: &'static crate::cardwrite::CardBytes,
+    guard: InFlightGuard,
+    pool: &'static fastcopy::Pool,
+    min: usize,
+    own: &[(usize, usize)],
+    heap: (usize, usize),
+    ranges: &[(usize, usize, Event)],
+    copy: fastcopy::Copier,
+    tally: impl FnMut(usize, u64),
+) -> (Option<bool>, usize) {
+    let mut plan = Plan::default();
+    direct_plan(ranges, heap, own, &mut plan);
+    let shared = land(&plan, card, min, pool, copy, tally);
+    // Each writer of a shared batch fenced its own stores; this thread's,
+    // where it wrote the pieces itself, here. Then out of the count: a
+    // submission that waited finds every byte of the batch on the bus.
+    if !plan.pieces.is_empty() {
+        crate::cardwrite::fence();
+    }
+    drop(guard);
+    (shared, plan.pieces.iter().map(|p| p.len).sum())
+}
+
+/// The feed's own write of a piece: in place, the kernel's read if a page
+/// faulted, zeros if that cannot read it either.
+fn in_place_copy(card: &crate::cardwrite::CardBytes, at: usize, src: usize, len: usize) -> crate::cardwrite::Wrote {
+    card.write_known(at, src, len)
+}
+
+/// Where a tally's place counts into [`WROTE`], past [`COUNTS`]' places.
+const WROTE_AT: usize = 2 * EVENTS + 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// Piece `i` of the plan is written.
+    Copy(usize),
+    /// `n` is added at a place of [`COUNTS`].
+    Count(usize, u64),
+}
+
+/// What a batch does, fixed before any of it is written: its pieces, and
+/// the writes and counts in the order the ranges came.
+#[derive(Default)]
+struct Plan {
+    pieces: Vec<fastcopy::Piece>,
+    steps: Vec<Step>,
+}
+
+/// Whether `pieces` may be written by several threads at once: two or
+/// more, of `min` bytes in all, no two writing one byte of the card buffer
+/// and no two reading one page of title memory.
+fn shareable(pieces: &[fastcopy::Piece], min: usize) -> bool {
+    pieces.len() >= 2 && pieces.iter().map(|p| p.len).sum::<usize>() >= min && !fastcopy::overlapping(pieces) && !fastcopy::sharing_a_page(pieces)
+}
+
+/// The plan carried out: shared with `pool` if it may be, else piece by
+/// piece on this thread; then its counts, in the plan's order whoever
+/// wrote. `Some`: it was shared, and whether a helper wrote some of it.
+fn land(
+    plan: &Plan,
+    card: &'static crate::cardwrite::CardBytes,
+    min: usize,
+    pool: &'static fastcopy::Pool,
+    copy: fastcopy::Copier,
+    mut tally: impl FnMut(usize, u64),
+) -> Option<bool> {
+    use crate::cardwrite::Wrote;
+    let landed = if shareable(&plan.pieces, min) { pool.run(card, &plan.pieces, copy) } else { None };
+    for &step in &plan.steps {
+        match step {
+            Step::Copy(i) => {
+                let p = plan.pieces[i];
+                let how = match &landed {
+                    Some(landed) => landed.wrote[i],
+                    None => copy(card, p.at, p.src, p.len),
+                };
+                match how {
+                    Wrote::Outside => tally(WROTE_AT + 2, 1),
+                    how => {
+                        if how != Wrote::Whole {
+                            tally(FAULTED, 1);
+                        }
+                        tally(WROTE_AT, 1);
+                        tally(WROTE_AT + 1, p.len as u64);
+                    }
+                }
+            }
+            Step::Count(at, n) => tally(at, n),
+        }
+    }
+    landed.map(|l| l.helped)
+}
+
+/// The plan of `ranges` over the heap `[start, stop)` but the card's own
+/// ranges `own`. Whether any range met the heap.
+fn direct_plan(ranges: &[(usize, usize, Event)], heap: (usize, usize), own: &[(usize, usize)], plan: &mut Plan) -> bool {
+    let (start, stop) = heap;
+    let mut met = false;
+    for &(address, len, event) in ranges {
+        let end = address.saturating_add(len);
+        let (from, to) = (address.max(start), end.min(stop));
+        if len == 0 || from >= to {
+            continue;
+        }
+        met = true;
+        let mut kept = 0usize;
+        for (a, b) in outside(from, to, own) {
+            plan.steps.push(Step::Copy(plan.pieces.len()));
+            plan.pieces.push(fastcopy::Piece { src: a, at: a - start, len: b - a });
+            kept += b - a;
+            plan.steps.push(Step::Count(2 * event as usize, 1));
+            plan.steps.push(Step::Count(2 * event as usize + 1, (b - a) as u64));
+        }
+        if kept < to - from {
+            plan.steps.push(Step::Count(REFUSED, 1));
+            plan.steps.push(Step::Count(REFUSED + 1, (to - from - kept) as u64));
+        }
+    }
+    met
+}
+
+/// The process's count of the fed heap's writes in flight
+/// ([`WritesInFlight`]): the heap is fed one way for the run, so one count
+/// serves whichever path writes outside the feed's lock.
+static IN_FLIGHT: WritesInFlight = WritesInFlight::new();
+
+/// Since the last frame line: sends to the copy queue ([`drained`]) and,
+/// written in place, host submissions ([`before_lists`]) that flipped the
+/// count of writes in flight, those that found a write in flight, and the
+/// nanoseconds they waited for it.
+static MET: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// What was asked of the feed's writes: the switches, read once, at the
+/// first fill.
+#[derive(Clone, Copy, Debug, Default)]
+struct Asked {
+    /// `LEONIDA_FED_STAGE_UNLOCKED`.
+    stage_unlocked: bool,
+    /// `LEONIDA_FED_INPLACE_WAIT`.
+    wait: bool,
+    /// `LEONIDA_FED_INPLACE_UNLOCKED`.
+    unlocked: bool,
+    /// `LEONIDA_FED_INPLACE_HELPERS`.
+    helpers: bool,
+    /// `LEONIDA_FED_INPLACE_AVX2`.
+    avx2: bool,
+    /// Not asked, found: whether the processor has AVX2.
+    has_avx2: bool,
+}
+
+/// What the feed does, fixed at the first fill ([`mode_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Mode {
+    /// Fed by copies: an announcement reserves its upload memory and
+    /// queues its copy under the feed's lock, and writes the upload memory
+    /// after it; each send to the copy queue waits for the writes that
+    /// were reserved before it ([`STAGE_UNLOCKED`]).
+    stage_unlocked: bool,
+    /// Written in place: each host submission waits, ahead of its lists,
+    /// for the writes in place that began before it ([`WAIT`]).
+    wait: bool,
+    /// Written in place: an announcement writes with no lock of the
+    /// feed's, in the count of writes in flight ([`UNLOCKED`],
+    /// [`write_unlocked`]). It needs the wait, and has it.
+    unlocked: bool,
+    /// Written in place: an enqueue's announcements are written as one
+    /// batch, shared with helper threads where it is large enough
+    /// ([`HELPERS`], [`written_all`]). It writes with no lock, so it needs
+    /// the unlocked writes and the wait, and has them.
+    helpers: bool,
+    /// Written in place: the bytes go in by the wide copy
+    /// (`crate::safecopy::copy_known_wide`), under the lock, with no lock
+    /// and in a batch alike ([`WIDE`]).
+    wide: bool,
+}
+
+/// What the feed does, from how the heap is fed (`in_place`: its card
+/// buffer is in card memory the CPU maps), whether the check keeps a model
+/// (`checking`: the model and the census have one writer, under the lock)
+/// and what was asked.
+fn mode_of(in_place: bool, checking: bool, asked: Asked) -> Mode {
+    let helpers = in_place && asked.helpers && !checking;
+    let unlocked = in_place && (asked.unlocked || asked.helpers) && !checking;
+    Mode { stage_unlocked: !in_place && asked.stage_unlocked && !checking, wait: in_place && (asked.wait || unlocked), unlocked, helpers, wide: in_place && asked.avx2 && asked.has_avx2 }
+}
+
+/// [`Mode::stage_unlocked`], set by [`fill`] before the heap's range is
+/// published: an announcement reads it after the range.
+static STAGE_UNLOCKED: AtomicBool = AtomicBool::new(false);
+
+/// The switches of the feed's writes that are in force (what [`mode_of`]
+/// decided at the first fill, not what was asked), for the minute line.
+pub(crate) fn in_force() -> Vec<&'static str> {
+    in_force_of(
+        STAGE_UNLOCKED.load(Ordering::Relaxed),
+        WAIT.load(Ordering::Relaxed),
+        UNLOCKED.get().is_some(),
+        helpers_on(),
+        WIDE.load(Ordering::Relaxed),
+    )
+}
+
+/// [`in_force`] of what was decided.
+fn in_force_of(stage_unlocked: bool, wait: bool, unlocked: bool, helpers: bool, wide: bool) -> Vec<&'static str> {
+    let mut switches = Vec::new();
+    if stage_unlocked {
+        switches.push("LEONIDA_FED_STAGE_UNLOCKED");
+    }
+    if wait {
+        switches.push("LEONIDA_FED_INPLACE_WAIT");
+    }
+    if unlocked {
+        switches.push("LEONIDA_FED_INPLACE_UNLOCKED");
+    }
+    if helpers {
+        switches.push("LEONIDA_FED_INPLACE_HELPERS");
+    }
+    if wide {
+        switches.push("LEONIDA_FED_INPLACE_AVX2");
+    }
+    switches
+}
+
+/// The least bytes of a write that is timed ([`STAGED`]): two clock reads
+/// would weigh on a smaller one.
+const TIMED_LEAST: usize = 4096;
+
+/// Since the last frame line: the bytes written into upload memory outside
+/// the feed's lock by writes of [`TIMED_LEAST`] bytes or more, and the
+/// nanoseconds those writes took.
+static STAGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Since the last frame line, with `LEONIDA_CARD_TIMES`: writes made
+/// outside the feed's lock whose range met that of another in flight, and
+/// the bytes they shared ([`note`]).
+static OVERLAP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The range a writer outside the feed's lock is writing, `[from, to)` of
+/// title memory, on a line of its thread's own (as its count,
+/// [`my_inflight_shard`]); 0, 0: none.
+#[repr(align(128))]
+struct Noted([AtomicUsize; 2]);
+
+static NOTED: [Noted; IN_FLIGHT_SHARDS] = [const { Noted([const { AtomicUsize::new(0) }; 2]) }; IN_FLIGHT_SHARDS];
+
+/// The writer on line `shard` begins `[from, to)`: it is noted there, and
+/// the answer is the bytes it shares with the ranges the other lines hold,
+/// `None` if it meets none. Two announcements of the same bytes made at
+/// the same moment are read in either order outside the lock; this counts
+/// how often that can be. A floor: more than [`IN_FLIGHT_SHARDS`] threads
+/// share lines, and a line is read while its writer changes it.
+fn note(noted: &[Noted; IN_FLIGHT_SHARDS], shard: usize, from: usize, to: usize) -> Option<u64> {
+    // (`SeqCst`: of two writers that begin at once, one at least reads
+    // the other's range.)
+    noted[shard].0[0].store(from, Ordering::SeqCst);
+    noted[shard].0[1].store(to, Ordering::SeqCst);
+    let mut shared: Option<u64> = None;
+    for (line, other) in noted.iter().enumerate() {
+        if line == shard {
+            continue;
+        }
+        let (a, b) = (other.0[0].load(Ordering::SeqCst), other.0[1].load(Ordering::SeqCst));
+        let (lo, hi) = (from.max(a), to.min(b));
+        if lo < hi {
+            *shared.get_or_insert(0) += (hi - lo) as u64;
+        }
+    }
+    shared
+}
+
+/// The writer on line `shard` is done ([`note`]).
+fn unnote(noted: &[Noted; IN_FLIGHT_SHARDS], shard: usize) {
+    noted[shard].0[1].store(0, Ordering::SeqCst);
+    noted[shard].0[0].store(0, Ordering::SeqCst);
+}
+
+/// Where the writers outside the feed's lock note their ranges, and where
+/// those that met another's are counted: the process's ([`NOTES`]), or a
+/// test's own.
+#[derive(Clone, Copy)]
+struct Notes {
+    lines: &'static [Noted; IN_FLIGHT_SHARDS],
+    /// As [`OVERLAP`]: the writes that met another's range, and the bytes
+    /// they shared.
+    met: &'static [AtomicU64; 2],
+}
+
+static NOTES: Notes = Notes { lines: &NOTED, met: &OVERLAP };
+
+impl Notes {
+    /// This thread begins `[from, to)`: noted on its line, and counted if
+    /// it meets a range another line holds ([`note`]). The answer is the
+    /// line, for [`Notes::end`].
+    fn begin(&self, from: usize, to: usize) -> usize {
+        let shard = my_inflight_shard();
+        if let Some(bytes) = note(self.lines, shard, from, to) {
+            self.met[0].fetch_add(1, Ordering::Relaxed);
+            self.met[1].fetch_add(bytes, Ordering::Relaxed);
+        }
+        shard
+    }
+
+    /// The writer on line `shard` is done.
+    fn end(&self, shard: usize) {
+        unnote(self.lines, shard);
+    }
+}
+
+/// Since the last frame line: the nanoseconds the title's enqueues spent
+/// in their announcements, on the thread that enqueues, and the bytes they
+/// announced ([`enqueue_took`]).
+static ENQUEUE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// One enqueue of the title's lists spent `ns` nanoseconds announcing
+/// `bytes` bytes (its released and retired transient pages), on the thread
+/// that enqueues: what the feed costs the thread the frame waits for,
+/// fed by copies or written in place. The hooks tell it once per enqueue
+/// that announced a range.
+pub fn enqueue_took(ns: u64, bytes: u64) {
+    ENQUEUE[0].fetch_add(ns, Ordering::Relaxed);
+    ENQUEUE[1].fetch_add(bytes, Ordering::Relaxed);
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
@@ -287,20 +1285,77 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
-/// Since the last frame line: per [`Event`], copies queued and their bytes;
+/// Since the last frame line: per [`Event`], ranges taken (their copies
+/// queued, or written in place) and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
-/// memory that faulted and went through the kernel; microseconds the
-/// feed's lock was held by announcements.
+/// memory that faulted and went through the kernel; nanoseconds the
+/// feed's lock was held by announcements (summed per lock section: whole
+/// microseconds per section would count most sections as 0).
 static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * EVENTS + 6];
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
-const HELD_US: usize = 2 * EVENTS + 5;
+const HELD_NS: usize = 2 * EVENTS + 5;
+
+/// What a lock section's time counts for in [`HELD_NS`].
+fn section_ns(held: std::time::Duration) -> u64 {
+    held.as_nanos() as u64
+}
+
+/// For `crate::copyshare`'s line once a minute, from the counts of
+/// [`line`]: the ranges taken at announcements over every [`Event`], their
+/// bytes, and the nanoseconds the feed's lock was held.
+fn fed_counts(c: &[u64; 2 * EVENTS + 6]) -> [u64; 3] {
+    let taken = |i: usize| (0..EVENTS).map(|e| c[2 * e + i]).sum::<u64>();
+    [taken(0), taken(1), c[HELD_NS]]
+}
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
 }
+
+/// One frame line's counts of the feed as `crate::copyshare`'s line takes
+/// them (`Minute::fed`): the ranges taken, their bytes and the lock's time
+/// ([`fed_counts`]), what was written in place ([`WROTE`]), the sends that
+/// met a write in flight ([`MET`]), the waits for the lock ([`WAITED`]),
+/// the enqueues' time ([`ENQUEUE`]), the writes into upload memory timed
+/// ([`STAGED`]), the overlaps ([`OVERLAP`]) and the enqueue's batches
+/// ([`BATCHES`]), each at its place.
+fn fed_minute(
+    counts: [u64; 3],
+    wrote: [u64; 5],
+    met: [u64; 3],
+    waited: [u64; 4],
+    enqueue: [u64; 2],
+    staged: [u64; 2],
+    overlap: [u64; 2],
+    batches: [u64; 4],
+) -> [u64; crate::copyshare::FED] {
+    use crate::copyshare::{FED_ENQUEUE, FED_MET, FED_OVERLAP, FED_STAGED, FED_WAITED};
+    let mut fed = [0; crate::copyshare::FED];
+    fed[..3].copy_from_slice(&counts);
+    fed[3..6].copy_from_slice(&wrote[..3]);
+    fed[crate::copyshare::FED_TIMED..crate::copyshare::FED_TIMED + 2].copy_from_slice(&wrote[3..]);
+    fed[FED_MET..FED_MET + 3].copy_from_slice(&met);
+    fed[FED_STAGED..FED_STAGED + 2].copy_from_slice(&staged);
+    fed[FED_OVERLAP..FED_OVERLAP + 2].copy_from_slice(&overlap);
+    fed[crate::copyshare::FED_BATCHES..crate::copyshare::FED_BATCHES + 4].copy_from_slice(&batches);
+    fed[FED_WAITED..FED_WAITED + 4].copy_from_slice(&waited);
+    fed[FED_ENQUEUE..FED_ENQUEUE + 2].copy_from_slice(&enqueue);
+    fed
+}
+
+/// Since the last frame line: ranges taken at announcements that were
+/// written in place, and their bytes; ranges that did not lie in the
+/// mapping (never expected: the mapping is the heap's size on 64 KiB).
+/// Added when a section of the feed's lock ends ([`Held`], from
+/// `Feed::wrote`). The first fill is not among them
+/// ([`Feed::first_fill`]): it is no range taken at an announcement, and
+/// these are read against those (`crate::copyshare`'s line: "written in
+/// place: N of the ranges taken"). Then the bytes of the writes that were
+/// timed (those of [`TIMED_LEAST`] bytes or more) and their nanoseconds.
+static WROTE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Upload buffers made for the feed since the start: arenas, buffers of
 /// their own; and their bytes.
@@ -324,10 +1379,81 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     }
     count(FAULTED, 1);
     // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock.
+    // by this thread: under the feed's lock, or after it as the one writer
+    // of a piece it reserved under it ([`Feed::reserve`]).
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
+    }
+}
+
+/// A piece of upload memory reserved under the feed's lock
+/// ([`Feed::reserve`]): `len` bytes of title memory at `src` to write to
+/// `dst` once the lock is let go. Adapted from a GPL-3.0-or-later port
+/// (see docs/credits.md).
+#[derive(Clone, Copy)]
+struct Take {
+    src: usize,
+    dst: *mut u8,
+    len: usize,
+}
+
+impl Take {
+    #[inline]
+    fn run(self) {
+        take(self.src, self.dst, self.len);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many [`Takes`] this thread made.
+    static TAKES_MADE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The pieces one section of the lock reserved, in order: eight in place,
+/// so that a section allocates nothing in the common case, the rest
+/// spilled.
+struct Takes {
+    inline: [Take; 8],
+    len: usize,
+    spill: Vec<Take>,
+}
+
+impl Takes {
+    #[inline]
+    fn new() -> Takes {
+        #[cfg(test)]
+        TAKES_MADE.set(TAKES_MADE.get() + 1);
+        Takes { inline: [Take { src: 0, dst: std::ptr::null_mut(), len: 0 }; 8], len: 0, spill: Vec::new() }
+    }
+
+    #[inline]
+    fn push(&mut self, take: Take) {
+        if self.len < self.inline.len() {
+            self.inline[self.len] = take;
+            self.len += 1;
+        } else {
+            self.spill.push(take);
+        }
+    }
+
+    /// Each piece written, in order. The answer is what was timed: the
+    /// bytes of the writes of [`TIMED_LEAST`] bytes or more and their
+    /// nanoseconds.
+    fn run(&self) -> [u64; 2] {
+        let mut timed = [0u64; 2];
+        for &take in self.inline[..self.len].iter().chain(&self.spill) {
+            if take.len >= TIMED_LEAST {
+                let began = std::time::Instant::now();
+                take.run();
+                timed[0] += take.len as u64;
+                timed[1] += began.elapsed().as_nanos() as u64;
+            } else {
+                take.run();
+            }
+        }
+        timed
     }
 }
 
@@ -385,7 +1511,18 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
+    ///
+    /// With the card buffer in card memory the CPU maps ([`Feed::inplace`],
+    /// `LEONIDA_FED_INPLACE`) the bytes are written there instead, in the
+    /// same section of the lock: no upload memory is cut, nothing is queued
+    /// and the answer is always `Ok`.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        #[cfg(feature = "diagnostics")]
+        self.note_rewrite(start, from, to);
+        if self.inplace.is_some() {
+            self.write_in_place(start, from, to);
+            return Ok(());
+        }
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
@@ -404,6 +1541,122 @@ impl Feed {
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
+
+    /// Upload memory for title bytes `[from, to)` of the heap, and their
+    /// copy queued, in this one section of the feed's lock; the bytes are
+    /// not taken: the answer is the write to make once the lock is let go
+    /// ([`Take::run`]), by a caller that is in the count of writes in
+    /// flight until it has made it ([`written_into`]). `made` and `Err` as
+    /// [`Feed::queue`]. Fed by copies and without the check only: the model
+    /// and the mapping have their writer under the lock.
+    fn reserve(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<Take, Want> {
+        let len = (to - from) as u64;
+        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+        Ok(Take { src: from, dst: data, len: to - from })
+    }
+
+    /// Whether the check keeps a model of what went up (diagnostics
+    /// builds, `LEONIDA_HEAP_CHECK=1`).
+    fn checking(&self) -> bool {
+        #[cfg(feature = "diagnostics")]
+        {
+            self.model.is_some()
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            false
+        }
+    }
+
+    /// The first fill: the heap's whole range `[start, end)`, as
+    /// [`Feed::queue`] takes a range. The answer is what of it was written
+    /// in place (ranges, bytes, ranges outside the mapping, and what of it
+    /// was timed), taken out of
+    /// this lock section's counts: the fill is no range taken at an
+    /// announcement, and [`WROTE`] is read against those.
+    fn first_fill(&mut self, start: usize, end: usize, made: &mut Option<Made>) -> Result<[u64; 5], Want> {
+        self.queue(start, start, end, made)?;
+        Ok(std::mem::take(&mut self.wrote))
+    }
+
+    /// With the check, before `[from, to)` goes up: the bytes about to go
+    /// up against the model (what the card holds), over the pages lists in
+    /// flight read ([`InFlight`]). The title's bytes are taken into a
+    /// buffer the feed keeps (`Feed::census`): this runs under the feed's
+    /// lock at every announced range while a read is noted, and a buffer
+    /// made each time would add its making to the lock's time, which a
+    /// release build does not have.
+    #[cfg(feature = "diagnostics")]
+    fn note_rewrite(&mut self, start: usize, from: usize, to: usize) {
+        let Feed { model: Some(model), inflight, census, .. } = self else { return };
+        inflight.landed(crate::host::finished());
+        REWRITTEN[2].fetch_add(std::mem::take(&mut inflight.full), Ordering::Relaxed);
+        if inflight.noted.is_empty() {
+            return;
+        }
+        if census.len() < to - from {
+            census.resize(to - from, 0);
+        }
+        let now = &mut census[..to - from];
+        if !crate::safecopy::copy_known(from as *const u8, now.as_mut_ptr(), to - from)
+            && !crate::host::read_title(from as *const u8, now)
+        {
+            return;
+        }
+        let changed = inflight.rewritten(from - start, &model[from - start..to - start], &now);
+        if changed > 0 {
+            REWRITTEN[0].fetch_add(1, Ordering::Relaxed);
+            REWRITTEN[1].fetch_add(changed, Ordering::Relaxed);
+        }
+    }
+
+    /// Title bytes `[from, to)` of the heap straight into the card buffer's
+    /// mapping, in this section of the feed's lock: no upload memory, no
+    /// copy queued. With the check they go through the model, as they go
+    /// through it into upload memory: the mapping is never read. Nothing
+    /// without a mapping ([`Feed::inplace`]).
+    fn write_in_place(&mut self, start: usize, from: usize, to: usize) {
+        use crate::cardwrite::Wrote;
+        let Some(card) = &self.inplace else { return };
+        let (at, len) = (from - start, to - from);
+        self.unfenced = true;
+        // In the count of writes in flight from the section's first write
+        // ([`Held`] takes it out once it has fenced).
+        if self.entered.is_none() {
+            self.entered = Some(IN_FLIGHT.enter());
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            let beside = &mut model[at..at + len];
+            take(from, beside.as_mut_ptr(), len);
+            let wrote = card.write(at, beside);
+            self.wrote[if wrote { 0 } else { 2 }] += 1;
+            self.wrote[1] += if wrote { len as u64 } else { 0 };
+            return;
+        }
+        // The bus write alone is timed, where it is long enough for two
+        // clock reads not to weigh on it.
+        let began = (len >= TIMED_LEAST).then(std::time::Instant::now);
+        let wrote = if self.wide { card.write_known_wide(at, from, len) } else { card.write_known(at, from, len) };
+        let took = began.map(|began| began.elapsed().as_nanos() as u64);
+        match wrote {
+            Wrote::Outside => {
+                self.wrote[2] += 1;
+            }
+            wrote => {
+                if wrote != Wrote::Whole {
+                    count(FAULTED, 1);
+                }
+                self.wrote[0] += 1;
+                self.wrote[1] += len as u64;
+                if let Some(took) = took {
+                    self.wrote[3] += len as u64;
+                    self.wrote[4] += took.max(1);
+                }
+            }
+        }
+    }
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -412,6 +1665,21 @@ fn no_upload_memory() {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::warn!("the fed graphics heap: no upload memory; a range did not go up (said once)"));
 }
+
+/// How the heap is fed, for the line said when its card buffer is made.
+fn fed_words(in_place: bool) -> &'static str {
+    if in_place {
+        "one buffer in card memory the CPU maps, written in place from title memory at the title's announcements \
+         (LEONIDA_FED_INPLACE): no upload memory, no copy, no wait for the copy queue on its account"
+    } else {
+        "one buffer in the card's memory, fed from title memory at the title's announcements through the copy queue"
+    }
+}
+
+/// What `Shadow::inplace` asks for: made by the first fill and nowhere
+/// else (the field is private to this file), so that the fed copy's
+/// mapping has one writer, the feed.
+pub(crate) struct FirstFill(());
 
 /// The fed heap `shadow` (`Shadow::fed`) is made: it is registered, and its
 /// whole range goes up from title memory, under the feed's lock (an
@@ -436,30 +1704,62 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
-            #[cfg(feature = "diagnostics")]
-            {
-                feed.model = None;
-            }
-            drop(feed);
-            drop(made.take());
-            match want.make() {
-                Some(m) => {
-                    made = Some(m);
-                    continue;
+        // In card memory the CPU maps: the first fill is written there too.
+        feed.inplace = shadow.inplace(&FirstFill(())).cloned();
+        let in_place = feed.inplace.is_some();
+        let filled = match feed.first_fill(start, end, &mut made) {
+            Ok(filled) => filled,
+            Err(want) => {
+                #[cfg(feature = "diagnostics")]
+                {
+                    feed.model = None;
                 }
-                None => {
-                    no_upload_memory();
-                    return false;
+                drop(feed);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => {
+                        made = Some(m);
+                        continue;
+                    }
+                    None => {
+                        no_upload_memory();
+                        return false;
+                    }
                 }
             }
-        }
+        };
         #[cfg(feature = "diagnostics")]
         if check_on() {
             tracing::debug!(
                 "the fed graphics heap's check (LEONIDA_HEAP_CHECK=1): title memory against what went up, at each flip and at \
                  each list's submission over the ranges its binds read"
             );
+        }
+        let asked = Asked {
+            stage_unlocked: crate::perf_flags::fed_stage_unlocked(),
+            wait: crate::perf_flags::fed_inplace_wait(),
+            unlocked: crate::perf_flags::fed_inplace_unlocked(),
+            helpers: crate::perf_flags::fed_inplace_helpers(),
+            avx2: crate::perf_flags::fed_inplace_avx2(),
+            has_avx2: has_avx2(),
+        };
+        let mode = mode_of(in_place, feed.checking(), asked);
+        STAGE_UNLOCKED.store(mode.stage_unlocked, Ordering::Release);
+        IN_PLACE.store(in_place, Ordering::Release);
+        WAIT.store(mode.wait, Ordering::Release);
+        HELPERS.store(mode.helpers, Ordering::Release);
+        WIDE.store(mode.wide, Ordering::Release);
+        feed.wide = mode.wide;
+        if asked.avx2 && in_place && !mode.wide {
+            tracing::info!("the fed graphics heap: the wide copy was asked (LEONIDA_FED_INPLACE_AVX2) and the processor has no AVX2: not in force");
+        }
+        // The announcing threads' clone of the mapping, written out here
+        // and nowhere else; the card's own ranges as they are, first.
+        if mode.unlocked
+            && let Some(card) = &feed.inplace
+        {
+            cards_published(&feed.cards_own);
+            let _ = UNLOCKED.set(card.clone());
         }
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         // (Before the range: a caller that finds the range finds the copy.)
@@ -469,9 +1769,16 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         drop(feed);
         drop(made);
         tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+            "the title's graphics heap {start:#x}+{len:#x}: {}; nothing compared, nothing fetched back, no guards",
+            fed_words(in_place)
         );
+        if filled[2] > 0 {
+            tracing::warn!(
+                "the fed graphics heap: its first fill did not lie in its card buffer's mapping ({} of {len:#x} bytes written in \
+                 place): the card buffer holds zeros until the title announces its ranges",
+                filled[1]
+            );
+        }
         return true;
     }
 }
@@ -631,6 +1938,16 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
 /// card's own ranges as they are then. Each range's bytes are taken and
 /// its copy queued in one section of the lock, so a later copy of the same
 /// bytes holds later bytes.
+///
+/// With `LEONIDA_FED_STAGE_UNLOCKED` (fed by copies, without the check):
+/// the section of the lock reserves each range's upload memory and queues
+/// its copy, and the bytes are taken once the lock is let go, so the
+/// title's threads do not wait for each other's copies. Each send to the
+/// copy queue waits for the writes whose copies it took ([`drained`]).
+/// Two announcements of the same bytes made at the same moment by two
+/// threads are then queued in the order of the lock and read in either
+/// order: the later copy may hold the earlier read
+/// (counted with `LEONIDA_CARD_TIMES`, [`note`]).
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
@@ -641,6 +1958,62 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // Written in place with no lock (`LEONIDA_FED_INPLACE_UNLOCKED`): in
+    // the count of writes in flight first, then the card's own ranges as
+    // this thread's snapshot has them.
+    if stop != 0
+        && let Some(card) = UNLOCKED.get()
+    {
+        let guard = IN_FLIGHT.enter();
+        let noted = crate::cardzones::times().then_some(NOTES);
+        let wide = WIDE.load(Ordering::Relaxed);
+        with_cards_own_here(|own| write_unlocked(card, guard, noted, wide, own, start, address.max(start), end.min(stop), event));
+        return;
+    }
+    let unlocked = STAGE_UNLOCKED.load(Ordering::Relaxed);
+    let into = Into {
+        lock: &FEED,
+        flight: &IN_FLIGHT,
+        unlocked,
+        noted: (unlocked && crate::cardzones::times()).then_some(NOTES),
+        staged: &STAGED,
+    };
+    written_into(&into, |feed| feed.heap.as_ref().map(|heap| (heap.start, heap.end)), Want::make, address, len, event);
+}
+
+/// Where an announcement goes: the process's feed and its count of writes
+/// in flight, or a test's own.
+struct Into {
+    lock: &'static Mutex<Feed>,
+    flight: &'static WritesInFlight,
+    /// [`Mode::stage_unlocked`].
+    unlocked: bool,
+    /// Where writers outside the lock note their ranges ([`note`]); none:
+    /// overlaps are not counted.
+    noted: Option<Notes>,
+    /// Where the writes made after the lock are timed ([`STAGED`]).
+    staged: &'static [AtomicU64; 2],
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test has a writer do between its section of the lock and
+    /// its writes ([`written_into`]), on the writer's thread.
+    static AFTER_LOCK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`written`] into `into`'s feed: `span` answers the heap's title range
+/// once its card buffer is made, `make` makes upload memory wanted, with
+/// no lock held.
+fn written_into(
+    into: &Into,
+    span: impl Fn(&Feed) -> Option<(usize, usize)>,
+    make: impl Fn(Want) -> Option<Made>,
+    address: usize,
+    len: usize,
+    event: Event,
+) {
+    let end = address.saturating_add(len);
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -648,22 +2021,55 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     loop {
-        let mut feed = feed();
+        let (mut feed, waited) = feed_waited(into.lock);
+        if let Some(waited) = waited {
+            lock_waited(event, waited);
+        }
         let held = std::time::Instant::now();
-        let Some(heap) = &feed.heap else {
+        let Some((start, stop)) = span(&feed) else {
             drop(feed);
             drop(made);
             count(DROPPED, 1);
             count(DROPPED + 1, len as u64);
             return;
         };
-        let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
+        let (from, to) = (at.max(start), end.min(stop));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
+        // Written after the lock ([`Mode::stage_unlocked`]; never with the
+        // check, whose model has its one writer under the lock): what this
+        // section reserved, and its place in the count of writes in
+        // flight from its first reserve until they are written. (The
+        // list is made at the first reserve: a section that writes under
+        // the lock makes none.)
+        let staged = into.unlocked && !feed.checking();
+        let mut takes: Option<Takes> = None;
+        let mut guard: Option<InFlightGuard> = None;
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
+            // The slot writes enter now, read under the lock, where a
+            // drain flips it ([`drained`]).
+            let slot = if staged { into.flight.slot() } else { 0 };
             for (a, b) in pieces {
+                if staged {
+                    match feed.reserve(start, a, b, &mut made) {
+                        Ok(take) => {
+                            if guard.is_none() {
+                                guard = Some(into.flight.enter_at(slot));
+                            }
+                            takes.get_or_insert_with(Takes::new).push(take);
+                            kept += b - a;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                        }
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 match feed.queue(start, a, b, &mut made) {
                     Ok(()) => {
                         kept += b - a;
@@ -692,11 +2098,31 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        count(HELD_NS, section_ns(held.elapsed()));
+        // What the section reserved is written now, by this thread alone
+        // and with no lock: a drain that took its copies waits until this
+        // writer has left the count.
+        if let Some(takes) = &takes {
+            let noted = into.noted.map(|notes| (notes, notes.begin(from, to)));
+            #[cfg(test)]
+            if let Some(stop) = AFTER_LOCK.get() {
+                stop();
+            }
+            let timed = takes.run();
+            if timed[0] > 0 {
+                into.staged[0].fetch_add(timed[0], Ordering::Relaxed);
+                into.staged[1].fetch_add(timed[1], Ordering::Relaxed);
+            }
+            if let Some((notes, shard)) = noted {
+                notes.end(shard);
+            }
+        }
+        // (Before upload memory is made: the host's call may wait.)
+        drop(guard);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
-        match want.make() {
+        match make(want) {
             Some(m) => made = Some(m),
             None => {
                 no_upload_memory();
@@ -733,7 +2159,33 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    cards_own_into(&FEED, &IN_FLIGHT, || UNLOCKED.get().is_some(), joined);
+}
+
+/// [`cards_own`] of `lock`'s feed, the ranges `joined` (sorted and
+/// apart). `unlocked`, asked under the lock: whether announcements write
+/// with no lock of the feed's ([`Mode::unlocked`]).
+fn cards_own_into(lock: &'static Mutex<Feed>, flight: &'static WritesInFlight, unlocked: impl FnOnce() -> bool, joined: Vec<(usize, usize)>) {
+    let unlocked = {
+        let mut feed = Held(lock.lock().unwrap_or_else(|e| e.into_inner()));
+        // Asked under the lock, where the first fill decides it: a change
+        // that waited for that fill's lock sees what it decided.
+        let unlocked = unlocked();
+        if unlocked {
+            cards_published(&joined);
+        }
+        feed.cards_own = joined;
+        unlocked
+    };
+    // Under the lock an announcement was either before this change or
+    // after it. With no lock a write planned with the ranges as they were
+    // could still be running when the hooks go on with the flip, and put
+    // title bytes over a range the card now owns: no such write is in
+    // flight when this returns. (A writer that enters after this flip
+    // reads the ranges after its entry, so the new ones.)
+    if unlocked {
+        flight.settle(true);
+    }
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -774,6 +2226,84 @@ pub fn flipped() {
 /// card's own ranges.
 #[cfg(feature = "diagnostics")]
 static CHECKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// With the check, since the last report: announced ranges that changed
+/// bytes in pages a list in flight reads, those bytes, and reads not noted.
+#[cfg(feature = "diagnostics")]
+static REWRITTEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// With the check: the 4 KiB pages of the heap that lists of submissions
+/// not yet finished on the card were sent to read.
+#[cfg(any(feature = "diagnostics", test))]
+struct InFlight {
+    /// Per page of the heap: noted reads covering it whose submission has
+    /// not finished.
+    pages: Vec<u16>,
+    /// The noted reads in the order of their submissions: the submission's
+    /// number and its pages `[from, to)`.
+    noted: std::collections::VecDeque<(u64, u32, u32)>,
+    /// Reads not noted: [`InFlight::MOST`] were kept already.
+    full: u64,
+}
+
+#[cfg(any(feature = "diagnostics", test))]
+impl InFlight {
+    /// Noted reads kept at most: a page's count then never passes what it
+    /// can hold.
+    const MOST: usize = u16::MAX as usize;
+
+    const fn new() -> InFlight {
+        InFlight { pages: Vec::new(), noted: std::collections::VecDeque::new(), full: 0 }
+    }
+
+    /// A list of submission `number` reads offsets `[from, to)` of a heap
+    /// of `heap` bytes.
+    fn sent(&mut self, heap: usize, number: u64, from: usize, to: usize) {
+        let to = to.min(heap);
+        if from >= to {
+            return;
+        }
+        if self.noted.len() >= Self::MOST {
+            self.full += 1;
+            return;
+        }
+        if self.pages.len() < heap.div_ceil(4096) {
+            self.pages.resize(heap.div_ceil(4096), 0);
+        }
+        let (first, end) = (from >> 12, ((to - 1) >> 12) + 1);
+        for page in &mut self.pages[first..end] {
+            *page = page.saturating_add(1);
+        }
+        self.noted.push_back((number, first as u32, end as u32));
+    }
+
+    /// Every submission up to `finished` has finished on the card.
+    ///
+    /// (Submissions' numbers rise in the order their lists are checked,
+    /// under the submission lock, so the notes are in order and the walk
+    /// stops at the first number still in flight.)
+    fn landed(&mut self, finished: u64) {
+        while let Some(&(number, first, end)) = self.noted.front() {
+            if number > finished {
+                break;
+            }
+            for page in &mut self.pages[first as usize..end as usize] {
+                *page = page.saturating_sub(1);
+            }
+            self.noted.pop_front();
+        }
+    }
+
+    /// Of the bytes at offset `at` that differ between `old` and `new`,
+    /// those in pages a list in flight reads.
+    fn rewritten(&self, at: usize, old: &[u8], new: &[u8]) -> u64 {
+        if self.noted.is_empty() {
+            return 0;
+        }
+        let read = |offset: usize| self.pages.get(offset >> 12).is_some_and(|&n| n > 0);
+        old.iter().zip(new).enumerate().filter(|&(i, (a, b))| a != b && read(at + i)).count() as u64
+    }
+}
 
 /// At a flip, with the check: title memory over the heap's range but the
 /// transient pool against the model, under the feed's lock (no announcement
@@ -1019,7 +2549,7 @@ mod reads {
     pub(super) const UNREAD: usize = 8;
     pub(super) const WIDE: usize = 9;
     /// The bytes of the widest ask compared.
-    pub(super) const WIDEST: u64 = 1 << 20;
+    pub(super) const WIDEST: u64 = super::WIDEST_READ;
     /// The differing ranges said in full between two reports, at most:
     /// this many for each part of the heap, none of them said before (the
     /// ranges of a run's start do not use up the world's).
@@ -1416,7 +2946,9 @@ impl Follow {
 /// The ranges a list being submitted reads in the fed heap (the first
 /// address, the bytes, who asked), outside the card's own: title memory now
 /// against the model, under the feed's lock (every announcement so far is
-/// in the model, and its copy goes ahead of the submission). A range that
+/// in the model, and its copy goes ahead of the submission; written in
+/// place, this lock is what puts a whole announcement before or after the
+/// comparison, which a run without the check does not have). A range that
 /// differs is counted by its reader ([`ReaderKey`]), followed ([`Follow`]),
 /// and the first [`reads::SAID_MOST`] apart ones of each part since the
 /// last report are said with
@@ -1424,12 +2956,22 @@ impl Follow {
 /// both from the first that differs.
 #[cfg(feature = "diagnostics")]
 fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
+    let mut feed = feed();
+    let Some(heap) = feed.heap.as_ref().map(|heap| (heap.start, heap.end)) else { return };
+    compare_in(&mut feed, heap, ranges, sent);
+}
+
+/// [`compare`] in `feed`, whose heap is title memory `[heap.0, heap.1)`:
+/// apart from the feed's lock and its card buffer, so that a test can hand
+/// it a feed of its own.
+#[cfg(feature = "diagnostics")]
+fn compare_in(feed: &mut Feed, heap: (usize, usize), ranges: &[(u64, u64, Asker)], sent: Sent) {
     let add = |at: usize, n: u64| {
         READS[at].fetch_add(n, Ordering::Relaxed);
     };
-    let mut feed = feed();
-    let Feed { heap, model, follow, cards_own, regions, .. } = &mut *feed;
-    let (Some(heap), Some(model)) = (heap.as_ref(), model.as_ref()) else { return };
+    let heap = heap.0..heap.1;
+    let Feed { model, follow, cards_own, regions, inflight, .. } = feed;
+    let Some(model) = model.as_ref() else { return };
     let transient = (TRANSIENT[0].load(Ordering::Relaxed) as usize, TRANSIENT[1].load(Ordering::Relaxed) as usize);
     let late = FLIPS.load(Ordering::Relaxed).saturating_sub(sent.recorded);
     let mut now: Vec<u8> = Vec::new();
@@ -1438,6 +2980,7 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
         if from >= to {
             continue;
         }
+        inflight.sent(heap.end - heap.start, sent.number, from - heap.start, to - heap.start);
         let pieces = outside(from, to, cards_own.as_slice());
         if pieces.iter().map(|&(a, b)| b - a).sum::<usize>() < to - from {
             add(reads::OWN, 1);
@@ -1526,6 +3069,35 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
     }
 }
 
+/// The bytes of the widest ask the check compares ([`reads::WIDEST`]).
+#[cfg(any(feature = "diagnostics", test))]
+const WIDEST_READ: u64 = 1 << 20;
+
+/// The census's line ([`REWRITTEN`], taken), per frame over `frames`.
+#[cfg(feature = "diagnostics")]
+fn rewritten_line(frames: f64) -> String {
+    let [ranges, bytes, full] = REWRITTEN.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    rewritten_words(ranges, bytes, full)
+}
+
+/// The census's line for `ranges` announced ranges that changed `bytes`
+/// bytes under lists in flight and `full` reads not noted. It bounds, per
+/// page, the reads the check notes ([`Reads::note`]) and no others: what
+/// that leaves out is named, since a 0 here says nothing of those reads.
+#[cfg(any(feature = "diagnostics", test))]
+fn rewritten_words(ranges: f64, bytes: f64, full: f64) -> String {
+    format!(
+        "the fed graphics heap's check, bytes changed under lists in flight, per frame:\n  \
+         {ranges:.2} announced ranges changed {bytes:.0} bytes in 4 KiB pages that lists not yet finished on the card were sent to read\n  \
+         an upper bound per page over the reads the check notes (a page counts whole), not over all reads; {full:.2} reads not noted, the note full\n  \
+         not seen at all: reads through unordered-access views, of a copy's destination, of the view heap's views picked by index,\n  \
+         of whole copies read for ray tracing, asks of no declared size and asks wider than {} bytes\n  \
+         the reads line counts those as \"not compared\": read this figure beside them, a 0 here clears only the reads noted\n  \
+         written in place these bytes reach the card at the announcement; fed by copies, at the next submission's copy",
+        WIDEST_READ,
+    )
+}
+
 /// A host queue's name for the check's lines.
 #[cfg(feature = "diagnostics")]
 fn queue_words(queue: usize) -> &'static str {
@@ -1544,6 +3116,7 @@ pub(crate) fn report(frames: f64) {
         "the fed graphics heap's check per frame: {flips:.2} flips checked, {bytes:.0} bytes of title memory differing \
          from what went up, in {pages:.1} pages of 4 KiB, {own:.0} of the bytes in the card's own ranges"
     );
+    tracing::debug!("{}", rewritten_line(frames));
     let r = READS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     let mut by = std::mem::take(&mut *READS_BY.lock().unwrap_or_else(|e| e.into_inner()));
     by.sort_unstable_by_key(|&(_, (ranges, _))| std::cmp::Reverse(ranges));
@@ -1618,13 +3191,24 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
-/// For the frame line, when the heap is fed: per frame, the copies queued
-/// and their megabytes by [`Event`], the ranges refused and dropped, and
-/// the microseconds announcements held the feed's lock. (What the copy
-/// queue was sent, and the submissions put behind it: `crate::host`
-/// `copy_line`.)
+/// For the frame line: the counts go to `crate::copyshare`'s line once a
+/// minute ([`fed_counts`], at every frame line, fed or not); then, when the
+/// heap is fed: per frame, the ranges taken (their copies queued, or
+/// written in place) and their megabytes by
+/// [`Event`], the ranges refused and dropped, and the microseconds
+/// announcements held the feed's lock. (What the copy queue was sent, and
+/// the submissions put behind it: `crate::host` `copy_line`.)
 pub(crate) fn line(frames: f64) {
     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let wrote = WROTE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let waited = WAITED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let enqueue = ENQUEUE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let met = MET.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let staged = STAGED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let overlap = OVERLAP.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let batches = BATCHES.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let fed = fed_minute(fed_counts(&c), wrote, met, waited, enqueue, staged, overlap, batches);
+    crate::copyshare::fed_second(fed);
     if !made() {
         return;
     }
@@ -1644,12 +3228,12 @@ pub(crate) fn line(frames: f64) {
     ]
     .map(e);
     tracing::debug!(
-        "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
+        "the fed graphics heap per frame: ranges taken (MB), copied or written in place, at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
          memory {:.2} ({:.3} MB), dropped before \
-         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
+         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.1} microseconds; reads of \
          title memory that faulted {:.2}",
         w.0,
         w.1,
@@ -1673,7 +3257,7 @@ pub(crate) fn line(frames: f64) {
         mb(c[REFUSED + 1]),
         n(c[DROPPED]),
         mb(c[DROPPED + 1]),
-        n(c[HELD_US]),
+        n(c[HELD_NS]) / 1e3,
         n(c[FAULTED]),
     );
     lie_line(frames);
@@ -1767,20 +3351,56 @@ fn take_queued_pieces<T>(
     }
 }
 
+/// The card buffer the feed's copies go to, for [`drained`].
+fn card_buffer_of(feed: &Feed) -> Option<ID3D12Resource> {
+    feed.heap.as_ref().map(|heap| heap.shadow.buffer.clone())
+}
+
+/// The copies queued so far, taken for submission `number` in one section
+/// of `lock`, with what `with` answers of the feed there (`None` of it:
+/// nothing is answered); `None` with nothing queued.
+///
+/// `unlocked` ([`Mode::stage_unlocked`]): the upload memory of a copy
+/// queued may not be written yet. The count of writes in flight is flipped
+/// in the lock section, where writers enter it, and once the lock is let go
+/// the drain waits until the slot it left is empty: every writer whose
+/// copy is in the queue taken entered that slot under the lock. A drain
+/// that finds nothing queued flips nothing: a writer with no copy in a
+/// queue taken is not waited for, its copy is in the next one. Adapted
+/// from a GPL-3.0-or-later port (see docs/credits.md).
+fn drained<T>(
+    lock: &'static Mutex<Feed>,
+    flight: &'static WritesInFlight,
+    unlocked: bool,
+    number: u64,
+    with: impl FnOnce(&Feed) -> Option<T>,
+) -> Option<(Vec<Queued>, T)> {
+    let mut feed = Held(lock.lock().unwrap_or_else(|e| e.into_inner()));
+    QUEUED.store(false, Ordering::Release);
+    if feed.queued.is_empty() {
+        return None;
+    }
+    let old = unlocked.then(|| flight.flip());
+    let queued = std::mem::take(&mut feed.queued);
+    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+    let with = with(&feed);
+    drop(feed);
+    if let Some(old) = old {
+        let (found, ns) = flight.wait(old);
+        MET[0].fetch_add(1, Ordering::Relaxed);
+        if found {
+            MET[1].fetch_add(1, Ordering::Relaxed);
+            MET[2].fetch_add(ns, Ordering::Relaxed);
+        }
+    }
+    Some((queued, with?))
+}
+
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
-            return None;
-        }
-        let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
-    };
+    let unlocked = STAGE_UNLOCKED.load(Ordering::Relaxed);
+    let (queued, buffer) = drained(&FEED, &IN_FLIGHT, unlocked, number, card_buffer_of)?;
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -1792,17 +3412,8 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
-            return;
-        }
-        let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
-    };
+    let unlocked = STAGE_UNLOCKED.load(Ordering::Relaxed);
+    let Some((queued, buffer)) = drained(&FEED, &IN_FLIGHT, unlocked, number, card_buffer_of) else { return };
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -1832,6 +3443,32 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_section_under_a_microsecond_counts_its_nanoseconds() {
+        assert_eq!(section_ns(std::time::Duration::from_nanos(600)), 600);
+        assert_eq!(section_ns(std::time::Duration::from_micros(3)), 3_000);
+    }
+
+    #[test]
+    fn the_minute_line_gets_the_ranges_their_bytes_and_the_lock_time() {
+        let mut c = [0u64; 2 * EVENTS + 6];
+        for event in 0..EVENTS {
+            c[2 * event] = 10 + event as u64;
+            c[2 * event + 1] = 1_000 * (1 + event as u64);
+        }
+        // What is not a range taken: refused, dropped, faulted reads.
+        c[REFUSED] = 70_000;
+        c[REFUSED + 1] = 80_000;
+        c[DROPPED] = 90_000;
+        c[DROPPED + 1] = 100_000;
+        c[FAULTED] = 110_000;
+        c[HELD_NS] = 123_456;
+        let events = EVENTS as u64;
+        let ranges = 10 * events + events * (events - 1) / 2;
+        let bytes = 1_000 * events * (events + 1) / 2;
+        assert_eq!(fed_counts(&c), [ranges, bytes, 123_456]);
+    }
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
@@ -2162,5 +3799,2280 @@ mod tests {
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
         );
+    }
+
+    /// With the card buffer mapped, an announced range's bytes are in the
+    /// mapping when `queue` returns, nothing is queued for the copy queue
+    /// and no upload memory is asked for; the store fence runs once, when
+    /// the lock is let go, and not for a lock section that wrote nothing.
+    #[test]
+    fn a_range_written_in_place_queues_nothing_and_is_fenced_when_the_lock_is_let_go() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        let _counted = counted();
+        let title: Vec<u8> = (0..8192u32).map(|i| (i * 7 + 3) as u8).collect();
+        let mut card_memory = vec![0xAAu8; 8192];
+        // SAFETY: the test's own bytes, written under `LOCK` only.
+        let card = unsafe { crate::cardwrite::CardBytes::new(card_memory.as_mut_ptr(), card_memory.len()) }.expect("a mapping");
+        let start = title.as_ptr() as usize;
+        let fences = || crate::cardwrite::FENCES.get();
+        let before = fences();
+        {
+            let mut feed = Held(LOCK.lock().unwrap());
+            feed.inplace = Some(card);
+            let mut made: Option<Made> = None;
+            assert!(feed.queue(start, start + 100, start + 4196, &mut made).is_ok());
+            assert!(feed.queue(start, start + 6000, start + 6016, &mut made).is_ok());
+            assert!(feed.queued.is_empty(), "nothing goes to the copy queue");
+            assert!(made.is_none(), "no upload memory is asked for");
+            assert_eq!(fences(), before, "one fence for the lock section, when it ends");
+        }
+        assert_eq!(fences(), before + 1);
+        assert_eq!(&card_memory[100..4196], &title[100..4196]);
+        assert_eq!(&card_memory[6000..6016], &title[6000..6016]);
+        assert!(card_memory[..100].iter().chain(&card_memory[4196..6000]).chain(&card_memory[6016..]).all(|&b| b == 0xAA));
+        drop(Held(LOCK.lock().unwrap()));
+        assert_eq!(fences(), before + 1, "a lock section that wrote nothing is not fenced");
+    }
+
+    /// The fed copy's mapping is given to the first fill and to nobody
+    /// else: `Shadow::inplace` asks for a `FirstFill`, which only this
+    /// file can make (its field is private) and makes once, in `fill`.
+    /// Whoever else holds the fed copy (`holding`, `copy_holding`) cannot
+    /// get a second writer out of it.
+    #[test]
+    fn the_fed_copys_mapping_goes_to_the_first_fill_alone() {
+        let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+        assert!(code.len() < source.len(), "the tests were not found");
+        assert!(code.contains("\npub(crate) struct FirstFill(());\n"), "a private field: made in this file only");
+        assert_eq!(code.matches("FirstFill(())").count(), 2, "the type and one place that makes it");
+        let from = code.find("\npub(crate) fn fill(").expect("fill");
+        let fill = &code[from..from + code[from..].find("\n}\n").expect("its end")];
+        assert_eq!(fill.matches("feed.inplace = shadow.inplace(&FirstFill(())).cloned();").count(), 1, "{fill}");
+        let shadow = include_str!("shadow.rs").replace("\r\n", "\n");
+        assert!(
+            shadow.contains(
+                "    pub(crate) fn inplace(&self, _: &crate::heapfeed::FirstFill) -> Option<&crate::cardwrite::CardBytes> {\n"
+            ),
+            "the accessor asks for the first fill's token and lends the mapping"
+        );
+    }
+
+    #[test]
+    fn the_start_line_says_how_the_heap_is_fed() {
+        assert!(fed_words(false).contains("through the copy queue"));
+        let in_place = fed_words(true);
+        assert!(in_place.contains("written in place") && in_place.contains("LEONIDA_FED_INPLACE"), "{in_place}");
+        assert!(!in_place.contains("through the copy queue"), "{in_place}");
+    }
+
+    #[test]
+    fn bytes_changed_under_a_list_in_flight_are_counted_until_its_submission_finishes() {
+        let mut flying = InFlight::new();
+        let heap = 64 << 10;
+        // Submission 7 reads the second page and a little of the third.
+        flying.sent(heap, 7, 4096, 8200);
+        let old = vec![1u8; 12288];
+        let mut new = old.clone();
+        new[100] = 2; // first page: nobody in flight reads it
+        new[5000] = 2; // second page
+        new[5001] = 2;
+        new[9000] = 2; // third page: read in part, counted whole
+        assert_eq!(flying.rewritten(0, &old, &new), 3);
+        assert_eq!(flying.rewritten(0, &old, &old), 0, "the same bytes again are no rewrite");
+        // An announcement that starts inside a page.
+        assert_eq!(flying.rewritten(4990, &old[4990..5010], &new[4990..5010]), 2);
+        flying.landed(6);
+        assert_eq!(flying.rewritten(0, &old, &new), 3, "submission 7 has not finished");
+        flying.landed(7);
+        assert_eq!(flying.rewritten(0, &old, &new), 0);
+    }
+
+    #[test]
+    fn reads_of_two_submissions_on_one_page_land_one_by_one_and_a_full_note_is_counted() {
+        let mut flying = InFlight::new();
+        let heap = 16 << 10;
+        flying.sent(heap, 3, 0, 10);
+        flying.sent(heap, 4, 20, 30);
+        let (old, new) = ([0u8; 64], [1u8; 64]);
+        flying.landed(3);
+        assert_eq!(flying.rewritten(0, &old, &new), 64, "submission 4 still reads the page");
+        flying.landed(4);
+        assert_eq!(flying.rewritten(0, &old, &new), 0);
+        // Past the heap's end and empty ranges are left out.
+        flying.sent(heap, 5, heap, heap + 10);
+        flying.sent(heap, 5, 8, 8);
+        assert_eq!(flying.noted.len(), 0);
+        for _ in 0..InFlight::MOST + 2 {
+            flying.sent(heap, 9, 0, 1);
+        }
+        assert_eq!(flying.full, 2);
+        flying.landed(9);
+        assert!(flying.pages.iter().all(|&n| n == 0), "every page's count came back to 0");
+    }
+
+    /// Until `what` holds, for 10 s at most (a stand-in for a wait that
+    /// never ends: the assertion after it then says what did not happen).
+    fn until(what: impl Fn() -> bool) -> bool {
+        let began = std::time::Instant::now();
+        while !what() {
+            if began.elapsed() > std::time::Duration::from_secs(10) {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
+    }
+
+    #[test]
+    fn a_write_that_entered_before_the_flip_is_waited_for() {
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        static SETTLED: AtomicBool = AtomicBool::new(false);
+        let writer = FLIGHT.enter();
+        let submission = std::thread::spawn(|| {
+            let found = FLIGHT.settle(true);
+            SETTLED.store(true, Ordering::SeqCst);
+            found
+        });
+        // Blocked on the condition variable, or (the fault) gone through.
+        until(|| FLIGHT.waiters.load(Ordering::SeqCst) == 1 || SETTLED.load(Ordering::SeqCst));
+        assert!(!SETTLED.load(Ordering::SeqCst), "the submission went on with a write of before its flip in flight");
+        assert_eq!(FLIGHT.waiters.load(Ordering::SeqCst), 1);
+        drop(writer);
+        let (found, ns) = submission.join().expect("the submission");
+        assert!(SETTLED.load(Ordering::SeqCst));
+        assert!(found && ns > 0, "found {found}, waited {ns} ns");
+        assert_eq!(FLIGHT.waiters.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_write_that_entered_after_the_flip_is_not_waited_for() {
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let old = FLIGHT.epoch.load(Ordering::SeqCst) & 1;
+        assert_eq!(FLIGHT.settle(true), (false, 0), "nothing in flight: nothing found, no clock read");
+        let writer = FLIGHT.enter();
+        assert!(FLIGHT.any(old ^ 1), "the write is in the slot the flip opened");
+        assert!(!FLIGHT.any(old));
+        let waiting = std::thread::spawn(move || {
+            let found = FLIGHT.wait(old);
+            DONE.store(true, Ordering::SeqCst);
+            found
+        });
+        assert!(until(|| DONE.load(Ordering::SeqCst)), "the wait for the old slot went behind a write of the new one");
+        drop(writer);
+        assert_eq!(waiting.join().expect("the wait"), (false, 0), "nothing found there, no clock read");
+        assert!(!FLIGHT.any(0) && !FLIGHT.any(1));
+    }
+
+    #[test]
+    fn no_write_stamped_before_a_flip_is_still_inside_after_its_wait() {
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        static CLOCK: AtomicU64 = AtomicU64::new(1);
+        static INSIDE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let writers: Vec<_> = (0..8)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    let mut writes = 0u64;
+                    while !STOP.load(Ordering::Relaxed) {
+                        let guard = FLIGHT.enter();
+                        // (After the guard's second look at the epoch.)
+                        let stamp = CLOCK.fetch_add(1, Ordering::SeqCst);
+                        INSIDE[i].store(stamp, Ordering::SeqCst);
+                        for _ in 0..(writes % 7) * 20 {
+                            std::hint::spin_loop();
+                        }
+                        INSIDE[i].store(0, Ordering::SeqCst);
+                        drop(guard);
+                        writes += 1;
+                    }
+                    writes
+                })
+            })
+            .collect();
+        let mut found = 0u64;
+        for flip in 0..20_000u32 {
+            let t = CLOCK.fetch_add(1, Ordering::SeqCst);
+            found += u64::from(FLIGHT.settle(true).0);
+            for (i, inside) in INSIDE.iter().enumerate() {
+                let stamp = inside.load(Ordering::SeqCst);
+                if stamp != 0 && stamp <= t {
+                    STOP.store(true, Ordering::Relaxed);
+                    panic!("flip {flip}: writer {i}'s write stamped {stamp}, before the flip's {t}, is still inside after the wait");
+                }
+            }
+        }
+        STOP.store(true, Ordering::Relaxed);
+        let writes: u64 = writers.into_iter().map(|w| w.join().expect("a writer")).sum();
+        assert!(writes > 0 && found > 0, "{writes} writes, {found} flips found one in flight: the test met no write");
+        assert!(!FLIGHT.any(0) && !FLIGHT.any(1));
+    }
+
+    #[test]
+    fn with_wait_off_a_write_in_flight_is_counted_and_not_waited_for() {
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        assert_eq!(FLIGHT.settle(false), (false, 0));
+        let writer = FLIGHT.enter();
+        assert_eq!(FLIGHT.settle(false), (true, 0), "found, and the call came back with the write in flight");
+        // Not waited for, the write is in the slot of two flips ago: still found.
+        assert_eq!(FLIGHT.settle(false), (true, 0), "a write that outlives two flips is in flight all the same");
+        assert_eq!(FLIGHT.waiters.load(Ordering::SeqCst), 0);
+        drop(writer);
+        assert_eq!(FLIGHT.settle(false), (false, 0));
+    }
+
+    #[test]
+    fn each_thread_counts_on_a_line_of_its_own() {
+        assert_eq!(std::mem::align_of::<InFlightShard>(), 128);
+        assert_eq!(WritesInFlight::new().shards.len(), 16);
+        let here = my_inflight_shard();
+        assert_eq!(my_inflight_shard(), here, "a thread keeps its line");
+        // (Lines are dealt in turn; other tests' threads take theirs in
+        // between, so one of four threads having this thread's line by
+        // chance is allowed for, four of four is not.)
+        let there: Vec<usize> = (0..4).map(|_| std::thread::spawn(my_inflight_shard).join().expect("a thread")).collect();
+        assert!(here < 16 && there.iter().all(|&t| t < 16));
+        assert!(there.iter().any(|&t| t != here), "two threads, two lines: {here} and {there:?}");
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        let guard = FLIGHT.enter();
+        assert_eq!(FLIGHT.shards[here].0[guard.slot].load(Ordering::SeqCst), 1, "the count is on this thread's line");
+    }
+
+    #[test]
+    fn the_wait_blocks_and_never_yields() {
+        let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+        let from = code.find("\n    fn wait(&self, slot: usize) -> (bool, u64) {\n").expect("the wait");
+        let wait = &code[from..from + code[from..].find("\n    }\n").expect("its end")];
+        assert!(wait.contains("std::hint::spin_loop();") && wait.contains("self.wait_cv.wait("), "{wait}");
+        assert!(!wait.contains("yield_now") && !wait.contains("SwitchToThread") && !wait.contains("sleep"), "{wait}");
+    }
+
+    /// The copy path's entry: the slot is read under the feed's lock, where
+    /// the drain flips too, so a write entered at a slot read before the
+    /// flip is in the slot the drain waits out.
+    #[test]
+    fn a_write_entered_at_a_slot_read_before_the_flip_is_waited_for() {
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        static WAITED: AtomicBool = AtomicBool::new(false);
+        let writer = FLIGHT.enter_at(FLIGHT.slot());
+        let old = FLIGHT.flip();
+        assert_eq!(old, writer.slot, "the flip answers the slot it left");
+        assert_eq!(FLIGHT.slot(), old ^ 1, "and later writes enter the other");
+        let drain = std::thread::spawn(move || {
+            let found = FLIGHT.wait(old);
+            WAITED.store(true, Ordering::SeqCst);
+            found
+        });
+        until(|| FLIGHT.waiters.load(Ordering::SeqCst) == 1 || WAITED.load(Ordering::SeqCst));
+        assert!(!WAITED.load(Ordering::SeqCst), "the drain went on with a write of its slot in flight");
+        assert_eq!(FLIGHT.waiters.load(Ordering::SeqCst), 1);
+        drop(writer);
+        let (found, ns) = drain.join().expect("the drain");
+        assert!(found && ns > 0, "found {found}, waited {ns} ns");
+        assert!(!FLIGHT.any(0) && !FLIGHT.any(1));
+    }
+
+    /// The locked entry reads the epoch nowhere: its caller read the slot
+    /// under the lock the flip is made under. (The lock-free entry looks a
+    /// second time; this one must not be used without the lock.)
+    #[test]
+    fn the_locked_entry_makes_no_second_read_of_the_epoch() {
+        let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+        let from = code.find("\n    fn enter_at(&'static self, slot: usize) -> InFlightGuard {\n").expect("the locked entry");
+        let body = &code[from..from + code[from..].find("\n    }\n").expect("its end")];
+        assert_eq!(body.matches("fetch_add").count(), 1, "{body}");
+        assert!(!body.contains("epoch.load") && !body.contains("self.slot()"), "{body}");
+        let from = code.find("\n    fn enter(&'static self) -> InFlightGuard {\n").expect("the lock-free entry");
+        let body = &code[from..from + code[from..].find("\n    }\n").expect("its end")];
+        assert_eq!(body.matches("self.epoch.load(").count(), 2, "the lock-free entry looks again after its add: {body}");
+    }
+
+    /// An announcement that finds the feed's lock free takes it and is not
+    /// timed; one that finds it held is timed from before it blocks until
+    /// it has the lock. The waits are counted, those of the layer's own
+    /// writes among them and apart.
+    #[test]
+    fn an_announcement_that_found_the_lock_free_reads_no_clock_and_one_that_waited_is_timed() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        let (held, waited) = feed_waited(&LOCK);
+        assert_eq!(waited, None, "the lock was free");
+        let caller = std::thread::spawn(|| feed_waited(&LOCK).1);
+        let lock = &LOCK as *const Mutex<Feed> as usize;
+        let blocked = || BLOCKED_ON.lock().unwrap_or_else(|e| e.into_inner()).contains(&lock);
+        assert!(until(blocked), "the caller did not go to block on the lock held");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        drop(held);
+        let waited = caller.join().expect("the caller").expect("a wait for a lock held is timed");
+        assert!(waited > std::time::Duration::ZERO);
+        let (_, again) = feed_waited(&LOCK);
+        assert_eq!(again, None, "free again");
+
+        let _counted = counted();
+        let before = WAITED.each_ref().map(|c| c.load(Ordering::Relaxed));
+        lock_waited(Event::WriteBack, std::time::Duration::from_nanos(300));
+        lock_waited(Event::Layer, std::time::Duration::from_nanos(500));
+        let now = WAITED.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let since: Vec<u64> = now.iter().zip(before).map(|(n, b)| n - b).collect();
+        assert_eq!(since, [2, 800, 1, 500], "every wait, and the layer's own among them");
+    }
+
+    /// The enqueue's time and bytes are summed for the frame line, and
+    /// each of the feed's counts reaches the minute line at its place.
+    #[test]
+    fn the_enqueues_time_and_the_waits_reach_the_minute_line_at_their_places() {
+        use crate::copyshare::{FED, FED_ENQUEUE, FED_MET, FED_OVERLAP, FED_STAGED, FED_TIMED, FED_WAITED};
+        let _counted = counted();
+        let before = ENQUEUE.each_ref().map(|c| c.load(Ordering::Relaxed));
+        enqueue_took(1_500, 4096);
+        enqueue_took(500, 64);
+        let now = ENQUEUE.each_ref().map(|c| c.load(Ordering::Relaxed));
+        assert_eq!([now[0] - before[0], now[1] - before[1]], [2_000, 4_160]);
+        let fed = fed_minute([1, 2, 3], [4, 5, 6, 20, 21], [13, 14, 15], [7, 8, 9, 10], [11, 12], [16, 17], [18, 19], [22, 23, 24, 25]);
+        assert_eq!(fed.len(), FED);
+        assert_eq!(fed[..6], [1, 2, 3, 4, 5, 6]);
+        assert_eq!(fed[FED_WAITED..FED_WAITED + 4], [7, 8, 9, 10]);
+        assert_eq!(fed[FED_ENQUEUE..FED_ENQUEUE + 2], [11, 12]);
+        assert_eq!(fed[FED_MET..FED_MET + 3], [13, 14, 15]);
+        assert_eq!(fed[FED_STAGED..FED_STAGED + 2], [16, 17]);
+        assert_eq!(fed[FED_OVERLAP..FED_OVERLAP + 2], [18, 19]);
+        assert_eq!(fed[FED_TIMED..FED_TIMED + 2], [20, 21]);
+        assert_eq!(fed[crate::copyshare::FED_BATCHES..], [22, 23, 24, 25]);
+        let told: u64 = fed.iter().sum();
+        assert_eq!(told, (1..=25).sum::<u64>(), "every count has its place: {fed:?}");
+    }
+
+    /// A host buffer for the tests of the copy path: it answers a query
+    /// for itself and counts nothing, so it can be cloned, compared and
+    /// dropped. Each of the three is a buffer of its own.
+    #[repr(C)]
+    struct BufferMethods {
+        query: unsafe extern "system" fn(*mut std::ffi::c_void, *const u128, *mut *mut std::ffi::c_void) -> i32,
+        add_ref: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+        release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    }
+
+    unsafe extern "system" fn buffer_query(this: *mut std::ffi::c_void, _: *const u128, out: *mut *mut std::ffi::c_void) -> i32 {
+        // SAFETY: the caller's place for the answer.
+        unsafe { *out = this };
+        0
+    }
+
+    unsafe extern "system" fn buffer_count(_: *mut std::ffi::c_void) -> u32 {
+        1
+    }
+
+    static BUFFER_METHODS: BufferMethods = BufferMethods { query: buffer_query, add_ref: buffer_count, release: buffer_count };
+    static BUFFERS: [&BufferMethods; 3] = [&BUFFER_METHODS; 3];
+
+    fn a_buffer(which: usize) -> ID3D12Resource {
+        use windows::core::Interface;
+        // SAFETY: an object whose three first methods are all that is called.
+        unsafe { ID3D12Resource::from_raw((&raw const BUFFERS[which]).cast_mut().cast()) }
+    }
+
+    /// Memory of a test's own that outlives its threads: `len` bytes of
+    /// `fill`.
+    fn leaked(len: usize, fill: impl Fn(usize) -> u8) -> &'static mut [u8] {
+        Box::leak((0..len).map(fill).collect::<Vec<u8>>().into_boxed_slice())
+    }
+
+    /// What upload memory not yet written holds in these tests.
+    const UNWRITTEN: u8 = 0x5A;
+
+    /// An arena of the test's own for `lock`'s feed, current from now on
+    /// (16 bytes of it are cut and stay waiting, so it is never used
+    /// again from its start): where its bytes are.
+    fn an_arena(lock: &'static Mutex<Feed>) -> &'static [u8] {
+        let arena = leaked(Made::ARENA as usize, |_| UNWRITTEN);
+        let made = Made::of_test(a_buffer(0), arena.as_mut_ptr(), false, Made::ARENA);
+        assert!(lock.lock().unwrap().staging.cut_with(16, made).is_ok());
+        arena
+    }
+
+    /// No upload memory can be made.
+    fn no_make(_: Want) -> Option<Made> {
+        None
+    }
+
+    /// A copy as queued: where it goes, its bytes, its arena, where its
+    /// upload memory begins there, the cuts joined in it.
+    fn as_queued(queued: &[Queued]) -> Vec<(u64, u64, Option<usize>, u64, u32)> {
+        queued.iter().map(|q| (q.at, q.len, q.arena, q.offset, q.pieces)).collect()
+    }
+
+    /// Upload memory is reserved and the copy queued in the lock section;
+    /// the bytes are not there until the write is run.
+    #[test]
+    fn a_reserved_range_is_queued_under_the_lock_and_written_after_it() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        let arena = an_arena(&LOCK);
+        let title: Vec<u8> = (0..8192u32).map(|i| (i * 7 + 3) as u8).collect();
+        let start = title.as_ptr() as usize;
+        let mut made: Option<Made> = None;
+        let mut feed = LOCK.lock().unwrap();
+        let take = feed.reserve(start, start + 100, start + 356, &mut made).ok().expect("cut from the arena");
+        assert_eq!(as_queued(&feed.queued), [(100, 256, Some(0), 16, 1)], "the copy is queued");
+        assert!(arena.iter().all(|&b| b == UNWRITTEN), "and its upload memory not written yet");
+        assert_eq!((take.src, take.dst as usize, take.len), (start + 100, arena.as_ptr() as usize + 16, 256));
+        take.run();
+        assert_eq!(&arena[16..272], &title[100..356]);
+        assert!(arena[..16].iter().chain(&arena[272..]).all(|&b| b == UNWRITTEN));
+        // A range over what an arena's piece may be wants a buffer of its own, and nothing is queued for it.
+        assert!(feed.reserve(start, start, start + (5 << 20), &mut made).is_err());
+        assert_eq!(feed.queued.len(), 1);
+    }
+
+    thread_local! {
+        /// How often this thread's writer stopped between its lock section
+        /// and its writes ([`AFTER_LOCK`]).
+        static STOPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    fn stop_counted() {
+        STOPS.set(STOPS.get() + 1);
+    }
+
+    /// The announcements of the two tests below over `title`, whose
+    /// bytes `[5000, 6000)` the card owns: two that touch (one copy), one
+    /// apart, one over the card's own range (two pieces, the middle
+    /// refused), one that wants a buffer of its own. The answer: the queue
+    /// after them, and the feed's counts they added (but the lock's time).
+    fn announced(into: &Into, title: &'static [u8], own: &'static [u8]) -> (Vec<(u64, u64, Option<usize>, u64, u32)>, Vec<u64>) {
+        let start = title.as_ptr() as usize;
+        into.lock.lock().unwrap().cards_own = vec![(start + 5000, start + 6000)];
+        let before = COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let span = |_: &Feed| Some((start, start + title.len()));
+        let make = |_: Want| Some(Made::of_test(a_buffer(1), own.as_ptr().cast_mut(), true, own.len() as u64));
+        for (from, len, event) in [
+            (100, 256, Event::WriteBack),
+            (356, 256, Event::WriteBack),
+            (3000, 10, Event::TransientKick),
+            (4500, 2000, Event::Flip),
+            (1 << 20, own.len(), Event::TransientRelease),
+        ] {
+            written_into(into, span, make, start + from, len, event);
+        }
+        let now = COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let mut added: Vec<u64> = now.iter().zip(before).map(|(n, b)| n - b).collect();
+        added[HELD_NS] = 0;
+        (as_queued(&into.lock.lock().unwrap().queued), added)
+    }
+
+    /// Written after the lock, an announcement queues the same copies of
+    /// the same bytes and counts the same as one written under it.
+    #[test]
+    fn unlocked_staging_lands_the_same_queue_and_bytes_as_locked() {
+        static LOCKS: [Mutex<Feed>; 2] = [const { Mutex::new(Feed::empty()) }; 2];
+        static FLIGHTS: [WritesInFlight; 2] = [const { WritesInFlight::new() }; 2];
+        let _counted = counted();
+        let title: &'static [u8] = leaked(6 << 20, |i| (i * 13 + i / 4096 + 5) as u8);
+        let own_len = (4 << 20) + 4096;
+        let mut ran = Vec::new();
+        for (i, unlocked) in [false, true].into_iter().enumerate() {
+            let arena = an_arena(&LOCKS[i]);
+            let own: &'static [u8] = leaked(own_len, |_| UNWRITTEN);
+            let into = Into { lock: &LOCKS[i], flight: &FLIGHTS[i], unlocked, noted: None, staged: &STAGED };
+            STOPS.set(0);
+            AFTER_LOCK.set(Some(stop_counted));
+            let (queued, added) = announced(&into, title, own);
+            AFTER_LOCK.set(None);
+            assert_eq!(STOPS.get() > 0, unlocked, "only the unlocked body writes after its lock section");
+            assert!(!FLIGHTS[i].any(0) && !FLIGHTS[i].any(1), "no write is left in flight");
+            ran.push((queued, added, arena, own));
+        }
+        let (locked, unlocked) = (&ran[0], &ran[1]);
+        // One copy of the two that touch, one apart, two around the card's own bytes, one buffer of its own.
+        assert_eq!(
+            locked.0,
+            [
+                (100, 512, Some(0), 16, 2),
+                (3000, 10, Some(0), 528, 1),
+                (4500, 500, Some(0), 544, 1),
+                (6000, 500, Some(0), 1056, 1),
+                (1 << 20, own_len as u64, None, 0, 1)
+            ]
+        );
+        assert_eq!(unlocked.0, locked.0, "the same copies queued");
+        assert_eq!(unlocked.1, locked.1, "the same counts");
+        assert!(unlocked.2 == locked.2, "the same bytes in the arena");
+        assert_eq!(&unlocked.2[16..528], &title[100..612]);
+        assert_eq!(&unlocked.2[1056..1556], &title[6000..6500]);
+        assert!(unlocked.3 == &title[1 << 20..(1 << 20) + own_len], "the buffer of its own holds the range");
+        assert!(locked.3 == unlocked.3);
+    }
+
+    /// A writer stopped between its lock section and its write, until
+    /// `go` (a test's own flag); `at` says it is there.
+    fn stopped(at: &'static AtomicBool, go: &'static AtomicBool) {
+        at.store(true, Ordering::SeqCst);
+        while !go.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+    }
+
+    /// A send to the copy queue goes after the write of every copy it
+    /// takes: with the writer stopped before its write, the drain blocks,
+    /// and returns once the bytes are in upload memory.
+    #[test]
+    fn a_drain_waits_for_a_staging_write_that_was_reserved_before_it() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        static AT: AtomicBool = AtomicBool::new(false);
+        static GO: AtomicBool = AtomicBool::new(false);
+        static DRAINED: AtomicBool = AtomicBool::new(false);
+        let _counted = counted();
+        let arena = an_arena(&LOCK);
+        let title: &'static [u8] = leaked(8192, |i| (i * 7 + 3) as u8);
+        let start = title.as_ptr() as usize;
+        let met = MET.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let writer = std::thread::spawn(move || {
+            AFTER_LOCK.set(Some(|| stopped(&AT, &GO)));
+            let into = Into { lock: &LOCK, flight: &FLIGHT, unlocked: true, noted: None, staged: &STAGED };
+            written_into(&into, |_| Some((start, start + 8192)), no_make, start + 100, 256, Event::WriteBack);
+        });
+        assert!(until(|| AT.load(Ordering::SeqCst)), "the writer did not reach the end of its lock section");
+        assert!(arena.iter().all(|&b| b == UNWRITTEN), "the copy is queued and its upload memory not written");
+        let drain = std::thread::spawn(|| {
+            let taken = drained(&LOCK, &FLIGHT, true, 1, |_| Some(()));
+            DRAINED.store(true, Ordering::SeqCst);
+            taken.map(|(queued, ())| as_queued(&queued))
+        });
+        until(|| FLIGHT.waiters.load(Ordering::SeqCst) == 1 || DRAINED.load(Ordering::SeqCst));
+        assert!(!DRAINED.load(Ordering::SeqCst), "the drain took a copy whose upload memory is not written");
+        assert!(arena.iter().all(|&b| b == UNWRITTEN));
+        GO.store(true, Ordering::SeqCst);
+        let queued = drain.join().expect("the drain").expect("a copy was queued");
+        assert_eq!(queued, [(100, 256, Some(0), 16, 1)]);
+        assert_eq!(&arena[16..272], &title[100..356], "written before the drain came back");
+        writer.join().expect("the writer");
+        let now = MET.each_ref().map(|c| c.load(Ordering::Relaxed));
+        assert_eq!([now[0] - met[0], now[1] - met[1]], [1, 1], "one drain flipped, and found a write");
+        assert!(now[2] > met[2], "its wait is timed");
+    }
+
+    /// A drain that finds nothing queued flips nothing and waits for
+    /// nothing; a writer that reserves after a drain took the queue is in
+    /// the slot that drain opened, not in the one it waits out, and the
+    /// next drain waits for it.
+    #[test]
+    fn a_writer_that_reserves_after_a_drain_took_the_queue_is_left_to_the_next_drain() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        static AT: AtomicBool = AtomicBool::new(false);
+        static GO: AtomicBool = AtomicBool::new(false);
+        static DRAINED: AtomicBool = AtomicBool::new(false);
+        let _counted = counted();
+        let arena = an_arena(&LOCK);
+        let title: &'static [u8] = leaked(8192, |i| (i * 11 + 1) as u8);
+        let start = title.as_ptr() as usize;
+        let span = move |_: &Feed| Some((start, start + 8192));
+        let into = || Into { lock: &LOCK, flight: &FLIGHT, unlocked: true, noted: None, staged: &STAGED };
+        let first = FLIGHT.slot();
+        assert!(drained(&LOCK, &FLIGHT, true, 1, |_| Some(())).is_none());
+        assert_eq!(FLIGHT.slot(), first, "a drain with nothing queued does not flip");
+        written_into(&into(), span, no_make, start + 100, 256, Event::WriteBack);
+        assert_eq!(FLIGHT.slot(), first, "a writer does not flip");
+        let taken = drained(&LOCK, &FLIGHT, true, 2, |_| Some(())).expect("one copy queued");
+        assert_eq!(as_queued(&taken.0), [(100, 256, Some(0), 16, 1)]);
+        assert_eq!(FLIGHT.slot(), first ^ 1, "a drain that takes copies flips");
+        let writer = std::thread::spawn(move || {
+            AFTER_LOCK.set(Some(|| stopped(&AT, &GO)));
+            written_into(&into(), span, no_make, start + 1000, 64, Event::WriteBack);
+        });
+        assert!(until(|| AT.load(Ordering::SeqCst)), "the writer did not reach the end of its lock section");
+        assert!(!FLIGHT.any(first) && FLIGHT.any(first ^ 1), "it is in the slot the drain before opened");
+        assert_eq!(FLIGHT.wait(first), (false, 0), "the drain before has nothing of it to wait for");
+        let drain = std::thread::spawn(|| {
+            let taken = drained(&LOCK, &FLIGHT, true, 3, |_| Some(()));
+            DRAINED.store(true, Ordering::SeqCst);
+            taken.map(|(queued, ())| as_queued(&queued))
+        });
+        until(|| FLIGHT.waiters.load(Ordering::SeqCst) == 1 || DRAINED.load(Ordering::SeqCst));
+        assert!(!DRAINED.load(Ordering::SeqCst), "the next drain took its copy unwritten");
+        GO.store(true, Ordering::SeqCst);
+        assert_eq!(drain.join().expect("the drain").expect("its copy"), [(1000, 64, Some(0), 272, 1)]);
+        assert_eq!(&arena[272..336], &title[1000..1064]);
+        writer.join().expect("the writer");
+        assert_eq!(FLIGHT.slot(), first, "flipped back");
+    }
+
+    /// Eight threads announce ranges apart at once while a ninth drains:
+    /// every copy a drain takes has its bytes in upload memory when the
+    /// drain comes back, and every range announced is taken once.
+    #[test]
+    fn eight_threads_announcing_apart_ranges_at_once_queue_and_land_every_byte() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        static DONE: AtomicBool = AtomicBool::new(false);
+        const EACH: usize = 400;
+        const PIECE: usize = 1024;
+        let _counted = counted();
+        let arena = an_arena(&LOCK);
+        let title: &'static [u8] = leaked(8 * EACH * PIECE, |i| (i * 31 + i / 977 + 7) as u8);
+        let start = title.as_ptr() as usize;
+        let writers: Vec<_> = (0..8)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    let into = Into { lock: &LOCK, flight: &FLIGHT, unlocked: true, noted: None, staged: &STAGED };
+                    for i in 0..EACH {
+                        // (Lengths of every size up to the piece, the larger ones timed.)
+                        let (at, len) = ((t * EACH + i) * PIECE, 1 + (i * 37 + t) % PIECE);
+                        written_into(&into, |_| Some((start, start + title.len())), no_make, start + at, len, Event::WriteBack);
+                    }
+                })
+            })
+            .collect();
+        let drain = std::thread::spawn(move || {
+            let (mut bytes, mut copies, mut number) = (0usize, 0usize, 0u64);
+            loop {
+                let last = DONE.load(Ordering::SeqCst);
+                number += 1;
+                if let Some((queued, ())) = drained(&LOCK, &FLIGHT, true, number, |_| Some(())) {
+                    for q in &queued {
+                        let (at, len, offset) = (q.at as usize, q.len as usize, q.offset as usize);
+                        assert!(arena[offset..offset + len] == title[at..at + len], "a copy of {len} bytes to {at:#x} was taken before its bytes were written");
+                        bytes += len;
+                        copies += q.pieces as usize;
+                    }
+                } else if last {
+                    return (bytes, copies);
+                }
+            }
+        });
+        for writer in writers {
+            writer.join().expect("a writer");
+        }
+        DONE.store(true, Ordering::SeqCst);
+        let (bytes, copies) = drain.join().expect("the drain");
+        let announced: usize = (0..8).flat_map(|t| (0..EACH).map(move |i| 1 + (i * 37 + t) % PIECE)).sum();
+        assert_eq!((bytes, copies), (announced, 8 * EACH));
+        assert!(!FLIGHT.any(0) && !FLIGHT.any(1));
+    }
+
+    /// Where a range wants upload memory not yet made, what the section
+    /// reserved before it is written, and the writer has left the count,
+    /// before the memory is made: making it may wait on the host, and a
+    /// drain must not wait behind that.
+    #[test]
+    fn a_range_that_wants_upload_memory_writes_what_was_reserved_before_it_lets_go() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        static MAKES: AtomicU64 = AtomicU64::new(0);
+        let arena = an_arena(&LOCK);
+        let title: &'static [u8] = leaked(6 << 20, |i| (i * 3 + i / 4096 + 9) as u8);
+        let own: &'static [u8] = leaked((4 << 20) + 16, |_| UNWRITTEN);
+        let start = title.as_ptr() as usize;
+        // The card's own bytes split the announcement: a small piece, then one that wants a buffer of its own.
+        LOCK.lock().unwrap().cards_own = vec![(start + 4096, start + 8192)];
+        let into = Into { lock: &LOCK, flight: &FLIGHT, unlocked: true, noted: None, staged: &STAGED };
+        let make = |_: Want| {
+            MAKES.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(&arena[16..4112], &title[..4096], "the piece reserved before is written before memory is made");
+            assert!(!FLIGHT.any(0) && !FLIGHT.any(1), "and its writer is out of the count");
+            assert!(LOCK.try_lock().is_ok(), "with the lock let go");
+            Some(Made::of_test(a_buffer(1), own.as_ptr().cast_mut(), true, own.len() as u64))
+        };
+        written_into(&into, |_| Some((start, start + title.len())), make, start, 8192 + own.len(), Event::WriteBack);
+        assert_eq!(MAKES.load(Ordering::SeqCst), 1);
+        assert!(own == &title[8192..8192 + own.len()]);
+        assert_eq!(as_queued(&LOCK.lock().unwrap().queued), [(0, 4096, Some(0), 16, 1), (8192, own.len() as u64, None, 0, 1)]);
+        assert!(!FLIGHT.any(0) && !FLIGHT.any(1));
+    }
+
+    /// Writes into upload memory go outside the lock only where the heap
+    /// is fed by copies, the switch was asked and the check keeps no
+    /// model; a heap asked in place and refused there is fed by copies and
+    /// takes it.
+    #[test]
+    fn the_copy_paths_writes_leave_the_lock_only_when_asked_fed_by_copies_and_unchecked() {
+        let asked = Asked { stage_unlocked: true, ..Asked::default() };
+        for in_place in [false, true] {
+            for checking in [false, true] {
+                assert!(!mode_of(in_place, checking, Asked::default()).stage_unlocked, "not asked");
+                assert_eq!(mode_of(in_place, checking, asked).stage_unlocked, !in_place && !checking, "in place {in_place}, checking {checking}");
+            }
+        }
+    }
+
+    /// With the check, an announcement takes its bytes under the lock
+    /// whatever was decided: the model has one writer.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn with_the_check_the_copy_path_stays_under_the_lock() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        let arena = an_arena(&LOCK);
+        let title: &'static [u8] = leaked(8192, |i| (i * 7 + 3) as u8);
+        let start = title.as_ptr() as usize;
+        LOCK.lock().unwrap().model = Some(vec![0; 8192]);
+        STOPS.set(0);
+        AFTER_LOCK.set(Some(stop_counted));
+        let into = Into { lock: &LOCK, flight: &FLIGHT, unlocked: true, noted: None, staged: &STAGED };
+        written_into(&into, |_| Some((start, start + 8192)), no_make, start + 100, 256, Event::WriteBack);
+        AFTER_LOCK.set(None);
+        assert_eq!(STOPS.get(), 0, "no write after the lock section");
+        assert_eq!(&arena[16..272], &title[100..356]);
+        assert_eq!(&LOCK.lock().unwrap().model.as_ref().expect("the model")[100..356], &title[100..356]);
+    }
+
+    /// The order the copy path's guard stands on, held in the text: a
+    /// writer lets the lock go before its first write and leaves the count
+    /// after its last, before upload memory is made; a drain flips in its
+    /// lock section and waits after it; both sends drain through it.
+    #[test]
+    fn the_copy_paths_writes_and_drains_keep_their_order() {
+        let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+        let body = |name: &str| {
+            let from = code.find(name).unwrap_or_else(|| panic!("{name}"));
+            &code[from..from + code[from..].find("\n}\n").expect("its end")]
+        };
+        let written = body("\nfn written_into(");
+        let at = |what: &str| written.rfind(what).unwrap_or_else(|| panic!("`{what}` in {written}"));
+        assert_eq!(written.matches("takes.run()").count(), 1, "{written}");
+        assert_eq!(written.matches("into.flight.enter_at(slot)").count(), 1, "the locked entry, at the slot read under the lock: {written}");
+        assert!(written.find("into.flight.slot()").expect("the slot read") < written.find("feed.reserve(").expect("the reserve"));
+        assert!(at("into.flight.enter_at(slot)") < at("drop(feed);"), "entered under the lock");
+        assert!(at("drop(feed);") < at("takes.run()"), "written after the lock is let go");
+        assert!(at("takes.run()") < at("drop(guard);"), "in the count until written");
+        assert!(at("drop(guard);") < at("make(want)"), "out of the count before memory is made");
+        let drain = body("\nfn drained<T>(");
+        let at = |what: &str| drain.find(what).unwrap_or_else(|| panic!("`{what}` in {drain}"));
+        assert_eq!(drain.matches("flight.flip()").count(), 1, "{drain}");
+        assert!(at("feed.queued.is_empty()") < at("flight.flip()"), "nothing queued: no flip");
+        assert!(at("flight.flip()") < at("std::mem::take(&mut feed.queued)"), "flipped before the queue is taken");
+        assert!(at("std::mem::take(&mut feed.queued)") < at("drop(feed);"));
+        assert!(at("drop(feed);") < at("flight.wait(old)"), "the wait is after the lock section");
+        for send in ["\npub(crate) fn take_for_send(", "\npub(crate) fn send("] {
+            let send = body(send);
+            assert_eq!(send.matches("drained(&FEED, &IN_FLIGHT, unlocked, number, card_buffer_of)").count(), 1, "{send}");
+            assert!(!send.contains("feed()") && !send.contains("FEED.lock()"), "{send}");
+        }
+        let fill = body("\npub(crate) fn fill(");
+        assert_eq!(fill.matches("crate::perf_flags::fed_stage_unlocked()").count(), 1, "{fill}");
+        assert!(fill.find("STAGE_UNLOCKED.store(").expect("the mode set") < fill.find("RANGE[1].store(").expect("the range"), "set before the range is published");
+    }
+
+    /// Two writers of the same bytes in flight are counted, with the bytes
+    /// they share; ranges apart are not, and a writer that is done is no
+    /// longer met.
+    #[test]
+    fn two_writes_of_one_range_in_flight_are_counted_with_the_card_times() {
+        static HERE: [Noted; IN_FLIGHT_SHARDS] = [const { Noted([const { AtomicUsize::new(0) }; 2]) }; IN_FLIGHT_SHARDS];
+        assert_eq!(std::mem::align_of::<Noted>(), 128);
+        assert_eq!(note(&HERE, 0, 100, 200), None);
+        assert_eq!(note(&HERE, 1, 150, 400), Some(50));
+        assert_eq!(note(&HERE, 2, 500, 600), None, "apart");
+        assert_eq!(note(&HERE, 3, 0, 1000), Some(100 + 250 + 100), "every line it meets");
+        unnote(&HERE, 0);
+        unnote(&HERE, 3);
+        assert_eq!(note(&HERE, 4, 100, 160), Some(10), "the first is done: the second alone is met");
+        assert_eq!(note(&HERE, 1, 150, 400), Some(10), "a writer is not held against its own line");
+
+        // Through an announcement: a writer stopped before its write, and
+        // a second one of bytes it shares.
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        static THERE: [Noted; IN_FLIGHT_SHARDS] = [const { Noted([const { AtomicUsize::new(0) }; 2]) }; IN_FLIGHT_SHARDS];
+        static AT: AtomicBool = AtomicBool::new(false);
+        static GO: AtomicBool = AtomicBool::new(false);
+        let _counted = counted();
+        let _arena = an_arena(&LOCK);
+        let title: &'static [u8] = leaked(8192, |i| i as u8);
+        let start = title.as_ptr() as usize;
+        let span = move |_: &Feed| Some((start, start + 8192));
+        static MET_THERE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        let into = || Into { lock: &LOCK, flight: &FLIGHT, unlocked: true, noted: Some(Notes { lines: &THERE, met: &MET_THERE }), staged: &STAGED };
+        let before = [0u64; 2];
+        let first = std::thread::spawn(move || {
+            AFTER_LOCK.set(Some(|| stopped(&AT, &GO)));
+            written_into(&into(), span, no_make, start + 100, 300, Event::WriteBack);
+        });
+        assert!(until(|| AT.load(Ordering::SeqCst) && THERE.iter().any(|n| n.0[1].load(Ordering::SeqCst) != 0)), "the first writer's range is not noted");
+        let firsts = THERE.iter().position(|n| n.0[1].load(Ordering::SeqCst) != 0).expect("the first writer's line");
+        // (A second writer on another line than the first's: lines are
+        // dealt in turn, so one of a few threads has another.)
+        let second = (0..20).any(|_| {
+            std::thread::spawn(move || {
+                let apart = my_inflight_shard() != firsts;
+                if apart {
+                    written_into(&into(), span, no_make, start + 300, 300, Event::WriteBack);
+                }
+                apart
+            })
+            .join()
+            .expect("a second writer")
+        });
+        assert!(second, "no thread was dealt another line");
+        GO.store(true, Ordering::SeqCst);
+        first.join().expect("the first writer");
+        let now = MET_THERE.each_ref().map(|c| c.load(Ordering::Relaxed));
+        assert_eq!([now[0] - before[0], now[1] - before[1]], [1, 100], "the second met the first over 100 bytes");
+        assert!(THERE.iter().all(|n| n.0[0].load(Ordering::SeqCst) == 0 && n.0[1].load(Ordering::SeqCst) == 0), "every line is cleared");
+    }
+
+    /// A section of the lock that writes in place is in the count of
+    /// writes in flight from its first write until its fence has run: a
+    /// submission that begins meanwhile finds it. One that wrote nothing in
+    /// place (fed by copies, or nothing at all) enters nothing.
+    #[test]
+    fn a_lock_section_that_writes_in_place_is_in_flight_until_its_fence() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        static COPIES: Mutex<Feed> = Mutex::new(Feed::empty());
+        let _counted = counted();
+        let title: Vec<u8> = (0..8192u32).map(|i| (i * 7 + 3) as u8).collect();
+        let mut card_memory = vec![0xAAu8; 8192];
+        let start = title.as_ptr() as usize;
+        let slot = IN_FLIGHT.slot();
+        let flying = || IN_FLIGHT.any(slot) || IN_FLIGHT.any(slot ^ 1);
+        let fences = crate::cardwrite::FENCES.get();
+        let mut made: Option<Made> = None;
+        {
+            let mut feed = Held(LOCK.lock().unwrap());
+            feed.inplace = Some(over(&mut card_memory));
+            assert!(!flying(), "a section that wrote nothing yet is not in flight");
+            assert!(feed.queue(start, start + 100, start + 356, &mut made).is_ok());
+            assert!(IN_FLIGHT.any(slot), "in flight from its first write");
+            assert!(feed.queue(start, start + 1000, start + 1064, &mut made).is_ok());
+            assert_eq!(crate::cardwrite::FENCES.get(), fences);
+        }
+        assert_eq!(crate::cardwrite::FENCES.get(), fences + 1);
+        assert!(!flying(), "out of the count once the section has fenced and ended");
+        drop(Held(LOCK.lock().unwrap()));
+        assert!(!flying(), "a section that wrote nothing enters nothing");
+        // Fed by copies: nothing of a section is in this count.
+        let _arena = an_arena(&COPIES);
+        {
+            let mut feed = Held(COPIES.lock().unwrap());
+            assert!(feed.queue(start, start + 100, start + 356, &mut made).is_ok());
+            assert!(!flying() && feed.entered.is_none(), "a copy queued is not a write in place");
+        }
+        assert_eq!(crate::cardwrite::FENCES.get(), fences + 1);
+    }
+
+    /// The store fence runs before the section leaves the count: a
+    /// submission that waited for it finds the stores on the bus.
+    #[test]
+    fn the_fence_runs_before_the_section_leaves_the_count() {
+        let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+        let from = code.find("\nimpl Drop for Held {\n").expect("the lock's end");
+        let drop = &code[from..from + code[from..].find("\n}\n").expect("its end")];
+        let fence = drop.find("crate::cardwrite::fence();").expect("the fence");
+        let left = drop.find("self.0.entered.take()").expect("the section leaves the count");
+        assert!(fence < left, "{drop}");
+        assert_eq!(drop.matches("self.0.entered.take()").count(), 1, "{drop}");
+        let from = code.find("\n    fn write_in_place(").expect("the write in place");
+        let write = &code[from..from + code[from..].find("\n    }\n").expect("its end")];
+        let entered = write.find("IN_FLIGHT.enter()").expect("the section enters the count");
+        assert!(entered < write.find("card.write(").expect("the checked write"), "{write}");
+        assert!(entered < write.find("card.write_known(").expect("the write"), "{write}");
+    }
+
+    /// Only writes of 4,096 bytes or more are timed: the clock does not
+    /// weigh on the small ones.
+    #[test]
+    fn only_writes_of_4096_bytes_or_more_are_timed() {
+        let _counted = counted();
+        let title: Vec<u8> = (0..16384u32).map(|i| (i * 5 + 1) as u8).collect();
+        let mut card_memory = vec![0xAAu8; 16384];
+        let mut feed = Feed::empty();
+        feed.inplace = Some(over(&mut card_memory));
+        let mut made: Option<Made> = None;
+        let start = title.as_ptr() as usize;
+        assert!(feed.queue(start, start + 16, start + 80, &mut made).is_ok());
+        assert_eq!(feed.wrote, [1, 64, 0, 0, 0], "a small write is not timed");
+        assert!(feed.queue(start, start + 4096, start + 8191, &mut made).is_ok());
+        assert_eq!(feed.wrote, [2, 64 + 4095, 0, 0, 0], "one byte under the least");
+        assert!(feed.queue(start, start + 8192, start + 16384, &mut made).is_ok());
+        assert_eq!(feed.wrote[..4], [3, 64 + 4095 + 8192, 0, 8192]);
+        assert!(feed.wrote[4] > 0, "its time: {} ns", feed.wrote[4]);
+        assert_eq!(&card_memory[8192..], &title[8192..]);
+    }
+
+    /// Ahead of a submission's lists: nothing until the heap is written
+    /// in place; then the count is flipped and what was found is counted,
+    /// without a wait unless it is asked.
+    #[test]
+    fn before_lists_counts_a_write_in_flight_and_does_nothing_until_the_feed_is_in_place() {
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        let _counted = counted();
+        let met = || MET.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let before = met();
+        let since = || {
+            let now = met();
+            [now[0] - before[0], now[1] - before[1], now[2] - before[2]]
+        };
+        let slot = FLIGHT.slot();
+        lists_met(&FLIGHT, false, false);
+        lists_met(&FLIGHT, false, true);
+        assert_eq!((since(), FLIGHT.slot()), ([0, 0, 0], slot), "fed by copies: no flip, nothing counted");
+        lists_met(&FLIGHT, true, false);
+        assert_eq!((since(), FLIGHT.slot()), ([1, 0, 0], slot ^ 1), "in place: flipped, a submission that found nothing");
+        let writer = FLIGHT.enter();
+        lists_met(&FLIGHT, true, false);
+        assert_eq!(since(), [2, 1, 0], "found a write in flight, and did not wait for it");
+        drop(writer);
+        lists_met(&FLIGHT, true, true);
+        assert_eq!(since(), [3, 1, 0], "nothing in flight: nothing to wait for");
+    }
+
+    /// With the wait, a submission goes after a section of the lock that
+    /// was writing in place when it began: it blocks until the section has
+    /// ended, and the bytes are whole when it comes back.
+    #[test]
+    fn with_the_wait_a_submission_goes_after_a_write_in_flight() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        static AT: AtomicBool = AtomicBool::new(false);
+        static GO: AtomicBool = AtomicBool::new(false);
+        static SENT: AtomicBool = AtomicBool::new(false);
+        let _counted = counted();
+        let title: &'static [u8] = leaked(8192, |i| (i * 7 + 3) as u8);
+        let card_memory: &'static mut [u8] = leaked(8192, |_| 0xAA);
+        let card_at = card_memory.as_ptr() as usize;
+        // SAFETY: the test's own bytes, written under `LOCK` only.
+        let card = unsafe { crate::cardwrite::CardBytes::new(card_memory.as_mut_ptr(), 8192) }.expect("a mapping");
+        let start = title.as_ptr() as usize;
+        let met = MET.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let writer = std::thread::spawn(move || {
+            let mut feed = Held(LOCK.lock().unwrap());
+            feed.inplace = Some(card);
+            let mut made: Option<Made> = None;
+            assert!(feed.queue(start, start + 100, start + 4196, &mut made).is_ok());
+            // The section is still open: more could be written, nothing is fenced.
+            stopped(&AT, &GO);
+            assert!(feed.queue(start, start + 6000, start + 6016, &mut made).is_ok());
+        });
+        assert!(until(|| AT.load(Ordering::SeqCst)), "the writer did not write");
+        let submission = std::thread::spawn(|| {
+            lists_met(&IN_FLIGHT, true, true);
+            SENT.store(true, Ordering::SeqCst);
+        });
+        until(|| IN_FLIGHT.waiters.load(Ordering::SeqCst) == 1 || SENT.load(Ordering::SeqCst));
+        assert!(!SENT.load(Ordering::SeqCst), "the submission went on with a section writing in place");
+        GO.store(true, Ordering::SeqCst);
+        submission.join().expect("the submission");
+        // SAFETY: the test's bytes; the writer's section has ended (the submission waited for it).
+        let card_now = unsafe { std::slice::from_raw_parts(card_at as *const u8, 8192) };
+        assert_eq!(&card_now[100..4196], &title[100..4196]);
+        assert_eq!(&card_now[6000..6016], &title[6000..6016], "what the section wrote after the submission began is there too");
+        writer.join().expect("the writer");
+        let now = MET.each_ref().map(|c| c.load(Ordering::Relaxed));
+        assert_eq!([now[0] - met[0], now[1] - met[1]], [1, 1]);
+        assert!(now[2] > met[2], "the wait is timed");
+        // Without the wait the same submission comes back at once.
+        let held = IN_FLIGHT.enter();
+        lists_met(&IN_FLIGHT, true, false);
+        drop(held);
+    }
+
+    /// The wait is in force only where the heap is written in place and it
+    /// was asked; the check changes nothing of it (the writes stay under
+    /// the lock, and are waited for as without it).
+    #[test]
+    fn the_wait_is_in_force_only_when_asked_and_in_place() {
+        for checking in [false, true] {
+            for stage_unlocked in [false, true] {
+                let asked = Asked { wait: true, stage_unlocked, ..Asked::default() };
+                assert!(mode_of(true, checking, asked).wait);
+                assert!(!mode_of(false, checking, asked).wait, "fed by copies: the sends wait, not the submission");
+                assert!(!mode_of(true, checking, Asked { wait: false, stage_unlocked, ..Asked::default() }).wait, "not asked");
+            }
+        }
+    }
+
+    /// The first fill reads each switch once, hands them to the one
+    /// function that decides, and sets what it decided before the heap's
+    /// range is published.
+    #[test]
+    fn the_first_fill_reads_the_switches_once_and_sets_what_was_decided() {
+        let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+        let from = code.find("\npub(crate) fn fill(").expect("fill");
+        let fill = &code[from..from + code[from..].find("\n}\n").expect("its end")];
+        for switch in ["fed_stage_unlocked", "fed_inplace_wait", "fed_inplace_unlocked", "fed_inplace_helpers", "fed_inplace_avx2"] {
+            assert_eq!(code.matches(&format!("crate::perf_flags::{switch}()")).count(), 1, "{switch} is read in one place");
+            assert_eq!(fill.matches(&format!("crate::perf_flags::{switch}()")).count(), 1, "{switch}: {fill}");
+        }
+        assert_eq!(fill.matches("mode_of(in_place, feed.checking(), asked)").count(), 1, "{fill}");
+        let range = fill.find("RANGE[1].store(").expect("the range");
+        for set in ["STAGE_UNLOCKED.store(mode.stage_unlocked", "IN_PLACE.store(in_place", "WAIT.store(mode.wait", "HELPERS.store(mode.helpers", "WIDE.store(mode.wide", "feed.wide = mode.wide"] {
+            assert!(fill.find(set).unwrap_or_else(|| panic!("`{set}` in {fill}")) < range, "`{set}` before the range");
+        }
+        assert_eq!(in_force_of(false, false, false, false, false), Vec::<&str>::new());
+        assert_eq!(in_force_of(true, true, false, false, false), ["LEONIDA_FED_STAGE_UNLOCKED", "LEONIDA_FED_INPLACE_WAIT"]);
+    }
+
+    /// A mapping over memory of a test's own that outlives its threads,
+    /// and where its bytes are.
+    fn a_card(len: usize) -> (&'static crate::cardwrite::CardBytes, &'static [u8]) {
+        let memory = leaked(len, |_| 0xAA);
+        // SAFETY: the test's own bytes, written through the mapping alone.
+        let card = unsafe { crate::cardwrite::CardBytes::new(memory.as_mut_ptr(), len) }.expect("a mapping");
+        (Box::leak(Box::new(card)), memory)
+    }
+
+    /// The feed's counts and what was written in place, but the times.
+    fn counts_now() -> Vec<u64> {
+        let mut counts: Vec<u64> = COUNTS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        counts[HELD_NS] = 0;
+        counts.extend(WROTE[..4].iter().map(|c| c.load(Ordering::Relaxed)));
+        counts
+    }
+
+    /// With no lock, an announcement lands the same bytes and counts the
+    /// same as under it: the pieces outside the card's own ranges, the
+    /// rest refused once (the other port's case of a range under the
+    /// card's own memory).
+    #[test]
+    fn unlocked_writes_land_the_same_bytes_and_counts_as_locked_ones() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        let _counted = counted();
+        let title: &'static [u8] = leaked(0x4000, |i| (i * 13 + i / 256 + 5) as u8);
+        let start = title.as_ptr() as usize;
+        let own = vec![(start + 0x100, start + 0x200), (start + 0x800, start + 0x900)];
+        let said = [(0, 0x1000, Event::TransientRetired), (0x1800, 0x2000, Event::WriteBack), (0x150, 0x40, Event::Flip), (0x3ff0, 0x100, Event::Material)];
+        let (locked, locked_bytes) = a_card(0x4000);
+        let (unlocked, unlocked_bytes) = a_card(0x4000);
+        // Under the lock.
+        {
+            let mut feed = LOCK.lock().unwrap();
+            feed.inplace = Some(locked.clone());
+            feed.cards_own = own.clone();
+        }
+        let into = Into { lock: &LOCK, flight: &FLIGHT, unlocked: false, noted: None, staged: &STAGED };
+        let before = counts_now();
+        for (at, len, event) in said {
+            written_into(&into, |_| Some((start, start + 0x4000)), no_make, start + at, len, event);
+        }
+        let under: Vec<u64> = counts_now().iter().zip(&before).map(|(n, b)| n - b).collect();
+        // With no lock.
+        let before = counts_now();
+        for (at, len, event) in said {
+            let (from, to) = (start + at, (start + at + len).min(start + 0x4000));
+            write_unlocked(unlocked, FLIGHT.enter(), None, false, &own, start, from, to, event);
+        }
+        let without: Vec<u64> = counts_now().iter().zip(&before).map(|(n, b)| n - b).collect();
+        assert_eq!(without, under, "the same counts");
+        assert!(unlocked_bytes == locked_bytes, "the same bytes on the card");
+        assert_eq!(&unlocked_bytes[..0x100], &title[..0x100]);
+        assert!(unlocked_bytes[0x100..0x200].iter().all(|&b| b == 0xAA), "the card's own bytes are not written");
+        assert_eq!(&unlocked_bytes[0x200..0x800], &title[0x200..0x800]);
+        assert_eq!(&unlocked_bytes[0x900..0x1000], &title[0x900..0x1000]);
+        let e = 2 * Event::TransientRetired as usize;
+        assert_eq!((without[e], without[e + 1]), (3, 0x100 + 0x600 + 0x700), "three pieces of the first range");
+        assert_eq!((without[REFUSED], without[REFUSED + 1]), (2, 0x200 + 0x40), "refused once a range, with the bytes passed over");
+        assert!(!FLIGHT.any(0) && !FLIGHT.any(1));
+    }
+
+    /// Eight threads write ranges apart at once with no lock: every byte
+    /// lands, and none is left in flight.
+    #[test]
+    fn eight_threads_writing_apart_ranges_at_once_land_every_byte() {
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        const EACH: usize = 300;
+        const PIECE: usize = 2048;
+        let _counted = counted();
+        let title: &'static [u8] = leaked(8 * EACH * PIECE, |i| (i * 31 + i / 977 + 7) as u8);
+        let (card, bytes) = a_card(title.len());
+        let start = title.as_ptr() as usize;
+        let go = Arc::new(std::sync::Barrier::new(8));
+        let writers: Vec<_> = (0..8)
+            .map(|t| {
+                let go = go.clone();
+                std::thread::spawn(move || {
+                    go.wait();
+                    for i in 0..EACH {
+                        let from = start + (t * EACH + i) * PIECE;
+                        write_unlocked(card, FLIGHT.enter(), None, false, &[], start, from, from + PIECE, Event::WriteBack);
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().expect("a writer");
+        }
+        assert!(bytes == title, "every byte landed");
+        assert!(!FLIGHT.any(0) && !FLIGHT.any(1));
+    }
+
+    /// An unlocked write runs its store fence before it leaves the count,
+    /// once for a call that wrote and not for one wholly refused.
+    #[test]
+    fn an_unlocked_write_is_fenced_before_it_leaves_the_count() {
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        let _counted = counted();
+        let title: &'static [u8] = leaked(8192, |i| i as u8);
+        let (card, _) = a_card(8192);
+        let start = title.as_ptr() as usize;
+        let fences = crate::cardwrite::FENCES.get();
+        write_unlocked(card, FLIGHT.enter(), None, false, &[], start, start + 100, start + 5000, Event::WriteBack);
+        assert_eq!(crate::cardwrite::FENCES.get(), fences + 1, "one fence for a call that wrote");
+        write_unlocked(card, FLIGHT.enter(), None, false, &[(start, start + 8192)], start, start + 100, start + 5000, Event::WriteBack);
+        assert_eq!(crate::cardwrite::FENCES.get(), fences + 1, "none for a call wholly refused");
+        let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+        let from = code.find("\nfn write_unlocked(").expect("the unlocked write");
+        let body = &code[from..from + code[from..].find("\n}\n").expect("its end")];
+        let at = |what: &str| body.find(what).unwrap_or_else(|| panic!("`{what}` in {body}"));
+        assert!(at("card.write_known(") < at("crate::cardwrite::fence();"), "{body}");
+        assert!(at("crate::cardwrite::fence();") < at("drop(guard);"), "the fence, then out of the count: {body}");
+        assert!(at("drop(guard);") < at("WROTE.iter()"), "the counts after: {body}");
+        // An announcement enters the count before it reads the card's own ranges.
+        let from = code.find("\npub fn written(").expect("written");
+        let written = &code[from..from + code[from..].find("\n}\n").expect("its end")];
+        let at = |what: &str| written.find(what).unwrap_or_else(|| panic!("`{what}` in {written}"));
+        assert!(at("if stop != 0 && (address >= stop || end <= start) {") < at("UNLOCKED.get()"), "outside the heap: nothing, before anything");
+        assert!(at("UNLOCKED.get()") < at("IN_FLIGHT.enter()"));
+        assert!(at("IN_FLIGHT.enter()") < at("with_cards_own_here("), "{written}");
+        assert!(at("with_cards_own_here(") < at("STAGE_UNLOCKED.load("), "before the lock's path");
+    }
+
+    /// A submission waits for an unlocked write that began before it,
+    /// until that write has fenced.
+    #[test]
+    fn a_submission_waits_for_an_unlocked_write_that_began_before_it() {
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        static AT: AtomicBool = AtomicBool::new(false);
+        static GO: AtomicBool = AtomicBool::new(false);
+        static SENT: AtomicBool = AtomicBool::new(false);
+        let _counted = counted();
+        let title: &'static [u8] = leaked(8192, |i| (i * 3 + 1) as u8);
+        let (card, bytes) = a_card(8192);
+        let start = title.as_ptr() as usize;
+        let writer = std::thread::spawn(move || {
+            BEFORE_FENCE.set(Some(|| stopped(&AT, &GO)));
+            write_unlocked(card, FLIGHT.enter(), None, false, &[], start, start, start + 8192, Event::WriteBack);
+        });
+        assert!(until(|| AT.load(Ordering::SeqCst)), "the writer did not write");
+        let submission = std::thread::spawn(|| {
+            lists_met(&FLIGHT, true, true);
+            SENT.store(true, Ordering::SeqCst);
+        });
+        until(|| FLIGHT.waiters.load(Ordering::SeqCst) == 1 || SENT.load(Ordering::SeqCst));
+        assert!(!SENT.load(Ordering::SeqCst), "the submission went on with a write not yet fenced");
+        GO.store(true, Ordering::SeqCst);
+        submission.join().expect("the submission");
+        assert!(bytes == title);
+        writer.join().expect("the writer");
+    }
+
+    /// The card's own ranges are read from the thread's own snapshot,
+    /// taken anew when they were published again, on any thread.
+    #[test]
+    fn the_cards_own_ranges_are_read_from_the_threads_snapshot_and_refreshed_on_a_new_generation() {
+        let _counted = counted();
+        cards_published(&[(10, 20), (30, 40)]);
+        assert_eq!(with_cards_own_here(|own| own.to_vec()), [(10, 20), (30, 40)]);
+        let generation = CARDS_GEN.load(Ordering::SeqCst);
+        let held = CARDS_HERE.with(|here| Arc::as_ptr(&here.borrow().1));
+        assert_eq!(with_cards_own_here(|own| own.to_vec()), [(10, 20), (30, 40)]);
+        assert_eq!(CARDS_HERE.with(|here| Arc::as_ptr(&here.borrow().1)), held, "the same snapshot while nothing changed");
+        assert_eq!(std::thread::spawn(|| with_cards_own_here(|own| own.to_vec())).join().expect("a thread"), [(10, 20), (30, 40)]);
+        cards_published(&[(50, 60)]);
+        assert_eq!(CARDS_GEN.load(Ordering::SeqCst), generation + 1);
+        assert_eq!(with_cards_own_here(|own| own.to_vec()), [(50, 60)], "refreshed");
+        cards_published(&[]);
+        assert!(with_cards_own_here(|own| own.is_empty()));
+    }
+
+    /// A change of the card's own ranges returns only when no write
+    /// planned with the old ranges is in flight: a writer that entered
+    /// before it is waited for, and the next one reads the new ranges.
+    #[test]
+    fn cards_own_returns_only_when_no_write_planned_with_the_old_ranges_is_in_flight() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        static AT: AtomicBool = AtomicBool::new(false);
+        static GO: AtomicBool = AtomicBool::new(false);
+        static CHANGED: AtomicBool = AtomicBool::new(false);
+        let _counted = counted();
+        let title: &'static [u8] = leaked(8192, |i| (i * 3 + 1) as u8);
+        let (card, bytes) = a_card(8192);
+        let start = title.as_ptr() as usize;
+        cards_published(&[]);
+        let writer = std::thread::spawn(move || {
+            BEFORE_FENCE.set(Some(|| stopped(&AT, &GO)));
+            let guard = FLIGHT.enter();
+            with_cards_own_here(|own| write_unlocked(card, guard, None, false, own, start, start, start + 4096, Event::WriteBack));
+        });
+        assert!(until(|| AT.load(Ordering::SeqCst)), "the writer did not write");
+        let change = std::thread::spawn(move || {
+            cards_own_into(&LOCK, &FLIGHT, || true, vec![(start, start + 4096)]);
+            CHANGED.store(true, Ordering::SeqCst);
+        });
+        until(|| FLIGHT.waiters.load(Ordering::SeqCst) == 1 || CHANGED.load(Ordering::SeqCst));
+        assert!(!CHANGED.load(Ordering::SeqCst), "the change came back with a write of the old ranges in flight");
+        assert_eq!(LOCK.lock().unwrap().cards_own, [(start, start + 4096)], "the feed's own are set meanwhile");
+        GO.store(true, Ordering::SeqCst);
+        change.join().expect("the change");
+        writer.join().expect("the writer");
+        assert_eq!(&bytes[..4096], &title[..4096], "the write planned before the change landed");
+        // A writer from now on reads the new ranges: nothing of the card's own is written.
+        let (after, after_bytes) = a_card(8192);
+        let guard = FLIGHT.enter();
+        with_cards_own_here(|own| write_unlocked(after, guard, None, false, own, start, start, start + 8192, Event::WriteBack));
+        assert!(after_bytes[..4096].iter().all(|&b| b == 0xAA));
+        assert_eq!(&after_bytes[4096..], &title[4096..]);
+        // Under the lock's path the change waits for nobody.
+        let held = FLIGHT.enter();
+        cards_own_into(&LOCK, &FLIGHT, || false, Vec::new());
+        drop(held);
+        cards_published(&[]);
+    }
+
+    /// Writes leave the lock only where the heap is written in place, it
+    /// was asked and the check keeps no model; they bring the wait with
+    /// them.
+    #[test]
+    fn the_unlocked_path_is_off_with_the_check_and_on_copies_and_forces_the_wait() {
+        let asked = Asked { unlocked: true, ..Asked::default() };
+        let mode = |stage_unlocked, wait, unlocked| Mode { stage_unlocked, wait, unlocked, helpers: false, wide: false };
+        assert_eq!(mode_of(true, false, asked), mode(false, true, true), "asked, in place, unchecked");
+        assert_eq!(mode_of(true, true, asked), mode(false, false, false), "with the check: under the lock");
+        assert_eq!(mode_of(false, false, asked), mode(false, false, false), "fed by copies");
+        let both = Asked { unlocked: true, wait: true, stage_unlocked: true, ..Asked::default() };
+        assert_eq!(mode_of(true, true, both), mode(false, true, false), "the wait asked for itself stays");
+        assert_eq!(mode_of(false, false, both), mode(true, false, false));
+        assert!(!mode_of(true, false, Asked::default()).unlocked, "not asked");
+        assert_eq!(in_force_of(false, true, true, false, false), ["LEONIDA_FED_INPLACE_WAIT", "LEONIDA_FED_INPLACE_UNLOCKED"]);
+    }
+
+    /// The handle the unlocked writers use is set in the first fill alone,
+    /// from the feed's own mapping, with the card's own ranges published
+    /// first, all before the heap's range.
+    #[test]
+    fn the_unlocked_handle_is_set_in_fill_alone_from_the_feeds_own_mapping() {
+        let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+        assert_eq!(code.matches("UNLOCKED.set(").count(), 1, "set in one place");
+        let from = code.find("\npub(crate) fn fill(").expect("fill");
+        let fill = &code[from..from + code[from..].find("\n}\n").expect("its end")];
+        let at = |what: &str| fill.find(what).unwrap_or_else(|| panic!("`{what}` in {fill}"));
+        assert!(at("if mode.unlocked") < at("cards_published(&feed.cards_own);"));
+        assert!(at("cards_published(&feed.cards_own);") < at("UNLOCKED.set(card.clone())"), "the ranges before the handle");
+        assert!(at("UNLOCKED.set(card.clone())") < at("RANGE[1].store("), "the handle before the range");
+        assert!(fill.contains("&& let Some(card) = &feed.inplace"), "from the feed's own mapping: {fill}");
+        assert_eq!(code.matches("FirstFill(())").count(), 2, "the fed copy's mapping still goes to the first fill alone");
+    }
+
+    mod batch_tests {
+        use super::*;
+        use std::time::Duration;
+
+        const PAGE: usize = 4096;
+
+        static BUDGETS: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+
+        fn readable(src: usize, len: usize) -> bool {
+            let mut budgets = BUDGETS.lock().unwrap_or_else(|e| e.into_inner());
+            for page in src / PAGE..=(src + len - 1) / PAGE {
+                if let Some(b) = budgets.iter_mut().find(|b| b.0 == page && b.1 > 0) {
+                    b.1 -= 1;
+                    return false;
+                }
+            }
+            true
+        }
+
+        /// A copier whose source pages fail as [`BUDGETS`] says: zeros go in.
+        fn oracle(card: &crate::cardwrite::CardBytes, at: usize, src: usize, len: usize) -> crate::cardwrite::Wrote {
+            if readable(src, len) {
+                return in_place_copy(card, at, src, len);
+            }
+            assert!(card.zero(at, len));
+            crate::cardwrite::Wrote::Zeros
+        }
+
+        fn noise(len: usize, seed: u64) -> Vec<u8> {
+            let mut x = seed | 1;
+            (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect()
+        }
+
+        /// The serial path's writes and counts, piece by piece, as
+        /// [`write_unlocked`] makes them.
+        fn serial_direct(
+            ranges: &[(usize, usize, Event)],
+            (start, stop): (usize, usize),
+            card: &crate::cardwrite::CardBytes,
+            own: &[(usize, usize)],
+            copy: fastcopy::Copier,
+            tally: &mut Vec<(usize, u64)>,
+        ) {
+            use crate::cardwrite::Wrote;
+            for &(address, len, event) in ranges {
+                if len == 0 {
+                    continue;
+                }
+                let end = address.saturating_add(len);
+                if address >= stop || end <= start {
+                    continue;
+                }
+                let (from, to) = (address.max(start), end.min(stop));
+                let mut kept = 0usize;
+                for (a, b) in outside(from, to, own) {
+                    match copy(card, a - start, a, b - a) {
+                        Wrote::Outside => tally.push((WROTE_AT + 2, 1)),
+                        how => {
+                            if how != Wrote::Whole {
+                                tally.push((FAULTED, 1));
+                            }
+                            tally.push((WROTE_AT, 1));
+                            tally.push((WROTE_AT + 1, (b - a) as u64));
+                        }
+                    }
+                    kept += b - a;
+                    tally.push((2 * event as usize, 1));
+                    tally.push((2 * event as usize + 1, (b - a) as u64));
+                }
+                if kept < to - from {
+                    tally.push((REFUSED, 1));
+                    tally.push((REFUSED + 1, (to - from - kept) as u64));
+                }
+            }
+        }
+
+        struct Case {
+            title: Vec<u8>,
+            own: Vec<(usize, usize)>,
+            ranges: Vec<(usize, usize, Event)>,
+        }
+
+        fn case(seed: u64) -> Case {
+            let title = noise(3 << 20, seed);
+            let start = title.as_ptr() as usize;
+            let stop = start + title.len();
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut next = |most: usize| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x as usize) % most
+            };
+            let mut own = Vec::new();
+            let mut at = start + next(1 << 16);
+            while at < stop - (1 << 16) {
+                let len = PAGE + next(40_000);
+                own.push((at, (at + len).min(stop)));
+                at += len + 1 + next(400_000);
+            }
+            let events = [Event::TransientRelease, Event::TransientRetired, Event::WriteBack];
+            let mut ranges = Vec::new();
+            let mut at = start - 100;
+            while at < stop - 300_000 {
+                let len = 1 + next(300_000);
+                ranges.push((at, len, events[ranges.len() % 3]));
+                at += len + PAGE + next(50_000);
+            }
+            ranges.push((at, 200_000, Event::TransientRelease));
+            ranges.push((start - 8192, 4096, Event::TransientRetired));
+            ranges.push((stop + 300_000, 4096, Event::TransientRetired));
+            ranges.push((start + 77, 0, Event::TransientRelease));
+            for i in (1..ranges.len()).rev() {
+                ranges.swap(i, next(i + 1));
+            }
+            Case { title, own, ranges }
+        }
+
+        fn heap_of(c: &Case) -> (usize, usize) {
+            let start = c.title.as_ptr() as usize;
+            (start, start + c.title.len())
+        }
+
+        /// A card of the case's size, every byte 0x5a.
+        fn card_of(c: &Case) -> (&'static crate::cardwrite::CardBytes, &'static [u8]) {
+            let memory: &'static mut [u8] = vec![0x5au8; c.title.len()].leak();
+            // SAFETY: the test's own bytes, written through the mapping alone.
+            let card = unsafe { crate::cardwrite::CardBytes::new(memory.as_mut_ptr(), memory.len()) }.expect("a mapping");
+            (Box::leak(Box::new(card)), memory)
+        }
+
+        type Landing = (&'static [u8], Vec<(usize, u64)>, bool, Option<bool>);
+
+        fn shared_land(c: &Case, pool: &'static fastcopy::Pool, copy: fastcopy::Copier) -> Landing {
+            let (card, bytes) = card_of(c);
+            let mut plan = Plan::default();
+            let met = direct_plan(&c.ranges, heap_of(c), &c.own, &mut plan);
+            let mut tally = Vec::new();
+            let shared = land(&plan, card, 0, pool, copy, |at, n| tally.push((at, n)));
+            (bytes, tally, met, shared)
+        }
+
+        fn serial_land(c: &Case, copy: fastcopy::Copier) -> (&'static [u8], Vec<(usize, u64)>) {
+            let (card, bytes) = card_of(c);
+            let mut tally = Vec::new();
+            serial_direct(&c.ranges, heap_of(c), card, &c.own, copy, &mut tally);
+            (bytes, tally)
+        }
+
+        fn leaked_pool(helpers: usize) -> &'static fastcopy::Pool {
+            Box::leak(Box::new(fastcopy::Pool::new(helpers, Duration::from_micros(50))))
+        }
+
+        fn plan_of(c: &Case) -> Plan {
+            let mut plan = Plan::default();
+            direct_plan(&c.ranges, heap_of(c), &c.own, &mut plan);
+            plan
+        }
+
+        #[test]
+        fn shared_landing_matches_the_serial_fast_path_byte_for_byte_and_count_for_count() {
+            for helpers in [0, 1, 3] {
+                let pool = leaked_pool(helpers);
+                for seed in 1..5u64 {
+                    let c = case(seed);
+                    assert!(!fastcopy::overlapping(&plan_of(&c).pieces));
+                    let (want, want_tally) = serial_land(&c, in_place_copy);
+                    let (got, got_tally, met, shared) = shared_land(&c, pool, in_place_copy);
+                    assert!(met);
+                    assert_eq!(shared.is_some(), helpers > 0, "helpers {helpers} seed {seed}");
+                    assert!(want == got, "helpers {helpers} seed {seed}: card bytes differ");
+                    assert_eq!(want_tally, got_tally, "helpers {helpers} seed {seed}: counts differ");
+                }
+            }
+        }
+
+        #[test]
+        fn shared_landing_through_the_fault_safe_copier_matches_the_serial_one() {
+            let pool = leaked_pool(2);
+            for seed in 7..9u64 {
+                let c = case(seed);
+                let (want, want_tally) = serial_land(&c, in_place_copy);
+                let (got, got_tally, _, shared) = shared_land(&c, pool, in_place_copy);
+                assert!(shared.is_some());
+                assert!(want == got, "seed {seed}: card bytes differ");
+                assert_eq!(want_tally, got_tally);
+                assert!(got != vec![0x5au8; got.len()].as_slice() && want_tally.iter().all(|t| t.0 != FAULTED));
+            }
+        }
+
+        fn with_budgets<R>(budgets: &[(usize, u32)], f: impl FnOnce() -> R) -> R {
+            *BUDGETS.lock().unwrap_or_else(|e| e.into_inner()) = budgets.to_vec();
+            let r = f();
+            BUDGETS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            r
+        }
+
+        /// (The other port tries a faulted piece twice, in place and
+        /// then by a fallback; here the one write falls back inside
+        /// itself, `CardBytes::write_known`, so a piece gets one attempt.)
+        #[test]
+        fn a_faulted_piece_gets_one_attempt_counted_once_in_the_plans_order() {
+            static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let c = case(21);
+            let plan = plan_of(&c);
+            let mut big = plan.pieces.iter().filter(|p| p.len > 8 * PAGE).map(|p| p.src);
+            let (one, two, three) = (big.next().unwrap(), big.next().unwrap(), big.next().unwrap());
+            let page = |a: usize| a / PAGE;
+            let scenarios: [&[(usize, u32)]; 3] = [
+                &[(page(one + 2 * PAGE), 1)],
+                &[(page(one + 2 * PAGE), u32::MAX)],
+                &[(page(one + 2 * PAGE), 1), (page(two), 1), (page(three + PAGE), 1)],
+            ];
+            let (clean, clean_tally) = serial_land(&c, in_place_copy);
+            for helpers in [0, 2] {
+                let pool = leaked_pool(helpers);
+                for (k, budgets) in scenarios.iter().enumerate() {
+                    let (want, want_tally) = with_budgets(budgets, || serial_land(&c, oracle));
+                    let (got, got_tally, _, shared) = with_budgets(budgets, || shared_land(&c, pool, oracle));
+                    let faults = want_tally.iter().filter(|t| t.0 == FAULTED).count();
+                    assert_eq!(faults, budgets.len(), "scenario {k}: each faulted piece is counted once");
+                    assert!(want != clean && want_tally.len() == clean_tally.len() + faults, "scenario {k}: zeros went in for it");
+                    assert_eq!(shared.is_some(), helpers > 0);
+                    assert!(want == got, "helpers {helpers} scenario {k}: card bytes differ");
+                    assert_eq!(want_tally, got_tally, "helpers {helpers} scenario {k}: counts differ");
+                }
+            }
+            let mut doubled = case(22);
+            let first = (doubled.title.as_ptr() as usize + 0x10_0000, 16 * PAGE, Event::TransientRetired);
+            doubled.ranges = vec![first, (first.0 + PAGE, PAGE, Event::TransientRetired), first];
+            doubled.own.clear();
+            let budgets = [(page(first.0 + PAGE), 2)];
+            let pool = leaked_pool(2);
+            let (want, want_tally) = with_budgets(&budgets, || serial_land(&doubled, oracle));
+            let (got, got_tally, _, shared) = with_budgets(&budgets, || shared_land(&doubled, pool, oracle));
+            assert!(shared.is_none(), "a batch writing one byte twice is not shared");
+            assert!(want == got && want_tally == got_tally);
+        }
+
+        #[test]
+        fn only_two_or_more_pieces_apart_in_card_and_title_pages_reaching_min_are_shareable() {
+            let at = |o: usize, len: usize| fastcopy::Piece { src: 0x10_0000 + o, at: 0x90_0000 + o, len };
+            assert!(!shareable(&[], 0));
+            assert!(!shareable(&[at(0, 1 << 20)], 0));
+            assert!(shareable(&[at(0, 300), at(PAGE, 700)], 1000));
+            assert!(!shareable(&[at(0, 300), at(PAGE, 700)], 1001));
+            assert!(!shareable(&[at(0, 300), at(300, 700)], 0));
+            let far = fastcopy::Piece { src: 0x20_0000, at: 0x90_0000 + 299, len: 10 };
+            assert!(!shareable(&[at(0, 300), far], 0));
+            assert!(shareable(&[at(0, 299), far], 0));
+        }
+
+        #[test]
+        fn a_batch_not_shared_goes_range_by_range_in_order_and_a_shared_one_not_again() {
+            let ranges = [(0x1000, 0x400, Event::TransientRelease), (0x9000, 0, Event::TransientRetired), (0x1000, 0x400, Event::TransientRetired)];
+            let mut sent = Vec::new();
+            assert!(!routed(&ranges, |_| false, |a, n, e| sent.push((a, n, e))));
+            assert_eq!(sent, ranges.to_vec());
+            let mut offered = Vec::new();
+            sent.clear();
+            assert!(routed(
+                &ranges,
+                |r| {
+                    offered.extend_from_slice(r);
+                    true
+                },
+                |a, n, e| sent.push((a, n, e))
+            ));
+            assert_eq!(offered, ranges.to_vec());
+            assert!(sent.is_empty());
+        }
+
+        #[test]
+        fn only_a_direct_unchecked_batch_of_at_least_min_bytes_is_shared() {
+            assert!(shares(0x2000, true, false, 1000, 1000));
+            assert!(shares(0x2000, true, false, 1001, 1000));
+            assert!(!shares(0x2000, true, false, 999, 1000));
+            assert!(!shares(0, true, false, 1 << 30, 1000));
+            assert!(!shares(0x2000, false, false, 1 << 30, 1000));
+            assert!(!shares(0x2000, true, true, 1 << 30, 1000));
+            assert_eq!(batch_bytes(&[(0, usize::MAX, Event::Layer), (0, 5, Event::Layer)]), usize::MAX);
+            assert_eq!(batch_bytes(&[(0, 7, Event::Layer), (0, 5, Event::Layer)]), 12);
+        }
+
+        #[test]
+        fn ranges_wholly_outside_the_heap_meet_nothing_and_copy_nothing() {
+            let title = noise(1 << 16, 3);
+            let start = title.as_ptr() as usize;
+            let stop = start + title.len();
+            let ranges = [(start - 4096, 4096, Event::TransientRetired), (stop, 1 << 20, Event::TransientRelease), (start + 64, 0, Event::TransientRelease)];
+            let mut plan = Plan::default();
+            assert!(!direct_plan(&ranges, (start, stop), &[], &mut plan));
+            assert!(plan.pieces.is_empty() && plan.steps.is_empty());
+        }
+
+        #[test]
+        fn a_range_under_the_cards_own_memory_is_refused_there_and_counted() {
+            let start = 0x100_0000usize;
+            let stop = start + 0x10_0000;
+            let own = [(start + 0x100, start + 0x200), (start + 0x800, start + 0x900)];
+            let mut plan = Plan::default();
+            assert!(direct_plan(&[(start, 0x1000, Event::TransientRetired)], (start, stop), &own, &mut plan));
+            assert_eq!(
+                plan.pieces,
+                vec![
+                    fastcopy::Piece { src: start, at: 0, len: 0x100 },
+                    fastcopy::Piece { src: start + 0x200, at: 0x200, len: 0x600 },
+                    fastcopy::Piece { src: start + 0x900, at: 0x900, len: 0x700 },
+                ]
+            );
+            let e = 2 * Event::TransientRetired as usize;
+            let (c, n) = (Step::Copy, Step::Count);
+            assert_eq!(
+                plan.steps,
+                vec![c(0), n(e, 1), n(e + 1, 0x100), c(1), n(e, 1), n(e + 1, 0x600), c(2), n(e, 1), n(e + 1, 0x700), n(REFUSED, 1), n(REFUSED + 1, 0x200)]
+            );
+        }
+
+        /// A batch under the least bytes, or of one piece, is written by
+        /// its own thread, every byte of it.
+        #[test]
+        fn a_batch_under_256_kib_or_of_one_piece_is_written_by_its_own_thread() {
+            assert_eq!(fastcopy::MIN_BYTES, 256 << 10);
+            let pool = leaked_pool(2);
+            let title: &'static [u8] = noise(1 << 20, 5).leak();
+            let start = title.as_ptr() as usize;
+            let heap = (start, start + title.len());
+            for ranges in [
+                vec![(start, 100_000, Event::TransientRelease), (start + (200 << 10), 100_000, Event::TransientRelease)],
+                vec![(start, 1 << 20, Event::TransientRelease)],
+            ] {
+                let memory: &'static mut [u8] = vec![0x5au8; title.len()].leak();
+                // SAFETY: the test's own bytes, written through the mapping alone.
+                let card: &'static crate::cardwrite::CardBytes =
+                    Box::leak(Box::new(unsafe { crate::cardwrite::CardBytes::new(memory.as_mut_ptr(), memory.len()) }.expect("a mapping")));
+                let mut plan = Plan::default();
+                assert!(direct_plan(&ranges, heap, &[], &mut plan));
+                assert_eq!(land(&plan, card, fastcopy::MIN_BYTES, pool, in_place_copy, |_, _| {}), None, "not shared");
+                for &(at, len, _) in &ranges {
+                    assert!(memory[at - start..at - start + len] == title[at - start..at - start + len]);
+                }
+            }
+        }
+
+        static HELD: AtomicBool = AtomicBool::new(false);
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+
+        /// A helper holds its piece until the test lets it go.
+        fn helper_held(card: &crate::cardwrite::CardBytes, at: usize, src: usize, len: usize) -> crate::cardwrite::Wrote {
+            if std::thread::current().name().is_some_and(|n| n.starts_with("leonida-heapfeed-copy")) {
+                HELD.store(true, Ordering::SeqCst);
+                while !RELEASE.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+            } else {
+                // (For 10 s at most: a batch that was not shared has no helper.)
+                until(|| HELD.load(Ordering::SeqCst));
+            }
+            in_place_copy(card, at, src, len)
+        }
+
+        /// The batch is one write in flight, entered by the announcing
+        /// thread: a submission that flips after it began waits until the
+        /// last helper has written, and the batch has left the count.
+        #[test]
+        fn a_submission_waits_for_a_shared_batch_until_its_last_helper_has_fenced() {
+            static FLIGHT: WritesInFlight = WritesInFlight::new();
+            static SETTLED: AtomicBool = AtomicBool::new(false);
+            let pool = leaked_pool(2);
+            let title: &'static [u8] = noise(1 << 20, 9).leak();
+            let start = title.as_ptr() as usize;
+            let memory: &'static mut [u8] = vec![0x5au8; title.len()].leak();
+            let bytes = memory.as_ptr() as usize;
+            // SAFETY: the test's own bytes, written through the mapping alone.
+            let card: &'static crate::cardwrite::CardBytes =
+                Box::leak(Box::new(unsafe { crate::cardwrite::CardBytes::new(memory.as_mut_ptr(), memory.len()) }.expect("a mapping")));
+            // Fifteen pieces of 60 KiB, each on pages of its own.
+            let first = start.next_multiple_of(PAGE);
+            let ranges: Vec<(usize, usize, Event)> = (0..15).map(|i| (first + i * (64 << 10), 60 << 10, Event::TransientRelease)).collect();
+            let said = ranges.clone();
+            let batch = std::thread::spawn(move || batch_into(card, FLIGHT.enter(), pool, 0, &[], (start, start + (1 << 20)), &ranges, helper_held, |_, _| {}));
+            assert!(until(|| HELD.load(Ordering::SeqCst)), "no helper took a piece");
+            let submission = std::thread::spawn(|| {
+                let found = FLIGHT.settle(true);
+                SETTLED.store(true, Ordering::SeqCst);
+                found
+            });
+            until(|| FLIGHT.waiters.load(Ordering::SeqCst) == 1 || SETTLED.load(Ordering::SeqCst));
+            assert!(!SETTLED.load(Ordering::SeqCst), "the submission went on with a helper still writing");
+            RELEASE.store(true, Ordering::SeqCst);
+            assert!(submission.join().expect("the submission").0);
+            // SAFETY: the test's bytes; the batch has left the count, so every writer is done.
+            let landed = unsafe { std::slice::from_raw_parts(bytes as *const u8, 1 << 20) };
+            for &(at, len, _) in &said {
+                assert!(landed[at - start..at - start + len] == title[at - start..at - start + len], "every piece landed before the submission came back");
+            }
+            let (shared, written) = batch.join().expect("the batch");
+            assert_eq!((shared, written), (Some(true), 15 * (60 << 10)));
+        }
+
+        /// The batch leaves the count after it landed and after the
+        /// announcing thread's own fence.
+        #[test]
+        fn the_batch_leaves_the_count_after_it_landed() {
+            let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+            let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+            let body = |name: &str| {
+                let from = code.find(name).unwrap_or_else(|| panic!("{name}"));
+                &code[from..from + code[from..].find("\n}\n").expect("its end")]
+            };
+            let batch = body("\nfn batch_into(");
+            let at = |what: &str| batch.find(what).unwrap_or_else(|| panic!("`{what}` in {batch}"));
+            assert!(at("land(&plan") < at("crate::cardwrite::fence();") && at("crate::cardwrite::fence();") < at("drop(guard);"), "{batch}");
+            let all = body("\nfn written_direct_all(");
+            let at = |what: &str| all.find(what).unwrap_or_else(|| panic!("`{what}` in {all}"));
+            assert!(at("IN_FLIGHT.enter()") < at("with_cards_own_here("), "entered before the card's own ranges are read: {all}");
+            assert!(all.contains("UNLOCKED.get()") && all.contains("fastcopy::shared()"), "{all}");
+        }
+
+        /// The helpers bring the unlocked writes and the wait with them,
+        /// and are off with the check and on copies.
+        #[test]
+        fn helpers_force_unlocked_and_the_wait() {
+            let asked = Asked { helpers: true, ..Asked::default() };
+            assert_eq!(mode_of(true, false, asked), Mode { stage_unlocked: false, wait: true, unlocked: true, helpers: true, wide: false });
+            assert_eq!(mode_of(true, true, asked), Mode { stage_unlocked: false, wait: false, unlocked: false, helpers: false, wide: false }, "with the check");
+            assert_eq!(mode_of(false, false, asked), Mode { stage_unlocked: false, wait: false, unlocked: false, helpers: false, wide: false }, "fed by copies");
+            assert!(!mode_of(true, false, Asked { unlocked: true, ..Asked::default() }).helpers, "not asked");
+            assert_eq!(in_force_of(false, true, true, true, false), ["LEONIDA_FED_INPLACE_WAIT", "LEONIDA_FED_INPLACE_UNLOCKED", "LEONIDA_FED_INPLACE_HELPERS"]);
+        }
+    }
+
+    /// The wide copy is in force only where the heap is written in place,
+    /// it was asked and the processor has AVX2; the check changes nothing
+    /// of it. In force, each of the three writers uses it: a section of
+    /// the lock, an unlocked write, a batch's copier.
+    #[test]
+    fn the_wide_copy_is_used_only_when_asked_in_place_and_with_avx2() {
+        let asked = |avx2, has_avx2| Asked { avx2, has_avx2, ..Asked::default() };
+        for checking in [false, true] {
+            assert!(mode_of(true, checking, asked(true, true)).wide);
+            assert!(!mode_of(true, checking, asked(true, false)).wide, "no AVX2: the switch does nothing");
+            assert!(!mode_of(true, checking, asked(false, true)).wide, "not asked");
+            assert!(!mode_of(false, checking, asked(true, true)).wide, "fed by copies");
+        }
+        assert_eq!(in_force_of(false, false, false, false, true), ["LEONIDA_FED_INPLACE_AVX2"]);
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        let _counted = counted();
+        let wide_copies = || crate::safecopy::WIDE_COPIES.get();
+        let title: &'static [u8] = leaked(8192, |i| (i * 7 + 3) as u8);
+        let start = title.as_ptr() as usize;
+        let mut made: Option<Made> = None;
+        for wide in [false, true] {
+            let before = wide_copies();
+            let (card, bytes) = a_card(8192);
+            let mut feed = Feed::empty();
+            feed.inplace = Some(card.clone());
+            feed.wide = wide;
+            assert!(feed.queue(start, start + 100, start + 4196, &mut made).is_ok());
+            assert_eq!(wide_copies() - before, u64::from(wide), "a section of the lock, wide {wide}");
+            write_unlocked(card, FLIGHT.enter(), None, wide, &[], start, start + 5000, start + 8192, Event::WriteBack);
+            assert_eq!(wide_copies() - before, 2 * u64::from(wide), "an unlocked write, wide {wide}");
+            assert_eq!(copier_of(wide, false)(card, 4300, start + 4300, 600), crate::cardwrite::Wrote::Whole);
+            assert_eq!(wide_copies() - before, 3 * u64::from(wide), "a batch's copier, wide {wide}");
+            assert_eq!(&bytes[100..4196], &title[100..4196]);
+            assert_eq!(&bytes[4300..4900], &title[4300..4900]);
+            assert_eq!(&bytes[5000..], &title[5000..]);
+        }
+    }
+
+    mod review_tests {
+        use super::*;
+
+        fn body<'a>(code: &'a str, name: &str) -> &'a str {
+            let from = code.find(name).unwrap_or_else(|| panic!("{name}"));
+            &code[from..from + code[from..].find("\n}\n").expect("its end")]
+        }
+
+        /// The first fill sets how the heap is written under the feed's
+        /// lock, so a change of the card's own ranges asks it under that
+        /// lock too: one that waited for the first fill's lock sees what
+        /// the fill decided, publishes its ranges and waits.
+        #[test]
+        fn a_change_of_the_cards_own_ranges_asks_how_the_heap_is_written_under_the_lock() {
+            static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+            static FLIGHT: WritesInFlight = WritesInFlight::new();
+            static UNDER: AtomicBool = AtomicBool::new(false);
+            let _counted = counted();
+            let generation = CARDS_GEN.load(Ordering::SeqCst);
+            let asked = || {
+                UNDER.store(matches!(LOCK.try_lock(), Err(std::sync::TryLockError::WouldBlock)), Ordering::SeqCst);
+                true
+            };
+            cards_own_into(&LOCK, &FLIGHT, asked, vec![(64, 128)]);
+            assert!(UNDER.load(Ordering::SeqCst), "asked before the feed's lock was taken: a first fill that held it is not seen");
+            assert_eq!(CARDS_GEN.load(Ordering::SeqCst), generation + 1, "published");
+            assert_eq!(with_cards_own_here(|own| own.to_vec()), [(64, 128)]);
+            assert_eq!(FLIGHT.epoch.load(Ordering::SeqCst), 1, "and settled, once");
+            cards_published(&[]);
+        }
+
+        /// A batch's pieces are noted while they are written, each by the
+        /// thread that writes it: one that meets a range another writer
+        /// holds is counted with `LEONIDA_CARD_TIMES`, as a single
+        /// unlocked write is.
+        #[test]
+        fn a_batchs_pieces_are_noted_while_they_are_written() {
+            let _counted = counted();
+            let title: &'static [u8] = leaked(8192, |i| (i * 5 + 1) as u8);
+            let start = title.as_ptr() as usize;
+            // Another writer's line, on a line that is not this thread's.
+            let other = (my_inflight_shard() + 1) % IN_FLIGHT_SHARDS;
+            NOTED[other].0[0].store(start + 1000, Ordering::SeqCst);
+            NOTED[other].0[1].store(start + 1300, Ordering::SeqCst);
+            let before = OVERLAP.each_ref().map(|c| c.load(Ordering::Relaxed));
+            for wide in [false, std::arch::is_x86_feature_detected!("avx2")] {
+                let (card, bytes) = a_card(8192);
+                let wide_before = crate::safecopy::WIDE_COPIES.get();
+                assert_eq!(copier_of(wide, true)(card, 900, start + 900, 300), crate::cardwrite::Wrote::Whole);
+                assert_eq!(crate::safecopy::WIDE_COPIES.get() - wide_before, u64::from(wide), "by the wide copy where that is in force");
+                assert_eq!(&bytes[900..1200], &title[900..1200]);
+                assert_eq!(copier_of(wide, false)(card, 900, start + 900, 300), crate::cardwrite::Wrote::Whole, "not noted without the card's times");
+            }
+            let now = OVERLAP.each_ref().map(|c| c.load(Ordering::Relaxed));
+            NOTED[other].0[1].store(0, Ordering::SeqCst);
+            NOTED[other].0[0].store(0, Ordering::SeqCst);
+            assert_eq!([now[0] - before[0], now[1] - before[1]], [2, 400], "each noted copy met the other writer over 200 bytes");
+            let mine = &NOTED[my_inflight_shard()];
+            assert_eq!((mine.0[0].load(Ordering::SeqCst), mine.0[1].load(Ordering::SeqCst)), (0, 0), "the line is cleared after the piece");
+            let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+            let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+            let all = body(code, "\nfn written_direct_all(");
+            assert!(all.contains("copier_of(WIDE.load(Ordering::Relaxed), crate::cardzones::times())"), "{all}");
+        }
+
+        /// Fed by copies with every switch off, an announcement makes no
+        /// list of pieces to write after the lock; with
+        /// `LEONIDA_FED_STAGE_UNLOCKED` it makes one a lock section that
+        /// reserved something.
+        #[test]
+        fn an_announcement_written_under_the_lock_makes_no_list_of_later_writes() {
+            static LOCKS: [Mutex<Feed>; 2] = [const { Mutex::new(Feed::empty()) }; 2];
+            static FLIGHT: WritesInFlight = WritesInFlight::new();
+            static TIMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+            let _counted = counted();
+            let title: &'static [u8] = leaked(16384, |i| (i * 3 + 7) as u8);
+            let start = title.as_ptr() as usize;
+            let span = move |_: &Feed| Some((start, start + 16384));
+            for (i, (unlocked, made)) in [(false, 0), (true, 1)].into_iter().enumerate() {
+                let _arena = an_arena(&LOCKS[i]);
+                let into = Into { lock: &LOCKS[i], flight: &FLIGHT, unlocked, noted: None, staged: &TIMED };
+                let before = TAKES_MADE.get();
+                written_into(&into, span, no_make, start + 100, 8192, Event::WriteBack);
+                // Outside the heap's range: a lock section that takes nothing.
+                written_into(&into, span, no_make, start + 20000, 64, Event::WriteBack);
+                assert_eq!(TAKES_MADE.get() - before, made, "written after the lock: {unlocked}");
+            }
+            // The one timed write: its bytes first, then its nanoseconds.
+            assert_eq!(TIMED[0].load(Ordering::Relaxed), 8192, "the bytes of the write timed");
+        }
+
+        /// A lock section that reserves more than eight pieces writes
+        /// every one of them after the lock.
+        #[test]
+        fn more_than_eight_pieces_of_one_lock_section_are_all_written() {
+            static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+            static FLIGHT: WritesInFlight = WritesInFlight::new();
+            let _counted = counted();
+            let arena = an_arena(&LOCK);
+            let title: &'static [u8] = leaked(8192, |i| (i * 11 + 2) as u8);
+            let start = title.as_ptr() as usize;
+            // Eleven ranges of the card's own: twelve pieces around them.
+            LOCK.lock().unwrap().cards_own = (0..11).map(|i| (start + 300 + 500 * i, start + 400 + 500 * i)).collect();
+            let into = Into { lock: &LOCK, flight: &FLIGHT, unlocked: true, noted: None, staged: &STAGED };
+            written_into(&into, move |_: &Feed| Some((start, start + 8192)), no_make, start, 6000, Event::Flip);
+            let queued = as_queued(&LOCK.lock().unwrap().queued);
+            assert_eq!(queued.len(), 12, "{queued:?}");
+            for (at, len, _, offset, _) in queued {
+                let (at, len, offset) = (at as usize, len as usize, offset as usize);
+                assert!(arena[offset..offset + len] == title[at..at + len], "the piece at {at} was not written");
+            }
+            assert!(!FLIGHT.any(0) && !FLIGHT.any(1));
+        }
+
+        /// A flip between an entry's read of the slot and its place in the
+        /// count: the entry sees it at its second look, leaves and enters
+        /// the slot writes enter now. (Without the second look it would
+        /// stay in the slot a submission already left behind.)
+        #[test]
+        fn an_entry_that_a_flip_crossed_enters_anew() {
+            static FLIGHT: WritesInFlight = WritesInFlight::new();
+            BETWEEN_LOOKS.set(Some(|flight| {
+                flight.flip();
+            }));
+            let guard = FLIGHT.enter();
+            assert!(BETWEEN_LOOKS.take().is_none(), "the flip was made");
+            assert_eq!(FLIGHT.slot(), 1);
+            assert_eq!(guard.slot, 1, "the entry stayed in the slot the flip left");
+            assert!(!FLIGHT.any(0) && FLIGHT.any(1));
+            drop(guard);
+            assert!(!FLIGHT.any(1));
+        }
+
+        /// The counters the switches are judged by, each at its place.
+        #[test]
+        fn the_counters_of_the_switches_are_at_their_places() {
+            // Overlaps: the writes that met another's range, then the bytes.
+            static LINES: [Noted; IN_FLIGHT_SHARDS] = [const { Noted([const { AtomicUsize::new(0) }; 2]) }; IN_FLIGHT_SHARDS];
+            static MET_HERE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+            let notes = Notes { lines: &LINES, met: &MET_HERE };
+            let other = (my_inflight_shard() + 1) % IN_FLIGHT_SHARDS;
+            LINES[other].0[0].store(1000, Ordering::SeqCst);
+            LINES[other].0[1].store(2000, Ordering::SeqCst);
+            let shard = notes.begin(1500, 9000);
+            assert_eq!(shard, my_inflight_shard());
+            assert_eq!(MET_HERE.each_ref().map(|c| c.load(Ordering::Relaxed)), [1, 500]);
+            assert_eq!(LINES[shard].0[1].load(Ordering::SeqCst), 9000);
+            notes.end(shard);
+            assert_eq!((LINES[shard].0[0].load(Ordering::SeqCst), LINES[shard].0[1].load(Ordering::SeqCst)), (0, 0));
+            assert_eq!(notes.begin(5000, 6000), shard, "apart: not counted");
+            notes.end(shard);
+            assert_eq!(MET_HERE.each_ref().map(|c| c.load(Ordering::Relaxed)), [1, 500]);
+            // Batches: shared and their bytes, then alone and theirs.
+            static HERE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+            batched_into(&HERE, true, 700);
+            batched_into(&HERE, false, 90);
+            batched_into(&HERE, false, 5);
+            assert_eq!(HERE.each_ref().map(|c| c.load(Ordering::Relaxed)), [1, 700, 2, 95]);
+            // The frame line takes each and clears it, and hands them over in the minute line's order.
+            let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+            let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+            let line = body(code, &format!("\npub(crate) fn {}(frames: f64) {{", "line"));
+            for (name, counter) in [
+                ("wrote", "WROTE"),
+                ("waited", "WAITED"),
+                ("enqueue", "ENQUEUE"),
+                ("met", "MET"),
+                ("staged", "STAGED"),
+                ("overlap", "OVERLAP"),
+                ("batches", "BATCHES"),
+            ] {
+                let taken = format!("let {name} = {counter}.each_ref().map(|c| c.swap(0, Ordering::Relaxed));");
+                assert_eq!(line.matches(&taken).count(), 1, "`{taken}` in {line}");
+            }
+            assert!(line.contains("std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));"), "{line}");
+            assert!(line.contains("fed_minute(fed_counts(&c), wrote, met, waited, enqueue, staged, overlap, batches);"), "{line}");
+            assert!(body(code, "\nfn fed_minute(").contains("wrote: [u64; 5],\n    met: [u64; 3],\n    waited: [u64; 4],\n    enqueue: [u64; 2],\n    staged: [u64; 2],\n    overlap: [u64; 2],\n    batches: [u64; 4],"));
+        }
+
+        /// The entry points read what the first fill decided, as it was
+        /// decided: each switch's static once, never negated, and handed
+        /// to the body the other tests hold.
+        #[test]
+        fn the_entry_points_read_what_the_first_fill_decided() {
+            let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+            let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+            for switch in ["STAGE_UNLOCKED", "IN_PLACE", "WAIT", "HELPERS", "WIDE"] {
+                assert!(!code.contains(&format!("!{switch}.load(")), "{switch} is read negated");
+            }
+            assert!(!code.contains("!helpers_on()") && !code.contains("UNLOCKED.get().is_none()"));
+            // An announcement.
+            let written = body(code, "\npub fn written(address: usize, len: usize, event: Event) {");
+            let at = |what: &str| written.find(what).unwrap_or_else(|| panic!("`{what}` in {written}"));
+            assert!(
+                at("if stop != 0\n        && let Some(card) = UNLOCKED.get()\n    {\n        let guard = IN_FLIGHT.enter();")
+                    < at("let unlocked = STAGE_UNLOCKED.load(Ordering::Relaxed);"),
+                "the unlocked write first"
+            );
+            at("let wide = WIDE.load(Ordering::Relaxed);");
+            at("with_cards_own_here(|own| write_unlocked(card, guard, noted, wide, own, start, address.max(start), end.min(stop), event));\n        return;");
+            at("lock: &FEED,\n        flight: &IN_FLIGHT,\n        unlocked,\n        noted: (unlocked && crate::cardzones::times()).then_some(NOTES),\n        staged: &STAGED,");
+            assert_eq!(written.matches("STAGE_UNLOCKED").count(), 1);
+            // The sends to the copy queue.
+            for name in ["\npub(crate) fn take_for_send(", "\npub(crate) fn send("] {
+                let send = body(code, name);
+                assert!(
+                    send.contains("let unlocked = STAGE_UNLOCKED.load(Ordering::Relaxed);")
+                        && send.contains("drained(&FEED, &IN_FLIGHT, unlocked, number, card_buffer_of)"),
+                    "{send}"
+                );
+            }
+            // A host submission.
+            assert!(body(code, "\npub(crate) fn before_lists() {")
+                .contains("lists_met(&IN_FLIGHT, IN_PLACE.load(Ordering::Relaxed), WAIT.load(Ordering::Relaxed));"));
+            // A change of the card's own ranges.
+            assert!(body(code, "\npub fn cards_own(").contains("cards_own_into(&FEED, &IN_FLIGHT, || UNLOCKED.get().is_some(), joined);"));
+            // An enqueue's batch.
+            assert!(body(code, "\npub fn helpers_on() -> bool {").contains("{\n    HELPERS.load(Ordering::Relaxed)"));
+            assert!(body(code, "\npub fn written_all(").contains("routed(ranges, |r| helpers_on() && on() && written_direct_all(r), written);"));
+            let all = body(code, "\nfn written_direct_all(");
+            assert!(all.contains("let Some(card) = UNLOCKED.get() else { return false };"), "{all}");
+            assert!(all.contains("copier_of(WIDE.load(Ordering::Relaxed), crate::cardzones::times()), tally)"), "{all}");
+        }
+
+        /// The writers outside the feed's lock on card memory the CPU
+        /// maps: the wide copy from every start in a 32-byte line and over
+        /// its head, its turns and its tail, an unlocked write around the
+        /// card's own ranges, and a batch shared with helper threads. The
+        /// card reads each byte they wrote, and no other.
+        #[test]
+        #[ignore = "GPU: needs a D3D12 device with GPU_UPLOAD heaps; run only when no game is running"]
+        fn the_card_reads_what_the_wide_copy_the_unlocked_write_and_a_shared_batch_wrote() {
+            use crate::cardwrite::tests::{card_holds, devices, gpu_upload, no_debug_layer_error};
+            const SIZE: u64 = 16 << 20;
+            static FLIGHT: WritesInFlight = WritesInFlight::new();
+            static POOL: std::sync::LazyLock<fastcopy::Pool> = std::sync::LazyLock::new(|| fastcopy::Pool::new(2, std::time::Duration::from_micros(20)));
+            let wide = std::arch::is_x86_feature_detected!("avx2");
+            let title: &'static [u8] = leaked(SIZE as usize, |i| (i * 7 + i / 4096 + 3) as u8);
+            let start = title.as_ptr() as usize;
+            let mut ran = 0;
+            // SAFETY: plain D3D12 calls on objects made here; every list is waited for.
+            unsafe {
+                for (backend, vendor, device) in devices() {
+                    if !gpu_upload(&device) {
+                        println!("{backend} (vendor {vendor:#06x}): skipped, no GPU_UPLOAD heaps");
+                        continue;
+                    }
+                    let (buffer, _heap, card) = crate::cardwrite::mapped_uav_heap(&device, SIZE, 1 << 16).expect("the mapped heap");
+                    let card: &'static crate::cardwrite::CardBytes = Box::leak(Box::new(card));
+                    // The wide copy: each start in a line, lengths under and over the head, a turn and the tail.
+                    let mut at = 4096usize;
+                    let mut wrote = Vec::new();
+                    for shift in 0..32usize {
+                        for len in [1usize, 31, 63, 64, 127, 128, 255, 256, 257, 383, 1000, 4097] {
+                            let to = at + shift;
+                            let how = if wide { card.write_known_wide(to, start + to, len) } else { card.write_known(to, start + to, len) };
+                            assert_eq!(how, crate::cardwrite::Wrote::Whole);
+                            wrote.push((to, len));
+                            at += 8192;
+                        }
+                    }
+                    crate::cardwrite::fence();
+                    let end = at;
+                    let held = card_holds(&device, &buffer, 0, end as u64);
+                    let mut expected = vec![0u8; end];
+                    for &(to, len) in &wrote {
+                        expected[to..to + len].copy_from_slice(&title[to..to + len]);
+                    }
+                    assert!(held == expected, "{backend}: the card does not hold what the wide copy ({wide}) wrote, and zeros beside");
+                    // An unlocked write around two ranges of the card's own.
+                    let (from, to) = (end + 100, end + (1 << 20) + 77);
+                    let own = [(start + from + 5000, start + from + 9000), (start + from + 300_000, start + from + 300_001)];
+                    write_unlocked(card, FLIGHT.enter(), None, wide, &own, start, start + from, start + to, Event::WriteBack);
+                    assert!(!FLIGHT.any(0) && !FLIGHT.any(1));
+                    let held = card_holds(&device, &buffer, from as u64, (to - from) as u64);
+                    let mut expected = title[from..to].to_vec();
+                    expected[5000..9000].fill(0);
+                    expected[300_000] = 0;
+                    assert!(held == expected, "{backend}: the card does not hold what the unlocked write wrote");
+                    // A batch of sixteen pieces on pages of their own, shared with two helpers.
+                    let base = (to + (1 << 16)) & !0xFFFF;
+                    let ranges: Vec<(usize, usize, Event)> = (0..16).map(|i| (start + base + i * (256 << 10) + 4096, 200_000, Event::TransientRelease)).collect();
+                    let (shared, bytes) =
+                        batch_into(card, FLIGHT.enter(), &POOL, fastcopy::MIN_BYTES, &[], (start, start + SIZE as usize), &ranges, copier_of(wide, false), |_, _| {});
+                    assert_eq!((shared.is_some(), bytes), (true, 16 * 200_000), "{backend}: the batch was not shared");
+                    assert!(!FLIGHT.any(0) && !FLIGHT.any(1));
+                    let held = card_holds(&device, &buffer, base as u64, 16 * (256 << 10));
+                    let mut expected = vec![0u8; 16 * (256 << 10)];
+                    for i in 0..16 {
+                        let a = i * (256 << 10) + 4096;
+                        expected[a..a + 200_000].copy_from_slice(&title[base + a..base + a + 200_000]);
+                    }
+                    assert!(held == expected, "{backend}: the card does not hold what the shared batch wrote");
+                    no_debug_layer_error(backend, &device);
+                    println!("{backend} (vendor {vendor:#06x}): the card read the wide copy ({wide}), the unlocked write and the shared batch (helped: {shared:?})");
+                    ran += 1;
+                }
+            }
+            assert!(ran > 0, "no adapter here has GPU_UPLOAD heaps: nothing was tested");
+        }
+    }
+
+    /// One at a time for the tests that read the feed's counts ([`WROTE`],
+    /// [`COUNTS`], `REWRITTEN`): they are the process's.
+    fn counted() -> std::sync::MutexGuard<'static, ()> {
+        static COUNTED: Mutex<()> = Mutex::new(());
+        COUNTED.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wrote() -> [u64; 5] {
+        WROTE.each_ref().map(|c| c.load(Ordering::Relaxed))
+    }
+
+    fn over(memory: &mut [u8]) -> crate::cardwrite::CardBytes {
+        // SAFETY: the test's own bytes, written by this thread only.
+        unsafe { crate::cardwrite::CardBytes::new(memory.as_mut_ptr(), memory.len()) }.expect("a mapping")
+    }
+
+    /// Written in place without the check: a range is counted with its
+    /// bytes; one whose title memory cannot be read goes in as zeros and is
+    /// counted as a faulted read too; one outside the mapping is counted
+    /// apart, with no byte.
+    #[test]
+    fn a_range_written_in_place_is_counted_and_one_that_cannot_be_read_goes_in_as_zeros() {
+        let _counted = counted();
+        let title: Vec<u8> = (0..4096u32).map(|i| (i * 5 + 1) as u8).collect();
+        let mut card_memory = vec![0xAAu8; 4096];
+        let mut feed = Feed::empty();
+        feed.inplace = Some(over(&mut card_memory));
+        let mut made: Option<Made> = None;
+        let faulted = COUNTS[FAULTED].load(Ordering::Relaxed);
+        let faults = || COUNTS[FAULTED].load(Ordering::Relaxed) - faulted;
+        // The null page is not readable: a heap that "starts" at 0.
+        assert!(feed.queue(0, 16, 80, &mut made).is_ok());
+        assert_eq!((feed.wrote, faults()), ([1, 64, 0, 0, 0], 1), "zeros went in: written, and a faulted read");
+        assert_eq!(&card_memory[16..80], &[0; 64]);
+        assert!(card_memory[..16].iter().chain(&card_memory[80..]).all(|&b| b == 0xAA));
+        let start = title.as_ptr() as usize;
+        assert!(feed.queue(start, start + 200, start + 500, &mut made).is_ok());
+        assert_eq!((feed.wrote, faults()), ([2, 364, 0, 0, 0], 1), "a range read whole is no faulted read");
+        assert_eq!(&card_memory[200..500], &title[200..500]);
+        assert!(feed.queue(start, start + 4090, start + 4100, &mut made).is_ok());
+        assert_eq!((feed.wrote, faults()), ([2, 364, 1, 0, 0], 1), "outside the mapping: counted apart, no byte");
+        assert!(card_memory[4090..].iter().all(|&b| b == 0xAA));
+        assert!(feed.unfenced && feed.queued.is_empty() && made.is_none());
+    }
+
+    /// The first fill is written in place and is no range taken at an
+    /// announcement: the frame line's and the minute line's "written in
+    /// place" leave it out, so that they read against the ranges taken.
+    /// The fill answers with what it wrote.
+    #[test]
+    fn the_first_fill_is_not_counted_among_the_ranges_written_in_place() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        let _counted = counted();
+        let title: Vec<u8> = (0..8192u32).map(|i| (i * 11 + 5) as u8).collect();
+        let mut card_memory = vec![0xAAu8; 8192];
+        let start = title.as_ptr() as usize;
+        let mut made: Option<Made> = None;
+        let before = wrote();
+        let since = || {
+            let now = wrote();
+            [now[0] - before[0], now[1] - before[1], now[2] - before[2]]
+        };
+        {
+            let mut feed = Held(LOCK.lock().unwrap());
+            feed.inplace = Some(over(&mut card_memory));
+            let filled = feed.first_fill(start, start + 8192, &mut made).ok().expect("written in place");
+            assert_eq!(filled[..4], [1, 8192, 0, 8192], "the fill answers what it wrote, and what of it was timed");
+        }
+        assert_eq!(card_memory, title, "the fill is in the mapping");
+        assert_eq!(since(), [0, 0, 0], "and is not among the ranges written at announcements");
+        {
+            let mut feed = Held(LOCK.lock().unwrap());
+            assert!(feed.queue(start, start + 16, start + 48, &mut made).is_ok());
+            assert!(feed.queue(start, start + 8190, start + 8200, &mut made).is_ok());
+            assert_eq!(since(), [0, 0, 0], "counted when the lock is let go, with the fence");
+        }
+        assert_eq!(since(), [1, 32, 1], "an announced range is, and one outside the mapping apart");
+        assert!(made.is_none());
+    }
+
+    /// With the check, a range written in place goes title memory -> model
+    /// -> mapping (the mapping is never read: the model is what the card
+    /// holds), and is counted as without the check; a range outside the
+    /// mapping is counted apart.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn with_the_check_a_range_written_in_place_goes_through_the_model() {
+        let _counted = counted();
+        let title: Vec<u8> = (0..8192u32).map(|i| (i * 3 + 7) as u8).collect();
+        // A mapping shorter than the heap, to show a range outside it.
+        let mut card_memory = vec![0xAAu8; 4096];
+        let mut feed = Feed::empty();
+        feed.inplace = Some(over(&mut card_memory));
+        feed.model = Some(vec![0x55; 8192]);
+        let start = title.as_ptr() as usize;
+        let mut made: Option<Made> = None;
+        assert!(feed.queue(start, start + 100, start + 356, &mut made).is_ok());
+        assert_eq!(feed.wrote, [1, 256, 0, 0, 0]);
+        let model = feed.model.as_ref().expect("the model");
+        assert_eq!(&model[100..356], &title[100..356], "the model took the bytes");
+        assert!(model[..100].iter().chain(&model[356..]).all(|&b| b == 0x55));
+        assert_eq!(&card_memory[100..356], &title[100..356], "and the mapping holds the model's");
+        assert!(card_memory[..100].iter().chain(&card_memory[356..]).all(|&b| b == 0xAA));
+        assert!(feed.queue(start, start + 4000, start + 4200, &mut made).is_ok());
+        assert_eq!(feed.wrote, [1, 256, 1, 0, 0], "outside the mapping: counted apart, no byte counted written");
+        assert!(card_memory[356..].iter().all(|&b| b == 0xAA));
+        assert!(feed.unfenced && feed.queued.is_empty() && made.is_none());
+    }
+
+    /// The census as the check feeds and reads it: a read noted at a list's
+    /// submission ([`compare_in`]), then an announced range whose title
+    /// bytes changed under it ([`Feed::queue`]), is counted with its bytes
+    /// before the model takes them, and said by the report's line.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_census_counts_a_change_announced_under_a_read_noted_at_a_lists_submission() {
+        let _counted = counted();
+        let mut title: Vec<u8> = (0..12288u32).map(|i| (i * 7 + 3) as u8).collect();
+        let start = title.as_ptr() as usize;
+        let mut card_memory = vec![0u8; 12288];
+        let mut feed = Feed::empty();
+        feed.inplace = Some(over(&mut card_memory));
+        // What the card holds: title memory as it is now.
+        feed.model = Some(title.clone());
+        // A list of a submission that never finishes here reads 100 bytes
+        // of the heap's second page.
+        let sent = Sent { queue: usize::MAX, held: false, number: u64::MAX, recorded: 0 };
+        compare_in(&mut feed, (start, start + title.len()), &[((start + 4196) as u64, 100, ("a test's read", None))], sent);
+        assert_eq!(feed.inflight.noted.len(), 1, "the read is noted for the census");
+        let _ = rewritten_line(1.0);
+        // The title changes three bytes of that page and one of the first,
+        // and announces both pages.
+        for at in [100, 5000, 5001, 8000] {
+            title[at] ^= 0xFF;
+        }
+        let mut made: Option<Made> = None;
+        assert!(feed.queue(start, start, start + 8192, &mut made).is_ok());
+        assert_eq!(&feed.model.as_ref().expect("the model")[..8192], &title[..8192]);
+        assert_eq!(&card_memory[..8192], &title[..8192]);
+        // The same bytes announced again change nothing under the read.
+        assert!(feed.queue(start, start, start + 8192, &mut made).is_ok());
+        let line = rewritten_line(1.0);
+        assert!(line.contains("1.00 announced ranges changed 3 bytes in 4 KiB pages"), "{line}");
+        assert!(line.contains("0.00 reads not noted"), "{line}");
+        let again = rewritten_line(1.0);
+        assert!(again.contains("0.00 announced ranges changed 0 bytes"), "the counts begin anew at each line: {again}");
+    }
+
+    /// The census takes an announced range's title bytes into one buffer
+    /// the feed keeps, not into one made at each range (under the feed's
+    /// lock).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_census_takes_title_bytes_into_a_buffer_the_feed_keeps() {
+        let _counted = counted();
+        let title: Vec<u8> = (0..8192u32).map(|i| (i * 7 + 3) as u8).collect();
+        let start = title.as_ptr() as usize;
+        let mut card_memory = vec![0u8; 8192];
+        let mut feed = Feed::empty();
+        feed.inplace = Some(over(&mut card_memory));
+        feed.model = Some(title.clone());
+        let mut made: Option<Made> = None;
+        assert!(feed.queue(start, start, start + 8192, &mut made).is_ok());
+        assert_eq!(feed.census.capacity(), 0, "no read is noted: nothing is taken to compare");
+        let sent = Sent { queue: usize::MAX, held: false, number: u64::MAX, recorded: 0 };
+        compare_in(&mut feed, (start, start + title.len()), &[((start + 4196) as u64, 100, ("a test's read", None))], sent);
+        assert!(feed.queue(start, start, start + 8192, &mut made).is_ok());
+        let kept = feed.census.capacity();
+        assert!(kept >= 8192);
+        assert!(feed.queue(start, start + 16, start + 32, &mut made).is_ok());
+        assert_eq!(feed.census.capacity(), kept, "the same buffer for a shorter range");
+        let line = rewritten_line(1.0);
+        assert!(line.contains("0.00 announced ranges changed 0 bytes"), "nothing changed under the read: {line}");
+    }
+
+    /// What the feed says of itself holds for both ways it feeds: the
+    /// frame line names ranges taken, not copies queued (written in place
+    /// nothing is queued), and no text claims that every submission takes
+    /// the feed's lock or that the fence orders a submission (in place no
+    /// submission takes the lock: the title's own order does that).
+    #[test]
+    fn the_feeds_texts_hold_written_in_place_too() {
+        let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+        assert!(code.len() < source.len(), "the tests were not found");
+        let flat: String = code.replace("\n//! ", " ").replace("\n/// ", " ").replace("\n    /// ", " ");
+        assert!(!code.contains("copies queued (MB)"));
+        assert!(code.contains("the fed graphics heap per frame: ranges taken (MB), copied or written in place, at cache write-backs"));
+        for overclaim in ["every submission takes", "or submits a list, must find them on the card"] {
+            assert!(!flat.contains(overclaim), "`{overclaim}`");
+        }
+        assert!(flat.contains("the title announces a range before it submits the lists that read it"));
+    }
+
+    /// The census's line says what it bounds and what it does not see.
+    #[test]
+    fn the_census_line_names_the_reads_it_does_not_see() {
+        let line = rewritten_words(2.0, 300.0, 0.5);
+        assert!(line.contains("2.00 announced ranges changed 300 bytes in 4 KiB pages"), "{line}");
+        assert!(line.contains("0.50 reads not noted, the note full"), "{line}");
+        assert!(line.contains("an upper bound per page over the reads the check notes"), "{line}");
+        for unseen in [
+            "unordered-access views",
+            "a copy's destination",
+            "the view heap's views picked by index",
+            "whole copies read for ray tracing",
+            "asks of no declared size",
+            "asks wider than 1048576 bytes",
+        ] {
+            assert!(line.contains(unseen), "`{unseen}` is not named: {line}");
+        }
+        assert!(line.contains("\"not compared\""), "it points at the reads line's counts: {line}");
+        assert!(!line.contains("(an upper bound: a page counts whole"), "the old wording, which claimed a bound over all reads: {line}");
+        assert!(line.lines().all(|l| l.len() <= 200), "{line}");
+    }
+
+    /// A page's count holds every note kept: with the note full of reads
+    /// of one page, all landed but the last, the page is still read.
+    #[test]
+    fn a_page_every_kept_note_reads_is_still_read_while_the_last_is_in_flight() {
+        let mut flying = InFlight::new();
+        let heap = 8 << 10;
+        for number in 1..=InFlight::MOST as u64 {
+            flying.sent(heap, number, 0, 1);
+        }
+        assert_eq!(flying.full, 0, "every one was kept");
+        flying.landed(InFlight::MOST as u64 - 1);
+        assert_eq!(flying.noted.len(), 1);
+        assert_eq!(flying.rewritten(0, &[0u8; 8], &[1u8; 8]), 8, "the last submission still reads the page");
+        flying.landed(InFlight::MOST as u64);
+        assert_eq!(flying.rewritten(0, &[0u8; 8], &[1u8; 8]), 0);
     }
 }

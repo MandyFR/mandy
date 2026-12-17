@@ -2725,12 +2725,13 @@ mod device_barrier_tests {
         let mut ran = 0;
         // SAFETY: plain D3D12 and DXGI calls with valid out pointers.
         unsafe {
-            let mut debug: Option<ID3D12Debug> = None;
-            let layer = D3D12GetDebugInterface(&mut debug).is_ok() && debug.is_some();
-            if let Some(debug) = &debug {
-                debug.EnableDebugLayer();
-            }
-            eprintln!("debug layer: {}", if layer { "on" } else { "not available (no Graphics Tools): the runtime's own checks only" });
+            // Turned on once in the process, and not once a device exists
+            // (that would remove it): `crate::cardwrite::tests`.
+            let layer = crate::cardwrite::tests::debug_layer_before_device(true);
+            eprintln!(
+                "debug layer: {}",
+                if layer { "on" } else { "not on (no Graphics Tools, or a device was made before without it): the runtime's own checks only" }
+            );
             let dxgi: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("DXGI");
             let adapters: [(&str, Option<IDXGIAdapter>); 2] =
                 [("hardware", dxgi.EnumAdapters(0).ok()), ("WARP", dxgi.EnumWarpAdapter().ok())];

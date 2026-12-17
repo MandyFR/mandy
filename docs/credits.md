@@ -163,8 +163,9 @@ What Mandy takes from each project, file by file. The short list is in the READM
 - **[a76374915-coder/smoothlarp](https://github.com/a76374915-coder/smoothlarp)** (GPL-3.0), a fork of
   larpcity/larp: its `1cfbb4d` is the source of the fallback when a pipeline cache file cannot be renamed into place
   (`crates/leonida-gpu/src/pipeline/blobs.rs`, `crates/leonida-gpu/src/pipeline/library.rs`).
-- **[Kosko4578/yotikz](https://github.com/Kosko4578/yotikz)** (GPL-3.0): its `10f0735e7` is the source of the heap buffer
-  views pass shared out to scoped threads (`crates/leonida-gpu/src/viewpass.rs`, `LEONIDA_VIEW_PASS_THREADS`).
+- **[Kosko4578/yotikz](https://github.com/Kosko4578/yotikz)** (GPL-3.0-or-later): its `10f0735e7` is the source of
+  the heap buffer views pass shared out to scoped threads (`crates/leonida-gpu/src/viewpass.rs`,
+  `LEONIDA_VIEW_PASS_THREADS`).
 - **[ka1qux/clancy-larp](https://github.com/ka1qux/clancy-larp)** (GPL-3.0-or-later): its `71d13b05b0` is the source
   of the mip handles' send finding each texture of a burst through a map of their addresses, in place of a look
   through every one before it (`crate::mips::first_seen`, `Host::mips_send` in `crates/leonida-gpu/src/host.rs`);
@@ -229,6 +230,22 @@ What Mandy takes from each project, file by file. The short list is in the READM
   changed; the compaction of prebuilt structures follows its design on the structure records here, itself adapted by
   VODKA from ka1qux's Clancy (`0d66ded8f507`). VODKA credits the small heaps and the fixed chunks to LarpCity (#5691,
   #5692).
+- **[Kosko4578/yotikz](https://github.com/Kosko4578/yotikz)** and
+  **[ka1qux/clancy-larp](https://github.com/ka1qux/clancy-larp)** (GPL-3.0-or-later): the idea of writing the fed
+  graphics heap's announced ranges in place into a `GPU_UPLOAD` buffer instead of sending copies
+  (`LEONIDA_FED_INPLACE`, `crates/leonida-gpu/src/cardwrite.rs`, `crates/leonida-gpu/src/heapfeed.rs`), and the
+  host copies of buffer objects and of taken buffers likewise (`LEONIDA_HOSTCOPY_INPLACE`,
+  `crates/leonida-gpu/src/shadow.rs`). The idea only: written anew here, no code taken.
+- **[larp-more-better/larp-more-better](https://github.com/larp-more-better/larp-more-better)**
+  (GPL-3.0-or-later): its `v0.6.2` (`a712fff`) is the source of four things: the count of fed-heap writes in
+  flight that each send to the copy queue and each host submission waits out (`LEONIDA_FED_INPLACE_WAIT`), the fed
+  heap's writes made outside the feed's lock, into upload memory (`LEONIDA_FED_STAGE_UNLOCKED`) and in place
+  (`LEONIDA_FED_INPLACE_UNLOCKED`, `crates/leonida-gpu/src/heapfeed.rs`), the enqueue's batch shared with helper
+  threads, with its tests (`LEONIDA_FED_INPLACE_HELPERS`, `crates/leonida-gpu/src/heapfeed/fastcopy.rs`), and the
+  aligned AVX2 copy into write-combined memory, with two of its tests (`LEONIDA_FED_INPLACE_AVX2`,
+  `crates/leonida-gpu/src/safecopy.rs`); written here: the switches, the counters, the store fence kept before a
+  write leaves the count, the settle at a change of the card's own ranges, the write-only mapping the helpers go
+  through and the other tests.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
   name replaced by this one's throughout the code.
 - Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this
