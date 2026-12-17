@@ -379,8 +379,8 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
-const PRESET_M: u32 = 13;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the preset requested by default (a lighter model than M).
+const PRESET_DEFAULT: u32 = 11;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -921,25 +921,25 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LEONIDA_DLSS_PRESET`: a letter or the number), else M.
+/// The preset asked (`LEONIDA_DLSS_PRESET`: a letter or the number), else K.
 /// Read once, at NGX's start: a value it does not know is said once.
 fn preset() -> u32 {
     let value = std::env::var("LEONIDA_DLSS_PRESET").ok();
     parse_preset(value.as_deref()).unwrap_or_else(|v| {
         tracing::warn!(
-            "LEONIDA_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
+            "LEONIDA_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset K is asked"
         );
-        PRESET_M
+        PRESET_DEFAULT
     })
 }
 
 /// `LEONIDA_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
 /// and a number is taken as it is if NGX has it (0, its default, to 15).
-/// Unset or blank is M; anything else is the trimmed value, refused.
+/// Unset or blank is K; anything else is the trimmed value, refused.
 fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
     let v = value.unwrap_or("").trim();
     if v.is_empty() {
-        return Ok(PRESET_M);
+        return Ok(PRESET_DEFAULT);
     }
     match v.parse::<u32>() {
         Ok(n @ 0..=15) => Ok(n),
@@ -951,7 +951,7 @@ fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
     }
 }
 
-/// Whether the preset asked is one of DLSS 4.5's models (L, M; M when unset
+/// Whether the preset asked is one of DLSS 4.5's models (L, M; K when unset
 /// or refused, as [`preset`] takes it): for the F3 pill's badge, read without
 /// [`preset`]'s warning.
 pub(crate) fn newer_model() -> bool {
@@ -959,7 +959,7 @@ pub(crate) fn newer_model() -> bool {
 }
 
 fn newer_model_of(value: Option<&str>) -> bool {
-    matches!(parse_preset(value).unwrap_or(PRESET_M), 12 | 13)
+    matches!(parse_preset(value).unwrap_or(PRESET_DEFAULT), 12 | 13)
 }
 
 fn preset_name(preset: u32) -> String {
@@ -1972,7 +1972,7 @@ mod tests {
     fn the_dlss_preset_is_a_letter_or_a_number_ngx_knows_else_refused() {
         // Unset or blank: M, nothing to say.
         for value in [None, Some(""), Some("  "), Some("\t")] {
-            assert_eq!(parse_preset(value), Ok(13), "{value:?}");
+            assert_eq!(parse_preset(value), Ok(11), "{value:?}");
         }
         assert_eq!(parse_preset(Some("L")), Ok(12));
         assert_eq!(parse_preset(Some(" k ")), Ok(11));
@@ -1991,8 +1991,8 @@ mod tests {
 
     #[test]
     fn the_pill_names_dlss_4_5_for_its_models_l_and_m_only() {
-        assert!(newer_model_of(None));
-        for value in ["", "M", " l ", "12", "13", "Z"] {
+        assert!(!newer_model_of(None), "K when unset");
+        for value in ["M", " l ", "12", "13"] {
             assert!(newer_model_of(Some(value)), "{value:?}");
         }
         for value in [Some("K"), Some("J"), Some("0"), Some("11"), Some("O")] {
