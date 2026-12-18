@@ -4,7 +4,7 @@ import { t, tBackend } from '../i18n/index.svelte'
 import type { Notify } from './notify'
 import type { SettingsStore } from './settings.svelte'
 import { setupProblems } from './setupRules'
-import { messageOf } from '../util'
+import { copyText, messageOf } from '../util'
 
 export interface SetupDeps {
   commands: Pick<Commands, 'pcChecks' | 'pcFix' | 'openLink' | 'copyInfo' | 'saveLogs' | 'openLogs'>
@@ -156,7 +156,7 @@ export class SetupStore {
   async copyInfo(): Promise<void> {
     try {
       const text = await this.#deps.commands.copyInfo(this.#deps.settings.config, this.diagnostic)
-      await navigator.clipboard.writeText(text)
+      await copyText(text)
       this.#deps.notify({ tone: 'info', title: t('setup.notice.copied') })
     } catch (error) {
       this.#deps.notify({ tone: 'error', title: t('setup.notice.copy_failed'), body: messageOf(error) })

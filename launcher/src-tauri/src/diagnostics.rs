@@ -394,7 +394,20 @@ pub fn pc_facts() -> PcFacts {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn pc_facts() -> PcFacts {
+    let facts = crate::pcsetup::facts();
+    let hardware = crate::hardware::detect();
+    PcFacts {
+        os: hardware.os().to_owned(),
+        gpu: facts.gpu,
+        vram_gb: facts.vram_gb,
+        driver: hardware.driver().map(str::to_owned),
+        ram_gb: facts.ram_gb,
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn pc_facts() -> PcFacts {
     PcFacts { os: std::env::consts::OS.to_owned(), ..Default::default() }
 }
@@ -608,7 +621,9 @@ pub fn write_zip(dir: &Path, entries: &[(String, Vec<u8>)]) -> Result<PathBuf> {
 
 /// `leonida.exe zip-logs` (the game's logs, settings and crash notes, redacted), with the data and cache folders
 /// PLAY passes; the zip's path, or why there is none.
-fn run_zip_logs(config: &Config) -> Result<PathBuf> {
+fn run_zip_logs(config: &Config, base: &Path) -> Result<PathBuf> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = base;
     let root = process::runtime_dir(&config.paths.leonida_exe)?;
     let mut child = command(&config.paths.leonida_exe);
     child.current_dir(&root);
@@ -619,10 +634,38 @@ fn run_zip_logs(config: &Config) -> Result<PathBuf> {
     }
     child.env("NO_COLOR", "1");
     zip_logs_folders(&mut child, config);
-    let out = child.arg("zip-logs").stdin(std::process::Stdio::null()).output().context("Starting leonida.exe zip-logs")?;
+    #[cfg(target_os = "linux")]
+    let mut child = {
+        let envs: Vec<(String, std::ffi::OsString)> = child
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_os_string())))
+            .collect();
+        crate::linux::wrap_windows_command(
+            config,
+            base,
+            &config.paths.leonida_exe,
+            &root,
+            &["--lang".into(), "en".into(), "zip-logs".into()],
+            &envs,
+            false,
+        )?
+    };
+    #[cfg(not(target_os = "linux"))]
+    child.args(["--lang", "en", "zip-logs"]);
+    let out = child.stdin(std::process::Stdio::null()).output().context("Starting leonida.exe zip-logs")?;
     let stdout = String::from_utf8_lossy(&out.stdout);
-    match parse_zip_path(&stdout) {
+    let parsed = parse_zip_path(&stdout);
+    #[cfg(target_os = "linux")]
+    let parsed = parsed.map(|p| {
+        let prefix = crate::linux::effective_wine_prefix(config, base);
+        let resolved = crate::linux::from_wine_path_in_prefix(&prefix, &p.to_string_lossy());
+        if resolved.is_relative() { root.join(resolved) } else { resolved }
+    });
+    match parsed {
         Some(path) if out.status.success() && path.is_file() => Ok(path),
+        Some(path) if out.status.success() => {
+            bail!("leonida.exe zip-logs wrote to {} which could not be read", path.display())
+        }
         _ => bail!("leonida.exe zip-logs made no zip ({})", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("no message")),
     }
 }
@@ -639,40 +682,83 @@ fn zip_logs_folders(child: &mut std::process::Command, config: &Config) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_logs_dir(config: &Config, base: &Path) -> PathBuf {
+    config
+        .paths
+        .leonida_exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| base.join("logs"), |p| p.join("logs"))
+}
+
+#[cfg(target_os = "linux")]
+fn move_zip_to_logs_dir(src: &Path, logs_dir: &Path) -> PathBuf {
+    if src.parent() == Some(logs_dir) {
+        return src.to_path_buf();
+    }
+    let Some(file_name) = src.file_name() else {
+        return src.to_path_buf();
+    };
+    if fs::create_dir_all(logs_dir).is_err() {
+        return src.to_path_buf();
+    }
+    let dest = logs_dir.join(file_name);
+    if fs::rename(src, &dest).is_err() && fs::copy(src, &dest).is_ok() {
+        let _ = fs::remove_file(src);
+    }
+    if dest.is_file() { dest } else { src.to_path_buf() }
+}
+
 /// Save logs for a bug report: the game's zip with the launcher's files added, or a zip of the launcher's files
 /// alone in its logs folder when leonida.exe could not make one. Returns the zip and, when leonida.exe failed, why.
 pub fn save_logs(config: &Config, base: &Path, diagnostic: bool) -> Result<(PathBuf, Option<String>)> {
     let info = collect_info(config, base, diagnostic);
     let entries = launcher_entries(base, &info);
-    match run_zip_logs(config) {
+    match run_zip_logs(config, base) {
         Ok(path) => {
             append_to_zip(&path, &entries)?;
+            #[cfg(target_os = "linux")]
+            let path = move_zip_to_logs_dir(&path, &linux_logs_dir(config, base));
             Ok((path, None))
         }
-        Err(error) => Ok((write_zip(&base.join("logs"), &entries)?, Some(format!("{error:#}")))),
+        Err(error) => {
+            #[cfg(target_os = "linux")]
+            let logs_dir = linux_logs_dir(config, base);
+            #[cfg(not(target_os = "linux"))]
+            let logs_dir = base.join("logs");
+            Ok((write_zip(&logs_dir, &entries)?, Some(format!("{error:#}"))))
+        }
     }
 }
 
-/// Explorer on `path`: the file selected, or the folder opened.
+/// Explorer (or XDG file manager on Linux) on `path`: the file selected, or the folder opened.
 pub fn reveal(path: &Path) -> Result<()> {
-    let explorer = std::env::var_os("WINDIR")
-        .map(PathBuf::from)
-        .context("The Windows folder could not be located")?
-        .join("explorer.exe");
-    let mut child = command(explorer);
-    if path.is_file() {
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            child.raw_arg(format!("/select,\"{}\"", path.display()));
-        }
-        #[cfg(not(windows))]
-        child.arg(path);
-    } else {
-        child.arg(path);
+    #[cfg(target_os = "linux")]
+    {
+        return crate::linux::reveal_path(path);
     }
-    child.spawn().context("Opening Explorer")?;
-    Ok(())
+    #[cfg(not(target_os = "linux"))]
+    {
+        let explorer = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .context("The Windows folder could not be located")?
+            .join("explorer.exe");
+        let mut child = command(explorer);
+        if path.is_file() {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                child.raw_arg(format!("/select,\"{}\"", path.display()));
+            }
+            #[cfg(not(windows))]
+            child.arg(path);
+        } else {
+            child.arg(path);
+        }
+        child.spawn().context("Opening Explorer")?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -860,5 +946,29 @@ mod tests {
         let mut text = String::new();
         archive.by_name("launcher/launcher.log").unwrap().read_to_string(&mut text).unwrap();
         assert!(text.contains("<user>"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_zip_logs_are_moved_into_install_logs_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let install = dir.path().join("Mandy");
+        let base = dir.path().join("config");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&install).unwrap();
+
+        let src = home.join("leonida-logs-123.zip");
+        fs::write(&src, b"zip-bytes").unwrap();
+
+        let mut config = Config::default();
+        config.paths.leonida_exe = install.join("leonida.exe");
+        let logs_dir = linux_logs_dir(&config, &base);
+        assert_eq!(logs_dir, install.join("logs"));
+
+        let moved = move_zip_to_logs_dir(&src, &logs_dir);
+        assert_eq!(moved, install.join("logs/leonida-logs-123.zip"));
+        assert!(!src.exists());
+        assert_eq!(fs::read(&moved).unwrap(), b"zip-bytes");
     }
 }

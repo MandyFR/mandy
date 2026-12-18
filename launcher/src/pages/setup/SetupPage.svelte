@@ -11,7 +11,7 @@
   import HelpCard from './HelpCard.svelte'
   import SavesCard from './SavesCard.svelte'
   import ThisPc from './ThisPc.svelte'
-  import { messageOf } from '../../lib/util'
+  import { copyText, messageOf } from '../../lib/util'
 
   const { setup, run, prepare, stats, runtimes, motion, settings, notices, hardware, profileActive, recommend } =
     useStores()
@@ -52,7 +52,7 @@
   async function copyRoot(): Promise<void> {
     if (!root) return
     try {
-      await navigator.clipboard.writeText(root)
+      await copyText(root)
       notices.push({ tone: 'info', title: t('setup.runtimes.copied') })
     } catch (error) {
       notices.push({

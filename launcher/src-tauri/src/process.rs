@@ -567,7 +567,36 @@ pub(crate) fn prepare_state_now(
 }
 
 /// How long the launcher waits for a question it asks leonida.exe (`fg-tools`, `recommend`) before it gives up.
+#[cfg(windows)]
 const ASK_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+#[cfg(not(windows))]
+const ASK_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(target_os = "linux")]
+fn wrap_prepared(
+    prepared: &Command,
+    config: &Config,
+    base: &Path,
+    root: &Path,
+    extra_args: &[std::ffi::OsString],
+    diagnostic: bool,
+) -> Result<Command> {
+    let mut args: Vec<std::ffi::OsString> = prepared.get_args().map(|a| a.to_os_string()).collect();
+    args.extend_from_slice(extra_args);
+    let envs: Vec<(String, std::ffi::OsString)> = prepared
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_os_string())))
+        .collect();
+    crate::linux::wrap_windows_command(
+        config,
+        base,
+        Path::new(prepared.get_program()),
+        root,
+        &args,
+        &envs,
+        diagnostic,
+    )
+}
 
 /// The child's output, or None when it has not ended within `limit` (it is then stopped): a question that hangs
 /// leaves its card unshown instead of holding a thread. The pipes are read only until the same limit too: a child
@@ -634,8 +663,20 @@ fn read_pipe(pipe: Option<impl Read + Send + 'static>, done: mpsc::Sender<()>) -
 /// What the game would find for frame generation with PLAY's settings: `leonida.exe fg-tools --json` run with
 /// the same environment (the card, an MFG Unlocker or OptiScaler found beside it, what is chosen and why). None
 /// when this leonida.exe has no such command (an older build) or its answer is not JSON.
-pub fn fg_tools(config: &Config, root: &Path) -> Result<Option<serde_json::Value>> {
+pub fn fg_tools(config: &Config, root: &Path, base: &Path) -> Result<Option<serde_json::Value>> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = base;
     let mut child = question_env(config, root)?;
+    #[cfg(target_os = "linux")]
+    let mut child = wrap_prepared(
+        &child,
+        config,
+        base,
+        root,
+        &["fg-tools".into(), "--json".into()],
+        false,
+    )?;
+    #[cfg(not(target_os = "linux"))]
     child.current_dir(root).env("NO_COLOR", "1").arg("fg-tools").arg("--json");
     let Some(out) = output_within(&mut child, ASK_LIMIT).context("Starting leonida.exe fg-tools")? else {
         return Ok(None);
@@ -652,16 +693,32 @@ pub fn fg_tools(config: &Config, root: &Path) -> Result<Option<serde_json::Value
 /// (apply or decline) that fails or does not end is an error (leonida.exe's last stderr line, or the limit), so the
 /// launcher does not report it as done. It is not proof that nothing was written: an answer stopped at the limit
 /// may have written part of the file, which the launcher reads again.
-pub fn recommend(config: &Config, root: &Path, action: &str) -> Result<Option<serde_json::Value>> {
+pub fn recommend(config: &Config, root: &Path, base: &Path, action: &str) -> Result<Option<serde_json::Value>> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = base;
     let mut child = question_env(config, root)?;
-    child.current_dir(root).env("NO_COLOR", "1").arg("recommend").arg(config.paths.game_dir.join(GAME_EXE));
     let answer = match action {
         "apply" => Some("--apply"),
         "decline" => Some("--decline"),
         _ => None,
     };
-    if let Some(flag) = answer {
-        child.arg(flag);
+    #[cfg(target_os = "linux")]
+    let mut child = {
+        let mut extra: Vec<std::ffi::OsString> = vec![
+            "recommend".into(),
+            config.paths.game_dir.join(GAME_EXE).into_os_string(),
+        ];
+        if let Some(flag) = answer {
+            extra.push(flag.into());
+        }
+        wrap_prepared(&child, config, base, root, &extra, false)?
+    };
+    #[cfg(not(target_os = "linux"))]
+    {
+        child.current_dir(root).env("NO_COLOR", "1").arg("recommend").arg(config.paths.game_dir.join(GAME_EXE));
+        if let Some(flag) = answer {
+            child.arg(flag);
+        }
     }
     let Some(out) = output_within(&mut child, ASK_LIMIT).context("Starting leonida.exe recommend")? else {
         if let Some(flag) = answer {
@@ -751,9 +808,27 @@ pub(crate) fn parse_advanced(text: &str) -> (Vec<(String, String)>, Vec<String>)
 }
 
 fn advanced_name(name: &str) -> bool {
-    name.strip_prefix("LEONIDA_").is_some_and(|rest| {
-        (1..=64).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-    })
+    let valid_chars = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    };
+    if let Some(rest) = name.strip_prefix("LEONIDA_") {
+        return valid_chars(rest);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for prefix in [
+            "VKD3D_", "PROTON_", "WINE", "DXVK_", "RADV_", "MESA_", "AMD_", "DRI_PRIME", "MANGOHUD", "__GL_", "__NV_",
+        ] {
+            if let Some(rest) = name.strip_prefix(prefix) {
+                return (rest.is_empty() && matches!(prefix, "DRI_PRIME" | "MANGOHUD"))
+                    || valid_chars(rest);
+            }
+        }
+    }
+    false
 }
 
 /// The precompile's progress lines leonida.exe writes before the game (Mandy's protocol, MANDY_LAUNCHER=1):
@@ -1347,6 +1422,9 @@ impl Runner {
             if let Some(child) = active.child.as_mut()
                 && child.try_wait()?.is_none()
             {
+                #[cfg(target_os = "linux")]
+                crate::linux::kill_process_group(child);
+                #[cfg(not(target_os = "linux"))]
                 child.kill().context("Stopping leonida.exe")?;
             }
         }
@@ -1414,6 +1492,7 @@ impl Runner {
         };
         drop(active);
         let runner = self.clone();
+        let base_dir = base.to_owned();
         output.message(format!("Starting {}", kind.label()));
         output.record_time(true);
         thread::spawn(move || {
@@ -1431,7 +1510,7 @@ impl Runner {
             output
                 .taken
                 .read_identity(&config, stats::Identity::of);
-            let result = runner.run(first, &config, &root, &mut output);
+            let result = runner.run(first, &config, &root, &base_dir, diagnostic, &mut output);
             let mut active = runner.active.lock().unwrap();
             output.status.active = false;
             let message = run_end(
@@ -1467,15 +1546,22 @@ impl Runner {
         mut first: Command,
         config: &Config,
         root: &Path,
+        base: &Path,
+        diagnostic: bool,
         output: &mut Output,
     ) -> Result<RunReport> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = (base, diagnostic);
         let kind = output.status.kind;
         match kind {
             Kind::Play => {
-                if crate::pcsetup::ensure_gpu_preference(&config.paths.leonida_exe) {
-                    output.note("leonida.exe now runs on the High performance GPU (Windows graphics preference).");
+                #[cfg(windows)]
+                {
+                    if crate::pcsetup::ensure_gpu_preference(&config.paths.leonida_exe) {
+                        output.note("leonida.exe now runs on the High performance GPU (Windows graphics preference).");
+                    }
+                    ensure_nvprofile(&config.paths.leonida_exe, root, output);
                 }
-                ensure_nvprofile(&config.paths.leonida_exe, root, output);
             }
             Kind::Shaders => {
                 // The real precompile: the game's shaders translated and every pipeline of the shipped list made,
@@ -1484,10 +1570,18 @@ impl Runner {
                 shader_args(&mut first, config);
             }
             Kind::Profile => {
+                #[cfg(target_os = "linux")]
+                anyhow::bail!("NVIDIA shader profile is managed automatically on Linux.");
+                #[cfg(not(target_os = "linux"))]
                 first.args([NV_PROFILE, "--check"]);
             }
         };
+        #[cfg(target_os = "linux")]
+        let mut first = wrap_prepared(&first, config, base, root, &[], diagnostic)?;
+        #[cfg(target_os = "linux")]
+        first.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let report = self.execute(first, output)?;
+        #[cfg(windows)]
         if kind == Kind::Profile
             && report.exit.code() == Some(1)
             && !self.active.lock().unwrap().cancelled
@@ -1513,6 +1607,10 @@ impl Runner {
                 .arg("translate")
                 .arg(&config.paths.game_dir)
                 .arg("--pipelines");
+            #[cfg(target_os = "linux")]
+            let mut fallback = wrap_prepared(&fallback, config, base, root, &[], diagnostic)?;
+            #[cfg(target_os = "linux")]
+            fallback.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
             let mut report = self.execute(fallback, output)?;
             report.compatibility_mode = true;
             return Ok(report);
@@ -1547,6 +1645,8 @@ impl Runner {
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
+        #[cfg(target_os = "linux")]
+        let mut saw_radv_warning = false;
         while exit.is_none() || !disconnected {
             let mut lines = Vec::new();
             match receive.recv_timeout(Duration::from_millis(60)) {
@@ -1590,7 +1690,19 @@ impl Runner {
                 unknown_prepare |= unknown_prepare_line(&lower);
             }
             // The progress lines feed the bar only, never the Output panel (one per pipeline: tens of thousands).
-            lines.retain(|line| precompile_progress(&line.text).is_none());
+            lines.retain(|line| {
+                if precompile_progress(&line.text).is_some() {
+                    return false;
+                }
+                #[cfg(target_os = "linux")]
+                if line.source == "stderr" && line.text.contains("radv is not a conformant Vulkan implementation") {
+                    if saw_radv_warning {
+                        return false;
+                    }
+                    saw_radv_warning = true;
+                }
+                true
+            });
             if !lines.is_empty() {
                 output.lines(&lines);
             }
@@ -1709,7 +1821,14 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
     let lower = crash_tail.to_ascii_lowercase();
     match hex {
         0xC000_0005 if kind == Kind::Shaders => {
-            "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.".into()
+            #[cfg(target_os = "linux")]
+            {
+                "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, verify Linux swap and vm.max_map_count in PC Setup, update Mesa/NVIDIA drivers, and close other heavy apps.".into()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.".into()
+            }
         }
         0xC000_0005 => {
             if lower.contains("amdxc64.dll") {
@@ -1726,7 +1845,14 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
             "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, raise the NVIDIA shader heap in Prepare the PC (PLAY asks for it once). On 8 GB GPUs, use Series S and close browsers/overlays. On AMD Radeon, support is still experimental: update your driver, and send us your logs if it keeps happening.".into()
         }
         0xC000_0409 => {
-            "Fail-fast stop (0xC0000409): the game ended itself on a fatal error. Common causes: out of VRAM or of virtual memory (pagefile), or the integrated GPU selected. Set leonida.exe to High Performance GPU in Windows Graphics Settings, use Series S, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
+            #[cfg(target_os = "linux")]
+            {
+                "Fail-fast stop (0xC0000409): the game ended itself on a fatal error. Common causes: out of VRAM or of virtual memory (Linux swap / vm.max_map_count), or the integrated GPU selected. Check Swap and vm.max_map_count in PC Setup, use Series S, and verify PRIME GPU offload.".into()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                "Fail-fast stop (0xC0000409): the game ended itself on a fatal error. Common causes: out of VRAM or of virtual memory (pagefile), or the integrated GPU selected. Set leonida.exe to High Performance GPU in Windows Graphics Settings, use Series S, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
+            }
         }
         0x8000_0003 => {
             if lower.contains("+0x3e42541") {
@@ -1780,7 +1906,14 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     let hint = if lower.contains("887a0005") || lower.contains("887a0006") || lower.contains("887a0007") {
         "The GPU driver reset: on NVIDIA, raise the NVIDIA shader heap in Prepare the PC; use Series S on 8 GB cards, and close browsers and overlays. On AMD Radeon, support is still experimental: update your driver, and send us your logs if it keeps happening."
     } else if lower.contains("8007000e") || lower.contains("bad_alloc") || lower.contains("out of memory") {
-        "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps."
+        #[cfg(target_os = "linux")]
+        {
+            "Out of memory: verify Linux swap and vm.max_map_count in PC Setup and close other heavy apps."
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps."
+        }
     } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {
         "It came from DLSS / Frame Generation: turn off Built-in MFG-Unlocker or Frame Generation and update your NVIDIA driver."
     } else {
@@ -1859,6 +1992,11 @@ mod tests {
         assert!(message.contains("0xC0000409"), "{message}");
         assert!(!message.starts_with("Out of"), "{message}");
         assert!(message.contains("Common causes"), "{message}");
+        #[cfg(target_os = "linux")]
+        for hint in ["vm.max_map_count", "Series S", "PC Setup"] {
+            assert!(message.contains(hint), "{hint}: {message}");
+        }
+        #[cfg(not(target_os = "linux"))]
         for hint in ["High Performance GPU", "Series S", "System Managed"] {
             assert!(message.contains(hint), "{hint}: {message}");
         }

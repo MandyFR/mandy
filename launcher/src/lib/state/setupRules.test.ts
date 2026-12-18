@@ -8,6 +8,8 @@ const PATHS: Paths = {
   dataDir: '',
   cacheDir: '',
   shaderReplace: '',
+  winePrefix: '',
+  protonPath: '',
 }
 
 describe('setupProblems', () => {

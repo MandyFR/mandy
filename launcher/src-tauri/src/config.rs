@@ -34,6 +34,8 @@ pub struct Paths {
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub shader_replace: PathBuf,
+    pub wine_prefix: PathBuf,
+    pub proton_path: PathBuf,
 }
 
 /// The recording threads the game takes (`apps/leonida/src/subrender.rs`): its own 5, up to 8. It reads any other count
@@ -63,6 +65,15 @@ pub struct LaunchOptions {
     /// Mandy's advanced options: LEONIDA_* variables as NAME=value, separated by ; or new lines, passed last at
     /// PLAY (they win over the launcher's own).
     pub advanced: String,
+    /// Linux compatibility runner ("auto", "umu", "proton", "wine").
+    #[serde(default = "default_linux_runner")]
+    pub linux_runner: String,
+    /// Wrap the Linux launch command with Feral GameMode (`gamemoderun`).
+    pub use_gamemode: bool,
+}
+
+fn default_linux_runner() -> String {
+    "auto".into()
 }
 
 impl Default for LaunchOptions {
@@ -82,6 +93,8 @@ impl Default for LaunchOptions {
             display_mode: DEFAULT.into(),
             hdr: "off".into(),
             advanced: String::new(),
+            linux_runner: default_linux_runner(),
+            use_gamemode: false,
         }
     }
 }
@@ -169,6 +182,10 @@ impl Config {
             .unwrap_or_default();
         let data_dir = from_env("LEONIDA_DATA_DIR")
             .unwrap_or_else(|| default_data_dir(beside, &game_dir, base));
+        #[cfg(target_os = "linux")]
+        let wine_prefix = crate::linux::default_wine_prefix(base);
+        #[cfg(not(target_os = "linux"))]
+        let wine_prefix = PathBuf::new();
         Self {
             paths: Paths {
                 game_dir,
@@ -176,6 +193,8 @@ impl Config {
                 data_dir,
                 cache_dir: from_env("LEONIDA_CACHE_DIR").unwrap_or_else(|| default_cache_dir(beside, base)),
                 shader_replace: from_env("LEONIDA_SHADER_REPLACE").unwrap_or_default(),
+                wine_prefix,
+                proton_path: PathBuf::new(),
             },
             launch: LaunchOptions {
                 console: crate::pcsetup::initial_console(vram_bytes).into(),
@@ -293,6 +312,11 @@ impl Config {
         ensure!(
             matches!(options.hdr.as_str(), "off" | "on"),
             "Choose an HDR mode"
+        );
+        ensure!(
+            options.linux_runner.is_empty()
+                || matches!(options.linux_runner.as_str(), "auto" | "umu" | "proton" | "wine"),
+            "Choose a Linux runner"
         );
         ensure!(
             WORKERS.contains(&options.subrender_workers),
@@ -465,6 +489,17 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                 "Select an existing .{ext} file"
             );
         }
+        "winePrefix" => {
+            if !path.as_os_str().is_empty() {
+                writable_dir(path)?;
+            }
+        }
+        "protonPath" => {
+            #[cfg(target_os = "linux")]
+            crate::linux::validate_runner_path(path)?;
+            #[cfg(not(target_os = "linux"))]
+            ensure!(path.as_os_str().is_empty() || absolute(path)?.exists(), "Choose an existing path");
+        }
         _ => anyhow::bail!("Unknown path field"),
     }
     Ok(())
@@ -618,6 +653,7 @@ impl GameSearch<'_> {
 
 /// The usual places a copy of the game is kept: the user's Documents, Desktop, Downloads and Games folders, and the
 /// root, Games, XboxGames and Program Files folders of every drive.
+#[cfg(windows)]
 fn search_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) {
@@ -634,6 +670,36 @@ fn search_roots() -> Vec<PathBuf> {
             roots.push(drive.join(sub));
         }
         roots.push(drive);
+    }
+    roots
+}
+
+#[cfg(not(windows))]
+fn search_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        for sub in ["Games", "Downloads", "Documents", "Desktop", "XboxGames"] {
+            roots.push(home.join(sub));
+        }
+    }
+    if let Ok(entries) = fs::read_dir("/mnt") {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                roots.push(entry.path());
+            }
+        }
+    }
+    if let Some(user) = env::var_os("USER").and_then(|u| u.into_string().ok()) {
+        for media_base in ["/run/media", "/media"] {
+            let user_media = PathBuf::from(media_base).join(&user);
+            if let Ok(entries) = fs::read_dir(&user_media) {
+                for entry in entries.flatten() {
+                    if entry.path().is_dir() {
+                        roots.push(entry.path());
+                    }
+                }
+            }
+        }
     }
     roots
 }

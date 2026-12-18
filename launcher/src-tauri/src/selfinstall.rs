@@ -41,6 +41,8 @@ pub const FOLDER_NAME: &str = "Mandy";
 const LEGACY_FOLDER_NAME: &str = "Mandy";
 /// The launcher's name in the release zip.
 pub const LAUNCHER_EXE: &str = "mandy-launcher.exe";
+#[cfg(not(windows))]
+pub const NATIVE_LAUNCHER: &str = "Mandy";
 const GAME_RUNTIME: &str = "leonida.exe";
 /// The release's folders: what they hold is copied and cleaned with them (still only names the updater takes).
 const RELEASE_FOLDERS: [&str; 3] = ["scripts", "licenses", "shader-replace"];
@@ -134,11 +136,14 @@ impl Places {
         temp_dirs.extend(["TEMP", "TMP"].into_iter().filter_map(env_dir));
         let sync_dirs = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"].into_iter().filter_map(env_dir).collect();
         let portable = exe.parent().is_some_and(|dir| dir.join("launcher-config.json").is_file());
+        #[cfg(windows)]
         let system_drive = env_dir("SystemDrive").map(|drive| {
             let mut root = drive.into_os_string();
             root.push("\\");
             PathBuf::from(root)
         });
+        #[cfg(not(windows))]
+        let system_drive = env_dir("HOME");
         Ok(Self {
             exe,
             system_drive,
@@ -184,11 +189,16 @@ pub fn status(places: &Places) -> Status {
         return status(State::Installed, None);
     }
     if current_dir.join(GAME_RUNTIME).is_file() {
-        let named_as_released = places
-            .exe
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case(LAUNCHER_EXE));
+        let named_as_released = places.exe.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+            #[cfg(windows)]
+            {
+                name.eq_ignore_ascii_case(LAUNCHER_EXE)
+            }
+            #[cfg(not(windows))]
+            {
+                name.eq_ignore_ascii_case(LAUNCHER_EXE) || name.eq_ignore_ascii_case(NATIVE_LAUNCHER)
+            }
+        });
         return if named_as_released { status(State::Offer, Some(Mode::Copy)) } else { status(State::Skip, None) };
     }
     if places.temp_dirs.iter().any(|temp| is_within(&current_dir, temp)) {
@@ -290,7 +300,12 @@ fn drive_space(path: &Path) -> Option<(u64, u64)> {
     Some((free, total))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn drive_space(path: &Path) -> Option<(u64, u64)> {
+    crate::linux::statvfs_space(path)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn drive_space(_path: &Path) -> Option<(u64, u64)> {
     None
 }
@@ -321,7 +336,12 @@ pub fn fixed_drives() -> Vec<Drive> {
         .collect()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn fixed_drives() -> Vec<Drive> {
+    crate::linux::mounted_drives()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn fixed_drives() -> Vec<Drive> {
     Vec::new()
 }
@@ -428,7 +448,11 @@ impl Written {
 /// Returns the files copied (relative).
 pub fn copy_release(from: &Path, to: &Path, progress: Progress<'_>) -> Result<Vec<PathBuf>> {
     let files = release_files_in(from)?;
-    for required in [LAUNCHER_EXE, GAME_RUNTIME] {
+    #[cfg(windows)]
+    let required_files = [LAUNCHER_EXE, GAME_RUNTIME];
+    #[cfg(not(windows))]
+    let required_files = [GAME_RUNTIME];
+    for required in required_files {
         ensure!(
             files.iter().any(|f| f == Path::new(required)),
             "{required} is missing beside the launcher: extract the whole zip again."
@@ -783,9 +807,12 @@ mod tests {
         let default = root.path().join("C").join("Mandy");
         unpacked(&default);
         assert_eq!(status(&places(&default.join(LAUNCHER_EXE), root.path())).state, State::Installed);
-        // The same folder written another way (case) is the same folder.
-        let upper = PathBuf::from(default.to_string_lossy().to_uppercase()).join(LAUNCHER_EXE);
-        assert_eq!(status(&places(&upper, root.path())).state, State::Installed);
+        // The same folder written another way (case) is the same folder on Windows.
+        #[cfg(windows)]
+        {
+            let upper = PathBuf::from(default.to_string_lossy().to_uppercase()).join(LAUNCHER_EXE);
+            assert_eq!(status(&places(&upper, root.path())).state, State::Installed);
+        }
 
         let chosen = root.path().join("D").join("Games").join("Mandy");
         unpacked(&chosen);
@@ -1639,5 +1666,28 @@ mod tests {
         let error = ensure_writable(&file.join("Mandy Launcher")).unwrap_err().to_string();
         assert!(error.contains("cannot write"), "{error}");
         ensure_writable(&root.path().join("ok").join("Mandy Launcher")).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_places_without_leonida_exe_offers_download_into_home_mandy() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home").join("user");
+        let bin = home.join("Downloads").join(NATIVE_LAUNCHER);
+        write(&bin, b"elf");
+        let places = Places {
+            exe: bin,
+            system_drive: Some(home.clone()),
+            drives: vec![Drive { root: home.clone(), free_bytes: 50 * 1024 * 1024 * 1024, total_bytes: 100 * 1024 * 1024 * 1024 }],
+            local_app_data: None,
+            temp_dirs: vec![root.path().join("tmp")],
+            sync_dirs: Vec::new(),
+            configured: None,
+            portable: false,
+        };
+        let s = status(&places);
+        assert_eq!(s.state, State::Offer);
+        assert_eq!(s.mode, Some(Mode::Download));
+        assert_eq!(s.default_dir, home.join(FOLDER_NAME));
     }
 }

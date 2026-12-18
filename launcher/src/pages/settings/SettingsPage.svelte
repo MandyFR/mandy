@@ -21,6 +21,7 @@
   import UpscalingCallout from './UpscalingCallout.svelte'
   import DlssNrSection from './DlssNrSection.svelte'
   import FrameWarpSection from './FrameWarpSection.svelte'
+  import LinuxSection from './LinuxSection.svelte'
   import { provideTouch } from './saveContext'
   import { SETTINGS_TABS, TAB_LABEL } from './tabs'
 
@@ -198,6 +199,9 @@
               <FrameWarpSection />
             {/if}
           </div>
+          {#if tab === 'paths' && section.id === 'folders'}
+            <LinuxSection />
+          {/if}
         {/each}
         {#if tab === 'advanced'}
           {#if otherRows.length > 0}

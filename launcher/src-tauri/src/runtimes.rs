@@ -804,6 +804,10 @@ fn install_one(
 }
 
 fn install_into(app: &AppHandle, client: &Client, package: &Package, current: &Status, dir: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let signer = package.signer;
+    #[cfg(not(windows))]
+    let signer: Option<&str> = None;
     let dir = dir.to_owned();
     let staged = match package.source {
         Source::Archive { url, pin, size } => {
@@ -818,7 +822,7 @@ fn install_into(app: &AppHandle, client: &Client, package: &Package, current: &S
             )?;
             progress(app, package, "Verifying archive files", 0, None);
             // The archive (a temporary file) is deleted once the files are out of it, whatever the checks say.
-            return install_archive(file, &dir, package.members, pin, size, package.signer, authenticode_signer);
+            return install_archive(file, &dir, package.members, pin, size, signer, authenticode_signer);
         }
         Source::Files { base } => {
             let mut staged = Vec::new();
@@ -839,7 +843,7 @@ fn install_into(app: &AppHandle, client: &Client, package: &Package, current: &S
             staged
         }
     };
-    check_signers(&staged, package.signer, authenticode_signer)?;
+    check_signers(&staged, signer, authenticode_signer)?;
     progress(app, package, "Installing verified files", 0, None);
     commit(&dir, staged)
 }
@@ -908,7 +912,11 @@ pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Resu
             );
         }
     }
-    check_signers(&staged, package.signer, authenticode_signer)?;
+    #[cfg(windows)]
+    let signer = package.signer;
+    #[cfg(not(windows))]
+    let signer: Option<&str> = None;
+    check_signers(&staged, signer, authenticode_signer)?;
     commit(&dir, staged)
 }
 

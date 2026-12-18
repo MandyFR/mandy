@@ -11,6 +11,8 @@ export interface Paths {
   dataDir: string
   cacheDir: string
   shaderReplace: string
+  winePrefix: string
+  protonPath: string
 }
 
 export interface LaunchOptions {
@@ -33,6 +35,10 @@ export interface LaunchOptions {
   hdr: string
   /** Mandy's advanced options: LEONIDA_* variables, NAME=value separated by ; or new lines. */
   advanced: string
+  /** Linux compatibility runner (`auto`, `umu`, `proton`, `wine`). */
+  linuxRunner: 'auto' | 'umu' | 'proton' | 'wine'
+  /** Wrap launch with Feral GameMode (`gamemoderun`). */
+  useGamemode: boolean
 }
 
 export interface Theme {
@@ -161,6 +167,7 @@ export interface SelfInstallFallback {
 }
 
 export interface Hardware {
+  platform?: string
   gpu: string | null
   /** The card's PCI vendor (0x10de: NVIDIA), when the adapter said. */
   vendor?: number | null

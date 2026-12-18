@@ -2,7 +2,7 @@
 
 import type { LogLine, ProcessKind } from '../backend/types'
 import { appendCapped, categorize, MAX_LOG_LINES, type ConsoleLine, type LogFilter } from './logBuffer'
-import { clock } from '../util'
+import { clock, copyText } from '../util'
 
 export class ConsoleStore {
   #lines = $state.raw<ConsoleLine[]>([])
@@ -54,6 +54,6 @@ export class ConsoleStore {
   /** The visible lines as "HH:MM:SS source text", one per line. */
   async copyVisible(): Promise<void> {
     const text = this.visible.map((l) => `${clock(l.at)} ${l.source} ${l.text}`).join('\n')
-    await navigator.clipboard.writeText(text)
+    await copyText(text)
   }
 }

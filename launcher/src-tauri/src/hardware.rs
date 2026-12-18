@@ -3,6 +3,7 @@ use serde::Serialize;
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Hardware {
+    pub platform: &'static str,
     pub gpu: Option<String>,
     /// The card's PCI vendor (0x10de: NVIDIA): what the interface goes by, as a name can be anything.
     vendor: Option<u32>,
@@ -140,6 +141,7 @@ pub fn detect() -> Hardware {
             .to_owned()
     });
     Hardware {
+        platform: std::env::consts::OS,
         series: adapter
             .as_ref()
             .and_then(|desc| series(gpu.as_deref().unwrap_or_default(), desc.VendorId, desc.DeviceId)),
@@ -153,9 +155,35 @@ pub fn detect() -> Hardware {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn detect() -> Hardware {
+    let gpus = crate::linux::detect_gpus();
+    let primary = gpus.into_iter().next();
+    let (gpu, vendor, series, vram_bytes, driver, ids) = match primary {
+        Some(card) => {
+            let s = self::series(&card.name, card.vendor, card.device);
+            let ids = (card.vendor != 0).then_some((card.vendor, card.device, card.driver_id));
+            (Some(card.name), Some(card.vendor), s, card.vram_bytes, card.driver, ids)
+        }
+        None => (None, None, None, None, None, None),
+    };
+    Hardware {
+        platform: std::env::consts::OS,
+        gpu,
+        vendor,
+        series,
+        vram_bytes,
+        logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
+        os: crate::linux::detect_os(),
+        driver,
+        ids,
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn detect() -> Hardware {
     Hardware {
+        platform: std::env::consts::OS,
         gpu: None,
         vendor: None,
         series: None,

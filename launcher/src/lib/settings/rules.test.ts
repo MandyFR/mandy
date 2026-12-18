@@ -47,6 +47,8 @@ const defaultLaunch: LaunchOptions = {
   displayMode: 'default',
   hdr: 'off',
   advanced: '',
+  linuxRunner: 'auto',
+  useGamemode: false,
 }
 
 const def = (key: string, extra: Partial<Definition> = {}): Definition => ({

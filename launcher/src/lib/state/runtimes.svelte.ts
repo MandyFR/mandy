@@ -202,7 +202,8 @@ export class RuntimesStore {
     const root = this.#deps.config().paths.leonidaExe.replace(/[\\/][^\\/]+$/, '')
     if (!root) return
     const found = this.#packages.find((p) => p.id === id)
-    const target = found && found.status !== 'Missing' && found.folder ? `${root}\\${found.folder}` : root
+    const sep = root.startsWith('/') ? '/' : '\\'
+    const target = found && found.status !== 'Missing' && found.folder ? `${root}${sep}${found.folder}` : root
     const title = found
       ? t('runtimes.folder.package_title', { name: tBackend(found.title), folder: target })
       : t('runtimes.folder.title', { folder: root })

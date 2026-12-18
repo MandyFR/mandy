@@ -4,6 +4,8 @@ mod config;
 mod diagnostics;
 mod foreground;
 mod hardware;
+#[cfg(target_os = "linux")]
+mod linux;
 mod mods;
 mod pcsetup;
 mod process;
@@ -445,7 +447,8 @@ fn runtime_root(state: &Launcher, config: &Config) -> PathBuf {
 #[tauri::command]
 async fn pc_checks(state: State<'_, Launcher>, config: Config, console: String, texture: String) -> Reply<Vec<pcsetup::Check>> {
     let root = runtime_root(&state, &config);
-    async_runtime::spawn_blocking(move || pcsetup::run_checks(&config, &root, &console, &texture))
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || pcsetup::run_checks(&config, &root, &base, &console, &texture))
         .await
         .map_err(|error| error.to_string())
 }
@@ -453,7 +456,8 @@ async fn pc_checks(state: State<'_, Launcher>, config: Config, console: String, 
 #[tauri::command]
 async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply<String> {
     let root = runtime_root(&state, &config);
-    let result = async_runtime::spawn_blocking(move || pcsetup::apply(&id, &config, &root))
+    let base = state.base.clone();
+    let result = async_runtime::spawn_blocking(move || pcsetup::apply(&id, &config, &root, &base))
         .await
         .map_err(|error| error.to_string())?;
     reply(result)
@@ -464,7 +468,8 @@ async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply
 #[tauri::command]
 async fn fg_tools(state: State<'_, Launcher>, config: Config) -> Reply<Option<serde_json::Value>> {
     let root = runtime_root(&state, &config);
-    async_runtime::spawn_blocking(move || process::fg_tools(&config, &root).ok().flatten())
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || process::fg_tools(&config, &root, &base).ok().flatten())
         .await
         .map_err(|error| error.to_string())
 }
@@ -473,7 +478,8 @@ async fn fg_tools(state: State<'_, Launcher>, config: Config) -> Reply<Option<se
 #[tauri::command]
 async fn recommend(state: State<'_, Launcher>, config: Config, action: String) -> Reply<Option<serde_json::Value>> {
     let root = runtime_root(&state, &config);
-    async_runtime::spawn_blocking(move || process::recommend(&config, &root, &action))
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || process::recommend(&config, &root, &base, &action))
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| format!("{error:#}"))
@@ -606,17 +612,27 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
         selfinstall::Mode::Copy if selfinstall::same_dir(&target, &status.current_dir) => None,
         selfinstall::Mode::Copy => {
             selfinstall::copy_release(&status.current_dir, &target, &progress)?;
+            #[cfg(not(windows))]
+            {
+                install_native_binary(&places.exe, &target)?;
+                let _ = fs::remove_file(target.join(selfinstall::LAUNCHER_EXE));
+            }
             Some(selfinstall::Leftover::Folder(status.current_dir.clone()))
         }
         selfinstall::Mode::Download => {
+            #[cfg(windows)]
             let (_, sha256) = selfinstall::file_digest(&places.exe)?;
             let fetch = updater::HttpFetch(updater::http_client(std::time::Duration::from_secs(300))?);
             // The running exe is the very mandy-launcher.exe the release puts there (a standalone saved under that
             // name in its install folder): it moves aside first (Windows lets a running exe be renamed; the next
             // start removes the .old), and comes back if the download fails. Nothing is then left to clean up.
+            #[cfg(windows)]
             let installed_exe = target.join(selfinstall::LAUNCHER_EXE);
+            #[cfg(windows)]
             let is_installed_exe = selfinstall::same_dir(&places.exe, &installed_exe);
+            #[cfg(windows)]
             let aside = places.exe.with_extension("exe.old");
+            #[cfg(windows)]
             if is_installed_exe {
                 let _ = fs::remove_file(&aside);
                 fs::rename(&places.exe, &aside).with_context(|| format!("Moving {} aside", places.exe.display()))?;
@@ -641,18 +657,35 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
                 }
                 selfinstall::install_release(&fetch, &release, &target, &progress)
             });
+            #[cfg(windows)]
             if let Err(error) = download {
                 if is_installed_exe && !installed_exe.exists() {
                     let _ = fs::rename(&aside, &places.exe);
                 }
                 return Err(error);
             }
-            (!is_installed_exe).then(|| selfinstall::Leftover::Standalone { exe: places.exe.clone(), sha256 })
+            #[cfg(not(windows))]
+            {
+                download?;
+                let _ = fs::remove_file(target.join(selfinstall::LAUNCHER_EXE));
+                install_native_binary(&places.exe, &target)?;
+            }
+            #[cfg(windows)]
+            {
+                (!is_installed_exe).then(|| selfinstall::Leftover::Standalone { exe: places.exe.clone(), sha256 })
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
         }
     };
     let old_dir = (mode == selfinstall::Mode::Copy).then_some(status.current_dir.as_path());
     remember_install(&state.base, &target, old_dir);
+    #[cfg(windows)]
     let launcher = target.join(selfinstall::LAUNCHER_EXE);
+    #[cfg(not(windows))]
+    let launcher = target.join(selfinstall::NATIVE_LAUNCHER);
     progress("restarting", "Starting the installed Mandy…".to_owned(), 0, None);
     process::command(&launcher)
         .args(leftover.map(|l| l.args()).unwrap_or_default())
@@ -660,6 +693,18 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
         .spawn()
         .with_context(|| format!("Starting {}", launcher.display()))?;
     app.exit(0);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn install_native_binary(current_exe: &Path, target: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dest = target.join(selfinstall::NATIVE_LAUNCHER);
+    if !selfinstall::same_dir(current_exe, &dest) {
+        fs::copy(current_exe, &dest).with_context(|| format!("Copying {} to {}", current_exe.display(), dest.display()))?;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("Marking {} executable", dest.display()))?;
+    }
     Ok(())
 }
 
@@ -726,15 +771,22 @@ fn open_link(name: String) -> Reply<()> {
 }
 
 fn open_in_browser(url: &str) -> Result<()> {
-    let explorer = std::env::var_os("WINDIR")
-        .map(PathBuf::from)
-        .context("The Windows folder could not be located")?
-        .join("explorer.exe");
-    process::command(explorer)
-        .arg(url)
-        .spawn()
-        .context("Opening the link in your browser")?;
-    Ok(())
+    #[cfg(target_os = "linux")]
+    {
+        return crate::linux::open_url(url);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let explorer = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .context("The Windows folder could not be located")?
+            .join("explorer.exe");
+        process::command(explorer)
+            .arg(url)
+            .spawn()
+            .context("Opening the link in your browser")?;
+        Ok(())
+    }
 }
 
 /// Mandy's "Clear shader cache": what the game made in the cache folder (translated shaders, pipeline blobs,
@@ -745,7 +797,10 @@ fn clear_shader_cache(state: State<'_, Launcher>, config: config::Config) -> Rep
     let _guard = state.operations.lock().unwrap_or_else(|e| e.into_inner());
     reply((|| {
         anyhow::ensure!(!state.runner.busy(), "Close the game first: its cache is in use.");
+        #[cfg(windows)]
         let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        #[cfg(not(windows))]
+        let profile = std::env::var_os("HOME").map(PathBuf::from);
         clear_cache(&config, &state.base, profile.as_deref())
     })())
 }
@@ -881,19 +936,34 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
     reply((|| {
         let logs = state.base.join("logs");
         fs::create_dir_all(&logs).context("Creating the logs folder")?;
-        let explorer = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .context("The Windows folder could not be located")?
-            .join("explorer.exe");
-        process::command(explorer)
-            .arg(logs)
-            .spawn()
-            .context("Opening the logs folder")?;
-        Ok(())
+        #[cfg(target_os = "linux")]
+        {
+            return crate::linux::open_dir(&logs);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let explorer = std::env::var_os("WINDIR")
+                .map(PathBuf::from)
+                .context("The Windows folder could not be located")?
+                .join("explorer.exe");
+            process::command(explorer)
+                .arg(logs)
+                .spawn()
+                .context("Opening the logs folder")?;
+            Ok(())
+        }
     })())
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("GST_PLUGIN_FEATURE_RANK").is_none() {
+        // VA-API H.264 DMA-BUF frames render black in WebKitGTK on Wayland/AMD; use software H.264 decode instead.
+        // SAFETY: single-threaded process startup before Tauri/WebKitGTK spawns any threads.
+        unsafe {
+            std::env::set_var("GST_PLUGIN_FEATURE_RANK", "vah264dec:NONE,vaapidecodebin:NONE,vaapih264dec:NONE");
+        }
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -920,14 +990,30 @@ fn main() {
                 file_check: Arc::default(),
                 file_check_cancel: Arc::default(),
             });
-            let window = &app.config().app.windows[0];
-            let window = tauri::WebviewWindowBuilder::from_config(app, window)?
+            let window_cfg = &app.config().app.windows[0];
+            let initial_monitor = app
+                .primary_monitor()
+                .ok()
+                .flatten()
+                .or_else(|| app.available_monitors().ok().and_then(|mut m| m.drain(..).next()));
+            let mut builder = tauri::WebviewWindowBuilder::from_config(app, window_cfg)?
                 .data_directory(webview_data)
-                .visible(false)
-                .build()?;
+                .visible(false);
+            if let Some(monitor) = initial_monitor {
+                let scale = monitor.scale_factor().max(0.5);
+                let area = monitor.work_area().size;
+                let (width, height) = window_size(f64::from(area.width) / scale, f64::from(area.height) / scale);
+                builder = builder.inner_size(width, height);
+            }
+            let window = builder.build()?;
             // Sized to the screen it opens on (a share of its work area, between the configured size and a cap),
             // then centred, before it is shown: no jump on a small laptop or a 4K screen.
-            if let Ok(Some(monitor)) = window.current_monitor() {
+            if let Some(monitor) = window
+                .current_monitor()
+                .ok()
+                .flatten()
+                .or_else(|| window.primary_monitor().ok().flatten())
+            {
                 let scale = monitor.scale_factor().max(0.5);
                 let area = monitor.work_area().size;
                 let (width, height) = window_size(f64::from(area.width) / scale, f64::from(area.height) / scale);
@@ -1118,6 +1204,7 @@ mod tests {
     }
 
     /// Windows paths ignore letter case: a parent of the saves typed in other letters is still their parent.
+    #[cfg(windows)]
     #[test]
     fn clear_refuses_a_parent_of_the_saves_typed_in_other_letters() {
         let layout = Layout::new();
@@ -1163,7 +1250,8 @@ mod tests {
     #[test]
     fn clear_refuses_a_drive_root() {
         let layout = Layout::new();
-        let root: PathBuf = layout.at("Mandy").components().take(2).collect();
+        let take = if cfg!(windows) { 2 } else { 1 };
+        let root: PathBuf = layout.at("Mandy").components().take(take).collect();
         let refused = layout.refused(&root.to_string_lossy());
         assert_eq!(refused, "The cache folder is a drive's root: nothing was deleted.", "{}", root.display());
     }
@@ -1242,8 +1330,13 @@ mod tests {
         let layout = Layout::new();
         let cache = fs::canonicalize(layout.at("Mandy/cache")).unwrap();
         assert_eq!(layout.clear("").unwrap(), Some(cache.clone()));
-        let typed = layout.at("Mandy/cache").to_string_lossy().to_uppercase();
-        assert_eq!(layout.clear(&typed).unwrap(), Some(cache));
+        #[cfg(windows)]
+        {
+            let typed = layout.at("Mandy/cache").to_string_lossy().to_uppercase();
+            assert_eq!(layout.clear(&typed).unwrap(), Some(cache));
+        }
+        #[cfg(not(windows))]
+        let _ = cache;
         fs::create_dir_all(layout.at("Games/GTA6/cache/shaders")).unwrap();
         assert!(layout.clear(&layout.at("Games/GTA6/cache").to_string_lossy()).unwrap().is_some());
         assert_eq!(layout.clear(&layout.at("Nowhere").to_string_lossy()).unwrap(), None);

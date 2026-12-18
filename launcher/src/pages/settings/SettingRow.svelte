@@ -53,9 +53,13 @@
   // and the recommended-settings card read the same text: `rowLabel`, `rowHint`).
   const label = $derived(rowLabel(row, ctx.definitions))
 
+  const isLinuxNvProfile = $derived(
+    row.source.kind === 'action' && row.source.key === 'nvProfile' && stores.hardware.current?.platform === 'linux',
+  )
   // The driver profile is NVIDIA's: a card whose name is not known yet is taken for NVIDIA (`isNvidiaOrUnknown`).
   const noProfile = $derived(
-    row.source.kind === 'action' && row.source.key === 'nvProfile' && !isNvidiaOrUnknown(stores.hardware.current),
+    isLinuxNvProfile ||
+      (row.source.kind === 'action' && row.source.key === 'nvProfile' && !isNvidiaOrUnknown(stores.hardware.current)),
   )
 
   // Interface size: the window caps the zoom (`zoomFor`); a size it cannot give says what it is limited to.
@@ -99,15 +103,17 @@
       ? t(row.off)
       : xefgNote
         ? t('settings.upscaling.xefg.two_times')
-        : noProfile
-          ? t('settings.paths.nvProfile.not_nvidia')
-          : ps5Pro !== null
-            ? ps5Pro
-            : row.hint
-              ? rowHint(row, ctx.definitions)
-              : capped !== null
-                ? t('settings.paths.uiSize.capped', { pct: Math.round(capped * 100) })
-                : '',
+        : isLinuxNvProfile
+          ? t('settings.paths.nvProfile.linux')
+          : noProfile
+            ? t('settings.paths.nvProfile.not_nvidia')
+            : ps5Pro !== null
+              ? ps5Pro
+              : row.hint
+                ? rowHint(row, ctx.definitions)
+                : capped !== null
+                  ? t('settings.paths.uiSize.capped', { pct: Math.round(capped * 100) })
+                  : '',
   )
   const text = $derived(String(current.value))
   // The game's F1 menu choice of a launch option the launcher leaves at its default (display mode, budgets, MFG

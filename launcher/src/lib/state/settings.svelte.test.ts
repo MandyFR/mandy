@@ -19,6 +19,8 @@ const launch: LaunchOptions = {
   displayMode: 'default',
   hdr: 'off',
   advanced: '',
+  linuxRunner: 'auto',
+  useGamemode: false,
 }
 
 const config: Config = {
@@ -28,6 +30,8 @@ const config: Config = {
     dataDir: 'C:/data',
     cacheDir: 'C:/cache',
     shaderReplace: '',
+    winePrefix: '',
+    protonPath: '',
   },
   launch,
   theme: { preset: 'mandy', colors: { accent: '#ff0066' } },

@@ -9,6 +9,37 @@ export function messageOf(error: unknown): string {
 
 const pad = (n: number): string => String(n).padStart(2, '0')
 
+/**
+ * Puts `text` on the clipboard. The Clipboard API first; when the webview refuses it (WebKitGTK on Linux denies it
+ * outside a direct user gesture, e.g. after an await), a hidden text area and `execCommand('copy')`, which it allows.
+ * Rejects with the first error when both fail.
+ */
+export async function copyText(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text)
+    return
+  } catch (error) {
+    if (typeof document === 'undefined' || !legacyCopy(text)) throw error
+  }
+}
+
+function legacyCopy(text: string): boolean {
+  const area = document.createElement('textarea')
+  area.value = text
+  area.setAttribute('readonly', '')
+  area.style.position = 'fixed'
+  area.style.opacity = '0'
+  document.body.appendChild(area)
+  area.select()
+  try {
+    return document.execCommand('copy')
+  } catch {
+    return false
+  } finally {
+    area.remove()
+  }
+}
+
 /** HH:MM:SS of a time (ms since the epoch), in local time: a console line's arrival. */
 export function clock(at: number): string {
   const d = new Date(at)

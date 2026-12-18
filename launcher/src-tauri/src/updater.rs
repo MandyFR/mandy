@@ -14,7 +14,9 @@ use tauri::{AppHandle, Emitter};
 use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
-use crate::{config::Config, process};
+#[cfg(windows)]
+use crate::process;
+use crate::config::Config;
 
 /// Where releases are published: Mandy's Forgejo first, and Mandy's GitHub repository ([`GITHUB_REPO`]) as a fallback
 /// used only when the Forgejo cannot be reached (a connection that fails, a timeout, or an HTTP 5xx answer: see
@@ -1094,6 +1096,8 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
             .map(Path::to_owned)
             .or_else(|| current_exe.parent().map(Path::to_owned))
             .context("Could not determine Mandy install directory")?
+    } else if cfg!(target_os = "linux") {
+        base.join("bin")
     } else {
         current_exe
             .parent()
@@ -1129,29 +1133,52 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
         }
     }
 
-    let mut relaunch_target = current_exe.clone();
-    if let Some(new_launcher) = launcher_bytes {
-        self_replace_executable(&current_exe, &new_launcher)?;
-        let canonical_launcher = install_dir.join("mandy-launcher.exe");
-        if canonical_launcher != current_exe {
-            let _ = write_atomic_file(&canonical_launcher, &new_launcher);
-            relaunch_target = canonical_launcher;
+    #[cfg(not(windows))]
+    {
+        let _ = launcher_bytes;
+        if core_exe.as_os_str().is_empty()
+            && install_dir.join("leonida.exe").is_file()
+            && let Ok(mut cfg) = Config::load(base)
+        {
+            cfg.paths.leonida_exe = install_dir.join("leonida.exe");
+            let _ = cfg.save(base);
         }
+        emit_progress(
+            app,
+            "done",
+            format!("Updated runtime files to v{}", info.latest_version),
+            0,
+            None,
+        );
+        return Ok(UpdateInfo { update_available: false, ..info });
     }
 
-    emit_progress(
-        app,
-        "restarting",
-        format!("Updated to v{} — restarting Mandy…", info.latest_version),
-        0,
-        None,
-    );
+    #[cfg(windows)]
+    {
+        let mut relaunch_target = current_exe.clone();
+        if let Some(new_launcher) = launcher_bytes {
+            self_replace_executable(&current_exe, &new_launcher)?;
+            let canonical_launcher = install_dir.join("mandy-launcher.exe");
+            if canonical_launcher != current_exe {
+                let _ = write_atomic_file(&canonical_launcher, &new_launcher);
+                relaunch_target = canonical_launcher;
+            }
+        }
 
-    process::command(&relaunch_target)
-        .spawn()
-        .with_context(|| format!("Relaunching {}", relaunch_target.display()))?;
-    app.exit(0);
-    Ok(info)
+        emit_progress(
+            app,
+            "restarting",
+            format!("Updated to v{} — restarting Mandy…", info.latest_version),
+            0,
+            None,
+        );
+
+        process::command(&relaunch_target)
+            .spawn()
+            .with_context(|| format!("Relaunching {}", relaunch_target.display()))?;
+        app.exit(0);
+        Ok(info)
+    }
 }
 
 #[cfg(test)]
