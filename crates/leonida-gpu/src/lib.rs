@@ -19,6 +19,8 @@
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
 mod submitzones;
+mod submitpath;
+mod buswrite;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;

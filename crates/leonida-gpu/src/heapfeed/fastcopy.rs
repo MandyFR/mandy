@@ -204,7 +204,7 @@ impl Pool {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(super) fn has_helpers(&self) -> bool {
         self.helpers > 0
     }
@@ -477,7 +477,7 @@ mod tests {
     }
 
     #[test]
-    fn flag_parsing_defaults_off_and_accepts_case_insensitive_opt_in() {
+    fn the_helper_count_has_its_default_and_its_cap() {
         // (The switch itself is read by `crate::perf_flags`, whose tests
         // hold its values; here, the count of helpers.)
         assert_eq!(parse_count(None, 2, 8), 2);

@@ -369,6 +369,10 @@ fn submit_cut(this: This, lists: &[This]) {
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
     release_held(false, Releaser::Queue);
+    // Whatever of this submission ran on this thread took its enqueue mark
+    // already; what is still held runs later, maybe on another thread: the
+    // mark is dropped (`crate::submitpath`).
+    crate::submitpath::lists_held();
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
@@ -775,6 +779,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         leonida_tracy::title_thread_name("title: submits");
+        // This thread hands the title's lists over in this frame: its
+        // write-lock closes count as the submitters' (`crate::submitpath`).
+        crate::submitpath::title_submits(presented());
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
         crate::passes::submitted(
