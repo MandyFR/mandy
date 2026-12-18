@@ -552,6 +552,7 @@
         "status.fg_ditto_active": "DittoSR génère {0} image(s) par frame ({1}x).",
         "status.fg_dlss_active": "DLSS génère {0} image(s) par frame ({1}x).",
         "status.fg_fsr_active": "FSR génère {0} image(s) par frame ({1}x), via {2}.",
+        "status.fg_held_optiscaler": "En pause pour cette session : OptiScaler génère déjà ses propres images, et deux générateurs à la fois feraient saccader l'image. Choisissez une valeur ici pour l'activer quand même, ou définissez LEONIDA_FRAME_GENERATION.",
         "status.fg_most": "Maximum {0}x.",
         "status.fg_mvfg_active": "MVFG génère {0} image(s) par frame ({1}x).",
         "status.fg_needs_upscaler": "Nécessite l'upscaler de la couche (DLSS ou FSR).",

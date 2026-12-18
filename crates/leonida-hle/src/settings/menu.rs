@@ -334,6 +334,16 @@ fn clamp_for_xefg(s: &mut State) {
     }
 }
 
+/// The player picks a value of option `o` on its row: for frame generation,
+/// that is asking for leonida's own, so a hold for OptiScaler generating by
+/// itself is lifted (`leonida_gpu::dlssfg::player_chose`). An import, a preset
+/// or the recommended settings do not come here.
+pub(super) fn player_picked(s: &State, o: usize) {
+    if s.opts[o].def.target == Target::FrameGeneration {
+        leonida_gpu::dlssfg::player_chose();
+    }
+}
+
 /// Whether the menu is shown (the map's mouse stays out of the way while it is).
 pub fn is_open() -> bool {
     super::menu_open()

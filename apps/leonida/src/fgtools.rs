@@ -457,6 +457,10 @@ pub struct Plan {
     /// The sentence for the menu's frame generation status
     /// (`leonida_hle::mfg::set_optiscaler`) when OptiScaler is there.
     pub note: Option<String>,
+    /// leonida's frame generation is held off for the run
+    /// (`leonida_gpu::dlssfg::hold_for_optiscaler`): OptiScaler generates
+    /// frames by itself and the player did not ask for leonida's as well.
+    pub hold_fg: bool,
 }
 
 /// What [`plan`] knows of the run.
@@ -471,6 +475,20 @@ pub struct Run<'a> {
     /// Streamline's files: found, or the first one missing
     /// (`leonida_hle::slfg::find_runtime`).
     pub streamline: Result<(), &'a leonida_hle::slfg::MissingFile>,
+    /// The player asked for leonida's frame generation for this start:
+    /// `LEONIDA_FRAME_GENERATION` is set ([`fg_asked_by_env`]). A count in
+    /// `settings.ini` is not that: the recommended settings write the same
+    /// line as the player or the menu does, so it cannot say who chose it.
+    pub fg_explicit: bool,
+}
+
+/// The variable that asks for leonida's frame generation at the start.
+pub const FG_VAR: &str = "LEONIDA_FRAME_GENERATION";
+
+/// [`FG_VAR`]'s value counts as the player's own choice: set and not empty
+/// (an empty variable is unset, as for the menu).
+pub fn fg_asked_by_env(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| !v.to_string_lossy().trim().is_empty())
 }
 
 const GUIDE: &str = "docs/frame-generation.md";
@@ -487,7 +505,9 @@ fn names_other_backend(backend: Option<&str>) -> bool {
 ///   Streamline backend is picked unless a backend is named; a named `ngx`
 ///   backend or a missing Streamline file is warned of (OptiScaler then sees
 ///   no frame generation).
-/// - OptiScaler generating by itself: said, with what to keep off.
+/// - OptiScaler generating by itself (`Route::ItsOwn`): leonida's frame
+///   generation is held off for the run ([`Plan::hold_fg`]) unless the
+///   player asked for it with [`FG_VAR`]; either way it is warned of.
 /// - A DLSS preset forced in `OptiScaler.ini`: warned of, since it overrides
 ///   leonida's and is the first thing to undo if the picture shimmers.
 /// - An external unlocker on RTX 20/30 without OptiScaler's DLSS-G route: its
@@ -576,15 +596,27 @@ pub fn plan(optiscaler: Option<Option<&OptiIni>>, run: Run) -> Plan {
                         );
                     }
                 }
-                Route::ItsOwn => {
+                Route::ItsOwn if run.fg_explicit => {
                     say(
-                        Level::Info,
+                        Level::Warn,
                         format!(
-                            "OptiScaler generates frames by itself (FGInput={input}, FGOutput={output}): keep leonida's frame generation off, or both generate"
+                            "OptiScaler generates frames by itself (FGInput={input}, FGOutput={output}) and {FG_VAR} asks for leonida's as well: both generate, so frames come out of step; unset {FG_VAR} or turn OptiScaler's off ([FrameGen] Enabled=false) ({GUIDE})"
                         ),
                     );
                     plan.note = Some(format!(
-                        "OptiScaler: generates frames by itself (FGInput={input}); keep this setting off."
+                        "OptiScaler: generates frames by itself (FGInput={input}), and {FG_VAR} keeps this setting on too: both generate."
+                    ));
+                }
+                Route::ItsOwn => {
+                    plan.hold_fg = true;
+                    say(
+                        Level::Warn,
+                        format!(
+                            "OptiScaler generates frames by itself (FGInput={input}, FGOutput={output}): leonida's frame generation is paused for this session so that only one generates; to run both anyway, set {FG_VAR} (2x to 6x) or pick a count in F1 while playing ({GUIDE})"
+                        ),
+                    );
+                    plan.note = Some(format!(
+                        "OptiScaler: generates frames by itself (FGInput={input}), so this setting is paused for this session."
                     ));
                 }
             }
@@ -790,11 +822,12 @@ pub fn report_json(
         })
         .collect();
     format!(
-        "{{\"card\":\"{}\",\"mfg_unlocker\":{unlocker_found},\"optiscaler\":{opti_found},\"chosen\":{{\"mfg_unlocker\":{},\"mfg_unlocker_why\":\"{}\",\"backend\":{},\"backend_why\":\"{backend_why}\"}},\"note\":{},\"lines\":[{}],\"summary\":{}}}",
+        "{{\"card\":\"{}\",\"mfg_unlocker\":{unlocker_found},\"optiscaler\":{opti_found},\"chosen\":{{\"mfg_unlocker\":{},\"mfg_unlocker_why\":\"{}\",\"backend\":{},\"backend_why\":\"{backend_why}\",\"frame_generation_held\":{}}},\"note\":{},\"lines\":[{}],\"summary\":{}}}",
         card_word(arch),
         unlocker.wanted(),
         unlocker.word(),
         json_str(&backend_name),
+        plan.hold_fg,
         json_opt(plan.note.as_deref()),
         lines.join(","),
         json_str(&summary(found, arch, unlocker, backend, named))
@@ -1110,6 +1143,7 @@ mod tests {
             arch,
             backend: Option::None,
             streamline: Ok(()),
+            fg_explicit: false,
         }
     }
 
@@ -1231,7 +1265,6 @@ mod tests {
         let ini = parse_ini("[FrameGen]\nEnabled=true\nFGInput=upscaler\nFGOutput=fsrfg\n");
         let plan = plan(Some(Some(&ini)), run(false, Arch::Other));
         assert!(!plan.streamline);
-        assert!(warnings(&plan).is_empty());
         assert!(
             plan.note
                 .as_deref()
@@ -1239,6 +1272,74 @@ mod tests {
             "{:?}",
             plan.note
         );
+    }
+
+    /// OptiScaler generating by itself, and leonida's frame generation not
+    /// asked for by the variable (a count in settings.ini, the recommended
+    /// settings' 2x, or none): held off for the run, with a warning that says
+    /// how to have it anyway.
+    #[test]
+    fn optiscaler_generating_by_itself_holds_leonidas_unless_asked_for() {
+        let ini = parse_ini("[FrameGen]\nEnabled=true\nFGInput=fsrfg\nFGOutput=xefg\n[XeFG]\nInterpolationCount=3\n");
+        assert_eq!(ini.route(), Route::ItsOwn);
+        for arch in [Arch::Blackwell, Arch::Ada, Arch::AmpereTuring, Arch::Other] {
+            let held = plan(Some(Some(&ini)), run(false, arch));
+            assert!(held.hold_fg && !held.streamline, "{arch:?}");
+            let warned = warnings(&held);
+            assert!(
+                warned.iter().any(|w| w.contains("paused for this session")
+                    && w.contains(FG_VAR)
+                    && w.contains("F1")),
+                "{warned:?}"
+            );
+            assert!(held.note.as_deref().is_some_and(|n| n.contains("paused")), "{:?}", held.note);
+
+            let asked = plan(
+                Some(Some(&ini)),
+                Run {
+                    fg_explicit: true,
+                    ..run(false, arch)
+                },
+            );
+            assert!(!asked.hold_fg && !asked.streamline, "{arch:?}");
+            assert!(
+                warnings(&asked).iter().any(|w| w.contains("both generate") && w.contains(FG_VAR)),
+                "{:?}",
+                asked.lines
+            );
+        }
+    }
+
+    /// Every other case is as before: nothing is held, whatever the variable.
+    #[test]
+    fn only_optiscalers_own_route_holds_frame_generation() {
+        let through = parse_ini(SETUP_INI);
+        let off = parse_ini("[FrameGen]\nEnabled=false\nFGInput=fsrfg\nFGOutput=xefg\n");
+        let inis: [Option<Option<&OptiIni>>; 4] =
+            [Option::None, Some(Option::None), Some(Some(&through)), Some(Some(&off))];
+        for optiscaler in inis {
+            for fg_explicit in [false, true] {
+                for arch in [Arch::Ada, Arch::AmpereTuring] {
+                    let p = plan(optiscaler, Run { fg_explicit, ..run(false, arch) });
+                    assert!(!p.hold_fg, "{optiscaler:?} {fg_explicit} {arch:?}");
+                    assert!(
+                        !p.lines.iter().any(|(_, l)| l.contains("paused") || l.contains(FG_VAR)),
+                        "{:?}",
+                        p.lines
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_set_variable_asks_for_frame_generation() {
+        use std::ffi::OsStr;
+        assert!(fg_asked_by_env(Some(OsStr::new("2x"))));
+        assert!(fg_asked_by_env(Some(OsStr::new("0"))));
+        assert!(!fg_asked_by_env(Some(OsStr::new(""))));
+        assert!(!fg_asked_by_env(Some(OsStr::new("  "))));
+        assert!(!fg_asked_by_env(Option::None));
     }
 
     #[test]
@@ -1313,7 +1414,7 @@ mod tests {
             "{\"card\":\"rtx20_30\",\"mfg_unlocker\":{\"path\":",
             "\"version\":\"9.9\"",
             "\"ini\":{\"enabled\":true,\"fg_input\":\"dlssg\",\"fg_output\":\"xefg\",\"interpolation\":4,\"dlss_preset\":1,\"route\":\"through_streamline\"}",
-            "\"chosen\":{\"mfg_unlocker\":true,\"mfg_unlocker_why\":\"auto\",\"backend\":\"streamline\",\"backend_why\":\"optiscaler\"}",
+            "\"chosen\":{\"mfg_unlocker\":true,\"mfg_unlocker_why\":\"auto\",\"backend\":\"streamline\",\"backend_why\":\"optiscaler\",\"frame_generation_held\":false}",
             "\"lines\":[{\"level\":\"info\",\"text\":\"OptiScaler stands in",
             "\"summary\":\"frame generation tools: card RTX 20/30;",
         ] {
@@ -1334,7 +1435,7 @@ mod tests {
         );
         assert_eq!(
             empty,
-            "{\"card\":\"rtx40\",\"mfg_unlocker\":null,\"optiscaler\":null,\"chosen\":{\"mfg_unlocker\":false,\"mfg_unlocker_why\":\"none\",\"backend\":\"ngx\",\"backend_why\":\"default\"},\"note\":null,\"lines\":[],\"summary\":\"frame generation tools: card RTX 40; MFG Unlocker: not found; OptiScaler: not found; backend ngx (default)\"}"
+            "{\"card\":\"rtx40\",\"mfg_unlocker\":null,\"optiscaler\":null,\"chosen\":{\"mfg_unlocker\":false,\"mfg_unlocker_why\":\"none\",\"backend\":\"ngx\",\"backend_why\":\"default\",\"frame_generation_held\":false},\"note\":null,\"lines\":[],\"summary\":\"frame generation tools: card RTX 40; MFG Unlocker: not found; OptiScaler: not found; backend ngx (default)\"}"
         );
         assert_eq!(json_str("a\"b\\c\nd\u{1}"), "\"a\\\"b\\\\c\\nd\\u0001\"");
     }

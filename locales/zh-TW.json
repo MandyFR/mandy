@@ -549,6 +549,7 @@
         "status.fg_ditto_active": "DittoSR 每幀生成 {0} 幀 ({1}x)。",
         "status.fg_dlss_active": "DLSS 正在為每幀生成 {0} 幀（{1}x）。",
         "status.fg_fsr_active": "FSR 正在為每幀生成 {0} 幀（{1}x），版本 {2}。",
+        "status.fg_held_optiscaler": "本次工作階段已暫停：OptiScaler 已在自行生成幀，兩個生成器同時運作會導致畫面卡頓。如仍要使用，請在此選擇一個倍數，或設定 LEONIDA_FRAME_GENERATION。",
         "status.fg_most": "最高支援 {0}x。",
         "status.fg_mvfg_active": "MVFG 正在為每幀生成 {0} 幀（{1}x）。",
         "status.fg_needs_upscaler": "需要開啟相容層超分（DLSS 或 FSR）。",
