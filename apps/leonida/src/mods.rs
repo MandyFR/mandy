@@ -373,6 +373,9 @@ fn note_fg_tools() {
         if plan.hold_fg {
             leonida_gpu::dlssfg::hold_for_optiscaler();
         }
+        if crate::fgtools::optiscaler_generates(found) {
+            leonida_hle::settings::recommend::set_optiscaler_generates();
+        }
         if let Some(note) = plan.note.clone() {
             leonida_hle::mfg::set_optiscaler(note);
         }

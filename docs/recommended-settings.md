@@ -22,7 +22,7 @@ The card's **family** comes from its name and PCI vendor: `rtx20`, `rtx30`, `rtx
 | `resolution` (settings.ini) | `1920x1080` only while `3840x2160` is set | same | same | `2560x1440` on a 16:9 1440p display | `2560x1440` on a 16:9 1440p display |
 | `upscaler_mode` | (left alone) | (left alone) | `balanced` | `quality` | `quality` |
 | `texture_detail` | `2 levels down` | `2 levels down` | `1 level down` | (left alone) | (left alone) |
-| `frame_generation` | - | - | - | `2x` on RTX 40/50 and RX 6000/7000/9000, only while at `default` | same |
+| `frame_generation` | - | - | - | `2x` on RTX 40/50 and RX 6000/7000/9000, only while at `default`, and never while OptiScaler next to `leonida.exe` generates frames by itself | same |
 | `stream_budget` (menu / launcher `--stream-budget`) | `default` | `default` | `default` | `default` while above half the card's memory | same |
 | `card_budget` (menu / launcher `--card-budget`) | `default` while above the card's memory | same | same | same | same |
 | `global_illumination_quality` | `high` only while `ultra` is set on an RX 9000 | | | | |
