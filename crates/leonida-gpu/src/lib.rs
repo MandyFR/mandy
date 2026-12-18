@@ -147,6 +147,7 @@ mod queues;
 pub mod reflex;
 pub mod regions;
 mod residency;
+mod vramage;
 pub mod resource;
 mod cache_generations;
 pub mod root;

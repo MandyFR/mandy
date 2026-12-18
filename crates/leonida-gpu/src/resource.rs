@@ -1326,6 +1326,9 @@ pub(crate) struct HostTexture {
     /// named one when it made it.
     pooled: bool,
     clear_colour: Option<[f32; 4]>,
+    /// With `LEONIDA_PHASE_STATS=1`, the frame of its last use
+    /// (`crate::vramage`); none otherwise.
+    stamp: Option<std::sync::Arc<crate::vramage::Stamp>>,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -2156,6 +2159,15 @@ impl HostTexture {
             rest: None,
             pooled: false,
             clear_colour: None,
+            stamp: crate::vramage::register(crate::vramage::Kind::Title, bytes),
+        }
+    }
+
+    /// A list used it (`crate::vramage`).
+    #[inline]
+    pub(crate) fn touch(&self) {
+        if let Some(stamp) = &self.stamp {
+            stamp.touch();
         }
     }
 
@@ -2164,6 +2176,7 @@ impl HostTexture {
     fn own(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
         let mut own = HostTexture::new(texture, crate::barriers::LAYOUT_COMMON);
         own.rest = Some(rest);
+        own.stamp = crate::vramage::register(crate::vramage::Kind::Own, own.bytes);
         own
     }
 
@@ -2174,6 +2187,7 @@ impl HostTexture {
     fn at_handle(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let mut own = HostTexture::own(texture, rest);
+        own.stamp = crate::vramage::register(crate::vramage::Kind::Streamed, own.bytes);
         HOST_TEXTURES[1].fetch_sub(own.bytes, Relaxed);
         own.bytes = 0;
         own

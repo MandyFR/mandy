@@ -14738,6 +14738,7 @@ impl HostList {
     /// first ([`Named::last`]).
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
+        copy.touch();
         let address = std::sync::Arc::as_ptr(copy) as usize;
         let place = &self.read_lately[lately_place(address, READ_LATELY)];
         // The texture's last use of the list is this one: everything below
@@ -18311,6 +18312,7 @@ impl Meter {
             crate::dlssfg::report_line();
             crate::cardzones::report();
             crate::phasestats::report();
+            crate::vramage::report();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
