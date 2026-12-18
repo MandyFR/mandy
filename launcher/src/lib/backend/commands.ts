@@ -1,5 +1,7 @@
 import type {
   Bootstrap,
+  BenchmarkOverview,
+  BenchmarkRequest,
   Config,
   FgTools,
   GameFilesCheck,
@@ -48,6 +50,9 @@ export const COMMAND_NAMES: readonly string[] = [
   'save_settings',
   'start_process',
   'stop_process',
+  'benchmark_history',
+  'start_benchmark',
+  'stop_benchmark',
   'copy_info',
   'save_logs',
   'check_game_files',
@@ -82,6 +87,9 @@ export interface Commands {
   bootstrap(): Promise<Bootstrap>
   startProcess(config: Config, kind: ProcessKind, diagnostic: boolean): Promise<void>
   stopProcess(): Promise<void>
+  benchmarkHistory(): Promise<BenchmarkOverview>
+  startBenchmark(config: Config, request: BenchmarkRequest): Promise<void>
+  stopBenchmark(): Promise<void>
   pcChecks(config: Config, consoleProfile: string, texture: string): Promise<SetupCheck[]>
   pcFix(config: Config, id: string): Promise<string>
   loadSettings(dataDir: string): Promise<Values>
@@ -152,6 +160,9 @@ export function createCommands(invoke: InvokeFn): Commands {
     windowIsForeground: () => call('window_is_foreground'),
     startProcess: (config, kind, diagnostic) => call('start_process', { config, kind, changes: {}, diagnostic }),
     stopProcess: () => call('stop_process'),
+    benchmarkHistory: () => call('benchmark_history'),
+    startBenchmark: (config, request) => call('start_benchmark', { config, request }),
+    stopBenchmark: () => call('stop_benchmark'),
     pcChecks: (config, consoleProfile, texture) => call('pc_checks', { config, console: consoleProfile, texture }),
     pcFix: (config, id) => call('pc_fix', { config, id }),
     loadSettings: (dataDir) => call('load_settings', { dataDir }),

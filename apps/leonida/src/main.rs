@@ -35,6 +35,8 @@ mod shader;
 mod subrender;
 mod translate;
 #[cfg(windows)]
+mod virage;
+#[cfg(windows)]
 mod warm;
 mod ziplogs;
 
@@ -427,6 +429,10 @@ fn main() -> Result<()> {
             if let Some(host) = host {
                 advisor::check(heap);
                 mods::load_all(host);
+            }
+            #[cfg(windows)]
+            if execute {
+                virage::load()?;
             }
             // The first start with the shipped pipeline list makes every pipeline of it before the title, whatever
             // started this exe (first_start.rs).

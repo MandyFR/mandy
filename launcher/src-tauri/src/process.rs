@@ -401,7 +401,7 @@ fn prepare_env(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
 
 /// PLAY's environment for a question asked of leonida.exe (`fg-tools`, `recommend`), with nothing written: no shader
 /// cache folder made, the MFG Unlocker's first-launch menu left as it is.
-fn question_env(config: &Config, root: &Path) -> Result<Command> {
+pub(crate) fn question_env(config: &Config, root: &Path) -> Result<Command> {
     env_for(config, root, Kind::Play, false)
 }
 

@@ -1,5 +1,6 @@
 <script lang="ts">
   import PlayPage from '../pages/play/PlayPage.svelte'
+  import BenchmarkPage from '../pages/benchmark/BenchmarkPage.svelte'
   import SetupPage from '../pages/setup/SetupPage.svelte'
   import SettingsPage from '../pages/settings/SettingsPage.svelte'
   import ConsolePage from '../pages/console/ConsolePage.svelte'
@@ -31,6 +32,7 @@
   data-for={page}
 >
   {#if page === 'play'}<PlayPage />{/if}
+  {#if page === 'benchmark'}<BenchmarkPage />{/if}
   {#if page === 'setup'}<SetupPage />{/if}
   {#if page === 'settings'}<SettingsPage tab={settingsTab} />{/if}
   {#if page === 'mods'}<ModsPage />{/if}
