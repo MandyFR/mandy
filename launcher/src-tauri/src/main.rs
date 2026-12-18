@@ -179,6 +179,9 @@ async fn start_benchmark(state: State<'_, Launcher>, config: Config, request: be
         if state.runner.busy() || state.file_check.load(Ordering::SeqCst) {
             return Err("Wait for the game or file check to finish before starting VIrage.".into());
         }
+        if process::prepare_state_now(&state.base, &config, stats::Identity::of) != stats::PrepareState::Prepared {
+            return Err("Prepare the shaders before starting VIrage.".into());
+        }
         state.benchmark.cancel.store(false, Ordering::Release);
         state.benchmark.active.store(true, Ordering::Release);
         let result = benchmark::run(&state.base, &config, &request, &state.benchmark);
@@ -190,6 +193,31 @@ async fn start_benchmark(state: State<'_, Launcher>, config: Config, request: be
 #[tauri::command]
 fn stop_benchmark(state: State<'_, Launcher>) {
     state.benchmark.cancel.store(true, Ordering::Release);
+}
+
+#[tauri::command]
+async fn save_benchmark_report(app: AppHandle, png: Vec<u8>) -> Reply<bool> {
+    use tauri_plugin_dialog::DialogExt;
+
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") || png.len() > 16 * 1024 * 1024 {
+        return Err("Invalid benchmark report image".into());
+    }
+    async_runtime::spawn_blocking(move || {
+        let Some(file) = app
+            .dialog()
+            .file()
+            .add_filter("PNG", &["png"])
+            .set_file_name("mandy-virage-benchmark.png")
+            .blocking_save_file()
+        else {
+            return Ok(false);
+        };
+        let path = file.into_path().map_err(|error| error.to_string())?;
+        reply(settings::atomic_write(&path, &png))?;
+        Ok(true)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Mandy's "Copy my info": the launcher, the PC, the options PLAY passes and the game folder's state, as text.
@@ -457,6 +485,7 @@ async fn install_update(
 
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
+    ("virage", "https://github.com/VIrage-bench/VIrage"),
     ("mandy-releases", "https://git.leonida.now/leonida/mandy/releases"),
     // Mandy's Discord server, for help and news (the README's link).
     ("discord", "https://discord.gg/GrandTheftPC"),
@@ -990,6 +1019,7 @@ fn main() {
             benchmark_history,
             start_benchmark,
             stop_benchmark,
+            save_benchmark_report,
             copy_info,
             save_logs,
             check_game_files,

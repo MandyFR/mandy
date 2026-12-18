@@ -1,9 +1,17 @@
 import { describe, expect, test } from 'vitest'
 import { BackendError, COMMAND_NAMES, createCommands, type Commands, type InvokeFn } from './commands'
-import type { Config, ProcessKind } from './types'
+import type { BenchmarkRequest, Config, ProcessKind } from './types'
 
 const config = { language: 'en' } as unknown as Config
 const kind: ProcessKind = 'play'
+const request: BenchmarkRequest = {
+  track: 'jason-house',
+  repeats: 1,
+  warmup: false,
+  uncapped: true,
+  note: '',
+  variants: [],
+}
 
 type Call = [command: string, args: Record<string, unknown> | undefined]
 
@@ -23,6 +31,20 @@ const rows: Row[] = [
     args: { config, kind: 'play', changes: {}, diagnostic: true },
   },
   { method: 'stopProcess', run: (c) => c.stopProcess(), command: 'stop_process', args: undefined },
+  { method: 'benchmarkHistory', run: (c) => c.benchmarkHistory(), command: 'benchmark_history', args: undefined },
+  {
+    method: 'startBenchmark',
+    run: (c) => c.startBenchmark(config, request),
+    command: 'start_benchmark',
+    args: { config, request },
+  },
+  { method: 'stopBenchmark', run: (c) => c.stopBenchmark(), command: 'stop_benchmark', args: undefined },
+  {
+    method: 'saveBenchmarkReport',
+    run: (c) => c.saveBenchmarkReport([137, 80]),
+    command: 'save_benchmark_report',
+    args: { png: [137, 80] },
+  },
   {
     method: 'windowIsForeground',
     run: (c) => c.windowIsForeground(),
@@ -204,7 +226,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(39)
+    expect(COMMAND_NAMES).toHaveLength(43)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

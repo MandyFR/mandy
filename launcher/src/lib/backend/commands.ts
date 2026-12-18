@@ -53,6 +53,7 @@ export const COMMAND_NAMES: readonly string[] = [
   'benchmark_history',
   'start_benchmark',
   'stop_benchmark',
+  'save_benchmark_report',
   'copy_info',
   'save_logs',
   'check_game_files',
@@ -90,6 +91,7 @@ export interface Commands {
   benchmarkHistory(): Promise<BenchmarkOverview>
   startBenchmark(config: Config, request: BenchmarkRequest): Promise<void>
   stopBenchmark(): Promise<void>
+  saveBenchmarkReport(png: number[]): Promise<boolean>
   pcChecks(config: Config, consoleProfile: string, texture: string): Promise<SetupCheck[]>
   pcFix(config: Config, id: string): Promise<string>
   loadSettings(dataDir: string): Promise<Values>
@@ -163,6 +165,7 @@ export function createCommands(invoke: InvokeFn): Commands {
     benchmarkHistory: () => call('benchmark_history'),
     startBenchmark: (config, request) => call('start_benchmark', { config, request }),
     stopBenchmark: () => call('stop_benchmark'),
+    saveBenchmarkReport: (png) => call('save_benchmark_report', { png }),
     pcChecks: (config, consoleProfile, texture) => call('pc_checks', { config, console: consoleProfile, texture }),
     pcFix: (config, id) => call('pc_fix', { config, id }),
     loadSettings: (dataDir) => call('load_settings', { dataDir }),

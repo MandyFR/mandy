@@ -140,6 +140,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     benchmarkHistory: () => Promise.resolve({ active: false, runs: [] }),
     startBenchmark: () => Promise.reject(new Error('VIrage is available in the desktop launcher.')),
     stopBenchmark: () => Promise.resolve(),
+    saveBenchmarkReport: () => Promise.resolve(false),
     bootstrap: () => Promise.resolve(scenario.bootstrap),
     startProcess: (_config, kind, diagnostic) => {
       loaded = true

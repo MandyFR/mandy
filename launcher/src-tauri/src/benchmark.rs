@@ -316,7 +316,13 @@ fn settings_for_run(
             if let Some(name) = env_name {
                 command.env_remove(name);
                 if value != "default" {
-                    command.env(name, value);
+                    // The engine accepts the numeric cap in the environment and the label in settings.ini.
+                    let env_value = if key == "frame_rate" && value == "unlimited" {
+                        "1000"
+                    } else {
+                        value
+                    };
+                    command.env(name, env_value);
                 }
             }
         }
@@ -346,6 +352,33 @@ fn settings_for_run(
         snapshot.insert(key.into(), value.into());
     }
     snapshot
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uncapped_benchmark_uses_the_numeric_environment_value() {
+        let config = Config::default();
+        let (config, overrides) = variant_config(&config, None, true).unwrap();
+        let mut runner = Command::new("virage.exe");
+        let snapshot = settings_for_run(
+            &mut runner,
+            &Command::new("leonida.exe"),
+            &config,
+            &Values::new(),
+            &overrides,
+        );
+        assert_eq!(snapshot["frame_rate"], "unlimited");
+        assert_eq!(
+            runner
+                .get_envs()
+                .find(|(name, _)| *name == "LEONIDA_FRAME_RATE")
+                .and_then(|(_, value)| value),
+            Some(std::ffi::OsStr::new("1000"))
+        );
+    }
 }
 
 fn selected_adapter(path: &Path) -> Option<String> {
@@ -462,8 +495,10 @@ pub fn run(base: &Path, config: &Config, request: &Request, control: &Control) -
         .chain(request.variants.iter().map(Some))
         .map(|variant| variant_config(config, variant, request.uncapped))
         .collect::<Result<_>>()?;
-    let core = fs::canonicalize(&config.paths.leonida_exe)?;
-    let game = fs::canonicalize(config.paths.game_dir.join(GAME_EXE))?;
+    // Keep ordinary Win32 paths. Canonicalizing here adds the verbatim prefix,
+    // which reaches the game's virtual drive when VIrage launches the title.
+    let core = std::path::absolute(&config.paths.leonida_exe)?;
+    let game = std::path::absolute(config.paths.game_dir.join(GAME_EXE))?;
     let root = process::runtime_dir(&core)?;
     let data = config::data_dir(&config.paths.data_dir)?;
     let title_settings = settings::read_optional(&settings::path(&data))?;
@@ -551,6 +586,9 @@ pub fn run(base: &Path, config: &Config, request: &Request, control: &Control) -
                     "--arg=--console",
                 ])
                 .arg(format!("--arg={}", config.launch.console));
+            if cfg!(debug_assertions) && std::env::var_os("MANDY_TEST_VIRAGE_LOAD").is_some() {
+                runner.args(["--max-background-cpu", "100", "--max-background-gpu", "100"]);
+            }
             for (flag, value) in [
                 ("--stream-budget", config.launch.stream_budget),
                 ("--card-budget", config.launch.card_budget),
