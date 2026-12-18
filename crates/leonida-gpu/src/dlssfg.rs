@@ -2151,10 +2151,12 @@ impl Presenting {
         // submit thread's ExecuteCommandLists/Signal on that queue must not
         // run inside the driver at the same time as this Present.
         // On the presents' own queue: under that one's.
-        let result = match turn {
+        // Reflex: the first picture the presenting thread sends for its frame
+        // carries the present's markers (none on the pacer's thread).
+        let result = crate::reflex::around_present(|| match turn {
             Some(turn) => turn.present(&self.swap_chain, crate::host::present_flags()),
             None => host.present_swap_chain(&self.swap_chain),
-        };
+        });
         crate::host::presented(result);
         crate::overlay::acknowledge(result, ack);
         PRESENTED.fetch_add(1, Relaxed);
