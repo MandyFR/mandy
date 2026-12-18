@@ -748,7 +748,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // And the bits of `LEONIDA_CONSTANTS_CBV` this program is translated with
     // (`shader::constants_cbv_for`), where there are any: a program they leave
     // out keeps its key.
-    match super::shader::constants_cbv_for(h) {
+    let digest = match super::shader::constants_cbv_for(h) {
         0 => digest,
         bits => {
             let mut f = blake3::Hasher::new();
@@ -757,7 +757,28 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             f.update(&bits.to_le_bytes());
             *f.finalize().as_bytes()
         }
+    };
+    // (the code is scanned only with the switch on)
+    let on = super::lower::cube_grad_sample();
+    let cube_grads = on
+        && program
+            .as_ref()
+            .is_none_or(|p| crate::gfx10::scan_features(&p.patched_code()).cube_grads);
+    cube_grads_keyed(digest, on, cube_grads)
+}
+
+/// `digest` ([`rules_for`]) with `LEONIDA_CUBE_GRAD_SAMPLE` (`lower::cube_grad_sample`, `on` or
+/// not) for a program that samples a cube with explicit gradients (`cube_grads`, or one whose
+/// code does not decode): marked where the switch is on and changes the program, as it was
+/// elsewhere.
+fn cube_grads_keyed(digest: [u8; 32], on: bool, cube_grads: bool) -> [u8; 32] {
+    if !(on && cube_grads) {
+        return digest;
     }
+    let mut f = blake3::Hasher::new();
+    f.update(&digest);
+    f.update(b"LEONIDA_CUBE_GRAD_SAMPLE=1");
+    *f.finalize().as_bytes()
 }
 
 fn rules_digest(
@@ -1043,6 +1064,20 @@ mod tests {
     }
 
     use super::*;
+
+    /// `LEONIDA_CUBE_GRAD_SAMPLE` marks the key only where it is on and the program samples a
+    /// cube with explicit gradients: every other key stays as it was.
+    #[test]
+    fn the_cube_gradient_switch_keys_only_the_programs_it_changes() {
+        let digest = [7u8; 32];
+        assert_eq!(cube_grads_keyed(digest, false, false), digest);
+        assert_eq!(cube_grads_keyed(digest, false, true), digest);
+        assert_eq!(cube_grads_keyed(digest, true, false), digest);
+        let marked = cube_grads_keyed(digest, true, true);
+        assert_ne!(marked, digest);
+        assert_ne!(cube_grads_keyed(NO_RULES, true, true), NO_RULES);
+        assert_ne!(cube_grads_keyed(NO_RULES, true, true), marked);
+    }
 
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy

@@ -1174,6 +1174,69 @@ fn never_zero_bits(m: &super::bitcode::Module, x: V) -> bool {
     }
 }
 
+/// The direction a cube sample's face coordinates stand for, emitted in block `c` of `s`: the
+/// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over `|v_cubema|`, plus 1.5) and the
+/// face id (`v_cubeid`), which the host's cube sampling turns back into the same texel. The
+/// face coordinates become `u = 2s - 3` and `v = 2t - 3` in -1..1 and the major coordinate ±1.
+// shortcut: the view is taken as a cube, not a cube array (whose face
+// operand adds 8 × the slice).
+pub(super) fn cube_direction_in(s: &mut Shader, c: usize, fs: V, ft: V, face: V) -> [V; 3] {
+    let k = |s: &mut Shader, v: f32| s.m.f32(v.to_bits());
+    let (two, three) = (k(s, 2.0), k(s, 3.0));
+    let u = s.m.bin(c, Bin::Mul, fs, two);
+    let u = s.m.bin(c, Bin::Sub, u, three);
+    let v = s.m.bin(c, Bin::Mul, ft, two);
+    let v = s.m.bin(c, Bin::Sub, v, three);
+    let z = s.m.f32(0x8000_0000);
+    let (nu, nv) = (s.m.bin(c, Bin::Sub, z, u), s.m.bin(c, Bin::Sub, z, v));
+    let (one, mone) = (k(s, 1.0), k(s, -1.0));
+    let f = s.m.cast(c, Cast::FpToUi, face, s.t.i32);
+    // Per face +x, -x, +y, -y, +z, -z.
+    let table = [
+        [one, mone, u, u, u, nu],
+        [nv, nv, one, mone, nv, nv],
+        [nu, u, v, nv, one, mone],
+    ];
+    by_cube_face(s, c, f, table)
+}
+
+/// The change of the direction [`cube_direction_in`] gives for changes `ds` and `dt` of the
+/// face coordinates on face `face` (as there), in the plane of that face, emitted in block `c`
+/// of `s`: the terms of `u` and `v` of its table, with `u` and `v` changing by twice `ds` and
+/// `dt` (`u = 2s - 3`), and no change of the face's own axis. The direction's major coordinate
+/// is ±1, so the host's projection to its face (`s = (sc / |ma| + 1) / 2`, D3D and Vulkan alike)
+/// gives back `ds` and `dt`: the console's face gradients (`cube_grad_tests`).
+pub(super) fn cube_face_gradient_in(s: &mut Shader, c: usize, ds: V, dt: V, face: V) -> [V; 3] {
+    let two = s.m.f32(2.0f32.to_bits());
+    let du = s.m.bin(c, Bin::Mul, ds, two);
+    let dv = s.m.bin(c, Bin::Mul, dt, two);
+    let z = s.m.f32(0x8000_0000);
+    let (ndu, ndv) = (s.m.bin(c, Bin::Sub, z, du), s.m.bin(c, Bin::Sub, z, dv));
+    let zero = s.m.f32(0);
+    let f = s.m.cast(c, Cast::FpToUi, face, s.t.i32);
+    // Per face +x, -x, +y, -y, +z, -z, as in `cube_direction_in`.
+    let table = [
+        [zero, zero, du, du, du, ndu],
+        [ndv, ndv, zero, zero, ndv, ndv],
+        [ndu, du, dv, ndv, zero, zero],
+    ];
+    by_cube_face(s, c, f, table)
+}
+
+/// Each row of `table` (one value per face +x, -x, +y, -y, +z, -z) at face `f`, emitted in
+/// block `c` of `s` as selects; a face past the sixth takes the first.
+fn by_cube_face(s: &mut Shader, c: usize, f: V, table: [[V; 6]; 3]) -> [V; 3] {
+    table.map(|row| {
+        let mut r = row[0];
+        for (n, &x) in row.iter().enumerate().skip(1) {
+            let kn = s.m.i32(n as u32);
+            let is = s.m.cmp(c, pred::EQ, f, kn);
+            r = s.m.select(c, is, x, r);
+        }
+        r
+    })
+}
+
 /// The legacy product of `a` and `b` ([`Lower::legacy_mul`]: `0 × anything = +0`), emitted in
 /// block `c` of `s`: `select(a == 0 || b == 0, +0, a * b)`, or less where the factors prove
 /// the rest needless ([`plain_product`], and a factor that never compares equal to 0).
@@ -4096,6 +4159,33 @@ thread_local! {
     pub(super) static TEST_PINGPONG_DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// For tests on this thread: [`host_lds_dwords`] as if the host's limit were this.
     pub(super) static TEST_HOST_LDS_DWORDS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: [`cube_grad_sample`] as if `LEONIDA_CUBE_GRAD_SAMPLE` said so.
+    pub(super) static TEST_CUBE_GRAD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_CUBE_GRAD_SAMPLE` (off unless `1`, `on`, `true` or `yes`): a cube sampled with
+/// explicit gradients (`image_sample_d`, `image_sample_d_cl`) is sampled by gradients
+/// (`sampleGrad`), its face gradients made changes of the direction in the plane of its face
+/// ([`cube_face_gradient_in`]), instead of at the level the longer gradient gives
+/// (`sampleLevel`). The host's sampler then picks the level as the console's does: from both
+/// gradients (anisotropy), with the sampler's bias, its own rounding and the `_cl` clamp
+/// (`cube_grad_tests`).
+/// Not one of `crate::SWITCHES`: only the key of a program with such a sample takes it
+/// (`by_hash::rules_for`), and only when it is on.
+pub(crate) fn cube_grad_sample() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CUBE_GRAD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cube_grad_sample_asked(std::env::var("LEONIDA_CUBE_GRAD_SAMPLE").ok().as_deref()))
+}
+
+/// `LEONIDA_CUBE_GRAD_SAMPLE`'s value: on for `1`, `on`, `true` or `yes`, off otherwise.
+fn cube_grad_sample_asked(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| {
+        v == "1" || ["on", "true", "yes"].iter().any(|w| v.eq_ignore_ascii_case(w))
+    })
 }
 
 /// The group memory a D3D12 thread group may declare: 32 KiB, in dwords.
@@ -16643,6 +16733,30 @@ impl<'a> Lower<'a> {
                         Some(("sampleLevel.f32", 62))
                     }
                 }
+                63 if kind == 5 && cube_grad_sample() => {
+                    // A cube with explicit gradients, by gradients (`LEONIDA_CUBE_GRAD_SAMPLE`):
+                    // the console's are the changes of the face coordinates (a face one unit
+                    // wide, `cube_direction`); made changes of the direction in the plane of
+                    // that face (`cube_face_gradient`), the host's sampler projects them back to
+                    // the same face gradients and picks the level from both, with the sampler's
+                    // bias and the `_cl` clamp.
+                    let face = addr_packed(self, coord_base, 2)?;
+                    let face = to_float(self, face);
+                    let mut g = vec![fu; 6];
+                    for axis in 0..2 {
+                        let mut d = [fu; 2];
+                        for (k, slot) in d.iter_mut().enumerate() {
+                            let x = addr_packed(self, first + axis * deriv_regs, k)?;
+                            *slot = to_float(self, x);
+                        }
+                        let dir = self.cube_face_gradient(d[0], d[1], face);
+                        g[3 * axis..3 * axis + 3].copy_from_slice(&dir);
+                    }
+                    args.extend(&os);
+                    args.extend(g);
+                    args.push(clamp);
+                    Some(("sampleGrad.f32", 63))
+                }
                 63 if kind == 5 => {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
@@ -17045,35 +17159,13 @@ impl<'a> Lower<'a> {
     // shortcut: the view is taken as a cube, not a cube array (whose face
     // operand adds 8 × the slice).
     fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
-        let c = self.cur;
-        let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
-        let (two, three) = (k(self, 2.0), k(self, 3.0));
-        let u = self.s.m.bin(c, Bin::Mul, s, two);
-        let u = self.s.m.bin(c, Bin::Sub, u, three);
-        let v = self.s.m.bin(c, Bin::Mul, t, two);
-        let v = self.s.m.bin(c, Bin::Sub, v, three);
-        let z = self.s.m.f32(0x8000_0000);
-        let (nu, nv) = (
-            self.s.m.bin(c, Bin::Sub, z, u),
-            self.s.m.bin(c, Bin::Sub, z, v),
-        );
-        let (one, mone) = (k(self, 1.0), k(self, -1.0));
-        let f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
-        // Per face +x, -x, +y, -y, +z, -z.
-        let table = [
-            [one, mone, u, u, u, nu],
-            [nv, nv, one, mone, nv, nv],
-            [nu, u, v, nv, one, mone],
-        ];
-        table.map(|row| {
-            let mut r = row[0];
-            for (n, &x) in row.iter().enumerate().skip(1) {
-                let kn = self.s.m.i32(n as u32);
-                let is = self.s.m.cmp(c, pred::EQ, f, kn);
-                r = self.s.m.select(c, is, x, r);
-            }
-            r
-        })
+        cube_direction_in(&mut self.s, self.cur, s, t, face)
+    }
+
+    /// The change of the direction [`Self::cube_direction`] gives for changes `ds` and `dt` of
+    /// the face coordinates on face `face`, in the plane of that face ([`cube_face_gradient_in`]).
+    fn cube_face_gradient(&mut self, ds: V, dt: V, face: V) -> [V; 3] {
+        cube_face_gradient_in(&mut self.s, self.cur, ds, dt, face)
     }
 
     /// A buffer atomic `op` (an `atomicBinOp` operation, or `u32::MAX` for
@@ -19878,7 +19970,7 @@ pub(super) mod int_image_load_tests {
     }
 
     /// [`lower_image_load_cs_with`], with the views of `extra` declared besides its own two.
-    fn lower_image_load_cs_using(load: [u32; 2], body: &[u32], extra: &[UsedResource]) -> super::Lowered {
+    pub(super) fn lower_image_load_cs_using(load: [u32; 2], body: &[u32], extra: &[UsedResource]) -> super::Lowered {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -20861,6 +20953,137 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+}
+
+/// A cube sampled with explicit gradients by gradients ([`cube_grad_sample`]): the gradients
+/// made of the console's face gradients ([`cube_face_gradient_in`]), run on the CPU, project
+/// back to them on the face the host picks, and the lowering takes `sampleGrad` only with the
+/// switch on.
+#[cfg(test)]
+mod cube_grad_tests {
+    use super::super::bitcode::Host;
+    use super::int_image_load_tests::{lower_image_load_cs_using, vop1};
+    use super::legacy_mul_tests::with_input;
+    use super::{cube_direction_in, cube_face_gradient_in, cube_grad_sample_asked};
+    use crate::native::{ResourceType, RootType, UsedResource};
+
+    #[test]
+    fn the_switch_is_off_unless_asked() {
+        for v in [None, Some(""), Some("0"), Some("off"), Some("2"), Some("no")] {
+            assert!(!cube_grad_sample_asked(v), "{v:?}");
+        }
+        for v in ["1", " 1 ", "on", "TRUE", "yes"] {
+            assert!(cube_grad_sample_asked(Some(v)), "{v}");
+        }
+    }
+
+    /// The three words [`cube_direction_in`] (`gradient` false) or [`cube_face_gradient_in`]
+    /// give, run on the CPU, for face coordinates or changes `a` and `b` on face `face`.
+    fn emitted(gradient: bool, a: f32, b: f32, face: u32) -> [f32; 3] {
+        let (mut s, c, x, xf) = with_input();
+        let (a, b) = (s.m.f32(a.to_bits()), s.m.f32(b.to_bits()));
+        let out = if gradient {
+            cube_face_gradient_in(&mut s, c, a, b, xf)
+        } else {
+            cube_direction_in(&mut s, c, a, b, xf)
+        };
+        let mut slots = Vec::new();
+        out.map(|o| f32::from_bits(s.m.straight_line(x, o).run((face as f32).to_bits(), Host::IEEE, &mut slots)))
+    }
+
+    /// What a D3D or Vulkan host makes of a direction `d` and its change `g` on a cube: the
+    /// face it picks (the largest coordinate, by the major-axis table of both), the face
+    /// coordinates `(sc / |ma| + 1) / 2` and `(tc / |ma| + 1) / 2`, and their changes.
+    fn host_face(d: [f32; 3], g: [f32; 3]) -> (u32, [f32; 2], [f32; 2]) {
+        let [x, y, z] = d;
+        // (face, sc, tc, ma) and the axes they are read from, with their signs
+        let (face, sc, tc, ma): (u32, (usize, f32), (usize, f32), (usize, f32)) =
+            if x.abs() >= y.abs() && x.abs() >= z.abs() {
+                if x >= 0.0 { (0, (2, -1.0), (1, -1.0), (0, 1.0)) } else { (1, (2, 1.0), (1, -1.0), (0, -1.0)) }
+            } else if y.abs() >= z.abs() {
+                if y >= 0.0 { (2, (0, 1.0), (2, 1.0), (1, 1.0)) } else { (3, (0, 1.0), (2, -1.0), (1, -1.0)) }
+            } else if z >= 0.0 {
+                (4, (0, 1.0), (1, -1.0), (2, 1.0))
+            } else {
+                (5, (0, -1.0), (1, -1.0), (2, -1.0))
+            };
+        let m = d[ma.0] * ma.1;
+        let dm = g[ma.0] * ma.1;
+        let coord = |(axis, sign): (usize, f32)| {
+            let (v, dv) = (d[axis] * sign, g[axis] * sign);
+            // d((v / m + 1) / 2) = (dv * m - v * dm) / (2 m²)
+            ((v / m + 1.0) / 2.0, (dv * m - v * dm) / (2.0 * m * m))
+        };
+        let ((s, ds), (t, dt)) = (coord(sc), coord(tc));
+        (face, [s, t], [ds, dt])
+    }
+
+    #[test]
+    fn cube_face_gradient_projects_back() {
+        // Face coordinates strictly inside the face (the console's are in 1..2), and changes
+        // that are exact in f32, so that every step below is exact.
+        let coords = [(1.25f32, 1.75f32), (1.5, 1.5), (1.0625, 1.9375), (1.875, 1.125)];
+        let changes = [(0.0f32, 0.0f32), (1.0 / 1024.0, 0.0), (0.0, -1.0 / 512.0), (3.0 / 256.0, -5.0 / 4096.0)];
+        for face in 0..6u32 {
+            for &(s, t) in &coords {
+                let d = emitted(false, s, t, face);
+                for &(ds, dt) in &changes {
+                    let g = emitted(true, ds, dt, face);
+                    let (host, st, dst) = host_face(d, g);
+                    assert_eq!(host, face, "face {face}, s {s}, t {t}: {d:?}");
+                    assert_eq!(st, [s - 1.0, t - 1.0], "face {face}: the host's face coordinates");
+                    assert_eq!(dst, [ds, dt], "face {face}, s {s}, t {t}: {g:?}");
+                    // and it is the change of the direction itself, in the face's plane
+                    let moved = emitted(false, s + ds, t + dt, face);
+                    for k in 0..3 {
+                        assert_eq!(moved[k] - d[k], g[k], "face {face}, axis {k}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A compute program that samples a cube with explicit gradients and a clamp
+    /// (`image_sample_d_cl`, the image in `s[16:23]`, the sampler in `s[24:27]` read from dword 8
+    /// of the image's table), with the switch `on` or not: the names of its DXIL.
+    fn lowered_names(on: bool) -> Vec<String> {
+        let sampler = UsedResource {
+            kind: ResourceType::Sampler,
+            root: RootType::Table,
+            table_offset_dwords: 8,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 6,
+            slot: 2,
+        };
+        // s_load_dwordx4 s[24:27], s[6:7], 32
+        let load = [0x3D << 26 | 0x02 << 18 | 24 << 6 | 6 >> 1, 125 << 25 | 32];
+        // image_sample_d_cl v5, [v1, v2, v3, v4, v1, v2, v3, v4], s[16:23], s[24:27] dmask:0x1
+        // dim:SQ_RSRC_IMG_CUBE (NSA, two extra dwords): ds/dx, dt/dx, ds/dy, dt/dy, s, t, face,
+        // clamp; then v_mov_b32 v0, v5 for the store.
+        let body = [
+            0x3C << 26 | 0x23 << 18 | 1 << 8 | 3 << 3 | 2 << 1,
+            6 << 21 | 4 << 16 | 5 << 8 | 1,
+            u32::from_le_bytes([2, 3, 4, 1]),
+            u32::from_le_bytes([2, 3, 4, 0]),
+            vop1(0x001, 0, 256 + 5),
+        ];
+        super::TEST_CUBE_GRAD.set(Some(on));
+        let lowered = lower_image_load_cs_using(load, &body, &[sampler]);
+        super::TEST_CUBE_GRAD.set(None);
+        super::int_image_load_tests::dxil_names(&lowered.dxil)
+    }
+
+    #[test]
+    fn a_cube_with_gradients_is_sampled_by_gradients_only_when_asked() {
+        let on = lowered_names(true);
+        assert!(on.iter().any(|n| n == "dx.op.sampleGrad.f32"), "{on:?}");
+        assert!(!on.iter().any(|n| n == "dx.op.sampleLevel.f32"), "{on:?}");
+        let off = lowered_names(false);
+        assert!(off.iter().any(|n| n == "dx.op.sampleLevel.f32"), "{off:?}");
+        assert!(!off.iter().any(|n| n == "dx.op.sampleGrad.f32"), "{off:?}");
     }
 }
 
