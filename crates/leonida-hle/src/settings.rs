@@ -246,16 +246,19 @@ impl Free {
 
 /// The most the option `key` is let to have, above which the title's picture
 /// is reported to break, why, and the variable that lets it run; `None`:
-/// nothing holds it. `title` is the title's own value, the most of
-/// `rt_local_shadows` (not held while it is not known). The menu and the
-/// launcher do not show what is above; only the log says it.
+/// nothing holds it. `title` is the title's own value (unused today). The
+/// menu and the launcher do not show what is above; only the log says it.
 ///
-/// - `rt_local_shadows`: above the title's own, lamps cast blocky tiles.
+/// - `rt_local_shadows`: above Low, lamps cast blocky tiles and dark spots
+///   indoors, whatever value the title starts with.
 /// - `global_illumination_quality`: at Ultra, white fog outdoors.
-fn held(key: &str, title: Option<f64>, free: Free) -> Option<(f64, &'static str, &'static str)> {
+fn held(key: &str, _title: Option<f64>, free: Free) -> Option<(f64, &'static str, &'static str)> {
     match key {
+        // Low, the console's own: the title's value read at its first apply
+        // can be one an earlier run saved in the title's own settings, so it
+        // is not taken as the most.
         "rt_local_shadows" if !free.local => {
-            title.map(|most| (most, "local lights cast blocky tiles above it", "LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL"))
+            Some((0.0, "local lights cast blocky tiles and dark spots above Low", "LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL"))
         }
         "global_illumination_quality" if !free.gi_ultra => {
             Some((2.0, "above it outdoor white fog appears", "LEONIDA_RT_GI_ULTRA"))
@@ -1887,14 +1890,19 @@ mod tests {
     }
 
     #[test]
-    fn local_shadows_are_held_at_the_titles_value_and_the_other_options_are_free() {
+    fn local_shadows_are_held_at_low_and_the_other_options_are_free() {
         use super::{Free, clamp_ultra_setting};
         let none = Free::default();
         assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), Some(0.0), none), Some(0.0));
-        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(1.0), Some(2.0), none), Some(1.0));
-        // At default and with the title's not known: as asked.
-        assert_eq!(clamp_ultra_setting("rt_local_shadows", None, Some(3.0), none), None);
-        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), None, none), Some(3.0));
+        // Above Low even where the title started higher (a value an earlier
+        // run saved in the title's own settings).
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(1.0), Some(2.0), none), Some(0.0));
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", None, Some(3.0), none), Some(0.0));
+        // The title's not known yet: held all the same.
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), None, none), Some(0.0));
+        // Low asked, or left at a Low title: as asked.
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(0.0), Some(2.0), none), Some(0.0));
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", None, Some(0.0), none), None);
         let local = Free { local: true, ..none };
         assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), Some(0.0), local), Some(3.0));
         for key in [
@@ -1916,13 +1924,14 @@ mod tests {
         let keys = ["global_illumination_quality", "rt_local_shadows", "tree_quality"];
         let opts = options_with(&keys.map(|key| (key, "ultra")));
         let (after, s) = applied(opts, &keys.map(|key| (key, 1.0)));
-        assert_eq!(after, [2.0, 1.0, 3.0]);
+        // rt_local_shadows at Low though the title started at medium.
+        assert_eq!(after, [2.0, 0.0, 3.0]);
         let now = |key: &str| {
             let o = &s.opts[at(&s.opts, key)];
             (o.wanted.map(|i| o.def.choices[i].text), o.running == o.wanted, o.shown())
         };
         assert_eq!(now("global_illumination_quality"), (Some("high"), true, 3));
-        assert_eq!(now("rt_local_shadows"), (Some("medium"), true, 2));
+        assert_eq!(now("rt_local_shadows"), (Some("low"), true, 1));
         assert_eq!(now("tree_quality"), (Some("ultra"), true, 4));
     }
 
