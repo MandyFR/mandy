@@ -50,7 +50,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Where a job's bytes go: offset `at` of a mapping of card memory.
@@ -76,6 +76,8 @@ struct Queue {
     pushed: u64,
     /// The writer's thread runs.
     started: bool,
+    /// The writer's thread sleeps for work: the next push wakes it.
+    idle: bool,
 }
 
 /// How far a host submission's lists need the writer to have got: every
@@ -201,19 +203,91 @@ struct Wants {
     signalled: u64,
 }
 
+/// What the writer's thread and the waiters for it sleep on: kernel
+/// objects, an event for the writer's thread (set by a push that finds it
+/// asleep) and a semaphore for the waiters (released by a landing once for
+/// each waiter that said it sleeps). A wait on a kernel object keeps no
+/// wait block on the sleeper's stack; a condition variable's does, and a
+/// thread ended in that wait (the loader ends every other thread at the
+/// process's exit) leaves it on its freed stack for the next wakeup to
+/// touch. Made at the first sleep; a handle that could not be made (0)
+/// sleeps 1 ms instead.
+struct Sleep {
+    work: usize,
+    landed: usize,
+}
+
+impl Sleep {
+    fn new() -> Sleep {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{CreateEventW, CreateSemaphoreW};
+            // SAFETY: an auto-reset event, not set, and a semaphore at 0,
+            // both unnamed; kept for good.
+            unsafe {
+                Sleep {
+                    work: CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) as usize,
+                    landed: CreateSemaphoreW(std::ptr::null(), 0, i32::MAX, std::ptr::null()) as usize,
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        Sleep { work: 0, landed: 0 }
+    }
+
+    /// Sleeps on `handle` for up to `ms` (`u32::MAX`: no end): whether it
+    /// was woken (not at the end of its time).
+    fn on(handle: usize, ms: u32) -> bool {
+        #[cfg(windows)]
+        if handle != 0 {
+            use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            // SAFETY: a handle of the writer's own, open for good.
+            return unsafe { WaitForSingleObject(handle as _, ms) } == WAIT_OBJECT_0;
+        }
+        let _ = (handle, ms);
+        std::thread::sleep(Duration::from_millis(1));
+        false
+    }
+
+    /// The writer's thread woken.
+    fn wake_writer(&self) {
+        #[cfg(windows)]
+        if self.work != 0 {
+            // SAFETY: the writer's own event, open for good.
+            unsafe { windows_sys::Win32::System::Threading::SetEvent(self.work as _) };
+        }
+    }
+
+    /// `n` waiters woken.
+    fn wake_waiters(&self, n: u64) {
+        #[cfg(windows)]
+        if self.landed != 0 {
+            let n = n.min(i32::MAX as u64) as i32;
+            // SAFETY: the writer's own semaphore, open for good (past its
+            // most, the release fails and changes nothing: the waiters
+            // look again within 1 ms).
+            unsafe { windows_sys::Win32::System::Threading::ReleaseSemaphore(self.landed as _, n, std::ptr::null_mut()) };
+        }
+        let _ = n;
+    }
+}
+
 /// The writer: a queue of jobs and how far its thread got.
 pub(crate) struct Writer {
     queue: Mutex<Queue>,
-    /// The writer's thread sleeps on it for jobs.
-    work: Condvar,
+    /// What the writer's thread and its waiters sleep on.
+    sleep: OnceLock<Sleep>,
+    /// Waiters that said they sleep on `sleep.landed`.
+    sleepers: AtomicU64,
+    /// How often a waiter was woken by a landing (not at the end of its
+    /// time).
+    roused: AtomicU64,
     /// The sequence number of the last job landed and fenced.
     done: AtomicU64,
     /// The sequence number of the last job pushed, stored under the
     /// queue's lock ([`Writer::wait_for_pushed`] reads it with no lock).
     last: AtomicU64,
-    /// Waiters for `done` sleep on it.
-    landed: Condvar,
-    landed_lock: Mutex<()>,
     /// The writer's thread stopped, or could not be started: pushes are
     /// refused and waits write what is left ([`Writer::drain`]).
     stopped: AtomicBool,
@@ -222,9 +296,14 @@ pub(crate) struct Writer {
     /// The watch takes the writer over, and holds `draining` for it
     /// ([`Writer::take_over`]).
     taking: AtomicBool,
+    /// A wait writes what is left without `draining`, the watch's thread
+    /// having been ended while it held it: one such wait at a time.
+    orphan: AtomicBool,
     /// The writer's thread, once started (never joined: it runs for as long
     /// as the process does).
     thread: OnceLock<std::thread::JoinHandle<()>>,
+    /// How often the writer's thread woke from its sleep for work.
+    woke: AtomicU64,
     /// Host submissions wait where their lists are sent
     /// ([`Writer::wait_at_send`]).
     at_send: AtomicBool,
@@ -247,16 +326,18 @@ pub(crate) struct Writer {
 impl Writer {
     pub(crate) const fn new(most: usize) -> Writer {
         Writer {
-            queue: Mutex::new(Queue { jobs: VecDeque::new(), waiting: 0, pushed: 0, started: false }),
-            work: Condvar::new(),
+            queue: Mutex::new(Queue { jobs: VecDeque::new(), waiting: 0, pushed: 0, started: false, idle: false }),
+            sleep: OnceLock::new(),
+            sleepers: AtomicU64::new(0),
+            roused: AtomicU64::new(0),
             done: AtomicU64::new(0),
             last: AtomicU64::new(0),
-            landed: Condvar::new(),
-            landed_lock: Mutex::new(()),
             stopped: AtomicBool::new(false),
             draining: Mutex::new(()),
             taking: AtomicBool::new(false),
+            orphan: AtomicBool::new(false),
             thread: OnceLock::new(),
+            woke: AtomicU64::new(0),
             at_send: AtomicBool::new(false),
             gpu: OnceLock::new(),
             watcher: OnceLock::new(),
@@ -343,8 +424,11 @@ impl Writer {
         self.add(0, 1);
         self.add(1, job.len as u64);
         q.jobs.push_back((seq, job));
+        let asleep = std::mem::take(&mut q.idle);
         drop(q);
-        self.work.notify_one();
+        if asleep {
+            self.sleeper().wake_writer();
+        }
         Ok(seq)
     }
 
@@ -624,31 +708,30 @@ impl Writer {
             return None;
         }
         let began = Instant::now();
-        let mut held = self.landed_lock.lock().unwrap_or_else(|e| e.into_inner());
         while self.done() < seq {
             if self.stopped.load(Ordering::Acquire) {
-                drop(held);
                 self.drain();
-                held = self.landed_lock.lock().unwrap_or_else(|e| e.into_inner());
                 continue;
             }
-            // (No wakeup is lost: `done` is stored before the writer takes
-            // this lock to notify. The timeout is a safety net, and sees a
-            // writer that stopped, or whose thread is gone.)
-            let (again, timed) = self
-                .landed
-                .wait_timeout(held, Duration::from_millis(1))
-                .unwrap_or_else(|e| e.into_inner());
-            held = again;
+            // (No wakeup is lost: this says it sleeps before it looks at
+            // `done` again, and the writer stores `done` before it looks at
+            // who sleeps, so either this sees the job landed or the writer
+            // wakes it. The time is a safety net, and sees a writer that
+            // stopped, or whose thread is gone.)
+            self.sleepers.fetch_add(1, Ordering::SeqCst);
+            let woken = self.done.load(Ordering::SeqCst) < seq && Sleep::on(self.sleeper().landed, 1);
+            self.sleepers.fetch_sub(1, Ordering::SeqCst);
+            if woken {
+                self.roused.fetch_add(1, Ordering::Relaxed);
+            }
             // A thread ended from outside (at the process's exit the loader
             // ends every other thread, `TerminateThread`) sets no `stopped`:
             // seen gone, the writer is stopped all the same. Asked only once
             // a wait timed out: no system call while the writer keeps up.
-            if timed.timed_out() && self.done() < seq && self.gone() {
+            if !woken && self.done() < seq && self.gone() {
                 self.stopped.store(true, Ordering::Release);
             }
         }
-        drop(held);
         let waited = began.elapsed();
         self.add(6, 1);
         self.add(7, waited.as_nanos() as u64);
@@ -676,9 +759,16 @@ impl Writer {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             q.waiting = q.waiting.saturating_sub(len);
         }
-        self.done.fetch_max(seq, Ordering::AcqRel);
-        let _held = self.landed_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.landed.notify_all();
+        self.done.fetch_max(seq, Ordering::SeqCst);
+        let sleepers = self.sleepers.load(Ordering::SeqCst);
+        if sleepers > 0 {
+            self.sleeper().wake_waiters(sleepers);
+        }
+    }
+
+    /// What the writer's thread and its waiters sleep on ([`Sleep`]).
+    fn sleeper(&self) -> &Sleep {
+        self.sleep.get_or_init(Sleep::new)
     }
 
     /// The writer's thread was started and is gone: ended from outside
@@ -700,8 +790,9 @@ impl Writer {
     /// loader may end it there at the process's exit: then this waits for
     /// the lock with looks and sleeps (no wait block left behind, as in
     /// [`Writer::let_land`]), and once the watch's thread is gone it writes
-    /// what is left without the lock, no other thread running by then,
-    /// rather than wait for the lock until the loader's deadline.
+    /// what is left without the lock, rather than wait for the lock until
+    /// the loader's deadline: one such wait at a time (`orphan`), the
+    /// others waiting for it as for the lock.
     fn drain(&self) {
         if !self.taking.load(Ordering::Acquire) {
             let one = self.draining.lock().unwrap_or_else(|e| e.into_inner());
@@ -715,9 +806,22 @@ impl Writer {
                 Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
                 Err(std::sync::TryLockError::WouldBlock) => None,
             };
-            if one.is_some() || self.watcher.get().is_some_and(ended) {
+            if one.is_some() {
                 self.drain_left();
                 drop(one);
+                return;
+            }
+            if self.watcher.get().is_some_and(ended)
+                && self.orphan.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+            {
+                struct Done<'a>(&'a AtomicBool);
+                impl Drop for Done<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _done = Done(&self.orphan);
+                self.drain_left();
                 return;
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -774,7 +878,14 @@ impl Writer {
                     if let Some(next) = q.jobs.pop_front() {
                         break next;
                     }
-                    q = self.work.wait(q).unwrap_or_else(|e| e.into_inner());
+                    // Asleep until a push: it sets the event once it saw
+                    // `idle` (under this lock), so none is missed.
+                    q.idle = true;
+                    drop(q);
+                    Sleep::on(self.sleeper().work, u32::MAX);
+                    self.woke.fetch_add(1, Ordering::Relaxed);
+                    q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    q.idle = false;
                 }
             };
             stop.1.set((seq, job.len));
@@ -825,6 +936,7 @@ pub(crate) fn before_lists() -> Option<Mark> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Condvar;
     use std::sync::atomic::AtomicBool;
 
     /// A destination over the test's own memory, that a test can hold
@@ -1107,6 +1219,175 @@ mod tests {
             assert_ne!(TerminateThread(thread, 0), 0, "ended");
             WaitForSingleObject(thread, INFINITE);
         }
+    }
+
+    /// A thread of the test's, ended from outside where it sleeps (as the
+    /// loader ends every other thread at the process's exit).
+    #[cfg(windows)]
+    fn end_thread(thread: &std::thread::JoinHandle<()>) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::{INFINITE, TerminateThread, WaitForSingleObject};
+        // SAFETY: a thread of the test's, asleep in a wait; its handle stays
+        // open (its join handle keeps it).
+        unsafe {
+            assert_ne!(TerminateThread(thread.as_raw_handle(), 0), 0, "ended");
+            WaitForSingleObject(thread.as_raw_handle(), INFINITE);
+        }
+    }
+
+    /// A destination that says how many of its writes ran at once at most.
+    struct Tracked {
+        inside: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+        mem: Arc<Mem>,
+    }
+
+    impl Dest for Tracked {
+        fn put(&self, at: usize, src: usize, len: usize) -> bool {
+            let now = self.inside.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(20));
+            let wrote = self.mem.put(at, src, len);
+            self.inside.fetch_sub(1, Ordering::SeqCst);
+            wrote
+        }
+    }
+
+    /// Two waits on the CPU after the watch was ended in a takeover: one at
+    /// a time writes what is left without the drain's lock, in order.
+    #[test]
+    fn a_second_wait_past_an_ended_watch_waits_for_the_first() {
+        #[cfg(windows)]
+        {
+            let (w, _fence) = a_writer_with_fence(1 << 20, Duration::from_secs(2));
+            let (shared, _) = Mem::new(2, true);
+            let gated = Gated::over(&shared);
+            let older = source(&[1, 1]);
+            w.push(Job { dest: gated.clone(), at: 0, src: older.as_ptr() as usize, len: 2 }).ok().expect("queued, held");
+            let (after, _) = Mem::new(2, true);
+            let tracked = Arc::new(Tracked {
+                inside: std::sync::atomic::AtomicUsize::new(0),
+                most: std::sync::atomic::AtomicUsize::new(0),
+                mem: after.clone(),
+            });
+            let mut last = 0;
+            for k in 2..8u8 {
+                let bytes = source(&[k, k]);
+                last = w.push(Job { dest: tracked.clone(), at: 0, src: bytes.as_ptr() as usize, len: 2 }).ok().expect("queued");
+            }
+            assert!(!w.wanted(Mark { value: last }));
+            end_the_watch_in_a_takeover(w);
+            let (tx, rx) = std::sync::mpsc::channel();
+            for _ in 0..2 {
+                let tx = tx.clone();
+                std::thread::spawn(move || tx.send(w.wait_for(last)).unwrap());
+            }
+            for _ in 0..2 {
+                rx.recv_timeout(Duration::from_secs(10)).expect("back");
+            }
+            assert_eq!(tracked.most.load(Ordering::SeqCst), 1, "one thread at a time writes without the drain's lock");
+            assert_eq!(after.now(), [7, 7], "in the order pushed");
+            gated.open();
+        }
+    }
+
+    /// The writer's thread ended while idle, asleep waiting for work: a push
+    /// then does not touch what that sleep left behind, and a wait writes
+    /// the job itself.
+    #[test]
+    fn a_push_after_the_idle_writers_thread_was_ended_is_written_by_a_wait() {
+        #[cfg(windows)]
+        {
+            let w = a_writer(1 << 20);
+            let (first, _) = Mem::new(2, true);
+            let seq = w.push(job(&first, 0, &[1, 1])).ok().expect("queued");
+            w.wait_for(seq);
+            // Idle by then: asleep, waiting for work.
+            std::thread::sleep(Duration::from_millis(100));
+            end_thread(w.thread.get().expect("the writer's thread"));
+            let (after, _) = Mem::new(2, true);
+            let last = w.push(job(&after, 0, &[3, 3])).ok().expect("queued: nothing told the queue the thread is gone");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(w.wait_for(last)).unwrap());
+            rx.recv_timeout(Duration::from_secs(5)).expect("back: the wait wrote it");
+            assert_eq!(after.now(), [3, 3]);
+        }
+    }
+
+    /// A waiter ended in its wait for a job to land: the writer's landing
+    /// does not touch what that wait left behind, and the other waiters, and
+    /// later ones, are back as before.
+    #[test]
+    fn a_waiter_ended_in_its_wait_leaves_the_writer_and_the_other_waiters_working() {
+        #[cfg(windows)]
+        {
+            let w = a_writer(1 << 20);
+            let (shared, _) = Mem::new(2, true);
+            let gated = Gated::over(&shared);
+            let older = source(&[1, 1]);
+            let seq = w.push(Job { dest: gated.clone(), at: 0, src: older.as_ptr() as usize, len: 2 }).ok().expect("queued, held");
+            let waiter = std::thread::spawn(move || {
+                w.wait_for(seq);
+            });
+            asked(w, 1);
+            // In its wait by then.
+            std::thread::sleep(Duration::from_millis(50));
+            end_thread(&waiter);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(w.wait_for(seq)).unwrap());
+            asked(w, 2);
+            gated.open();
+            rx.recv_timeout(Duration::from_secs(5)).expect("back once landed");
+            let (after, _) = Mem::new(2, true);
+            let last = w.push(job(&after, 0, &[3, 3])).ok().expect("queued");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(w.wait_for(last)).unwrap());
+            rx.recv_timeout(Duration::from_secs(5)).expect("a later wait is back too");
+            assert_eq!(after.now(), [3, 3]);
+        }
+    }
+
+    /// A waiter asleep while the writer lands its job is woken by the
+    /// landing, not at the end of its time (the time is only a safety net).
+    #[test]
+    fn a_landing_wakes_the_waiters_asleep() {
+        let w = a_writer(1 << 20);
+        for round in 0..3u8 {
+            let (shared, _) = Mem::new(2, true);
+            let gated = Gated::over(&shared);
+            let bytes = source(&[round, round]);
+            let seq = w.push(Job { dest: gated.clone(), at: 0, src: bytes.as_ptr() as usize, len: 2 }).ok().expect("queued, held");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(w.wait_for(seq)).unwrap());
+            asked(w, u64::from(round) + 1);
+            // Asleep in its wait by then.
+            std::thread::sleep(Duration::from_millis(30));
+            gated.open();
+            rx.recv_timeout(Duration::from_secs(5)).expect("back");
+        }
+        // (A landing between two of a waiter's sleeps finds none asleep:
+        // three rounds, one woken at least.)
+        assert!(w.roused.load(Ordering::SeqCst) >= 1, "woken by a landing");
+    }
+
+    /// The idle writer sleeps until a push wakes it: no wake-up while idle
+    /// (it does not look for work on a clock), one for a push that finds it
+    /// asleep.
+    #[test]
+    fn the_idle_writer_sleeps_until_a_push() {
+        let w = a_writer(1 << 20);
+        let (m, _) = Mem::new(2, true);
+        let seq = w.push(job(&m, 0, &[1, 1])).ok().expect("queued");
+        w.wait_for(seq);
+        std::thread::sleep(Duration::from_millis(50));
+        let before = w.woke.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(w.woke.load(Ordering::SeqCst), before, "no wake-up in 300 ms idle");
+        let seq = w.push(job(&m, 0, &[2, 2])).ok().expect("queued");
+        w.wait_for(seq);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(w.woke.load(Ordering::SeqCst) - before, 1, "one for the push");
+        assert_eq!(m.now(), [2, 2]);
     }
 
     /// At the process's exit the loader may end the watch in a takeover,
@@ -2200,7 +2481,8 @@ mod tests {
             assert!(ran < told, "{loop_}");
         }
         let landed = body("landed");
-        assert!(landed.contains("self.done.fetch_max(seq, Ordering::AcqRel);"), "{landed}");
+        // (SeqCst: also ordered before the look at who sleeps, `wait_for`.)
+        assert!(landed.contains("self.done.fetch_max(seq, Ordering::SeqCst);"), "{landed}");
     }
 }
 
