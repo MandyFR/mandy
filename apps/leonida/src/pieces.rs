@@ -283,6 +283,21 @@ extern "system" fn compute_root_view(context: usize, address: u64, size: u64) ->
     }
 }
 
+/// The index count of a BVH geometry: from its packed index object if it has
+/// one (+0xA, triangles in the low 23 bits), else from its index buffer (+8),
+/// else 0. A geometry with neither had its count read at address 8 and
+/// faulted; [`bvh_geometry`] already writes such a geometry with no index
+/// buffer.
+fn index_count(packed: usize, ib: usize, read: impl FnOnce(usize) -> u32) -> u32 {
+    if packed != 0 {
+        (read(packed + 0xA) & 0x7F_FFFF).wrapping_mul(3)
+    } else if ib != 0 {
+        read(ib + 8)
+    } else {
+        0
+    }
+}
+
 /// In place of `xmem_bvh_title_geometry_from_drawable_q(out, geometry,
 /// opaque, own_format)`: the 48-byte geometry `out` from the drawable's
 /// `geometry` (+8 the vertex buffer, whose +0x40 is its format; +0x10 the
@@ -295,7 +310,7 @@ extern "system" fn bvh_geometry(out: usize, geometry: usize, opaque: u64, own_fo
         let packed = get::<usize>(geometry + 0x40);
         let vb = get::<usize>(geometry + 8);
         let ib = get::<usize>(geometry + 0x10);
-        let indices = if packed != 0 { (get::<u32>(packed + 0xA) & 0x7F_FFFF).wrapping_mul(3) } else { get::<u32>(ib + 8) };
+        let indices = index_count(packed, ib, |at| get::<u32>(at));
         let format = get::<usize>(vb + 0x40);
         let flags = ((opaque as u8).wrapping_add(opaque as u8) | (get::<u8>(out) & 0xF8)).wrapping_add(1);
         put::<u8>(out, flags);
@@ -531,4 +546,26 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     }
     leonida_hle::rootsize::hooked();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::index_count;
+
+    #[test]
+    fn a_geometry_without_index_objects_counts_0_and_reads_nothing() {
+        assert_eq!(index_count(0, 0, |at| panic!("read at {at:#x}")), 0);
+    }
+
+    #[test]
+    fn the_packed_index_object_goes_before_the_index_buffer() {
+        let read = |at| match at {
+            0x100A => 0x0080_0005,
+            0x2008 => 24,
+            _ => panic!("read at {at:#x}"),
+        };
+        assert_eq!(index_count(0, 0x2000, read), 24);
+        assert_eq!(index_count(0x1000, 0, read), 15);
+        assert_eq!(index_count(0x1000, 0x2000, read), 15);
+    }
 }
