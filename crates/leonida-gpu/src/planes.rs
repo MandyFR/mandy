@@ -25,7 +25,7 @@
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
@@ -39,6 +39,9 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    // Not 0: the interface plane, 16:9, drawn over a wider target: the
+    // target's width over the plane's centred 16:9 part (`side_scale`).
+    float side_scale;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -62,7 +65,27 @@ float3 linear_to_pq(float3 nits) {
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
 float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
+    float2 uv = c.uv;
+    if (side_scale != 0.0) {
+        uv.x = 0.5 + (uv.x - 0.5) * side_scale;
+    }
+    float4 col;
+    if (uv.x < 0.0 || uv.x > 1.0) {
+        // Beside the plane: a screen whose two edges are opaque and black on
+        // this row (a menu's or a load's background) goes on to the target's
+        // edge in black; anything else (the HUD over the scene) leaves the
+        // scene as it is.
+        float4 left = plane.SampleLevel(stretch, float2(0.0, uv.y), 0);
+        float4 right = plane.SampleLevel(stretch, float2(1.0, uv.y), 0);
+        float cover = min(left.a, right.a);
+        float light = max(max(left.r, max(left.g, left.b)), max(right.r, max(right.g, right.b)));
+        if (cover < 0.9 || light > 0.03) {
+            discard;
+        }
+        col = float4(0.0, 0.0, 0.0, cover);
+    } else {
+        col = plane.Sample(stretch, uv);
+    }
     // flags & 2: SDR UI plane over HDR10 PQ back buffer. The plane holds
     // colours already weighted by alpha: the curve is applied to the colour
     // itself (divided by alpha) and the result weighted again, so a texel of
@@ -181,7 +204,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 4,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -345,6 +368,61 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     aspect_viewport_for(buf, win)
 }
 
+/// For a 16:9 interface plane drawn over a target of `size`: the target's
+/// width over the plane's centred 16:9 part where the target is wider (the
+/// shader's `side_scale`, which draws the plane over the whole width and
+/// the sides from its edges); 0 for a target of 16:9 or narrower, where the
+/// plane covers the target as before.
+fn side_scale_for(size: [u32; 2]) -> f32 {
+    if size[0] == 0 || size[1] == 0 || u64::from(size[0]) * 9 <= u64::from(size[1]) * 16 {
+        return 0.0;
+    }
+    size[0] as f32 * 9.0 / (size[1] as f32 * 16.0)
+}
+
+/// `LEONIDA_INTERFACE_SIDE_BARS`: on unless `0` (also `off`, `false`, `no`).
+/// Off, the interface plane of an ultrawide output is drawn into its centred
+/// 16:9 part only, and a menu's black background leaves the scene showing
+/// on both sides.
+fn side_bars_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let (on, set) = crate::perf_flags::default_on("LEONIDA_INTERFACE_SIDE_BARS");
+        tracing::info!(
+            on,
+            source = crate::perf_flags::source(set),
+            "present planes: a menu's black background goes on beside the 16:9 interface on an ultrawide output (LEONIDA_INTERFACE_SIDE_BARS)"
+        );
+        on
+    })
+}
+
+static SIDE_DRAWS: AtomicU64 = AtomicU64::new(0);
+static SIDE_SAID_AT: AtomicU64 = AtomicU64::new(0);
+
+/// An interface plane was drawn over the whole width ([`side_scale_for`]):
+/// counted, and said at most once a minute with the count since the last line.
+fn side_bars_drawn() {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let drawn = SIDE_DRAWS.fetch_add(1, Ordering::Relaxed) + 1;
+    // From 1: 0 stands for never said.
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_secs() + 1;
+    let last = SIDE_SAID_AT.load(Ordering::Relaxed);
+    if said_now(last, now) && SIDE_SAID_AT.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        SIDE_DRAWS.fetch_sub(drawn, Ordering::Relaxed);
+        tracing::info!(
+            drawn,
+            "present planes: interface drawn over the ultrawide output's whole width, a menu's black background on the sides (LEONIDA_INTERFACE_SIDE_BARS=0 turns this off)"
+        );
+    }
+}
+
+/// Whether a line last said at second `last` (0: never) is said again at
+/// second `now`: the first time, then at most once a minute.
+fn said_now(last: u64, now: u64) -> bool {
+    last == 0 || now.saturating_sub(last) >= 60
+}
+
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -388,8 +466,6 @@ pub(crate) fn record(
         } else {
             0
         };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
-        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
@@ -399,15 +475,23 @@ pub(crate) fn record(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
+        let mut side_scale = 0.0f32;
         if blend && !crate::hud_layout::active()
             && leonida_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
             let source = plane.GetDesc();
             if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                vp.TopLeftX += (vp.Width - width) * 0.5;
-                vp.Width = width;
+                side_scale = if side_bars_on() { side_scale_for(size) } else { 0.0 };
+                if side_scale == 0.0 {
+                    let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
+                    vp.TopLeftX += (vp.Width - width) * 0.5;
+                    vp.Width = width;
+                } else {
+                    side_bars_drawn();
+                }
             }
         }
+        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, side_scale.to_bits()];
+        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         if !blend && window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
@@ -454,6 +538,54 @@ mod tests {
     fn the_shader_weights_the_interface_again_by_its_alpha() {
         assert!(SOURCE.contains("col.rgb / max(alpha, 1e-6)"));
         assert!(SOURCE.contains("linear_to_pq(lin2020 * paper_white_nits) * alpha"));
+    }
+
+    #[test]
+    fn the_side_scale_widens_only_past_16_9() {
+        assert_eq!(side_scale_for([5120, 1440]), 2.0);
+        assert!((side_scale_for([3440, 1440]) - 3440.0 / 2560.0).abs() < 1e-6);
+        assert_eq!(side_scale_for([3840, 2160]), 0.0);
+        assert_eq!(side_scale_for([2560, 1440]), 0.0);
+        assert_eq!(side_scale_for([1920, 1200]), 0.0);
+        assert_eq!(side_scale_for([0, 1440]), 0.0);
+        assert_eq!(side_scale_for([5120, 0]), 0.0);
+    }
+
+    /// The shader's mapping of the target's u to the plane's, on the CPU.
+    fn plane_u(target_u: f32, side_scale: f32) -> f32 {
+        if side_scale == 0.0 { target_u } else { 0.5 + (target_u - 0.5) * side_scale }
+    }
+
+    #[test]
+    fn the_plane_lands_where_the_narrowed_viewport_put_it() {
+        // 5120x1440: the old viewport was x 1280..3840; the plane's edges land there.
+        let scale = side_scale_for([5120, 1440]);
+        assert!((plane_u(1280.0 / 5120.0, scale) - 0.0).abs() < 1e-6);
+        assert!((plane_u(3840.0 / 5120.0, scale) - 1.0).abs() < 1e-6);
+        assert!((plane_u(0.5, scale) - 0.5).abs() < 1e-6);
+        // 3440x1440: 440..3000.
+        let scale = side_scale_for([3440, 1440]);
+        assert!((plane_u(440.0 / 3440.0, scale) - 0.0).abs() < 1e-6);
+        assert!((plane_u(3000.0 / 3440.0, scale) - 1.0).abs() < 1e-5);
+        // The target's edges are outside the plane: the sides.
+        assert!(plane_u(0.0, scale) < 0.0 && plane_u(1.0, scale) > 1.0);
+    }
+
+    #[test]
+    fn the_side_line_is_said_first_then_once_a_minute() {
+        assert!(said_now(0, 1));
+        assert!(!said_now(10, 69));
+        assert!(said_now(10, 70));
+    }
+
+    #[test]
+    fn the_shader_reads_the_side_scale_and_fills_only_dark_opaque_sides() {
+        assert!(SOURCE.contains("float side_scale;"));
+        assert!(SOURCE.contains("uv.x = 0.5 + (uv.x - 0.5) * side_scale;"));
+        assert!(SOURCE.contains("if (cover < 0.9 || light > 0.03)"));
+        use windows::core::s;
+        assert!(crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).is_ok());
+        assert!(crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).is_ok());
     }
 
     #[test]
