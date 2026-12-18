@@ -1410,7 +1410,9 @@ mod tests {
     /// g4: a watch ended between letting the drain's lock go and saying its
     /// takeover is over leaves the lock free and `taking` said: a wait that
     /// takes the lock and one that writes past the ended watch write one at
-    /// a time, in order.
+    /// a time, in order. (The writer's thread holds the gated job first: a
+    /// writer stopped before it took it leaves it to the waits, which would
+    /// then wait on the gate the test opens only after them.)
     #[test]
     fn a_wait_with_the_lock_and_one_past_an_ended_watch_write_one_at_a_time() {
         #[cfg(windows)]
@@ -1420,6 +1422,11 @@ mod tests {
             let gated = Gated::over(&shared);
             let held = source(&[1, 1]);
             w.push(Job { dest: gated.clone(), at: 0, src: held.as_ptr() as usize, len: 2 }).ok().expect("queued, held");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !w.queue.lock().unwrap().jobs.is_empty() {
+                assert!(Instant::now() < deadline, "the writer's thread never took the gated job: {}", w.state());
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let (after, _) = Mem::new(2, true);
             let tracked = Arc::new(Tracked {
                 inside: std::sync::atomic::AtomicUsize::new(0),
