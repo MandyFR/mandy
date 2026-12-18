@@ -242,8 +242,9 @@ fn make_ready() -> Option<Ready> {
         return None;
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
-    let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
-    let positions = pass(&host.device, "quantised positions", POSITIONS, &DECODE_ROOT)?;
+    let checked = sanitize();
+    let decode = pass(&host.device, "packed indices", &with_sanitize(DECODE, checked), &DECODE_ROOT)?;
+    let positions = pass(&host.device, "quantised positions", &with_sanitize(POSITIONS, checked), &POSITIONS_ROOT)?;
     let size = pool_bytes();
     let Some(copies) = make_copies(&host.device, size) else {
         tracing::warn!(
@@ -903,6 +904,54 @@ fn uav_barriers() -> bool {
 fn copy_checks() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     stability_switch(&ON, "LEONIDA_RT_COPY_CHECKS", "structure copies need disjoint ranges and an unchanged source")
+}
+
+/// Whether the decode passes check what they write into the bottom levels' inputs
+/// (`LEONIDA_RT_SANITIZE`): a quantised vertex with a NaN, an infinity or a component past 1e10
+/// becomes a NaN vertex (an inactive triangle, [`POSITIONS`]), and a packed triangle whose block,
+/// index reads or indices fall outside its buffer or its geometry becomes 0 0 0 ([`DECODE`]).
+/// A few instructions a vertex and a triangle in passes that run anyway; no pass, barrier or
+/// buffer more. Read once, when the passes are compiled. Off: the passes of before.
+fn sanitize() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    stability_switch(&ON, "LEONIDA_RT_SANITIZE", "non-finite, huge and out-of-range bottom-level inputs made inactive")
+}
+
+/// What the checked passes went through ([`sanitize`]), since the start: triangles decoded,
+/// vertices decoded; and what [`sanitize_line`] said last, and when.
+const CHECKED_TRIANGLES: usize = 0;
+const CHECKED_VERTICES: usize = 1;
+static CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static CHECKED_SAID: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static CHECKED_SAID_MS: AtomicU64 = AtomicU64::new(0);
+
+/// An INFO line at most once a minute, when the decode passes ran since the last one: the
+/// triangles and vertices they checked in that time (the cost of [`sanitize`]: a handful of
+/// instructions each, in passes that run anyway) and since the start.
+fn sanitize_line() {
+    let now = crate::host::now_ms();
+    let said = CHECKED_SAID_MS.load(Ordering::Relaxed);
+    let totals = [CHECKED[0].load(Ordering::Relaxed), CHECKED[1].load(Ordering::Relaxed)];
+    let before = [CHECKED_SAID[0].load(Ordering::Relaxed), CHECKED_SAID[1].load(Ordering::Relaxed)];
+    let moved = totals != before;
+    if !refusals_due(moved, said, now) {
+        return;
+    }
+    CHECKED_SAID_MS.store(now.max(1), Ordering::Relaxed);
+    for (s, t) in CHECKED_SAID.iter().zip(totals) {
+        s.store(t, Ordering::Relaxed);
+    }
+    let secs = if said == 0 { 0 } else { now.saturating_sub(said) / 1000 };
+    tracing::info!(
+        on = sanitize(),
+        seconds = secs,
+        triangles = totals[0] - before[0],
+        vertices = totals[1] - before[1],
+        triangles_total = totals[0],
+        vertices_total = totals[1],
+        "host ray tracing: packed triangles and quantised vertices the decode passes checked since the last \
+         line (LEONIDA_RT_SANITIZE; a few instructions each, no pass of their own)"
+    );
 }
 
 /// What the switches did, since the start: generations a bind held beside the newest
@@ -2104,6 +2153,7 @@ fn refusals_due(moved: bool, said: u64, now: u64) -> bool {
 /// copies refused as larger than their range, since the start, what `LEONIDA_RT_WRITE_RECHECK`
 /// refuses among the second. At most once a minute, and only when one of them moved.
 pub(crate) fn refusals_line() {
+    sanitize_line();
     let totals = [
         REFUSALS_TOTAL[0].load(Ordering::Relaxed) + C[C_UPDATE_WITHOUT].load(Ordering::Relaxed),
         REFUSALS_TOTAL[1].load(Ordering::Relaxed) + C[C_LARGER].load(Ordering::Relaxed),
@@ -2610,8 +2660,9 @@ struct Job {
     count: u32,
     /// Bottom level: the geometry descriptions (host addresses).
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
-    /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap).
-    decodes: Vec<(usize, (u64, u64), u32, bool)>,
+    /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap,
+    /// the bytes of the packed buffer from its bias on).
+    decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
     /// Bottom level: quantised positions (vertex format 16) to decode (geometry, source of the
     /// header and vertices, vertices, stride).
     positions: Vec<(usize, (u64, u64), u32, u32)>,
@@ -3213,8 +3264,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
         match geometry(at + i * 56, &mut copies) {
             Ok((g, decode, positions, transform, seen)) => {
-                if let Some((source, triangles, swap)) = decode {
-                    job.decodes.push((job.geometries.len(), source, triangles, swap));
+                if let Some((source, triangles, swap, ib_bytes)) = decode {
+                    job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
                 }
                 if let Some((source, stride)) = positions {
                     // SAFETY: triangle descriptions (`geometry` makes only those).
@@ -3543,7 +3594,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
 
 /// A geometry description (56 bytes) at `g` in host form ([`describe`], with the build's
 /// addresses), the packed index buffer to decode for it: (host address and bias, triangles,
-/// corner swap), the quantised positions to decode for it: (host address and bias of the
+/// corner swap, its bytes), the quantised positions to decode for it: (host address and bias of the
 /// header, stride), its transform (title address, the 48 bytes there now; the description's
 /// `Transform3x4` is set by [`place_transforms`]), and its title side.
 #[allow(clippy::type_complexity)]
@@ -3553,7 +3604,7 @@ fn geometry(
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
-        Option<((u64, u64), u32, bool)>,
+        Option<((u64, u64), u32, bool, u32)>,
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
         Seen,
@@ -3627,12 +3678,14 @@ fn geometry(
             if len == 0 {
                 return Err(Refusal::Unreadable);
             }
+            // (the decode pass is told the copy's size, to keep its reads inside it)
+            let ib_bytes = u32::try_from(len).ok().filter(|&n| n <= u32::MAX - 16).ok_or(Refusal::Unreadable)?;
             let gpu = copy_of(ib, len)?;
             if gpu % 4 != 0 {
                 return Err(Refusal::Alignment);
             }
             // (the decoded buffer's address is set when it is made)
-            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap)))
+            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap, ib_bytes)))
         }
     };
     // SAFETY: triangle descriptions (`describe` makes only those).
@@ -3995,11 +4048,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             ready.decode.bind(l);
         }
         for job in &mut jobs {
-            for &(g, (source, bias), triangles, swap) in &job.decodes {
+            for &(g, (source, bias), triangles, swap, ib_bytes) in &job.decodes {
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
-                    let constants = [triangles, u32::from(swap), bias as u32, 0];
-                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    let vertex_count = job.geometries[g].Anonymous.Triangles.VertexCount;
+                    let constants = [triangles, u32::from(swap), bias as u32, vertex_count, ib_bytes];
+                    l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
                     l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
@@ -4007,6 +4061,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
                 at += decoded_indices(triangles);
                 C[C_DECODED].fetch_add(1, Ordering::Relaxed);
+                CHECKED[CHECKED_TRIANGLES].fetch_add(u64::from(triangles), Ordering::Relaxed);
             }
         }
         if jobs.iter().any(|j| !j.positions.is_empty()) {
@@ -4026,6 +4081,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 at += (u64::from(vertices) * 12).next_multiple_of(256);
                 C[C_POSITIONS].fetch_add(1, Ordering::Relaxed);
                 C[C_POSITION_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
+                CHECKED[CHECKED_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
             }
         }
         passes = true;
@@ -5071,7 +5127,10 @@ struct RootShape {
     uavs: u32,
 }
 
-const DECODE_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
+/// [`DECODE`]: triangles, swap, bias, the geometry's vertex count, the packed buffer's bytes.
+const DECODE_ROOT: RootShape = RootShape { constants: 5, srvs: 1, uavs: 1 };
+/// [`POSITIONS`]: vertices, stride, bias, unused.
+const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
 const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
@@ -5145,8 +5204,15 @@ fn decoded_indices(triangles: u32) -> u64 {
 /// block's base in indices is its record's dword 0 bit 14 << 16 | dword 1 bits 15:0. A triangle
 /// past the triangle dwords is 0 0 0. `swap`: corners 0 and 2 change places (the geometry's
 /// stride bit 15).
+///
+/// With `SANITIZE` ([`sanitize`]) a triangle is 0 0 0 too when its block is past the block
+/// records, when one of its indices would be read past the packed buffer's `ib_bytes`, or when
+/// an index is not below the geometry's `vertex_count`; and every triangle of a buffer whose
+/// header does not fit `ib_bytes` (or of a geometry without vertices) is. A packed buffer the
+/// title has not finished writing, or one whose header was read wrong, then gives inactive
+/// triangles instead of indices into other memory, which stretched triangles across the scene.
 const DECODE: &str = r"
-cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint unused; };
+cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint vertex_count; uint ib_bytes; };
 ByteAddressBuffer ib : register(t0);
 RWByteAddressBuffer outb : register(u0);
 uint u16at(uint o) {
@@ -5154,17 +5220,26 @@ uint u16at(uint o) {
     uint w = ib.Load(a & ~3u);
     return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
 }
-uint3 corners(uint t, uint first, uint words) {
+uint3 corners(uint t, uint first, uint words, uint blocks, uint at) {
     if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
     uint tri = ib.Load(bias + first + 4u * t);
-    uint2 rec = ib.Load2(bias + 12u + 16u * (tri >> 21));
+    uint block = tri >> 21;
+    if (SANITIZE && block >= blocks) return uint3(0u, 0u, 0u);
+    uint2 rec = ib.Load2(bias + 12u + 16u * block);
     uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
-    uint at = first + 4u * words;
     uint c0 = tri & 0x7Fu;
     uint c1 = (tri >> 7) & 0x7Fu;
     uint c2 = (tri >> 14) & 0x7Fu;
     if (swap != 0u) { uint c = c0; c0 = c2; c2 = c; }
-    return uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
+    if (SANITIZE) {
+        // the dword holding the last index read must lie inside the packed buffer
+        uint last = (2u * (base + max(c0, max(c1, c2)))) & ~3u;
+        uint room = ib_bytes - at;
+        if (room < 4u || last > room - 4u) return uint3(0u, 0u, 0u);
+    }
+    uint3 v = uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
+    if (SANITIZE && (v.x >= vertex_count || v.y >= vertex_count || v.z >= vertex_count)) return uint3(0u, 0u, 0u);
+    return v;
 }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -5173,8 +5248,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint blocks = ib.Load(bias) & 0x1FFFFu;
     uint words = ib.Load(bias + 4u);
     uint first = 12u + 16u * blocks;
-    uint3 a = corners(2u * p, first, words);
-    uint3 b = corners(2u * p + 1u, first, words);
+    if (SANITIZE && (vertex_count == 0u || first > ib_bytes || words > ((ib_bytes - first) >> 2))) {
+        outb.Store3(12u * p, uint3(0u, 0u, 0u));
+        return;
+    }
+    uint at = first + 4u * words;
+    uint3 a = corners(2u * p, first, words, blocks, at);
+    uint3 b = corners(2u * p + 1u, first, words, blocks, at);
     outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
 }
 ";
@@ -5204,6 +5284,11 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// bits 15:0 << 8 | d0 bits 7:0, c = d1 bits 31:16, as unsigned integers;
 /// p = (a, b, c) * scale + offset per component. The mode orders p's components as x, y, z:
 /// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
+///
+/// With `SANITIZE` ([`sanitize`]) a vertex with a NaN, an infinity or a component past 1e10
+/// (bits 0x501502F9 without the sign) is written as three quiet NaNs (0x7FC00000): D3D12 makes
+/// a triangle with a NaN vertex inactive, where a huge or non-finite one spans the scene and
+/// gives the rays that meet it garbage hits (black and white specks on lit surfaces).
 const POSITIONS: &str = r"
 cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
 ByteAddressBuffer vb : register(t0);
@@ -5219,9 +5304,19 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
     float3 p = q * scale + offset;
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
-    outb.Store3(12u * v, asuint(o));
+    uint3 u = asuint(o);
+    if (SANITIZE) {
+        uint3 m = u & 0x7FFFFFFFu;
+        if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+    }
+    outb.Store3(12u * v, u);
 }
 ";
+
+/// `source` with its `SANITIZE` macro set: 1 for the checks, 0 for the passes of before.
+fn with_sanitize(source: &str, on: bool) -> String {
+    format!("#define SANITIZE {}\n{source}", u32::from(on))
+}
 
 /// The title's instance descriptions (64 bytes, the bottom level's title address at +56) with
 /// that address replaced by its host structure's, found in the table of (title, host) pairs
@@ -6611,6 +6706,56 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn decode_passes_compile_with_and_without_sanitize() {
+        use super::{D3DCompile, DECODE, DECODE_ROOT, ID3DBlob, PCSTR, POSITIONS, POSITIONS_ROOT, s, with_sanitize};
+
+        // The constants the roots give are the cbuffers' dwords.
+        assert!(DECODE.contains("uint vertex_count; uint ib_bytes; };"));
+        assert_eq!(DECODE_ROOT.constants, 5);
+        assert_eq!(POSITIONS_ROOT.constants, 4);
+        // NaN, infinities and |x| > 1e10 are past the limit; 1e10 itself and below are not.
+        let limit = 0x5015_02F9u32;
+        assert_eq!(1e10f32.to_bits(), limit);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 2e10, -1e11] {
+            assert!(bad.to_bits() & 0x7FFF_FFFF > limit, "{bad}");
+        }
+        for good in [0.0f32, -0.0, 1.0, -8000.0, 1e10, -1e10] {
+            assert!(good.to_bits() & 0x7FFF_FFFF <= limit, "{good}");
+        }
+        assert!(f32::from_bits(0x7FC0_0000).is_nan());
+        for on in [false, true] {
+            for (name, text) in [("DECODE", DECODE), ("POSITIONS", POSITIONS)] {
+                let source = with_sanitize(text, on);
+                assert!(source.starts_with(&format!("#define SANITIZE {}\n", u32::from(on))));
+                let mut code: Option<ID3DBlob> = None;
+                let mut errors: Option<ID3DBlob> = None;
+                // SAFETY: the source and literals live for the call; out pointers ours.
+                let res = unsafe {
+                    D3DCompile(
+                        source.as_ptr().cast(),
+                        source.len(),
+                        PCSTR::null(),
+                        None,
+                        None,
+                        s!("main"),
+                        s!("cs_5_1"),
+                        0,
+                        0,
+                        &mut code,
+                        Some(&mut errors),
+                    )
+                };
+                let text = errors.map(|e| {
+                    // SAFETY: the blob's own bytes.
+                    let b = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
+                    String::from_utf8_lossy(b).into_owned()
+                });
+                assert!(res.is_ok(), "{name} (SANITIZE {on}) does not compile: {res:?} {text:?}");
+            }
+        }
     }
 
     #[test]
