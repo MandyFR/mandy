@@ -3066,6 +3066,39 @@ pub fn no_vignette(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Whether `LEONIDA_TURN_LIMIT` keeps the title's limit on the camera's turn
+/// (it does for `1`, `on`, `true` or `yes`; the limit is lifted otherwise).
+fn turn_limit_kept(value: Option<&str>) -> bool {
+    matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on" | "true" | "yes"))
+}
+
+/// Lifts the title's limit on how far the camera may turn between two frames
+/// (about 330 degrees a second), in the image at `base`, if it is a build we
+/// have it for: the one `ja rel32` that jumps to the clamp becomes nops, its
+/// bytes compared first. The motion vectors come from the clamped camera, so
+/// a fast mouse turn gave vectors far too short and the upscaler and frame
+/// generation ghosted. On unless `LEONIDA_TURN_LIMIT=1`. Call before the
+/// title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    let Some(l) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::info!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    if turn_limit_kept(std::env::var("LEONIDA_TURN_LIMIT").ok().as_deref()) {
+        tracing::info!("hook: the title's limit on the camera's turn between frames is left (LEONIDA_TURN_LIMIT=1)");
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the bytes are checked before they are changed.
+    match unsafe { leonida_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::info!(
+            "hook: the turn limit at title+{:#x} not lifted: {e}; the motion vectors of fast turns stay short",
+            l.rva
+        ),
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`leonida_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
@@ -3456,7 +3489,18 @@ mod tests {
     use super::{
         FENCE_WAIT_TIMEOUT_MS, GLOBAL_TABLE_LOOP, GLOBAL_TABLE_WRITTEN, HELD_GLOBAL_SHARDS, Ordering, fence_reached,
         global_table_bound_with_mode, lock_shard_from, map_upscaler_mode, nested_bind_loops, should_report_audio_change,
+        turn_limit_kept,
     };
+
+    #[test]
+    fn the_turn_limit_is_lifted_unless_the_switch_keeps_it() {
+        for kept in ["1", " ON ", "true", "Yes"] {
+            assert!(turn_limit_kept(Some(kept)), "{kept:?}");
+        }
+        for lifted in [None, Some(""), Some("0"), Some("off"), Some("false")] {
+            assert!(!turn_limit_kept(lifted), "{lifted:?}");
+        }
+    }
 
     #[test]
     fn sharded_global_table_reentrant_same_and_distinct_shards_do_not_deadlock() {
