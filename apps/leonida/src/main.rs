@@ -25,6 +25,7 @@ mod mips;
 mod mods;
 mod out;
 mod phasesample;
+mod pool_take;
 mod player;
 mod pieces;
 #[cfg(windows)]
