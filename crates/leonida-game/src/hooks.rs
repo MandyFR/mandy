@@ -1321,6 +1321,13 @@ pub struct JobPool {
 /// `take(kind, source, key, flag, extra) -> element or 0` pops the pool's lock-free free list
 /// and makes an element in the slot. When the list is empty (head `empty`) or the pool's storage
 /// was never made, it runs an `int3` instead of returning its null, which every caller tests.
+///
+/// Signature, from the function's code and its four call sites (Microsoft x64): `ecx` kind,
+/// `rdx` source, `r8` pointer to the key (a pointer-sized key, read at once), `r9` a flag of
+/// which only `r9b` is read (a site sets only `r9b`, so the upper bits are not defined), and one
+/// 32-bit argument at `[rsp+0x28]` on entry (every site stores a dword at `[rsp+0x20]` before
+/// the call). The code reads no stack past it (`[rsp+0x80]` after its prologue is that
+/// argument) and no sixth argument. It returns the element or 0 in `rax`.
 #[derive(Debug, Clone, Copy)]
 pub struct PoolTake {
     pub take: Function,
@@ -1825,11 +1832,15 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[],
         },
         // xor edi, edi; jmp +0xA6 (the null return at +0x3B); int3; xor edi, edi.
-        // The `int3` at +0x42 becomes `jmp -9`, to `xor edi, edi` at +0x3B.
+        // The `int3` at +0x42 and the first byte of the `xor` after it become `jmp -9`, to
+        // `xor edi, edi` at +0x3B; the window's last byte is left as it is. The two branches to
+        // the `int3` are the `je` at +0x65 and +0x9F (title+0xC325E3, +0xC3261F). A scan of every
+        // executable section for a short or near jmp, jcc or call to +0x42, +0x43 or +0x44 finds
+        // only those two: 0 branches to +0x43 or +0x44.
         trap: Load {
             rva: 0xC3_263B,
             old: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xCC, 0x31, 0xFF],
-            new: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xEB, 0xF7, 0xCC],
+            new: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xEB, 0xF7, 0xFF],
         },
         pool: 0xA9E_C960,
         storage_at: 0x0,

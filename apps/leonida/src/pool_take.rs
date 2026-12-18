@@ -33,7 +33,8 @@ static AT: OnceLock<At> = OnceLock::new();
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static EMPTY: AtomicU64 = AtomicU64::new(0);
 
-/// The take's signature: `kind`, `source`, `key`, `flag`, `extra`.
+/// The take's signature (see `PoolTake`): `kind`, `source`, a pointer to the key, a flag (only
+/// its low byte is defined) and one 32-bit stack argument; no sixth.
 type Take = extern "system" fn(u32, usize, *const usize, usize, u32) -> usize;
 
 /// Whether `LEONIDA_POOL_FULL_NULL` leaves the fix on (it does unless it is
@@ -72,6 +73,9 @@ unsafe fn pool_has_nothing(at: &At) -> Option<bool> {
     Some(has_nothing(storage, head, at.table.empty))
 }
 
+/// Counts a null the pool caused. Approximate: the pool is read after the take returned (another
+/// thread may have given an element back or taken the last one meanwhile), only the one pool the
+/// table names is looked at, and the count is not locked against the title's threads.
 fn count_empty() {
     let Some(at) = AT.get() else { return };
     // SAFETY: the table matched the image before the detour was placed.
@@ -287,7 +291,18 @@ mod tests {
         assert_eq!(new[2].0, Mnemonic::Jmp, "the int3 is now a jump");
         assert_eq!(new[2].1, at, "it lands on the null return's xor edi, edi");
         // The jump stays inside the window's ten bytes, and what follows it is not run.
-        assert_eq!(t.trap.new[9], 0xCC);
+        let changed: Vec<usize> = (0..10)
+            .filter(|&i| t.trap.old[i] != t.trap.new[i])
+            .collect();
+        assert_eq!(
+            changed,
+            [7, 8],
+            "only the int3 and the byte the short jump needs"
+        );
+        assert_eq!(
+            t.trap.new[9], t.trap.old[9],
+            "the window's last byte is left as it is"
+        );
     }
 
     #[test]
