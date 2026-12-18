@@ -312,6 +312,7 @@ name = "leonida-formats"
 version = "2.1.0"
 dependencies = [
  "fast-bcpack",
+ "tracing",
 ]
 
 [[package]]
