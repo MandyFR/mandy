@@ -1,6 +1,8 @@
-//! `LEONIDA_MIP_BIAS`: an opt-in texture LOD bias added to the samplers the title
-//! makes (`CreateSampler` and `CreateSamplerX`), off by default. Unset or
-//! empty: the title's own bias, the descriptor untouched.
+//! `LEONIDA_MIP_BIAS`: a texture LOD bias added to the samplers the title makes
+//! (`CreateSampler` and `CreateSamplerX`). Unset: `auto-soft`, so that with an
+//! upscaler the textures keep the sharpness of the output size and not of the
+//! smaller render size (players saw them blurrier than in another port). `off`
+//! or `0`: the title's own bias, the descriptor untouched.
 //!
 //! - `auto`: NVIDIA's advice for DLSS (Programming Guide 3.5, `DlssMipLevelBias
 //!   = NativeBias + log2(render width / display width) - 1.0`): the title's
@@ -61,6 +63,9 @@ pub(crate) enum Mode {
 /// The mode a value names; anything unreadable is off.
 pub(crate) fn parse(value: &str) -> Mode {
     let value = value.trim();
+    if value.eq_ignore_ascii_case("off") {
+        return Mode::Off;
+    }
     if value.eq_ignore_ascii_case("auto") {
         return Mode::Auto;
     }
@@ -76,7 +81,7 @@ pub(crate) fn parse(value: &str) -> Mode {
 /// The mode configured by `LEONIDA_MIP_BIAS` at startup.
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
+    *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::AutoSoft, |v| parse(&v)))
 }
 
 /// Updates the render-to-display width ratio used by `LEONIDA_MIP_BIAS=auto`
@@ -261,6 +266,8 @@ mod tests {
     #[test]
     fn the_switch_parses() {
         assert_eq!(parse(""), Mode::Off);
+        assert_eq!(parse("off"), Mode::Off);
+        assert_eq!(parse("0"), Mode::Offset(0.0));
         assert_eq!(parse("nonsense"), Mode::Off);
         assert_eq!(parse("NaN"), Mode::Off);
         assert_eq!(parse("inf"), Mode::Off);
