@@ -387,6 +387,8 @@
         "setting.neural_style.label": "NR: style",
         "setting.neural_tone.about": "How strongly neural rendering changes light and colour.",
         "setting.neural_tone.label": "NR: light and colour",
+        "setting.no_vignette.about": "Takes away the dark edges the game puts around the picture while you aim and when you go fast; the brightness no longer shifts then either. Game build 1.0.2.1 only. Takes effect at the next start.",
+        "setting.no_vignette.label": "No vignette",
         "setting.nvapi_cvv.about": "Opt-in NVIDIA NVAPI CPU-visible VRAM for NVIDIA GPUs with Resizable BAR / expanded BAR1 (> 256 MiB) when D3D12 GPU_UPLOAD is unavailable (e.g. RTX 20 Turing or Windows 10 / pre-24H2 RTX 30/40/50). Off by default; takes effect on next start.",
         "setting.nvapi_cvv.label": "NVAPI CPU-Visible VRAM (CVV)",
         "setting.object_detail_distance.about": "Distance scale of object detail.",

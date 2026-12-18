@@ -382,6 +382,8 @@
     "setting.neural_style.label": "NR: стиль",
     "setting.neural_tone.about": "Сила NR для света и цвета.",
     "setting.neural_tone.label": "NR: свет и цвет",
+    "setting.no_vignette.about": "Убирает тёмные края, которые игра добавляет вокруг картинки при прицеливании и на большой скорости; яркость в эти моменты тоже больше не меняется. Только версия игры 1.0.2.1. Применяется при следующем запуске.",
+    "setting.no_vignette.label": "Без виньетки",
     "setting.nvapi_cvv.about": "Опциональная память NVAPI CPU-Visible VRAM для NVIDIA с ReBAR (> 256 МиБ), если недоступен D3D12 GPU_UPLOAD (RTX 20 или Win 10). Применяется при следующем запуске.",
     "setting.nvapi_cvv.label": "NVAPI CPU-Visible VRAM",
     "setting.object_detail_distance.about": "Масштаб дальности детализации объектов.",

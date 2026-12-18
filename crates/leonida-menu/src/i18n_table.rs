@@ -80,7 +80,7 @@ pub(crate) const TABLE: &[(&str, [&str; 5])] = &[
     ("0.6 (default)", ["0,6 (défaut)", "0,6 (predeterminado)", "0,6 (padrão)", "0,6 (Standard)", "0.6 (по умолчанию)"]),
     ("Console", ["Console", "Consola", "Console", "Konsole", "Консоль"]),
     ("Graphics card", ["Carte graphique", "Tarjeta gráfica", "Placa de vídeo", "Grafikkarte", "Видеокарта"]),
-    ("No vignette (VI-Patch)", ["Sans vignettage (VI-Patch)", "Sin viñeta (VI-Patch)", "Sem vinheta (VI-Patch)", "Keine Vignette (VI-Patch)", "Без виньетки (VI-Patch)"]),
+    ("No vignette", ["Sans vignettage", "Sin viñeta", "Sem vinheta", "Keine Vignette", "Без виньетки"]),
     ("Ray tracing (real lighting)", ["Ray tracing (éclairage réel)", "Trazado de rayos (iluminación real)", "Ray tracing (iluminação real)", "Raytracing (echte Beleuchtung)", "Трассировка лучей (настоящий свет)"]),
     ("Hardware ray tracing (trial)", ["Ray tracing matériel (essai)", "Trazado de rayos por hardware (prueba)", "Ray tracing por hardware (teste)", "Hardware-Raytracing (Test)", "Аппаратная трассировка лучей (проба)"]),
     ("Ambient stand-in", ["Ambiance de remplacement", "Ambiente sustituto", "Ambiente substituto", "Ersatz-Umgebungslicht", "Замена рассеянного света"]),

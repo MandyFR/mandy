@@ -3018,6 +3018,49 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Leaves out the dark edges the title gives the picture while aiming and
+/// at speed, in the image at `base`, when the `no_vignette` option is on
+/// (`leonida_hle::settings::no_vignette`) and it is a build we have it for
+/// (`leonida_game::hooks::NoVignette`): the `jne rel8` over each of the two
+/// exposure profiles' blocks becomes a `jmp rel8`. Every place is compared
+/// before either is written. Call before the title runs, after the settings
+/// are loaded.
+pub fn no_vignette(blake3_hex: &str, base: usize) {
+    if !leonida_hle::settings::no_vignette() {
+        return;
+    }
+    let Some(p) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.no_vignette.as_ref()) else {
+        tracing::warn!("hook: none for this build (vignette while aiming): the no_vignette option does nothing");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`; reads of its code
+    // at the table's offsets, which lie inside it.
+    let read = |at: usize, len: usize| unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) }.to_vec();
+    if let Some(why) = p.mismatch(read) {
+        tracing::warn!("hook: vignette while aiming kept: {why}");
+        return;
+    }
+    let [aim, fast] = p.skips;
+    // SAFETY: the table is for this exact image, mapped at `base`, every place compared above,
+    // and no title code runs yet; each write is a whole `jne rel8` made a `jmp rel8` with the
+    // same displacement, and the second's failure puts the first back.
+    let done = unsafe {
+        leonida_loader::patch(base + aim.jne, &aim.stock(), &aim.skipped()).and_then(|()| {
+            leonida_loader::patch(base + fast.jne, &fast.stock(), &fast.skipped()).inspect_err(|_| {
+                let _ = leonida_loader::patch(base + aim.jne, &aim.skipped(), &aim.stock());
+            })
+        })
+    };
+    match done {
+        Ok(()) => tracing::info!(
+            "hook: vignette while aiming and at speed left out (no_vignette): jne -> jmp at title+{:#x} and title+{:#x}",
+            aim.jne,
+            fast.jne
+        ),
+        Err(e) => tracing::warn!("hook: vignette while aiming kept: {e}"),
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`leonida_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
