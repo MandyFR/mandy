@@ -3337,6 +3337,11 @@ pub(crate) fn present(
     TITLE_FRAMES.fetch_add(1, Relaxed);
     RUN_TITLE.fetch_add(1, Relaxed);
     let now = Instant::now();
+    if crate::slfg::history_gap_passed(p.last, now, crate::slfg::history_gap()) {
+        // A long gap since the last present: its history is not used.
+        p.anew = true;
+        p.earlier = None;
+    }
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
         // Half the last step and half the one before: one long frame does
