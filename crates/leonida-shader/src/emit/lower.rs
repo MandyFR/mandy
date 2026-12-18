@@ -904,6 +904,8 @@ struct Lower<'a> {
     decal_finite_math: u8,
     /// `by_hash::DECAL_GUARDED_RECIPROCALS`: the machine offsets of the `v_rcp_f32` guarded.
     decal_guarded_reciprocals: &'static [usize],
+    /// `by_hash::RAY_CHECKED_TAPS`: the radiance reads that keep a texel only where a ray wrote it.
+    ray_checked: Option<super::by_hash::RayChecked>,
     /// The constants read through root constant buffers ([`select_root_constants`]), and of each
     /// register read so far, its handle and its constants' first row there.
     root_constants: std::collections::BTreeMap<(u8, u16), super::RootConstants>,
@@ -4894,6 +4896,7 @@ impl<'a> Lower<'a> {
             submerged_pixel_uv: None,
             decal_finite_math: super::by_hash::current_lowering().decal_finite_math,
             decal_guarded_reciprocals: super::by_hash::current_lowering().decal_guarded_reciprocals,
+            ray_checked: super::by_hash::current_lowering().ray_checked,
             root_constants: select_root_constants(x, &fixed.descriptors, &fixed.scalar),
             root_rows: HashMap::new(),
             ray_queries: HashMap::new(),
@@ -16314,7 +16317,16 @@ impl<'a> Lower<'a> {
         if uav && op != 66 {
             return Err("sampling a UAV");
         }
-        let int_load = !sample && !*d16 && self.image_load_read_as_int(inst);
+        // The ray ID view of `by_hash::RAY_CHECKED_TAPS` is unsigned: its own reads stay integer
+        // loads even where a register merge hides that their values are only masked, so that
+        // the view is not declared both float and integer with the checks below.
+        let int_load = !sample
+            && !*d16
+            && (self.image_load_read_as_int(inst)
+                || (kind == 2
+                    && !uav
+                    && *dmask == 1
+                    && self.ray_checked.is_some_and(|r| self.table_place(src) == Some(r.ray_id))));
         let load_props = if int_load {
             (kind | if uav { 0x1000 } else { 0 }, 0x405)
         } else {
@@ -16325,6 +16337,8 @@ impl<'a> Lower<'a> {
         let iu = self.s.m.undef(self.s.t.i32);
         // A gather at a named level, done as four texel reads (below).
         let mut gathered: Option<[V; 4]> = None;
+        // A radiance read of `by_hash::RAY_CHECKED_TAPS`: true where a ray wrote the texel.
+        let mut ray_written: Option<V> = None;
         // The results to take the channels from: one, or one per sampler a branch chooses
         // between, with the number of the chosen one (`chosen_samplers`).
         let mut chosen = None;
@@ -16818,6 +16832,11 @@ impl<'a> Lower<'a> {
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
                 vec![self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args)]
             } else {
+                if kind == 2 && !uav && !*d16 {
+                    if let Some(r) = self.ray_checked.filter(|r| r.taps.contains(&inst.machine.offset)) {
+                        ray_written = self.ray_written(src, &args, r);
+                    }
+                }
                 vec![self.s.op(
                     c,
                     "textureLoad.f32",
@@ -16855,6 +16874,13 @@ impl<'a> Lower<'a> {
                     x
                 }
             };
+            let x = match ray_written {
+                Some(written) => {
+                    let black = self.s.m.f32(0);
+                    self.s.m.select(c, written, x, black)
+                }
+                None => x,
+            };
             xs.push(if *d16 {
                 // shortcut: d16 results are taken as floats, rounded to nearest even by
                 // the memory unit (not by MODE, untested); integer formats would keep 16 bits.
@@ -16883,6 +16909,54 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
+    }
+
+    /// For a radiance read of [`super::by_hash::RAY_CHECKED_TAPS`] at the texel of `args` (the
+    /// load's operands, its handle first): whether a ray wrote that texel, read from the ray ID
+    /// view `r` names at the same level and coordinates (its `no_ray` bit clear). The ID view is
+    /// the descriptor at `r.ray_id` of the table that holds the radiance view, and is checked
+    /// only when the radiance view is `r.radiance` and the program declares the ID view there
+    /// (an 8-dword view); `None` otherwise, and the read is left as it is.
+    fn ray_written(&mut self, radiance: &Source, args: &[V], r: super::by_hash::RayChecked) -> Option<V> {
+        if self.table_place(radiance) != Some(r.radiance) {
+            return None;
+        }
+        let Source::Loaded { load, .. } = radiance else {
+            return None;
+        };
+        let param = self.scalar.get(load)?.param;
+        let user_data = self.x.native.layout.get(param)?.user_data;
+        let (slot, dword) = r.ray_id;
+        let declared = self.x.native.used.iter().any(|u| {
+            u.root == RootType::Table
+                && u.kind == ResourceType::Srv
+                && u.user_data == user_data
+                && (u.slot, u.table_offset_dwords) == (slot, dword)
+                && u.dwords == 8
+        });
+        if !declared {
+            return None;
+        }
+        let Val::I32(base) = self.user(param, 0) else {
+            return None;
+        };
+        let c = self.cur;
+        // The host follows a table's views by their 32-byte entries (`note_slot`).
+        self.slot_entries.insert((slot, dword / 8));
+        let at = self.s.m.i32(dword * 4);
+        let address = self.s.m.bin(c, Bin::Add, base, at);
+        let index = self.heap_slot(RootType::Table, address, false);
+        let mut id_args = args.to_vec();
+        id_args[0] = self.s.heap_handle(self.cur, index, false, false, (2, 0x405));
+        let i32t = self.s.t.i32;
+        let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let c = self.cur;
+        let read = self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &id_args);
+        let id = self.s.m.extract(c, read, 0);
+        let bit = self.s.m.i32(r.no_ray);
+        let marked = self.s.m.bin(c, Bin::And, id, bit);
+        let zero = self.s.m.i32(0);
+        Some(self.s.m.cmp(c, pred::EQ, marked, zero))
     }
 
     /// Whether `inst` is an `image_load`/`image_load_mip` (non-d16) whose
@@ -19800,6 +19874,11 @@ pub(super) mod int_image_load_tests {
     }
 
     pub(super) fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
+        lower_image_load_cs_using(load, body, &[])
+    }
+
+    /// [`lower_image_load_cs_with`], with the views of `extra` declared besides its own two.
+    fn lower_image_load_cs_using(load: [u32; 2], body: &[u32], extra: &[UsedResource]) -> super::Lowered {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -19872,6 +19951,8 @@ pub(super) mod int_image_load_tests {
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
+        let mut native = native;
+        native.used.extend_from_slice(extra);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))
@@ -20138,6 +20219,53 @@ pub(super) mod int_image_load_tests {
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
+    }
+
+    /// A radiance read of `by_hash::RAY_CHECKED_TAPS` keeps its texel only where the ray ID at
+    /// the same texel has the "no ray" bit clear: an unsigned read of the ID view, the bit
+    /// masked, and the radiance replaced by 0 elsewhere. Only at a listed offset, only when the
+    /// radiance view is the listed one, and only when the program declares the ID view.
+    #[test]
+    fn ray_checked_taps_read_the_ray_id_at_listed_offsets_only() {
+        use super::super::by_hash::{Lowering, RayChecked, enter_lowering};
+        // The radiance view: the image at dword 0 of the table in s6 (slot 2, user data 6);
+        // the ray ID view at dword 8 of the same table.
+        let id_view = UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 8,
+            lower_bound: 1,
+            stride: 0,
+            dwords: 8,
+            user_data: 6,
+            slot: 2,
+        };
+        // s_mov_b32 x2, s_load_dwordx4, s_load_dwordx8 and four v_mov_b32: the load is at byte 40.
+        const LOAD_AT: usize = 40;
+        const BIT: u32 = 1 << 29;
+        let checked = RayChecked { radiance: (2, 0), ray_id: (2, 8), no_ray: BIT, taps: &[LOAD_AT] };
+        // v_mov_b32 v0, v5: the radiance is stored as it is read (a float read).
+        let lower = |r: Option<RayChecked>, extra: &[UsedResource]| {
+            let _lowering = enter_lowering(Lowering { ray_checked: r, ..Lowering::default() });
+            lower_image_load_cs_using(image_load_2d(5, 1, 16, 1), &[vop1(0x001, 0, 256 + 5)], extra).dxil
+        };
+        let has_check = |dxil: &[u8]| {
+            let names = dxil_names(dxil);
+            assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "the radiance read: {names:?}");
+            let id_read = names.iter().any(|n| n == "dx.op.textureLoad.i32");
+            let masked = dxil_int_constants(dxil).contains(&BIT);
+            assert_eq!(id_read, masked, "an ID read without its bit, or the reverse");
+            id_read
+        };
+        assert!(has_check(&lower(Some(checked), &[id_view])), "a listed tap is checked");
+        assert!(!has_check(&lower(None, &[id_view])), "no rule, no check");
+        assert!(!has_check(&lower(Some(RayChecked { taps: &[LOAD_AT + 4], ..checked }), &[id_view])), "another offset");
+        assert!(!has_check(&lower(Some(RayChecked { radiance: (2, 16), ..checked }), &[id_view])), "another radiance view");
+        assert!(!has_check(&lower(Some(checked), &[])), "the ID view is not declared");
+        assert!(
+            !has_check(&lower(Some(checked), &[UsedResource { user_data: 4, slot: 1, ..id_view }])),
+            "the ID view is in another table"
+        );
     }
 
     // amd-only: begin

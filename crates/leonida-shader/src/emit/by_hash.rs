@@ -464,6 +464,41 @@ const DECAL_FINITE_MATH: &[(u64, u8)] = &[
 /// guarding every reciprocal did, cut the decals out.
 const DECAL_GUARDED_RECIPROCALS: &[(u64, &[usize])] = &[(0xc418_3d3c_bee2_8e8e, &[0x33c, 0x2e64, 0x2ed0])];
 
+/// A read of radiance that keeps its texel only where the ray ID read at the same place says a
+/// ray wrote it ([`RAY_CHECKED_TAPS`], `lower::Lower::ray_written`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RayChecked {
+    /// The radiance view: (root table slot, dword in the table), as `Lower::table_place` gives it.
+    pub radiance: (u8, u32),
+    /// The ray ID view, an unsigned 2D texture in the same table: (slot, dword) likewise.
+    pub ray_id: (u8, u32),
+    /// The ID's bit that marks a texel no ray wrote: such a texel reads as black.
+    pub no_ray: u32,
+    /// The machine offsets (bytes into the program) of the radiance `image_load`s checked.
+    pub taps: &'static [usize],
+}
+
+/// The water's temporal resolve (`CS_TemporalResolve2_Water`, `9a33a94e28209a2f`): its centre and
+/// its depth-guided neighbours mask bit 29 of the ray ID before they take a radiance texel (a
+/// texel with it set, the "no ray" mark among them, is skipped), but the ten taps of its two
+/// five-tap fallback searches (from `0x12244` and `0x1246c`) take radiance unchecked. Where no
+/// ray was traced the radiance texel is left unwritten (memory another pass aliases), and those
+/// taps take what was there: light fringes along the water's edges at night. Here the ten taps
+/// read the ray ID at the same coordinates and level and give black where bit 29 is set, as the
+/// checked taps never take it.
+const RAY_CHECKED_TAPS: &[(u64, RayChecked)] = &[(
+    0x9a33_a94e_2820_9a2f,
+    RayChecked {
+        radiance: (1, 13 * 8),
+        ray_id: (1, 6 * 8),
+        no_ray: 1 << 29,
+        taps: &[
+            0x12244, 0x12294, 0x122d0, 0x12314, 0x1236c, // the first search
+            0x1246c, 0x124bc, 0x124f8, 0x1253c, 0x12594, // the second
+        ],
+    },
+)];
+
 /// Programs whose raw buffer loads by lanes outside EXEC stay at byte 0
 /// (`lower::with_idle_raw_loads`): such a lane's address register holds anything.
 const IDLE_RAW_LOADS: &[u64] = include!("by_hash/idle_raw_loads.rs");
@@ -518,6 +553,8 @@ pub(super) struct Lowering {
     pub decal_finite_math: u8,
     /// [`DECAL_GUARDED_RECIPROCALS`]: the machine offsets of the `v_rcp_f32` to guard.
     pub decal_guarded_reciprocals: &'static [usize],
+    /// [`RAY_CHECKED_TAPS`].
+    pub ray_checked: Option<RayChecked>,
 }
 
 /// The lowering details of the program in `c`.
@@ -547,6 +584,7 @@ fn lowering_of(h: u64) -> Lowering {
         submerged_volume_columns: h == SUBMERGED_VOLUME_COLUMNS,
         decal_finite_math: DECAL_FINITE_MATH.iter().find(|e| e.0 == h).map_or(0, |e| e.1),
         decal_guarded_reciprocals: DECAL_GUARDED_RECIPROCALS.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
+        ray_checked: RAY_CHECKED_TAPS.iter().find(|e| e.0 == h).map(|e| e.1),
     }
 }
 
@@ -569,6 +607,7 @@ thread_local! {
             submerged_volume_columns: false,
             decal_finite_math: 0,
             decal_guarded_reciprocals: &[],
+            ray_checked: None,
         }) };
 }
 
@@ -823,7 +862,7 @@ fn rules_digest_with_scoped(
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             rounded_points, bounded_scalar_reads, uint_buffer, shadow_atlas, submerged_volume_columns,
-            decal_finite_math, decal_guarded_reciprocals,
+            decal_finite_math, decal_guarded_reciprocals, ray_checked,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -867,6 +906,15 @@ fn rules_digest_with_scoped(
             for &at in decal_guarded_reciprocals {
                 f.u64(at as u64);
             }
+        }
+        if let Some(RayChecked { radiance, ray_id, no_ray, taps }) = ray_checked {
+            f.u64(24);
+            for (slot, dword) in [radiance, ray_id] {
+                f.u8(slot);
+                f.u32(dword);
+            }
+            f.u32(no_ray);
+            f.list(taps, |f, &at| f.usize(at));
         }
         any = true;
     }
@@ -1386,6 +1434,34 @@ mod tests {
         for h in SHADOW_ATLAS_LAYOUT.iter().chain(ROUNDED_POINT_SAMPLES).chain(IDLE_RAW_LOADS).chain([&SUBMERGED_VOLUME_COLUMNS]) {
             assert_ne!(rules_digest(*h, None, Rules::default(), false, None), rules_digest(0, None, Rules::default(), false, None));
         }
+    }
+
+    /// The water resolve's ray ID check: one program, its ten fallback taps in two searches of
+    /// five at the same steps, the two views in one table, the "no ray" bit; and a key of its
+    /// own.
+    #[test]
+    fn ray_checked_taps_name_ten_loads_of_one_program() {
+        assert_eq!(RAY_CHECKED_TAPS.len(), 1);
+        let (h, r) = RAY_CHECKED_TAPS[0];
+        assert_eq!(h, 0x9a33_a94e_2820_9a2f);
+        assert_eq!(lowering_of(h).ray_checked, Some(r));
+        assert_eq!(lowering_of(h ^ 1).ray_checked, None);
+        assert_eq!(r.taps.len(), 10);
+        for (search, base) in [0x12244, 0x1246c].into_iter().enumerate() {
+            for (k, step) in [0, 0x50, 0x8c, 0xd0, 0x128].into_iter().enumerate() {
+                assert_eq!(r.taps[search * 5 + k], base + step, "search {search}, tap {k}");
+            }
+        }
+        // Machine offsets of instructions: dword-aligned.
+        assert!(r.taps.iter().all(|at| at % 4 == 0));
+        assert_eq!((r.radiance.0, r.ray_id.0), (1, 1), "one table");
+        assert_eq!((r.radiance.1 % 8, r.ray_id.1 % 8), (0, 0), "whole 8-dword image views");
+        assert_eq!(r.no_ray, 1 << 29);
+        // The program's key records the rule: without it, the key would be no rule's.
+        assert_ne!(
+            rules_digest(h, None, Rules::default(), false, None),
+            rules_digest(0, None, Rules::default(), false, None)
+        );
     }
 
     #[test]
