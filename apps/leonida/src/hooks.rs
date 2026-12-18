@@ -2377,6 +2377,7 @@ fn camera() -> Option<leonida_hle::dlssfg::Camera> {
         let record = base + v.table + index as usize * v.record;
         let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
         let [near, far, fov_degrees, aspect] = ((record + v.perspective) as *const [f32; 4]).read_volatile();
+        crate::game_actions::note_camera(&matrix);
         Some(leonida_hle::dlssfg::Camera { matrix, near, far, fov_degrees, aspect })
     }
 }
