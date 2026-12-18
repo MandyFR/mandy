@@ -67,6 +67,12 @@ fn build() -> &'static [u8; 32] {
                 "LEONIDA_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
+        if leonida_shader::emit::point_round::on() {
+            tracing::info!(
+                "LEONIDA_POINT_ROUNDING: point samples through an immediate sampler that rounds move up by 1/512 texel \
+                 in every program (only the programs with such samples are translated again)"
+            );
+        }
         let mut hash = blake3::Hasher::new();
         for source in leonida_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
             hash.update(&(source.len() as u64).to_le_bytes());
