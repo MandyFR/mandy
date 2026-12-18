@@ -1524,7 +1524,7 @@ struct Gathered {
 /// Gathered ranges that touch or overlap in the card buffer, `[from, to)`
 /// there: those of [`Gather::order`]`[lo..hi]`. One copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Run {
+struct GatherRun {
     from: usize,
     to: usize,
     lo: usize,
@@ -1533,7 +1533,7 @@ struct Run {
 
 /// The short ranges of the heap taken under the feed's lock into the PC's
 /// own memory, in the order they were taken (`LEONIDA_FED_GATHER`). They
-/// are queued as one copy for each [`Run`]: where two overlap, the later
+/// are queued as one copy for each [`GatherRun`]: where two overlap, the later
 /// one's bytes are the run's, as two copies queued one after the other
 /// land. A run is ranges that touch: no byte goes up that no range took.
 struct Gather {
@@ -1542,7 +1542,7 @@ struct Gather {
     /// Kept from one queuing to the next: the ranges by where they go, the
     /// runs, and a run's bytes put together.
     order: Vec<usize>,
-    runs: Vec<Run>,
+    runs: Vec<GatherRun>,
     block: Vec<u8>,
 }
 
@@ -1620,10 +1620,10 @@ impl Gather {
     }
 }
 
-/// The runs of `writes` ([`Run`]): `order` is their indices by where they
+/// The runs of `writes` ([`GatherRun`]): `order` is their indices by where they
 /// go, those that go to one place in the order taken; a range joins the
 /// run before it where it begins at or before that run's end.
-fn runs_of(writes: &[Gathered], order: &mut Vec<usize>, runs: &mut Vec<Run>) {
+fn runs_of(writes: &[Gathered], order: &mut Vec<usize>, runs: &mut Vec<GatherRun>) {
     order.clear();
     order.extend(0..writes.len());
     order.sort_by_key(|&i| writes[i].at);
@@ -1635,7 +1635,7 @@ fn runs_of(writes: &[Gathered], order: &mut Vec<usize>, runs: &mut Vec<Run>) {
                 run.to = run.to.max(w.at + w.len);
                 run.hi = k + 1;
             }
-            _ => runs.push(Run { from: w.at, to: w.at + w.len, lo: k, hi: k + 1 }),
+            _ => runs.push(GatherRun { from: w.at, to: w.at + w.len, lo: k, hi: k + 1 }),
         }
     }
 }
