@@ -485,10 +485,64 @@ pub fn texture_drop_status() -> String {
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
+///
+/// With `LEONIDA_GROW_COUNTS_COPIES=1` (off by default), the copies of title
+/// memory [`may_place`] let onto the card since the look are counted too, as
+/// [`may_place`] counts them: both land on the card before the next look
+/// shows them in the use.
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    let placed = if grow_counts_copies() { PLACED_SINCE.load(Relaxed) } else { 0 };
+    let may = fits_growth(f.target(), f.used, grown, placed, bytes);
+    if !may && placed > 0 && fits_growth(f.target(), f.used, grown, 0, bytes) {
+        add(GROW_REFUSED_FOR_COPIES, 1);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                placed_mb = placed >> 20,
+                "card memory: a texture heap's growth refused for the copies of title memory let onto the card \
+                 this frame (LEONIDA_GROW_COUNTS_COPIES); said once, counted on the card's budget line"
+            );
+        });
+    }
+    may
+}
+
+/// Whether `bytes` more fit under `target` with the card's `used` bytes at
+/// the look, what the textures' heaps `grown` by and the copies `placed`
+/// since; no sum wraps.
+fn fits_growth(target: u64, used: u64, grown: u64, placed: u64, bytes: u64) -> bool {
+    u128::from(used) + u128::from(grown) + u128::from(placed) + u128::from(bytes) <= u128::from(target)
+}
+
+/// `LEONIDA_GROW_COUNTS_COPIES`: [`may_grow`] counts the copies admitted
+/// since the look. Read once.
+fn grow_counts_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on("LEONIDA_GROW_COUNTS_COPIES");
+        if on {
+            tracing::info!(
+                "card memory: the texture heaps' growth counts the copies of title memory let onto the card since \
+                 the frame's look (LEONIDA_GROW_COUNTS_COPIES)"
+            );
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_growth_counts_the_copies_placed_since_the_look() {
+    let (target, used, grown) = (6_000u64 << 20, 5_000u64 << 20, 200u64 << 20);
+    let room = target - used - grown;
+    assert!(fits_growth(target, used, grown, 0, room), "the line itself fits");
+    assert!(!fits_growth(target, used, grown, 0, room + 1));
+    assert!(!fits_growth(target, used, grown, 1, room), "a copy placed since takes its share");
+    assert!(fits_growth(target, used, grown, 300 << 20, room - (300 << 20)));
+    assert!(!fits_growth(u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX), "no sum wraps");
+    assert!(fits_growth(u64::MAX, u64::MAX, 0, 0, 0));
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -651,7 +705,10 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Heap growths refused only for the copies admitted since the look
+/// (`LEONIDA_GROW_COUNTS_COPIES`, [`may_grow`]).
+const GROW_REFUSED_FOR_COPIES: usize = 9;
+const COUNTS: usize = 10;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -694,7 +751,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         placed {} on 4 KiB, {} MB less than at 64 KiB{}",
         mb(f.target()),
         mb(f.budget),
         budget_why(&f),
@@ -709,6 +766,14 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
+        if grow_counts_copies() {
+            format!(
+                ", {} heap growths refused for the copies let onto the card since the look (LEONIDA_GROW_COUNTS_COPIES)",
+                c[GROW_REFUSED_FOR_COPIES]
+            )
+        } else {
+            String::new()
+        },
     )
 }
 
