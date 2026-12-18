@@ -54,6 +54,7 @@ namespace D3D12MA {
 // and the searches it made shorter.
 extern std::atomic<bool> g_LeonidaNarrowSearch;
 extern std::atomic<UINT64> g_LeonidaNarrowed;
+extern std::atomic<UINT64> g_LeonidaWorstCaseLists;
 }
 
 // `leonida_d3d12ma_create`'s flags (`texheap.rs`).
@@ -394,6 +395,46 @@ extern "C" UINT32 leonida_d3d12ma_test_replay(int narrow, UINT64 seed, UINT32 st
     *narrowed = D3D12MA::g_LeonidaNarrowed.load() - narrowed_before;
     D3D12MA::g_LeonidaNarrowSearch.store(was);
     return n;
+}
+
+// For the layer's tests (`texheap.rs`), with no device: a TLSF virtual block of 4 KiB left with two
+// free holes of 300 B in one free list (offsets 32 and 340), nothing free past them, then asked for
+// 300 B at `alignment` with `strategy`. Writes the offset given (`UINT64_MAX`: refused) and the free
+// lists the worst-case walk went through for that one request.
+extern "C" HRESULT leonida_d3d12ma_test_two_holes(UINT32 strategy, UINT64 alignment, UINT64* offset, UINT64* walked) {
+    D3D12MA::VIRTUAL_BLOCK_DESC block_desc = {};
+    block_desc.Size = 4096;
+    D3D12MA::VirtualBlock* block = nullptr;
+    HRESULT hr = D3D12MA::CreateVirtualBlock(&block_desc, &block);
+    if (FAILED(hr)) return hr;
+    auto take = [block](UINT64 size, UINT64 at, D3D12MA::VirtualAllocation* out) {
+        D3D12MA::VIRTUAL_ALLOCATION_DESC a = {};
+        a.Size = size;
+        a.Alignment = 1;
+        UINT64 got = UINT64_MAX;
+        return SUCCEEDED(block->Allocate(&a, out, &got)) && got == at;
+    };
+    D3D12MA::VirtualAllocation keep = {}, first = {}, second = {};
+    if (take(32, 0, &keep) && take(300, 32, &first) && take(8, 332, &keep) && take(300, 340, &second) &&
+        take(4096 - 640, 640, &keep)) {
+        block->FreeAllocation(first);
+        block->FreeAllocation(second);
+        D3D12MA::VIRTUAL_ALLOCATION_DESC a = {};
+        a.Flags = static_cast<D3D12MA::VIRTUAL_ALLOCATION_FLAGS>(strategy);
+        a.Size = 300;
+        a.Alignment = alignment;
+        D3D12MA::VirtualAllocation alloc = {};
+        UINT64 got = UINT64_MAX;
+        const UINT64 before = D3D12MA::g_LeonidaWorstCaseLists.load();
+        if (FAILED(block->Allocate(&a, &alloc, &got))) got = UINT64_MAX;
+        *walked = D3D12MA::g_LeonidaWorstCaseLists.load() - before;
+        *offset = got;
+    } else {
+        hr = E_FAIL;
+    }
+    block->Clear();
+    block->Release();
+    return hr;
 }
 
 // What `desc` takes placed on 4 KiB, where that is allowed and is less than `whole` (what it takes
