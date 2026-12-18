@@ -7135,6 +7135,27 @@ mod tests {
         }
     }
 
+    /// Back once `writer` refused a push and a wait was asked of it, with
+    /// the pushes it refused: the upload a test spawned got past its push
+    /// and waits for the job held, which may be let go now. Let go earlier
+    /// (that thread started late, on a loaded machine), the job would land
+    /// with nothing waiting behind it and the push would be taken. The
+    /// counts are summed, as `taken` sets them back to zero.
+    fn refused_and_waiting(writer: &crate::buswrite::Writer) -> u64 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (mut refused, mut asked) = (0, 0);
+        loop {
+            let c = writer.taken();
+            (refused, asked) = (refused + c.refused, asked + c.asked);
+            if refused > 0 && asked > 0 {
+                return refused;
+            }
+            let late = std::time::Instant::now() >= deadline;
+            assert!(!late, "the upload was never refused and waiting: {}", writer.state());
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// A push the writer refuses is written here only once the writer got
     /// past every job pushed before it: an older job of the same copy, read
     /// before the title wrote the copy again, never lands over the newer
@@ -7167,6 +7188,7 @@ mod tests {
             let sends = test_sends();
             tx.send(in_place_or_pushed(&sends, Some(writer), copy, &copy.card, src, 16)).unwrap();
         });
+        assert_eq!(refused_and_waiting(writer), 1, "refused once");
         assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "refused, it waits for the older job first");
         *copy.go.0.lock().unwrap() = true;
         copy.go.1.notify_all();
@@ -7380,12 +7402,13 @@ mod tests {
             let spans = [(0, 100), (4096, 8192), (10_000, 10_010)];
             tx.send(spans_in_place_or_pushed(&sends, Some(writer), copy, &copy.card, src, &spans)).unwrap();
         });
+        let refused = refused_and_waiting(writer);
         assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "refused, it waits for the pushed span first");
         assert_eq!(writer.pushed(), 1, "the first span only");
         *copy.go.0.lock().unwrap() = true;
         copy.go.1.notify_all();
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("written once the writer got past it"), Up::Here);
-        assert_eq!(writer.taken().refused, 1);
+        assert_eq!(refused + writer.taken().refused, 1, "refused once");
         for (i, &b) in memory.iter().enumerate() {
             let sent = i < 100 || (4096..8192).contains(&i) || (10_000..10_010).contains(&i);
             assert_eq!(b, if sent { title[i] } else { 0xAA }, "byte {i}");
@@ -7590,6 +7613,7 @@ mod tests {
             let sends = test_sends();
             tx.send(at_submission(|| in_place_or_pushed(&sends, Some(writer), copy, &copy.card, src, 16))).unwrap();
         });
+        assert_eq!(refused_and_waiting(writer), 1, "refused once");
         assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "refused, it waits for the older job first");
         copy.go();
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("written"), Up::Here);
