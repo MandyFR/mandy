@@ -1900,14 +1900,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     // The title's reactive mask (what its history should not be kept for:
     // transparencies, particles, smoke) and the state it says it is in.
     let (reactive, reactive_state) = (resource(REACTIVE_AT), read::<u32>(desc, REACTIVE_STATE_AT));
-    let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
+    // The title's jitter, motion vector scale and frame time, as the upscaler
+    // and the frame generation behind it are given them: a value that is not
+    // finite (or a zero scale, a negative time) would poison the history.
+    let (jitter, scale, frame_ms) = sane_inputs(
+        [read(desc, 0x168), read(desc, 0x16C)],
+        [read(desc, 0x170), read(desc, 0x174)],
+        read(desc, 0x190),
+    );
+    let mut jitter = jitter;
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
     }
-    let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
-    let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;
     let dispatch_flags: u32 = read(desc, 0x1AC);
@@ -2231,6 +2237,90 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     code
 }
 
+/// What `LEONIDA_DLSS_SANE_INPUTS` leaves of a dispatch's jitter, motion
+/// vector scale and frame time: a jitter that is not finite is 0, a scale
+/// that is not finite or is 0 is 1, a frame time that is not finite or is
+/// negative is 16.667 ms. Every other value is passed as it is, to the bit.
+fn sane_inputs(jitter: [f32; 2], scale: [f32; 2], frame_ms: f32) -> ([f32; 2], [f32; 2], f32) {
+    let (sane, replaced) = sane_inputs_if(sane_inputs_on(), jitter, scale, frame_ms);
+    counted(replaced);
+    sane
+}
+
+/// [`sane_inputs`] for a switch already read: off, the inputs as they came.
+fn sane_inputs_if(on: bool, jitter: [f32; 2], scale: [f32; 2], frame_ms: f32) -> (([f32; 2], [f32; 2], f32), [u64; 3]) {
+    if on { sanitized(jitter, scale, frame_ms) } else { ((jitter, scale, frame_ms), [0; 3]) }
+}
+
+/// [`sane_inputs`] with the switch on: the inputs and, per field (jitter,
+/// scale, frame time), how many values were replaced.
+fn sanitized(jitter: [f32; 2], scale: [f32; 2], frame_ms: f32) -> (([f32; 2], [f32; 2], f32), [u64; 3]) {
+    let mut replaced = [0u64; 3];
+    let jitter = jitter.map(|j| {
+        if j.is_finite() {
+            j
+        } else {
+            replaced[0] += 1;
+            0.0
+        }
+    });
+    let scale = scale.map(|s| {
+        if s.is_finite() && s != 0.0 {
+            s
+        } else {
+            replaced[1] += 1;
+            1.0
+        }
+    });
+    let frame_ms = if frame_ms.is_finite() && frame_ms >= 0.0 {
+        frame_ms
+    } else {
+        replaced[2] += 1;
+        16.667
+    };
+    ((jitter, scale, frame_ms), replaced)
+}
+
+/// `LEONIDA_DLSS_SANE_INPUTS`: on unless `0`, read once.
+fn sane_inputs_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_DLSS_SANE_INPUTS"))
+}
+
+/// Values replaced since the last report, per field.
+static REPLACED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// When the replaced values were last reported.
+static REPORTED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// The least time between two reports of replaced values.
+const REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Add a dispatch's replaced values to the counts, and report them (INFO)
+/// if there are some and the last report was 60 s ago or more.
+fn counted(replaced: [u64; 3]) {
+    for (total, n) in REPLACED.iter().zip(replaced) {
+        if n != 0 {
+            total.fetch_add(n, Relaxed);
+        }
+    }
+    if REPLACED.iter().all(|t| t.load(Relaxed) == 0) {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let mut last = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    if !report_due(*last, now) {
+        return;
+    }
+    *last = Some(now);
+    drop(last);
+    let [jitter, scale, frame_ms] = [0, 1, 2].map(|i| REPLACED[i].swap(0, Relaxed));
+    tracing::info!(jitter, scale, frame_ms, "DLSS: inputs replaced by safe values since the last report (LEONIDA_DLSS_SANE_INPUTS=0 turns this off)");
+}
+
+/// Whether a report is due: none yet, or the last one 60 s ago or more.
+fn report_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= REPORT_EVERY)
+}
+
 /// The title's pre-exposure as DLSS is given it: as it is where it is
 /// finite and above 0, else 1. A NaN, an infinity, 0 or a negative value
 /// darkens, blanks or flickers the picture DLSS returns; only an exact 0
@@ -2298,6 +2388,61 @@ mod tests {
         }
     }
     use super::{feature_render, usable_pre_exposure};
+    use super::{report_due, sane_inputs_if, sanitized};
+
+    #[test]
+    fn non_finite_inputs_are_replaced_and_counted_per_field() {
+        let ((j, s, t), n) = sanitized([f32::NAN, f32::INFINITY], [f32::NEG_INFINITY, 0.0], f32::NAN);
+        assert_eq!((j, s, t), ([0.0, 0.0], [1.0, 1.0], 16.667));
+        assert_eq!(n, [2, 2, 1]);
+        let ((j, s, t), n) = sanitized([0.25, f32::NAN], [-0.0, f32::NAN], -1.0);
+        assert_eq!((j, s, t), ([0.25, 0.0], [1.0, 1.0], 16.667));
+        assert_eq!(n, [1, 2, 1]);
+        assert_eq!(sanitized([0.0; 2], [1.0; 2], f32::INFINITY).1, [0, 0, 1]);
+    }
+
+    #[test]
+    fn normal_inputs_pass_to_the_bit() {
+        let jitter = [-0.4375, 0.062_5];
+        let scale = [-1.0, 0.5];
+        for frame in [0.0, 8.3, 16.667, 1000.0] {
+            let ((j, s, t), n) = sanitized(jitter, scale, frame);
+            assert_eq!(n, [0, 0, 0]);
+            assert_eq!(j.map(f32::to_bits), jitter.map(f32::to_bits));
+            assert_eq!(s.map(f32::to_bits), scale.map(f32::to_bits));
+            assert_eq!(t.to_bits(), frame.to_bits());
+        }
+        // A negative scale (flipped vectors) and a zero jitter are the title's.
+        assert_eq!(sanitized([0.0, -0.0], [-2.0, 3.0], 1.0).1, [0, 0, 0]);
+    }
+
+    #[test]
+    fn with_the_switch_off_the_inputs_are_as_before() {
+        let (j, s, t) = sane_inputs_if(false, [f32::NAN, 1.0], [0.0, f32::NAN], f32::NAN).0;
+        assert!(j[0].is_nan() && j[1] == 1.0 && s[0] == 0.0 && s[1].is_nan() && t.is_nan());
+        assert_eq!(sane_inputs_if(false, [f32::NAN; 2], [0.0; 2], f32::NAN).1, [0, 0, 0]);
+        let (sane, n) = sane_inputs_if(true, [f32::NAN, 1.0], [0.0, f32::NAN], f32::NAN);
+        assert_eq!((sane, n), (([0.0, 1.0], [1.0, 1.0], 16.667), [1, 2, 1]));
+    }
+
+    #[test]
+    fn the_switch_is_on_by_default_and_off_for_0() {
+        use std::ffi::OsStr;
+        let on = |v: Option<&str>| leonida_core::switch::value_on("LEONIDA_DLSS_SANE_INPUTS", v.map(OsStr::new)) || v.is_none();
+        assert!(on(None));
+        assert!(on(Some("1")));
+        assert!(!on(Some("0")));
+        assert!(!on(Some("0 ")));
+    }
+
+    #[test]
+    fn a_report_is_due_at_most_once_in_60_s() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        assert!(report_due(None, t0));
+        assert!(!report_due(Some(t0), t0 + Duration::from_secs(59)));
+        assert!(report_due(Some(t0), t0 + Duration::from_secs(60)));
+    }
 
     #[test]
     fn dlss_gets_a_finite_positive_pre_exposure_or_1() {
