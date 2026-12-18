@@ -6166,18 +6166,23 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
 
 /// For device-removed reports: the copy of title memory whose host range
 /// starts closest below host GPU address `va`, and where `va` is in it.
+///
+/// Neither table is waited for: the thread that reports the removal may be
+/// the one that holds it, or another may hold it while it waits on the
+/// removed device, and a report that waits never ends. A busy table is
+/// said instead of its copies.
 pub(crate) fn near(va: u64) -> String {
-    let mut all: Vec<(u64, u64, u64)> = buffers()
-        .values()
-        .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
-        .collect();
-    all.extend(
-        LOOSE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+    let mut all: Vec<(u64, u64, u64)> = match unpoisoned(BUFFERS.try_read()) {
+        Some(buffers) => buffers
             .values()
-            .map(|s| (s.gpu, s.start, s.len)),
-    );
+            .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
+            .collect(),
+        None => return "; title memory copies unavailable (their table is busy)".into(),
+    };
+    match unpoisoned(LOOSE.try_lock()) {
+        Some(loose) => all.extend(loose.values().map(|s| (s.gpu, s.start, s.len))),
+        None => return "; title memory copies unavailable (the loose ones' table is busy)".into(),
+    }
     let below = all.iter().filter(|c| c.0 <= va).max();
     let above = all.iter().filter(|c| c.0 > va).min();
     let mut text = match below {
@@ -6196,9 +6201,50 @@ pub(crate) fn near(va: u64) -> String {
     text
 }
 
+/// A guard taken without waiting: `None` when another holds the lock, the
+/// guard itself when a thread panicked while holding it.
+fn unpoisoned<G>(taken: std::sync::TryLockResult<G>) -> Option<G> {
+    match taken {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_removal_report_does_not_wait_for_a_busy_table() {
+        // As the thread whose failed call reports the removal while it holds
+        // the table: the lookup must come back, not wait for itself.
+        {
+            let _held = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+            assert!(near(0x1000).contains("unavailable"));
+        }
+        {
+            let _held = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(near(0x1000).contains("unavailable"));
+        }
+    }
+
+    #[test]
+    fn a_poisoned_lock_is_still_read_and_a_held_one_is_not() {
+        let lock = std::sync::Mutex::new(7);
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _g = lock.lock().unwrap();
+                panic!("poisons the lock");
+            })
+            .join()
+        });
+        assert!(lock.is_poisoned());
+        assert_eq!(unpoisoned(lock.try_lock()).map(|g| *g), Some(7));
+        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(unpoisoned(lock.try_lock()).is_none());
+        drop(held);
+    }
 
     #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
