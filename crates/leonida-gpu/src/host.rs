@@ -12923,7 +12923,10 @@ impl Host {
     /// graphics queue submissions or signals inside the display driver.
     #[inline]
     fn with_queue<R>(&self, queue: usize, f: impl FnOnce(&ID3D12CommandQueue) -> R) -> R {
-        with_graphics_lock_for(&self.graphics_queue_lock, queue, || f(&self.queues[queue]))
+        with_graphics_lock_for(&self.graphics_queue_lock, queue, || {
+            crate::reflex::queue_turn();
+            f(&self.queues[queue])
+        })
     }
 
     /// Presents `swap_chain` while holding `graphics_queue_lock` so the
@@ -12996,6 +12999,7 @@ impl Host {
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        let _start = crate::reflex::StartPending::own();
         // SAFETY: a closed list, our queue and the caller's fence.
         self.with_queue(crate::queues::GRAPHICS, |queue| unsafe {
             crate::pagein::gate(queue);
@@ -13057,9 +13061,12 @@ impl Host {
             }
             self.graphics_lists(&touch, 0);
         }
+        // Reflex: behind the waits above, the frame's submission may start here.
+        let start = crate::reflex::StartPending::enter();
         let fence = crate::submitzones::host(|| {
             self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[real])
         });
+        drop(start);
         self.card_sent(crate::queues::GRAPHICS);
         let fence = match fence {
             Ok(fence) => fence,
@@ -13220,6 +13227,8 @@ impl Host {
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
+        // Reflex: behind the waits for the flights ahead, the frame's submission may start.
+        let _start = crate::reflex::StartPending::enter();
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
@@ -20577,6 +20586,8 @@ impl Host {
                     (0, copy_marks)
                 }
             };
+            // Reflex: the frame's final list is sent and signalled.
+            crate::reflex::submitted();
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             let overlay_ack = overlay.and_then(|recorded| {
@@ -20596,7 +20607,7 @@ impl Host {
                 if xefg {
                     crate::xefg::before_present();
                 }
-                let result = if streamline {
+                let result = crate::reflex::around_present(|| if streamline {
                     // Under the graphics queue's lock like every present:
                     // the swap chain was made on that queue, DXGI queues its
                     // flips there, and DLSS-G (`eBlockPresentingClientQueue`,
@@ -20614,7 +20625,7 @@ impl Host {
                     result
                 } else {
                     self.present_swap_chain(&p.swap_chain)
-                };
+                });
                 #[cfg(feature = "diagnostics")]
                 if _copy_marks[0] != 0 && crate::texture_first_use::enabled() {
                     let cutoffs = _copy_marks;
@@ -20794,11 +20805,22 @@ impl Host {
             // With Streamline's frame generation: through its factory proxy,
             // on our own direct queue, so the swap chain is its proxy. Adapted
             // from skuza-oss/vodka (`Host::presenter`), GPL-3.0-or-later.
+            // With `LEONIDA_SL_PRESENT_QUEUE=1` on the presents' own queue
+            // (`crate::show_queue::for_streamline`), which DLSS-G then holds
+            // in place of the graphics queue; where it cannot be made there,
+            // on the graphics queue as ever.
             let proxy = if intel.is_some() { None } else { crate::slfg::swap_chain_factory(&factory) };
             let proxied = proxy.as_ref().map(|proxy| {
-                proxy
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)
-                    .and_then(|s| s.cast::<IDXGISwapChain3>())
+                let on = |queue: &ID3D12CommandQueue| {
+                    proxy.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+                };
+                if let Some(queue) = crate::show_queue::for_streamline(&self.device) {
+                    match on(queue) {
+                        Ok(made) => return Ok((made, crate::show_queue::On::Streamline)),
+                        Err(e) => crate::show_queue::give_up_streamline(&e),
+                    }
+                }
+                on(&self.queues[crate::queues::GRAPHICS]).map(|made| (made, crate::show_queue::On::Another))
             });
             // Ours, on the graphics queue or the presents' own.
             let own = || -> windows::core::Result<IDXGISwapChain3> {
@@ -20823,8 +20845,8 @@ impl Host {
                     crate::show_queue::swap_chain_made(crate::show_queue::On::Another);
                     intel
                 }
-                (None, Some(Ok(swap_chain))) => {
-                    crate::show_queue::swap_chain_made(crate::show_queue::On::Another);
+                (None, Some(Ok((swap_chain, on)))) => {
+                    crate::show_queue::swap_chain_made(on);
                     crate::slfg::swap_chain_made(true, None);
                     swap_chain
                 }
