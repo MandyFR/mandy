@@ -449,12 +449,20 @@ const SHADOW_ATLAS_LAYOUT: &[u64] = &[
 /// group using shared half-open cell boundaries for non-native render/volume aspect ratios.
 const SUBMERGED_VOLUME_COLUMNS: u64 = 0x926c_46ba_b3b8_6bd6;
 
-/// Decal passes that guard transcendental reciprocals and square roots against non-finite outputs:
-/// `1` guards `v_rsq_f32`/`v_sqrt_f32`; `2` also guards `v_rcp_f32`.
+/// Decal passes that guard square roots against non-finite outputs: `1` guards
+/// `v_rsq_f32`/`v_sqrt_f32`. Reciprocals are guarded only at the sites of
+/// [`DECAL_GUARDED_RECIPROCALS`].
 const DECAL_FINITE_MATH: &[(u64, u8)] = &[
     (0xb968_8048_2a17_f632, 1),
-    (0xc418_3d3c_bee2_8e8e, 2),
+    (0xc418_3d3c_bee2_8e8e, 1),
 ];
+
+/// Decal passes whose `v_rcp_f32` at these machine offsets (bytes into the program) gives 0
+/// where its input is 0 or not finite, or its quotient is not finite. Only these sites: the
+/// vectorized decal resolve has 15 reciprocals, and the other 12 are its mask ramps, which
+/// need the console's own IEEE `1/x` (an infinite slope that saturates); zeroing them, as
+/// guarding every reciprocal did, cut the decals out.
+const DECAL_GUARDED_RECIPROCALS: &[(u64, &[usize])] = &[(0xc418_3d3c_bee2_8e8e, &[0x33c, 0x2e64, 0x2ed0])];
 
 /// Programs whose raw buffer loads by lanes outside EXEC stay at byte 0
 /// (`lower::with_idle_raw_loads`): such a lane's address register holds anything.
@@ -506,8 +514,10 @@ pub(super) struct Lowering {
     pub shadow_atlas: bool,
     /// [`SUBMERGED_VOLUME_COLUMNS`]: partition 3D volume XY columns by dispatch group.
     pub submerged_volume_columns: bool,
-    /// [`DECAL_FINITE_MATH`]: 0 off, 1 guard `rsq`/`sqrt`, 2 guard `rsq`/`sqrt`/`rcp`.
+    /// [`DECAL_FINITE_MATH`]: 0 off, 1 guard `rsq`/`sqrt`.
     pub decal_finite_math: u8,
+    /// [`DECAL_GUARDED_RECIPROCALS`]: the machine offsets of the `v_rcp_f32` to guard.
+    pub decal_guarded_reciprocals: &'static [usize],
 }
 
 /// The lowering details of the program in `c`.
@@ -536,6 +546,7 @@ fn lowering_of(h: u64) -> Lowering {
         shadow_atlas: SHADOW_ATLAS_LAYOUT.contains(&h),
         submerged_volume_columns: h == SUBMERGED_VOLUME_COLUMNS,
         decal_finite_math: DECAL_FINITE_MATH.iter().find(|e| e.0 == h).map_or(0, |e| e.1),
+        decal_guarded_reciprocals: DECAL_GUARDED_RECIPROCALS.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
     }
 }
 
@@ -557,6 +568,7 @@ thread_local! {
             shadow_atlas: false,
             submerged_volume_columns: false,
             decal_finite_math: 0,
+            decal_guarded_reciprocals: &[],
         }) };
 }
 
@@ -811,7 +823,7 @@ fn rules_digest_with_scoped(
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             rounded_points, bounded_scalar_reads, uint_buffer, shadow_atlas, submerged_volume_columns,
-            decal_finite_math,
+            decal_finite_math, decal_guarded_reciprocals,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -848,6 +860,13 @@ fn rules_digest_with_scoped(
         if decal_finite_math != 0 {
             f.u64(21);
             f.u8(decal_finite_math);
+        }
+        if !decal_guarded_reciprocals.is_empty() {
+            f.u64(23);
+            f.u32(decal_guarded_reciprocals.len() as u32);
+            for &at in decal_guarded_reciprocals {
+                f.u64(at as u64);
+            }
         }
         any = true;
     }
