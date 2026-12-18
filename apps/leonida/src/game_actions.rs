@@ -28,7 +28,7 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -110,6 +110,13 @@ pub enum Request {
     },
     /// What the runtime sees of the title, into the log.
     Info,
+    /// A push on the right stick, each axis in -1..=1 (relative: a speed of turning, not an angle), held for so
+    /// many seconds, then ended.
+    LookPush {
+        x: f32,
+        y: f32,
+        seconds: f32,
+    },
     /// A trainer action done by natives ([`effects`]), by its index there.
     Effect(usize),
     /// A trainer toggle ([`effects`]) set on or off, by its menu id (for tests: the menu sets it itself).
@@ -813,6 +820,16 @@ fn parse_command(text: &str) -> Result<Command, String> {
     };
     Ok(Command::Do(match name {
         "info" => Request::Info,
+        "lookpush" => {
+            let (x, y, seconds) = (float(0)?, float(1)?, float(2)?);
+            if !(-1.0..=1.0).contains(&x) || !(-1.0..=1.0).contains(&y) {
+                return Err("lookpush: x and y are from -1 to 1".into());
+            }
+            if !(0.0..=60.0).contains(&seconds) {
+                return Err("lookpush: the seconds are from 0 to 60".into());
+            }
+            Request::LookPush { x, y, seconds }
+        }
         "cheat" => Request::Cheat(u32::try_from(int(0)?).map_err(|_| "cheat: a number from 0 on")?),
         "wanted" => Request::Wanted(int(0)?),
         "time" => Request::Time {
@@ -1391,6 +1408,7 @@ impl Game {
             }
             // SAFETY: forwarded from this function's contract.
             Request::Info => Ok(unsafe { self.info(frame) }),
+            Request::LookPush { x, y, seconds } => Ok(look_push(x, y, seconds)),
             // SAFETY: forwarded from this function's contract.
             Request::Effect(index) => unsafe { effects::run(self, index) },
             Request::Toggle(ref id, on) => effects::set(id, on).ok_or_else(|| format!("{id} is not a menu toggle")),
@@ -1813,6 +1831,7 @@ impl Game {
         // The global `player_context` reads: the vehicle the player is in, null on foot.
         let vehicle = self.at(Site::PlayerVehicle).and_then(mem::read_u64);
         let _ = writeln!(s, "  player's vehicle {vehicle:x?}");
+        let _ = writeln!(s, "  {}", camera_line());
         // SAFETY: forwarded from this function's contract.
         let wanted = ped.and_then(|ped| unsafe { self.wanted_level(ped) });
         let _ = writeln!(s, "  wanted level {wanted:?}, clock {:?}", self.clock());
@@ -2196,6 +2215,75 @@ fn script_look(x: f32, y: f32) {
         }
     };
     leonida_hle::modules::gameinput::set_scripted_look(axis(x), axis(y));
+}
+
+/// The push [`look_push`] made last, so that an older one's end does not end a newer one.
+static LOOK_PUSH: AtomicU64 = AtomicU64::new(0);
+
+/// `lookpush`: the right stick pushed by `x`, `y` for `seconds`, then back to none, by the same push a script's
+/// `leonida.look` makes. Zero seconds leaves it until the next `lookpush` (or `leonida.look`) ends it.
+fn look_push(x: f32, y: f32, seconds: f32) -> String {
+    let id = LOOK_PUSH.fetch_add(1, Ordering::Relaxed) + 1;
+    script_look(x, y);
+    if seconds > 0.0 {
+        let wait = Duration::from_secs_f32(seconds);
+        let spawned = std::thread::Builder::new()
+            .name("leonida-look-push".into())
+            .spawn(move || {
+                std::thread::sleep(wait);
+                if LOOK_PUSH.load(Ordering::Relaxed) == id {
+                    script_look(0.0, 0.0);
+                    log(&format!("lookpush {id}: ended"));
+                }
+            });
+        if spawned.is_err() {
+            script_look(0.0, 0.0);
+            return "lookpush: the timer thread could not be started, no push made".into();
+        }
+    }
+    format!("lookpush {id}: right stick ({x}, {y}) for {seconds} s")
+}
+
+/// The camera's heading and tilt in degrees as the render side last read them, as the bits of two floats, and
+/// the count of reads (0: never read).
+static CAMERA_HEADING: AtomicU32 = AtomicU32::new(0);
+static CAMERA_TILT: AtomicU32 = AtomicU32::new(0);
+static CAMERA_READS: AtomicU64 = AtomicU64::new(0);
+
+/// Heading and tilt, in degrees, of a camera matrix (rows right, up, back and position, a camera-space point times
+/// the matrix is the world point). The view direction is minus the back row. Convention, to confirm in the game:
+/// world Z is up, heading is clockwise from world +Y seen from above ([0, 360): +X is 90), tilt is positive
+/// looking up (-90 to 90). `None` for a matrix with no usable direction.
+fn view_angles(matrix: &[[f32; 4]; 4]) -> Option<(f32, f32)> {
+    let back = matrix[2];
+    let (fx, fy, fz) = (-back[0], -back[1], -back[2]);
+    let len = (fx * fx + fy * fy + fz * fz).sqrt();
+    if !len.is_finite() || len < 1.0e-3 {
+        return None;
+    }
+    // Straight up or down has no heading: 0, not whatever the signs of two zeros make of atan2.
+    let heading = if fx.hypot(fy) < 1.0e-6 { 0.0 } else { fx.atan2(fy).to_degrees().rem_euclid(360.0) };
+    let tilt = (fz / len).clamp(-1.0, 1.0).asin().to_degrees();
+    Some((heading, tilt))
+}
+
+/// Kept for `info`: the camera the render side read, from its thread (atomic stores only, nothing held).
+pub fn note_camera(matrix: &[[f32; 4]; 4]) {
+    if let Some((heading, tilt)) = view_angles(matrix) {
+        CAMERA_HEADING.store(heading.to_bits(), Ordering::Relaxed);
+        CAMERA_TILT.store(tilt.to_bits(), Ordering::Relaxed);
+        CAMERA_READS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `info`'s line for the camera.
+fn camera_line() -> String {
+    if CAMERA_READS.load(Ordering::Relaxed) == 0 {
+        return "camera: not read".into();
+    }
+    let heading = f32::from_bits(CAMERA_HEADING.load(Ordering::Relaxed));
+    let tilt = f32::from_bits(CAMERA_TILT.load(Ordering::Relaxed));
+    format!("camera: heading {heading:.1} deg (clockwise from +Y, Z up), tilt {tilt:.1} deg (up positive), as the last frame drawn")
 }
 
 /// `leonida.exit(seconds)`: from a thread of ours, so that what the script wrote is on disk by then.
@@ -3330,9 +3418,37 @@ mod tests {
     }
 
     #[test]
+    fn view_angles_follow_the_stated_convention() {
+        // The back row gives the view direction (its minus), so a back of -Y looks along +Y.
+        let row = |a: [f32; 3]| [a[0], a[1], a[2], 0.0];
+        let m = |back: [f32; 3]| [row([1.0, 0.0, 0.0]), row([0.0, 0.0, 1.0]), row(back), [0.0, 0.0, 0.0, 1.0]];
+        let near = |got: Option<(f32, f32)>, want: (f32, f32)| {
+            let (h, t) = got.expect("angles");
+            assert!((h - want.0).abs() < 1e-3 && (t - want.1).abs() < 1e-3, "{h} {t} != {want:?}");
+        };
+        near(view_angles(&m([0.0, -1.0, 0.0])), (0.0, 0.0)); // looking along +Y
+        near(view_angles(&m([-1.0, 0.0, 0.0])), (90.0, 0.0)); // along +X
+        near(view_angles(&m([0.0, 1.0, 0.0])), (180.0, 0.0)); // along -Y
+        near(view_angles(&m([1.0, 0.0, 0.0])), (270.0, 0.0)); // along -X
+        near(view_angles(&m([0.0, 0.0, -1.0])), (0.0, 90.0)); // straight up
+        let half = 0.5f32.sqrt();
+        near(view_angles(&m([-half, -half, 0.0])), (45.0, 0.0));
+        near(view_angles(&m([0.0, -half, half])), (0.0, -45.0)); // looking down
+        assert_eq!(view_angles(&m([0.0, 0.0, 0.0])), None);
+        assert_eq!(view_angles(&m([f32::NAN, 0.0, 0.0])), None);
+    }
+
+    #[test]
     fn script_commands_read() {
         let d = |r| Ok(Command::Do(r));
         assert_eq!(parse_command("info"), d(Request::Info));
+        assert_eq!(
+            parse_command("lookpush 0.5 -0.25 2"),
+            d(Request::LookPush { x: 0.5, y: -0.25, seconds: 2.0 })
+        );
+        assert!(parse_command("lookpush 2 0 1").is_err());
+        assert!(parse_command("lookpush 0 0 61").is_err());
+        assert!(parse_command("lookpush 0 0").is_err());
         assert_eq!(parse_command(" cheat 2 "), d(Request::Cheat(2)));
         assert_eq!(parse_command("wanted 3"), d(Request::Wanted(3)));
         assert_eq!(
