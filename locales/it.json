@@ -323,6 +323,8 @@
         "setting.directional_screen_space_shadow_quality.label": "Ombre screen-space del sole",
         "setting.directional_shadow_quality.about": "Qualità delle ombre del sole.",
         "setting.directional_shadow_quality.label": "Qualità delle ombre del sole",
+        "setting.dlss_rr.about": "NVIDIA DLSS Ray Reconstruction al posto dell'upscaling di DLSS: una sola rete ingrandisce l'immagine e ripulisce la luce in ray tracing, con meno grana e meno punti neri nei riflessi e di notte. Sperimentale. Schede NVIDIA RTX con DLSS come upscaler e il file nvngx_dlssd.dll di NVIDIA accanto a nvngx_dlss.dll, che il gioco non include; senza di esso DLSS ingrandisce come al solito. Costa fotogrammi al secondo.",
+        "setting.dlss_rr.label": "DLSS Ray Reconstruction",
         "setting.exposure.about": "Scostamento della luminosità in tempo reale in EV per l'immagine finita (da -2,0 a +2,0 EV). Funziona subito, senza riavviare.",
         "setting.exposure.label": "Esposizione (EV)",
         "setting.first_person.about": "La vista dagli occhi del personaggio, a piedi e in guida (il gioco la ha, ma nessun controllo la raggiunge). Anche F7 la attiva. Solo versione del gioco 1.0.2.1.",

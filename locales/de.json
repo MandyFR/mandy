@@ -326,6 +326,8 @@
         "setting.directional_screen_space_shadow_quality.label": "Sonnen-SS-Schatten",
         "setting.directional_shadow_quality.about": "Qualität der Sonnenschatten.",
         "setting.directional_shadow_quality.label": "Sonnenschatten",
+        "setting.dlss_rr.about": "NVIDIA DLSS Ray Reconstruction statt der Hochskalierung von DLSS: Ein einziges Netz skaliert das Bild hoch und entrauscht das Raytracing-Licht, für weniger Körnung und weniger schwarze Punkte in Spiegelungen und bei Nacht. Experimentell. NVIDIA-RTX-Karten mit DLSS als Hochskalierer und NVIDIAs nvngx_dlssd.dll neben nvngx_dlss.dll, die das Spiel nicht mitbringt; ohne sie skaliert DLSS wie gewohnt hoch. Kostet Bildrate.",
+        "setting.dlss_rr.label": "DLSS Ray Reconstruction",
         "setting.exposure.about": "Live-Helligkeitskorrektur in EV für das fertige Bild (-2,0 bis +2,0 EV). Wirkt sofort.",
         "setting.exposure.label": "Belichtung (EV)",
         "setting.first_person.about": "Sicht aus den Augen der Figur, zu Fuß und im Fahrzeug (im Spiel vorhanden, aber ohne Taste). F7 schaltet sie ebenfalls um. Nur Spielversion 1.0.2.1.",

@@ -320,6 +320,8 @@
     "setting.directional_screen_space_shadow_quality.label": "Экранные тени солнца",
     "setting.directional_shadow_quality.about": "Качество основных теней от солнца.",
     "setting.directional_shadow_quality.label": "Качество теней солнца",
+    "setting.dlss_rr.about": "NVIDIA DLSS Ray Reconstruction вместо обычного масштабирования DLSS: одна нейросеть увеличивает изображение и очищает свет с трассировкой лучей, поэтому в отражениях и ночью меньше зерна и чёрных точек. Экспериментально. Видеокарты NVIDIA RTX с DLSS в качестве апскейлера и файл NVIDIA nvngx_dlssd.dll рядом с nvngx_dlss.dll, которого нет в игре; без него DLSS масштабирует как обычно. Снижает частоту кадров.",
+    "setting.dlss_rr.label": "DLSS Ray Reconstruction",
     "setting.exposure.about": "Сдвиг яркости готового кадра в EV (от -2.0 до +2.0 EV). Работает сразу без перезапуска.",
     "setting.exposure.label": "Экспозиция (EV)",
     "setting.first_person.about": "Вид от первого лица пешком и в авто (встроен в игру, но без штатной кнопки). Также переключается по F7. Только билд 1.0.2.1.",
