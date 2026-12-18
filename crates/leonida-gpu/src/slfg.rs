@@ -951,11 +951,47 @@ fn markers_optimize() -> bool {
 /// The markers are used to optimise (DLSS-G paces with them). Adapted from
 /// skuza-oss/vodka (`streamline::reflex_mode`), GPL-3.0-or-later.
 pub(crate) fn reflex_set(mode: u32) -> i32 {
+    REFLEX_MODE.store(mode, Relaxed);
+    reflex_options(mode, CAP_US.load(Relaxed))
+}
+
+/// The Reflex mode last given ([`reflex_set`]); `u32::MAX` before.
+static REFLEX_MODE: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Reflex's frame limit of the shown-frame cap ([`crate::fgcap`]), in
+/// microseconds; 0 none.
+static CAP_US: AtomicU32 = AtomicU32::new(0);
+
+/// The shown-frame cap (`LEONIDA_FG_FRAME_CAP`) kept to the multiplier
+/// DLSS-G was switched to: Reflex's frame limit given again when it changes.
+/// Off (the default), nothing is done.
+fn keep_cap(hwnd: windows::Win32::Foundation::HWND, multiplier: u32) {
+    let request = crate::fgcap::request();
+    if request == crate::fgcap::Request::Off {
+        return;
+    }
+    let refresh = if request == crate::fgcap::Request::Auto { crate::fgcap::refresh_of(hwnd) } else { None };
+    let us = crate::fgcap::interval_us(request, refresh, multiplier);
+    if CAP_US.swap(us, Relaxed) == us {
+        return;
+    }
+    let mode = REFLEX_MODE.load(Relaxed);
+    let code = if mode == u32::MAX { -1 } else { reflex_options(mode, us) };
+    tracing::info!(
+        multiplier,
+        refresh_hz = refresh.map(|r| r / 1000),
+        frame_limit_us = us,
+        base_fps = if us == 0 { 0.0 } else { 1e6 / f64::from(us) },
+        result = abi::result_name(code),
+        "Streamline: Reflex frame limit for the shown-frame cap (LEONIDA_FG_FRAME_CAP)"
+    );
+}
+
+fn reflex_options(mode: u32, frame_limit_us: u32) -> i32 {
     let Some(set) = FUNCTIONS.get().and_then(|f| f.reflex_set_options) else { return -1 };
     let options = abi::ReflexOptions {
         base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
         mode,
-        frame_limit_us: 0,
+        frame_limit_us,
         use_markers_to_optimize: markers_optimize(),
         virtual_key: 0,
         id_thread: 0,
@@ -1028,6 +1064,9 @@ struct State {
     /// An off-and-on cycle is due ([`watch_stuck`]): the next present is
     /// made with DLSS-G off, the one after with it on again.
     rearm_pending: bool,
+    /// Presents in a row without tags while frame generation was asked for
+    /// ([`grace_hold`]).
+    untagged_streak: u32,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -1047,6 +1086,8 @@ static REFUSED_CALLS: AtomicU64 = AtomicU64::new(0);
 static SWITCHED_ON: AtomicU64 = AtomicU64::new(0);
 static SWITCHED_OFF: AtomicU64 = AtomicU64::new(0);
 static REARMS: AtomicU64 = AtomicU64::new(0);
+/// Presents without tags at which DLSS-G was kept on ([`grace_hold`]).
+static GRACE_HELD: AtomicU64 = AtomicU64::new(0);
 /// Presents at which DLSS-G was on (frames shown counted by [`after_present`]).
 static ON_PRESENTS: AtomicU64 = AtomicU64::new(0);
 /// Since the last report line: the time spent in Streamline's Present (the
@@ -1475,7 +1516,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], plain: bool) {
         _ => tag_frame(sl, state, None, frame, size, wanted, None, None, plain, &mut FieldTag::NotSent),
     };
     let cycle = state.rearm_pending;
-    present_step(functions, state, tagged, sizes, wanted);
+    // A present that could have been tagged (a Reflex frame, not read back
+    // at once) and was not: one [`grace_hold`] may keep DLSS-G on over.
+    present_step(functions, state, tagged, sizes, wanted, frame != 0 && !plain);
     if never_on(state, wanted, cycle) && gives_up(&Stuck::Rearm(0), give_up_facts(state)) {
         // Not kept for the next start: what refused it (Reflex, a call) may
         // not then.
@@ -1541,15 +1584,65 @@ pub(crate) fn stand_aside() {
 /// ([`watch_stuck`]), whose off is this present's (the on comes at the next:
 /// never off and on again before one present, as skuza-oss/vodka's
 /// `dlssg_rearm`, GPL-3.0-or-later).
-fn present_step(functions: &Functions, state: &mut State, tagged: bool, sizes: Option<[[u32; 2]; 3]>, wanted: u32) {
+fn present_step(
+    functions: &Functions,
+    state: &mut State,
+    tagged: bool,
+    sizes: Option<[[u32; 2]; 3]>,
+    wanted: u32,
+    could_tag: bool,
+) {
     let rearm = std::mem::take(&mut state.rearm_pending);
-    switch(functions, state, tagged && !rearm, wanted);
+    let (held, streak) = grace_hold(state.on && wanted != 0, tagged, could_tag, state.untagged_streak, tag_drop_grace());
+    state.untagged_streak = streak;
+    if held {
+        GRACE_HELD.fetch_add(1, Relaxed);
+    }
+    switch(functions, state, (tagged || held) && !rearm, wanted);
     if rearm {
         // The frame after the cycle starts its history anew.
         state.previous_sizes = None;
     } else if tagged && state.on {
         state.previous_sizes = sizes;
     }
+}
+
+/// How many presents in a row without tags DLSS-G is kept on over
+/// (`LEONIDA_SL_TAG_DROP_GRACE`, 0 to 8; 0, the default: switched off at the
+/// first, as ever). Read once.
+fn tag_drop_grace() -> u32 {
+    static GRACE: OnceLock<u32> = OnceLock::new();
+    *GRACE.get_or_init(|| {
+        let grace = parse_tag_drop_grace(std::env::var("LEONIDA_SL_TAG_DROP_GRACE").ok().as_deref());
+        if grace != 0 {
+            tracing::info!(
+                grace,
+                "Streamline: DLSS-G kept on over up to this many presents in a row without tags, their tags cleared and the history started anew after (LEONIDA_SL_TAG_DROP_GRACE)"
+            );
+        }
+        grace
+    })
+}
+
+fn parse_tag_drop_grace(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |v| v.min(8))
+}
+
+/// Whether DLSS-G stays on at a present that was not tagged, and the
+/// presents in a row without tags after it. A present without tags where
+/// one could have been (`could_tag`: a Reflex frame, not one read back at
+/// once) is held on while DLSS-G is `on` and it is one of the first `grace`
+/// in a row: its tags are cleared ([`tag_frame`]) and the next tagged frame
+/// starts the history anew, but DLSS-G is not switched off and on again (a
+/// hitch of its own) for a frame or two the inputs missed. Any other
+/// present without tags switches it off as before; a tagged one ends the
+/// run.
+fn grace_hold(on: bool, tagged: bool, could_tag: bool, streak: u32, grace: u32) -> (bool, u32) {
+    if tagged || !could_tag {
+        return (false, 0);
+    }
+    let streak = streak.saturating_add(1);
+    (on && streak <= grace, streak)
 }
 
 /// Keeps enough prior tagged input textures alive to cover the proxy
@@ -1679,6 +1772,7 @@ pub(crate) fn after_present(hwnd: windows::Win32::Foundation::HWND) {
     let Some(get_state) = functions.dlssg_get_state else { return };
     let focused = has_focus(hwnd);
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    keep_cap(hwnd, guard.as_ref().map_or(1, |s| if s.on { s.generated + 1 } else { 1 }));
     let Some(own) = guard.as_mut() else { return };
     if !own.on {
         // Followed while off too: the focus coming back while it is off is
@@ -2129,6 +2223,7 @@ pub(crate) fn report_line() {
     let (tagged, untagged, no_inputs, no_frame) = (take(&TAGGED), take(&UNTAGGED), take(&NO_INPUTS), take(&NO_FRAME));
     let (refused, switched_on, switched_off, rearms) =
         (take(&REFUSED_CALLS), take(&SWITCHED_ON), take(&SWITCHED_OFF), take(&REARMS));
+    let held = take(&GRACE_HELD);
     let (present_us, present_most_us) = (take(&PRESENT_US), take(&PRESENT_MOST_US));
     if presents == 0 || (on == 0 && crate::dlssfg::streamline_count() == 0) {
         // (Nothing to say of a swap chain that only waits for the menu.)
@@ -2142,7 +2237,7 @@ pub(crate) fn report_line() {
     tracing::info!(
         "  Streamline frame generation: {presents} presents of the title's, {on} with DLSS-G on ({generated} generated asked, {most} most), \
          {shown} frames shown by DLSS-G of which {} generated; {tagged} tagged, {untagged} untagged ({no_inputs} without inputs, {no_frame} without a Reflex frame), \
-         {refused} calls refused, switched on {switched_on} and off {switched_off}, {rearms} off-and-on cycles; status {:#x}; \
+         {refused} calls refused, switched on {switched_on} and off {switched_off}, {rearms} off-and-on cycles, {held} untagged kept on; status {:#x}; \
          Present {:.2} ms on average, the longest {:.1} ms; of those presents {}",
         shown.saturating_sub(on),
         FG_STATUS.load(Relaxed),
@@ -2155,6 +2250,35 @@ pub(crate) fn report_line() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tag_drop_grace_is_off_by_default_and_bounded() {
+        assert_eq!(parse_tag_drop_grace(None), 0);
+        assert_eq!(parse_tag_drop_grace(Some("")), 0);
+        assert_eq!(parse_tag_drop_grace(Some("x")), 0);
+        assert_eq!(parse_tag_drop_grace(Some(" 2 ")), 2);
+        assert_eq!(parse_tag_drop_grace(Some("99")), 8);
+    }
+
+    #[test]
+    fn a_short_run_without_tags_keeps_dlss_g_on_only_within_the_grace() {
+        // Grace 0: off at the first untagged present, as before.
+        assert_eq!(grace_hold(true, false, true, 0, 0), (false, 1));
+        // Grace 2: two held, the third switches off.
+        let (held, s) = grace_hold(true, false, true, 0, 2);
+        assert!(held);
+        let (held, s) = grace_hold(true, false, true, s, 2);
+        assert!(held);
+        let (held, s) = grace_hold(true, false, true, s, 2);
+        assert!(!held);
+        assert_eq!(s, 3);
+        // Once off, an untagged present does not switch it on.
+        assert_eq!(grace_hold(false, false, true, 0, 2), (false, 1));
+        // A tagged one ends the run.
+        assert_eq!(grace_hold(true, true, true, 5, 2), (false, 0));
+        // No Reflex frame or a frame read back at once: off at once.
+        assert_eq!(grace_hold(true, false, false, 0, 8), (false, 0));
+    }
 
     #[test]
     fn the_picture_rectangle_is_sent_only_with_bars_and_once_when_they_go() {
@@ -2291,7 +2415,7 @@ mod tests {
         let t = std::time::Instant::now();
         let (on, off) = (abi::DLSSG_ON, abi::DLSSG_OFF);
         ASKED.lock().unwrap().clear();
-        present_step(&functions, &mut state, true, None, 1);
+        present_step(&functions, &mut state, true, None, 1, true);
         assert_eq!(*ASKED.lock().unwrap(), [on]);
         // Stuck: the cycle is only scheduled after a present.
         for _ in 0..STUCK_AFTER {
@@ -2299,18 +2423,18 @@ mod tests {
         }
         assert!(state.rearm_pending && state.on);
         assert_eq!(*ASKED.lock().unwrap(), [on]);
-        present_step(&functions, &mut state, true, None, 1);
+        present_step(&functions, &mut state, true, None, 1, true);
         assert_eq!(*ASKED.lock().unwrap(), [on, off]);
         assert!(!state.on && !state.rearm_pending);
-        present_step(&functions, &mut state, true, None, 1);
+        present_step(&functions, &mut state, true, None, 1, true);
         assert_eq!(*ASKED.lock().unwrap(), [on, off, on]);
         // The focus goes and comes back: the same, one present off.
         watch_stuck(&mut state, 3, 0, false, t);
         assert!(!state.rearm_pending);
         watch_stuck(&mut state, 3, 0, true, t);
         assert!(state.rearm_pending);
-        present_step(&functions, &mut state, true, None, 1);
-        present_step(&functions, &mut state, true, None, 1);
+        present_step(&functions, &mut state, true, None, 1, true);
+        present_step(&functions, &mut state, true, None, 1, true);
         assert_eq!(*ASKED.lock().unwrap(), [on, off, on, off, on]);
     }
 
