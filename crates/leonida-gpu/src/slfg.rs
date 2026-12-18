@@ -1775,6 +1775,15 @@ const STUCK_TRIES: u32 = 3;
 const STUCK_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// `LEONIDA_SL_REARM=0`: no off-and-on cycle ([`watch_stuck`]).
+/// Whether another generator takes the frames while the window is without
+/// the focus (`LEONIDA_FG_LEND_UNFOCUSED=1`). Off by default: the picture of
+/// another generator differs, both hold card memory, and the switch back can
+/// stutter; without the focus the rendered frames are shown as they are.
+fn lend_unfocused() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_FG_LEND_UNFOCUSED").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")))
+}
+
 fn rearm_allowed() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !std::env::var("LEONIDA_SL_REARM").is_ok_and(|v| v.trim() == "0"))
@@ -1981,6 +1990,15 @@ fn watch_stuck(state: &mut State, shown: u32, status: u32, focused: bool, now: s
     let facts = give_up_facts(state);
     let step = match act(state, shown, status, focused, now, facts, choice::automatic(), rearm_allowed()) {
         Act::Nothing => return,
+        Act::Lend if !lend_unfocused() => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    "frame generation: the window is without the focus, where Streamline generates nothing; the frames shown are the rendered ones until it is back (LEONIDA_FG_LEND_UNFOCUSED=1 lends them to another generator)"
+                );
+            });
+            return;
+        }
         Act::Lend => {
             LENT.store(true, Release);
             tracing::info!(
