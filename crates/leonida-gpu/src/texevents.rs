@@ -1119,6 +1119,10 @@ struct Arena {
     data: *mut u8,
     used: u64,
 }
+// SAFETY: as `Queue`'s: D3D12 objects are free-threaded, and the mapping is
+// written only by the thread that cut the piece. Made on a thread of its
+// own, an arena made ahead is handed to the queue ([`Reserve`]).
+unsafe impl Send for Arena {}
 
 #[derive(Default)]
 struct Queue {
@@ -1191,7 +1195,12 @@ impl Queue {
         let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
             match made {
                 Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
-                _ => return Err(Want::Arena),
+                // An arena made ahead (`LEONIDA_UPLOAD_ARENA_AHEAD`) stands in
+                // for the one to make.
+                _ => match ahead_take() {
+                    Some(a) => self.arena.replace(a).map(Made::Arena),
+                    None => return Err(Want::Arena),
+                },
             }
         } else {
             made
@@ -1199,6 +1208,7 @@ impl Queue {
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
+        ahead_poke(a.used);
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
@@ -1232,7 +1242,13 @@ fn upload_then<R>(len: u64, wait: bool, may: impl Fn(&Queue) -> bool, then: impl
                 return None;
             }
             match q.cut(len, None) {
-                Ok((cut, _)) => return Some(then(q, cut)),
+                Ok((cut, spare)) => {
+                    let r = then(q, cut);
+                    // The arena replaced by one made ahead: let go after the lock.
+                    drop(g);
+                    drop(spare);
+                    return Some(r);
+                }
                 Err(want) => want,
             }
         };
@@ -1255,10 +1271,11 @@ fn upload_then<R>(len: u64, wait: bool, may: impl Fn(&Queue) -> bool, then: impl
             return None;
         }
         match q.cut(len, None) {
-            Ok((cut, _)) => {
+            Ok((cut, spare)) => {
                 let r = then(q, cut);
                 drop(g);
                 drop(turn);
+                drop(spare);
                 return Some(r);
             }
             Err(again) => want = again,
@@ -1420,6 +1437,176 @@ fn arena_line() {
         now[ONE_WAITED],
         now[ONE_RAN_OUT],
         now[ONE_EXEMPTED],
+    );
+    *said = (now, Some(std::time::Instant::now()));
+}
+
+// Upload arenas made ahead (`LEONIDA_UPLOAD_ARENA_AHEAD`, off by default).
+//
+// Whatever makes the next arena ([`ARENA`], 32 MiB of upload memory: a placed
+// buffer, and a heap of 128 MiB when its pool had no room) waits for the
+// driver, and that is the thread whose cut did not fit: a streaming thread,
+// or the texture thread, or the submission thread's drain
+// (`LEONIDA_UPLOAD_ARENA_ONE` only keeps two of them from making one each;
+// the one that makes it still waits). With the switch on, a cut that leaves
+// the arena a quarter used ([`AHEAD_AT`]) with no arena made ahead has one
+// made on a thread of its own, one at a time; the next cut that lacks room
+// takes it ([`ahead_take`]) and the creation is not waited for. One arena
+// is held at most ([`AHEAD_HELD`]): 32 MiB of the PC's memory in all, and none
+// is made while the RAM is short. What the cuts get is memory like the
+// other's (an arena used nowhere yet), so nothing drawn changes.
+
+/// An arena is made ahead once the arena in use is this used.
+const AHEAD_AT: u64 = ARENA / 4;
+/// Arenas held ahead at most.
+const AHEAD_HELD: usize = 1;
+
+/// Spares in line, `T` the thing kept (an [`Arena`]; a number in the tests).
+struct Reserve<T> {
+    held: Vec<T>,
+}
+
+impl<T> Reserve<T> {
+    const fn new() -> Self {
+        Reserve { held: Vec::new() }
+    }
+
+    /// Keeps `spare`; handed back where [`AHEAD_HELD`] are held already.
+    fn put(&mut self, spare: T) -> Option<T> {
+        if self.held.len() >= AHEAD_HELD {
+            return Some(spare);
+        }
+        self.held.push(spare);
+        None
+    }
+
+    /// The oldest spare.
+    fn take(&mut self) -> Option<T> {
+        (!self.held.is_empty()).then(|| self.held.remove(0))
+    }
+}
+
+static RESERVE: Mutex<Reserve<Arena>> = Mutex::new(Reserve::new());
+/// Arenas held now, and whether one is being made: read without the lock.
+static AHEAD_NOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+const AHEAD_HOLDS: usize = 0;
+const AHEAD_MAKING: usize = 1;
+
+/// Since the start, with the switch on: arenas made ahead and put by,
+/// arenas a cut took (one creation not waited for), cuts that lacked room
+/// with none held, and creations that failed or were let go.
+static AHEAD_COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const AHEAD_MADE: usize = 0;
+const AHEAD_TAKEN: usize = 1;
+const AHEAD_MISSED: usize = 2;
+const AHEAD_LOST: usize = 3;
+static AHEAD_SAID: Mutex<([u64; 4], Option<std::time::Instant>)> = Mutex::new(([0; 4], None));
+
+/// `LEONIDA_UPLOAD_ARENA_AHEAD`: read once.
+fn arena_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on("LEONIDA_UPLOAD_ARENA_AHEAD");
+        if on {
+            tracing::info!("texture events: the next upload arena made ahead on a thread of its own (LEONIDA_UPLOAD_ARENA_AHEAD)");
+        }
+        on
+    })
+}
+
+/// Whether an arena is made ahead now: the arena in use is `used` bytes
+/// used, `held` arenas are held, one is being made, the RAM is short
+/// (asked only when all the rest says to make one).
+fn ahead_wanted(used: u64, held: usize, making: bool, ram_short: impl FnOnce() -> bool) -> bool {
+    used >= AHEAD_AT && held < AHEAD_HELD && !making && !ram_short()
+}
+
+/// After a cut that left the arena `used` bytes used, under the queue's lock
+/// (nothing here waits): has one made ahead if [`ahead_wanted`].
+fn ahead_poke(used: u64) {
+    if used < AHEAD_AT || !arena_ahead() {
+        return;
+    }
+    let held = AHEAD_NOW[AHEAD_HOLDS].load(Relaxed) as usize;
+    if !ahead_wanted(used, held, AHEAD_NOW[AHEAD_MAKING].load(Relaxed) != 0, crate::heaps::ram_short_now) {
+        return;
+    }
+    if AHEAD_NOW[AHEAD_MAKING].swap(1, Relaxed) != 0 {
+        return;
+    }
+    if !send_ahead() {
+        AHEAD_NOW[AHEAD_MAKING].store(0, Relaxed);
+    }
+}
+
+/// Asks the arena thread ([`TEXTURE_THREAD`]'s sibling) for an arena,
+/// started at the first call. False without the thread.
+fn send_ahead() -> bool {
+    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<()>>>> = OnceLock::new();
+    let thread = THREAD.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<()>();
+        let work = move || {
+            for () in receive {
+                let made = match make_upload(Want::Arena) {
+                    Some(Made::Arena(a)) => Some(a),
+                    _ => None,
+                };
+                let lost = match made {
+                    Some(a) => {
+                        let back = RESERVE.lock().unwrap_or_else(|e| e.into_inner()).put(a);
+                        AHEAD_NOW[AHEAD_HOLDS].store(held_now(), Relaxed);
+                        back.is_some()
+                    }
+                    None => true,
+                };
+                AHEAD_COUNT[if lost { AHEAD_LOST } else { AHEAD_MADE }].fetch_add(1, Relaxed);
+                AHEAD_NOW[AHEAD_MAKING].store(0, Relaxed);
+                ahead_line();
+            }
+        };
+        match std::thread::Builder::new().name("leonida-arena-ahead".into()).spawn(work) {
+            Ok(_) => Some(Mutex::new(send)),
+            Err(e) => {
+                tracing::warn!("texture events: no thread to make upload arenas ahead, they are made when a cut lacks room: {e}");
+                None
+            }
+        }
+    });
+    thread.as_ref().is_some_and(|send| send.lock().unwrap_or_else(|e| e.into_inner()).send(()).is_ok())
+}
+
+fn held_now() -> u64 {
+    RESERVE.lock().unwrap_or_else(|e| e.into_inner()).held.len() as u64
+}
+
+/// The arena held ahead, for a cut that lacks room (under the queue's
+/// lock). With the switch off, none.
+fn ahead_take() -> Option<Arena> {
+    if !arena_ahead() {
+        return None;
+    }
+    let mut reserve = RESERVE.lock().unwrap_or_else(|e| e.into_inner());
+    let a = reserve.take();
+    AHEAD_NOW[AHEAD_HOLDS].store(reserve.held.len() as u64, Relaxed);
+    drop(reserve);
+    AHEAD_COUNT[if a.is_some() { AHEAD_TAKEN } else { AHEAD_MISSED }].fetch_add(1, Relaxed);
+    a
+}
+
+/// The INFO line of [`AHEAD_COUNT`]: where a count moved since the last one,
+/// at most every [`ARENA_ONE_EVERY`].
+fn ahead_line() {
+    let now: [u64; 4] = std::array::from_fn(|i| AHEAD_COUNT[i].load(Relaxed));
+    let mut said = AHEAD_SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if now == said.0 || said.1.is_some_and(|at| at.elapsed() < ARENA_ONE_EVERY) {
+        return;
+    }
+    tracing::info!(
+        "texture events, upload arenas made ahead (LEONIDA_UPLOAD_ARENA_AHEAD) since the start: {} made, {} taken by a cut          that lacked room, {} cuts that lacked room found none, {} lost (creation failed, or one already held)",
+        now[AHEAD_MADE],
+        now[AHEAD_TAKEN],
+        now[AHEAD_MISSED],
+        now[AHEAD_LOST],
     );
     *said = (now, Some(std::time::Instant::now()));
 }
@@ -5401,8 +5588,12 @@ mod slots_showing_batch_tests {
 
 #[cfg(test)]
 mod arena_turn_tests {
-    use super::{ARENA_WAIT_MS, ARENA_WAITS, ArenaTurn, NoArenaWait, Step, arena_step, late_waits};
+    use super::{
+        AHEAD_AT, AHEAD_HELD, AHEAD_MAKING, AHEAD_NOW, ARENA, ARENA_WAIT_MS, ARENA_WAITS, ArenaTurn, NoArenaWait, Reserve, Step,
+        ahead_poke, ahead_take, ahead_wanted, arena_ahead, arena_step, late_waits,
+    };
     use std::sync::Mutex;
+    use std::sync::atomic::Ordering::Relaxed;
     use std::time::{Duration, Instant};
 
     /// The turn is one for the process: these tests take it one at a time.
@@ -5480,5 +5671,53 @@ mod arena_turn_tests {
             assert!(NoArenaWait::here());
         }
         assert!(!NoArenaWait::here());
+    }
+
+    #[test]
+    fn an_arena_is_made_ahead_only_from_a_quarter_used_with_none_held_or_being_made() {
+        let calm = || false;
+        assert!(!ahead_wanted(AHEAD_AT - 1, 0, false, calm), "not a quarter used yet");
+        assert!(ahead_wanted(AHEAD_AT, 0, false, calm));
+        assert!(ahead_wanted(ARENA, 0, false, calm));
+        assert!(!ahead_wanted(AHEAD_AT, AHEAD_HELD, false, calm), "one is held already");
+        assert!(!ahead_wanted(AHEAD_AT, 0, true, calm), "one is being made");
+        assert!(!ahead_wanted(AHEAD_AT, 0, false, || true), "the RAM is short");
+    }
+
+    #[test]
+    fn the_ram_is_asked_only_when_the_rest_says_to_make_one() {
+        let asked = std::cell::Cell::new(0);
+        let short = || {
+            asked.set(asked.get() + 1);
+            false
+        };
+        assert!(!ahead_wanted(0, 0, false, short));
+        assert!(!ahead_wanted(AHEAD_AT, 0, true, short));
+        assert_eq!(asked.get(), 0);
+        assert!(ahead_wanted(AHEAD_AT, 0, false, short));
+        assert_eq!(asked.get(), 1);
+    }
+
+    #[test]
+    fn the_reserve_holds_no_more_than_the_limit_and_gives_the_oldest_back_first() {
+        let mut r = Reserve::new();
+        assert_eq!(r.take(), None::<u32>);
+        for n in 0..AHEAD_HELD as u32 {
+            assert_eq!(r.put(n), None);
+        }
+        // Over the limit: handed back, to be let go.
+        assert_eq!(r.put(99), Some(99));
+        assert_eq!(r.held.len(), AHEAD_HELD);
+        assert_eq!(r.take(), Some(0));
+        assert_eq!(r.put(7), None);
+    }
+
+    #[test]
+    fn with_the_switch_off_no_arena_is_taken_or_made_ahead() {
+        // The default: the tests run without the variable.
+        assert!(!arena_ahead());
+        assert!(ahead_take().is_none());
+        ahead_poke(ARENA);
+        assert_eq!(AHEAD_NOW[AHEAD_MAKING].load(Relaxed), 0);
     }
 }
