@@ -5,6 +5,56 @@ export type PrepareState = 'prepared' | 'not_prepared' | 'new_driver' | 'unknown
 
 export type Values = Record<string, string>
 
+export interface BenchmarkVariant {
+  resolution: string
+  profile: string
+  upscaler: string
+  upscalerMode: string
+  textureDetail: string
+}
+
+export interface BenchmarkRequest {
+  track: string
+  repeats: number
+  warmup: boolean
+  uncapped: boolean
+  note: string
+  variants: BenchmarkVariant[]
+}
+
+export interface BenchmarkSummary {
+  fps_mean: number
+  frametime_p95_ms: number
+  frametime_p99_ms: number
+}
+
+export interface BenchmarkRun {
+  id: string
+  batch: string
+  variant: number
+  repeat: number
+  warmup: boolean
+  warmed: boolean
+  started: number
+  duration: number | null
+  track: string
+  trackHash: string | null
+  note: string
+  status: string
+  message: string | null
+  settings: Values
+  mandy: string
+  virage: string
+  adapter: string | null
+  summary: BenchmarkSummary | null
+  passes: { name: string; summary: BenchmarkSummary | null }[]
+}
+
+export interface BenchmarkOverview {
+  active: boolean
+  runs: BenchmarkRun[]
+}
+
 export interface Paths {
   gameDir: string
   leonidaExe: string

@@ -29,6 +29,10 @@ Use the global `--lang <TAG>` option to choose the display language for a comman
 
 The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LEONIDA_*` variables in `Leonida\bin\launch.ps1`. To override a variable through those launchers, add it **after the cleanup block** in that script. When invoking `leonida.exe run` directly, shell variables are inherited.
 
+`LEONIDA_BENCHMARK_DLL` is set by the VIrage runner for the launcher’s Benchmark page. It names the absolute path to the
+`virage.dll` in `BENCHMARK_RUN_DIR`, is unset for regular play, and stays an internal part of the launcher-to-runtime
+integration. The runtime acknowledges the DLL before first-start preparation and calls it when the title has been mapped.
+
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
 |---|---|---|---|

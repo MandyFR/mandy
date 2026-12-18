@@ -1,7 +1,9 @@
 # Bundled pictures and video
 
 The video and the pictures were generated for this launcher with Google's Nano Banana 3.
-They contain no third-party photographs or footage. The logo is the project's own. Nothing is loaded from the network.
+They contain no third-party photographs or footage. Mandy owns its logo. The Benchmark page uses the
+[VIrage icon from v0.7.2](https://github.com/VIrage-bench/VIrage/blob/v0.7.2/assets/brand/virage-icon.png)
+by the VIrage Team. All images are bundled locally.
 The fonts have their own note: `fonts/SOURCES.md`.
 
 | file                       | use                                  | bytes     | SHA-256                                                            |
@@ -12,3 +14,4 @@ The fonts have their own note: `fonts/SOURCES.md`.
 | `img/nb-everglades.jpg`    | PC SETUP background                  | 213,790   | `c7befd29af523db8f2641e4698f25816567bbedef17d4bdea143d09379b860f2` |
 | `img/nb-night-avenue.jpg`  | CONSOLE background                   | 259,310   | `dcc68e72518d1bc8d5d1fac992587f87a0d7dd7710eb80328beabe4e0042bd52` |
 | `logo/mandy-logo-full.svg` | the Mandy logo (the project's own)   | 140,585   | `eda74e383aec39edd0bbd2b863858447aba4619c26e80700766a535bf89b9b04` |
+| `logo/virage-icon.png`     | VIrage benchmark project link        | 1,092,680 | `9aa7f1a110a0e3f4521451fd47a4d1f244ba2e7579519e2f043cadc47e2481ea` |

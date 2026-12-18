@@ -84,7 +84,19 @@ describe('design foundation', () => {
     const files = [...sourceFiles(), join(launcherDir, 'index.html')]
     expect(files.length).toBeGreaterThan(3)
     const offenders = files
-      .filter((path) => /https?:\/\//.test(read(path)))
+      .filter((path) => {
+        const source = read(path)
+        const name = relative(launcherDir, path).split(sep).join('/')
+        if (name === 'src/pages/benchmark/BenchmarkPage.svelte') {
+          // The credit opens in the system browser through open_link.
+          return /https?:\/\//.test(source.replace('href="https://github.com/VIrage-bench/VIrage"', ''))
+        }
+        if (name === 'src/pages/benchmark/report.ts') {
+          // The report draws the repository URL as text in the PNG.
+          return /https?:\/\//.test(source.replace("text('https://github.com/VIrage-bench/VIrage'", 'text('))
+        }
+        return /https?:\/\//.test(source)
+      })
       .map((path) => relative(launcherDir, path).split(sep).join('/'))
     expect(offenders).toEqual([])
   })
