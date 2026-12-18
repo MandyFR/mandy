@@ -25,6 +25,13 @@ $repo = Split-Path -Parent $PSScriptRoot
 $profiles = Join-Path $Out 'profiles'
 $merged = Join-Path $Out 'merged.profdata'
 
+# No path of the builder's home in the shipped exe (panic locations of the
+# registry's crates): the cargo and rustup homes are named neutrally, in both
+# phases, so the profile's names match the build that uses it.
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+$rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $HOME '.rustup' }
+$remap = "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$rustupHome=rustup"
+
 function Find-ProfData {
     $sysroot = (& rustc --print sysroot).Trim()
     $tool = Get-ChildItem -Path (Join-Path $sysroot 'lib\rustlib') -Recurse -Filter 'llvm-profdata.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -38,7 +45,7 @@ try {
         New-Item -ItemType Directory -Force -Path $profiles | Out-Null
         Get-ChildItem -Path $profiles -Filter '*.profraw' -ErrorAction SilentlyContinue | Remove-Item -Force
         $env:CARGO_TARGET_DIR = Join-Path $TargetBase 'target-pgo-gen'
-        $env:CARGO_ENCODED_RUSTFLAGS = "-Cprofile-generate=$profiles", '--cfg=pgo_gen', '-Ctarget-cpu=x86-64-v3' -join [char]0x1f
+        $env:CARGO_ENCODED_RUSTFLAGS = "-Cprofile-generate=$profiles", '--cfg=pgo_gen', '-Ctarget-cpu=x86-64-v3' + $remap -join [char]0x1f
         & cargo build --profile dist -p leonida
         if ($LASTEXITCODE -ne 0) { throw 'instrumented build failed' }
         $dest = Join-Path $Out 'instrumented'
@@ -55,7 +62,7 @@ try {
         & $profdata merge -o $merged @($raw | ForEach-Object { $_.FullName })
         if ($LASTEXITCODE -ne 0) { throw 'llvm-profdata merge failed' }
         $env:CARGO_TARGET_DIR = Join-Path $TargetBase 'target-pgo-use'
-        $env:CARGO_ENCODED_RUSTFLAGS = "-Cprofile-use=$merged", '-Cllvm-args=-pgo-warn-missing-function', '-Ctarget-cpu=x86-64-v3' -join [char]0x1f
+        $env:CARGO_ENCODED_RUSTFLAGS = "-Cprofile-use=$merged", '-Cllvm-args=-pgo-warn-missing-function', '-Ctarget-cpu=x86-64-v3' + $remap -join [char]0x1f
         & cargo build --profile dist -p leonida
         if ($LASTEXITCODE -ne 0) { throw 'optimized build failed' }
         $dest = Join-Path $Out 'final'
