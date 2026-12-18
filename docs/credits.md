@@ -26,6 +26,13 @@ What Mandy takes from each project, file by file. The short list is in the READM
   (`LEONIDA_DISCARD_ZERO`, `crates/leonida-gpu/src/barriers/zeros.rs`) and of the two rules of the pool's layout off by
   default (`LEONIDA_ALIAS_OVERLAP_LIMIT`, `LEONIDA_ALIAS_HDR_APART`, `crates/leonida-gpu/src/poolheap/apart.rs`), with
   their tests. Written here: the switches, the clears through our recorded lists, and what the rules cost in the log.
+  Its v0.6.2 (`a712fff`) and v0.6.3 (GPL-3.0-or-later) are the source of the FSR fixes in
+  `crates/leonida-gpu/src/fsr.rs`, `fsrfg.rs` and `ffx.rs`, with their tests: the fallback to an FSR 3.1 provider
+  where the runtime's own pick is refused (`ffx::attempts`, `ffxOverrideVersion`), a reset after a missed or failed
+  upscaler dispatch (`LEONIDA_FSR_GAP_RESET`), the order and states of format-aliased upscaler inputs and a resource
+  named twice moved once (`LEONIDA_FSR_LEGACY_INPUTS` for the former order), no context made on a removed device, and
+  for frame generation the HDR10 picture told as PQ and the checks of a context's and a frame's sizes. Written here:
+  the switches, the sanitized pre-exposure and the adaptation to our recorded lists.
 - **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only), by ivall and the XCL team: the decoder of the console
   CPU's instructions and the emulation of those a PC's CPU lacks (`crates/leonida-loader/src/console_insn.rs`)
   are based on its work, and its Direct3D 12 work was read for how the title behaves under another layer.
