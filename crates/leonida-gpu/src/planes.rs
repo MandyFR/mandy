@@ -39,6 +39,8 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    float brightness;
+    float peak_nits;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -79,6 +81,18 @@ float4 texel(Corner c) : SV_Target {
         col.rgb = linear_to_pq(lin2020 * paper_white_nits) * alpha;
         col.a = alpha;
         return col;
+    }
+    // flags & 1, the scene on an HDR10 output: the HDR brightness lifts
+    // (or lowers) the levels below the peak by its factor at black, easing
+    // to the peak itself, which stays; applied by the largest channel so
+    // that hues stay. Above the peak, nothing changes.
+    if ((flags & 1u) != 0u && brightness != 1.0) {
+        float3 lin = pq_to_linear(col.rgb);
+        float top = max(lin.r, max(lin.g, lin.b));
+        if (top > 0.0 && top < peak_nits) {
+            float lifted = brightness * top / (1.0 + (brightness - 1.0) * top / peak_nits);
+            col.rgb = linear_to_pq(lin * (lifted / top));
+        }
     }
     if (exposure_mul != 1.0) {
         if ((flags & 1u) != 0u) {
@@ -181,7 +195,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 5,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -388,7 +402,9 @@ pub(crate) fn record(
         } else {
             0
         };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
+        let brightness = if hdr && !blend { crate::hdr::brightness() } else { 1.0 };
+        let peak = crate::hdr::display_info().map_or(1000.0, |[_, max, _]| max).max(1.0);
+        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, brightness.to_bits(), peak.to_bits()];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
@@ -454,6 +470,41 @@ mod tests {
     fn the_shader_weights_the_interface_again_by_its_alpha() {
         assert!(SOURCE.contains("col.rgb / max(alpha, 1e-6)"));
         assert!(SOURCE.contains("linear_to_pq(lin2020 * paper_white_nits) * alpha"));
+    }
+
+    /// The shader's HDR brightness on one level below the peak, on the CPU.
+    fn brightened(top: f32, brightness: f32, peak: f32) -> f32 {
+        if top <= 0.0 || top >= peak || brightness == 1.0 {
+            return top;
+        }
+        brightness * top / (1.0 + (brightness - 1.0) * top / peak)
+    }
+
+    #[test]
+    fn hdr_brightness_lifts_below_the_peak_and_keeps_the_peak() {
+        let peak = 1000.0;
+        for b in [0.25f32, 0.5, 1.5, 2.0, 4.0] {
+            // The peak and above stay; black stays.
+            assert_eq!(brightened(peak, b, peak), peak);
+            assert_eq!(brightened(1500.0, b, peak), 1500.0);
+            assert_eq!(brightened(0.0, b, peak), 0.0);
+            // Near black, the factor itself.
+            assert!((brightened(0.01, b, peak) / 0.01 - b).abs() < 1e-3 * b, "{b}");
+            // Rising everywhere below the peak, and meeting it without a step.
+            let mut last = 0.0;
+            for i in 1..=1000 {
+                let x = peak * i as f32 / 1000.0;
+                let y = brightened(x, b, peak);
+                assert!(y > last, "{b}: {x} gives {y}, not above {last}");
+                assert!(y <= peak * (1.0 + 1e-6), "{b}: {x} gives {y} past the peak");
+                last = y;
+            }
+            // Paper white goes the way the factor asks.
+            assert_eq!(brightened(200.0, b, peak) > 200.0, b > 1.0, "{b}");
+        }
+        // The default changes nothing.
+        assert_eq!(brightened(203.0, 1.0, peak), 203.0);
+        assert!(SOURCE.contains("brightness * top / (1.0 + (brightness - 1.0) * top / peak_nits)"));
     }
 
     #[test]
