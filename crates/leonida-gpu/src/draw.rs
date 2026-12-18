@@ -29,6 +29,7 @@ pub(crate) mod constonce;
 pub(crate) mod omdedup;
 pub(crate) mod rawviews;
 pub(crate) mod stagedmemo;
+pub(crate) mod targetviews;
 pub(crate) mod transient;
 
 use stagedmemo::{StagedMemo, StagedScope};
@@ -433,6 +434,9 @@ pub(crate) struct State {
     /// What the state set last on the host list as its targets
     /// (`LEONIDA_TARGETS_DEDUP`, [`omdedup`]).
     targets_sent: omdedup::Sent,
+    /// With `LEONIDA_TARGET_VIEW_CACHE`, the host views of targets the
+    /// state made, kept for the same views ([`targetviews`]).
+    target_cache: targetviews::TargetViews,
     depth_view: Option<crate::descriptor::RtvRecord>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
@@ -937,6 +941,7 @@ impl State {
         self.byte_views.clear();
         self.table_const_raw_srv.clear();
         self.constants_once.clear();
+        self.target_cache.clear();
         self.tables_gone = true;
     }
 }
@@ -3130,6 +3135,7 @@ impl State {
             targets_set,
             target_views,
             targets_sent,
+            target_cache,
             depth_view,
             viewports,
             scissors,
@@ -3201,6 +3207,7 @@ impl State {
         *targets_set = false;
         target_views.reuse();
         targets_sent.clear();
+        target_cache.clear();
         *depth_view = None;
         viewports.reuse();
         scissors.reuse();
@@ -3618,6 +3625,19 @@ impl State {
         let mut noted = list.list.noting().then(crate::deferrec::TargetSet::default);
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
+        // The views kept by the state (`LEONIDA_TARGET_VIEW_CACHE`), else made
+        // in the thread's own slots.
+        let cache = noted.is_none() && targetviews::on();
+        if cache {
+            self.target_cache.begin();
+        }
+        let target_cache = &mut self.target_cache;
+        let mut rtv = |slot: u32, texture: Option<&ID3D12Resource>, desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>| {
+            cache
+                .then(|| target_cache.rtv(host, texture, desc))
+                .flatten()
+                .unwrap_or_else(|| host.rtv(slot, texture, desc))
+        };
         // DLSS Ray Reconstruction finds the G-buffer by its targets' formats
         // (`crate::rr::gbuffer`): slot by slot, as bound.
         let watch_gbuffer = crate::rr::gbuffer::watching();
@@ -3642,7 +3662,7 @@ impl State {
                 if let Some(desc) = null {
                     match &mut noted {
                         Some(set) => set.colours.push((None, Some(desc))),
-                        None => rtvs.push(host.rtv(rtvs.len() as u32, None, Some(&desc))),
+                        None => rtvs.push(rtv(rtvs.len() as u32, None, Some(&desc))),
                     }
                 }
                 continue;
@@ -3663,7 +3683,7 @@ impl State {
             }
             match &mut noted {
                 Some(set) => set.colours.push((Some(texture.clone()), record.desc())),
-                None => rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref())),
+                None => rtvs.push(rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref())),
             }
         }
         self.depth = 0;
@@ -3679,7 +3699,13 @@ impl State {
                 set.depth = Some((texture.clone(), record.depth_desc()));
                 return None;
             }
-            Some(host.dsv(texture, record.depth_desc().as_ref()))
+            let desc = record.depth_desc();
+            Some(
+                cache
+                    .then(|| self.target_cache.dsv(host, texture, desc.as_ref()))
+                    .flatten()
+                    .unwrap_or_else(|| host.dsv(texture, desc.as_ref())),
+            )
         });
         if watch_gbuffer {
             gbuffer.0[8] = u32::from(self.depth != 0);

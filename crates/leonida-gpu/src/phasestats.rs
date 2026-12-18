@@ -600,6 +600,7 @@ pub(crate) fn report() {
     crate::deferrec::report(frames);
     crate::draw::constonce::report(frames);
     crate::draw::omdedup::report(frames);
+    crate::draw::targetviews::report(frames);
 }
 
 #[cfg(test)]
