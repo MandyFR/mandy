@@ -745,6 +745,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         #[cfg(test)]
         None,
     );
+    // And `LEONIDA_POINT_ROUNDING` where it moves samples of this program
+    // (`point_round::moved_of`): every other program keeps its key.
+    let digest = super::point_round::keyed(digest, super::point_round::moved_of(&c, h, program.as_ref()));
     // And the bits of `LEONIDA_CONSTANTS_CBV` this program is translated with
     // (`shader::constants_cbv_for`), where there are any: a program they leave
     // out keeps its key.

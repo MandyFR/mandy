@@ -2575,7 +2575,7 @@ fn raw_heap_load_guard(s: &mut Shader, c: usize, stride: V, active: Option<V>) -
 /// point sample by rounding its scaled coordinate, from one level: its truncation bit (word 0,
 /// bit 27) clear, point magnification and minification (word 2, bits 20-23), and a point mip
 /// filter or none (word 2, bits 26-27).
-fn point_rounds(word0: u32, word2: u32) -> bool {
+pub(super) fn point_rounds(word0: u32, word2: u32) -> bool {
     word0 & (1 << 27) == 0 && word2 >> 20 & 0xF == 0 && word2 >> 26 & 3 <= 1
 }
 
@@ -4090,6 +4090,9 @@ fn hands_over_views<'a>(insts: impl Iterator<Item = &'a Inst> + Clone) -> bool {
 // amd-only: end
 #[cfg(test)]
 thread_local! {
+    /// For tests on this thread: the point samples moved up by 1/512 of a texel so far
+    /// (`point_rounds`, [`super::point_round`]).
+    pub(super) static TEST_POINT_MOVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// For tests on this thread: [`pingpong_exchange`] as if `LEONIDA_PINGPONG_EXCHANGE` said so.
     pub(super) static TEST_PINGPONG: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// For tests on this thread: the barriers the last lowering's two banks left out.
@@ -16508,29 +16511,66 @@ impl<'a> Lower<'a> {
             // bit clear (word 0, bit 27) rounds scaled coords on a 1/256 texel grid; NVIDIA
             // truncates, reading texel n - 1 on non-POT shadow atlases. For programs listed in
             // `by_hash::ROUNDED_POINT_SAMPLES`, nudge normalized spatial coords by +1/512 of
-            // the sampled mip's texel size.
-            if op == 62
-                && super::by_hash::current_lowering().rounded_points
+            // the sampled mip's texel size. With `LEONIDA_POINT_ROUNDING` (`point_round`), every
+            // point sample of every program through such a sampler: those at a level of their
+            // own as above; an implicit-level sample of a pixel program at the level the host
+            // computes for it (`calculateLOD`); the others (a bias or gradients of their own, a
+            // comparison, a compute program's) at the finest level the sampler allows, whose
+            // 1/512 is never more than the level read's (a smaller move, never a larger one).
+            let listed = super::by_hash::current_lowering().rounded_points;
+            let moved = match op {
+                62 => listed || super::point_round::on(),
+                60 | 61 | 63 | 64 | 65 => super::point_round::on(),
+                _ => false,
+            };
+            if moved
                 && !*unorm
                 && kind != 5
                 && let Source::Constant(w) = ss
                 && let [w0, w1, w2, w3, ..] = w[..]
                 && point_rounds(w0, w2)
             {
+                #[cfg(test)]
+                TEST_POINT_MOVED.set(TEST_POINT_MOVED.get() + 1);
                 let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
                 let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
                 let zero = self.s.m.i32(0);
                 let sampler = super::StaticSampler::from_words([w0, w1, w2, w3]);
                 let named_level = name == "image_sample_l";
+                // The last level of the view, the most a level can be.
+                let last_level = |l: &mut Self, mip: V| -> V {
+                    let base = l.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
+                    let levels = l.s.m.extract(c, base, 3);
+                    let one = l.s.m.i32(1);
+                    let last = l.s.m.bin(c, Bin::Sub, levels, one);
+                    l.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last]) // UMin
+                };
                 let mip = if sampler.max_lod == 0.0 && sampler.min_lod == 0.0
-                    || !named_level && sampler.mip_lod_bias <= 0.0 && sampler.min_lod == 0.0
+                    || matches!(op, 62 | 65) && !named_level && sampler.mip_lod_bias <= 0.0 && sampler.min_lod == 0.0
                 {
                     zero
-                } else {
+                } else if matches!(op, 62 | 65) || op == 60 && self.s.pixel {
                     let bias = self.s.m.f32(sampler.mip_lod_bias.to_bits());
                     let biased = if named_level {
                         let lod = addr_packed(self, coord_base, coords)?;
                         let lod = to_float(self, lod);
+                        self.s.m.bin(c, Bin::Add, lod, bias)
+                    } else if op == 60 {
+                        // The level the host computes, unclamped (an array's layer undef, as
+                        // DXIL validation asks), before the sampler's bias and clamps.
+                        let mut at = cs.clone();
+                        for slot in at.iter_mut().skip(spatial) {
+                            *slot = fu;
+                        }
+                        let unclamped = self.s.m.bool(false);
+                        let lod = self.s.op(
+                            c,
+                            "calculateLOD.f32",
+                            Attr::ReadOnly,
+                            f32t,
+                            81,
+                            &[h, sh, at[0], at[1], at[2], unclamped],
+                        );
                         self.s.m.bin(c, Bin::Add, lod, bias)
                     } else {
                         bias
@@ -16542,11 +16582,17 @@ impl<'a> Lower<'a> {
                     let half = self.s.m.f32(0.5f32.to_bits());
                     let lod = self.s.m.bin(c, Bin::Add, lod, half);
                     let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
-                    let base = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
-                    let levels = self.s.m.extract(c, base, 3);
-                    let one = self.s.m.i32(1);
-                    let last = self.s.m.bin(c, Bin::Sub, levels, one);
-                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last]) // UMin
+                    last_level(self, mip)
+                } else {
+                    // The finest level the sampler's clamp allows, as the point mip filter
+                    // rounds it.
+                    match (sampler.min_lod + 0.5).floor() as u32 {
+                        0 => zero,
+                        finest => {
+                            let finest = self.s.m.i32(finest);
+                            last_level(self, finest)
+                        }
+                    }
                 };
                 let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
                 let step = self.s.m.f32((1.0f32 / 512.0).to_bits());
@@ -19879,6 +19925,11 @@ pub(super) mod int_image_load_tests {
 
     /// [`lower_image_load_cs_with`], with the views of `extra` declared besides its own two.
     fn lower_image_load_cs_using(load: [u32; 2], body: &[u32], extra: &[UsedResource]) -> super::Lowered {
+        lower_image_cs_words(&load, body, extra)
+    }
+
+    /// [`lower_image_load_cs_using`] with the image access of any number of words (`load`).
+    fn lower_image_cs_words(load: &[u32], body: &[u32], extra: &[UsedResource]) -> super::Lowered {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -19888,7 +19939,7 @@ pub(super) mod int_image_load_tests {
         for i in 0..4u8 {
             words.push(vop1(0x001, i + 1, i as u16));
         }
-        words.extend_from_slice(&load);
+        words.extend_from_slice(load);
         words.extend_from_slice(body);
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
         words.push(S_ENDPGM);
@@ -20796,6 +20847,132 @@ pub(super) mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    /// `s_mov_b32 s[24..27], <words>` (an immediate sampler, literals), then the 2D sample
+    /// `op` (`image_sample_lz` 0x27, `image_sample_l` 0x24) of one channel into v0 from v1, v2
+    /// (and the level in v3 for `_l`) through the view in s[16:23] and that sampler, unnormalized
+    /// or not. Written by hand.
+    fn sample_with_sampler(op: u32, sampler: [u32; 4], unorm: bool) -> Vec<u32> {
+        let mut words = Vec::new();
+        for (k, w) in sampler.into_iter().enumerate() {
+            words.extend_from_slice(&[s_mov_b32(24 + k as u8, 0xFF), w]);
+        }
+        let (vaddr, ssamp, srsrc) = (1u32, 24u32, 16u32);
+        words.extend_from_slice(&[
+            0x3C << 26 | op << 18 | u32::from(unorm) << 12 | 1 << 8 | 1 << 3,
+            (ssamp >> 2) << 21 | (srsrc >> 2) << 16 | vaddr,
+        ]);
+        words
+    }
+
+    /// The DXIL of [`sample_with_sampler`] in a compute program, `LEONIDA_POINT_ROUNDING` on
+    /// or off, and the point samples the lowering moved.
+    fn lower_point_sample(op: u32, sampler: [u32; 4], unorm: bool, on: bool) -> (Vec<u8>, usize) {
+        crate::emit::point_round::TEST_ON.set(Some(on));
+        super::TEST_POINT_MOVED.set(0);
+        let lowered = lower_image_cs_words(&sample_with_sampler(op, sampler, unorm), &[], &[]);
+        let moved = super::TEST_POINT_MOVED.get();
+        crate::emit::point_round::TEST_ON.set(None);
+        (lowered.dxil, moved)
+    }
+
+    /// A point sampler (word 2: point magnification, minification and mip filters, all 0) with
+    /// the truncation bit (word 0, bit 27) as given, levels 0 to `max_lod` (word 1, bits 12-23,
+    /// in 1/256).
+    fn point_sampler(trunc: bool, max_lod: u32) -> [u32; 4] {
+        [u32::from(trunc) << 27, (max_lod * 256) << 12, 1 << 26, 0]
+    }
+
+    #[test]
+    fn a_rounding_point_sampler_moves_its_samples_only_with_the_switch() {
+        for op in [0x27, 0x24] {
+            let sampler = point_sampler(false, 0);
+            let (off, moved_off) = lower_point_sample(op, sampler, false, false);
+            let (on, moved_on) = lower_point_sample(op, sampler, false, true);
+            assert_eq!((moved_off, moved_on), (0, 1), "{op:#x}");
+            assert_ne!(off, on, "{op:#x}");
+            // The move asks the level's size: one getDimensions more than without it.
+            let count = |dxil: &[u8]| dxil_names(dxil).iter().filter(|n| *n == "dx.op.getDimensions").count();
+            assert!(dxil_names(&on).iter().any(|n| n == "dx.op.getDimensions"), "{op:#x}");
+            assert!(count(&on) >= count(&off), "{op:#x}");
+        }
+    }
+
+    #[test]
+    fn levels_of_a_rounding_point_sampler_are_bounded_by_the_view() {
+        // Levels 0 to 4: the level read is bounded by the view's last (a second getDimensions).
+        let (dxil, moved) = lower_point_sample(0x24, point_sampler(false, 4), false, true);
+        assert_eq!(moved, 1);
+        assert!(dxil_names(&dxil).iter().any(|n| n == "dx.op.getDimensions"));
+    }
+
+    #[test]
+    fn truncating_linear_and_unnormalized_samples_are_not_moved() {
+        let linear = {
+            let mut s = point_sampler(false, 0);
+            s[2] |= 1 << 20 | 1 << 22; // linear magnification and minification
+            s
+        };
+        for (sampler, unorm) in [(point_sampler(true, 0), false), (linear, false), (point_sampler(false, 0), true)] {
+            let (off, _) = lower_point_sample(0x27, sampler, unorm, false);
+            let (on, moved) = lower_point_sample(0x27, sampler, unorm, true);
+            assert_eq!(moved, 0, "{sampler:x?} {unorm}");
+            assert_eq!(off, on, "{sampler:x?} {unorm}");
+        }
+    }
+
+    #[test]
+    fn the_key_time_count_finds_the_samples_the_lowering_moves() {
+        let native = |sampler| {
+            let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+            words.extend_from_slice(&s_load_dwordx8(16, 6));
+            for i in 0..4u8 {
+                words.push(vop1(0x001, i + 1, i as u16));
+            }
+            words.extend(sample_with_sampler(0x27, sampler, false));
+            words.push(S_ENDPGM);
+            NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 6,
+                        slot: 1,
+                    },
+                ],
+                used: vec![UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 6,
+                    slot: 1,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 7 << 1,
+                    threads: [1, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            }
+        };
+        assert_eq!(crate::emit::point_round::moved_by(&native(point_sampler(false, 0))), Some(1));
+        assert_eq!(crate::emit::point_round::moved_by(&native(point_sampler(true, 0))), Some(0));
     }
 }
 

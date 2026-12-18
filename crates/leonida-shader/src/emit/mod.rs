@@ -121,6 +121,7 @@ mod made;
 mod meshexact;
 mod own_bits;
 pub mod passes;
+pub mod point_round;
 mod rect;
 mod sampler;
 mod shader;
