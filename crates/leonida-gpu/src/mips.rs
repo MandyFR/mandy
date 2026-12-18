@@ -753,7 +753,7 @@ pub(crate) enum Op {
     /// One level detiled on the card (`crate::detile_gpu`, `LEONIDA_DETILE_GPU`)
     /// into `subresource` of a change's texture: a pass writes its rows in
     /// scratch memory, and the copy reads them there.
-    GpuUpload { into: Arc<Hosted>, subresource: u32, prepared: crate::detile_gpu::Prepared },
+    GpuUpload { into: Arc<Hosted>, subresource: u32, prepared: Box<crate::detile_gpu::Prepared> },
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
@@ -1710,7 +1710,7 @@ fn detile(
                 Some(prepared) => {
                     d.done.push((level, slice));
                     add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
-                    d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
+                    d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared: Box::new(prepared) });
                 }
                 None => cpu_parts.push(part),
             }

@@ -10976,7 +10976,7 @@ impl Host {
                     let gpu: Vec<&crate::detile_gpu::Prepared> = steps[wave.clone()]
                         .iter()
                         .filter_map(|(op, _)| match op {
-                            Op::GpuUpload { prepared, .. } => Some(prepared),
+                            Op::GpuUpload { prepared, .. } => Some(&**prepared),
                             _ => None,
                         })
                         .collect();

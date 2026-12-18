@@ -27,13 +27,15 @@ use crate::hostmem::Pool;
 
 /// An element of a tiled mip is at its tile's start plus the offsets of the
 /// set bits of x and of y (`params[8..16]`, `params[16..24]`): the tile is
-/// found from the row and column of tiles.
+/// found from the row and column of tiles. The 24 constants are `Params`'
+/// variables in order, each 4 bytes (a test reads the offsets from the
+/// compiled shader).
 const SHADER: &str = r#"
 cbuffer Params : register(b0) {
     uint width, height, row_pitch, element_bytes;
     uint tile_w_log2, tile_h_log2, tiles_per_row, tile_bytes;
-    uint xbit[8];
-    uint ybit[8];
+    uint x0, x1, x2, x3, x4, x5, x6, x7;
+    uint y0, y1, y2, y3, y4, y5, y6, y7;
 };
 ByteAddressBuffer tiled : register(t0);
 RWByteAddressBuffer rows : register(u0);
@@ -43,6 +45,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint y = id.y;
     if (x >= width || y >= height) return;
     uint at = ((y >> tile_h_log2) * tiles_per_row + (x >> tile_w_log2)) * tile_bytes;
+    // (Scalars, not arrays: an array of a constant buffer takes 16 bytes an
+    // element, and the root constants are written 4 bytes each.)
+    uint xbit[8] = { x0, x1, x2, x3, x4, x5, x6, x7 };
+    uint ybit[8] = { y0, y1, y2, y3, y4, y5, y6, y7 };
     [unroll] for (uint b = 0; b < 8; b++) {
         if ((x >> b) & 1) at |= xbit[b];
         if ((y >> b) & 1) at |= ybit[b];
@@ -161,6 +167,11 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; CONSTAN
             p[16 + bit] = u32::try_from(layout.offset(mip, 0, v, 0).ok()? - base).ok()?;
         }
     }
+    // An address inside a tile stays inside it.
+    let inside = p[8..24].iter().fold(0u32, |all, &o| all | o);
+    if u64::from(inside) >= layout.alignment {
+        return None;
+    }
     for x in 0..across {
         if u64::from(sum_of_bits(&p[8..16], x)) != layout.offset(mip, x, 0, 0).ok()? - base {
             return None;
@@ -198,7 +209,8 @@ fn address(p: &[u32; CONSTANTS], x: u32, y: u32) -> u64 {
 
 /// An arena's size: a 4096 x 4096 BC7 mip fits.
 const ARENA_BYTES: u64 = 16 << 20;
-/// Milliseconds an arena sits unused before [`trim_idle`] gives it back.
+/// Milliseconds an arena sits unused before [`trim_idle`] gives it back (all
+/// but the one kept warm, or all of them while the card is over its budget).
 const IDLE_MS: u64 = 10_000;
 
 pub(crate) struct Arena<T> {
@@ -299,9 +311,10 @@ fn reserve<T: Clone>(
     None
 }
 
-/// Gives back the arenas held by nothing beyond `keep` of them that have
-/// been so for [`IDLE_MS`], and any beyond `limit`; all of them with `keep`
-/// 0. The arenas given back, to be dropped outside the lock.
+/// Gives back the arenas held by nothing: all of them with `keep` 0; else
+/// any beyond `limit`, and those held by nothing for [`IDLE_MS`] beyond the
+/// first `keep` held by nothing (those stay warm, however long idle). The
+/// arenas given back, to be dropped outside the lock.
 fn trim<T>(arenas: &Mutex<Arenas<T>>, now: u64, limit: usize, keep: usize) -> Vec<Arc<Arena<T>>> {
     let mut gone = Vec::new();
     let mut lock = arenas.lock().unwrap_or_else(|e| e.into_inner());
@@ -328,7 +341,8 @@ fn trim<T>(arenas: &Mutex<Arenas<T>>, now: u64, limit: usize, keep: usize) -> Ve
     gone
 }
 
-/// Called once a submission of mips: gives back what sat unused.
+/// Once a submission of mips and once a second (`crate::hostmem::second`):
+/// gives back what sat unused.
 pub(crate) fn trim_idle() {
     if !enabled() {
         return;
@@ -679,6 +693,39 @@ mod tests {
     fn the_shader_compiles_with_the_system_compiler() {
         let code = crate::host::compile(SHADER, s!("main"), s!("cs_5_1")).expect("the detile shader compiles");
         assert!(code.len() > 100);
+    }
+
+    #[test]
+    fn the_constants_of_the_shader_are_24_dwords_one_after_the_other() {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DReflect;
+        let code = crate::host::compile(SHADER, s!("main"), s!("cs_5_1")).expect("compiles");
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the compiled bytes live through the call; the pointer is
+        // the interface asked for, owned by `reflection` from here.
+        let reflection: ID3D12ShaderReflection = unsafe {
+            D3DReflect(code.as_ptr().cast(), code.len(), &ID3D12ShaderReflection::IID, &mut raw).expect("reflects");
+            ID3D12ShaderReflection::from_raw(raw)
+        };
+        // SAFETY: plain queries on the reflection.
+        unsafe {
+            let buffer = reflection.GetConstantBufferByIndex(0).expect("a constant buffer");
+            let mut desc = D3D12_SHADER_BUFFER_DESC::default();
+            buffer.GetDesc(&mut desc).expect("the constant buffer");
+            assert_eq!(desc.Variables as usize, CONSTANTS);
+            assert_eq!(desc.Size as usize, 4 * CONSTANTS);
+            let names = ["width", "height", "row_pitch", "element_bytes", "tile_w_log2", "tile_h_log2", "tiles_per_row", "tile_bytes"]
+                .map(String::from)
+                .into_iter()
+                .chain((0..8).map(|i| format!("x{i}")))
+                .chain((0..8).map(|i| format!("y{i}")));
+            for (i, name) in names.enumerate() {
+                let mut v = D3D12_SHADER_VARIABLE_DESC::default();
+                buffer.GetVariableByIndex(i as u32).expect("a variable").GetDesc(&mut v).expect("a variable");
+                assert_eq!(v.Name.to_string().unwrap(), name);
+                assert_eq!(v.StartOffset as usize, 4 * i, "{name}");
+                assert_eq!(v.Size, 4, "{name}");
+            }
+        }
     }
 
     #[test]
