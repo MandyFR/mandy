@@ -16,7 +16,8 @@
 //!   `pause <0|1>`, `weather <n|name|free>`, `nudge <dx> <dy> <dz> [frames]`, `spawn <model name|0x key>` (a
 //!   vehicle of any model the title has, made by the spawn its vehicle cheats call), `god <0|1>` (the player
 //!   invincible, through the title's natives found by their handlers: `leonida_loader::natives`),
-//!   `teleport <x> <y> <z>` (the title's own teleport, SET_ENTITY_COORDS, in the world's coordinates; the menu's
+//!   `lookpush <x> <y> <secs>` (the right stick pushed, -1..1 each, for that long: a turning speed, 0 s
+//!   keeps it until the next push), `teleport <x> <y> <z>` (the title's own teleport, SET_ENTITY_COORDS, in the world's coordinates; the menu's
 //!   Teleport page goes there too), `lift <metres>` (that far above the player's place in the world),
 //!   `action <menu id>` (a menu action, such as `action weapons.all`) and
 //!   `native <0x hash> [slots]` (any native, its results into the log: the arguments are the asker's).
@@ -2207,6 +2208,12 @@ fn script_spawned() -> Option<[u64; 2]> {
 }
 
 fn script_look(x: f32, y: f32) {
+    // A newer push of a script ends an older `lookpush`'s timer's effect.
+    LOOK_PUSH.fetch_add(1, Ordering::Relaxed);
+    set_look(x, y);
+}
+
+fn set_look(x: f32, y: f32) {
     let axis = |v: f32| {
         if v.is_finite() {
             v.clamp(-1.0, 1.0)
@@ -2224,7 +2231,7 @@ static LOOK_PUSH: AtomicU64 = AtomicU64::new(0);
 /// `leonida.look` makes. Zero seconds leaves it until the next `lookpush` (or `leonida.look`) ends it.
 fn look_push(x: f32, y: f32, seconds: f32) -> String {
     let id = LOOK_PUSH.fetch_add(1, Ordering::Relaxed) + 1;
-    script_look(x, y);
+    set_look(x, y);
     if seconds > 0.0 {
         let wait = Duration::from_secs_f32(seconds);
         let spawned = std::thread::Builder::new()
@@ -2232,22 +2239,21 @@ fn look_push(x: f32, y: f32, seconds: f32) -> String {
             .spawn(move || {
                 std::thread::sleep(wait);
                 if LOOK_PUSH.load(Ordering::Relaxed) == id {
-                    script_look(0.0, 0.0);
+                    set_look(0.0, 0.0);
                     log(&format!("lookpush {id}: ended"));
                 }
             });
         if spawned.is_err() {
-            script_look(0.0, 0.0);
+            set_look(0.0, 0.0);
             return "lookpush: the timer thread could not be started, no push made".into();
         }
     }
     format!("lookpush {id}: right stick ({x}, {y}) for {seconds} s")
 }
 
-/// The camera's heading and tilt in degrees as the render side last read them, as the bits of two floats, and
-/// the count of reads (0: never read).
-static CAMERA_HEADING: AtomicU32 = AtomicU32::new(0);
-static CAMERA_TILT: AtomicU32 = AtomicU32::new(0);
+/// The back row of the camera matrix as the render side last read it (the bits of three floats), and the count
+/// of reads (0: never read). The angles are worked out by `info`, not on the render thread.
+static CAMERA_BACK: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 static CAMERA_READS: AtomicU64 = AtomicU64::new(0);
 
 /// Heading and tilt, in degrees, of a camera matrix (rows right, up, back and position, a camera-space point times
@@ -2267,13 +2273,15 @@ fn view_angles(matrix: &[[f32; 4]; 4]) -> Option<(f32, f32)> {
     Some((heading, tilt))
 }
 
-/// Kept for `info`: the camera the render side read, from its thread (atomic stores only, nothing held).
+/// Kept for `info`, from the render thread: three stores, and nothing while the game actions are off.
 pub fn note_camera(matrix: &[[f32; 4]; 4]) {
-    if let Some((heading, tilt)) = view_angles(matrix) {
-        CAMERA_HEADING.store(heading.to_bits(), Ordering::Relaxed);
-        CAMERA_TILT.store(tilt.to_bits(), Ordering::Relaxed);
-        CAMERA_READS.fetch_add(1, Ordering::Relaxed);
+    if GAME.get().is_none() {
+        return;
     }
+    for (slot, v) in CAMERA_BACK.iter().zip(matrix[2]) {
+        slot.store(v.to_bits(), Ordering::Relaxed);
+    }
+    CAMERA_READS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// `info`'s line for the camera.
@@ -2281,9 +2289,14 @@ fn camera_line() -> String {
     if CAMERA_READS.load(Ordering::Relaxed) == 0 {
         return "camera: not read".into();
     }
-    let heading = f32::from_bits(CAMERA_HEADING.load(Ordering::Relaxed));
-    let tilt = f32::from_bits(CAMERA_TILT.load(Ordering::Relaxed));
-    format!("camera: heading {heading:.1} deg (clockwise from +Y, Z up), tilt {tilt:.1} deg (up positive), as the last frame drawn")
+    let back = CAMERA_BACK.each_ref().map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+    let matrix = [[0.0; 4], [0.0; 4], [back[0], back[1], back[2], 0.0], [0.0; 4]];
+    match view_angles(&matrix) {
+        Some((heading, tilt)) => format!(
+            "camera: heading {heading:.1} deg (clockwise from +Y, Z up), tilt {tilt:.1} deg (up positive), as the last frame drawn"
+        ),
+        None => "camera: read, but its direction is not usable".into(),
+    }
 }
 
 /// `leonida.exit(seconds)`: from a thread of ours, so that what the script wrote is on disk by then.

@@ -47,7 +47,7 @@ one in the trainer.
 | `LEONIDA_MENU_OPEN=1` | the menu on, and open on its first page from the start, for a run that cannot press F4 |
 | `LEONIDA_GAME_ACTIONS=1` | the game actions (below) on even with the trainer off at the start, for the Lua mods or a test |
 | `LEONIDA_GAME_ACTIONS=0` | the game actions off even with the trainer on: the menu's items that need them say why not |
-| `LEONIDA_GAME_ACTIONS_RUN` | commands with their times, `<seconds>:<command>` parts between `;`. Camera: `lookpush <x> <y> <seconds>` pushes the right stick by x and y (each -1 to 1; a turning speed, not an angle; 0 to 60 s, then it ends), for example `120:lookpush 0.4 0;122:info`. `info` writes `camera: heading ... deg, tilt ... deg` (heading clockwise from +Y with Z up, tilt positive up; read from the last frame drawn, `camera: not read` if none; the axes are to be confirmed in the game) |
+| `LEONIDA_GAME_ACTIONS_RUN` | commands with their times, `<seconds>:<command>` parts between `;`. Camera: `lookpush <x> <y> <seconds>` pushes the right stick by x and y (each -1 to 1; a turning speed, not an angle; 0 to 60 s, then it ends; 0 seconds leaves the push on with no end, until the next `lookpush` or `leonida.look`), for example `120:lookpush 0.4 0;122:info`. `info` writes `camera: heading ... deg, tilt ... deg` (heading clockwise from +Y with Z up, tilt positive up; read from the last frame drawn, `camera: not read` if none; the axes are to be confirmed in the game) |
 | `LEONIDA_GAME_ACTIONS_WARP=1` | an experiment, apart: where the title's teleport native was not found, a teleport writes the ped's position instead |
 | `LEONIDA_VICE_CITY=x,y,z` | the place Teleport, To Vice City goes to, in metres |
 
