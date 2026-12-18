@@ -2684,13 +2684,24 @@ fn world_load_admits(p: &Pending) -> bool {
         return true;
     }
     let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
-    if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+    if world_load_reads_commit(marked) && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
         refresh_drawn_commit_guard();
     }
     if !world_load_may_mark(marked, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
         return false;
     }
     WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed) < WORLD_LOAD_MAX
+}
+
+/// Whether [`world_load_admits`] reads the system's commit first, with
+/// `marked` creations marked so far: at every [`DRAWN_COMMIT_CHECK_STRIDE`]th
+/// one, while the load still marks. Once [`WORLD_LOAD_MAX`] (a multiple of
+/// the stride) is reached the count stands still, and every later creation
+/// of the load would read the commit again, one at a time under the guard's
+/// lock: a call that walks every process of the system, a few ms each, with
+/// nothing left to decide.
+fn world_load_reads_commit(marked: u64) -> bool {
+    marked < WORLD_LOAD_MAX && marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
 }
 
 /// [`world_load_admits`] for `marked` creations so far and the commit guard.
@@ -4129,6 +4140,13 @@ mod tests {
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
         assert!(world_load_may_mark(0, false));
         assert!(world_load_may_mark(WORLD_LOAD_MAX - 1, false));
+        // The commit is read at each stride while the load marks, not once
+        // it has marked all it may.
+        assert!(world_load_reads_commit(0));
+        assert!(world_load_reads_commit(DRAWN_COMMIT_CHECK_STRIDE));
+        assert!(!world_load_reads_commit(DRAWN_COMMIT_CHECK_STRIDE + 1));
+        assert!(!world_load_reads_commit(WORLD_LOAD_MAX));
+        assert!(!world_load_reads_commit(WORLD_LOAD_MAX + DRAWN_COMMIT_CHECK_STRIDE));
         assert!(!world_load_may_mark(WORLD_LOAD_MAX, false));
         assert!(!world_load_may_mark(0, true));
     }
