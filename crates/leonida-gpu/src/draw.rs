@@ -26,6 +26,7 @@ use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
 pub(crate) mod constonce;
+pub(crate) mod omdedup;
 pub(crate) mod rawviews;
 pub(crate) mod stagedmemo;
 pub(crate) mod transient;
@@ -429,6 +430,9 @@ pub(crate) struct State {
     /// ([`State::set_again`]), whatever the title wrote into the
     /// descriptors since.
     target_views: Vec<crate::descriptor::RtvRecord>,
+    /// What the state set last on the host list as its targets
+    /// (`LEONIDA_TARGETS_DEDUP`, [`omdedup`]).
+    targets_sent: omdedup::Sent,
     depth_view: Option<crate::descriptor::RtvRecord>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
@@ -3125,6 +3129,7 @@ impl State {
             depth_handle,
             targets_set,
             target_views,
+            targets_sent,
             depth_view,
             viewports,
             scissors,
@@ -3195,6 +3200,7 @@ impl State {
         *depth_handle = 0;
         *targets_set = false;
         target_views.reuse();
+        targets_sent.clear();
         *depth_view = None;
         viewports.reuse();
         scissors.reuse();
@@ -3522,9 +3528,27 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
+        let unchanged = self.targets_unchanged(list, handles, depth);
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
+        if unchanged {
+            // The views and their host textures are what the list has: the
+            // state's views stand (equal), the uses are noted again at the
+            // next draw as after a set.
+            omdedup::count_skipped();
+            self.targets_noted = None;
+            if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
+                crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
+            }
+            #[cfg(feature = "diagnostics")]
+            for record in self.target_views.iter().chain(&self.depth_view) {
+                if crate::resource::host_resource(record.resource).is_some() {
+                    crate::capture::note_target(record.resource);
+                }
+            }
+            return;
+        }
         self.targets_set = true;
         self.target_views.clear();
         for &h in handles {
@@ -3541,6 +3565,43 @@ impl State {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
         self.targets_viewed(list);
+    }
+
+    /// With `LEONIDA_TARGETS_DEDUP`, whether the views `handles` and `depth`
+    /// name now are what the state set last on `list`, of the same host
+    /// textures ([`omdedup`]): then the set is not passed on, and what the
+    /// state keeps of the targets stands (the handles too: the views they
+    /// name are the same). Not with DLSS Ray Reconstruction's watch of the
+    /// G-buffer, which sees every set.
+    fn targets_unchanged(&mut self, list: &HostList, handles: &[u64], depth: u64) -> bool {
+        const MOST: usize = 8;
+        if !omdedup::on() || !self.targets_set || handles.len() > MOST || crate::rr::gbuffer::watching() {
+            return false;
+        }
+        let mut views = [None; MOST];
+        let mut n = 0;
+        for &h in handles {
+            if let Some(record) = crate::descriptor::rtv_record(h) {
+                views[n] = Some(record);
+                n += 1;
+            }
+        }
+        let views = &views[..n];
+        let depth_view = crate::descriptor::dsv_record(depth);
+        let host_of = |record: &crate::descriptor::RtvRecord| {
+            crate::resource::host_resource(record.resource).map_or(0, |t| t.as_raw() as usize)
+        };
+        omdedup::unchanged(
+            &self.targets_sent,
+            self.targets_set,
+            omdedup::list_key(list),
+            &self.target_views,
+            self.depth_view.as_ref(),
+            views,
+            depth_view.as_ref(),
+            views.iter().map(|v| v.as_ref().map_or(0, host_of)),
+            depth_view.as_ref().map_or(0, host_of),
+        )
     }
 
     /// The targets the title set last, set on `list`: host views of the
@@ -3561,8 +3622,14 @@ impl State {
         // (`crate::rr::gbuffer`): slot by slot, as bound.
         let watch_gbuffer = crate::rr::gbuffer::watching();
         let mut gbuffer = ([0u32; 9], [0usize; 8]);
+        self.targets_sent.list = Some(omdedup::list_key(list));
+        self.targets_sent.hosts.clear();
+        self.targets_sent.depth_host = 0;
+        omdedup::count_set();
         for record in &self.target_views {
-            let Some(texture) = crate::resource::host_resource(record.resource) else {
+            let host_texture = crate::resource::host_resource(record.resource);
+            self.targets_sent.hosts.push(host_texture.map_or(0, |t| t.as_raw() as usize));
+            let Some(texture) = host_texture else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -3603,6 +3670,7 @@ impl State {
         self.depth_state = DEPTH_WRITE;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
+            self.targets_sent.depth_host = texture.as_raw() as usize;
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             #[cfg(feature = "diagnostics")]

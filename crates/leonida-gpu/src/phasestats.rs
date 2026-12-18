@@ -599,6 +599,7 @@ pub(crate) fn report() {
     crate::phasework::report(frames);
     crate::deferrec::report(frames);
     crate::draw::constonce::report(frames);
+    crate::draw::omdedup::report(frames);
 }
 
 #[cfg(test)]
