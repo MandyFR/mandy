@@ -258,6 +258,10 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    /// Short ranges taken and not yet queued (`LEONIDA_FED_GATHER`, set at
+    /// the first fill): they go into the queue ahead of any range queued
+    /// after them, and at every send ([`Feed::flush_gathered`]).
+    gather: Option<Gather>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -315,6 +319,7 @@ impl Feed {
         Feed {
             heap: None,
             queued: Vec::new(),
+            gather: None,
             staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
             cards_own: Vec::new(),
             inplace: None,
@@ -1138,13 +1143,17 @@ static STAGE_UNLOCKED: AtomicBool = AtomicBool::new(false);
 /// The switches of the feed's writes that are in force (what [`mode_of`]
 /// decided at the first fill, not what was asked), for the minute line.
 pub(crate) fn in_force() -> Vec<&'static str> {
-    in_force_of(
+    let mut switches = in_force_of(
         STAGE_UNLOCKED.load(Ordering::Relaxed),
         WAIT.load(Ordering::Relaxed),
         UNLOCKED.get().is_some(),
         helpers_on(),
         WIDE.load(Ordering::Relaxed),
-    )
+    );
+    if GATHERING.load(Ordering::Relaxed) {
+        switches.push("LEONIDA_FED_GATHER");
+    }
+    switches
 }
 
 /// [`in_force`] of what was decided.
@@ -1485,6 +1494,232 @@ fn can_coalesce_span(
     }
 }
 
+/// The most bytes of a range that is gathered ([`Gather`]); a longer one
+/// is queued as before, behind what was gathered ahead of it.
+const GATHER_MOST: usize = 4096;
+
+/// The gathered bytes at which an announcement queues them
+/// ([`Feed::flush_gathered`]); every send queues the rest.
+const GATHER_FLUSH: usize = 1 << 20;
+
+/// Whether short ranges are gathered (`LEONIDA_FED_GATHER`): decided at the
+/// first fill ([`fill`]).
+static GATHERING: AtomicBool = AtomicBool::new(false);
+
+/// Since the last frame line: the ranges gathered and their bytes, the
+/// copies queued for them, the times they were queued, and those times
+/// that stopped short for upload memory not yet made (what was not queued
+/// stays gathered).
+static GATHERED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// One range gathered: where it goes in the card buffer, its bytes, and
+/// where they are in [`Gather::bytes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Gathered {
+    at: usize,
+    len: usize,
+    off: usize,
+}
+
+/// Gathered ranges that touch or overlap in the card buffer, `[from, to)`
+/// there: those of [`Gather::order`]`[lo..hi]`. One copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Run {
+    from: usize,
+    to: usize,
+    lo: usize,
+    hi: usize,
+}
+
+/// The short ranges of the heap taken under the feed's lock into the PC's
+/// own memory, in the order they were taken (`LEONIDA_FED_GATHER`). They
+/// are queued as one copy for each [`Run`]: where two overlap, the later
+/// one's bytes are the run's, as two copies queued one after the other
+/// land. A run is ranges that touch: no byte goes up that no range took.
+struct Gather {
+    writes: Vec<Gathered>,
+    bytes: Vec<u8>,
+    /// Kept from one queuing to the next: the ranges by where they go, the
+    /// runs, and a run's bytes put together.
+    order: Vec<usize>,
+    runs: Vec<Run>,
+    block: Vec<u8>,
+}
+
+impl Gather {
+    const fn new() -> Gather {
+        Gather { writes: Vec::new(), bytes: Vec::new(), order: Vec::new(), runs: Vec::new(), block: Vec::new() }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.writes.is_empty()
+    }
+
+    /// `len` bytes of title memory at `src`, bound for `at` in the card
+    /// buffer, taken now.
+    fn take(&mut self, at: usize, src: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let off = self.bytes.len();
+        self.bytes.resize(off + len, 0);
+        take(src, self.bytes[off..].as_mut_ptr(), len);
+        self.writes.push(Gathered { at, len, off });
+    }
+
+    /// Each run's bytes to `send(at, bytes)`, by where they go. `Ok`: how
+    /// many runs went, and nothing is left. `Err`: those that went before
+    /// the one `send` refused, and what it said; the ranges of that run
+    /// and the runs after it stay gathered, in the order they were taken.
+    fn flush<E>(&mut self, mut send: impl FnMut(usize, &[u8]) -> Result<(), E>) -> Result<usize, (usize, E)> {
+        if self.writes.is_empty() {
+            return Ok(0);
+        }
+        runs_of(&self.writes, &mut self.order, &mut self.runs);
+        for k in 0..self.runs.len() {
+            let run = self.runs[k];
+            let sent = if run.hi - run.lo == 1 {
+                let w = self.writes[self.order[run.lo]];
+                send(run.from, &self.bytes[w.off..w.off + w.len])
+            } else {
+                // In the order taken: a later range's bytes over an
+                // earlier one's.
+                self.order[run.lo..run.hi].sort_unstable();
+                self.block.clear();
+                self.block.resize(run.to - run.from, 0);
+                for &i in &self.order[run.lo..run.hi] {
+                    let w = self.writes[i];
+                    self.block[w.at - run.from..w.at - run.from + w.len].copy_from_slice(&self.bytes[w.off..w.off + w.len]);
+                }
+                send(run.from, &self.block)
+            };
+            if let Err(e) = sent {
+                self.keep_from(k);
+                return Err((k, e));
+            }
+        }
+        let runs = self.runs.len();
+        self.writes.clear();
+        self.bytes.clear();
+        Ok(runs)
+    }
+
+    /// Only the ranges of run `k` and the runs after it stay, in the order
+    /// they were taken.
+    fn keep_from(&mut self, k: usize) {
+        let mut kept = self.order[self.runs[k].lo..].to_vec();
+        kept.sort_unstable();
+        let mut bytes = Vec::with_capacity(kept.iter().map(|&i| self.writes[i].len).sum());
+        let mut writes = Vec::with_capacity(kept.len());
+        for i in kept {
+            let w = self.writes[i];
+            writes.push(Gathered { at: w.at, len: w.len, off: bytes.len() });
+            bytes.extend_from_slice(&self.bytes[w.off..w.off + w.len]);
+        }
+        (self.writes, self.bytes) = (writes, bytes);
+    }
+}
+
+/// The runs of `writes` ([`Run`]): `order` is their indices by where they
+/// go, those that go to one place in the order taken; a range joins the
+/// run before it where it begins at or before that run's end.
+fn runs_of(writes: &[Gathered], order: &mut Vec<usize>, runs: &mut Vec<Run>) {
+    order.clear();
+    order.extend(0..writes.len());
+    order.sort_by_key(|&i| writes[i].at);
+    runs.clear();
+    for (k, &i) in order.iter().enumerate() {
+        let w = writes[i];
+        match runs.last_mut() {
+            Some(run) if w.at <= run.to => {
+                run.to = run.to.max(w.at + w.len);
+                run.hi = k + 1;
+            }
+            _ => runs.push(Run { from: w.at, to: w.at + w.len, lo: k, hi: k + 1 }),
+        }
+    }
+}
+
+impl Feed {
+    /// The ranges gathered so far into the queue ([`Gather`]): upload
+    /// memory cut for each run, from `made` first, the run's bytes written
+    /// there and its copy queued. `Err`: a run wants upload memory not yet
+    /// made; the runs before it are queued, it and the rest stay gathered.
+    fn flush_gathered(&mut self, made: &mut Option<Made>) -> Result<(), Want> {
+        let Some(mut gather) = self.gather.take() else { return Ok(()) };
+        if gather.is_empty() {
+            self.gather = Some(gather);
+            return Ok(());
+        }
+        let result = gather.flush(|at, bytes| {
+            let Piece { buffer, offset, data, arena } = self.staging.cut_from(bytes.len() as u64, made)?;
+            // SAFETY: `data` is mapped upload memory of `bytes.len()`
+            // bytes, written by this section of the feed's lock alone.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+            self.push_queued(buffer, offset, arena, at as u64, bytes.len() as u64);
+            Ok(())
+        });
+        self.gather = Some(gather);
+        GATHERED[3].fetch_add(1, Ordering::Relaxed);
+        match result {
+            Ok(runs) => {
+                GATHERED[2].fetch_add(runs as u64, Ordering::Relaxed);
+                Ok(())
+            }
+            Err((runs, want)) => {
+                GATHERED[2].fetch_add(runs as u64, Ordering::Relaxed);
+                GATHERED[4].fetch_add(1, Ordering::Relaxed);
+                Err(want)
+            }
+        }
+    }
+}
+
+/// Before a send takes the queue (`LEONIDA_FED_GATHER`): the ranges
+/// gathered so far are queued, upload memory made for them with the lock
+/// let go where they want some, so that every range announced before the
+/// send goes with it. A range announced after this goes with it where the
+/// send's own section of the lock queues it ([`drained`]), else with the
+/// next send.
+fn gathered_out(lock: &'static Mutex<Feed>, make: impl Fn(Want) -> Option<Made>) {
+    let mut made: Option<Made> = None;
+    loop {
+        let mut feed = Held(lock.lock().unwrap_or_else(|e| e.into_inner()));
+        let result = feed.flush_gathered(&mut made);
+        drop(feed);
+        drop(made.take());
+        let Err(want) = result else { return };
+        match make(want) {
+            Some(m) => made = Some(m),
+            None => {
+                no_upload_memory();
+                return;
+            }
+        }
+    }
+}
+
+/// The frame line's words for the gathered ranges ([`GATHERED`]), per
+/// frame; empty where none were gathered.
+fn gathered_line(frames: f64) -> String {
+    let g = GATHERED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if g[0] == 0 && g[3] == 0 {
+        return String::new();
+    }
+    let n = |v: u64| v as f64 / frames;
+    format!(
+        "the fed graphics heap's short ranges gathered (LEONIDA_FED_GATHER) per frame: {:.1} ranges ({:.2} MB) gathered, \
+         {:.1} copies queued for them, {:.1} copies fewer than one a range, queued {:.2} times, {:.2} of them stopped \
+         short for upload memory not yet made",
+        n(g[0]),
+        g[1] as f64 / 1e6 / frames,
+        n(g[2]),
+        n(g[0].saturating_sub(g[2])),
+        n(g[3]),
+        n(g[4]),
+    )
+}
+
 impl Feed {
     /// Appends a queued copy, coalescing with the previous entry when both
     /// come from the same staging arena and touch contiguously in both upload
@@ -1525,6 +1760,24 @@ impl Feed {
             return Ok(());
         }
         let len = (to - from) as u64;
+        if let Some(gather) = &mut self.gather {
+            if to - from <= GATHER_MOST {
+                if gather.is_empty() {
+                    QUEUED.store(true, Ordering::Release);
+                }
+                gather.take(from - start, from, to - from);
+                GATHERED[0].fetch_add(1, Ordering::Relaxed);
+                GATHERED[1].fetch_add(len, Ordering::Relaxed);
+                if gather.bytes.len() >= GATHER_FLUSH {
+                    // Where that wants upload memory not yet made, they
+                    // stay gathered: a send makes it.
+                    let _ = self.flush_gathered(made);
+                }
+                return Ok(());
+            }
+            // Queued behind the ranges gathered before it.
+            self.flush_gathered(made)?;
+        }
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
@@ -1745,6 +1998,17 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             has_avx2: has_avx2(),
         };
         let mode = mode_of(in_place, feed.checking(), asked);
+        let gather_asked = crate::perf_flags::fed_gather();
+        let gather = gather_asked && !in_place && !mode.stage_unlocked && !feed.checking();
+        if gather {
+            feed.gather = Some(Gather::new());
+        } else if gather_asked {
+            tracing::info!(
+                "the fed graphics heap: short ranges gathered (LEONIDA_FED_GATHER) only where it is fed by copies under the \
+                 feed's lock, without LEONIDA_FED_STAGE_UNLOCKED and the heap check: not in force"
+            );
+        }
+        GATHERING.store(gather, Ordering::Release);
         STAGE_UNLOCKED.store(mode.stage_unlocked, Ordering::Release);
         IN_PLACE.store(in_place, Ordering::Release);
         WAIT.store(mode.wait, Ordering::Release);
@@ -3225,6 +3489,14 @@ pub(crate) fn line(frames: f64) {
     if !made() {
         return;
     }
+    let gathered = gathered_line(frames);
+    if !gathered.is_empty() {
+        if crate::phasestats::on() {
+            tracing::info!("{gathered}");
+        } else {
+            tracing::debug!("{gathered}");
+        }
+    }
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let e = |event: Event| (n(c[2 * event as usize]), mb(c[2 * event as usize + 1]));
@@ -3389,7 +3661,10 @@ fn drained<T>(
     with: impl FnOnce(&Feed) -> Option<T>,
 ) -> Option<(Vec<Queued>, T)> {
     let mut feed = Held(lock.lock().unwrap_or_else(|e| e.into_inner()));
-    QUEUED.store(false, Ordering::Release);
+    // The ranges gathered (`LEONIDA_FED_GATHER`) go in the queue taken;
+    // what wants upload memory not yet made waits for the next send.
+    let unsent = feed.flush_gathered(&mut None).is_err();
+    QUEUED.store(unsent, Ordering::Release);
     if feed.queued.is_empty() {
         return None;
     }
@@ -3412,6 +3687,9 @@ fn drained<T>(
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    if GATHERING.load(Ordering::Relaxed) {
+        gathered_out(&FEED, Want::make);
+    }
     let unlocked = STAGE_UNLOCKED.load(Ordering::Relaxed);
     let (queued, buffer) = drained(&FEED, &IN_FLIGHT, unlocked, number, card_buffer_of)?;
     if crate::cardzones::times() {
@@ -3425,6 +3703,9 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
+    if GATHERING.load(Ordering::Relaxed) {
+        gathered_out(&FEED, Want::make);
+    }
     let unlocked = STAGE_UNLOCKED.load(Ordering::Relaxed);
     let Some((queued, buffer)) = drained(&FEED, &IN_FLIGHT, unlocked, number, card_buffer_of) else { return };
     if crate::cardzones::times() {
@@ -4194,6 +4475,187 @@ mod tests {
         unsafe { ID3D12Resource::from_raw((&raw const BUFFERS[which]).cast_mut().cast()) }
     }
 
+    /// A small generator of the test's own, the same numbers every run.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((self.0 >> 33) as usize) % n.max(1)
+        }
+    }
+
+    /// Gathered ranges of `len` bytes at `at`, each of a byte of its own.
+    fn gathered(ranges: &[(usize, usize)]) -> Gather {
+        let mut gather = Gather::new();
+        for (n, &(at, len)) in ranges.iter().enumerate() {
+            let title = vec![n as u8 + 1; len];
+            gather.take(at, title.as_ptr() as usize, len);
+        }
+        gather
+    }
+
+    /// The copies a flush sends, as `(at, bytes)`, in the order sent.
+    fn sent_by(gather: &mut Gather) -> Vec<(usize, Vec<u8>)> {
+        let mut sent = Vec::new();
+        let runs = gather
+            .flush(|at, bytes| {
+                sent.push((at, bytes.to_vec()));
+                Ok::<(), ()>(())
+            })
+            .expect("nothing refused");
+        assert_eq!(runs, sent.len());
+        assert!(gather.is_empty() && gather.bytes.is_empty(), "nothing left once all went");
+        sent
+    }
+
+    #[test]
+    fn gathered_ranges_that_touch_or_overlap_go_as_one_copy_and_a_gap_keeps_two() {
+        // Two that touch, one that overlaps both (taken last: its bytes
+        // win), one past a gap of a byte.
+        let mut gather = gathered(&[(100, 16), (116, 16), (110, 10), (133, 8)]);
+        let sent = sent_by(&mut gather);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        let mut expect = vec![1u8; 10];
+        expect.extend([3u8; 10]);
+        expect.extend([2u8; 12]);
+        assert_eq!(sent[0], (100, expect));
+        assert_eq!(sent[1], (133, vec![4u8; 8]), "a gap of one byte is not filled");
+        // One range alone goes as it is.
+        assert_eq!(sent_by(&mut gathered(&[(7, 3)])), [(7, vec![1u8; 3])]);
+        assert!(sent_by(&mut Gather::new()).is_empty());
+    }
+
+    /// Whatever the ranges, the copies sent land, one after the other, the
+    /// same bytes as the ranges' own copies one by one would, and touch no
+    /// byte that no range took.
+    #[test]
+    fn gathered_copies_land_what_the_copies_one_by_one_land() {
+        let mut lcg = Lcg(0x5eed);
+        for round in 0..400 {
+            let size = 64 + lcg.below(4096);
+            let ranges: Vec<(usize, usize)> =
+                (0..1 + lcg.below(40)).map(|_| (lcg.below(size), 1 + lcg.below(GATHER_MOST.min(size / 4 + 1)))).collect();
+            let end = ranges.iter().map(|&(at, len)| at + len).max().unwrap();
+            let mut one_by_one = vec![0u8; end];
+            for (n, &(at, len)) in ranges.iter().enumerate() {
+                one_by_one[at..at + len].fill(n as u8 + 1);
+            }
+            let mut gathered_copies = vec![0u8; end];
+            let sent = sent_by(&mut gathered(&ranges));
+            for (at, bytes) in &sent {
+                assert!(bytes.iter().all(|&b| b != 0), "round {round}: a byte no range took went up");
+                gathered_copies[*at..*at + bytes.len()].copy_from_slice(bytes);
+            }
+            assert_eq!(gathered_copies, one_by_one, "round {round}: {ranges:?}");
+            assert!(sent.len() <= ranges.len());
+            // The copies sent are apart: their order does not matter.
+            let mut spans: Vec<(usize, usize)> = sent.iter().map(|(at, b)| (*at, at + b.len())).collect();
+            spans.sort_unstable();
+            assert!(spans.windows(2).all(|w| w[0].1 < w[1].0), "round {round}: {spans:?}");
+        }
+    }
+
+    /// A flush refused part way keeps the runs not sent, in the order
+    /// taken; the next flush sends them, and the two together land what
+    /// the copies one by one land.
+    #[test]
+    fn a_gathering_refused_part_way_keeps_the_rest_for_the_next() {
+        let ranges = [(0, 8), (40, 8), (44, 8), (80, 4), (4, 2)];
+        let mut gather = gathered(&ranges);
+        let mut sent = Vec::new();
+        let refused = gather.flush(|at, bytes| {
+            if !sent.is_empty() {
+                return Err("no upload memory");
+            }
+            sent.push((at, bytes.to_vec()));
+            Ok(())
+        });
+        assert_eq!(refused, Err((1, "no upload memory")));
+        assert_eq!(sent, [(0, vec![1, 1, 1, 1, 5, 5, 1, 1])]);
+        assert_eq!(
+            gather.writes.iter().map(|w| (w.at, w.len)).collect::<Vec<_>>(),
+            [(40, 8), (44, 8), (80, 4)],
+            "the rest, in the order taken"
+        );
+        assert_eq!(gather.bytes.len(), 20);
+        sent.extend(sent_by(&mut gather));
+        assert_eq!(sent[1..], [(40, [vec![2u8; 4], vec![3u8; 8]].concat()), (80, vec![4u8; 4])]);
+    }
+
+    /// With the gathering, short ranges are queued only ahead of a longer
+    /// one, which goes behind them, and at a drain, which takes them all;
+    /// every byte as the title held it when announced.
+    #[test]
+    fn gathered_ranges_are_queued_ahead_of_a_longer_one_and_at_a_drain() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        let arena = an_arena(&LOCK);
+        let title = leaked(16_384, |i| (i * 13 + 5) as u8);
+        let start = title.as_ptr() as usize;
+        let mut made: Option<Made> = None;
+        {
+            let mut feed = LOCK.lock().unwrap();
+            feed.gather = Some(Gather::new());
+            assert!(feed.queue(start, start + 100, start + 356, &mut made).is_ok());
+            assert!(feed.queue(start, start + 356, start + 400, &mut made).is_ok());
+            assert!(feed.queued.is_empty(), "short ranges are gathered, not queued");
+            // A longer range overlapping them: queued behind them.
+            assert!(feed.queue(start, start, start + 5000, &mut made).is_ok());
+            assert_eq!(as_queued(&feed.queued), [(100, 300, Some(0), 16, 1), (0, 5000, Some(0), 320, 1)]);
+            assert_eq!(&arena[16..316], &title[100..400]);
+            assert_eq!(&arena[320..5320], &title[..5000]);
+            // Two more short ones, apart: gathered until the drain.
+            assert!(feed.queue(start, start + 8000, start + 8100, &mut made).is_ok());
+            assert!(feed.queue(start, start + 6000, start + 6010, &mut made).is_ok());
+            assert_eq!(feed.queued.len(), 2);
+        }
+        let (taken, ()) = drained(&LOCK, &FLIGHT, false, 1, |_| Some(())).expect("all of it");
+        let lie: Vec<(u64, u64)> = taken.iter().map(|q| (q.at, q.len)).collect();
+        assert_eq!(lie, [(100, 300), (0, 5000), (6000, 10), (8000, 100)], "by where they go once gathered");
+        for q in &taken[2..] {
+            let (at, len, off) = (q.at as usize, q.len as usize, q.offset as usize);
+            assert_eq!(&arena[off..off + len], &title[at..at + len]);
+        }
+        let feed = LOCK.lock().unwrap();
+        assert!(feed.queued.is_empty() && feed.gather.as_ref().is_some_and(Gather::is_empty));
+    }
+
+    /// Without the gathering (the default), nothing is gathered: a short
+    /// range is queued at once, as before.
+    #[test]
+    fn without_the_gathering_a_short_range_is_queued_at_once() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        let _arena = an_arena(&LOCK);
+        let title = leaked(1024, |i| i as u8);
+        let start = title.as_ptr() as usize;
+        let mut feed = LOCK.lock().unwrap();
+        assert!(feed.gather.is_none());
+        assert!(feed.queue(start, start + 10, start + 20, &mut None).is_ok());
+        assert_eq!(as_queued(&feed.queued), [(10, 10, Some(0), 16, 1)]);
+    }
+
+    /// Each send queues what was gathered before it takes the queue, and
+    /// the switch is read once, at the first fill.
+    #[test]
+    fn the_sends_queue_what_was_gathered_first() {
+        let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+        let body = |name: &str| {
+            let from = code.find(name).unwrap_or_else(|| panic!("{name}"));
+            &code[from..from + code[from..].find("\n}\n").expect("its end")]
+        };
+        for send in ["\npub(crate) fn take_for_send(", "\npub(crate) fn send("] {
+            let send = body(send);
+            let out = send.find("gathered_out(&FEED, Want::make)").unwrap_or_else(|| panic!("{send}"));
+            assert!(out < send.find("drained(").expect("the drain"), "{send}");
+        }
+        let drain = body("\nfn drained<T>(");
+        assert!(drain.find("feed.flush_gathered(").expect("queued in the drain") < drain.find("feed.queued.is_empty()").unwrap());
+        assert_eq!(code.matches("crate::perf_flags::fed_gather()").count(), 1);
+        let fill = body("\npub(crate) fn fill(");
+        assert!(fill.find("GATHERING.store(").expect("decided") < fill.find("RANGE[1].store(").unwrap());
+    }
     /// Memory of a test's own that outlives its threads: `len` bytes of
     /// `fill`.
     fn leaked(len: usize, fill: impl Fn(usize) -> u8) -> &'static mut [u8] {

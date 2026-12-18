@@ -207,6 +207,11 @@ What Mandy takes from each project, file by file. The short list is in the READM
   here: the route beside our NGX path (`dlssnr.rs`), the card test by name, the resolved-path check against NGX's
   folders, the DLL kept loaded instead of a stop when its imports cannot be protected again, the F1 texts, the
   launcher's button and texts, `LEONIDA_DLSS_NR_COMPAT_DIR` and the tests.
+  Its `efcd2ae` (v0.4.0) and `45c0aaf`, GPL-3.0-or-later, are the source of the fed heap's short ranges taken into
+  the PC's memory and sent up as one copy for each run of them in the card buffer (`LEONIDA_FED_GATHER`, off,
+  `crates/leonida-gpu/src/heapfeed.rs`, `Gather`). Written here: the gathering under our one feed lock, runs of
+  ranges that touch or overlap only (no gap filled), a later range's bytes over an earlier one's, the queuing ahead
+  of a longer range and at every send with upload memory made unlocked, the frame line's counts and the tests.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
