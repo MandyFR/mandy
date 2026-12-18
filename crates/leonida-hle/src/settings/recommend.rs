@@ -12,6 +12,8 @@
 
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::Relaxed;
 
 use leonida_game::settings::SETTINGS;
 use leonida_gpu::hwinfo::{Hardware, Os, Vendor};
@@ -271,9 +273,14 @@ const fn heap_for(vram_mb: u64) -> u32 {
 
 /// The table: this PC to its recommended settings. `heap` is NVIDIA's shader
 /// heap as read (`None`: not read; `Some(None)`: the driver's default).
+/// `optiscaler_generates`: OptiScaler next to `leonida.exe` makes frames by
+/// itself (from its own inputs, `apps/leonida` `fgtools::Route::ItsOwn`), so
+/// no frame generation of the layer's is proposed: two generators at once
+/// give frames out of step. The caller says it, as this crate does not look
+/// for OptiScaler ([`set_optiscaler_generates`] for the F1 review).
 ///
 /// Pure: the same PC gives the same lines; nothing is read or changed.
-pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
+pub fn propose(hw: &Hardware, heap: Option<Option<u32>>, optiscaler_generates: bool) -> Proposal {
     use Guard::{AboveMb, Always, Is};
     use Place::{Menu, Settings};
     let line = |place, key, value, guard, why, source| Line {
@@ -393,9 +400,11 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
             )),
             _ => {}
         }
-        // Frame generation where the base frame rate carries it, and only
-        // while the player left it at its default.
-        if tier >= Tier::Gb12
+        // Frame generation where the base frame rate carries it, only while
+        // the player left it at its default, and not where OptiScaler
+        // already makes the frames.
+        if !optiscaler_generates
+            && tier >= Tier::Gb12
             && matches!(
                 family,
                 Family::Rtx40 | Family::Rtx50 | Family::Rdna2 | Family::Rdna3 | Family::Rdna4
@@ -940,10 +949,21 @@ fn review(s: &State, hw: &Hardware, p: &Proposal) -> Review {
     r
 }
 
+/// OptiScaler makes frames by itself in this run ([`set_optiscaler_generates`]).
+static OPTISCALER_GENERATES: AtomicBool = AtomicBool::new(false);
+
+/// Records, at the start (`apps/leonida` `mods`), that OptiScaler next to
+/// `leonida.exe` makes frames by itself: the F1 review ([`open`]) then
+/// proposes no frame generation ([`propose`]).
+pub fn set_optiscaler_generates() {
+    OPTISCALER_GENERATES.store(true, Relaxed);
+}
+
 /// Opens the review over the menu (the F1 row "Recommended settings").
 pub(super) fn open(s: &mut State) {
     let hw = hardware();
-    let r = review(s, hw, &propose(hw, extra::heap()));
+    let optiscaler = OPTISCALER_GENERATES.load(Relaxed);
+    let r = review(s, hw, &propose(hw, extra::heap(), optiscaler));
     println!("settings       recommended for {}:", r.hardware);
     for c in &r.changes {
         let by = c
@@ -1297,7 +1317,7 @@ mod tests {
             ("NVIDIA GeForce RTX 5060 Ti", Vendor::Nvidia),
             ("AMD Radeon RX 9060 XT", Vendor::Amd),
         ] {
-            let p = propose(&pc(name, vendor, 8192), None);
+            let p = propose(&pc(name, vendor, 8192), None, false);
             assert_eq!(p.tier, Tier::Gb8, "{name}");
             assert_eq!(value(&p, "console"), Some("series-s"), "{name}");
             assert_eq!(value(&p, "upscaler_mode"), Some("balanced"), "{name}");
@@ -1309,16 +1329,46 @@ mod tests {
 
     #[test]
     fn a_6_gb_card_gets_series_s_and_the_coarsest_textures() {
-        let p = propose(&pc("NVIDIA GeForce RTX 2060", Vendor::Nvidia, 6144), None);
+        let p = propose(&pc("NVIDIA GeForce RTX 2060", Vendor::Nvidia, 6144), None, false);
         assert_eq!(value(&p, "console"), Some("series-s"));
         assert_eq!(value(&p, "texture_detail"), Some("2 levels down"));
         assert_eq!(value(&p, "upscaler_mode"), None);
         assert_eq!(value(&p, "frame_generation"), None);
     }
 
+    /// OptiScaler making frames by itself: the frame generation line goes,
+    /// every other line and advice stays as without it.
+    #[test]
+    fn no_frame_generation_while_optiscaler_generates() {
+        for (name, vendor, vram) in [
+            ("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282),
+            ("NVIDIA GeForce RTX 5080", Vendor::Nvidia, 16303),
+            ("AMD Radeon RX 9070 XT", Vendor::Amd, 16300),
+        ] {
+            let hw = pc(name, vendor, vram);
+            let plain = propose(&hw, Some(None), false);
+            assert_eq!(value(&plain, "frame_generation"), Some("2x"), "{name}");
+            let with = propose(&hw, Some(None), true);
+            assert_eq!(value(&with, "frame_generation"), None, "{name}");
+            let rest: Vec<_> = plain
+                .lines
+                .iter()
+                .filter(|l| l.key != "frame_generation")
+                .cloned()
+                .collect();
+            assert_eq!(with.lines, rest, "{name}");
+            assert_eq!(with.advice, plain.advice, "{name}");
+            // A change list over a new install has no frame generation either.
+            assert!(
+                !changes(&with, &nothing_set).iter().any(|c| c.line.key == "frame_generation"),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn a_12_gb_card_gets_series_x_quality_and_1440p_on_a_1440p_display() {
-        let p = propose(&pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282), None);
+        let p = propose(&pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282), None, false);
         assert_eq!(value(&p, "console"), Some("series-x"));
         assert_eq!(value(&p, "upscaler_mode"), Some("quality"));
         assert_eq!(value(&p, "resolution"), Some("2560x1440"));
@@ -1343,7 +1393,7 @@ mod tests {
             let mut hw = pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282);
             hw.display = display;
             assert_eq!(
-                value(&propose(&hw, None), "resolution"),
+                value(&propose(&hw, None, false), "resolution"),
                 None,
                 "{display:?}"
             );
@@ -1354,7 +1404,7 @@ mod tests {
     /// turned on, and the tools that add it are advice only.
     #[test]
     fn rtx_30_gets_no_frame_generation_but_the_advice() {
-        let p = propose(&pc("NVIDIA GeForce RTX 3080", Vendor::Nvidia, 10053), None);
+        let p = propose(&pc("NVIDIA GeForce RTX 3080", Vendor::Nvidia, 10053), None, false);
         assert_eq!(value(&p, "frame_generation"), None);
         assert!(p.advice.contains(&Advice::ThirdPartyFrameGeneration));
         assert_eq!(value(&p, "console"), Some("series-s"));
@@ -1378,7 +1428,7 @@ mod tests {
                 ("NVIDIA GeForce RTX 3080", Vendor::Nvidia),
                 ("AMD Radeon RX 6700 XT", Vendor::Amd),
             ] {
-                let p = propose(&pc(name, vendor, vram), None);
+                let p = propose(&pc(name, vendor, vram), None, false);
                 assert_eq!(value(&p, "console"), console, "{name} {vram} MiB");
                 // The rest of the 10-12 GB row stays as it was.
                 assert_eq!(
@@ -1398,7 +1448,7 @@ mod tests {
             ("AMD Radeon RX 7800 XT", Vendor::Amd),
             ("AMD Radeon RX 9070 XT", Vendor::Amd),
         ] {
-            let p = propose(&pc(name, vendor, 16200), None);
+            let p = propose(&pc(name, vendor, 16200), None, false);
             assert_eq!(value(&p, "console"), Some("series-x"), "{name}");
             assert_eq!(value(&p, "upscaler_mode"), Some("quality"), "{name}");
             assert_eq!(value(&p, "frame_generation"), Some("2x"), "{name}");
@@ -1422,7 +1472,7 @@ mod tests {
             ("Intel(R) Arc(TM) B580 Graphics", Vendor::Intel, 12216),
         ];
         for (name, vendor, vram) in cards {
-            let p = propose(&pc(name, vendor, vram), Some(None));
+            let p = propose(&pc(name, vendor, vram), Some(None), false);
             for l in &p.lines {
                 if matches!(l.key, "stream_budget" | "card_budget") {
                     assert_eq!(l.value, "default", "{name}: {}", l.key);
@@ -1452,7 +1502,7 @@ mod tests {
             ("NVIDIA GeForce RTX 4090", Vendor::Nvidia, 24576),
             ("AMD Radeon RX 9070 XT", Vendor::Amd, 16300),
         ] {
-            for l in propose(&pc(name, vendor, vram), Some(None)).lines {
+            for l in propose(&pc(name, vendor, vram), Some(None), false).lines {
                 match l.place {
                     Place::Settings => {
                         let def = SETTINGS
@@ -1549,13 +1599,13 @@ mod tests {
             ),
             ("", Vendor::Other, 0, Advice::Integrated),
         ] {
-            let p = propose(&pc(name, vendor, vram), None);
+            let p = propose(&pc(name, vendor, vram), None, false);
             assert!(p.lines.is_empty(), "{name}: {:?}", p.lines);
             assert!(p.advice.contains(&advice), "{name}: {:?}", p.advice);
         }
         let mut deck = pc("AMD Custom GPU 0405", Vendor::Amd, 1024);
         deck.os = Os::SteamDeck;
-        let p = propose(&deck, None);
+        let p = propose(&deck, None, false);
         assert!(p.lines.is_empty());
         assert_eq!(p.advice.first(), Some(&Advice::SteamDeck));
     }
@@ -1568,23 +1618,23 @@ mod tests {
         let eight = pc("NVIDIA GeForce RTX 3070", Vendor::Nvidia, 8192);
         let twelve = pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282);
         assert!(
-            propose(&eight, Some(None))
+            propose(&eight, Some(None), false)
                 .advice
                 .contains(&Advice::Heap(1024))
         );
         assert!(
-            propose(&eight, Some(Some(512)))
+            propose(&eight, Some(Some(512)), false)
                 .advice
                 .contains(&Advice::Heap(1024))
         );
         assert!(
-            propose(&twelve, Some(None))
+            propose(&twelve, Some(None), false)
                 .advice
                 .contains(&Advice::Heap(2048))
         );
         for read in [None, Some(Some(1024)), Some(Some(2048))] {
             assert!(
-                !propose(&eight, read)
+                !propose(&eight, read, false)
                     .advice
                     .iter()
                     .any(|a| matches!(a, Advice::Heap(_))),
@@ -1593,7 +1643,7 @@ mod tests {
         }
         let amd = pc("AMD Radeon RX 6600", Vendor::Amd, 8176);
         assert!(
-            !propose(&amd, Some(None))
+            !propose(&amd, Some(None), false)
                 .advice
                 .iter()
                 .any(|a| matches!(a, Advice::Heap(_)))
@@ -1613,9 +1663,9 @@ mod tests {
         let mut hw = pc("NVIDIA GeForce RTX 4060", Vendor::Nvidia, 8192);
         hw.ram_gb = 16;
         hw.threads = 8;
-        let p = propose(&hw, None);
+        let p = propose(&hw, None, false);
         assert!(p.advice.contains(&Advice::LowMemory) && p.advice.contains(&Advice::FewThreads));
-        let p = propose(&pc("NVIDIA GeForce RTX 4060", Vendor::Nvidia, 8192), None);
+        let p = propose(&pc("NVIDIA GeForce RTX 4060", Vendor::Nvidia, 8192), None, false);
         assert!(!p.advice.contains(&Advice::LowMemory) && !p.advice.contains(&Advice::FewThreads));
     }
 
@@ -1625,7 +1675,7 @@ mod tests {
     /// on an RX 9000.
     #[test]
     fn changes_are_what_differs_and_guards_hold() {
-        let p = propose(&pc("NVIDIA GeForce RTX 3070", Vendor::Nvidia, 8192), None);
+        let p = propose(&pc("NVIDIA GeForce RTX 3070", Vendor::Nvidia, 8192), None, false);
         let keys = |list: &[Compared]| list.iter().map(|c| c.line.key).collect::<Vec<_>>();
         assert_eq!(
             keys(&changes(&p, &nothing_set)),
@@ -1644,7 +1694,7 @@ mod tests {
         assert_eq!(list[1].from, "4000");
         // Every line is in the comparison, changing or not.
         assert_eq!(compare(&p, &set).len(), p.lines.len());
-        let p = propose(&pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282), None);
+        let p = propose(&pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282), None, false);
         let with = |mb: &'static str| {
             move |_: Place, key: &str| {
                 if key == "stream_budget" {
@@ -1665,7 +1715,7 @@ mod tests {
         };
         assert!(!keys(&changes(&p, &off)).contains(&"frame_generation"));
         assert!(keys(&changes(&p, &nothing_set)).contains(&"frame_generation"));
-        let p = propose(&pc("AMD Radeon RX 9070 XT", Vendor::Amd, 16300), None);
+        let p = propose(&pc("AMD Radeon RX 9070 XT", Vendor::Amd, 16300), None, false);
         let ultra = |_: Place, key: &str| {
             if key == "global_illumination_quality" {
                 "ultra".to_owned()
@@ -1702,7 +1752,7 @@ mod tests {
             "style = cards\nstream_budget = 4000\n",
         )
         .expect("written");
-        let p = propose(&pc("NVIDIA GeForce RTX 3070", Vendor::Nvidia, 8192), None);
+        let p = propose(&pc("NVIDIA GeForce RTX 3070", Vendor::Nvidia, 8192), None, false);
         let list = changes(&p, &current_in_files(&settings));
         let n = apply_to_files(&settings, &list).expect("applied");
         let text = std::fs::read_to_string(&settings).unwrap_or_default();
@@ -1734,6 +1784,7 @@ mod tests {
         let p = propose(
             &pc("NVIDIA GeForce RTX 3080", Vendor::Nvidia, 10053),
             Some(None),
+            false,
         );
         let lines = compare(&p, &current_in_files(&settings));
         let hw = pc("NVIDIA GeForce RTX 3080", Vendor::Nvidia, 10053);
@@ -1810,7 +1861,7 @@ mod tests {
     fn nothing_changes_without_the_players_yes() {
         let dir = scratch("ask");
         let hw = pc("NVIDIA GeForce RTX 3080", Vendor::Nvidia, 10053);
-        let p = propose(&hw, None);
+        let p = propose(&hw, None, false);
         let mode = |s: &State| {
             s.opts
                 .iter()
@@ -1863,7 +1914,7 @@ mod tests {
         let dir = scratch("cards");
         let hw = pc("NVIDIA GeForce RTX 3070", Vendor::Nvidia, 8192);
         let s = state_in(&dir);
-        let r = review(&s, &hw, &propose(&hw, Some(None)));
+        let r = review(&s, &hw, &propose(&hw, Some(None), false));
         let v = card_view(&r, false);
         let _ = std::fs::remove_dir_all(&dir);
         let cards = v

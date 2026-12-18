@@ -388,6 +388,17 @@ pub fn found() -> &'static Found {
     })
 }
 
+/// OptiScaler in `found` makes frames by itself ([`Route::ItsOwn`]): the
+/// recommended settings then propose no frame generation of leonida's
+/// (`leonida_hle::settings::recommend::propose`).
+pub fn optiscaler_generates(found: &Found) -> bool {
+    found
+        .optiscaler
+        .as_ref()
+        .and_then(|o| o.ini.as_ref())
+        .is_some_and(|ini| ini.route() == Route::ItsOwn)
+}
+
 /// What is done with MFG Unlocker at the start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnlockerChoice {
@@ -1272,6 +1283,28 @@ mod tests {
             "{:?}",
             plan.note
         );
+    }
+
+    /// Only OptiScaler generating by itself counts for the recommended
+    /// settings: not OptiScaler behind Streamline, off, without an ini, nor
+    /// none at all.
+    #[test]
+    fn only_optiscaler_generating_by_itself_drops_the_recommended_frame_generation() {
+        let with = |ini: Option<&str>| Found {
+            unlocker: None,
+            optiscaler: Some(OptiFound {
+                dll: PathBuf::from("dxgi.dll"),
+                version: None,
+                ini: ini.map(parse_ini),
+            }),
+        };
+        assert!(optiscaler_generates(&with(Some("[FrameGen]\nEnabled=true\nFGInput=fsrfg\nFGOutput=xefg\n"))));
+        assert!(optiscaler_generates(&with(Some("[FrameGen]\nEnabled=true\nFGInput=upscaler\nFGOutput=fsrfg\n"))));
+        assert!(!optiscaler_generates(&with(Some("[FrameGen]\nEnabled=true\nFGInput=dlssg\nFGOutput=xefg\n"))));
+        assert!(!optiscaler_generates(&with(Some("[FrameGen]\nEnabled=false\nFGInput=fsrfg\nFGOutput=xefg\n"))));
+        assert!(!optiscaler_generates(&with(Some(""))));
+        assert!(!optiscaler_generates(&with(None)));
+        assert!(!optiscaler_generates(&Found::default()));
     }
 
     /// OptiScaler generating by itself, and leonida's frame generation not
