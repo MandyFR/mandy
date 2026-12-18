@@ -3538,6 +3538,10 @@ impl State {
         let mut noted = list.list.noting().then(crate::deferrec::TargetSet::default);
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
+        // DLSS Ray Reconstruction finds the G-buffer by its targets' formats
+        // (`crate::rr::gbuffer`): slot by slot, as bound.
+        let watch_gbuffer = crate::rr::gbuffer::watching();
+        let mut gbuffer = ([0u32; 9], [0usize; 8]);
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 // A typed null view (or a target without a host copy) still
@@ -3560,6 +3564,17 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
+            if watch_gbuffer {
+                let slot = match &noted {
+                    Some(set) => set.colours.len(),
+                    None => rtvs.len(),
+                };
+                if let Some(format) = gbuffer.0.get_mut(slot) {
+                    // SAFETY: a live host texture.
+                    *format = record.desc().map(|d| d.Format).filter(|f| f.0 != 0).unwrap_or_else(|| unsafe { texture.GetDesc() }.Format).0 as u32;
+                    gbuffer.1[slot] = record.resource as usize;
+                }
+            }
             match &mut noted {
                 Some(set) => set.colours.push((Some(texture.clone()), record.desc())),
                 None => rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref())),
@@ -3579,6 +3594,10 @@ impl State {
             }
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
+        if watch_gbuffer {
+            gbuffer.0[8] = u32::from(self.depth != 0);
+            crate::rr::gbuffer::targets_bound(&gbuffer.0, &gbuffer.1);
+        }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         if let Some(set) = noted {
             list.list.targets(set);
