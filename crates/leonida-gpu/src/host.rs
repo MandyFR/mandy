@@ -20794,11 +20794,22 @@ impl Host {
             // With Streamline's frame generation: through its factory proxy,
             // on our own direct queue, so the swap chain is its proxy. Adapted
             // from skuza-oss/vodka (`Host::presenter`), GPL-3.0-or-later.
+            // With `LEONIDA_SL_PRESENT_QUEUE=1` on the presents' own queue
+            // (`crate::show_queue::for_streamline`), which DLSS-G then holds
+            // in place of the graphics queue; where it cannot be made there,
+            // on the graphics queue as ever.
             let proxy = if intel.is_some() { None } else { crate::slfg::swap_chain_factory(&factory) };
             let proxied = proxy.as_ref().map(|proxy| {
-                proxy
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)
-                    .and_then(|s| s.cast::<IDXGISwapChain3>())
+                let on = |queue: &ID3D12CommandQueue| {
+                    proxy.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+                };
+                if let Some(queue) = crate::show_queue::for_streamline(&self.device) {
+                    match on(queue) {
+                        Ok(made) => return Ok((made, crate::show_queue::On::Streamline)),
+                        Err(e) => crate::show_queue::give_up_streamline(&e),
+                    }
+                }
+                on(&self.queues[crate::queues::GRAPHICS]).map(|made| (made, crate::show_queue::On::Another))
             });
             // Ours, on the graphics queue or the presents' own.
             let own = || -> windows::core::Result<IDXGISwapChain3> {
@@ -20823,8 +20834,8 @@ impl Host {
                     crate::show_queue::swap_chain_made(crate::show_queue::On::Another);
                     intel
                 }
-                (None, Some(Ok(swap_chain))) => {
-                    crate::show_queue::swap_chain_made(crate::show_queue::On::Another);
+                (None, Some(Ok((swap_chain, on)))) => {
+                    crate::show_queue::swap_chain_made(on);
                     crate::slfg::swap_chain_made(true, None);
                     swap_chain
                 }
