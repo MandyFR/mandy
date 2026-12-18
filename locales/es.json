@@ -324,6 +324,8 @@
         "setting.directional_screen_space_shadow_quality.label": "Sombras del sol en pantalla",
         "setting.directional_shadow_quality.about": "Calidad de las sombras del sol.",
         "setting.directional_shadow_quality.label": "Calidad de sombras del sol",
+        "setting.dlss_rr.about": "NVIDIA DLSS Ray Reconstruction en lugar del escalado de DLSS: una sola red escala la imagen y limpia la luz con trazado de rayos, con menos grano y menos puntos negros en los reflejos y de noche. Experimental. Tarjetas NVIDIA RTX con DLSS como escalador y el archivo nvngx_dlssd.dll de NVIDIA junto a nvngx_dlss.dll, que el juego no incluye; sin él, DLSS escala como siempre. Cuesta fotogramas por segundo.",
+        "setting.dlss_rr.label": "DLSS Ray Reconstruction",
         "setting.exposure.about": "Ajuste de brillo en directo en EV de la imagen final (-2,0 a +2,0 EV). Funciona al momento sin reiniciar.",
         "setting.exposure.label": "Exposición (EV)",
         "setting.first_person.about": "La vista desde los ojos del personaje, a pie y conduciendo (el título la tiene, pero ningún control la alcanza). F7 también la activa. Solo build 1.0.2.1.",

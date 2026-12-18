@@ -326,6 +326,8 @@
         "setting.directional_screen_space_shadow_quality.label": "太阳屏幕阴影",
         "setting.directional_shadow_quality.about": "太阳阴影品质。",
         "setting.directional_shadow_quality.label": "太阳阴影品质",
+        "setting.dlss_rr.about": "用 NVIDIA DLSS 光线重建代替 DLSS 的超分辨率：由同一个网络放大画面并清理光线追踪的光照，反射和夜间的颗粒与黑点更少。实验功能。需要以 DLSS 作为超分辨率的 NVIDIA RTX 显卡，以及放在 nvngx_dlss.dll 旁边、游戏未附带的 NVIDIA nvngx_dlssd.dll；没有它时 DLSS 照常放大。会降低帧率。",
+        "setting.dlss_rr.label": "DLSS 光线重建",
         "setting.exposure.about": "成品画面的实时亮度 EV 偏移（-2.0 到 +2.0 EV），无需重启立即生效。",
         "setting.exposure.label": "曝光 (EV)",
         "setting.first_person.about": "以角色视角观看，步行和驾驶时均可（游戏自带但没有按键可开启）。也可按 F7 切换。仅限游戏版本 1.0.2.1。",

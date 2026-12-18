@@ -325,6 +325,8 @@
         "setting.directional_screen_space_shadow_quality.label": "太陽螢幕陰影",
         "setting.directional_shadow_quality.about": "太陽陰影品質。",
         "setting.directional_shadow_quality.label": "太陽陰影品質",
+        "setting.dlss_rr.about": "以 NVIDIA DLSS 光線重建取代 DLSS 的升頻：由同一個網路放大畫面並清理光線追蹤的光照，反射與夜間的顆粒和黑點更少。實驗功能。需要以 DLSS 作為升頻器的 NVIDIA RTX 顯示卡，以及放在 nvngx_dlss.dll 旁、遊戲未附帶的 NVIDIA nvngx_dlssd.dll；沒有它時 DLSS 照常升頻。會降低幀率。",
+        "setting.dlss_rr.label": "DLSS 光線重建",
         "setting.exposure.about": "成品畫面的即時亮度 EV 偏移（-2.0 到 +2.0 EV），無需重啟立即生效。",
         "setting.exposure.label": "曝光 (EV)",
         "setting.first_person.about": "以角色視角觀看，步行和駕駛時皆可（遊戲內建但沒有按鍵可開啟）。也可按 F7 切換。僅限遊戲版本 1.0.2.1。",
