@@ -163,6 +163,18 @@ pub(crate) struct Minute {
     /// buffer objects and their bytes, of taken buffers and their bytes,
     /// and those outside their mapping.
     owned: [u64; 5],
+    /// What the threads that submit spent (`crate::submitpath`), at its
+    /// places.
+    submit: [u64; crate::submitpath::COUNTS],
+    /// What the host copies' bus writer did (`crate::buswrite::Counts`,
+    /// in its order).
+    bus: [u64; 9],
+    /// The host queues' GPU waits for it (`LEONIDA_BUSWRITE_GPU_WAIT`, the
+    /// rest of `crate::buswrite::Counts`, in its order).
+    bus_gpu: [u64; 9],
+    /// The takes of the copies' lock that found it held
+    /// (`crate::shadow::sends_waits_taken`, in its order).
+    sends_waits: [u64; 5],
 }
 
 impl Minute {
@@ -176,6 +188,10 @@ impl Minute {
             by: [[0; 2]; 4],
             fed: [0; FED],
             owned: [0; 5],
+            submit: [0; crate::submitpath::COUNTS],
+            bus: [0; 9],
+            bus_gpu: [0; 9],
+            sends_waits: [0; 5],
         }
     }
 
@@ -213,6 +229,56 @@ impl Minute {
         }
     }
 
+    /// What the threads that submit spent since the last call
+    /// (`crate::submitpath::taken`).
+    pub(crate) fn add_submit(&mut self, submit: [u64; crate::submitpath::COUNTS]) {
+        for (sum, n) in self.submit.iter_mut().zip(submit) {
+            *sum += n;
+        }
+    }
+
+    /// What the host copies' bus writer did since its counts were last
+    /// taken (`crate::buswrite::HOST_COPIES`).
+    pub(crate) fn add_bus(&mut self, bus: crate::buswrite::Counts) {
+        let crate::buswrite::Counts {
+            jobs,
+            bytes,
+            refused,
+            failed,
+            busy,
+            asked,
+            behind,
+            waited,
+            longest,
+            placed_graphics,
+            placed_compute,
+            met,
+            signals,
+            signal_ns,
+            lag_ns,
+            lag_longest,
+            taken_over,
+            failed_signals,
+        } = bus;
+        for (sum, n) in self.bus.iter_mut().zip([jobs, bytes, refused, failed, busy, asked, behind, waited]) {
+            *sum += n;
+        }
+        self.bus[8] = self.bus[8].max(longest);
+        let gpu = [placed_graphics, placed_compute, met, signals, signal_ns, lag_ns, lag_longest, taken_over, failed_signals];
+        for (i, (sum, n)) in self.bus_gpu.iter_mut().zip(gpu).enumerate() {
+            *sum = if i == 6 { (*sum).max(n) } else { *sum + n };
+        }
+    }
+
+    /// One second's takes of the copies' lock that found it held
+    /// (`crate::shadow::sends_waits_taken`): the longest kept, the rest
+    /// summed.
+    pub(crate) fn add_sends_waits(&mut self, waits: [u64; 5]) {
+        for (i, (sum, n)) in self.sends_waits.iter_mut().zip(waits).enumerate() {
+            *sum = if i == 2 { (*sum).max(n) } else { *sum + n };
+        }
+    }
+
     /// One second's uploads written in place (`crate::shadow::in_place_taken`).
     pub(crate) fn add_owned(&mut self, owned: [u64; 5]) {
         for (sum, n) in self.owned.iter_mut().zip(owned) {
@@ -228,7 +294,17 @@ impl Minute {
         let nothing = self.counts.iter().all(|&v| v == 0)
             && self.waits == [0, 0]
             && self.fed == [0; FED]
-            && self.owned == [0; 5];
+            && self.owned == [0; 5]
+            && self.bus == [0; 9]
+            && self.bus_gpu == [0; 9]
+            && self.sends_waits == [0; 5]
+            // (The sends' time alone, read at every submission, is not
+            // something to say.)
+            && self
+                .submit
+                .iter()
+                .enumerate()
+                .all(|(i, &v)| v == 0 || i == crate::submitpath::SENDS_NS);
         if self.frames <= 0.0 || nothing {
             return None;
         }
@@ -340,6 +416,87 @@ impl Minute {
             mb(self.owned[3]),
             n(self.owned[4]),
         ));
+        if self.sends_waits != [0; 5] {
+            let [takes, waited, longest, first, first_waited] = self.sends_waits;
+            line.push_str(&format!(
+                "\n  takes of the copies' lock (buffer objects', taken buffers') that found it held: {:.2} a frame, \
+                 waited {:.3} ms, the longest {:.3} ms\n  \
+                 of them at a copy's first use, the buffer table's write lock held meanwhile: {:.2}, waited {:.3} ms",
+                n(takes),
+                ms(waited),
+                longest as f64 / 1e6,
+                n(first),
+                ms(first_waited),
+            ));
+        }
+        if self.bus != [0; 9] {
+            let [jobs, bytes, refused, failed, busy, asked, behind, waited, longest] = self.bus;
+            line.push_str(&format!(
+                "\n  the bus writer's jobs (LEONIDA_HOSTCOPY_INPLACE_ASYNC): {:.1} ({:.2} MB), {:.2} refused and written at \
+                 the event, {:.2} not landed whole\n  \
+                 the bus writer busy {:.3} ms\n  \
+                 waits for the bus writer (submissions, and uploads written after it): {:.2} of {:.1} found it behind, \
+                 waited {:.3} ms, the longest {:.3} ms",
+                n(jobs),
+                mb(bytes),
+                n(refused),
+                n(failed),
+                ms(busy),
+                n(behind),
+                n(asked),
+                ms(waited),
+                longest as f64 / 1e6,
+            ));
+        }
+        if self.bus_gpu != [0; 9] {
+            let [graphics, compute, met, signals, signal_ns, lag, lag_longest, taken_over, failed] = self.bus_gpu;
+            line.push_str(&format!(
+                "\n  GPU waits for the bus writer (LEONIDA_BUSWRITE_GPU_WAIT): {:.2} a frame put on host queues (graphics {:.2}, \
+                 compute {:.2}), {:.2} found it there\n  \
+                 it reached them {:.3} ms a frame after they were put, the longest {:.3} ms; {:.1} signals ({:.3} ms), \
+                 {taken_over} taken over, {failed} signals failed",
+                n(graphics + compute),
+                n(graphics),
+                n(compute),
+                n(met),
+                ms(lag),
+                lag_longest as f64 / 1e6,
+                n(signals),
+                ms(signal_ns),
+            ));
+        }
+        {
+            use crate::submitpath as s;
+            let at = |i: usize| self.submit[i];
+            // The time from an enqueue to its lists, each: over the lists
+            // that took one.
+            let each = if at(s::REACHES) == 0 {
+                0.0
+            } else {
+                at(s::ENQUEUE_TO_LISTS_NS) as f64 / 1e6 / at(s::REACHES) as f64
+            };
+            line.push_str(&format!(
+                "\n  the threads that submit: buffer objects used under an open write lock, up at submissions {:.2} \
+                 ({:.3} ms); copies recorded and sent at submissions {:.3} ms\n  \
+                 write-lock closes that went up {:.1} ({:.3} ms), {:.1} of them on a thread that handed the title's \
+                 lists over this frame or the last ({:.3} ms)\n  \
+                 from an enqueue's end to its thread's next lists: {:.3} ms a frame, {:.3} ms each over {:.1} lists; \
+                 {:.1} of {:.1} enqueues reached them, {:.2} lists after more than 100 ms left out",
+                n(at(s::OPEN_USES)),
+                ms(at(s::OPEN_USES_NS)),
+                ms(at(s::SENDS_NS)),
+                n(at(s::CLOSES)),
+                ms(at(s::CLOSES_NS)),
+                n(at(s::CLOSES_SUBMITTER)),
+                ms(at(s::CLOSES_SUBMITTER_NS)),
+                ms(at(s::ENQUEUE_TO_LISTS_NS)),
+                each,
+                n(at(s::REACHES)),
+                n(at(s::ENQUEUES_REACHED)),
+                n(at(s::ENQUEUES)),
+                n(at(s::STALE_REACHES)),
+            ));
+        }
         for said in state.lines() {
             line.push_str("\n  ");
             line.push_str(said);
@@ -421,9 +578,13 @@ fn second_into(
     counts: &[u64; 2 * CLASSES + 2],
     early: u64,
     waits: [u64; 2],
+    submit: [u64; crate::submitpath::COUNTS],
 ) -> Option<String> {
     minute.add(seconds, frames, counts, early, waits, drained());
     minute.add_owned(crate::shadow::in_place_taken());
+    minute.add_sends_waits(crate::shadow::sends_waits_taken());
+    minute.add_bus(crate::buswrite::HOST_COPIES.taken());
+    minute.add_submit(submit);
     minute.said(state)
 }
 
@@ -523,6 +684,7 @@ pub(crate) fn second(
         counts,
         early,
         waits,
+        crate::submitpath::taken(),
     );
     if let Some(line) = line {
         tracing::info!("{line}");
@@ -651,7 +813,7 @@ mod tests {
         let mut counts = [0; 2 * CLASSES + 2];
         counts[SIGNALS] = 3;
         assert_eq!(
-            second_into(&mut minute, "", 1.0, 50.0, &counts, 0, [2, 1]),
+            second_into(&mut minute, "", 1.0, 50.0, &counts, 0, [2, 1], [0; crate::submitpath::COUNTS]),
             None
         );
         let mut expected = Minute::new();
@@ -665,7 +827,7 @@ mod tests {
         );
         assert_eq!(minute, expected);
         assert_eq!(drained(), [[0; 2]; 4]);
-        let line = second_into(&mut minute, "", EVERY, 50.0, &counts, 0, [0, 0]).expect("due");
+        let line = second_into(&mut minute, "", EVERY, 50.0, &counts, 0, [0, 0], [0; crate::submitpath::COUNTS]).expect("due");
         assert!(
             line.contains(
                 "the fed heap's copies alone 0.0, 0.0; the fed heap's and others' 0.0, 0.0"
@@ -791,6 +953,12 @@ mod tests {
                  heap's and others' 5.0, 4.9; others' alone 0.7, 0.6; not told apart 0.2, 0.1\n  \
                  written in place at the title's events: buffer objects 61.0 (14.10 MB), taken buffers 10.5 (8.10 MB), \
                  3.00 outside their mapping\n  \
+                 the threads that submit: buffer objects used under an open write lock, up at submissions 0.00 \
+                 (0.000 ms); copies recorded and sent at submissions 0.000 ms\n  \
+                 write-lock closes that went up 0.0 (0.000 ms), 0.0 of them on a thread that handed the title's \
+                 lists over this frame or the last (0.000 ms)\n  \
+                 from an enqueue's end to its thread's next lists: 0.000 ms a frame, 0.000 ms each over 0.0 lists; \
+                 0.0 of 0.0 enqueues reached them, 0.00 lists after more than 100 ms left out\n  \
                  in place since the start: the fed heap 1 made (174 MiB)"
             )
         );
@@ -852,6 +1020,224 @@ mod tests {
             force_line(&["A", "B"]).as_deref(),
             Some("the fed heap's writes, in force: A, B")
         );
+    }
+
+    /// What the threads that submit spent (`crate::submitpath`), per frame,
+    /// on three lines of their own; alone they are something to say, and
+    /// two seconds' counts are summed.
+    #[test]
+    fn the_threads_that_submit_are_said_per_frame() {
+        use crate::submitpath as s;
+        let mut minute = Minute::new();
+        minute.add(1.0, 100.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        assert_eq!(minute.line(""), None);
+        let mut c = [0u64; s::COUNTS];
+        c[s::OPEN_USES] = 125;
+        c[s::OPEN_USES_NS] = 15_000_000;
+        c[s::SENDS_NS] = 40_000_000;
+        c[s::CLOSES] = 3_500;
+        c[s::CLOSES_NS] = 75_000_000;
+        c[s::CLOSES_SUBMITTER] = 1_500;
+        c[s::CLOSES_SUBMITTER_NS] = 30_000_000;
+        c[s::ENQUEUES] = 2_750;
+        c[s::ENQUEUES_REACHED] = 2_700;
+        c[s::REACHES] = 450;
+        c[s::ENQUEUE_TO_LISTS_NS] = 22_500_000;
+        c[s::STALE_REACHES] = 3;
+        minute.add_submit(c);
+        c[s::STALE_REACHES] = 4;
+        minute.add_submit(c);
+        let line = minute.line("").expect("the threads that submit alone are something to say");
+        assert!(
+            line.contains(
+                "\n  the threads that submit: buffer objects used under an open write lock, up at submissions 2.50 \
+                 (0.300 ms); copies recorded and sent at submissions 0.800 ms\n  \
+                 write-lock closes that went up 70.0 (1.500 ms), 30.0 of them on a thread that handed the title's \
+                 lists over this frame or the last (0.600 ms)\n  \
+                 from an enqueue's end to its thread's next lists: 0.450 ms a frame, 0.050 ms each over 9.0 lists; \
+                 54.0 of 55.0 enqueues reached them, 0.07 lists after more than 100 ms left out"
+            ),
+            "{line}"
+        );
+        assert!(line.lines().all(|l| l.len() <= 200), "{line}");
+    }
+
+    /// The sends' time alone, read at every submission, is nothing to say.
+    #[test]
+    fn the_sends_time_alone_is_nothing_to_say() {
+        use crate::submitpath as s;
+        let mut minute = Minute::new();
+        minute.add(1.0, 100.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        let mut c = [0u64; s::COUNTS];
+        c[s::SENDS_NS] = 5_000_000;
+        minute.add_submit(c);
+        assert_eq!(minute.line(""), None);
+    }
+
+    /// With wide figures (five-digit counts and three-digit milliseconds a
+    /// frame) no line of the three passes the log's 200 characters.
+    #[test]
+    fn the_threads_that_submit_stay_within_a_lines_length_with_wide_figures() {
+        use crate::submitpath as s;
+        let mut minute = Minute::new();
+        minute.add(1.0, 1.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        let mut c = [12_345u64; s::COUNTS];
+        for ns in [s::OPEN_USES_NS, s::SENDS_NS, s::CLOSES_NS, s::CLOSES_SUBMITTER_NS, s::ENQUEUE_TO_LISTS_NS] {
+            c[ns] = 123_456_789;
+        }
+        c[s::REACHES] = 1;
+        minute.add_submit(c);
+        let line = minute.line("").expect("a line");
+        assert!(line.lines().all(|l| l.len() <= 200), "{line}");
+    }
+
+    /// The bus writer's figures, per frame, on two lines of their own after
+    /// the uploads written at the title's events, within a line's length
+    /// with wide figures; something to say on their own; absent while the
+    /// writer did nothing.
+    #[test]
+    fn the_bus_writers_figures_are_said_per_frame_on_lines_of_their_own() {
+        let mut minute = Minute::new();
+        minute.add(1.0, 100.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        assert!(minute.line("").is_none(), "nothing to say");
+        minute.add_bus(crate::buswrite::Counts {
+            jobs: 7_000,
+            bytes: 2_310_000_000,
+            refused: 30,
+            failed: 2,
+            busy: 250_000_000,
+            asked: 900,
+            behind: 45,
+            waited: 6_000_000,
+            longest: 1_250_000,
+            ..Default::default()
+        });
+        let line = minute.line("").expect("the writer's figures are something to say");
+        assert!(
+            line.contains(
+                "\n  written in place at the title's events: buffer objects 0.0 (0.00 MB), taken buffers 0.0 (0.00 MB), \
+                 0.00 outside their mapping\n  \
+                 the bus writer's jobs (LEONIDA_HOSTCOPY_INPLACE_ASYNC): 70.0 (23.10 MB), 0.30 refused and written at \
+                 the event, 0.02 not landed whole\n  \
+                 the bus writer busy 2.500 ms\n  \
+                 waits for the bus writer (submissions, and uploads written after it): 0.45 of 9.0 found it behind, \
+                 waited 0.060 ms, the longest 1.250 ms\n"
+            ),
+            "{line}"
+        );
+        let mut wide = Minute::new();
+        wide.add(1.0, 1.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        wide.add_bus(crate::buswrite::Counts {
+            jobs: 12_345,
+            bytes: 123_456_789_000,
+            refused: 12_345,
+            failed: 12_345,
+            busy: 123_456_789,
+            asked: 12_345,
+            behind: 12_345,
+            waited: 123_456_789,
+            longest: 123_456_789,
+            ..Default::default()
+        });
+        let line = wide.line("").expect("a line");
+        assert!(line.lines().all(|l| l.len() <= 200), "{line}");
+        assert!(!a_minute().line("").expect("a line").contains("bus writer"), "absent while the writer did nothing");
+    }
+
+    /// The takes of the copies' lock that found it held have a row of their
+    /// own, per frame, with those at a copy's first use apart; over two
+    /// seconds the longest is the longer one; no row while none waited.
+    #[test]
+    fn the_copies_lock_waits_have_a_row() {
+        let mut minute = Minute::new();
+        minute.add(1.0, 100.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        minute.add_owned([1, 64, 0, 0, 0]);
+        assert!(!minute.line("").expect("a line").contains("the copies' lock"), "no row while none waited");
+        minute.add_sends_waits([30, 9_000_000, 2_500_000, 5, 4_000_000]);
+        minute.add_sends_waits([20, 6_000_000, 1_000_000, 0, 0]);
+        let line = minute.line("").expect("a line");
+        assert!(
+            line.contains(
+                "\n  takes of the copies' lock (buffer objects', taken buffers') that found it held: 0.50 a frame, \
+                 waited 0.150 ms, the longest 2.500 ms\n  \
+                 of them at a copy's first use, the buffer table's write lock held meanwhile: 0.05, waited 0.040 ms"
+            ),
+            "{line}"
+        );
+        let mut wide = Minute::new();
+        wide.add(1.0, 1.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        wide.add_sends_waits([123_456, 123_456_789_000, 123_456_789_000, 123_456, 123_456_789_000]);
+        let line = wide.line("").expect("a line");
+        assert!(line.lines().all(|l| l.len() <= 200), "{line}");
+        // Each second's takes are fed in.
+        let code = include_str!("copyshare.rs").replace("\r\n", "\n");
+        let from = code.find("\nfn second_into(").expect("second_into");
+        let body = &code[from..from + code[from..].find("\n}\n").expect("its end")];
+        assert_eq!(body.matches("minute.add_sends_waits(crate::shadow::sends_waits_taken());").count(), 1, "{body}");
+    }
+
+    /// The GPU waits for the bus writer (`LEONIDA_BUSWRITE_GPU_WAIT`) have
+    /// two rows of their own after the writer's: the waits put per frame on
+    /// each host queue and those that found it there, how long after their
+    /// waits it reached them and the longest (kept across seconds, not
+    /// summed), its signals, takeovers and failed signals; absent while
+    /// zero; within a line's length with wide figures.
+    #[test]
+    fn the_gpu_waits_for_the_bus_writer_have_rows_of_their_own() {
+        let mut minute = Minute::new();
+        minute.add(1.0, 100.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        minute.add_bus(crate::buswrite::Counts { jobs: 100, ..Default::default() });
+        assert!(!minute.line("").expect("a line").contains("GPU waits"), "absent while zero");
+        minute.add_bus(crate::buswrite::Counts {
+            placed_graphics: 40,
+            placed_compute: 5,
+            met: 300,
+            signals: 30,
+            signal_ns: 900_000,
+            lag_ns: 2_000_000,
+            lag_longest: 400_000,
+            ..Default::default()
+        });
+        minute.add_bus(crate::buswrite::Counts { placed_graphics: 10, signals: 20, lag_ns: 1_000_000, lag_longest: 250_000, taken_over: 1, ..Default::default() });
+        let line = minute.line("").expect("a line");
+        assert!(
+            line.contains(
+                "\n  GPU waits for the bus writer (LEONIDA_BUSWRITE_GPU_WAIT): 0.55 a frame put on host queues (graphics 0.50, \
+                 compute 0.05), 3.00 found it there\n  \
+                 it reached them 0.030 ms a frame after they were put, the longest 0.400 ms; 0.5 signals (0.009 ms), \
+                 1 taken over, 0 signals failed"
+            ),
+            "{line}"
+        );
+        let mut wide = Minute::new();
+        wide.add(1.0, 1.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        wide.add_bus(crate::buswrite::Counts {
+            placed_graphics: 123_456,
+            placed_compute: 123_456,
+            met: 123_456,
+            signals: 123_456,
+            signal_ns: 123_456_789_000,
+            lag_ns: 123_456_789_000,
+            lag_longest: 123_456_789_000,
+            taken_over: 123_456,
+            failed_signals: 123_456,
+            ..Default::default()
+        });
+        let line = wide.line("").expect("a line");
+        assert!(line.lines().all(|l| l.len() <= 200), "{line}");
+    }
+
+    /// Of two seconds' writer counts, the minute keeps the longer wait as
+    /// the longest, not their sum.
+    #[test]
+    fn the_minute_keeps_the_longest_of_the_writers_waits() {
+        let mut minute = Minute::new();
+        minute.add(1.0, 100.0, &[0; 2 * CLASSES + 2], 0, [0, 0], [[0; 2]; 4]);
+        for longest in [1_250_000, 500_000] {
+            minute.add_bus(crate::buswrite::Counts { asked: 9, behind: 1, waited: longest, longest, ..Default::default() });
+        }
+        let line = minute.line("").expect("the writer's figures are something to say");
+        assert!(line.contains("the longest 1.250 ms"), "{line}");
     }
 
     #[test]

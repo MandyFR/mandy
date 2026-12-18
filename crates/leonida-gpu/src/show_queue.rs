@@ -14,7 +14,13 @@
 //!   (`DXGI_ERROR_ACCESS_DENIED`). A frame presented as it is (no generation, a menu) is drawn by the graphics queue as
 //!   ever, into a texture that stands in for the buffer ([`stand_in`]); this queue waits for it, copies it and presents
 //!   ([`present_behind`]).
-//! - Not with a swap chain that brings a queue of its own (Streamline's, Intel's).
+//! - Not with a swap chain that brings a queue of its own (Intel's). Streamline's is made on the graphics queue, or with
+//!   `LEONIDA_SL_PRESENT_QUEUE=1` (off by default, not yet measured) on this one ([`for_streamline`]): on D3D12 DLSS-G
+//!   holds the queue that presents until its work for that present has run, so on the graphics queue each frame's
+//!   rendering waited behind the generation of the frame before. Here only this queue is held; the graphics queue draws
+//!   into the stand-in and waits for its copy alone, which runs behind the generation of the present before: one frame
+//!   of generation runs beside the next frame's rendering. Streamline's swap chain stays where it was made, whatever
+//!   generator has the frames ([`at_boundary`]).
 //! - Only while a generator of ours is asked for frames ([`wanted`]): a frame that is not generated to costs a copy of
 //!   the window and a wait of each queue for the other. Frame generation turned on or off in the menu makes the swap
 //!   chain again on the other queue, once it has lasted ([`at_boundary`]).
@@ -52,11 +58,13 @@ static QUEUE: OnceLock<Option<ShowQueue>> = OnceLock::new();
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum On {
-    /// Streamline's or Intel's swap chain, theirs to present; or none yet.
+    /// Streamline's or Intel's swap chain, theirs to present, on the graphics queue; or none yet.
     Another,
     Graphics,
     /// This one.
     Own,
+    /// Streamline's swap chain on this one ([`for_streamline`]).
+    Streamline,
 }
 
 static SWAP_CHAIN: AtomicU8 = AtomicU8::new(On::Another as u8);
@@ -92,6 +100,45 @@ pub(crate) fn wanted() -> bool {
 /// The window took no swap chain on this queue: not asked for again in this run.
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 
+/// `LEONIDA_SL_PRESENT_QUEUE`: Streamline's swap chain is made on this queue. Off unless asked for. Read once.
+pub(crate) fn streamline_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| says(std::env::var("LEONIDA_SL_PRESENT_QUEUE").ok().as_deref(), false))
+}
+
+/// Streamline's swap chain could not be made on this queue: not asked for again in this run.
+static STREAMLINE_GIVEN_UP: AtomicBool = AtomicBool::new(false);
+
+/// Whether Streamline's swap chain goes on this queue: `asked` ([`streamline_asked`]), not `given_up` in this run, and
+/// the frame's inputs tagged valid now (`tags_now`, `crate::slfg::tags_now`), so that Streamline copies them on the
+/// graphics queue's list: tagged valid until the present, DLSS-G would read the layer's copies here while the graphics
+/// queue, no longer held behind it, writes them again for the next frame.
+fn streamline_here(asked: bool, given_up: bool, tags_now: bool) -> bool {
+    asked && !given_up && tags_now
+}
+
+/// The queue to make Streamline's swap chain on, where `LEONIDA_SL_PRESENT_QUEUE` asks for it; none: the graphics
+/// queue, as ever.
+pub(crate) fn for_streamline(device: &ID3D12Device) -> Option<&'static ID3D12CommandQueue> {
+    if !streamline_asked() {
+        return None;
+    }
+    let tags_now = crate::slfg::tags_now();
+    if !streamline_here(true, STREAMLINE_GIVEN_UP.load(Relaxed), tags_now) {
+        if !tags_now {
+            tracing::warn!("Streamline: its swap chain stays on the graphics queue (LEONIDA_SL_PRESENT_QUEUE): the frame's inputs are tagged valid until the present (LEONIDA_SL_TAGS=present)");
+        }
+        return None;
+    }
+    made(device)
+}
+
+/// Streamline's swap chain could not be made on this queue; the caller makes it on the graphics queue.
+pub(crate) fn give_up_streamline(why: &windows::core::Error) {
+    STREAMLINE_GIVEN_UP.store(true, Relaxed);
+    tracing::warn!(error = %why, "Streamline: no swap chain on the presents' own queue (LEONIDA_SL_PRESENT_QUEUE); it stays on the graphics queue");
+}
+
 /// The swap chain could not be made on this queue; the caller makes it on the graphics queue.
 pub(crate) fn give_up(why: &windows::core::Error) {
     GIVEN_UP.store(true, Relaxed);
@@ -107,6 +154,11 @@ pub(crate) fn for_swap_chain(device: &ID3D12Device) -> Option<&'static ID3D12Com
     if !wanted() {
         return None;
     }
+    made(device)
+}
+
+/// The queue, made at the first call.
+fn made(device: &ID3D12Device) -> Option<&'static ID3D12CommandQueue> {
     let made = QUEUE.get_or_init(|| match make(device) {
         Ok(made) => Some(made),
         Err(e) => {
@@ -143,12 +195,19 @@ pub(crate) fn swap_chain_made(on: On) {
     if on == On::Own {
         tracing::info!("frame generation: the window's swap chain presents from a queue of its own (LEONIDA_FG_SHOW_QUEUE)");
     }
+    if on == On::Streamline {
+        tracing::info!("Streamline: its swap chain presents from a queue of its own, so DLSS-G holds that one and not the graphics queue (LEONIDA_SL_PRESENT_QUEUE)");
+    }
 }
 
-/// Whether the window's swap chain is on this queue.
+/// Whether the window's swap chain is on this queue (ours or Streamline's).
 #[inline]
 pub(crate) fn presents() -> bool {
-    SWAP_CHAIN.load(Relaxed) == On::Own as u8
+    on_here(SWAP_CHAIN.load(Relaxed))
+}
+
+fn on_here(on: u8) -> bool {
+    on == On::Own as u8 || on == On::Streamline as u8
 }
 
 /// The presents in a row the other queue must have been wanted for before the swap chain is made again: frame
@@ -192,7 +251,8 @@ static SETTLING: Mutex<Settling> = Mutex::new(Settling { differs: 0, wait: 0, re
 /// At each present with a presenter, before anything of it is recorded: whether its swap chain is on the queue wanted.
 /// `let_go` lets it go, for the caller to make the next one; false where it could not.
 pub(crate) fn at_boundary(let_go: impl FnOnce() -> bool) {
-    if !asked() || SWAP_CHAIN.load(Relaxed) == On::Another as u8 || (QUEUE.get().is_some() && queue().is_none()) {
+    let on = SWAP_CHAIN.load(Relaxed);
+    if !asked() || on == On::Another as u8 || on == On::Streamline as u8 || (QUEUE.get().is_some() && queue().is_none()) {
         return;
     }
     let (here, wanted) = (presents(), wanted());
@@ -493,10 +553,43 @@ mod tests {
             "On::Graphics",
             "(Some(intel), _) => {",
             "On::Another",
-            "(None, Some(Ok(swap_chain))) => {",
+            "(None, Some(Ok((swap_chain, on)))) => {",
+            "crate::show_queue::swap_chain_made(on);",
+        ]);
+        in_order("Streamline's swap chain", body(&host, "let proxied = ", "let own = || "), &[
+            "crate::show_queue::for_streamline(",
+            "On::Streamline",
+            "crate::show_queue::give_up_streamline(&e)",
+            "on(&self.queues[crate::queues::GRAPHICS])",
             "On::Another",
         ]);
+        // Its presents go the way of ours on this queue: the stand-in, then `present_behind`.
+        in_order("a present of Streamline's", body(&host, "let result = crate::reflex::around_present(|| if streamline {", "crate::slfg::present_took("), &[
+            "self.present_swap_chain_with(",
+        ]);
         in_order("the graphics queue's picture", &host, &["if crate::show_queue::presents() { crate::show_queue::stand_in(&back)? } else { back };"]);
+    }
+
+    #[test]
+    fn streamlines_swap_chain_goes_here_only_where_asked_and_its_inputs_are_copied_on_the_list() {
+        assert!(streamline_here(true, false, true));
+        assert!(!streamline_here(false, false, true), "off by default");
+        assert!(!streamline_here(true, true, true), "given up for the run");
+        assert!(!streamline_here(true, false, false), "inputs valid until the present");
+    }
+
+    #[test]
+    fn streamlines_swap_chain_here_presents_from_here_and_stays_where_it_is() {
+        assert!(on_here(On::Own as u8));
+        assert!(on_here(On::Streamline as u8));
+        assert!(!on_here(On::Graphics as u8));
+        assert!(!on_here(On::Another as u8));
+        // Not made again on the other queue by `at_boundary`: it returns for Streamline's as for another's.
+        let text = include_str!("show_queue.rs").replace("\r\n", "\n");
+        let at = text.find("pub(crate) fn at_boundary(").expect("at_boundary");
+        let body = &text[at..at + text[at..].find("\n}\n").expect("its end")];
+        let check = body.find("on == On::Streamline as u8").expect("Streamline's swap chain left where it is");
+        assert!(check < body.find("return;").expect("the return"));
     }
 
     #[test]

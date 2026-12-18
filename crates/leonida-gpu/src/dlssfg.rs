@@ -1500,6 +1500,15 @@ fn mul(a: &M4, b: &M4) -> M4 {
     out
 }
 
+/// The title's camera for a dispatch of `planes`, `fov` (radians) and depth
+/// direction, as DLSS Ray Reconstruction takes it (`crate::rr`): world to
+/// view and view to clip, row vectors; `None` without a matching record.
+pub(crate) fn camera_matrices(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<[[[f32; 4]; 4]; 2]> {
+    let camera = CAMERA_SOURCE.get().and_then(|read| read())?;
+    let view = View::of_dispatch(&camera, planes, fov, depth_inverted)?;
+    Some([single(&view.from_world), single(&view.to_clip)])
+}
+
 fn single(m: &M4) -> [[f32; 4]; 4] {
     m.map(|row| row.map(|v| v as f32))
 }
@@ -2142,10 +2151,12 @@ impl Presenting {
         // submit thread's ExecuteCommandLists/Signal on that queue must not
         // run inside the driver at the same time as this Present.
         // On the presents' own queue: under that one's.
-        let result = match turn {
+        // Reflex: the first picture the presenting thread sends for its frame
+        // carries the present's markers (none on the pacer's thread).
+        let result = crate::reflex::around_present(|| match turn {
             Some(turn) => turn.present(&self.swap_chain, crate::host::present_flags()),
             None => host.present_swap_chain(&self.swap_chain),
-        };
+        });
         crate::host::presented(result);
         crate::overlay::acknowledge(result, ack);
         PRESENTED.fetch_add(1, Relaxed);
@@ -3328,6 +3339,11 @@ pub(crate) fn present(
     TITLE_FRAMES.fetch_add(1, Relaxed);
     RUN_TITLE.fetch_add(1, Relaxed);
     let now = Instant::now();
+    if crate::slfg::history_gap_passed(p.last, now, crate::slfg::history_gap()) {
+        // A long gap since the last present: its history is not used.
+        p.anew = true;
+        p.earlier = None;
+    }
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
         // Half the last step and half the one before: one long frame does

@@ -64,6 +64,14 @@ pub(crate) fn default_on(var: &str) -> (bool, bool) {
     default_on_value(std::env::var_os(var).as_deref())
 }
 
+/// A switch that is off by default, read from the environment: whether
+/// its variable asks for it (`1`, `on`, `true` or `yes`). Read again at
+/// each call (the tests' look at a switch).
+#[cfg(test)]
+pub(crate) fn asked(var: &str) -> bool {
+    flag_asked(std::env::var_os(var).as_deref())
+}
+
 /// What the log line says of a switch's state: `default` or `set`.
 pub(crate) fn source(set: bool) -> &'static str {
     if set { "set" } else { "default" }
@@ -254,12 +262,53 @@ pub(crate) fn fed_inplace() -> bool {
 /// object's) are made in card memory the CPU maps and written in place at the
 /// title's events, with no upload memory and no copy-queue copy
 /// (`LEONIDA_HOSTCOPY_INPLACE`, `crate::shadow`; on by default, `0` turns it
-/// off). 1 GiB alive at most, and only with room on the card; otherwise copies
-/// as before. The idea is from the same two ports as [`fed_inplace`]'s (see
-/// docs/credits.md); written anew here.
+/// off); with [`hostcopy_inplace_async`] (off by default) the bus writer's
+/// thread writes them instead, after the event and before the next
+/// submission's lists. 1 GiB alive at most, and only with room on the card;
+/// otherwise copies as before. The idea is from the same two ports as
+/// [`fed_inplace`]'s (see docs/credits.md); written anew here.
 pub(crate) fn hostcopy_inplace() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_default_on(&ON, "LEONIDA_HOSTCOPY_INPLACE", "buffer objects' and taken buffers' copies written in place in card memory the CPU maps")
+}
+
+/// Whether host copies written in place ([`hostcopy_inplace`]) are written
+/// by the bus writer's thread (`LEONIDA_HOSTCOPY_INPLACE_ASYNC`,
+/// `crate::buswrite`): a close or a first use pushes a job and goes on, the
+/// writer reads the title's bytes when it gets to it, and each host
+/// submission waits, before its lists go, for every job pushed before it.
+/// Off by default, `1` turns it on: the title's threads spend less time on
+/// closes (the writer's thread takes that work); measured 0.5 to 1.8 %
+/// slower where the card limits the frame at the reference setting, faster
+/// only on an RTX 3090 at a 1280x720 render (docs/environment-variables.md).
+/// Nothing without [`hostcopy_inplace`]. Diagnostics builds write at
+/// the title's events all the same (their check hashes the bytes there)
+/// and do not read the switch (`crate::shadow`'s `host_copy_writer`).
+pub(crate) fn hostcopy_inplace_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_HOSTCOPY_INPLACE_ASYNC", "host copies written in place by the bus writer's thread, not at the title's events")
+}
+
+/// Whether a host submission waits for the bus writer where its lists are
+/// sent (`LEONIDA_BUSWRITE_WAIT_AT_SEND`, `crate::buswrite`), not before it
+/// prepares them, and its own uploads are pushed to the writer; off by
+/// default, nothing without [`hostcopy_inplace_async`]. [`buswrite_gpu_wait`]
+/// waits there too: this switch, with that one at `0`, is its arm with the
+/// waits on the CPU.
+pub(crate) fn buswrite_wait_at_send() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_BUSWRITE_WAIT_AT_SEND", "host submissions wait for the bus writer where their lists are sent")
+}
+
+/// Whether host queues wait for the bus writer on a fence it signals
+/// (`LEONIDA_BUSWRITE_GPU_WAIT`, `crate::buswrite`), where host submissions
+/// would wait for it at their sends, instead of the submitting thread on
+/// the CPU. On by default wherever the writer is, `0` turns it off;
+/// nothing without [`hostcopy_inplace`] and [`hostcopy_inplace_async`],
+/// never in diagnostics builds (`Host::create`).
+pub(crate) fn buswrite_gpu_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_BUSWRITE_GPU_WAIT", "host queues wait for the bus writer on its fence")
 }
 
 #[inline]
@@ -946,11 +995,13 @@ pub(crate) fn bufobj_written_pages() -> bool {
 }
 
 /// Whether a console sampler's secondary level bias is added to its first, as
-/// the console does (`LEONIDA_SECONDARY_MIP_BIAS`, `crate::sampler`; on by
-/// default, `0` leaves it out, as before 2.1.0).
+/// the console does (`LEONIDA_SECONDARY_MIP_BIAS`, `crate::sampler`; off by
+/// default, as before 2.1.0 and as its first commit announced; `1` adds it).
+/// 2.1.0 had it on by default and showed speckled lit surfaces: off until an
+/// in-game A/B clears it.
 pub(crate) fn secondary_mip_bias() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_default_on(&ON, "LEONIDA_SECONDARY_MIP_BIAS", "the console samplers' secondary mip bias is added")
+    env_asked(&ON, "LEONIDA_SECONDARY_MIP_BIAS", "the console samplers' secondary mip bias is added")
 }
 
 /// Whether the compaction's textures are chosen and their new places made on a
@@ -1082,6 +1133,7 @@ mod tests {
             ("LEONIDA_FED_INPLACE_AVX2", super::fed_inplace_avx2),
             ("LEONIDA_FED_INPLACE", super::fed_inplace),
             ("LEONIDA_HOSTCOPY_INPLACE", super::hostcopy_inplace),
+            ("LEONIDA_BUSWRITE_GPU_WAIT", super::buswrite_gpu_wait),
             ("LEONIDA_OPT_PAGER_PARK", super::opt_pager_park),
             ("LEONIDA_MIPS_READ_POOL", super::mips_read_pool),
             ("LEONIDA_CARD_HEAP_KINDS", super::card_heap_kinds),
@@ -1108,7 +1160,6 @@ mod tests {
             ("LEONIDA_LIST_SPARE_LAZY", super::list_spare_lazy),
             ("LEONIDA_CARD_CLOCK_SHARED", super::card_clock_shared),
             ("LEONIDA_REMAKE_BATCH", super::remake_batch),
-            ("LEONIDA_SECONDARY_MIP_BIAS", super::secondary_mip_bias),
             ("LEONIDA_TEX_COMPACT_THREAD", super::tex_compact_thread),
         ];
         for (var, flag) in flags {
@@ -1124,11 +1175,14 @@ mod tests {
     /// environment, as above).
     #[test]
     fn the_switches_left_out_of_the_measured_settings_are_off() {
-        let flags: [(&str, fn() -> bool); 4] = [
+        let flags: [(&str, fn() -> bool); 7] = [
             ("LEONIDA_OPT_FENCE_WAIT", super::opt_fence_wait),
+            ("LEONIDA_SECONDARY_MIP_BIAS", super::secondary_mip_bias),
             ("LEONIDA_COPY_SLAB_REUSE", super::copy_slab_reuse),
             ("LEONIDA_COPY_BATCH_BARRIERS", super::copy_batch_barriers),
             ("LEONIDA_COPY_EARLY", super::copy_early),
+            ("LEONIDA_BUSWRITE_WAIT_AT_SEND", super::buswrite_wait_at_send),
+            ("LEONIDA_HOSTCOPY_INPLACE_ASYNC", super::hostcopy_inplace_async),
         ];
         for (var, flag) in flags {
             if std::env::var_os(var).is_none() {

@@ -1,6 +1,9 @@
-//! `LEONIDA_MIP_BIAS`: an opt-in texture LOD bias added to the samplers the title
-//! makes (`CreateSampler` and `CreateSamplerX`), off by default. Unset or
-//! empty: the title's own bias, the descriptor untouched.
+//! `LEONIDA_MIP_BIAS`: a texture LOD bias added to the samplers the title makes
+//! (`CreateSampler` and `CreateSamplerX`). Unset or `off`/`0`: the title's own
+//! bias, the descriptor untouched. A sharper bias (with the console's secondary
+//! bias, `LEONIDA_SECONDARY_MIP_BIAS`) made lit asphalt at night sparkle with
+//! white grain under DLSS Performance (RTX 4070 Laptop, 18/12); a player who
+//! wants sharper textures picks `auto-soft`.
 //!
 //! - `auto`: NVIDIA's advice for DLSS (Programming Guide 3.5, `DlssMipLevelBias
 //!   = NativeBias + log2(render width / display width) - 1.0`): the title's
@@ -61,6 +64,9 @@ pub(crate) enum Mode {
 /// The mode a value names; anything unreadable is off.
 pub(crate) fn parse(value: &str) -> Mode {
     let value = value.trim();
+    if value.eq_ignore_ascii_case("off") {
+        return Mode::Off;
+    }
     if value.eq_ignore_ascii_case("auto") {
         return Mode::Auto;
     }
@@ -261,6 +267,8 @@ mod tests {
     #[test]
     fn the_switch_parses() {
         assert_eq!(parse(""), Mode::Off);
+        assert_eq!(parse("off"), Mode::Off);
+        assert_eq!(parse("0"), Mode::Offset(0.0));
         assert_eq!(parse("nonsense"), Mode::Off);
         assert_eq!(parse("NaN"), Mode::Off);
         assert_eq!(parse("inf"), Mode::Off);

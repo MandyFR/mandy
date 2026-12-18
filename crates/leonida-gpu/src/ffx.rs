@@ -52,12 +52,66 @@ pub const DISPATCH_FRAMEGENERATION_PREPARE_CAMERAINFO: u64 = 0x0002_000A;
 pub const QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE: u64 = 0x0002_0007;
 pub const DISPATCH_FRAMEGENERATION_PREPARE_V2: u64 = 0x0002_000C;
 pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
+/// `ffxOverrideVersion`'s description type (`ffx_api.h`).
+pub const OVERRIDE_VERSION: u64 = 5;
+
+/// `ffxOverrideVersion`: chained to a creation description, makes the
+/// context with the provider of this id (one [`versions`] listed) instead
+/// of the runtime's own pick.
+#[repr(C)]
+pub struct OverrideVersion {
+    pub header: Header,
+    pub version_id: u64,
+}
 
 /// `FfxApiResourceState`: the state a resource named in a description is
 /// in, and is left in, around the call that records with it.
 pub const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
 pub const STATE_COMPUTE_READ: u32 = 1 << 2;
 pub const STATE_PIXEL_COMPUTE_READ: u32 = (1 << 3) | (1 << 2);
+
+/// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
+/// barriers give them (`ffxGetDX12StateFromResourceState`).
+pub(crate) fn legacy_state(state: u32) -> u32 {
+    const MAP: [(u32, u32); 9] = [
+        (STATE_UNORDERED_ACCESS, 0x8),
+        (STATE_COMPUTE_READ, 0x40),
+        (1 << 3, 0x80),  // pixel read
+        (1 << 4, 0x800), // copy source
+        (1 << 5, 0x400), // copy destination
+        (1 << 6, 0x200), // indirect argument
+        (1 << 8, 0x4),   // render target
+        (1 << 9, 0x10),  // depth attachment
+        (1 << 0, 0),     // common
+    ];
+    MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
+}
+
+/// Whether the host device is removed. The runtime is then not called: it
+/// makes objects of the device, which a removed device does not make.
+pub fn device_removed() -> bool {
+    crate::descriptor::host::device_removed().is_some()
+}
+
+/// The providers to try making an effect with, in order: the one asked for
+/// (`None`: the runtime's own pick), then the runtime's pick, then each 3.x
+/// the runtime offers. FSR 3.1 runs on every card: where a newer provider is
+/// listed and then refused (FSR 4 on a card or driver that cannot run it),
+/// the effect still comes up instead of the title's picture staying as it
+/// was.
+pub(crate) fn attempts(offered: &[(u64, String)], asked: Option<u64>) -> Vec<Option<u64>> {
+    let mut order = vec![asked];
+    if asked.is_some() {
+        order.push(None);
+    }
+    order.extend(
+        offered
+            .iter()
+            .filter(|(id, name)| name.starts_with("3.") && asked != Some(*id))
+            .map(|(id, _)| Some(*id)),
+    );
+    order
+}
 
 /// `FfxApiResourceDescription`.
 #[repr(C)]
@@ -480,6 +534,28 @@ fn load(library: Library) -> Result<String, String> {
         // (DittoSR lists no frame generation versions: its own context is
         // made where its ini has `frame_gen=1`.)
         Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
+    }
+}
+
+#[cfg(test)]
+mod attempts_tests {
+    use super::{STATE_COMPUTE_READ, STATE_UNORDERED_ACCESS, attempts, legacy_state};
+
+    #[test]
+    fn attempts_fall_back_from_the_default_or_asked_to_3x_providers() {
+        let offered = vec![(0x400, "4.0.2".to_owned()), (0x314, "3.1.4".to_owned()), (0x310, "3.1.0".to_owned())];
+        assert_eq!(attempts(&offered, None), vec![None, Some(0x314), Some(0x310)]);
+        assert_eq!(attempts(&offered, Some(0x400)), vec![Some(0x400), None, Some(0x314), Some(0x310)]);
+        assert_eq!(attempts(&offered, Some(0x314)), vec![Some(0x314), None, Some(0x310)]);
+        assert_eq!(attempts(&[], None), vec![None]);
+    }
+
+    #[test]
+    fn legacy_states_of_the_runtime() {
+        assert_eq!(legacy_state(STATE_UNORDERED_ACCESS), 0x8);
+        assert_eq!(legacy_state(STATE_COMPUTE_READ), 0x40);
+        assert_eq!(legacy_state(1 << 8), 0x4);
+        assert_eq!(legacy_state(1 << 0), 0);
     }
 }
 

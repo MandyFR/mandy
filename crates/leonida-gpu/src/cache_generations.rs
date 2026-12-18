@@ -5,7 +5,7 @@
 //!
 //! What is removed, and when (`LEONIDA_CACHE_CLEANUP=0` keeps everything):
 //! - a translator's folder made by an older source (the commit time `build.rs` puts in the program,
-//!   [`set_source_time`]; without one, the program file's own time) and not used for [`GRACE`];
+//!   [`set_source_time`]; without one, the program file's own time) and not used for [`GRACE`] (at once);
 //! - the entries of builds before these folders (two hex digit folders right under `shaders`
 //!   holding entry files only), when none of those folders changed for [`GRACE`];
 //! - nothing while another process uses the folder (each holds its lock shared once it has opened
@@ -17,8 +17,8 @@
 //!
 //! An older program sharing the folder never removes a newer one's translations, and the same
 //! program run with another translator setting (`leonida_shader::SWITCHES`, another card) keeps the
-//! folders of both. The wait keeps an A/B of two builds sharing one cache warm on both sides. The
-//! replacement shaders (`LEONIDA_SHADER_REPLACE`) have no part in it: the cache never holds a
+//! folders of both. An A/B of two builds sharing one cache sets `LEONIDA_CACHE_CLEANUP=0` on both
+//! sides, or the newer one removes the older one's translations. The replacement shaders (`LEONIDA_SHADER_REPLACE`) have no part in it: the cache never holds a
 //! replacement (`shader_replace`), so changing them makes no new folder and removes none.
 
 use std::path::Path;
@@ -29,8 +29,9 @@ use leonida_pipeline::generations::{self, Holder, Policy, Swept};
 
 /// The start of a translator's folder name.
 const PREFIX: &str = "translator-";
-/// How long an older translator's folder goes unused before it is removed: three days.
-pub(crate) const GRACE: u64 = 3 * 86_400;
+/// How long an older translator's folder goes unused before it is removed: not at all. A newer program never reads it
+/// and translates every shader again, so it only takes room (it stayed three days until 2.1.0).
+pub(crate) const GRACE: u64 = 0;
 /// The switch: on unless set to an off word.
 const SWITCH: &str = "LEONIDA_CACHE_CLEANUP";
 
@@ -192,8 +193,8 @@ fn report(root: &Path, swept: std::io::Result<Swept>) {
     }
 }
 
-/// Two translators' entries in the shader cache's folder, the older one's unused for longer than
-/// the wait: a run of the newer one removes the older one's folder, counts the bytes freed, and
+/// Two translators' entries in the shader cache's folder, the older one's used a minute
+/// ago: a run of the newer one removes the older one's folder, counts the bytes freed, and
 /// serves its own entries again without translating; a run of the older one (an older test build
 /// sharing the folder) removes nothing of the newer one's.
 #[cfg(test)]
@@ -227,7 +228,7 @@ fn an_older_translators_entries_are_removed_and_the_current_ones_served() {
                 })
                 .collect::<Vec<_>>()
         };
-    assert_eq!(fill(&old, old_made, now - 2 * GRACE, &|n| n), [0, 1, 2, 3]);
+    assert_eq!(fill(&old, old_made, now - 60, &|n| n), [0, 1, 2, 3]);
     assert_eq!(fill(&new, new_made, now, &|n| n + 10), [10, 11, 12, 13]);
     let old_bytes = generations::folder_bytes(&root.join(folder_name(&old)));
     assert!(old_bytes > 0);

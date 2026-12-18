@@ -60,6 +60,9 @@ pub enum Target {
     NeuralStyle,
     /// NVIDIA Reflex 2 Frame Warp (`leonida_gpu::framewarp`): 0 off, 1 on.
     FrameWarp,
+    /// DLSS Ray Reconstruction in place of DLSS Super Resolution
+    /// (`leonida_gpu::rr`): 0 off, 1 on.
+    RayReconstruction,
     /// Live exposure brightness offset in EV (`leonida_gpu::planes`): -2.0 to +2.0.
     Exposure,
     HudPlacement,
@@ -109,10 +112,11 @@ impl Target {
             Target::NeuralStrength(_) => Some("0.5"),
             Target::NeuralStyle => Some("the DLL's own"),
             Target::FrameWarp => Some("off"),
+            Target::RayReconstruction => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
-            Target::Reflex => Some("on with frame generation"),
+            Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
@@ -136,6 +140,7 @@ impl Target {
             | Target::NeuralStrength(_)
             | Target::NeuralStyle
             | Target::FrameWarp
+            | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -524,6 +529,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LEONIDA_SHARPENING"),
+    },
+    Setting {
+        key: "dlss_rr",
+        page: Page::Picture,
+        label: "DLSS Ray Reconstruction",
+        about: "NVIDIA DLSS Ray Reconstruction in place of DLSS's upscaling: one network upscales and cleans the ray-traced light, for less grain and fewer black dots in reflections and at night. Experimental. NVIDIA RTX cards with DLSS as the upscaler, and NVIDIA's nvngx_dlssd.dll beside nvngx_dlss.dll, which the game does not include; without it DLSS upscales as usual. Costs frame rate.",
+        target: Target::RayReconstruction,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LEONIDA_DLSS_RR"),
     },
     Setting {
         key: "frame_warp",

@@ -6,6 +6,9 @@ What Mandy takes from each project, file by file. The short list is in the READM
   gamingwithhomie and the people its own credits name, itself based on CNF's original source (commit
   `1c2a608`) and on [VIctory](https://github.com/Marvisak/VIctory): the whole layer of this branch comes from
   its `v1.3.0` release (`f2d29fe`), renamed. Used with its maintainer's written agreement.
+- **[larpcity/larp](https://github.com/larpcity/larp)** (GPL-3.0-or-later): its `542dfac` (after larp#6097, by aptenstudio and vanya890) is the source of `LEONIDA_FG_HISTORY_GAP_MS` (`crates/leonida-gpu/src/slfg.rs`): DLSS-G's history started anew after more than 100 ms between presents. Written here: the switch and the same rule on the NGX path (`dlssfg.rs`).
+- **[larpcity/larp](https://github.com/larpcity/larp)** (GPL-3.0-or-later): its `7e525d6` (larp#122, by aptenstudio, Amelo32 and gamerzjet) is the source of `LEONIDA_SL_PRESENT_QUEUE` (`crates/leonida-gpu/src/show_queue.rs`, `host.rs`): Streamline's swap chain on a direct queue of its own, so DLSS-G's hold on the presenting queue is not on the frames' queue. Written here: the swap chain goes on the presents' own queue of `LEONIDA_FG_SHOW_QUEUE`, whose stand-in, copy and fences keep the two queues apart, in place of its proxied second queue, back buffer release values and rotating copies.
+- **[larpcity/larp](https://github.com/larpcity/larp)** (GPL-3.0-or-later): its `07e095bbc` (larp#6864, by ExzoTikStyle) and `ed482da14` (larp#148, by aptenstudio) are the source of `LEONIDA_REFLEX_MARKERS` (`crates/leonida-gpu/src/reflex.rs`, `host.rs`, `dlssfg.rs`): a tick's number drawn behind the driver's sleep and only by ticks without Streamline, the submission marked from the frame's first work behind the waits for the frames ahead to the signal behind its final list, the present's markers around the swap chain's call. Written here: per-thread steps instead of a presentation passed through the host, the legacy placement kept behind the switch.
 - **larp-more-better** v0.6.2 (GPL-3.0-or-later), a fork of larpcity/larp: its write-combined heap commit on demand
   with a bounded LRU of kept pages and the commit made outside the lock is the source of `LEONIDA_WC_KEEP` and
   `LEONIDA_WC_DEMAND_FAST` (`crates/leonida-gpu/src/wcdemand.rs`), with its tests, adapted: both switches are off
@@ -26,6 +29,21 @@ What Mandy takes from each project, file by file. The short list is in the READM
   (`LEONIDA_DISCARD_ZERO`, `crates/leonida-gpu/src/barriers/zeros.rs`) and of the two rules of the pool's layout off by
   default (`LEONIDA_ALIAS_OVERLAP_LIMIT`, `LEONIDA_ALIAS_HDR_APART`, `crates/leonida-gpu/src/poolheap/apart.rs`), with
   their tests. Written here: the switches, the clears through our recorded lists, and what the rules cost in the log.
+  Its v0.6.2 (`a712fff`) and v0.6.3 (GPL-3.0-or-later) are the source of the FSR fixes in
+  `crates/leonida-gpu/src/fsr.rs`, `fsrfg.rs` and `ffx.rs`, with their tests: the fallback to an FSR 3.1 provider
+  where the runtime's own pick is refused (`ffx::attempts`, `ffxOverrideVersion`), a reset after a missed or failed
+  upscaler dispatch (`LEONIDA_FSR_GAP_RESET`), the order and states of format-aliased upscaler inputs and a resource
+  named twice moved once (`LEONIDA_FSR_LEGACY_INPUTS` for the former order), no context made on a removed device, and
+  for frame generation the HDR10 picture told as PQ and the checks of a context's and a frame's sizes. Written here:
+  the switches, the sanitized pre-exposure and the adaptation to our recorded lists.
+  Its v0.6.2 (`a712fff`, GPL-3.0-or-later) is also the source of DLSS Ray Reconstruction (`LEONIDA_DLSS_RR`,
+  `crates/leonida-gpu/src/rr.rs`, `rr/gbuffer.rs`, `rr/decode.rs` and the feature's creation and evaluation in
+  `dlss.rs`): the G-buffer found by its targets' formats, the layout of its slots, the guides decoded by a compute
+  pass, the camera taken from frame generation's record, the NGX parameters and the fallback to Super Resolution.
+  Adapted: a switch of its own beside the upscaler, off by default; no hit-distance guide and no change to the
+  title's ray-traced reflection shaders (both would change the translation); the decode pass and its shader
+  written here. VODKA's ray reconstruction (`779af6e`, GPL-3.0-or-later, skuza-oss) was read for comparison, and
+  its notes are why the title's reflection and shadow denoisers keep running under it.
 - **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only), by ivall and the XCL team: the decoder of the console
   CPU's instructions and the emulation of those a PC's CPU lacks (`crates/leonida-loader/src/console_insn.rs`)
   are based on its work, and its Direct3D 12 work was read for how the title behaves under another layer.
@@ -34,6 +52,14 @@ What Mandy takes from each project, file by file. The short list is in the READM
   `apps/leonida/src/subrender/split.rs`, its `rebind_deferred_mirror_cbvs`), without which mirrors are black, and
   its notes of what did not pay (a split of phase 25, whose doubled prologue cost more than it gained) were read for
   what is split here.
+  Its `v0.6.2` (`a712fff`, GPL-3.0-or-later) is also the source of the DualSense haptics as a whole
+  (`crates/leonida-hle/src/modules/gameinput/haptics.rs`): the `PadHaptics` stream to the pad's actuators, the pad
+  speaker's `Pad` group and route-6 patches with the police radio (`LEONIDA_DS_SPEAKER`, `LEONIDA_DS_POLICE_RADIO`,
+  off by default here), the in-game Vibration & Haptics Strength gate (`feedback.rs`, read in `settings::applying`)
+  and the pad's speaker/jack audio path in its output reports (`playstation.rs`). Written here: the F1 live gain and
+  mode, the speaker patches written only when asked for, the peak limiter (`LEONIDA_HAPTICS_LIMITER`) and the
+  clipped-sample count in the log.
+- **VODKA** (`skuza-oss/vodka`, GPL-3.0-or-later), by skuza, and **larpcity/larp** (GPL-3.0-or-later): VODKA's `05788f5`, porting larp's #2004, is the source of `LEONIDA_RT_SANITIZE` (`crates/leonida-gpu/src/rt.rs`): the quantised positions pass writing a NaN, infinite or huge vertex as a NaN vertex (an inactive triangle), and the packed index decode bounded by its buffer's size, its block records and the geometry's vertex count. Written here: one switch, on by default, over both passes, and the once-a-minute count of what they checked. Darner's (GPL-3.0-or-later) `66d7c0c5` and `8da8acbb` were read for the same speckles; they touch a reflection resolve and a skipped miss program leonida does not have.
 - **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), by skuza: the desktop launcher in
   `launcher/` comes from its `v0.4.13` launcher, renamed and put in Mandy's look. Its Streamline path at `926b76c`
   is the model of leonida's Streamline backend (`crates/leonida-gpu/src/slfg.rs`, `LEONIDA_FG_BACKEND=streamline`):
@@ -185,6 +211,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   generation (XeFG with XeLL, `crates/leonida-gpu/src/xefg.rs`) is ported from its `crates/jaxe-gpu/src/xefg.rs`.
   Intel's XeSS SDK DLLs are not part of this repository: the launcher downloads them from Intel's release, under
   Intel's own licence.
+- **larp-more-better** v0.6.2 (`a712fff`, GPL-3.0-or-later): its shown-frame cap for frame generation (`LARP_FRAME_CAP`, `pacing.rs`: the title's frames paced through Reflex's frame limiter so that base x multiplier stays under the refresh, `auto` with the `hz - hz^2/3600` margin) is the idea of `LEONIDA_FG_FRAME_CAP` (`crates/leonida-gpu/src/fgcap.rs`), and its transient tag-drop grace (`LARP_SL_TAG_DROP_GRACE`, `slfg.rs`) the idea of `LEONIDA_SL_TAG_DROP_GRACE`. Written here: both off by default, the limit kept to the multiplier DLSS-G was switched to and given again at a change, the refresh read from the screen the window is on, the grace only where a frame could have been tagged.
 - **[larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better)** (GPL-3.0-or-later): its v0.6.2 is the
   source of the workers woken as the title's main thread waits (`LEONIDA_JOIN_WAKE`) and of that
   thread's raised priority (`LEONIDA_MAIN_PRIORITY`, off by default) (`apps/leonida/src/join_wake.rs`): the idea,

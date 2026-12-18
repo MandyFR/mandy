@@ -1266,6 +1266,7 @@ static ENQUEUE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub fn enqueue_took(ns: u64, bytes: u64) {
     ENQUEUE[0].fetch_add(ns, Ordering::Relaxed);
     ENQUEUE[1].fetch_add(bytes, Ordering::Relaxed);
+    crate::submitpath::enqueue_ended();
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
@@ -4003,8 +4004,16 @@ mod tests {
                 })
             })
             .collect();
+        // Under a loaded test run the writers may be scheduled late: the
+        // flips begin once one has written, and go on past 20,000 until one
+        // found a write in flight (10 s at most), so that the test meets
+        // writes whatever the load.
+        assert!(until(|| CLOCK.load(Ordering::SeqCst) > 1), "no writer wrote within 10 s");
+        let began = std::time::Instant::now();
         let mut found = 0u64;
-        for flip in 0..20_000u32 {
+        let mut flip = 0u32;
+        while flip < 20_000 || (found == 0 && began.elapsed() < std::time::Duration::from_secs(10)) {
+            flip += 1;
             let t = CLOCK.fetch_add(1, Ordering::SeqCst);
             found += u64::from(FLIGHT.settle(true).0);
             for (i, inside) in INSIDE.iter().enumerate() {
@@ -5785,6 +5794,7 @@ mod tests {
         #[test]
         #[ignore = "GPU: needs a D3D12 device with GPU_UPLOAD heaps; run only when no game is running"]
         fn the_card_reads_what_the_wide_copy_the_unlocked_write_and_a_shared_batch_wrote() {
+            let _one = crate::cardwrite::tests::one_device_test();
             use crate::cardwrite::tests::{card_holds, devices, gpu_upload, no_debug_layer_error};
             const SIZE: u64 = 16 << 20;
             static FLIGHT: WritesInFlight = WritesInFlight::new();

@@ -19,6 +19,8 @@
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
 mod submitzones;
+mod submitpath;
+mod buswrite;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -69,6 +71,7 @@ pub mod dlssfg;
 pub mod dlssnr;
 /// NVIDIA Reflex 2 Frame Warp, experimental, off by default.
 pub mod framewarp;
+pub mod rr;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
 pub mod mfg;
@@ -128,6 +131,8 @@ mod loopreport;
 #[cfg(feature = "diagnostics")]
 mod meshreport;
 pub(crate) mod fg_notice;
+/// A cap on the frames shown with DLSS frame generation, off unless asked for.
+mod fgcap;
 mod low_commit;
 #[cfg(windows)]
 pub mod nvprofile;
