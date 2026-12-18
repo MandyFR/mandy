@@ -367,6 +367,9 @@ pub(crate) fn why_nothing() -> Option<crate::fg_notice::Why> {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
+    if held_for_optiscaler() && ASKED.load(Relaxed) != 0 {
+        return leonida_core::i18n::text("status.fg_held_optiscaler").to_owned();
+    }
     let asked = asked();
     if asked == 0 {
         return String::new();
@@ -458,9 +461,45 @@ pub(crate) fn takes_over() -> bool {
     can(Generator::Dlss) || can(Generator::Fsr)
 }
 
-/// What was asked for.
+/// What was asked for: none while held for OptiScaler ([`hold_for_optiscaler`]).
 fn asked() -> u32 {
-    ASKED.load(Relaxed)
+    held_count(HELD_FOR_OPTISCALER.load(Relaxed), ASKED.load(Relaxed))
+}
+
+/// The layer's frame generation is held off for the run: OptiScaler next to
+/// `leonida.exe` generates frames by itself, and two generators at once give
+/// frames out of step. Set at the start (`apps/leonida` `fgtools`), cleared
+/// when the player picks frame generation in the menu ([`player_chose`]).
+static HELD_FOR_OPTISCALER: AtomicBool = AtomicBool::new(false);
+
+/// The rule of [`asked`]: none while `held`, else what was asked for.
+fn held_count(held: bool, asked: u32) -> u32 {
+    if held { 0 } else { asked }
+}
+
+/// Holds the layer's frame generation off for the run, whatever is asked for
+/// ([`ask`] still keeps the count, which counts again on [`player_chose`]):
+/// none of its generators, nor Streamline, is asked for frames, so no feature,
+/// picture or swap chain of theirs is made, and the title's presents go the
+/// plain way. Reflex is the player's choice, as with frame generation off.
+pub fn hold_for_optiscaler() {
+    HELD_FOR_OPTISCALER.store(true, Relaxed);
+}
+
+/// The player picked a frame generation count in the menu while the game
+/// runs: a hold for OptiScaler ([`hold_for_optiscaler`]) is lifted, and what
+/// was asked for is taken at the next present.
+pub fn player_chose() {
+    if HELD_FOR_OPTISCALER.swap(false, Relaxed) {
+        tracing::warn!(
+            "frame generation: picked in the menu while OptiScaler generates by itself, so leonida's runs too for the rest of this session"
+        );
+    }
+}
+
+/// The layer's frame generation is held off for OptiScaler.
+pub fn held_for_optiscaler() -> bool {
+    HELD_FOR_OPTISCALER.load(Relaxed)
 }
 
 /// The generator asked for, and the count asked for within what it offers.
@@ -4448,5 +4487,20 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
         assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::held_count;
+
+    /// Held for OptiScaler, no count is asked of any generator; lifted, the
+    /// count kept is asked again.
+    #[test]
+    fn a_hold_asks_for_nothing_and_keeps_the_count() {
+        for asked in 0..=5 {
+            assert_eq!(held_count(true, asked), 0, "{asked}");
+            assert_eq!(held_count(false, asked), asked, "{asked}");
+        }
     }
 }

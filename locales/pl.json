@@ -546,6 +546,7 @@
         "status.fg_ditto_active": "DittoSR generuje {0} na każdą klatkę ({1}x).",
         "status.fg_dlss_active": "DLSS generuje {0} na każdą klatkę ({1}x).",
         "status.fg_fsr_active": "FSR generuje {0} na każdą klatkę ({1}x), za pomocą {2}.",
+        "status.fg_held_optiscaler": "Wstrzymane na tę sesję: OptiScaler sam generuje już klatki, a dwa generatory naraz powodowałyby przycięcia obrazu. Wybierz tu wartość, aby mimo to ją włączyć, albo ustaw LEONIDA_FRAME_GENERATION.",
         "status.fg_most": "Maksimum to {0}x.",
         "status.fg_mvfg_active": "MVFG generuje {0} na każdą klatkę ({1}x).",
         "status.fg_needs_upscaler": "Wymaga włączonego skalera warstwy (DLSS, FSR lub DittoSR).",

@@ -549,6 +549,7 @@
         "status.fg_ditto_active": "DittoSR generates {0} to each frame ({1}x).",
         "status.fg_dlss_active": "DLSS generates {0} to each frame ({1}x).",
         "status.fg_fsr_active": "FSR generates {0} to each frame ({1}x), by {2}.",
+        "status.fg_held_optiscaler": "Paused for this session: OptiScaler already generates frames by itself, and two generators at once would make the picture stutter. Pick a count here to run it anyway, or set LEONIDA_FRAME_GENERATION.",
         "status.fg_most": "Its most is {0}x.",
         "status.fg_mvfg_active": "MVFG generates {0} to each frame ({1}x).",
         "status.fg_needs_upscaler": "Needs the layer's upscaler (DLSS, FSR or DittoSR) on.",

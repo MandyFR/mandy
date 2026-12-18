@@ -544,6 +544,7 @@
     "status.fg_ditto_active": "DittoSR генерирует {0} кадр. на каждый кадр ({1}x).",
     "status.fg_dlss_active": "DLSS генерирует {0} кадр. на каждый кадр ({1}x).",
     "status.fg_fsr_active": "FSR генерирует {0} кадр. на каждый кадр ({1}x), {2}.",
+    "status.fg_held_optiscaler": "Приостановлено на эту сессию: OptiScaler уже сам генерирует кадры, а два генератора сразу дают рывки изображения. Выберите значение здесь, чтобы всё равно включить, или задайте LEONIDA_FRAME_GENERATION.",
     "status.fg_most": "Максимум: {0}x.",
     "status.fg_mvfg_active": "MVFG генерирует {0} кадр. на каждый кадр ({1}x).",
     "status.fg_needs_upscaler": "Требуется включённый апскейлер слоя (DLSS, FSR или DittoSR).",

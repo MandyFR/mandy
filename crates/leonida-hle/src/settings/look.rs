@@ -311,6 +311,7 @@ pub(super) fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
         Item::Opt(o) => {
             if menu::index(s.opts[o].wanted) != to && menu::offered(s, o, menu::pick(to)) {
+                menu::player_picked(s, o);
                 menu::change(s, o, menu::pick(to));
             }
         }
@@ -600,6 +601,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     while next != now && !menu::offered(s, o, menu::pick(next)) {
                         next = step(next);
                     }
+                    menu::player_picked(s, o);
                     menu::change(s, o, menu::pick(next));
                 }
             },
