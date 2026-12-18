@@ -475,12 +475,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
 fn ours(target: Target, value: Option<f64>) {
     use leonida_gpu::reflex::{self, Mode};
     match target {
-        Target::Reflex => match value {
-            Some(0.0) => reflex::set(Mode::Off),
-            Some(2.0) => reflex::set(Mode::Boost),
-            Some(_) => reflex::set(Mode::On),
-            None => reflex::set_auto(),
-        },
+        Target::Reflex => reflex::set(match value {
+            Some(0.0) => Mode::Off,
+            Some(2.0) => Mode::Boost,
+            _ => Mode::On,
+        }),
         Target::FrameGeneration => {
             leonida_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
