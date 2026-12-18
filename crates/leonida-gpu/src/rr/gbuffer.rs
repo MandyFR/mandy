@@ -12,8 +12,8 @@
 //! Only formats and the title's resource addresses are looked at here; the
 //! decode pass ([`super::decode`]) reads the texels.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 
 use crate::object::This;
 
@@ -63,6 +63,9 @@ struct Seen {
 }
 
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+/// Held by the tests that turn [`watch`] on and off.
+#[cfg(test)]
+pub(crate) static WATCH_TEST_LOCK: Mutex<()> = Mutex::new(());
 static SMALLER_PASSED: AtomicU64 = AtomicU64::new(0);
 
 /// Smaller G-buffer binds passed over since the last ask.
@@ -99,12 +102,93 @@ pub(crate) fn targets_bound(formats: &[u32; 9], slots: &[usize; 8]) {
         SMALLER_PASSED.fetch_add(1, Relaxed);
         return;
     }
+    for (target, &resource) in GUIDE_TARGETS.iter().zip(&seen.slots) {
+        target.store(resource, Relaxed);
+    }
     *kept = Some(seen);
 }
 
 /// Forgets the G-buffer seen (turned off, or the title remade its targets).
 pub(crate) fn clear() {
-    *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let mut kept = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    for target in &GUIDE_TARGETS {
+        target.store(0, Relaxed);
+    }
+    *kept = None;
+}
+
+/// The title resources of the guide slots of the G-buffer kept (0: none),
+/// read without the lock by every texture barrier entry ([`guide_slot`]).
+static GUIDE_TARGETS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+/// The guide slot (0 albedo, 1 normals, 2 specular) title resource
+/// `resource` is in, in the G-buffer kept, while binds are watched.
+pub(crate) fn guide_slot(resource: usize) -> Option<usize> {
+    if resource == 0 || !watching() {
+        return None;
+    }
+    GUIDE_TARGETS.iter().position(|target| target.load(Relaxed) == resource)
+}
+
+/// The undefined layout of a texture barrier entry, and its discard flag.
+const UNDEFINED: u32 = u32::MAX;
+const DISCARD: u32 = 1;
+
+/// Whether a title texture barrier entry (`layout` before and after, its
+/// `flags`) that takes a guide target out of use is given to the host as
+/// leaving the texture where it is (its layout, with no access after).
+///
+/// The guide decode (`super::decode`) reads these targets at the title's
+/// upscaler dispatch, after the title's own passes are done with them. Where
+/// the title takes one to the undefined layout before that dispatch, the
+/// texture may lose what it holds (a driver may drop its compression data)
+/// and ray reconstruction is guided by what is left. Kept only where nothing else can have written the memory since:
+/// no discard flag, out of a defined layout, and a texture with memory of
+/// its own (not in the alias pool's heap, `pooled`, nor placed over
+/// another, `aliased`).
+pub(crate) fn keeps_guide_layout(layout: [u32; 2], flags: u32, pooled: bool, aliased: bool) -> bool {
+    layout[0] != UNDEFINED && layout[1] == UNDEFINED && flags & DISCARD == 0 && !pooled && !aliased && switch_on()
+}
+
+/// `LEONIDA_RR_GUIDE_LAYOUT`: on unless `0` (also `off`, `false`, `no`).
+fn switch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let (on, set) = crate::perf_flags::default_on("LEONIDA_RR_GUIDE_LAYOUT");
+        tracing::info!(
+            on,
+            source = crate::perf_flags::source(set),
+            "DLSS Ray Reconstruction: guide targets kept in their layout when the title lets them go (LEONIDA_RR_GUIDE_LAYOUT)"
+        );
+        on
+    })
+}
+
+static KEPT: AtomicU64 = AtomicU64::new(0);
+static SAID_AT: AtomicU64 = AtomicU64::new(0);
+
+/// A guide target's entry was kept ([`keeps_guide_layout`]): counted, and
+/// said at most once a minute with the count since the last line.
+pub(crate) fn guide_layout_kept(slot: usize) {
+    let kept = KEPT.fetch_add(1, Relaxed) + 1;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    // From 1: 0 stands for never said.
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_secs() + 1;
+    let last = SAID_AT.load(Relaxed);
+    if said_now(last, now) && SAID_AT.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+        KEPT.fetch_sub(kept, Relaxed);
+        tracing::info!(
+            slot,
+            kept,
+            "DLSS Ray Reconstruction: the title let a guide target go before the guides were read; kept in its layout (LEONIDA_RR_GUIDE_LAYOUT=0 turns this off)"
+        );
+    }
+}
+
+/// Whether a line last said at second `last` (0: never) is said again at
+/// second `now`: the first time, then at most once a minute.
+fn said_now(last: u64, now: u64) -> bool {
+    last == 0 || now.saturating_sub(last) >= 60
 }
 
 /// Whether a G-buffer seen at frame `seen` of `size` can guide a `render`
@@ -169,6 +253,48 @@ mod tests {
         assert!(usable(100, 100 + FRESH_FRAMES, [2560, 1440], [1707, 960]).is_ok());
         assert!(usable(100, 101 + FRESH_FRAMES, [2560, 1440], [1707, 960]).is_err());
         assert!(usable(100, 100, [1280, 720], [1707, 960]).is_err());
+    }
+
+    #[test]
+    fn only_a_guide_with_memory_of_its_own_keeps_its_layout_when_let_go() {
+        let undefined = u32::MAX;
+        // Shader resource or render target, to the undefined layout: kept.
+        assert!(keeps_guide_layout([6, undefined], 0, false, false));
+        assert!(keeps_guide_layout([2, undefined], 0, false, false));
+        // With the discard flag, in the alias pool, placed over another: not.
+        assert!(!keeps_guide_layout([6, undefined], 1, false, false));
+        assert!(!keeps_guide_layout([6, undefined], 0, true, false));
+        assert!(!keeps_guide_layout([6, undefined], 0, false, true));
+        // Out of the undefined layout, or to a defined one: not.
+        assert!(!keeps_guide_layout([undefined, undefined], 0, false, false));
+        assert!(!keeps_guide_layout([undefined, 2], 0, false, false));
+        assert!(!keeps_guide_layout([2, 6], 0, false, false));
+    }
+
+    #[test]
+    fn guide_slots_follow_the_gbuffer_kept_while_watched() {
+        let _held = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (target, resource) in GUIDE_TARGETS.iter().zip([0x1000, 0x2000, 0x3000]) {
+            target.store(resource, Relaxed);
+        }
+        watch(false);
+        assert_eq!(guide_slot(0x2000), None, "not watched: no guide");
+        watch(true);
+        assert_eq!(guide_slot(0x1000), Some(0));
+        assert_eq!(guide_slot(0x3000), Some(2));
+        assert_eq!(guide_slot(0x4000), None);
+        assert_eq!(guide_slot(0), None);
+        clear();
+        assert_eq!(guide_slot(0x1000), None, "cleared: no guide");
+        watch(false);
+    }
+
+    #[test]
+    fn the_kept_line_is_said_first_then_once_a_minute() {
+        assert!(said_now(0, 1));
+        assert!(!said_now(10, 69));
+        assert!(said_now(10, 70));
+        assert!(!said_now(70, 70));
     }
 
     #[test]
