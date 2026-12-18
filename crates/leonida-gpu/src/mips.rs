@@ -2524,6 +2524,45 @@ fn card_over(figures: Option<(u64, u64, u64)>) -> bool {
     figures.is_some_and(|(used, _, target)| used > target)
 }
 
+/// `LEONIDA_TEX_COMPACT_BUDGET` (off by default; read once): with the guarded
+/// compaction on, the guard's fixed free space and quarter are replaced by
+/// [`budget_lets`].
+fn budget_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_TEX_COMPACT_BUDGET"))
+}
+
+/// The guard under `LEONIDA_TEX_COMPACT_BUDGET`: the pools' heaps, of
+/// `pooled` bytes with `taken` of them in pieces and `block` bytes each, hold
+/// at least two heaps of free space, and the card's use is past its budget
+/// (`over_budget`, before a small card's margin).
+fn budget_lets(pooled: u64, taken: u64, block: u64, over_budget: bool) -> bool {
+    block != 0 && over_budget && pooled.saturating_sub(taken) >= block.saturating_mul(2)
+}
+
+/// What the guard decides for a pass: whether it runs and whether only the
+/// budget guard let it (the fixed guard would have refused).
+#[derive(Debug, PartialEq, Eq)]
+struct Verdict {
+    runs: bool,
+    only_budget: bool,
+}
+
+/// The guard's decision with the budget switch `by_budget` as read: off, the
+/// fixed guard ([`guard_lets`]) alone; on, [`budget_lets`] in its place.
+fn guard_verdict(by_budget: bool, pooled: u64, taken: u64, block: u64, card_over: bool, over_budget: bool) -> Verdict {
+    let fixed = guard_lets(pooled, taken, card_over);
+    if !by_budget {
+        return Verdict { runs: fixed, only_budget: false };
+    }
+    let runs = budget_lets(pooled, taken, block, over_budget);
+    Verdict { runs, only_budget: runs && !fixed }
+}
+
+/// Passes the budget guard let run where the fixed guard would have
+/// refused, since the start.
+static BUDGET_ONLY: AtomicU64 = AtomicU64::new(0);
+
 /// `LEONIDA_TEX_COMPACT`'s value: `None` where unset or empty; an on word
 /// `Near`, `always` `Always`; an off word or any other word `Off`, as before
 /// the guarded switch (a word it does not take never lets that switch turn
@@ -2639,12 +2678,23 @@ fn compaction_places(mode: Compact) -> bool {
         return false;
     }
     let guarded = guarded();
+    let mut only_budget = false;
     if guarded {
         let Some([_, pooled, taken]) = crate::texheap::pools_held() else { return false };
-        if !guard_lets(pooled, taken, card_over(figures)) {
+        let over_budget = crate::cardmem::figures().is_some_and(|f| f.over_budget());
+        let verdict = guard_verdict(
+            budget_guard(),
+            pooled,
+            taken,
+            crate::texheap::block(),
+            card_over(figures),
+            over_budget,
+        );
+        if !verdict.runs {
             COMPACTED[6].fetch_add(1, Relaxed);
             return false;
         }
+        only_budget = verdict.only_budget;
     }
     let (sparse, room) = match read_listing(crate::texheap::sparse(COMPACT_HEAPS)) {
         Listing::NoSparse => return false,
@@ -2657,6 +2707,9 @@ fn compaction_places(mode: Compact) -> bool {
 
     let Some(host) = crate::host::host() else { return false };
     let Some(order) = choose(&sparse) else { return false };
+    if only_budget {
+        BUDGET_ONLY.fetch_add(1, Relaxed);
+    }
     let budget = if guarded { PassBudget::guarded(room) } else { PassBudget::new(room) };
     let placed = place_moves(host, order, budget.within(COMPACT_TIME));
     if placed.is_empty() {
@@ -2711,7 +2764,23 @@ fn window_tick(mode: Compact, spent: std::time::Duration) {
     if delta[1] != 0 || delta[3] != 0 || delta[7] != 0 {
         tracing::info!("{}", window_text(mode, guarded(), w.since.elapsed(), &delta, w.pools, next.pools, w.spent));
     }
+    if crate::phasestats::on() && budget_guard() && guarded() && delta[0] != 0 {
+        tracing::info!("{}", budget_text(&next.counts, BUDGET_ONLY.load(Relaxed)));
+    }
     *w = next;
+}
+
+/// The line of `LEONIDA_PHASE_STATS` for `LEONIDA_TEX_COMPACT_BUDGET`, since
+/// the start (`counts` as [`COMPACTED`]): passes made, bytes they moved, and
+/// the passes the budget guard let run where the fixed one would not.
+fn budget_text(counts: &[u64; 8], only_budget: u64) -> String {
+    format!(
+        "streamed textures: compaction budget guard (LEONIDA_PHASE_STATS): {} passes, {} MB moved, {} passes only the \
+         budget guard allowed",
+        counts[0],
+        counts[2] >> 20,
+        only_budget,
+    )
 }
 
 /// The text of the compaction's 5 s line: the window's passes and what
@@ -3349,7 +3418,8 @@ mod refused_tests {
 mod compact_tests {
     use super::{
         COMPACT_BYTES, COMPACT_REFUSED, COMPACT_TEXTURES, Compact, GUARD_FREE_BYTES, GUARDED_DEFAULT, GUARDED_REFUSED,
-        GUARDED_TEXTURES, Listing, Move, Name, PassBudget, READY_FRAMES, Seen, card_over, compact_pressed, drops_kept_of, guard_lets,
+        GUARDED_TEXTURES, Listing, Move, Name, PassBudget, READY_FRAMES, Seen, Verdict, budget_lets, budget_text, card_over,
+        compact_pressed, drops_kept_of, guard_lets, guard_verdict,
         member_still, parse_compact, parse_guarded, publish_each, read_listing, ready_expired, run_moves,
         single_plane_subresources, slot_window, take_window, window_step, window_text, with_guard,
     };
@@ -3677,6 +3747,55 @@ mod compact_tests {
         assert!(guard_lets(12 * b, 6 * b, true), "6 heaps of 32 MB, 192 MB free");
         assert!(guard_lets(24 * b, 18 * b, false), "192 MB free, a quarter");
         assert!(!guard_lets(42 * b, 36 * b, false), "192 MB free, not a quarter");
+    }
+
+    /// `LEONIDA_TEX_COMPACT_BUDGET`: two free heaps and the card past its
+    /// budget, whatever the quarter; off, the fixed guard decides as before.
+    #[test]
+    fn the_budget_guard_asks_two_free_heaps_and_the_card_past_its_budget() {
+        let b = 32u64 << 20;
+        assert!(!budget_lets(21 * b, 19 * b + 1, b, true), "a byte short of 2 heaps");
+        assert!(budget_lets(21 * b, 19 * b, b, true), "2 heaps free");
+        assert!(!budget_lets(21 * b, 19 * b, b, false), "2 heaps free, card within its budget");
+        assert!(!budget_lets(21 * b, 0, b, false));
+        assert!(!budget_lets(10 * b, 0, 0, true), "no known heap size");
+        assert!(!budget_lets(0, 0, b, true), "no heaps");
+    }
+
+    #[test]
+    fn the_budget_switch_off_leaves_the_fixed_guard_alone() {
+        let b = 32u64 << 20;
+        for (pooled, taken) in [(21 * b, 19 * b), (21 * b, 15 * b), (12 * b, 6 * b), (0, 0), (40 * b, 10 * b)] {
+            for card in [false, true] {
+                for budget in [false, true] {
+                    let v = guard_verdict(false, pooled, taken, b, card, budget);
+                    assert_eq!(v, Verdict { runs: guard_lets(pooled, taken, card), only_budget: false });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_budget_switch_on_replaces_the_fixed_guard_and_counts_what_only_it_allowed() {
+        let b = 32u64 << 20;
+        // 2 heaps free of 21, card past its budget: the fixed guard refuses.
+        assert_eq!(guard_verdict(true, 21 * b, 19 * b, b, true, true), Verdict { runs: true, only_budget: true });
+        // Within the budget: refused although the fixed guard would let it.
+        assert!(guard_lets(21 * b, 12 * b, true));
+        assert_eq!(guard_verdict(true, 21 * b, 12 * b, b, true, false), Verdict { runs: false, only_budget: false });
+        // Both let it: not counted.
+        assert_eq!(guard_verdict(true, 21 * b, 12 * b, b, true, true), Verdict { runs: true, only_budget: false });
+        // One heap free: neither.
+        assert_eq!(guard_verdict(true, 21 * b, 20 * b, b, true, true), Verdict { runs: false, only_budget: false });
+    }
+
+    #[test]
+    fn the_budget_line_names_passes_bytes_and_the_budget_guards_own() {
+        let mut c = [0u64; 8];
+        c[0] = 7;
+        c[2] = 96 << 20;
+        let t = budget_text(&c, 3);
+        assert!(t.contains("7 passes, 96 MB moved, 3 passes only the budget guard allowed"), "{t}");
     }
 
     /// The pressure: a pass is looked at past the target with the reserve
