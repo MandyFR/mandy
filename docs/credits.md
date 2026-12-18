@@ -207,6 +207,10 @@ What Mandy takes from each project, file by file. The short list is in the READM
   here: the route beside our NGX path (`dlssnr.rs`), the card test by name, the resolved-path check against NGX's
   folders, the DLL kept loaded instead of a stop when its imports cannot be protected again, the F1 texts, the
   launcher's button and texts, `LEONIDA_DLSS_NR_COMPAT_DIR` and the tests.
+  Its `19c68e6` (v0.7.6, GPL-3.0-or-later) is the source of the texture heaps' growth counting the copies of title
+  memory admitted onto the card since the frame's look (`LEONIDA_GROW_COUNTS_COPIES`, off,
+  `crates/leonida-gpu/src/cardmem.rs`, `may_grow`). Written here: the switch, the count of growths refused for them,
+  the sum that cannot wrap and the test.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
