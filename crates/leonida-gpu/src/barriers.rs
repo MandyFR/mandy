@@ -999,7 +999,17 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let [before, mut after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        // A ray reconstruction guide target let go before the guides are read
+        // (`crate::rr::gbuffer::keeps_guide_layout`): left in its layout.
+        if r.layout[1] == LAYOUT_UNDEFINED
+            && r.layout[0] != LAYOUT_UNDEFINED
+            && let Some(slot) = crate::rr::gbuffer::guide_slot(r.resource)
+            && crate::rr::gbuffer::keeps_guide_layout(r.layout, r.flags, copy.pooled(), crate::resource::alias_of(resource).is_some())
+        {
+            after = (before.0, ACCESS_NO_ACCESS, SYNC_NONE);
+            crate::rr::gbuffer::guide_layout_kept(slot);
+        }
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
             None => {
