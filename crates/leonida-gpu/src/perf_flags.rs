@@ -196,6 +196,18 @@ pub(crate) fn fed_stage_unlocked() -> bool {
     env_asked(&ON, "LEONIDA_FED_STAGE_UNLOCKED", "the fed heap's copies written into upload memory outside the feed's lock")
 }
 
+/// Whether, where the fed graphics heap is fed by copies under the feed's
+/// lock, its short ranges are gathered in the PC's memory and go up as one
+/// copy for each run of them that touch or overlap in the card buffer
+/// (`LEONIDA_FED_GATHER`, `crate::heapfeed`; off by default until measured
+/// in game, `1` turns it on). Not with `LEONIDA_FED_STAGE_UNLOCKED`, in
+/// place or with the heap check. Adapted from a GPL-3.0-or-later port (see
+/// docs/credits.md).
+pub(crate) fn fed_gather() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_FED_GATHER", "the fed heap's short ranges gathered and sent up as one copy a run")
+}
+
 /// Whether, where the fed graphics heap is written in place, each host
 /// submission waits ahead of its lists for the writes in place that began
 /// before it, and for their store fence (`LEONIDA_FED_INPLACE_WAIT`,
