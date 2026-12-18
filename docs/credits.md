@@ -445,3 +445,6 @@ What Mandy takes from each project, file by file. The short list is in the READM
   `crates/larp-gpu/src/planes.rs`) divides the interface plane by its alpha before the sRGB to PQ conversion and
   weights it again after, which `crates/leonida-gpu/src/planes.rs` now does for the interface laid over an HDR10
   picture (a texel of alpha 0 adds nothing).
+- **larp-more-better** v0.6.2 (GPL-3.0-or-later): it tells the player that
+  Windows' hardware-accelerated GPU scheduling is off when Streamline refuses frame generation; the idea of that
+  notice is from it, and `crates/leonida-gpu/src/fg_notice.rs` has its own wording and code.

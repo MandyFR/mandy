@@ -179,6 +179,8 @@ struct Functions {
 
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
 /// slInit said DLSS-G and Reflex are supported on this adapter.
+/// Streamline refused a feature because Windows' hardware GPU scheduling is off.
+static HWS_OFF: AtomicBool = AtomicBool::new(false);
 static SUPPORTED: AtomicBool = AtomicBool::new(false);
 /// The device was handed over and the functions found.
 static FG_READY: AtomicBool = AtomicBool::new(false);
@@ -354,7 +356,10 @@ pub(crate) fn init() {
         let began = std::time::Instant::now();
         match load_and_init() {
             Ok(()) => tracing::info!(ms = began.elapsed().as_millis() as u64, "Streamline: started"),
-            Err(why) => fell_back(Fallback::Failed(why)),
+            Err(why) => {
+                let code = HWS_OFF.load(Acquire).then_some(abi::RESULT_OS_DISABLED_HWS);
+                fell_back(Fallback::for_refusal(code, why));
+            }
         }
     });
 }
@@ -433,6 +438,9 @@ fn load_and_init() -> Result<(), String> {
             tracing::info!(requirements = needs, "Streamline: {name} is supported on this GPU");
             true
         } else {
+            if code == abi::RESULT_OS_DISABLED_HWS {
+                HWS_OFF.store(true, Release);
+            }
             tracing::warn!(requirements = needs, "Streamline: {name} is not supported here: {} ({code})", abi::result_name(code));
             false
         }
