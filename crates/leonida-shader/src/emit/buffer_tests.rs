@@ -3912,13 +3912,43 @@ mod image_rule_tests {
 
         let (_, ops0) = lower_cs_wave64(&w, 0, Lowering::default());
         let (_, ops1) = lower_cs_wave64(&w, 0, Lowering { decal_finite_math: 1, ..Lowering::default() });
-        let (_, ops2) = lower_cs_wave64(&w, 0, Lowering { decal_finite_math: 2, ..Lowering::default() });
         let c0 = ops0.iter().filter(|o| o.contains("isSpecialFloat")).count();
         let c1 = ops1.iter().filter(|o| o.contains("isSpecialFloat")).count();
-        let c2 = ops2.iter().filter(|o| o.contains("isSpecialFloat")).count();
         assert_eq!(c0, 0, "default lowering must not emit decal finite guards");
         assert!(c1 >= 3, "decal_finite_math=1 must guard rsq and sqrt (got {c1})");
-        assert!(c2 > c1, "decal_finite_math=2 must also guard rcp (got {c2} vs {c1})");
+    }
+
+    /// Ahead of the words `lower_cs_wave64` is given: `s_mov_b32` and `s_load_dwordx4`.
+    const DECAL_TEST_PROLOGUE_BYTES: usize = 4 + 8;
+
+    /// The decal reciprocal guard applies only at the machine offsets it lists: the other
+    /// reciprocals of the program stay plain `1/x`, as on the console.
+    #[test]
+    fn decal_reciprocal_guard_only_at_listed_offsets() {
+        let mut w = vec![
+            vop1(0x2a, 2, v(0)), // v_rcp_f32 v2, v0
+            vop1(0x2a, 4, v(2)), // v_rcp_f32 v4, v2
+            vop1(0x2a, 5, v(4)), // v_rcp_f32 v5, v4
+            vop1(0x01, 3, int(0)),
+        ];
+        w.extend(mubuf_store_raw(5, 3, 0));
+        const P: usize = DECAL_TEST_PROLOGUE_BYTES;
+        let one: &'static [usize] = &[P + 4];
+        let two: &'static [usize] = &[P, P + 8];
+        let count = |lowering: Lowering| {
+            let (_, ops) = lower_cs_wave64(&w, 0, lowering);
+            ops.iter().filter(|o| o.contains("isSpecialFloat")).count()
+        };
+        let none = count(Lowering::default());
+        let level1 = count(Lowering { decal_finite_math: 1, ..Lowering::default() });
+        let guard1 = count(Lowering { decal_guarded_reciprocals: one, ..Lowering::default() });
+        let guard2 = count(Lowering { decal_guarded_reciprocals: two, ..Lowering::default() });
+        let off_site = count(Lowering { decal_guarded_reciprocals: &[1, 2, 3], ..Lowering::default() });
+        assert_eq!(none, 0, "no guard without the list");
+        assert_eq!(level1, 0, "the rsq/sqrt level must not guard reciprocals");
+        assert!(guard1 > 0, "a listed reciprocal is guarded");
+        assert_eq!(guard2, 2 * guard1, "each listed reciprocal is guarded, and only those");
+        assert_eq!(off_site, 0, "offsets that name no reciprocal guard nothing");
     }
 
     #[test]

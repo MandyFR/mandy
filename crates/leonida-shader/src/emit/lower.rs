@@ -900,8 +900,10 @@ struct Lower<'a> {
     submerged_volume_columns: bool,
     /// Entry-block `pixelUV` IR values `(x, y)` captured for `submerged_volume_columns`.
     submerged_pixel_uv: Option<(Value, Value)>,
-    /// `by_hash::DECAL_FINITE_MATH`: 0 off, 1 guard `rsq`/`sqrt`, 2 guard `rsq`/`sqrt`/`rcp`.
+    /// `by_hash::DECAL_FINITE_MATH`: 0 off, 1 guard `rsq`/`sqrt`.
     decal_finite_math: u8,
+    /// `by_hash::DECAL_GUARDED_RECIPROCALS`: the machine offsets of the `v_rcp_f32` guarded.
+    decal_guarded_reciprocals: &'static [usize],
     /// The constants read through root constant buffers ([`select_root_constants`]), and of each
     /// register read so far, its handle and its constants' first row there.
     root_constants: std::collections::BTreeMap<(u8, u16), super::RootConstants>,
@@ -4891,6 +4893,7 @@ impl<'a> Lower<'a> {
             submerged_volume_columns: super::by_hash::current_lowering().submerged_volume_columns,
             submerged_pixel_uv: None,
             decal_finite_math: super::by_hash::current_lowering().decal_finite_math,
+            decal_guarded_reciprocals: super::by_hash::current_lowering().decal_guarded_reciprocals,
             root_constants: select_root_constants(x, &fixed.descriptors, &fixed.scalar),
             root_rows: HashMap::new(),
             ray_queries: HashMap::new(),
@@ -13454,7 +13457,7 @@ impl<'a> Lower<'a> {
                     r
                 };
                 let mut r = r;
-                if self.decal_finite_math >= 2 {
+                if self.decal_guarded_reciprocals.contains(&inst.machine.offset) {
                     let zero = self.s.m.f32(0);
                     let nz = self.s.m.cmp(c, pred::ONE, a, zero);
                     let fin = self.s.op(c, "isSpecialFloat.f32", Attr::ReadNone, self.s.t.i1, 10, &[a]);
