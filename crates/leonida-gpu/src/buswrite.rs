@@ -44,9 +44,9 @@
 //! ends every other thread at the process's exit), pushes are refused and a
 //! wait writes what is left itself: a submission never waits on a writer
 //! that stopped. (A thread ended while it held one of the writer's locks,
-//! which it holds only for a few instructions, leaves that lock taken, as
-//! any lock at the process's exit: the loader's deadline for the exit then
-//! ends the process.)
+//! which it holds only briefly (a few instructions, or one fence signal, a
+//! kernel call), leaves that lock taken, as any lock at the process's exit:
+//! the loader's deadline for the exit then ends the process.)
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

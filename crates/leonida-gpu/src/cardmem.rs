@@ -816,7 +816,7 @@ fn budget_why(f: &Figures) -> String {
 const SMALL_DEFAULTS_MIN_MB: u64 = 2048;
 /// Up to this dedicated memory (8.5 GiB, in MiB) a card gets the small-card
 /// defaults: 8 GB cards and smaller.
-const SMALL_DEFAULTS_MAX_MB: u64 = 8704;
+pub(crate) const SMALL_DEFAULTS_MAX_MB: u64 = 8704;
 /// The textures' heap size on a small card, in MiB.
 const SMALL_TEXHEAP_BLOCK_MB: u64 = 32;
 /// The words `LEONIDA_TEXHEAP_BLOCK_MB` takes.
@@ -939,14 +939,23 @@ fn heap_defaults_from(
     HeapDefaults { texheap_block_mb, texheap_why, spare_trim, spare_trim_why, card: said }
 }
 
+/// A card from its own memory in bytes (`bytes`, 0 where it is not known)
+/// and whether it shares the PC's memory (`uma`, `None` where the query
+/// failed): `None` where either is not known (under 1 MiB counts as 0).
+pub(crate) fn card_memory(bytes: u64, uma: Option<bool>) -> Option<CardMemory> {
+    let mb = bytes >> 20;
+    let uma = uma?;
+    (mb != 0).then_some(CardMemory { mb, uma })
+}
+
 /// The host's card: its own memory as the device's adapter gives it
 /// (`Host::adapter_memory`) and whether the device is UMA (`Host::is_uma`).
-/// `None` before the host is made, or where either is not known.
-fn host_card() -> Option<CardMemory> {
+/// `None` before the host is made, or where either is not known. The host's
+/// making builds its card the same way (`Host::create`, for the bus
+/// writer's switch).
+pub(crate) fn host_card() -> Option<CardMemory> {
     let host = crate::host::host_if_initialized()?;
-    let mb = host.adapter_memory() >> 20;
-    let uma = host.is_uma()?;
-    (mb != 0).then_some(CardMemory { mb, uma })
+    card_memory(host.adapter_memory(), host.is_uma())
 }
 
 /// The card's own memory in MiB, for a default that goes by the card; `None` before the host is made, or where it is
@@ -993,7 +1002,7 @@ pub(crate) fn heap_defaults() -> HeapDefaults {
 mod heap_defaults_tests {
     use std::ffi::OsStr;
 
-    use super::{CardMemory, CardSaid, DefaultWhy, HeapDefaults, SpareTrim, heap_defaults_from};
+    use super::{CardMemory, CardSaid, DefaultWhy, HeapDefaults, SMALL_DEFAULTS_MAX_MB, SpareTrim, card_memory, heap_defaults_from};
 
     const GB: u64 = 1024;
 
@@ -1100,6 +1109,21 @@ mod heap_defaults_tests {
         assert_eq!((d.texheap_block_mb, d.spare_trim, d.card), (16, SpareTrim::All, CardSaid::NotRead));
         // One unset: it is asked.
         assert_eq!(from(Some("16"), None, None).card, CardSaid::NotKnown);
+    }
+
+    /// A card is known from its own memory in bytes, in whole MiB, and
+    /// whether it is UMA; not where its memory is 0 (under 1 MiB: the
+    /// adapter not asked, or its description failed) or the UMA query
+    /// failed.
+    #[test]
+    fn a_card_is_known_with_its_memory_and_whether_it_is_uma() {
+        assert_eq!(card_memory(24 << 30, Some(false)), card(24 * GB));
+        assert_eq!(card_memory((8 << 30) + (512 << 20) + 4095, Some(false)), card(8 * GB + 512), "whole MiB");
+        assert_eq!(card_memory(512 << 20, Some(true)), Some(CardMemory { mb: 512, uma: true }));
+        assert_eq!(card_memory(0, Some(false)), None, "memory not known");
+        assert_eq!(card_memory((1 << 20) - 1, Some(false)), None, "under 1 MiB");
+        assert_eq!(card_memory(24 << 30, None), None, "UMA not known");
+        assert_eq!(SMALL_DEFAULTS_MAX_MB, 8 * GB + 512, "the bus writer's line too (crate::perf_flags::writer_choice)");
     }
 }
 

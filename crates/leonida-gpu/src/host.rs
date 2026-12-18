@@ -1729,16 +1729,31 @@ mod graphics_queue_calls_tests {
     /// submissions then wait at their sends on the CPU.
     #[test]
     fn the_writers_fence_is_made_only_with_both_switches_and_never_fails_the_host() {
-        let create = &host_fn_lf("create");
-        let guard = once(
-            create,
-            "!cfg!(feature = \"diagnostics\")\n            && crate::perf_flags::hostcopy_inplace()\n            && crate::perf_flags::hostcopy_inplace_async()\n            && crate::perf_flags::buswrite_gpu_wait()",
-        );
-        let made = once(create, "device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok()");
-        let given = once(create, ".filter(|f| crate::buswrite::HOST_COPIES.gpu_fence(Box::new(crate::buswrite::WriterFence(f.clone())), crate::buswrite::WATCH))");
-        let fallback = once(create, "crate::buswrite::HOST_COPIES.wait_at_send();\n            }\n            fence");
+        // Compared with the white space squeezed: a new layout of the same call is no change.
+        let create = &squeezed(&host_fn_lf("create"));
+        let at = |what: &str| once(create, &squeezed(what));
+        let route = at("let bus_writer = bus_writer_route(
+            cfg!(feature = \"diagnostics\"),
+            crate::perf_flags::hostcopy_inplace(),
+            gpu_upload_heaps(&device),
+            on_wine(),
+            || crate::perf_flags::hostcopy_inplace_async_for(card),
+            crate::perf_flags::hostcopy_inplace_async_away,
+        );");
+        let guard = at("let writer_fence = if bus_writer && crate::perf_flags::buswrite_gpu_wait() {");
+        assert!(route < guard);
+        assert_eq!(create.matches("hostcopy_inplace_async").count(), 2, "the writer's switch decided through the route alone");
+        assert!(!create.contains("crate::perf_flags::hostcopy_inplace_async()"), "never without the card");
+        let made = at("device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok()");
+        let given = at(".filter(|f| crate::buswrite::HOST_COPIES.gpu_fence(Box::new(crate::buswrite::WriterFence(f.clone())), crate::buswrite::WATCH))");
+        let fallback = at("crate::buswrite::HOST_COPIES.wait_at_send(); } fence");
         assert!(guard < made && made < given && given < fallback);
-        once(create, "            writer_fence,\n");
+        at("writer_fence, tiles_fence,");
+    }
+
+    /// `text` with every run of white space made one space.
+    fn squeezed(text: &str) -> String {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
     /// A host submission not finished after 5 s says where the bus writer
@@ -1763,10 +1778,132 @@ mod graphics_queue_calls_tests {
         let create = &host_fn_lf("create");
         let guard = once(
             create,
-            "if !cfg!(feature = \"diagnostics\")\n            && crate::perf_flags::hostcopy_inplace_async()\n            && crate::perf_flags::buswrite_wait_at_send()\n        {\n            crate::buswrite::HOST_COPIES.wait_at_send();\n        }",
+            "if bus_writer && crate::perf_flags::buswrite_wait_at_send() {\n            crate::buswrite::HOST_COPIES.wait_at_send();\n        }",
         );
         assert_eq!(create.matches("buswrite_wait_at_send()").count(), 1, "the switch asked there alone");
         let _ = guard;
+    }
+
+    /// The bus writer's route: only where host copies are written in place
+    /// in `GPU_UPLOAD` heaps (the switch on, such heaps, not under Wine),
+    /// never in diagnostics builds; the writer's switch is asked only there.
+    /// Elsewhere (except in diagnostics builds, which neither ask nor say
+    /// anything of the writer), the route says why it turns the host away
+    /// (the first of: in place off, no such heaps, Wine), so that the host
+    /// settles the switch off and says so, never on.
+    #[test]
+    fn the_bus_writer_is_asked_for_only_where_host_copies_can_be_written_in_place() {
+        use crate::perf_flags::WriterAway::{InPlaceOff, NoGpuUploadHeaps, Wine};
+        // (diagnostics, in place, GPU_UPLOAD heaps, Wine) -> asked, turned away because
+        let cases = [
+            ((false, true, true, false), true, None),
+            ((true, true, true, false), false, None),
+            ((true, false, false, true), false, None),
+            ((false, false, true, false), false, Some(InPlaceOff)),
+            ((false, true, false, false), false, Some(NoGpuUploadHeaps)),
+            ((false, true, true, true), false, Some(Wine)),
+            ((false, false, false, true), false, Some(InPlaceOff)),
+            ((false, true, false, true), false, Some(NoGpuUploadHeaps)),
+        ];
+        for ((diagnostics, inplace, gpu_upload, wine), asks, why) in cases {
+            for switch in [false, true] {
+                let asked = std::cell::Cell::new(false);
+                let away = std::cell::Cell::new(None);
+                let on = super::bus_writer_route(
+                    diagnostics,
+                    inplace,
+                    gpu_upload,
+                    wine,
+                    || {
+                        asked.set(true);
+                        switch
+                    },
+                    |w| assert!(away.replace(Some(w)).is_none(), "said once"),
+                );
+                assert_eq!(asked.get(), asks, "{diagnostics} {inplace} {gpu_upload} {wine}");
+                assert_eq!(on, asks && switch, "{diagnostics} {inplace} {gpu_upload} {wine} {switch}");
+                assert_eq!(away.get(), why, "{diagnostics} {inplace} {gpu_upload} {wine}");
+            }
+        }
+    }
+
+    /// A host the route turns away settles the writer's one decision off
+    /// (`crate::perf_flags::writer_away`), reading neither the variable nor
+    /// the card; the asks after it (`crate::shadow::at_submission`'s, at
+    /// every submission with an open use) get off and read nothing either.
+    /// Where the route asks, the switch is decided as before, with the card.
+    #[test]
+    fn a_host_the_route_turns_away_settles_the_writer_off_reading_nothing() {
+        use crate::perf_flags::{writer_asked, writer_away, writer_decided};
+        use std::sync::OnceLock;
+        for (inplace, gpu_upload, wine) in [(false, true, false), (true, false, false), (true, true, true)] {
+            let cell = OnceLock::new();
+            let on = super::bus_writer_route(false, inplace, gpu_upload, wine, || panic!("the switch asked"), |why| {
+                writer_away(&cell, why);
+            });
+            assert!(!on);
+            assert_eq!(cell.get(), Some(&false), "{inplace} {gpu_upload} {wine}: settled off");
+            assert!(!writer_asked(
+                &cell,
+                || panic!("the variable read"),
+                || panic!("the host asked"),
+                || panic!("the card read")
+            ));
+        }
+        for (card, decided) in [(24576, true), (8192, false)] {
+            let cell = OnceLock::new();
+            let card = Some(crate::cardmem::CardMemory { mb: card, uma: false });
+            let on = super::bus_writer_route(false, true, true, false, || writer_decided(&cell, || None, || card), |why| {
+                panic!("turned away: {why:?}")
+            });
+            assert_eq!((on, cell.get()), (decided, Some(&decided)), "{card:?}");
+        }
+    }
+
+    /// The host's making asks the writer's switch with its card: its own
+    /// memory from the adapter's description and whether the device is UMA
+    /// (the query `Host::is_uma` makes), built as `crate::cardmem::host_card`
+    /// builds it (`crate::cardmem::card_memory`), and only where the route
+    /// asks the switch (a closure: not read where the variable is set).
+    #[test]
+    fn the_writers_switch_is_asked_with_the_hosts_card() {
+        let create = &squeezed(&host_fn_lf("create"));
+        let at = |what: &str| once(create, &squeezed(what));
+        let desc = at("let desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());");
+        let card = at(
+            "let card = || crate::cardmem::card_memory(desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory as u64), device_uma(&device));",
+        );
+        let route = at("let bus_writer = bus_writer_route(");
+        assert!(desc < card && card < route, "the card known before the route");
+        assert_eq!(create.matches("let card").count(), 1, "no other card shadows it before the route");
+        let uma = &host_fn_lf("is_uma");
+        once(uma, "device_uma(&self.device)");
+        assert!(!uma.contains("D3D12_FEATURE_ARCHITECTURE1"), "the UMA query is not repeated there");
+        let query = &squeezed(&host_fn_lf("device_uma"));
+        once(query, "D3D12_FEATURE_ARCHITECTURE1");
+        once(query, "uma_answer(asked.is_ok(), a.UMA.as_bool())");
+        assert!(!create.contains("D3D12_FEATURE_ARCHITECTURE1"), "nor in the host's making");
+    }
+
+    /// The UMA query's answer: whether the device shares the PC's memory
+    /// where the query worked, not known (`None`) where it failed, whatever
+    /// the struct holds then: an APU whose query failed is not taken for a
+    /// discrete card (whose own memory could turn the bus writer on).
+    #[test]
+    fn the_uma_answer_is_not_known_where_the_query_failed() {
+        assert_eq!(super::uma_answer(true, true), Some(true));
+        assert_eq!(super::uma_answer(true, false), Some(false));
+        assert_eq!(super::uma_answer(false, false), None);
+        assert_eq!(super::uma_answer(false, true), None);
+    }
+
+    /// The `GPU_UPLOAD` query is one function, for the writer's route and
+    /// for the kind of card memory the CPU maps.
+    #[test]
+    fn the_gpu_upload_query_is_shared() {
+        let kind = &host_fn_lf("card_mapped_kind");
+        once(kind, "if gpu_upload_heaps(&self.device) {");
+        assert!(!kind.contains("D3D12_FEATURE_D3D12_OPTIONS16"), "the query is not repeated there");
     }
 
     /// A submission's own uploads of objects its lists used under an open
@@ -4541,17 +4678,33 @@ fn create() -> windows::core::Result<Host> {
             ..Default::default()
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        // Where asked, host queues wait for the bus writer on a fence it
-        // signals ([`Host::behind_writer`]), not the submitting thread on the
-        // CPU; only with the writer, which diagnostics builds never use (nor
-        // ask its switches). A fence that cannot be made, or a watch that
-        // cannot be started, never fails the host: the submissions wait for
-        // the writer at their sends on the CPU (said).
-        let writer_fence = if !cfg!(feature = "diagnostics")
-            && crate::perf_flags::hostcopy_inplace()
-            && crate::perf_flags::hostcopy_inplace_async()
-            && crate::perf_flags::buswrite_gpu_wait()
-        {
+        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
+            .ok();
+        let desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        // The card as `crate::cardmem::host_card` gives it once the host is
+        // made: its own memory and whether it shares the PC's memory.
+        let card = || crate::cardmem::card_memory(desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory as u64), device_uma(&device));
+        // The bus writer only where host copies can be written in place
+        // ([`bus_writer_route`]): elsewhere neither its fence nor its watch,
+        // and its switches are not asked. Its switch is decided here for the
+        // run, with the card (unset: on only for discrete cards over
+        // 8.5 GiB, `crate::perf_flags::writer_choice`), or settled off where
+        // the host is turned away (the line says off, and why).
+        let bus_writer = bus_writer_route(
+            cfg!(feature = "diagnostics"),
+            crate::perf_flags::hostcopy_inplace(),
+            gpu_upload_heaps(&device),
+            on_wine(),
+            || crate::perf_flags::hostcopy_inplace_async_for(card),
+            crate::perf_flags::hostcopy_inplace_async_away,
+        );
+        // With the writer (`LEONIDA_BUSWRITE_GPU_WAIT`, on by default), host
+        // queues wait for it on a fence it signals ([`Host::behind_writer`]),
+        // not the submitting thread on the CPU. A fence that cannot be made,
+        // or a watch that cannot be started, never fails the host: the
+        // submissions wait for the writer at their sends on the CPU (said).
+        let writer_fence = if bus_writer && crate::perf_flags::buswrite_gpu_wait() {
             let fence = device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok();
             let fence = fence.filter(|f| crate::buswrite::HOST_COPIES.gpu_fence(Box::new(crate::buswrite::WriterFence(f.clone())), crate::buswrite::WATCH));
             if fence.is_none() {
@@ -4565,10 +4718,6 @@ fn create() -> windows::core::Result<Host> {
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
-            .ok();
-        let desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
         let vendor = desc.as_ref().map(|d| d.VendorId);
         let nvidia = vendor == Some(0x10de);
         crate::show_queue::card(nvidia);
@@ -4627,12 +4776,8 @@ fn create() -> windows::core::Result<Host> {
         crate::antilag::start(&device, vendor == Some(0x1002), on_wine());
         // Where asked, host submissions wait for the bus writer where their
         // lists are sent ([`Host::behind_writer`]), not before they prepare
-        // them; only with the writer, which diagnostics builds never use
-        // (nor ask its switches).
-        if !cfg!(feature = "diagnostics")
-            && crate::perf_flags::hostcopy_inplace_async()
-            && crate::perf_flags::buswrite_wait_at_send()
-        {
+        // them; only with the writer ([`bus_writer_route`]).
+        if bus_writer && crate::perf_flags::buswrite_wait_at_send() {
             crate::buswrite::HOST_COPIES.wait_at_send();
         }
         tracing::info!("host device: D3D12 device made");
@@ -17065,6 +17210,71 @@ fn say_half_pairs((warn, line): (bool, String)) {
     }
 }
 
+/// Whether `device` has `GPU_UPLOAD` heaps (`GPUUploadHeapSupported`):
+/// card memory the CPU maps, with a large BAR (ReBAR).
+pub(crate) fn gpu_upload_heaps(device: &ID3D12Device) -> bool {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut options).cast(), size_of_val(&options) as u32)
+    };
+    asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+}
+
+/// Whether `device` shares the PC's memory
+/// (`D3D12_FEATURE_ARCHITECTURE1.UMA`): an APU or integrated GPU. `None` if
+/// the query fails. [`Host::is_uma`], and the host's making before there is
+/// a host (the bus writer's switch).
+fn device_uma(device: &ID3D12Device) -> Option<bool> {
+    let mut a = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+    // SAFETY: a plain query into a struct of its size (node 0).
+    let asked = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, (&raw mut a).cast(), size_of_val(&a) as u32) };
+    uma_answer(asked.is_ok(), a.UMA.as_bool())
+}
+
+/// The UMA query's answer: `uma` where the query worked (`asked`), not
+/// known otherwise, whatever the struct then holds.
+fn uma_answer(asked: bool, uma: bool) -> Option<bool> {
+    asked.then_some(uma)
+}
+
+/// Whether this host uses the bus writer (`crate::buswrite`): only where
+/// host copies are written in place (`inplace`, `LEONIDA_HOSTCOPY_INPLACE`)
+/// in `GPU_UPLOAD` heaps (`gpu_upload`), not under Wine (`wine`) nor with
+/// the NVAPI route (no such heaps), and never in diagnostics builds (their
+/// check hashes the bytes at the title's events). Its switch (`asked`,
+/// `LEONIDA_HOSTCOPY_INPLACE_ASYNC`; unset, on only for discrete cards over
+/// 8.5 GiB) is asked only there. Elsewhere (except in diagnostics builds,
+/// which say nothing of the writer), `away` is told why (the first of: in place
+/// off, no such heaps, Wine), and the host settles the switch off with it
+/// (`crate::perf_flags::hostcopy_inplace_async_away`): a host that can never
+/// use the writer neither makes its fence and watch nor says it is on; its
+/// line says off, and why.
+fn bus_writer_route(
+    diagnostics: bool,
+    inplace: bool,
+    gpu_upload: bool,
+    wine: bool,
+    asked: impl FnOnce() -> bool,
+    away: impl FnOnce(crate::perf_flags::WriterAway),
+) -> bool {
+    use crate::perf_flags::WriterAway;
+    if diagnostics {
+        return false;
+    }
+    let why = if !inplace {
+        WriterAway::InPlaceOff
+    } else if !gpu_upload {
+        WriterAway::NoGpuUploadHeaps
+    } else if wine {
+        WriterAway::Wine
+    } else {
+        return asked();
+    };
+    away(why);
+    false
+}
+
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
@@ -21148,12 +21358,7 @@ impl Host {
     /// [`Self::adapter_memory`] is RAM reserved in the BIOS. `None` if the
     /// query fails.
     pub(crate) fn is_uma(&self) -> Option<bool> {
-        let mut a = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
-        // SAFETY: a plain query into a struct of its size (node 0).
-        let asked = unsafe {
-            self.device.CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, (&raw mut a).cast(), size_of_val(&a) as u32)
-        };
-        asked.is_ok().then_some(a.UMA.as_bool())
+        device_uma(&self.device)
     }
 
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
@@ -21371,16 +21576,7 @@ impl Host {
         use crate::cardwrite::MappedKind;
         static KIND: OnceLock<Option<MappedKind>> = OnceLock::new();
         *KIND.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            // SAFETY: a plain query into a struct of its size.
-            let asked = unsafe {
-                self.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS16,
-                    (&raw mut options).cast(),
-                    size_of_val(&options) as u32,
-                )
-            };
-            if asked.is_ok() && options.GPUUploadHeapSupported.as_bool() {
+            if gpu_upload_heaps(&self.device) {
                 tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
                 crate::nvapi::note_status("D3D12 GPU_UPLOAD already active (CVV not needed)");
                 Some(MappedKind::GpuUpload)
