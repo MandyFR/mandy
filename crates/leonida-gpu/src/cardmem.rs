@@ -24,7 +24,10 @@
 //! how long copies of windows in the card's memory are kept, the alias
 //! pool's sharing) then goes by that lower budget, where a real small card
 //! goes by the system's, and the title's automatic stream budget goes by
-//! the card's own memory, so a large card gets none.
+//! the card's own memory, so a large card gets none. A system budget of 0
+//! is not a card full at any use: a discrete card's own memory stands in
+//! for it, or the launch's budget where that is not known, or nothing
+//! ([`figures_of`]).
 //!
 //! **A small card's margin.** On a card with under [`LARGE_CARD_MEMORY`]
 //! of its own memory (8 GB cards and smaller, [`small_card`]), the budget
@@ -143,9 +146,11 @@ pub(crate) struct Figures {
     /// memory are kept ([`Self::before_margin`], `crate::shadow`) and the
     /// alias pool's sharing ([`share_pool`]).
     pub(crate) unplanned: u64,
-    /// The system's own budget.
+    /// The system's own budget (0: the card's own memory or the launch's
+    /// budget stands in for it, [`figures_of`]).
     pub(crate) system: u64,
-    /// What a small card's margin took off the system's budget (0: none).
+    /// What a small card's margin took off the system's budget, or off the
+    /// card's own memory in its place (0: none).
     pub(crate) margin: u64,
     /// The card's own memory in use, by the system's count.
     pub(crate) used: u64,
@@ -371,16 +376,125 @@ fn margin_said(system: u64, physical: u64, small: bool, margin: u64) -> String {
 /// launch's `asked` budget (0: none), on a card found `small` with a margin
 /// of `margin` bytes: the planned budget ([`planned`]), or the launch's
 /// where that is lower.
-fn figures_of(system: u64, used: u64, asked: u64, small: bool, margin: u64) -> Figures {
-    let budget = planned(system, small, margin);
+///
+/// A system budget of 0 is not taken as one: under it every byte in use is
+/// over the target and the budget, and the planners would act as if the
+/// card were full. The card's own memory, `card` bytes (0: not known),
+/// stands in for it, under the same rules as a system budget: less a small
+/// card's margin (small by that memory, [`small_card`]; `small` is decided
+/// at the first budget above 0 the system gives) and lowered by the
+/// launch's. A discrete card's only ([`card_stand_in`]): with that not
+/// known, or an integrated GPU's, the launch's budget stands in, with no
+/// margin taken off it; with no budget asked, there are no figures
+/// (`None`), as where the system reports none, and nothing bounds the
+/// layer's use of the card ([`zero_budget_said`]). `card` is not read where
+/// the system's budget is above 0.
+fn figures_of(system: u64, used: u64, asked: u64, card: u64, small: bool, margin: u64) -> Option<Figures> {
+    let (from, small) = match (system, card) {
+        (0, 0) => {
+            return (asked != 0).then_some(Figures {
+                budget: asked,
+                unplanned: asked,
+                system,
+                margin: 0,
+                used,
+            });
+        }
+        (0, card) => (card, small_card(card)),
+        (system, _) => (system, small),
+    };
+    let budget = planned(from, small, margin);
     let lower = |b: u64| if asked == 0 { b } else { b.min(asked) };
-    Figures {
+    Some(Figures {
         budget: lower(budget),
-        unplanned: lower(system),
+        unplanned: lower(from),
         system,
-        margin: system - budget,
+        margin: from - budget,
         used,
+    })
+}
+
+/// The figures of one look at the system ([`look`]): from its answer `video`
+/// (`Host::video_memory`: the budget, then the use; `None`: no figures), the
+/// launch's budget as `asked` holds it ([`ASKED`]), the card's own memory
+/// and whether it is the PC's from `card` (asked only where the system's
+/// budget is 0, [`card_stand_in`]), whether the card
+/// is small from `small` (asked only where it is above 0, [`small`]) and the
+/// margin ([`figures_of`]). With them, the log's line for a system budget of
+/// 0 ([`zero_budget_said`]) where it is due: once for `said`.
+fn figures_seen(
+    video: Option<[u64; 4]>,
+    asked: &AtomicU64,
+    card: impl FnOnce() -> (u64, Option<bool>),
+    small: impl FnOnce(u64) -> bool,
+    margin: u64,
+    said: &std::sync::Once,
+) -> (Option<Figures>, Option<String>) {
+    let Some([system, used, ..]) = video else { return (None, None) };
+    let asked = asked.load(Relaxed);
+    let card = if system == 0 {
+        let (memory, uma) = card();
+        card_stand_in(memory, uma)
+    } else {
+        0
+    };
+    let mut line = None;
+    if system == 0 {
+        said.call_once(|| line = Some(zero_budget_said(asked, card, margin)));
     }
+    let small = system != 0 && small(system);
+    (figures_of(system, used, asked, card, small, margin), line)
+}
+
+/// The card's own memory as it may stand in for a system budget of 0
+/// ([`figures_of`]): `memory` bytes (`Host::adapter_memory`; 0: not known)
+/// on a discrete card (`uma`, `Host::is_uma`: `Some(false)`). On an
+/// integrated GPU or an APU it is RAM the BIOS reserves (often 128 to
+/// 512 MB, far under what the layer uses), and the card would be full at
+/// any use: 0 there, as not known, and where whether the card is one is not
+/// known.
+fn card_stand_in(memory: u64, uma: Option<bool>) -> u64 {
+    if uma == Some(false) { memory } else { 0 }
+}
+
+/// The log's line for a system budget of 0 ([`figures_of`]), with the
+/// launch's `asked` budget, the card's own memory as it stands in, `card`
+/// bytes ([`card_stand_in`]; 0 each: none, not known) and the margin: what
+/// the layer goes by then, the budget it plans with, and a small card's
+/// margin where one is taken off.
+fn zero_budget_said(asked: u64, card: u64, margin: u64) -> String {
+    let said = "card memory: the system reports a budget of 0 for the card's memory; the layer goes by";
+    let mb = |b: u64| b >> 20;
+    let unknown = "the card's own memory is not known or is the PC's (an integrated GPU)";
+    let Some(f) = figures_of(0, 0, asked, card, false, margin) else {
+        return format!(
+            "{said} no budget, as {unknown}: nothing bounds its use of the card (--card-budget names a budget)"
+        );
+    };
+    let plans = mb(f.budget);
+    if card == 0 {
+        return format!(
+            "{said} the launch's budget (--card-budget), as {unknown}: it plans with {plans} MB, with no margin"
+        );
+    }
+    // `margin` is what a small card's margin takes off its memory (`planned`).
+    let own = format!("the card's own memory, {} MB", mb(card));
+    if f.budget < card - f.margin {
+        return format!(
+            "{said} the launch's budget (--card-budget), lower than {own}: it plans with {plans} MB"
+        );
+    }
+    let taken = if f.margin > 0 {
+        format!(", a small card's margin of {} MB taken off", mb(f.margin))
+    } else {
+        String::new()
+    };
+    let launch = if asked == 0 {
+        "--card-budget names a lower budget".to_owned()
+    } else {
+        format!("--card-budget's {} MB is not lower", mb(asked))
+    };
+    format!("{said} {own}, in its place: it plans with {plans} MB{taken} ({launch})")
 }
 
 /// How long figures are held when no frame begins (a load).
@@ -399,9 +513,10 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, 
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none,
-/// or no host is made yet (the frame line's telemetry asks too, and must
-/// not make one).
+/// (and after [`HELD`] where none begins). `None`: the system reports none
+/// (or a budget of 0 with neither the card's memory nor a launch's budget
+/// known, [`figures_of`]), or no host is made yet (the frame line's
+/// telemetry asks too, and must not make one).
 fn look() -> (Option<Figures>, u64) {
     // Before the look is kept: a later caller with a host gets its own.
     let Some(host) = crate::host::host_if_initialized() else {
@@ -412,16 +527,23 @@ fn look() -> (Option<Figures>, u64) {
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return (l.figures, l.heaps);
     }
-    let asked = ASKED.load(Relaxed);
-    l.figures = host.video_memory().map(|[system, used, ..]| {
-        figures_of(
-            system,
-            used,
-            asked,
-            small(system, || host.adapter_memory()),
-            margin(),
-        )
-    });
+    // Said once a run: a system that reports 0 reports it at every look.
+    static ZERO_SAID: std::sync::Once = std::sync::Once::new();
+    // The card's own memory and whether it is the PC's, asked once (they do
+    // not move).
+    static CARD: std::sync::OnceLock<(u64, Option<bool>)> = std::sync::OnceLock::new();
+    let (figures, zero_line) = figures_seen(
+        host.video_memory(),
+        &ASKED,
+        || *CARD.get_or_init(|| (host.adapter_memory(), host.is_uma())),
+        |system| small(system, || host.adapter_memory()),
+        margin(),
+        &ZERO_SAID,
+    );
+    if let Some(line) = zero_line {
+        tracing::info!("{line}");
+    }
+    l.figures = figures;
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
@@ -715,7 +837,10 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 /// Why the line's budget is not the system's: the launch's, or a small
 /// card's margin; nothing where it is the system's.
 fn budget_why(f: &Figures) -> String {
-    if f.budget < f.system.saturating_sub(f.margin) {
+    if f.system == 0 {
+        // Which of them the log's line says once ([`zero_budget_said`]).
+        " (the system reports a budget of 0: the card's own memory or --card-budget stands in)".to_owned()
+    } else if f.budget < f.system.saturating_sub(f.margin) {
         " (--card-budget)".to_owned()
     } else if f.margin > 0 {
         format!(
@@ -1041,10 +1166,11 @@ mod heap_defaults_tests {
 #[cfg(test)]
 mod margin_tests {
     use super::{
-        Figures, budget_why, figures_of, margin_bytes, margin_mb, margin_said, planned, small_at,
-        small_card,
+        Figures, budget_why, card_stand_in, figures_of, figures_seen, margin_bytes, margin_mb,
+        margin_said, planned, small_at, small_card, zero_budget_said,
     };
-    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Once, OnceLock};
     const MB: u64 = 1 << 20;
     /// The dedicated memory of an 8 GB card, of a 10 GB one as drivers
     /// report it (a little under), and of a 16 GB card.
@@ -1055,53 +1181,303 @@ mod margin_tests {
     #[test]
     fn the_planners_go_by_the_planned_budget_and_the_launchs_lower_one() {
         // An 8 GB card: the budget, and the target under it, 512 MB lower.
-        let f = figures_of(7300 * MB, 5000 * MB, 0, true, 512 * MB);
+        let f = figures_of(7300 * MB, 5000 * MB, 0, 0, true, 512 * MB).unwrap();
         assert_eq!(
             (f.budget, f.unplanned, f.system, f.margin, f.used),
             (6788 * MB, 7300 * MB, 7300 * MB, 512 * MB, 5000 * MB)
         );
-        assert_eq!(f.target(), figures_of(6788 * MB, 0, 0, false, 0).target());
+        assert_eq!(f.target(), figures_of(6788 * MB, 0, 0, 0, false, 0).unwrap().target());
         // --card-budget lower still wins; one higher does not undo the margin.
-        let f = figures_of(7300 * MB, 0, 6000 * MB, true, 512 * MB);
+        let f = figures_of(7300 * MB, 0, 6000 * MB, 0, true, 512 * MB).unwrap();
         assert_eq!((f.budget, f.unplanned), (6000 * MB, 6000 * MB));
-        let f = figures_of(7300 * MB, 0, 7200 * MB, true, 512 * MB);
+        let f = figures_of(7300 * MB, 0, 7200 * MB, 0, true, 512 * MB).unwrap();
         assert_eq!((f.budget, f.unplanned), (6788 * MB, 7200 * MB));
-        let f = figures_of(7300 * MB, 0, 9000 * MB, true, 512 * MB);
+        let f = figures_of(7300 * MB, 0, 9000 * MB, 0, true, 512 * MB).unwrap();
         assert_eq!((f.budget, f.unplanned), (6788 * MB, 7300 * MB));
         // A large card: as the system says, or the launch's.
-        let f = figures_of(15_000 * MB, 0, 0, false, 512 * MB);
+        let f = figures_of(15_000 * MB, 0, 0, 0, false, 512 * MB).unwrap();
         assert_eq!(
             (f.budget, f.unplanned, f.margin),
             (15_000 * MB, 15_000 * MB, 0)
         );
-        let f = figures_of(15_000 * MB, 0, 8192 * MB, false, 512 * MB);
+        let f = figures_of(15_000 * MB, 0, 8192 * MB, 0, false, 512 * MB).unwrap();
         assert_eq!((f.budget, f.unplanned), (8192 * MB, 8192 * MB));
+    }
+
+    /// Every field of `f`, to compare figures whole.
+    fn fields(f: Figures) -> (u64, u64, u64, u64, u64) {
+        (f.budget, f.unplanned, f.system, f.margin, f.used)
+    }
+
+    #[test]
+    fn a_system_budget_of_0_is_no_figures_where_the_card_and_the_launch_name_none() {
+        // As where the system reports none: not a card whose every byte in
+        // use is over its target and its budget. Whatever the use, the
+        // margin or `small`.
+        assert!(figures_of(0, 0, 0, 0, false, 512 * MB).is_none());
+        assert!(figures_of(0, 3000 * MB, 0, 0, true, 512 * MB).is_none());
+        assert!(figures_of(0, 3000 * MB, 0, 0, false, 0).is_none());
+    }
+
+    #[test]
+    fn a_system_budget_of_0_goes_by_the_cards_own_memory_and_its_margin() {
+        // An 8 GB card: its 8,192 MB in the system's place, less the margin
+        // of a small card, which goes by the card's memory (`small` is not
+        // decided at a budget of 0).
+        let f = figures_of(0, 3000 * MB, 0, GB8, false, 512 * MB).unwrap();
+        assert_eq!(fields(f), (7680 * MB, 8192 * MB, 0, 512 * MB, 3000 * MB));
+        assert_eq!(f.target(), (7680 - 480) * MB);
+        // As a system budget of 8,192 MB on that card would give, but for
+        // whose budget it is.
+        let system = figures_of(GB8, 3000 * MB, 0, 0, true, 512 * MB).unwrap();
+        assert_eq!(fields(f), fields(Figures { system: 0, ..system }));
+        // The margin turned off; a large card keeps its whole memory.
+        assert_eq!(fields(figures_of(0, 0, 0, GB8, false, 0).unwrap()), (8192 * MB, 8192 * MB, 0, 0, 0));
+        assert_eq!(
+            fields(figures_of(0, 0, 0, GB16, true, 512 * MB).unwrap()),
+            (16_384 * MB, 16_384 * MB, 0, 0, 0)
+        );
+        // A use over the card's own memory is over the budget.
+        assert!(!figures_of(0, GB8, 0, GB8, false, 512 * MB).unwrap().over_budget());
+        assert!(figures_of(0, GB8 + 1, 0, GB8, false, 512 * MB).unwrap().over_budget());
+    }
+
+    #[test]
+    fn a_launch_budget_lowers_the_cards_own_memory_as_it_does_the_systems() {
+        // --card-budget 6000 on an 8 GB card whose system reports 0.
+        assert_eq!(
+            fields(figures_of(0, 0, 6000 * MB, GB8, false, 512 * MB).unwrap()),
+            (6000 * MB, 6000 * MB, 0, 512 * MB, 0)
+        );
+        // One higher does not undo the margin.
+        assert_eq!(
+            fields(figures_of(0, 0, 8000 * MB, GB8, false, 512 * MB).unwrap()),
+            (7680 * MB, 8000 * MB, 0, 512 * MB, 0)
+        );
+    }
+
+    #[test]
+    fn a_system_budget_of_0_and_no_card_memory_goes_by_the_launchs_budget_with_no_margin() {
+        // --card-budget 6000 on a small card whose system reports 0 and whose
+        // own memory is not known: the launch's budget, with no margin off it.
+        let f = figures_of(0, 3000 * MB, 6000 * MB, 0, true, 512 * MB).unwrap();
+        assert_eq!(fields(f), (6000 * MB, 6000 * MB, 0, 0, 3000 * MB));
+        assert_eq!(f.target(), (6000 - 375) * MB);
+        assert!(!f.over_budget());
+        assert_eq!(fields(f.before_margin()), fields(f));
+        // The same on a large card, and the use over it is over it.
+        let f = figures_of(0, 8193 * MB, 8192 * MB, 0, false, 512 * MB).unwrap();
+        assert_eq!(fields(f), (8192 * MB, 8192 * MB, 0, 0, 8193 * MB));
+        assert!(f.over_budget());
+    }
+
+    #[test]
+    fn a_system_budget_above_0_gives_the_figures_it_gave_before() {
+        // The results before a budget of 0 was told apart, by hand; the
+        // card's own memory, given or not, changes nothing then.
+        for card in [0, GB8, GB16] {
+            // A small card with its margin, and at the 2 GiB floor.
+            assert_eq!(
+                fields(figures_of(7300 * MB, 5000 * MB, 0, card, true, 512 * MB).unwrap()),
+                (6788 * MB, 7300 * MB, 7300 * MB, 512 * MB, 5000 * MB)
+            );
+            assert_eq!(
+                fields(figures_of(2200 * MB, 0, 0, card, true, 512 * MB).unwrap()),
+                (2048 * MB, 2200 * MB, 2200 * MB, 152 * MB, 0)
+            );
+            // A small card under a lower --card-budget.
+            assert_eq!(
+                fields(figures_of(7300 * MB, 0, 6000 * MB, card, true, 512 * MB).unwrap()),
+                (6000 * MB, 6000 * MB, 7300 * MB, 512 * MB, 0)
+            );
+            // A large card, alone and under a lower --card-budget.
+            assert_eq!(
+                fields(figures_of(15_000 * MB, 9000 * MB, 0, card, false, 512 * MB).unwrap()),
+                (15_000 * MB, 15_000 * MB, 15_000 * MB, 0, 9000 * MB)
+            );
+            assert_eq!(
+                fields(figures_of(15_000 * MB, 0, 8192 * MB, card, false, 512 * MB).unwrap()),
+                (8192 * MB, 8192 * MB, 15_000 * MB, 0, 0)
+            );
+            // The least budget above 0 is a budget still.
+            assert_eq!(fields(figures_of(1, 0, 0, card, true, 512 * MB).unwrap()), (1, 1, 1, 0, 0));
+        }
+    }
+
+    #[test]
+    fn only_a_discrete_cards_own_memory_stands_in_for_a_system_budget_of_0() {
+        // An integrated GPU's own memory is what the BIOS reserves for it
+        // (often 128 to 512 MB): as not known, as is a card not known to be
+        // discrete. Then the launch's budget stands in, or nothing.
+        let cases = [
+            (GB8, Some(false), GB8),
+            (0, Some(false), 0),
+            (GB8, Some(true), 0),
+            (512 * MB, Some(true), 0),
+            (0, Some(true), 0),
+            (GB8, None, 0),
+            (0, None, 0),
+        ];
+        for (memory, uma, stands_in) in cases {
+            let card = card_stand_in(memory, uma);
+            assert_eq!(card, stands_in, "{memory} {uma:?}");
+            let f = |asked: u64| figures_of(0, 0, asked, card, false, 512 * MB).map(fields);
+            if stands_in == GB8 {
+                assert_eq!(f(0), Some((7680 * MB, 8192 * MB, 0, 512 * MB, 0)));
+                assert_eq!(f(6000 * MB), Some((6000 * MB, 6000 * MB, 0, 512 * MB, 0)));
+            } else {
+                assert_eq!(f(0), None, "{memory} {uma:?}");
+                assert_eq!(f(6000 * MB), Some((6000 * MB, 6000 * MB, 0, 0, 0)), "{memory} {uma:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_log_says_what_the_layer_goes_by_and_plans_with_at_a_system_budget_of_0() {
+        let said = "card memory: the system reports a budget of 0 for the card's memory; the layer goes by";
+        let at = |asked: u64, card: u64, margin: u64| zero_budget_said(asked, card, margin);
+        // The card's own memory, with the margin only where one is taken.
+        assert_eq!(
+            at(0, GB8, 512 * MB),
+            format!(
+                "{said} the card's own memory, 8192 MB, in its place: it plans with 7680 MB, a small card's \
+                 margin of 512 MB taken off (--card-budget names a lower budget)"
+            )
+        );
+        assert_eq!(
+            at(0, GB16, 512 * MB),
+            format!(
+                "{said} the card's own memory, 16384 MB, in its place: it plans with 16384 MB (--card-budget \
+                 names a lower budget)"
+            )
+        );
+        assert_eq!(
+            at(0, GB8, 0),
+            format!(
+                "{said} the card's own memory, 8192 MB, in its place: it plans with 8192 MB (--card-budget \
+                 names a lower budget)"
+            )
+        );
+        // A launch's budget not lower than that, and one lower.
+        assert_eq!(
+            at(8000 * MB, GB8, 512 * MB),
+            format!(
+                "{said} the card's own memory, 8192 MB, in its place: it plans with 7680 MB, a small card's \
+                 margin of 512 MB taken off (--card-budget's 8000 MB is not lower)"
+            )
+        );
+        assert_eq!(
+            at(6000 * MB, GB8, 512 * MB),
+            format!(
+                "{said} the launch's budget (--card-budget), lower than the card's own memory, 8192 MB: it \
+                 plans with 6000 MB"
+            )
+        );
+        // The card's own memory not known, or the PC's: the launch's, or
+        // nothing.
+        assert_eq!(
+            at(6000 * MB, 0, 512 * MB),
+            format!(
+                "{said} the launch's budget (--card-budget), as the card's own memory is not known or is the \
+                 PC's (an integrated GPU): it plans with 6000 MB, with no margin"
+            )
+        );
+        assert_eq!(
+            at(0, 0, 512 * MB),
+            format!(
+                "{said} no budget, as the card's own memory is not known or is the PC's (an integrated GPU): \
+                 nothing bounds its use of the card (--card-budget names a budget)"
+            )
+        );
+    }
+
+    #[test]
+    fn the_line_says_what_stands_in_where_the_system_reports_0() {
+        let why = |asked: u64, card: u64| budget_why(&figures_of(0, 0, asked, card, false, 512 * MB).unwrap());
+        let said = " (the system reports a budget of 0: the card's own memory or --card-budget stands in)";
+        for (asked, card) in [(6000 * MB, 0), (0, GB8), (0, GB16), (6000 * MB, GB8)] {
+            assert_eq!(why(asked, card), said, "{asked} {card}");
+        }
+    }
+
+    #[test]
+    fn a_look_takes_the_launchs_budget_and_the_cards_memory_to_the_figures() {
+        let asked = AtomicU64::new(6000 * MB);
+        // A system budget of 0 and no card memory known: the launch's, in
+        // the figures and the line; whether the card is small is not asked
+        // at 0.
+        let (f, line) =
+            figures_seen(Some([0, 3000 * MB, 0, 0]), &asked, || (0, None), |_| unreachable!(), 512 * MB, &Once::new());
+        assert_eq!(fields(f.unwrap()), (6000 * MB, 6000 * MB, 0, 0, 3000 * MB));
+        assert_eq!(line, Some(zero_budget_said(6000 * MB, 0, 512 * MB)));
+        // A system budget above 0: the launch's lower one too; the card's
+        // memory is not asked.
+        let small = |system: u64| {
+            assert_eq!(system, 7300 * MB);
+            true
+        };
+        let (f, _) = figures_seen(Some([7300 * MB, 0, 0, 0]), &asked, || unreachable!(), small, 512 * MB, &Once::new());
+        assert_eq!(fields(f.unwrap()), (6000 * MB, 6000 * MB, 7300 * MB, 512 * MB, 0));
+        // A system budget of 0 on a discrete 8 GB card and nothing asked:
+        // its own memory, less its margin, in the figures and the line.
+        let none = AtomicU64::new(0);
+        let (f, line) =
+            figures_seen(Some([0, 0, 0, 0]), &none, || (GB8, Some(false)), |_| unreachable!(), 512 * MB, &Once::new());
+        assert_eq!(fields(f.unwrap()), (7680 * MB, 8192 * MB, 0, 512 * MB, 0));
+        assert_eq!(line, Some(zero_budget_said(0, GB8, 512 * MB)));
+        // On an integrated GPU, its 512 MB from the BIOS are not a budget:
+        // nothing, or the launch's.
+        let uma = || (512 * MB, Some(true));
+        let (f, line) = figures_seen(Some([0, 0, 0, 0]), &none, uma, |_| unreachable!(), 512 * MB, &Once::new());
+        assert!(f.is_none());
+        assert_eq!(line, Some(zero_budget_said(0, 0, 512 * MB)));
+        let (f, _) = figures_seen(Some([0, 0, 0, 0]), &asked, uma, |_| unreachable!(), 512 * MB, &Once::new());
+        assert_eq!(fields(f.unwrap()), (6000 * MB, 6000 * MB, 0, 0, 0));
+        // No answer from the system: no figures, nothing asked or said.
+        let (f, line) = figures_seen(None, &asked, || unreachable!(), |_| unreachable!(), 512 * MB, &Once::new());
+        assert!(f.is_none() && line.is_none());
+    }
+
+    #[test]
+    fn the_line_for_a_system_budget_of_0_is_due_once_and_only_at_0() {
+        let asked = AtomicU64::new(0);
+        let said = Once::new();
+        let look = |system: u64| {
+            figures_seen(Some([system, 0, 0, 0]), &asked, || (GB8, Some(false)), |_| false, 512 * MB, &said).1
+        };
+        // A budget above 0 says nothing and leaves the line due.
+        assert_eq!(look(7300 * MB), None);
+        assert_eq!(look(0), Some(zero_budget_said(0, GB8, 512 * MB)));
+        // Once a run: not at the next look of 0, nor after another budget.
+        assert_eq!(look(0), None);
+        assert_eq!(look(7300 * MB), None);
+        assert_eq!(look(0), None);
     }
 
     #[test]
     fn the_use_is_over_the_budget_before_the_margin_not_the_planned_one() {
         // An 8 GB card at 6,900 MB of a 7,300 MB budget: over the planned
         // 6,788 MB, not over the budget the account's line shows.
-        assert!(!figures_of(7300 * MB, 6900 * MB, 0, true, 512 * MB).over_budget());
-        assert!(!figures_of(7300 * MB, 7300 * MB, 0, true, 512 * MB).over_budget());
-        assert!(figures_of(7300 * MB, 7301 * MB, 0, true, 512 * MB).over_budget());
+        assert!(!figures_of(7300 * MB, 6900 * MB, 0, 0, true, 512 * MB).unwrap().over_budget());
+        assert!(!figures_of(7300 * MB, 7300 * MB, 0, 0, true, 512 * MB).unwrap().over_budget());
+        assert!(figures_of(7300 * MB, 7301 * MB, 0, 0, true, 512 * MB).unwrap().over_budget());
         // A lower --card-budget still makes a large card show it as a small
         // one would.
-        assert!(figures_of(15_000 * MB, 6001 * MB, 6000 * MB, false, 512 * MB).over_budget());
-        assert!(!figures_of(15_000 * MB, 6000 * MB, 6000 * MB, false, 512 * MB).over_budget());
+        assert!(figures_of(15_000 * MB, 6001 * MB, 6000 * MB, 0, false, 512 * MB).unwrap().over_budget());
+        assert!(!figures_of(15_000 * MB, 6000 * MB, 6000 * MB, 0, false, 512 * MB).unwrap().over_budget());
     }
 
     #[test]
     fn before_the_margin_is_the_launchs_lower_budget_where_it_asked_for_one() {
         // --card-budget 6000 on a 15,000 MB card: the target of 6,000 MB.
-        let f = figures_of(15_000 * MB, 0, 6000 * MB, false, 512 * MB);
+        let f = figures_of(15_000 * MB, 0, 6000 * MB, 0, false, 512 * MB).unwrap();
         assert_eq!(
             f.before_margin().target(),
-            figures_of(6000 * MB, 0, 0, false, 0).target()
+            figures_of(6000 * MB, 0, 0, 0, false, 0).unwrap().target()
         );
         // --card-budget 7000 on an 8 GB card's 7,300: 7,000, neither the
         // system's 7,300 nor the planned 6,788.
-        let f = figures_of(7300 * MB, 0, 7000 * MB, true, 512 * MB);
+        let f = figures_of(7300 * MB, 0, 7000 * MB, 0, true, 512 * MB).unwrap();
         assert_eq!(
             (f.before_margin().budget, f.before_margin().margin),
             (7000 * MB, 0)
@@ -1200,7 +1576,7 @@ mod margin_tests {
         // The margin then comes off each budget the system gives, up or
         // down: the planned budget follows it by the same steps.
         for system in [7900, 7680, 7300, 6100] {
-            let f = figures_of(system * MB, 0, 0, true, 512 * MB);
+            let f = figures_of(system * MB, 0, 0, 0, true, 512 * MB).unwrap();
             assert_eq!((f.budget, f.margin), ((system - 512) * MB, 512 * MB));
         }
     }
@@ -1291,11 +1667,11 @@ mod margin_tests {
         );
         // From the figures themselves: the launch's lower budget, or the margin.
         assert_eq!(
-            budget_why(&figures_of(7300 * MB, 0, 6000 * MB, true, 512 * MB)),
+            budget_why(&figures_of(7300 * MB, 0, 6000 * MB, 0, true, 512 * MB).unwrap()),
             " (--card-budget)"
         );
         assert_eq!(
-            budget_why(&figures_of(7300 * MB, 0, 7200 * MB, true, 512 * MB)),
+            budget_why(&figures_of(7300 * MB, 0, 7200 * MB, 0, true, 512 * MB).unwrap()),
             " (the system's 7300 MB less a small card's margin)"
         );
     }
@@ -1311,10 +1687,10 @@ mod share_tests {
         // A card small by its own memory with a budget of 10,400 MB (an
         // integrated one can have it): planned 9,888 MB, under the line,
         // but 10,400 before the margin, as before it, is not.
-        assert!(!shares(&figures_of(10_400 * MB, 0, 0, true, 512 * MB)));
-        assert!(shares(&figures_of(10_200 * MB, 0, 0, true, 512 * MB)));
+        assert!(!shares(&figures_of(10_400 * MB, 0, 0, 0, true, 512 * MB).unwrap()));
+        assert!(shares(&figures_of(10_200 * MB, 0, 0, 0, true, 512 * MB).unwrap()));
         // A lower --card-budget still decides where it is under the line.
-        let launch = figures_of(15_000 * MB, 0, 8192 * MB, false, 512 * MB);
+        let launch = figures_of(15_000 * MB, 0, 8192 * MB, 0, false, 512 * MB).unwrap();
         assert!(shares(&launch));
     }
 
