@@ -408,8 +408,10 @@ pub(super) fn triggers() -> Triggers {
         TriggerSetting::Demo => return title_demo_effect(),
         _ => {}
     }
+    // The in-game "Vibration & Haptics Strength" at 0 mutes the effects the
+    // title keeps sending after `set_feedback_strength` cleared the held ones.
     let intensity = trigger_intensity();
-    if intensity == super::ps5_trigger::Intensity::Off {
+    if intensity == super::ps5_trigger::Intensity::Off || !super::Feedback::current().enabled() {
         return Triggers::default();
     }
     let raw = per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS));
@@ -2817,6 +2819,63 @@ mod tests {
         );
         // Switching back to strong restores the original full-strength effect immediately.
         set_live_trigger_intensity("strong");
+        assert_eq!(triggers().right, weapon);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn in_game_strength_0_mutes_trigger_effects_the_title_sends_after() {
+        use std::sync::atomic::Ordering;
+
+        // Run in an isolated child process: the feedback generation is
+        // global and other tests read the triggers.
+        const CHILD: &str = "LEONIDA_TEST_TRIGGER_MUTE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        CONNECTED_NOW.store(true, Ordering::Release);
+        let weapon = super::super::ps5_trigger::encode(super::super::ps5_trigger::Trigger::Weapon {
+            start: 2,
+            end: 6,
+            strength: 8,
+        });
+        let hold = || {
+            *HOOKED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers {
+                left: [0; 11],
+                right: weapon,
+            };
+        };
+        hold();
+        assert_eq!(triggers().right, weapon);
+
+        // Slider at 0: the held effect is dropped, and one the title sends
+        // afterwards is not passed on either.
+        super::super::set_feedback_strength(0);
+        assert_eq!(triggers(), Triggers::default());
+        hold();
+        assert_eq!(triggers(), Triggers::default());
+        assert_eq!(
+            resolve_trigger_transition(Triggers { left: [0; 11], right: weapon }, triggers()).right,
+            effect_off()
+        );
+
+        // Back above 0: the title's effects reach the pad again.
+        super::super::set_feedback_strength(5);
+        hold();
         assert_eq!(triggers().right, weapon);
     }
 
