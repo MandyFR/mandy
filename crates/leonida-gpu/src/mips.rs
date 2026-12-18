@@ -2525,19 +2525,22 @@ fn card_over(figures: Option<(u64, u64, u64)>) -> bool {
 }
 
 /// `LEONIDA_TEX_COMPACT_BUDGET` (off by default; read once): with the guarded
-/// compaction on, the guard's fixed free space and quarter are replaced by
-/// [`budget_lets`].
+/// compaction on, the guard asks less of the pools' heaps when the card is
+/// past its budget ([`budget_lets`]).
 fn budget_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_TEX_COMPACT_BUDGET"))
 }
 
-/// The guard under `LEONIDA_TEX_COMPACT_BUDGET`: the pools' heaps, of
-/// `pooled` bytes with `taken` of them in pieces and `block` bytes each, hold
-/// at least two heaps of free space, and the card's use is past its budget
-/// (`over_budget`, before a small card's margin).
-fn budget_lets(pooled: u64, taken: u64, block: u64, over_budget: bool) -> bool {
-    block != 0 && over_budget && pooled.saturating_sub(taken) >= block.saturating_mul(2)
+/// The lower slice of the guard under `LEONIDA_TEX_COMPACT_BUDGET`: the
+/// pools' heaps, of `pooled` bytes with `taken` of them in pieces and `block`
+/// bytes each, hold at least two heaps of free space but less than
+/// [`GUARD_FREE_BYTES`], and the card's use is past its target (`card_over`)
+/// and its budget (`over_budget`, before a small card's margin). Above the
+/// slice [`guard_lets`] decides as before; under it, no pass.
+fn budget_lets(pooled: u64, taken: u64, block: u64, card_over: bool, over_budget: bool) -> bool {
+    let free = pooled.saturating_sub(taken);
+    block != 0 && card_over && over_budget && free >= block.saturating_mul(2) && free < GUARD_FREE_BYTES
 }
 
 /// What the guard decides for a pass: whether it runs and whether only the
@@ -2549,14 +2552,16 @@ struct Verdict {
 }
 
 /// The guard's decision with the budget switch `by_budget` as read: off, the
-/// fixed guard ([`guard_lets`]) alone; on, [`budget_lets`] in its place.
+/// fixed guard ([`guard_lets`]) alone; on, that guard too, and in the slice
+/// under its free space [`budget_lets`] as well (`only_budget`: the fixed
+/// guard would have refused). `block` and `over_budget` only matter on.
 fn guard_verdict(by_budget: bool, pooled: u64, taken: u64, block: u64, card_over: bool, over_budget: bool) -> Verdict {
     let fixed = guard_lets(pooled, taken, card_over);
     if !by_budget {
         return Verdict { runs: fixed, only_budget: false };
     }
-    let runs = budget_lets(pooled, taken, block, over_budget);
-    Verdict { runs, only_budget: runs && !fixed }
+    let low = budget_lets(pooled, taken, block, card_over, over_budget);
+    Verdict { runs: fixed || low, only_budget: low && !fixed }
 }
 
 /// Passes the budget guard let run where the fixed guard would have
@@ -2681,15 +2686,12 @@ fn compaction_places(mode: Compact) -> bool {
     let mut only_budget = false;
     if guarded {
         let Some([_, pooled, taken]) = crate::texheap::pools_held() else { return false };
-        let over_budget = crate::cardmem::figures().is_some_and(|f| f.over_budget());
-        let verdict = guard_verdict(
-            budget_guard(),
-            pooled,
-            taken,
-            crate::texheap::block(),
-            card_over(figures),
-            over_budget,
-        );
+        let verdict = if budget_guard() {
+            let over_budget = crate::cardmem::figures().is_some_and(|f| f.over_budget());
+            guard_verdict(true, pooled, taken, crate::texheap::block(), card_over(figures), over_budget)
+        } else {
+            guard_verdict(false, pooled, taken, 0, card_over(figures), false)
+        };
         if !verdict.runs {
             COMPACTED[6].fetch_add(1, Relaxed);
             return false;
@@ -3749,23 +3751,41 @@ mod compact_tests {
         assert!(!guard_lets(42 * b, 36 * b, false), "192 MB free, not a quarter");
     }
 
-    /// `LEONIDA_TEX_COMPACT_BUDGET`: two free heaps and the card past its
-    /// budget, whatever the quarter; off, the fixed guard decides as before.
+    /// `LEONIDA_TEX_COMPACT_BUDGET`, the slices of free space: under two
+    /// heaps no pass; from two heaps to 192 MB a pass only with the card past
+    /// its target and its budget; from 192 MB the fixed guard as before.
     #[test]
-    fn the_budget_guard_asks_two_free_heaps_and_the_card_past_its_budget() {
+    fn the_budget_guard_has_three_slices_of_free_space() {
         let b = 32u64 << 20;
-        assert!(!budget_lets(21 * b, 19 * b + 1, b, true), "a byte short of 2 heaps");
-        assert!(budget_lets(21 * b, 19 * b, b, true), "2 heaps free");
-        assert!(!budget_lets(21 * b, 19 * b, b, false), "2 heaps free, card within its budget");
-        assert!(!budget_lets(21 * b, 0, b, false));
-        assert!(!budget_lets(10 * b, 0, 0, true), "no known heap size");
-        assert!(!budget_lets(0, 0, b, true), "no heaps");
+        let run = |free: u64, card: bool, budget: bool| guard_verdict(true, 40 * b, 40 * b - free, b, card, budget);
+        let no = Verdict { runs: false, only_budget: false };
+        let low = Verdict { runs: true, only_budget: true };
+        let old = Verdict { runs: true, only_budget: false };
+        // Under two heaps: never.
+        assert_eq!(run(2 * b - 1, true, true), no);
+        assert_eq!(run(0, true, true), no);
+        // Two heaps to 192 MB: only past the target and the budget.
+        assert_eq!(run(2 * b, true, true), low);
+        assert_eq!(run(6 * b - 1, true, true), low);
+        assert_eq!(run(2 * b, true, false), no, "within the budget");
+        assert_eq!(run(2 * b, false, true), no, "under the target");
+        assert_eq!(run(6 * b - 1, true, false), no);
+        // 192 MB and more: the fixed guard, whatever the budget, not counted.
+        assert_eq!(run(6 * b, true, false), old, "3 blocks of 64 MB or more, within the budget, card over target");
+        assert_eq!(run(6 * b, true, true), old);
+        assert_eq!(run(6 * b, false, true), no, "192 MB, not a quarter, card not over");
+        assert_eq!(run(10 * b, false, false), old, "a quarter free");
+        // No known heap size: the lower slice is closed.
+        assert!(!budget_lets(40 * b, 0, 0, true, true));
+        assert_eq!(guard_verdict(true, 40 * b, 40 * b - 3 * b, 0, true, true), no);
     }
 
+    /// With the switch off the decision is the fixed guard's, whatever the
+    /// budget.
     #[test]
     fn the_budget_switch_off_leaves_the_fixed_guard_alone() {
         let b = 32u64 << 20;
-        for (pooled, taken) in [(21 * b, 19 * b), (21 * b, 15 * b), (12 * b, 6 * b), (0, 0), (40 * b, 10 * b)] {
+        for (pooled, taken) in [(21 * b, 19 * b), (21 * b, 15 * b), (12 * b, 6 * b), (0, 0), (40 * b, 10 * b), (40 * b, 38 * b)] {
             for card in [false, true] {
                 for budget in [false, true] {
                     let v = guard_verdict(false, pooled, taken, b, card, budget);
@@ -3775,18 +3795,16 @@ mod compact_tests {
         }
     }
 
+    /// With 64 MB heaps two blocks are 128 MB: the slice is 128 to 192 MB.
     #[test]
-    fn the_budget_switch_on_replaces_the_fixed_guard_and_counts_what_only_it_allowed() {
-        let b = 32u64 << 20;
-        // 2 heaps free of 21, card past its budget: the fixed guard refuses.
-        assert_eq!(guard_verdict(true, 21 * b, 19 * b, b, true, true), Verdict { runs: true, only_budget: true });
-        // Within the budget: refused although the fixed guard would let it.
-        assert!(guard_lets(21 * b, 12 * b, true));
-        assert_eq!(guard_verdict(true, 21 * b, 12 * b, b, true, false), Verdict { runs: false, only_budget: false });
-        // Both let it: not counted.
-        assert_eq!(guard_verdict(true, 21 * b, 12 * b, b, true, true), Verdict { runs: true, only_budget: false });
-        // One heap free: neither.
-        assert_eq!(guard_verdict(true, 21 * b, 20 * b, b, true, true), Verdict { runs: false, only_budget: false });
+    fn the_lower_slice_follows_the_heaps_size() {
+        let b = 64u64 << 20;
+        assert!(!budget_lets(40 * b, 40 * b - (2 * b - 1), b, true, true));
+        assert!(budget_lets(40 * b, 38 * b, b, true, true));
+        assert!(!budget_lets(40 * b, 37 * b, b, true, true), "3 blocks: the fixed guard's");
+        // 128 MB blocks: two are past 192 MB, no lower slice.
+        let big = 128u64 << 20;
+        assert!(!budget_lets(40 * big, 38 * big, big, true, true));
     }
 
     #[test]
