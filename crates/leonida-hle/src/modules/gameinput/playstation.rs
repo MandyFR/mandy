@@ -225,13 +225,18 @@ fn sync_active_hooks() {
     leonida_loader::ps5_rumble::set_active(active);
 }
 
-fn clear_effects() {
+/// Drops the held trigger effects (the title's and the hooked ones).
+pub(super) fn clear_triggers() {
     *HOOKED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers::default();
     *LEVELS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers::default();
+}
+
+fn clear_effects() {
+    clear_triggers();
     *TITLE_LIGHTBAR
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -1050,6 +1055,66 @@ pub(super) fn release_report(
     )
 }
 
+/// Where a wired DualSense plays channels 1 and 2 of its USB audio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AudioPath {
+    Jack,
+    Speaker,
+}
+
+/// The pad's speaker while the pad speaker stream is live
+/// (`LEONIDA_DS_SPEAKER=1`) and no headphones are in the pad; its jack
+/// otherwise (the pad's own default).
+pub(super) fn audio_path(speaker_live: bool, headphones: bool) -> AudioPath {
+    if speaker_live && !headphones {
+        AudioPath::Speaker
+    } else {
+        AudioPath::Jack
+    }
+}
+
+/// Adds the audio routing to a wired DualSense output report: speaker volume,
+/// output path 3 (speaker) and its preamp, or the jack back.
+pub(super) fn with_audio_path(report: &mut [u8], pad: Sony, bluetooth: bool, path: AudioPath) {
+    const COMMON: usize = 1;
+    const VOLUME: usize = COMMON + 5;
+    const CONTROL: usize = COMMON + 7;
+    const CONTROL2: usize = COMMON + 37;
+    const AUDIO_CONTROL_ENABLE: u8 = 0x80;
+    const SPEAKER_VOLUME_ENABLE: u8 = 0x20;
+    const AUDIO_CONTROL2_ENABLE: u8 = 0x80;
+    const SPEAKER_VOLUME: u8 = 0x64;
+    const SPEAKER_OUTPUT_PATH: u8 = 3 << 4;
+    const SPEAKER_PREAMP: u8 = 0x02;
+    if pad != Sony::DualSense || bluetooth || report.first() != Some(&0x02) {
+        return;
+    }
+    if report.len() <= CONTROL2 {
+        return;
+    }
+    report[COMMON] |= AUDIO_CONTROL_ENABLE;
+    match path {
+        AudioPath::Speaker => {
+            report[COMMON] |= SPEAKER_VOLUME_ENABLE;
+            report[VOLUME] = SPEAKER_VOLUME;
+            report[CONTROL] = SPEAKER_OUTPUT_PATH;
+            report[COMMON + 1] |= AUDIO_CONTROL2_ENABLE;
+            report[CONTROL2] = SPEAKER_PREAMP;
+        }
+        AudioPath::Jack => report[CONTROL] = 0,
+    }
+}
+
+/// Whether headphones are in the pad (status bit of the input report).
+pub(super) fn headphones_in(pad: Sony, report: &[u8], bluetooth: bool) -> bool {
+    let at = match (pad, report.first(), bluetooth) {
+        (Sony::DualSense, Some(0x01), false) => 54,
+        (Sony::DualSense, Some(0x31), true) => 55,
+        _ => return false,
+    };
+    report.get(at).is_some_and(|status| status & 0x01 != 0)
+}
+
 #[cfg(windows)]
 pub(super) use host::{hid_paths, pads_into, rumble, stop_rumble};
 
@@ -1191,8 +1256,8 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::{
-        CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
-        clear_effects, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
+        AudioPath, CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers,
+        apply_split_click, audio_path, clear_effects, headphones_in, with_audio_path, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
         release_report, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
         sync_active_hooks, triggers,
     };
@@ -1719,6 +1784,9 @@ mod host {
             right: [0xFF; 11],
         };
         let mut sent_lightbar: Option<[u8; 3]> = None;
+        let mut sent_path = AudioPath::Jack;
+        let mut headphones = false;
+        let wired_dualsense = kind == Sony::DualSense && !bluetooth;
         let mut write_failed = false;
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
@@ -1733,7 +1801,13 @@ mod host {
             let wanted_triggers = triggers();
             let lightbar = lightbar();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+            let wanted_path = if wired_dualsense {
+                audio_path(super::super::haptics::speaker_live(), headphones)
+            } else {
+                AudioPath::Jack
+            };
+            let need_path = wanted_path != sent_path;
+            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar || need_path)
                 && reports.output > 0
                 && !wrote.is_null()
             {
@@ -1741,7 +1815,7 @@ mod host {
                 sent = wanted;
                 sent_triggers = wanted_triggers;
                 sent_lightbar = lightbar;
-                let report = rumble_report_with_lightbar(
+                let mut report = rumble_report_with_lightbar(
                     kind,
                     bluetooth,
                     reports.output,
@@ -1750,6 +1824,19 @@ mod host {
                     outgoing_triggers,
                     lightbar,
                 );
+                if need_path {
+                    with_audio_path(&mut report, kind, bluetooth, wanted_path);
+                    sent_path = wanted_path;
+                    tracing::info!(
+                        speaker = wanted_path == AudioPath::Speaker,
+                        headphones,
+                        "PlayStation pad audio: channels 1 and 2 to the {}",
+                        match wanted_path {
+                            AudioPath::Speaker => "speaker",
+                            AudioPath::Jack => "headphone jack",
+                        }
+                    );
+                }
                 if !write(handle, wrote, &report) && !write_failed && !RELEASING.load(Ordering::Acquire)
                 {
                     write_failed = true;
@@ -1827,6 +1914,9 @@ mod host {
                 }
             }
             let report = &reports.input[..got as usize];
+            if wired_dualsense {
+                headphones = headphones_in(kind, report, bluetooth);
+            }
             // The adapter without a pad: nothing held, and no pad listed.
             let mut pulse_update: Option<Option<(u32, Instant)>> = None;
             let state = if dongle && dongle_empty(report) {
@@ -1881,8 +1971,11 @@ mod host {
                 pad.releasing = true;
             }
             if reports.output > 0 && !wrote.is_null() {
-                let report =
+                let mut report =
                     release_report(kind, bluetooth, reports.output, sent_lightbar.is_some());
+                if sent_path != AudioPath::Jack {
+                    with_audio_path(&mut report, kind, bluetooth, AudioPath::Jack);
+                }
                 let _ = write(handle, wrote, &report);
             }
         }
@@ -2841,5 +2934,55 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(8));
         }
+    }
+}
+
+#[cfg(test)]
+mod audio_path_tests {
+    use super::{AudioPath, Sony, audio_path, headphones_in, release_report, with_audio_path};
+
+    #[test]
+    fn speaker_path_sets_volume_output_and_preamp_and_jack_undoes_it() {
+        let before = release_report(Sony::DualSense, false, 48, false);
+        let mut r = before.clone();
+        with_audio_path(&mut r, Sony::DualSense, false, AudioPath::Speaker);
+        assert_eq!(r[1], before[1] | 0xA0);
+        assert_eq!((r[6], r[8], r[38]), (0x64, 0x30, 0x02));
+        assert_eq!(r[2], before[2] | 0x80);
+        // Motors and trigger effects are left alone.
+        assert_eq!(&r[3..5], &before[3..5]);
+        assert_eq!(&r[11..33], &before[11..33]);
+        let mut back = before.clone();
+        with_audio_path(&mut back, Sony::DualSense, false, AudioPath::Jack);
+        assert_eq!((back[1] & 0xA0, back[8], back[2] & 0x80), (0x80, 0, 0));
+    }
+
+    #[test]
+    fn bluetooth_dualshock_and_short_reports_are_left_alone() {
+        for (pad, bluetooth, length) in
+            [(Sony::DualSense, true, 78), (Sony::DualShock4, false, 32), (Sony::DualShock4, true, 78)]
+        {
+            let before = release_report(pad, bluetooth, length, false);
+            let mut r = before.clone();
+            with_audio_path(&mut r, pad, bluetooth, AudioPath::Speaker);
+            assert_eq!(r, before);
+        }
+        let mut short = vec![0x02; 32];
+        with_audio_path(&mut short, Sony::DualSense, false, AudioPath::Speaker);
+        assert_eq!(short, vec![0x02; 32]);
+    }
+
+    #[test]
+    fn headphones_keep_the_jack() {
+        let mut usb = vec![0u8; 64];
+        usb[0] = 0x01;
+        assert!(!headphones_in(Sony::DualSense, &usb, false));
+        usb[54] = 0x01;
+        assert!(headphones_in(Sony::DualSense, &usb, false));
+        assert!(!headphones_in(Sony::DualSense, &usb[..40], false));
+        assert!(!headphones_in(Sony::DualShock4, &usb, false));
+        assert_eq!(audio_path(true, false), AudioPath::Speaker);
+        assert_eq!(audio_path(true, true), AudioPath::Jack);
+        assert_eq!(audio_path(false, false), AudioPath::Jack);
     }
 }
