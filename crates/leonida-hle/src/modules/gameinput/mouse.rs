@@ -112,9 +112,11 @@ const DEFAULT_WALK_SCALE: f32 = 0.4;
 #[repr(u8)]
 pub enum AutoCenterMode {
     /// Stock title behavior: auto-center vehicle camera normally.
-    #[default]
     On = 0,
-    /// Hold camera free for 1.5 s after mouse motion, then auto-center smoothly.
+    /// Hold camera free for 1.5 s after mouse motion, then auto-center
+    /// smoothly. The default: the mouse looks around, and the camera comes
+    /// back behind the vehicle.
+    #[default]
     Auto = 1,
     /// Never auto-center vehicle camera while in a vehicle.
     Off = 2,
@@ -133,8 +135,20 @@ impl AutoCenterMode {
         match self {
             Self::On => "1",
             Self::Auto => "auto",
-            Self::Off => "0",
+            Self::Off => "off",
         }
+    }
+
+    /// A value read from a saved controls file. Before 2.1.1 off was saved as
+    /// `0`, and many players had the camera stay where the mouse left it,
+    /// never behind the vehicle: a `0` from then is read as `auto` once (the
+    /// file is saved with the new values at the next change), and off is now
+    /// saved as `off`, which stays off.
+    pub fn parse_saved(v: &str) -> Option<Self> {
+        if v.trim() == "0" {
+            return Some(Self::Auto);
+        }
+        Self::parse(v)
     }
 
     pub fn from_u8(v: u8) -> Self {
@@ -155,7 +169,7 @@ impl AutoCenterMode {
     }
 }
 
-static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
+static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::Auto as u8);
 /// `keyboard_driving` / `LEONIDA_KEYBOARD_DRIVING` (on by default in Classic PC; `crate::vehicle`).
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
@@ -1022,7 +1036,7 @@ fn store() -> &'static Mutex<LiveStore> {
             .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
             .ok()
             .and_then(|v| AutoCenterMode::parse(&v))
-            .unwrap_or(AutoCenterMode::On);
+            .unwrap_or_default();
         let mut enabled = controls_mode() != ControlsMode::Pad;
 
         let mut custom: HashMap<String, String> = HashMap::new();
@@ -1082,7 +1096,7 @@ fn store() -> &'static Mutex<LiveStore> {
             wheel_inv = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         }
         if let Some(v) = custom.get("vehicle_auto_center")
-            && let Some(mode) = AutoCenterMode::parse(v)
+            && let Some(mode) = AutoCenterMode::parse_saved(v)
         {
             auto_center = mode;
         }
@@ -1895,7 +1909,7 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.sens = 1.0;
         s.invert_y = false;
         s.wheel_invert = false;
-        s.vehicle_auto_center = AutoCenterMode::On;
+        s.vehicle_auto_center = AutoCenterMode::default();
         s.enabled = controls_mode() != ControlsMode::Pad;
         apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic);
         s.profile = Profile::Classic;
@@ -4259,6 +4273,12 @@ pub(crate) mod tests {
         assert_eq!(AutoCenterMode::parse("off"), Some(AutoCenterMode::Off));
         assert_eq!(AutoCenterMode::parse("1"), Some(AutoCenterMode::On));
         assert_eq!(AutoCenterMode::parse("true"), Some(AutoCenterMode::On));
+        // A saved 0 from before 2.1.1 moves to auto; off saved since stays.
+        assert_eq!(AutoCenterMode::parse_saved("0"), Some(AutoCenterMode::Auto));
+        assert_eq!(AutoCenterMode::parse_saved("off"), Some(AutoCenterMode::Off));
+        assert_eq!(AutoCenterMode::parse_saved(AutoCenterMode::Off.ini_value()), Some(AutoCenterMode::Off));
+        assert_eq!(AutoCenterMode::parse_saved("1"), Some(AutoCenterMode::On));
+        assert_eq!(AutoCenterMode::default(), AutoCenterMode::Auto);
         assert_eq!(AutoCenterMode::parse("invalid"), None);
 
         assert_eq!(normalize_unit_circle(1.0, 0.0), (1.0, 0.0));
