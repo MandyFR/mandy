@@ -1634,6 +1634,12 @@ impl NoArenaWait {
     }
 }
 
+/// Whether this thread is in a host submission (`Host::submit`): where a
+/// creation of upload memory is waited for by the frame.
+pub(crate) fn in_submission() -> bool {
+    NoArenaWait::here()
+}
+
 impl Drop for NoArenaWait {
     fn drop(&mut self) {
         SUBMITTING.with(|s| s.set(self.0));

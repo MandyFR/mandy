@@ -601,6 +601,7 @@ pub(crate) fn report() {
     crate::draw::constonce::report(frames);
     crate::draw::omdedup::report(frames);
     crate::draw::targetviews::report(frames);
+    crate::heaps::keep_report(frames);
 }
 
 #[cfg(test)]
