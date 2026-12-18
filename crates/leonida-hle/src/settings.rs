@@ -1301,6 +1301,11 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
 pub unsafe fn applying(block: *mut u8) {
+    // In-game Vibration & Haptics Strength (0..=10 at block+0x230, build
+    // 1.0.2.1), read even when no option of ours is set.
+    // SAFETY: the caller's block is BLOCK_SIZE bytes (0x234 <= BLOCK_SIZE).
+    let feedback_strength = unsafe { block.add(0x230).cast::<u32>().read_unaligned() };
+    crate::modules::gameinput::set_feedback_strength(feedback_strength);
     if let Some(s) = state().as_mut() {
         // SAFETY: the caller's.
         unsafe { apply_to(s, block) };

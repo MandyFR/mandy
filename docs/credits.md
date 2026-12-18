@@ -41,6 +41,13 @@ What Mandy takes from each project, file by file. The short list is in the READM
   `apps/leonida/src/subrender/split.rs`, its `rebind_deferred_mirror_cbvs`), without which mirrors are black, and
   its notes of what did not pay (a split of phase 25, whose doubled prologue cost more than it gained) were read for
   what is split here.
+  Its `v0.6.2` (`a712fff`, GPL-3.0-or-later) is also the source of the DualSense haptics as a whole
+  (`crates/leonida-hle/src/modules/gameinput/haptics.rs`): the `PadHaptics` stream to the pad's actuators, the pad
+  speaker's `Pad` group and route-6 patches with the police radio (`LEONIDA_DS_SPEAKER`, `LEONIDA_DS_POLICE_RADIO`,
+  off by default here), the in-game Vibration & Haptics Strength gate (`feedback.rs`, read in `settings::applying`)
+  and the pad's speaker/jack audio path in its output reports (`playstation.rs`). Written here: the F1 live gain and
+  mode, the speaker patches written only when asked for, the peak limiter (`LEONIDA_HAPTICS_LIMITER`) and the
+  clipped-sample count in the log.
 - **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), by skuza: the desktop launcher in
   `launcher/` comes from its `v0.4.13` launcher, renamed and put in Mandy's look. Its Streamline path at `926b76c`
   is the model of leonida's Streamline backend (`crates/leonida-gpu/src/slfg.rs`, `LEONIDA_FG_BACKEND=streamline`):

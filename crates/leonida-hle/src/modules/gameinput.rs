@@ -27,10 +27,13 @@ use std::time::{Duration, Instant};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
+pub(crate) use feedback::set_feedback_strength;
+use feedback::Feedback;
 
 mod awake;
 pub mod mouse;
 mod drop_pause;
+mod feedback;
 mod grace;
 mod haptics;
 mod takeover;
