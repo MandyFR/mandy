@@ -178,9 +178,9 @@ struct Functions {
 }
 
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
-/// slInit said DLSS-G and Reflex are supported on this adapter.
 /// Streamline refused a feature because Windows' hardware GPU scheduling is off.
 static HWS_OFF: AtomicBool = AtomicBool::new(false);
+/// slInit said DLSS-G and Reflex are supported on this adapter.
 static SUPPORTED: AtomicBool = AtomicBool::new(false);
 /// The device was handed over and the functions found.
 static FG_READY: AtomicBool = AtomicBool::new(false);
