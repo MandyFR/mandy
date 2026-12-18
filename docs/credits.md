@@ -207,6 +207,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   generation (XeFG with XeLL, `crates/leonida-gpu/src/xefg.rs`) is ported from its `crates/jaxe-gpu/src/xefg.rs`.
   Intel's XeSS SDK DLLs are not part of this repository: the launcher downloads them from Intel's release, under
   Intel's own licence.
+- **larp-more-better** v0.6.2 (`a712fff`, GPL-3.0-or-later): its shown-frame cap for frame generation (`LARP_FRAME_CAP`, `pacing.rs`: the title's frames paced through Reflex's frame limiter so that base x multiplier stays under the refresh, `auto` with the `hz - hz^2/3600` margin) is the idea of `LEONIDA_FG_FRAME_CAP` (`crates/leonida-gpu/src/fgcap.rs`), and its transient tag-drop grace (`LARP_SL_TAG_DROP_GRACE`, `slfg.rs`) the idea of `LEONIDA_SL_TAG_DROP_GRACE`. Written here: both off by default, the limit kept to the multiplier DLSS-G was switched to and given again at a change, the refresh read from the screen the window is on, the grace only where a frame could have been tagged.
 - **[larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better)** (GPL-3.0-or-later): its v0.6.2 is the
   source of the workers woken as the title's main thread waits (`LEONIDA_JOIN_WAKE`) and of that
   thread's raised priority (`LEONIDA_MAIN_PRIORITY`, off by default) (`apps/leonida/src/join_wake.rs`): the idea,
