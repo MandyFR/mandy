@@ -4405,7 +4405,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     lease,
                     span,
                     top: job.top,
-                    updatable: flags & 0x1 != 0,
+                    // A structure built from checked positions ([`sanitize`]) is never updated in place:
+                    // its inactive triangles are decided on the card, and an update must keep the
+                    // active set of the build it starts from.
+                    updatable: built_updatable(flags, sanitize() && !job.positions.is_empty()),
                     build_flags: flags & !0x20,
                     geom_sig,
                     holds,
@@ -5314,6 +5317,12 @@ void main(uint3 id : SV_DispatchThreadID) {
 ";
 
 /// `source` with its `SANITIZE` macro set: 1 for the checks, 0 for the passes of before.
+/// Whether a bottom level built with `flags` may later be updated in place: asked for
+/// (`ALLOW_UPDATE`) and not built from checked positions, whose active triangles the card decides.
+fn built_updatable(flags: u32, checked_positions: bool) -> bool {
+    flags & 0x1 != 0 && !checked_positions
+}
+
 fn with_sanitize(source: &str, on: bool) -> String {
     format!("#define SANITIZE {}\n{source}", u32::from(on))
 }
@@ -6706,6 +6715,15 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    /// A structure built from checked positions is never updated in place.
+    #[test]
+    fn checked_positions_are_never_updated() {
+        use super::built_updatable;
+        assert!(built_updatable(0x1, false));
+        assert!(!built_updatable(0x1, true));
+        assert!(!built_updatable(0x4, false));
     }
 
     #[test]
