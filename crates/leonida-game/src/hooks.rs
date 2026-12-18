@@ -461,6 +461,22 @@ pub struct CopyBack {
 /// A direct call in title code: where it is and its five bytes.
 pub use crate::mips::CallSite;
 
+/// A fixed array of 32-byte instance records the title appends to with one
+/// function and never checks for room (`apps/leonida` `instance_list.rs`,
+/// `LEONIDA_INSTANCE_LIST_GUARD`): with more instances than it holds, the
+/// append writes past its end, over the pointer to the next record kept just
+/// after it, and the title faults later in what it overwrote.
+#[derive(Debug, Clone, Copy)]
+pub struct InstanceList {
+    /// `append(instance) -> u64`: writes one record at the next-record
+    /// pointer and moves it on. The two known callers ignore what it returns.
+    pub append: Function,
+    /// The first record, in the image.
+    pub first: usize,
+    /// The next-record pointer, in the image, right after the last record.
+    pub next_at: usize,
+}
+
 /// The rain collision volume's height range, read by the height map's
 /// build after the next tick may have rewritten it
 /// (`leonida_hle::rainrange`): where the layer copies it and the two reads
@@ -1437,6 +1453,7 @@ pub struct Hooks {
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
+    pub instance_list: Option<InstanceList>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
@@ -2189,6 +2206,13 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         draw_record_at: 0x60,
         draw_record: 92,
+    }),
+    // The append at title+0x25E6310 (push rsi; push rdi; push rbx; mov eax, 0x20) and its
+    // array of 47,500 records of 32 bytes, followed by the next-record pointer.
+    instance_list: Some(InstanceList {
+        append: Function { rva: 0x25E_6310, entry: &[0x56, 0x57, 0x53, 0xB8, 0x20, 0x00, 0x00, 0x00], rip_relative: &[] },
+        first: 0x940_BFF0,
+        next_at: 0x957_F170,
     }),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.
