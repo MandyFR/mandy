@@ -5207,22 +5207,74 @@ pub(crate) fn in_null_page(address: u64) -> bool {
     address < NULL_PAGE
 }
 
-/// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
-/// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
-/// or `None` if it could not be made.
+/// A committed buffer of `bytes` zeros in `pool`, named `name`, that
+/// nothing writes: the buffer and its GPU address.
+fn zero_buffer(bytes: u64, pool: crate::hostmem::Pool, name: &'static str) -> Option<(ID3D12Resource, u64)> {
+    // A committed resource starts zeroed.
+    let (buffer, _) = host()?.shared_buffer(pool, bytes)?;
+    crate::host::name(&buffer, || name.into());
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    Some((buffer, gpu))
+}
+
+/// What `cell` holds, made by `make` at the first call that can. A make
+/// that fails (memory short) is not kept for good: it is tried again, but
+/// not in the frame `frame` it failed in, which `failed` notes (plus one:
+/// 0 is none), so a frame's draws do not each try it. Two calls racing may
+/// both make; one value is kept.
+fn made_once<'a, T>(
+    cell: &'a std::sync::OnceLock<T>,
+    failed: &AtomicU64,
+    frame: u64,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<&'a T> {
+    if let Some(made) = cell.get() {
+        return Some(made);
+    }
+    let mark = frame.saturating_add(1);
+    if failed.load(Ordering::Relaxed) == mark {
+        return None;
+    }
+    match make() {
+        Some(made) => Some(cell.get_or_init(|| made)),
+        None => {
+            failed.store(mark, Ordering::Relaxed);
+            None
+        }
+    }
+}
+
+/// A buffer of zeros of 64 KiB that nothing writes: what a root view at a
+/// null address reads ([`NULL_PAGE`]), and as much as a constant buffer
+/// view can read. Its GPU address, or `None` if it could not be made
+/// (tried again in a later frame, [`made_once`]).
 pub(crate) fn zeros() -> Option<u64> {
-    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
-    ZEROS
-        .get_or_init(|| {
-            // A committed resource starts zeroed.
-            let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
-            crate::host::name(&buffer, || "zeros for views at a null address".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some((buffer, gpu))
-        })
-        .as_ref()
-        .map(|z| z.1)
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    made_once(&ZEROS, &FAILED, crate::frame::current(), || {
+        zero_buffer(NULL_PAGE, crate::hostmem::Pool::Copies, "zeros for views at a null address")
+    })
+    .map(|z| z.1)
+}
+
+/// The bytes of the stride and shift tables a shader indexes by view heap
+/// slot (`leonida_shader::emit::SLOT_STRIDES`, `SLOT_SHIFTS`): a dword for
+/// every slot it can name. A root view has no bounds, so a buffer standing
+/// for one must be as long.
+const HEAP_TABLE_BYTES: u64 = leonida_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
+
+/// A buffer of [`HEAP_TABLE_BYTES`] zeros that nothing writes: the tables
+/// of a view heap a shader picks buffers from when the title set none, so
+/// every slot reads no buffer. Its GPU address, or `None` if it could not
+/// be made (tried again in a later frame, [`made_once`]).
+pub(crate) fn heap_table_zeros() -> Option<u64> {
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    made_once(&ZEROS, &FAILED, crate::frame::current(), || {
+        zero_buffer(HEAP_TABLE_BYTES, crate::hostmem::Pool::Bind, "zeros for the tables of a view heap not set")
+    })
+    .map(|z| z.1)
 }
 
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in
@@ -6215,6 +6267,38 @@ fn unpoisoned<G>(taken: std::sync::TryLockResult<G>) -> Option<G> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed make is tried again, but only from the next frame; a made
+    /// value is kept and never made again.
+    #[test]
+    fn a_buffer_of_zeros_that_failed_is_made_again_in_a_later_frame() {
+        let cell = std::sync::OnceLock::new();
+        let failed = AtomicU64::new(0);
+        let mut makes = 0;
+        let mut ask = |frame: u64, gives: Option<u8>| {
+            made_once(&cell, &failed, frame, || {
+                makes += 1;
+                gives
+            })
+            .copied()
+        };
+        assert_eq!(ask(0, None), None);
+        assert_eq!(ask(0, Some(3)), None, "not again in the frame it failed in");
+        assert_eq!(ask(1, None), None);
+        assert_eq!(ask(4, Some(3)), Some(3));
+        assert_eq!(ask(4, Some(8)), Some(3));
+        assert_eq!(ask(9, None), Some(3));
+        assert_eq!(makes, 3);
+    }
+
+    /// A shader reads the dword of any slot it can name in a heap table
+    /// through a root view, which has no bounds: the zeros standing for one
+    /// hold them all, more than the 64 KiB buffer of zeros does.
+    #[test]
+    fn the_zeros_for_a_heap_table_cover_every_slot() {
+        assert_eq!(HEAP_TABLE_BYTES, u64::from(leonida_shader::emit::SLOT_STRIDES_COUNT) * 4);
+        assert!(HEAP_TABLE_BYTES > NULL_PAGE);
+    }
 
     #[test]
     fn a_removal_report_does_not_wait_for_a_busy_table() {
