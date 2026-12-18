@@ -17,6 +17,7 @@ mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod instance_list;
 mod jobpool;
 mod join_wake;
 #[cfg(test)]
