@@ -124,6 +124,42 @@ pub(crate) fn committed_guard() -> bool {
     HOST_RT.load(std::sync::atomic::Ordering::Acquire) & HOST_COMMITTED_GUARD != 0
 }
 
+/// The variable of [`degenerate_normal`].
+pub const DEGENERATE_NORMAL: &str = "LEONIDA_RT_DEGENERATE_NORMAL";
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`degenerate_normal`] as if the variable said so.
+    pub(crate) static TEST_DEGENERATE_NORMAL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_RT_DEGENERATE_NORMAL` (`1` or `on`, any case; off by default): the committed
+/// triangle's corners read from the host's copy (`Lower::committed_corners`) that make no
+/// normal (their cross product not finite or of squared length 1e-30 or less, or a corner not
+/// finite) are replaced by the stand-in corners a hit without a copy gets, so that the
+/// program's `v_rsq` of the normal's length is finite. Not one of the translator's switches
+/// (`crate::SWITCHES`): only the keys of the programs whose sites give the corners take it
+/// ([`gives_corners`], `by_hash::rules_for`).
+pub fn degenerate_normal() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DEGENERATE_NORMAL.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var(DEGENERATE_NORMAL).is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on")
+        })
+    })
+}
+
+/// Whether the program with this hash has a site that gives the committed triangle's corners
+/// (one with extended fields, [`Site::extended_fields`]: their query reads the corners).
+pub(crate) fn gives_corners(hash: u64) -> bool {
+    table().iter().any(|e| e.hash == hash && e.sites.iter().any(Site::extended_fields))
+}
+
 /// D3D12 ray flags.
 const FORCE_OPAQUE: u32 = 0x1;
 const FORCE_NON_OPAQUE: u32 = 0x2;

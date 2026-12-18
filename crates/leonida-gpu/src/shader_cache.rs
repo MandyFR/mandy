@@ -73,6 +73,12 @@ fn build() -> &'static [u8; 32] {
                  in every program (only the programs with such samples are translated again)"
             );
         }
+        if leonida_shader::emit::sites::degenerate_normal() {
+            tracing::info!(
+                "LEONIDA_RT_DEGENERATE_NORMAL: on: a hit triangle whose copied corners make no normal takes the stand-in corners \
+                 (only the programs whose ray queries give the corners are translated again)"
+            );
+        }
         let mut hash = blake3::Hasher::new();
         for source in leonida_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
             hash.update(&(source.len() as u64).to_le_bytes());
