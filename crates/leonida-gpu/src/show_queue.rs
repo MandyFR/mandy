@@ -564,7 +564,7 @@ mod tests {
             "On::Another",
         ]);
         // Its presents go the way of ours on this queue: the stand-in, then `present_behind`.
-        in_order("a present of Streamline's", body(&host, "let result = if streamline {", "crate::slfg::present_took("), &[
+        in_order("a present of Streamline's", body(&host, "let result = crate::reflex::around_present(|| if streamline {", "crate::slfg::present_took("), &[
             "self.present_swap_chain_with(",
         ]);
         in_order("the graphics queue's picture", &host, &["if crate::show_queue::presents() { crate::show_queue::stand_in(&back)? } else { back };"]);
