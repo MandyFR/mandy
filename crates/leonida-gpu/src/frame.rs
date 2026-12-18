@@ -219,6 +219,8 @@ pub(crate) extern "system" fn wait(
         // The streamed pool's elastic budget takes its step (small cards).
         crate::pager::frame_begins();
         crate::stall::start();
+        // Reflex: the frame begins here; its submission is marked at its
+        // first work (`crate::reflex::StartPending`).
         crate::reflex::submit_begin();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.

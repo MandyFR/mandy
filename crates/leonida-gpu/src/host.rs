@@ -12923,7 +12923,10 @@ impl Host {
     /// graphics queue submissions or signals inside the display driver.
     #[inline]
     fn with_queue<R>(&self, queue: usize, f: impl FnOnce(&ID3D12CommandQueue) -> R) -> R {
-        with_graphics_lock_for(&self.graphics_queue_lock, queue, || f(&self.queues[queue]))
+        with_graphics_lock_for(&self.graphics_queue_lock, queue, || {
+            crate::reflex::queue_turn();
+            f(&self.queues[queue])
+        })
     }
 
     /// Presents `swap_chain` while holding `graphics_queue_lock` so the
@@ -12996,6 +12999,7 @@ impl Host {
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        let _start = crate::reflex::StartPending::own();
         // SAFETY: a closed list, our queue and the caller's fence.
         self.with_queue(crate::queues::GRAPHICS, |queue| unsafe {
             crate::pagein::gate(queue);
@@ -13057,9 +13061,12 @@ impl Host {
             }
             self.graphics_lists(&touch, 0);
         }
+        // Reflex: behind the waits above, the frame's submission may start here.
+        let start = crate::reflex::StartPending::enter();
         let fence = crate::submitzones::host(|| {
             self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[real])
         });
+        drop(start);
         self.card_sent(crate::queues::GRAPHICS);
         let fence = match fence {
             Ok(fence) => fence,
@@ -13220,6 +13227,8 @@ impl Host {
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
+        // Reflex: behind the waits for the flights ahead, the frame's submission may start.
+        let _start = crate::reflex::StartPending::enter();
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
@@ -20577,6 +20586,8 @@ impl Host {
                     (0, copy_marks)
                 }
             };
+            // Reflex: the frame's final list is sent and signalled.
+            crate::reflex::submitted();
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             let overlay_ack = overlay.and_then(|recorded| {
@@ -20596,7 +20607,7 @@ impl Host {
                 if xefg {
                     crate::xefg::before_present();
                 }
-                let result = if streamline {
+                let result = crate::reflex::around_present(|| if streamline {
                     // Under the graphics queue's lock like every present:
                     // the swap chain was made on that queue, DXGI queues its
                     // flips there, and DLSS-G (`eBlockPresentingClientQueue`,
@@ -20614,7 +20625,7 @@ impl Host {
                     result
                 } else {
                     self.present_swap_chain(&p.swap_chain)
-                };
+                });
                 #[cfg(feature = "diagnostics")]
                 if _copy_marks[0] != 0 && crate::texture_first_use::enabled() {
                     let cutoffs = _copy_marks;

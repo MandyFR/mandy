@@ -14,15 +14,21 @@
 //!   in-game tick (`leonida_game::hooks::Hooks::ingame_tick`), on its update
 //!   thread: the tick runs the job graph that reads the pads, updates the
 //!   game, then waits for the render thread and builds the frame's draws.
-//! - The submission begins where the title's submit thread begins a frame
-//!   (the origin event, [`crate::frame`]) and ends at its present; the
-//!   present's markers stand around the layer's present of it. With frame
-//!   generation that is where the frame is handed over: the driver puts the
-//!   number on the swap chain's next present, whichever picture that shows.
+//! - The title's submit thread begins a frame at the origin event
+//!   ([`crate::frame`]), but its submission begins with the first work of
+//!   the frame sent to the card ([`StartPending`]), behind the waits for the
+//!   card ahead of it: the driver counts the submission as the
+//!   application's time and doses its sleep by it. It ends once the frame's
+//!   final list (the present's copy) is sent and signalled ([`submitted`]).
+//!   The present's markers stand around the swap chain's call
+//!   ([`around_present`]); with frame generation the first picture sent for
+//!   the frame carries its number.
 //!
-//! A frame's number is given at its tick and has to stand on its present,
-//! which another thread makes a tick or two later. It goes there with the
-//! frame, by the three places where the title hands a frame on:
+//! A frame's number is given at its tick, behind the driver's sleep
+//! (through Streamline before it: its sleep takes the number), and has to
+//! stand on its present, which another thread makes a tick or two later.
+//! It goes there with the frame, by the three places where the title hands
+//! a frame on:
 //!
 //! - The update thread flips the frame heaps once in the tick, when the
 //!   render thread has finished the frame before and before it is let into
@@ -31,8 +37,10 @@
 //!   frame the render thread never began.
 //! - The render thread begins a frame by posting its token item to the
 //!   submit thread ([`frame_posted`], `Hooks::post_frame_token`): the
-//!   number joins a queue in the items' order, or with no number waiting
-//!   (a frame no tick built: the loading screen) a new one does.
+//!   number joins a queue in the items' order. With no number waiting (a
+//!   frame no tick built: the loading screen) the queue gets 0, a frame
+//!   without markers; through Streamline, whose frame generation needs a
+//!   number on every present, a new one.
 //! - The submit thread runs that item as the origin event and takes the
 //!   queue's oldest number; the present that follows carries it.
 //!
@@ -45,10 +53,14 @@
 //! order it first sees each; vkd3d-proton takes the number 0 as none,
 //! expects the presents' numbers to rise, and gives each submission the
 //! lowest number of a simulation start above the last present's end. Numbers
-//! from one counter, first marked at their ticks and presented in the ticks'
-//! order, meet all of it; where frames of ticks and frames of none mix (into
-//! and out of the loading screen) a present can come out of order, and
-//! vkd3d-proton then leaves it without a number.
+//! from one counter that only ticks draw on, first marked at their ticks and
+//! presented in the ticks' order, meet all of it, also where frames of ticks
+//! and frames of none mix (into and out of the loading screen). Through
+//! Streamline a present can come out of order there.
+//!
+//! `LEONIDA_REFLEX_MARKERS=legacy` puts the markers back where they were:
+//! every frame numbered before the sleep, the submission from the origin
+//! event to the title's present.
 //!
 //! The mode is asked for ([`set`]: off, on, or on with boost, which also
 //! holds the card at its highest clock whatever the load) by the layer's
@@ -58,6 +70,7 @@
 //! the host device is sure to be there, and is not loaded at all while the
 //! mode stays off.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
@@ -103,7 +116,7 @@ const fn version<T>() -> u32 {
 }
 
 /// `NV_LATENCY_MARKER_TYPE`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 enum Kind {
     SimulationStart = 0,
@@ -324,11 +337,61 @@ fn load() -> Result<Api, String> {
     Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
 }
 
+/// Where the submission's and the present's markers go
+/// (`LEONIDA_REFLEX_MARKERS`, read once).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Placement {
+    /// The default: a tick's number drawn behind the driver's sleep (through
+    /// Streamline before it), frames no tick built without markers (through
+    /// Streamline with a number of their own), the submission from the
+    /// frame's first work to the signal behind its last list, the present's
+    /// markers around the swap chain's call.
+    Work,
+    /// `LEONIDA_REFLEX_MARKERS=legacy`: every number drawn before the sleep,
+    /// every frame numbered, the submission from the origin event to the
+    /// title's present, the present's markers around the layer's present.
+    Legacy,
+}
+
+fn parse_placement(value: Option<&str>) -> Placement {
+    if value.is_some_and(|v| v.trim().eq_ignore_ascii_case("legacy")) { Placement::Legacy } else { Placement::Work }
+}
+
+fn placement() -> Placement {
+    static PLACEMENT: OnceLock<Placement> = OnceLock::new();
+    *PLACEMENT.get_or_init(|| {
+        let placement = parse_placement(std::env::var("LEONIDA_REFLEX_MARKERS").ok().as_deref());
+        if placement == Placement::Legacy {
+            tracing::info!("Reflex: markers at the origin event and the title's present (LEONIDA_REFLEX_MARKERS=legacy)");
+        }
+        placement
+    })
+}
+
+/// Whether every frame takes a number, a frame no tick built too, and a
+/// tick's number is drawn before the driver's sleep: through Streamline,
+/// whose frame generation needs a number on every present and whose sleep
+/// takes the tick's, and with the legacy placement. Otherwise only ticks
+/// draw numbers, behind the sleep, so the ticks' numbers have no gaps and
+/// no present of a frame without a tick passes one.
+fn every_frame(placement: Placement, streamline: bool) -> bool {
+    placement == Placement::Legacy || streamline
+}
+
 /// The counter the frames' numbers come from (the first is 1).
 static LAST: AtomicU64 = AtomicU64::new(0);
 
 fn number() -> u64 {
     LAST.fetch_add(1, Relaxed) + 1
+}
+
+/// The number of a frame no tick built: a new one, or 0 (no markers).
+fn own_frame(placement: Placement, streamline: bool) -> Frame {
+    (if every_frame(placement, streamline) { number() } else { 0 }, false)
+}
+
+fn through_streamline() -> bool {
+    matches!(API.get(), Some(Ok(api)) if api.streamline)
 }
 
 /// The frame of the tick being run (only the update thread ticks), and the
@@ -340,7 +403,8 @@ static FLIPPED: AtomicU64 = AtomicU64::new(0);
 /// begun, 0 for none.
 static BUILT: AtomicU64 = AtomicU64::new(0);
 
-/// A frame's number, and whether a tick gave it.
+/// A frame's number (0: none, the frame goes without markers), and whether
+/// a tick gave it.
 type Frame = (u64, bool);
 
 /// Frames whose token item the render thread has posted and the submit
@@ -349,6 +413,35 @@ type Frame = (u64, bool);
 struct Submitting {
     posted: VecDeque<Frame>,
     current: Option<Frame>,
+    /// The frame the submit thread began whose submission has not started
+    /// (no work of it sent to the card yet); 0: none.
+    unstarted: u64,
+}
+
+impl Submitting {
+    /// The submit thread begins a frame: the oldest posted, else `own`.
+    fn begin(&mut self, placement: Placement, own: impl FnOnce() -> Frame) -> Frame {
+        let frame = self.posted.pop_front().unwrap_or_else(own);
+        self.current = Some(frame);
+        self.unstarted = if placement == Placement::Work { frame.0 } else { 0 };
+        frame
+    }
+
+    /// The frame whose submission starts now, 0 for none (started already).
+    fn start(&mut self) -> u64 {
+        std::mem::take(&mut self.unstarted)
+    }
+
+    /// Whether `frame`'s submission starts now: it had sent nothing yet.
+    fn start_of(&mut self, frame: u64) -> bool {
+        frame != 0 && self.unstarted == frame && self.start() == frame
+    }
+
+    /// The title's present of `frame` has returned: whether its submission
+    /// had started. A frame that sent nothing starts no more.
+    fn close(&mut self, frame: u64) -> bool {
+        !self.start_of(frame)
+    }
 }
 
 /// The render thread ends a frame only when the submit thread has made the
@@ -388,6 +481,12 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
     }
 }
 
+/// The calls while the mode is on, without giving the driver a change of
+/// what is asked for (the queue calls' path: [`queue_turn`]).
+fn active_api() -> Option<&'static Api> {
+    if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { None }
+}
+
 fn parse_sleep_enabled(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
@@ -411,10 +510,12 @@ fn sleep_enabled() -> bool {
 }
 
 /// The title's update thread is about to run a game tick: the driver's
-/// sleep, then the simulation of a new frame begins.
+/// sleep, then the simulation of a new frame begins. The tick's number is
+/// drawn behind the sleep, next to its first marker, except through
+/// Streamline (and with the legacy placement), whose sleep takes it.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
-    let frame = number();
+    let mut frame = if every_frame(placement(), api.streamline) { number() } else { 0 };
     if sleep_enabled() {
         let _zone = leonida_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
@@ -428,6 +529,9 @@ pub fn tick_begin() {
             REFUSED.fetch_add(1, Relaxed);
         }
         slept(before.elapsed().as_micros() as u64);
+    }
+    if frame == 0 {
+        frame = number();
     }
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
@@ -463,7 +567,7 @@ pub fn frame_built() {
 /// The render thread posts a frame's token item, with the token the frame's
 /// record has: 0 for a new frame, whose item the submit thread runs as the
 /// origin event. A record that has its token is shown again with no origin
-/// event; its present takes a number of its own.
+/// event; its present takes a number of its own, or none ([`own_frame`]).
 pub fn frame_posted(token: u64) {
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
@@ -473,7 +577,8 @@ pub fn frame_posted(token: u64) {
     if !ACTIVE.load(Relaxed) {
         return;
     }
-    let frame = if built != 0 { (built, true) } else { (number(), false) };
+    // (A frame without a number joins the queue too: it has an item.)
+    let frame = if built != 0 { (built, true) } else { own_frame(placement(), through_streamline()) };
     let mut submitting = submitting();
     submitting.posted.push_back(frame);
     while submitting.posted.len() > POSTED {
@@ -483,28 +588,173 @@ pub fn frame_posted(token: u64) {
 }
 
 /// The title's submit thread begins a frame at the origin event: the oldest
-/// posted one, or with none posted one of its own.
+/// posted one, or with none posted one of its own. Its submission starts
+/// with its first work sent to the card ([`StartPending`], [`queue_turn`]),
+/// behind the waits for the card ahead of it: a wait inside the submission
+/// is counted as the application's submitting time, by which the driver
+/// doses its sleep. (Legacy placement: here.)
 pub(crate) fn submit_begin() {
     let Some(api) = api() else { return };
-    let frame = {
-        let mut submitting = submitting();
-        let frame = submitting.posted.pop_front().unwrap_or_else(|| (number(), false));
-        submitting.current = Some(frame);
-        frame.0
-    };
-    mark(api, frame, Kind::SubmitStart);
+    let placement = placement();
+    let frame = submitting().begin(placement, || own_frame(placement, api.streamline)).0;
+    if placement == Placement::Legacy && frame != 0 {
+        mark(api, frame, Kind::SubmitStart);
+    }
 }
 
-/// The title presents: the frame its submission ends and its present
-/// begins with, for [`present_end`]; 0 without the mode.
+thread_local! {
+    /// Submissions of this thread whose first queue call starts the frame
+    /// the submit thread is in ([`StartPending`]); plain data.
+    static PENDING: Cell<u32> = const { Cell::new(0) };
+    /// The frame this thread presents ([`present_begin`] to [`present_end`]),
+    /// 0 for none, and the steps of it marked so far; plain data.
+    static SHOWING: Cell<(u64, Steps)> = const { Cell::new((0, Steps::new())) };
+}
+
+/// While it lives, the next queue call of this thread ([`queue_turn`], made
+/// once the queue's turn is ours) starts the submission of the frame not
+/// started yet: taken by a submission behind its waits for the flights
+/// ahead of it.
+pub(crate) struct StartPending(());
+
+impl StartPending {
+    /// A submission (`Host::submit`, the present's copy).
+    pub(crate) fn enter() -> Self {
+        PENDING.with(|p| p.set(p.get() + 1));
+        StartPending(())
+    }
+
+    /// A list of frame generation's (`Host::run_own`): only on the thread
+    /// that presents a frame, not the pacer's, whose pictures are of
+    /// frames gone by.
+    pub(crate) fn own() -> Option<Self> {
+        (SHOWING.with(Cell::get).0 != 0).then(Self::enter)
+    }
+}
+
+impl Drop for StartPending {
+    fn drop(&mut self) {
+        PENDING.with(|p| p.set(p.get().saturating_sub(1)));
+    }
+}
+
+/// A host queue call is about to be made, its turn taken: with a
+/// [`StartPending`] of this thread, the frame not started yet starts.
+#[inline]
+pub(crate) fn queue_turn() {
+    if PENDING.with(|p| p.replace(0)) != 0 {
+        submit_started();
+    }
+}
+
+#[cold]
+fn submit_started() {
+    if placement() == Placement::Legacy {
+        return;
+    }
+    let Some(api) = active_api() else { return };
+    // (The marker under the frames' lock: no end of the frame overtakes it.)
+    let mut frames = submitting();
+    let frame = frames.start();
+    if frame != 0 {
+        mark(api, frame, Kind::SubmitStart);
+    }
+}
+
+/// The steps of the frame a thread presents that are marked.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Steps {
+    ended: bool,
+    presented: bool,
+}
+
+impl Steps {
+    const fn new() -> Self {
+        Self { ended: false, presented: false }
+    }
+
+    /// Whether the submission's end is to be marked now (the first time).
+    fn end(&mut self) -> bool {
+        !std::mem::replace(&mut self.ended, true)
+    }
+
+    /// A swap chain call: None if one was bracketed already (a later
+    /// picture of frame generation's), else whether the submission's end
+    /// goes before its present's start.
+    fn present(&mut self) -> Option<bool> {
+        if std::mem::replace(&mut self.presented, true) { None } else { Some(self.end()) }
+    }
+
+    /// At the title's present's return, the markers still owed by a frame
+    /// whose swap chain call was not seen (frame generation's own presents
+    /// it elsewhere) and whose submission `started`. A frame that sent
+    /// nothing, or failed before its picture, goes without.
+    fn owed(self, started: bool) -> &'static [Kind] {
+        match (self.presented, started, self.ended) {
+            (true, _, _) | (_, false, _) => &[],
+            (false, true, true) => &[Kind::PresentStart, Kind::PresentEnd],
+            (false, true, false) => &[Kind::SubmitEnd, Kind::PresentStart, Kind::PresentEnd],
+        }
+    }
+}
+
+/// The submission of `frame` ends: started first if nothing else started it.
+fn end_submission(api: &Api, frame: u64) {
+    let mut frames = submitting();
+    if frames.start_of(frame) {
+        mark(api, frame, Kind::SubmitStart);
+    }
+    mark(api, frame, Kind::SubmitEnd);
+}
+
+/// The title presents: the frame its present carries, for
+/// [`present_end`]; 0 without the mode, or for a frame without markers.
 pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
-    let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
+    let placement = placement();
+    let (frame, ticked) = submitting().current.take().unwrap_or_else(|| own_frame(placement, api.streamline));
+    if frame == 0 {
+        return 0;
+    }
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
-    mark(api, frame, Kind::SubmitEnd);
-    mark(api, frame, Kind::PresentStart);
+    if placement == Placement::Legacy {
+        mark(api, frame, Kind::SubmitEnd);
+        mark(api, frame, Kind::PresentStart);
+    } else {
+        SHOWING.with(|s| s.set((frame, Steps::new())));
+    }
     PRESENTING.store(frame, Relaxed);
     frame
+}
+
+/// The final list of the frame this thread presents has been sent and
+/// signalled (the present's copy): its submission ends.
+pub(crate) fn submitted() {
+    let (frame, mut steps) = SHOWING.with(Cell::get);
+    if frame == 0 || !steps.end() {
+        return;
+    }
+    SHOWING.with(|s| s.set((frame, steps)));
+    if let Some(api) = active_api() {
+        end_submission(api, frame);
+    }
+}
+
+/// Runs `call`, a swap chain's present: the first of the frame this thread
+/// presents goes between its present's markers, behind its submission's
+/// end. Others (no frame, a later picture) go unmarked.
+pub(crate) fn around_present<R>(call: impl FnOnce() -> R) -> R {
+    let (frame, mut steps) = SHOWING.with(Cell::get);
+    let Some(end_first) = (frame != 0).then(|| steps.present()).flatten() else { return call() };
+    SHOWING.with(|s| s.set((frame, steps)));
+    let Some(api) = active_api() else { return call() };
+    if end_first {
+        end_submission(api, frame);
+    }
+    mark(api, frame, Kind::PresentStart);
+    let result = call();
+    mark(api, frame, Kind::PresentEnd);
+    result
 }
 
 /// The number of the frame being presented (0: none, Reflex inactive), for
@@ -520,10 +770,26 @@ pub(crate) fn presenting() -> u64 {
 /// GPL-3.0-or-later).
 pub(crate) fn present_end(frame: u64) {
     PRESENTING.store(0, Relaxed);
-    if frame != 0
-        && let Some(api) = api()
-    {
+    if frame == 0 {
+        return;
+    }
+    let (shown, steps) = SHOWING.with(|s| s.replace((0, Steps::new())));
+    let Some(api) = api() else {
+        // (Off meanwhile: a frame that sent nothing starts no more.)
+        submitting().close(frame);
+        return;
+    };
+    if placement() == Placement::Legacy {
         mark(api, frame, Kind::PresentEnd);
+        return;
+    }
+    if shown != frame {
+        return;
+    }
+    let mut frames = submitting();
+    let started = frames.close(frame);
+    for &kind in steps.owed(started) {
+        mark(api, frame, kind);
     }
 }
 
@@ -597,7 +863,78 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, parse_sleep_enabled, paused_for_xefg};
+    use super::{Kind, Mode, Placement, Steps, Submitting, every_frame, parse_placement, parse_sleep_enabled, paused_for_xefg};
+
+    #[test]
+    fn reflex_markers_default_to_work_and_legacy_is_read() {
+        assert_eq!(parse_placement(None), Placement::Work);
+        assert_eq!(parse_placement(Some("")), Placement::Work);
+        assert_eq!(parse_placement(Some("1")), Placement::Work);
+        assert_eq!(parse_placement(Some("legacy")), Placement::Legacy);
+        assert_eq!(parse_placement(Some(" LEGACY ")), Placement::Legacy);
+    }
+
+    /// Only ticks draw numbers, behind the sleep, except through Streamline
+    /// (its sleep takes the number, its generation needs one on every
+    /// present) and with the legacy placement.
+    #[test]
+    fn reflex_only_ticks_number_frames_without_streamline() {
+        assert!(!every_frame(Placement::Work, false));
+        assert!(every_frame(Placement::Work, true));
+        assert!(every_frame(Placement::Legacy, false));
+        assert!(every_frame(Placement::Legacy, true));
+    }
+
+    /// A frame's submission starts once: at the first queue call behind its
+    /// waits, else right before its end; a frame without a number never.
+    #[test]
+    fn reflex_submission_starts_at_first_work_once() {
+        let mut frames = Submitting::default();
+        frames.posted.extend([(7, true), (0, false)]);
+        assert_eq!(frames.begin(Placement::Work, || unreachable!()), (7, true));
+        assert_eq!(frames.unstarted, 7, "not started at the origin event");
+        assert_eq!(frames.start(), 7, "first queue call");
+        assert_eq!(frames.start(), 0, "later queue calls");
+        assert!(!frames.start_of(7), "already started before its end");
+        assert!(frames.close(7));
+        // A loading frame: number 0, nothing to start.
+        assert_eq!(frames.begin(Placement::Work, || unreachable!()), (0, false));
+        assert_eq!(frames.start(), 0);
+        // Only the present's copy: started right before the end.
+        assert_eq!(frames.begin(Placement::Work, || (9, false)), (9, false));
+        assert!(frames.start_of(9));
+        assert!(!frames.start_of(9));
+        // A frame that sent nothing: its stale start is dropped at close.
+        assert_eq!(frames.begin(Placement::Work, || (10, false)), (10, false));
+        assert!(!frames.close(10));
+        assert_eq!(frames.start(), 0);
+        // Legacy: marked at the origin event, nothing left pending.
+        assert_eq!(frames.begin(Placement::Legacy, || (11, false)), (11, false));
+        assert_eq!(frames.start(), 0);
+    }
+
+    /// The submission ends once, before the first swap chain call's
+    /// markers; a later picture goes unmarked; a frame whose present the
+    /// layer did not see owes what it has not marked, if it started.
+    #[test]
+    fn reflex_submit_end_precedes_one_bracketed_present() {
+        let mut steps = Steps::new();
+        assert!(steps.end(), "after the copy's signal");
+        assert!(!steps.end());
+        assert_eq!(steps.present(), Some(false), "end already marked");
+        assert_eq!(steps.present(), None, "a later picture");
+        assert_eq!(steps.owed(true), &[] as &[Kind]);
+
+        let mut steps = Steps::new();
+        assert_eq!(steps.present(), Some(true), "no copy: end right before the present");
+        assert!(!steps.end());
+
+        let mut steps = Steps::new();
+        assert_eq!(steps.owed(false), &[] as &[Kind], "sent nothing");
+        assert_eq!(steps.owed(true), &[Kind::SubmitEnd, Kind::PresentStart, Kind::PresentEnd]);
+        steps.end();
+        assert_eq!(steps.owed(true), &[Kind::PresentStart, Kind::PresentEnd]);
+    }
 
     /// Two latency sleepers fight: NVIDIA Reflex pauses while Intel's XeSS
     /// frame generation presents (with its XeLL), unless both are asked for.
