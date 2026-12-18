@@ -384,6 +384,9 @@ What Mandy takes from each project, file by file. The short list is in the READM
   the views of slots made again together (`LEONIDA_REMAKE_BATCH`, `descriptor/host/remake.rs`). Written here: what each
   stands under in this tree's lists, the comparison of a table's list found with one built
   (`LEONIDA_TRANSIENT_TABLES=probe`), and a submission kept whole where a buffer object is under an open write lock.
+  The fill of a table's constant view made once a list for the same title bytes until a title write in its order
+  (`LEONIDA_TABLE_CONSTANTS_ONCE`, `crates/leonida-gpu/src/draw/constonce.rs`) is the idea of larp-more-better
+  v0.6.2 (`a712fff`, GPL-3.0-or-later); written here on the list's refresh key, with its tests.
   Its `2475487` is the source of the plain zlib reads kept across runs in the storage layer's store
   (`LEONIDA_DSTORAGE_STORE_ZLIB`, `LEONIDA_DSTORAGE_ZLIB_CAP_MB`, `crates/leonida-hle/src/modules/dstorage/store.rs`):
   their own budget, the key's place, the smallest size kept and the tests. The drive's free space kept (10 GiB) is this

@@ -25,6 +25,7 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+pub(crate) mod constonce;
 pub(crate) mod rawviews;
 pub(crate) mod stagedmemo;
 pub(crate) mod transient;
@@ -534,6 +535,10 @@ pub(crate) struct State {
     /// constants: per view heap, buffer, byte offset and length, the single
     /// slot. They go with the singles too.
     table_const_raw_srv: crate::host::FastMap<(usize, usize, u64, u64), u32>,
+    /// With `LEONIDA_TABLE_CONSTANTS_ONCE`, the scratch places of the list's
+    /// tables' constants already filled, while no title write moved on in
+    /// its order ([`constonce`]).
+    constants_once: constonce::ConstantsOnce,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -927,6 +932,7 @@ impl State {
         self.constant_places.clear();
         self.byte_views.clear();
         self.table_const_raw_srv.clear();
+        self.constants_once.clear();
         self.tables_gone = true;
     }
 }
@@ -1648,6 +1654,7 @@ fn table_constants(
     list: &HostList,
     host: &crate::descriptor::host::HostHeap,
     memo: &mut Memo,
+    once: &mut constonce::ConstantsOnce,
     address: u64,
     size: u32,
 ) -> Option<Constants> {
@@ -1757,11 +1764,21 @@ fn table_constants(
     if crate::regions::touches_owned(address as usize, size as usize) {
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
     }
+    // The same bytes filled before with no title write since in the list's
+    // order: the fill would copy the same bytes (`LEONIDA_TABLE_CONSTANTS_ONCE`).
+    let once_on = constonce::on();
+    if once_on && let Some((buffer, offset)) = once.find(list, address, size) {
+        return Some(Constants::At(buffer, offset));
+    }
     let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
-    Some(Constants::At(buffer.to_owned(), offset))
+    let buffer = buffer.to_owned();
+    if once_on {
+        once.note(list, address, size, &buffer, offset);
+    }
+    Some(Constants::At(buffer, offset))
 }
 
 /// Diagnostics: the hash of the program of `pipeline` translated as `t`.
@@ -3146,6 +3163,7 @@ impl State {
             constant_rows,
             byte_views,
             table_const_raw_srv,
+            constants_once,
             tables_gone,
             upload_blocks,
             part,
@@ -3224,6 +3242,7 @@ impl State {
         *constant_rows = 0;
         byte_views.reuse();
         table_const_raw_srv.reuse();
+        constants_once.clear();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -7424,7 +7443,7 @@ impl State {
             }
             // A constant view: where its constants lie, for the shader's
             // raw loads (`leonida_shader::emit::SLOT_TABLES`).
-            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, address, size) {
+            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, &mut self.constants_once, address, size) {
                 Some(Constants::InHeap(units)) => {
                     count(constant_kind);
                     // Diagnostics: the bytes kept for the compare once the
