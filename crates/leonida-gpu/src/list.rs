@@ -1421,6 +1421,7 @@ fn unlike(dst: This, src: This) -> bool {
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = leonida_tracy::zone_fine!("list: copy resource");
     let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
+    use windows::core::Interface;
     let Some(list) = host_list(this) else {
         return;
     };
@@ -1428,7 +1429,10 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
     ) {
-        if unlike(dst, src) {
+        // A resource copied onto itself is an invalid call for D3D12 (the
+        // debug layer refuses it; a driver may fault): it would change
+        // nothing, so it is left out.
+        if to.as_raw() == from.as_raw() || unlike(dst, src) {
             return;
         }
         // A source the title fills holds what its statements put there
@@ -1983,6 +1987,11 @@ extern "system" fn clear_dsv(
     let _zone = leonida_tracy::zone_fine!("list: clear");
     let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
+    // Neither depth nor stencil: a clear of nothing, which D3D12 takes as an
+    // invalid call. Nothing to do.
+    if !clears_a_plane(flags) {
+        return;
+    }
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
     else {
         return;
@@ -2131,6 +2140,18 @@ extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
     }
 }
 
+/// Whether `ClearDepthStencilView`'s `flags` clear depth (1) or stencil (2).
+fn clears_a_plane(flags: u32) -> bool {
+    flags & 3 != 0
+}
+
+/// Whether `count` results of `bytes` each fit in a buffer of `size` bytes
+/// from `offset`, with no sum or product past `u64` (which wrapped before
+/// and let a huge count through to write past the buffer).
+fn resolve_fits(offset: u64, count: u64, bytes: u64, size: u64) -> bool {
+    count.checked_mul(bytes).and_then(|n| n.checked_add(offset)).is_some_and(|end| end <= size)
+}
+
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Occlusion
 /// counts (0) of an occlusion heap are the answers the host counted
@@ -2159,7 +2180,7 @@ extern "system" fn resolve_queries(
         return;
     };
     if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
-        if offset + at.len() as u64 * 8 > size {
+        if !resolve_fits(offset, at.len() as u64, 8, size) {
             return;
         }
         if let Some(list) = host_list(this) {
@@ -2179,7 +2200,7 @@ extern "system" fn resolve_queries(
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),
     };
-    if offset + u64::from(count) * bytes > size {
+    if !resolve_fits(offset, u64::from(count), bytes, size) {
         return;
     }
     for i in 0..u64::from(count) {
@@ -3651,5 +3672,31 @@ mod spare_tests {
         assert_eq!(take_host(&mut host, true, true, || None), None);
         // A list that never had a host side has none to give.
         assert_eq!(take_host(&mut host, false, true, || panic!("no host")), None);
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::{clears_a_plane, resolve_fits};
+
+    #[test]
+    fn a_depth_stencil_clear_needs_depth_or_stencil() {
+        assert!(!clears_a_plane(0));
+        assert!(!clears_a_plane(4));
+        assert!(clears_a_plane(1));
+        assert!(clears_a_plane(2));
+        assert!(clears_a_plane(3));
+        assert!(clears_a_plane(0x13));
+    }
+
+    #[test]
+    fn resolved_queries_fit_the_buffer_without_wrapping() {
+        assert!(resolve_fits(0, 4, 8, 32));
+        assert!(resolve_fits(8, 3, 8, 32));
+        assert!(!resolve_fits(8, 4, 8, 32));
+        assert!(resolve_fits(0, 0, 8, 0));
+        assert!(!resolve_fits(u64::MAX - 7, 2, 8, u64::MAX));
+        assert!(!resolve_fits(0, u64::MAX / 4, 8, u64::MAX));
+        assert!(!resolve_fits(16, u64::from(u32::MAX), 88, 1 << 20));
     }
 }
