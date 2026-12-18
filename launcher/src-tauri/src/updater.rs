@@ -389,6 +389,15 @@ pub fn cleanup_old_launcher() {
     if staged.is_file() {
         let _ = fs::remove_file(&staged);
     }
+    // Runtime DLLs an update moved aside because this launcher had them loaded.
+    if let Some(dir) = exe.parent() {
+        for dll in ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"] {
+            let aside = append_suffix(&dir.join(dll), ".old");
+            if aside.is_file() {
+                let _ = fs::remove_file(&aside);
+            }
+        }
+    }
 }
 
 fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -958,8 +967,14 @@ pub(crate) fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<()> {
         Err(err) => {
             // On Windows `persist` fails if destination is read-only or locked; try explicit replace.
             let file = err.file;
-            if dest.exists() {
-                fs::remove_file(dest).with_context(|| {
+            if dest.exists() && fs::remove_file(dest).is_err() {
+                // A DLL this launcher itself has loaded (vcruntime140.dll and its
+                // kin sit beside Mandy.exe and are found there first) cannot be
+                // deleted while it runs, but Windows lets it be renamed: move it
+                // aside as `.old` (removed at the next start) and write the new one.
+                let aside = append_suffix(dest, ".old");
+                let _ = fs::remove_file(&aside);
+                fs::rename(dest, &aside).with_context(|| {
                     format!(
                         "Could not replace {} — close Mandy / the game before updating",
                         dest.display()
