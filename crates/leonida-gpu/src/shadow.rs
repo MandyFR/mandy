@@ -7140,7 +7140,8 @@ mod tests {
     /// and waits for the job held, which may be let go now. Let go earlier
     /// (that thread started late, on a loaded machine), the job would land
     /// with nothing waiting behind it and the push would be taken. The
-    /// counts are summed, as `taken` sets them back to zero.
+    /// counts are summed, as `taken` sets them back to zero; a test that
+    /// counts refusals later (the spans one) adds what is returned here.
     fn refused_and_waiting(writer: &crate::buswrite::Writer) -> u64 {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let (mut refused, mut asked) = (0, 0);
@@ -7151,7 +7152,11 @@ mod tests {
                 return refused;
             }
             let late = std::time::Instant::now() >= deadline;
-            assert!(!late, "the upload was never refused and waiting: {}", writer.state());
+            assert!(
+                !late,
+                "after 5 s, refused {refused} and waits asked {asked} (both wanted): {}",
+                writer.state()
+            );
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
