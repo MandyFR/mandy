@@ -11,6 +11,7 @@ mod fgtools;
 #[cfg(windows)]
 mod first_start;
 mod game_actions;
+mod hair_backlight;
 mod header;
 mod heap_events;
 mod hooks;

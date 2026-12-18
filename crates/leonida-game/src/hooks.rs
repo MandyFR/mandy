@@ -1361,6 +1361,35 @@ pub struct PoolTake {
     pub empty: u32,
 }
 
+/// The bit that sends a character's hair to the sun's hair shadow programs
+/// (`apps/leonida` `hair_backlight.rs`).
+///
+/// The sun's tiled shadows send a tile to the four hair programs
+/// (`CS_ShadowRenderTiledMiscHair*`) only where the tile classifier gives it bit 0x8000, and it
+/// does so only for pixels inside a box of type 4 in the list the CPU hands it. The only box of
+/// type 4 is the one the strand-hair submit (title+0x3B0180) adds around a character's hair
+/// (title+0x3B14B9, `AddAABB(.., 2)`), when bit 28 of the hair's draw flags is set. The flags are
+/// composed at `rva` from three bytes (title+0x8D59C28, +0x8D59C29, +0x8D7AAE0) that
+/// title+0x5B28110 sets once at boot, only when the settings' `rt_local_shadows` (+0x58C) is
+/// above Low. At Low, which the layer holds it at, no box is made, the hair's tiles go through
+/// `CS_ShadowRenderTiledMiscAlpha`, and hair lit by the sun from behind or beside glows through
+/// its whole volume. The patch sets bit 28 whatever those bytes say; they stay as the title made
+/// them, so the local lights' ray-traced shadows are untouched. The box list is bounded
+/// (title+0x516E2D0 drops a box when the list is full).
+#[derive(Debug, Clone, Copy)]
+pub struct HairBacklight {
+    /// Offset in the image of the block that composes bit 28, and all its bytes: `cmp byte
+    /// [rip+..], 0; je; mov cl, [..]; or cl, [..]; mov eax, [rbp-10h]; movzx ecx, cl; and ecx, 1;
+    /// shl ecx, 1Ch; jmp +5`. The flags-off path follows it and both meet at `join`.
+    pub rva: usize,
+    pub block: &'static [u8],
+    /// What the block's first bytes (three whole instructions) become: `mov eax, [rbp-10h]; mov
+    /// ecx, 10000000h; jmp join; nop5`. The rest of the block is left in place, never reached.
+    pub new: &'static [u8],
+    /// Offset in the image where the block's two paths meet (`and eax, 0xEFFFFFFF`).
+    pub join: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1404,6 +1433,9 @@ pub struct Hooks {
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub job_pool: Option<JobPool>,
     pub pool_take: Option<PoolTake>,
+    /// Hair lit by the sun from behind, put in the hair shadow programs
+    /// (`apps/leonida` `hair_backlight.rs`).
+    pub hair_backlight: Option<HairBacklight>,
     pub viewports: Option<Viewports>,
     /// `xmem_alloc_wc_256_or_break(size) -> address`: a block of ray-tracing structure memory
     /// from the write-combined heap (it calls `xmem_alloc_bvh_q(size, 1)` and breaks on a null
@@ -1867,6 +1899,19 @@ const HOOKS: &[Hooks] = &[Hooks {
         in_use_at: 0x10,
         head_at: 0x20,
         empty: 0x1_FFFE,
+    }),
+    // The block at title+0x3B10A5 (see `HairBacklight`). The first fifteen bytes are `cmp`, `je` and
+    // `mov cl` (whole instructions); the title enters the block only at its first byte (a `jmp` from
+    // +0x3B10A1 and the fall-through). `new`: `mov eax, [rbp-10h]; mov ecx, 10000000h; jmp +0x3B10CD;
+    // nop5`, the `jmp` landing where the block's own `jmp +5` at its end lands.
+    hair_backlight: Some(HairBacklight {
+        rva: 0x3B_10A5,
+        block: &[
+            0x80, 0x3D, 0x34, 0x9A, 0x9C, 0x08, 0x00, 0x74, 0x1A, 0x8A, 0x0D, 0x75, 0x8B, 0x9A, 0x08, 0x0A, 0x0D, 0x6E,
+            0x8B, 0x9A, 0x08, 0x8B, 0x45, 0xF0, 0x0F, 0xB6, 0xC9, 0x83, 0xE1, 0x01, 0xC1, 0xE1, 0x1C, 0xEB, 0x05,
+        ],
+        new: &[0x8B, 0x45, 0xF0, 0xB9, 0x00, 0x00, 0x00, 0x10, 0xEB, 0x1E, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+        join: 0x3B_10CD,
     }),
     job_pool: Some(JobPool {
         // `call sub_1450CEF40` at title+0x5ADA160 in `sub_145ADA140`.
