@@ -721,6 +721,20 @@ struct Held {
     dragged: bool,
 }
 
+/// The key to ask `GetAsyncKeyState` for the button that the window's
+/// messages call `vk`. The messages name the logical button
+/// (`WM_LBUTTONDOWN` is the primary one, the physical right button when
+/// Windows has the buttons swapped); `GetAsyncKeyState` the physical one
+/// (`VK_LBUTTON` is the left button whatever the setting). Only the left and
+/// right buttons trade places.
+fn physical_button(vk: u16, swapped: bool) -> u16 {
+    match (vk, swapped) {
+        (0x01, true) => 0x02,
+        (0x02, true) => 0x01,
+        _ => vk,
+    }
+}
+
 #[derive(Debug)]
 struct Ui {
     /// The map was open at the last look.
@@ -762,9 +776,13 @@ impl Ui {
             *self = Self::new();
             self.on_map = on_map;
             if on_map {
+                // SAFETY: a plain system query.
+                let swapped = unsafe { wm::GetSystemMetrics(wm::SM_SWAPBUTTON) } != 0;
                 // SAFETY: plain key state queries.
                 let down = |vk: u16| unsafe {
-                    windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(vk)) < 0
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(physical_button(
+                        vk, swapped,
+                    ))) < 0
                 };
                 self.swallow_lmb = down(0x01);
                 self.swallow_rmb = down(0x02);
@@ -1130,6 +1148,16 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swapped_buttons_ask_for_the_other_physical_button() {
+        for vk in [0x01, 0x02, 0x04, 0x05, 0x06] {
+            assert_eq!(physical_button(vk, false), vk);
+        }
+        assert_eq!(physical_button(0x01, true), 0x02);
+        assert_eq!(physical_button(0x02, true), 0x01);
+        assert_eq!(physical_button(0x04, true), 0x04);
+    }
 
     #[test]
     fn map_mouse_is_full_unless_set_to_0_or_wheel() {
