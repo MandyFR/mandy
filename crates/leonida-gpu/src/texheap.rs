@@ -85,6 +85,8 @@ unsafe extern "C" {
     #[cfg(test)]
     fn leonida_d3d12ma_info_kept() -> u64;
     #[cfg(test)]
+    fn leonida_d3d12ma_test_two_holes(strategy: u32, alignment: u64, offset: *mut u64, walked: *mut u64) -> i32;
+    #[cfg(test)]
     fn leonida_d3d12ma_test_replay(
         narrow: i32,
         seed: u64,
@@ -788,6 +790,28 @@ mod tests {
             }
         }
         assert!(shortened > 0, "no search was narrowed: the test does not reach the narrowed path");
+    }
+
+    /// A failed lookup of the larger free lists ends the worst-case search of
+    /// D3D12MA's TLSF (its list indices start past the last list,
+    /// `d3d12ma/D3D12MemAlloc.cpp`): with two holes of the asked size in one
+    /// list and nothing free past them, a request neither hole can align is
+    /// refused without walking the lists again from the first, and one that
+    /// fits takes the hole that fits, for each strategy that reaches it.
+    #[test]
+    fn a_missed_lookup_ends_the_worst_case_search() {
+        // None (the placed textures' pools), `_MIN_MEMORY`, `_MIN_TIME`.
+        for strategy in [0u32, 0x10000, 0x20000] {
+            let ask = |alignment: u64| {
+                let (mut offset, mut walked) = (0u64, 0u64);
+                // SAFETY: two out values of ours.
+                let hr = unsafe { leonida_d3d12ma_test_two_holes(strategy, alignment, &mut offset, &mut walked) };
+                assert!(hr >= 0, "strategy {strategy:#x}: the block was not laid out ({hr:#x})");
+                (offset, walked)
+            };
+            assert_eq!(ask(512), (u64::MAX, 0), "strategy {strategy:#x}: refused with no list walked again");
+            assert_eq!(ask(32), (32, 0), "strategy {strategy:#x}: the hole at 32 fits, found before the walk");
+        }
     }
 
     /// The allocator's flags follow the switches: the kept allocation info
