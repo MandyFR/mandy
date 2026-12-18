@@ -33,6 +33,10 @@
 //! Streamline's own verbose log there. `LEONIDA_SL_BUFFERS` (2..8, default 2):
 //! back buffers of the swap chain while Streamline owns it. `LEONIDA_VSYNC=1`:
 //! its presents wait for the screen's refresh where DLSS-G says it can.
+//! `LEONIDA_SL_PRESENT_QUEUE=1` (off by default): the swap chain is made on
+//! the presents' own queue in place of the graphics queue, so the hold DLSS-G
+//! puts on the queue that presents is not on the one the frames are drawn on
+//! (`crate::show_queue::for_streamline`).
 //!
 //! How many frames are generated follows the layer's frame generation
 //! setting (its menu: 2x to 6x), within what DLSS-G says this card gives.
