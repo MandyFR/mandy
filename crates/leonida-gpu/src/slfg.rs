@@ -1018,6 +1018,48 @@ pub(crate) fn pcl_marker(frame: u64, kind: u32) -> i32 {
 
 // Frame generation at the present.
 
+/// The last usable present's sizes, for a frame looked at `now`: none after a
+/// gap longer than [`history_gap`] since the last one, so that DLSS-G starts
+/// its history anew instead of blending with a stale frame.
+fn take_previous(state: &mut State, now: std::time::Instant) -> Option<[[u32; 2]; 3]> {
+    let last = state.last_present.replace(now);
+    let previous = state.previous_sizes.take();
+    previous.filter(|_| !history_gap_passed(last, now, history_gap()))
+}
+
+/// Whether more than `gap` (none: never) separates the `last` present from `now`.
+pub(crate) fn history_gap_passed(
+    last: Option<std::time::Instant>,
+    now: std::time::Instant,
+    gap: Option<std::time::Duration>,
+) -> bool {
+    match (last, gap) {
+        (Some(last), Some(gap)) => now.saturating_duration_since(last) > gap,
+        _ => false,
+    }
+}
+
+/// `LEONIDA_FG_HISTORY_GAP_MS`, read once: the longest time between two
+/// presents over which frame generation keeps its history (100 ms unset;
+/// `0` or `off`: kept whatever the time).
+pub(crate) fn history_gap() -> Option<std::time::Duration> {
+    static GAP: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    *GAP.get_or_init(|| parse_history_gap(std::env::var("LEONIDA_FG_HISTORY_GAP_MS").ok().as_deref()))
+}
+
+fn parse_history_gap(value: Option<&str>) -> Option<std::time::Duration> {
+    const DEFAULT: std::time::Duration = std::time::Duration::from_millis(100);
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else { return Some(DEFAULT) };
+    if value.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    match value.parse::<u64>() {
+        Ok(0) => None,
+        Ok(ms) => Some(std::time::Duration::from_millis(ms)),
+        Err(_) => Some(DEFAULT),
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// Frame generation on, and the frames generated to each it was asked.
@@ -1033,6 +1075,8 @@ struct State {
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
+    /// When the last frame was looked at for tags ([`take_previous`]).
+    last_present: Option<std::time::Instant>,
     /// The picture rectangle was last sent as a barred one (see [`send_picture`]).
     barred: bool,
     /// Frame Warp's distortion field was tagged once: a cleared frame clears it too.
@@ -1347,7 +1391,7 @@ fn tag_frame(
     // (The inputs are taken whatever: each frame's are its own.)
     let mut inputs = crate::dlssfg::for_streamline(wanted != 0 && !plain);
     state.had_inputs = inputs.is_some();
-    let previous_sizes = state.previous_sizes.take();
+    let previous_sizes = take_previous(state, std::time::Instant::now());
     if frame == 0 {
         // Nothing is tagged below: they go as the others do.
         keep_inputs(state, inputs.take());
@@ -2249,6 +2293,44 @@ pub(crate) fn report_line() {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn history_gap_parsing() {
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(parse_history_gap(None), Some(ms(100)));
+        assert_eq!(parse_history_gap(Some("")), Some(ms(100)));
+        assert_eq!(parse_history_gap(Some("0")), None);
+        assert_eq!(parse_history_gap(Some(" OFF ")), None);
+        assert_eq!(parse_history_gap(Some("250")), Some(ms(250)));
+        assert_eq!(parse_history_gap(Some("nope")), Some(ms(100)));
+    }
+
+    #[test]
+    fn history_gap_decision() {
+        let gap = std::time::Duration::from_millis(100);
+        let start = std::time::Instant::now();
+        assert!(!history_gap_passed(None, start, Some(gap)), "first present");
+        assert!(!history_gap_passed(Some(start), start + gap, Some(gap)), "exactly the gap");
+        assert!(history_gap_passed(Some(start), start + gap * 3, Some(gap)));
+        assert!(!history_gap_passed(Some(start), start + gap * 30, None), "off");
+        assert!(!history_gap_passed(Some(start + gap), start, Some(gap)), "clock order");
+    }
+
+    #[test]
+    fn previous_sizes_dropped_after_a_gap() {
+        let sizes = Some([[1280, 720], [960, 540], [1920, 1080]]);
+        let start = std::time::Instant::now();
+        let mut state = State { previous_sizes: sizes, ..State::default() };
+        assert_eq!(take_previous(&mut state, start), sizes);
+        assert_eq!(take_previous(&mut state, start), None, "taken");
+        state.previous_sizes = sizes;
+        let short = start + std::time::Duration::from_millis(10);
+        assert_eq!(take_previous(&mut state, short), sizes);
+        state.previous_sizes = sizes;
+        if let Some(gap) = history_gap() {
+            assert_eq!(take_previous(&mut state, short + gap * 3), None, "after a gap");
+        }
+    }
     use super::*;
 
     #[test]
