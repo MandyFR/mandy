@@ -1466,7 +1466,8 @@ pub struct Hooks {
     /// degrees a second) times the frame's time. The motion vectors come
     /// from that held camera, so a fast turn gives far too short vectors
     /// and the upscaler and frame generation ghost. Made nops, so a fast
-    /// turn keeps its full vectors (`apps/leonida` `hooks.rs` `turn_limit`).
+    /// turn keeps its full vectors (`apps/leonida` `hooks.rs` `turn_limit`). Only
+    /// with `LEONIDA_TURN_LIMIT=0`: its effect in the game is yet to be confirmed.
     pub turn_limit: Option<Load>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
