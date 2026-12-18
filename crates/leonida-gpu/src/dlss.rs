@@ -1862,7 +1862,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         let _direct = list.list.section();
         let raw = list.list.as_raw();
-        let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
+        let wanted_render = feature_render(ctx.max_render, render, upscale);
         let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
         // DLSS Ray Reconstruction (`crate::rr`), where it is asked for and
         // this frame has its guides and camera; else Super Resolution.
@@ -1996,7 +1996,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
+            map.set_f32(c"DLSS.Pre.Exposure", usable_pre_exposure(pre_exposure));
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.
@@ -2091,9 +2091,47 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     code
 }
 
+/// The title's pre-exposure as DLSS is given it: as it is where it is
+/// finite and above 0, else 1. A NaN, an infinity, 0 or a negative value
+/// darkens, blanks or flickers the picture DLSS returns; only an exact 0
+/// was caught before.
+fn usable_pre_exposure(pre_exposure: f32) -> f32 {
+    if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 }
+}
+
+/// The render size a DLSS feature is made for: the context's largest render
+/// size, no larger than the output (NGX refuses a feature that renders more
+/// than it shows, which a context declared past its output asked for) and
+/// no smaller than this dispatch's render size.
+fn feature_render(max_render: [u32; 2], render: [u32; 2], output: [u32; 2]) -> [u32; 2] {
+    std::array::from_fn(|i| max_render[i].min(output[i]).max(render[i]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{History, newer_model_of, parse_negate_jitter, parse_preset};
+    use super::{feature_render, usable_pre_exposure};
+
+    #[test]
+    fn dlss_gets_a_finite_positive_pre_exposure_or_1() {
+        assert_eq!(usable_pre_exposure(0.5), 0.5);
+        assert_eq!(usable_pre_exposure(3.0), 3.0);
+        for bad in [0.0, -0.0, -2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(usable_pre_exposure(bad), 1.0, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_feature_renders_no_more_than_its_output_and_no_less_than_the_dispatch() {
+        // The context's largest render size, under the output.
+        assert_eq!(feature_render([1707, 960], [1280, 720], [2560, 1440]), [1707, 960]);
+        // A context declared past its output: the output.
+        assert_eq!(feature_render([3840, 2160], [1707, 960], [2560, 1440]), [2560, 1440]);
+        // A dispatch past the context's largest: the dispatch's.
+        assert_eq!(feature_render([1280, 720], [1707, 960], [2560, 1440]), [1707, 960]);
+        // Native.
+        assert_eq!(feature_render([2560, 1440], [2560, 1440], [2560, 1440]), [2560, 1440]);
+    }
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
