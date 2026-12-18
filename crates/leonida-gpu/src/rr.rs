@@ -1,0 +1,182 @@
+//! DLSS Ray Reconstruction (NGX feature 13, NVIDIA's `nvngx_dlssd.dll`) in
+//! place of DLSS Super Resolution: one network upscales and denoises the
+//! ray-traced lighting together. Off by default; `LEONIDA_DLSS_RR=1` or the
+//! settings' `dlss_rr` turn it on, and it runs only where DLSS answers the
+//! title's upscaler ([`crate::dlss`]).
+//!
+//! What it needs beyond Super Resolution's inputs are guides of the frame's
+//! surfaces: diffuse albedo, specular albedo, normals with roughness, and the
+//! camera's matrices. The guides come from the title's G-buffer
+//! ([`gbuffer`]), found by its targets' formats when they are bound, and are
+//! turned into what NGX reads by a compute pass of ours ([`decode`]); the
+//! camera comes from the camera record frame generation reads
+//! ([`crate::dlssfg::camera_matrices`]). A frame without one of them is
+//! upscaled by Super Resolution, and a failed creation or evaluation turns
+//! ray reconstruction off for the run (said once).
+//!
+//! The title's own reflection and shadow denoisers keep running: with them
+//! off, car windows showed red reflection artefacts and the card's time grew.
+//! Nothing of the title's shaders or pipelines changes.
+
+mod decode;
+pub(crate) mod gbuffer;
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+
+pub(crate) use decode::{Outputs, record};
+
+/// Asked for: [`UNSET`] until the settings say ([`ask`]), then 0 or 1.
+static ASKED: AtomicU32 = AtomicU32::new(UNSET);
+const UNSET: u32 = u32::MAX;
+
+/// A creation or evaluation failed: Super Resolution for the rest of the run.
+static BROKEN: AtomicBool = AtomicBool::new(false);
+/// Why the last frame asked for ray reconstruction got Super Resolution
+/// (`None`: it got ray reconstruction).
+static FELL_BACK: Mutex<Option<&'static str>> = Mutex::new(None);
+/// Evaluations of ray reconstruction since the last report.
+static RECONSTRUCTED: AtomicU64 = AtomicU64::new(0);
+
+/// `0|off|false|no` and `1|on|true|yes`; anything else keeps `default`.
+fn switch(value: Option<&str>, default: bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => default,
+    }
+}
+
+/// On or off from the next frame (the settings menu; `LEONIDA_DLSS_RR` wins
+/// over the settings file there).
+pub fn ask(on: bool) {
+    let was = ASKED.swap(u32::from(on), Relaxed);
+    if was != u32::from(on) {
+        changed(on);
+    }
+}
+
+fn changed(on: bool) {
+    gbuffer::watch(on);
+    if on {
+        decode::prepare();
+    } else {
+        gbuffer::clear();
+        *FELL_BACK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    tracing::info!(on, "DLSS Ray Reconstruction: {}", if on { "asked for" } else { "off" });
+}
+
+/// As the settings say; before they do, `LEONIDA_DLSS_RR=1`.
+pub fn asked() -> bool {
+    match ASKED.load(Relaxed) {
+        UNSET => {
+            let on = switch(std::env::var("LEONIDA_DLSS_RR").ok().as_deref(), false);
+            if ASKED.compare_exchange(UNSET, u32::from(on), Relaxed, Relaxed).is_ok() && on {
+                changed(true);
+            }
+            ASKED.load(Relaxed) == 1
+        }
+        v => v == 1,
+    }
+}
+
+/// Whether a dispatch should try ray reconstruction: asked for, the card
+/// and its driver have it ([`crate::dlss`]), and nothing failed.
+pub(crate) fn wanted() -> bool {
+    asked() && crate::dlss::rr_capable() && !BROKEN.load(Relaxed)
+}
+
+/// A creation or evaluation failed: said once, Super Resolution from now on.
+pub(crate) fn broke(why: &str, detail: impl std::fmt::Display) {
+    if !BROKEN.swap(true, Relaxed) {
+        gbuffer::watch(false);
+        gbuffer::clear();
+        tracing::warn!("DLSS Ray Reconstruction failed ({why}{detail}); DLSS Super Resolution for the rest of the run");
+    }
+}
+
+/// What the last dispatch that asked for ray reconstruction got: said
+/// when it changes.
+pub(crate) fn fell_back(why: Option<&'static str>) {
+    let was = std::mem::replace(&mut *FELL_BACK.lock().unwrap_or_else(|e| e.into_inner()), why);
+    if was != why {
+        match why {
+            Some(why) => tracing::info!("DLSS Ray Reconstruction: Super Resolution this frame ({why})"),
+            None => tracing::info!("DLSS Ray Reconstruction: active"),
+        }
+    }
+}
+
+pub(crate) fn evaluated() {
+    RECONSTRUCTED.fetch_add(1, Relaxed);
+}
+
+/// The guide targets and the camera for a `render`-sized frame, or why not.
+pub(crate) fn inputs(
+    render: [u32; 2],
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+) -> Result<(gbuffer::Guides, [[[f32; 4]; 4]; 2]), &'static str> {
+    if decode::failed() {
+        broke("the guide decode pass was not made", "");
+        return Err("the guide decode pass was not made");
+    }
+    if !decode::ready() {
+        return Err("the guide decode pass is not made yet");
+    }
+    let guides = gbuffer::guides(render)?;
+    let camera = crate::dlssfg::camera_matrices(planes, fov, depth_inverted).ok_or("no camera record matches the frame")?;
+    Ok((guides, camera))
+}
+
+/// For the settings menu.
+pub fn status() -> String {
+    if !asked() {
+        return String::new();
+    }
+    if let Some(why) = crate::dlss::rr_missing() {
+        return format!("Not available: {why}. DLSS Super Resolution runs.");
+    }
+    if BROKEN.load(Relaxed) {
+        return "Failed earlier in this run: DLSS Super Resolution runs.".to_owned();
+    }
+    if crate::dlss::upscaler() != crate::dlss::DLSS {
+        return "Runs only with DLSS as the upscaler.".to_owned();
+    }
+    match *FELL_BACK.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(why) => format!("DLSS Super Resolution this frame ({why})."),
+        None => "DLSS Ray Reconstruction answers.".to_owned(),
+    }
+}
+
+/// The report's line, every few seconds while it is asked for.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn report() {
+    let n = RECONSTRUCTED.swap(0, Relaxed);
+    if asked() {
+        tracing::info!(
+            reconstructed = n,
+            broken = BROKEN.load(Relaxed),
+            smaller_gbuffers_passed = gbuffer::smaller_passed(),
+            "DLSS Ray Reconstruction"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::switch;
+
+    #[test]
+    fn the_switch_is_off_unless_asked() {
+        assert!(!switch(None, false));
+        for on in ["1", "on", " ON ", "true", "yes"] {
+            assert!(switch(Some(on), false), "{on:?}");
+        }
+        for off in ["0", "off", "false", "no", "", "maybe"] {
+            assert!(!switch(Some(off), false), "{off:?}");
+        }
+    }
+}

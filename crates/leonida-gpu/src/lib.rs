@@ -69,6 +69,7 @@ pub mod dlssfg;
 pub mod dlssnr;
 /// NVIDIA Reflex 2 Frame Warp, experimental, off by default.
 pub mod framewarp;
+pub mod rr;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
 pub mod mfg;

@@ -26,6 +26,14 @@ What Mandy takes from each project, file by file. The short list is in the READM
   (`LEONIDA_DISCARD_ZERO`, `crates/leonida-gpu/src/barriers/zeros.rs`) and of the two rules of the pool's layout off by
   default (`LEONIDA_ALIAS_OVERLAP_LIMIT`, `LEONIDA_ALIAS_HDR_APART`, `crates/leonida-gpu/src/poolheap/apart.rs`), with
   their tests. Written here: the switches, the clears through our recorded lists, and what the rules cost in the log.
+  Its v0.6.2 (`a712fff`, GPL-3.0-or-later) is also the source of DLSS Ray Reconstruction (`LEONIDA_DLSS_RR`,
+  `crates/leonida-gpu/src/rr.rs`, `rr/gbuffer.rs`, `rr/decode.rs` and the feature's creation and evaluation in
+  `dlss.rs`): the G-buffer found by its targets' formats, the layout of its slots, the guides decoded by a compute
+  pass, the camera taken from frame generation's record, the NGX parameters and the fallback to Super Resolution.
+  Adapted: a switch of its own beside the upscaler, off by default; no hit-distance guide and no change to the
+  title's ray-traced reflection shaders (both would change the translation); the decode pass and its shader
+  written here. VODKA's ray reconstruction (`779af6e`, GPL-3.0-or-later, skuza-oss) was read for comparison, and
+  its notes are why the title's reflection and shadow denoisers keep running under it.
 - **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only), by ivall and the XCL team: the decoder of the console
   CPU's instructions and the emulation of those a PC's CPU lacks (`crates/leonida-loader/src/console_insn.rs`)
   are based on its work, and its Direct3D 12 work was read for how the title behaves under another layer.

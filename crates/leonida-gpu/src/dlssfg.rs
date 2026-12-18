@@ -1500,6 +1500,15 @@ fn mul(a: &M4, b: &M4) -> M4 {
     out
 }
 
+/// The title's camera for a dispatch of `planes`, `fov` (radians) and depth
+/// direction, as DLSS Ray Reconstruction takes it (`crate::rr`): world to
+/// view and view to clip, row vectors; `None` without a matching record.
+pub(crate) fn camera_matrices(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<[[[f32; 4]; 4]; 2]> {
+    let camera = CAMERA_SOURCE.get().and_then(|read| read())?;
+    let view = View::of_dispatch(&camera, planes, fov, depth_inverted)?;
+    Some([single(&view.from_world), single(&view.to_clip)])
+}
+
 fn single(m: &M4) -> [[f32; 4]; 4] {
     m.map(|row| row.map(|v| v as f32))
 }
