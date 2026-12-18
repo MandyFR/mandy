@@ -390,7 +390,7 @@
         "setting.neural_style.label": "NR : style",
         "setting.neural_tone.about": "Force du NR sur la lumière et les couleurs.",
         "setting.neural_tone.label": "NR : lumière et couleurs",
-        "setting.no_vignette.about": "Retire les bords sombres que le jeu ajoute autour de l'image quand vous visez et quand vous allez vite ; la luminosité ne bouge plus non plus à ces moments-là. Version du jeu 1.0.2.1 uniquement. Prend effet au prochain démarrage.",
+        "setting.no_vignette.about": "Retire le léger vignettage toujours présent autour de l'image, et les bords sombres que le jeu ajoute quand vous visez et quand vous allez vite (la luminosité ne change plus non plus à ces moments ; cette partie demande la version 1.0.2.1 du jeu). S'applique au prochain démarrage.",
         "setting.no_vignette.label": "Sans vignettage",
         "setting.nvapi_cvv.about": "VRAM visible par le CPU via NVIDIA NVAPI (optionnel) pour les GPU NVIDIA avec Resizable BAR / BAR1 étendu (> 256 Mio) sans D3D12 GPU_UPLOAD (ex. RTX 20 Turing ou RTX 30/40/50 sous Windows 10 / avant Win11 24H2). Désactivé par défaut ; prend effet au prochain démarrage.",
         "setting.nvapi_cvv.label": "NVAPI CPU-Visible VRAM (CVV)",

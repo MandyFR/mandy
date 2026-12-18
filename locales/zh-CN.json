@@ -388,7 +388,7 @@
         "setting.neural_style.label": "NR：风格",
         "setting.neural_tone.about": "NR 对光照与色彩的强度。",
         "setting.neural_tone.label": "NR：光照与色彩",
-        "setting.no_vignette.about": "去掉游戏在瞄准和高速移动时加在画面四周的暗边；这时亮度也不再变化。仅限游戏版本 1.0.2.1。下次启动时生效。",
+        "setting.no_vignette.about": "去掉画面四周始终存在的轻微暗角，以及瞄准和高速移动时游戏添加的暗边（此时亮度也不再变化；这一部分需要游戏版本 1.0.2.1）。下次启动时生效。",
         "setting.no_vignette.label": "关闭暗角",
         "setting.nvapi_cvv.about": "针对开启了 Resizable BAR / 扩展 BAR1 (> 256 MiB) 但无法使用 D3D12 GPU_UPLOAD 的 NVIDIA 显卡（如 RTX 20 系，或 Win10 / 旧版 Win11 下的 RTX 30/40/50 系），可选启用 NVAPI CPU 可写显存 (CVV)。默认关闭，下次启动生效。",
         "setting.nvapi_cvv.label": "NVAPI 显存直写 (CVV)",

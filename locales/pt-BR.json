@@ -384,7 +384,7 @@
         "setting.neural_style.label": "NR: estilo",
         "setting.neural_tone.about": "Força do NR na luz e na cor.",
         "setting.neural_tone.label": "NR: luz e cor",
-        "setting.no_vignette.about": "Tira as bordas escuras que o jogo coloca em volta da imagem ao mirar e em alta velocidade; o brilho também deixa de mudar nesses momentos. Somente na versão 1.0.2.1 do jogo. Vale a partir do próximo início.",
+        "setting.no_vignette.about": "Remove a vinheta leve sempre presente ao redor da imagem e as bordas escuras que o jogo adiciona ao mirar e em alta velocidade (o brilho também não muda mais nesses momentos; essa parte exige a versão 1.0.2.1 do jogo). Vale a partir da próxima inicialização.",
         "setting.no_vignette.label": "Sem vinheta",
         "setting.nvapi_cvv.about": "VRAM visível pela CPU via NVIDIA NVAPI (opcional) para GPUs NVIDIA com Resizable BAR / BAR1 expandido (> 256 MiB) quando o D3D12 GPU_UPLOAD não está disponível (ex.: RTX 20 Turing ou RTX 30/40/50 no Windows 10 / pré-24H2). Desativado por padrão; aplicado na próxima inicialização.",
         "setting.nvapi_cvv.label": "NVAPI CPU-Visible VRAM (CVV)",

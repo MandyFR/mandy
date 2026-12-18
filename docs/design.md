@@ -399,3 +399,13 @@ multiplies here (other ports had `dx.op` forms of them that crashed `amdxc64`).
 Known open question for AMD hosts: a pixel program has no `WaveSize`; the translator
 lowers its cross-lane code for 64 lanes on a 64-lane host, while the driver picks the
 pixel stage's wave size. To be checked on a Radeon card first.
+
+### Options the player sets
+
+A translator rule an option turns on must leave every translation byte for byte as it was
+with the option off, and the shader cache's key of every program as it was: the key of a
+program the rule changes takes the option only when it is on and the program changes.
+
+| Rule | Option | What changes with it on | Why | Confirmed by |
+|---|---|---|---|---|
+| Composite vignette | `no_vignette` (`F1` Display, Image; `LEONIDA_NO_VIGNETTE`), read at the start (`crates/leonida-shader/src/emit/vignette.rs`) | In a pixel program with `s_buffer_load_dwordx4 s[n:n+3]` at byte 0x220, `s_waitcnt`, `s_cmp_eq_u32 s[n+3], 0`, `s_cbranch_scc1 +83`, that branch becomes `s_branch +83` before translation (one word; none in a program with a code rule of its own). Its cache key is the rules digest hashed again with a tag (`vignette::keyed`). | The final composites draw the permanent vignette in that block behind a test of its weight; the branch is the one the title takes with a weight of 0. | The shape, from another port's corpus count (credits); here hand-written programs of that shape and of near ones (`vignette.rs` tests: the one word changed, nothing else, nothing with the switch off) and hand-written containers (`crates/leonida-shader/tests/vignette_option.rs`: with the switch on, the others translate byte for byte as with it off and keep their keys; the composite's shape alone gets another key). Not yet counted over this project's corpus nor seen in the game. |

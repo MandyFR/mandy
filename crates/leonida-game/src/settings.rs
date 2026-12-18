@@ -665,8 +665,10 @@ pub const SETTINGS: &[Setting] = &[
         page: Page::Picture,
         label: "No vignette",
         // `apps/leonida` `hooks.rs` `no_vignette`: two jumps of the title's
-        // exposure profile blend made unconditional, before the title runs.
-        about: "Takes away the dark edges the game puts around the picture while you aim and when you go fast; the brightness no longer shifts then either. Game build 1.0.2.1 only. Takes effect at the next start.",
+        // exposure profile blend made unconditional, before the title runs, and
+        // the composite's vignette out of its translation (`leonida-shader`
+        // `emit/vignette.rs`).
+        about: "Takes away the faint vignette always around the picture, and the dark edges the game adds while you aim and when you go fast (the brightness no longer shifts then either; that part needs game build 1.0.2.1). Takes effect at the next start.",
         target: Target::NoVignette,
         choices: SWITCH,
         when: When::Start("the game's code is changed once, before it runs"),

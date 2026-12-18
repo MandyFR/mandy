@@ -375,7 +375,7 @@
         "setting.neural_style.label": "NR: stile",
         "setting.neural_tone.about": "Forza del NR su luce e colore.",
         "setting.neural_tone.label": "NR: luce e colore",
-        "setting.no_vignette.about": "Toglie i bordi scuri che il gioco mette intorno all'immagine quando miri e quando vai veloce; anche la luminosità smette di cambiare in quei momenti. Solo versione del gioco 1.0.2.1. Vale dal prossimo avvio.",
+        "setting.no_vignette.about": "Toglie la leggera vignettatura sempre presente intorno all'immagine e i bordi scuri che il gioco aggiunge quando miri e quando vai veloce (anche la luminosità non cambia più in quei momenti; questa parte richiede la versione del gioco 1.0.2.1). Si applica al prossimo avvio.",
         "setting.no_vignette.label": "Senza vignettatura",
         "setting.object_detail_distance.about": "Scala di distanza del dettaglio degli oggetti.",
         "setting.object_detail_distance.label": "Distanza del dettaglio degli oggetti",

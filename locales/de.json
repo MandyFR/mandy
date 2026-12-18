@@ -388,7 +388,7 @@
         "setting.neural_style.label": "NR: Stil",
         "setting.neural_tone.about": "Stärke des NR bei Licht und Farbe.",
         "setting.neural_tone.label": "NR: Licht und Farbe",
-        "setting.no_vignette.about": "Entfernt die dunklen Ränder, die das Spiel beim Zielen und bei hoher Geschwindigkeit um das Bild legt; die Helligkeit verschiebt sich dann auch nicht mehr. Nur Spielversion 1.0.2.1. Gilt ab dem nächsten Start.",
+        "setting.no_vignette.about": "Entfernt die leichte Vignette, die immer um das Bild liegt, und die dunklen Ränder, die das Spiel beim Zielen und bei hoher Geschwindigkeit hinzufügt (die Helligkeit verschiebt sich dann auch nicht mehr; dieser Teil braucht Spielversion 1.0.2.1). Gilt ab dem nächsten Start.",
         "setting.no_vignette.label": "Keine Vignette",
         "setting.nvapi_cvv.about": "Optionales NVIDIA NVAPI CPU-sichtbares VRAM für NVIDIA-GPUs mit Resizable BAR / erweitertem BAR1 (> 256 MiB) ohne D3D12 GPU_UPLOAD (z. B. RTX 20 Turing oder RTX 30/40/50 unter Windows 10 / vor Win11 24H2). Standardmäßig aus; wirkt ab dem nächsten Start.",
         "setting.nvapi_cvv.label": "NVAPI CPU-Visible VRAM (CVV)",

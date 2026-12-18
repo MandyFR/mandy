@@ -208,7 +208,14 @@ pub(crate) fn packing_vertex_container() -> Vec<u8> {
 /// data declares parameter 0 too (flat, not read).
 #[allow(dead_code)]
 pub(crate) fn packing_pixel_container() -> Vec<u8> {
-    let mut code = vec![vop1(0x01, 4, 128)]; // v_mov_b32 v4, 0
+    pixel_container_after(&[])
+}
+
+/// [`packing_pixel_container`] with `head` (hand-written words) before its code.
+#[allow(dead_code)]
+pub(crate) fn pixel_container_after(head: &[u32]) -> Vec<u8> {
+    let mut code = head.to_vec();
+    code.push(vop1(0x01, 4, 128)); // v_mov_b32 v4, 0
     code.extend(vop3(0x342, 5, 1, V, 0)); // v_interp_p1ll_f16 v5, v0, attr1.x
     code.extend(vop3(0x35A, 4, 1, V + 1, V + 5)); // v_interp_p2_f16 v4, v1, attr1.x, v5
     code.extend(exp(0, 0xF, true, true, [4, 4, 4, 4])); // exp mrt0 v4, v4, v4, v4 done vm

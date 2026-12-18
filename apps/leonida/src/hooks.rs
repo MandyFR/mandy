@@ -3023,12 +3023,17 @@ pub fn first_person(blake3_hex: &str, base: usize) {
 /// (`leonida_hle::settings::no_vignette`) and it is a build we have it for
 /// (`leonida_game::hooks::NoVignette`): the `jne rel8` over each of the two
 /// exposure profiles' blocks becomes a `jmp rel8`. Every place is compared
-/// before either is written. Call before the title runs, after the settings
-/// are loaded.
+/// before either is written. The option also leaves the composite's permanent
+/// vignette out of its translation (`leonida_shader::emit::vignette`). Call
+/// before the title runs, after the settings are loaded.
 pub fn no_vignette(blake3_hex: &str, base: usize) {
     if !leonida_hle::settings::no_vignette() {
         return;
     }
+    // The composite's permanent vignette, in the translator (before the first translation; on
+    // every build of the title, the program being found by its code's shape).
+    leonida_shader::emit::vignette::leave_out(true);
+    tracing::info!("no_vignette: the composite's vignette is left out of its translation");
     let Some(p) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.no_vignette.as_ref()) else {
         tracing::warn!("hook: none for this build (vignette while aiming): the no_vignette option does nothing");
         return;
