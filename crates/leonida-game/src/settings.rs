@@ -84,6 +84,10 @@ pub enum Target {
     /// The title's first-person view (`leonida_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// The dark corners the title adds while aiming and at speed
+    /// (`apps/leonida` `hooks.rs` `no_vignette`): 0 kept, 1 left out.
+    /// Applied once, before the title runs.
+    NoVignette,
     /// The trainer menu (`leonida-menu`, F4): 0 off, 1 on. Off, F4 opens
     /// nothing and the menu keeps no key from the title; the Lua mods run
     /// either way.
@@ -123,6 +127,7 @@ impl Target {
             Target::NvapiCvv | Target::PicturePreset => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::NoVignette => Some("off"),
             Target::Trainer => Some("off"),
         }
     }
@@ -150,6 +155,7 @@ impl Target {
             | Target::NvapiCvv
             | Target::PicturePreset
             | Target::FirstPerson
+            | Target::NoVignette
             | Target::Trainer
             | Target::Language => false,
         }
@@ -653,6 +659,20 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LEONIDA_EXPOSURE"),
+    },
+    Setting {
+        key: "no_vignette",
+        page: Page::Picture,
+        label: "No vignette",
+        // `apps/leonida` `hooks.rs` `no_vignette`: two jumps of the title's
+        // exposure profile blend made unconditional, before the title runs, and
+        // the composite's vignette out of its translation (`leonida-shader`
+        // `emit/vignette.rs`).
+        about: "Takes away the faint vignette always around the picture, and the dark edges the game adds while you aim and when you go fast (the brightness no longer shifts then either; that part needs game build 1.0.2.1). Takes effect at the next start.",
+        target: Target::NoVignette,
+        choices: SWITCH,
+        when: When::Start("the game's code is changed once, before it runs"),
+        env: Some("LEONIDA_NO_VIGNETTE"),
     },
     Setting {
         key: "frame_generation",

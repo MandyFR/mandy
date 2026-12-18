@@ -385,6 +385,8 @@
         "setting.neural_style.label": "NR: stil",
         "setting.neural_tone.about": "NR'nin ışık ve renkteki gücü.",
         "setting.neural_tone.label": "NR: ışık ve renk",
+        "setting.no_vignette.about": "Görüntünün çevresinde her zaman bulunan hafif vinyeti ve oyunun nişan alırken ve hızlı giderken eklediği koyu kenarları kaldırır (parlaklık da o anlarda artık değişmez; bu kısım oyunun 1.0.2.1 sürümünü gerektirir). Bir sonraki başlatmada geçerli olur.",
+        "setting.no_vignette.label": "Vinyet yok",
         "setting.nvapi_cvv.about": "D3D12 GPU_UPLOAD bulunmayan ancak Resizable BAR / genişletilmiş BAR1 (> 256 MiB) sahibi NVIDIA GPU'lar (ör. RTX 20 Turing veya Windows 10 / 24H2 öncesi Win11'de RTX 30/40/50) için isteğe bağlı NVAPI CPU-görünür VRAM. Varsayılan kapalı; sonraki başlatmada geçerlidir.",
         "setting.nvapi_cvv.label": "NVAPI CPU-Visible VRAM (CVV)",
         "setting.object_detail_distance.about": "Nesne ayrıntısı mesafe ölçeği.",

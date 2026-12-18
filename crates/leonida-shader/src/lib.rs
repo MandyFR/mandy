@@ -121,6 +121,7 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/sites/local.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/tune.rs"),
+        include_str!("emit/vignette.rs"),
         include_str!("emit/wave.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),

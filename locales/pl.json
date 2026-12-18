@@ -384,6 +384,8 @@
         "setting.neural_style.label": "NR: styl",
         "setting.neural_tone.about": "Siła NR dla światła i koloru.",
         "setting.neural_tone.label": "NR: światło i kolor",
+        "setting.no_vignette.about": "Usuwa delikatną winietę zawsze obecną wokół obrazu oraz ciemne krawędzie, które gra dodaje podczas celowania i szybkiej jazdy (jasność też się wtedy nie zmienia; ta część wymaga wersji gry 1.0.2.1). Działa od następnego uruchomienia.",
+        "setting.no_vignette.label": "Bez winiety",
         "setting.nvapi_cvv.about": "Opcjonalna pamięć VRAM widoczna dla CPU przez NVIDIA NVAPI dla kart NVIDIA z Resizable BAR / rozszerzonym BAR1 (> 256 MiB), gdy D3D12 GPU_UPLOAD jest niedostępne (np. RTX 20 Turing lub RTX 30/40/50 na Windows 10 / Windows 11 sprzed 24H2). Domyślnie wyłączone; działa od następnego uruchomienia.",
         "setting.nvapi_cvv.label": "NVAPI CPU-Visible VRAM (CVV)",
         "setting.object_detail_distance.about": "Skala zasięgu szczegółów obiektów.",

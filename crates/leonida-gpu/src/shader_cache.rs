@@ -183,8 +183,12 @@ fn in_cache(cache: &Cache, build: &[u8; 32], id: &'static str, translate: Transl
         build,
         leonida_shader::emit::host_uses_wave32(),
         leonida_shader::emit::differs_by_diagnostics(container),
-        // (and the setting of the plain legacy products, `LEONIDA_LEGACY_MUL`)
-        &leonida_shader::emit::lmul::keyed(leonida_shader::emit::rules_for(container)),
+        // (and the setting of the plain legacy products, `LEONIDA_LEGACY_MUL`, and, for the
+        // composites it changes only, the `no_vignette` option: `leonida_shader::emit::vignette`)
+        &leonida_shader::emit::vignette::keyed(
+            container,
+            leonida_shader::emit::lmul::keyed(leonida_shader::emit::rules_for(container)),
+        ),
         container,
         |c: &[u8]| translate(c).map_err(|e| e.to_string()),
     )

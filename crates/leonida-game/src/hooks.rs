@@ -1458,6 +1458,9 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
+    /// The two exposure profiles that darken the picture's edges while
+    /// aiming and at speed (`apps/leonida` `hooks.rs` `no_vignette`).
+    pub no_vignette: Option<NoVignette>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2258,7 +2261,78 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    no_vignette: Some(NoVignette {
+        skips: [
+            // cmp byte [rip+...], 1; jne +27h; lea rcx, [profiles]; mov edx, joaat("spotmeter_aiming").
+            ProfileSkip { jne: 0x49_6AB6, rel8: 0x27, hash_at: 0x49_6AC0, hash: 0x1791_BD90 },
+            // test cl, 1; jne +43h; mov ecx, ...; xor edx, edx; call ...; test al, al; mov eax, ...;
+            // mov edx, joaat("spotmeter_fast").
+            ProfileSkip { jne: 0x49_6B51, rel8: 0x43, hash_at: 0x49_6B67, hash: 0xF2B6_FE6C },
+        ],
+    }),
 }];
+
+/// The dark edges the title gives the picture while the player aims and
+/// while moving fast. One function of the title (title+0x496970 in this
+/// build) blends exposure ("spot meter") profiles, each looked up by the
+/// `joaat` of its lower-case name: one for each camera state that is on,
+/// the default last. `spotmeter_aiming` and `spotmeter_fast` bring the
+/// vignette and move the spot the exposure is metered on. Each one's lookup
+/// and blend sits behind a short `jne` that is taken when its state is off;
+/// made a `jmp` with the same displacement, the block is never entered and
+/// the other profiles stay as they are. The composite's own vignette, drawn
+/// by a shader, is not this and is not changed.
+#[derive(Debug, Clone, Copy)]
+pub struct NoVignette {
+    /// The aiming profile's block, then the fast one's.
+    pub skips: [ProfileSkip; 2],
+}
+
+/// One exposure profile's block skipped by [`NoVignette`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfileSkip {
+    /// Offset in the image of the `jne rel8` over the block.
+    pub jne: usize,
+    /// Its displacement, past the end of the block.
+    pub rel8: u8,
+    /// Offset in the image of the `mov edx, imm32` immediate inside the
+    /// block: the profile's name hash, which the code must hold.
+    pub hash_at: usize,
+    /// `joaat` of the profile's lower-case name.
+    pub hash: u32,
+}
+
+impl ProfileSkip {
+    /// The two bytes as the title has them: `jne rel8`.
+    pub const fn stock(&self) -> [u8; 2] {
+        [0x75, self.rel8]
+    }
+
+    /// The two bytes that skip the block: `jmp rel8`.
+    pub const fn skipped(&self) -> [u8; 2] {
+        [0xEB, self.rel8]
+    }
+}
+
+impl NoVignette {
+    /// Why the code `read(offset, len)` gives is not the one this table
+    /// was made from (each jump and each profile's hash where it says),
+    /// or `None` when every place is as expected. Nothing is written
+    /// unless all of them are.
+    pub fn mismatch(&self, read: impl Fn(usize, usize) -> Vec<u8>) -> Option<String> {
+        for s in &self.skips {
+            let jump = read(s.jne, 2);
+            if jump != s.stock() {
+                return Some(format!("title+{:#x} is {jump:02x?}, not the jne {:02x?}", s.jne, s.stock()));
+            }
+            let hash = read(s.hash_at, 4);
+            if hash != s.hash.to_le_bytes() {
+                return Some(format!("title+{:#x} is {hash:02x?}, not the profile hash {:#010x}", s.hash_at, s.hash));
+            }
+        }
+        None
+    }
+}
 
 /// The title's first-person view, which no control of its reaches
 /// (`leonida_hle::firstperson`). Seen working in this build on foot and in a
@@ -2322,6 +2396,67 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    /// Jenkins' one-at-a-time hash, as the title names its profiles.
+    fn joaat(name: &str) -> u32 {
+        let mut h = 0u32;
+        for b in name.bytes() {
+            h = h.wrapping_add(u32::from(b.to_ascii_lowercase()));
+            h = h.wrapping_add(h << 10);
+            h ^= h >> 6;
+        }
+        h = h.wrapping_add(h << 3);
+        h ^= h >> 11;
+        h.wrapping_add(h << 15)
+    }
+
+    /// The two skipped blocks are the aiming and the fast profiles, by
+    /// their names' hashes; each jump goes forward past the hash it skips;
+    /// the patch only turns `jne` into `jmp`.
+    #[test]
+    fn the_vignette_skips_jump_over_the_two_named_profiles() {
+        assert_eq!(joaat("a"), 0xCA2E_9442);
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.no_vignette)
+            .expect("the build's entry");
+        for (s, name) in p.skips.iter().zip(["SPOTMETER_aiming", "SPOTMETER_fast"]) {
+            assert_eq!(s.hash, joaat(name), "{name}");
+            assert!(s.rel8 < 0x80, "{name}: a jump forward");
+            assert!(s.jne + 2 + usize::from(s.rel8) >= s.hash_at + 4, "{name}: past the profile's lookup");
+            assert!(s.hash_at > s.jne, "{name}");
+            assert_eq!((s.stock()[0], s.skipped()[0], s.stock()[1]), (0x75, 0xEB, s.skipped()[1]));
+        }
+    }
+
+    /// A made-up code image with both places as the table says is
+    /// accepted; one changed byte anywhere the table names is refused.
+    #[test]
+    fn the_vignette_patch_checks_every_place_first() {
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.no_vignette)
+            .expect("the build's entry");
+        let mut code = vec![0xCCu8; 0x49_6C00];
+        for s in &p.skips {
+            code[s.jne..s.jne + 2].copy_from_slice(&s.stock());
+            code[s.hash_at..s.hash_at + 4].copy_from_slice(&s.hash.to_le_bytes());
+        }
+        let read = |code: &[u8]| {
+            let code = code.to_vec();
+            move |at: usize, len: usize| code[at..at + len].to_vec()
+        };
+        assert_eq!(p.mismatch(read(&code)), None);
+        for s in &p.skips {
+            for at in [s.jne, s.jne + 1, s.hash_at, s.hash_at + 3] {
+                let mut other = code.clone();
+                other[at] ^= 0x01;
+                assert!(p.mismatch(read(&other)).is_some(), "title+{at:#x}");
+            }
+            // Already skipped (a second run in the same process) is not the stock code either.
+            let mut done = code.clone();
+            done[s.jne] = 0xEB;
+            assert!(p.mismatch(read(&done)).is_some());
+        }
     }
 
     #[test]

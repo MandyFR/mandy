@@ -387,6 +387,8 @@
         "setting.neural_style.label": "NR：風格",
         "setting.neural_tone.about": "NR 對光照與色彩的強度。",
         "setting.neural_tone.label": "NR：光照與色彩",
+        "setting.no_vignette.about": "去除畫面四周始終存在的輕微暗角，以及瞄準和高速移動時遊戲加上的暗邊（此時亮度也不再變化；這一部分需要遊戲版本 1.0.2.1）。下次啟動時生效。",
+        "setting.no_vignette.label": "關閉暗角",
         "setting.nvapi_cvv.about": "針對已開啟 Resizable BAR / 擴展 BAR1 (> 256 MiB) 但無法使用 D3D12 GPU_UPLOAD 的 NVIDIA 顯卡（如 RTX 20 系，或 Win10 / 舊版 Win11 下的 RTX 30/40/50 系），可選啟用 NVAPI CPU 可寫視訊記憶體 (CVV)。預設關閉，下次啟動生效。",
         "setting.nvapi_cvv.label": "NVAPI 視訊記憶體直寫 (CVV)",
         "setting.object_detail_distance.about": "物件細節的距離縮放。",
