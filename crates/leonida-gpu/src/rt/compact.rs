@@ -425,6 +425,7 @@ mod tests {
 
     #[test]
     fn a_finished_copy_is_mapped_once_and_the_old_range_waits_for_its_readers() {
+        let _state_lock = crate::host::test_state_lock();
         with_copy(|_, copies| {
             let reader = copies[0].from.clone();
             let new = copies[0].new.clone();
