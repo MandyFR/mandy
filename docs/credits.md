@@ -56,6 +56,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   and the pad's speaker/jack audio path in its output reports (`playstation.rs`). Written here: the F1 live gain and
   mode, the speaker patches written only when asked for, the peak limiter (`LEONIDA_HAPTICS_LIMITER`) and the
   clipped-sample count in the log.
+- **VODKA** (`skuza-oss/vodka`, GPL-3.0-or-later), by skuza, and **larpcity/larp** (GPL-3.0-or-later): VODKA's `05788f5`, porting larp's #2004, is the source of `LEONIDA_RT_SANITIZE` (`crates/leonida-gpu/src/rt.rs`): the quantised positions pass writing a NaN, infinite or huge vertex as a NaN vertex (an inactive triangle), and the packed index decode bounded by its buffer's size, its block records and the geometry's vertex count. Written here: one switch, on by default, over both passes, and the once-a-minute count of what they checked. Darner's (GPL-3.0-or-later) `66d7c0c5` and `8da8acbb` were read for the same speckles; they touch a reflection resolve and a skipped miss program leonida does not have.
 - **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), by skuza: the desktop launcher in
   `launcher/` comes from its `v0.4.13` launcher, renamed and put in Mandy's look. Its Streamline path at `926b76c`
   is the model of leonida's Streamline backend (`crates/leonida-gpu/src/slfg.rs`, `LEONIDA_FG_BACKEND=streamline`):
