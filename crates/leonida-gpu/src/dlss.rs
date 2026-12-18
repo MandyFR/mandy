@@ -1142,6 +1142,8 @@ pub fn prepare() -> Result<String, String> {
         negate_jitter,
         rr_missing: rr_missing.clone(),
     });
+    // Said at the start, with the other DLSS lines.
+    reactive_wanted();
     if crate::rr::asked() {
         match &rr_missing {
             None => tracing::info!("DLSS Ray Reconstruction: available (LEONIDA_DLSS_RR / dlss_rr asks for it)"),
@@ -1733,6 +1735,124 @@ pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -
     crate::resource::host_resource(resource)
 }
 
+/// Where an upscale dispatch names its reactive mask (the `FfxApiResource`
+/// between the exposure and the transparency mask) and the state it says
+/// the mask is in (that resource's `state`).
+const REACTIVE_AT: usize = 0xD8;
+const REACTIVE_STATE_AT: usize = REACTIVE_AT + std::mem::offset_of!(crate::ffx::Resource, state);
+const _: () = assert!(REACTIVE_STATE_AT == 0x100);
+
+/// The legacy state DLSS reads the reactive mask in.
+const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+
+/// `LEONIDA_DLSS_REACTIVE`'s value: `1` turns it on, anything else (or
+/// nothing) leaves it off.
+fn parse_reactive(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Whether the title's reactive mask goes to DLSS as the current colour's
+/// bias mask (`LEONIDA_DLSS_REACTIVE=1`; off by default). Read once, said
+/// once.
+fn reactive_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_reactive(std::env::var("LEONIDA_DLSS_REACTIVE").ok().as_deref());
+        tracing::info!(
+            on,
+            "DLSS: the title's reactive mask {} (LEONIDA_DLSS_REACTIVE)",
+            if on { "is given as the current colour's bias mask" } else { "is not given" }
+        );
+        on
+    })
+}
+
+/// The legacy D3D12 state of a texture the title names in
+/// `FfxApiResourceState` `state`, where a texture can be in it: read states
+/// together (shader reads, copy source), or one write state alone (common,
+/// unordered access, copy destination, render target, depth). None for no
+/// state, a buffer's (indirect argument) or bits of none of these.
+fn texture_state(state: u32) -> Option<u32> {
+    const READS: u32 = crate::ffx::STATE_PIXEL_COMPUTE_READ | (1 << 4);
+    const ALONE: u32 = (1 << 0) | crate::ffx::STATE_UNORDERED_ACCESS | (1 << 5) | (1 << 8) | (1 << 9);
+    let reads = state != 0 && state & !READS == 0;
+    let alone = state.is_power_of_two() && state & ALONE != 0;
+    (reads || alone).then(|| crate::ffx::legacy_state(state))
+}
+
+/// What a dispatch does with the title's reactive mask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaskPlan {
+    /// Nothing given: the switch is off, the title names none, it has no
+    /// host copy, or the title states it in a state no texture is in.
+    Skip,
+    /// Given as it stands: the title states it readable already, or it is a
+    /// view placed in another texture in another format, whose copy (made by
+    /// [`input_resource`]) no title barrier tracks and rests in common.
+    AsIs,
+    /// Moved from this legacy state to [`NON_PIXEL_SHADER_RESOURCE`] before
+    /// its host copy is looked up, and back after DLSS's evaluations.
+    Moved(u32),
+}
+
+fn mask_plan(on: bool, named: bool, has_host: bool, alias: bool, state: u32) -> MaskPlan {
+    if !(on && named && has_host) {
+        return MaskPlan::Skip;
+    }
+    let Some(before) = texture_state(state) else { return MaskPlan::Skip };
+    if alias || before & NON_PIXEL_SHADER_RESOURCE != 0 { MaskPlan::AsIs } else { MaskPlan::Moved(before) }
+}
+
+/// The reactive mask held readable for DLSS: dropped, it goes back to the
+/// state the title stated it in (also on an early return).
+struct MaskHeld<'a> {
+    list: &'a crate::host::HostList,
+    resource: This,
+    before: u32,
+}
+
+impl Drop for MaskHeld<'_> {
+    fn drop(&mut self) {
+        crate::barriers::title_transition(self.list, self.resource as usize, u32::MAX, NON_PIXEL_SHADER_RESOURCE, self.before);
+    }
+}
+
+/// The reactive mask's host copy for DLSS, by [`mask_plan`], and what puts
+/// it back where it was moved for it. Warned once where the title states it
+/// in a state no texture is in.
+fn reactive_input<'a>(
+    list: &'a crate::host::HostList,
+    resource: This,
+    state: u32,
+) -> (Option<*mut c_void>, Option<MaskHeld<'a>>) {
+    let named = !resource.is_null();
+    let has_host = named && crate::resource::host_side(resource).is_some();
+    let alias = has_host && crate::resource::alias_of(resource).is_some();
+    let plan = mask_plan(reactive_wanted(), named, has_host, alias, state);
+    if has_host && texture_state(state).is_none() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                state = format_args!("{state:#x}"),
+                "DLSS: the title's reactive mask is stated in a state no texture is in; not given (said once)"
+            );
+        }
+    }
+    let held = match plan {
+        MaskPlan::Skip => return (None, None),
+        MaskPlan::AsIs => None,
+        MaskPlan::Moved(before) => {
+            crate::barriers::title_transition(list, resource as usize, u32::MAX, before, NON_PIXEL_SHADER_RESOURCE);
+            Some(MaskHeld { list, resource, before })
+        }
+    };
+    match input(list, resource) {
+        Some(mask) => (Some(mask), held),
+        // (`held`, dropped here, puts it back.)
+        None => (None, None),
+    }
+}
+
 /// The output's host copy: the title hands its upscaler an output in the
 /// unordered access layout.
 fn output(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
@@ -1777,6 +1897,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+    // The title's reactive mask (what its history should not be kept for:
+    // transparencies, particles, smoke) and the state it says it is in.
+    let (reactive, reactive_state) = (resource(REACTIVE_AT), read::<u32>(desc, REACTIVE_STATE_AT));
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -1859,6 +1982,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let exposure = input(list, exposure);
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
+        }
+        // Readable until both evaluations (ray reconstruction's and its
+        // Super Resolution fallback) are recorded.
+        let (mask, mask_held) =
+            if reactive_wanted() { reactive_input(list, reactive, reactive_state) } else { (None, None) };
+        if mask.is_some() {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::info!("DLSS: the title's reactive mask is given (said once)");
+            }
         }
         let _direct = list.list.section();
         let raw = list.list.as_raw();
@@ -1988,6 +2121,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            if reactive_wanted() {
+                // Null where this frame has none: the feature's parameters
+                // keep what an earlier evaluation set.
+                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", mask.unwrap_or(std::ptr::null_mut()));
+            }
             map.set_f32(c"Jitter.Offset.X", jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
             map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
@@ -2028,6 +2166,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 }
             }
         }
+        // DLSS has read the mask: back in the title's state.
+        drop(mask_held);
         // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));
         if succeeded(result) {
@@ -2110,6 +2250,53 @@ fn feature_render(max_render: [u32; 2], render: [u32; 2], output: [u32; 2]) -> [
 #[cfg(test)]
 mod tests {
     use super::{History, newer_model_of, parse_negate_jitter, parse_preset};
+    use super::{MaskPlan, mask_plan, parse_reactive, texture_state};
+
+    #[test]
+    fn the_reactive_mask_switch_is_on_for_1_only() {
+        assert!(parse_reactive(Some("1")));
+        assert!(parse_reactive(Some(" 1 ")));
+        for off in [None, Some(""), Some("0"), Some("2"), Some("true"), Some("yes")] {
+            assert!(!parse_reactive(off), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn the_reactive_mask_dispatch_offsets_follow_the_other_resources() {
+        // Each `FfxApiResource` 0x30 bytes, its state at 0x28: after the
+        // exposure (0xA8), before the transparency mask (0x108).
+        assert_eq!(std::mem::size_of::<crate::ffx::Resource>(), 0x30);
+        assert_eq!(super::REACTIVE_AT, 0xA8 + 0x30);
+        assert_eq!(super::REACTIVE_STATE_AT, 0xD8 + 0x28);
+    }
+
+    #[test]
+    fn no_reactive_mask_gives_nothing() {
+        const COMPUTE_READ: u32 = 1 << 2;
+        // Off, none named, no host copy: nothing, whatever the state.
+        assert_eq!(mask_plan(false, true, true, false, COMPUTE_READ), MaskPlan::Skip);
+        assert_eq!(mask_plan(true, false, false, false, COMPUTE_READ), MaskPlan::Skip);
+        assert_eq!(mask_plan(true, true, false, false, COMPUTE_READ), MaskPlan::Skip);
+        // A state no texture is in: nothing, and nothing moved.
+        for state in [0, 1 << 6, 1 << 7, (1 << 1) | (1 << 2), (1 << 0) | (1 << 8), 0x8000_0004] {
+            assert_eq!(texture_state(state), None, "{state:#x}");
+            assert_eq!(mask_plan(true, true, true, false, state), MaskPlan::Skip, "{state:#x}");
+        }
+    }
+
+    #[test]
+    fn a_reactive_mask_is_moved_only_out_of_a_state_dlss_cannot_read() {
+        // Non-pixel shader resource already (alone or with other reads): as it stands.
+        for state in [1 << 2, (1 << 2) | (1 << 3), (1 << 2) | (1 << 4)] {
+            assert_eq!(mask_plan(true, true, true, false, state), MaskPlan::AsIs, "{state:#x}");
+        }
+        // A placed alias: its copy rests in common, never the title's state.
+        assert_eq!(mask_plan(true, true, true, true, 1 << 1), MaskPlan::AsIs);
+        // Else moved from the legacy state the title's names.
+        for (state, legacy) in [(1 << 0, 0), (1 << 1, 0x8), (1 << 3, 0x80), (1 << 4, 0x800), (1 << 5, 0x400), (1 << 8, 0x4), (1 << 9, 0x10)] {
+            assert_eq!(mask_plan(true, true, true, false, state), MaskPlan::Moved(legacy), "{state:#x}");
+        }
+    }
     use super::{feature_render, usable_pre_exposure};
 
     #[test]
