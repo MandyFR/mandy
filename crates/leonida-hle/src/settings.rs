@@ -1364,6 +1364,13 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) {
         if o.def.key == "rt_local_shadows" {
             if first {
                 RT_LOCAL_STARTED_LOW.store(value.unwrap_or(was) <= 0.0, Ordering::Relaxed);
+                // Said once: what the title started with, what the file asked
+                // and what runs, so a report says where a value above Low came from.
+                println!(
+                    "settings       rt_local_shadows: the title's {was}, asked {}, runs {}",
+                    asked.map_or_else(|| "nothing".to_owned(), |v| v.to_string()),
+                    value.unwrap_or(was)
+                );
             } else {
                 value = within_local_pool(o.def.key, value, RT_LOCAL_STARTED_LOW.load(Ordering::Relaxed));
             }
