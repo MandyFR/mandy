@@ -19213,6 +19213,22 @@ impl Drop for SweepGuard<'_> {
     }
 }
 
+/// The one lock of the tests that read or move the process-wide submission
+/// and retirement state ([`STARTED`], [`FINISHED`], [`REGISTERING`],
+/// [`SUBMIT_WINDOW`], [`RETIRED`], [`RETIRED_RELEASE`]).
+/// `execute_own_retirement_tests::StateGuard` holds it, and so must any test,
+/// in any module, that goes through [`retire`] or [`retire_release`] (or
+/// [`enter_submit_guard`]) while the others run: a retirement queued there
+/// lands in the counts those tests assert on (`retired_waiting() == 1`).
+#[cfg(test)]
+static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Takes [`TEST_STATE_LOCK`], also after another test panicked holding it.
+#[cfg(test)]
+pub(crate) fn test_state_lock() -> std::sync::MutexGuard<'static, ()> {
+    TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod execute_own_retirement_tests {
     use std::collections::BTreeSet;
@@ -19222,7 +19238,7 @@ mod execute_own_retirement_tests {
 
     use super::*;
 
-    static LOCK: Mutex<()> = Mutex::new(());
+    use super::TEST_STATE_LOCK as LOCK;
 
     struct StateGuard {
         _lock: std::sync::MutexGuard<'static, ()>,

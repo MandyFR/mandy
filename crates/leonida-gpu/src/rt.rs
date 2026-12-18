@@ -6538,6 +6538,7 @@ mod generation_tests {
 
     #[test]
     fn a_replaced_generation_lives_until_the_recording_list_resets_then_goes_through_retire() {
+        let _state_lock = crate::host::test_state_lock();
         // A built, then B replaces it on a list that holds B as recorded.
         let a = g(1);
         let a_weak = Arc::downgrade(&a);
@@ -6568,6 +6569,7 @@ mod generation_tests {
 
     #[test]
     fn a_generation_still_bound_outlives_its_retirement() {
+        let _state_lock = crate::host::test_state_lock();
         let a = g(1);
         let a_weak = Arc::downgrade(&a);
         let b = g(2);
