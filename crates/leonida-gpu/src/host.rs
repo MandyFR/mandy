@@ -10921,6 +10921,10 @@ impl Host {
         let mut at: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
+        // What keeps the scratch memory of the levels detiled on the card
+        // (`crate::detile_gpu`) from being handed out again, until the
+        // submission has finished.
+        let mut holds = Vec::new();
         // Each copy's op and the textures it reads and writes, in the ops'
         // order; a copy of a texture there is no memory for is left out.
         let mut steps: Vec<(&Op, crate::mipwaves::Step)> = Vec::with_capacity(ops.len());
@@ -10928,6 +10932,12 @@ impl Host {
             match op {
                 Op::Upload { into, buffer, .. } => {
                     buffers.push(buffer.clone());
+                    let Some(into) = find(&mut seen, &mut at, into) else { continue };
+                    steps.push((op, crate::mipwaves::Step { from: None, into }));
+                }
+                Op::GpuUpload { into, prepared, .. } => {
+                    buffers.push(prepared.source_buffer().clone());
+                    holds.push(prepared.hold());
                     let Some(into) = find(&mut seen, &mut at, into) else { continue };
                     steps.push((op, crate::mipwaves::Step { from: None, into }));
                 }
@@ -10961,6 +10971,16 @@ impl Host {
                         let _part = crate::submitzones::stats::part(crate::submitzones::stats::Part::MipBarriers, barriers.len());
                         list.ResourceBarrier(&std::mem::take(&mut barriers));
                     }
+                    // The levels of the wave detiled on the card, before the
+                    // copies that read them.
+                    let gpu: Vec<&crate::detile_gpu::Prepared> = steps[wave.clone()]
+                        .iter()
+                        .filter_map(|(op, _)| match op {
+                            Op::GpuUpload { prepared, .. } => Some(prepared),
+                            _ => None,
+                        })
+                        .collect();
+                    crate::detile_gpu::dispatch(&list, &gpu);
                     for &(op, step) in &steps[wave] {
                         let to = |subresource: u32| D3D12_TEXTURE_COPY_LOCATION {
                             pResource: std::mem::transmute_copy(&seen[step.into].texture),
@@ -10979,6 +10999,15 @@ impl Host {
                                     list.CopyTextureRegion(&to(subresource), 0, 0, 0, &from, None);
                                 }
                             }
+                            (Op::GpuUpload { subresource, prepared, .. }, _) => {
+                                let _part = crate::submitzones::stats::part(crate::submitzones::stats::Part::MipUploads, 1);
+                                let from = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(prepared.rows_buffer()),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+                                };
+                                list.CopyTextureRegion(&to(*subresource), 0, 0, 0, &from, None);
+                            }
                             (Op::Copy { subresources, .. }, Some(from)) => {
                                 let _part = crate::submitzones::stats::part(crate::submitzones::stats::Part::MipCopies, subresources.len());
                                 for &(source, destination) in subresources {
@@ -10993,6 +11022,7 @@ impl Host {
                             _ => {}
                         }
                     }
+                    crate::detile_gpu::finish(&list, &gpu);
                 }
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
@@ -11037,6 +11067,10 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::MipsSlots);
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(buffers);
+        if !holds.is_empty() {
+            retire_release(0, holds);
+        }
+        crate::detile_gpu::trim_idle();
         drop(seen);
         drop(ops);
         if !crate::perf_flags::opt_mips_batch() {

@@ -750,6 +750,10 @@ pub(crate) enum Op {
     /// this go ahead of the submission whose drain has it, and the slots
     /// showing the handle are made again after them.
     Shows { handle: u64, hosted: Arc<Hosted> },
+    /// One level detiled on the card (`crate::detile_gpu`, `LEONIDA_DETILE_GPU`)
+    /// into `subresource` of a change's texture: a pass writes its rows in
+    /// scratch memory, and the copy reads them there.
+    GpuUpload { into: Arc<Hosted>, subresource: u32, prepared: crate::detile_gpu::Prepared },
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
@@ -1461,9 +1465,7 @@ pub fn landed(into: Destination, ok: bool) {
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
-        if let Some(upload) = d.upload {
-            queue([upload]);
-        }
+        queue(d.gpu.into_iter().chain(d.upload));
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
         }
@@ -1484,6 +1486,8 @@ const PLACEMENT: u64 = 512;
 /// What a buffer's detiling made.
 struct Detiled {
     upload: Option<Op>,
+    /// Levels detiled on the card ([`Op::GpuUpload`]), queued with `upload`.
+    gpu: Vec<Op>,
     /// The upload memory's mapping, from the start of its buffer (the
     /// footprints' offsets are from there): null with no upload.
     base: *const u8,
@@ -1631,6 +1635,7 @@ fn detile(
     let _zone = leonida_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
         upload: None,
+        gpu: Vec::new(),
         base: std::ptr::null(),
         done: Vec::new(),
         misplaced: false,
@@ -1681,10 +1686,41 @@ fn detile(
             d.misplaced = true;
             continue;
         };
+        f.Offset = 0;
+        parts.push((level, slice, sub, f, rows, row_bytes, n));
+    }
+    // A level of a streaming thread's read that the card detiles
+    // (`crate::detile_gpu`) is not detiled here; one it does not take, or
+    // has no room for, is detiled here as before. The title's CPU reads of
+    // level 0 and the kept textures' hashes need the bytes on the CPU.
+    if wait && !cpu && !hashes && crate::detile_gpu::enabled() {
+        let mut cpu_parts = Vec::with_capacity(parts.len());
+        for part in parts {
+            let (level, slice, sub, f, rows, row_bytes, n) = part;
+            let m = &layout.mips[(level - shift) as usize];
+            let source = (|| {
+                if rows != m.height || row_bytes != u64::from(m.width) * u64::from(layout.desc.element_bytes) || f.Footprint.Depth != 1 {
+                    return None;
+                }
+                let (start, end) = place(layout, level - shift, slice);
+                let tiled = bytes.get(usize::try_from(start.checked_sub(offset)?).ok()?..usize::try_from(end.checked_sub(offset)?).ok()?)?;
+                crate::detile_gpu::prepare(layout, level - shift, tiled, f, n)
+            })();
+            match source {
+                Some(prepared) => {
+                    d.done.push((level, slice));
+                    add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+                    d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
+                }
+                None => cpu_parts.push(part),
+            }
+        }
+        parts = cpu_parts;
+    }
+    for part in &mut parts {
         total = total.next_multiple_of(PLACEMENT);
-        f.Offset = total;
-        total += n;
-        parts.push((level, slice, sub, f, rows, row_bytes));
+        part.3.Offset = total;
+        total += part.6;
     }
     if parts.is_empty() {
         return d;
@@ -1707,17 +1743,19 @@ fn detile(
             relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
             (&relocated_layout, 0)
         };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
+        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
             parts.iter().filter(|p| p.1 == slice).collect();
         let detile_parts: Vec<crate::texture::Part> = these
             .iter()
-            .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
+            .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
+        let clock = crate::detile_gpu::stats::clock();
         if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
-        for &&(level, slice, sub, f, rows, row_bytes) in &these {
+        crate::detile_gpu::stats::cpu(these.iter().map(|p| u64::from(p.3.Footprint.RowPitch) * u64::from(p.4)).sum(), clock);
+        for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
             d.done.push((level, slice));
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
