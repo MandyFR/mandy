@@ -602,7 +602,12 @@ fn ahead(device: &ID3D12Device, kind: Kind) {
     }
     let device = device.clone();
     let made = std::thread::Builder::new().name("leonida-heap-ahead".into()).spawn(move || {
-        if let Some(heap) = make(&device, kind, true) {
+        let started = crate::phasestats::on().then(std::time::Instant::now);
+        let heap = make(&device, kind, true);
+        if let Some(started) = started {
+            keep_note_creation(started.elapsed(), heap.is_some());
+        }
+        if let Some(heap) = heap {
             install_empty(kind, heap);
         }
         AHEAD[kind as usize].store(false, Ordering::Release);
@@ -657,20 +662,15 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         if h.empty() {
             h.empty_since = Some(crate::host::now_ms());
         }
-        let others: u64 = pool
+        let emptied = pool.heaps[heap].as_ref().is_some_and(Heap::empty);
+        let others = pool
             .heaps
             .iter()
             .enumerate()
-            .filter(|&(i, _)| i != heap)
-            .filter_map(|(_, h)| h.as_ref().filter(|h| h.empty()).map(|h| h.size))
-            .sum();
-        let size = pool.heaps[heap].as_ref().map_or(0, |h| h.size);
-        let kept_more = kind == Kind::Upload as usize && keep_on() && keeps_empty(others, size, KEEP_LIMIT.load(Ordering::Relaxed));
-        let released = if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && others > 0 && !kept_more {
-            pool.heaps[heap].take()
-        } else {
-            None
-        };
+            .filter_map(|(i, h)| (i != heap && h.as_ref().is_some_and(Heap::empty)).then_some(i));
+        let keep = kind == Kind::Upload as usize && keep_on();
+        let retire = retire_after_put_back(keep, KEEP_SPARES.load(Ordering::Relaxed), heap, emptied, others);
+        let released = retire.and_then(|i| pool.heaps[i].take());
         if kind == Kind::Upload as usize {
             keep_note_kept(&pool.heaps);
         }
@@ -698,27 +698,26 @@ fn release(kind: usize, released: Option<Heap>) {
 // the streaming threads' upload memory takes and gives back heaps faster
 // than that, and a heap made on the submission thread is a driver call that
 // commits and clears 128 MiB, tens of ms of the frame. With the switch on, an
-// upload heap that empties is kept while the empty ones hold at most
-// [`KEEP_MOST`] in all ([`keeps_empty`]): four heaps, 512 MiB of the PC's
-// memory, never more. Once a second ([`keep_second`]) the limit follows the
-// pressure ([`keep_limit`]): one heap (what the pool kept before) while the
-// card's use is past its budget or Windows is short of RAM, two while the
-// use is past its target; the empty heaps over it go back at once, the
-// oldest first, and one that has stayed empty [`KEEP_IDLE_MS`] goes back
-// too. The newest empty heap is never let go by this (the rule before:
-// [`put_back`], `LEONIDA_HEAP_SPARE_TRIM`). What a kept heap holds is
-// nothing (every piece free), so nothing drawn changes.
+// upload heap that empties is kept while fewer than [`KEEP_MAX`] others are
+// empty ([`retire_on_return`]): eight heaps, 1 GiB of the PC's memory, never
+// more. The limit ([`keep_spares`], set once a second) follows the pressure:
+// 0 while the card's use is past three quarters of its budget (the empty
+// heaps all go back and none is kept), 0 or 1 while the RAM is short (1 while
+// the commit and physical memory left are both over 1 GiB, 0 under it), else
+// [`KEEP_MAX`]. Once a second ([`keep_second`]) one empty heap that has stayed
+// empty [`KEEP_IDLE_MS`] goes back ([`trim_upload`]); under pressure every one
+// over the limit does. What a kept heap holds is nothing (every piece
+// free), so nothing drawn changes. With the switch off, none of this runs.
 //
 // With `LEONIDA_PHASE_STATS=1` the pool's heaps are counted whatever the
 // switch ([`keep_report`]): to compare a run with and without.
 
-/// The empty upload heaps kept at most, in bytes.
-const KEEP_MOST: u64 = 4 * HEAP;
-const _: () = assert!(KEEP_MOST <= 512 << 20, "the heaps held stay bounded");
-/// An empty heap over the first goes back after this long empty.
-const KEEP_IDLE_MS: u64 = 60_000;
-/// The bytes of empty upload heaps kept now allowed (set once a second).
-static KEEP_LIMIT: AtomicU64 = AtomicU64::new(KEEP_MOST);
+/// The empty upload heaps kept at most.
+const KEEP_MAX: usize = 8;
+/// An empty heap goes back after this long empty.
+const KEEP_IDLE_MS: u64 = 10_000;
+/// The empty heaps kept now allowed (set once a second, [`keep_second`]).
+static KEEP_SPARES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(KEEP_MAX);
 
 /// `LEONIDA_HEAP_KEEP_EMPTY`: read once.
 fn keep_on() -> bool {
@@ -727,7 +726,7 @@ fn keep_on() -> bool {
         let on = leonida_core::switch::on("LEONIDA_HEAP_KEEP_EMPTY");
         if on {
             tracing::info!(
-                limit_mb = KEEP_MOST >> 20,
+                limit = KEEP_MAX,
                 "placed buffers: up to several empty upload heaps are kept, fewer under pressure (LEONIDA_HEAP_KEEP_EMPTY)"
             );
         }
@@ -735,75 +734,107 @@ fn keep_on() -> bool {
     })
 }
 
-/// Whether a heap of `size` bytes just emptied is kept beside `others`
-/// bytes of empty heaps under `limit`: when it is the only empty one (the
-/// rule before), or all of them fit.
-fn keeps_empty(others: u64, size: u64, limit: u64) -> bool {
-    others == 0 || others.saturating_add(size) <= limit
+/// The RAM's last answer for the upload spares and the arenas made ahead
+/// (`crate::texevents`), one sample for both ([`ram_sample`]).
+static RAM_LOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the RAM was short at the last sample (a load: callers hold locks).
+pub(crate) fn ram_low() -> bool {
+    RAM_LOW.load(Ordering::Relaxed)
 }
 
-/// The bytes of empty heaps kept under the pressure: one heap where the
-/// card's use is past its budget or the RAM is short, two where the use is
-/// past its target, [`KEEP_MOST`] otherwise.
-fn keep_limit(over_budget: bool, near_target: bool, ram_short: bool) -> u64 {
-    if over_budget || ram_short {
-        HEAP
-    } else if near_target {
-        2 * HEAP
+/// Samples the RAM: whether it is short ([`ram_short`], two lines) and the
+/// bytes left to commit and physically free.
+fn ram_sample() -> (bool, Option<(u64, u64)>) {
+    let left = ram_left();
+    let low = ram_short(RAM_LOW.load(Ordering::Relaxed), left);
+    RAM_LOW.store(low, Ordering::Relaxed);
+    (low, left)
+}
+
+/// The empty upload heaps kept under the pressure: 0 where the card's use
+/// (`video`, the host's four figures with the budget and the use last) is
+/// past three quarters of its budget; [`KEEP_MAX`] where the RAM is not
+/// short; else 1 while the commit and physical memory left are both at least
+/// 1 GiB and 0 under it. A sample that failed does not relax a limit: it
+/// stays at most 1.
+fn keep_spares(ram_short: bool, left: Option<(u64, u64)>, video: Option<[u64; 4]>, previous: usize) -> usize {
+    if video.is_some_and(|[_, _, budget, used]| budget > 0 && used > budget / 4 * 3) {
+        return 0;
+    }
+    if !ram_short {
+        return KEEP_MAX;
+    }
+    left.map_or(previous.min(1), |(commit, physical)| usize::from(commit.min(physical) >= 1 << 30))
+}
+
+/// Whether an empty heap goes back at `now` in the once-a-second trim:
+/// `empty` heaps are empty, this one since `since`, `limit` allowed, and
+/// `newest`: it is the one emptied last.
+fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest: bool) -> bool {
+    match limit {
+        0 => true,
+        1 => !newest || since.is_none_or(|t| now.saturating_sub(t) >= KEEP_IDLE_MS),
+        _ => empty > 2 && since.is_some_and(|t| now.saturating_sub(t) >= KEEP_IDLE_MS),
+    }
+}
+
+/// The heap to let go when `returned` (a heap number) has just emptied and
+/// `others` are the numbers of the other empty heaps, with `limit` allowed:
+/// at 0 the returned one; at 1 another (the newest stays); else the returned
+/// one once `limit` others are empty already.
+fn retire_on_return(limit: usize, returned: usize, mut others: impl Iterator<Item = usize>) -> Option<usize> {
+    match limit {
+        0 => Some(returned),
+        1 => others.next(),
+        _ => others.nth(limit - 1).map(|_| returned),
+    }
+}
+
+/// What [`put_back`] lets go when `heap` has just emptied (`emptied`, and of
+/// the upload kind): with the switch off ([`keep_on`]) the rule before, one
+/// empty heap kept; with it on, [`retire_on_return`].
+fn retire_after_put_back(keep: bool, limit: usize, heap: usize, emptied: bool, mut others: impl Iterator<Item = usize>) -> Option<usize> {
+    if !emptied {
+        None
+    } else if keep {
+        retire_on_return(limit, heap, others)
     } else {
-        KEEP_MOST
+        others.next().map(|_| heap)
     }
 }
 
-/// Of the empty heaps `(slot, empty since, bytes)`, the slots to let go at
-/// `now` under `limit`: the newest is kept; each older one only while the
-/// kept stay within `limit` and it has been empty less than
-/// [`KEEP_IDLE_MS`].
-fn keep_trim(empties: &[(usize, u64, u64)], now: u64, limit: u64) -> Vec<usize> {
-    let mut by_age = empties.to_vec();
-    by_age.sort_by_key(|&(slot, since, _)| (std::cmp::Reverse(since), slot));
-    let mut kept = 0u64;
-    let mut go = Vec::new();
-    for (n, &(slot, since, size)) in by_age.iter().enumerate() {
-        if n == 0 || (kept.saturating_add(size) <= limit && now.saturating_sub(since) < KEEP_IDLE_MS) {
-            kept += size;
-        } else {
-            go.push(slot);
-        }
-    }
-    go
-}
-
-/// Once a second: sets [`KEEP_LIMIT`] by the pressure and lets go the empty
-/// upload heaps over it (comment above). Nothing with the switch off.
-fn keep_second() {
-    if !keep_on() {
-        return;
-    }
-    let figures = crate::cardmem::figures();
-    let over = figures.as_ref().is_some_and(crate::cardmem::Figures::over_budget);
-    let near = figures.as_ref().is_some_and(|f| f.budget != 0 && f.used >= f.target());
-    let limit = keep_limit(over, near, ram_short_now());
-    KEEP_LIMIT.store(limit, Ordering::Relaxed);
+/// Once a second, with the RAM sampled (`sample`, [`ram_sample`]): sets the
+/// limit by the pressure and lets go the empty upload heaps it says
+/// ([`trim_upload`]): one a second without pressure, all over the limit
+/// with it. Nothing with the switch off.
+fn keep_second(sample: Option<(bool, Option<(u64, u64)>)>) {
+    let Some((low, left)) = sample.filter(|_| keep_on()) else { return };
+    let video = crate::host::host().and_then(|h| h.video_memory());
+    let limit = keep_spares(low, left, video, KEEP_SPARES.load(Ordering::Relaxed));
+    KEEP_SPARES.store(limit, Ordering::Relaxed);
+    let pressure = limit < KEEP_MAX;
     let now = crate::host::now_ms();
-    let released: Vec<Heap> = {
+    let mut retired = Vec::new();
+    {
         let mut pools = pools();
         let pool = &mut pools[Kind::Upload as usize];
-        if !pool.growth.allowed(now) {
-            // A pool that may not make a heap keeps what it has.
-            return;
+        let empties = pool.heaps.iter().enumerate().filter_map(|(i, h)| h.as_ref().filter(|h| h.empty()).map(|h| (i, h.empty_since)));
+        let empty = empties.clone().count();
+        let newest = empties.max_by_key(|&(_, since)| since).map(|(i, _)| i);
+        for (i, slot) in pool.heaps.iter_mut().enumerate() {
+            if slot.as_ref().is_some_and(|h| h.empty() && trim_upload(empty, h.empty_since, now, limit, newest == Some(i)))
+                && let Some(h) = slot.take()
+            {
+                retired.push(h);
+                if !pressure {
+                    break;
+                }
+            }
         }
-        let empties: Vec<(usize, u64, u64)> = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| h.as_ref().filter(|h| h.empty()).map(|h| (i, h.empty_since.unwrap_or(now), h.size)))
-            .collect();
-        let out: Vec<Heap> = keep_trim(&empties, now, limit).into_iter().filter_map(|i| pool.heaps[i].take()).collect();
         keep_note_kept(&pool.heaps);
-        out
-    };
-    for h in released {
+    }
+    for h in retired {
         KEEP_COUNT[KEEP_TRIMMED].fetch_add(1, Ordering::Relaxed);
         release(Kind::Upload as usize, Some(h));
     }
@@ -874,13 +905,13 @@ pub(crate) fn keep_report(frames: u64) {
     let kept = KEEP_KEPT.load(Ordering::Relaxed);
     let peak = KEEP_PEAK.swap(kept, Ordering::Relaxed).max(kept);
     tracing::info!(
-        "upload heaps (LEONIDA_HEAP_KEEP_EMPTY {}), over {frames} frames: {made} made during the game ({:.1} ms in all,          {:.1} ms on the submission thread), {refused} refused, {reused} taken again from the empty ones, {trimmed} let go by          the trim; empty heaps held {} MiB now, {} MiB at most (limit {} MiB)",
+        "upload heaps (LEONIDA_HEAP_KEEP_EMPTY {}), over {frames} frames: {made} made during the game ({:.1} ms in all,          {:.1} ms on the submission thread), {refused} refused, {reused} taken again from the empty ones, {trimmed} let go by          the trim; empty heaps held {} MiB now, {} MiB at most (limit {} heaps)",
         if keep_on() { "on" } else { "off" },
         all_ns as f64 / 1e6,
         submit_ns as f64 / 1e6,
         kept >> 20,
         peak >> 20,
-        KEEP_LIMIT.load(Ordering::Relaxed) >> 20,
+        KEEP_SPARES.load(Ordering::Relaxed),
     );
 }
 
@@ -1017,7 +1048,7 @@ fn ram_short_for(trim: SpareTrim, left: impl FnOnce() -> Option<(u64, u64)>) -> 
 /// Once a second (`crate::hostmem::second`): the spares that pressure makes
 /// useless go back, as `LEONIDA_HEAP_SPARE_TRIM` says (comment above).
 pub(crate) fn second() {
-    keep_second();
+    keep_second((keep_on() || crate::texevents::arena_ahead()).then(ram_sample));
     let trim = spare_trim();
     if trim == SpareTrim::Off {
         return;
@@ -1555,53 +1586,60 @@ mod tests {
     }
 
     #[test]
-    fn an_emptied_heap_is_kept_when_alone_or_while_the_empty_ones_fit_the_limit() {
-        // The rule before: the only empty heap stays, any limit.
-        assert!(keeps_empty(0, HEAP, 0));
-        assert!(keeps_empty(0, HEAP, HEAP));
-        // Another empty one: kept only where both fit.
-        assert!(!keeps_empty(HEAP, HEAP, HEAP));
-        assert!(keeps_empty(HEAP, HEAP, 2 * HEAP));
-        assert!(!keeps_empty(3 * HEAP, HEAP + 1, KEEP_MOST));
-        assert!(keeps_empty(3 * HEAP, HEAP, KEEP_MOST));
-        assert!(!keeps_empty(u64::MAX, HEAP, KEEP_MOST), "no overflow");
+    fn the_spares_follow_the_video_budget_and_the_ram_as_the_source_does() {
+        let gib = 1u64 << 30;
+        // Not short: all eight, whatever was before.
+        assert_eq!(keep_spares(false, None, None, 0), KEEP_MAX);
+        // Past three quarters of the budget: none, short RAM or not.
+        assert_eq!(keep_spares(false, None, Some([0, 0, 100, 76]), 1), 0);
+        assert_eq!(keep_spares(true, Some((8 * gib, 8 * gib)), Some([0, 0, 100, 76]), KEEP_MAX), 0);
+        assert_eq!(keep_spares(false, None, Some([0, 0, 100, 75]), 1), KEEP_MAX);
+        assert_eq!(keep_spares(false, None, Some([0, 0, 0, 76]), 1), KEEP_MAX, "no budget known");
+        // Short RAM: one while both headrooms are at 1 GiB, none under.
+        assert_eq!(keep_spares(true, Some((gib, 8 * gib)), None, KEEP_MAX), 1);
+        assert_eq!(keep_spares(true, Some((8 * gib, gib - 1)), None, KEEP_MAX), 0);
+        // A failed sample never relaxes a limit.
+        assert_eq!(keep_spares(true, None, None, 0), 0);
+        assert_eq!(keep_spares(true, None, None, 1), 1);
+        assert_eq!(keep_spares(true, None, None, KEEP_MAX), 1);
     }
 
     #[test]
-    fn the_limit_follows_the_pressure_and_never_goes_below_the_one_heap_kept_before() {
-        assert_eq!(keep_limit(false, false, false), KEEP_MOST);
-        assert_eq!(keep_limit(false, true, false), 2 * HEAP);
-        assert_eq!(keep_limit(true, true, false), HEAP);
-        assert_eq!(keep_limit(true, false, false), HEAP);
-        assert_eq!(keep_limit(false, false, true), HEAP);
-        assert_eq!(keep_limit(false, true, true), HEAP);
+    fn an_empty_heap_goes_back_by_the_limit_and_the_idle_time() {
+        let idle = KEEP_IDLE_MS;
+        // Limit 0: all go. Limit 1: all but the newest, which goes when idle.
+        assert!(trim_upload(1, Some(20), 20, 0, true));
+        assert!(trim_upload(2, Some(20), 20, 1, false));
+        assert!(!trim_upload(2, Some(20), 20, 1, true));
+        assert!(trim_upload(1, Some(20), idle + 20, 1, true));
+        // Room for more: only past two empty ones, and idle.
+        assert!(!trim_upload(3, Some(20), idle + 19, KEEP_MAX, false));
+        assert!(trim_upload(3, Some(20), idle + 20, KEEP_MAX, false));
+        assert!(!trim_upload(2, Some(20), idle + 20, KEEP_MAX, false));
     }
 
     #[test]
-    fn the_trim_keeps_the_newest_and_lets_go_the_oldest_over_the_limit() {
-        let now = 100_000;
-        // Four empty heaps, slots 0 to 3, emptied at 90, 80, 70 and 60 s.
-        let empties = [(0, 90_000, HEAP), (1, 80_000, HEAP), (2, 70_000, HEAP), (3, 60_000, HEAP)];
-        assert!(keep_trim(&empties, now, KEEP_MOST).is_empty());
-        // Pressure: one heap, the newest.
-        let mut go = keep_trim(&empties, now, HEAP);
-        go.sort_unstable();
-        assert_eq!(go, [1, 2, 3]);
-        // Two heaps: the two newest.
-        let mut go = keep_trim(&empties, now, 2 * HEAP);
-        go.sort_unstable();
-        assert_eq!(go, [2, 3]);
-        // Nothing to trim: nothing, even under a limit of zero.
-        assert!(keep_trim(&[], now, 0).is_empty());
-        assert!(keep_trim(&empties[..1], now, 0).is_empty());
+    fn an_emptied_heap_is_let_go_by_the_limit() {
+        assert_eq!(retire_on_return(0, 4, [2].into_iter()), Some(4));
+        assert_eq!(retire_on_return(1, 4, [2].into_iter()), Some(2));
+        assert_eq!(retire_on_return(1, 4, std::iter::empty()), None);
+        assert_eq!(retire_on_return(KEEP_MAX, 8, 0..8), Some(8));
+        assert_eq!(retire_on_return(KEEP_MAX, 7, 0..7), None);
     }
 
     #[test]
-    fn a_heap_empty_for_long_goes_even_within_the_limit_but_the_newest_stays() {
-        let now = 200_000;
-        let empties = [(5, now - 1_000, HEAP), (6, now - KEEP_IDLE_MS, HEAP), (7, now - KEEP_IDLE_MS + 1, HEAP)];
-        assert_eq!(keep_trim(&empties, now, KEEP_MOST), [6]);
-        let old = [(1, 0, HEAP)];
-        assert!(keep_trim(&old, now, KEEP_MOST).is_empty(), "the only one stays");
+    fn with_the_switch_off_an_emptied_heap_goes_as_before_whatever_the_limit() {
+        // The rule before: the only empty heap stays, with another empty
+        // one the returned heap goes; a limit set by pressure does not count.
+        for limit in [0, 1, 2, KEEP_MAX] {
+            assert_eq!(retire_after_put_back(false, limit, 3, true, std::iter::empty()), None);
+            assert_eq!(retire_after_put_back(false, limit, 3, true, [1].into_iter()), Some(3));
+            assert_eq!(retire_after_put_back(false, limit, 3, true, [1, 2, 5].into_iter()), Some(3));
+            // A heap that is not empty is never let go.
+            assert_eq!(retire_after_put_back(false, limit, 3, false, [1].into_iter()), None);
+            assert_eq!(retire_after_put_back(true, limit, 3, false, [1].into_iter()), None);
+        }
+        // With it on, a heap beside others is kept below the limit.
+        assert_eq!(retire_after_put_back(true, KEEP_MAX, 3, true, [1].into_iter()), None);
     }
 }

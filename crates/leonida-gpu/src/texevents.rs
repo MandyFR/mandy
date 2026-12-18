@@ -1449,17 +1449,20 @@ fn arena_line() {
 // or the texture thread, or the submission thread's drain
 // (`LEONIDA_UPLOAD_ARENA_ONE` only keeps two of them from making one each;
 // the one that makes it still waits). With the switch on, a cut that leaves
-// the arena a quarter used ([`AHEAD_AT`]) with no arena made ahead has one
-// made on a thread of its own, one at a time; the next cut that lacks room
-// takes it ([`ahead_take`]) and the creation is not waited for. One arena
-// is held at most ([`AHEAD_HELD`]): 32 MiB of the PC's memory in all, and none
-// is made while the RAM is short. What the cuts get is memory like the
-// other's (an arena used nowhere yet), so nothing drawn changes.
+// the arena more than a quarter used ([`AHEAD_AT`]) with fewer than
+// [`AHEAD_HELD`] arenas held has one made on a thread of its own, one at a
+// time; once one is held, the others are made up to the limit whatever the
+// arena's use. The next cut that lacks room takes the last one made
+// ([`ahead_take`]) and the creation is not waited for. Two arenas are held at
+// most: 64 MiB of the PC's memory in all, and none is made while the RAM is
+// short (the sample of `crate::heaps::second`, read without a call here: the
+// cut holds the queue's lock). What the cuts get is memory like the other's
+// (an arena used nowhere yet), so nothing drawn changes.
 
-/// An arena is made ahead once the arena in use is this used.
+/// An arena is made ahead once the arena in use is more than this used.
 const AHEAD_AT: u64 = ARENA / 4;
 /// Arenas held ahead at most.
-const AHEAD_HELD: usize = 1;
+const AHEAD_HELD: usize = 2;
 
 /// Spares in line, `T` the thing kept (an [`Arena`]; a number in the tests).
 struct Reserve<T> {
@@ -1480,14 +1483,15 @@ impl<T> Reserve<T> {
         None
     }
 
-    /// The oldest spare.
+    /// The last spare put.
     fn take(&mut self) -> Option<T> {
-        (!self.held.is_empty()).then(|| self.held.remove(0))
+        self.held.pop()
     }
 }
 
 static RESERVE: Mutex<Reserve<Arena>> = Mutex::new(Reserve::new());
-/// Arenas held now, and whether one is being made: read without the lock.
+/// Arenas held now (written only under [`RESERVE`]'s lock) and whether one
+/// is being made: read without the lock.
 static AHEAD_NOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 const AHEAD_HOLDS: usize = 0;
 const AHEAD_MAKING: usize = 1;
@@ -1503,7 +1507,7 @@ const AHEAD_LOST: usize = 3;
 static AHEAD_SAID: Mutex<([u64; 4], Option<std::time::Instant>)> = Mutex::new(([0; 4], None));
 
 /// `LEONIDA_UPLOAD_ARENA_AHEAD`: read once.
-fn arena_ahead() -> bool {
+pub(crate) fn arena_ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = leonida_core::switch::on("LEONIDA_UPLOAD_ARENA_AHEAD");
@@ -1518,17 +1522,17 @@ fn arena_ahead() -> bool {
 /// used, `held` arenas are held, one is being made, the RAM is short
 /// (asked only when all the rest says to make one).
 fn ahead_wanted(used: u64, held: usize, making: bool, ram_short: impl FnOnce() -> bool) -> bool {
-    used >= AHEAD_AT && held < AHEAD_HELD && !making && !ram_short()
+    !making && held < AHEAD_HELD && (held > 0 || used > AHEAD_AT) && !ram_short()
 }
 
 /// After a cut that left the arena `used` bytes used, under the queue's lock
 /// (nothing here waits): has one made ahead if [`ahead_wanted`].
 fn ahead_poke(used: u64) {
-    if used < AHEAD_AT || !arena_ahead() {
+    if !arena_ahead() {
         return;
     }
     let held = AHEAD_NOW[AHEAD_HOLDS].load(Relaxed) as usize;
-    if !ahead_wanted(used, held, AHEAD_NOW[AHEAD_MAKING].load(Relaxed) != 0, crate::heaps::ram_short_now) {
+    if !ahead_wanted(used, held, AHEAD_NOW[AHEAD_MAKING].load(Relaxed) != 0, crate::heaps::ram_low) {
         return;
     }
     if AHEAD_NOW[AHEAD_MAKING].swap(1, Relaxed) != 0 {
@@ -1539,8 +1543,8 @@ fn ahead_poke(used: u64) {
     }
 }
 
-/// Asks the arena thread ([`TEXTURE_THREAD`]'s sibling) for an arena,
-/// started at the first call. False without the thread.
+/// Asks the arena thread for an arena, started at the first call. False
+/// without the thread.
 fn send_ahead() -> bool {
     static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<()>>>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
@@ -1553,8 +1557,12 @@ fn send_ahead() -> bool {
                 };
                 let lost = match made {
                     Some(a) => {
-                        let back = RESERVE.lock().unwrap_or_else(|e| e.into_inner()).put(a);
-                        AHEAD_NOW[AHEAD_HOLDS].store(held_now(), Relaxed);
+                        // The count is written under the reserve's lock, as
+                        // in `ahead_take`: it never stays above what is held.
+                        let mut reserve = RESERVE.lock().unwrap_or_else(|e| e.into_inner());
+                        let back = reserve.put(a);
+                        AHEAD_NOW[AHEAD_HOLDS].store(reserve.held.len() as u64, Relaxed);
+                        drop(reserve);
                         back.is_some()
                     }
                     None => true,
@@ -1573,10 +1581,6 @@ fn send_ahead() -> bool {
         }
     });
     thread.as_ref().is_some_and(|send| send.lock().unwrap_or_else(|e| e.into_inner()).send(()).is_ok())
-}
-
-fn held_now() -> u64 {
-    RESERVE.lock().unwrap_or_else(|e| e.into_inner()).held.len() as u64
 }
 
 /// The arena held ahead, for a cut that lacks room (under the queue's
@@ -5680,14 +5684,17 @@ mod arena_turn_tests {
     }
 
     #[test]
-    fn an_arena_is_made_ahead_only_from_a_quarter_used_with_none_held_or_being_made() {
+    fn an_arena_is_made_ahead_from_over_a_quarter_used_then_topped_up_to_the_limit() {
         let calm = || false;
-        assert!(!ahead_wanted(AHEAD_AT - 1, 0, false, calm), "not a quarter used yet");
-        assert!(ahead_wanted(AHEAD_AT, 0, false, calm));
+        assert!(!ahead_wanted(AHEAD_AT, 0, false, calm), "a quarter exactly is not over it");
+        assert!(ahead_wanted(AHEAD_AT + 1, 0, false, calm));
         assert!(ahead_wanted(ARENA, 0, false, calm));
-        assert!(!ahead_wanted(AHEAD_AT, AHEAD_HELD, false, calm), "one is held already");
-        assert!(!ahead_wanted(AHEAD_AT, 0, true, calm), "one is being made");
-        assert!(!ahead_wanted(AHEAD_AT, 0, false, || true), "the RAM is short");
+        // Once one is held, the next is made whatever the arena's use.
+        assert!(ahead_wanted(0, 1, false, calm));
+        assert!(!ahead_wanted(ARENA, AHEAD_HELD, false, calm), "the limit is held");
+        assert!(!ahead_wanted(AHEAD_AT + 1, 0, true, calm), "one is being made");
+        assert!(!ahead_wanted(AHEAD_AT + 1, 0, false, || true), "the RAM is short");
+        assert_eq!(AHEAD_HELD, 2);
     }
 
     #[test]
@@ -5698,14 +5705,15 @@ mod arena_turn_tests {
             false
         };
         assert!(!ahead_wanted(0, 0, false, short));
-        assert!(!ahead_wanted(AHEAD_AT, 0, true, short));
+        assert!(!ahead_wanted(AHEAD_AT + 1, 0, true, short));
+        assert!(!ahead_wanted(AHEAD_AT + 1, AHEAD_HELD, false, short));
         assert_eq!(asked.get(), 0);
-        assert!(ahead_wanted(AHEAD_AT, 0, false, short));
+        assert!(ahead_wanted(AHEAD_AT + 1, 0, false, short));
         assert_eq!(asked.get(), 1);
     }
 
     #[test]
-    fn the_reserve_holds_no_more_than_the_limit_and_gives_the_oldest_back_first() {
+    fn the_reserve_holds_no_more_than_the_limit_and_gives_the_last_back_first() {
         let mut r = Reserve::new();
         assert_eq!(r.take(), None::<u32>);
         for n in 0..AHEAD_HELD as u32 {
@@ -5714,7 +5722,7 @@ mod arena_turn_tests {
         // Over the limit: handed back, to be let go.
         assert_eq!(r.put(99), Some(99));
         assert_eq!(r.held.len(), AHEAD_HELD);
-        assert_eq!(r.take(), Some(0));
+        assert_eq!(r.take(), Some(AHEAD_HELD as u32 - 1));
         assert_eq!(r.put(7), None);
     }
 
