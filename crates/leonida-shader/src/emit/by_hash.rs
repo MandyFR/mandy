@@ -767,7 +767,24 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         && program
             .as_ref()
             .is_none_or(|p| crate::gfx10::scan_features(&p.patched_code()).cube_grads);
-    cube_grads_keyed(digest, on, cube_grads)
+    let digest = cube_grads_keyed(digest, on, cube_grads);
+    // And `LEONIDA_RT_DEGENERATE_NORMAL` where the program's sites give the committed
+    // triangle's corners (`sites::gives_corners`): every other program keeps its key.
+    let on = super::sites::degenerate_normal();
+    degenerate_normal_keyed(digest, on, on && super::sites::gives_corners(h))
+}
+
+/// `digest` ([`rules_for`]) with `LEONIDA_RT_DEGENERATE_NORMAL` (`sites::degenerate_normal`,
+/// `on` or not) for a program whose sites give the committed triangle's corners (`corners`):
+/// marked where the switch is on and changes the program, as it was elsewhere.
+fn degenerate_normal_keyed(digest: [u8; 32], on: bool, corners: bool) -> [u8; 32] {
+    if !(on && corners) {
+        return digest;
+    }
+    let mut f = blake3::Hasher::new();
+    f.update(&digest);
+    f.update(b"LEONIDA_RT_DEGENERATE_NORMAL=1");
+    *f.finalize().as_bytes()
 }
 
 /// `digest` ([`rules_for`]) with `LEONIDA_CUBE_GRAD_SAMPLE` (`lower::cube_grad_sample`, `on` or
@@ -1080,6 +1097,19 @@ mod tests {
         assert_ne!(marked, digest);
         assert_ne!(cube_grads_keyed(NO_RULES, true, true), NO_RULES);
         assert_ne!(cube_grads_keyed(NO_RULES, true, true), marked);
+    }
+
+    /// `LEONIDA_RT_DEGENERATE_NORMAL` marks the key only where it is on and the program's sites
+    /// give the committed triangle's corners: every other key stays as it was.
+    #[test]
+    fn the_degenerate_normal_switch_keys_only_the_programs_it_changes() {
+        let digest = [7u8; 32];
+        assert_eq!(degenerate_normal_keyed(digest, false, false), digest);
+        assert_eq!(degenerate_normal_keyed(digest, false, true), digest);
+        assert_eq!(degenerate_normal_keyed(digest, true, false), digest);
+        let marked = degenerate_normal_keyed(digest, true, true);
+        assert_ne!(marked, digest);
+        assert_ne!(marked, cube_grads_keyed(digest, true, true));
     }
 
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
