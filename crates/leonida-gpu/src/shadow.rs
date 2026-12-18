@@ -4670,9 +4670,10 @@ fn at_submission_after<R>(writer: Option<&'static crate::buswrite::Writer>, f: i
 }
 
 /// The bus writer that host copies written in place go to
-/// (`LEONIDA_HOSTCOPY_INPLACE_ASYNC`, `crate::buswrite`; on unless
-/// turned off, `0`); none otherwise or in diagnostics builds: they are
-/// written at the title's events, as before.
+/// (`LEONIDA_HOSTCOPY_INPLACE_ASYNC`, `crate::buswrite`; set, as its value
+/// says; unset, on discrete cards over 8.5 GiB: the host's decision,
+/// `crate::perf_flags::hostcopy_inplace_async`); none otherwise or in
+/// diagnostics builds: they are written at the title's events, as before.
 fn host_copy_writer() -> Option<&'static crate::buswrite::Writer> {
     host_copy_writer_if(crate::perf_flags::hostcopy_inplace_async)
 }
@@ -6704,7 +6705,7 @@ mod tests {
                 Some(copy)
             })
             .expect("the range let go is placed again");
-        // Its first use, as `lookup` makes it: with the bus writer (on unless turned off, never in diagnostics
+        // Its first use, as `lookup` makes it: with the bus writer (as its switch and the card decide, never in diagnostics
         // builds) its job, and the card is read only after the wait a submission makes before its lists.
         let writer = host_copy_writer().is_some();
         let _ = bus_jobs();
@@ -6824,7 +6825,7 @@ mod tests {
             assert!(copy.taken && copy.readback.is_none() && copy.data.is_null());
             assert_eq!(refusals().2, before.2 + 1, "made: {}", HOSTCOPY_INPLACE.words());
             assert_eq!(HOSTCOPY_LIVE.bytes(), alive + len.next_multiple_of(1 << 16));
-            // With the bus writer (on unless turned off, never in diagnostics builds) the close is its job,
+            // With the bus writer (as its switch and the card decide, never in diagnostics builds) the close is its job,
             // and the card is read only after the wait a submission makes before its lists.
             let writer = host_copy_writer().is_some();
             let _ = in_place_taken();
@@ -7202,15 +7203,27 @@ mod tests {
         assert!(memory[200..].iter().all(|&b| b == 0xAA));
     }
 
-    /// Host copies go to the bus writer unless the switch turns it off, and
-    /// never in diagnostics builds; the two places that write a copy's
-    /// upload in place go through the choice. (Run with the variable unset
-    /// and with `LEONIDA_HOSTCOPY_INPLACE_ASYNC=0`: either way the writer
-    /// follows it.)
+    /// Host copies go to the bus writer as its switch decides: the host's
+    /// decision once made (on a PC with a card, some of the lib's tests make
+    /// the host), before it as on a card not known (off unless the variable
+    /// turns it on), never in diagnostics builds; the two places that write
+    /// a copy's upload in place go through the choice. The writer is read
+    /// against one snapshot of the decision, the same before and after the
+    /// ask: a host made meanwhile by another test cannot fall between them.
+    /// (Run with the variable unset, with `LEONIDA_HOSTCOPY_INPLACE_ASYNC=0`
+    /// and with `=1`: the writer follows it.)
     #[test]
-    fn host_copies_go_to_the_bus_writer_unless_turned_off() {
-        let (on, _) = crate::perf_flags::default_on("LEONIDA_HOSTCOPY_INPLACE_ASYNC");
-        assert_eq!(host_copy_writer().is_some(), on && !cfg!(feature = "diagnostics"), "unless turned off, never in diagnostics builds");
+    fn host_copies_go_to_the_bus_writer_as_its_switch_and_the_card_decide() {
+        let (writer, decided) = loop {
+            let decided = crate::perf_flags::hostcopy_inplace_async_decided();
+            let writer = host_copy_writer().is_some();
+            if crate::perf_flags::hostcopy_inplace_async_decided() == decided {
+                break (writer, decided);
+            }
+        };
+        let raw = std::env::var_os("LEONIDA_HOSTCOPY_INPLACE_ASYNC");
+        let on = decided.unwrap_or_else(|| crate::perf_flags::writer_choice(raw.as_deref(), || None).on);
+        assert_eq!(writer, on && !cfg!(feature = "diagnostics"), "as decided ({decided:?}), never in diagnostics builds");
         let source = include_str!("shadow.rs").replace("\r\n", "\n");
         let from = source.find("\nfn upload_in_place(").expect("the function");
         let body = &source[from..from + source[from..].find("\n}\n").expect("its end")];
@@ -7707,12 +7720,19 @@ mod tests {
             // SAFETY: live objects of the host's device; the list is waited for.
             unsafe { crate::cardwrite::tests::card_holds(&host.device, &copy.buffer, from, len) }
         };
-        // With the bus writer (on unless turned off, never in diagnostics
+        // With the bus writer (as its switch and the card decide, never in diagnostics
         // builds) the uploads below are its jobs: its thread writes them and
         // runs their fence, and the card is read only after the wait a
         // submission makes before its lists.
         let writer = host_copy_writer().is_some();
-        println!("bus writer: {writer}");
+        // Here the host's making asked the switch with its card: the writer
+        // is as the switch decides on this card (unset: on for a discrete
+        // card over 8.5 GiB, so on an RTX 3090).
+        let raw = std::env::var_os("LEONIDA_HOSTCOPY_INPLACE_ASYNC");
+        let card = crate::cardmem::host_card();
+        let chosen = crate::perf_flags::writer_choice(raw.as_deref(), || card);
+        println!("bus writer: {writer} ({:?}, card {card:?})", chosen.why);
+        assert_eq!(writer, chosen.on && !cfg!(feature = "diagnostics"), "the bus writer as the switch decides on this host's card");
         let _ = in_place_taken();
         let _ = bus_jobs();
         let _ = owned_sends(0);
