@@ -25,8 +25,9 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -56,6 +57,20 @@ const RUMBLE_RESEND: Duration = Duration::from_secs(1);
 /// was last sent while one holds, should anything else have written the
 /// pad's triggers since.
 const TRIGGERS_RESEND: Duration = Duration::from_secs(2);
+/// How long [`release`] waits for the thread to release the pads at exit,
+/// as the HID readers' release (`super::playstation`).
+const RELEASE_WAIT: Duration = Duration::from_millis(250);
+/// SDL hands a pad's output reports to a thread of its own that writes
+/// them: the release is given this long to reach the pads before
+/// [`release`] is told it went.
+const RELEASE_FLUSH: Duration = Duration::from_millis(50);
+
+/// The SDL thread runs: [`release`] has someone to ask.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+/// [`release`] asked the thread to release the pads.
+static RELEASE_ASKED: AtomicBool = AtomicBool::new(false);
+/// The thread released them (`true`), and the wake-up of [`release`].
+static RELEASED: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 /// A trigger at least this far down (of 32767) counts as down in the edge
 /// lines: half way, as XInput's 128 of 255.
 const TRIGGER_DOWN: i16 = 16384;
@@ -411,6 +426,8 @@ struct Thread<'a> {
     rumble_refused: bool,
     /// SDL refused a trigger effect (said once).
     effect_refused: bool,
+    /// The pads were released for the exit: nothing more is sent to them.
+    released: bool,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -431,6 +448,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         refused: Vec::new(),
         rumble_refused: false,
         effect_refused: false,
+        released: false,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -438,10 +456,29 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         thread.stop();
         return;
     }
+    RUNNING.store(true, Ordering::Release);
     loop {
         std::thread::sleep(TICK);
         thread.tick();
     }
+}
+
+/// At exit: has the SDL thread stop the motors of the pads it opened and
+/// release a DualSense's adaptive triggers (a pad keeps the last effect it
+/// was sent after the process ends), and waits up to [`RELEASE_WAIT`] for
+/// it. `false` when SDL does not run or the thread did not answer in time.
+/// Safe to call more than once and from any thread but SDL's.
+pub(super) fn release() -> bool {
+    if !RUNNING.load(Ordering::Acquire) {
+        return false;
+    }
+    RELEASE_ASKED.store(true, Ordering::Release);
+    let (done, wake) = &RELEASED;
+    let done = done.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (done, _) = wake
+        .wait_timeout_while(done, RELEASE_WAIT, |done| !*done)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *done
 }
 
 impl Thread<'_> {
@@ -451,8 +488,48 @@ impl Thread<'_> {
         unsafe { (self.api.update_gamepads)() };
         self.plug();
         self.read();
+        if self.released {
+            return;
+        }
+        if RELEASE_ASKED.load(Ordering::Acquire) {
+            self.release();
+            return;
+        }
         self.rumble();
         self.triggers();
+    }
+
+    /// Stops every open pad's motors and releases a DualSense's triggers
+    /// (`0x05` on both), then tells [`release`] and sends nothing more.
+    fn release(&mut self) {
+        self.released = true;
+        let off = Triggers {
+            left: playstation::effect_off(),
+            right: playstation::effect_off(),
+        };
+        let mut any = false;
+        for pad in self.pads.iter_mut().flatten() {
+            any = true;
+            // SAFETY: an open gamepad.
+            unsafe { (self.api.rumble_gamepad)(pad.gamepad, 0, 0, 0) };
+            pad.rumble = None;
+            if pad.sony == Some(Sony::DualSense)
+                && let Some(block) = playstation::trigger_effect_block(off)
+            {
+                // SAFETY: an open gamepad and `block.len()` bytes.
+                unsafe {
+                    (self.api.send_gamepad_effect)(pad.gamepad, block.as_ptr().cast(), block.len() as c_int)
+                };
+                pad.triggers = (off, Some(Instant::now()));
+            }
+        }
+        if any {
+            std::thread::sleep(RELEASE_FLUSH);
+            tracing::info!("host pads: released for the exit (motors stopped, DualSense triggers released)");
+        }
+        let (done, wake) = &RELEASED;
+        *done.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        wake.notify_all();
     }
 
     /// Closes the pads that went, opens those that came.
@@ -657,6 +734,56 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_waits_for_the_thread_and_gives_up_without_it() {
+        // Run in an isolated child process: the release state is global.
+        const CHILD: &str = "LEONIDA_TEST_SDL_RELEASE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        // No SDL thread: nothing asked, no wait.
+        let start = Instant::now();
+        assert!(!release());
+        assert!(!RELEASE_ASKED.load(Ordering::Acquire));
+        assert!(start.elapsed() < RELEASE_WAIT);
+
+        // A thread that does not answer: given up after the wait.
+        RUNNING.store(true, Ordering::Release);
+        let start = Instant::now();
+        assert!(!release());
+        assert!(start.elapsed() >= RELEASE_WAIT);
+        assert!(RELEASE_ASKED.load(Ordering::Acquire));
+
+        // A thread that answers, as `Thread::release` does.
+        let answer = std::thread::spawn(|| {
+            while !RELEASE_ASKED.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            let (done, wake) = &RELEASED;
+            *done.lock().unwrap() = true;
+            wake.notify_all();
+        });
+        assert!(release());
+        answer.join().unwrap();
+        // Released already: a second call does not wait.
+        let start = Instant::now();
+        assert!(release());
+        assert!(start.elapsed() < RELEASE_WAIT);
+    }
 
     #[test]
     fn touchpad_click_and_back_both_map_to_view() {

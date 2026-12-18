@@ -153,6 +153,9 @@ pub fn shutdown() {
     {
         haptics::stop();
         playstation::stop_rumble();
+        // With SDL reading the pads no HID reader of ours runs: the SDL
+        // thread releases them.
+        sdl::release();
         host::stop_xinput_rumble();
     }
 }
