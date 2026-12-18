@@ -2001,6 +2001,14 @@ mod tests {
         let (w, fence) = a_writer_with_fence(1 << 20, Duration::from_millis(50));
         let (stuck, _) = Mem::new(1, false);
         w.push(job(&stuck, 0, &[1])).ok().expect("queued, held");
+        // The writer's thread holds the stuck job first (as in g4): a watch
+        // that took over before it would write that job itself and wait on
+        // the gate the test opens only once the watch wrote the others.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !w.queue.lock().unwrap().jobs.is_empty() {
+            assert!(Instant::now() < deadline, "the writer's thread never took the stuck job: {}", w.state());
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let who = Arc::new(Who(Mutex::new(Vec::new()), Duration::from_millis(20)));
         let mut last = 0;
         for _ in 0..10 {
