@@ -1,8 +1,9 @@
 //! `LEONIDA_MIP_BIAS`: a texture LOD bias added to the samplers the title makes
-//! (`CreateSampler` and `CreateSamplerX`). Unset: `auto-soft`, so that with an
-//! upscaler the textures keep the sharpness of the output size and not of the
-//! smaller render size (players saw them blurrier than in another port). `off`
-//! or `0`: the title's own bias, the descriptor untouched.
+//! (`CreateSampler` and `CreateSamplerX`). Unset or `off`/`0`: the title's own
+//! bias, the descriptor untouched. A sharper bias (with the console's secondary
+//! bias, `LEONIDA_SECONDARY_MIP_BIAS`) made lit asphalt at night sparkle with
+//! white grain under DLSS Performance (RTX 4070 Laptop, 18/12); a player who
+//! wants sharper textures picks `auto-soft`.
 //!
 //! - `auto`: NVIDIA's advice for DLSS (Programming Guide 3.5, `DlssMipLevelBias
 //!   = NativeBias + log2(render width / display width) - 1.0`): the title's
@@ -81,7 +82,7 @@ pub(crate) fn parse(value: &str) -> Mode {
 /// The mode configured by `LEONIDA_MIP_BIAS` at startup.
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::AutoSoft, |v| parse(&v)))
+    *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
 }
 
 /// Updates the render-to-display width ratio used by `LEONIDA_MIP_BIAS=auto`

@@ -995,11 +995,13 @@ pub(crate) fn bufobj_written_pages() -> bool {
 }
 
 /// Whether a console sampler's secondary level bias is added to its first, as
-/// the console does (`LEONIDA_SECONDARY_MIP_BIAS`, `crate::sampler`; on by
-/// default, `0` leaves it out, as before 2.1.0).
+/// the console does (`LEONIDA_SECONDARY_MIP_BIAS`, `crate::sampler`; off by
+/// default, as before 2.1.0 and as its first commit announced; `1` adds it).
+/// 2.1.0 had it on by default and showed speckled lit surfaces: off until an
+/// in-game A/B clears it.
 pub(crate) fn secondary_mip_bias() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_default_on(&ON, "LEONIDA_SECONDARY_MIP_BIAS", "the console samplers' secondary mip bias is added")
+    env_asked(&ON, "LEONIDA_SECONDARY_MIP_BIAS", "the console samplers' secondary mip bias is added")
 }
 
 /// Whether the compaction's textures are chosen and their new places made on a
@@ -1108,7 +1110,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 51] = [
+        let flags: [(&str, fn() -> bool); 50] = [
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
             ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
@@ -1158,7 +1160,6 @@ mod tests {
             ("LEONIDA_LIST_SPARE_LAZY", super::list_spare_lazy),
             ("LEONIDA_CARD_CLOCK_SHARED", super::card_clock_shared),
             ("LEONIDA_REMAKE_BATCH", super::remake_batch),
-            ("LEONIDA_SECONDARY_MIP_BIAS", super::secondary_mip_bias),
             ("LEONIDA_TEX_COMPACT_THREAD", super::tex_compact_thread),
         ];
         for (var, flag) in flags {
@@ -1174,8 +1175,9 @@ mod tests {
     /// environment, as above).
     #[test]
     fn the_switches_left_out_of_the_measured_settings_are_off() {
-        let flags: [(&str, fn() -> bool); 6] = [
+        let flags: [(&str, fn() -> bool); 7] = [
             ("LEONIDA_OPT_FENCE_WAIT", super::opt_fence_wait),
+            ("LEONIDA_SECONDARY_MIP_BIAS", super::secondary_mip_bias),
             ("LEONIDA_COPY_SLAB_REUSE", super::copy_slab_reuse),
             ("LEONIDA_COPY_BATCH_BARRIERS", super::copy_batch_barriers),
             ("LEONIDA_COPY_EARLY", super::copy_early),

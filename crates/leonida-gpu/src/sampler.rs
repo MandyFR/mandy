@@ -150,4 +150,19 @@ mod tests {
             }
         }
     }
+
+    /// Without `LEONIDA_SECONDARY_MIP_BIAS`, the secondary bias word is left
+    /// out (the default since 2.1.1, as before 2.1.0).
+    #[test]
+    fn console_leaves_the_secondary_bias_out_by_default() {
+        if std::env::var_os("LEONIDA_SECONDARY_MIP_BIAS").is_some() {
+            return;
+        }
+        let mut words = [0; 27];
+        words[1..=3].copy_from_slice(&[1, 1, 2]);
+        words[10] = 8.0f32.to_bits();
+        words[11] = 0.5f32.to_bits();
+        words[12] = (-1.5f32).to_bits();
+        assert_eq!(console(&words).MipLODBias.to_bits(), 0.5f32.to_bits());
+    }
 }
