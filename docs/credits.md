@@ -445,3 +445,4 @@ What Mandy takes from each project, file by file. The short list is in the READM
   `crates/larp-gpu/src/planes.rs`) divides the interface plane by its alpha before the sRGB to PQ conversion and
   weights it again after, which `crates/leonida-gpu/src/planes.rs` now does for the interface laid over an HDR10
   picture (a texel of alpha 0 adds nothing).
+- **larp-more-better** (GPL-3.0-or-later), by cuddlyblanket: its `v0.6.2` (`a712fff`, `apps/larp/src/poolfull.rs`) is the source of the idea behind `LEONIDA_POOL_FULL_NULL` (`apps/leonida/src/pool_take.rs`): the `int3` the title's element-pool take runs on a full pool becomes a jump to its null return, which its callers test. Written here: the table entry, the checks of both sites, the switch and the count; the offsets are the title's, the same build on both sides.

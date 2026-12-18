@@ -1316,6 +1316,28 @@ pub struct JobPool {
     pub element_size: u32,
 }
 
+/// The title's take from one of its element pools (`apps/leonida` `pool_take.rs`).
+///
+/// `take(kind, source, key, flag, extra) -> element or 0` pops the pool's lock-free free list
+/// and makes an element in the slot. When the list is empty (head `empty`) or the pool's storage
+/// was never made, it runs an `int3` instead of returning its null, which every caller tests.
+#[derive(Debug, Clone, Copy)]
+pub struct PoolTake {
+    pub take: Function,
+    /// The window holding the null return (`xor edi, edi; jmp` to the epilogue), the `int3` both
+    /// checks branch to, and the `xor edi, edi` after it. `new` makes the `int3` a short jump
+    /// back to the null return.
+    pub trap: Load,
+    /// The title's global that points at the pool, and in the pool its storage pointer, elements
+    /// in use and free-list head.
+    pub pool: usize,
+    pub storage_at: usize,
+    pub in_use_at: usize,
+    pub head_at: usize,
+    /// The head's low 32 bits when no element is free.
+    pub empty: u32,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1358,6 +1380,7 @@ pub struct Hooks {
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub job_pool: Option<JobPool>,
+    pub pool_take: Option<PoolTake>,
     pub viewports: Option<Viewports>,
     /// `xmem_alloc_wc_256_or_break(size) -> address`: a block of ray-tracing structure memory
     /// from the write-combined heap (it calls `xmem_alloc_bvh_q(size, 1)` and breaks on a null
@@ -1791,6 +1814,29 @@ const HOOKS: &[Hooks] = &[Hooks {
         perspective: 0x6D0,
     }),
     subrender: Some(&crate::subrender::SUBRENDER),
+    // The take at title+0xC32580. Callers (all four `call` sites found by a scan of every
+    // executable section for `e8`/`e9` to it, and no pointer or `lea` of it): title+0x665418,
+    // +0x6655F4 and +0x549D228 each `test rax, rax` the result; +0x1BD8CCD returns it from
+    // `sub_141BD8C90`, whose only call (+0x1BD8C2A) tests it too.
+    pool_take: Some(PoolTake {
+        take: Function {
+            rva: 0xC3_2580,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        // xor edi, edi; jmp +0xA6 (the null return at +0x3B); int3; xor edi, edi.
+        // The `int3` at +0x42 becomes `jmp -9`, to `xor edi, edi` at +0x3B.
+        trap: Load {
+            rva: 0xC3_263B,
+            old: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xCC, 0x31, 0xFF],
+            new: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xEB, 0xF7, 0xCC],
+        },
+        pool: 0xA9E_C960,
+        storage_at: 0x0,
+        in_use_at: 0x10,
+        head_at: 0x20,
+        empty: 0x1_FFFE,
+    }),
     job_pool: Some(JobPool {
         // `call sub_1450CEF40` at title+0x5ADA160 in `sub_145ADA140`.
         size_lookup: CallSite { rva: 0x5AD_A160, bytes: [0xE8, 0xDB, 0x4D, 0x5F, 0xFF] },
