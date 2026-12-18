@@ -935,6 +935,22 @@ fn give_back(v: Vec<u8>) {
 
 const NOT_WATCHED: u8 = 2;
 
+/// Tests: what a copy made by [`Shadow::for_asks`] is.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) enum AsksKind {
+    /// A title buffer's copy whose memory is write-watched.
+    Watched,
+    /// One whose memory is not: every refresh copies its range whole.
+    Unwatched,
+    /// A copy of memory the GPU owns: only held.
+    Owned,
+    /// The fed heap's: only held.
+    Fed,
+    /// A buffer object's: held, and its use under an open write lock noted.
+    Object(Arc<crate::bufobj::Object>),
+}
+
 // Fixed-size equality compiles to two SIMD comparisons on Windows x64.
 // Only the first or last unequal chunk needs a byte-wise search.
 const DIFF_CHUNK: usize = 32;
@@ -2151,6 +2167,52 @@ impl Shadow {
     #[cfg(test)]
     pub(crate) fn for_bench(buffer: ID3D12Resource, data: *mut u8, start: u64, len: u64) -> Shadow {
         Shadow::new(buffer, data, 0, start, len)
+    }
+
+    /// Tests of what asks for copies (`crate::draw`'s heap pass): a copy of
+    /// `kind` over title memory `[start, start + len)`, with no device. Its
+    /// buffer is an object of the test's whose only method called is its
+    /// release, and it has no bytes (an ask reads none). Counted alive as
+    /// the maker of such a copy counts it, for its drop.
+    #[cfg(test)]
+    pub(crate) fn for_asks(kind: AsksKind, start: u64, len: u64) -> Shadow {
+        use windows::core::Interface;
+        type Methods = [unsafe extern "system" fn(*mut std::ffi::c_void) -> u32; 3];
+        unsafe extern "system" fn nothing(_: *mut std::ffi::c_void) -> u32 {
+            1
+        }
+        static METHODS: Methods = [nothing; 3];
+        static OBJECT: &Methods = &METHODS;
+        // SAFETY: an object whose only method called is its release.
+        let buffer = unsafe { ID3D12Resource::from_raw((&raw const OBJECT).cast_mut().cast()) };
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), 0, start, len);
+        let size = len.next_multiple_of(1 << 16);
+        // Memory the GPU owns, buffer objects and the fed heap are not
+        // write-watched, as their makers leave them.
+        *shadow.watched.get_mut() = if matches!(kind, AsksKind::Watched) { 1 } else { NOT_WATCHED };
+        match kind {
+            AsksKind::Watched | AsksKind::Unwatched => {
+                if size < CARD_LEAST {
+                    SMALL[0].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            AsksKind::Owned => {
+                shadow.owned = true;
+                OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+                OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+            }
+            AsksKind::Fed => {
+                shadow.owned = true;
+                shadow.fed = true;
+            }
+            AsksKind::Object(object) => {
+                shadow.owned = true;
+                shadow.uploaded = Some(object);
+                UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+                UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+            }
+        }
+        shadow
     }
 
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {

@@ -266,7 +266,7 @@ impl Watched {
 }
 
 /// The counts since the last [`line`], at these indices.
-static COUNTS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+static COUNTS: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
 /// Passes, and the microseconds of their parts: the wait for a look ahead,
 /// finding the slots, looking at them, asking the list.
 const PASSES: usize = 0;
@@ -290,6 +290,16 @@ const UNNAMED: usize = 13;
 const STALE: usize = 14;
 const UNJUDGED: usize = 15;
 const MISSING: usize = 16;
+/// The copies the pass asked its list for, by kind: brought up to date,
+/// only held, buffer objects' (`crate::draw` `ask_copies`).
+const ASKED: usize = 17;
+/// Passes that built the snapshot of the copies' spans anew.
+const REBUILT: usize = 20;
+/// Slots the pass made (or made null) from a record other than the one
+/// they were made from (`crate::descriptor::host::made_here`).
+const MADE: usize = 21;
+/// Passes that asked their list under one lock (`LEONIDA_HEAP_ASKS_ONCE`).
+const ONCE: usize = 22;
 
 fn add(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Relaxed);
@@ -324,16 +334,28 @@ impl Parts {
         add(SLOTS, all as u64);
     }
 
-    pub(crate) fn looked(&mut self) {
-        self.part(LOOK_US);
+    /// The slots are looked at, `made` of them made from a new record.
+    pub(crate) fn looked(&mut self, made: u64) {
+        if self.0.is_some() {
+            self.part(LOOK_US);
+            add(MADE, made);
+        }
     }
 
-    /// The list has the asks of `copies`.
-    pub(crate) fn asked(&mut self, copies: usize) {
+    /// The list has the asks of `copies`, of which it was asked for `kinds`
+    /// (brought up to date, only held, buffer objects'; the rest were left
+    /// out this frame); `rebuilt`: the snapshot of their spans was built
+    /// anew for them; `once`: under one lock (`LEONIDA_HEAP_ASKS_ONCE`).
+    pub(crate) fn asked(&mut self, copies: usize, kinds: [u64; 3], rebuilt: bool, once: bool) {
         if self.0.is_some() {
             self.part(ASK_US);
             add(PASSES, 1);
             add(COPIES, copies as u64);
+            for (at, n) in kinds.into_iter().enumerate() {
+                add(ASKED + at, n);
+            }
+            add(REBUILT, u64::from(rebuilt));
+            add(ONCE, u64::from(once));
         }
     }
 }
@@ -391,7 +413,7 @@ pub(crate) fn lacking(must: &Asks, has: &Asks) -> u64 {
 /// With the logged report, over `frames` frames: the pass's parts, the looks
 /// ahead and the check.
 pub(crate) fn line(frames: f64) {
-    let c: [f64; 17] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64);
+    let c: [f64; 23] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64);
     if c[PASSES] == 0.0 || frames <= 0.0 {
         return;
     }
@@ -399,7 +421,8 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "heap buffer views pass parts per frame: {:.2} passes; {:.2} ms waiting for a look ahead, {:.2} ms finding the slots, \
          {:.2} ms looking, {:.2} ms asking the list; slots {:.0}, named since the last look {:.0}, copies {:.0}; looks \
-         ahead {:.1}, {:.2} ms, {:.0} slots",
+         ahead {:.1}, {:.2} ms, {:.0} slots; asked {:.0} brought up to date, {:.0} only held, {:.0} buffer objects; spans \
+         snapshot built {:.2}; slots made {:.0}; passes under one lock {:.2}",
         c[PASSES] / frames,
         ms(WAIT_US),
         ms(NAME_US),
@@ -411,6 +434,12 @@ pub(crate) fn line(frames: f64) {
         c[ROUNDS] / frames,
         ms(ROUND_US),
         c[ROUND_SLOTS] / frames,
+        c[ASKED] / frames,
+        c[ASKED + 1] / frames,
+        c[ASKED + 2] / frames,
+        c[REBUILT] / frames,
+        c[MADE] / frames,
+        c[ONCE] / frames,
     );
     if c[CHECKED] > 0.0 {
         tracing::info!(
@@ -485,6 +514,27 @@ mod tests {
             assert_eq!(found, must, "round {round}: {changes:?}");
         }
         assert_eq!(index.classes.values().sum::<u32>() as usize, all.len());
+    }
+
+    /// The parts count, with their timing on, the copies asked by kind, the
+    /// snapshots built, the slots made and the passes that asked under one
+    /// lock; with it off, nothing.
+    #[test]
+    fn the_parts_count_the_asks_and_the_passes_under_one_lock() {
+        let at = |i: usize| COUNTS[i].load(Relaxed);
+        let before: Vec<u64> = (ASKED..=ONCE).map(at).collect();
+        let mut parts = Parts(Some(Instant::now()));
+        parts.looked(4);
+        parts.asked(10, [5, 3, 1], true, true);
+        let mut parts = Parts(Some(Instant::now()));
+        parts.looked(1);
+        parts.asked(10, [5, 3, 1], false, false);
+        let mut parts = Parts(None);
+        parts.looked(100);
+        parts.asked(10, [100, 100, 100], true, true);
+        let added: Vec<u64> = (ASKED..=ONCE).zip(before).map(|(i, b)| at(i) - b).collect();
+        // Brought up to date, only held, objects; snapshots; slots made; under one lock.
+        assert_eq!(added, [10, 6, 2, 1, 5, 1]);
     }
 
     #[test]

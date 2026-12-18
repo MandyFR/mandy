@@ -875,6 +875,42 @@ pub(crate) fn stream_budget_fifths(physical: u64) -> bool {
     )
 }
 
+/// Whether the pass over the view heap's buffer views, without the looks
+/// ahead of `LEONIDA_VIEW_PASS_AHEAD`, asks its list for the host copies those
+/// views read all under one lock of the list, as the asks made ahead are taken
+/// (`crate::host::HeapAsks`, `HostList::take_heap_asks`), not one
+/// `Shadow::refresh` per copy (`LEONIDA_HEAP_ASKS_ONCE`; off by default until
+/// measured, `1` turns it on).
+///
+/// Not in diagnostics builds, as `LEONIDA_VIEW_PASS_AHEAD` is not: their checks
+/// need each copy's own ask (the fed heap's check of its reads, the held
+/// copies' counts and regions). Asked there, it stays off and says so once.
+pub(crate) fn heap_asks_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let (on, refused) = heap_asks_once_of(std::env::var_os("LEONIDA_HEAP_ASKS_ONCE").as_deref(), cfg!(feature = "diagnostics"));
+        if refused {
+            tracing::warn!("LEONIDA_HEAP_ASKS_ONCE: not in a diagnostics build, whose checks need each copy's own ask");
+        }
+        tracing::info!(on, "perf: the heap buffer views pass asks its list for all its copies under one lock (LEONIDA_HEAP_ASKS_ONCE)");
+        on
+    })
+}
+
+/// [`heap_asks_once`] of the variable's `value`, in a diagnostics build or
+/// not: whether it is on, and whether it was asked for and refused (said once
+/// in the log).
+fn heap_asks_once_of(value: Option<&std::ffi::OsStr>, diagnostics: bool) -> (bool, bool) {
+    let asked = flag_asked(value);
+    let on = heap_asks_once_in(asked, diagnostics);
+    (on, asked && !on)
+}
+
+/// [`heap_asks_once`] of a switch `asked` for, in a diagnostics build or not.
+fn heap_asks_once_in(asked: bool, diagnostics: bool) -> bool {
+    asked && !diagnostics
+}
+
 /// Whether the pass over the view heap's buffer views finds the slots a change
 /// of host copies names by the index of the watched ranges (`crate::viewahead`
 /// `Watched`; on by default, `0` turns it off), without the looks ahead
@@ -1082,6 +1118,37 @@ mod tests {
         }
     }
 
+    /// `LEONIDA_HEAP_ASKS_ONCE` is refused in diagnostics builds, whose checks
+    /// need each copy's own ask, as `LEONIDA_VIEW_PASS_AHEAD` is.
+    #[test]
+    fn the_heap_asks_at_once_are_refused_in_diagnostics_builds() {
+        assert!(super::heap_asks_once_in(true, false), "asked, a plain build");
+        assert!(!super::heap_asks_once_in(true, true), "asked, a diagnostics build");
+        assert!(!super::heap_asks_once_in(false, false) && !super::heap_asks_once_in(false, true));
+        if cfg!(feature = "diagnostics") {
+            assert!(!super::heap_asks_once(), "never on in a diagnostics build");
+        }
+    }
+
+    /// The getter's whole decision, from the variable's value and the build:
+    /// asked in a diagnostics build, it stays off and says so; elsewhere it
+    /// follows the value and says nothing. Runs in every build, so a getter
+    /// that skips the diagnostics refusal fails here, not only in a
+    /// diagnostics build with the variable set.
+    #[test]
+    fn the_heap_asks_switch_of_its_value_stays_off_and_warns_in_diagnostics_builds() {
+        let of = |value: Option<&str>, diagnostics| super::heap_asks_once_of(value.map(OsStr::new), diagnostics);
+        assert_eq!(of(Some("1"), false), (true, false), "asked, a plain build");
+        assert_eq!(of(Some(" on "), false), (true, false), "asked with spaces, a plain build");
+        assert_eq!(of(Some("1"), true), (false, true), "asked, a diagnostics build: off, and said");
+        assert_eq!(of(Some(" on "), true), (false, true), "asked with spaces, a diagnostics build");
+        for diagnostics in [false, true] {
+            for value in [None, Some(""), Some("0"), Some("off")] {
+                assert_eq!(of(value, diagnostics), (false, false), "{value:?}, diagnostics {diagnostics}: off, nothing said");
+            }
+        }
+    }
+
     #[test]
     fn narrower_barriers_have_two_levels_and_are_off_unless_asked_for() {
         for (value, level) in [(None, 0), (Some("0"), 0), (Some("off"), 0), (Some("1"), 1), (Some(" on "), 1), (Some("2 "), 2), (Some("3"), 0)] {
@@ -1175,8 +1242,9 @@ mod tests {
     /// environment, as above).
     #[test]
     fn the_switches_left_out_of_the_measured_settings_are_off() {
-        let flags: [(&str, fn() -> bool); 7] = [
+        let flags: [(&str, fn() -> bool); 8] = [
             ("LEONIDA_OPT_FENCE_WAIT", super::opt_fence_wait),
+            ("LEONIDA_HEAP_ASKS_ONCE", super::heap_asks_once),
             ("LEONIDA_SECONDARY_MIP_BIAS", super::secondary_mip_bias),
             ("LEONIDA_COPY_SLAB_REUSE", super::copy_slab_reuse),
             ("LEONIDA_COPY_BATCH_BARRIERS", super::copy_batch_barriers),

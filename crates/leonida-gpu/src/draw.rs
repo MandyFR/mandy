@@ -2065,6 +2065,78 @@ fn picks_wanted() -> std::sync::MutexGuard<'static, Option<std::collections::Has
     HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What [`ask_copies`] counts of a copy it asks for: brought up to date,
+/// only held, a buffer object's (only held, its open lock looked at).
+fn ask_kind(shadow: &crate::shadow::Shadow) -> usize {
+    if !shadow.only_held() {
+        0
+    } else if shadow.of_object() {
+        2
+    } else {
+        1
+    }
+}
+
+/// Whether the pass asks its list under one lock ([`ask_copies`]' `once`):
+/// without the looks ahead (`ahead`, `LEONIDA_VIEW_PASS_AHEAD`, whose own
+/// asks stay as they are) and with `switch`, `LEONIDA_HEAP_ASKS_ONCE`, which
+/// is read only then.
+fn asks_once(ahead: bool, switch: impl FnOnce() -> bool) -> bool {
+    !ahead && switch()
+}
+
+/// The pass's asks of `list` for the host copies its picked views read
+/// (`spans`: a copy and the range `[from, to)` of title memory they cover),
+/// but those `pass` leaves out at `frame` (an unwatched copy refreshed whole
+/// in this frame already, [`crate::phaseorder::Pass::leaves_out`]). One
+/// [`crate::shadow::Shadow::refresh`] per copy, a lock of the list each; or
+/// with `once` (`LEONIDA_HEAP_ASKS_ONCE`) all of them under one lock, as the
+/// asks made ahead are taken (`crate::host::HeapAsks`,
+/// `HostList::take_heap_asks`, which argues why the list then has what the
+/// refreshes would give it). Either way the list brings the same ranges up
+/// to date and holds the same copies until its reset (`HostList::asked`);
+/// a buffer object's copy is asked on its own, its open lock looked at now.
+/// Under one lock the steps go through the room the pass keeps from pass to
+/// pass ([`crate::phaseorder::Pass::room`]). The copies asked by kind
+/// ([`ask_kind`]).
+fn ask_copies(
+    list: &HostList,
+    spans: &[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)],
+    pass: &mut crate::phaseorder::Pass<'_>,
+    frame: u64,
+    once: bool,
+) -> [u64; 3] {
+    // Memory that is not write-watched is copied whole by every refresh
+    // (and must be refreshed every frame so streamed geometry is never
+    // drawn from stale buffers). Each copy tracks its own monotonic
+    // last-refreshed frame stamp (`Shadow::whole_due`) so an unwatched
+    // copy is refreshed at most once per strictly newer frame without
+    // keeping a map of past copy IDs.
+    let asked = |pass: &crate::phaseorder::Pass<'_>, shadow: &crate::shadow::Shadow| {
+        !pass.leaves_out(shadow.unwatched(), || shadow.whole_due(frame))
+    };
+    if once {
+        let mut room = std::mem::take(pass.room());
+        let asks = crate::host::HeapAsks::all(
+            &mut room,
+            spans.iter().filter(|(shadow, ..)| asked(pass, shadow)).map(|(shadow, from, to)| (shadow, *from, *to)),
+        );
+        let kinds = asks.kinds();
+        list.take_heap_asks_into(asks, &Default::default(), &mut room);
+        *pass.room() = room;
+        return kinds;
+    }
+    let mut kinds = [0u64; 3];
+    for (shadow, from, to) in spans {
+        if !asked(pass, shadow) {
+            continue;
+        }
+        kinds[ask_kind(shadow)] += 1;
+        shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+    }
+    kinds
+}
+
 /// One look at title slot `index` of `heap`, as the pass's own thread makes
 /// it: its view made if it is not, its host copy found or made.
 fn look_at(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, index: u32) -> Option<Picked> {
@@ -2432,6 +2504,14 @@ impl<T> Picks<T> {
     #[cfg(test)]
     fn published_spans(&mut self) -> std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]> {
         self.published_spans_with(true)
+    }
+
+    /// Whether [`Self::published_spans_with`] (`cached`: its switch) builds
+    /// the snapshot anew now rather than handing out the one it keeps: a
+    /// copy came or went or a span's outer end moved since the last, or the
+    /// cache is off. Counted by the pass (`crate::viewahead::Parts`).
+    fn published_stale(&self, cached: bool) -> bool {
+        !cached || self.published.is_none()
     }
 
     /// [`Self::published_spans`] with the `LEONIDA_OPT_HEAP_SPANS` switch
@@ -4750,7 +4830,7 @@ impl State {
         // later frame cannot overtake an earlier frame's copies
         // (`crate::phaseorder`).
         let frame = crate::frame::current();
-        let Some(pass) = crate::phaseorder::PASS.take(frame) else {
+        let Some(mut pass) = crate::phaseorder::PASS.take(frame) else {
             return Some(gpu);
         };
         crate::phasestats::pass_taken();
@@ -4881,6 +4961,9 @@ impl State {
         // than it saves below some thousand slots each.
         let share = if ahead { share.saturating_mul(4) } else { share };
         let holds = crate::slotfree::holds_buffers();
+        // The slots made from a new record: on this thread (the threads of
+        // the pass make none).
+        let made_before = crate::descriptor::host::made_here();
         crate::viewpass::look_in_order(&records, threads, share, probe, |n, &(index, handle), looked| {
             // A slot the title freed and the lists in flight may read keeps what was found of it,
             // until it goes back to the pool and is named again (`crate::slotfree`).
@@ -4989,7 +5072,7 @@ impl State {
             }
             picks.update_with(index, now, cached_spans);
         });
-        parts.looked();
+        parts.looked(crate::descriptor::host::made_here() - made_before);
         let expected = (ahead && crate::viewahead::checks()).then(|| {
             look_beside(heap, host, picks, &slots);
             expected_asks(picks)
@@ -4999,12 +5082,15 @@ impl State {
         let copies = picks.spans.len();
         // Made ahead, the asks go to the list as they are, but for the
         // copies whose span moved since: those are asked as they are now.
-        let (made, spans) = match picks.early.asks.take() {
+        let (made, spans, rebuilt) = match picks.early.asks.take() {
             Some(asks) => {
                 let (left, now) = picks.asks_taken();
-                (Some((asks, left)), now.into())
+                (Some((asks, left)), now.into(), false)
             }
-            None => (None, picks.published_spans_with(cached_spans)),
+            None => {
+                let rebuilt = picks.published_stale(cached_spans);
+                (None, picks.published_spans_with(cached_spans), rebuilt)
+            }
         };
         // Refresh can defer work on the list. Let heap destruction acquire
         // HEAP_PICKS independently of that work.
@@ -5012,19 +5098,11 @@ impl State {
         if let Some((asks, left)) = made {
             list.take_heap_asks(asks, &left);
         }
-        // Memory that is not write-watched is copied whole by every refresh
-        // (and must be refreshed every frame so streamed geometry is never
-        // drawn from stale buffers). Each copy tracks its own monotonic
-        // last-refreshed frame stamp (`Shadow::whole_due`) so an unwatched
-        // copy is refreshed at most once per strictly newer frame without
-        // keeping a map of past copy IDs.
-        for (shadow, from, to) in spans.iter() {
-            if pass.leaves_out(shadow.unwatched(), || shadow.whole_due(frame)) {
-                continue;
-            }
-            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
-        }
-        parts.asked(copies);
+        // Without the looks ahead, `LEONIDA_HEAP_ASKS_ONCE`: all under one
+        // lock of the list.
+        let once = asks_once(ahead, crate::perf_flags::heap_asks_once);
+        let kinds = ask_copies(list, &spans, &mut pass, frame, once);
+        parts.asked(copies, kinds, rebuilt, once);
         if let Some(expected) = expected {
             crate::viewahead::compare(&expected, &list.asked());
         }
@@ -9754,6 +9832,9 @@ mod rt_positions_read_tests {
 
 #[cfg(test)]
 mod ahead_tests;
+
+#[cfg(test)]
+mod asks_tests;
 
 #[cfg(test)]
 mod picks_tests {

@@ -194,6 +194,23 @@ pub(crate) fn device_removed() -> Option<String> {
     reason.err().map(|e| e.to_string())
 }
 
+thread_local! {
+    /// Slots this thread made, or made null, from a record other than the
+    /// one each was made from ([`HostHeap::make_from`]), since the thread
+    /// began: what the heap buffer views pass made, by difference
+    /// (`crate::viewahead::Parts`).
+    static MADE_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`MADE_HERE`] of this thread.
+pub(crate) fn made_here() -> u64 {
+    MADE_HERE.with(std::cell::Cell::get)
+}
+
+fn made_one() {
+    MADE_HERE.with(|made| made.set(made.get() + 1));
+}
+
 /// Writes of title view-heap slots with a placed texture view and with a
 /// view of a texture object, since the start (diagnostic counts).
 pub(crate) static PLACED_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2139,6 +2156,7 @@ impl HostHeap {
                         });
                     }
                 }
+                made_one();
                 self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
                 self.null_kind[index as usize].store(
                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
@@ -2211,6 +2229,7 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
+            made_one();
             // Where a Radeon may read the slot by its stride, a live stride is given only once
             // the descriptor is there (below); an old one is cleared before a texture's.
             let stride_late = (self.kinds || self.holds) && (matches!(view, View::Constant(..)) || view_stride(&view).is_some());

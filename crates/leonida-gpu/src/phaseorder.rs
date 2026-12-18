@@ -134,8 +134,9 @@ pub(crate) fn builds() {
 /// every one that took it.
 pub(crate) struct Gate {
     /// Held while the pass is made: a later frame's copies do not overtake
-    /// an earlier frame's.
-    whole: Mutex<()>,
+    /// an earlier frame's. It keeps the room of the pass's asks from pass to
+    /// pass ([`Pass::room`]).
+    whole: Mutex<crate::host::AskRoom>,
     /// The last frame it was taken for, as
     /// `crate::draw::admit_heap_pass_frame` stamps it.
     frame: AtomicU64,
@@ -147,12 +148,12 @@ pub(crate) struct Gate {
 pub(crate) struct Pass<'a> {
     /// Another list took it for this frame, one submitted later.
     pub(crate) again: bool,
-    _whole: MutexGuard<'a, ()>,
+    whole: MutexGuard<'a, crate::host::AskRoom>,
 }
 
 impl Gate {
     const fn new() -> Self {
-        Self { whole: Mutex::new(()), frame: AtomicU64::new(0), carrier: AtomicU64::new(0) }
+        Self { whole: Mutex::new(crate::host::AskRoom::new()), frame: AtomicU64::new(0), carrier: AtomicU64::new(0) }
     }
 
     /// Whether a list took the pass for `frame`.
@@ -189,7 +190,7 @@ impl Gate {
         if again {
             AGAIN.fetch_add(1, Ordering::Relaxed);
         }
-        Some(Pass { again, _whole: whole })
+        Some(Pass { again, whole })
     }
 }
 
@@ -200,6 +201,22 @@ impl Pass<'_> {
     /// turn went to a list submitted later.
     pub(crate) fn leaves_out(&self, unwatched: bool, due: impl FnOnce() -> bool) -> bool {
         unwatched && !due() && !self.again
+    }
+
+    /// The room of the pass's asks under one lock, kept from pass to pass
+    /// (`crate::host::HeapAsks::all`): only the pass's holder has it.
+    pub(crate) fn room(&mut self) -> &mut crate::host::AskRoom {
+        &mut self.whole
+    }
+}
+
+#[cfg(test)]
+impl Pass<'static> {
+    /// Tests: a pass with a lock of its own, taken again (`again`) or at
+    /// the frame's first turn.
+    pub(crate) fn for_tests(again: bool) -> Pass<'static> {
+        let whole: &'static Mutex<crate::host::AskRoom> = Box::leak(Box::new(Mutex::new(crate::host::AskRoom::new())));
+        Pass { again, whole: whole.lock().unwrap_or_else(|e| e.into_inner()) }
     }
 }
 

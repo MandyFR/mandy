@@ -6525,21 +6525,86 @@ impl HeapAsks {
         spans: impl ExactSizeIterator<Item = (&'a std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
         stop: impl Fn() -> bool,
     ) -> Option<HeapAsks> {
-        let mut asks = HeapAsks { steps: Vec::with_capacity(spans.len()), held: Vec::new(), open: Vec::new() };
+        let mut asks = HeapAsks::with_room(spans.len());
         for (n, (shadow, from, to)) in spans.enumerate() {
             if n % 64 == 0 && stop() {
                 return None;
             }
-            if !shadow.only_held() {
-                let (address, len) = shadow.refreshed_range(from, to - from);
-                asks.steps.push(Step::Refresh(shadow.clone(), address, len, Ask::sized(Who::HeapViews, to - from)));
-            } else if shadow.of_object() {
-                asks.open.push((shadow.clone(), from, to));
-            } else {
-                asks.held.push(shadow.clone());
-            }
+            asks.add(shadow, from, to);
         }
         Some(asks)
+    }
+
+    /// The asks of `spans`, made by the pass itself on its thread
+    /// (`LEONIDA_HEAP_ASKS_ONCE`, `crate::draw`): as [`HeapAsks::of`], never
+    /// stopped, in the room the last pass's took ([`AskRoom`]).
+    pub(crate) fn all<'a>(
+        room: &mut AskRoom,
+        spans: impl Iterator<Item = (&'a std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    ) -> HeapAsks {
+        let (least, most) = spans.size_hint();
+        let mut steps = std::mem::take(&mut room.steps);
+        // (Empty: a list that took the last asks emptied it.)
+        steps.clear();
+        steps.reserve(most.unwrap_or(least));
+        let mut asks = HeapAsks { steps, held: Vec::with_capacity(room.held), open: Vec::new() };
+        for (shadow, from, to) in spans {
+            asks.add(shadow, from, to);
+        }
+        room.held = asks.held.len();
+        asks
+    }
+
+    /// The copies asked, by kind: brought up to date, only held, buffer
+    /// objects' (as `crate::draw` counts them).
+    pub(crate) fn kinds(&self) -> [u64; 3] {
+        [self.steps.len() as u64, self.held.len() as u64, self.open.len() as u64]
+    }
+
+    fn with_room(copies: usize) -> HeapAsks {
+        HeapAsks { steps: Vec::with_capacity(copies), held: Vec::new(), open: Vec::new() }
+    }
+
+    /// The ask of copy `shadow` over `[from, to)`: what
+    /// [`crate::shadow::Shadow::refresh`] of it would do.
+    fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, from: u64, to: u64) {
+        if !shadow.only_held() {
+            let (address, len) = shadow.refreshed_range(from, to - from);
+            self.steps.push(Step::Refresh(shadow.clone(), address, len, Ask::sized(Who::HeapViews, to - from)));
+        } else if shadow.of_object() {
+            self.open.push((shadow.clone(), from, to));
+        } else {
+            self.held.push(shadow.clone());
+        }
+    }
+}
+
+/// The room of [`HeapAsks::all`], kept in the pass's own state from pass to
+/// pass (`crate::phaseorder::Pass::room`): the vector the last pass's steps
+/// went to the list through, empty, with the capacity they took (some 6,500
+/// steps a frame, a quarter of a megabyte, not taken anew at every pass);
+/// and how many copies only held the last pass asked, the room their vector
+/// is made with (that vector goes to the list, which keeps it to its reset).
+pub(crate) struct AskRoom {
+    steps: Vec<Step>,
+    held: usize,
+}
+
+impl AskRoom {
+    pub(crate) const fn new() -> AskRoom {
+        AskRoom { steps: Vec::new(), held: 0 }
+    }
+
+    /// Tests: where the steps' vector is, and its capacity.
+    #[cfg(test)]
+    pub(crate) fn buffer(&self) -> (usize, usize) {
+        (self.steps.as_ptr() as usize, self.steps.capacity())
+    }
+}
+
+impl Default for AskRoom {
+    fn default() -> AskRoom {
+        AskRoom::new()
     }
 }
 
@@ -15422,6 +15487,12 @@ impl HostList {
     /// range up to date once, whoever asks), and the ranges are not noted as
     /// asked: a later ask of one is a step more, never one less.
     pub(crate) fn take_heap_asks(&self, asks: HeapAsks, left: &FastSet<usize>) {
+        self.take_heap_asks_into(asks, left, &mut AskRoom::new());
+    }
+
+    /// [`HostList::take_heap_asks`], the steps' vector given back to `room`,
+    /// empty, for the next pass ([`HeapAsks::all`]).
+    pub(crate) fn take_heap_asks_into(&self, asks: HeapAsks, left: &FastSet<usize>, room: &mut AskRoom) {
         let HeapAsks { mut steps, mut held, open } = asks;
         if !left.is_empty() {
             let stays = |shadow: &std::sync::Arc<crate::shadow::Shadow>| !left.contains(&(std::sync::Arc::as_ptr(shadow) as usize));
@@ -15435,6 +15506,7 @@ impl HostList {
                 deferred.held_ahead.push(held);
             }
         }
+        room.steps = steps;
         for (shadow, from, to) in open {
             if !left.contains(&(std::sync::Arc::as_ptr(&shadow) as usize)) {
                 shadow.refresh(self, from, to - from, Ask::sized(Who::HeapViews, to - from));
@@ -23119,6 +23191,34 @@ pub(crate) mod pix_test_support {
     unsafe impl Sync for SyncVtbl {}
 
     static MOCK_VTBL: SyncVtbl = SyncVtbl(build_mock_vtbl());
+
+    /// Tests of the heap pass's asks (`crate::draw`): whether a submission
+    /// of `list` alone names host copy `copy` (by address) to the plan
+    /// ([`Touch::names`]).
+    pub(crate) fn touch_names(list: &HostList, copy: usize) -> bool {
+        Touch::of(&[list], None, &PreludeNotes::default(), 0).names(copy)
+    }
+
+    /// The same: how `list` keeps what it was asked. The copies it holds
+    /// one by one ([`HostList::hold_copy`]), those held together
+    /// ([`HostList::take_heap_asks`]), and the ranges noted as asked
+    /// ([`HostList::defer_refresh`]).
+    pub(crate) fn asks_kept(list: &HostList) -> (usize, usize, usize) {
+        let deferred = list.deferred();
+        (deferred.copies_held.len(), deferred.held_ahead.iter().map(Vec::len).sum(), deferred.refreshed.len())
+    }
+
+    /// The same: the steps of `list` that bring a range of a copy up to date
+    /// at its submission (`Step::Refresh`).
+    pub(crate) fn refresh_steps(list: &HostList) -> usize {
+        list.deferred().copies.iter().filter(|step| matches!(step, Step::Refresh(..))).count()
+    }
+
+    /// The same: what `list` kept for its recording goes, as at its reset
+    /// (`Deferred::clear`).
+    pub(crate) fn reset_kept(list: &HostList) {
+        list.deferred().clear();
+    }
 
     /// Builds a standalone [`HostList`] backed by an in-memory COM vtable so
     /// list PIX marker/depth/close unit tests never create a hardware D3D12 device.
