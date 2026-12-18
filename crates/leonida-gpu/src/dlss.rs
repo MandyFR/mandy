@@ -2248,13 +2248,21 @@ fn sane_inputs(jitter: [f32; 2], scale: [f32; 2], frame_ms: f32) -> ([f32; 2], [
 }
 
 /// [`sane_inputs`] for a switch already read: off, the inputs as they came.
-fn sane_inputs_if(on: bool, jitter: [f32; 2], scale: [f32; 2], frame_ms: f32) -> (([f32; 2], [f32; 2], f32), [u64; 3]) {
+fn sane_inputs_if(
+    on: bool,
+    jitter: [f32; 2],
+    scale: [f32; 2],
+    frame_ms: f32,
+) -> (Sane, [u64; 3]) {
     if on { sanitized(jitter, scale, frame_ms) } else { ((jitter, scale, frame_ms), [0; 3]) }
 }
 
+/// Jitter, motion vector scale and frame time.
+type Sane = ([f32; 2], [f32; 2], f32);
+
 /// [`sane_inputs`] with the switch on: the inputs and, per field (jitter,
 /// scale, frame time), how many values were replaced.
-fn sanitized(jitter: [f32; 2], scale: [f32; 2], frame_ms: f32) -> (([f32; 2], [f32; 2], f32), [u64; 3]) {
+fn sanitized(jitter: [f32; 2], scale: [f32; 2], frame_ms: f32) -> (Sane, [u64; 3]) {
     let mut replaced = [0u64; 3];
     let jitter = jitter.map(|j| {
         if j.is_finite() {
@@ -2313,7 +2321,13 @@ fn counted(replaced: [u64; 3]) {
     *last = Some(now);
     drop(last);
     let [jitter, scale, frame_ms] = [0, 1, 2].map(|i| REPLACED[i].swap(0, Relaxed));
-    tracing::info!(jitter, scale, frame_ms, "DLSS: inputs replaced by safe values since the last report (LEONIDA_DLSS_SANE_INPUTS=0 turns this off)");
+    tracing::info!(
+        jitter,
+        scale,
+        frame_ms,
+        "DLSS: inputs replaced by safe values since the last report \
+         (LEONIDA_DLSS_SANE_INPUTS=0 turns this off)"
+    );
 }
 
 /// Whether a report is due: none yet, or the last one 60 s ago or more.
@@ -2392,7 +2406,8 @@ mod tests {
 
     #[test]
     fn non_finite_inputs_are_replaced_and_counted_per_field() {
-        let ((j, s, t), n) = sanitized([f32::NAN, f32::INFINITY], [f32::NEG_INFINITY, 0.0], f32::NAN);
+        let bad = ([f32::NAN, f32::INFINITY], [f32::NEG_INFINITY, 0.0], f32::NAN);
+        let ((j, s, t), n) = sanitized(bad.0, bad.1, bad.2);
         assert_eq!((j, s, t), ([0.0, 0.0], [1.0, 1.0], 16.667));
         assert_eq!(n, [2, 2, 1]);
         let ((j, s, t), n) = sanitized([0.25, f32::NAN], [-0.0, f32::NAN], -1.0);
@@ -2428,7 +2443,10 @@ mod tests {
     #[test]
     fn the_switch_is_on_by_default_and_off_for_0() {
         use std::ffi::OsStr;
-        let on = |v: Option<&str>| leonida_core::switch::value_on("LEONIDA_DLSS_SANE_INPUTS", v.map(OsStr::new)) || v.is_none();
+        let on = |v: Option<&str>| {
+            leonida_core::switch::value_on("LEONIDA_DLSS_SANE_INPUTS", v.map(OsStr::new))
+                || v.is_none()
+        };
         assert!(on(None));
         assert!(on(Some("1")));
         assert!(!on(Some("0")));
