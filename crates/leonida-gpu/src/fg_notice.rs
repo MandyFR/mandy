@@ -22,9 +22,12 @@ pub(crate) enum Why {
     NoFiles,
     /// Streamline gave way: another generator took over.
     GaveWay,
+    /// Streamline refused: Windows' hardware-accelerated GPU scheduling is off.
+    NoHardwareScheduling,
 }
 
-const ALL: [Why; 5] = [Why::NeedsUpscaler, Why::NoFocus, Why::NotStarted, Why::NoFiles, Why::GaveWay];
+const ALL: [Why; 6] =
+    [Why::NeedsUpscaler, Why::NoFocus, Why::NotStarted, Why::NoFiles, Why::GaveWay, Why::NoHardwareScheduling];
 
 impl Why {
     /// What the player reads: what happens, and what to do (the keys of
@@ -48,6 +51,10 @@ impl Why {
                 "NVIDIA Streamline showed no frames: Mandy generates them another way.",
                 "It is a little less smooth. F1 says more.",
             ],
+            Why::NoHardwareScheduling => [
+                "NVIDIA Streamline refused frame generation: GPU scheduling is off in Windows.",
+                "Settings > System > Display > Graphics: turn on hardware GPU scheduling, restart.",
+            ],
         }
     }
 
@@ -59,7 +66,7 @@ impl Why {
             // (`crate::slfg`): said only where nothing takes them.)
             Why::NoFocus => 8,
             Why::NeedsUpscaler | Why::NotStarted => 12,
-            Why::NoFiles | Why::GaveWay => 2,
+            Why::NoFiles | Why::GaveWay | Why::NoHardwareScheduling => 2,
         }
     }
 }
