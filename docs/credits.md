@@ -49,6 +49,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   title's ray-traced reflection shaders (both would change the translation); the decode pass and its shader
   written here. VODKA's ray reconstruction (`779af6e`, GPL-3.0-or-later, skuza-oss) was read for comparison, and
   its notes are why the title's reflection and shadow denoisers keep running under it.
+- **larp-more-better** (GPL-3.0-or-later), by cuddlyblanket, and **VODKA** (`skuza-oss/vodka`, GPL-3.0-or-later), by skuza: the title's reactive mask given to DLSS as the current colour's bias mask (`LEONIDA_DLSS_REACTIVE`, `crates/leonida-gpu/src/dlss.rs`). larp-more-better's `309fb14` (in `v0.7.0-hotfix1`) is the source of the mask read only behind a switch and moved out of a state DLSS cannot read and back after the evaluations; VODKA (`fb9c548`) gives the same mask to Super Resolution and Ray Reconstruction. Written here: the switch, off by default, and the handling in this file's words.
 - **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only), by ivall and the XCL team: the decoder of the console
   CPU's instructions and the emulation of those a PC's CPU lacks (`crates/leonida-loader/src/console_insn.rs`)
   are based on its work, and its Direct3D 12 work was read for how the title behaves under another layer.
