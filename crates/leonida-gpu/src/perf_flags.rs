@@ -66,7 +66,8 @@ pub(crate) fn default_on(var: &str) -> (bool, bool) {
 
 /// A switch that is off by default, read from the environment: whether
 /// its variable asks for it (`1`, `on`, `true` or `yes`). Read again at
-/// each call: a caller caches it.
+/// each call (the tests' look at a switch).
+#[cfg(test)]
 pub(crate) fn asked(var: &str) -> bool {
     flag_asked(std::env::var_os(var).as_deref())
 }
@@ -276,10 +277,11 @@ pub(crate) fn hostcopy_inplace() -> bool {
 /// `crate::buswrite`): a close or a first use pushes a job and goes on, the
 /// writer reads the title's bytes when it gets to it, and each host
 /// submission waits, before its lists go, for every job pushed before it.
-/// Off by default, `1` turns it on: a lever where the CPU limits the frame
-/// (the title's threads spend less time on closes, the writer's thread
-/// takes that work), not where the card does. Nothing without
-/// [`hostcopy_inplace`]. Diagnostics builds write at
+/// Off by default, `1` turns it on: the title's threads spend less time on
+/// closes (the writer's thread takes that work); measured 0.5 to 1.8 %
+/// slower where the card limits the frame at the reference setting, faster
+/// only on an RTX 3090 at a 1280x720 render (docs/environment-variables.md).
+/// Nothing without [`hostcopy_inplace`]. Diagnostics builds write at
 /// the title's events all the same (their check hashes the bytes there)
 /// and do not read the switch (`crate::shadow`'s `host_copy_writer`).
 pub(crate) fn hostcopy_inplace_async() -> bool {

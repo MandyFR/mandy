@@ -206,7 +206,9 @@ struct Wants {
 /// What the writer's thread and the waiters for it sleep on: kernel
 /// objects, an event for the writer's thread (set by a push that finds it
 /// asleep) and a semaphore for the waiters (released by a landing once for
-/// each waiter that said it sleeps). A wait on a kernel object keeps no
+/// each waiter that said it sleeps; a count a waiter did not take, as it saw
+/// the job landed first or its time ran out, wakes a later wait once, for
+/// nothing). A wait on a kernel object keeps no
 /// wait block on the sleeper's stack; a condition variable's does, and a
 /// thread ended in that wait (the loader ends every other thread at the
 /// process's exit) leaves it on its freed stack for the next wakeup to
@@ -220,19 +222,25 @@ struct Sleep {
 impl Sleep {
     fn new() -> Sleep {
         #[cfg(windows)]
-        {
+        // SAFETY: an auto-reset event, not set, and a semaphore at 0, both
+        // unnamed; kept for good.
+        let made = unsafe {
             use windows_sys::Win32::System::Threading::{CreateEventW, CreateSemaphoreW};
-            // SAFETY: an auto-reset event, not set, and a semaphore at 0,
-            // both unnamed; kept for good.
-            unsafe {
-                Sleep {
-                    work: CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) as usize,
-                    landed: CreateSemaphoreW(std::ptr::null(), 0, i32::MAX, std::ptr::null()) as usize,
-                }
+            Sleep {
+                work: CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) as usize,
+                landed: CreateSemaphoreW(std::ptr::null(), 0, i32::MAX, std::ptr::null()) as usize,
             }
-        }
+        };
         #[cfg(not(windows))]
-        Sleep { work: 0, landed: 0 }
+        let made = Sleep { work: 0, landed: 0 };
+        if made.work == 0 || made.landed == 0 {
+            tracing::warn!(
+                event = made.work != 0,
+                semaphore = made.landed != 0,
+                "the bus writer's sleeps could not be made: its thread and its waiters look every millisecond instead"
+            );
+        }
+        made
     }
 
     /// Sleeps on `handle` for up to `ms` (`u32::MAX`: no end): whether it
@@ -280,8 +288,8 @@ pub(crate) struct Writer {
     sleep: OnceLock<Sleep>,
     /// Waiters that said they sleep on `sleep.landed`.
     sleepers: AtomicU64,
-    /// How often a waiter was woken by a landing (not at the end of its
-    /// time).
+    /// How often a waiter was woken by the semaphore (not at the end of its
+    /// time): by a landing, or by a count left by an earlier one ([`Sleep`]).
     roused: AtomicU64,
     /// The sequence number of the last job landed and fenced.
     done: AtomicU64,
@@ -296,9 +304,9 @@ pub(crate) struct Writer {
     /// The watch takes the writer over, and holds `draining` for it
     /// ([`Writer::take_over`]).
     taking: AtomicBool,
-    /// A wait writes what is left without `draining`, the watch's thread
-    /// having been ended while it held it: one such wait at a time.
-    orphan: AtomicBool,
+    /// A wait writes what is left, with `draining` or without it past a
+    /// watch whose thread was ended while it held it: one at a time.
+    writing: AtomicBool,
     /// The writer's thread, once started (never joined: it runs for as long
     /// as the process does).
     thread: OnceLock<std::thread::JoinHandle<()>>,
@@ -335,7 +343,7 @@ impl Writer {
             stopped: AtomicBool::new(false),
             draining: Mutex::new(()),
             taking: AtomicBool::new(false),
-            orphan: AtomicBool::new(false),
+            writing: AtomicBool::new(false),
             thread: OnceLock::new(),
             woke: AtomicU64::new(0),
             at_send: AtomicBool::new(false),
@@ -791,39 +799,37 @@ impl Writer {
     /// the lock with looks and sleeps (no wait block left behind, as in
     /// [`Writer::let_land`]), and once the watch's thread is gone it writes
     /// what is left without the lock, rather than wait for the lock until
-    /// the loader's deadline: one such wait at a time (`orphan`), the
-    /// others waiting for it as for the lock.
+    /// the loader's deadline. One wait at a time writes, with the lock or
+    /// past the ended watch without it (`writing`; a watch ended after it let
+    /// the lock go but before it said its takeover was over leaves both
+    /// possible), the others waiting for it as for the lock.
     fn drain(&self) {
-        if !self.taking.load(Ordering::Acquire) {
-            let one = self.draining.lock().unwrap_or_else(|e| e.into_inner());
-            self.drain_left();
-            drop(one);
-            return;
+        struct Done<'a>(&'a AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
         }
+        let mut first = true;
         loop {
-            let one = match self.draining.try_lock() {
-                Ok(one) => Some(one),
-                Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
-                Err(std::sync::TryLockError::WouldBlock) => None,
+            let one = if first && !self.taking.load(Ordering::Acquire) {
+                Some(self.draining.lock().unwrap_or_else(|e| e.into_inner()))
+            } else {
+                match self.draining.try_lock() {
+                    Ok(one) => Some(one),
+                    Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) => None,
+                }
             };
-            if one.is_some() {
+            first = false;
+            let past = one.is_none() && self.watcher.get().is_some_and(ended);
+            if (one.is_some() || past) && self.writing.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                let _done = Done(&self.writing);
                 self.drain_left();
                 drop(one);
                 return;
             }
-            if self.watcher.get().is_some_and(ended)
-                && self.orphan.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
-            {
-                struct Done<'a>(&'a AtomicBool);
-                impl Drop for Done<'_> {
-                    fn drop(&mut self) {
-                        self.0.store(false, Ordering::Release);
-                    }
-                }
-                let _done = Done(&self.orphan);
-                self.drain_left();
-                return;
-            }
+            drop(one);
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -1368,6 +1374,93 @@ mod tests {
         // (A landing between two of a waiter's sleeps finds none asleep:
         // three rounds, one woken at least.)
         assert!(w.roused.load(Ordering::SeqCst) >= 1, "woken by a landing");
+    }
+
+    /// A waiter on a held job sleeps, after a landing woke another one: with
+    /// nothing landed it is not woken (only its time ends each sleep). A
+    /// count of sleepers gone wrong would leave the semaphore full and every
+    /// later wait looping instead of sleeping.
+    #[test]
+    fn a_waiter_on_a_held_job_sleeps_after_a_landing() {
+        let w = a_writer(1 << 20);
+        let (m, _) = Mem::new(2, true);
+        let first = Gated::over(&m);
+        let a = source(&[1, 1]);
+        let seq = w.push(Job { dest: first.clone(), at: 0, src: a.as_ptr() as usize, len: 2 }).ok().expect("queued, held");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(w.wait_for(seq)).unwrap());
+        asked(w, 1);
+        std::thread::sleep(Duration::from_millis(30));
+        first.open();
+        rx.recv_timeout(Duration::from_secs(5)).expect("back once landed");
+        let second = Gated::over(&m);
+        let b = source(&[2, 2]);
+        let seq = w.push(Job { dest: second.clone(), at: 0, src: b.as_ptr() as usize, len: 2 }).ok().expect("queued, held");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(w.wait_for(seq)).unwrap());
+        asked(w, 2);
+        let before = w.roused.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(100));
+        let woken = w.roused.load(Ordering::SeqCst) - before;
+        second.open();
+        rx.recv_timeout(Duration::from_secs(5)).expect("back once landed");
+        assert!(woken <= 2, "{woken} wake-ups in 100 ms with nothing landed");
+    }
+
+    /// g4: a watch ended between letting the drain's lock go and saying its
+    /// takeover is over leaves the lock free and `taking` said: a wait that
+    /// takes the lock and one that writes past the ended watch write one at
+    /// a time, in order.
+    #[test]
+    fn a_wait_with_the_lock_and_one_past_an_ended_watch_write_one_at_a_time() {
+        #[cfg(windows)]
+        {
+            let w = a_writer(1 << 20);
+            let (shared, _) = Mem::new(2, true);
+            let gated = Gated::over(&shared);
+            let held = source(&[1, 1]);
+            w.push(Job { dest: gated.clone(), at: 0, src: held.as_ptr() as usize, len: 2 }).ok().expect("queued, held");
+            let (after, _) = Mem::new(2, true);
+            let tracked = Arc::new(Tracked {
+                inside: std::sync::atomic::AtomicUsize::new(0),
+                most: std::sync::atomic::AtomicUsize::new(0),
+                mem: after.clone(),
+            });
+            let mut last = 0;
+            for k in 2..8u8 {
+                let bytes = source(&[k, k]);
+                last = w.push(Job { dest: tracked.clone(), at: 0, src: bytes.as_ptr() as usize, len: 2 }).ok().expect("queued");
+            }
+            let ended = std::thread::spawn(|| {});
+            while !ended.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(w.watcher.set(ended).is_ok(), "a watch of the test's own, ended");
+            w.taking.store(true, Ordering::SeqCst);
+            w.stopped.store(true, Ordering::SeqCst);
+            let (tx, rx) = std::sync::mpsc::channel();
+            for _ in 0..2 {
+                let tx = tx.clone();
+                std::thread::spawn(move || tx.send(w.wait_for(last)).unwrap());
+            }
+            for _ in 0..2 {
+                rx.recv_timeout(Duration::from_secs(10)).expect("back");
+            }
+            assert_eq!(tracked.most.load(Ordering::SeqCst), 1, "one at a time, with the lock or past the ended watch");
+            assert_eq!(after.now(), [7, 7], "in the order pushed");
+            gated.open();
+        }
+    }
+
+    /// g3: a sleep that could not be made (its handles), so looks every
+    /// millisecond instead, is said once.
+    #[test]
+    fn a_sleep_that_could_not_be_made_is_said() {
+        let code = include_str!("buswrite.rs").replace("\r\n", "\n");
+        let from = code.find("\n    fn new() -> Sleep {").expect("Sleep::new");
+        let body = &code[from..from + code[from..].find("\n    }\n").expect("its end")];
+        assert!(body.contains("tracing::warn!("), "{body}");
+        assert!(body.contains("every millisecond"), "{body}");
     }
 
     /// The idle writer sleeps until a push wakes it: no wake-up while idle
