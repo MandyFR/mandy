@@ -63,15 +63,21 @@ float3 linear_to_pq(float3 nits) {
 }
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
-    // flags & 2: SDR UI plane over HDR10 PQ back buffer
+    // flags & 2: SDR UI plane over HDR10 PQ back buffer. The plane holds
+    // colours already weighted by alpha: the curve is applied to the colour
+    // itself (divided by alpha) and the result weighted again, so a texel of
+    // alpha 0 adds nothing, as it adds nothing in SDR.
     if ((flags & 2u) != 0u) {
-        float3 lin709 = pow(saturate(col.rgb), 2.2);
+        float alpha = saturate(col.a);
+        float3 own = col.rgb / max(alpha, 1e-6);
+        float3 lin709 = pow(saturate(own), 2.2);
         float3 lin2020 = float3(
             0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
             0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
             0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
         );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits);
+        col.rgb = linear_to_pq(lin2020 * paper_white_nits) * alpha;
+        col.a = alpha;
         return col;
     }
     if (exposure_mul != 1.0) {
@@ -417,6 +423,38 @@ pub(crate) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shader's SDR-interface-over-PQ texel (`flags & 2`), on the CPU
+    /// for one channel (grey, so the gamut matrix's rows sum to one).
+    fn ui_over_pq(premultiplied: f32, alpha: f32, paper_white: f32) -> f32 {
+        let pq = |nits: f32| {
+            let p = (nits / 10000.0).clamp(0.0, 1.0).powf(0.159_301_76);
+            ((0.835_937_5 + 18.851_563 * p) / (1.0 + 18.6875 * p)).powf(78.843_75)
+        };
+        let alpha = alpha.clamp(0.0, 1.0);
+        let own = premultiplied / alpha.max(1e-6);
+        pq(own.clamp(0.0, 1.0).powf(2.2) * paper_white) * alpha
+    }
+
+    #[test]
+    fn interface_texels_add_in_pq_by_their_alpha() {
+        // Alpha 0 adds nothing, whatever colour the texel holds.
+        assert_eq!(ui_over_pq(1.0, 0.0, 200.0), 0.0);
+        assert_eq!(ui_over_pq(0.3, 0.0, 200.0), 0.0);
+        // Opaque: the colour's own PQ value.
+        let white = ui_over_pq(1.0, 1.0, 200.0);
+        assert!((white - 0.58).abs() < 0.01, "{white}");
+        // Half-covered white is half of white's PQ value (the blend's job),
+        // not the PQ value of a darker grey, which is brighter.
+        assert!((ui_over_pq(0.5, 0.5, 200.0) - white * 0.5).abs() < 1e-5);
+        assert!(ui_over_pq(0.5, 0.5, 200.0) < ui_over_pq(0.5, 1.0, 200.0));
+    }
+
+    #[test]
+    fn the_shader_weights_the_interface_again_by_its_alpha() {
+        assert!(SOURCE.contains("col.rgb / max(alpha, 1e-6)"));
+        assert!(SOURCE.contains("linear_to_pq(lin2020 * paper_white_nits) * alpha"));
+    }
 
     #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {

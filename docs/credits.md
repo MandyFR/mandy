@@ -436,3 +436,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   through group memory after a loop each lane leaves on its own (`LEONIDA_JOINED_SCANS`), and 22 of the rules by program
   in `emit/by_hash/whole.rs` (its last three groups). Kept from here: the forms for AMD hosts, the branches on plain
   conditions, the grouped raw reads and the double-buffered exchanges. Left out: its passes that are off there.
+- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), by skuza: its v0.4.5 (`81effbd`,
+  `crates/larp-gpu/src/planes.rs`) divides the interface plane by its alpha before the sRGB to PQ conversion and
+  weights it again after, which `crates/leonida-gpu/src/planes.rs` now does for the interface laid over an HDR10
+  picture (a texel of alpha 0 adds nothing).
