@@ -161,6 +161,7 @@ api! {
     get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
     get_gamepad_product: c"SDL_GetGamepadProduct" => unsafe extern "C" fn(Gamepad) -> u16,
     send_gamepad_effect: c"SDL_SendGamepadEffect" => unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
+    set_gamepad_led: c"SDL_SetGamepadLED" => unsafe extern "C" fn(Gamepad, u8, u8, u8) -> bool,
 }
 
 impl Api {
@@ -352,6 +353,9 @@ struct Pad {
     sony: Option<Sony>,
     /// The adaptive-trigger effects sent to it last (a DualSense), and when.
     triggers: (Triggers, Option<Instant>),
+    /// The light bar colour sent to it last (a PlayStation pad); `None`
+    /// while it shows SDL's own.
+    lightbar: Option<[u8; 3]>,
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -426,6 +430,8 @@ struct Thread<'a> {
     rumble_refused: bool,
     /// SDL refused a trigger effect (said once).
     effect_refused: bool,
+    /// SDL refused a light bar colour (said once).
+    led_refused: bool,
     /// The pads were released for the exit: nothing more is sent to them.
     released: bool,
 }
@@ -448,6 +454,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         refused: Vec::new(),
         rumble_refused: false,
         effect_refused: false,
+        led_refused: false,
         released: false,
     };
     // The first poll sees the pads there are.
@@ -497,6 +504,7 @@ impl Thread<'_> {
         }
         self.rumble();
         self.triggers();
+        self.lightbar();
     }
 
     /// Stops every open pad's motors and releases a DualSense's triggers
@@ -521,6 +529,13 @@ impl Thread<'_> {
                     (self.api.send_gamepad_effect)(pad.gamepad, block.as_ptr().cast(), block.len() as c_int)
                 };
                 pad.triggers = (off, Some(Instant::now()));
+            }
+            // The colour the PS5 build puts back, as the HID readers do
+            // when they changed it.
+            if pad.lightbar.take().is_some() {
+                let [red, green, blue] = playstation::LIGHTBAR_DEFAULT;
+                // SAFETY: an open gamepad.
+                unsafe { (self.api.set_gamepad_led)(pad.gamepad, red, green, blue) };
             }
         }
         if any {
@@ -595,6 +610,7 @@ impl Thread<'_> {
                 // Not a sent effect: the first send releases what a former
                 // session left on the triggers.
                 triggers: (Triggers { left: [0xFF; 11], right: [0xFF; 11] }, None),
+                lightbar: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -707,6 +723,29 @@ impl Thread<'_> {
         }
     }
 
+    /// The light bar colour to the PlayStation pads SDL opened: the title's
+    /// own (police lights, the like), or the one `LEONIDA_DS_LIGHTBAR` or
+    /// F1 sets ([`playstation::lightbar`]), as the HID readers send it,
+    /// when it changes. With none, SDL's own colour stays.
+    fn lightbar(&mut self) {
+        let wanted = playstation::lightbar();
+        for pad in self.pads.iter_mut().flatten() {
+            let Some(colour @ [red, green, blue]) = lightbar_due(pad.sony, pad.lightbar, wanted) else {
+                continue;
+            };
+            pad.lightbar = Some(colour);
+            // SAFETY: an open gamepad.
+            let done = unsafe { (self.api.set_gamepad_led)(pad.gamepad, red, green, blue) };
+            if !done && !self.led_refused {
+                self.led_refused = true;
+                tracing::warn!(
+                    "host pads: SDL refused a light bar colour, the light bar stays as it is: {}",
+                    self.api.error()
+                );
+            }
+        }
+    }
+
     /// Closes the pads and stops SDL.
     fn stop(&mut self) {
         for pad in self.pads.iter_mut().filter_map(Option::take) {
@@ -716,6 +755,14 @@ impl Thread<'_> {
         // SAFETY: SDL's call, on the thread that started it.
         unsafe { (self.api.quit)() };
     }
+}
+
+/// The colour to send a pad that was sent `sent` last: `wanted` when it is
+/// a PlayStation pad and the colour is new to it. A `wanted` of `None`
+/// sends nothing: the pad keeps the colour it shows.
+fn lightbar_due(sony: Option<Sony>, sent: Option<[u8; 3]>, wanted: Option<[u8; 3]>) -> Option<[u8; 3]> {
+    sony?;
+    wanted.filter(|_| wanted != sent)
 }
 
 /// The messages of this thread's windows: any window SDL made on it gets
@@ -734,6 +781,21 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_bar_goes_to_playstation_pads_when_it_changes() {
+        let (red, blue) = ([0xFF, 0, 0], [0, 0, 0xFF]);
+        let ds = Some(Sony::DualSense);
+        assert_eq!(lightbar_due(ds, None, Some(red)), Some(red));
+        assert_eq!(lightbar_due(ds, Some(red), Some(red)), None);
+        assert_eq!(lightbar_due(ds, Some(red), Some(blue)), Some(blue));
+        assert_eq!(lightbar_due(Some(Sony::DualShock4), None, Some(blue)), Some(blue));
+        // No colour asked: SDL's own stays.
+        assert_eq!(lightbar_due(ds, None, None), None);
+        assert_eq!(lightbar_due(ds, Some(red), None), None);
+        // Not a PlayStation pad: nothing.
+        assert_eq!(lightbar_due(None, None, Some(red)), None);
+    }
 
     #[test]
     fn release_waits_for_the_thread_and_gives_up_without_it() {
