@@ -47,7 +47,7 @@
   "benchmark.reportCopy": "Copier",
   "benchmark.reportCopied": "Rapport copié dans le presse-papiers.",
   "benchmark.reportGenerate": "Générer le rapport",
-  "benchmark.reportNeedsTwo": "Sélectionne 2 ou 3 runs terminés sur le même parcours.",
+  "benchmark.reportNeedsRuns": "Sélectionne 1 à 3 runs terminés sur le même parcours.",
   "benchmark.chartMean": "FPS moyen",
   "benchmark.chartP95": "FPS au p95",
   "benchmark.chartP99": "FPS au p99",

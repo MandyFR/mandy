@@ -217,12 +217,12 @@
     else if (selected.length < maxSelection) selected = [...selected, run.id]
   }
 
-  /** A report compares two or three finished runs of the same track, never one alone or two tracks. */
+  /** A report shows one to three finished runs of the same track, never two tracks. */
   const reportRuns = $derived.by(() => {
     const runs = selectedRuns.filter(comparable)
     const first = runs[0]
     return first &&
-      runs.length >= 2 &&
+      runs.length >= 1 &&
       runs.length === selectedRuns.length &&
       runs.every((run) => sameTrack(first, run))
       ? runs
@@ -638,7 +638,7 @@
       {#if reportError && !report}<p class="error" role="alert">{reportError}</p>{/if}
       <div class="report-actions">
         {#if !reportRuns}
-          <span class="report-hint" id={`${variantPanelPrefix}-report-hint`}>{t('benchmark.reportNeedsTwo')}</span>
+          <span class="report-hint" id={`${variantPanelPrefix}-report-hint`}>{t('benchmark.reportNeedsRuns')}</span>
         {/if}
         <Button
           variant="primary"
