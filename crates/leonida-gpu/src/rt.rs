@@ -164,6 +164,8 @@ struct Ready {
     device: ID3D12Device5,
     decode: Pass,
     positions: Pass,
+    /// [`FLOATS`], made only with [`sanitize_float`].
+    floats: Option<Pass>,
     /// The empty top level (built and run before anything could bind it),
     /// and its cached GPU virtual address.
     empty: ID3D12Resource,
@@ -245,6 +247,7 @@ fn make_ready() -> Option<Ready> {
     let checked = sanitize();
     let decode = pass(&host.device, "packed indices", &with_sanitize(DECODE, checked), &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", &with_sanitize(POSITIONS, checked), &POSITIONS_ROOT)?;
+    let floats = if sanitize_float() { Some(pass(&host.device, "checked float positions", FLOATS, &POSITIONS_ROOT)?) } else { None };
     let size = pool_bytes();
     let Some(copies) = make_copies(&host.device, size) else {
         tracing::warn!(
@@ -265,6 +268,7 @@ fn make_ready() -> Option<Ready> {
         device,
         decode,
         positions,
+        floats,
         empty,
         empty_gpu,
         counts,
@@ -917,12 +921,49 @@ fn sanitize() -> bool {
     stability_switch(&ON, "LEONIDA_RT_SANITIZE", "non-finite, huge and out-of-range bottom-level inputs made inactive")
 }
 
-/// What the checked passes went through ([`sanitize`]), since the start: triangles decoded,
-/// vertices decoded; and what [`sanitize_line`] said last, and when.
+/// Whether the bottom levels' float vertices (DXGI formats 6, R32G32B32_FLOAT; 10,
+/// R16G16B16A16_FLOAT; 34, R16G16_FLOAT: [`float_format`]) go through a pass of ours too
+/// (`LEONIDA_RT_SANITIZE_FLOAT`, `1` or `on`; off by default): written as R32G32B32_FLOAT with
+/// a stride of 12, a vertex with a NaN, an infinity or a component past 1e10 as a NaN vertex
+/// (an inactive triangle), as [`POSITIONS`] does for format 16 with [`sanitize`] ([`FLOATS`]).
+/// Every other vertex is the same value the build read from the title's buffer. A structure
+/// built from them is not updated in place ([`built_updatable`]). Read once.
+fn sanitize_float() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch_set(std::env::var("LEONIDA_RT_SANITIZE_FLOAT").ok().as_deref());
+        if on {
+            tracing::info!(
+                "host ray tracing: LEONIDA_RT_SANITIZE_FLOAT: on: float vertices go through a pass of ours, \
+                 non-finite and huge ones made inactive (their structures are built in full, never updated in place)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether an off-by-default switch's value turns it on: `1` or `on` (any case, spaces aside).
+fn switch_set(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on")
+    })
+}
+
+/// Whether [`FLOATS`] takes vertex format `format` ([`sanitize_float`]): the float formats
+/// [`component`] takes (format 16 is the console's quantised one, not R32G32_FLOAT).
+fn float_format(format: u32) -> bool {
+    matches!(format, 6 | 10 | 34)
+}
+
+/// What the checked passes went through ([`sanitize`], [`sanitize_float`]), since the start:
+/// triangles decoded, quantised vertices decoded, float vertices checked; and what
+/// [`sanitize_line`] said last, and when.
 const CHECKED_TRIANGLES: usize = 0;
 const CHECKED_VERTICES: usize = 1;
-static CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-static CHECKED_SAID: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+const CHECKED_FLOAT_VERTICES: usize = 2;
+static CHECKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static CHECKED_SAID: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static CHECKED_SAID_MS: AtomicU64 = AtomicU64::new(0);
 
 /// An INFO line at most once a minute, when the decode passes ran since the last one: the
@@ -931,8 +972,8 @@ static CHECKED_SAID_MS: AtomicU64 = AtomicU64::new(0);
 fn sanitize_line() {
     let now = crate::host::now_ms();
     let said = CHECKED_SAID_MS.load(Ordering::Relaxed);
-    let totals = [CHECKED[0].load(Ordering::Relaxed), CHECKED[1].load(Ordering::Relaxed)];
-    let before = [CHECKED_SAID[0].load(Ordering::Relaxed), CHECKED_SAID[1].load(Ordering::Relaxed)];
+    let totals = CHECKED.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let before = CHECKED_SAID.each_ref().map(|c| c.load(Ordering::Relaxed));
     let moved = totals != before;
     if !refusals_due(moved, said, now) {
         return;
@@ -944,13 +985,17 @@ fn sanitize_line() {
     let secs = if said == 0 { 0 } else { now.saturating_sub(said) / 1000 };
     tracing::info!(
         on = sanitize(),
+        floats_on = sanitize_float(),
         seconds = secs,
         triangles = totals[0] - before[0],
         vertices = totals[1] - before[1],
+        float_vertices = totals[2] - before[2],
         triangles_total = totals[0],
         vertices_total = totals[1],
+        float_vertices_total = totals[2],
         "host ray tracing: packed triangles and quantised vertices the decode passes checked since the last \
-         line (LEONIDA_RT_SANITIZE; a few instructions each, no pass of their own)"
+         line (LEONIDA_RT_SANITIZE; a few instructions each, no pass of their own), and float vertices \
+         (LEONIDA_RT_SANITIZE_FLOAT, a pass of its own)"
     );
 }
 
@@ -2663,9 +2708,10 @@ struct Job {
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap,
     /// the bytes of the packed buffer from its bias on).
     decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
-    /// Bottom level: quantised positions (vertex format 16) to decode (geometry, source of the
-    /// header and vertices, vertices, stride).
-    positions: Vec<(usize, (u64, u64), u32, u32)>,
+    /// Bottom level: quantised positions (vertex format 16) to decode, and float vertices to
+    /// check ([`sanitize_float`]) (geometry, source of the header and vertices or of the
+    /// vertices, vertices, stride, the title's vertex format: 16 [`POSITIONS`], else [`FLOATS`]).
+    positions: Vec<(usize, (u64, u64), u32, u32, u32)>,
     /// Bottom level: each geometry's 3x4 transform (geometry, title address, its 48 bytes as
     /// read at the call), put in the list's upload memory where the build reads it
     /// ([`place_transforms`]). The title writes a transform only where it makes the record
@@ -3267,10 +3313,10 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
                 if let Some((source, triangles, swap, ib_bytes)) = decode {
                     job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
                 }
-                if let Some((source, stride)) = positions {
+                if let Some((source, stride, format)) = positions {
                     // SAFETY: triangle descriptions (`geometry` makes only those).
                     let vertices = unsafe { g.Anonymous.Triangles.VertexCount };
-                    job.positions.push((job.geometries.len(), source, vertices, stride));
+                    job.positions.push((job.geometries.len(), source, vertices, stride, format));
                 }
                 if let Some((at, bytes)) = transform {
                     job.transforms.push((job.geometries.len(), at, bytes));
@@ -3395,12 +3441,20 @@ struct Described {
     swap: bool,
 }
 
+/// Whether the build reads vertex format `format` from a pass of ours, as R32G32B32_FLOAT with
+/// a stride of 12: format 16 ([`POSITIONS`]) always, the float formats with
+/// [`sanitize_float`] ([`FLOATS`]).
+fn decoded_vertices(format: u32) -> bool {
+    format == 16 || float_format(format) && sanitize_float()
+}
+
 /// The geometry description (56 bytes: type, flags, transform, index format, vertex format,
 /// index count, vertex count, index buffer, vertex buffer, stride) at `g` in host form, reading
 /// no buffer: what the build takes ([`geometry`] sets its addresses) and the prebuild sizes
 /// ([`prebuild`]), so that the title is told the sizes of what the host builds. The host's
-/// formats: format 16 (quantised positions) decoded to R32G32B32_FLOAT with a stride of 12,
-/// the packed index format 53 decoded to R16_UINT, three indices a triangle (what the title
+/// formats: format 16 (quantised positions) decoded to R32G32B32_FLOAT with a stride of 12
+/// (and so are the float formats with [`sanitize_float`], [`float_format`]), the packed index
+/// format 53 decoded to R16_UINT, three indices a triangle (what the title
 /// tells its prebuilds: 57 and that count). D3D12's prebuild may look at whether an address is
 /// null and at nothing behind it: each address the build will have (a transform where the
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
@@ -3426,9 +3480,13 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     if vertices > 0 && stride % comp != 0 {
         return Err(Refusal::Alignment);
     }
-    // What the build reads: the decoded positions of format 16, else the title's vertices.
-    let (vertex_host, stride_host) =
-        if vertex_format == 16 { (DXGI_FORMAT_R32G32B32_FLOAT, 12) } else { (DXGI_FORMAT(vertex_format as i32), stride) };
+    // What the build reads: the decoded positions of format 16 (and the checked float
+    // vertices, [`sanitize_float`]), else the title's vertices.
+    let (vertex_host, stride_host) = if decoded_vertices(vertex_format) {
+        (DXGI_FORMAT_R32G32B32_FLOAT, 12)
+    } else {
+        (DXGI_FORMAT(vertex_format as i32), stride)
+    };
     let (index_host, count_host) = match index_format {
         0 => (DXGI_FORMAT_UNKNOWN, indices),
         57 | 42 => (DXGI_FORMAT(index_format as i32), indices),
@@ -3605,7 +3663,7 @@ fn geometry(
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
         Option<((u64, u64), u32, bool, u32)>,
-        Option<((u64, u64), u32)>,
+        Option<((u64, u64), u32, u32)>,
         Option<(u64, [u32; 12])>,
         Seen,
     ),
@@ -3633,6 +3691,8 @@ fn geometry(
     // Vertex format 16, the console's quantised position ([`POSITIONS`]): its header, before
     // the vertex buffer, is read with the vertices from the same host copy.
     let quantised = vertex_format == 16;
+    // The float vertices [`FLOATS`] checks ([`sanitize_float`]), read from the same copy.
+    let checked_floats = !quantised && decoded_vertices(vertex_format);
     let mut positions = None;
     let vertex_gpu = if vertices > 0 {
         let len = u64::from(vertices - 1) * stride + vertex_bytes(vertex_format);
@@ -3654,7 +3714,11 @@ fn geometry(
         if quantised {
             let header = gpu - HEADER;
             // (the decoded buffer's address is set when it is made)
-            positions = Some(((header & !15, header & 15), stride as u32));
+            positions = Some(((header & !15, header & 15), stride as u32, vertex_format));
+            0
+        } else if checked_floats {
+            // (the checked buffer's address is set when it is made)
+            positions = Some(((gpu & !15, gpu & 15), stride as u32, vertex_format));
             0
         } else {
             gpu
@@ -4064,30 +4128,41 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 CHECKED[CHECKED_TRIANGLES].fetch_add(u64::from(triangles), Ordering::Relaxed);
             }
         }
-        if jobs.iter().any(|j| !j.positions.is_empty()) {
-            ready.positions.bind(l);
-        }
-        for job in &mut jobs {
-            for &(g, (source, bias), vertices, stride) in &job.positions {
-                // SAFETY: an open list, live buffers (the copy is held by the list).
-                unsafe {
-                    let constants = [vertices, stride, bias as u32, 0];
-                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                    l.list.SetComputeRootShaderResourceView(1, source);
-                    l.list.SetComputeRootUnorderedAccessView(2, base + at);
-                    l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
-                    job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
+        // The quantised positions ([`POSITIONS`]), then the checked float vertices ([`FLOATS`],
+        // made with [`sanitize_float`], which alone gives `job.positions` other formats): one
+        // root shape, the fourth constant the title's format.
+        for quantised in [true, false] {
+            let pass = if quantised { Some(&ready.positions) } else { ready.floats.as_ref() };
+            let ours = |p: &(usize, (u64, u64), u32, u32, u32)| (p.4 == 16) == quantised;
+            let Some(pass) = pass.filter(|_| jobs.iter().any(|j| j.positions.iter().any(ours))) else { continue };
+            pass.bind(l);
+            for job in &mut jobs {
+                for &(g, (source, bias), vertices, stride, format) in job.positions.iter().filter(|p| ours(p)) {
+                    // SAFETY: an open list, live buffers (the copy is held by the list).
+                    unsafe {
+                        let constants = [vertices, stride, bias as u32, format];
+                        l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                        l.list.SetComputeRootShaderResourceView(1, source);
+                        l.list.SetComputeRootUnorderedAccessView(2, base + at);
+                        l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
+                        job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
+                    }
+                    at += (u64::from(vertices) * 12).next_multiple_of(256);
+                    if quantised {
+                        C[C_POSITIONS].fetch_add(1, Ordering::Relaxed);
+                        C[C_POSITION_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
+                        CHECKED[CHECKED_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
+                    } else {
+                        CHECKED[CHECKED_FLOAT_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
+                    }
                 }
-                at += (u64::from(vertices) * 12).next_multiple_of(256);
-                C[C_POSITIONS].fetch_add(1, Ordering::Relaxed);
-                C[C_POSITION_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
-                CHECKED[CHECKED_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
             }
         }
         passes = true;
         written.push(out);
     } else if decoded > 0 {
-        // No buffer: the structures with packed indices or quantised positions get none.
+        // No buffer: the structures with packed indices, quantised positions or checked float
+        // vertices get none.
         jobs.retain(|j| {
             if j.decodes.is_empty() && j.positions.is_empty() {
                 return true;
@@ -4405,10 +4480,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     lease,
                     span,
                     top: job.top,
-                    // A structure built from checked positions ([`sanitize`]) is never updated in place:
-                    // its inactive triangles are decided on the card, and an update must keep the
-                    // active set of the build it starts from.
-                    updatable: built_updatable(flags, sanitize() && !job.positions.is_empty()),
+                    // A structure built from checked positions ([`sanitize`], [`sanitize_float`]) is
+                    // never updated in place: its inactive triangles are decided on the card, and an
+                    // update must keep the active set of the build it starts from.
+                    updatable: built_updatable(flags, checked_positions(sanitize(), &job.positions)),
                     build_flags: flags & !0x20,
                     geom_sig,
                     holds,
@@ -4473,7 +4548,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                             indices: t.IndexCount,
                             transform: t.Transform3x4 != 0,
                             packed: job.decodes.iter().any(|x| x.0 == g),
-                            quantised: job.positions.iter().any(|x| x.0 == g),
+                            quantised: job.positions.iter().any(|x| x.0 == g && x.4 == 16),
                             opaque: d.Flags.0 & 1 != 0,
                             source: job.sources[g],
                         }
@@ -5316,11 +5391,52 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 ";
 
+/// The title's float vertices (DXGI formats 6 R32G32B32_FLOAT, 10 R16G16B16A16_FLOAT, 34
+/// R16G16_FLOAT: [`float_format`]) as R32G32B32_FLOAT for every vertex of a geometry, one vertex
+/// a thread ([`sanitize_float`]): at `bias` bytes into t0, at the stride's step; a 16-bit
+/// float made 32-bit exactly (`f16tof32`), a two-component format's z 0, a fourth component
+/// not read, as D3D12's build reads them. A vertex with a NaN, an infinity or a component past
+/// 1e10 (bits 0x501502F9 without the sign) is written as three quiet NaNs (0x7FC00000), as
+/// [`POSITIONS`] does with `SANITIZE`; every other vertex keeps its bits.
+const FLOATS: &str = r"
+cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint format; };
+ByteAddressBuffer vb : register(t0);
+RWByteAddressBuffer outb : register(u0);
+uint u16at(uint a) {
+    uint w = vb.Load(a & ~3u);
+    return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
+}
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint v = id.x;
+    if (v >= vertices) return;
+    uint a = bias + stride * v;
+    uint3 u;
+    if (format == 6u) {
+        u = vb.Load3(a);
+    } else {
+        u.x = asuint(f16tof32(u16at(a)));
+        u.y = asuint(f16tof32(u16at(a + 2u)));
+        u.z = format == 10u ? asuint(f16tof32(u16at(a + 4u))) : 0u;
+    }
+    uint3 m = u & 0x7FFFFFFFu;
+    if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+    outb.Store3(12u * v, u);
+}
+";
+
 /// `source` with its `SANITIZE` macro set: 1 for the checks, 0 for the passes of before.
 /// Whether a bottom level built with `flags` may later be updated in place: asked for
 /// (`ALLOW_UPDATE`) and not built from checked positions, whose active triangles the card decides.
 fn built_updatable(flags: u32, checked_positions: bool) -> bool {
     flags & 0x1 != 0 && !checked_positions
+}
+
+/// Whether a bottom level with these `positions` ([`Job::positions`]) is built from checked
+/// vertices: quantised ones decoded with [`sanitize`] (`checked`), or float ones ([`FLOATS`],
+/// which always checks).
+fn checked_positions(checked: bool, positions: &[(usize, (u64, u64), u32, u32, u32)]) -> bool {
+    positions.iter().any(|p| p.4 != 16 || checked)
 }
 
 fn with_sanitize(source: &str, on: bool) -> String {
@@ -6726,6 +6842,47 @@ mod live_parts_tests {
         assert!(built_updatable(0x1, false));
         assert!(!built_updatable(0x1, true));
         assert!(!built_updatable(0x4, false));
+    }
+
+    /// `LEONIDA_RT_SANITIZE_FLOAT`: its formats, its value, the structures built from what it
+    /// checks (never updated in place, whatever `LEONIDA_RT_SANITIZE` says), and its pass
+    /// compiles with the limit and NaN of the quantised one.
+    #[test]
+    fn checked_float_vertices() {
+        use super::{D3DCompile, FLOATS, ID3DBlob, PCSTR, POSITIONS, checked_positions, component, float_format, s, switch_set};
+        // The float formats the host builds from, and none other (16 is the console's quantised).
+        let floats: Vec<u32> = (0..128).filter(|&f| float_format(f)).collect();
+        assert_eq!(floats, [6, 10, 34]);
+        assert!(floats.iter().all(|&f| component(f).is_some()));
+        assert!(!float_format(16));
+        for (v, on) in [(None, false), (Some(""), false), (Some("0"), false), (Some("off"), false), (Some("yes"), false), (Some("1"), true), (Some(" ON "), true), (Some("on"), true)] {
+            assert_eq!(switch_set(v), on, "{v:?}");
+        }
+        let quantised = (0usize, (0u64, 0u64), 3u32, 8u32, 16u32);
+        let float = (1usize, (0u64, 0u64), 3u32, 12u32, 6u32);
+        assert!(!checked_positions(false, &[]));
+        assert!(!checked_positions(true, &[]));
+        assert!(!checked_positions(false, &[quantised]));
+        assert!(checked_positions(true, &[quantised]));
+        assert!(checked_positions(false, &[float]));
+        assert!(checked_positions(false, &[quantised, float]));
+        // The same limit and NaN as the quantised pass's checks.
+        for text in ["0x501502F9u", "0x7FC00000u"] {
+            assert!(POSITIONS.contains(text) && FLOATS.contains(text), "{text}");
+        }
+        assert!(FLOATS.contains("uint vertices; uint stride; uint bias; uint format; };"));
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: the source and literals live for the call; out pointers ours.
+        let res = unsafe {
+            D3DCompile(FLOATS.as_ptr().cast(), FLOATS.len(), PCSTR::null(), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors))
+        };
+        let text = errors.map(|e| {
+            // SAFETY: the blob's own bytes.
+            let b = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
+            String::from_utf8_lossy(b).into_owned()
+        });
+        assert!(res.is_ok(), "FLOATS does not compile: {res:?} {text:?}");
     }
 
     #[test]
