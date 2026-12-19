@@ -384,9 +384,10 @@ mod tests {
             let mut d = desc(|w| (w[5], w[11], w[16]) = (mode, bias, 4));
             for func in 1..=8 {
                 d.ComparisonFunc = D3D12_COMPARISON_FUNC(func);
-                for on in [true, false] {
-                    assert_eq!(apply_as(d, -1.0, on), (d, why), "mode {mode}, function {func}, {on}");
-                }
+                assert_eq!(apply_as(d, -1.0, true), (d, why), "mode {mode}, function {func}");
+                // (off, a function other than NEVER names it a comparison first: kept all the same)
+                let old = if func == 1 { why } else { Verdict::Comparison };
+                assert_eq!(apply_as(d, -1.0, false), (d, old), "mode {mode}, function {func}, off");
             }
         }
     }
