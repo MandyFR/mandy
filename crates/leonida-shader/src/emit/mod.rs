@@ -748,6 +748,21 @@ fn choose_form(
                 Some((p, st, io, res))
             })
         };
+        // The three shadow-mask programs of [`by_hash::shadow_masks_pairs`], where
+        // `LEONIDA_SHADOW_MASKS_PAIRS` is on: in lane pairs first, as the tiled shadows are;
+        // a program they refuse goes on to its `WaveWide` form.
+        if by_hash::shadow_masks_pairs(c) {
+            let paired = lane_pairs(c, native, p);
+            let hash = by_hash::hash(c);
+            match &paired {
+                Ok((_, wave)) if *wave != Some(64) => {
+                    eprintln!("LEONIDA_SHADOW_MASKS_PAIRS {hash:016x}: translated as lane pairs");
+                    return paired.map(|(shader, _)| shader);
+                }
+                Ok(_) => eprintln!("LEONIDA_SHADOW_MASKS_PAIRS {hash:016x}: lane pairs still need 64 lanes; wave-wide form"),
+                Err(e) => eprintln!("LEONIDA_SHADOW_MASKS_PAIRS {hash:016x}: lane pairs refused ({e}); wave-wide form"),
+            }
+        }
         // A program named in [`by_hash`]: as the console runs it. No skip is left out (a
         // lane the console keeps out of a region stays out of it), the per-lane branches
         // around its cross-lane code are the whole wave's ([`widen`]), and the two host

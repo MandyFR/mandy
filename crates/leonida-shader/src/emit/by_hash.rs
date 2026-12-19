@@ -678,6 +678,58 @@ fn rule_of(h: u64) -> Option<Rule> {
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
+/// CS_GenerateShadowMasks_HairOnly, CS_GenerateShadowMasks and CS_GenerateShadowMasks_Raytraced:
+/// [`WHOLE`]'s `Rule::WaveWide` entries for them, which `LEONIDA_SHADOW_MASKS_PAIRS` tries in
+/// lane pairs first ([`shadow_masks_pairs`]).
+const SHADOW_MASKS: [u64; 3] = [0x0a5e_cfee_6b79_e13b, 0xbc76_c37f_9fa3_672b, 0x12b0_005a_30bc_18a9];
+
+/// `LEONIDA_SHADOW_MASKS_PAIRS` (off unless `1`, `on`, `true` or `yes`): the three shadow-mask
+/// programs of [`SHADOW_MASKS`] are tried in lane pairs (`emit::lane_pairs`, two console lanes
+/// to a host thread, the 64-lane wave exact in one host wave) before their `Rule::WaveWide`
+/// form, whose two host waves exchange the wave-wide values through group memory and
+/// barriers. A program lane pairs refuse keeps its `WaveWide` form.
+/// Not one of `crate::SWITCHES`: only those three programs' keys take it ([`rules_for`]), and
+/// only when it is on. One line says so the first time it is read on.
+pub(super) fn shadow_masks_pairs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch_asked(std::env::var("LEONIDA_SHADOW_MASKS_PAIRS").ok().as_deref());
+        if on {
+            eprintln!("LEONIDA_SHADOW_MASKS_PAIRS: on (CS_GenerateShadowMasks, _HairOnly, _Raytraced tried as lane pairs)");
+        }
+        on
+    })
+}
+
+/// A switch's value: on for `1`, `on`, `true` or `yes`, off otherwise.
+fn switch_asked(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| v == "1" || ["on", "true", "yes"].iter().any(|w| v.eq_ignore_ascii_case(w)))
+}
+
+/// Whether the program in `c` is tried in lane pairs before its `Rule::WaveWide` form
+/// ([`shadow_masks_pairs_on`]).
+pub(super) fn shadow_masks_pairs(c: &Container) -> bool {
+    shadow_masks_pairs_of(hash(c), shadow_masks_pairs_on())
+}
+
+fn shadow_masks_pairs_of(h: u64, on: bool) -> bool {
+    on && SHADOW_MASKS.contains(&h)
+}
+
+/// `digest` ([`rules_for`]) of a program [`shadow_masks_pairs`] tries in lane pairs
+/// (`paired`): marked, with the lane pairs' source (`emit/bitcode/pairs.rs`), as it was
+/// elsewhere.
+fn shadow_masks_pairs_keyed(digest: [u8; 32], paired: bool) -> [u8; 32] {
+    if !paired {
+        return digest;
+    }
+    let mut f = blake3::Hasher::new();
+    f.update(&digest);
+    f.update(b"LEONIDA_SHADOW_MASKS_PAIRS=1");
+    f.update(scoped_pairs_digest());
+    *f.finalize().as_bytes()
+}
+
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
 
@@ -786,6 +838,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // And `LEONIDA_RT_STAND_IN_CORNERS` for those programs too.
     let on = super::sites::stand_in_corners();
     let digest = stand_in_corners_keyed(digest, on, on && super::sites::gives_corners(h));
+    // And `LEONIDA_SHADOW_MASKS_PAIRS` for the three shadow-mask programs it tries in lane
+    // pairs (on any host: a host of 64-lane waves can still take the forms of 32 lanes,
+    // `lower::with_forced_wave32`).
+    let digest = shadow_masks_pairs_keyed(digest, shadow_masks_pairs_of(h, shadow_masks_pairs_on()));
     // And the ray-tracing diagnostics switched on, for those programs too.
     rt_diagnostics_keyed(digest, rt_diagnostics_of(h, super::sites::rt_diagnostics()))
 }
@@ -1142,6 +1198,29 @@ mod tests {
         assert_ne!(marked, digest);
         assert_ne!(cube_grads_keyed(NO_RULES, true, true), NO_RULES);
         assert_ne!(cube_grads_keyed(NO_RULES, true, true), marked);
+    }
+
+    /// `LEONIDA_SHADOW_MASKS_PAIRS` names only the three shadow-mask programs, each a `WaveWide`
+    /// entry of `WHOLE`, and marks their keys only where it is on: every other key stays as it
+    /// was.
+    #[test]
+    fn the_shadow_masks_pairs_switch_keys_only_its_three_programs() {
+        for h in SHADOW_MASKS {
+            assert_eq!(rule_of(h), Some(Rule::WaveWide), "{h:016x}");
+            assert!(shadow_masks_pairs_of(h, true));
+            assert!(!shadow_masks_pairs_of(h, false));
+        }
+        for &(h, _) in WHOLE.iter().filter(|e| !SHADOW_MASKS.contains(&e.0)) {
+            assert!(!shadow_masks_pairs_of(h, true), "{h:016x}");
+        }
+        let digest = [7u8; 32];
+        assert_eq!(shadow_masks_pairs_keyed(digest, false), digest);
+        let marked = shadow_masks_pairs_keyed(digest, true);
+        assert_ne!(marked, digest);
+        assert_ne!(marked, cube_grads_keyed(digest, true, true));
+        for (v, on) in [(None, false), (Some("0"), false), (Some(""), false), (Some("1"), true), (Some(" On "), true), (Some("YES"), true)] {
+            assert_eq!(switch_asked(v), on, "{v:?}");
+        }
     }
 
     /// `LEONIDA_RT_DEGENERATE_NORMAL` marks the key only where it is on and the program's sites
