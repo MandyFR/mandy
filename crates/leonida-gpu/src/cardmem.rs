@@ -438,6 +438,16 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
+/// The figures of the last look, if it is under a second old, without
+/// asking the system and without waiting: `None` while another thread
+/// looks. For a thread off the frame (`crate::agetrim`) that must never
+/// make a frame's thread wait for it.
+pub(crate) fn figures_held() -> Option<Figures> {
+    let l = LOOK.try_lock().ok()?;
+    l.at.filter(|at| at.elapsed() < Duration::from_secs(1))?;
+    l.figures
+}
+
 /// The texture detail the player asked for (`leonida_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is
