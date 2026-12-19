@@ -2243,9 +2243,17 @@ mod tests {
         let write = |at: usize| unsafe { ((base + at) as *mut u8).write_volatile(1) };
         write(0);
         write(2 * PAGE + 5);
+        // The journal is the process's and never forgets a page: memory
+        // another test released at this address (VirtualAlloc gives it
+        // again) may still be listed, as written at an older asking. Only
+        // this asking's entries are ours to name.
+        let at_asking = |list: &[(usize, u64)], now: u64| -> Vec<usize> {
+            assert!(list.iter().all(|&(p, w)| p >= base / PAGE && p < (base + LEN) / PAGE && w <= now), "{list:?}");
+            list.iter().filter(|&&(_, w)| w == now).map(|&(p, _)| p).collect()
+        };
         let mut list = vec![(usize::MAX, 7u64); 9];
         let now = writes_into(base, base + LEN, &mut list).expect("write-watched memory");
-        assert_eq!(list, [(base / PAGE, now), (base / PAGE + 2, now)]);
+        assert_eq!(at_asking(&list, now), [base / PAGE, base / PAGE + 2]);
         // Nothing written since: the journal's answer, as `writes` gives it.
         let (later, fresh) = writes(base, base + LEN).unwrap();
         assert!(later > now);
@@ -2253,7 +2261,8 @@ mod tests {
         // A page written again, asked into the same list over a part.
         write(2 * PAGE);
         let at = writes_into(base + PAGE, base + LEN, &mut list).unwrap();
-        assert_eq!(list, [(base / PAGE + 2, at)]);
+        assert_eq!(at_asking(&list, at), [base / PAGE + 2]);
+        assert!(!list.iter().any(|&(p, _)| p == base / PAGE), "cut to the range");
         assert_eq!(writes(base + PAGE, base + LEN).unwrap().1, list);
         // SAFETY: the memory made above.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
