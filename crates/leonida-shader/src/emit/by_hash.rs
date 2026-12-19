@@ -771,7 +771,23 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // And `LEONIDA_RT_DEGENERATE_NORMAL` where the program's sites give the committed
     // triangle's corners (`sites::gives_corners`): every other program keeps its key.
     let on = super::sites::degenerate_normal();
-    degenerate_normal_keyed(digest, on, on && super::sites::gives_corners(h))
+    let digest = degenerate_normal_keyed(digest, on, on && super::sites::gives_corners(h));
+    // And `LEONIDA_RT_STAND_IN_CORNERS` for those programs too.
+    let on = super::sites::stand_in_corners();
+    stand_in_corners_keyed(digest, on, on && super::sites::gives_corners(h))
+}
+
+/// `digest` ([`rules_for`]) with `LEONIDA_RT_STAND_IN_CORNERS` (`sites::stand_in_corners`, `on`
+/// or not) for a program whose sites give the committed triangle's corners (`corners`):
+/// marked where the switch is on and changes the program, as it was elsewhere.
+fn stand_in_corners_keyed(digest: [u8; 32], on: bool, corners: bool) -> [u8; 32] {
+    if !(on && corners) {
+        return digest;
+    }
+    let mut f = blake3::Hasher::new();
+    f.update(&digest);
+    f.update(b"LEONIDA_RT_STAND_IN_CORNERS=1");
+    *f.finalize().as_bytes()
 }
 
 /// `digest` ([`rules_for`]) with `LEONIDA_RT_DEGENERATE_NORMAL` (`sites::degenerate_normal`,
@@ -1110,6 +1126,20 @@ mod tests {
         let marked = degenerate_normal_keyed(digest, true, true);
         assert_ne!(marked, digest);
         assert_ne!(marked, cube_grads_keyed(digest, true, true));
+    }
+
+    /// `LEONIDA_RT_STAND_IN_CORNERS` marks the key only where it is on and the program's sites
+    /// give the committed triangle's corners, and not as the degenerate-normal switch does.
+    #[test]
+    fn the_stand_in_corners_switch_keys_only_the_programs_it_changes() {
+        let digest = [7u8; 32];
+        assert_eq!(stand_in_corners_keyed(digest, false, false), digest);
+        assert_eq!(stand_in_corners_keyed(digest, false, true), digest);
+        assert_eq!(stand_in_corners_keyed(digest, true, false), digest);
+        let marked = stand_in_corners_keyed(digest, true, true);
+        assert_ne!(marked, digest);
+        assert_ne!(marked, degenerate_normal_keyed(digest, true, true));
+        assert_ne!(stand_in_corners_keyed(degenerate_normal_keyed(digest, true, true), true, true), marked);
     }
 
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names

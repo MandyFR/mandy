@@ -79,6 +79,12 @@ fn build() -> &'static [u8; 32] {
                  (only the programs whose ray queries give the corners are translated again)"
             );
         }
+        if leonida_shader::emit::sites::stand_in_corners() {
+            tracing::info!(
+                "LEONIDA_RT_STAND_IN_CORNERS: on: every hit triangle takes the stand-in corners, none from the copy of the positions \
+                 (a diagnostic; only the programs whose ray queries give the corners are translated again)"
+            );
+        }
         let mut hash = blake3::Hasher::new();
         for source in leonida_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
             hash.update(&(source.len() as u64).to_le_bytes());

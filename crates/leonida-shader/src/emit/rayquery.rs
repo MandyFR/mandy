@@ -330,11 +330,19 @@ impl<'a> Lower<'a> {
     /// triangle past the copy's counts), the stand-in corners ([`Self::synthetic_triangle`]);
     /// with `LEONIDA_RT_DEGENERATE_NORMAL` ([`sites::degenerate_normal`]) also where the copy's
     /// corners make no normal ([`guard_corners`]). Nothing is read unless the counts before it
-    /// say it is in the copy. Ends in a block of its own (`self.cur`).
+    /// say it is in the copy. With `LEONIDA_RT_STAND_IN_CORNERS` ([`sites::stand_in_corners`],
+    /// a diagnostic) the stand-in corners always, and nothing read from the copy. Ends in a
+    /// block of its own (`self.cur`).
     fn committed_corners(&mut self, rq: V, hit: V, view: u32) -> [V; 9] {
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
         let c = self.cur;
         let stand_in = self.synthetic_triangle(c, rq);
+        if sites::stand_in_corners() {
+            let join = self.s.m.new_block();
+            self.s.m.terminate(c, Term::Br(join));
+            self.cur = join;
+            return stand_in;
+        }
         let array = self.s.root_uav_handle(sites::SLOT_INSTANCES + view as u8);
         let pool = self.s.root_uav_handle(sites::SLOT_POOL);
         let (undef, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
@@ -419,8 +427,10 @@ impl<'a> Lower<'a> {
     /// the corners p, q, r its three loads give is (p - q) x (r - q) (q its triangle's first
     /// corner, p the second, r the third): here -A x (B - A) = -n, facing the ray's origin as
     /// a front face's does, which the title then turns by the hit kind. A direction of no
-    /// length (or not finite) gives three zero corners; with `LEONIDA_RT_DEGENERATE_NORMAL`
-    /// ([`sites::degenerate_normal`]) the triangle of the direction +z instead ([`unit_or_axis`]).
+    /// length (or not finite) makes n zero, and the basis of n = 0 is A = (1, 0, 0),
+    /// B = (0, 1, 0): the triangle of the direction +z, never three zero corners. With
+    /// `LEONIDA_RT_DEGENERATE_NORMAL` ([`sites::degenerate_normal`]) n is +z there
+    /// ([`unit_or_axis`]), which gives the same three corners.
     fn synthetic_triangle(&mut self, c: usize, rq: V) -> [V; 9] {
         let f32t = self.s.t.f32;
         let zero = self.s.m.f32(0);
@@ -1028,8 +1038,9 @@ fn guard_corners(s: &mut crate::emit::shader::Shader, block: usize, real: [V; 9]
 
 /// The unit direction `n` of [`Lower::synthetic_triangle`], in block `c`: with `on`
 /// (`LEONIDA_RT_DEGENERATE_NORMAL`) +z where the direction was not `valid` (of no length or not
-/// finite, `n` then zero), so that its three corners make a normal; off, `n` itself and nothing
-/// emitted.
+/// finite, `n` then zero); off, `n` itself and nothing emitted. The corners do not change: the
+/// basis of a zero `n` is already that of +z (`Lower::synthetic_triangle`): this changes the
+/// emitted code, not its result.
 fn unit_or_axis(s: &mut crate::emit::shader::Shader, c: usize, n: [V; 3], valid: V, on: bool) -> [V; 3] {
     if !on {
         return n;
@@ -1399,13 +1410,13 @@ mod ray_valid_tests {
 }
 #[cfg(test)]
 mod tests {
-    /// [`super::Lower::synthetic_triangle`]'s corners, as floats.
+    /// [`super::Lower::synthetic_triangle`]'s corners, as floats: a direction of no length or
+    /// not finite gives n zero, as the emitted selects do, not three zero corners.
     fn corners(direction: [f32; 3]) -> [[f32; 3]; 3] {
         let len2: f32 = direction.iter().map(|v| v * v).sum();
-        if !(len2 > 0.0 && len2 < f32::INFINITY) {
-            return [[0.0; 3]; 3];
-        }
-        let n = direction.map(|v| v * len2.max(1.0e-30).sqrt().recip());
+        let valid = len2 > 0.0 && len2 < f32::INFINITY;
+        let scale = if valid { len2.max(1.0e-30).sqrt().recip() } else { 0.0 };
+        let n = direction.map(|v| if valid { v * scale } else { 0.0 });
         let sign = if n[2] >= 0.0 { 1.0 } else { -1.0 };
         let a = -1.0 / (sign + n[2]);
         let b = n[0] * n[1] * a;
@@ -1461,7 +1472,15 @@ mod tests {
             let n = d.map(|v| v / dot(d, d).sqrt());
             assert!((0..3).all(|k| (normal[k] + n[k]).abs() < 1.0e-4), "{normal:?} does not face the origin for {d:?}");
         }
-        assert!(corners([0.0; 3]).into_iter().flatten().all(|v| v == 0.0));
-        assert!(corners([f32::INFINITY, 0.0, 0.0]).into_iter().flatten().all(|v| v == 0.0));
+        // A direction of no length or not finite: the triangle of +z (n zero gives its basis),
+        // with a normal, never three zero corners.
+        let axis = corners([0.0, 0.0, 1.0]);
+        for d in [[0.0; 3], [f32::INFINITY, 0.0, 0.0], [f32::NAN, 1.0, 0.0], [f32::MAX, f32::MAX, 0.0]] {
+            let got = corners(d);
+            assert_eq!(got, axis, "{d:?}");
+            assert_eq!(got, [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], "{d:?}");
+            let [p, q, r] = got;
+            assert_eq!(cross(sub(p, q), sub(r, q)), [0.0, 0.0, -1.0], "{d:?}");
+        }
     }
 }
