@@ -602,6 +602,12 @@ fn in_place_state() -> String {
         }
         state.push_str(&line);
     }
+    if let Some(line) = crate::heapfeed::light_line() {
+        if !state.is_empty() {
+            state.push('\n');
+        }
+        state.push_str(&line);
+    }
     state
 }
 
@@ -1020,6 +1026,19 @@ mod tests {
             force_line(&["A", "B"]).as_deref(),
             Some("the fed heap's writes, in force: A, B")
         );
+    }
+
+    /// The light counters' state (`crate::heapfeed::light_line`: nothing
+    /// without `LEONIDA_FED_LIGHT_COUNTERS` in force) goes on the line after
+    /// the switches in force.
+    #[test]
+    fn the_light_counters_state_follows_the_switches_in_force() {
+        let source = include_str!("copyshare.rs").replace("\r\n", "\n");
+        let from = source.find("\nfn in_place_state() -> String {\n").expect("the state");
+        let state = &source[from..from + source[from..].find("\n}\n").expect("its end")];
+        let force = state.find("force_line(&crate::heapfeed::in_force())").expect("the switches in force");
+        let light = state.find("crate::heapfeed::light_line()").expect("the light counters' state");
+        assert!(force < light, "{state}");
     }
 
     /// What the threads that submit spent (`crate::submitpath`), per frame,

@@ -1403,8 +1403,16 @@ static LIGHT: AtomicBool = AtomicBool::new(false);
 /// The process's light counts ([`Light`]).
 static LIGHT_COUNTS: Light = Light::new();
 
-/// The stripes of a [`Light`] a thread can own; one more is shared.
+/// The stripes of a [`Light`] a thread can own, one bit each of
+/// [`Light::claimed`]; one more is shared.
 const LIGHT_STRIPES: usize = 64;
+const _: () = assert!(LIGHT_STRIPES == u64::BITS as usize);
+
+#[cfg(test)]
+thread_local! {
+    /// The looks for a free stripe this thread made ([`Light::claim`]).
+    static CLAIMS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// The places of a stripe: those of [`COUNTS`], then those of [`WROTE`]
 /// from [`WROTE_AT`], as a batch's tally numbers them.
@@ -1422,14 +1430,20 @@ struct Stripe([AtomicU64; PLACES]);
 /// at a time, which adds with a plain load and store, and the reader only
 /// loads. A thread claims a stripe at its first count and gives it back
 /// when it ends ([`Owned`]); past [`LIGHT_STRIPES`] threads, the last
-/// stripe is shared and counted with locked adds, as before. The counts
-/// take no part in any order: the writes in flight ([`IN_FLIGHT`]) and the
-/// store fence are what a submission waits for, and stay as they were.
+/// stripe is shared and counted with locked adds, as before. An
+/// announcement's counts are made after its store fence; a batch's, piece
+/// by piece while the batch is written, on the enqueueing thread (the
+/// helper threads count nothing). The counts take no part in any order:
+/// the writes in flight ([`IN_FLIGHT`]) and the store fence are what a
+/// submission waits for, and stay as they were.
 struct Light {
     /// [`LIGHT_STRIPES`] stripes a thread owns, then the shared one.
     stripes: [Stripe; LIGHT_STRIPES + 1],
-    /// Whether a thread owns each stripe.
-    claimed: [AtomicBool; LIGHT_STRIPES],
+    /// Bit `i`: a thread owns stripe `i`.
+    claimed: AtomicU64,
+    /// Stripes given back since the start: a thread that found none free
+    /// looks again only once this has moved ([`Light::here`]).
+    given: AtomicU64,
     /// The sums of the last take ([`Light::taken`]): the stripes are never
     /// cleared, since a reader that cleared one could lose a count its
     /// owner was adding.
@@ -1440,7 +1454,8 @@ impl Light {
     const fn new() -> Light {
         Light {
             stripes: [const { Stripe([const { AtomicU64::new(0) }; PLACES]) }; LIGHT_STRIPES + 1],
-            claimed: [const { AtomicBool::new(false) }; LIGHT_STRIPES],
+            claimed: AtomicU64::new(0),
+            given: AtomicU64::new(0),
             last: Mutex::new([0; PLACES]),
         }
     }
@@ -1448,11 +1463,16 @@ impl Light {
     /// A stripe no thread owns, now claimed; [`LIGHT_STRIPES`] (the shared
     /// one) if every stripe is owned.
     fn claim(&self) -> usize {
-        for (i, claimed) in self.claimed.iter().enumerate() {
+        #[cfg(test)]
+        CLAIMS.set(CLAIMS.get() + 1);
+        let mut map = self.claimed.load(Ordering::Relaxed);
+        while map != u64::MAX {
+            let i = (!map).trailing_zeros() as usize;
             // (`Acquire`: the last owner's counts, given back with
             // `Release`, are seen before this thread adds to them.)
-            if !claimed.load(Ordering::Relaxed) && claimed.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                return i;
+            match self.claimed.compare_exchange_weak(map, map | 1 << i, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => return i,
+                Err(now) => map = now,
             }
         }
         LIGHT_STRIPES
@@ -1460,28 +1480,39 @@ impl Light {
 
     /// Stripe `i`'s owner gives it back, its counts kept.
     fn give_back(&self, i: usize) {
-        self.claimed[i].store(false, Ordering::Release);
+        self.claimed.fetch_and(!(1u64 << i), Ordering::Release);
+        // (After the bit: a thread that finds this count moved, with
+        // `Acquire`, finds the bit cleared.)
+        self.given.fetch_add(1, Ordering::Release);
     }
 
     /// Where this thread counts: the stripe it owns, claimed at its first
     /// count; the shared one if none is free, if the thread is ending, or
-    /// if it owns one of another `Light` (tests).
+    /// if it owns one of another `Light` (tests). A thread that found none
+    /// free looks again only once a stripe has been given back since, not
+    /// at each count.
     #[inline]
     fn here(&'static self) -> Here {
         let i = OWNED
             .try_with(|owned| match owned.0.get() {
-                Some((light, i)) if std::ptr::eq(light, self) => i,
-                Some(_) => LIGHT_STRIPES,
-                None => {
-                    let i = self.claim();
-                    if i < LIGHT_STRIPES {
-                        owned.0.set(Some((self, i)));
-                    }
-                    i
+                Some((light, i, given)) if std::ptr::eq(light, self) => {
+                    if i < LIGHT_STRIPES || self.given.load(Ordering::Acquire) == given { i } else { self.claimed_for(owned) }
                 }
+                Some(_) => LIGHT_STRIPES,
+                None => self.claimed_for(owned),
             })
             .unwrap_or(LIGHT_STRIPES);
         Here { stripe: &self.stripes[i], owned: i < LIGHT_STRIPES }
+    }
+
+    /// A stripe claimed for this thread, or [`LIGHT_STRIPES`] if none is
+    /// free, kept in `owned` with the give-backs counted before the look.
+    #[cold]
+    fn claimed_for(&'static self, owned: &Owned) -> usize {
+        let given = self.given.load(Ordering::Acquire);
+        let i = self.claim();
+        owned.0.set(Some((self, i, given)));
+        i
     }
 
     /// What was counted since the last take, at each place: the sum of
@@ -1502,12 +1533,15 @@ impl Light {
 }
 
 /// The stripe this thread owns in a [`Light`], given back when the thread
-/// ends.
-struct Owned(std::cell::Cell<Option<(&'static Light, usize)>>);
+/// ends; or [`LIGHT_STRIPES`] when it found none free, with the count of
+/// stripes given back at that look ([`Light::here`]).
+struct Owned(std::cell::Cell<Option<(&'static Light, usize, u64)>>);
 
 impl Drop for Owned {
     fn drop(&mut self) {
-        if let Some((light, i)) = self.0.take() {
+        if let Some((light, i, _)) = self.0.take()
+            && i < LIGHT_STRIPES
+        {
             light.give_back(i);
         }
     }
@@ -1556,6 +1590,29 @@ fn tally_into(here: Option<Here>, at: usize, n: u64) {
 /// The frame line's counts `c` ([`COUNTS`]) and `wrote` ([`WROTE`]), taken
 /// from the counts every writer shares, with what `light` counted since the
 /// last line added at each place.
+/// The light counters' state, for the copy queue's minute line: the
+/// stripes owned now, and the writes in place counted since the start on
+/// stripes of their threads' own and on the shared one (the place
+/// [`WROTE_AT`], what "written in place" counts). A run can tell from it
+/// that the light path ran, and how much of it went to the shared stripe.
+fn light_line_of(light: &Light) -> String {
+    let owned = light.claimed.load(Ordering::Relaxed).count_ones();
+    let writes = |stripes: &[Stripe]| stripes.iter().fold(0u64, |sum, s| sum.wrapping_add(s.0[WROTE_AT].load(Ordering::Relaxed)));
+    format!(
+        "the fed heap's light counters (LEONIDA_FED_LIGHT_COUNTERS): {owned} of {LIGHT_STRIPES} stripes owned; writes in place since \
+         the start on own stripes {}, on the shared one {}",
+        writes(&light.stripes[..LIGHT_STRIPES]),
+        writes(&light.stripes[LIGHT_STRIPES..]),
+    )
+}
+
+/// [`light_line_of`] of the process's light counts where the switch is in
+/// force (`crate::copyshare`'s minute line, after the switches in force);
+/// nothing where it is not.
+pub(crate) fn light_line() -> Option<String> {
+    LIGHT.load(Ordering::Relaxed).then(|| light_line_of(&LIGHT_COUNTS))
+}
+
 fn with_light(light: &Light, mut c: [u64; 2 * EVENTS + 6], mut wrote: [u64; 5]) -> ([u64; 2 * EVENTS + 6], [u64; 5]) {
     let taken = light.taken();
     for (count, light) in c.iter_mut().zip(&taken[..WROTE_AT]) {
@@ -6433,6 +6490,7 @@ mod tests {
                 "the unlocked write first"
             );
             at("let wide = WIDE.load(Ordering::Relaxed);");
+            // Pins the announcement's light counts as the first fill decided them (M13); exact text, so a reflow breaks it on purpose.
             at("let light = LIGHT.load(Ordering::Relaxed).then_some(&LIGHT_COUNTS);");
             at("with_cards_own_here(|own| write_unlocked(card, guard, noted, light, wide, own, start, address.max(start), end.min(stop), event));\n        return;");
             at("lock: &FEED,\n        flight: &IN_FLIGHT,\n        unlocked,\n        noted: (unlocked && crate::cardzones::times()).then_some(NOTES),\n        staged: &STAGED,");
@@ -6614,7 +6672,7 @@ mod tests {
             .join()
             .expect("a thread");
             assert!(owned, "the thread owned a stripe");
-            assert!(L.claimed.iter().all(|c| !c.load(Ordering::SeqCst)), "given back at the thread's end");
+            assert_eq!(L.claimed.load(Ordering::SeqCst), 0, "given back at the thread's end");
             let taken = L.taken();
             assert_eq!((taken[3], taken[WROTE_AT]), (5, 7));
             assert!(std::thread::spawn(|| {
@@ -6783,7 +6841,10 @@ mod tests {
                 lists_met(&FLIGHT, true, true);
                 SENT.store(true, Ordering::SeqCst);
             });
-            until(|| FLIGHT.waiters.load(Ordering::SeqCst) == 1 || SENT.load(Ordering::SeqCst));
+            assert!(
+                until(|| FLIGHT.waiters.load(Ordering::SeqCst) == 1 || SENT.load(Ordering::SeqCst)),
+                "the submission neither waited nor went on"
+            );
             assert!(!SENT.load(Ordering::SeqCst), "the submission went on with a write not yet fenced");
             GO.store(true, Ordering::SeqCst);
             submission.join().expect("the submission");
@@ -6853,12 +6914,15 @@ mod tests {
             let code = code();
             let add = item(&code, "\n    fn add(self, at: usize, n: u64) {", "\n    }\n");
             let at = |what: &str| add.find(what).unwrap_or_else(|| panic!("`{what}` in {add}"));
+            // Pins the owned arm as a plain load and store, the shared arm as the one locked add (M10); exact text, so a reflow breaks it on purpose.
             assert!(at("if self.owned {") < at("c.store(c.load(Ordering::Relaxed).wrapping_add(n), Ordering::Relaxed);"), "{add}");
             assert!(at("c.store(c.load(Ordering::Relaxed).wrapping_add(n), Ordering::Relaxed);") < at("} else {"), "{add}");
             assert!(at("} else {") < at("c.fetch_add(n, Ordering::Relaxed);"), "{add}");
             assert_eq!(add.matches("fetch_add").count(), 1, "the shared stripe's add alone is locked: {add}");
-            assert!(item(&code, "\n    fn give_back(&self, i: usize) {", "\n    }\n").contains("self.claimed[i].store(false, Ordering::Release);"));
-            assert!(item(&code, "\n    fn claim(&self) -> usize {", "\n    }\n").contains("compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)"));
+            // Pins the give-back's Release (M6a), which x86 compiles as a Relaxed one; exact text, so a reflow breaks it on purpose.
+            assert!(item(&code, "\n    fn give_back(&self, i: usize) {", "\n    }\n").contains("self.claimed.fetch_and(!(1u64 << i), Ordering::Release);"));
+            // Pins the claim's Acquire exchange (M6b), which x86 compiles as a Relaxed one; exact text, so a reflow breaks it on purpose.
+            assert!(item(&code, "\n    fn claim(&self) -> usize {", "\n    }\n").contains("self.claimed.compare_exchange_weak(map, map | 1 << i, Ordering::Acquire, Ordering::Relaxed)"));
             let write = item(&code, "\nfn write_unlocked(", "\n}\n");
             let at = |what: &str| write.find(what).unwrap_or_else(|| panic!("`{what}` in {write}"));
             assert!(at("crate::cardwrite::fence();") < at("drop(guard);"), "{write}");
@@ -6871,12 +6935,133 @@ mod tests {
             // (Named apart: `crate::host`'s test finds the frame line's head once in this file.)
             let line = item(&code, &format!("\npub(crate) fn {}(frames: f64) {{", "line"), "\n}\n");
             let at = |what: &str| line.find(what).unwrap_or_else(|| panic!("`{what}` in {line}"));
+            // Pins the frame line's merge of the light take (M14); exact text, so a reflow breaks it on purpose.
             let merged = "let (c, wrote) = if LIGHT.load(Ordering::Relaxed) { with_light(&LIGHT_COUNTS, c, wrote) } else { (c, wrote) };";
             assert!(at("let wrote = WROTE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));") < at(merged), "{line}");
             assert!(at(merged) < at("let fed = fed_minute(fed_counts(&c), wrote,"), "{line}");
             assert!(item(&code, "\npub(crate) fn in_force() -> Vec<&'static str> {", "\n}\n")
                 .contains("if LIGHT.load(Ordering::Relaxed) {\n        switches.push(\"LEONIDA_FED_LIGHT_COUNTERS\");\n    }"));
             assert_eq!(code.matches("LIGHT.store(").count(), 1, "set in the first fill alone");
+            // The minute line's state of the light counters, said only where the switch is in force.
+            assert!(item(&code, "\npub(crate) fn light_line() -> Option<String> {", "\n}\n").contains("LIGHT.load(Ordering::Relaxed).then(|| light_line_of(&LIGHT_COUNTS))"));
+        }
+
+        /// A thread that found no stripe free counts on the shared one and
+        /// does not look for a free stripe at each count: it looks again
+        /// only once a stripe has been given back, and then takes it.
+        #[test]
+        fn an_overflow_thread_claims_once_until_a_stripe_is_given_back() {
+            static L: Light = Light::new();
+            for i in 0..LIGHT_STRIPES {
+                assert_eq!(L.claim(), i);
+            }
+            let (looked, back) = (Arc::new(std::sync::Barrier::new(2)), Arc::new(std::sync::Barrier::new(2)));
+            let thread = {
+                let (looked, back) = (looked.clone(), back.clone());
+                std::thread::spawn(move || {
+                    let claims = CLAIMS.get();
+                    for _ in 0..1000 {
+                        let here = L.here();
+                        assert!(!here.owned, "none free: the shared stripe");
+                        here.add(WROTE_AT, 1);
+                    }
+                    let while_none_free = CLAIMS.get() - claims;
+                    looked.wait();
+                    back.wait();
+                    let here = L.here();
+                    for _ in 0..1000 {
+                        L.here().add(WROTE_AT, 1);
+                    }
+                    (while_none_free, CLAIMS.get() - claims, here.owned, std::ptr::eq(here.stripe, &L.stripes[5]))
+                })
+            };
+            looked.wait();
+            L.give_back(5);
+            back.wait();
+            assert_eq!(
+                thread.join().expect("the thread"),
+                (1, 2, true, true),
+                "one look while none was free, one more after the give-back, then the stripe given back"
+            );
+            assert_eq!(L.taken()[WROTE_AT], 2000);
+        }
+
+        /// The minute line's state of the light counters: the stripes owned
+        /// now, and the writes in place counted since the start on stripes
+        /// of their threads' own and on the shared one, the take aside;
+        /// under 200 characters with its indent, whatever the counts.
+        #[test]
+        fn the_light_line_says_the_stripes_owned_and_where_the_writes_were_counted() {
+            static L: Light = Light::new();
+            let line = |own: u64, shared: u64, owned: u32| {
+                format!(
+                    "the fed heap's light counters (LEONIDA_FED_LIGHT_COUNTERS): {owned} of 64 stripes owned; writes in place since the \
+                     start on own stripes {own}, on the shared one {shared}"
+                )
+            };
+            assert_eq!(light_line_of(&L), line(0, 0, 0));
+            assert!(std::thread::spawn(|| {
+                let here = L.here();
+                here.add(WROTE_AT, 5);
+                here.add(WROTE_AT + 1, 999);
+                here.owned
+            })
+            .join()
+            .expect("a thread"));
+            assert_eq!(light_line_of(&L), line(5, 0, 0), "the thread ended: its stripe given back, its counts kept");
+            for _ in 0..LIGHT_STRIPES {
+                assert!(L.claim() < LIGHT_STRIPES);
+            }
+            assert!(!std::thread::spawn(|| {
+                let here = L.here();
+                here.add(WROTE_AT, 3);
+                here.owned
+            })
+            .join()
+            .expect("a thread"));
+            assert_eq!(light_line_of(&L), line(5, 3, 64));
+            let _ = L.taken();
+            assert_eq!(light_line_of(&L), line(5, 3, 64), "since the start: a take changes nothing");
+            Here { stripe: &L.stripes[7], owned: true }.add(WROTE_AT, u64::MAX / 2);
+            Here { stripe: &L.stripes[LIGHT_STRIPES], owned: false }.add(WROTE_AT, u64::MAX / 2);
+            assert!(light_line_of(&L).len() + 2 <= 200, "{}", light_line_of(&L));
+        }
+
+        /// (From the second review.) More light writers than in-flight
+        /// shards at once: at least two share a shard, and every entry and
+        /// leave still counts: the count of writes in flight comes back to
+        /// 0 (a leave by plain load and store would lose some).
+        #[test]
+        fn light_writers_sharing_in_flight_shards_leave_the_count_empty() {
+            static L: Light = Light::new();
+            static FLIGHT: WritesInFlight = WritesInFlight::new();
+            const THREADS: usize = 2 * IN_FLIGHT_SHARDS + 1;
+            const EACH: usize = 2000;
+            const PIECE: usize = 64;
+            let _counted = counted();
+            let title: &'static [u8] = leaked(THREADS * PIECE, |i| (i * 7 + 3) as u8);
+            let (card, bytes) = a_card(title.len());
+            let start = title.as_ptr() as usize;
+            let go = Arc::new(std::sync::Barrier::new(THREADS));
+            let writers: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let go = go.clone();
+                    std::thread::spawn(move || {
+                        go.wait();
+                        let from = start + t * PIECE;
+                        for _ in 0..EACH {
+                            write_unlocked(card, FLIGHT.enter(), None, Some(&L), false, &[], start, from, from + PIECE, Event::RecordPool);
+                        }
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().expect("a writer");
+            }
+            assert!(bytes == title, "every byte landed");
+            let left: Vec<usize> = FLIGHT.shards.iter().flat_map(|s| s.0.iter().map(|c| c.load(Ordering::SeqCst))).collect();
+            assert!(left.iter().all(|&n| n == 0), "the count of writes in flight came back to 0: {left:?}");
+            assert_eq!(L.taken()[WROTE_AT], (THREADS * EACH) as u64);
         }
     }
 

@@ -251,10 +251,12 @@ pub(crate) fn fed_inplace_avx2() -> bool {
 }
 
 /// Whether, where the fed graphics heap is written in place with no lock of
-/// the feed's, each writing thread counts what it wrote (the ranges and bytes
-/// of the frame line and of the copy queue's minute line) in a stripe of
-/// counters of its own, with plain loads and stores, instead of with locked
-/// adds on counters every announcing thread shares
+/// the feed's, each thread that counts what was written (the announcing
+/// thread, and the enqueueing thread for its batch's pieces; the helper
+/// threads count nothing) counts the ranges and bytes of the frame line and
+/// of the copy queue's minute line in a stripe of counters of its own, with
+/// plain loads and stores, instead of with locked adds on counters every
+/// announcing thread shares
 /// (`LEONIDA_FED_LIGHT_COUNTERS`, `crate::heapfeed` `Light`; off by default
 /// until measured in game, `1` turns it on). The counts read the same either
 /// way; the writes in flight, their store fence and the submissions' wait
