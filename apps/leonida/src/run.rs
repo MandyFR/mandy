@@ -264,6 +264,9 @@ pub fn run(
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::no_vignette(&hash, image.base());
+    if let Some(line) = leonida_shader::emit::reflect::summary() {
+        tracing::info!("{line}");
+    }
     crate::hooks::rain_height_range(&hash, image.base());
     crate::instance_list::install(&hash, image.base(), image.info().size_of_image as usize);
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
