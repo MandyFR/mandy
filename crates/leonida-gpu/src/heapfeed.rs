@@ -1587,9 +1587,6 @@ fn tally_into(here: Option<Here>, at: usize, n: u64) {
     }
 }
 
-/// The frame line's counts `c` ([`COUNTS`]) and `wrote` ([`WROTE`]), taken
-/// from the counts every writer shares, with what `light` counted since the
-/// last line added at each place.
 /// The light counters' state, for the copy queue's minute line: the
 /// stripes owned now, and the writes in place counted since the start on
 /// stripes of their threads' own and on the shared one (the place
@@ -1613,6 +1610,9 @@ pub(crate) fn light_line() -> Option<String> {
     LIGHT.load(Ordering::Relaxed).then(|| light_line_of(&LIGHT_COUNTS))
 }
 
+/// The frame line's counts `c` ([`COUNTS`]) and `wrote` ([`WROTE`]), taken
+/// from the counts every writer shares, with what `light` counted since the
+/// last line added at each place.
 fn with_light(light: &Light, mut c: [u64; 2 * EVENTS + 6], mut wrote: [u64; 5]) -> ([u64; 2 * EVENTS + 6], [u64; 5]) {
     let taken = light.taken();
     for (count, light) in c.iter_mut().zip(&taken[..WROTE_AT]) {
@@ -6944,6 +6944,37 @@ mod tests {
             assert_eq!(code.matches("LIGHT.store(").count(), 1, "set in the first fill alone");
             // The minute line's state of the light counters, said only where the switch is in force.
             assert!(item(&code, "\npub(crate) fn light_line() -> Option<String> {", "\n}\n").contains("LIGHT.load(Ordering::Relaxed).then(|| light_line_of(&LIGHT_COUNTS))"));
+        }
+
+        /// A give-back counts itself in `given` after its bit is cleared, with
+        /// `Release`: a thread that finds the count moved finds the bit
+        /// cleared (counted first, a look could find the bit still set and
+        /// keep the new count, and stay on the shared stripe while a stripe
+        /// is free; the overflow test's barriers cannot show that race).
+        #[test]
+        fn a_give_back_is_counted_after_its_bit_is_cleared() {
+            let code = code();
+            let back = item(&code, "\n    fn give_back(&self, i: usize) {", "\n    }\n");
+            // Pins the bit cleared before `given` is counted, the count with Release (x86 compiles it as Relaxed); exact text, so a reflow breaks it on purpose.
+            let cleared = back.find("self.claimed.fetch_and(!(1u64 << i), Ordering::Release);").unwrap_or_else(|| panic!("{back}"));
+            let counted = back.find("self.given.fetch_add(1, Ordering::Release);").unwrap_or_else(|| panic!("{back}"));
+            assert!(cleared < counted, "{back}");
+        }
+
+        /// A look reads `given` with `Acquire` before it claims, and a count
+        /// compares it with `Acquire` too: a give-back the look did not see
+        /// makes the next count look again (read after the claim, a
+        /// give-back between the two would be lost until the next one).
+        #[test]
+        fn a_look_reads_the_give_backs_before_it_claims() {
+            let code = code();
+            let look = item(&code, "\n    fn claimed_for(&'static self, owned: &Owned) -> usize {", "\n    }\n");
+            // Pins `given` read with Acquire before the claim; exact text, so a reflow breaks it on purpose.
+            let read = look.find("let given = self.given.load(Ordering::Acquire);").unwrap_or_else(|| panic!("{look}"));
+            let claim = look.find("let i = self.claim();").unwrap_or_else(|| panic!("{look}"));
+            assert!(read < claim, "{look}");
+            // Pins the count's comparison with Acquire (x86 compiles it as Relaxed); exact text, so a reflow breaks it on purpose.
+            assert!(item(&code, "\n    fn here(&'static self) -> Here {", "\n    }\n").contains("self.given.load(Ordering::Acquire) == given"));
         }
 
         /// A thread that found no stripe free counts on the shared one and
