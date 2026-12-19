@@ -148,6 +148,7 @@ pub mod query;
 pub mod queue;
 mod queues;
 pub mod reflex;
+mod reflex_cpu;
 pub mod regions;
 mod residency;
 pub mod resource;
