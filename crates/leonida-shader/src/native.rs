@@ -175,6 +175,9 @@ impl NativeProgram {
     pub fn patched_code(&self) -> Vec<u8> {
         let mut code = self.code.clone();
         crate::emit::by_hash::replace_code(&mut code);
+        // (the reflections' chain, when `LEONIDA_REFLECT_FILL_TRACED` asks: after the rules,
+        // the code as stored kept for the rules keyed by it; `crate::emit::reflect_chain`)
+        crate::emit::reflect_chain::apply(self, &mut code);
         if let StageIo::Ps { patches, .. } = &self.io {
             for p in patches {
                 let at = p.offset as usize * 4;

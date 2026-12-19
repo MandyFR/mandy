@@ -130,14 +130,14 @@ fn bytes(i: &Instruction) -> usize {
     i.words.len() * 4
 }
 
-fn is_branch(i: &Instruction) -> bool {
+pub(super) fn is_branch(i: &Instruction) -> bool {
     i.encoding == Encoding::Sopp
         && i.name()
             .is_some_and(|n| n == "s_branch" || n.starts_with("s_cbranch_"))
 }
 
 /// The byte offset a branch goes to.
-fn target(i: &Instruction) -> Option<usize> {
+pub(super) fn target(i: &Instruction) -> Option<usize> {
     let Fields::Sopp { imm } = i.fields(true) else {
         return None;
     };
@@ -146,7 +146,7 @@ fn target(i: &Instruction) -> Option<usize> {
 }
 
 /// `v<r>` is in `o`.
-fn covers(o: &Operand, r: u8) -> bool {
+pub(super) fn covers(o: &Operand, r: u8) -> bool {
     matches!(*o, Operand::Vector { reg, dwords } if reg <= r && u16::from(r) < u16::from(reg) + u16::from(dwords))
 }
 
@@ -159,7 +159,7 @@ fn vector(o: Option<&Operand>) -> Option<(u8, u8)> {
 
 /// How an instruction touches `v<r>`.
 #[derive(Debug, PartialEq, Eq)]
-enum Touch {
+pub(super) enum Touch {
     None,
     /// A whole write of it with no read of it.
     Written,
@@ -167,7 +167,7 @@ enum Touch {
     Other,
 }
 
-fn touch(i: &Instruction, wave64: bool, r: u8) -> Touch {
+pub(super) fn touch(i: &Instruction, wave64: bool, r: u8) -> Touch {
     let name = i.name().unwrap_or("");
     match i.fields(wave64) {
         Fields::Valu(v) => {
@@ -225,7 +225,7 @@ fn touch(i: &Instruction, wave64: bool, r: u8) -> Touch {
 }
 
 /// An image load's (data, address, dmask).
-fn image_load(i: &Instruction, wave64: bool) -> Option<(Operand, Vec<Operand>, u8)> {
+pub(super) fn image_load(i: &Instruction, wave64: bool) -> Option<(Operand, Vec<Operand>, u8)> {
     if i.encoding != Encoding::Mimg || i.name() != Some("image_load") {
         return None;
     }

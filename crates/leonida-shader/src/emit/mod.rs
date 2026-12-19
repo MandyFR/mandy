@@ -130,6 +130,7 @@ pub(crate) mod tune;
 pub mod validator;
 pub mod ray_budget;
 pub mod reflect;
+pub mod reflect_chain;
 pub mod vignette;
 mod wave;
 

@@ -118,6 +118,7 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/point_round.rs"),
         include_str!("emit/ray_budget.rs"),
         include_str!("emit/reflect.rs"),
+        include_str!("emit/reflect_chain.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),

@@ -230,14 +230,19 @@ fn in_cache(cache: &Cache, build: &[u8; 32], id: &'static str, translate: Transl
         // composites it changes only, the `no_vignette` option: `leonida_shader::emit::vignette`;
         // for the reflections' upscale it changes only, `LEONIDA_REFLECT_SKIPPED_TEXELS` and
         // `LEONIDA_REFLECT_UPSCALE_DENOM`: `leonida_shader::emit::reflect`; for the ray budget's
-        // cull it changes only, `LEONIDA_RAY_BUDGET_FULL`: `leonida_shader::emit::ray_budget`)
-        &leonida_shader::emit::ray_budget::keyed(
+        // cull it changes only, `LEONIDA_RAY_BUDGET_FULL`: `leonida_shader::emit::ray_budget`; for
+        // the budget's fill it changes only, `LEONIDA_REFLECT_FILL_TRACED`:
+        // `leonida_shader::emit::reflect_chain`)
+        &leonida_shader::emit::reflect_chain::keyed(
             container,
-            leonida_shader::emit::reflect::keyed(
+            leonida_shader::emit::ray_budget::keyed(
                 container,
-                leonida_shader::emit::vignette::keyed(
+                leonida_shader::emit::reflect::keyed(
                     container,
-                    leonida_shader::emit::lmul::keyed(leonida_shader::emit::rules_for(container)),
+                    leonida_shader::emit::vignette::keyed(
+                        container,
+                        leonida_shader::emit::lmul::keyed(leonida_shader::emit::rules_for(container)),
+                    ),
                 ),
             ),
         ),
