@@ -69,6 +69,8 @@ pub mod dlss;
 pub mod dlssfg;
 /// DLSS Neural Rendering (DLSS 5) over the upscaled picture, where asked for.
 pub mod dlssnr;
+/// Lone over-bright pixels clamped out of the upscaler's colour, off by default.
+mod firefly;
 /// NVIDIA Reflex 2 Frame Warp, experimental, off by default.
 pub mod framewarp;
 pub mod rr;
