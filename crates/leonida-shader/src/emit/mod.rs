@@ -128,6 +128,7 @@ mod shader;
 mod threading;
 pub(crate) mod tune;
 pub mod validator;
+pub mod ray_budget;
 pub mod reflect;
 pub mod vignette;
 mod wave;
@@ -403,6 +404,9 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     // (the reflections' upscale, when `LEONIDA_REFLECT_SKIPPED_TEXELS` or
     // `LEONIDA_REFLECT_UPSCALE_DENOM` asks: [`reflect`])
     reflect::apply(&mut native);
+    // (the ray budget's cull keeping every traced pixel, when `LEONIDA_RAY_BUDGET_FULL` asks:
+    // [`ray_budget`])
+    ray_budget::apply(&c, &mut native);
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
