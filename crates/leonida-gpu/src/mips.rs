@@ -359,8 +359,9 @@ struct Change {
     /// Its buffers not yet landed and detiled.
     open: u32,
     issued: bool,
-    /// The new levels' pieces detiled from its buffers, (level, slice).
-    done: BTreeSet<(u32, u32)>,
+    /// The new levels' pieces detiled from its buffers: one word of level
+    /// bits per slice ([`LevelBits`]).
+    done: LevelBits,
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
     /// Its texture was found in the store ([`Store::find`]): the change is
@@ -868,7 +869,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         hosted,
         open: 0,
         issued: false,
-        done: BTreeSet::new(),
+        done: LevelBits::default(),
         name,
         found,
         found_hashes,
@@ -1471,11 +1472,115 @@ pub fn landed(into: Destination, ok: bool) {
             r.cpu_image = cpu_image_of(r, &shape);
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
-        c.done.extend(d.done);
+        let slices = c.shape.as_deref().map_or(0, piece_slices);
+        c.done.note(d.done, slices);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
         advance(&mut m.store, handle, r);
     });
+}
+
+/// The slices whose pieces a change of `shape` needs: one for a volume.
+fn piece_slices(shape: &Shape) -> u32 {
+    let layout = shape.layout();
+    if layout.desc.dimension == leonida_formats::texture::Dimension::Tex3d { 1 } else { layout.slices }
+}
+
+/// The (level, slice) pieces a change has detiled, as one word of level
+/// bits per slice instead of a sorted set of pairs: noting a buffer's pieces
+/// and counting those still missing at completion touch one word per slice,
+/// and nothing is allocated past the first buffer. Adapted from a GPL-3.0
+/// port (see docs/credits.md).
+#[derive(Default)]
+struct LevelBits(Vec<u32>);
+
+impl LevelBits {
+    /// Notes the pieces detiled. Only the first `slices` slices are kept: the
+    /// others are none the change asks for (see [`Self::missing`]), and a slice
+    /// number past them does not grow the list. A level past the word's bits
+    /// is in no layout (16 levels at most) and is not noted.
+    fn note(&mut self, pieces: impl IntoIterator<Item = (u32, u32)>, slices: u32) {
+        for (level, slice) in pieces {
+            let (Some(bit), true) = (1u32.checked_shl(level), slice < slices) else { continue };
+            let slice = slice as usize;
+            if slice >= self.0.len() {
+                self.0.resize(slice + 1, 0);
+            }
+            self.0[slice] |= bit;
+        }
+    }
+
+    /// How many pieces of levels `[levels.0, levels.1)` over slices
+    /// `0..slices` were not noted.
+    fn missing(&self, levels: (u32, u32), slices: u32) -> usize {
+        let (first, end) = (levels.0, levels.1.max(levels.0));
+        let from = |level: u32| u32::MAX.checked_shl(level).unwrap_or(0);
+        let mask = from(first) & !from(end);
+        let wanted = (end - first) as usize * slices as usize;
+        let noted: usize = self.0.iter().take(slices as usize).map(|bits| (bits & mask).count_ones() as usize).sum();
+        wanted - noted
+    }
+}
+
+#[cfg(test)]
+mod level_bits_tests {
+    use super::LevelBits;
+    use std::collections::BTreeSet;
+
+    /// What the set of pairs it replaces counted.
+    fn missing_in_set(done: &BTreeSet<(u32, u32)>, levels: (u32, u32), slices: u32) -> usize {
+        (levels.0..levels.1).flat_map(|level| (0..slices).map(move |slice| (level, slice))).filter(|p| !done.contains(p)).count()
+    }
+
+    #[test]
+    fn counts_the_same_missing_pieces_as_the_set_of_pairs() {
+        // A fixed sequence, so that a failure repeats.
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n) as u32
+        };
+        for _ in 0..2_000 {
+            let slices: u32 = [1, 2, 6, 7, 64, 2048][next(6) as usize];
+            let mips: u32 = 1 + next(16);
+            let mut set = BTreeSet::new();
+            let mut bits = LevelBits::default();
+            for _ in 0..next(6) {
+                // A buffer's pieces, some twice, some of slices past the
+                // layout's.
+                let pieces: Vec<(u32, u32)> = (0..next(40)).map(|_| (next(u64::from(mips)), next(u64::from(slices) + 3))).collect();
+                set.extend(pieces.iter().copied());
+                bits.note(pieces, slices);
+            }
+            let first = next(u64::from(mips) + 1);
+            let end = first + next(u64::from(mips + 1 - first));
+            assert_eq!(bits.missing((first, end), slices), missing_in_set(&set, (first, end), slices));
+        }
+    }
+
+    #[test]
+    fn edges_of_the_level_range() {
+        let mut bits = LevelBits::default();
+        assert_eq!(bits.missing((0, 0), 4), 0, "no levels: nothing missing");
+        assert_eq!(bits.missing((3, 2), 4), 0, "an empty range is not negative");
+        bits.note([(15, 0), (15, 1), (31, 0)], 2);
+        assert_eq!(bits.missing((15, 16), 2), 0);
+        assert_eq!(bits.missing((0, 32), 1), 30, "levels 15 and 31 of slice 0 noted");
+        bits.note([(32, 0), (u32::MAX, 0)], 2);
+        assert_eq!(bits.missing((0, 32), 1), 30, "a level past the word is not noted");
+    }
+
+    #[test]
+    fn a_slice_past_the_layout_does_not_grow_the_list() {
+        let mut bits = LevelBits::default();
+        bits.note([(0, 5), (0, u32::MAX)], 2);
+        assert!(bits.0.is_empty());
+        bits.note([(1, 1)], 2);
+        assert_eq!(bits.0, [0, 2]);
+        assert_eq!(bits.missing((0, 2), 2), 3);
+    }
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
@@ -1801,11 +1906,8 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         return;
     }
     let layout = shape.layout();
-    let slices = if layout.desc.dimension == leonida_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    let missing = (c.new.0..c.new.1.min(layout.desc.mips))
-        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
-        .filter(|p| !c.done.contains(p))
-        .count();
+    let slices = piece_slices(&shape);
+    let missing = c.done.missing((c.new.0, c.new.1.min(layout.desc.mips)), slices);
     if missing > 0 {
         premise(PLACE, || {
             format!(
