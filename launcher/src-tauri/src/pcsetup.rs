@@ -502,8 +502,8 @@ fn check_game_files(game_dir: &Path, advanced: &str) -> Check {
         Check::new(
             "gamefiles",
             title,
-            Status::Bad,
-            format!("Missing or of another size: {}{more}. PLAY refuses this folder: copy the whole game again from your Xbox.", names.join(", ")),
+            Status::Warn,
+            format!("Missing or of another size: {}{more}. PLAY still starts; if the game stops while loading, copy the whole game again from your Xbox.", names.join(", ")),
         )
     };
     check.facts(Some(measured), expected)
@@ -1303,7 +1303,7 @@ mod tests {
         assert_eq!(memory.measured, Some(fact("{ram} GB RAM", [("ram", "32".into())])));
         let files = check_game_files(Path::new("Z:/no/such/folder"), "");
         assert_eq!(files.measured, Some(fact("{found} of {all} files", [("found", "0".into()), ("all", "109".into())])));
-        assert!(matches!(files.status, Status::Bad));
+        assert!(matches!(files.status, Status::Warn));
         assert!(check_game_files(Path::new(""), "").measured.is_none());
         assert!(matches!(check_game_files(Path::new("Z:/x"), "LEONIDA_SKIP_FILE_CHECK=1").status, Status::Info));
         // Serialized as the interface reads it: a template and its values.

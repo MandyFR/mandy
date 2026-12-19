@@ -169,22 +169,19 @@ pub fn size_summary(game_dir: &Path, advanced: &str) -> (String, Vec<FileProblem
     }
 }
 
-/// PLAY's gate: the summary line when the start goes on, an error naming the files when a file is missing or has
-/// another size.
+/// PLAY's note on the game files: the summary line, and when a file is missing or has another size, the files
+/// named. It never stops the start: the same game works under other packagings whose files differ, so a size that
+/// differs is told, in the launcher's log and Copy my info, not refused.
 pub fn play_gate(game_dir: &Path, advanced: &str) -> Result<String> {
     let (note, problems) = size_summary(game_dir, advanced);
     if problems.is_empty() {
         return Ok(note);
     }
     let mut lines = vec![format!(
-        "The game's files are incomplete, or from another packaging: {} of the {} files are missing or have another size:",
-        problems.len(),
-        manifest().len()
+        "{note}; starting anyway. If the game stops while loading, copy the whole game again from your own Xbox:"
     )];
     lines.extend(problem_lines(&problems, Some(SHOWN)));
-    lines.push("Without them the game stops while loading. Copy the whole game again from your own Xbox, then press PLAY.".into());
-    lines.push(format!("PC Setup → Check the game files reads every file. Developers: {SKIP_FILE_CHECK}=1 in the advanced options starts without this check."));
-    bail!("{}", lines.join("\n"))
+    Ok(lines.join("\n"))
 }
 
 // ---------------------------------------------------------------------------
@@ -787,12 +784,12 @@ mod tests {
     }
 
     #[test]
-    fn play_is_refused_with_the_files_named() {
+    fn play_starts_with_the_files_named() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(GAME_EXE), b"x").unwrap();
-        let error = play_gate(dir.path(), "").unwrap_err().to_string();
-        assert!(error.contains("109 of the 109 files"), "{error}");
-        assert!(error.contains("  and 99 more"), "{error}");
+        let note = play_gate(dir.path(), "").unwrap();
+        assert!(note.contains("109 of 109 missing or of another size; starting anyway"), "{note}");
+        assert!(note.contains("  and 99 more"), "{note}");
         assert!(play_gate(dir.path(), "LEONIDA_SKIP_FILE_CHECK=1").unwrap().contains("not checked"));
         assert!(play_gate(Path::new(""), "").unwrap().contains("no game folder"));
     }
