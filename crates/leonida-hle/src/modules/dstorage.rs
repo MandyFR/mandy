@@ -1692,6 +1692,20 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // at the failed request (runs amd-C and amd-C2, seconds after the
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
+        // A file read into a mip handle's buffer is not a title write: the
+        // buffer is the layer's own, unguarded memory, held until it lands.
+        // It is read straight into it, with no copy beside: a read that fails
+        // part way may leave some of its bytes there, and the request fails,
+        // which fails the whole buffer at its landing (`leonida_gpu::mips`
+        // `landed`): nothing of it is detiled or uploaded. Adapted from a
+        // GPL-3.0 port (see docs/credits.md).
+        if options & MEMORY_SOURCE == 0 && matches!(into, Some(Destination::Buffer(_))) {
+            return into_destination(request, into, size, |out| {
+                read_into(request, out).map_err(|hr| fail(hr, "reading the plain source"))?;
+                Ok(size)
+            })
+            .map(|()| Served::Plain);
+        }
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
@@ -3149,6 +3163,59 @@ mod queue_tests {
         leonida_gpu::mips::landed(into, false);
         assert!(!leonida_gpu::mips::reads_pending(handle));
         leonida_gpu::mips::release(handle);
+    }
+
+    /// A plain file read into a mip buffer lands in it directly: the bytes
+    /// asked for, said as brought, nothing past them; a read past the file's
+    /// end fails the request (and so the buffer, at its landing).
+    #[test]
+    fn a_plain_file_read_goes_straight_into_a_mip_buffer() {
+        let _one = mip_buffers();
+        let path = std::env::temp_dir().join(format!("leonida-dstorage-direct-{}", std::process::id()));
+        let file_bytes: Vec<u8> = (0..48u8).map(|b| b ^ 0x3C).collect();
+        std::fs::write(&path, &file_bytes).unwrap();
+        let file = Instance::create(
+            Object::new("dstorage file", &FILE_VTABLE),
+            File::new(std::fs::File::open(&path).unwrap(), Some(true), None),
+        );
+        let request = |offset: u64, source_size: u32, ptr: *mut u8| Request {
+            options: 0,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: 64,
+            source: file.cast_const(),
+            offset,
+            source_size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        for (offset, source_size, ok) in [(4u64, 40u32, true), (0, 0, true), (40, 16, false)] {
+            let (handle, ptr) = mip_handle_with_buffer(64);
+            // SAFETY: the buffer's 64 bytes, ours until the hold lands.
+            unsafe { std::ptr::write_bytes(ptr, 0x5A, 64) };
+            let into = leonida_gpu::mips::destination(ptr as usize, 64);
+            assert!(matches!(into, Destination::Buffer(_)));
+            let result = execute(&request(offset, source_size, ptr), Some(&into));
+            let Destination::Buffer(hold) = &into else { unreachable!() };
+            // SAFETY: as above.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, 64) };
+            let n = source_size as usize;
+            if ok {
+                assert!(matches!(result, Ok(Served::Plain)), "{offset} {source_size}");
+                assert_eq!(hold.brought_said(), n);
+                assert_eq!(bytes[..n], file_bytes[offset as usize..offset as usize + n]);
+            } else {
+                assert!(matches!(result, Err(END_OF_FILE)), "{offset} {source_size}");
+                assert_eq!(hold.brought_said(), usize::MAX, "a failed read says nothing brought");
+            }
+            assert!(bytes[n..].iter().all(|&b| b == 0x5A), "nothing written past the request");
+            // (Landed failed, as the test above: no change is to be made.)
+            leonida_gpu::mips::landed(into, false);
+            leonida_gpu::mips::release(handle);
+        }
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
