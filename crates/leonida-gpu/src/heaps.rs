@@ -129,14 +129,20 @@ fn route(kind: Kind, pool: crate::hostmem::Pool, len: u64, by_use: bool) -> Kind
 /// heap of that size, and one made for a single large structure is
 /// committed (`None`: it stands as long as the world around it, and would
 /// keep a shared heap). Else [`Kind::Card`].
-pub(crate) fn structures_kind(size: u64) -> Option<Kind> {
-    structures_kind_for(size, crate::perf_flags::card_heap_kinds())
+///
+/// `shared`: a buffer several structures share (`crate::rt`'s slab, not one
+/// made for a single large structure). With `LEONIDA_RT_SLAB_2M` such a
+/// buffer is 2 MiB, and it takes a piece of a heap of [`FIXED_HEAP`] too (two
+/// to a heap) rather than being committed.
+pub(crate) fn structures_kind(size: u64, shared: bool) -> Option<Kind> {
+    structures_kind_for(size, shared, crate::perf_flags::card_heap_kinds())
 }
 
-fn structures_kind_for(size: u64, by_use: bool) -> Option<Kind> {
+fn structures_kind_for(size: u64, shared: bool, by_use: bool) -> Option<Kind> {
     match size {
         _ if !by_use => Some(Kind::Card),
         FIXED_HEAP => Some(Kind::CardFixed),
+        _ if shared && size < FIXED_HEAP && size % STEP == 0 => Some(Kind::CardFixed),
         _ => None,
     }
 }
@@ -1171,9 +1177,19 @@ mod tests {
         assert_eq!(route(Kind::Card, Pool::Geometry, GEOMETRY_CHUNK - STEP, true), Kind::Card);
         assert_eq!(route(Kind::Card, Pool::Copies, GEOMETRY_CHUNK, true), Kind::Card);
         assert_eq!(route(Kind::Upload, Pool::Geometry, GEOMETRY_CHUNK, true), Kind::Upload);
-        assert_eq!(structures_kind_for(FIXED_HEAP, true), Some(Kind::CardFixed));
-        assert_eq!(structures_kind_for(3 << 20, true), None);
-        assert_eq!(structures_kind_for(3 << 20, false), Some(Kind::Card));
+        for shared in [false, true] {
+            assert_eq!(structures_kind_for(FIXED_HEAP, shared, true), Some(Kind::CardFixed));
+            assert_eq!(structures_kind_for(3 << 20, shared, false), Some(Kind::Card));
+            assert_eq!(structures_kind_for(FIXED_HEAP + STEP, shared, true), None);
+        }
+        // A structure's own buffer under 4 MiB stays committed; a shared
+        // 2 MiB slab takes half a fixed heap (LEONIDA_RT_SLAB_2M).
+        assert_eq!(structures_kind_for(3 << 20, false, true), None);
+        assert_eq!(structures_kind_for(2 << 20, false, true), None);
+        assert_eq!(structures_kind_for(2 << 20, true, true), Some(Kind::CardFixed));
+        assert_eq!(structures_kind_for((2 << 20) + 256, true, true), None);
+        assert_eq!(structures_kind_for(2 << 20, true, false), Some(Kind::Card));
+        assert_eq!(2 * (2 << 20), FIXED_HEAP, "two 2 MiB slabs fill one fixed heap");
     }
 
     #[test]

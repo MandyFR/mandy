@@ -77,10 +77,12 @@ fn parts() -> Vec<String> {
     );
     let ([leased, slabs, slab_count], [compacted, from, to, given_up]) = crate::rt::prebuilt_memory();
     let structures = format!(
-        "prebuilt structures: {slab_count} buffers {} taken {} ({compacted} compacted since the start from {} to {}, \
-         {given_up} given up)",
+        "prebuilt structures: {slab_count} buffers {} taken {} idle {} (slabs of {} MiB, LEONIDA_RT_SLAB_2M; \
+         {compacted} compacted since the start from {} to {}, {given_up} given up)",
         mb(slabs),
         mb(leased),
+        mb(slabs.saturating_sub(leased)),
+        crate::rt::prebuilt_slab_size() >> 20,
         mb(from),
         mb(to),
     );

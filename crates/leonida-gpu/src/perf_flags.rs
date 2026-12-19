@@ -812,6 +812,14 @@ pub(crate) fn copy_slab_reuse() -> bool {
     env_asked(&ON, "LEONIDA_COPY_SLAB_REUSE", "small heaps of host copies, ranges cleared by the card and placed again")
 }
 
+/// Whether the buffers of prebuilt ray-tracing structures are 2 MiB instead
+/// of 4 on a small card, two to a heap of `crate::heaps::FIXED_HEAP`
+/// (`LEONIDA_RT_SLAB_2M`, `crate::rt`'s slabs; off by default).
+pub(crate) fn rt_slab_2m() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_RT_SLAB_2M", "2 MiB buffers of prebuilt ray-tracing structures on a small card")
+}
+
 /// Whether the lists' scratch chunks no list holds are bounded at 32 MiB on a
 /// tight card (64 on others) and given back when cold
 /// (`LEONIDA_BIND_SPARE_TRIM`, `crate::host::coldspare`; on by default, `0`
