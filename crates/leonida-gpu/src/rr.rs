@@ -35,6 +35,10 @@ static BROKEN: AtomicBool = AtomicBool::new(false);
 /// Why the last frame asked for ray reconstruction got Super Resolution
 /// (`None`: it got ray reconstruction).
 static FELL_BACK: Mutex<Option<&'static str>> = Mutex::new(None);
+/// Whether "active" was said since ray reconstruction was last asked for
+/// or fell back: the first frame may already reconstruct, which changes
+/// nothing in [`FELL_BACK`].
+static SAID_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Evaluations of ray reconstruction since the last report.
 static RECONSTRUCTED: AtomicU64 = AtomicU64::new(0);
 
@@ -63,6 +67,7 @@ fn changed(on: bool) {
     } else {
         gbuffer::clear();
         *FELL_BACK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        SAID_ACTIVE.store(false, Relaxed);
     }
     tracing::info!(on, "DLSS Ray Reconstruction: {}", if on { "asked for" } else { "off" });
 }
@@ -100,10 +105,17 @@ pub(crate) fn broke(why: &str, detail: impl std::fmt::Display) {
 /// when it changes.
 pub(crate) fn fell_back(why: Option<&'static str>) {
     let was = std::mem::replace(&mut *FELL_BACK.lock().unwrap_or_else(|e| e.into_inner()), why);
-    if was != why {
-        match why {
-            Some(why) => tracing::info!("DLSS Ray Reconstruction: Super Resolution this frame ({why})"),
-            None => tracing::info!("DLSS Ray Reconstruction: active"),
+    match why {
+        Some(why) => {
+            SAID_ACTIVE.store(false, Relaxed);
+            if was != Some(why) {
+                tracing::info!("DLSS Ray Reconstruction: Super Resolution this frame ({why})");
+            }
+        }
+        None => {
+            if !SAID_ACTIVE.swap(true, Relaxed) {
+                tracing::info!("DLSS Ray Reconstruction: active");
+            }
         }
     }
 }
