@@ -504,6 +504,29 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
         })
 }
 
+/// Whether the DXIL container `dxil` (a translation's, from the cache or not) calls NVIDIA's
+/// shader extension (`LEONIDA_RT_HIT_POSITIONS`, [`sites::hit_positions`]): its PSV0 lists the
+/// extension's view, a structured UAV with a counter (9) at `u<sites::EXTENSION_REGISTER>` in
+/// `sites::EXTENSION_SPACE`. The host binds that view and tells the driver of it while it makes
+/// the program's pipeline. False for a container it cannot read.
+pub fn uses_extension(dxil: &[u8]) -> bool {
+    let Ok(c) = Container::parse(dxil) else { return false };
+    let Some(psv) = c.part(FourCC::PSV0).map(|p| p.data) else { return false };
+    let word = |at: usize| psv.get(at..at.checked_add(4)?).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let Some(info) = word(0).map(|w| w as usize) else { return false };
+    let (Some(count), Some(stride)) = (word(4 + info), word(8 + info)) else { return false };
+    if stride < 16 {
+        return false;
+    }
+    (0..count as usize).any(|i| {
+        let at = 12 + info + i * stride as usize;
+        [9, sites::EXTENSION_SPACE, sites::EXTENSION_REGISTER, sites::EXTENSION_REGISTER]
+            .iter()
+            .enumerate()
+            .all(|(k, &w)| word(at + 4 * k) == Some(w))
+    })
+}
+
 /// Whether [`translate`] of `container` can differ between builds with and without the
 /// `diagnostics` feature: in a diagnostics build, for a program with a site with a candidate body
 /// in [`sites`]' table, which such a build counts ([`sites::counted`], for no other program).

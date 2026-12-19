@@ -396,6 +396,10 @@ pub(crate) struct Stage {
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// The root parameter of the view of NVIDIA's shader extension, a one-view table bound to a
+    /// null view, where its program calls the extension (`LEONIDA_RT_HIT_POSITIONS`,
+    /// `leonida_shader::emit::uses_extension`).
+    pub(crate) extension: Option<u32>,
     /// The program walks structures by the sites table
     /// (`leonida_shader::emit::sites::listed`) and binds no host structure
     /// view: what `crate::rt::walks_bound` is told of at each bind.
@@ -813,6 +817,7 @@ impl HostPipeline {
                 root_constants: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                extension: None,
                 walks_listed: !t.root_srvs.iter().any(|&s| leonida_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(leonida_shader::emit::sites::listed),
                 heap_structures: if translated.replaced {
@@ -927,6 +932,29 @@ impl HostPipeline {
                     });
                 }
             }
+            if leonida_shader::emit::uses_extension(&t.dxil) {
+                // NVIDIA's shader extension's view (`LEONIDA_RT_HIT_POSITIONS`): declared so the
+                // program's binding is in the root signature; the driver replaces its every use
+                // while it is told the place (`crate::nvapi::extension_place`), and a null view
+                // is bound there (`crate::draw`).
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                    NumDescriptors: 1,
+                    BaseShaderRegister: leonida_shader::emit::sites::EXTENSION_REGISTER,
+                    RegisterSpace: leonida_shader::emit::sites::EXTENSION_SPACE,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                stage.extension = Some(params.len() as u32);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: range },
+                    },
+                    ShaderVisibility: visibility,
+                });
+            }
             places.extend(super::samplers::places(&host.device, &t.static_samplers));
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
@@ -962,6 +990,14 @@ impl HostPipeline {
         };
         // Only names the cached blobs from here on.
         root_blob.extend(places);
+        // A program that calls NVIDIA's shader extension (`LEONIDA_RT_HIT_POSITIONS`): the
+        // driver is told the place of its view while this thread makes the pipeline, the
+        // making's every path below.
+        let _extension = bound
+            .iter()
+            .any(|s| s.extension.is_some())
+            .then(|| crate::nvapi::extension_place(&host.device))
+            .flatten();
         let code = |i: usize| {
             stages.get(i).and_then(|&(s, _, form)| translation(s, form)).map_or(
                 D3D12_SHADER_BYTECODE::default(),

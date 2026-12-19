@@ -1895,6 +1895,31 @@ impl HostHeap {
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
+    /// A null view of a structured buffer of `stride`-byte records at slot `index`: the view of
+    /// NVIDIA's shader extension (`LEONIDA_RT_HIT_POSITIONS`), whose uses the driver replaces.
+    pub(crate) fn null_structured_uav_at(&self, index: u32, stride: u32) {
+        self.keep(index, None);
+        self.set_shift(index, 0);
+        let Some(host) = host() else { return };
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV { NumElements: 1, StructureByteStride: stride, ..Default::default() },
+            },
+        };
+        // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+        unsafe {
+            host.device.CreateUnorderedAccessView(
+                None::<&ID3D12Resource>,
+                None::<&ID3D12Resource>,
+                Some(&desc),
+                self.cpu(index),
+            )
+        };
+        crate::shows::wrote(self.cpu(index), None, "null");
+    }
+
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
         self.keep(index, None);
         self.set_shift(index, 0);

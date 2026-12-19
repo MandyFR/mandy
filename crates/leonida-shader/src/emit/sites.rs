@@ -174,6 +174,64 @@ pub fn stand_in_corners() -> bool {
     })
 }
 
+/// The variable of [`hit_positions`].
+pub const HIT_POSITIONS: &str = "LEONIDA_RT_HIT_POSITIONS";
+
+/// The register (`u<EXTENSION_REGISTER>`, in [`EXTENSION_SPACE`]) of the view NVIDIA's driver
+/// takes its shader extension's calls through ([`hit_positions`]): a structured buffer of
+/// 256-byte records with a counter that no resource backs (the host binds a null view there;
+/// the driver replaces every use while it is told the place, `leonida-gpu` `nvapi`).
+pub const EXTENSION_REGISTER: u32 = 0;
+/// The register space of [`EXTENSION_REGISTER`], one no other binding of ours takes.
+pub const EXTENSION_SPACE: u32 = 64;
+/// The record's size in bytes of the extension's view ([`EXTENSION_REGISTER`]).
+pub const EXTENSION_STRIDE: u32 = 256;
+/// The extension's call that gives a ray query's committed triangle's three corners in its
+/// bottom level's space ([`hit_positions`]).
+pub const EXTENSION_COMMITTED_POSITIONS: u32 = 98;
+
+/// Whether `LEONIDA_RT_HIT_POSITIONS` asks for [`hit_positions`] (`1` or `on`, any case; off by
+/// default). The host turns it on only where the card's driver takes the call
+/// ([`set_hit_positions`]).
+pub fn hit_positions_asked() -> bool {
+    std::env::var(HIT_POSITIONS).is_ok_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on")
+    })
+}
+
+static HIT_POSITIONS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`hit_positions`] as if the host said so.
+    pub(crate) static TEST_HIT_POSITIONS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Records whether the committed triangle's corners come from the driver
+/// ([`hit_positions`]): set by the host once, before any program is translated and before the
+/// translation cache's key is made, only with `LEONIDA_RT_HIT_POSITIONS` asked on an NVIDIA
+/// card whose driver says it takes [`EXTENSION_COMMITTED_POSITIONS`].
+pub fn set_hit_positions(on: bool) {
+    HIT_POSITIONS_ON.store(on, std::sync::atomic::Ordering::Release);
+}
+
+/// `LEONIDA_RT_HIT_POSITIONS`, where the host found the driver's call
+/// ([`set_hit_positions`]): the committed triangle's corners (`Lower::committed_corners`) are
+/// the ones the hit triangle has in its bottom level, read through NVIDIA's shader extension
+/// ([`EXTENSION_COMMITTED_POSITIONS`] on the view [`EXTENSION_REGISTER`]), not from the host's
+/// copy of the positions (nothing is read from it). Off (the default, and on every other
+/// card), the copy as before. Not one of the translator's switches (`crate::SWITCHES`): only
+/// the keys of the programs whose sites give the corners take it ([`gives_corners`],
+/// `by_hash::rules_for`).
+pub fn hit_positions() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HIT_POSITIONS.get() {
+        return on;
+    }
+    HIT_POSITIONS_ON.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Whether the program with this hash has a site that gives the committed triangle's corners
 /// (one with extended fields, [`Site::extended_fields`]: their query reads the corners).
 pub(crate) fn gives_corners(hash: u64) -> bool {

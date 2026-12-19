@@ -337,11 +337,26 @@ impl<'a> Lower<'a> {
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
         let c = self.cur;
         let stand_in = self.synthetic_triangle(c, rq);
-        if sites::stand_in_corners() {
+        let source = CornerSource::of(sites::stand_in_corners(), sites::hit_positions());
+        if source == CornerSource::StandIn {
             let join = self.s.m.new_block();
             self.s.m.terminate(c, Term::Br(join));
             self.cur = join;
             return stand_in;
+        }
+        if source == CornerSource::Driver {
+            // (`LEONIDA_RT_HIT_POSITIONS`: the hit triangle's own corners, from the driver)
+            let (read, join) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(c, Term::CondBr(hit, read, join));
+            let real = extension_corners(&mut self.s, read, rq);
+            let real = guard_corners(&mut self.s, read, real, stand_in, sites::degenerate_normal());
+            self.s.m.terminate(read, Term::Br(join));
+            self.cur = join;
+            return std::array::from_fn(|k| {
+                let phi = self.s.m.phi(join, f32t);
+                self.s.m.set_phi(phi, vec![(real[k], read), (stand_in[k], c)]);
+                phi
+            });
         }
         let array = self.s.root_uav_handle(sites::SLOT_INSTANCES + view as u8);
         let pool = self.s.root_uav_handle(sites::SLOT_POOL);
@@ -1024,6 +1039,58 @@ fn real_triangle_valid(s: &mut crate::emit::shader::Shader, block: usize, c: &[V
     s.m.bin(block, Bin::And, finite, normal)
 }
 
+/// Where [`Lower::committed_corners`] takes a hit triangle's corners from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CornerSource {
+    /// The host's copy of the bottom levels' positions (the default).
+    Copy,
+    /// The driver, through NVIDIA's shader extension (`LEONIDA_RT_HIT_POSITIONS`, where the host
+    /// turned it on: [`sites::hit_positions`]).
+    Driver,
+    /// Always the stand-in corners (`LEONIDA_RT_STAND_IN_CORNERS`, a diagnostic that goes first).
+    StandIn,
+}
+
+impl CornerSource {
+    fn of(stand_in: bool, hit_positions: bool) -> Self {
+        if stand_in {
+            Self::StandIn
+        } else if hit_positions {
+            Self::Driver
+        } else {
+            Self::Copy
+        }
+    }
+}
+
+/// The committed triangle's corners in its bottom level's space, as nine floats in the order of
+/// the loads' elements ([`CORNERS`]), in block `block` of a query `rq` that hit a triangle:
+/// through NVIDIA's shader extension ([`sites::EXTENSION_COMMITTED_POSITIONS`],
+/// `LEONIDA_RT_HIT_POSITIONS`). A step of the extension view's counter gives the index of the
+/// call's record; the record names the call (dword 0) and the query (its ray flags, dword 19,
+/// the first source operand's first dword), and nine more steps give the corners' floats as
+/// numbers, the first corner's x, y, z first. The driver replaces all of it; the index goes
+/// to the stores as the counter gave it ([`Shader::op_exact`]).
+fn extension_corners(s: &mut crate::emit::shader::Shader, block: usize, rq: V) -> [V; 9] {
+    let (i32t, f32t, void) = (s.t.i32, s.t.f32, s.t.void);
+    let (counter, stores) = s.extension_handles();
+    let step = s.m.i8(1);
+    let index = s.op_exact(block, "bufferUpdateCounter", Attr::NoUnwind, i32t, 70, &[counter, step]);
+    // (RayFlags)
+    let flags = s.op(block, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, 195, &[rq]);
+    let call = s.m.i32(sites::EXTENSION_COMMITTED_POSITIONS);
+    let (undef, mask, align) = (s.m.undef(i32t), s.m.i8(1), s.m.i32(4));
+    for (byte, value) in [(0, call), (76, flags)] {
+        let byte = s.m.i32(byte);
+        s.op_exact(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[stores, index, byte, value, undef, undef, undef, mask, align]);
+    }
+    let floats: [V; 9] = std::array::from_fn(|_| {
+        let bits = s.op_exact(block, "bufferUpdateCounter", Attr::NoUnwind, i32t, 70, &[counter, step]);
+        s.m.cast(block, Cast::Bitcast, bits, f32t)
+    });
+    std::array::from_fn(|k| floats[CORNERS[k / 3] * 3 + k % 3])
+}
+
 /// The corners `real` read from the host's copy, in block `block`: with `on`
 /// (`LEONIDA_RT_DEGENERATE_NORMAL`, [`sites::degenerate_normal`]) the stand-in's (`stand_in`,
 /// [`Lower::synthetic_triangle`], from a block before it) where they make no normal
@@ -1447,6 +1514,81 @@ mod tests {
         let normal = cross(sub(e[0], e[1]), sub(e[2], e[1]));
         assert_eq!(normal, cross(sub(v[1], v[0]), sub(v[2], v[0])));
         assert!(dot(normal, [0.0, 0.0, 1.0]) < 0.0);
+    }
+
+    /// `LEONIDA_RT_HIT_POSITIONS` takes the corners from the driver only where the host turned
+    /// it on; off (no NVIDIA card, a driver without the call, or not asked), the copy as
+    /// before; the stand-in diagnostic goes first.
+    #[test]
+    fn the_corners_come_from_the_driver_only_where_the_host_turned_it_on() {
+        use super::CornerSource;
+        assert_eq!(CornerSource::of(false, false), CornerSource::Copy);
+        assert_eq!(CornerSource::of(false, true), CornerSource::Driver);
+        assert_eq!(CornerSource::of(true, false), CornerSource::StandIn);
+        assert_eq!(CornerSource::of(true, true), CornerSource::StandIn);
+        // The host's word, not the variable: unset, nothing comes from the driver.
+        assert!(!super::sites::hit_positions());
+        super::sites::TEST_HIT_POSITIONS.set(Some(true));
+        assert!(super::sites::hit_positions());
+        super::sites::TEST_HIT_POSITIONS.set(None);
+    }
+
+    /// A compute program around [`super::extension_corners`] (with it or not), finished.
+    fn extension_program(call: bool) -> (Vec<u8>, Vec<String>) {
+        use crate::emit::bitcode::{Attr, Term};
+        let (dxil, names) = crate::emit::shader::recording(|| {
+            let mut s = crate::emit::shader::Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            let b = s.entry;
+            let (i32t, void) = (s.t.i32, s.t.void);
+            let flags = s.m.i32(0);
+            let rq = s.op(b, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+            let out = s.root_uav_handle(0);
+            let (undef, mask, align, zero) = (s.m.undef(i32t), s.m.i8(1), s.m.i32(4), s.m.i32(0));
+            let value = if call {
+                let corners = super::extension_corners(&mut s, b, rq);
+                s.m.cast(b, crate::emit::bitcode::Cast::Bitcast, corners[0], i32t)
+            } else {
+                zero
+            };
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[out, zero, undef, value, undef, undef, undef, mask, align]);
+            s.m.terminate(b, Term::Ret);
+            s.finish()
+        });
+        (dxil, names)
+    }
+
+    /// The extension's call: one counter step for the record's index, the call and the query's
+    /// ray flags stored in that record at the index as the counter gave it (no bound before the
+    /// stores, which every other buffer access takes), and nine steps for the corners; the view
+    /// annotated as a structured buffer of 256-byte records, with a counter for the steps.
+    #[test]
+    fn the_driver_is_called_with_the_counters_index_as_it_is() {
+        let (_, names) = extension_program(true);
+        let steps = names.iter().filter(|n| *n == "bufferUpdateCounter").count();
+        assert_eq!(steps, 10, "{names:?}");
+        let stores = names.iter().filter(|n| *n == "rawBufferStore.i32").count();
+        // (the two of the record, the program's own one)
+        assert_eq!(stores, 3, "{names:?}");
+        // (the program's own store is at a constant offset, which takes no bound either)
+        assert!(!names.iter().any(|n| n == "binary.i32"), "{names:?}");
+        assert!(names.iter().any(|n| n == "rayQuery_StateScalar.i32"), "{names:?}");
+        assert!(names.iter().any(|n| n == "handle 0x920c 0x100"), "{names:?}");
+        assert!(names.iter().any(|n| n == "handle 0x120c 0x100"), "{names:?}");
+        let (_, plain) = extension_program(false);
+        assert!(!plain.iter().any(|n| n == "bufferUpdateCounter"), "{plain:?}");
+    }
+
+    /// A program declares the extension's view (and the host binds it and tells the driver of
+    /// it, `leonida-gpu` `nvapi`) only where it calls the extension.
+    #[test]
+    fn a_program_declares_the_extension_view_only_where_it_calls_it() {
+        let (with, _) = extension_program(true);
+        let (without, _) = extension_program(false);
+        assert!(crate::emit::uses_extension(&with));
+        assert!(!crate::emit::uses_extension(&without));
+        assert!(!crate::emit::uses_extension(&[]));
+        assert!(!crate::emit::uses_extension(&with[..with.len() / 2]));
     }
 
     /// The switch's key reaches the programs whose sites give the corners, and only those.

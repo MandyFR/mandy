@@ -4670,11 +4670,49 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
+            if let Some(param) = stage.extension
+                && !self.extension_view(list, param, compute)
+            {
+                return false;
+            }
         }
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
         }
+        true
+    }
+
+    /// Binds the view of NVIDIA's shader extension (`LEONIDA_RT_HIT_POSITIONS`, a program that
+    /// calls it, `crate::pipeline::host::Stage::extension`) at root parameter `param`: a one-view
+    /// table of a null structured view, made once a view heap in this list (the driver replaces
+    /// its every use). False if the draw must be dropped.
+    fn extension_view(&mut self, list: &HostList, param: u32, compute: bool) -> bool {
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => Some(crate::descriptor::heap(h as This)),
+        };
+        let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+            once!("draw: dropped, the shader extension's view without a bound view heap");
+            return false;
+        };
+        // (no title address is all ones: apart from the root UAVs' slots of the same map)
+        let key = (std::ptr::from_ref(heap) as usize, u64::MAX, u64::MAX);
+        let index = match self.root_uav_slots.get(&key) {
+            Some((index, _)) => *index,
+            None => {
+                let Some(index) = host.dynamic(1) else {
+                    return false;
+                };
+                self.dynamic.push((key.0, index, 1));
+                host.null_structured_uav_at(index, leonida_shader::emit::sites::EXTENSION_STRIDE);
+                self.root_uav_slots.insert(key, (index, None));
+                index
+            }
+        };
+        let handle = host.gpu_handle(index);
+        // SAFETY: an open list; the slot is in the bound view heap.
+        unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
         true
     }
 

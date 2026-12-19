@@ -665,6 +665,9 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// The view of NVIDIA's shader extension (`sites::EXTENSION_REGISTER`), where the program
+    /// calls it: its handle for the counter, and for the records' stores ([`Self::extension_handles`]).
+    pub extension: Option<(V, V)>,
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
@@ -761,6 +764,7 @@ impl Shader {
             root_constants: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            extension: None,
             flags: 0,
             ordered_views: false,
             // amd-only: begin
@@ -919,6 +923,20 @@ impl Shader {
             }
             _ => args,
         };
+        self.call_op(block, name, attr, ret, opcode, args)
+    }
+
+    /// As [`Self::op`], with the arguments as they are: no buffer offset or element index
+    /// held below 2 GiB (NVIDIA's shader extension takes its record's index as the counter
+    /// gave it, `rayquery::extension_corners`).
+    pub(super) fn op_exact(&mut self, block: usize, name: &str, attr: Attr, ret: Ty, opcode: u32, args: &[V]) -> V {
+        #[cfg(test)]
+        record(|| name.to_owned());
+        self.call_op(block, name, attr, ret, opcode, args)
+    }
+
+    /// The call of [`Self::op`] and [`Self::op_exact`], its arguments as given.
+    fn call_op(&mut self, block: usize, name: &str, attr: Attr, ret: Ty, opcode: u32, args: &[V]) -> V {
         let f = if let Some(f) = self.m.existing_dx_op(name, ret, self.t.i32, args) {
             f
         } else {
@@ -1069,6 +1087,30 @@ impl Shader {
         let h = self.heap_handle(block, index, false, false, (16, 0));
         self.flags |= flags::RAYTRACING_TIER_1_1;
         h
+    }
+
+    /// The handles of the view of NVIDIA's shader extension, made once in the entry block:
+    /// `u<sites::EXTENSION_REGISTER>` in `sites::EXTENSION_SPACE`, a structured buffer of
+    /// `sites::EXTENSION_STRIDE`-byte records with a counter, as the driver looks for it. The
+    /// first, which says the view has a counter, for the counter's steps; the second for the
+    /// records' stores.
+    pub(super) fn extension_handles(&mut self) -> (V, V) {
+        if let Some(handles) = self.extension {
+            return handles;
+        }
+        let r = self.m.i32(super::sites::EXTENSION_REGISTER);
+        let bind = [r, r, self.m.i32(super::sites::EXTENSION_SPACE), self.m.i8(1)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        // Shape 12 (structured buffer), a UAV (0x1000), 4-byte aligned (2 << 8); the
+        // counter's handle also has 0x8000 (a counter).
+        let stride = super::sites::EXTENSION_STRIDE;
+        let counter = self.annotate(block, h, 0x8000 | 0x1000 | (2 << 8) | 12, stride);
+        let stores = self.annotate(block, h, 0x1000 | (2 << 8) | 12, stride);
+        self.extension = Some((counter, stores));
+        (counter, stores)
     }
 
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
@@ -1430,6 +1472,7 @@ impl Shader {
             || !self.root_constants.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
+            || self.extension.is_some()
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -1530,7 +1573,7 @@ impl Shader {
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
-            if !self.root_uavs.is_empty() {
+            if !self.root_uavs.is_empty() || self.extension.is_some() {
                 let ty = self
                     .m
                     .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
@@ -1562,6 +1605,41 @@ impl Shader {
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
                         dxil_kind: 11,
+                    });
+                }
+                if self.extension.is_some() {
+                    // NVIDIA's shader extension (`sites::EXTENSION_REGISTER`): shape 12
+                    // (structured buffer) with a counter, its record's stride as the extra
+                    // property (tag 1).
+                    let record = self.m.array(super::sites::EXTENSION_STRIDE / 4, self.t.i32);
+                    let record = self.m.named_struct("ExtensionRecord", vec![record]);
+                    let ty = self.m.named_struct("class.RWStructuredBuffer<ExtensionRecord>", vec![record]);
+                    let p = self.m.ptr(ty);
+                    let u = self.m.undef(p);
+                    let yes = self.m.bool(true);
+                    let yes = self.m.md_value(yes);
+                    let extra = vec![Some(i32c(&mut self, 1)), Some(i32c(&mut self, super::sites::EXTENSION_STRIDE))];
+                    let extra = self.m.md_node(extra);
+                    let ops = vec![
+                        Some(i32c(&mut self, list.len() as u32)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, super::sites::EXTENSION_SPACE)),
+                        Some(i32c(&mut self, super::sites::EXTENSION_REGISTER)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 12)),
+                        Some(no),
+                        Some(yes),
+                        Some(no),
+                        Some(extra),
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    // (PSV0: 9, a structured UAV with a counter)
+                    bindings.push(Binding {
+                        kind: 9,
+                        space: super::sites::EXTENSION_SPACE,
+                        register: super::sites::EXTENSION_REGISTER,
+                        dxil_kind: 12,
                     });
                 }
                 uavs = Some(self.m.md_node(list));
@@ -1600,7 +1678,7 @@ impl Shader {
             bindings.sort_by_key(|b| match b.kind {
                 2 => 0,
                 1 => 1,
-                7 => 3,
+                7 | 9 => 3,
                 _ => 2,
             });
         }
@@ -1668,7 +1746,9 @@ impl Shader {
         // The flag of raw buffers goes by the views declared, as the validator has it: not by
         // those picked from the heap (a compute program may then declare none: `root_tables`),
         // nor by a ray-tracing structure.
-        let declared = !self.root_uavs.is_empty() || self.root_srvs.iter().any(|&(slot, _)| !super::sites::is_rtas_slot(slot));
+        let declared = !self.root_uavs.is_empty()
+            || self.extension.is_some()
+            || self.root_srvs.iter().any(|&(slot, _)| !super::sites::is_rtas_slot(slot));
         if declared {
             self.flags |= flags::RAW_BUFFERS;
         } else {
