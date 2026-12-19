@@ -1754,10 +1754,31 @@ fn said_dropped(hash: &str, title: u64, why: &str) {
 /// of the prebuilt structures alive (the report gives their bytes against the slabs').
 const SLAB: u64 = 4 << 20;
 
-/// A structure over this many bytes has a slab of its own, of its size: one over half a slab
-/// would leave the rest of it to smaller ones only (as `crate::pieces` gives a piece over half
-/// a large buffer a buffer of its own).
-const SLAB_OWN: u64 = SLAB / 2;
+/// The size of a [`Slab`] with `LEONIDA_RT_SLAB_2M` on a small card: half of [`SLAB`], two to a
+/// heap of `crate::heaps::FIXED_HEAP` (`crate::heaps::structures_kind`). A slab with room left
+/// keeps half as many bytes idle, and a structure over half of it (1 MiB) has a buffer of its
+/// own, of its size. Source: `docs/credits.md`.
+const SLAB_SMALL: u64 = SLAB / 2;
+
+/// The size of the slabs made from now on ([`slab_size_for`] on this run and card).
+fn slab_size() -> u64 {
+    slab_size_for(crate::perf_flags::rt_slab_2m(), crate::cardmem::small_host_card())
+}
+
+/// [`SLAB_SMALL`] when asked for on a small card, else [`SLAB`].
+fn slab_size_for(asked: bool, small: bool) -> u64 {
+    if asked && small { SLAB_SMALL } else { SLAB }
+}
+
+/// For a structure of `size` bytes and slabs of `regular` bytes: its range's length (on 256
+/// bytes), the bytes of a slab made for it, and whether that slab is its own (the range is over
+/// half a slab: it would leave the rest to smaller ones only, as `crate::pieces` gives a piece
+/// over half a large buffer a buffer of its own).
+fn slab_layout(size: u64, regular: u64) -> (u64, u64, bool) {
+    let len = size.max(1).next_multiple_of(256);
+    let own = len > regular / 2;
+    (len, if own { len } else { regular }, own)
+}
 
 /// A buffer of the layer's in the structures' state that prebuilt structures lie in, several to
 /// it, each in a range on 256 bytes (D3D12's alignment of a structure's address) ([`Lease`]).
@@ -1768,6 +1789,8 @@ struct Slab {
     free: Runs,
     /// Bytes leased.
     used: u64,
+    /// Made for one structure over half a slab ([`slab_layout`]): no other range is taken in it.
+    own: bool,
 }
 
 /// The slabs by the order they were made in, which is the order a range is looked for in: the
@@ -1814,29 +1837,43 @@ unsafe impl Send for Lease {}
 
 impl Lease {
     /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
-    /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made (counted).
+    /// over half a slab (2 MiB, or 1 MiB with [`SLAB_SMALL`]), a slab of its own. `None`
+    /// when no buffer could be made (counted).
     fn take(size: u64) -> Option<Lease> {
-        let len = size.max(1).next_multiple_of(256);
+        Self::take_with(size, slab_size(), |whole, own| {
+            let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false, !own)?;
+            crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
+            Some(resource)
+        })
+    }
+
+    /// [`take`](Lease::take) with slabs of `regular` bytes, a new slab's buffer made by `make`
+    /// (its bytes, and whether it is a structure's own).
+    fn take_with(size: u64, regular: u64, make: impl FnOnce(u64, bool) -> Option<ID3D12Resource>) -> Option<Lease> {
+        let (len, whole, own) = slab_layout(size, regular);
         let mut s = slabs();
-        let found = if len > SLAB_OWN {
+        let found = if own {
             None
         } else {
-            s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
+            s.by_id.iter_mut().filter(|(_, b)| !b.own).find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
         };
         let (id, at) = match found {
             Some(f) => f,
             None => {
-                let whole = if len > SLAB_OWN { len } else { SLAB };
-                let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
-                crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
+                let resource = make(whole, own)?;
                 // SAFETY: a live buffer.
                 let gpu = unsafe { resource.GetGPUVirtualAddress() };
                 let mut free = Runs::new(whole);
                 let at = free.take(len)?;
                 let id = s.next;
                 s.next += 1;
-                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: 0 });
+                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: 0, own });
                 C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
+                if !own && whole != SLAB {
+                    // From the table held here: the slabs' lock is not taken again.
+                    let slab_bytes = s.by_id.values().map(|b| b.len).sum::<u64>();
+                    said_small_slabs(whole, slab_bytes.saturating_sub(s.leased + len), s.by_id.len());
+                }
                 (id, at)
             }
         };
@@ -1871,6 +1908,181 @@ impl Drop for Lease {
     }
 }
 
+/// Said once, at the first slab of [`SLAB_SMALL`] (`whole` bytes): the bytes `idle` in the
+/// `count` slabs then (theirs less those leased), the figure `LEONIDA_RT_SLAB_2M` lowers (the
+/// card memory line, `crate::cardsave`, gives it as it goes). Called with the slabs' lock held:
+/// takes no lock.
+fn said_small_slabs(whole: u64, idle: u64, count: usize) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            slab_mb = whole >> 20,
+            was_mb = SLAB >> 20,
+            slabs = count,
+            idle_mb = format_args!("{:.1}", idle as f64 / 1048576.0),
+            "host ray tracing: buffers of prebuilt structures of {} MiB instead of {} (LEONIDA_RT_SLAB_2M): a slab with \
+             room left keeps at most {} MiB idle instead of {}; the card memory line gives the MB idle as it goes",
+            whole >> 20,
+            SLAB >> 20,
+            whole >> 20,
+            SLAB >> 20,
+        );
+    });
+}
+
+#[cfg(test)]
+mod slab_tests {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::Win32::Graphics::Dxgi::*;
+
+    use super::*;
+
+    #[test]
+    fn small_slabs_only_when_asked_on_a_small_card() {
+        assert_eq!(slab_size_for(false, false), SLAB);
+        assert_eq!(slab_size_for(false, true), SLAB);
+        assert_eq!(slab_size_for(true, false), SLAB);
+        assert_eq!(slab_size_for(true, true), 2 << 20);
+        assert_eq!(SLAB_SMALL % (64 << 10), 0, "a slab is whole pieces of 64 KiB");
+        assert_eq!(SLAB % SLAB_SMALL, 0, "two small slabs fill one fixed heap");
+    }
+
+    #[test]
+    fn ranges_are_on_256_bytes_and_over_half_a_slab_get_their_own() {
+        for regular in [SLAB, SLAB_SMALL] {
+            let half = regular / 2;
+            assert_eq!(slab_layout(0, regular), (256, regular, false));
+            assert_eq!(slab_layout(1, regular), (256, regular, false));
+            assert_eq!(slab_layout(256, regular), (256, regular, false));
+            assert_eq!(slab_layout(257, regular), (512, regular, false));
+            assert_eq!(slab_layout(half, regular), (half, regular, false));
+            assert_eq!(slab_layout(half + 1, regular), (half + 256, half + 256, true));
+            assert_eq!(slab_layout(regular, regular), (regular, regular, true));
+            assert_eq!(slab_layout(regular + 1, regular), (regular + 256, regular + 256, true));
+            for size in [1, 255, 4097, half - 1, half, half + 1, regular * 3 + 7] {
+                let (len, whole, own) = slab_layout(size, regular);
+                assert_eq!(len % 256, 0);
+                assert!(len >= size && len - size < 256);
+                assert!(len <= whole);
+                assert_eq!(own, whole == len && len > half);
+            }
+        }
+        // The old policy is unchanged: over 2 MiB, a 4 MiB slab's structure has its own.
+        assert!(!slab_layout(2 << 20, SLAB).2);
+        assert!(slab_layout((2 << 20) + 1, SLAB).2);
+        // A structure between 1 and 2 MiB shares a 4 MiB slab, but has its own with 2 MiB slabs.
+        assert!(!slab_layout(3 << 19, SLAB).2);
+        assert!(slab_layout(3 << 19, SLAB_SMALL).2);
+    }
+
+    fn warp_device() -> Option<ID3D12Device> {
+        // SAFETY: a standalone WARP device.
+        unsafe {
+            let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().ok()?;
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+            device
+        }
+    }
+
+    fn warp_buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource> {
+        let mut r: Option<ID3D12Resource> = None;
+        // SAFETY: a committed buffer on a live device.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: size,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut r,
+                )
+                .ok()?;
+        }
+        r
+    }
+
+    /// Ranges in 2 MiB slabs: disjoint, on 256 bytes, inside their slab; a structure over 1 MiB
+    /// has a slab of its own that no other range enters; an emptied slab goes.
+    #[test]
+    fn small_slabs_place_disjoint_ranges_and_share_no_own_slab() {
+        let Some(device) = warp_device() else { return eprintln!("no WARP device: not tested") };
+        let made = std::cell::RefCell::new(Vec::new());
+        let take = |size: u64| {
+            Lease::take_with(size, SLAB_SMALL, |whole, own| {
+                made.borrow_mut().push((whole, own));
+                warp_buffer(&device, whole)
+            })
+            .unwrap()
+        };
+        let a = take(700 << 10);
+        let b = take(300 << 10);
+        let own = take((1 << 20) + 1);
+        let c = take(1 << 20);
+        // 24 KiB are left in the first slab: 100 KiB go to a new one.
+        let d = take(100 << 10);
+        let leases = [&a, &b, &own, &c, &d];
+        for l in leases {
+            assert_eq!(l.at % 256, 0);
+            assert_eq!(l.len % 256, 0);
+            // SAFETY: a live buffer.
+            let base = unsafe { l.resource.GetGPUVirtualAddress() };
+            assert_eq!(l.gpu, base + l.at);
+            let s = slabs();
+            let slab = &s.by_id[&l.slab];
+            assert!(l.at + l.len <= slab.len, "a range lies inside its slab");
+            assert_eq!(slab.len, if slab.own { l.len } else { SLAB_SMALL });
+        }
+        for (i, x) in leases.iter().enumerate() {
+            for y in &leases[i + 1..] {
+                if x.slab == y.slab {
+                    assert!(x.at + x.len <= y.at || y.at + y.len <= x.at, "ranges of one slab do not overlap");
+                }
+            }
+        }
+        // The own slab is exactly its structure's range, and nothing else is placed in it.
+        assert_eq!(own.len, (1 << 20) + 256);
+        assert!(slabs().by_id[&own.slab].own);
+        assert!(leases.iter().filter(|l| l.slab == own.slab).count() == 1);
+        // a (700 KiB) and b (300 KiB) share a 2 MiB slab; c (1 MiB) fits the rest of it.
+        assert_eq!(a.slab, b.slab);
+        assert_eq!(c.slab, a.slab);
+        assert_ne!(d.slab, a.slab, "the first slab is full");
+        let m = made.borrow().clone();
+        assert_eq!(m, [(SLAB_SMALL, false), ((1 << 20) + 256, true), (SLAB_SMALL, false)]);
+        // Given back, a slab's ranges are placed again; an emptied slab leaves the table.
+        let (first, own_slab, last) = (a.slab, own.slab, d.slab);
+        drop(b);
+        let e = take(200 << 10);
+        assert_eq!(e.slab, first, "the freed range of the first slab is placed again");
+        drop(own);
+        assert!(!slabs().by_id.contains_key(&own_slab));
+        drop((a, c, e));
+        assert!(!slabs().by_id.contains_key(&first));
+        drop(d);
+        assert!(!slabs().by_id.contains_key(&last));
+    }
+}
+
+/// The size of the slabs made now ([`SLAB`], or [`SLAB_SMALL`] with `LEONIDA_RT_SLAB_2M`), for
+/// `crate::cardsave`.
+pub(crate) fn prebuilt_slab_size() -> u64 {
+    slab_size()
+}
+
 /// The prebuilt structures' memory now, for `crate::cardsave`: the bytes leased, the slabs'
 /// bytes and number; then what [`compact::counts`] says.
 pub(crate) fn prebuilt_memory() -> ([u64; 3], [u64; 4]) {
@@ -1882,7 +2094,7 @@ pub(crate) fn prebuilt_memory() -> ([u64; 3], [u64; 4]) {
 #[cfg(feature = "diagnostics")]
 fn slab_counts() -> (u64, u64, usize, u64, usize) {
     let s = slabs();
-    let own = s.by_id.values().filter(|b| b.len != SLAB).count();
+    let own = s.by_id.values().filter(|b| b.own).count();
     (s.leases, s.leased, s.by_id.len(), s.by_id.values().map(|b| b.len).sum(), own)
 }
 
@@ -1951,7 +2163,13 @@ const ASIDE_MOST: usize = 16;
 /// [`BLOCK_CHUNK`]; its card range is its whole size, and one set aside costs no memory) where
 /// one can be made, else a whole one. `None` when no buffer could be made, or every one tried
 /// met the range.
-fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID3D12Resource, Option<Arc<Sparse>>)> {
+/// `shared`: a slab several prebuilt structures share (`crate::heaps::structures_kind`).
+fn structure_buffer(
+    size: u64,
+    what: &'static str,
+    reserved: bool,
+    shared: bool,
+) -> Option<(ID3D12Resource, Option<Arc<Sparse>>)> {
     const STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
     let mut aside = Vec::new();
     loop {
@@ -1968,7 +2186,7 @@ fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID
                     crate::sparse::whole(Class::Structures);
                     Some(crate::heaps::Kind::Card)
                 } else {
-                    crate::heaps::structures_kind(size)
+                    crate::heaps::structures_kind(size, shared)
                 };
                 (buffer_in(kind, size, STATE, what)?, None)
             }
@@ -2001,7 +2219,7 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
     if ready().is_none() {
         return title(size);
     }
-    let Some((resource, sparse)) = structure_buffer(size, "ray tracing structure memory", true) else {
+    let Some((resource, sparse)) = structure_buffer(size, "ray tracing structure memory", true, false) else {
         C[C_BLOCKS_TITLE].fetch_add(1, Ordering::Relaxed);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
