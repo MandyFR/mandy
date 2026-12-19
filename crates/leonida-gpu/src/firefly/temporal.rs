@@ -12,7 +12,9 @@
 //! a bound of 1.1 times the brightest of the 3x3 accumulated history around
 //! the reprojected pixel took the samples above 2x the median from 13.5 to
 //! 1.9 ‰, touching 8.9 % of the reflection's pixels and 0.05 % of a plain
-//! wood patch, 94.6 % of the light kept.
+//! wood patch, 94.6 % of the light kept. In game on an RTX 4070 Laptop, 1.25
+//! took away as many stars as 1.1 (0.47 ‰ left against 0.37-0.76, 1.87-2.35
+//! without the pass) and 1.5 almost none (1.71): 1.25 is the default.
 //!
 //! # The pass ([`record`])
 //!
@@ -77,7 +79,7 @@ use crate::host::HostList;
 
 const SWITCH: &str = "LEONIDA_UPSCALER_SPIKE_CLAMP";
 /// The ratio over the brightest history around, when the switch gives none.
-pub(crate) const DEFAULT_K: f32 = 1.1;
+pub(crate) const DEFAULT_K: f32 = 1.25;
 /// The history's weight in its blend, when the switch gives none.
 pub(crate) const DEFAULT_ALPHA: f32 = 0.9;
 /// How far (relative, in the depth's reciprocal) the history's depth may be
@@ -929,7 +931,7 @@ mod tests {
         let colour = [8.0, 4.0, 2.0];
         let (out, kept, streak, what) = bound(colour, neighbours, history, 1.0, 0, D);
         assert_eq!(what, Outcome::Bounded);
-        let b = 1.1 * 1.1;
+        let b = DEFAULT_K * 1.1;
         assert!((luma(out) - b).abs() < 1e-4, "{}", luma(out));
         assert!((out[0] / out[1] - 2.0).abs() < 1e-5 && (out[1] / out[2] - 2.0).abs() < 1e-5);
         // The history takes the bounded light, not the spike.
