@@ -752,7 +752,11 @@ static ENDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// pieces not as expected.
 static KEPT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static REPLAYED: AtomicU64 = AtomicU64::new(0);
+// A later piece can lack its barrier for exactly one of these reasons.
 static NO_LIST: AtomicU64 = AtomicU64::new(0);
+static NO_CONTEXT: AtomicU64 = AtomicU64::new(0);
+static P11_NO_LIST: AtomicU64 = AtomicU64::new(0);
+static P11_NO_CONTEXT: AtomicU64 = AtomicU64::new(0);
 static SPLIT_11: AtomicU64 = AtomicU64::new(0);
 
 static PART_A2_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -1293,12 +1297,22 @@ fn context() -> usize {
     unsafe { *((read_tls_base() + 0x12A8) as *const usize) }
 }
 
+fn note_missing_barrier(lighting: &AtomicU64, p11: &AtomicU64) {
+    let count = if TLS_P11_ROLE.get() == 2 {
+        p11
+    } else {
+        lighting
+    };
+    count.fetch_add(1, Ordering::Relaxed);
+}
+
 /// What every piece but the first is given: a barrier behind all before it,
 /// and the names the title's passes find bound; `early` for a piece that
 /// begins before the title binds the rest itself.
 ///
 /// # Safety
 /// On a recording thread behind the phase's prologue, with its context.
+/// A test may pass zero for both addresses when the cut is early.
 unsafe fn bind_common(base: usize, gctx: usize, early: bool) {
     // SAFETY: the title's functions by their byte-verified addresses; each
     // binds into the thread's context and draws nothing.
@@ -1315,12 +1329,14 @@ unsafe fn bind_common(base: usize, gctx: usize, early: bool) {
                 begin_list(gctx + 0x1_2780);
             }
             if !leonida_gpu::order_behind_earlier(list.read_volatile()) {
-                NO_LIST.fetch_add(1, Ordering::Relaxed);
+                note_missing_barrier(&NO_LIST, &P11_NO_LIST);
             }
             let bind_gbuffers: extern "system" fn(usize) = std::mem::transmute(base + 0x50D_0D10);
             bind_gbuffers(gctx);
             bind_static_cbv(base, gctx, 0x876_A790, 0x876_A750);
             bind_static_cbv(base, gctx, 0x876_F2E0, 0x876_F2A0);
+        } else {
+            note_missing_barrier(&NO_CONTEXT, &P11_NO_CONTEXT);
         }
         if !early {
             call(0x50C_CB70); // depth
@@ -1812,10 +1828,24 @@ fn report() {
         return;
     }
     *last = Some(std::time::Instant::now());
+    let line = report_line();
+    tracing::info!("{line}");
+}
+
+/// Take one interval independently of the 30-second timer.
+fn report_line() -> String {
     let take = |n: &AtomicU64| n.swap(0, Ordering::Relaxed) as f64;
     let [split_us, split, whole_us, whole] = ENDS.each_ref().map(take);
     let [learned, nested, other] = KEPT.each_ref().map(take);
     let p11 = take(&SPLIT_11);
+    // Lighting and phase 11 split independently, sometimes in the same frame.
+    let split_phases = (split + p11).max(1.0);
+    // Keep exact counts alongside the rounded rate, even with phase 11 alone.
+    let no_list = NO_LIST.swap(0, Ordering::Relaxed);
+    let no_context = NO_CONTEXT.swap(0, Ordering::Relaxed);
+    let p11_no_list = P11_NO_LIST.swap(0, Ordering::Relaxed);
+    let p11_no_context = P11_NO_CONTEXT.swap(0, Ordering::Relaxed);
+    let missing = no_list + no_context + p11_no_list + p11_no_context;
     let us = PIECE_US.each_ref().map(take);
     let waits = PIECE_WAIT_US.each_ref().map(take);
     let ms = |sum: f64, frames: f64| sum / 1000.0 / frames.max(1.0);
@@ -1829,22 +1859,24 @@ fn report() {
     if tier >= 3 {
         parts.push(piece("C", 3, split));
     }
-    tracing::info!(
+    format!(
         "phase split: lighting in {tier} pieces in {split:.0} frames: {}; it ended {:.2} ms into the render phases, whole {:.2} ms in \
          {whole:.0} frames (kept whole: {learned:.0} to learn or compare, {nested:.0} for the nested scene, {other:.0} not as expected); \
-         phase 11 in 2 pieces in {p11:.0} frames: {}, {}; per split frame {:.2} shared tables a later piece was first to bind, {:.2} pieces \
-         begun without their barrier; names: lighting {}, phase 11 {}; draw state at the cuts: {}",
+         phase 11 in 2 pieces in {p11:.0} frames: {}, {}; per split phase {:.2} shared tables a later piece was first to bind, {:.2} pieces \
+         begun without their barrier; names: lighting {}, phase 11 {}; draw state at the cuts: {}\n  \
+         missing barriers: total={missing} (lighting: no_context={no_context} list_failures={no_list}; \
+         phase 11: no_context={p11_no_context} list_failures={p11_no_list}), expected 0",
         parts.join(", "),
         ms(split_us, split),
         ms(whole_us, whole),
         piece("A", 4, p11),
         piece("B", 5, p11),
-        take(&REPLAYED) / split.max(1.0),
-        take(&NO_LIST) / split.max(1.0),
+        take(&REPLAYED) / split_phases,
+        missing as f64 / split_phases,
         names::LIGHT.says(),
         names::P11.says(),
         says_state(),
-    );
+    )
 }
 
 /// Replaces the places of each split asked for in the image at `base`, if all

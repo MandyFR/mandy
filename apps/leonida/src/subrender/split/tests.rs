@@ -824,6 +824,89 @@ fn clear_p11_rt_active_flag_clears_only_active_state() {
 }
 
 #[test]
+fn one_missing_barrier_is_visible_even_when_the_average_rounds_to_zero() {
+    let _one = nothing_in_flight();
+    ENDS[1].store(900, Ordering::Relaxed);
+    NO_LIST.store(1, Ordering::Relaxed);
+    let line = report_line();
+    assert!(
+        line.contains("0.00 pieces begun without their barrier"),
+        "{line}"
+    );
+    assert!(
+        line.contains("missing barriers: total=1 (lighting: no_context=0 list_failures=1;"),
+        "{line}"
+    );
+    let next = report_line();
+    assert!(next.contains("missing barriers: total=0 ("), "{next}");
+}
+
+#[test]
+fn a_missing_context_counts_as_a_missing_barrier() {
+    let _one = nothing_in_flight();
+    ENDS[1].store(1, Ordering::Relaxed);
+    as_role(4, 4);
+    // SAFETY: with no context and an early cut, no title address is used.
+    unsafe { bind_common(0, 0, true) };
+    as_role(0, 0);
+    let line = report_line();
+    assert!(
+        line.contains("1.00 pieces begun without their barrier"),
+        "{line}"
+    );
+    assert!(
+        line.contains("missing barriers: total=1 (lighting: no_context=1 list_failures=0;"),
+        "{line}"
+    );
+}
+
+#[test]
+fn phase_11_missing_barriers_are_counted_without_lighting_frames() {
+    let _one = nothing_in_flight();
+    SPLIT_11.store(3, Ordering::Relaxed);
+    TLS_P11_ROLE.set(2);
+    note_missing_barrier(&NO_CONTEXT, &P11_NO_CONTEXT);
+    note_missing_barrier(&NO_LIST, &P11_NO_LIST);
+    note_missing_barrier(&NO_LIST, &P11_NO_LIST);
+    TLS_P11_ROLE.set(0);
+    let line = report_line();
+    assert!(
+        line.contains("1.00 pieces begun without their barrier"),
+        "{line}"
+    );
+    assert!(
+        line.contains("missing barriers: total=3 (lighting: no_context=0 list_failures=0;"),
+        "{line}"
+    );
+    assert!(
+        line.contains("phase 11: no_context=1 list_failures=2)"),
+        "{line}"
+    );
+    let next = report_line();
+    assert!(next.contains("missing barriers: total=0 ("), "{next}");
+}
+
+#[test]
+fn missing_barrier_rate_counts_both_split_phases() {
+    let _one = nothing_in_flight();
+    ENDS[1].store(2, Ordering::Relaxed);
+    SPLIT_11.store(3, Ordering::Relaxed);
+    NO_LIST.store(1, Ordering::Relaxed);
+    P11_NO_CONTEXT.store(1, Ordering::Relaxed);
+    REPLAYED.store(5, Ordering::Relaxed);
+    let line = report_line();
+    assert!(
+        line.contains("per split phase 1.00 shared tables"),
+        "{line}"
+    );
+    assert!(
+        line.contains("0.40 pieces begun without their barrier"),
+        "{line}"
+    );
+    assert!(line.contains("missing barriers: total=2 ("), "{line}");
+}
+
+#[test]
 fn the_mirrors_constants_lie_as_the_title_lays_them() {
     let flags = mirror_flags(0x1234_5678);
     assert_eq!((flags.0, size_of_val(&flags), align_of_val(&flags)), ([0x1234_5678, 0, 0, 0], 16, 16));
