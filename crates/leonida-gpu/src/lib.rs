@@ -72,6 +72,8 @@ pub mod dlssfg;
 pub mod dlssnr;
 /// Lone over-bright pixels clamped out of the upscaler's colour, off by default.
 mod firefly;
+/// The constants a compute program's dispatches bind, said (`LEONIDA_CB_PEEK`), off by default.
+mod cbpeek;
 /// NVIDIA Reflex 2 Frame Warp, experimental, off by default.
 pub mod framewarp;
 pub mod rr;

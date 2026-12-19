@@ -5443,6 +5443,11 @@ impl State {
             list.first_use_end(false);
             return;
         }
+        // `LEONIDA_CB_PEEK`: the constants this dispatch binds, if its
+        // program is the one asked.
+        if let Some(peek) = crate::cbpeek::wanted() {
+            self.cb_peek(peek, p);
+        }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -6314,6 +6319,41 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// `LEONIDA_CB_PEEK` (`crate::cbpeek`): where the compute stage of `p`
+    /// is the program asked, and a line is due, the words asked of each
+    /// root view and of each constant view its root tables name.
+    fn cb_peek(&self, peek: &crate::cbpeek::Peek, p: &HostPipeline) {
+        let Some(stage) = p.stages.first() else { return };
+        if !stage.shader.hash.to_string().eq_ignore_ascii_case(&peek.hash) || !crate::cbpeek::due() {
+            return;
+        }
+        let mut parts = Vec::new();
+        for (param, root) in self.compute.iter().enumerate() {
+            if let Root::View(address, size) = *root {
+                // No size stored (0): the offsets asked, as far as they go.
+                let words = crate::cbpeek::title_words(&peek.offsets, address, if size == 0 { u64::MAX } else { size });
+                parts.push(format!("root {param} view {address:#x}+{size:#x}: {words}"));
+            }
+        }
+        for table_plan in &stage.plan.tables {
+            let Some(&Root::Table(table)) = self.compute.get(usize::from(table_plan.slot)) else {
+                continue;
+            };
+            let named = table_plan.named.len().min(crate::cbpeek::TABLE_ENTRIES as usize);
+            for k in (0..named).filter(|&k| table_plan.named[k] == Some(ResourceType::Cbv)) {
+                if let Some(View::Constant(address, size)) = crate::descriptor::view(table + k as u64 * 32) {
+                    let words = crate::cbpeek::title_words(&peek.offsets, address, u64::from(size));
+                    parts.push(format!("table {} entry {k} {address:#x}+{size:#x}: {words}", table_plan.slot));
+                }
+            }
+        }
+        tracing::info!(
+            program = %peek.hash,
+            "constant peek (LEONIDA_CB_PEEK, read on the CPU at the dispatch's recording): {}",
+            if parts.is_empty() { "no constant view bound".to_owned() } else { parts.join("; ") }
+        );
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
