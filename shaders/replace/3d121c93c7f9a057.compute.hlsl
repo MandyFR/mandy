@@ -89,6 +89,13 @@
 //   hit kind and barycentrics [I: the hit's alpha material for the cell].
 // - Site 2: whether a triangle was committed and its t; no structure memory is read.
 
+// LEONIDA_HLSL_COMMITTED_GUARD (on): the committed hit getters are read only on a committed triangle hit, the
+// miss keeping the values it had (DXR defines them only on a hit). The build's `committed-unguarded` variant
+// defines it 0: the reads as they were before.
+#ifndef LEONIDA_HLSL_COMMITTED_GUARD
+#define LEONIDA_HLSL_COMMITTED_GUARD 1
+#endif
+
 #include "view_heap_layout.hlsli"
 
 static uint _400;
@@ -749,6 +756,55 @@ void comp_main()
                                 uint _816;
                                 uint _817;
                                 uint _818;
+#if LEONIDA_HLSL_COMMITTED_GUARD
+                                if (_767)
+                                {
+                                    uint _796 = _736.CommittedStatus();
+                                    float _798 = _736.CommittedRayT();
+                                    _810 = _796 == 1u;
+                                    _811 = _798;
+                                    [branch]
+                                    if (_810)
+                                    {
+                                        bool _799 = _736.CommittedTriangleFrontFace();
+                                        float2 _801 = _736.CommittedTriangleBarycentrics();
+                                        float2 _803 = _736.CommittedTriangleBarycentrics();
+                                        uint _805 = _736.CommittedInstanceContributionToHitGroupIndex();
+                                        uint _806 = _736.CommittedInstanceIndex();
+                                        uint _807 = _736.CommittedGeometryIndex();
+                                        uint _809 = _736.CommittedPrimitiveIndex();
+                                        _812 = _799;
+                                        _813 = _801.x;
+                                        _814 = _803.y;
+                                        _815 = _805;
+                                        _816 = _806;
+                                        _817 = _807 << 8u;
+                                        _818 = _809;
+                                    }
+                                    else
+                                    {
+                                        _812 = false;
+                                        _813 = 0.0f;
+                                        _814 = 0.0f;
+                                        _815 = 0u;
+                                        _816 = 0u;
+                                        _817 = 0u;
+                                        _818 = 0u;
+                                    }
+                                }
+                                else
+                                {
+                                    _810 = false;
+                                    _811 = 0.0f;
+                                    _812 = false;
+                                    _813 = 0.0f;
+                                    _814 = 0.0f;
+                                    _815 = 0u;
+                                    _816 = 0u;
+                                    _817 = 0u;
+                                    _818 = 0u;
+                                }
+#else
                                 if (_767)
                                 {
                                     uint _796 = _736.CommittedStatus();
@@ -782,6 +838,7 @@ void comp_main()
                                     _817 = 0u;
                                     _818 = 0u;
                                 }
+#endif
                                 uint _824 = _810 ? _817 : 0u;
                                 uint _828 = uint(_810);
                                 uint _829 = _810 ? asuint(_811) : _524;
