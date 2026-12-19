@@ -229,12 +229,16 @@ fn in_cache(cache: &Cache, build: &[u8; 32], id: &'static str, translate: Transl
         // (and the setting of the plain legacy products, `LEONIDA_LEGACY_MUL`, and, for the
         // composites it changes only, the `no_vignette` option: `leonida_shader::emit::vignette`;
         // for the reflections' upscale it changes only, `LEONIDA_REFLECT_SKIPPED_TEXELS` and
-        // `LEONIDA_REFLECT_UPSCALE_DENOM`: `leonida_shader::emit::reflect`)
-        &leonida_shader::emit::reflect::keyed(
+        // `LEONIDA_REFLECT_UPSCALE_DENOM`: `leonida_shader::emit::reflect`; for the ray budget's
+        // cull it changes only, `LEONIDA_RAY_BUDGET_FULL`: `leonida_shader::emit::ray_budget`)
+        &leonida_shader::emit::ray_budget::keyed(
             container,
-            leonida_shader::emit::vignette::keyed(
+            leonida_shader::emit::reflect::keyed(
                 container,
-                leonida_shader::emit::lmul::keyed(leonida_shader::emit::rules_for(container)),
+                leonida_shader::emit::vignette::keyed(
+                    container,
+                    leonida_shader::emit::lmul::keyed(leonida_shader::emit::rules_for(container)),
+                ),
             ),
         ),
         container,
