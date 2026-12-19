@@ -1,5 +1,5 @@
-//! A change of the reflections' chain for a measure (the bright specks on a specular floor), behind
-//! a switch read at the first lookup, off by default and diagnostics only.
+//! Two changes of the reflections' chain for a measure (the bright specks on a specular floor),
+//! each behind a switch read at the first lookup, both off by default and diagnostics only.
 //!
 //! `LEONIDA_REFLECT_FILL_TRACED=1`: the ray budget's fill (a compute program that gives each pixel
 //! the budget left out, flag `& 0xa0000000 == 0xa0000000`, the reflection of a neighbour in its
@@ -16,11 +16,23 @@
 //! or none. The check counts a write under a narrower EXEC as a write; in the fill (read by
 //! hand) each `vT` is next written after its join's `s_mov_b64 exec`, by every lane of the pass.
 //!
-//! Made to the code after `by_hash`'s code rules (`NativeProgram::patched_code`), the program's
-//! code as stored kept as it is: the rules keyed by it still find it. With the switch off nothing
-//! here changes a byte of any translation, and no cache key ([`keyed`]); with it on, only the
-//! programs it changes get a key of their own. One line when the switch is read on
-//! (`... : on`), one the first time each program is changed (`REFLECT-FILL-TRACED ... patched`).
+//! `LEONIDA_REFLECT_HISTORY_CLAMP=1`: CS_TemporalResolve2_Opaque_FrameStatistics
+//! (`71883e40620a567a`, already in `by_hash`'s lists) blends the history without testing bit 29
+//! of the flag, and its clamp of the history to the neighbourhood (whose width is the constants
+//! at 0x88 and 0x8c) runs only when the constant at 0xa0 is not 0: `s_cmp_eq_u32 s4, 0` at
+//! 0x1c5c, `s_cbranch_scc1 +51` at 0x1c8c, which goes to 0x1d5c past the clamp (offsets in the
+//! code as the translator holds it, 0x18 past those of a disassembly from the header's start).
+//! With the switch on, the branch is an `s_nop 0`: the clamp always runs. The constants at 0x88
+//! and 0x8c are those the title set, whatever 0xa0 says.
+//!
+//! Both are made to the code after `by_hash`'s code rules (`NativeProgram::patched_code`), the
+//! program's code as stored kept as it is: the rules keyed by it (the resolve's own, which fix
+//! its cache of texels in LDS, and its LDS size) still find it. The resolve is told by its code's
+//! length and key (those of its `by_hash::CODE` rules) and the three words above, in the code
+//! after the rules. With the switches off nothing here changes a byte of any translation, and
+//! no cache key ([`keyed`]); with one on, only the programs it changes get a key of their own.
+//! One line when a switch is read on (`... : on`), one the first time each program is changed
+//! (`REFLECT-FILL-TRACED` / `REFLECT-HISTORY-CLAMP ... patched`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -31,6 +43,21 @@ use crate::gfx10::{self, Encoding, Fields, Instruction, Operand};
 use crate::native::{HwStage, NativeProgram};
 
 const FILL_VARIABLE: &str = "LEONIDA_REFLECT_FILL_TRACED";
+const CLAMP_VARIABLE: &str = "LEONIDA_REFLECT_HISTORY_CLAMP";
+
+/// CS_TemporalResolve2_Opaque_FrameStatistics (`71883e40620a567a`): its code as stored: length and `by_hash::code_key` (those of its `by_hash::CODE` rules).
+const RESOLVE_LEN: usize = 0x2140;
+const RESOLVE_KEY: u64 = 0x425f_4f8e_ab8c_7578;
+/// `s_buffer_load_dword s4, s[56:59], 0xa0`'s second word (offset 0xa0, no `soffset`).
+const LOAD_AT: usize = 0x1c1c;
+const LOAD_A0: u32 = 0xfa00_00a0;
+/// `s_cmp_eq_u32 s4, 0`.
+const CMP_AT: usize = 0x1c5c;
+const CMP: u32 = 0xbf06_8004;
+/// `s_cbranch_scc1 +51` over the clamp, to 0x1d5c, and the `s_nop 0` that replaces it.
+const SKIP_AT: usize = 0x1c8c;
+const SKIP: u32 = 0xbf85_0033;
+const S_NOP: u32 = 0xbf80_0000;
 
 /// The fill's tests: the bit kept out and both bits of the centre's test.
 const BIT_29: u32 = 0x2000_0000;
@@ -43,6 +70,7 @@ const TWENTY_NINE: u8 = 0x9d;
 
 /// 0 not read yet, 1 off, 2 on.
 static FILL: AtomicU8 = AtomicU8::new(0);
+static CLAMP: AtomicU8 = AtomicU8::new(0);
 
 /// A value of a variable: on for `1`, `on`, `true`, `yes`; off otherwise and unset.
 fn parse(value: Option<&str>) -> bool {
@@ -54,7 +82,7 @@ fn parse(value: Option<&str>) -> bool {
     })
 }
 
-/// A switch: its variable read at the first call (a line then if on), or what [`set`] said.
+/// A switch: its variable read at the first call (a line then if on), or what a `set_` said.
 fn read(state: &AtomicU8, variable: &str, line: &str) -> bool {
     match state.load(Ordering::Relaxed) {
         1 => false,
@@ -84,9 +112,54 @@ pub fn fill_traced() -> bool {
     )
 }
 
-/// Sets the switch whatever the variable says (for tests and tools), before the first lookup.
-pub fn set(fill: bool) {
+/// `LEONIDA_REFLECT_HISTORY_CLAMP`.
+pub fn history_clamp() -> bool {
+    read(
+        &CLAMP,
+        CLAMP_VARIABLE,
+        "reflect history clamp: on (LEONIDA_REFLECT_HISTORY_CLAMP=1, diagnostic): \
+         CS_TemporalResolve2_Opaque_FrameStatistics 71883e40620a567a clamps its history to the \
+         neighbourhood whatever its constant at 0xa0 says; named once when changed (REFLECT-HISTORY-CLAMP)",
+    )
+}
+
+/// Sets the switches whatever the variables say (for tests and tools), before the first lookup.
+pub fn set(fill: bool, clamp: bool) {
     FILL.store(if fill { 2 } else { 1 }, Ordering::Relaxed);
+    CLAMP.store(if clamp { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+fn word(code: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(code.get(at..at + 4)?.try_into().ok()?))
+}
+
+// --- The resolve's clamp.
+
+/// Whether `stored` (a program's code as stored) is the resolve's: a compute program of its
+/// length and key.
+fn is_resolve(stored: &NativeProgram) -> bool {
+    stored.stage == HwStage::Cs
+        && stored.code.len() == RESOLVE_LEN
+        && super::by_hash::code_key(&stored.code) == RESOLVE_KEY
+}
+
+/// The branch made an `s_nop` in `code` (the resolve's code after the rules), when it has the
+/// length and the three words: whether it was made.
+fn clamp_words(code: &mut [u8]) -> bool {
+    if code.len() != RESOLVE_LEN
+        || word(code, LOAD_AT) != Some(LOAD_A0)
+        || word(code, CMP_AT) != Some(CMP)
+        || word(code, SKIP_AT) != Some(SKIP)
+    {
+        return false;
+    }
+    code[SKIP_AT..SKIP_AT + 4].copy_from_slice(&S_NOP.to_le_bytes());
+    true
+}
+
+/// The clamp's change, whatever the switch says: whether it was made.
+fn clamp_to(stored: &NativeProgram, code: &mut [u8]) -> bool {
+    is_resolve(stored) && clamp_words(code)
 }
 
 // --- The fill's neighbours.
@@ -240,10 +313,15 @@ fn fill_to(stage: HwStage, wave64: bool, code: &mut [u8]) -> usize {
 
 // --- Applied, found, keyed.
 
-/// `code`, the code of `stored` after `by_hash`'s code rules, with the change the switch asks
+/// `code`, the code of `stored` after `by_hash`'s code rules, with the changes the switches ask
 /// for (`NativeProgram::patched_code`); as it is otherwise.
 pub(crate) fn apply(stored: &NativeProgram, code: &mut [u8]) {
-    if fill_traced() {
+    let clamp = history_clamp();
+    let fill = fill_traced();
+    if clamp && clamp_to(stored, code) {
+        note("REFLECT-HISTORY-CLAMP", super::by_hash::code_key(&stored.code), "s_cbranch_scc1 at 0x1c8c -> s_nop; the clamp always runs".to_owned());
+    }
+    if fill {
         let n = fill_to(stored.stage, stored.wave64, code);
         if n > 0 {
             note("REFLECT-FILL-TRACED", super::by_hash::code_key(&stored.code), format!("{n} neighbour test(s): bit 31 set and bit 29 clear"));
@@ -253,41 +331,58 @@ pub(crate) fn apply(stored: &NativeProgram, code: &mut [u8]) {
 
 /// One line the first time each program is changed (by its code's key: no container here).
 fn note(what: &str, key: u64, how: String) {
-    static SEEN: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+    static SEEN: Mutex<BTreeSet<(u8, u64)>> = Mutex::new(BTreeSet::new());
+    let tag = u8::from(what == "REFLECT-FILL-TRACED");
     let Ok(mut seen) = SEEN.lock() else { return };
-    if seen.insert(key) {
+    if seen.insert((tag, key)) {
         eprintln!("{what} code {key:016x}: patched ({how})");
     }
 }
 
-/// How many neighbour tests the change would make in the program of `container`, whatever the
-/// switch says. For a count over a corpus.
-pub fn found(container: &[u8]) -> usize {
+/// What the two changes would do to the program of `container`, whatever the switches say:
+/// (fill's neighbour tests changed, resolve's clamp forced). For a count over a corpus.
+pub fn found(container: &[u8]) -> (usize, bool) {
     let Some(p) = crate::dxbc::Container::parse(container)
         .ok()
         .and_then(|c| super::translated_program(&c).ok())
     else {
-        return 0;
+        return (0, false);
     };
     let mut code = p.code.clone();
     super::by_hash::replace_code(&mut code);
-    fill_to(p.stage, p.wave64, &mut code)
+    let clamp = {
+        let mut c = code.clone();
+        clamp_to(&p, &mut c)
+    };
+    (fill_to(p.stage, p.wave64, &mut code), clamp)
 }
 
-/// Whether the translation of `container` differs from the one with the switch off.
+/// What the switches as set change in the program of `container`: (fill, clamp).
+fn changed(container: &[u8]) -> (bool, bool) {
+    let (fill, clamp) = (fill_traced(), history_clamp());
+    if !fill && !clamp {
+        return (false, false);
+    }
+    let (f, c) = found(container);
+    (fill && f > 0, clamp && c)
+}
+
+/// Whether the translation of `container` differs from the one with both switches off.
 pub fn changes(container: &[u8]) -> bool {
-    fill_traced() && found(container) > 0
+    let (f, c) = changed(container);
+    f || c
 }
 
 /// The shader cache's rules digest of `container` (`rules`, `by_hash::rules_for`), made another
-/// only for a program the switch changes: every other key stays.
+/// only for a program the switches change (and another for each change): every other key stays.
 pub fn keyed(container: &[u8], rules: [u8; 32]) -> [u8; 32] {
-    if !changes(container) {
+    let (f, c) = changed(container);
+    if !f && !c {
         return rules;
     }
     let mut h = blake3::Hasher::new();
     h.update(b"leonida reflections' chain");
-    h.update(&[1, 0]);
+    h.update(&[u8::from(f), u8::from(c)]);
     h.update(&rules);
     *h.finalize().as_bytes()
 }
@@ -472,6 +567,64 @@ mod tests {
         assert_eq!(fill_to(HwStage::Cs, true, &mut c), 0);
     }
 
+    /// The resolve's code after the rules, written by hand: `s_nop` of its length with its three
+    /// words in their places, `s_endpgm` last.
+    fn resolve_code() -> Vec<u8> {
+        let mut words = vec![NOP; RESOLVE_LEN / 4];
+        for (at, w) in [(LOAD_AT, LOAD_A0), (CMP_AT, CMP), (SKIP_AT, SKIP)] {
+            words[at / 4] = w;
+        }
+        *words.last_mut().unwrap() = END;
+        code(&words)
+    }
+
+    #[test]
+    fn the_resolve_words_decode_as_the_comments_say() {
+        let c = resolve_code();
+        let xs = gfx10::decode(&c).unwrap();
+        let at = |off: usize| xs.iter().find(|i| i.offset == off).unwrap();
+        assert_eq!(at(CMP_AT).name(), Some("s_cmp_eq_u32"));
+        assert_eq!(at(SKIP_AT).name(), Some("s_cbranch_scc1"));
+        assert_eq!(target(at(SKIP_AT)), Some(0x1d5c));
+        let Fields::Sop { .. } = at(CMP_AT).fields(true) else { panic!("{:?}", at(CMP_AT).fields(true)) };
+        let n = gfx10::decode(&code(&[S_NOP, END])).unwrap();
+        assert_eq!(n[0].name(), Some("s_nop"));
+    }
+
+    #[test]
+    fn the_resolve_is_told_by_its_stored_key() {
+        // A stored code of the resolve's length whose key is another: refused, code kept.
+        let stored = native(&vec![NOP; RESOLVE_LEN / 4], HwStage::Cs);
+        assert!(!is_resolve(&stored));
+        let mut c = resolve_code();
+        let before = c.clone();
+        assert!(!clamp_to(&stored, &mut c));
+        assert_eq!(c, before);
+    }
+
+    #[test]
+    fn the_clamp_change_is_one_word() {
+        let mut c = resolve_code();
+        let before = c.clone();
+        assert!(clamp_words(&mut c));
+        assert_eq!(c[..SKIP_AT], before[..SKIP_AT]);
+        assert_eq!(c[SKIP_AT + 4..], before[SKIP_AT + 4..]);
+        let xs = gfx10::decode(&c).unwrap();
+        assert_eq!(xs.iter().find(|i| i.offset == SKIP_AT).unwrap().name(), Some("s_nop"));
+        // Once made, no longer of the shape; another word or length, left alone.
+        assert!(!clamp_words(&mut c));
+        for (at, w) in [(LOAD_AT, 0xfa00_00a4), (CMP_AT, 0xbf06_8005), (SKIP_AT, 0xbf85_0032)] {
+            let mut d = resolve_code();
+            d[at..at + 4].copy_from_slice(&u32::to_le_bytes(w));
+            let kept = d.clone();
+            assert!(!clamp_words(&mut d), "{at:#x}");
+            assert_eq!(d, kept);
+        }
+        let mut longer = resolve_code();
+        longer.extend(END.to_le_bytes());
+        assert!(!clamp_words(&mut longer));
+    }
+
     #[test]
     fn values_read_as_documented() {
         for v in [None, Some(""), Some("0"), Some("off"), Some("no"), Some("2")] {
@@ -485,7 +638,7 @@ mod tests {
     #[test]
     fn with_the_switches_off_nothing_changes_and_keys_stay() {
         // (nothing in this crate's unit tests turns a switch on, nor sets a variable)
-        assert!(!fill_traced());
+        assert!(!fill_traced() && !history_clamp());
         let p = native(&fill(true, &[WRITE_10, READ_10]), HwStage::Cs);
         let mut c = p.code.clone();
         apply(&p, &mut c);
@@ -493,6 +646,6 @@ mod tests {
         let rules = [3u8; 32];
         assert_eq!(keyed(b"not a container", rules), rules);
         assert!(!changes(b"not a container"));
-        assert_eq!(found(b"not a container"), 0);
+        assert_eq!(found(b"not a container"), (0, false));
     }
 }

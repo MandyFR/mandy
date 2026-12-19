@@ -231,7 +231,8 @@ fn in_cache(cache: &Cache, build: &[u8; 32], id: &'static str, translate: Transl
         // for the reflections' upscale it changes only, `LEONIDA_REFLECT_SKIPPED_TEXELS` and
         // `LEONIDA_REFLECT_UPSCALE_DENOM`: `leonida_shader::emit::reflect`; for the ray budget's
         // cull it changes only, `LEONIDA_RAY_BUDGET_FULL`: `leonida_shader::emit::ray_budget`; for
-        // the budget's fill it changes only, `LEONIDA_REFLECT_FILL_TRACED`:
+        // the budget's fill and the opaque temporal resolve it changes only,
+        // `LEONIDA_REFLECT_FILL_TRACED` and `LEONIDA_REFLECT_HISTORY_CLAMP`:
         // `leonida_shader::emit::reflect_chain`)
         &leonida_shader::emit::reflect_chain::keyed(
             container,
