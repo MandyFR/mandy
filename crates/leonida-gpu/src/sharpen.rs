@@ -43,6 +43,34 @@
 //! NIS's linear mode is tuned for (1.0 is 80 nits, 12.5 is 1000); its edge
 //! threshold and its luminance ramp are absolute, its correction relative.
 //!
+//! # Contrast adaptive sharpening ([`Sharpener::Cas`])
+//!
+//! `LEONIDA_SHARPENING_MODE=cas` runs, in the same place and on the same
+//! copy, a contrast adaptive sharpening of ours instead of NIS: the
+//! algorithm AMD published as FidelityFX CAS (MIT), written again here
+//! ([`CAS`]), at the same strength scale (0 off; above it, CAS's own
+//! sharpness). Each channel is sharpened by its four cross neighbours
+//! with a negative weight that the 3x3 minimum and maximum bring down
+//! where the picture is near black or near its top, so a bright pixel is
+//! hardly sharpened. CAS takes values in [0, 1]: in SDR the input is
+//! clamped there; in linear HDR each pixel is brought there by
+//! `c / (1 + max(c))` and taken back after (the reversible mapping
+//! temporal filters use), which is not exact to the bit on a flat area.
+//!
+//! # The isolated-pixel guard (`LEONIDA_SHARPEN_ISOLATED_GUARD`)
+//!
+//! With `LEONIDA_SHARPEN_ISOLATED_GUARD=1`, a pixel whose linear luminance
+//! is above [`GUARD_FLOOR`] and above [`GUARD_RATIO`] times its brightest
+//! 3x3 neighbour's is left as it is: the lone over-bright pixels the
+//! ray-traced reflections leave were made into visible stars by NIS
+//! (measured on a 5090: 0.56 stars a frame at strength 0.1, 0.01 without
+//! sharpening). Under NIS the pixel's sharpening is set to 0 (its
+//! neighbours are sharpened as before); under CAS the pixel is written as
+//! it was read. A pixel on the picture's edge is its own neighbour (the
+//! edge repeats), so is never isolated. A variant of each shader, compiled
+//! only when the switch is on: off, the shaders are the ones without it.
+//! Not applied under FSR, whose sharpening is its own RCAS (`crate::fsr`).
+//!
 //! A failure (the compiler, the host's objects, a format the host cannot
 //! sample or store) is said once and gives the pass up for the run: the
 //! picture stays as DLSS made it.
@@ -71,6 +99,267 @@ pub fn ask(strength: f64) {
 pub fn strength() -> f32 {
     f32::from_bits(ASKED.load(Relaxed))
 }
+
+/// Which sharpening of ours runs on DLSS's picture
+/// (`LEONIDA_SHARPENING_MODE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sharpener {
+    /// NVIDIA Image Scaling's sharpen-only mode (the default).
+    Nis,
+    /// Contrast adaptive sharpening ([`CAS`]).
+    Cas,
+}
+
+/// `LEONIDA_SHARPENING_MODE`'s value: `cas` or `nis` (any case, spaces
+/// around left out); unset is NIS, anything else NIS and a word for the
+/// log.
+fn parse_sharpener(value: Option<&str>) -> (Sharpener, Option<String>) {
+    match value.map(str::trim) {
+        None | Some("") => (Sharpener::Nis, None),
+        Some(v) if v.eq_ignore_ascii_case("nis") => (Sharpener::Nis, None),
+        Some(v) if v.eq_ignore_ascii_case("cas") => (Sharpener::Cas, None),
+        Some(v) => (Sharpener::Nis, Some(format!("LEONIDA_SHARPENING_MODE={v:?} is neither nis nor cas; NIS is used"))),
+    }
+}
+
+/// The sharpening of ours, read once from `LEONIDA_SHARPENING_MODE`.
+pub fn sharpener() -> Sharpener {
+    static MODE: OnceLock<Sharpener> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var("LEONIDA_SHARPENING_MODE").ok();
+        let (mode, warning) = parse_sharpener(value.as_deref());
+        if let Some(w) = warning {
+            tracing::warn!("sharpening: {w}");
+        }
+        tracing::info!(mode = ?mode, "sharpening: the pass of ours on DLSS's picture (LEONIDA_SHARPENING_MODE)");
+        mode
+    })
+}
+
+/// `LEONIDA_SHARPEN_ISOLATED_GUARD`'s value turns the guard on: `1`, `on`,
+/// `true` or `yes` (any case, spaces around left out).
+fn parse_guard(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|on| v.eq_ignore_ascii_case(on)))
+}
+
+/// Whether the isolated-pixel guard is on, read once from
+/// `LEONIDA_SHARPEN_ISOLATED_GUARD` (off by default).
+pub fn guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_guard(std::env::var("LEONIDA_SHARPEN_ISOLATED_GUARD").ok().as_deref());
+        tracing::info!(on, "sharpening: isolated-pixel guard (LEONIDA_SHARPEN_ISOLATED_GUARD)");
+        on
+    })
+}
+
+/// The guard's ratio: a pixel above this many times its brightest 3x3
+/// neighbour's linear luminance is isolated.
+pub(crate) const GUARD_RATIO: f32 = 2.0;
+/// The guard's floor, in linear luminance (Rec. 709): a pixel at or below
+/// it is never isolated, so the near-black noise is sharpened as before.
+pub(crate) const GUARD_FLOOR: f32 = 1.0 / 64.0;
+
+/// The guard's rule, which both shaders run: a pixel of linear luminance
+/// `centre` whose brightest 3x3 neighbour has `brightest` (negative taken
+/// as 0) is left unsharpened. Written again here, for the tests.
+#[cfg(test)]
+pub(crate) fn isolated(centre: f32, brightest: f32) -> bool {
+    centre > GUARD_FLOOR && centre > GUARD_RATIO * brightest.max(0.0)
+}
+
+/// A shader of the pass: which sharpener, linear HDR or SDR, with the
+/// guard or not. Each is compiled at its first use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Variant {
+    sharpener: Sharpener,
+    hdr: bool,
+    guard: bool,
+}
+
+/// How many [`Variant`]s there are.
+const VARIANTS: usize = 8;
+
+impl Variant {
+    fn index(self) -> usize {
+        usize::from(self.hdr) | usize::from(self.guard) << 1 | usize::from(self.sharpener == Sharpener::Cas) << 2
+    }
+
+    /// The pixels a thread group writes, across and down.
+    fn block(self) -> u32 {
+        match self.sharpener {
+            Sharpener::Nis => BLOCK,
+            Sharpener::Cas => CAS_GROUP,
+        }
+    }
+
+    /// The root constants (the root signature's count; those after the
+    /// shader's own are 0) for a `width` x `height` picture at `strength`.
+    fn constants(self, strength: f32, width: u32, height: u32) -> [u32; CONSTANTS as usize] {
+        let mut out = [0u32; CONSTANTS as usize];
+        match self.sharpener {
+            Sharpener::Nis => {
+                let c = config(strength, width, height, self.hdr);
+                // SAFETY: `Config` is 28 plain 32-bit values (asserted at
+                // CONSTANTS).
+                out = unsafe { std::mem::transmute::<Config, [u32; CONSTANTS as usize]>(c) };
+            }
+            Sharpener::Cas => {
+                out[0] = cas_peak(strength).to_bits();
+                out[1] = width;
+                out[2] = height;
+            }
+        }
+        out
+    }
+
+    /// The shader's source, or why it cannot be made.
+    fn source(self) -> Result<String, String> {
+        let guard = format!(
+            "#define LEONIDA_ISOLATED_GUARD {}\n#define LEONIDA_GUARD_RATIO {:?}\n#define LEONIDA_GUARD_FLOOR {:?}\n",
+            u8::from(self.guard),
+            GUARD_RATIO,
+            GUARD_FLOOR
+        );
+        match self.sharpener {
+            Sharpener::Cas => Ok(format!("#define LEONIDA_HDR {}\n{guard}{CAS}", u8::from(self.hdr))),
+            Sharpener::Nis if !self.guard => Ok(source(self.hdr)),
+            Sharpener::Nis => {
+                let plain = source(self.hdr);
+                if plain.matches(NIS_GUARD_AT).count() != 1 || plain.matches(NIS_USM).count() != 1 {
+                    return Err("NIS's source is not the one the guard is written into".to_owned());
+                }
+                Ok(guard
+                    + &plain
+                        .replacen(NIS_GUARD_AT, &(NIS_GUARD.to_owned() + NIS_GUARD_AT), 1)
+                        .replacen(NIS_USM, NIS_USM_GUARDED, 1))
+            }
+        }
+    }
+}
+
+/// Where NIS's sharpen-only pass starts, and its sharpening of a pixel's
+/// luminance: the guard goes in front of the one and around the other (no
+/// change made to NIS's files).
+const NIS_GUARD_AT: &str = "void NVSharpen(NVU2 blockIdx, NVU threadIdx)";
+const NIS_USM: &str = "const NVF usmY = (dirUSM.x * w.x + dirUSM.y * w.y + dirUSM.z * w.z + dirUSM.w * w.w);";
+const NIS_USM_GUARDED: &str =
+    "const NVF usmY = LeonidaGuard(p, (dirUSM.x * w.x + dirUSM.y * w.y + dirUSM.z * w.z + dirUSM.w * w.w));";
+/// The guard (the rule of `isolated`) on NIS's 5x5 luminances (`p`, the pixel at
+/// [2][2]), which are the square root of the luminance, scaled, in linear
+/// HDR mode and the luminance in SDR.
+const NIS_GUARD: &str = r"
+NVF LeonidaLinearY(NVF y)
+{
+#if NIS_HDR_MODE == NIS_HDR_MODE_LINEAR
+    const NVF s = max(y, 0.0f) / kHDRCompressionFactor;
+    return s * s;
+#else
+    return y;
+#endif
+}
+
+NVF LeonidaGuard(NVF p[5][5], NVF usmY)
+{
+    const NVF most = max(max(max(p[1][1], p[1][2]), max(p[1][3], p[2][1])),
+                         max(max(p[2][3], p[3][1]), max(p[3][2], p[3][3])));
+    const NVF centre = LeonidaLinearY(p[2][2]);
+    const NVF brightest = LeonidaLinearY(max(most, 0.0f));
+    return (centre > LEONIDA_GUARD_FLOOR && centre > LEONIDA_GUARD_RATIO * brightest) ? 0.0f : usmY;
+}
+
+";
+
+/// Pixels a CAS thread group writes, across and down (one a thread).
+const CAS_GROUP: u32 = 8;
+
+/// CAS's weight of the cross neighbours at full amplitude, from the
+/// strength (0..1): from -1/8 at 0 to -1/5 at 1, as AMD's.
+pub(crate) fn cas_peak(strength: f32) -> f32 {
+    let s = strength.clamp(0.0, 1.0);
+    -1.0 / (8.0 + (5.0 - 8.0) * s)
+}
+
+/// Contrast adaptive sharpening (after AMD FidelityFX CAS, MIT: the
+/// algorithm, written again here), with the isolated-pixel guard.
+/// Constants: CAS's peak weight ([`cas_peak`]), the picture's width and
+/// height. `t0` our copy, `u0` the output. Options set ahead of it:
+/// `LEONIDA_HDR`, `LEONIDA_ISOLATED_GUARD`, `LEONIDA_GUARD_RATIO`,
+/// `LEONIDA_GUARD_FLOOR`.
+pub(crate) const CAS: &str = r"
+cbuffer Constants : register(b0)
+{
+    float peak;
+    uint width;
+    uint height;
+};
+
+Texture2D<float4> picture : register(t0);
+RWTexture2D<float4> sharpened : register(u0);
+
+float luma(float3 c)
+{
+    return max(dot(c, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f);
+}
+
+// Into [0, 1]: clamped in SDR, c / (1 + max(c)) in linear HDR.
+float3 tone(float3 c)
+{
+#if LEONIDA_HDR
+    c = max(c, 0.0f);
+    return c / (1.0f + max(c.r, max(c.g, c.b)));
+#else
+    return saturate(c);
+#endif
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= width || id.y >= height)
+        return;
+    const int2 at = int2(id.xy);
+    const int2 last = int2(width - 1, height - 1);
+    // 0 1 2 / 3 4 5 / 6 7 8, the pixel at 4; the edges repeat.
+    float3 raw[9];
+    [unroll] for (int k = 0; k < 9; ++k)
+    {
+        const int2 q = clamp(at + int2(k % 3 - 1, k / 3 - 1), int2(0, 0), last);
+        raw[k] = picture.Load(int3(q, 0)).rgb;
+    }
+    const float4 centre = picture.Load(int3(at, 0));
+#if LEONIDA_ISOLATED_GUARD
+    float most = 0.0f;
+    [unroll] for (int n = 0; n < 9; ++n)
+    {
+        if (n != 4)
+            most = max(most, luma(raw[n]));
+    }
+    const float y = luma(centre.rgb);
+    if (y > LEONIDA_GUARD_FLOOR && y > LEONIDA_GUARD_RATIO * most)
+    {
+        sharpened[at] = centre;
+        return;
+    }
+#endif
+    float3 t[9];
+    [unroll] for (int j = 0; j < 9; ++j)
+        t[j] = tone(raw[j]);
+    // The cross's minimum and maximum, plus the whole 3x3's.
+    float3 mn = min(min(min(t[1], t[3]), min(t[4], t[5])), t[7]);
+    float3 mx = max(max(max(t[1], t[3]), max(t[4], t[5])), t[7]);
+    mn += min(min(min(mn, t[0]), min(t[2], t[6])), t[8]);
+    mx += max(max(max(mx, t[0]), max(t[2], t[6])), t[8]);
+    // Room to the nearer of 0 and the top, over the maximum.
+    const float3 amp = sqrt(saturate(min(mn, 2.0f - mx) / max(mx, 1.0e-6f)));
+    const float3 w = amp * peak;
+    float3 o = saturate((w * (t[1] + t[3] + t[5] + t[7]) + t[4]) / (1.0f + 4.0f * w));
+#if LEONIDA_HDR
+    o = o / max(1.0f - max(o.r, max(o.g, o.b)), 1.0f / 65504.0f);
+#endif
+    sharpened[at] = float4(o, centre.a);
+}
+";
 
 const NIS_MAIN: &str = include_str!("nis/NIS_Main.hlsl");
 const NIS_SCALER: &str = include_str!("nis/NIS_Scaler.h");
@@ -101,7 +390,7 @@ static MADE: AtomicU64 = AtomicU64::new(0);
 
 fn give_up(why: String) {
     if GIVEN_UP.set(why.clone()).is_ok() {
-        tracing::warn!("sharpening: NVIDIA Image Scaling given up for the run; DLSS's picture is not sharpened: {why}");
+        tracing::warn!("sharpening: the pass of ours given up for the run; DLSS's picture is not sharpened: {why}");
     }
 }
 
@@ -195,8 +484,8 @@ fn source(hdr: bool) -> String {
 }
 
 /// What the pass records with: the heap of its views, the root signature,
-/// a pipeline for each mode (SDR, linear HDR; made at its first pass, None
-/// if it could not be), and our texture.
+/// a pipeline for each [`Variant`] (made at its first pass, None if it
+/// could not be), and our texture.
 struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -204,7 +493,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    pipelines: [OnceLock<Option<ID3D12PipelineState>>; 2],
+    pipelines: [OnceLock<Option<ID3D12PipelineState>>; VARIANTS],
     copy: Mutex<Option<ID3D12Resource>>,
 }
 
@@ -286,25 +575,26 @@ impl Pass {
                 views,
                 next: AtomicU32::new(0),
                 root,
-                pipelines: [OnceLock::new(), OnceLock::new()],
+                pipelines: std::array::from_fn(|_| OnceLock::new()),
                 copy: Mutex::new(None),
             })
         }
     }
 
-    /// The pipeline of the linear HDR mode (`hdr`) or the SDR one.
-    fn pipeline(&self, device: &ID3D12Device, hdr: bool) -> Option<&ID3D12PipelineState> {
-        self.pipelines[usize::from(hdr)]
+    /// The pipeline of `variant`.
+    fn pipeline(&self, device: &ID3D12Device, variant: Variant) -> Option<&ID3D12PipelineState> {
+        self.pipelines[variant.index()]
             .get_or_init(|| {
-                let made = self.make(device, hdr);
-                made.map_err(|e| give_up(format!("its pipeline, HDR {hdr} ({e})"))).ok()
+                let made = self.make(device, variant);
+                made.map_err(|e| give_up(format!("its pipeline, {variant:?} ({e})"))).ok()
             })
             .as_ref()
     }
 
-    fn make(&self, device: &ID3D12Device, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, variant: Variant) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
-        let code = crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1"))?;
+        let source = variant.source().map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?;
+        let code = crate::host::compile(&source, s!("main"), s!("cs_5_1"))?;
         // SAFETY: the description points at the live code and root
         // signature through the call.
         unsafe {
@@ -318,7 +608,7 @@ impl Pass {
 
     /// Our texture for an output of `desc`: the one there is if it has the
     /// output's size and format, else a new one in the common layout.
-    fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool) -> Option<ID3D12Resource> {
+    fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, variant: Variant) -> Option<ID3D12Resource> {
         let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = copy.as_ref() {
             // SAFETY: a live resource.
@@ -369,9 +659,11 @@ impl Pass {
         tracing::info!(
             size = format_args!("{}x{}", desc.Width, desc.Height),
             format = desc.Format.0,
-            mode = if hdr { "linear HDR" } else { "SDR" },
+            mode = if variant.hdr { "linear HDR" } else { "SDR" },
+            sharpener = ?variant.sharpener,
+            isolated_guard = variant.guard,
             strength = strength(),
-            "sharpening: NVIDIA Image Scaling on DLSS's picture; a copy of the output made for its size and format"
+            "sharpening: ours on DLSS's picture; a copy of the output made for its size and format"
         );
         *copy = Some(made.clone());
         Some(made)
@@ -409,12 +701,13 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
     let Some(host) = crate::host::host() else { return };
     let Some(pass) = pass(&host.device) else { return };
-    let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
+    let variant = Variant { sharpener: sharpener(), hdr, guard: guard() };
+    let Some(pipeline) = pass.pipeline(&host.device, variant) else { return };
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
-    let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
+    let Some(copy) = pass.copy(&host.device, &desc, variant) else { return };
     let (width, height) = (desc.Width as u32, desc.Height);
-    let constants = config(strength, width, height, hdr);
+    let constants = variant.constants(strength, width, height);
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -438,9 +731,12 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     };
     let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
     let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
-    crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
+    crate::cardzones::own(list, match variant.sharpener {
+        Sharpener::Nis => "layer: NIS sharpening of DLSS's picture",
+        Sharpener::Cas => "layer: CAS sharpening of DLSS's picture",
+    });
     #[cfg(feature = "diagnostics")]
-    list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
+    list.note_op(|| format!("{:?} sharpening (ours): DLSS's output copied, sharpened back into it", variant.sharpener));
     let l = &list.list;
     // SAFETY: an open list; slots of our heap; the output, live, and our
     // texture, which the list keeps; our heap, root signature and pipeline,
@@ -458,7 +754,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         l.SetPipelineState(pipeline);
         l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
-        l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
+        l.Dispatch(width.div_ceil(variant.block()), height.div_ceil(variant.block()), 1);
     }
     list.keep(&copy);
     state.after_foreign(list);
@@ -470,8 +766,10 @@ pub fn status() -> String {
     if strength() <= 0.0 {
         return leonida_core::i18n::text("status.sharpen_off").to_owned();
     }
+    let cas = sharpener() == Sharpener::Cas;
     if let Some(why) = GIVEN_UP.get() {
-        return leonida_core::i18n::format("status.sharpen_nis_failed", &[why]);
+        let key = if cas { "status.sharpen_cas_failed" } else { "status.sharpen_nis_failed" };
+        return leonida_core::i18n::format(key, &[why]);
     }
     match crate::dlss::upscaler() {
         crate::dlss::DLSS if LAST_DLSS.load(Relaxed) != 0 => {
@@ -480,8 +778,10 @@ pub fn status() -> String {
             } else {
                 "SDR"
             };
-            leonida_core::i18n::format("status.sharpen_nis_mode", &[&mode])
+            let key = if cas { "status.sharpen_cas_mode" } else { "status.sharpen_nis_mode" };
+            leonida_core::i18n::format(key, &[&mode])
         }
+        crate::dlss::DLSS if cas => leonida_core::i18n::text("status.sharpen_cas").to_owned(),
         crate::dlss::DLSS => leonida_core::i18n::text("status.sharpen_nis").to_owned(),
         crate::dlss::FSR => leonida_core::i18n::text("status.sharpen_fsr").to_owned(),
         _ => leonida_core::i18n::text("status.sharpen_title_unsupported").to_owned(),
@@ -495,11 +795,342 @@ pub(crate) fn report(frames: f64) {
         return;
     }
     tracing::debug!(
-        "  sharpening (NIS on DLSS's picture) per frame: {:.2} passes; strength {:.2}; since the start {} copies of the \
-         output made{}",
+        "  sharpening ({:?} on DLSS's picture, isolated guard {}) per frame: {:.2} passes; strength {:.2}; since the \
+         start {} copies of the output made{}",
+        sharpener(),
+        guard(),
         PASSES.swap(0, Relaxed) as f64 / frames,
         strength(),
         MADE.load(Relaxed),
         GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_mode_reads_nis_by_default_and_cas_when_asked() {
+        assert_eq!(parse_sharpener(None), (Sharpener::Nis, None));
+        assert_eq!(parse_sharpener(Some(" ")).0, Sharpener::Nis);
+        assert_eq!(parse_sharpener(Some("nis")), (Sharpener::Nis, None));
+        assert_eq!(parse_sharpener(Some(" CAS ")), (Sharpener::Cas, None));
+        let (mode, warning) = parse_sharpener(Some("fsr"));
+        assert_eq!(mode, Sharpener::Nis);
+        assert!(warning.is_some_and(|w| w.contains("fsr")));
+    }
+
+    #[test]
+    fn the_guard_is_off_unless_asked() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("no"), Some("2")] {
+            assert!(!parse_guard(off), "{off:?}");
+        }
+        for on in ["1", " on ", "TRUE", "yes"] {
+            assert!(parse_guard(Some(on)), "{on}");
+        }
+    }
+
+    #[test]
+    fn a_pixel_is_isolated_only_above_the_floor_and_the_ratio() {
+        assert!(isolated(8.0, 1.0));
+        assert!(isolated(2.1, 1.0));
+        assert!(!isolated(2.0, 1.0), "exactly the ratio is kept");
+        assert!(!isolated(1.5, 1.0));
+        assert!(!isolated(GUARD_FLOOR, 0.0), "at the floor");
+        assert!(isolated(GUARD_FLOOR * 1.01, 0.0));
+        assert!(isolated(0.5, -3.0), "a negative neighbour counts as black");
+        assert!(!isolated(f32::NAN, 0.0));
+    }
+
+    #[test]
+    fn the_cas_weight_goes_from_an_eighth_to_a_fifth() {
+        assert_eq!(cas_peak(0.0), -1.0 / 8.0);
+        assert_eq!(cas_peak(1.0), -1.0 / 5.0);
+        assert_eq!(cas_peak(7.0), -1.0 / 5.0);
+        assert!(cas_peak(0.5) < cas_peak(0.1));
+    }
+
+    fn variants() -> impl Iterator<Item = Variant> {
+        (0..VARIANTS).map(|i| Variant {
+            hdr: i & 1 != 0,
+            guard: i & 2 != 0,
+            sharpener: if i & 4 != 0 { Sharpener::Cas } else { Sharpener::Nis },
+        })
+    }
+
+    #[test]
+    fn each_variant_has_its_own_pipeline() {
+        let mut seen = [false; VARIANTS];
+        for v in variants() {
+            assert!(!std::mem::replace(&mut seen[v.index()], true), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn without_the_guard_nis_is_the_source_it_was() {
+        for hdr in [false, true] {
+            let v = Variant { sharpener: Sharpener::Nis, hdr, guard: false };
+            assert_eq!(v.source().expect("the source"), source(hdr));
+            let guarded = Variant { guard: true, ..v }.source().expect("the guarded source");
+            assert!(guarded.contains("LeonidaGuard(p, (dirUSM.x"));
+            assert!(guarded.contains("#define LEONIDA_GUARD_RATIO 2.0\n"));
+            assert!(guarded.contains("#define LEONIDA_GUARD_FLOOR 0.015625\n"));
+        }
+    }
+
+    #[test]
+    fn the_constants_are_nis_config_or_cas_peak_and_size() {
+        let nis = Variant { sharpener: Sharpener::Nis, hdr: false, guard: false }.constants(0.3, 64, 32);
+        assert_eq!(f32::from_bits(nis[0]), 2.0 * 1127.0 / 1024.0);
+        assert_eq!(&nis[18..22], &[0, 0, 64, 32], "the input viewport");
+        let cas = Variant { sharpener: Sharpener::Cas, hdr: true, guard: true }.constants(0.3, 64, 32);
+        assert_eq!(f32::from_bits(cas[0]), cas_peak(0.3));
+        assert_eq!(&cas[1..4], &[64, 32, 0]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn every_variant_compiles() {
+        use windows::core::s;
+        for v in variants() {
+            let source = v.source().expect("the source");
+            crate::host::compile(&source, s!("main"), s!("cs_5_1")).unwrap_or_else(|e| panic!("{v:?}: {e}"));
+        }
+    }
+
+    /// CAS as the shader runs it, for one pixel of a `width`-wide picture.
+    fn cas_reference(picture: &[[f32; 4]], width: usize, height: usize, x: usize, y: usize, peak: f32, hdr: bool) -> [f32; 3] {
+        let tone = |c: [f32; 4]| -> [f32; 3] {
+            if hdr {
+                let c = [c[0].max(0.0), c[1].max(0.0), c[2].max(0.0)];
+                let m = 1.0 + c[0].max(c[1]).max(c[2]);
+                [c[0] / m, c[1] / m, c[2] / m]
+            } else {
+                [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)]
+            }
+        };
+        let mut t = [[0.0f32; 3]; 9];
+        for (k, t) in t.iter_mut().enumerate() {
+            let qx = (x as i64 + k as i64 % 3 - 1).clamp(0, width as i64 - 1) as usize;
+            let qy = (y as i64 + k as i64 / 3 - 1).clamp(0, height as i64 - 1) as usize;
+            *t = tone(picture[qy * width + qx]);
+        }
+        let mut o = [0.0f32; 3];
+        for ch in 0..3 {
+            let cross = [t[1][ch], t[3][ch], t[4][ch], t[5][ch], t[7][ch]];
+            let corners = [t[0][ch], t[2][ch], t[6][ch], t[8][ch]];
+            let mn_c = cross.iter().copied().fold(f32::MAX, f32::min);
+            let mx_c = cross.iter().copied().fold(f32::MIN, f32::max);
+            let mn = mn_c + corners.iter().copied().fold(mn_c, f32::min);
+            let mx = mx_c + corners.iter().copied().fold(mx_c, f32::max);
+            let amp = (mn.min(2.0 - mx) / mx.max(1.0e-6)).clamp(0.0, 1.0).sqrt();
+            let w = amp * peak;
+            o[ch] = ((w * (t[1][ch] + t[3][ch] + t[5][ch] + t[7][ch]) + t[4][ch]) / (1.0 + 4.0 * w)).clamp(0.0, 1.0);
+        }
+        if hdr {
+            let d = (1.0 - o[0].max(o[1]).max(o[2])).max(1.0 / 65504.0);
+            o = [o[0] / d, o[1] / d, o[2] / d];
+        }
+        o
+    }
+
+    const SIZE: usize = 64;
+
+    /// A picture with edges, a gradient, noise and lone bright pixels (at
+    /// the returned places), up to `top`; and two bright pixels on its
+    /// edge, which are not isolated (the edge repeats them as their own
+    /// neighbours).
+    fn picture(top: f32) -> (Vec<[f32; 4]>, Vec<(usize, usize)>) {
+        let mut seed = 0x2545_f491_u32;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed % 1000) as f32 / 1000.0
+        };
+        let mut out = Vec::with_capacity(SIZE * SIZE);
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let base = if (x / 8 + y / 8) % 2 == 0 { 0.2 } else { 0.5 };
+                let g = x as f32 / SIZE as f32 * 0.3;
+                let n = noise() * 0.05;
+                out.push([(base + g + n) * top, (base + n) * top, (base + 0.5 * g) * top, 1.0]);
+            }
+        }
+        let lone = vec![(10, 20), (40, 33), (31, 32)];
+        for &(x, y) in lone.iter().chain(&[(0, 5), (63, 63)]) {
+            out[y * SIZE + x] = [8.0 * top, 7.0 * top, 6.0 * top, 0.5];
+        }
+        (out, lone)
+    }
+
+    /// Runs `variant` at `strength` on `input` (SIZE x SIZE, RGBA32F) on
+    /// `device` and reads the result back.
+    unsafe fn sharpen_on(device: &ID3D12Device, variant: Variant, strength: f32, input: &[[f32; 4]]) -> Vec<[f32; 4]> {
+        use crate::cardwrite::tests::run;
+        let pitch = (SIZE * 16) as u32;
+        let bytes = (pitch as usize * SIZE) as u64;
+        let format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        let texture = |flags, state| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: SIZE as u64,
+                Height: SIZE as u32,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            // SAFETY: plain creation.
+            unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }
+                .expect("a texture");
+            made.expect("the texture")
+        };
+        let buffer = |kind, state| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+            // SAFETY: plain creation.
+            unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }
+                .expect("a buffer");
+            made.expect("the buffer")
+        };
+        let source = texture(D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let target = texture(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let upload = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let readback = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        let pass = Pass::new(device).expect("the heap and root signature");
+        let pipeline = pass.make(device, variant).expect("the pipeline");
+        let footprint = |buffer: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: format,
+                        Width: SIZE as u32,
+                        Height: SIZE as u32,
+                        Depth: 1,
+                        RowPitch: pitch,
+                    },
+                },
+            },
+        };
+        let subresource = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let constants = variant.constants(strength, SIZE as u32, SIZE as u32);
+        // SAFETY: live objects made here, the list waited for before they
+        // are dropped; the buffers are mapped outside the list's run.
+        unsafe {
+            let mut data = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut data)).expect("the upload buffer mapped");
+            std::ptr::copy_nonoverlapping(input.as_ptr().cast::<u8>(), data.cast::<u8>(), bytes as usize);
+            upload.Unmap(0, None);
+            device.CreateShaderResourceView(&source, None, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu });
+            device.CreateUnorderedAccessView(
+                &target,
+                None::<&ID3D12Resource>,
+                None,
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + pass.step as usize },
+            );
+            run(device, &|list| {
+                list.CopyTextureRegion(&subresource(&source), 0, 0, 0, &footprint(&upload), None);
+                list.ResourceBarrier(&[crate::host::transition(
+                    &source,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+                list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+                list.SetComputeRootSignature(&pass.root);
+                list.SetPipelineState(&pipeline);
+                list.SetComputeRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
+                list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu });
+                list.Dispatch((SIZE as u32).div_ceil(variant.block()), (SIZE as u32).div_ceil(variant.block()), 1);
+                list.ResourceBarrier(&[crate::host::transition(
+                    &target,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.CopyTextureRegion(&footprint(&readback), 0, 0, 0, &subresource(&target), None);
+            });
+            let mut data = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut data)).expect("the readback buffer mapped");
+            std::slice::from_raw_parts(data.cast::<[f32; 4]>(), SIZE * SIZE).to_vec()
+        }
+    }
+
+    /// On each device there is: the guard changes no pixel but the lone
+    /// bright ones, which it leaves as they were read (NIS and CAS, SDR
+    /// and linear HDR); CAS gives what [`cas_reference`] gives.
+    #[cfg(windows)]
+    #[test]
+    fn the_guard_changes_only_lone_bright_pixels_and_cas_is_cas() {
+        let _one = crate::cardwrite::tests::one_device_test();
+        // SAFETY: devices made for the test.
+        let devices = unsafe { crate::cardwrite::tests::devices() };
+        for (backend, _, device) in &devices {
+            for (sharpener, hdr) in [(Sharpener::Nis, false), (Sharpener::Nis, true), (Sharpener::Cas, false), (Sharpener::Cas, true)] {
+                let top = if hdr { 4.0 } else { 0.12 };
+                let (input, lone) = picture(top);
+                let off = Variant { sharpener, hdr, guard: false };
+                let on = Variant { guard: true, ..off };
+                // SAFETY: a live device.
+                let (plain, guarded) = unsafe { (sharpen_on(device, off, 0.5, &input), sharpen_on(device, on, 0.5, &input)) };
+                let what = format!("{backend}, {sharpener:?}, HDR {hdr}");
+                let mut changed = 0;
+                for (i, (p, g)) in plain.iter().zip(&guarded).enumerate() {
+                    let (x, y) = (i % SIZE, i / SIZE);
+                    if lone.contains(&(x, y)) {
+                        if sharpener == Sharpener::Cas {
+                            assert_eq!(*g, input[i], "{what}: lone pixel ({x}, {y}) written as read");
+                        } else {
+                            // NIS's sharpening set to 0: its own bilinear
+                            // tap at the centre, clamped in SDR.
+                            let want = if hdr { input[i] } else { input[i].map(|v| v.clamp(0.0, 1.0)) };
+                            for ch in 0..3 {
+                                assert!((g[ch] - want[ch]).abs() <= 1e-5 * want[ch].abs().max(1.0), "{what}: ({x}, {y}) {g:?} {want:?}");
+                            }
+                        }
+                        if p != g {
+                            changed += 1;
+                        }
+                    } else {
+                        assert_eq!(p.map(f32::to_bits), g.map(f32::to_bits), "{what}: ({x}, {y}) changed by the guard");
+                    }
+                }
+                assert!(changed > 0, "{what}: the lone pixels were sharpened without the guard too");
+                if sharpener == Sharpener::Cas {
+                    for (i, p) in plain.iter().enumerate() {
+                        let (x, y) = (i % SIZE, i / SIZE);
+                        let want = cas_reference(&input, SIZE, SIZE, x, y, cas_peak(0.5), hdr);
+                        for ch in 0..3 {
+                            let tolerance = 2e-4 * want[ch].abs().max(1.0) * if hdr { 50.0 } else { 1.0 };
+                            assert!((p[ch] - want[ch]).abs() <= tolerance, "{what}: ({x}, {y}) {p:?} {want:?}");
+                        }
+                        assert_eq!(p[3], input[i][3], "{what}: alpha");
+                    }
+                }
+            }
+        }
+    }
 }

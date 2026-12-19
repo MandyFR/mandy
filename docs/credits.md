@@ -361,6 +361,10 @@ What Mandy takes from each project, file by file. The short list is in the READM
   (`crates/leonida-shader/src/gfx10/opcodes.rs`, generated from ACO's `aco_opcodes.py`).
 - [fast-bcpack](https://crates.io/crates/fast-bcpack) 0.2.0 (MIT OR Apache-2.0) by Sergey Aksenov, a fork of bcpack-rs by Ahmet Dedeler: the DirectStorage workers' BCPack decoding (`LEONIDA_FAST_BCPACK`, `crates/leonida-formats/src/bcpack_fast.rs`), with our decoder for the streams it refuses. It embeds, by its own notices: the rANS model tables and lane decoder of Microsoft's [silicon-rans](https://github.com/microsoft/silicon-rans) (MIT); the BC6H reconstruction of [gta6x](https://github.com/HolyRoses/gta6-explorer) by HolyRoses (MIT), with the public BC6H field layouts of [bcdec](https://github.com/iOrange/bcdec) by Sergii Kudlai (MIT or Unlicense); the BC2 reconstruction of [Xbox2Windows](https://github.com/R0Y00/Xbox2Windows) by R0Y00 and contributors (MIT); and the decoder of [bcpack-rs](https://github.com/Ahmet-Dedeler/bcpack-rs) by Ahmet Dedeler (MIT) it forks. Their licence texts are in `THIRD-PARTY-NOTICES.txt` at the root.
 - [libdeflater](https://crates.io/crates/libdeflater) 1.27.1 (Apache-2.0), with `libdeflate-sys` and Eric Biggers' libdeflate (MIT) built from its C source: the DirectStorage workers' zlib inflate in one call (`LEONIDA_LIBDEFLATE`, `crates/leonida-hle/src/modules/dstorage.rs`), with zlib-rs for the streams it refuses. Licence texts in `THIRD-PARTY-NOTICES.txt`.
+- [FidelityFX CAS](https://github.com/GPUOpen-Effects/FidelityFX-CAS) (contrast adaptive sharpening, MIT) by AMD: the
+  algorithm of `LEONIDA_SHARPENING_MODE=cas` (`crates/leonida-gpu/src/sharpen.rs`), written again there, no file of
+  AMD's taken. Written here: the shader, its linear HDR mapping and the isolated-pixel guard
+  (`LEONIDA_SHARPEN_ISOLATED_GUARD`).
 - [D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator) (MIT) by AMD, vendored
   in `crates/leonida-gpu/d3d12ma/` with its licence and notices.
 - The files the launcher downloads when a setting needs them come from their publishers' own releases, under their
