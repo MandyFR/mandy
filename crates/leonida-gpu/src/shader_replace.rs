@@ -373,6 +373,11 @@ fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
+/// Active replacements (programs and stages the folder replaces).
+pub(super) fn active_replacements() -> usize {
+    FOLDER.get().and_then(|folder| folder.as_ref().ok()).map_or(0, HashMap::len)
+}
+
 /// Active replacements that cannot be used with the wide descriptor heap.
 pub(super) fn missing_wide_variants() -> usize {
     FOLDER

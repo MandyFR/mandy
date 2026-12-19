@@ -357,11 +357,64 @@ pub(crate) fn probe_view_limit() {
             made.is_ok()
         };
         let missing_wide_variants = crate::shader_replace::missing_wide_variants();
+        // What the device says it takes (0: not said, before Agility SDK 1.711's
+        // `D3D12_OPTIONS19`).
+        let reported = {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+            // SAFETY: a plain query into a structure of the size given.
+            let said = unsafe {
+                host.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS19,
+                    (&raw mut options).cast(),
+                    size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS19>() as u32,
+                )
+            };
+            if said.is_ok() { options.MaxViewDescriptorHeapSize } else { 0 }
+        };
+        // Diagnostics (`LEONIDA_TITLE_SLOTS_PAST_END`): the largest view heap
+        // the device makes, to the 1,024, between the portable heap and the
+        // large one.
+        if crate::titlepast::enabled() {
+            let largest = largest_fitting(PORTABLE_VIEWS, UNCAPPED_VIEWS, 1024, fits);
+            tracing::info!(
+                largest = ?largest,
+                reported,
+                "title slots past the end: the largest shader-visible view heap this device makes (to the 1,024, \
+                 tried up to {UNCAPPED_VIEWS}); the lists' slots and two nulls take {} views past the title's",
+                UNCAPPED_VIEWS - title_end(UNCAPPED_VIEWS)
+            );
+        }
         let large = large_heap_tried(
             leonida_shader::emit::host_amd(),
             leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_UNCAPPED_VIEWS").ok().as_deref()),
         );
-        let views = if large && missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
+        let asked = asked_view_heap(
+            std::env::var("LEONIDA_VIEW_HEAP_SIZE").ok().as_deref(),
+            reported,
+            crate::shader_replace::active_replacements(),
+            missing_wide_variants,
+        );
+        let asked = match asked {
+            Ok(None) => None,
+            // (A heap larger than the portable one only where the large one is
+            // tried: not on AMD unless `LEONIDA_UNCAPPED_VIEWS=1`, nowhere with `0`.)
+            Ok(Some(size)) if size > PORTABLE_VIEWS && !large => {
+                tracing::warn!(size, "LEONIDA_VIEW_HEAP_SIZE: a heap past {PORTABLE_VIEWS} is not tried on this card (LEONIDA_UNCAPPED_VIEWS), the usual one is kept");
+                None
+            }
+            Ok(Some(size)) if fits(size) => Some(size),
+            Ok(Some(size)) => {
+                tracing::warn!(size, reported, "LEONIDA_VIEW_HEAP_SIZE: the device does not make a view heap of {size}, the usual one is kept");
+                None
+            }
+            Err(why) => {
+                tracing::warn!("LEONIDA_VIEW_HEAP_SIZE: {why}; the usual view heap is kept");
+                None
+            }
+        };
+        let views = if let Some(size) = asked {
+            size
+        } else if large && missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS
@@ -369,6 +422,8 @@ pub(crate) fn probe_view_limit() {
         tracing::info!(
             views,
             missing_wide_variants,
+            reported,
+            asked = asked.is_some(),
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
              shader on"
         );
@@ -391,6 +446,58 @@ pub(crate) fn probe_view_limit() {
 /// portable heap on any card. Another card probes as before.
 fn large_heap_tried(amd: bool, asked: Option<bool>) -> bool {
     asked.unwrap_or(!amd)
+}
+
+/// The view heap `LEONIDA_VIEW_HEAP_SIZE` asks for (`text`, a count of views), if it
+/// can be taken: from [`PORTABLE_VIEWS`] to [`UNCAPPED_VIEWS`] (the stride and shift
+/// tables, `leonida_shader::emit::SLOT_STRIDES_COUNT` dwords, cover no more), no
+/// more than the device says it takes (`reported`, 0: not said). The replacements'
+/// programs are built for the portable heap and the large one only (`heap-2097152`):
+/// another size is refused while any is active (`replacements`), the large one while
+/// one has no build for it (`missing_wide`). `Ok(None)`: not asked. Whether the
+/// device makes it is tried after.
+fn asked_view_heap(text: Option<&str>, reported: u32, replacements: usize, missing_wide: usize) -> Result<Option<u32>, String> {
+    let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    let size: u32 = text.replace('_', "").parse().map_err(|_| format!("{text:?} is not a count of views"))?;
+    if !(PORTABLE_VIEWS..=UNCAPPED_VIEWS).contains(&size) {
+        return Err(format!("{size} is outside {PORTABLE_VIEWS}..={UNCAPPED_VIEWS}"));
+    }
+    if reported != 0 && size > reported {
+        return Err(format!("{size} is more than the {reported} views the device says it takes"));
+    }
+    if size == UNCAPPED_VIEWS && missing_wide != 0 {
+        return Err(format!("{missing_wide} active shader replacements have no build for the heap of {UNCAPPED_VIEWS}"));
+    }
+    if size != UNCAPPED_VIEWS && size != PORTABLE_VIEWS && replacements != 0 {
+        return Err(format!(
+            "{replacements} active shader replacements are built for a heap of {PORTABLE_VIEWS} or {UNCAPPED_VIEWS} \
+             only"
+        ));
+    }
+    Ok(Some(size))
+}
+
+/// The largest count from `low` to `high`, to the `step`, that `fits` (which holds for
+/// every count below one that holds), by halving; None if `low` does not fit.
+fn largest_fitting(low: u32, high: u32, step: u32, fits: impl Fn(u32) -> bool) -> Option<u32> {
+    if !fits(low) {
+        return None;
+    }
+    if fits(high) {
+        return Some(high);
+    }
+    let (mut good, mut bad) = (low, high);
+    while bad - good > step {
+        let mid = good + (bad - good) / 2;
+        if fits(mid) {
+            good = mid;
+        } else {
+            bad = mid;
+        }
+    }
+    Some(good)
 }
 
 /// The dynamic slots of a view heap: single slots a list takes for a constant view or a view that is not
@@ -4835,6 +4942,44 @@ mod tests {
         assert!(most <= u64::from(IN_HEAP_UNITS), "{most:#x} units of 16 bytes");
         let most = most as u32;
         assert_eq!(most & IN_HEAP_UNITS, most);
+    }
+
+    /// `LEONIDA_VIEW_HEAP_SIZE`: unset or empty asks nothing; a count from the portable
+    /// heap to the large one, under what the device says, is taken; replacements built
+    /// for other sizes refuse it.
+    #[test]
+    fn an_asked_view_heap_size_is_bounded() {
+        assert_eq!(asked_view_heap(None, 0, 5, 5), Ok(None));
+        assert_eq!(asked_view_heap(Some(" "), 0, 0, 0), Ok(None));
+        assert_eq!(asked_view_heap(Some("1638402"), 0, 0, 0), Ok(Some(1_638_402)));
+        assert_eq!(asked_view_heap(Some("1_638_402"), 2_000_000, 0, 0), Ok(Some(1_638_402)));
+        assert!(asked_view_heap(Some("lots"), 0, 0, 0).is_err());
+        assert!(asked_view_heap(Some("999999"), 0, 0, 0).is_err());
+        assert!(asked_view_heap(Some("2097153"), 0, 0, 0).is_err());
+        assert!(asked_view_heap(Some("1638402"), 1_000_000, 0, 0).is_err());
+        assert!(asked_view_heap(Some("1638402"), 0, 3, 0).is_err());
+        assert_eq!(asked_view_heap(Some("1000000"), 0, 3, 3), Ok(Some(PORTABLE_VIEWS)));
+        assert_eq!(asked_view_heap(Some("2097152"), 0, 3, 0), Ok(Some(UNCAPPED_VIEWS)));
+        assert!(asked_view_heap(Some("2097152"), 0, 3, 1).is_err());
+    }
+
+    /// The title's 1,245,184 slots of the retail game take a heap of 1,638,402 views:
+    /// the lists' slots and two nulls besides.
+    #[test]
+    fn the_title_slots_end_where_the_lists_begin() {
+        assert_eq!(title_end(PORTABLE_VIEWS), 606_782);
+        assert_eq!(title_end(1_245_184 + 2 + SINGLES + STAGED), 1_245_184);
+        assert!(title_end(UNCAPPED_VIEWS) >= 1_245_184);
+    }
+
+    #[test]
+    fn the_largest_fitting_count_is_found_to_the_step() {
+        let cap = |limit: u32| move |n: u32| n <= limit;
+        assert_eq!(largest_fitting(1_000_000, 1 << 21, 1024, cap(999_999)), None);
+        assert_eq!(largest_fitting(1_000_000, 1 << 21, 1024, cap(1_000_000)), Some(1_000_000));
+        assert_eq!(largest_fitting(1_000_000, 1 << 21, 1024, cap(1 << 21)), Some(1 << 21));
+        let found = largest_fitting(1_000_000, 1 << 21, 1024, cap(1 << 20)).unwrap();
+        assert!(found <= 1 << 20 && (1 << 20) - found <= 1024, "{found}");
     }
 
     /// An AMD card keeps the portable view heap unless `LEONIDA_UNCAPPED_VIEWS=1`; another

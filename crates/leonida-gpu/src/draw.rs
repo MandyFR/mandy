@@ -6472,6 +6472,13 @@ impl State {
         let host = heap.host()?;
         let heap_key = std::ptr::from_ref(heap) as usize;
         let staged_here = crate::descriptor::stage::region_in(&host.heap);
+        // Diagnostics (`LEONIDA_TITLE_SLOTS_PAST_END`): this bind counted, a
+        // program that may compute indices into the heap noted.
+        let past_end = crate::titlepast::sampled();
+        if past_end {
+            let heap_binds = u64::from(t.used.iter().any(|u| u.root == RootType::ResourceHeap));
+            crate::titlepast::note(&stage.shader.hash, &crate::titlepast::Counts { binds: 1, heap_binds, ..Default::default() });
+        }
         // Live from here, before any look at a staged view
         // (`crate::descriptor::stage::Live`): what the lists name and made
         // readable stands while the state stays live.
@@ -6578,6 +6585,12 @@ impl State {
                 half_twins(heap, &self.live, table, &table_plan.half_dwords)
             };
             let built = self.built_ref(compute, at);
+            if past_end {
+                let named = |k: u32| table_plan.named.get(k as usize).is_some_and(Option::is_some) || picks.contains(&k);
+                let end = leonida_shader::emit::view_title_limit();
+                let counts = crate::titlepast::table_counts(first, reach, &built.words, host.title_null(), end, named);
+                crate::titlepast::note(&stage.shader.hash, &counts);
+            }
             let len = built.words.len();
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone

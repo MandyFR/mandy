@@ -177,6 +177,7 @@ mod pickwatch;
 mod texlevels;
 mod tdr;
 mod texture;
+mod titlepast;
 mod titleviews;
 pub mod planes;
 mod stall;
