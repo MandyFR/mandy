@@ -5340,6 +5340,18 @@ impl State {
                 None => bound.push(Bound { key: *k, ordering, stored: stores.then_some(calls) }),
             }
         }
+        // For the raw target dumps: what this command writes, by program.
+        if crate::capture::writers_wanted()
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+        {
+            let unordered = stores.then_some(keys.iter()).into_iter().flatten().filter_map(|k| match k {
+                ViewKey::Texture(r) => Some(*r),
+                ViewKey::Range(..) => None,
+            });
+            let drawn: &[usize] = if compute { &[] } else { &self.targets };
+            let depth = (!compute && self.depth_state != DEPTH_READ).then_some(self.depth);
+            crate::capture::wrote(drawn.iter().copied().chain(depth).chain(unordered), &p.name, compute);
+        }
         self.views = views;
     }
 

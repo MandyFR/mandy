@@ -85,6 +85,8 @@ pub mod fsr;
 mod fsrfg;
 mod mvfg;
 pub mod capture;
+#[cfg(any(feature = "diagnostics", test))]
+mod capture_raw;
 pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]

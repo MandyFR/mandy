@@ -475,7 +475,8 @@ pub(crate) fn save_read_back(
 /// first-use order, saved
 /// at that frame's present as `frame-<n>-<i>-<resource>-<w>x<h>-f<format>.png`
 /// (what each holds at the end of the frame; formats normalized to show
-/// structure: floats scaled by their largest value, depth by its range).
+/// structure: floats scaled by their largest value, depth by its range;
+/// with `LEONIDA_DUMP_TARGETS_RAW` also unscaled, `crate::capture_raw`).
 /// The host copies are held: the title may release a target before the
 /// frame is presented.
 static TARGETS: std::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)>> =
@@ -509,10 +510,42 @@ pub(crate) fn note_target(resource: crate::object::This) {
     }
 }
 
+/// The program of the last draw or dispatch that wrote each title texture
+/// in the frame being built, by resource (with `LEONIDA_DUMP_TARGETS_RAW`,
+/// for the raw files' `.json`).
+#[cfg(feature = "diagnostics")]
+static WRITERS: std::sync::Mutex<Option<std::collections::HashMap<usize, crate::capture_raw::Writer>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(feature = "diagnostics")]
+/// Whether [`wrote`] keeps anything now: raw dumps on, in a frame whose
+/// targets are dumped (checked before the pipeline is looked up).
+pub(crate) fn writers_wanted() -> bool {
+    crate::capture_raw::on() && dumped(crate::queue::presented() + 1)
+}
+
+#[cfg(feature = "diagnostics")]
+/// Notes that the draw or dispatch just recorded (pipeline `program`)
+/// writes the title textures `resources` (its render targets, its depth
+/// unless read only, the textures its unordered views name), in a frame
+/// whose targets are dumped raw.
+pub(crate) fn wrote(resources: impl IntoIterator<Item = usize>, program: &str, compute: bool) {
+    if !writers_wanted() {
+        return;
+    }
+    let op = last_op();
+    let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+    let writers = writers.get_or_insert_with(Default::default);
+    for resource in resources.into_iter().filter(|&r| r != 0) {
+        writers.insert(resource, crate::capture_raw::Writer { program: program.to_owned(), op, compute });
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 /// At the present of frame `frame`: saves the noted targets.
 pub(crate) fn dump_targets(frame: u64) {
     let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let Some(host) = crate::host::host() else { return };
     for (i, (resource, copy)) in targets.iter().enumerate() {
         let texture = &copy.texture;
@@ -521,7 +554,8 @@ pub(crate) fn dump_targets(frame: u64) {
         if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
             continue;
         }
-        dump_one(host, copy, frame, i, *resource as crate::object::This, &d);
+        let writer = writers.remove(resource);
+        dump_one(host, copy, frame, i, *resource as crate::object::This, &d, writer);
     }
     #[cfg(feature = "diagnostics")]
     dump_cells(frame);
@@ -1170,6 +1204,7 @@ fn dump_one(
     i: usize,
     resource: crate::object::This,
     d: &D3D12_RESOURCE_DESC,
+    writer: Option<crate::capture_raw::Writer>,
 ) {
     let Ok(list) = host.new_list() else { return };
     let texture = &copy.texture;
@@ -1227,11 +1262,24 @@ fn dump_one(
             };
             tracing::debug!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "capture: a 24-bit depth plane's values (value, texels)");
         }
+        let name = format!("frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}", d.Width, d.Height, d.Format.0);
+        // Unscaled, under the same name (`crate::capture_raw`).
+        if crate::capture_raw::on()
+            && let Some(folder) = folder()
+        {
+            let target = crate::capture_raw::Target {
+                frame,
+                index: i,
+                resource: format!("{resource:?}"),
+                width: f.Width,
+                height: f.Height,
+                format: d.Format.0 as u32,
+                footprint_format: f.Format.0 as u32,
+                writer,
+            };
+            crate::capture_raw::write(folder, &name, &target, rows, pitch);
+        }
         if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
-            let name = format!(
-                "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
-                d.Width, d.Height, d.Format.0
-            );
             save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
         } else {
             tracing::debug!(format = f.Format.0, ?resource, "capture: a target not dumped, for its format");
