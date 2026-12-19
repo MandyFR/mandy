@@ -856,13 +856,22 @@ impl Registry {
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
-        self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
+        // (Counted before it is there: see [`slot_filter`].)
+        SLOTS_KNOWN.raise(handle);
+        let shown = Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words };
+        if self.by_handle.insert(handle, shown).is_some() {
+            // (`forget_slot` above took it out: never.)
+            SLOTS_KNOWN.lower(handle);
+        }
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
     fn forget_slot(&mut self, handle: u64) {
-        self.lingering.remove(&handle);
+        if self.lingering.remove(&handle).is_some() {
+            SLOTS_KNOWN.lower(handle);
+        }
         let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
+        SLOTS_KNOWN.lower(handle);
         if let Some(slots) = self.by_address.get_mut(&at) {
             slots.retain(|(h, _)| *h != handle);
             if slots.is_empty() {
@@ -906,6 +915,124 @@ static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Registry::default))
+}
+
+/// Which title slots the registry may know (`by_handle`, `lingering`), asked
+/// without its lock ([`forget_known`]). Most slots made again or made null
+/// never showed a texture of the registry, and each took the registry's lock
+/// to find nothing to forget. Adapted from a GPL-3.0 port (see
+/// docs/credits.md).
+mod slot_filter {
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    /// 32,768 buckets (64 KiB): with some 10,000 slots known at once, most
+    /// buckets stay empty, and an empty bucket is a lock not taken.
+    const BITS: u32 = 15;
+
+    /// Per bucket: how many entries of the registry's two slot maps have
+    /// their slot in it, and how many changes of such a slot are under way
+    /// ([`Claim`]).
+    ///
+    /// Raised before an entry goes into a map and lowered after it is out,
+    /// both under the registry's lock, so a bucket is never below what the
+    /// maps hold. A change made in more than one step under the lock (an
+    /// entry out, another in) is claimed before the lock is taken and until
+    /// it is let go. So a bucket read as 0 without the lock says: no slot of
+    /// it in the maps, and no thread about to note one. A count saturates
+    /// (and then stays): a full bucket only ever takes the lock.
+    pub(super) struct Filter([AtomicU16; 1 << BITS]);
+
+    /// A slot's change under way; the bucket counts it until dropped.
+    pub(super) struct Claim<'a> {
+        filter: &'a Filter,
+        handle: u64,
+    }
+
+    impl Drop for Claim<'_> {
+        fn drop(&mut self) {
+            self.filter.lower(self.handle);
+        }
+    }
+
+    /// The slot's bucket. Slots are 32 bytes apart; the bits above the
+    /// bucket's are folded in so that slots 1 MiB apart share no pattern.
+    pub(super) const fn bucket(handle: u64) -> usize {
+        let slot = handle >> 5;
+        ((slot ^ (slot >> BITS) ^ (slot >> (2 * BITS))) & ((1 << BITS) - 1)) as usize
+    }
+
+    impl Filter {
+        pub(super) const fn new() -> Self {
+            Self([const { AtomicU16::new(0) }; 1 << BITS])
+        }
+
+        /// Whether the registry may know the slot at `handle`, or a change
+        /// of it is under way.
+        pub(super) fn may_know(&self, handle: u64) -> bool {
+            self.0[bucket(handle)].load(Ordering::Acquire) != 0
+        }
+
+        /// One entry more, or one change more, in the slot's bucket.
+        pub(super) fn raise(&self, handle: u64) {
+            let _ = self.0[bucket(handle)].fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                n.checked_add(1)
+            });
+        }
+
+        /// One fewer (none below 0; a saturated count stays).
+        pub(super) fn lower(&self, handle: u64) {
+            let _ = self.0[bucket(handle)].fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n != 0 && n != u16::MAX).then(|| n - 1)
+            });
+        }
+
+        /// The slot at `handle` is about to change in more than one step
+        /// under the registry's lock: claimed before the lock is taken.
+        pub(super) fn claim(&self, handle: u64) -> Claim<'_> {
+            self.raise(handle);
+            Claim { filter: self, handle }
+        }
+
+        #[cfg(test)]
+        pub(super) fn count(&self, handle: u64) -> u16 {
+            self.0[bucket(handle)].load(Ordering::Relaxed)
+        }
+    }
+}
+
+static SLOTS_KNOWN: slot_filter::Filter = slot_filter::Filter::new();
+
+/// `LEONIDA_SLOT_FILTER=1`: [`forget_known`] skips the registry's lock for a
+/// slot the filter says it does not know. Off by default.
+fn slot_filter_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on("LEONIDA_SLOT_FILTER");
+        if on {
+            tracing::info!("texture events: slots the registry does not know are forgotten without its lock (LEONIDA_SLOT_FILTER)");
+        }
+        on
+    })
+}
+
+/// The registry forgets what the title slot at `handle` shows: its lock is
+/// taken only if it may know the slot (`LEONIDA_SLOT_FILTER`).
+///
+/// The slot's own lock (the host heap's) does not keep [`hold`] out: title
+/// heaps may overlap, each host heap with its own lock for the same handle.
+/// So this may run beside a `hold` of the slot and must do what it would do
+/// with the lock always taken. A slot comes into the registry's maps only in
+/// `hold`, which claims it before it takes the lock: unknown and unclaimed,
+/// the lock taken here would find nothing and come before that `hold`'s.
+/// Claimed, the lock is taken and this waits its turn. Of the others that
+/// change the slot, [`release`] moves it from one map to the other under the
+/// lock (the bucket counts it throughout), [`slot_freed`] claims it, and
+/// [`lingered`] only takes it out.
+fn forget_known(handle: u64) {
+    if slot_filter_on() && !SLOTS_KNOWN.may_know(handle) {
+        return;
+    }
+    with_registry(|r| r.forget_slot(handle));
 }
 
 /// An upload waiting for a drain.
@@ -2044,12 +2171,12 @@ fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
 /// judged, was not made of it (the host had no memory for it, or the view
 /// does not fit it): it reads null and shows no texture of the registry.
 pub(crate) fn unshown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    forget_known(handle);
 }
 
 /// The title slot at `handle` shows no texture of the registry any more.
 pub(crate) fn not_shown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    forget_known(handle);
     not_held(handle);
 }
 
@@ -2358,6 +2485,8 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     }
     let address = address(desc);
     let new_key = crate::resource::placed_desc_key(resource);
+    // Before the lock is taken and until it is let go ([`forget_known`]).
+    let claim = SLOTS_KNOWN.claim(handle);
     let (texture, found) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
@@ -2440,6 +2569,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         }
         (texture, Ok((new, class, early, keep, diag)))
     });
+    drop(claim);
     let mut held = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
     let (new, class, early, keep, diag) = match found {
         Ok(found) => found,
@@ -2646,6 +2776,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         over.retain(|(handle, hosted)| {
             if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted)) {
                 r.lingering.remove(handle);
+                SLOTS_KNOWN.lower(*handle);
             }
             // One made again since shows what the registry records for it:
             // another texture, or this one again (a slot freed and given to
@@ -2744,6 +2875,9 @@ pub fn unmapped(at: usize, len: usize) {
 pub(crate) fn slot_freed(handle: u64) {
     let began = crate::host::started();
     let frame = crate::frame::current();
+    // The slot leaves the maps before it is noted as freed: a teardown
+    // beside this comes before both or after both ([`forget_known`]).
+    let claim = SLOTS_KNOWN.claim(handle);
     let showed = with_registry(|r| {
         r.written.remove(&handle);
         let lingering = r.lingering.get(&handle).map(|(_, hosted)| hosted.clone());
@@ -2770,6 +2904,7 @@ pub(crate) fn slot_freed(handle: u64) {
         }
         showed.is_some()
     });
+    drop(claim);
     if showed {
         add(FREED_SHOWING, 1);
     }
@@ -3065,7 +3200,10 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         for a in addresses {
             for (handle, hosted) in r.by_address.remove(&a).unwrap_or_default() {
                 if let Some(shown) = r.by_handle.remove(&handle) {
-                    r.lingering.insert(handle, (shown, hosted.clone()));
+                    // (Its count moves with it from one map to the other.)
+                    if r.lingering.insert(handle, (shown, hosted.clone())).is_some() {
+                        SLOTS_KNOWN.lower(handle);
+                    }
                 }
                 unbind.push((handle, hosted));
             }
@@ -5361,6 +5499,117 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod slot_filter_tests {
+    use super::slot_filter::{Filter, bucket};
+    use super::{Registry, SLOTS_KNOWN, Shown};
+
+    fn filter() -> Box<Filter> {
+        Box::new(Filter::new())
+    }
+
+    #[test]
+    fn counts_each_way_a_slot_comes_and_goes() {
+        let f = filter();
+        let slot = 0x7_1234_5660u64;
+        assert!(!f.may_know(slot));
+        f.raise(slot);
+        f.raise(slot);
+        assert!(f.may_know(slot));
+        f.lower(slot);
+        assert!(f.may_know(slot), "one of two left");
+        f.lower(slot);
+        assert!(!f.may_know(slot));
+        f.lower(slot);
+        assert_eq!(f.count(slot), 0, "never below 0");
+        {
+            let _claim = f.claim(slot);
+            assert!(f.may_know(slot), "a change under way is known");
+        }
+        assert!(!f.may_know(slot), "and let go when dropped");
+    }
+
+    #[test]
+    fn a_full_bucket_stays_known() {
+        let f = filter();
+        let slot = 0x40u64;
+        for _ in 0..u16::MAX {
+            f.raise(slot);
+        }
+        assert_eq!(f.count(slot), u16::MAX);
+        f.raise(slot);
+        f.lower(slot);
+        assert_eq!(f.count(slot), u16::MAX, "saturated: never lowered again");
+        assert!(f.may_know(slot));
+    }
+
+    #[test]
+    fn neighbouring_slots_spread_over_buckets() {
+        // A table of 4,096 slots side by side: each its own bucket.
+        let base = 0x2_0000_0000u64;
+        let buckets: std::collections::HashSet<usize> = (0..4096u64).map(|i| bucket(base + 32 * i)).collect();
+        assert_eq!(buckets.len(), 4096);
+        // Slots of one bucket do not hide each other.
+        let f = filter();
+        let a = base;
+        let shared = (0..1u64 << 20).map(|i| base + 32 * i).find(|&s| s != a && bucket(s) == bucket(a)).expect("a slot of the same bucket");
+        f.raise(a);
+        f.raise(shared);
+        f.lower(a);
+        assert!(f.may_know(shared), "the other slot of the bucket stays known");
+    }
+
+    /// The registry's own bookkeeping: `forget_slot` lowers what a slot
+    /// shown raised, once, and an unknown slot lowers nothing.
+    #[test]
+    fn the_registry_lowers_what_it_raised() {
+        // A slot far from any other test's.
+        let slot = 0x5_DEAD_BEE0u64;
+        let before = SLOTS_KNOWN.count(slot);
+        let mut r = Registry::default();
+        SLOTS_KNOWN.raise(slot);
+        r.by_handle.insert(slot, Shown { address: 0x1000, key: [0; 14], view: [0; 10] });
+        assert_eq!(SLOTS_KNOWN.count(slot), before + 1);
+        r.forget_slot(slot);
+        assert_eq!(SLOTS_KNOWN.count(slot), before);
+        r.forget_slot(slot);
+        r.forget_slot(slot + 0x20);
+        assert_eq!(SLOTS_KNOWN.count(slot), before, "nothing known: nothing lowered");
+    }
+
+    /// A known slot, or one being changed, is always forgotten under the
+    /// lock: only a slot the filter has never counted is passed over, from
+    /// threads that raise and lower beside it.
+    #[test]
+    fn a_known_slot_is_never_passed_over() {
+        let f: &'static Filter = Box::leak(filter());
+        let known = 0x3_0000_1000u64;
+        f.raise(known);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let others: Vec<_> = (0..4u64)
+            .map(|t| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let slot = known + 0x20 * (t + 1);
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _claim = f.claim(slot);
+                        f.raise(slot);
+                        f.lower(slot);
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..100_000 {
+            assert!(f.may_know(known));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for t in others {
+            t.join().unwrap();
+        }
+        assert_eq!(f.count(known), 1);
     }
 }
 
