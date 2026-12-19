@@ -27,6 +27,29 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_DUMP_TARGETS_RAW"))
 }
 
+/// The sizes `LEONIDA_DUMP_TARGETS_ONLY` lists (`<w>x<h>`, comma-separated):
+/// when set, a dumped frame saves only the targets of those sizes, raw and
+/// PNG alike, so a run of frames fits on a small disk.
+pub(crate) fn sizes(text: Option<&str>) -> Option<Vec<(u32, u32)>> {
+    let list: Vec<(u32, u32)> = text?
+        .split(',')
+        .filter_map(|s| {
+            let (w, h) = s.trim().split_once(['x', 'X'])?;
+            Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+        })
+        .collect();
+    (!list.is_empty()).then_some(list)
+}
+
+/// Whether a target of `width` x `height` is saved ([`sizes`]; all without the list).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn wanted(width: u32, height: u32) -> bool {
+    static ONLY: std::sync::OnceLock<Option<Vec<(u32, u32)>>> = std::sync::OnceLock::new();
+    ONLY.get_or_init(|| sizes(std::env::var("LEONIDA_DUMP_TARGETS_ONLY").ok().as_deref()))
+        .as_ref()
+        .is_none_or(|l| l.contains(&(width, height)))
+}
+
 /// How a texel of a footprint format is stored: its bytes and, for a float
 /// format, how its channels become 32-bit floats.
 pub(crate) struct Layout {
@@ -278,6 +301,13 @@ pub(crate) fn write(folder: &std::path::Path, stem: &str, target: &Target, rows:
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_sizes_listed_are_read() {
+        assert_eq!(super::sizes(Some("1280x720, 640X360")), Some(vec![(1280, 720), (640, 360)]));
+        assert_eq!(super::sizes(Some(" ,junk")), None);
+        assert_eq!(super::sizes(None), None);
+    }
+
     use super::*;
 
     fn floats_of(pfm: &[u8], header: &[u8]) -> Vec<f32> {

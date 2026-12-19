@@ -1262,6 +1262,11 @@ fn dump_one(
             };
             tracing::debug!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "capture: a 24-bit depth plane's values (value, texels)");
         }
+        // `LEONIDA_DUMP_TARGETS_ONLY`: only the sizes listed.
+        if !crate::capture_raw::wanted(f.Width, f.Height) {
+            buffer.Unmap(0, None);
+            return;
+        }
         let name = format!("frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}", d.Width, d.Height, d.Format.0);
         // Unscaled, under the same name (`crate::capture_raw`).
         if crate::capture_raw::on()
