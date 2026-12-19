@@ -45,11 +45,17 @@
 //! light that comes on (a flash, a lamp switched on, a dark history) could
 //! only ever grow by 1 % a frame, or never from black.
 //!
-//! The history is two textures of the render size (luminance, depth, the
-//! frames bounded in a row) used in turn; they start again on the title's
-//! reset, a change of the render size, and a gap of more than [`GAP`]
-//! between two passes. The pixels bounded are counted on the card as the
-//! spatial clamp counts its own, and the share a minute goes to the log.
+//! The history is two textures (luminance, depth, the frames bounded in a
+//! row, packed in one word: [`pack`]) used in turn, made for the largest
+//! render size seen and read and written as unordered views, so that a
+//! pass transitions none of them; it starts again on the title's reset, a
+//! change of the render size, and a gap of more than [`GAP`] between two
+//! passes. The pass runs over the render size only (DLSS reads nothing of
+//! the colour outside it), its views are written only for objects no table
+//! of our heap shows yet ([`table`]), and its pixels bounded are counted
+//! one add a group of 8x8, read back one pass in [`COPY_EVERY`]; the share
+//! a minute goes to the log, with `LEONIDA_CARD_TIMES` the card's time of
+//! the pass too (`crate::cardzones::tracked`).
 //!
 //! Off, nothing is made and nothing recorded: DLSS gets the colour as
 //! before. Not part of any translation's key. Motion vectors at the output's
@@ -58,12 +64,14 @@
 //! run.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+
+use windows::core::Interface;
 
 use crate::host::HostList;
 
@@ -198,12 +206,31 @@ pub(crate) fn same_surface(now: f32, before: f32) -> bool {
     (now - before).abs() <= DEPTH_TOLERANCE * now.max(before)
 }
 
-/// The pass, mirroring [`bound`] and [`same_surface`]. `t0` the colour, `t1`
-/// its depth, `t2` the motion vectors, `t3` the history before; `u0` ours,
-/// `u1` the history after, `u2` the count of pixels bounded.
+/// The history's texel of a pixel, one 32-bit word ([`HISTORY`]): the
+/// luminance's half float without its sign (it is never below 0) in bits
+/// 0-14, the reciprocal depth's half float, held in 0-1 so that its sign and
+/// top exponent bit are 0, in bits 16-29, and the frames bounded in a row
+/// (0 to [`RELEASE`]) in bit 15 (its lowest bit) and bits 30-31. The same
+/// half floats as the four-half texel it replaces, in half the bytes.
+#[cfg(test)]
+pub(crate) fn pack(luma_half: u16, depth_half: u16, streak: u32) -> u32 {
+    u32::from(luma_half & 0x7fff) | (u32::from(depth_half & 0x3fff) << 16) | ((streak & 1) << 15) | ((streak >> 1) << 30)
+}
+
+/// [`pack`] read back: the luminance's and the depth's half floats, the
+/// frames bounded in a row.
+#[cfg(test)]
+pub(crate) fn unpack(texel: u32) -> (u16, u16, u32) {
+    ((texel & 0x7fff) as u16, ((texel >> 16) & 0x3fff) as u16, ((texel >> 15) & 1) | ((texel >> 30) << 1))
+}
+
+/// The pass, mirroring [`bound`], [`same_surface`] and [`pack`]. `t0` the
+/// colour, `t1` its depth, `t2` the motion vectors; `u0` ours, `u1` the
+/// history before, `u2` the history after (both histories rest as unordered
+/// views), `u3` the count of pixels bounded. Run over the render size only:
+/// DLSS reads no texel of the colour outside it.
 pub(crate) const SHADER: &str = r"
 cbuffer Constants : register(b0) {
-    uint2 size;
     uint2 render;
     float2 vscale;
     float k;
@@ -218,10 +245,12 @@ cbuffer Constants : register(b0) {
 Texture2D<float4> colour : register(t0);
 Texture2D<float4> depth : register(t1);
 Texture2D<float4> vectors : register(t2);
-Texture2D<float4> before : register(t3);
 RWTexture2D<float4> bounded : register(u0);
-RWTexture2D<float4> after : register(u1);
-RWByteAddressBuffer changed : register(u2);
+RWTexture2D<uint> before : register(u1);
+RWTexture2D<uint> after : register(u2);
+RWByteAddressBuffer changed : register(u3);
+
+groupshared uint group_changed;
 
 bool finite4(float4 v) {
     uint4 e = asuint(v) & 0x7f800000u;
@@ -232,41 +261,53 @@ float luma(float4 c) {
     return max(dot(c.rgb, float3(0.2126, 0.7152, 0.0722)), 0.0);
 }
 
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= size.x || id.y >= size.y) {
-        return;
-    }
-    int2 p = int2(id.xy);
+float history_luma(uint h) {
+    return f16tof32(h & 0x7fffu);
+}
+
+float history_depth(uint h) {
+    return f16tof32((h >> 16) & 0x3fffu);
+}
+
+uint history_streak(uint h) {
+    return ((h >> 15) & 1u) | ((h >> 30) << 1);
+}
+
+uint history_pack(float l, float rz, uint streak) {
+    return (f32tof16(l) & 0x7fffu) | ((f32tof16(rz) & 0x3fffu) << 16) | ((streak & 1u) << 15) | ((streak >> 1) << 30);
+}
+
+// The pixel at `p` (inside the render size): its colour bounded into ours,
+// its history after; whether it was bounded.
+bool spike(int2 p) {
     float4 c = colour.Load(int3(p, 0));
-    if (id.x >= render.x || id.y >= render.y) {
-        bounded[id.xy] = c;
-        return;
-    }
     int2 last = int2(render) - 1;
     float d = depth.Load(int3(p, 0)).x;
     float rz = (flags & F_DEPTH_INVERTED) != 0u ? d : 1.0 - d;
+    // Held in 0-1, where a depth is: the packing's room.
+    rz = min(max(rz, 0.0), 1.0);
     bool sound = finite4(c);
     float l = sound ? luma(c) * inv_pre : 0.0;
     float4 o = c;
     bool change = false;
     bool has_history = false;
     float here = 0.0;
-    float streak = 0.0;
+    uint streak = 0u;
     if ((flags & F_VALID) != 0u && sound) {
         float2 m = vectors.Load(int3(p, 0)).xy * vscale;
         float2 at = float2(p) + 0.5 + m;
         if (all(m == m) && all(at >= 0.0) && all(at < float2(render))) {
             int2 q = int2(floor(at));
-            float4 h = before.Load(int3(q, 0));
-            if (abs(rz - h.y) <= depth_tol * max(rz, h.y)) {
+            uint h = before[q];
+            float hz = history_depth(h);
+            if (abs(rz - hz) <= depth_tol * max(rz, hz)) {
                 has_history = true;
-                here = h.x;
+                here = history_luma(h);
                 float most = 0.0;
                 [unroll] for (int dy = -1; dy <= 1; dy++) {
                     [unroll] for (int dx = -1; dx <= 1; dx++) {
                         int2 r = clamp(q + int2(dx, dy), int2(0, 0), last);
-                        most = max(most, before.Load(int3(r, 0)).x);
+                        most = max(most, history_luma(before[r]));
                     }
                 }
                 float bound = k * most;
@@ -283,38 +324,65 @@ void main(uint3 id : SV_DispatchThreadID) {
                             all_above = all_above && nl > bound;
                         }
                     }
-                    if (!all_above && h.z < float(release)) {
+                    uint was = history_streak(h);
+                    if (!all_above && was < release) {
                         o = float4(c.rgb * (bound / l), c.a);
                         l = bound;
                         change = true;
-                        streak = h.z + 1.0;
+                        streak = was + 1u;
                     }
                 }
             }
         }
     }
-    bounded[id.xy] = o;
+    bounded[p] = o;
     float kept = has_history ? alpha * here + (1.0 - alpha) * l : l;
     // Held inside half floats: an infinite history would never bound again.
-    after[id.xy] = float4(min(kept, 65000.0), rz, streak, 0.0);
-    if (change) {
-        changed.InterlockedAdd(0, 1u);
+    after[p] = history_pack(min(kept, 65000.0), rz, streak);
+    return change;
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if (gi == 0u) {
+        group_changed = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (all(id.xy < render) && spike(int2(id.xy))) {
+        InterlockedAdd(group_changed, 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    // One add a group, not one a pixel bounded.
+    if (gi == 0u && group_changed != 0u) {
+        changed.InterlockedAdd(0, group_changed);
     }
 }
 ";
 
 /// The constants' 32-bit values.
-const CONSTANTS: u32 = 12;
+const CONSTANTS: u32 = 10;
 const F_VALID: u32 = 1;
 const F_DEPTH_INVERTED: u32 = 2;
-/// Views a pass writes: 4 shader views, 2 unordered access views.
+/// Views a pass's table holds: 3 shader views, 3 unordered access views.
 const TABLE: u32 = 6;
-/// Passes whose views last in our heap, used as a ring.
-const PASSES_IN_HEAP: u32 = 16;
-/// The history's format: luminance, reciprocal depth, frames bounded in a row.
-const HISTORY: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
-/// The state the history rests in.
-const HISTORY_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+/// Tables in our heap. A table is written again only for objects it does
+/// not show already, and then the one used longest ago: it was last used
+/// [`TABLES`] passes before at least, as long as a ring of that many.
+const TABLES: u32 = 16;
+/// The history's format ([`pack`]): luminance, reciprocal depth, frames
+/// bounded in a row in one word.
+const HISTORY: DXGI_FORMAT = DXGI_FORMAT_R32_UINT;
+/// The state the history rests in: both are read and written as unordered
+/// views, so they are never transitioned.
+const HISTORY_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+/// The count of pixels bounded is copied for the CPU one pass in this many
+/// (it only goes to the log once a minute).
+const COPY_EVERY: u64 = 64;
+/// The name of the pass's card time (`crate::cardzones`): one string, so
+/// that its address is one.
+static ZONE: &str = "layer: upscaler spike clamp";
+
+const _: () = assert!(RELEASE <= 7, "the history packs the frames bounded in a row in 3 bits");
 
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
 static PASSES: AtomicU64 = AtomicU64::new(0);
@@ -346,16 +414,30 @@ pub(crate) struct Inputs<'a> {
     pub(crate) pre_exposure: f32,
 }
 
+/// A table of our heap: the objects its views show, in its order (held, so
+/// that no other object takes one's address while the views stand), and
+/// the pass that last used it.
+#[derive(Default)]
+struct Table {
+    shows: Option<[ID3D12Resource; TABLE as usize]>,
+    used: u64,
+}
+
 /// The history between passes.
 struct Kept {
     texture: Option<ID3D12Resource>,
     history: Option<[ID3D12Resource; 2]>,
-    /// The render size the history is of.
+    /// The size the history was made of: the largest render size seen.
+    made: [u32; 2],
+    /// The render size the history holds.
     render: [u32; 2],
     /// The history the next pass reads.
     current: usize,
     valid: bool,
     last: Option<Instant>,
+    tables: Vec<Table>,
+    /// Passes recorded.
+    passes: u64,
 }
 
 struct Pass {
@@ -363,7 +445,6 @@ struct Pass {
     cpu: usize,
     gpu: u64,
     step: u32,
-    next: AtomicU32,
     root: ID3D12RootSignature,
     pipeline: ID3D12PipelineState,
     count: ID3D12Resource,
@@ -387,21 +468,21 @@ impl Pass {
     fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
         use windows::core::s;
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        // t0-t3, then u0-u1.
+        // t0-t2, then u0-u2.
         let ranges = [
             D3D12_DESCRIPTOR_RANGE {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                NumDescriptors: 4,
+                NumDescriptors: 3,
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
                 OffsetInDescriptorsFromTableStart: 0,
             },
             D3D12_DESCRIPTOR_RANGE {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-                NumDescriptors: 2,
+                NumDescriptors: 3,
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
-                OffsetInDescriptorsFromTableStart: 4,
+                OffsetInDescriptorsFromTableStart: 3,
             },
         ];
         let params = [
@@ -416,11 +497,11 @@ impl Pass {
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
-            // u2: the count, a root view.
+            // u3: the count, a root view.
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
-                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 2, RegisterSpace: 0 },
+                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 3, RegisterSpace: 0 },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
@@ -457,7 +538,7 @@ impl Pass {
             })?;
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
-                NumDescriptors: PASSES_IN_HEAP * TABLE,
+                NumDescriptors: TABLES * TABLE,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
@@ -466,18 +547,28 @@ impl Pass {
             if mapped.is_null() {
                 return Err(windows::core::Error::empty());
             }
+            crate::cardzones::track(ZONE);
             Ok(Pass {
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: device.GetDescriptorHandleIncrementSize(kind),
                 views,
-                next: AtomicU32::new(0),
                 root,
                 pipeline,
                 count,
                 read_back,
                 seen: mapped.cast::<u32>().cast_const(),
-                kept: Mutex::new(Kept { texture: None, history: None, render: [0, 0], current: 0, valid: false, last: None }),
+                kept: Mutex::new(Kept {
+                    texture: None,
+                    history: None,
+                    made: [0, 0],
+                    render: [0, 0],
+                    current: 0,
+                    valid: false,
+                    last: None,
+                    tables: (0..TABLES).map(|_| Table::default()).collect(),
+                    passes: 0,
+                }),
             })
         }
     }
@@ -486,6 +577,28 @@ impl Pass {
         // SAFETY: the mapping of 4 aligned bytes kept for the run.
         unsafe { self.seen.read_volatile() }
     }
+}
+
+/// The table to use for views of `shows`, and whether its views must be
+/// written: the table that shows them already, else the one used longest
+/// ago (now showing them). Tables unused for [`TABLES`] passes let go of
+/// what they hold.
+fn table(tables: &mut [Table], shows: &[ID3D12Resource; TABLE as usize], pass: u64) -> (usize, bool) {
+    let same = |t: &Table| t.shows.as_ref().is_some_and(|s| s.iter().zip(shows).all(|(a, b)| a.as_raw() == b.as_raw()));
+    let (at, fresh) = match tables.iter().position(same) {
+        Some(at) => (at, false),
+        None => (tables.iter().enumerate().min_by_key(|(_, t)| t.used).map_or(0, |(at, _)| at), true),
+    };
+    if fresh {
+        tables[at].shows = Some(shows.clone());
+    }
+    tables[at].used = pass;
+    for t in tables.iter_mut() {
+        if t.used + u64::from(TABLES) <= pass {
+            t.shows = None;
+        }
+    }
+    (at, fresh)
 }
 
 /// A committed texture of ours, resting in `rest`.
@@ -521,8 +634,9 @@ fn texture(
 
 /// Where the switch is on: the pass recorded into `list`, and our texture to
 /// give DLSS in place of the colour (in the non-pixel and pixel
-/// shader-resource state). None (the colour as it is) where it is off, given
-/// up or not handled for this dispatch.
+/// shader-resource state; written inside the render size only). None (the
+/// colour as it is) where it is off, given up or not handled for this
+/// dispatch.
 pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, inputs: &Inputs) -> Option<ID3D12Resource> {
     let settings = settings()?;
     if GIVEN_UP.get().is_some() {
@@ -584,42 +698,61 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, inputs: &I
             "upscaler spike clamp: a texture made for the colour's size and format"
         );
     }
-    // The history, of the render size.
-    if kept.history.is_none() || kept.render != render {
+    // The history, made for the largest render size seen (a smaller one
+    // uses its corner), so that a render size that moves makes nothing.
+    if kept.history.is_none() || render[0] > kept.made[0] || render[1] > kept.made[1] {
+        let made = [render[0].max(kept.made[0]), render[1].max(kept.made[1])];
         let history_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(render[0]),
-            Height: render[1],
+            Width: u64::from(made[0]),
+            Height: made[1],
             DepthOrArraySize: 1,
             MipLevels: 1,
             Format: HISTORY,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()
         };
+        // The old pair goes first: both are never held at once.
+        kept.history = None;
         let a = texture(device, &history_desc, HISTORY_REST, "its history")?;
         let b = texture(device, &history_desc, HISTORY_REST, "its history")?;
         kept.history = Some([a, b]);
-        kept.render = render;
+        kept.made = made;
         kept.valid = false;
         tracing::info!(
-            render = format_args!("{}x{}", render[0], render[1]),
-            "upscaler spike clamp: its history made for the render size"
+            size = format_args!("{}x{}", made[0], made[1]),
+            "upscaler spike clamp: its history made for the largest render size seen"
         );
+    }
+    if kept.render != render {
+        // Another render size: the history starts again, as when it was made
+        // for each size.
+        kept.render = render;
+        kept.valid = false;
     }
     let now = Instant::now();
     let valid = kept.valid && !inputs.reset && kept.last.is_some_and(|t| now.saturating_duration_since(t) <= GAP);
     let (Some(ours), Some(history)) = (kept.texture.clone(), kept.history.clone()) else { return None };
-    let (read, write) = (&history[kept.current], &history[1 - kept.current]);
+    let [read, write] = if kept.current == 0 { history } else { [history[1].clone(), history[0].clone()] };
     kept.current = 1 - kept.current;
     kept.valid = true;
     kept.last = Some(now);
+    let shows = [
+        inputs.colour.clone(),
+        inputs.depth.clone(),
+        inputs.vectors.clone(),
+        ours.clone(),
+        read.clone(),
+        write.clone(),
+    ];
+    kept.passes += 1;
+    let passes = kept.passes;
+    let (at, fresh) = table(&mut kept.tables, &shows, passes);
     drop(kept);
 
     let scale = inputs.vectors_scale.map(|s| if s == 0.0 { 1.0 } else { s });
     let flags = if valid { F_VALID } else { 0 } | if inputs.depth_inverted { F_DEPTH_INVERTED } else { 0 };
     let constants: [u32; CONSTANTS as usize] = [
-        width,
-        height,
         render[0],
         render[1],
         scale[0].to_bits(),
@@ -631,7 +764,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, inputs: &I
         flags,
         RELEASE,
     ];
-    let slot = pass.next.fetch_add(1, Relaxed) % PASSES_IN_HEAP * TABLE;
+    let slot = at as u32 * TABLE;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
@@ -647,33 +780,38 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, inputs: &I
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
     };
     use crate::host::transition;
-    crate::cardzones::own(list, "layer: upscaler spike clamp");
+    crate::cardzones::own(list, ZONE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "upscaler spike clamp (ours): the colour's spikes bounded by its history into our texture".to_owned());
     let l = &list.list;
     let read_format = crate::mvfg::read_format;
-    // SAFETY: an open list; slots of our heap; the title's colour, depth and
-    // vectors, live through the dispatch and readable; our textures, which
-    // the list keeps; our heap, root signature, pipeline and buffers, live
-    // as long as the process; constants of the root signature's count. The
-    // count buffer as in `super::record`.
+    let copy = passes % COPY_EVERY == 1;
+    // SAFETY: an open list; a table of our heap that no list in flight
+    // uses unless it shows the same objects ([`table`]); the title's colour,
+    // depth and vectors, live through the dispatch and readable; our
+    // textures, which the list keeps; our heap, root signature, pipeline and
+    // buffers, live as long as the process; constants of the root
+    // signature's count. The count buffer as in `super::record`.
     unsafe {
-        device.CreateShaderResourceView(inputs.colour, Some(&srv(desc.Format)), cpu(0));
-        crate::shows::wrote(cpu(0), Some(inputs.colour), "as the spike clamp's view of the upscaler's colour");
-        device.CreateShaderResourceView(inputs.depth, Some(&srv(read_format(depth_desc.Format))), cpu(1));
-        crate::shows::wrote(cpu(1), Some(inputs.depth), "as the spike clamp's view of the upscaler's depth");
-        device.CreateShaderResourceView(inputs.vectors, Some(&srv(read_format(vectors_desc.Format))), cpu(2));
-        crate::shows::wrote(cpu(2), Some(inputs.vectors), "as the spike clamp's view of the motion vectors");
-        device.CreateShaderResourceView(read, Some(&srv(HISTORY)), cpu(3));
-        crate::shows::wrote(cpu(3), Some(read), "as the spike clamp's view of its history");
-        device.CreateUnorderedAccessView(&ours, None::<&ID3D12Resource>, Some(&uav(desc.Format)), cpu(4));
-        crate::shows::wrote(cpu(4), Some(&ours), "as the spike clamp's view of its texture");
-        device.CreateUnorderedAccessView(write, None::<&ID3D12Resource>, Some(&uav(HISTORY)), cpu(5));
-        crate::shows::wrote(cpu(5), Some(write), "as the spike clamp's view of its next history");
+        if fresh {
+            device.CreateShaderResourceView(inputs.colour, Some(&srv(desc.Format)), cpu(0));
+            crate::shows::wrote(cpu(0), Some(inputs.colour), "as the spike clamp's view of the upscaler's colour");
+            device.CreateShaderResourceView(inputs.depth, Some(&srv(read_format(depth_desc.Format))), cpu(1));
+            crate::shows::wrote(cpu(1), Some(inputs.depth), "as the spike clamp's view of the upscaler's depth");
+            device.CreateShaderResourceView(inputs.vectors, Some(&srv(read_format(vectors_desc.Format))), cpu(2));
+            crate::shows::wrote(cpu(2), Some(inputs.vectors), "as the spike clamp's view of the motion vectors");
+            device.CreateUnorderedAccessView(&ours, None::<&ID3D12Resource>, Some(&uav(desc.Format)), cpu(3));
+            crate::shows::wrote(cpu(3), Some(&ours), "as the spike clamp's view of its texture");
+            device.CreateUnorderedAccessView(&read, None::<&ID3D12Resource>, Some(&uav(HISTORY)), cpu(4));
+            crate::shows::wrote(cpu(4), Some(&read), "as the spike clamp's view of its history");
+            device.CreateUnorderedAccessView(&write, None::<&ID3D12Resource>, Some(&uav(HISTORY)), cpu(5));
+            crate::shows::wrote(cpu(5), Some(&write), "as the spike clamp's view of its next history");
+        }
         l.settle();
         l.ResourceBarrier(&[
             transition(&ours, super::REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-            transition(write, HISTORY_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            // The histories' writes and reads of the pass before, done.
+            D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() },
         ]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
@@ -681,18 +819,25 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, inputs: &I
         l.SetComputeRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
         l.SetComputeRootUnorderedAccessView(2, pass.count.GetGPUVirtualAddress());
-        l.Dispatch(width.div_ceil(super::GROUP), height.div_ceil(super::GROUP), 1);
-        l.ResourceBarrier(&[
-            transition(&ours, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, super::REST),
-            transition(write, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, HISTORY_REST),
-            transition(&pass.count, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-        ]);
-        l.CopyBufferRegion(&pass.read_back, 0, &pass.count, 0, 4);
-        l.ResourceBarrier(&[transition(&pass.count, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        l.Dispatch(render[0].div_ceil(super::GROUP), render[1].div_ceil(super::GROUP), 1);
+        if copy {
+            l.ResourceBarrier(&[
+                transition(&ours, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, super::REST),
+                transition(&pass.count, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
+            l.CopyBufferRegion(&pass.read_back, 0, &pass.count, 0, 4);
+            l.ResourceBarrier(&[transition(
+                &pass.count,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        } else {
+            l.ResourceBarrier(&[transition(&ours, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, super::REST)]);
+        }
     }
     list.keep(&ours);
-    list.keep(read);
-    list.keep(write);
+    list.keep(&read);
+    list.keep(&write);
     state.after_foreign(list);
     PASSES.fetch_add(1, Relaxed);
     PIXELS.fetch_add(u64::from(render[0]) * u64::from(render[1]), Relaxed);
@@ -700,7 +845,9 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, inputs: &I
     Some(ours)
 }
 
-/// The share of pixels bounded, at INFO, once a minute at most.
+/// The share of pixels bounded, at INFO, once a minute at most (the count
+/// read back one pass in [`COPY_EVERY`], so up to that many passes late),
+/// and with `LEONIDA_CARD_TIMES` the card's time of the pass in another line.
 fn report(seen: u32) {
     let now = Instant::now();
     let mut last = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -708,6 +855,7 @@ fn report(seen: u32) {
         *last = Some((now, seen));
         PIXELS.store(0, Relaxed);
         PASSES.store(0, Relaxed);
+        crate::cardzones::tracked(ZONE);
         return;
     };
     let elapsed = now.saturating_duration_since(at);
@@ -727,6 +875,17 @@ fn report(seen: u32) {
         seconds = elapsed.as_secs(),
         "upscaler spike clamp: pixels bounded by their history since the last report, of the pixels seen ({SWITCH})"
     );
+    match crate::cardzones::tracked(ZONE) {
+        Some(card) if card.stretches > 0 => tracing::info!(
+            ms_per_pass = format_args!("{:.3}", card.ms / card.stretches as f64),
+            longest_ms = format_args!("{:.3}", card.longest_ms),
+            passes = card.stretches,
+            seconds = elapsed.as_secs(),
+            "upscaler spike clamp: the card's time of the pass since the last report (LEONIDA_CARD_TIMES)"
+        ),
+        Some(_) => tracing::info!("upscaler spike clamp: no time of the pass landed since the last report (LEONIDA_CARD_TIMES)"),
+        None => {}
+    }
 }
 
 /// `part` of `whole` in thousandths (0 for nothing seen).
@@ -737,7 +896,8 @@ fn per_mille(part: u32, whole: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_ALPHA, DEFAULT_K, Outcome, RELEASE, SHADER, Settings, bound, luma, parse, per_mille, same_surface,
+        DEFAULT_ALPHA, DEFAULT_K, Outcome, RELEASE, SHADER, Settings, bound, luma, pack, parse, per_mille, same_surface,
+        unpack,
     };
 
     const D: Settings = Settings { k: DEFAULT_K, alpha: DEFAULT_ALPHA };
@@ -827,6 +987,28 @@ mod tests {
         assert!(!same_surface(0.01, 0.5));
         // The sky (both at the far plane) is the same surface.
         assert!(same_surface(0.0, 0.0));
+    }
+
+    #[test]
+    fn the_history_packs_its_half_floats_and_the_frames_bounded_in_one_word() {
+        // Half floats: 0, 1, the largest history kept (65000 rounds to
+        // 64992), a small luminance, the depth's 0, 1 and between.
+        let lumas = [0x0000u16, 0x3c00, 0x7bef, 0x0001, 0x1234];
+        let depths = [0x0000u16, 0x3c00, 0x3800, 0x0001, 0x2abc];
+        for &l in &lumas {
+            for &d in &depths {
+                for streak in 0..=RELEASE {
+                    assert_eq!(unpack(pack(l, d, streak)), (l, d, streak), "{l:#x} {d:#x} {streak}");
+                }
+            }
+        }
+        // A luminance of -0 and a depth of -0 read as 0, not as frames bounded.
+        assert_eq!(unpack(pack(0x8000, 0x8000, 0)), (0, 0, 0));
+        // Every frame count up to the release, with the largest halves, stays apart.
+        let words: Vec<u32> = (0..=RELEASE).map(|s| pack(0x7bef, 0x3c00, s)).collect();
+        for (i, a) in words.iter().enumerate() {
+            assert!(words[i + 1..].iter().all(|b| b != a));
+        }
     }
 
     #[test]
