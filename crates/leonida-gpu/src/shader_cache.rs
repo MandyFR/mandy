@@ -227,10 +227,15 @@ fn in_cache(cache: &Cache, build: &[u8; 32], id: &'static str, translate: Transl
         leonida_shader::emit::host_uses_wave32(),
         leonida_shader::emit::differs_by_diagnostics(container),
         // (and the setting of the plain legacy products, `LEONIDA_LEGACY_MUL`, and, for the
-        // composites it changes only, the `no_vignette` option: `leonida_shader::emit::vignette`)
-        &leonida_shader::emit::vignette::keyed(
+        // composites it changes only, the `no_vignette` option: `leonida_shader::emit::vignette`;
+        // for the reflections' upscale it changes only, `LEONIDA_REFLECT_SKIPPED_TEXELS` and
+        // `LEONIDA_REFLECT_UPSCALE_DENOM`: `leonida_shader::emit::reflect`)
+        &leonida_shader::emit::reflect::keyed(
             container,
-            leonida_shader::emit::lmul::keyed(leonida_shader::emit::rules_for(container)),
+            leonida_shader::emit::vignette::keyed(
+                container,
+                leonida_shader::emit::lmul::keyed(leonida_shader::emit::rules_for(container)),
+            ),
         ),
         container,
         |c: &[u8]| translate(c).map_err(|e| e.to_string()),
