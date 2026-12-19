@@ -20,11 +20,13 @@ pub const VK_NUMPAD5: u8 = 0x65;
 pub const VK_NUMPAD6: u8 = 0x66;
 pub const VK_NUMPAD8: u8 = 0x68;
 pub const VK_F4: u8 = 0x73;
+pub const VK_INSERT: u8 = 0x2D;
+pub const VK_ADD: u8 = 0x6B;
 
 /// The keys the menu reads, and what each asks: F4 opens and closes; the
 /// arrows or the number pad's 8, 2, 4, 6 move; Enter or 5 selects;
-/// Backspace or 0 goes back.
-pub const KEYS: [(u8, Input); 13] = [
+/// Backspace or 0 goes back; Insert or + makes the line a favourite.
+pub const KEYS: [(u8, Input); 15] = [
     (VK_F4, Input::Toggle),
     (VK_UP, Input::Up),
     (VK_NUMPAD8, Input::Up),
@@ -38,6 +40,8 @@ pub const KEYS: [(u8, Input); 13] = [
     (VK_NUMPAD5, Input::Select),
     (VK_BACK, Input::Back),
     (VK_NUMPAD0, Input::Back),
+    (VK_INSERT, Input::Favourite),
+    (VK_ADD, Input::Favourite),
 ];
 
 /// XInput pad buttons.
@@ -52,12 +56,13 @@ pub const PAD_LB: u16 = 0x0100;
 pub const PAD_RB: u16 = 0x0200;
 pub const PAD_A: u16 = 0x1000;
 pub const PAD_B: u16 = 0x2000;
-/// Leonida: X and Y, read by the F1 menu alone ([`settings_pad`]): the recommended value, the default value.
+/// Leonida: X and Y, read by the F1 menu ([`settings_pad`]): the recommended value, the default value. X makes the
+/// trainer's line a favourite.
 pub const PAD_X: u16 = 0x4000;
 pub const PAD_Y: u16 = 0x8000;
 
 /// The pad buttons the menu reads while open (and keeps from the title).
-pub const PAD_MENU: u16 = PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT | PAD_A | PAD_B;
+pub const PAD_MENU: u16 = PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT | PAD_A | PAD_B | PAD_X;
 
 /// Held this long, a key starts repeating, then at this rate, and faster
 /// still once held a while.
@@ -82,6 +87,7 @@ impl Held {
             Input::Right => 4,
             Input::Select => 5,
             Input::Back => 6,
+            Input::Favourite => 7,
         }
     }
 
@@ -104,8 +110,8 @@ impl Held {
         })
     }
 
-    /// The inputs of pad `buttons`: the d-pad moves, A selects and B goes
-    /// back. The pad's chord that opens and closes the menu (LB + RB, then
+    /// The inputs of pad `buttons`: the d-pad moves, A selects, B goes
+    /// back and X makes a favourite. The pad's chord that opens and closes the menu (LB + RB, then
     /// Menu held) is read by the runtime on every pad (`crate::pad_toggle`),
     /// not here.
     pub fn of_pad(buttons: u16) -> Held {
@@ -117,6 +123,7 @@ impl Held {
             (PAD_RIGHT, Input::Right),
             (PAD_A, Input::Select),
             (PAD_B, Input::Back),
+            (PAD_X, Input::Favourite),
         ] {
             if buttons & bit != 0 {
                 held = held.with(input);
@@ -130,7 +137,7 @@ impl Held {
     }
 }
 
-const ALL: [Input; 7] = [
+const ALL: [Input; 8] = [
     Input::Toggle,
     Input::Up,
     Input::Down,
@@ -138,6 +145,7 @@ const ALL: [Input; 7] = [
     Input::Right,
     Input::Select,
     Input::Back,
+    Input::Favourite,
 ];
 
 fn repeats(input: Input) -> bool {
@@ -149,7 +157,7 @@ fn repeats(input: Input) -> bool {
 pub struct Keys {
     held: Held,
     /// When each input went down and when it last fired.
-    since: [Option<(Instant, Instant)>; 7],
+    since: [Option<(Instant, Instant)>; 8],
     last_toggle: Option<Instant>,
 }
 

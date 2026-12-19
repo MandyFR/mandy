@@ -26,10 +26,11 @@ Mandy's `docs/mod-menu.md` (on `main`, with the history of how the title's funct
 | Left, Right or numpad 4, 6 | d-pad Left, Right | change a number or an option |
 | Enter or numpad 5 | A | select: open a page, flip a toggle, run an action |
 | Backspace or numpad 0 | B | back; on the first page, close |
-| letters, digits, Space | — | on the search page (Vehicle > Spawn vehicle > Search) only: typed into the search, kept from the game while that page is open; Backspace erases a letter first, then goes back; no typing on a pad |
+| Insert or numpad + | X | the selected line among the favourites (a star before it), or off them |
+| letters, digits, Space | — | on the search pages and the one that names a position only: typed into the search, kept from the game while that page is open; Backspace erases a letter first, then goes back; no typing on a pad |
 
 The menu reads the keys only while one of the runtime's windows is in front. While it is open those keys and the
-pad's d-pad, A and B are kept from the title, whatever reads the pads (XInput, SDL3, a script; in
+pad's d-pad, A, B and X are kept from the title, whatever reads the pads (XInput, SDL3, a script; in
 `crates/leonida-hle/src/modules/gameinput.rs`, beside Z-ROX's hold). A key, or a button of a pad XInput reads,
 still held when the menu closes stays kept until it is let go, so the press that closed it does not reach the
 game.
@@ -49,25 +50,50 @@ one in the trainer.
 | `LEONIDA_GAME_ACTIONS=0` | the game actions off even with the trainer on: the menu's items that need them say why not |
 | `LEONIDA_GAME_ACTIONS_RUN` | commands with their times, `<seconds>:<command>` parts between `;`. Camera: `lookpush <x> <y> <seconds>` pushes the right stick by x and y (each -1 to 1; a turning speed, not an angle; 0 to 60 s, then it ends; 0 seconds leaves the push on with no end, until the next `lookpush` or `leonida.look`), for example `120:lookpush 0.4 0;122:info`. `info` writes `camera: heading ... deg, tilt ... deg` (heading clockwise from +Y with Z up, tilt positive up; read from the last frame drawn, `camera: not read` if none; the axes are to be confirmed in the game) |
 | `LEONIDA_GAME_ACTIONS_WARP=1` | an experiment, apart: where the title's teleport native was not found, a teleport writes the ped's position instead |
-| `LEONIDA_VICE_CITY=x,y,z` | the place Teleport, To Vice City goes to, in metres |
+| `LEONIDA_VICE_CITY=x,y,z` | another place for Teleport, To Vice City to go to, in metres |
 
 The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its launcher.
 
 ## What it does
 
-- Player, Vehicle, Weapons, Time, Weather (33 types by name, any other by its number), Teleport, Misc (HUD,
-  radio, colour filters), Settings (the menu's size) and, while Lua mods run (`mods/`), Mods with the pages
-  they add. The 33 weather names are those of the title's 167 types whose hashes match a name of ScriptHook VI's
-  lists; "(ambient)" marks its `am_` variants.
+- Player, Appearance, NPCs, Vehicles, Weapons, Teleport, World, Weather (33 types by name, any other by its
+  number), Time, Misc (radio, camera shake, colour filters), Favourites, Search (every item of the menu by its
+  name, in English or in the language shown), Settings (the menu's size) and, while Lua mods run
+  (`mods/`), Mods with the pages they add. The 33 weather names are those of the title's 167 types whose hashes
+  match a name of ScriptHook VI's lists; "(ambient)" marks its `am_` variants.
+- The menu speaks the language chosen in the launcher or the F1 menu, and changes with it while the game runs: the
+  texts are in `crates/leonida-menu/src/i18n_trainer/table.rs`, by their English wording. A text or a language that
+  is not there shows the English. Names of people, vehicles and models stay as they are.
+- Appearance: the player takes the looks of any of 798 people and animals (`crates/leonida-menu/src/peds.rs`, from
+  the GTA VI NativeDB of ScriptHook VI, CC BY 4.0), or of the NPC closest to them (15 m), by SET_PLAYER_MODEL. On
+  foot only. "Be yourself again" gives back the model there was before.
+- NPCs: the same models spawned 3 m ahead of the player, one to 50 at once and 80 at most, who then walk around,
+  stay, follow, put their hands up or attack; the closest NPC duplicated; those within 15 m frozen. The title's
+  native for a spawn belongs to a running script, so the function under it is called instead, found through the
+  native's own code (`game_actions/peds.rs`); in another build where that code differs the items say so and nothing
+  is called. **Not yet seen in game**: written from the title's code.
+- What the player keeps (`crates/leonida-menu/src/shelf.rs`): 60 favourites, the last 15 vehicles and NPCs spawned
+  (on the same page) and 40 positions, named or numbered, in `trainer.txt` beside the title's `settings.ini`.
+- Teleport > Known places: where 149 of the story's missions start, by their names
+  (`crates/leonida-menu/src/places.rs`, from ViceHook, MIT).
+- Free flight and Super jump (`apps/leonida/src/game_actions/flight.rs`), after ViceHook's menu. The flight holds the
+  player, or the vehicle driven, frozen and without collision, and moves it the way the camera looks: the left stick
+  or the movement keys as bound, Space, Ctrl and Shift (X, B and A) for up, down and faster (15 and 60 m/s). The jump
+  throws the player some 8 m up as a jump starts. **Not yet seen in game.**
+- A teleport holds the player (with the vehicle driven) frozen at the new place until the title has the ground there,
+  8 s at the most; To waypoint then stands them on it. **Not yet seen in game.**
+- World: the game's speed, the world paused, fires put out, and "Empty streets", which clears people and traffic
+  within 150 m at every update as the autopilot mod's benchmark does (the densities alone change nothing to see).
+  It takes the vehicles the player is not in, and the NPCs spawned, too.
 - Game actions (on with the trainer at the start, or `LEONIDA_GAME_ACTIONS=1`): the title's own code does the work
   on its own thread, where it runs its own cheats: its wanted-level, time-of-day and weather functions, its cheat
   table (heal, vehicles), and its script natives called by their hashes (`apps/leonida/src/game_actions/effects.rs`
-  names each one's confidence). The teleports (To waypoint, Save and Load position, Forward 10 m, To Vice City) are
+  names each one's confidence). The teleports (To waypoint, the known places and the saved positions, Forward 10 m, To Vice City) are
   the title's own SET_ENTITY_COORDS and need nothing more (To Vice City its place: `LEONIDA_VICE_CITY`, or
   `vice.txt` in `%TEMP%\leonida-player\` when the launcher starts the game). `LEONIDA_GAME_ACTIONS_WARP=1` stays
   a variable of its own: it is used only where that native was not found, and then writes the ped's position for
   some frames, a write of the title's memory not seen to be safe, which no player gets without asking for it.
-- Vehicle > Spawn vehicle: "Spawn inside", a search by name, every vehicle model by name in 13 categories
+- Vehicles > Spawn vehicle: "Spawn inside", a search by name, every vehicle model by name in 13 categories
   (`crates/leonida-menu/src/vehicles.rs`; models and keys from the GTA VI NativeDB of ScriptHook VI, CC BY 4.0),
   then the title's nine vehicle cheats. The title's own spawn makes it (the vehicle spawned before is removed).
   A car, motorcycle or bicycle is then stood 4 m ahead of the player (where the player is with "Spawn inside",
@@ -88,7 +114,7 @@ The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its laun
 - Left out: what in-game tests showed does nothing (moon gravity, no traffic, no pedestrians, no random police,
   blackout, strong wind; tried again on 12/11 with the natives' "this frame" forms: the traffic and the city's
   lights stay; the toggles for random trains and boats went with them, not seen to work), and what nothing provides on this base
-  (game speed, slow motion, frame recording, screenshots, the frame-rate cap, DLSS sharpness, the FPS panel).
+  (frame recording, screenshots, the frame-rate cap, DLSS sharpness, the FPS panel).
 - "Unlimited breath" off sets 30 s under water: the title's own value is not read back.
 
 ## Cost

@@ -14,6 +14,9 @@
 //! - [`knobs`]: the run-time settings the rest of the runtime reads, those
 //!   the renderer owns and lends, and what a present has to do for the menu
 //!   in one atomic load.
+//! - [`shelf`]: what the player keeps from one run to the next (favourites,
+//!   positions); [`places`]: the places known by name.
+//! - [`flight`]: which way the player asks to go, for the free flight.
 //! - [`input`]: keys and pad buttons to presses, and what is kept from the
 //!   title while the menu is open.
 //! - [`font`], `gdi`, [`paint`]: glyphs from the system's fonts and the
@@ -31,9 +34,12 @@ mod app;
 pub mod font;
 #[cfg(windows)]
 pub mod gdi;
+pub mod flight;
 pub mod hud;
 pub mod i18n;
 mod i18n_table;
+pub mod i18n_trainer;
+pub mod icons;
 mod mark;
 pub mod input;
 pub mod knobs;
@@ -41,18 +47,23 @@ pub mod model;
 pub mod mods;
 pub mod overlay;
 pub mod paint;
+pub mod peds;
+pub mod places;
 pub mod png;
 #[cfg(windows)]
 pub mod poll;
 pub mod settings;
+pub mod shelf;
 pub mod shown;
 pub mod style;
 pub mod tree;
+mod vehicle_signs;
 pub mod vehicles;
+pub mod weapons;
 
 pub use app::{
     App, Frame, VISIBLE, enabled, frame, host_pad_buttons, is_open, pad_taken, pad_toggle,
-    pad_toggles, preview, scale_for, set_height, set_host_pad_buttons, set_settings_pad,
+    pad_toggles, preview, preview_typed, scale_for, set_height, set_host_pad_buttons, set_settings_pad, typing,
     set_trainer, start, system_fonts, withheld_key, withheld_pad,
 };
 pub use knobs::{DRAW, LUA_DRAW, SHOT, work};

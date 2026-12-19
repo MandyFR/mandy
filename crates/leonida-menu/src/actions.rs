@@ -15,6 +15,7 @@
 
 use crate::knobs::{self, NO_PLAYER};
 use crate::model::{Id, Value};
+use crate::shelf;
 
 /// The features that need the title's scripts. Single player only: nothing
 /// here touches other players, money or anything online.
@@ -32,7 +33,7 @@ pub const NOT_YET: &str = "Not available yet: needs the title's script natives, 
 
 /// The reason given for every script feature when the game actions do not run in this process: they start with
 /// the game, when the trainer is on then (`apps/leonida/src/game_actions.rs`, `install`).
-pub const OFF_THIS_RUN: &str = "Not available in this run: the game actions start with the game when the trainer is on. Turned on while playing, they work from the next start; on at the start, the log says why not (game actions).";
+pub const OFF_THIS_RUN: &str = "Not available in this run: the game actions start with the game when the trainer is on. If you just turned it on, restart the game.";
 
 /// No script features.
 pub struct NotYet;
@@ -56,17 +57,27 @@ const HOP_M: f32 = 10.0;
 
 /// The script features through [`NotYet`], and the teleports through the
 /// runtime's player hook.
-#[derive(Default)]
-pub struct Player {
-    saved: Option<[f32; 3]>,
+pub struct Player;
+
+/// Where a Teleport item that keeps its place here goes: a position of the player's, or a place known by name.
+fn place_of(id: Id) -> Result<[f32; 3], String> {
+    let gone = "Nothing saved yet: use Save position first.";
+    if id == "teleport.load" {
+        return shelf::positions().last().map(|p| p.at).ok_or_else(|| gone.into());
+    }
+    if let Some(n) = id.strip_prefix("teleport.slot.") {
+        return n.parse().ok().and_then(|n: usize| shelf::positions().get(n).map(|p| p.at)).ok_or_else(|| gone.into());
+    }
+    crate::places::find(id).map(|p| p.at).ok_or_else(|| "No such place.".into())
 }
 
 fn hook() -> Result<&'static knobs::PlayerHook, String> {
     knobs::player().ok_or_else(|| NO_PLAYER.to_string())
 }
 
-fn at(p: [f32; 3]) -> String {
-    format!("({:.1}, {:.1}, {:.1})", p[0], p[1], p[2])
+/// Whether the item `id` goes to a place kept here ([`place_of`]).
+fn goes(id: Id) -> bool {
+    id == "teleport.load" || id.starts_with("teleport.slot.") || id.starts_with("teleport.place.")
 }
 
 impl GameActions for Player {
@@ -75,12 +86,11 @@ impl GameActions for Player {
             return answer;
         }
         match id {
-            "teleport.save" | "teleport.forward" => (hook()?.ready)(),
-            "teleport.load" => {
+            "teleport.save" | "teleport.save_as" | "teleport.forward" => (hook()?.ready)(),
+            id if id.starts_with("teleport.forget.") => Ok(()),
+            id if goes(id) => {
                 (hook()?.ready)()?;
-                self.saved
-                    .map(|_| ())
-                    .ok_or_else(|| "Nothing saved yet: use Save position first.".into())
+                place_of(id).map(|_| ())
             }
             "teleport.vice" => {
                 let hook = hook()?;
@@ -105,17 +115,18 @@ impl GameActions for Player {
         if let Some(answer) = knobs::game().and_then(|game| (game.apply)(id, value)) {
             return answer;
         }
+        if let Some(n) = id.strip_prefix("teleport.forget.") {
+            let name = shelf::forget_position(n.parse().map_err(|_| "No such position.")?)?;
+            return Ok(Some(format!("Deleted {name}.")));
+        }
         let hook = hook()?;
         match id {
-            "teleport.save" => {
+            "teleport.save" | "teleport.save_as" => {
                 let here = (hook.position)()?;
-                self.saved = Some(here);
-                Ok(Some(format!("Saved {}.", at(here))))
+                let name = if id == "teleport.save" { String::new() } else { shelf::typed_name() };
+                shelf::keep_position(&name, here).map(|name| Some(format!("Saved {name}.")))
             }
-            "teleport.load" => {
-                let to = self.saved.ok_or("Nothing saved yet.")?;
-                (hook.teleport)(to, HOLD_MS).map(Some)
-            }
+            id if goes(id) => (hook.teleport)(place_of(id)?, HOLD_MS).map(Some),
             "teleport.forward" => {
                 let here = (hook.position)()?;
                 let [hx, hy] = (hook.heading)().ok_or("The player's heading is not known.")?;
@@ -151,7 +162,7 @@ mod tests {
         let _one = knobs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Without a hook every script feature says why it is not there: the
         // game actions are not running in this run.
-        let mut player = Player::default();
+        let mut player = Player;
         if knobs::game().is_none() {
             assert_eq!(player.available("player.wanted"), Err(OFF_THIS_RUN.into()));
             assert_eq!(
