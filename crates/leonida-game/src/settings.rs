@@ -395,10 +395,8 @@ pub const PS5_PRO: &[(&str, &str)] = &[
     ("vehicle_texture_limit", "ultra"),
     ("vehicle_hd_count", "2"),
     ("weapon_texture_limit", "medium"),
-    ("motion_blur", "on"),
-    ("scaling_mode", "1/1"),
-    ("vrs_enabled", "off"),
-    ("async_compute_enabled", "off"),
+    ("vrs_enabled", "on"),
+    ("async_compute_enabled", "on"),
 ];
 
 /// The options of [`PS5_PRO`] the title keeps in a settings file of its own
@@ -413,6 +411,7 @@ pub const PS5_PRO_KEPT_BY_TITLE: &[(&str, &str)] = &[
     ("directional_screen_space_shadow_quality", "0"),
     ("async_compute_enabled", "on"),
     ("map_msaa", "off"),
+    ("vrs_enabled", "off"),
 ];
 
 /// The current key of a renamed option's old key; none for any other key.
@@ -1027,14 +1026,16 @@ mod ps5_pro_tests {
         for &(key, text) in PS5_PRO_KEPT_BY_TITLE {
             let own = value(key, text);
             // (Not in the preset: one taken out of it since, which an earlier run may have saved.)
-            if let Some(ours) = PS5_PRO.iter().find(|(k, _)| *k == key) {
+            // (Asynchronous compute: the console's own in the preset since 2.1.2, kept for a file an
+            // earlier preset, which had it off, may have saved.)
+            if let Some(ours) = PS5_PRO.iter().find(|(k, _)| *k == key && *k != "async_compute_enabled") {
                 assert_ne!(own, value(key, ours.1), "{key}");
             }
         }
         // The console's own already (read in the title's file).
         let same = [
             "shadow_alpha_tinted_shadows", "shadow_particle_shadows", "rt_dynamic_shadows", "tree_tessellation_enabled",
-            "damage_models_enabled", "motion_blur", "vrs_enabled",
+            "damage_models_enabled", "motion_blur",
         ];
         for &(key, _) in PS5_PRO {
             let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
