@@ -157,6 +157,54 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// The list the write watch's answers for this copy are put in
+    /// (`crate::watch::writes_into`), kept from one asking to the next so
+    /// that a refresh allocates none ([`Shadow::lend_asking_list`]).
+    asking_list: Mutex<Vec<(usize, u64)>>,
+}
+
+/// Entries of [`Shadow::asking_list`] kept between askings: a list grown
+/// past this by a big range gives the rest back (16 KiB per copy at most).
+const ASKING_LIST_KEPT: usize = 1024;
+
+/// The list a refresh puts the write watch's answer in
+/// ([`Shadow::lend_asking_list`]): the copy's own, or a new one where
+/// another thread holds it or `LEONIDA_WATCH_LIST_REUSE` is 0. What is in it
+/// is never read before an asking fills it (`crate::watch::writes_into`
+/// empties it first).
+enum AskingList<'a> {
+    Kept(std::sync::MutexGuard<'a, Vec<(usize, u64)>>),
+    Own(Vec<(usize, u64)>),
+}
+
+impl std::ops::Deref for AskingList<'_> {
+    type Target = Vec<(usize, u64)>;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            AskingList::Kept(list) => list,
+            AskingList::Own(list) => list,
+        }
+    }
+}
+
+impl std::ops::DerefMut for AskingList<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            AskingList::Kept(list) => list,
+            AskingList::Own(list) => list,
+        }
+    }
+}
+
+impl Drop for AskingList<'_> {
+    fn drop(&mut self) {
+        if let AskingList::Kept(list) = self
+            && list.capacity() > ASKING_LIST_KEPT
+        {
+            list.clear();
+            list.shrink_to(ASKING_LIST_KEPT);
+        }
+    }
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -2193,6 +2241,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            asking_list: Mutex::default(),
         }
     }
 
@@ -2989,9 +3038,21 @@ impl Shadow {
             return Some(0);
         }
         busy.into_iter().find_map(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => (!self.stale_pages(a, e, written).0.is_empty()).then_some(2),
+            Some((_, written)) => (!self.stale_pages(a, e, &written).0.is_empty()).then_some(2),
             None => Some(1),
         })
+    }
+
+    /// A list for the write watch's answers to a refresh of this copy
+    /// ([`AskingList`]): [`Shadow::asking_list`] if no other thread holds
+    /// it, else a new one, as with `LEONIDA_WATCH_LIST_REUSE=0`.
+    fn lend_asking_list(&self) -> AskingList<'_> {
+        if crate::perf_flags::watch_list_reuse()
+            && let Ok(list) = self.asking_list.try_lock()
+        {
+            return AskingList::Kept(list);
+        }
+        AskingList::Own(Vec::new())
     }
 
     /// Of the pages `written` (`crate::watch`) of `[from, to)` (inside the
@@ -2999,14 +3060,14 @@ impl Shadow {
     /// never took whole; with the taken buffers there. A taken buffer given
     /// back counts from here on ([`Shadow::takes_noted`]), as at a refresh:
     /// where shaders are writing, no refresh finds it.
-    fn stale_pages(&self, from: usize, to: usize, written: Vec<(usize, u64)>) -> (Vec<usize>, Vec<(usize, usize)>) {
+    fn stale_pages(&self, from: usize, to: usize, written: &[(usize, u64)]) -> (Vec<usize>, Vec<(usize, usize)>) {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let takes = self.takes_noted(from, to, &mut copied);
         let pages = written
-            .into_iter()
-            .filter(|&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-            .map(|(page, _)| page)
+            .iter()
+            .filter(|&&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
+            .map(|&(page, _)| page)
             .collect();
         (pages, takes)
     }
@@ -3054,6 +3115,7 @@ impl Shadow {
         }
         let base = start / PAGE;
         let mut title = vec![0u8; PAGE];
+        let mut written = self.lend_asking_list();
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
@@ -3061,11 +3123,11 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of one run's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, written)) = crate::watch::writes(a, e) else {
+            let Some(now) = crate::watch::writes_into(a, e, &mut written) else {
                 MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
                 return true;
             };
-            let (stale, takes) = self.stale_pages(a, e, written);
+            let (stale, takes) = self.stale_pages(a, e, &written);
             'pages: for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
                 if lo >= hi {
@@ -3276,7 +3338,8 @@ impl Shadow {
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
-                if let Some((now, written)) = crate::watch::writes(first, last) {
+                let mut written = self.lend_asking_list();
+                if let Some(now) = crate::watch::writes_into(first, last, &mut written) {
                     self.watched.store(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -3365,7 +3428,8 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
-            if let Some((now, written)) = crate::watch::writes(from, to) {
+            let mut written = self.lend_asking_list();
+            if let Some(now) = crate::watch::writes_into(from, to, &mut written) {
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -6267,6 +6331,36 @@ fn unpoisoned<G>(taken: std::sync::TryLockResult<G>) -> Option<G> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The kept asking list is lent while free and given back with its room
+    /// (a big range's room past [`ASKING_LIST_KEPT`] returned); held, the
+    /// borrower gets a list of its own that leaves the kept one alone.
+    #[test]
+    fn an_asking_list_is_kept_with_bounded_room() {
+        let kept: Mutex<Vec<(usize, u64)>> = Mutex::default();
+        let lend = || match kept.try_lock() {
+            Ok(list) => AskingList::Kept(list),
+            Err(_) => AskingList::Own(Vec::new()),
+        };
+        {
+            let mut list = lend();
+            assert!(matches!(list, AskingList::Kept(_)));
+            list.extend((0..10).map(|p| (p, 1)));
+            let mut other = lend();
+            assert!(matches!(other, AskingList::Own(_)), "held: a list of its own");
+            other.push((99, 2));
+        }
+        let room = kept.lock().unwrap().capacity();
+        assert!(room >= 10 && room <= ASKING_LIST_KEPT, "small room kept");
+        assert_eq!(*kept.lock().unwrap(), (0..10).map(|p| (p, 1)).collect::<Vec<_>>(), "the other list left it alone");
+        {
+            let mut list = lend();
+            list.clear();
+            list.extend((0..4 * ASKING_LIST_KEPT).map(|p| (p, 3)));
+        }
+        let list = kept.lock().unwrap();
+        assert!(list.capacity() <= ASKING_LIST_KEPT && list.is_empty(), "big room given back");
+    }
 
     /// A failed make is tried again, but only from the next frame; a made
     /// value is kept and never made again.

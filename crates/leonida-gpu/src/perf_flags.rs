@@ -552,6 +552,17 @@ pub(crate) fn opt_list_reuse() -> bool {
     env_bool(&ON, "LEONIDA_OPT_LIST_REUSE", "command-list reset/recycle fast path")
 }
 
+/// Whether a host copy's refresh fills the write watch's answer into a list
+/// the copy keeps (`crate::watch::writes_into`, `Shadow::lend_asking_list`)
+/// instead of a new one at each asking (`LEONIDA_WATCH_LIST_REUSE`, on by
+/// default: the answer is the same; `0` turns it off for A/B). Adapted from
+/// a GPL-3.0 port (see docs/credits.md).
+#[inline]
+pub(crate) fn watch_list_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_WATCH_LIST_REUSE", "write-watch answers into a list each copy keeps")
+}
+
 #[inline]
 pub(crate) fn opt_release_held() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
