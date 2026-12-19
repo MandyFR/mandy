@@ -226,7 +226,7 @@
 //! store; levels detiled again that differ from what filled the found
 //! texture (`LEONIDA_KEPT_CHECK`); no budget reported for the card.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -2283,6 +2283,12 @@ struct Stored {
     bytes: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
+    /// With `LEONIDA_VRAM_AGE_TRIM` (`crate::agetrim`): when it was kept,
+    /// in milliseconds since the start and the frame; made again after a
+    /// drop of that trim's.
+    kept_ms: u64,
+    kept_frame: u64,
+    back: bool,
 }
 
 /// Every complete mip texture on the card by its name (module comment,
@@ -2301,6 +2307,10 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// With `LEONIDA_VRAM_AGE_TRIM`: the textures `crate::agetrim` dropped,
+    /// with when; those asked for again since, until made.
+    age_dropped: HashMap<Name, u64>,
+    age_remade: HashSet<Name>,
 }
 
 impl Store {
@@ -2310,6 +2320,15 @@ impl Store {
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
+            if crate::agetrim::on()
+                && let Some(at) = self.age_dropped.remove(&name)
+            {
+                crate::agetrim::remade(crate::agetrim::now_ms().saturating_sub(at));
+                if self.age_remade.len() >= crate::agetrim::REMEMBERED {
+                    self.age_remade.clear();
+                }
+                self.age_remade.insert(name);
+            }
             return None;
         };
         if s.key != *key {
@@ -2350,7 +2369,11 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        let back = crate::agetrim::on() && self.age_remade.remove(&name);
+        self.by_name.insert(
+            name,
+            Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes, kept_ms: 0, kept_frame: 0, back },
+        );
         true
     }
 
@@ -2369,6 +2392,9 @@ impl Store {
         };
         self.tick += 1;
         (s.since, s.bytes) = (self.tick, bytes);
+        if crate::agetrim::on() {
+            (s.kept_ms, s.kept_frame) = (crate::agetrim::now_ms(), crate::frame::current());
+        }
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
@@ -2453,6 +2479,12 @@ impl Store {
     /// Kept texture `name`, out of [`Store::kept`] already, leaves the store
     /// (counted): its bytes.
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
+        self.take_named(frame, name).map(|s| s.bytes)
+    }
+
+    /// [`Store::drop_named`], the texture handed back for its caller to let
+    /// go (out of the handles' lock).
+    fn take_named(&mut self, frame: u64, name: Name) -> Option<Stored> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
@@ -2460,7 +2492,55 @@ impl Store {
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(s.bytes)
+        Some(s)
+    }
+
+    /// The kept textures untouched for `ms` and `frames` at `now`, offered
+    /// to `crate::agetrim`; one another holder has (a slot that showed it)
+    /// or whose copies have not been sent is offered held.
+    fn age_offer(&self, now: (u64, u64), ms: u64, frames: u64, out: &mut Vec<crate::agetrim::Candidate>) {
+        for (&since, name) in &self.kept {
+            let Some(s) = self.by_name.get(name) else { continue };
+            let c = crate::agetrim::Candidate {
+                key: since,
+                ms: s.kept_ms,
+                frame: s.kept_frame,
+                bytes: s.bytes,
+                held: Arc::strong_count(&s.hosted) > 1 || !s.hosted.ready(),
+                back: s.back,
+            };
+            if s.users == 0 && crate::agetrim::idle(now, &c, ms, frames) {
+                out.push(c);
+            }
+        }
+    }
+
+    /// Those of `chosen` still kept as they were offered, with no user and
+    /// no other holder ([`crate::agetrim::still_cold`]), leave the store,
+    /// counted as every dropped kept texture: they are handed back with
+    /// their bytes, for the caller to let go out of the lock.
+    fn age_drop(&mut self, chosen: &[crate::agetrim::Candidate]) -> Vec<(Arc<Hosted>, u64)> {
+        let frame = crate::frame::current();
+        let now = crate::agetrim::now_ms();
+        let mut gone = Vec::new();
+        for c in chosen {
+            let Some(&name) = self.kept.get(&c.key) else { continue };
+            let cold = self.by_name.get(&name).is_some_and(|s| {
+                crate::agetrim::still_cold(s.users, s.kept_ms, c, Arc::strong_count(&s.hosted) > 1 || !s.hosted.ready())
+            });
+            if !cold {
+                continue;
+            }
+            self.kept.remove(&c.key);
+            if let Some(s) = self.take_named(frame, name) {
+                if self.age_dropped.len() >= crate::agetrim::REMEMBERED {
+                    self.age_dropped.clear();
+                }
+                self.age_dropped.insert(name, now);
+                gone.push((s.hosted, s.bytes));
+            }
+        }
+        gone
     }
 }
 
@@ -2535,6 +2615,32 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+/// `crate::agetrim`'s offer: the kept textures idle for `ms` and `frames`
+/// at `now`; nothing when the handles' lock is held (never waited for).
+pub(crate) fn age_trim_offer(now: (u64, u64), ms: u64, frames: u64, out: &mut Vec<crate::agetrim::Candidate>) {
+    let Ok(g) = MIPS.try_read() else {
+        crate::agetrim::skipped();
+        return;
+    };
+    if let Some(m) = g.as_ref() {
+        m.store.age_offer(now, ms, frames, out);
+    }
+}
+
+/// `crate::agetrim`'s drop of `chosen` (`Store::age_drop`): the textures
+/// that left, to be let go by the caller out of the lock; none when the
+/// handles' lock is held (never waited for).
+pub(crate) fn age_trim_drop(chosen: &[crate::agetrim::Candidate]) -> Vec<(Arc<Hosted>, u64)> {
+    let Ok(mut g) = MIPS.try_write() else {
+        crate::agetrim::skipped();
+        return Vec::new();
+    };
+    let Some(m) = g.as_mut() else { return Vec::new() };
+    let gone = m.store.age_drop(chosen);
+    sync_kept_bytes(m);
+    gone
+}
+
 /// The latest title frame checked by a submission, plus one. Zero means
 /// no submission has checked the store yet.
 static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
@@ -2543,6 +2649,7 @@ static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
 /// textures enforce the same limit in `Store::release`. The caller holds
 /// the host submission lock, so repeated submissions take the fast path.
 pub(crate) fn submission() {
+    crate::agetrim::start();
     if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current() {
         let wait = !crate::perf_flags::mips_trim_try();
         if !trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, wait, crate::frame::current, Store::trim) {
