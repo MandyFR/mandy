@@ -243,6 +243,30 @@ pub fn presents() -> bool {
 
 static PRESENTS: AtomicBool = AtomicBool::new(false);
 
+/// `LEONIDA_XEFG_KEEP_INPUTS` (on unless `0`, read once): while Intel's swap
+/// chain presents, it keeps the copies of depth and motion vectors of the
+/// last [`KEPT_FRAMES`] frames it was given, and the next frame's dispatch
+/// writes into a pair nobody holds (`crate::dlssfg`, `pick_copies`), not
+/// into one it may still read.
+pub(crate) fn keeps_inputs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    presents() && *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_XEFG_KEEP_INPUTS"))
+}
+
+/// The frames whose input copies Intel's swap chain keeps ([`keeps_inputs`]).
+const KEPT_FRAMES: usize = 2;
+
+/// `keep` joins `kept`, the copies of the last frames tagged; the oldest
+/// beyond `most` is let go by `retire`.
+fn keep_frame<T>(kept: &mut std::collections::VecDeque<T>, keep: T, most: usize, mut retire: impl FnMut(T)) {
+    kept.push_back(keep);
+    while kept.len() > most {
+        if let Some(old) = kept.pop_front() {
+            retire(old);
+        }
+    }
+}
+
 /// The frames shown to each of the title's while XeFG generates now (0: not generating).
 static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
 /// The multiplier XeFG runs at when that is less than asked (Intel's 2x off Intel cards); 0 when not.
@@ -440,6 +464,8 @@ struct Running {
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
     meter: Meter,
+    /// The input copies of the last frames tagged ([`keeps_inputs`]).
+    kept: std::collections::VecDeque<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// What a log line every 5 s says of the presents through Intel's swap chain: the times between them, the pictures
@@ -529,12 +555,14 @@ fn held() -> std::sync::MutexGuard<'static, Option<Running>> {
 
 /// Lets go of Intel's contexts of a swap chain made before (the window it was made for is gone). The swap chain
 /// itself was released first by its presenter.
-fn retire(api: &Api, r: Running) {
+fn retire(api: &Api, mut r: Running) {
     // SAFETY: contexts we made and no longer use.
     unsafe {
         (api.destroy)(r.fg);
         (api.xell_destroy)(r.xell);
     }
+    // (Behind what runs now.)
+    crate::host::retire(std::mem::take(&mut r.kept));
     PRESENTS.store(false, Release);
     SHOWN_EACH.store(0, Relaxed);
 }
@@ -648,6 +676,7 @@ pub(crate) fn swap_chain(
         enabled: false,
         slept: None,
         meter: Meter::new(),
+        kept: std::collections::VecDeque::new(),
     });
     SHOWN_EACH.store(0, Relaxed);
     PRESENTS.store(true, Release);
@@ -880,6 +909,9 @@ pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: Option<Hudless>, si
         }
         code
     };
+    if keeps_inputs() {
+        keep_frame(&mut r.kept, input.keep.clone(), KEPT_FRAMES, crate::host::retire);
+    }
     let keep: Box<dyn std::any::Any + Send> = Box::new((input.depth, input.vectors, input.keep, hudless.texture.clone()));
     if code != SUCCESS {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -990,6 +1022,18 @@ pub(crate) fn after_present() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The copies of the last frames are kept, the oldest let go in order.
+    #[test]
+    fn the_copies_of_the_last_frames_are_kept() {
+        let mut kept = std::collections::VecDeque::new();
+        let mut gone = Vec::new();
+        for frame in 0..5u32 {
+            keep_frame(&mut kept, frame, KEPT_FRAMES, |old| gone.push(old));
+        }
+        assert_eq!(kept, [3, 4]);
+        assert_eq!(gone, [0, 1, 2]);
+    }
 
     #[test]
     fn asked_only_with_the_xefg_generator_and_frames_on() {
