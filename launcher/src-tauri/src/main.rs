@@ -3,6 +3,8 @@
 mod benchmark;
 mod config;
 mod diagnostics;
+#[cfg(windows)]
+mod dll_search;
 mod foreground;
 mod hardware;
 mod mods;
@@ -954,6 +956,9 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
 }
 
 fn main() {
+    // Before anything loads a DLL: never one a mod left beside the launcher.
+    #[cfg(windows)]
+    dll_search::system32_only();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
