@@ -59,7 +59,7 @@
 //! others ([`low_power`]), where the others still give every console processor
 //! one: the title's threads and the layer's frame threads are given the other
 //! processors as a preference (CPU sets, which the host's scheduler may pass
-//! over), never a mask. `LEONIDA_HYBRID_THREADS=0` leaves them free.
+//! over), never a mask, with `LEONIDA_HYBRID_THREADS=1` (off by default).
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
@@ -480,11 +480,14 @@ fn chosen() -> Option<usize> {
     Some(wanted as usize)
 }
 
-/// `LEONIDA_HYBRID_THREADS` (on unless `0`, read once): what an Intel
+/// `LEONIDA_HYBRID_THREADS` (off unless `1`, read once): what an Intel
 /// hybrid processor changes ([`preferred`], [`recording_threads_for`]).
+/// Off by default: on an RTX 4070 Laptop with an Intel hybrid processor it
+/// cost 25.3 fps against 28.5 without it (1440p DLSS Quality, Series X,
+/// 19-20 Dec 2026), the frame then waiting on the card ~5 ms longer.
 fn hybrid_threads_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_HYBRID_THREADS"))
+    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_HYBRID_THREADS"))
 }
 
 /// The processor's vendor and model words: CPUID leaf 0's vendor text, and
@@ -574,7 +577,7 @@ fn preferred() -> Option<u64> {
                 preferred = listed(to),
                 low_power = listed(low),
                 "thread placement: Intel hybrid processor; the title's threads and the layer's frame threads prefer \
-                 all but the low-power efficiency cores (CPU sets, no mask; LEONIDA_HYBRID_THREADS=0 leaves them free)"
+                 all but the low-power efficiency cores (CPU sets, no mask; LEONIDA_HYBRID_THREADS=1)"
             ),
             None => tracing::info!(
                 "thread placement: Intel hybrid processor without low-power efficiency cores to leave out; nothing \
@@ -645,7 +648,7 @@ fn prefer(thread: *mut c_void) {
 
 /// The recording threads an Intel hybrid processor gives room to on its
 /// performance cores ([`recording_threads_for`]); `None` elsewhere or with
-/// `LEONIDA_HYBRID_THREADS=0`. Read once.
+/// `LEONIDA_HYBRID_THREADS` off (the default). Read once.
 pub fn hybrid_recording_threads() -> Option<usize> {
     static N: OnceLock<Option<usize>> = OnceLock::new();
     *N.get_or_init(|| {
@@ -662,7 +665,7 @@ pub fn hybrid_recording_threads() -> Option<usize> {
             performance_processors = processors,
             recording_threads = n,
             "thread placement: Intel hybrid processor; the recording threads are held to what its performance cores \
-             give room for (LEONIDA_HYBRID_THREADS=0 does not)"
+             give room for (LEONIDA_HYBRID_THREADS=1)"
         );
         Some(n)
     })
