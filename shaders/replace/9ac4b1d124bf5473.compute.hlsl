@@ -203,6 +203,13 @@
 // - As f22a's: the resources' register numbers, the record bits' meaning, which scenes T5 +0x60 and +0xc0 are, and
 //   whether the order-dependent accumulator values (ties, v19's bit 31) differ visibly under a host traversal.
 
+// LEONIDA_HLSL_COMMITTED_GUARD (on): the committed hit getters are read only on a committed triangle hit, the
+// miss keeping the values it had (DXR defines them only on a hit). The build's `committed-unguarded` variant
+// defines it 0: the reads as they were before.
+#ifndef LEONIDA_HLSL_COMMITTED_GUARD
+#define LEONIDA_HLSL_COMMITTED_GUARD 1
+#endif
+
 #include "view_heap_layout.hlsli"
 
 static uint _583;
@@ -1089,6 +1096,55 @@ void comp_main()
                                     uint _1190;
                                     uint _1191;
                                     uint _1192;
+#if LEONIDA_HLSL_COMMITTED_GUARD
+                                    if (_1147)
+                                    {
+                                        uint _1171 = _1116.CommittedStatus();
+                                        float _1173 = _1116.CommittedRayT();
+                                        _1184 = _1171 == 1u;
+                                        _1185 = _1173;
+                                        [branch]
+                                        if (_1184)
+                                        {
+                                            bool _1174 = _1116.CommittedTriangleFrontFace();
+                                            float2 _1175 = _1116.CommittedTriangleBarycentrics();
+                                            float2 _1177 = _1116.CommittedTriangleBarycentrics();
+                                            uint _1179 = _1116.CommittedInstanceContributionToHitGroupIndex();
+                                            uint _1180 = _1116.CommittedInstanceIndex();
+                                            uint _1181 = _1116.CommittedGeometryIndex();
+                                            uint _1183 = _1116.CommittedPrimitiveIndex();
+                                            _1186 = _1174;
+                                            _1187 = _1175.x;
+                                            _1188 = _1177.y;
+                                            _1189 = _1179;
+                                            _1190 = _1180;
+                                            _1191 = _1181 << 8u;
+                                            _1192 = _1183;
+                                        }
+                                        else
+                                        {
+                                            _1186 = false;
+                                            _1187 = 0.0f;
+                                            _1188 = 0.0f;
+                                            _1189 = 0u;
+                                            _1190 = 0u;
+                                            _1191 = 0u;
+                                            _1192 = 0u;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        _1184 = false;
+                                        _1185 = 0.0f;
+                                        _1186 = false;
+                                        _1187 = 0.0f;
+                                        _1188 = 0.0f;
+                                        _1189 = 0u;
+                                        _1190 = 0u;
+                                        _1191 = 0u;
+                                        _1192 = 0u;
+                                    }
+#else
                                     if (_1147)
                                     {
                                         uint _1171 = _1116.CommittedStatus();
@@ -1122,6 +1178,7 @@ void comp_main()
                                         _1191 = 0u;
                                         _1192 = 0u;
                                     }
+#endif
                                     uint _1198 = _1184 ? _1191 : 0u;
                                     uint _1202 = uint(_1184);
                                     uint _1203 = _1184 ? asuint(_1185) : _1106;

@@ -168,6 +168,10 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// The same source compiled with `LEONIDA_HLSL_COMMITTED_GUARD=0` (`committed-unguarded/`, its
+    /// own `wide` beside it): the committed hit getters read as before the guard. Taken only
+    /// when the variable turns the guard off ([`committed_guard`]).
+    unguarded: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -206,6 +210,8 @@ pub(crate) fn identity() -> [u8; 32] {
         Some(Ok(_)) => {
             hash.update(b"read");
             hash.update(READ_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
+            // Which build of the guarded sources is taken: the pipelines made from the other are not these.
+            hash.update(&[u8::from(committed_guard())]);
         }
     }
     *hash.finalize().as_bytes()
@@ -222,7 +228,14 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     };
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    for sub in [
+        "",
+        "heap-2097152",
+        "nvidia-od",
+        "nvidia-od/heap-2097152",
+        "committed-unguarded",
+        "committed-unguarded/heap-2097152",
+    ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -278,7 +291,33 @@ fn pick_heap_variant(file: &File) -> Option<&File> {
 
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
-    entry(hash, stage).and_then(pick_heap_variant)
+    entry(hash, stage).map(pick_guard_variant).and_then(pick_heap_variant)
+}
+
+/// Whether the replacements read a ray query's committed hit getters only on a committed
+/// triangle hit (`#if LEONIDA_HLSL_COMMITTED_GUARD` in their sources): on unless
+/// `LEONIDA_HLSL_COMMITTED_GUARD` is `0`, `off` or `false`, which takes the build of those
+/// sources with the reads as they were before (`committed-unguarded/`).
+pub fn committed_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| committed_guard_from(std::env::var("LEONIDA_HLSL_COMMITTED_GUARD").ok().as_deref()))
+}
+
+fn committed_guard_from(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+}
+
+/// The build of `file` the guard's switch takes: its `committed-unguarded/` one with the guard
+/// off and one beside it; else `file` (a source without the guard has none, the same either way).
+fn pick_guard_variant(file: &File) -> &File {
+    pick_guard_variant_for(file, committed_guard())
+}
+
+fn pick_guard_variant_for(file: &File, guard: bool) -> &File {
+    match (&file.unguarded, guard) {
+        (Some(unguarded), false) => unguarded,
+        _ => file,
+    }
 }
 
 /// Reads the folder `LEONIDA_SHADER_REPLACE` names, if it names one, once.
@@ -339,7 +378,7 @@ pub(super) fn missing_wide_variants() -> usize {
     FOLDER
         .get()
         .and_then(|folder| folder.as_ref().ok())
-        .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
+        .map_or(0, |files| files.values().filter(|file| pick_guard_variant(file).wide.is_none()).count())
 }
 
 /// The programs whose replacement writes or reads the shadow atlas in the
@@ -515,6 +554,13 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             )
             .map(Box::new);
             file.od = Some(Box::new(od));
+        }
+        let unguarded_dir = dir.join("committed-unguarded");
+        if let Some(mut unguarded) = load_variant(&unguarded_dir.join(&fname), file, "unguarded", refused) {
+            unguarded.wide =
+                load_variant(&unguarded_dir.join("heap-2097152").join(&fname), file, "unguarded wide", refused)
+                    .map(Box::new);
+            file.unguarded = Some(Box::new(unguarded));
         }
     }
 }
@@ -731,6 +777,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        unguarded: None,
     };
     Ok(((hash, stage), file))
 }
@@ -971,7 +1018,7 @@ fn initialized_nvidia_shadow_info<T>(
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    let base = entry(hash, stage)?;
+    let base = pick_guard_variant(entry(hash, stage)?);
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LEONIDA_NVIDIA_SHADOW_REPLACE").ok();
@@ -1307,6 +1354,50 @@ mod tests {
         let files = super::read(dir.path()).unwrap();
         assert_eq!(files.keys().map(|(hash, _)| hash.as_str()).collect::<Vec<_>>(), [kept]);
         assert!(super::old_shadow_atlas(std::path::Path::new("C07823591D4C66C0.compute.views")));
+    }
+
+    /// `LEONIDA_HLSL_COMMITTED_GUARD`: on unset and on any value but the off ones.
+    #[test]
+    fn the_committed_guard_switch_is_on_unless_turned_off() {
+        for on in [None, Some("1"), Some("on"), Some(""), Some(" 2 ")] {
+            assert!(super::committed_guard_from(on), "{on:?}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", "False"] {
+            assert!(!super::committed_guard_from(Some(off)), "{off:?}");
+        }
+    }
+
+    /// A program with a `committed-unguarded/` build (and its wide one) takes it with the guard
+    /// off, the folder's own with it on; a program without one takes the folder's either way.
+    /// Those files count in the folder's identity, so a change of them makes the list again.
+    #[test]
+    fn the_unguarded_build_is_taken_only_with_the_guard_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let container = empty_compute();
+        let (guarded, plain) = ("0000000000000001.compute.dxil", "0000000000000002.compute.dxil");
+        let unguarded = dir.path().join("committed-unguarded");
+        std::fs::create_dir_all(unguarded.join("heap-2097152")).unwrap();
+        std::fs::create_dir_all(dir.path().join("heap-2097152")).unwrap();
+        for at in [dir.path(), &dir.path().join("heap-2097152")] {
+            std::fs::write(at.join(guarded), &container).unwrap();
+            std::fs::write(at.join(plain), &container).unwrap();
+        }
+        std::fs::write(unguarded.join(guarded), &container).unwrap();
+        let before = super::folder_identity(dir.path());
+        std::fs::write(unguarded.join("heap-2097152").join(guarded), &container).unwrap();
+        assert_ne!(super::folder_identity(dir.path()), before, "an unguarded file counts in the identity");
+        let files = super::read(dir.path()).unwrap();
+        let get = |name: &str| &files[&(name.split('.').next().unwrap().to_owned(), "compute")];
+        let (with, without) = (get(guarded), get(plain));
+        let on = super::pick_guard_variant_for(with, true);
+        let off = super::pick_guard_variant_for(with, false);
+        assert_eq!(on.path, dir.path().join(guarded));
+        assert_eq!(off.path, unguarded.join(guarded));
+        assert_eq!(off.wide.as_ref().unwrap().path, unguarded.join("heap-2097152").join(guarded));
+        assert_eq!(on.wide.as_ref().unwrap().path, dir.path().join("heap-2097152").join(guarded));
+        for guard in [true, false] {
+            assert_eq!(super::pick_guard_variant_for(without, guard).path, dir.path().join(plain));
+        }
     }
 
     #[test]
