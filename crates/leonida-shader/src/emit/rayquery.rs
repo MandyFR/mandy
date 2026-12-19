@@ -221,8 +221,9 @@ impl<'a> Lower<'a> {
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(done, pred::EQ, status, one);
         // The committed hit's getters. With [`sites::committed_guard`] (an Intel card under
-        // Windows) they are read in a block of its own that only a committed triangle hit
-        // enters, so a lane that missed never calls a `Committed*` getter.
+        // Windows, and every host with `LEONIDA_RT_COMMITTED_GUARD`) they are read in a block
+        // of its own that only a committed triangle hit enters, so a lane that missed never
+        // calls a `Committed*` getter.
         let extended = site.extended_fields();
         let guarded = sites::committed_guard() && (site.needs_t() || extended);
         let at = if guarded {
@@ -832,10 +833,11 @@ impl<'a> Lower<'a> {
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(d, pred::EQ, status, one);
-        // With [`sites::committed_guard`] (an Intel card under Windows) the committed
-        // hit's getters are in a block of their own that only a committed triangle hit
-        // enters, and a miss takes its values at the join; elsewhere they are read in `d`
-        // whatever the status, and the fields are selected after.
+        // With [`sites::committed_guard`] (an Intel card under Windows, and every host with
+        // `LEONIDA_RT_COMMITTED_GUARD`) the committed hit's getters are in a block of their
+        // own that only a committed triangle hit enters, and a miss takes its values at the
+        // join; elsewhere they are read in `d` whatever the status, and the fields are
+        // selected after.
         let guarded = sites::committed_guard();
         let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
         let hit_blocks = guarded.then(|| {
