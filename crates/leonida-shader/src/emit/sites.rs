@@ -154,6 +154,26 @@ pub fn degenerate_normal() -> bool {
     })
 }
 
+/// The variable of [`stand_in_corners`].
+pub const STAND_IN_CORNERS: &str = "LEONIDA_RT_STAND_IN_CORNERS";
+
+/// `LEONIDA_RT_STAND_IN_CORNERS` (`1` or `on`, any case; off by default): a diagnostic. The
+/// committed triangle's corners (`Lower::committed_corners`) are always the stand-in corners a
+/// hit without a copy gets (`Lower::synthetic_triangle`), never those read from the host's
+/// copy of the bottom level's positions (nothing is read from it). Where an artifact stays
+/// with it on, the copy's corners are not its cause. Not one of the translator's switches
+/// (`crate::SWITCHES`): only the keys of the programs whose sites give the corners take it
+/// ([`gives_corners`], `by_hash::rules_for`).
+pub fn stand_in_corners() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var(STAND_IN_CORNERS).is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on")
+        })
+    })
+}
+
 /// Whether the program with this hash has a site that gives the committed triangle's corners
 /// (one with extended fields, [`Site::extended_fields`]: their query reads the corners).
 pub(crate) fn gives_corners(hash: u64) -> bool {
