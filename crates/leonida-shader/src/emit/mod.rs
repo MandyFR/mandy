@@ -105,7 +105,7 @@ mod bitcode;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{SHADOW_MASK_EXACT, code_key, rules_for, shadow_mask_exact, take_shadow_mask_note};
 pub mod sites;
 mod container;
 mod counted;
@@ -627,7 +627,8 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = leonida_tracy::zone!("shader: emit");
-    ir::with_gone(by_hash::stripped_gone(c), || {
+    // (no marks of stripped forms for the program `LEONIDA_SHADOW_MASK_EXACT` translates as it is)
+    ir::with_gone(by_hash::stripped_gone(c) && !by_hash::shadow_mask_exact_for(c), || {
         match emit_forms(c, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
             // images ([`lower::with_measured_descriptors`]).
@@ -690,6 +691,29 @@ fn choose_form(
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    // `LEONIDA_SHADOW_MASK_EXACT` ([`by_hash::shadow_mask_exact`], a diagnostic): its one
+    // program as it is, no skip left out, each host wave a wave of its own, before lane pairs
+    // and the stripped forms; the forms below if that one does not translate.
+    if by_hash::shadow_mask_exact_for(c) && native.stage == HwStage::Cs && native.wave64 {
+        let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+        match local {
+            Ok((shader, wave)) if wave != Some(64) => {
+                by_hash::note_shadow_mask(format!(
+                    "the program as it is, each host wave of 32 lanes a wave of its own (no lane pairs, no skip left out, \
+                     no marks of stripped forms; {} bytes of DXIL)",
+                    shader.dxil.len()
+                ));
+                return Ok(shader);
+            }
+            other => {
+                let why = match other {
+                    Ok(_) => "it still needs 64 lanes".to_string(),
+                    Err(e) => e.to_string(),
+                };
+                by_hash::note_shadow_mask(format!("the forms without the switch, lane pairs first: its own form does not translate ({why})"));
+            }
+        }
+    }
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.

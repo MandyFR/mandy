@@ -663,6 +663,88 @@ fn stripped_gone_of(h: u64) -> bool {
     STRIPPED_GONE.contains(&h)
 }
 
+/// The variable of [`shadow_mask_exact`].
+pub const SHADOW_MASK_EXACT: &str = "LEONIDA_SHADOW_MASK_EXACT";
+
+/// The one program [`shadow_mask_exact`] changes: CS_ShadowRenderTiledMiscHairAlphaPPPC, the
+/// tiled shadow program whose R8 mask moves from frame to frame in the sun's shafts (its
+/// `WHOLE` entry, `Rule::LanePairs`, and its `STRIPPED_GONE` entry).
+pub(super) const SHADOW_MASK: u64 = 0xabd7a22106898c66;
+
+#[cfg(test)]
+thread_local! {
+    /// [`shadow_mask_exact`] for this thread's tests; `None`: the environment's.
+    pub(super) static TEST_SHADOW_MASK_EXACT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_SHADOW_MASK_EXACT` (`1` or `on`, any case; off by default): a diagnostic. On a host
+/// of 32-lane waves, [`SHADOW_MASK`] is translated without lane pairs and without its stripped
+/// forms' marks: the program as it is, no skip left out, each host wave a wave of its own
+/// (`lower::with_local_waves_any`). Its group is 16 x 16 threads (four console waves), so the
+/// whole-wave form with the two host waves exchanging (`Rule::WaveWide`, `widen`) refuses it,
+/// and every form with skips left out refuses it at the lane count at 0x4914 / 0x4930; lane
+/// pairs is its only exact form, and this one is the only other that translates. Each 32-lane
+/// half of a console wave then decides on its own what the wave decides (the lane counts at
+/// 0x4914, 0x8dbc, 0xcd20, 0x111c4, 0x11954): where the mask's noise stays as it is, the
+/// wave-wide code is not its cause. Not one of the translator's switches (`crate::SWITCHES`):
+/// only that program's key takes it ([`rules_for`]).
+pub fn shadow_mask_exact() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SHADOW_MASK_EXACT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| shadow_mask_exact_value(std::env::var(SHADOW_MASK_EXACT).ok().as_deref()))
+}
+
+/// [`shadow_mask_exact`] of the variable's value.
+fn shadow_mask_exact_value(v: Option<&str>) -> bool {
+    v.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on")
+    })
+}
+
+/// Whether [`shadow_mask_exact`] changes the program of hash `h` on this host (`host_wave32`).
+fn shadow_mask_exact_of(h: u64, on: bool, host_wave32: bool) -> bool {
+    on && host_wave32 && h == SHADOW_MASK
+}
+
+/// Whether the program in `c` is translated in [`shadow_mask_exact`]'s form.
+pub(super) fn shadow_mask_exact_for(c: &Container) -> bool {
+    // (the container hashed only with the switch on)
+    shadow_mask_exact() && shadow_mask_exact_of(hash(c), true, super::host_uses_wave32())
+}
+
+thread_local! {
+    /// What [`shadow_mask_exact`]'s program was last translated as on this thread
+    /// ([`take_shadow_mask_note`]).
+    static SHADOW_MASK_NOTE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Notes what [`SHADOW_MASK`] was translated as, for the log ([`take_shadow_mask_note`]).
+pub(super) fn note_shadow_mask(what: String) {
+    SHADOW_MASK_NOTE.with_borrow_mut(|n| *n = Some(what));
+}
+
+/// What the last translation on this thread of [`shadow_mask_exact`]'s program was translated
+/// as, with the switch on; taken once. `None` for any other translation.
+pub fn take_shadow_mask_note() -> Option<String> {
+    SHADOW_MASK_NOTE.with_borrow_mut(Option::take)
+}
+
+/// `digest` ([`rules_for`]) with [`shadow_mask_exact`] for the program it changes
+/// ([`shadow_mask_exact_of`]): marked only there and only with the switch on.
+fn shadow_mask_exact_keyed(digest: [u8; 32], changes: bool) -> [u8; 32] {
+    if !changes {
+        return digest;
+    }
+    let mut f = blake3::Hasher::new();
+    f.update(&digest);
+    f.update(b"LEONIDA_SHADOW_MASK_EXACT=1");
+    *f.finalize().as_bytes()
+}
+
 /// The hash `c` is known by, as a number (its 16 hex digits).
 pub(super) fn hash(c: &Container) -> u64 {
     let h = blake3::hash(c.raw);
@@ -787,7 +869,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let on = super::sites::stand_in_corners();
     let digest = stand_in_corners_keyed(digest, on, on && super::sites::gives_corners(h));
     // And the ray-tracing diagnostics switched on, for those programs too.
-    rt_diagnostics_keyed(digest, rt_diagnostics_of(h, super::sites::rt_diagnostics()))
+    let digest = rt_diagnostics_keyed(digest, rt_diagnostics_of(h, super::sites::rt_diagnostics()));
+    // And `LEONIDA_SHADOW_MASK_EXACT` for the one program it changes.
+    shadow_mask_exact_keyed(digest, shadow_mask_exact_of(h, shadow_mask_exact(), super::host_uses_wave32()))
 }
 
 /// `digest` ([`rules_for`]) with the ray-tracing diagnostics a program is lowered with
@@ -1155,6 +1239,46 @@ mod tests {
         let marked = degenerate_normal_keyed(digest, true, true);
         assert_ne!(marked, digest);
         assert_ne!(marked, cube_grads_keyed(digest, true, true));
+    }
+
+    /// `LEONIDA_SHADOW_MASK_EXACT` reads `1` and `on` (any case) as on, anything else as off,
+    /// and changes only its one program, on a host of 32-lane waves, with the switch on: no
+    /// other program's key, and no key with it off.
+    #[test]
+    fn the_shadow_mask_switch_keys_its_one_program_only_when_on() {
+        for on in ["1", " 1 ", "on", "ON", "On"] {
+            assert!(shadow_mask_exact_value(Some(on)), "{on:?}");
+        }
+        for off in [None, Some(""), Some("0"), Some("off"), Some("yes"), Some("2")] {
+            assert!(!shadow_mask_exact_value(off), "{off:?}");
+        }
+        assert_eq!(SHADOW_MASK, 0xabd7_a221_0689_8c66);
+        // (a program already named: in lane pairs and in `STRIPPED_GONE`)
+        assert_eq!(rule_of(SHADOW_MASK), Some(Rule::LanePairs));
+        assert!(stripped_gone_of(SHADOW_MASK));
+        assert!(shadow_mask_exact_of(SHADOW_MASK, true, true));
+        assert!(!shadow_mask_exact_of(SHADOW_MASK, false, true));
+        assert!(!shadow_mask_exact_of(SHADOW_MASK, true, false));
+        // (the other tiled shadow programs in lane pairs, and one no list names)
+        for other in [0xb4b0427232707598, 0x1d44a723bdebbf27, 0xd7db57731ada919b, 0xDEAD_BEEF_CAFE_0003] {
+            assert!(!shadow_mask_exact_of(other, true, true), "{other:#018x}");
+        }
+        let digest = [7u8; 32];
+        assert_eq!(shadow_mask_exact_keyed(digest, false), digest);
+        let marked = shadow_mask_exact_keyed(digest, true);
+        assert_ne!(marked, digest);
+        assert_ne!(marked, degenerate_normal_keyed(digest, true, true));
+        assert_ne!(marked, cube_grads_keyed(digest, true, true));
+    }
+
+    /// The note of what the switch's program was translated as is taken once, and there is
+    /// none for a translation that made none.
+    #[test]
+    fn the_shadow_mask_note_is_taken_once() {
+        assert_eq!(take_shadow_mask_note(), None);
+        note_shadow_mask("a form".to_string());
+        assert_eq!(take_shadow_mask_note().as_deref(), Some("a form"));
+        assert_eq!(take_shadow_mask_note(), None);
     }
 
     /// `LEONIDA_RT_STAND_IN_CORNERS` marks the key only where it is on and the program's sites
@@ -1688,6 +1812,97 @@ mod tests {
         }
         assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+}
+
+/// `LEONIDA_SHADOW_MASK_EXACT` over the user's own carved shaders (`<work>/shaders/dxbc`, named
+/// by `LEONIDA_CORPUS_DIR`): ignored by default, they need the game's files, which never enter
+/// the repository. Run with `cargo test -p leonida-shader --lib shadow_mask_corpus -- --ignored
+/// --nocapture`.
+#[cfg(test)]
+mod shadow_mask_corpus {
+    use super::{SHADOW_MASK, TEST_SHADOW_MASK_EXACT, hash, rules_for, take_shadow_mask_note};
+    use crate::dxbc::Container;
+    use crate::emit::lower::TEST_HOST_WAVE32;
+
+    /// The corpus's containers, by name.
+    fn corpus() -> Option<Vec<std::path::PathBuf>> {
+        let Some(dir) = std::env::var_os("LEONIDA_CORPUS_DIR") else {
+            eprintln!("SKIP: LEONIDA_CORPUS_DIR is not set");
+            return None;
+        };
+        let mut paths: Vec<_> = std::fs::read_dir(dir)
+            .expect("the corpus folder")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "dxbc"))
+            .collect();
+        paths.sort();
+        Some(paths)
+    }
+
+    /// `f` with the switch and the host's wave as given, on this thread.
+    fn with<R>(on: bool, wave32: bool, f: impl FnOnce() -> R) -> R {
+        let (was_on, was_wave) = (TEST_SHADOW_MASK_EXACT.replace(Some(on)), TEST_HOST_WAVE32.replace(Some(wave32)));
+        let r = f();
+        TEST_SHADOW_MASK_EXACT.set(was_on);
+        TEST_HOST_WAVE32.set(was_wave);
+        r
+    }
+
+    /// With the switch on, the program translates for a host of 32-lane waves in its own form
+    /// (not lane pairs' DXIL), says so, and passes the DXIL validator where `dxil.dll` is;
+    /// with it off, and on a host of 64-lane waves, the translation is the one without it.
+    #[test]
+    #[ignore = "reads the user's carved shaders (LEONIDA_CORPUS_DIR)"]
+    fn shadow_mask_corpus_translates_in_its_own_form() {
+        let Some(paths) = corpus() else { return };
+        let raw = paths
+            .iter()
+            .filter(|p| p.to_string_lossy().contains("ShadowRenderTiledMiscHairAlphaPPPC"))
+            .filter_map(|p| std::fs::read(p).ok())
+            .find(|b| Container::parse(b).is_ok_and(|c| hash(&c) == SHADOW_MASK))
+            .expect("CS_ShadowRenderTiledMiscHairAlphaPPPC (abd7a22106898c66) in the corpus");
+        let off = with(false, true, || crate::emit::translate(&raw)).expect("translated without the switch");
+        assert_eq!(take_shadow_mask_note(), None);
+        let on = with(true, true, || crate::emit::translate(&raw)).expect("translated with the switch");
+        let note = take_shadow_mask_note().expect("a note of the form");
+        println!("off: {} bytes; on: {} bytes, translated as {note}", off.dxil.len(), on.dxil.len());
+        assert!(note.starts_with("the program as it is"), "{note}");
+        assert_ne!(on.dxil, off.dxil);
+        let wide_off = with(false, false, || crate::emit::translate(&raw)).expect("64-lane host, off");
+        let wide_on = with(true, false, || crate::emit::translate(&raw)).expect("64-lane host, on");
+        assert_eq!(wide_on.dxil, wide_off.dxil);
+        assert_eq!(take_shadow_mask_note(), None);
+        match crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()) {
+            Ok(mut v) => {
+                for (what, s) in [("off", &off), ("on", &on)] {
+                    let mut copy = s.dxil.clone();
+                    v.validate(&mut copy).unwrap_or_else(|e| panic!("DXIL validation failed ({what}): {e}"));
+                }
+                println!("DXIL validation: off and on pass");
+            }
+            Err(e) => println!("SKIP DXIL validation: {e}"),
+        }
+    }
+
+    /// With the switch on, the key of no program but its own changes, over the whole corpus.
+    #[test]
+    #[ignore = "reads the user's carved shaders (LEONIDA_CORPUS_DIR)"]
+    fn shadow_mask_corpus_keys_one_program() {
+        let Some(paths) = corpus() else { return };
+        let mut changed = Vec::new();
+        let mut programs = 0usize;
+        for path in &paths {
+            let Ok(raw) = std::fs::read(path) else { continue };
+            programs += 1;
+            if with(false, true, || rules_for(&raw)) != with(true, true, || rules_for(&raw)) {
+                changed.push(path.file_name().unwrap().to_string_lossy().into_owned());
+            }
+            assert_eq!(with(false, false, || rules_for(&raw)), with(true, false, || rules_for(&raw)));
+        }
+        println!("programs {programs}, keys changed with the switch on: {changed:?}");
+        assert_eq!(changed.len(), 1, "{changed:?}");
+        assert!(changed[0].contains("ShadowRenderTiledMiscHairAlphaPPPC"), "{changed:?}");
     }
 }
 

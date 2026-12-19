@@ -85,6 +85,13 @@ fn build() -> &'static [u8; 32] {
                  (a diagnostic; only the programs whose ray queries give the corners are translated again)"
             );
         }
+        if leonida_shader::emit::shadow_mask_exact() {
+            tracing::info!(
+                "LEONIDA_SHADOW_MASK_EXACT: on: CS_ShadowRenderTiledMiscHairAlphaPPPC (abd7a22106898c66) is translated without lane pairs, \
+                 as it is with each 32-lane host wave a wave of its own (a diagnostic; only that program is translated again, \
+                 on a host of 32-lane waves)"
+            );
+        }
         let diagnostics = leonida_shader::emit::sites::rt_diagnostics();
         if diagnostics != 0 {
             let programs = leonida_shader::emit::sites::rt_diagnostic_programs();
@@ -199,8 +206,17 @@ pub(crate) fn host_shader_as(form: Form, container: &[u8]) -> Result<HostShader,
     let (id, translate) = converter(form);
     match cache() {
         Some(cache) => in_cache(cache, build(), id, translate, container),
-        None => translate(container).map_err(|e| e.to_string()),
+        None => noted(translate(container)).map_err(|e| e.to_string()),
     }
+}
+
+/// `translated`, after the log line of what `LEONIDA_SHADOW_MASK_EXACT`'s program was translated
+/// as (`leonida_shader::emit::take_shadow_mask_note`), when it was that program.
+fn noted<T>(translated: T) -> T {
+    if let Some(what) = leonida_shader::emit::take_shadow_mask_note() {
+        tracing::info!("LEONIDA_SHADOW_MASK_EXACT: abd7a22106898c66 translated as {what}");
+    }
+    translated
 }
 
 /// A translation entry point of `leonida_shader::emit`.
@@ -238,7 +254,7 @@ fn in_cache(cache: &Cache, build: &[u8; 32], id: &'static str, translate: Transl
             ),
         ),
         container,
-        |c: &[u8]| translate(c).map_err(|e| e.to_string()),
+        |c: &[u8]| noted(translate(c)).map_err(|e| e.to_string()),
     )
 }
 
