@@ -47,7 +47,7 @@
   "benchmark.reportCopy": "Copy",
   "benchmark.reportCopied": "Report copied to the clipboard.",
   "benchmark.reportGenerate": "Generate report",
-  "benchmark.reportNeedsTwo": "Select 2 or 3 finished runs on the same track.",
+  "benchmark.reportNeedsRuns": "Select 1 to 3 finished runs on the same track.",
   "benchmark.chartMean": "Mean FPS",
   "benchmark.chartP95": "FPS at p95",
   "benchmark.chartP99": "FPS at p99",
