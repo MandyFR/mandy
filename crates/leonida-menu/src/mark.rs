@@ -24,13 +24,21 @@ fn alpha(x: i32, y: i32, width: i32, height: i32) -> u8 {
 }
 
 pub(crate) fn paint(c: &mut Canvas, x: f32, row: f32, scale: f32, ink: Rgba) -> f32 {
-    let height = (18.0 * scale).round().max(1.0) as i32;
+    let height = (18.0 * scale).round().max(1.0);
+    paint_tall(c, x, ((row - height) / 2.0).round(), height, ink)
+}
+
+/// The wordmark `height` pixels tall, its top left corner at (`x`, `top`); its right edge.
+pub(crate) fn paint_tall(c: &mut Canvas, x: f32, top: f32, height: f32, ink: Rgba) -> f32 {
+    let height = height.round().max(1.0) as i32;
     let width = (height * SIZE.0 + SIZE.1 / 2) / SIZE.1;
-    let left = x.round() as i32;
-    let top = ((row - height as f32) / 2.0).round() as i32;
+    let (left, top) = (x.round() as i32, top.round() as i32);
+    // Drawn larger than its mask, an edge spreads over as many pixels: brought back to about one.
+    let sharpen = (height as f32 / SIZE.1 as f32).max(1.0);
     for y in 0..height {
         for x in 0..width {
-            c.blend(left + x, top + y, ink, alpha(x, y, width, height));
+            let cover = (f32::from(alpha(x, y, width, height)) - 127.5) * sharpen + 127.5;
+            c.blend(left + x, top + y, ink, cover.clamp(0.0, 255.0) as u8);
         }
     }
     (left + width) as f32

@@ -13,9 +13,11 @@
 //! character, another car) does not carry them. A toggle whose subject is missing (no vehicle) waits quietly.
 
 use super::joaat;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
-use super::{Game, PLAYER_PED_ID, SET_ENTITY_COORDS, SET_ENTITY_INVINCIBLE, log};
+use super::{Game, PLAYER_PED_ID, SET_ENTITY_COORDS, SET_ENTITY_INVINCIBLE, flight, log};
 
 /// SET_ENTITY_VISIBLE (Entity, BOOL): corroborated.
 const SET_ENTITY_VISIBLE: u64 = 0x37B2_7ED0_E86B_4B03;
@@ -26,7 +28,7 @@ const RESTORE_PED_STAMINA: u64 = 0x7640_5DE0_98A9_7F2F;
 /// SET_PED_MOVE_RATE_OVERRIDE (Ped, float): corroborated.
 const SET_PED_MOVE_RATE_OVERRIDE: u64 = 0x5AF5_C62E_F7A4_07F0;
 /// GET_VEHICLE_PED_IS_USING (Ped, BOOL) -> Vehicle: corroborated.
-const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D1_5782_9F6B_52FE;
+pub(super) const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D1_5782_9F6B_52FE;
 /// SET_VEHICLE_FIXED (Vehicle): corroborated.
 const SET_VEHICLE_FIXED: u64 = 0x562E_51A9_867E_ED7D;
 /// SET_VEHICLE_DIRT_LEVEL (Vehicle, float): corroborated.
@@ -34,8 +36,9 @@ const SET_VEHICLE_DIRT_LEVEL: u64 = 0x116E_A2F5_8A73_CB9F;
 /// SET_VEHICLE_ON_GROUND_PROPERLY (Vehicle, BOOL, int, BOOL) -> BOOL: corroborated; what the last three do is not
 /// known, they are given as 0.
 const SET_VEHICLE_ON_GROUND_PROPERLY: u64 = 0xFE1F_80AD_8D9C_CCDA;
-/// SET_VEHICLE_CHEAT_POWER_INCREASE (Vehicle, float): inferred-medium.
-const SET_VEHICLE_CHEAT_POWER_INCREASE: u64 = 0xAD41_E5E7_3182_066B;
+/// MODIFY_VEHICLE_TOP_SPEED (Vehicle, float, percent more): corroborated. After 3.5 s of full throttle a car did
+/// 36.9 m/s at 100 and 22.8 at 0 in scripthook-vi's test, where SET_VEHICLE_CHEAT_POWER_INCREASE changed nothing.
+const MODIFY_VEHICLE_TOP_SPEED: u64 = 0x8B35_3295_CA52_6C73;
 /// SET_PED_INFINITE_AMMO_CLIP (Ped, BOOL): corroborated.
 const SET_PED_INFINITE_AMMO_CLIP: u64 = 0x4943_58BE_0455_E1F9;
 /// _REFILL_AMMO_IN_CURRENT_PED_WEAPON (Ped) -> BOOL: a `guide` name.
@@ -63,16 +66,42 @@ const WASH_DECALS_FROM_VEHICLE: u64 = 0x4DBA_312A_4981_EA48;
 const REMOVE_DECALS_FROM_VEHICLE: u64 = 0x28D1_EA2E_EAD3_4512;
 /// The tyres a vehicle can have, as the studio's earlier games number them (0 to 5, then the trailers' 45 and 47).
 const TYRES: [u64; 8] = [0, 1, 2, 3, 4, 5, 45, 47];
-const BOOST_POWER: f32 = 1.8;
+const BOOST_PERCENT: f32 = 100.0;
+/// EXPLODE_VEHICLE (Vehicle, BOOL heard, BOOL unseen, Entity by whom).
+const EXPLODE_VEHICLE: u64 = 0x13A8_9628_8A23_1261;
+/// SET_VEHICLE_TYRE_BURST (Vehicle, int tyre, BOOL on the rim, float) and SET_VEHICLE_DOOR_BROKEN (Vehicle, int, BOOL).
+const SET_VEHICLE_TYRE_BURST: u64 = 0x7EBE_F0D1_E7E8_8C8D;
+const SET_VEHICLE_DOOR_BROKEN: u64 = 0x5E39_287F_6999_30DF;
+/// SET_VEHICLE_FORWARD_SPEED (Vehicle, float, BOOL), SET_VEHICLE_GRAVITY and SET_VEHICLE_FULLBEAM
+/// (Vehicle, BOOL).
+const SET_VEHICLE_FORWARD_SPEED: u64 = 0x60ED_0918_0606_D50B;
+const SET_VEHICLE_GRAVITY: u64 = 0x588A_DBCC_60B3_3179;
+const SET_VEHICLE_FULLBEAM: u64 = 0x9408_EC23_8C9C_66B2;
+const SET_VEHICLE_DOORS_LOCKED: u64 = 0xF8A2_AA26_6908_7595;
+const GET_VEHICLE_ENGINE_HEALTH: u64 = 0xBC4D_DF7E_6F24_0053;
+const GET_VEHICLE_BODY_HEALTH: u64 = 0x81CC_3E91_BDEE_C47A;
+/// GET_ENTITY_HEALTH (Entity) and GET_ENTITY_MAX_HEALTH (Entity, BOOL): verified-high.
+const GET_ENTITY_HEALTH: u64 = 0x158C_3F08_7DC9_7878;
+const GET_ENTITY_MAX_HEALTH: u64 = 0x92E8_F3C3_EA28_A89F;
+/// STOP_ENTITY_FIRE (Entity, BOOL, BOOL); MAKE_PED_DROP_WEAPON (Ped, BOOL, int, BOOL, BOOL).
+const STOP_ENTITY_FIRE: u64 = 0x3BF3_E167_7C6F_8AE2;
+const MAKE_PED_DROP_WEAPON: u64 = 0x1AFD_2C98_310B_39A2;
+/// ADD_EXPLOSION (Vector3, int kind, float scale, BOOL heard, BOOL unseen, float shake).
+const ADD_EXPLOSION: u64 = 0x6256_DACF_8290_A709;
+/// SET_CREATE_RANDOM_COPS, SET_RANDOM_TRAINS, SET_RANDOM_BOATS (BOOL) and SET_RANDOM_WEATHER_TYPE (BOOL, BOOL).
+const SET_CREATE_RANDOM_COPS: u64 = 0xFDB2_AC92_EFD1_974D;
+const SET_RANDOM_TRAINS: u64 = 0x817D_5675_EEA9_3911;
+const SET_RANDOM_BOATS: u64 = 0xB1C9_2478_0BB2_BB92;
+const SET_RANDOM_WEATHER_TYPE: u64 = 0x1354_C38D_91A5_8041;
 // The natives below come from scripthook-vi's trainer (modpapi/scripthook-vi), in the forms it calls them.
 /// SET_EVERYONE_IGNORE_PLAYER (Ped, BOOL).
 const SET_EVERYONE_IGNORE_PLAYER: u64 = 0x76DA_47AD_CB9C_F589;
 /// FREEZE_ENTITY_POSITION (Entity, BOOL).
-const FREEZE_ENTITY_POSITION: u64 = 0x294E_68AB_8261_0485;
+pub(super) const FREEZE_ENTITY_POSITION: u64 = 0x294E_68AB_8261_0485;
 /// SET_PED_GRAVITY (Ped, BOOL).
 const SET_PED_GRAVITY: u64 = 0x4952_69F5_600B_B849;
 /// SET_ENTITY_COLLISION (Entity, BOOL, BOOL, BOOL): checked by them in game (GET_ENTITY_COLLISION_DISABLED followed).
-const SET_ENTITY_COLLISION: u64 = 0xF6BA_C473_0990_7DF6;
+pub(super) const SET_ENTITY_COLLISION: u64 = 0xF6BA_C473_0990_7DF6;
 /// SET_PED_MAX_TIME_UNDERWATER and SET_PED_MAX_TIME_IN_WATER (Ped, float seconds).
 const SET_PED_MAX_TIME_UNDERWATER: u64 = 0xD726_1ADD_945B_D73A;
 const SET_PED_MAX_TIME_IN_WATER: u64 = 0xF99D_EEC2_BC37_AE96;
@@ -82,8 +111,7 @@ const VI_CHARGE_SPECIAL_ABILITY: u64 = 0x8C63_A232_9E25_363C;
 /// CLEAR_PED_BLOOD_DAMAGE and CLEAR_PED_WETNESS (Ped).
 const CLEAR_PED_BLOOD_DAMAGE: u64 = 0x5A5B_A7E8_701D_D98A;
 const CLEAR_PED_WETNESS: u64 = 0x255B_C181_638D_F889;
-/// SET_VEHICLE_ALARM (Vehicle, BOOL) and SET_VEHICLE_INDICATOR_LIGHTS (Vehicle, int side, BOOL).
-const SET_VEHICLE_ALARM: u64 = 0xAF1B_44AD_E11A_2AB3;
+/// SET_VEHICLE_INDICATOR_LIGHTS (Vehicle, int side, BOOL).
 const SET_VEHICLE_INDICATOR_LIGHTS: u64 = 0x1561_A233_A564_614A;
 /// SET_VEHICLE_DOOR_OPEN (Vehicle, int door, BOOL loose, BOOL at once) and SET_VEHICLE_DOORS_SHUT (Vehicle, BOOL).
 const SET_VEHICLE_DOOR_OPEN: u64 = 0x5B98_DBED_AAF3_1C6D;
@@ -110,6 +138,19 @@ const FILTERS: [(&str, &str); 7] = [
 ];
 /// SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE (Ped, int state): corroborated; 1 is "never" in the studio's earlier games.
 const SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE: u64 = 0xE4B8_83B7_859A_CA96;
+/// STOP_GAMEPLAY_CAM_SHAKING (BOOL at once): corroborated.
+const STOP_GAMEPLAY_CAM_SHAKING: u64 = 0x6F04_9A06_1F21_BC2D;
+/// SET_ALL_RANDOM_PEDS_FLEE_THIS_FRAME (Ped, the player's): corroborated.
+const SET_ALL_RANDOM_PEDS_FLEE: u64 = 0xD0E2_14F5_2A3E_6759;
+/// SET_ENTITY_VELOCITY (Entity, Vector3 in metres a second): corroborated.
+pub(super) const SET_ENTITY_VELOCITY: u64 = 0x9169_2E90_E366_4484;
+/// SET_PED_MAX_HEALTH (Ped, int): corroborated; SET_ENTITY_HEALTH (Entity, int, Entity killer, BOOL, BOOL).
+const SET_PED_MAX_HEALTH: u64 = 0xB0CB_E62C_0A09_C873;
+const SET_ENTITY_HEALTH: u64 = 0x7420_54EA_53D8_9812;
+/// VI_GET_SECONDARY_PLAYER_PED () -> Entity: the one of Jason and Lucia who is not played.
+const GET_SECONDARY_PLAYER_PED: u64 = 0xDA47_D31E_9BE2_9968;
+/// STOP_FIRE_IN_RANGE (Vector3, float radius): corroborated.
+const STOP_FIRE_IN_RANGE: u64 = 0x42BD_E8F7_24C7_0DB8;
 /// SET_PED_INTO_VEHICLE (Ped, Vehicle, int seat): corroborated; -1 is the driver's in the studio's earlier games.
 const SET_PED_INTO_VEHICLE: u64 = 0x61E3_F9C2_08A4_F29D;
 /// IS_WAYPOINT_ACTIVE () -> BOOL: corroborated. _GET_WAYPOINT_COORDS () -> Vector3: a `guide` name.
@@ -148,7 +189,44 @@ struct Action {
     run: unsafe fn(&Game) -> Result<String, String>,
 }
 
-static TOGGLES: [Toggle; 21] = [
+static TOGGLES: [Toggle; 34] = [
+    Toggle {
+        id: "player.fly",
+        natives: &[
+            PLAYER_PED_ID,
+            GET_VEHICLE_PED_IS_USING,
+            FREEZE_ENTITY_POSITION,
+            SET_ENTITY_COLLISION,
+            super::GET_ENTITY_COORDS,
+            flight::GET_GAMEPLAY_CAM_COORD,
+            flight::SET_ENTITY_COORDS_NO_OFFSET,
+        ],
+        keep: Keep::EveryUpdate,
+        set: flight::fly,
+    },
+    Toggle {
+        id: "player.super_jump",
+        natives: &[PLAYER_PED_ID, flight::IS_PED_JUMPING, SET_ENTITY_VELOCITY],
+        keep: Keep::EveryUpdate,
+        set: flight::super_jump,
+    },
+    Toggle { id: "player.keep_health", natives: &[PLAYER_PED_ID, GET_ENTITY_HEALTH, GET_ENTITY_MAX_HEALTH, SET_ENTITY_HEALTH], keep: Keep::Every(20), set: keep_health },
+    Toggle { id: "vehicle.auto_repair", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, GET_VEHICLE_ENGINE_HEALTH, GET_VEHICLE_BODY_HEALTH, SET_VEHICLE_FIXED], keep: Keep::Every(60), set: auto_repair },
+    Toggle { id: "vehicle.no_gravity", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_GRAVITY], keep: Keep::Every(30), set: vehicle_no_gravity },
+    Toggle { id: "vehicle.invisible", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_ENTITY_VISIBLE], keep: Keep::Every(60), set: vehicle_invisible },
+    Toggle { id: "vehicle.full_beam", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_FULLBEAM], keep: Keep::Every(60), set: full_beam },
+    Toggle { id: "vehicle.locked", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_DOORS_LOCKED], keep: Keep::Every(120), set: locked_doors },
+    Toggle { id: "world.no_cops", natives: &[SET_CREATE_RANDOM_COPS], keep: Keep::Every(30), set: no_cops },
+    Toggle { id: "world.no_trains", natives: &[SET_RANDOM_TRAINS], keep: Keep::Every(30), set: no_trains },
+    Toggle { id: "world.no_boats", natives: &[SET_RANDOM_BOATS], keep: Keep::Every(30), set: no_boats },
+    Toggle { id: "misc.no_shake", natives: &[STOP_GAMEPLAY_CAM_SHAKING], keep: Keep::EveryUpdate, set: no_shake },
+    Toggle { id: "world.flee", natives: &[PLAYER_PED_ID, SET_ALL_RANDOM_PEDS_FLEE], keep: Keep::EveryUpdate, set: flee },
+    Toggle {
+        id: "vehicle.burnout",
+        natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_ENTITY_VELOCITY],
+        keep: Keep::EveryUpdate,
+        set: burnout,
+    },
     Toggle { id: "player.ignored", natives: &[PLAYER_PED_ID, SET_EVERYONE_IGNORE_PLAYER], keep: Keep::Every(60), set: ignored },
     Toggle { id: "player.freeze", natives: &[PLAYER_PED_ID, FREEZE_ENTITY_POSITION], keep: Keep::Every(60), set: freeze },
     Toggle { id: "player.no_gravity", natives: &[PLAYER_PED_ID, SET_PED_GRAVITY], keep: Keep::Every(30), set: no_gravity },
@@ -160,12 +238,6 @@ static TOGGLES: [Toggle; 21] = [
         set: breath,
     },
     Toggle { id: "player.ability", natives: &[PLAYER_PED_ID, VI_CHARGE_SPECIAL_ABILITY], keep: Keep::Every(60), set: ability },
-    Toggle {
-        id: "vehicle.alarm",
-        natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_ALARM],
-        keep: Keep::Every(u64::MAX / 2),
-        set: alarm,
-    },
     Toggle {
         id: "vehicle.hazards",
         natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_INDICATOR_LIGHTS],
@@ -199,7 +271,7 @@ static TOGGLES: [Toggle; 21] = [
         natives: &[
             PLAYER_PED_ID,
             GET_VEHICLE_PED_IS_USING,
-            SET_VEHICLE_CHEAT_POWER_INCREASE,
+            MODIFY_VEHICLE_TOP_SPEED,
         ],
         keep: Keep::EveryUpdate,
         set: boost,
@@ -250,7 +322,34 @@ static TOGGLES: [Toggle; 21] = [
     },
 ];
 
-static ACTIONS: [Action; 22] = [
+static ACTIONS: [Action; 36] = [
+    Action { id: "player.extinguish", natives: &[PLAYER_PED_ID, STOP_ENTITY_FIRE], run: extinguish },
+    Action { id: "weapons.drop", natives: &[PLAYER_PED_ID, MAKE_PED_DROP_WEAPON], run: drop_weapon },
+    Action { id: "vehicle.explode", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, EXPLODE_VEHICLE], run: explode },
+    Action { id: "vehicle.burst_tyres", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_TYRE_BURST], run: burst_tyres },
+    Action { id: "vehicle.break_doors", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_DOOR_BROKEN], run: break_doors },
+    Action { id: "vehicle.push", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_FORWARD_SPEED], run: push },
+    Action { id: "vehicle.stop", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_FORWARD_SPEED], run: stop },
+    Action { id: "world.explosion", natives: &[PLAYER_PED_ID, ADD_EXPLOSION], run: explosion },
+    Action { id: "weather.random", natives: &[SET_RANDOM_WEATHER_TYPE], run: random_weather },
+    Action { id: "player.max_health", natives: &[PLAYER_PED_ID, SET_PED_MAX_HEALTH, SET_ENTITY_HEALTH], run: max_health },
+    Action { id: "player.launch", natives: &[PLAYER_PED_ID, SET_ENTITY_COORDS], run: launch },
+    Action {
+        id: "player.bring_second",
+        natives: &[PLAYER_PED_ID, GET_SECONDARY_PLAYER_PED, SET_ENTITY_COORDS],
+        run: bring_second,
+    },
+    Action {
+        id: "teleport.second",
+        natives: &[PLAYER_PED_ID, GET_SECONDARY_PLAYER_PED, super::GET_ENTITY_COORDS, SET_ENTITY_COORDS],
+        run: to_second,
+    },
+    Action {
+        id: "vehicle.launch",
+        natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_ENTITY_VELOCITY],
+        run: launch_vehicle,
+    },
+    Action { id: "world.fires", natives: &[PLAYER_PED_ID, STOP_FIRE_IN_RANGE], run: fires_out },
     Action { id: "player.clean", natives: &[PLAYER_PED_ID, CLEAR_PED_BLOOD_DAMAGE, CLEAR_PED_WETNESS], run: clean_player },
     Action { id: "vehicle.open_doors", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_DOOR_OPEN], run: open_doors },
     Action { id: "vehicle.close_doors", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_DOORS_SHUT], run: close_doors },
@@ -305,11 +404,6 @@ static ACTIONS: [Action; 22] = [
         run: super::weapons::give_all,
     },
     Action {
-        id: "vehicle.parts",
-        natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING],
-        run: parts,
-    },
-    Action {
         id: "vehicle.clean",
         natives: &[
             PLAYER_PED_ID,
@@ -358,7 +452,7 @@ pub(super) fn available(game: &Game, id: &str) -> Option<Result<(), String>> {
         .or_else(|| ACTIONS.iter().find(|a| a.id == id).map(|a| a.natives))?;
     let needs_player = natives.contains(&PLAYER_PED_ID);
     // These read or write the title's memory at 1.0.2.1's places: not offered on another build.
-    if matches!(id, "player.cash" | "vehicle.parts" | "weapons.all") && !known_build(game) {
+    if matches!(id, "player.cash" | "weapons.all") && !known_build(game) {
         return Some(Err(
             "Not in this executable: the places it uses are 1.0.2.1's.".to_owned(),
         ));
@@ -381,7 +475,7 @@ pub(super) fn value(id: &str) -> Option<bool> {
 
 /// The menu sets a toggle: given to the title at its next update.
 pub(super) fn set(id: &str, on: bool) -> Option<String> {
-    let (i, t) = toggle(id)?;
+    let (i, _) = toggle(id)?;
     if on && id == "vehicle.spawn_inside" {
         // The vehicle a spawn makes is read from now on, to put the player in it.
         super::SPAWNED.lock().unwrap_or_else(|e| e.into_inner()).wanted = true;
@@ -389,12 +483,12 @@ pub(super) fn set(id: &str, on: bool) -> Option<String> {
     ON[i].store(on, Ordering::Relaxed);
     // Release: the title's thread that sees CHANGED (Acquire) sees this ON too.
     CHANGED[i].store(true, Ordering::Release);
-    Some(format!("{}: {}.", t.id, if on { "on" } else { "off" }))
+    Some(if on { "On." } else { "Off." }.to_owned())
 }
 
 /// Whether there is something to give the title at this update.
 pub(super) fn waits(frame: u64) -> bool {
-    toggles().any(|(i, t)| CHANGED[i].load(Ordering::Relaxed) || due(i, t, frame))
+    flight::waits() || RISING.try_lock().is_ok_and(|r| r.is_some()) || toggles().any(|(i, t)| CHANGED[i].load(Ordering::Relaxed) || due(i, t, frame))
 }
 
 fn due(i: usize, t: &Toggle, frame: u64) -> bool {
@@ -420,6 +514,11 @@ pub(super) unsafe fn run(game: &Game, index: usize) -> Result<String, String> {
 /// # Safety
 /// On the title's thread, from the deferred call.
 pub(super) unsafe fn keep_up(game: &Game, frame: u64) {
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        flight::land(game);
+        rise(game);
+    }
     for (i, t) in toggles() {
         let changed = CHANGED[i].swap(false, Ordering::Acquire);
         if !changed && !due(i, t, frame) {
@@ -451,7 +550,7 @@ pub(super) unsafe fn keep_up(game: &Game, frame: u64) {
     }
 }
 
-fn float(v: f32) -> u64 {
+pub(super) fn float(v: f32) -> u64 {
     u64::from(v.to_bits())
 }
 
@@ -488,7 +587,7 @@ impl Game {
     ///
     /// # Safety
     /// On the title's thread, from the deferred call, with the arguments that native takes after a ped.
-    unsafe fn on_player(&self, hash: u64, rest: &[u64]) -> Result<(), String> {
+    pub(super) unsafe fn on_player(&self, hash: u64, rest: &[u64]) -> Result<(), String> {
         // SAFETY: forwarded from this function's contract.
         let [p0, p1] = unsafe { self.player_ref() }?;
         let args: Vec<u64> = [p0, p1].into_iter().chain(rest.iter().copied()).collect();
@@ -576,11 +675,6 @@ unsafe fn ability(game: &Game, on: bool) -> Result<(), String> {
         unsafe { game.on_player(VI_CHARGE_SPECIAL_ABILITY, &[kind, float(1.0), 1, 0]) }?;
     }
     Ok(())
-}
-
-unsafe fn alarm(game: &Game, on: bool) -> Result<(), String> {
-    // SAFETY: SET_VEHICLE_ALARM takes the vehicle and a BOOL.
-    unsafe { game.on_vehicle(SET_VEHICLE_ALARM, &[u64::from(on)]) }
 }
 
 unsafe fn hazards(game: &Game, on: bool) -> Result<(), String> {
@@ -683,7 +777,7 @@ pub(super) unsafe fn enter_spawned(game: &Game, frame: u64) {
 }
 
 /// The player's vehicle, or the player on foot, set at `to` by the title's own SET_ENTITY_COORDS.
-unsafe fn set_place(game: &Game, to: [f32; 3]) -> Result<(), String> {
+pub(super) unsafe fn set_place(game: &Game, to: [f32; 3]) -> Result<(), String> {
     // SAFETY: forwarded from this function's contract.
     let [e0, e1] = match unsafe { game.vehicle_ref() } {
         Ok(car) => car,
@@ -697,7 +791,7 @@ unsafe fn set_place(game: &Game, to: [f32; 3]) -> Result<(), String> {
 }
 
 /// A height read where a native wrote it: a float that looks like one (a world's height, not 0 or junk).
-fn height(bits: u64) -> Option<f32> {
+pub(super) fn height(bits: u64) -> Option<f32> {
     let z = f32::from_bits(bits as u32);
     (z.is_finite() && z.abs() > 1.0e-3 && z.abs() < 5000.0).then_some(z)
 }
@@ -733,6 +827,10 @@ unsafe fn to_waypoint(game: &Game) -> Result<String, String> {
         // No height known: the same height as now, as near the ground as can be said.
         // SAFETY: forwarded from this function's contract.
         let here = unsafe { game.world_position() }.ok_or("no player")?;
+        if flight::can_arrive(game) {
+            flight::arrive([x, y, here[2] + 1.0], true);
+            return Ok(format!("to the waypoint ({x:.1}, {y:.1}), held there until its ground is loaded"));
+        }
         // SAFETY: as above.
         unsafe { set_place(game, [x, y, here[2] + 1.0]) }?;
         return Ok(format!("at the waypoint ({x:.1}, {y:.1}), its ground not known yet: ask again once the place has loaded"));
@@ -751,13 +849,8 @@ unsafe fn vehicle_god(game: &Game, on: bool) -> Result<(), String> {
 }
 
 unsafe fn boost(game: &Game, on: bool) -> Result<(), String> {
-    // SAFETY: SET_VEHICLE_CHEAT_POWER_INCREASE takes the vehicle and a float; 1 is its own power.
-    unsafe {
-        game.on_vehicle(
-            SET_VEHICLE_CHEAT_POWER_INCREASE,
-            &[float(if on { BOOST_POWER } else { 1.0 })],
-        )
-    }
+    // SAFETY: MODIFY_VEHICLE_TOP_SPEED takes the vehicle and a float; 0 is its own power.
+    unsafe { game.on_vehicle(MODIFY_VEHICLE_TOP_SPEED, &[float(if on { BOOST_PERCENT } else { 0.0 })]) }
 }
 
 /// No reload and Infinite ammo both hold the clip: it stays infinite while either is on, so turning one off
@@ -962,11 +1055,6 @@ unsafe fn clean(game: &Game) -> Result<String, String> {
     ))
 }
 
-/// 1.0.2.1: the title's script reference (two slots) to entity resolver its vehicle commands call first.
-const FN_ENTITY_FROM_REF: usize = 0x00D3_5050;
-/// The resolver's first bytes on 1.0.2.1 (`push rsi; sub rsp, 0x20; call ...`): checked before each call, so a
-/// build or patch with other code there is not called into.
-const FN_ENTITY_FROM_REF_START: [u8; 9] = [0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0x76, 0x22, 0x70];
 /// 1.0.2.1: where the title keeps its inventory manager (a pointer), which maps inventory ids to inventories.
 /// The way to the cash carried below is fraustiz/fro-trainer's (`samples/trainer/trainer.hpp`, `trainer::cash`,
 /// MIT licence), found from the title's balance native; rewritten here, not copied.
@@ -1076,93 +1164,6 @@ pub(super) fn known_build(game: &Game) -> bool {
         && game.size >= BUILD_PLAYER_PED + 8
 }
 
-/// Whether `start` (the bytes read where 1.0.2.1 has the resolver, `None` if unreadable) is that resolver's start.
-fn resolver_is_known(start: Option<&[u8]>) -> bool {
-    start == Some(&FN_ENTITY_FROM_REF_START[..])
-}
-
-/// The current vehicle's table entry, through the title's resolver (1.0.2.1 only: the caller checks the build).
-unsafe fn vehicle_entry(game: &Game) -> Result<usize, String> {
-    // SAFETY: forwarded from this function's contract.
-    let car = unsafe { game.vehicle_ref() }?;
-    let start = crate::player::mem::read_vec(game.base + FN_ENTITY_FROM_REF, FN_ENTITY_FROM_REF_START.len());
-    if !resolver_is_known(start.as_deref()) {
-        return Err("the title's vehicle resolver is not where 1.0.2.1 has it".into());
-    }
-    // SAFETY: the title's own resolver (its first bytes checked above), called as its vehicle commands call it: a pointer to the two slots.
-    let resolve: unsafe extern "win64" fn(*const [u64; 2]) -> usize =
-        unsafe { std::mem::transmute(game.base + FN_ENTITY_FROM_REF) };
-    let vehicle = unsafe { resolve(&car) };
-    if vehicle < 0x1_0000 {
-        return Err("the vehicle's entity was not found".into());
-    }
-    Ok(vehicle)
-}
-
-/// Where the entry points at the block holding the vehicle's item list (seen at the garage on 1.0.2.1).
-const PARTS_BLOCK_AT: usize = 0x38;
-/// How much of that block is searched for the list (it sat at +0x3D0 on a Ganado).
-const PARTS_BLOCK_LEN: usize = 0x800;
-
-/// The vehicle's item list in its block: a head (capacity, count, first item's id, 0), then `count` items of
-/// (hash, quantity, id). The garage added two items to it (hood, spoiler) and took them off when undone.
-fn find_parts(block: &[u8]) -> Option<Vec<(u32, u32, u32)>> {
-    let word = |o: usize| {
-        block
-            .get(o..o + 4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    };
-    (0..=block.len().saturating_sub(0x1C))
-        .step_by(4)
-        .find_map(|o| {
-            let (cap, count, first, zero) = (word(o)?, word(o + 4)?, word(o + 8)?, word(o + 12)?);
-            let fits =
-                (1..=0x100).contains(&cap) && (1..=cap).contains(&count) && zero == 0 && first != 0;
-            if !fits || word(o + 0x18)? != first || o + 0x10 + count as usize * 12 > block.len() {
-                return None;
-            }
-            Some(
-                (0..count as usize)
-                    .map(|i| {
-                        let at = o + 0x10 + i * 12;
-                        (
-                            word(at).unwrap_or(0),
-                            word(at + 4).unwrap_or(0),
-                            word(at + 8).unwrap_or(0),
-                        )
-                    })
-                    .collect(),
-            )
-        })
-}
-
-/// The current vehicle's item list (only read): one entry per item, hash and quantity, also in the log.
-unsafe fn parts(game: &Game) -> Result<String, String> {
-    use crate::player::mem;
-    if !known_build(game) {
-        return Err(
-            "Not this build: the vehicle's memory places are known on 1.0.2.1 only.".into(),
-        );
-    }
-    // SAFETY: forwarded from this function's contract.
-    let vehicle = unsafe { vehicle_entry(game) }?;
-    let block = mem::read_vec(vehicle + PARTS_BLOCK_AT, 8)
-        .map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()) as usize)
-        .filter(|&at| at >= 0x1_0000 && at % 8 == 0)
-        .and_then(|at| mem::read_vec(at, PARTS_BLOCK_LEN))
-        .ok_or("the vehicle's item block could not be read")?;
-    let items = find_parts(&block).ok_or("no item list found in the vehicle's block")?;
-    let list: Vec<String> = items
-        .iter()
-        .map(|&(hash, qty, _)| format!("{hash:08x} x{qty}"))
-        .collect();
-    Ok(format!(
-        "vehicle parts ({}): {}",
-        items.len(),
-        list.join(", ")
-    ))
-}
-
 unsafe fn fix_tyres(game: &Game) -> Result<String, String> {
     for tyre in TYRES {
         // SAFETY: SET_VEHICLE_TYRE_FIXED takes the vehicle and a tyre's number.
@@ -1181,25 +1182,268 @@ unsafe fn lights(game: &Game, on: bool) -> Result<(), String> {
     unsafe { game.on_vehicle(SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS, &[u64::from(on)]) }
 }
 
+unsafe fn no_shake(game: &Game, on: bool) -> Result<(), String> {
+    if on {
+        // SAFETY: STOP_GAMEPLAY_CAM_SHAKING takes a BOOL (at once).
+        unsafe { game.native(STOP_GAMEPLAY_CAM_SHAKING, &[1]) }?;
+    }
+    Ok(())
+}
+
+unsafe fn flee(game: &Game, on: bool) -> Result<(), String> {
+    if on {
+        // SAFETY: it takes the player's ped, and holds for this update.
+        unsafe { game.on_player(SET_ALL_RANDOM_PEDS_FLEE, &[]) }?;
+    }
+    Ok(())
+}
+
+unsafe fn burnout(game: &Game, on: bool) -> Result<(), String> {
+    if on {
+        // SAFETY: SET_ENTITY_VELOCITY takes the vehicle and a vector of two slots.
+        unsafe { game.on_vehicle(SET_ENTITY_VELOCITY, &[0, 0]) }?;
+    }
+    Ok(())
+}
+
+unsafe fn launch(game: &Game) -> Result<String, String> {
+    // SAFETY: forwarded from this function's contract.
+    if unsafe { game.vehicle_ref() }.is_ok() {
+        return Err("in a vehicle: use the vehicle's own launch".into());
+    }
+    // SAFETY: as above.
+    let here = unsafe { game.world_position() }.ok_or("no player")?;
+    *RISING.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), here[2] - FEET));
+    Ok("up".into())
+}
+
+/// The start and the height of a launch going on. A standing ped does not take a velocity (SET_ENTITY_VELOCITY left
+/// it on the ground), so it is set higher at each update, as fast as the throw would go, up to its top.
+static RISING: Mutex<Option<(Instant, f32)>> = Mutex::new(None);
+/// How far over its feet a ped's place is.
+const FEET: f32 = 1.0;
+/// Metres a second up, and the pull.
+const THROW: f32 = 12.0;
+const PULL: f32 = 9.81;
+
+/// How high over its start a launch is after `seconds`; none once it is at its top.
+fn risen(seconds: f32) -> Option<f32> {
+    (seconds < THROW / PULL).then(|| THROW * seconds - PULL * seconds * seconds / 2.0)
+}
+
+/// # Safety
+/// On the title's thread, from the deferred call.
+unsafe fn rise(game: &Game) {
+    let mut rising = RISING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((since, from)) = *rising else { return };
+    // SAFETY: forwarded from this function's contract.
+    let done = match (risen(since.elapsed().as_secs_f32()), unsafe { game.world_position() }) {
+        // SAFETY: as above.
+        (Some(up), Some(here)) => unsafe { set_place(game, [here[0], here[1], from + up]) }.is_err(),
+        _ => true,
+    };
+    if done {
+        *rising = None;
+    }
+}
+
+unsafe fn launch_vehicle(game: &Game) -> Result<String, String> {
+    // SAFETY: as above, on the vehicle.
+    unsafe { game.on_vehicle(SET_ENTITY_VELOCITY, &[0, float(25.0)]) }.map(|()| "up".into())
+}
+
+unsafe fn max_health(game: &Game) -> Result<String, String> {
+    // SAFETY: the ped and an int; then the ped, an int, no killer (two slots) and two BOOLs.
+    unsafe {
+        game.on_player(SET_PED_MAX_HEALTH, &[200])?;
+        game.on_player(SET_ENTITY_HEALTH, &[200, 0, 0, 0, 0])?;
+    }
+    Ok("200".into())
+}
+
+/// The character who is not played.
+unsafe fn second(game: &Game) -> Result<[u64; 2], String> {
+    // SAFETY: it takes nothing and gives a reference of two slots.
+    let other = unsafe { game.native(GET_SECONDARY_PLAYER_PED, &[]) }?;
+    // SAFETY: forwarded from this function's contract.
+    let me = unsafe { game.player_ref() }?;
+    if other[0] == 0 || [other[0], other[1]] == me {
+        return Err("the other character is not in the world now".into());
+    }
+    Ok([other[0], other[1]])
+}
+
+unsafe fn bring_second(game: &Game) -> Result<String, String> {
+    // SAFETY: forwarded from this function's contract.
+    let (other, here) = unsafe { (second(game)?, game.world_position().ok_or("no player")?) };
+    let ahead = game.forward().unwrap_or([0.0, 1.0, 0.0]);
+    let [x, y, z] = [here[0] + ahead[0] * 1.5, here[1] + ahead[1] * 1.5, here[2]].map(f32::to_bits);
+    let place = [u64::from(x) | u64::from(y) << 32, u64::from(z)];
+    // SAFETY: SET_ENTITY_COORDS with its nine slots, as [`set_place`] gives them.
+    unsafe { game.native(SET_ENTITY_COORDS, &[other[0], other[1], place[0], place[1], 0, 0, 0, 1, 0]) }?;
+    Ok("the other character is here".into())
+}
+
+unsafe fn to_second(game: &Game) -> Result<String, String> {
+    // SAFETY: GET_ENTITY_COORDS with the reference's two slots and its flag.
+    let out = unsafe {
+        let other = second(game)?;
+        game.native(super::GET_ENTITY_COORDS, &[other[0], other[1], 1])?
+    };
+    let [x, y, z] = [out[0] as u32, (out[0] >> 32) as u32, out[1] as u32].map(f32::from_bits);
+    if !(x.is_finite() && y.is_finite() && z.is_finite()) || (x == 0.0 && y == 0.0) {
+        return Err(format!("the other character's place does not read ({x}, {y}, {z})"));
+    }
+    // SAFETY: forwarded from this function's contract.
+    unsafe { set_place(game, [x + 1.5, y, z]) }?;
+    Ok("beside the other character".into())
+}
+
+unsafe fn fires_out(game: &Game) -> Result<String, String> {
+    // SAFETY: forwarded from this function's contract.
+    let here = unsafe { game.world_position() }.ok_or("no player")?;
+    let [x, y, z] = here.map(f32::to_bits);
+    // SAFETY: a place of two slots and a float.
+    unsafe { game.native(STOP_FIRE_IN_RANGE, &[u64::from(x) | u64::from(y) << 32, u64::from(z), float(50.0)]) }?;
+    Ok("put out within 50 m".into())
+}
+
+unsafe fn keep_health(game: &Game, on: bool) -> Result<(), String> {
+    if !on {
+        return Ok(());
+    }
+    // SAFETY: the ped (two slots), then what each takes; the killer is nobody (two slots).
+    unsafe {
+        let me = game.player_ref()?;
+        let now = game.native(GET_ENTITY_HEALTH, &me)?[0] as u32 as i32;
+        let most = game.native(GET_ENTITY_MAX_HEALTH, &[me[0], me[1], 0])?[0] as u32 as i32;
+        // Not one who is dying: the title's own wake-up follows.
+        if now > 0 && now < most {
+            game.native(SET_ENTITY_HEALTH, &[me[0], me[1], most as u64, 0, 0, 0, 0])?;
+        }
+    }
+    Ok(())
+}
+
+unsafe fn auto_repair(game: &Game, on: bool) -> Result<(), String> {
+    if !on {
+        return Ok(());
+    }
+    // SAFETY: each takes the vehicle.
+    unsafe {
+        let car = game.vehicle_ref()?;
+        let health = |out: [u64; 4]| f32::from_bits(out[0] as u32);
+        let engine = health(game.native(GET_VEHICLE_ENGINE_HEALTH, &car)?);
+        let body = health(game.native(GET_VEHICLE_BODY_HEALTH, &car)?);
+        // Both go from 1 (whole) to 0 in this title.
+        if engine < 0.95 || body < 0.95 {
+            game.native(SET_VEHICLE_FIXED, &car)?;
+        }
+    }
+    Ok(())
+}
+
+unsafe fn vehicle_no_gravity(game: &Game, on: bool) -> Result<(), String> {
+    // SAFETY: the vehicle and a BOOL (gravity on).
+    unsafe { game.on_vehicle(SET_VEHICLE_GRAVITY, &[u64::from(!on)]) }
+}
+
+unsafe fn vehicle_invisible(game: &Game, on: bool) -> Result<(), String> {
+    // SAFETY: the vehicle and a BOOL.
+    unsafe { game.on_vehicle(SET_ENTITY_VISIBLE, &[u64::from(!on)]) }
+}
+
+unsafe fn full_beam(game: &Game, on: bool) -> Result<(), String> {
+    // SAFETY: the vehicle and a BOOL.
+    unsafe { game.on_vehicle(SET_VEHICLE_FULLBEAM, &[u64::from(on)]) }
+}
+
+unsafe fn locked_doors(game: &Game, on: bool) -> Result<(), String> {
+    // SAFETY: the vehicle and an int (1 unlocked, 2 locked).
+    unsafe { game.on_vehicle(SET_VEHICLE_DOORS_LOCKED, &[if on { 2 } else { 1 }]) }
+}
+
+unsafe fn no_cops(game: &Game, on: bool) -> Result<(), String> {
+    // SAFETY: a BOOL.
+    unsafe { game.native(SET_CREATE_RANDOM_COPS, &[u64::from(!on)]) }.map(|_| ())
+}
+
+unsafe fn no_trains(game: &Game, on: bool) -> Result<(), String> {
+    // SAFETY: a BOOL.
+    unsafe { game.native(SET_RANDOM_TRAINS, &[u64::from(!on)]) }.map(|_| ())
+}
+
+unsafe fn no_boats(game: &Game, on: bool) -> Result<(), String> {
+    // SAFETY: a BOOL.
+    unsafe { game.native(SET_RANDOM_BOATS, &[u64::from(!on)]) }.map(|_| ())
+}
+
+unsafe fn extinguish(game: &Game) -> Result<String, String> {
+    // SAFETY: the ped and two BOOLs.
+    unsafe { game.on_player(STOP_ENTITY_FIRE, &[0, 1]) }.map(|()| "out".into())
+}
+
+unsafe fn drop_weapon(game: &Game) -> Result<String, String> {
+    // SAFETY: the ped, a BOOL, an int and two BOOLs.
+    unsafe { game.on_player(MAKE_PED_DROP_WEAPON, &[1, 0, 0, 0]) }.map(|()| "asked".into())
+}
+
+unsafe fn explode(game: &Game) -> Result<String, String> {
+    // SAFETY: the vehicle, two BOOLs and nobody (two slots).
+    unsafe { game.on_vehicle(EXPLODE_VEHICLE, &[1, 0, 0, 0]) }.map(|()| "asked".into())
+}
+
+unsafe fn burst_tyres(game: &Game) -> Result<String, String> {
+    for tyre in TYRES {
+        // SAFETY: the vehicle, an int, a BOOL and a float.
+        unsafe { game.on_vehicle(SET_VEHICLE_TYRE_BURST, &[tyre, 1, float(1000.0)]) }?;
+    }
+    Ok("every tyre".into())
+}
+
+unsafe fn break_doors(game: &Game) -> Result<String, String> {
+    for door in 0..6 {
+        // SAFETY: the vehicle, an int and a BOOL.
+        unsafe { game.on_vehicle(SET_VEHICLE_DOOR_BROKEN, &[door, 0]) }?;
+    }
+    Ok("every door".into())
+}
+
+unsafe fn push(game: &Game) -> Result<String, String> {
+    // SAFETY: the vehicle, a float (metres a second) and a BOOL.
+    unsafe { game.on_vehicle(SET_VEHICLE_FORWARD_SPEED, &[float(45.0), 0]) }.map(|()| "45 m/s".into())
+}
+
+unsafe fn stop(game: &Game) -> Result<String, String> {
+    // SAFETY: as above.
+    unsafe { game.on_vehicle(SET_VEHICLE_FORWARD_SPEED, &[float(0.0), 0]) }.map(|()| "stopped".into())
+}
+
+unsafe fn explosion(game: &Game) -> Result<String, String> {
+    // SAFETY: forwarded from this function's contract.
+    let here = unsafe { game.world_position() }.ok_or("no player")?;
+    let ahead = game.forward().unwrap_or([0.0, 1.0, 0.0]);
+    let [x, y, z] = [here[0] + ahead[0] * 15.0, here[1] + ahead[1] * 15.0, here[2]].map(f32::to_bits);
+    let place = [u64::from(x) | u64::from(y) << 32, u64::from(z)];
+    // SAFETY: the place (two slots), an int, a float, two BOOLs and a float.
+    unsafe { game.native(ADD_EXPLOSION, &[place[0], place[1], 0, float(1.0), 1, 0, float(1.0)]) }?;
+    Ok("15 m ahead".into())
+}
+
+unsafe fn random_weather(game: &Game) -> Result<String, String> {
+    // SAFETY: two BOOLs.
+    unsafe { game.native(SET_RANDOM_WEATHER_TYPE, &[0, 0]) }?;
+    Ok("another weather".into())
+}
+
 unsafe fn flip(game: &Game) -> Result<String, String> {
     // SAFETY: SET_VEHICLE_ON_GROUND_PROPERLY takes the vehicle, a BOOL, an int and a BOOL.
-    unsafe { game.on_vehicle(SET_VEHICLE_ON_GROUND_PROPERLY, &[0, 0, 0]) }
+    unsafe { game.on_vehicle(SET_VEHICLE_ON_GROUND_PROPERLY, &[1, 0, 0]) }
         .map(|()| "the vehicle set upright".into())
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn the_resolver_is_called_only_on_its_own_start() {
-        let known = super::FN_ENTITY_FROM_REF_START;
-        assert!(super::resolver_is_known(Some(&known)));
-        let mut other = known;
-        other[8] ^= 1;
-        assert!(!super::resolver_is_known(Some(&other)), "another build's call target");
-        assert!(!super::resolver_is_known(Some(&known[..8])), "a short read");
-        assert!(!super::resolver_is_known(None), "an unreadable page");
-    }
-
     use super::*;
 
     #[test]
@@ -1266,56 +1510,6 @@ mod tests {
             set("player.god", true).is_none(),
             "god mode is the parent module's"
         );
-    }
-
-    #[test]
-    fn parts_list_found_as_seen_on_a_ganado() {
-        // The block's words from +0x3C0 after the garage put a hood and a spoiler on (1.0.2.1).
-        let words: [u32; 30] = [
-            0x64,
-            0x52,
-            0xf60e_2820,
-            0xd,
-            0x30,
-            7,
-            0x13a,
-            0,
-            0x803a_b1b9,
-            2,
-            0x13a,
-            0x8d69_87ae,
-            1,
-            0x13c,
-            0x2a43_7c81,
-            1,
-            0x13d,
-            0x2600_e347,
-            1,
-            0x13e,
-            0xee00_b52c,
-            1,
-            0x13f,
-            0x3cf7_b609,
-            1,
-            0x140,
-            0xc656_0bef,
-            0,
-            0,
-            0,
-        ];
-        let block: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let items = find_parts(&block).expect("the list");
-        assert_eq!(items.len(), 7);
-        assert_eq!(items[0], (0x803a_b1b9, 2, 0x13a));
-        assert_eq!(items[4], (0xee00_b52c, 1, 0x13f));
-        assert_eq!(items[6], (0xc656_0bef, 0, 0));
-        assert!(find_parts(&[0u8; 64]).is_none());
-        // A one-item list that ends exactly at the end of the block is found too.
-        let one: Vec<u8> = [4u32, 1, 0x13a, 0, 0x803a_b1b9, 2, 0x13a]
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect();
-        assert_eq!(find_parts(&one), Some(vec![(0x803a_b1b9, 2, 0x13a)]));
     }
 
     #[test]
