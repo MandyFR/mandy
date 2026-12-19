@@ -570,6 +570,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let mut slots = [0; REQUIRED.len()];
         let missing = missing_slots(&prepared.host, &mut slots);
         let mut result = None;
+        // The causes of the reset sent (`crate::upscaler_dump`).
+        let mut causes = 0u8;
         if missing.is_empty() {
             // With `LEONIDA_UPSCALER_FIREFLY_CLAMP`, the colour's lone
             // over-bright pixels clamped into a texture of ours (resting in
@@ -597,6 +599,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 }
             }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+            causes = if title.reset != 0 { crate::upscaler_dump::CAUSE_TITLE } else { 0 }
+                | if context.gap && !legacy_gap() { crate::upscaler_dump::CAUSE_GAP } else { 0 };
             result = Some(context.record(title.reset != 0, |handle, reset| {
                 d.reset = u8::from(reset);
                 // SAFETY: the runtime's context, an open host list and live
@@ -621,6 +625,22 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let Some((result, reset)) = result else { return };
         // The runtime left the list in a state of its own.
         state.after_foreign(list);
+        // The resets counted; the inputs written where a capture is asked
+        // (every input back in the state the title states it in).
+        crate::upscaler_dump::dispatched(
+            list,
+            desc,
+            &crate::upscaler_dump::Sent {
+                upscaler: if runtime.library == ffx::Library::Amd { "FSR" } else { "DittoSR" },
+                dispatch: 0,
+                jitter: title.jitter,
+                scale: title.vectors_scale,
+                reset,
+                causes,
+                flags: ctx_flags,
+                evaluated: result == ffx::OK,
+            },
+        );
         // The list's run needs the context: destroyed only after it.
         list.hold(Box::new(runtime.clone()));
         if result != ffx::OK {

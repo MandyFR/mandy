@@ -71,6 +71,9 @@ pub mod dlssfg;
 pub mod dlssnr;
 /// Lone over-bright pixels clamped out of the upscaler's colour, off by default.
 mod firefly;
+/// The upscaler's resets counted by cause, and its inputs written to disk on
+/// demand (`LEONIDA_UPSCALER_INPUT_DUMP`, off by default).
+mod upscaler_dump;
 /// NVIDIA Reflex 2 Frame Warp, experimental, off by default.
 pub mod framewarp;
 pub mod rr;

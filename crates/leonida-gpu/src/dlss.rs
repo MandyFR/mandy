@@ -1208,6 +1208,21 @@ impl History {
         title_reset || self.next_dispatch.load(Relaxed) != dispatch
     }
 
+    /// Why [`History::needs_reset`] is true (`crate::upscaler_dump`'s
+    /// causes; 0 where it is not): the title's flag, no history (a feature
+    /// made at this dispatch, or whose last evaluation failed), or a
+    /// dispatch since its last evaluation that never reached it.
+    fn reset_causes(&self, dispatch: u64, title_reset: bool) -> u8 {
+        use crate::upscaler_dump::{CAUSE_GAP, CAUSE_NO_HISTORY, CAUSE_TITLE};
+        let next = self.next_dispatch.load(Relaxed);
+        let ours = match next {
+            0 => CAUSE_NO_HISTORY,
+            n if n != dispatch => CAUSE_GAP,
+            _ => 0,
+        };
+        ours | if title_reset { CAUSE_TITLE } else { 0 }
+    }
+
     /// Whether the feature has a history that `dispatch` does not follow:
     /// one or more dispatches since its last evaluation never reached NGX.
     fn skipped(&self, dispatch: u64) -> bool {
@@ -1773,7 +1788,7 @@ fn reactive_wanted() -> bool {
 /// together (shader reads, copy source), or one write state alone (common,
 /// unordered access, copy destination, render target, depth). None for no
 /// state, a buffer's (indirect argument) or bits of none of these.
-fn texture_state(state: u32) -> Option<u32> {
+pub(crate) fn texture_state(state: u32) -> Option<u32> {
     const READS: u32 = crate::ffx::STATE_PIXEL_COMPUTE_READ | (1 << 4);
     const ALONE: u32 = (1 << 0) | crate::ffx::STATE_UNORDERED_ACCESS | (1 << 5) | (1 << 8) | (1 << 9);
     let reads = state != 0 && state & !READS == 0;
@@ -2107,6 +2122,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
         crate::cardzones::own(list, CARD_UPSCALING);
         let title_reset = reset;
+        // The causes of the last evaluation's reset (`crate::upscaler_dump`).
+        let causes = std::cell::Cell::new(0u8);
         // One evaluation of `feature`, with ray reconstruction's guides and
         // camera where they are given.
         let evaluate = |feature: &Feature, guides: Option<(&crate::rr::Outputs, &[[[f32; 4]; 4]; 2])>| {
@@ -2123,6 +2140,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 }
             }
             let reset = feature.history.needs_reset(dispatch, title_reset);
+            causes.set(feature.history.reset_causes(dispatch, title_reset));
             if let Some((outputs, camera)) = guides {
                 let mut kept = feature.camera.lock().unwrap_or_else(|e| e.into_inner());
                 *kept = *camera;
@@ -2184,6 +2202,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         // DLSS has read the mask: back in the title's state.
         drop(mask_held);
+        // The resets counted; the inputs written where a capture is asked.
+        crate::upscaler_dump::dispatched(
+            list,
+            desc,
+            &crate::upscaler_dump::Sent {
+                upscaler: "DLSS",
+                dispatch,
+                jitter,
+                scale: scale.map(|s| if s == 0.0 { 1.0 } else { s }),
+                reset,
+                causes: causes.get(),
+                flags: ctx.flags,
+                evaluated: succeeded(result),
+            },
+        );
         // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));
         if succeeded(result) {
@@ -2510,6 +2543,20 @@ mod tests {
     fn negate_jitter_word_ignores_case() {
         assert!(parse_negate_jitter(Some("NEGATE")));
         assert!(parse_negate_jitter(Some(" Negate\r")));
+    }
+
+    #[test]
+    fn a_reset_is_told_with_its_causes() {
+        use crate::upscaler_dump::{CAUSE_GAP, CAUSE_NO_HISTORY, CAUSE_TITLE};
+        let history = History::default();
+        assert_eq!(history.reset_causes(1, false), CAUSE_NO_HISTORY);
+        history.evaluated(1, 1);
+        assert_eq!(history.reset_causes(2, false), 0);
+        assert_eq!(history.reset_causes(2, true), CAUSE_TITLE);
+        assert_eq!(history.reset_causes(3, true), CAUSE_TITLE | CAUSE_GAP);
+        for (dispatch, title) in [(1, false), (2, false), (2, true), (3, true), (5, false)] {
+            assert_eq!(history.reset_causes(dispatch, title) != 0, history.needs_reset(dispatch, title));
+        }
     }
 
     #[test]
