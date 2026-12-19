@@ -85,6 +85,31 @@ fn build() -> &'static [u8; 32] {
                  (a diagnostic; only the programs whose ray queries give the corners are translated again)"
             );
         }
+        let diagnostics = leonida_shader::emit::sites::rt_diagnostics();
+        if diagnostics != 0 {
+            let programs = leonida_shader::emit::sites::rt_diagnostic_programs();
+            if diagnostics & leonida_shader::emit::sites::RT_STORE_SCRUB != 0 {
+                tracing::info!(
+                    programs,
+                    "LEONIDA_RT_STORE_SCRUB: on: typed buffer and image stores write +0 for a float that is not finite \
+                     and at most 65504 (a diagnostic; only the programs whose ray queries give the corners are translated again)"
+                );
+            }
+            if diagnostics & leonida_shader::emit::sites::RT_ALPHA_LOD0 != 0 {
+                tracing::info!(
+                    programs,
+                    "LEONIDA_RT_ALPHA_LOD0: on: image_sample_l inside a ray query's candidate body reads level 0 \
+                     (a diagnostic; only the programs whose ray queries give the corners are translated again)"
+                );
+            }
+            if diagnostics & leonida_shader::emit::sites::RT_GLOBAL_LOAD_CHECK != 0 {
+                tracing::info!(
+                    programs,
+                    "LEONIDA_RT_GLOBAL_LOAD_CHECK: on: global loads from title memory give 0 at a null or unaligned address \
+                     or on a page without a copy (a diagnostic; only the programs whose ray queries give the corners are translated again)"
+                );
+            }
+        }
         let mut hash = blake3::Hasher::new();
         for source in leonida_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
             hash.update(&(source.len() as u64).to_le_bytes());

@@ -402,6 +402,42 @@ mod gpu {
         }
     }
 
+    #[test]
+    fn store_scrub_bounds_typed_float_stores_only_when_on() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+        use crate::emit::sites::{RT_ALPHA_LOD0, RT_GLOBAL_LOAD_CHECK, RT_STORE_SCRUB};
+        let names = crate::emit::lower::int_image_load_tests::dxil_names;
+        // buffer_store_format_xyzw v[1:4] through the typed view at table dword 484.
+        let mut body = vec![vop1(0x001, 5, 128)]; // element 0
+        let mut descriptor = s_load_dwordx4(12, 4);
+        descriptor[1] |= 484 * 4;
+        body.extend(descriptor);
+        body.extend(mubuf(0x07, 1, 5, 12, true, 0));
+        let lower = |bits: u8| {
+            let _lowering = enter_lowering(Lowering {
+                rt_diagnostics: (bits != 0).then_some((1, bits)),
+                ..Lowering::default()
+            });
+            build_cs_with_table_entry(&body, false, Some((480, ResourceType::Uav)), |_| {}).dxil
+        };
+        let (off, on) = (lower(0), lower(RT_STORE_SCRUB));
+        assert_ne!(off, on);
+        let count = |d: &[u8], name: &str| names(d).iter().filter(|n| *n == name).count();
+        assert_eq!(count(&off, "dx.op.isSpecialFloat.f32"), 0);
+        assert!(count(&on, "dx.op.isSpecialFloat.f32") > 0);
+        assert!(count(&on, "dx.op.binary.f32") > count(&off, "dx.op.binary.f32"));
+        assert_eq!(off, lower(RT_ALPHA_LOD0 | RT_GLOBAL_LOAD_CHECK));
+        // A raw dword store (the program's only store here) is left as it is.
+        let raw = |bits: u8| {
+            let _lowering = enter_lowering(Lowering {
+                rt_diagnostics: (bits != 0).then_some((1, bits)),
+                ..Lowering::default()
+            });
+            build_valu_cs(&[vop1(0x001, 0, 256 + 1)]).dxil
+        };
+        assert_eq!(raw(0), raw(RT_STORE_SCRUB));
+    }
+
     /// One GPU test at a time (several at once on WARP have hung or
     /// crashed the test process in cool_fox's runs).
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());

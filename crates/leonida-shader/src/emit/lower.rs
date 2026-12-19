@@ -6496,6 +6496,14 @@ impl<'a> Lower<'a> {
     /// number is left for the host, for lanes that run (`guard`). Ends in a
     /// block of its own (`self.cur`), after the note.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V) {
+        let (h, byte, _) = self.memory_paged(lo, hi, guard);
+        (h, byte)
+    }
+
+    /// [`Self::memory`], and whether the address's page has a copy in the host's directory
+    /// (an i1: where it has none, the handle is that of the slot at the base, whatever it
+    /// holds).
+    fn memory_paged(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
@@ -6531,6 +6539,7 @@ impl<'a> Lower<'a> {
         // the host never reads) was a write over the bus for each node a
         // walk read. What the host reads (dwords 1 on) is the same.
         let zero = k(self, 0);
+        let present = self.s.m.cmp(c, pred::NE, copy, zero);
         let mut missing = self.s.m.cmp(c, pred::EQ, copy, zero);
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
@@ -6562,7 +6571,7 @@ impl<'a> Lower<'a> {
         let k64k = k(self, Self::MEMORY_PAGE_BYTES - 1);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
-        (h, byte)
+        (h, byte, present)
     }
 
     /// Accesses a group of one to four aligned dwords. DXIL needs a
@@ -6574,11 +6583,11 @@ impl<'a> Lower<'a> {
         hi: V,
         guard: Option<V>,
         count: u8,
-        mut access: impl FnMut(&mut Self, V, V, std::ops::Range<u8>) -> Vec<V>,
+        mut access: impl FnMut(&mut Self, V, V, V, std::ops::Range<u8>) -> Vec<V>,
     ) -> Vec<V> {
-        let (handle, byte) = self.memory(lo, hi, guard);
+        let (handle, byte, present) = self.memory_paged(lo, hi, guard);
         if count == 1 {
-            return access(self, handle, byte, 0..count);
+            return access(self, handle, byte, present, 0..count);
         }
 
         let c = self.cur;
@@ -6592,7 +6601,7 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(c, Term::CondBr(fits, fast, split));
 
         self.cur = fast;
-        let words = access(self, handle, byte, 0..count);
+        let words = access(self, handle, byte, present, 0..count);
         let mut paths = vec![(self.cur, words)];
         self.s.m.terminate(self.cur, Term::Br(join));
 
@@ -6602,7 +6611,7 @@ impl<'a> Lower<'a> {
         let (last_lo, next_hi) = self.address_plus(lo, hi, 4 * i32::from(count - 1));
         let page_start = self.s.m.i32(!(Self::MEMORY_PAGE_BYTES - 1));
         let next_lo = self.s.m.bin(self.cur, Bin::And, last_lo, page_start);
-        let (next_handle, next_byte) = self.memory(next_lo, next_hi, guard);
+        let (next_handle, next_byte, next_present) = self.memory_paged(next_lo, next_hi, guard);
 
         for first in (1..count).rev() {
             let next_case = if first > 1 {
@@ -6617,8 +6626,8 @@ impl<'a> Lower<'a> {
             } else {
                 None
             };
-            let mut words = access(self, handle, byte, 0..first);
-            words.extend(access(self, next_handle, next_byte, first..count));
+            let mut words = access(self, handle, byte, present, 0..first);
+            words.extend(access(self, next_handle, next_byte, next_present, first..count));
             paths.push((self.cur, words));
             self.s.m.terminate(self.cur, Term::Br(join));
             if let Some(next_case) = next_case {
@@ -6639,10 +6648,22 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
-    fn memory_load(&mut self, lo: V, hi: V, guard: Option<V>, count: u8) -> Vec<V> {
+    /// With `checked` (`LEONIDA_RT_GLOBAL_LOAD_CHECK`, `sites::RT_GLOBAL_LOAD_CHECK`), each
+    /// dword is 0 where the address is null or not a multiple of 4, or where the dword's page
+    /// has no copy in the host's directory ([`Self::memory_paged`]).
+    fn memory_load(&mut self, lo: V, hi: V, guard: Option<V>, count: u8, checked: bool) -> Vec<V> {
         let iu = self.s.m.undef(self.s.t.i32);
         let align = self.s.m.i32(4);
-        self.memory_group(lo, hi, guard, count, |l, handle, byte, words| {
+        let sound = checked.then(|| {
+            let c = self.cur;
+            let (zero, three) = (self.s.m.i32(0), self.s.m.i32(3));
+            let either = self.s.m.bin(c, Bin::Or, lo, hi);
+            let not_null = self.s.m.cmp(c, pred::NE, either, zero);
+            let low = self.s.m.bin(c, Bin::And, lo, three);
+            let aligned = self.s.m.cmp(c, pred::EQ, low, zero);
+            self.s.m.bin(c, Bin::And, not_null, aligned)
+        });
+        self.memory_group(lo, hi, guard, count, |l, handle, byte, present, words| {
             let count = words.end - words.start;
             let mask = l.s.m.i8((1u8 << count) - 1);
             let c = l.cur;
@@ -6654,10 +6675,18 @@ impl<'a> Lower<'a> {
                 139,
                 &[handle, byte, iu, mask, align],
             );
+            let keep = sound.map(|s| l.s.m.bin(c, Bin::And, s, present));
             (0..count)
                 .map(|k| {
                     let x = l.s.m.extract(c, r, u32::from(k));
-                    l.as_int(x)
+                    let x = l.as_int(x);
+                    match keep {
+                        Some(keep) => {
+                            let zero = l.s.m.i32(0);
+                            l.s.m.select(c, keep, x, zero)
+                        }
+                        None => x,
+                    }
                 })
                 .collect()
         })
@@ -6708,7 +6737,8 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let words = self.memory_load(lo, hi, guard, n);
+            let checked = Self::rt_diagnostic(super::sites::RT_GLOBAL_LOAD_CHECK).is_some();
+            let words = self.memory_load(lo, hi, guard, n, checked);
             for (k, x) in (0..n).zip(words) {
                 self.write(inst, Reg::V(reg + k), x, guard);
             }
@@ -6719,7 +6749,7 @@ impl<'a> Lower<'a> {
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
             let at = self.begin_guarded(guard);
-            self.memory_group(lo, hi, None, n, |l, handle, byte, words| {
+            self.memory_group(lo, hi, None, n, |l, handle, byte, _, words| {
                 let mask = l.s.m.i8((1u8 << (words.end - words.start)) - 1);
                 let mut args = vec![handle, byte, iu];
                 args.extend(&vals[usize::from(words.start)..usize::from(words.end)]);
@@ -6880,7 +6910,7 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let words = self.memory_load(lo, hi, None, n);
+            let words = self.memory_load(lo, hi, None, n, false);
             for (k, x) in (0..n).zip(words) {
                 self.write(inst, Reg::S(code + first + k), x, None);
             }
@@ -9102,6 +9132,30 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.f32(0);
         let _ = f32t;
         self.s.m.select(c, fin, x, zero)
+    }
+
+    /// The hash of the program being lowered where the ray-tracing diagnostic `bit`
+    /// (`sites::RT_STORE_SCRUB`, `RT_ALPHA_LOD0`, `RT_GLOBAL_LOAD_CHECK`) is on for it
+    /// (`by_hash::Lowering::rt_diagnostics`); `None` everywhere else.
+    fn rt_diagnostic(bit: u8) -> Option<u64> {
+        super::by_hash::current_lowering()
+            .rt_diagnostics
+            .filter(|&(_, on)| on & bit != 0)
+            .map(|(h, _)| h)
+    }
+
+    /// `x`, a float a store writes, with `LEONIDA_RT_STORE_SCRUB` (`sites::RT_STORE_SCRUB`) on
+    /// for the program: +0 where it is not finite, and at most 65504 (the largest half);
+    /// otherwise `x` itself and nothing emitted. In block `self.cur`.
+    fn scrub_stored(&mut self, x: V) -> V {
+        if Self::rt_diagnostic(super::sites::RT_STORE_SCRUB).is_none() {
+            return x;
+        }
+        let c = self.cur;
+        let x = self.finite_or_zero(c, x);
+        let (f32t, most) = (self.s.t.f32, self.s.m.f32(65504f32.to_bits()));
+        // `dx.op.binary` FMin 36.
+        self.s.op(c, "binary.f32", Attr::ReadNone, f32t, 36, &[x, most])
     }
 
     /// Detects the contiguous shadow-atlas unpack pair `(v_and_b32 val, 63, byte; v_bfe_u32 cls, byte, 6, 2)`
@@ -16304,6 +16358,9 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
+            for v in &mut vals {
+                *v = self.scrub_stored(*v);
+            }
             let h = self.handle(site, src, false, props)?;
             let submerged_dims = if self.submerged_volume_columns && *dim == 2 && !*a16 {
                 self.submerged_pixel_uv.and_then(|(uv_x, uv_y)| {
@@ -16867,7 +16924,11 @@ impl<'a> Lower<'a> {
                     Some((name, op))
                 }
                 62 => {
-                    let lod = if name == "image_sample_l" {
+                    // With `LEONIDA_RT_ALPHA_LOD0` (`sites::RT_ALPHA_LOD0`) on for the
+                    // program, level 0 inside a site's candidate body.
+                    let body_level0 = Self::rt_diagnostic(super::sites::RT_ALPHA_LOD0)
+                        .is_some_and(|h| super::sites::in_candidate_body(h, inst.machine.offset));
+                    let lod = if name == "image_sample_l" && !body_level0 {
                         let x = addr_packed(self, coord_base, coords)?;
                         to_float(self, x)
                     } else {
@@ -17705,7 +17766,8 @@ impl<'a> Lower<'a> {
                     args.push(self.handle(site, src, false, (10 | u, 0x409))?);
                     args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                     for x in vals {
-                        args.push(self.as_float(x));
+                        let f = self.as_float(x);
+                        args.push(self.scrub_stored(f));
                     }
                     (69, "bufferStore.f32")
                 }
@@ -20974,6 +21036,62 @@ pub(super) mod int_image_load_tests {
     /// in 1/256).
     fn point_sampler(trunc: bool, max_lod: u32) -> [u32; 4] {
         [u32::from(trunc) << 27, (max_lod * 256) << 12, 1 << 26, 0]
+    }
+
+    /// `f` with the ray-tracing diagnostics `bits` on for the program (as for one whose sites
+    /// give the corners, `by_hash::Lowering::rt_diagnostics`; 0: none) and its candidate body
+    /// at the machine offsets `body` (`sites::in_candidate_body`).
+    fn with_rt_diagnostics<T>(bits: u8, body: (usize, usize), f: impl FnOnce() -> T) -> T {
+        use super::super::by_hash::{Lowering, enter_lowering};
+        let _lowering = enter_lowering(Lowering {
+            rt_diagnostics: (bits != 0).then_some((1, bits)),
+            ..Lowering::default()
+        });
+        crate::emit::sites::TEST_CANDIDATE_BODY.set(Some(body));
+        let r = f();
+        crate::emit::sites::TEST_CANDIDATE_BODY.set(None);
+        r
+    }
+
+    /// A linear sampler (word 2: linear magnification and minification), levels 0 to 4.
+    const LINEAR_SAMPLER: [u32; 4] = [0, (4 * 256) << 12, 1 << 20 | 1 << 22, 0];
+
+    #[test]
+    fn alpha_lod0_reads_level_0_only_in_a_candidate_body() {
+        use crate::emit::sites::{RT_ALPHA_LOD0, RT_GLOBAL_LOAD_CHECK, RT_STORE_SCRUB};
+        let lower = |op: u32, bits: u8, body: (usize, usize)| {
+            with_rt_diagnostics(bits, body, || lower_image_cs_words(&sample_with_sampler(op, LINEAR_SAMPLER, false), &[], &[]).dxil)
+        };
+        let all = (0, usize::MAX);
+        let off = lower(0x24, 0, all);
+        // In the body: the level the program computed (v3) is not read.
+        let on = lower(0x24, RT_ALPHA_LOD0, all);
+        assert_ne!(off, on);
+        // As a sample at level 0 (`image_sample_lz`) is.
+        assert_eq!(on, lower(0x27, 0, all));
+        // Outside the body, or with the other diagnostics only: as without.
+        assert_eq!(off, lower(0x24, RT_ALPHA_LOD0, (0, 0)));
+        assert_eq!(off, lower(0x24, RT_STORE_SCRUB | RT_GLOBAL_LOAD_CHECK, all));
+        // A sample at level 0 already is the same either way.
+        assert_eq!(lower(0x27, 0, all), lower(0x27, RT_ALPHA_LOD0, all));
+    }
+
+    /// `global_load_dword v0, v[1:2], off`: title memory at the address in v1 (low) and v2
+    /// (high), copied from root constants (`resource::MEMORY`). Written by hand.
+    const GLOBAL_LOAD_V0: [u32; 2] = [0x37 << 26 | 12 << 18 | 2 << 14, 0x7D << 16 | 1];
+
+    #[test]
+    fn global_load_check_zeroes_unsound_title_memory_loads_only_when_on() {
+        use crate::emit::sites::{RT_ALPHA_LOD0, RT_GLOBAL_LOAD_CHECK, RT_STORE_SCRUB};
+        let lower = |bits: u8| {
+            with_rt_diagnostics(bits, (0, usize::MAX), || lower_image_cs_words(&GLOBAL_LOAD_V0, &[], &[]))
+        };
+        let (off, on) = (lower(0), lower(RT_GLOBAL_LOAD_CHECK));
+        assert_ne!(off.dxil, on.dxil);
+        // The check adds compares and selects: nothing more is read.
+        let loads = |d: &[u8]| dxil_names(d).iter().filter(|n| *n == "dx.op.rawBufferLoad.f32").count();
+        assert_eq!(loads(&off.dxil), loads(&on.dxil));
+        assert_eq!(off.dxil, lower(RT_STORE_SCRUB | RT_ALPHA_LOD0).dxil);
     }
 
     #[test]

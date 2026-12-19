@@ -555,6 +555,10 @@ pub(super) struct Lowering {
     pub decal_guarded_reciprocals: &'static [usize],
     /// [`RAY_CHECKED_TAPS`].
     pub ray_checked: Option<RayChecked>,
+    /// The program's hash and the ray-tracing diagnostics switched on for it
+    /// (`sites::rt_diagnostics`): only where one is on and its sites give the corners
+    /// (`sites::gives_corners`).
+    pub rt_diagnostics: Option<(u64, u8)>,
 }
 
 /// The lowering details of the program in `c`.
@@ -585,7 +589,13 @@ fn lowering_of(h: u64) -> Lowering {
         decal_finite_math: DECAL_FINITE_MATH.iter().find(|e| e.0 == h).map_or(0, |e| e.1),
         decal_guarded_reciprocals: DECAL_GUARDED_RECIPROCALS.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
         ray_checked: RAY_CHECKED_TAPS.iter().find(|e| e.0 == h).map(|e| e.1),
+        rt_diagnostics: rt_diagnostics_of(h, super::sites::rt_diagnostics()),
     }
+}
+
+/// [`Lowering::rt_diagnostics`] of the program with hash `h` for the diagnostics `on`.
+fn rt_diagnostics_of(h: u64, on: u8) -> Option<(u64, u8)> {
+    (on != 0 && super::sites::gives_corners(h)).then_some((h, on))
 }
 
 thread_local! {
@@ -608,6 +618,7 @@ thread_local! {
             decal_finite_math: 0,
             decal_guarded_reciprocals: &[],
             ray_checked: None,
+            rt_diagnostics: None,
         }) };
 }
 
@@ -774,7 +785,23 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let digest = degenerate_normal_keyed(digest, on, on && super::sites::gives_corners(h));
     // And `LEONIDA_RT_STAND_IN_CORNERS` for those programs too.
     let on = super::sites::stand_in_corners();
-    stand_in_corners_keyed(digest, on, on && super::sites::gives_corners(h))
+    let digest = stand_in_corners_keyed(digest, on, on && super::sites::gives_corners(h));
+    // And the ray-tracing diagnostics switched on, for those programs too.
+    rt_diagnostics_keyed(digest, rt_diagnostics_of(h, super::sites::rt_diagnostics()))
+}
+
+/// `digest` ([`rules_for`]) with the ray-tracing diagnostics a program is lowered with
+/// ([`Lowering::rt_diagnostics`]): marked with their bits where there are any, as it was
+/// elsewhere.
+fn rt_diagnostics_keyed(digest: [u8; 32], diagnostics: Option<(u64, u8)>) -> [u8; 32] {
+    let Some((_, bits)) = diagnostics else {
+        return digest;
+    };
+    let mut f = blake3::Hasher::new();
+    f.update(&digest);
+    f.update(b"LEONIDA_RT_DIAGNOSTICS=");
+    f.update(&[bits]);
+    *f.finalize().as_bytes()
 }
 
 /// `digest` ([`rules_for`]) with `LEONIDA_RT_STAND_IN_CORNERS` (`sites::stand_in_corners`, `on`
@@ -920,6 +947,8 @@ fn rules_digest_with_scoped(
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             rounded_points, bounded_scalar_reads, uint_buffer, shadow_atlas, submerged_volume_columns,
             decal_finite_math, decal_guarded_reciprocals, ray_checked,
+            // keyed by `rt_diagnostics_keyed`, only where on
+            rt_diagnostics: _,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1140,6 +1169,49 @@ mod tests {
         assert_ne!(marked, digest);
         assert_ne!(marked, degenerate_normal_keyed(digest, true, true));
         assert_ne!(stand_in_corners_keyed(degenerate_normal_keyed(digest, true, true), true, true), marked);
+    }
+
+    /// The ray-tracing diagnostics mark the key only where one is on for the program (its sites
+    /// give the corners), each set of them in its own way.
+    #[test]
+    fn the_rt_diagnostics_key_only_the_programs_they_change() {
+        use super::super::sites::{RT_ALPHA_LOD0, RT_GLOBAL_LOAD_CHECK, RT_STORE_SCRUB, gives_corners, program_hash};
+        let digest = [7u8; 32];
+        assert_eq!(rt_diagnostics_keyed(digest, None), digest);
+        let marks: Vec<_> = [RT_STORE_SCRUB, RT_ALPHA_LOD0, RT_GLOBAL_LOAD_CHECK, RT_STORE_SCRUB | RT_ALPHA_LOD0]
+            .into_iter()
+            .map(|bits| rt_diagnostics_keyed(digest, Some((1, bits))))
+            .collect();
+        for (k, m) in marks.iter().enumerate() {
+            assert_ne!(*m, digest);
+            assert!(marks[k + 1..].iter().all(|o| o != m));
+            assert_ne!(*m, stand_in_corners_keyed(digest, true, true));
+        }
+        // Off, no program takes them; on, only those whose sites give the corners.
+        let corners = (0..).map_while(program_hash).find(|&h| gives_corners(h)).expect("a program");
+        let other = (0..).map_while(program_hash).find(|&h| !gives_corners(h)).expect("a program");
+        assert_eq!(rt_diagnostics_of(corners, 0), None);
+        assert_eq!(rt_diagnostics_of(corners, RT_STORE_SCRUB), Some((corners, RT_STORE_SCRUB)));
+        assert_eq!(rt_diagnostics_of(other, RT_STORE_SCRUB | RT_ALPHA_LOD0 | RT_GLOBAL_LOAD_CHECK), None);
+        assert_eq!(rt_diagnostics_of(0, RT_STORE_SCRUB), None);
+        assert_eq!(lowering_of(0).rt_diagnostics, None);
+    }
+
+    /// The candidate bodies are found by machine offset, from the first instruction up to J.
+    #[test]
+    fn a_candidate_body_is_found_by_offset() {
+        use super::super::sites::{in_candidate_body, program_hash, rt_diagnostic_programs};
+        let n = rt_diagnostic_programs();
+        assert!(n > 0 && n < (0..).map_while(program_hash).count());
+        let (h, c, j) = (0..)
+            .map_while(program_hash)
+            .find_map(|h| {
+                super::super::sites::candidate_body_of(h).map(|(c, j)| (h, c, j))
+            })
+            .expect("a program with a candidate body");
+        assert!(in_candidate_body(h, c));
+        assert!(in_candidate_body(h, j - 4));
+        assert!(!in_candidate_body(0, c));
     }
 
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
