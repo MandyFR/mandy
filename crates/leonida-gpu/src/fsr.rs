@@ -571,8 +571,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let missing = missing_slots(&prepared.host, &mut slots);
         let mut result = None;
         if missing.is_empty() {
-            // With `LEONIDA_UPSCALER_FIREFLY_CLAMP`, the colour's lone
-            // over-bright pixels clamped into a texture of ours (resting in
+            // With `LEONIDA_UPSCALER_FIREFLY_CLAMP` or `LEONIDA_UPSCALER_BOX_CLAMP`,
+            // the colour's over-bright pixels clamped into a texture of ours (resting in
             // a shader-read state), given in its place.
             let clamped = prepared.host[0].and_then(|colour| crate::firefly::record(list, state, colour, title.render));
             let mut d = title;

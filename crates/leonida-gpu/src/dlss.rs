@@ -1144,7 +1144,7 @@ pub fn prepare() -> Result<String, String> {
     });
     // Said at the start, with the other DLSS lines.
     reactive_wanted();
-    crate::firefly::settings();
+    crate::firefly::on();
     if crate::rr::asked() {
         match &rr_missing {
             None => tracing::info!("DLSS Ray Reconstruction: available (LEONIDA_DLSS_RR / dlss_rr asks for it)"),
@@ -2000,9 +2000,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 tracing::info!("DLSS: the title's reactive mask is given (said once)");
             }
         }
-        // With `LEONIDA_UPSCALER_FIREFLY_CLAMP`, the colour's lone
-        // over-bright pixels clamped into a texture of ours, given in its place.
-        let clamped = crate::firefly::settings().and_then(|_| {
+        // With `LEONIDA_UPSCALER_FIREFLY_CLAMP` or `LEONIDA_UPSCALER_BOX_CLAMP`,
+        // the colour's over-bright pixels clamped into a texture of ours,
+        // given in its place.
+        let clamped = crate::firefly::on().then_some(()).and_then(|()| {
             // SAFETY: the host texture of the title's colour, alive while
             // the title's resource is, through this call.
             let colour = unsafe { ID3D12Resource::from_raw_borrowed(&color) }?;
