@@ -1145,6 +1145,7 @@ pub fn prepare() -> Result<String, String> {
     // Said at the start, with the other DLSS lines.
     reactive_wanted();
     crate::firefly::settings();
+    crate::firefly::temporal::settings();
     if crate::rr::asked() {
         match &rr_missing {
             None => tracing::info!("DLSS Ray Reconstruction: available (LEONIDA_DLSS_RR / dlss_rr asks for it)"),
@@ -2009,6 +2010,37 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             crate::firefly::record(list, state, colour, render)
         });
         let color = clamped.as_ref().map_or(color, ID3D12Resource::as_raw);
+        // With `LEONIDA_UPSCALER_SPIKE_CLAMP`, the colour's spikes over its
+        // own reprojected history bounded into a texture of ours, given in
+        // its place (after the spatial clamp, where that is on too).
+        let spiked = crate::firefly::temporal::settings().and_then(|_| {
+            // SAFETY: host textures alive while the title's resources are,
+            // through this call (the colour, or the spatial clamp's, which
+            // `clamped` holds).
+            let (colour, depth, vectors) = unsafe {
+                (
+                    ID3D12Resource::from_raw_borrowed(&color)?,
+                    ID3D12Resource::from_raw_borrowed(&depth)?,
+                    ID3D12Resource::from_raw_borrowed(&vectors)?,
+                )
+            };
+            crate::firefly::temporal::record(
+                list,
+                state,
+                &crate::firefly::temporal::Inputs {
+                    colour,
+                    depth,
+                    vectors,
+                    render,
+                    vectors_scale: scale,
+                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                    depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+                    reset,
+                    pre_exposure: usable_pre_exposure(pre_exposure),
+                },
+            )
+        });
+        let color = spiked.as_ref().map_or(color, ID3D12Resource::as_raw);
         let _direct = list.list.section();
         let raw = list.list.as_raw();
         let wanted_render = feature_render(ctx.max_render, render, upscale);
