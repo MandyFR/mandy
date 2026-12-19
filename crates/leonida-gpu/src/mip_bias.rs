@@ -16,7 +16,9 @@
 //! The offset is added to the title's incoming `desc.MipLODBias` (so it stacks
 //! on top of any in-game `manual_mip_bias` or title upscaler bias already
 //! written into the descriptor) and the sum is clamped to the D3D12 range.
-//! Kept as the title made them: comparison samplers, minimum and maximum
+//! Kept as the title made them: comparison samplers (by the filter's
+//! reduction bits; with `LEONIDA_MIP_BIAS_BY_FILTER=0` also any sampler whose
+//! comparison function is not `NEVER`, as before), minimum and maximum
 //! reduction samplers, samplers whose LOD range is flat (no mip filter, or
 //! `min_lod >= max_lod`), and point samplers (point minification and
 //! magnification, not anisotropic).
@@ -136,12 +138,30 @@ enum Verdict {
     Point,
 }
 
+/// `LEONIDA_MIP_BIAS_BY_FILTER` (on; `0`: off): a comparison sampler is told by
+/// its filter's reduction bits alone. D3D12 compares only with a comparison
+/// filter; a plain filter's comparison function is unused, and the console's
+/// `ALWAYS` gives a plain filter with the function set (`crate::sampler`), so
+/// such samplers were kept unbiased as comparison ones. Off: also by a function
+/// other than `NEVER`, as before.
+fn by_filter() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_MIP_BIAS_BY_FILTER"))
+}
+
 /// `desc` with `offset` added to its bias, or as it was when it is one of the
 /// kinds kept.
-fn apply(mut desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verdict) {
+fn apply(desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verdict) {
+    apply_as(desc, offset, by_filter())
+}
+
+/// [`apply`], comparison samplers told by the filter alone (`by_filter`) or
+/// also by their comparison function.
+fn apply_as(mut desc: D3D12_SAMPLER_DESC, offset: f32, by_filter: bool) -> (D3D12_SAMPLER_DESC, Verdict) {
     let filter = desc.Filter.0;
     let reduction = (filter >> 7) & 3;
-    let verdict = if reduction == 1 || desc.ComparisonFunc != D3D12_COMPARISON_FUNC_NEVER {
+    let compares = reduction == 1 || !by_filter && desc.ComparisonFunc != D3D12_COMPARISON_FUNC_NEVER;
+    let verdict = if compares {
         Verdict::Comparison
     } else if reduction != 0 {
         Verdict::Reduction
@@ -336,6 +356,40 @@ mod tests {
         // Point magnification alone, or anisotropic, are biased.
         assert_eq!(apply(desc(|w| (w[11], w[1], w[2]) = (bias, 0, 1)), -2.0).1, Verdict::Changed);
         assert_eq!(apply(desc(|w| (w[11], w[1], w[2], w[13]) = (bias, 3, 3, 8)), -2.0).1, Verdict::Changed);
+    }
+
+    /// A plain filter with an unused comparison function (the console's
+    /// `ALWAYS`, or any other) is biased; a comparison or reduction filter
+    /// keeps its bias whatever the function. Off, the function alone keeps it.
+    #[test]
+    fn plain_filters_are_biased_whatever_their_comparison_function() {
+        for (mag, min) in [(1, 1), (3, 3)] {
+            let plain = desc(|w| (w[1], w[2]) = (mag, min));
+            assert_eq!(plain.Filter.0 >> 7 & 3, 0);
+            for func in 1..=8 {
+                let mut d = plain;
+                d.ComparisonFunc = D3D12_COMPARISON_FUNC(func);
+                let (out, v) = apply_as(d, -0.5, true);
+                assert_eq!((out.MipLODBias, v), (d.MipLODBias - 0.5, Verdict::Changed), "function {func}");
+                let mut back = out;
+                back.MipLODBias = d.MipLODBias;
+                assert_eq!(format!("{back:?}"), format!("{d:?}"));
+                assert_eq!(apply_as(d, 0.0, true), (d, Verdict::Same));
+                let old = if func == 1 { Verdict::Changed } else { Verdict::Comparison };
+                assert_eq!(apply_as(d, -0.5, false).1, old, "function {func}, off");
+            }
+        }
+        let bias = 0.25f32.to_bits();
+        for (mode, why) in [(0, Verdict::Comparison), (1, Verdict::Reduction), (2, Verdict::Reduction)] {
+            let mut d = desc(|w| (w[5], w[11], w[16]) = (mode, bias, 4));
+            for func in 1..=8 {
+                d.ComparisonFunc = D3D12_COMPARISON_FUNC(func);
+                assert_eq!(apply_as(d, -1.0, true), (d, why), "mode {mode}, function {func}");
+                // (off, a function other than NEVER names it a comparison first: kept all the same)
+                let old = if func == 1 { why } else { Verdict::Comparison };
+                assert_eq!(apply_as(d, -1.0, false), (d, old), "mode {mode}, function {func}, off");
+            }
+        }
     }
 
     /// Off (the default) hands the description back as it came.
