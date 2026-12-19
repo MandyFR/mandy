@@ -16,6 +16,13 @@
 //! took away as many stars as 1.1 (0.47 ‰ left against 0.37-0.76, 1.87-2.35
 //! without the pass) and 1.5 almost none (1.71): 1.25 is the default.
 //!
+//! The same history bounds the other way too, on its own switch
+//! (`LEONIDA_UPSCALER_SPIKE_CLAMP_LOW`, off by default): the dark points
+//! still seen under the reflection, which the bound above leaves on purpose.
+//! A pixel darker than the darkest of the 3x3 history over `k_low` is raised
+//! to that, with the same guards. Each bound is on or off by itself; the
+//! pass runs where either is, compiled with only those that are on.
+//!
 //! # The pass ([`record`])
 //!
 //! One compute pass of ours where the DLSS dispatch stands
@@ -40,6 +47,12 @@
 //!    to it (hue and alpha kept), unless every one of its 8 neighbours is
 //!    brighter than the bound too (the light changed there, not a spike) or
 //!    it was bounded the [`RELEASE`] frames before it (a light that stays);
+//!    with the low bound on, likewise a pixel darker than the darkest
+//!    history of the 3x3 over `k_low` is scaled up to that, unless its 8
+//!    neighbours are all under it too (a shadow that comes), it was raised
+//!    the [`RELEASE`] frames before, or it is under [`DARKEST_RAISED`] of the
+//!    bound (black: its hue is noise, left as it is). The frames in a row
+//!    count one way: a run the other way starts again from 0;
 //! 4. the history is the bounded luminance (divided by the pre-exposure)
 //!    blended with the history at the reprojected place, `alpha` its weight.
 //!
@@ -48,16 +61,16 @@
 //! only ever grow by 1 % a frame, or never from black.
 //!
 //! The history is two textures (luminance, depth, the frames bounded in a
-//! row, packed in one word: [`pack`]) used in turn, made for the largest
-//! render size seen and read and written as unordered views, so that a
-//! pass transitions none of them; it starts again on the title's reset, a
+//! row and which way, packed in one word: [`pack`]) used in turn, made for
+//! the largest render size seen and read and written as unordered views, so
+//! that a pass transitions none of them; it starts again on the title's reset, a
 //! change of the render size, and a gap of more than [`GAP`] between two
 //! passes. The pass runs over the render size only (DLSS reads nothing of
 //! the colour outside it), its views are written only for objects no table
-//! of our heap shows yet ([`table`]), and its pixels bounded are counted
-//! one add a group of 8x8, read back one pass in [`COPY_EVERY`]; the share
-//! a minute goes to the log, with `LEONIDA_CARD_TIMES` the card's time of
-//! the pass too (`crate::cardzones::tracked`).
+//! of our heap shows yet ([`table`]), and its pixels brought down and
+//! raised are counted apart, one add a group of 8x8 and a way, read back one
+//! pass in [`COPY_EVERY`]; the shares a minute go to the log, with
+//! `LEONIDA_CARD_TIMES` the card's time of the pass too (`crate::cardzones::tracked`).
 //!
 //! Off, nothing is made and nothing recorded: DLSS gets the colour as
 //! before. Not part of any translation's key. Motion vectors at the output's
@@ -78,15 +91,22 @@ use windows::core::Interface;
 use crate::host::HostList;
 
 const SWITCH: &str = "LEONIDA_UPSCALER_SPIKE_CLAMP";
+const SWITCH_LOW: &str = "LEONIDA_UPSCALER_SPIKE_CLAMP_LOW";
 /// The ratio over the brightest history around, when the switch gives none.
 pub(crate) const DEFAULT_K: f32 = 1.25;
+/// The ratio under the darkest history around, when the low switch gives none.
+pub(crate) const DEFAULT_K_LOW: f32 = 1.25;
 /// The history's weight in its blend, when the switch gives none.
 pub(crate) const DEFAULT_ALPHA: f32 = 0.9;
 /// How far (relative, in the depth's reciprocal) the history's depth may be
 /// from the pixel's and still be the same surface.
 pub(crate) const DEPTH_TOLERANCE: f32 = 0.1;
-/// A pixel bounded this many frames in a row passes as it is.
+/// A pixel bounded this many frames in a row (the same way) passes as it is.
 pub(crate) const RELEASE: u32 = 4;
+/// A pixel under the low bound is raised only when its luminance is above
+/// this share of the bound: darker, its colour is (next to) black and its
+/// hue mere noise, scaled by more than a thousand; it is left as it is.
+pub(crate) const DARKEST_RAISED: f32 = 1e-3;
 /// A gap between two passes after which the history starts again.
 const GAP: Duration = Duration::from_millis(250);
 
@@ -95,6 +115,25 @@ const GAP: Duration = Duration::from_millis(250);
 pub(crate) struct Settings {
     pub(crate) k: f32,
     pub(crate) alpha: f32,
+}
+
+/// The two bounds as asked: `high` the ratio over the brightest history
+/// around (`LEONIDA_UPSCALER_SPIKE_CLAMP`), `low` the ratio under the darkest
+/// (`LEONIDA_UPSCALER_SPIKE_CLAMP_LOW`), each on or off by itself; `alpha`
+/// the history's weight (the high switch's, else the default).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Clamps {
+    pub(crate) high: Option<f32>,
+    pub(crate) low: Option<f32>,
+    pub(crate) alpha: f32,
+}
+
+/// The pass's bounds from the two switches: None where both are off.
+pub(crate) fn clamps(high: Option<Settings>, low: Option<f32>) -> Option<Clamps> {
+    if high.is_none() && low.is_none() {
+        return None;
+    }
+    Some(Clamps { high: high.map(|s| s.k), low, alpha: high.map_or(DEFAULT_ALPHA, |s| s.alpha) })
 }
 
 /// `LEONIDA_UPSCALER_SPIKE_CLAMP`: unset, empty or an off word: off; an on
@@ -130,15 +169,41 @@ pub(crate) fn parse(value: Option<&str>) -> (Option<Settings>, Option<String>) {
     }
 }
 
-/// The switch, read once; its line said then.
-pub(crate) fn settings() -> Option<Settings> {
-    static READ: OnceLock<Option<Settings>> = OnceLock::new();
+/// `LEONIDA_UPSCALER_SPIKE_CLAMP_LOW`: unset, empty or an off word: off; an
+/// on word (`1` among them): on with [`DEFAULT_K_LOW`]; a number of 1 or
+/// more: on with that ratio. Anything else is read as on with the default,
+/// with a warning.
+pub(crate) fn parse_low(value: Option<&str>) -> (Option<f32>, Option<String>) {
+    let Some(raw) = value else { return (None, None) };
+    let said = raw.trim();
+    match said.to_ascii_lowercase().as_str() {
+        "" | "0" | "off" | "false" | "no" => return (None, None),
+        "1" | "on" | "true" | "yes" => return (Some(DEFAULT_K_LOW), None),
+        _ => {}
+    }
+    match said.parse::<f32>() {
+        Ok(k) if k.is_finite() && k >= 1.0 => (Some(k), None),
+        _ => (
+            Some(DEFAULT_K_LOW),
+            Some(format!("{said:?} is not a ratio of 1 or more; read as on with k {DEFAULT_K_LOW}")),
+        ),
+    }
+}
+
+/// The two switches, read once; their lines said then. None where both are
+/// off.
+pub(crate) fn settings() -> Option<Clamps> {
+    static READ: OnceLock<Option<Clamps>> = OnceLock::new();
     *READ.get_or_init(|| {
-        let (settings, warning) = parse(std::env::var(SWITCH).ok().as_deref());
+        let (high, warning) = parse(std::env::var(SWITCH).ok().as_deref());
         if let Some(w) = warning {
             tracing::warn!("{SWITCH}: {w}");
         }
-        match settings {
+        let (low, warning) = parse_low(std::env::var(SWITCH_LOW).ok().as_deref());
+        if let Some(w) = warning {
+            tracing::warn!("{SWITCH_LOW}: {w}");
+        }
+        match high {
             Some(s) => tracing::info!(
                 k = s.k,
                 alpha = s.alpha,
@@ -147,7 +212,16 @@ pub(crate) fn settings() -> Option<Settings> {
             ),
             None => tracing::debug!("upscaler spike clamp: off ({SWITCH})"),
         }
-        settings
+        match low {
+            Some(k) => tracing::info!(
+                k_low = k,
+                alpha = high.map_or(DEFAULT_ALPHA, |s| s.alpha),
+                "upscaler spike clamp (low): on; a pixel darker than the darkest of its reprojected history over \
+                 k_low is brought up to it before DLSS ({SWITCH_LOW})"
+            ),
+            None => tracing::debug!("upscaler spike clamp (low): off ({SWITCH_LOW})"),
+        }
+        clamps(high, low)
     })
 }
 
@@ -162,43 +236,74 @@ fn luma(c: [f32; 3]) -> f32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Kept,
+    /// Brought down to the high bound.
     Bounded,
-    /// Above the bound, but its neighbours are all above it too.
+    /// Brought up to the low bound.
+    Raised,
+    /// Beyond a bound, but its neighbours are all beyond it too.
     LightChanged,
-    /// Above the bound, but bounded the [`RELEASE`] frames before.
+    /// Beyond a bound, but bounded that way the [`RELEASE`] frames before.
     Released,
+}
+
+/// The frames a pixel was bounded in a row, and which way (`low`: raised).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct Streak {
+    pub(crate) frames: u32,
+    pub(crate) low: bool,
 }
 
 /// The rule the shader runs for a pixel whose history is there: `colour`
 /// (already divided by the pre-exposure), the luminance of its 8 neighbours
 /// (likewise), the 3x3 history around the reprojected place, the history
-/// there, the frames it was bounded in a row before. Gives the colour,
-/// the history to keep, the frames bounded in a row now and what was done.
-/// Written again here, for the tests.
+/// there, the frames it was bounded in a row before (and which way). Gives
+/// the colour, the history to keep, the frames bounded in a row now and what
+/// was done. A run the other way starts again at 0: a pixel bounded down
+/// then up is noise, not a light that stays. Written again here, for the
+/// tests.
 #[cfg(test)]
 pub(crate) fn bound(
     colour: [f32; 3],
     neighbours: [f32; 8],
     history_around: [f32; 9],
     history_here: f32,
-    streak: u32,
-    s: Settings,
-) -> ([f32; 3], f32, u32, Outcome) {
+    was: Streak,
+    c: Clamps,
+) -> ([f32; 3], f32, Streak, Outcome) {
     let l = luma(colour);
-    let most = history_around.iter().fold(0.0f32, |m, &h| m.max(h));
-    let bound = s.k * most;
-    let blend = |l: f32| s.alpha * history_here + (1.0 - s.alpha) * l;
-    if l <= bound {
-        return (colour, blend(l), 0, Outcome::Kept);
+    let blend = |l: f32| c.alpha * history_here + (1.0 - c.alpha) * l;
+    let scaled = |f: f32| [colour[0] * f, colour[1] * f, colour[2] * f];
+    let none = Streak::default();
+    if let Some(k) = c.high {
+        let most = history_around.iter().fold(0.0f32, |m, &h| m.max(h));
+        let bound = k * most;
+        if l > bound {
+            let run = if was.low { 0 } else { was.frames };
+            if neighbours.iter().all(|&n| n > bound) {
+                return (colour, blend(l), none, Outcome::LightChanged);
+            }
+            if run >= RELEASE {
+                return (colour, blend(l), none, Outcome::Released);
+            }
+            return (scaled(bound / l), blend(bound), Streak { frames: run + 1, low: false }, Outcome::Bounded);
+        }
     }
-    if neighbours.iter().all(|&n| n > bound) {
-        return (colour, blend(l), 0, Outcome::LightChanged);
+    if let Some(k_low) = c.low {
+        let least = history_around.iter().fold(f32::INFINITY, |m, &h| m.min(h));
+        let floor = least / k_low;
+        if l < floor && l > floor * DARKEST_RAISED {
+            let run = if was.low { was.frames } else { 0 };
+            if neighbours.iter().all(|&n| n < floor) {
+                return (colour, blend(l), none, Outcome::LightChanged);
+            }
+            if run >= RELEASE {
+                return (colour, blend(l), none, Outcome::Released);
+            }
+            return (scaled(floor / l), blend(floor), Streak { frames: run + 1, low: true }, Outcome::Raised);
+        }
     }
-    if streak >= RELEASE {
-        return (colour, blend(l), 0, Outcome::Released);
-    }
-    let f = bound / l;
-    ([colour[0] * f, colour[1] * f, colour[2] * f], blend(bound), streak + 1, Outcome::Bounded)
+    (colour, blend(l), none, Outcome::Kept)
 }
 
 /// Whether the history's depth `before` is the pixel's `now`, both as
@@ -210,27 +315,38 @@ pub(crate) fn same_surface(now: f32, before: f32) -> bool {
 
 /// The history's texel of a pixel, one 32-bit word ([`HISTORY`]): the
 /// luminance's half float without its sign (it is never below 0) in bits
-/// 0-14, the reciprocal depth's half float, held in 0-1 so that its sign and
-/// top exponent bit are 0, in bits 16-29, and the frames bounded in a row
-/// (0 to [`RELEASE`]) in bit 15 (its lowest bit) and bits 30-31. The same
-/// half floats as the four-half texel it replaces, in half the bytes.
+/// 0-14, the frames bounded in a row (0 to [`RELEASE`]) in bit 15 (its lowest
+/// bit) and bits 30-31, which way they were bounded (1: raised by the low
+/// bound) in bit 16, and the reciprocal depth's half float, held in 0-1 so
+/// that its sign and top exponent bit are 0, without its lowest mantissa bit
+/// (2^-10 of the depth, against a tolerance of a tenth), in bits 17-29.
 #[cfg(test)]
-pub(crate) fn pack(luma_half: u16, depth_half: u16, streak: u32) -> u32 {
-    u32::from(luma_half & 0x7fff) | (u32::from(depth_half & 0x3fff) << 16) | ((streak & 1) << 15) | ((streak >> 1) << 30)
+pub(crate) fn pack(luma_half: u16, depth_half: u16, streak: Streak) -> u32 {
+    u32::from(luma_half & 0x7fff)
+        | ((streak.frames & 1) << 15)
+        | (u32::from(streak.low) << 16)
+        | (u32::from((depth_half & 0x3ffe) >> 1) << 17)
+        | ((streak.frames >> 1) << 30)
 }
 
-/// [`pack`] read back: the luminance's and the depth's half floats, the
-/// frames bounded in a row.
+/// [`pack`] read back: the luminance's and the depth's half floats (the
+/// depth's lowest bit 0), the frames bounded in a row and which way.
 #[cfg(test)]
-pub(crate) fn unpack(texel: u32) -> (u16, u16, u32) {
-    ((texel & 0x7fff) as u16, ((texel >> 16) & 0x3fff) as u16, ((texel >> 15) & 1) | ((texel >> 30) << 1))
+pub(crate) fn unpack(texel: u32) -> (u16, u16, Streak) {
+    (
+        (texel & 0x7fff) as u16,
+        (((texel >> 17) & 0x1fff) << 1) as u16,
+        Streak { frames: ((texel >> 15) & 1) | ((texel >> 30) << 1), low: (texel >> 16) & 1 != 0 },
+    )
 }
 
 /// The pass, mirroring [`bound`], [`same_surface`] and [`pack`]. `t0` the
 /// colour, `t1` its depth, `t2` the motion vectors; `u0` ours, `u1` the
 /// history before, `u2` the history after (both histories rest as unordered
-/// views), `u3` the count of pixels bounded. Run over the render size only:
-/// DLSS reads no texel of the colour outside it.
+/// views), `u3` the counts of pixels bounded down (bytes 0-3) and raised
+/// (4-7). Run over the render size only: DLSS reads no texel of the colour
+/// outside it. Compiled with `CLAMP_HIGH` and `CLAMP_LOW` defined to 0 or 1
+/// ([`shader`]): a bound that is off costs no instruction and no read.
 pub(crate) const SHADER: &str = r"
 cbuffer Constants : register(b0) {
     uint2 render;
@@ -241,6 +357,8 @@ cbuffer Constants : register(b0) {
     float depth_tol;
     uint flags;
     uint release;
+    float inv_k_low;
+    float darkest;
 };
 #define F_VALID 1u
 #define F_DEPTH_INVERTED 2u
@@ -252,7 +370,7 @@ RWTexture2D<uint> before : register(u1);
 RWTexture2D<uint> after : register(u2);
 RWByteAddressBuffer changed : register(u3);
 
-groupshared uint group_changed;
+groupshared uint group_changed[2];
 
 bool finite4(float4 v) {
     uint4 e = asuint(v) & 0x7f800000u;
@@ -268,33 +386,58 @@ float history_luma(uint h) {
 }
 
 float history_depth(uint h) {
-    return f16tof32((h >> 16) & 0x3fffu);
+    return f16tof32(((h >> 17) & 0x1fffu) << 1);
 }
 
 uint history_streak(uint h) {
     return ((h >> 15) & 1u) | ((h >> 30) << 1);
 }
 
-uint history_pack(float l, float rz, uint streak) {
-    return (f32tof16(l) & 0x7fffu) | ((f32tof16(rz) & 0x3fffu) << 16) | ((streak & 1u) << 15) | ((streak >> 1) << 30);
+bool history_low(uint h) {
+    return ((h >> 16) & 1u) != 0u;
+}
+
+// `rzh` the depth's half float, its lowest bit already 0.
+uint history_pack(float l, uint rzh, uint streak, bool low) {
+    return (f32tof16(l) & 0x7fffu) | ((streak & 1u) << 15) | ((low ? 1u : 0u) << 16) | ((rzh & 0x3ffeu) << 16)
+        | ((streak >> 1) << 30);
+}
+
+// Whether the 8 neighbours of `p` are all beyond `b`: above it, or under it.
+bool all_beyond(int2 p, int2 last, float b, bool above) {
+    bool all_b = true;
+    [unroll] for (int ny = -1; ny <= 1; ny++) {
+        [unroll] for (int nx = -1; nx <= 1; nx++) {
+            if (nx == 0 && ny == 0) {
+                continue;
+            }
+            int2 r = clamp(p + int2(nx, ny), int2(0, 0), last);
+            float4 n = colour.Load(int3(r, 0));
+            float nl = finite4(n) ? luma(n) * inv_pre : 0.0;
+            all_b = all_b && (above ? nl > b : nl < b);
+        }
+    }
+    return all_b;
 }
 
 // The pixel at `p` (inside the render size): its colour bounded into ours,
-// its history after; whether it was bounded.
-bool spike(int2 p) {
+// its history after; 0, or 1 where it was brought down, 2 where raised.
+uint spike(int2 p) {
     float4 c = colour.Load(int3(p, 0));
     int2 last = int2(render) - 1;
     float d = depth.Load(int3(p, 0)).x;
     float rz = (flags & F_DEPTH_INVERTED) != 0u ? d : 1.0 - d;
-    // Held in 0-1, where a depth is: the packing's room.
-    rz = min(max(rz, 0.0), 1.0);
+    // Held in 0-1, where a depth is: the packing's room; compared as kept.
+    uint rzh = f32tof16(min(max(rz, 0.0), 1.0)) & 0x3ffeu;
+    rz = f16tof32(rzh);
     bool sound = finite4(c);
     float l = sound ? luma(c) * inv_pre : 0.0;
     float4 o = c;
-    bool change = false;
+    uint did = 0u;
     bool has_history = false;
     float here = 0.0;
     uint streak = 0u;
+    bool low = false;
     if ((flags & F_VALID) != 0u && sound) {
         float2 m = vectors.Load(int3(p, 0)).xy * vscale;
         float2 at = float2(p) + 0.5 + m;
@@ -305,64 +448,86 @@ bool spike(int2 p) {
             if (abs(rz - hz) <= depth_tol * max(rz, hz)) {
                 has_history = true;
                 here = history_luma(h);
+                uint was = history_streak(h);
+                bool was_low = history_low(h);
                 float most = 0.0;
+                float least = 65504.0;
                 [unroll] for (int dy = -1; dy <= 1; dy++) {
                     [unroll] for (int dx = -1; dx <= 1; dx++) {
                         int2 r = clamp(q + int2(dx, dy), int2(0, 0), last);
-                        most = max(most, history_luma(before[r]));
+                        float hl = history_luma(before[r]);
+#if CLAMP_HIGH
+                        most = max(most, hl);
+#endif
+#if CLAMP_LOW
+                        least = min(least, hl);
+#endif
                     }
                 }
+#if CLAMP_HIGH
                 float bound = k * most;
                 if (l > bound) {
-                    bool all_above = true;
-                    [unroll] for (int ny = -1; ny <= 1; ny++) {
-                        [unroll] for (int nx = -1; nx <= 1; nx++) {
-                            if (nx == 0 && ny == 0) {
-                                continue;
-                            }
-                            int2 r = clamp(p + int2(nx, ny), int2(0, 0), last);
-                            float4 n = colour.Load(int3(r, 0));
-                            float nl = finite4(n) ? luma(n) * inv_pre : 0.0;
-                            all_above = all_above && nl > bound;
-                        }
-                    }
-                    uint was = history_streak(h);
-                    if (!all_above && was < release) {
+                    uint run = was_low ? 0u : was;
+                    if (run < release && !all_beyond(p, last, bound, true)) {
                         o = float4(c.rgb * (bound / l), c.a);
                         l = bound;
-                        change = true;
-                        streak = was + 1u;
+                        did = 1u;
+                        streak = run + 1u;
                     }
                 }
+#endif
+#if CLAMP_LOW
+                // Exclusive of the high bound: least / k_low <= most <= k * most.
+                float floor_ = least * inv_k_low;
+                if (l < floor_ && l > floor_ * darkest) {
+                    uint run = was_low ? was : 0u;
+                    if (run < release && !all_beyond(p, last, floor_, false)) {
+                        o = float4(c.rgb * (floor_ / l), c.a);
+                        l = floor_;
+                        did = 2u;
+                        streak = run + 1u;
+                        low = true;
+                    }
+                }
+#endif
             }
         }
     }
     bounded[p] = o;
     float kept = has_history ? alpha * here + (1.0 - alpha) * l : l;
     // Held inside half floats: an infinite history would never bound again.
-    after[p] = history_pack(min(kept, 65000.0), rz, streak);
-    return change;
+    after[p] = history_pack(min(kept, 65000.0), rzh, streak, low);
+    return did;
 }
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
-    if (gi == 0u) {
-        group_changed = 0u;
+    if (gi < 2u) {
+        group_changed[gi] = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
-    if (all(id.xy < render) && spike(int2(id.xy))) {
-        InterlockedAdd(group_changed, 1u);
+    // Not `?:`, which runs both sides.
+    if (all(id.xy < render)) {
+        uint did = spike(int2(id.xy));
+        if (did != 0u) {
+            InterlockedAdd(group_changed[did - 1u], 1u);
+        }
     }
     GroupMemoryBarrierWithGroupSync();
-    // One add a group, not one a pixel bounded.
-    if (gi == 0u && group_changed != 0u) {
-        changed.InterlockedAdd(0, group_changed);
+    // One add a group and a way, not one a pixel bounded.
+    if (gi < 2u && group_changed[gi] != 0u) {
+        changed.InterlockedAdd(gi * 4u, group_changed[gi]);
     }
 }
 ";
 
+/// [`SHADER`] with the bounds that are on.
+pub(crate) fn shader(high: bool, low: bool) -> String {
+    format!("#define CLAMP_HIGH {}\n#define CLAMP_LOW {}\n{SHADER}", u8::from(high), u8::from(low))
+}
+
 /// The constants' 32-bit values.
-const CONSTANTS: u32 = 10;
+const CONSTANTS: u32 = 12;
 const F_VALID: u32 = 1;
 const F_DEPTH_INVERTED: u32 = 2;
 /// Views a pass's table holds: 3 shader views, 3 unordered access views.
@@ -389,7 +554,7 @@ const _: () = assert!(RELEASE <= 7, "the history packs the frames bounded in a r
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
 static PASSES: AtomicU64 = AtomicU64::new(0);
 static PIXELS: AtomicU64 = AtomicU64::new(0);
-static REPORTED: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+static REPORTED: Mutex<Option<(Instant, [u32; 2])>> = Mutex::new(None);
 const REPORT_EVERY: Duration = Duration::from_secs(60);
 
 fn give_up(why: String) {
@@ -461,13 +626,13 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
+fn pass(device: &ID3D12Device, clamps: Clamps) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its objects ({e})"))).ok()).as_ref()
+    PASS.get_or_init(|| Pass::new(device, clamps).map_err(|e| give_up(format!("its objects ({e})"))).ok()).as_ref()
 }
 
 impl Pass {
-    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
+    fn new(device: &ID3D12Device, clamps: Clamps) -> windows::core::Result<Pass> {
         use windows::core::s;
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         // t0-t2, then u0-u2.
@@ -515,7 +680,7 @@ impl Pass {
             pStaticSamplers: std::ptr::null(),
             Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
         };
-        let code = crate::host::compile(SHADER, s!("main"), s!("cs_5_1"))?;
+        let code = crate::host::compile(&shader(clamps.high.is_some(), clamps.low.is_some()), s!("main"), s!("cs_5_1"))?;
         let count = super::buffer(
             device,
             D3D12_HEAP_TYPE_DEFAULT,
@@ -545,7 +710,7 @@ impl Pass {
                 NodeMask: 0,
             })?;
             let mut mapped: *mut c_void = std::ptr::null_mut();
-            read_back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 4 }), Some(&mut mapped))?;
+            read_back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 8 }), Some(&mut mapped))?;
             if mapped.is_null() {
                 return Err(windows::core::Error::empty());
             }
@@ -575,9 +740,10 @@ impl Pass {
         }
     }
 
-    fn seen(&self) -> u32 {
-        // SAFETY: the mapping of 4 aligned bytes kept for the run.
-        unsafe { self.seen.read_volatile() }
+    /// The pixels brought down and raised, as last read back.
+    fn seen(&self) -> [u32; 2] {
+        // SAFETY: the mapping of 8 aligned bytes kept for the run.
+        unsafe { [self.seen.read_volatile(), self.seen.add(1).read_volatile()] }
     }
 }
 
@@ -640,7 +806,7 @@ fn texture(
 /// colour as it is) where it is off, given up or not handled for this
 /// dispatch.
 pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, inputs: &Inputs) -> Option<ID3D12Resource> {
-    let settings = settings()?;
+    let clamps = settings()?;
     if GIVEN_UP.get().is_some() {
         return None;
     }
@@ -656,7 +822,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, inputs: &I
     }
     let host = crate::host::host()?;
     let device = &host.device;
-    let pass = pass(device)?;
+    let pass = pass(device, clamps)?;
     // SAFETY: live resources.
     let (desc, depth_desc, vectors_desc) =
         unsafe { (inputs.colour.GetDesc(), inputs.depth.GetDesc(), inputs.vectors.GetDesc()) };
@@ -759,12 +925,14 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, inputs: &I
         render[1],
         scale[0].to_bits(),
         scale[1].to_bits(),
-        settings.k.to_bits(),
-        settings.alpha.to_bits(),
+        clamps.high.unwrap_or(DEFAULT_K).to_bits(),
+        clamps.alpha.to_bits(),
         (1.0 / inputs.pre_exposure).to_bits(),
         DEPTH_TOLERANCE.to_bits(),
         flags,
         RELEASE,
+        (1.0 / clamps.low.unwrap_or(DEFAULT_K_LOW)).to_bits(),
+        DARKEST_RAISED.to_bits(),
     ];
     let slot = at as u32 * TABLE;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
@@ -827,7 +995,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, inputs: &I
                 transition(&ours, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, super::REST),
                 transition(&pass.count, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
             ]);
-            l.CopyBufferRegion(&pass.read_back, 0, &pass.count, 0, 4);
+            l.CopyBufferRegion(&pass.read_back, 0, &pass.count, 0, 8);
             l.ResourceBarrier(&[transition(
                 &pass.count,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -843,14 +1011,15 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, inputs: &I
     state.after_foreign(list);
     PASSES.fetch_add(1, Relaxed);
     PIXELS.fetch_add(u64::from(render[0]) * u64::from(render[1]), Relaxed);
-    report(pass.seen());
+    report(pass.seen(), clamps);
     Some(ours)
 }
 
-/// The share of pixels bounded, at INFO, once a minute at most (the count
-/// read back one pass in [`COPY_EVERY`], so up to that many passes late),
-/// and with `LEONIDA_CARD_TIMES` the card's time of the pass in another line.
-fn report(seen: u32) {
+/// The share of pixels brought down and, in its own line, raised, at INFO,
+/// once a minute at most (the counts read back one pass in [`COPY_EVERY`],
+/// so up to that many passes late), each for the bound that is on, and with
+/// `LEONIDA_CARD_TIMES` the card's time of the pass in another line.
+fn report(seen: [u32; 2], clamps: Clamps) {
     let now = Instant::now();
     let mut last = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
     let Some((at, before)) = *last else {
@@ -868,15 +1037,29 @@ fn report(seen: u32) {
     drop(last);
     let passes = PASSES.swap(0, Relaxed);
     let pixels = PIXELS.swap(0, Relaxed);
-    let bounded = seen.wrapping_sub(before);
-    tracing::info!(
-        bounded,
-        pixels,
-        passes,
-        per_mille = format_args!("{:.3}", per_mille(bounded, pixels)),
-        seconds = elapsed.as_secs(),
-        "upscaler spike clamp: pixels bounded by their history since the last report, of the pixels seen ({SWITCH})"
-    );
+    if clamps.high.is_some() {
+        let bounded = seen[0].wrapping_sub(before[0]);
+        tracing::info!(
+            bounded,
+            pixels,
+            passes,
+            per_mille = format_args!("{:.3}", per_mille(bounded, pixels)),
+            seconds = elapsed.as_secs(),
+            "upscaler spike clamp: pixels bounded by their history since the last report, of the pixels seen ({SWITCH})"
+        );
+    }
+    if clamps.low.is_some() {
+        let raised = seen[1].wrapping_sub(before[1]);
+        tracing::info!(
+            raised,
+            pixels,
+            passes,
+            per_mille = format_args!("{:.3}", per_mille(raised, pixels)),
+            seconds = elapsed.as_secs(),
+            "upscaler spike clamp (low): pixels raised to their history's bound since the last report, of the pixels \
+             seen ({SWITCH_LOW})"
+        );
+    }
     match crate::cardzones::tracked(ZONE) {
         Some(card) if card.stretches > 0 => tracing::info!(
             ms_per_pass = format_args!("{:.3}", card.ms / card.stretches as f64),
@@ -898,11 +1081,25 @@ fn per_mille(part: u32, whole: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_ALPHA, DEFAULT_K, Outcome, RELEASE, SHADER, Settings, bound, luma, pack, parse, per_mille, same_surface,
-        unpack,
+        Clamps, DARKEST_RAISED, DEFAULT_ALPHA, DEFAULT_K, DEFAULT_K_LOW, Outcome, RELEASE, Settings, Streak, bound,
+        clamps, luma, pack, parse, parse_low, per_mille, same_surface, shader, unpack,
     };
 
-    const D: Settings = Settings { k: DEFAULT_K, alpha: DEFAULT_ALPHA };
+    const S: Settings = Settings { k: DEFAULT_K, alpha: DEFAULT_ALPHA };
+    /// The high bound alone, as before the low one.
+    const D: Clamps = Clamps { high: Some(DEFAULT_K), low: None, alpha: DEFAULT_ALPHA };
+    /// The low bound alone.
+    const L: Clamps = Clamps { high: None, low: Some(DEFAULT_K_LOW), alpha: DEFAULT_ALPHA };
+    /// Both.
+    const B: Clamps = Clamps { high: Some(DEFAULT_K), low: Some(DEFAULT_K_LOW), alpha: DEFAULT_ALPHA };
+
+    const fn up(frames: u32) -> Streak {
+        Streak { frames, low: false }
+    }
+
+    const fn down(frames: u32) -> Streak {
+        Streak { frames, low: true }
+    }
 
     #[test]
     fn the_switch_reads_off_on_a_ratio_and_a_weight() {
@@ -910,7 +1107,7 @@ mod tests {
             assert_eq!(parse(off), (None, None), "{off:?}");
         }
         for on in ["1", "on", "TRUE", "yes "] {
-            assert_eq!(parse(Some(on)), (Some(D), None), "{on}");
+            assert_eq!(parse(Some(on)), (Some(S), None), "{on}");
         }
         assert_eq!(parse(Some("1.25")), (Some(Settings { k: 1.25, alpha: DEFAULT_ALPHA }), None));
         assert_eq!(parse(Some("1.0")), (Some(Settings { k: 1.0, alpha: DEFAULT_ALPHA }), None));
@@ -918,9 +1115,43 @@ mod tests {
         assert_eq!(parse(Some("1.1,0")), (Some(Settings { k: 1.1, alpha: 0.0 }), None));
         for bad in ["0.9", "nope", "inf", "NaN", "1.1,1", "1.1,-0.1", "1.1,x", "1.1,0.9,3"] {
             let (s, warning) = parse(Some(bad));
-            assert_eq!(s, Some(D), "{bad}");
+            assert_eq!(s, Some(S), "{bad}");
             assert!(warning.is_some(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_low_switch_reads_off_on_and_a_ratio() {
+        for off in [None, Some(""), Some("0"), Some(" off "), Some("false")] {
+            assert_eq!(parse_low(off), (None, None), "{off:?}");
+        }
+        for on in ["1", "on", "Yes", " true"] {
+            assert_eq!(parse_low(Some(on)), (Some(1.25), None), "{on}");
+        }
+        assert_eq!(parse_low(Some("1.5")), (Some(1.5), None));
+        assert_eq!(parse_low(Some(" 2 ")), (Some(2.0), None));
+        assert_eq!(parse_low(Some("1.0")), (Some(1.0), None));
+        // No weight here: the history's weight is the high switch's.
+        for bad in ["0.5", "inf", "NaN", "x", "1.25,0.8", "-1"] {
+            let (k, warning) = parse_low(Some(bad));
+            assert_eq!(k, Some(DEFAULT_K_LOW), "{bad}");
+            assert!(warning.is_some(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_two_bounds_are_switched_apart() {
+        assert_eq!(clamps(None, None), None);
+        assert_eq!(clamps(Some(S), None), Some(D));
+        assert_eq!(clamps(None, Some(DEFAULT_K_LOW)), Some(L));
+        assert_eq!(clamps(Some(S), Some(DEFAULT_K_LOW)), Some(B));
+        // The weight the high switch gives holds for the low bound too.
+        let c = clamps(Some(Settings { k: 1.5, alpha: 0.8 }), Some(2.0)).unwrap();
+        assert_eq!(c, Clamps { high: Some(1.5), low: Some(2.0), alpha: 0.8 });
+        // The shader's permutations: only the bounds that are on.
+        assert!(shader(true, false).starts_with("#define CLAMP_HIGH 1\n#define CLAMP_LOW 0\n"));
+        assert!(shader(false, true).starts_with("#define CLAMP_HIGH 0\n#define CLAMP_LOW 1\n"));
+        assert!(shader(true, true).starts_with("#define CLAMP_HIGH 1\n#define CLAMP_LOW 1\n"));
     }
 
     #[test]
@@ -929,44 +1160,103 @@ mod tests {
         // Neighbours around the bound and below: a spike among noise.
         let neighbours = [1.0, 1.3, 0.9, 1.0, 1.2, 1.0, 0.8, 1.1];
         let colour = [8.0, 4.0, 2.0];
-        let (out, kept, streak, what) = bound(colour, neighbours, history, 1.0, 0, D);
-        assert_eq!(what, Outcome::Bounded);
-        let b = DEFAULT_K * 1.1;
-        assert!((luma(out) - b).abs() < 1e-4, "{}", luma(out));
-        assert!((out[0] / out[1] - 2.0).abs() < 1e-5 && (out[1] / out[2] - 2.0).abs() < 1e-5);
-        // The history takes the bounded light, not the spike.
-        assert!((kept - (0.9 * 1.0 + 0.1 * b)).abs() < 1e-5);
-        assert_eq!(streak, 1);
+        for c in [D, B] {
+            let (out, kept, streak, what) = bound(colour, neighbours, history, 1.0, up(0), c);
+            assert_eq!(what, Outcome::Bounded);
+            let b = DEFAULT_K * 1.1;
+            assert!((luma(out) - b).abs() < 1e-4, "{}", luma(out));
+            assert!((out[0] / out[1] - 2.0).abs() < 1e-5 && (out[1] / out[2] - 2.0).abs() < 1e-5);
+            // The history takes the bounded light, not the spike.
+            assert!((kept - (0.9 * 1.0 + 0.1 * b)).abs() < 1e-5);
+            assert_eq!(streak, up(1));
+        }
+        // The low bound alone leaves a spike up as it is.
+        assert_eq!(bound(colour, neighbours, history, 1.0, up(0), L).3, Outcome::Kept);
+    }
+
+    #[test]
+    fn a_dark_point_under_its_history_is_raised_to_the_darkest_history_over_k_low_keeping_its_hue() {
+        let history = [1.0, 0.9, 1.0, 1.1, 1.0, 0.8, 1.0, 1.0, 0.95];
+        // Neighbours around the history: a dark point among the reflection.
+        let neighbours = [1.0, 0.5, 0.9, 1.0, 1.2, 1.0, 0.8, 1.1];
+        let colour = [0.1, 0.05, 0.025];
+        let floor = 0.8 / DEFAULT_K_LOW;
+        for c in [L, B] {
+            let (out, kept, streak, what) = bound(colour, neighbours, history, 1.0, up(0), c);
+            assert_eq!(what, Outcome::Raised);
+            assert!((luma(out) - floor).abs() < 1e-5, "{}", luma(out));
+            assert!((out[0] / out[1] - 2.0).abs() < 1e-5 && (out[1] / out[2] - 2.0).abs() < 1e-5);
+            assert!((kept - (0.9 * 1.0 + 0.1 * floor)).abs() < 1e-5);
+            assert_eq!(streak, down(1));
+        }
+        // The high bound alone leaves it as it is.
+        assert_eq!(bound(colour, neighbours, history, 1.0, up(0), D).3, Outcome::Kept);
+        // Just over the floor: kept.
+        let at = [floor * 1.001; 3];
+        assert_eq!(bound(at, neighbours, history, 1.0, up(0), L).3, Outcome::Kept);
+        // A dark history raises nothing.
+        assert_eq!(bound([0.0001; 3], [0.0; 8], [0.0; 9], 0.0, up(0), L).3, Outcome::Kept);
+    }
+
+    #[test]
+    fn a_black_point_is_left_as_it_is_not_raised_from_its_noise() {
+        let history = [1.0; 9];
+        let floor = 1.0 / DEFAULT_K_LOW;
+        for colour in [[0.0; 3], [-0.1, 0.0, 0.0], [floor * DARKEST_RAISED * 0.5; 3]] {
+            let (out, kept, streak, what) = bound(colour, [1.0; 8], history, 1.0, down(2), B);
+            assert_eq!((out, streak, what), (colour, Streak::default(), Outcome::Kept), "{colour:?}");
+            assert!((kept - (0.9 + 0.1 * luma(colour))).abs() < 1e-6);
+        }
+        // Just over the share: raised.
+        let dim = [floor * DARKEST_RAISED * 2.0; 3];
+        assert_eq!(bound(dim, [1.0; 8], history, 1.0, up(0), L).3, Outcome::Raised);
     }
 
     #[test]
     fn light_at_or_under_the_bound_passes_as_it_is() {
         let history = [1.0; 9];
         let at = [1.0; 3];
-        let (out, kept, streak, what) = bound(at, [0.0; 8], history, 1.0, 3, D);
-        assert_eq!((out, streak, what), (at, 0, Outcome::Kept));
+        let (out, kept, streak, what) = bound(at, [0.0; 8], history, 1.0, up(3), D);
+        assert_eq!((out, streak, what), (at, Streak::default(), Outcome::Kept));
         assert!((kept - (0.9 + 0.1 * luma(at))).abs() < 1e-5);
         let dim = [0.2, 0.2, 0.2];
-        assert_eq!(bound(dim, [0.0; 8], history, 1.0, 0, D).3, Outcome::Kept);
+        assert_eq!(bound(dim, [0.0; 8], history, 1.0, up(0), D).3, Outcome::Kept);
+        // Between the two bounds: kept by both.
+        for c in [D, L, B] {
+            assert_eq!(bound([0.9; 3], [0.0; 8], history, 1.0, up(0), c).3, Outcome::Kept);
+            assert_eq!(bound([1.2; 3], [0.0; 8], history, 1.0, up(0), c).3, Outcome::Kept);
+        }
     }
 
     #[test]
     fn light_that_comes_on_around_the_pixel_is_not_a_spike() {
         // A flash: every neighbour above the bound too.
-        let (out, kept, _, what) = bound([5.0; 3], [4.0; 8], [1.0; 9], 1.0, 0, D);
+        let (out, kept, _, what) = bound([5.0; 3], [4.0; 8], [1.0; 9], 1.0, up(0), D);
         assert_eq!((out, what), ([5.0; 3], Outcome::LightChanged));
         assert!((kept - (0.9 + 0.1 * 5.0)).abs() < 1e-5);
         // From a black history: not held at black.
-        assert_eq!(bound([0.5; 3], [0.4; 8], [0.0; 9], 0.0, 0, D).3, Outcome::LightChanged);
+        assert_eq!(bound([0.5; 3], [0.4; 8], [0.0; 9], 0.0, up(0), D).3, Outcome::LightChanged);
         // One neighbour under the bound: bounded.
         let mut n = [4.0; 8];
         n[7] = 1.0;
-        assert_eq!(bound([5.0; 3], n, [1.0; 9], 1.0, 0, D).3, Outcome::Bounded);
+        assert_eq!(bound([5.0; 3], n, [1.0; 9], 1.0, up(0), D).3, Outcome::Bounded);
+    }
+
+    #[test]
+    fn a_shadow_that_comes_over_the_pixel_is_not_a_dark_point() {
+        // Every neighbour under the low bound too: the light went down there.
+        let (out, kept, _, what) = bound([0.2; 3], [0.25; 8], [1.0; 9], 1.0, up(0), L);
+        assert_eq!((out, what), ([0.2; 3], Outcome::LightChanged));
+        assert!((kept - (0.9 + 0.1 * 0.2)).abs() < 1e-5);
+        // One neighbour over the bound: raised.
+        let mut n = [0.25; 8];
+        n[3] = 1.0;
+        assert_eq!(bound([0.2; 3], n, [1.0; 9], 1.0, up(0), L).3, Outcome::Raised);
     }
 
     #[test]
     fn a_light_that_stays_is_released_after_the_frames_bounded_in_a_row() {
-        let mut streak = 0;
+        let mut streak = up(0);
         let mut history = 0.0f32;
         let mut released = None;
         for frame in 0..20 {
@@ -979,6 +1269,38 @@ mod tests {
             (history, streak) = (kept, s);
         }
         assert_eq!(released, Some(RELEASE as usize));
+    }
+
+    #[test]
+    fn a_shadow_that_stays_is_released_after_the_frames_raised_in_a_row() {
+        let mut streak = up(0);
+        let mut history = 1.0f32;
+        let mut released = None;
+        // The neighbours stay lit: only the release lets the shadow through.
+        for frame in 0..20 {
+            let (_, kept, s, what) = bound([0.1; 3], [1.0; 8], [history; 9], history, streak, L);
+            if what == Outcome::Released {
+                released = Some(frame);
+                break;
+            }
+            assert_eq!(what, Outcome::Raised);
+            (history, streak) = (kept, s);
+        }
+        assert_eq!(released, Some(RELEASE as usize));
+    }
+
+    #[test]
+    fn a_run_the_other_way_starts_again() {
+        let history = [1.0; 9];
+        // Raised the frames before: a spike up is bounded from 1, not released.
+        let (_, _, s, what) = bound([5.0; 3], [1.0; 8], history, 1.0, down(RELEASE), B);
+        assert_eq!((s, what), (up(1), Outcome::Bounded));
+        // Brought down the frames before: a dark point is raised from 1.
+        let (_, _, s, what) = bound([0.1; 3], [1.0; 8], history, 1.0, up(RELEASE), B);
+        assert_eq!((s, what), (down(1), Outcome::Raised));
+        // The same way: released.
+        assert_eq!(bound([0.1; 3], [1.0; 8], history, 1.0, down(RELEASE), B).3, Outcome::Released);
+        assert_eq!(bound([5.0; 3], [1.0; 8], history, 1.0, up(RELEASE), B).3, Outcome::Released);
     }
 
     #[test]
@@ -996,21 +1318,31 @@ mod tests {
         // Half floats: 0, 1, the largest history kept (65000 rounds to
         // 64992), a small luminance, the depth's 0, 1 and between.
         let lumas = [0x0000u16, 0x3c00, 0x7bef, 0x0001, 0x1234];
-        let depths = [0x0000u16, 0x3c00, 0x3800, 0x0001, 0x2abc];
+        let depths = [0x0000u16, 0x3c00, 0x3800, 0x0001, 0x2abc, 0x3fff];
         for &l in &lumas {
             for &d in &depths {
-                for streak in 0..=RELEASE {
-                    assert_eq!(unpack(pack(l, d, streak)), (l, d, streak), "{l:#x} {d:#x} {streak}");
+                for frames in 0..=RELEASE {
+                    for low in [false, true] {
+                        let s = Streak { frames, low };
+                        // The depth comes back without its lowest bit.
+                        assert_eq!(unpack(pack(l, d, s)), (l, d & 0x3ffe, s), "{l:#x} {d:#x} {s:?}");
+                    }
                 }
             }
         }
         // A luminance of -0 and a depth of -0 read as 0, not as frames bounded.
-        assert_eq!(unpack(pack(0x8000, 0x8000, 0)), (0, 0, 0));
-        // Every frame count up to the release, with the largest halves, stays apart.
-        let words: Vec<u32> = (0..=RELEASE).map(|s| pack(0x7bef, 0x3c00, s)).collect();
+        assert_eq!(unpack(pack(0x8000, 0x8000, up(0))), (0, 0, up(0)));
+        // Every frame count up to the release, both ways, with the largest
+        // halves, stays apart.
+        let words: Vec<u32> =
+            (0..=RELEASE).flat_map(|f| [pack(0x7bef, 0x3fff, up(f)), pack(0x7bef, 0x3fff, down(f))]).collect();
         for (i, a) in words.iter().enumerate() {
             assert!(words[i + 1..].iter().all(|b| b != a));
         }
+        // The depth without its lowest bit is still well within the tolerance.
+        let d = f32::from_bits(0x3f00_0000); // 0.5
+        let lost = d * 2f32.powi(-10);
+        assert!(same_surface(d, d - lost));
     }
 
     #[test]
@@ -1021,7 +1353,10 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn the_shader_compiles() {
-        crate::host::compile(SHADER, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("the spike shader");
+    fn the_shader_compiles_with_either_bound_and_both() {
+        for (high, low) in [(true, false), (false, true), (true, true)] {
+            crate::host::compile(&shader(high, low), windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .unwrap_or_else(|e| panic!("the spike shader, high {high} low {low}: {e}"));
+        }
     }
 }
