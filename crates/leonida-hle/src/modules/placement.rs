@@ -52,6 +52,14 @@
 //!   traces.) A host that cannot give each console processor
 //!   a core of its own gets no placement.
 //! - `free`: nothing is bound and no mask is passed on.
+//!
+//! On an Intel hybrid processor (CPUID, 12th generation on: [`intel_hybrid`])
+//! with `LEONIDA_CORES` unset, `free` keeps the threads off the low-power
+//! efficiency cores of the system die, under no third-level cache with the
+//! others ([`low_power`]), where the others still give every console processor
+//! one: the title's threads and the layer's frame threads are given the other
+//! processors as a preference (CPU sets, which the host's scheduler may pass
+//! over), never a mask. `LEONIDA_HYBRID_THREADS=0` leaves them free.
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
@@ -280,6 +288,9 @@ fn parse_mode(value: Option<&std::ffi::OsStr>, hybrid: impl FnOnce() -> bool) ->
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
+    if bound_to().is_none() && preferred().is_some() {
+        leonida_gpu::on_frame_thread(frame_thread);
+    }
     if bound_to().is_some() {
         leonida_gpu::on_frame_thread(frame_thread);
         if worker_cores().is_some() {
@@ -469,6 +480,207 @@ fn chosen() -> Option<usize> {
     Some(wanted as usize)
 }
 
+/// `LEONIDA_HYBRID_THREADS` (on unless `0`, read once): what an Intel
+/// hybrid processor changes ([`preferred`], [`recording_threads_for`]).
+fn hybrid_threads_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_HYBRID_THREADS"))
+}
+
+/// The processor's vendor and model words: CPUID leaf 0's vendor text, and
+/// leaf 7's EDX (0 where the processor has no leaf 7).
+fn cpuid_words() -> ([u8; 12], u32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{__cpuid, __cpuid_count};
+        let zero = __cpuid(0);
+        let mut vendor = [0u8; 12];
+        vendor[..4].copy_from_slice(&zero.ebx.to_le_bytes());
+        vendor[4..8].copy_from_slice(&zero.edx.to_le_bytes());
+        vendor[8..].copy_from_slice(&zero.ecx.to_le_bytes());
+        let seven = if zero.eax >= 7 { __cpuid_count(7, 0).edx } else { 0 };
+        (vendor, seven)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    ([0; 12], 0)
+}
+
+/// Whether CPUID says an Intel hybrid processor (12th generation on): the
+/// vendor `GenuineIntel` and leaf 7's EDX bit 15 (`Hybrid`), and the host
+/// describes its cores as of more than one class (`cores`).
+fn is_intel_hybrid(vendor: &[u8; 12], leaf7_edx: u32, cores: &[(u8, u64)]) -> bool {
+    vendor == b"GenuineIntel" && leaf7_edx & 1 << 15 != 0 && !cores.is_empty() && hybrid(cores)
+}
+
+/// The host is an Intel hybrid processor ([`is_intel_hybrid`]) and
+/// `LEONIDA_HYBRID_THREADS` is on. Read once.
+pub fn intel_hybrid() -> bool {
+    static IS: OnceLock<bool> = OnceLock::new();
+    *IS.get_or_init(|| {
+        if !hybrid_threads_on() {
+            return false;
+        }
+        let (vendor, leaf7) = cpuid_words();
+        classed_cores().is_ok_and(|cores| is_intel_hybrid(&vendor, leaf7, &cores))
+    })
+}
+
+/// The processors of `cores` (class, processors) of a class below the
+/// fastest that share no third-level cache (`caches`: size, processors) with
+/// the fastest cores: the low-power efficiency cores of a Core Ultra's system
+/// die. 0 where there are none.
+fn low_power(cores: &[(u8, u64)], caches: &[(u64, u64)]) -> u64 {
+    let Some(fastest) = cores.iter().map(|core| core.0).max() else { return 0 };
+    let fast = cores.iter().filter(|core| core.0 == fastest).fold(0u64, |all, core| all | core.1);
+    let shared = caches.iter().filter(|cache| cache.1 & fast != 0).fold(0u64, |all, cache| all | cache.1);
+    cores
+        .iter()
+        .filter(|core| core.0 < fastest && core.1 & shared == 0)
+        .fold(0u64, |all, core| all | core.1)
+}
+
+/// The processors to prefer within `allowed` where `low` are the low-power
+/// ones: the others, where some are left out and the others still number a
+/// console processor each; else `None`, and nothing is preferred.
+fn without_low_power(allowed: u64, low: u64) -> Option<u64> {
+    let others = allowed & !low;
+    (low & allowed != 0 && others.count_ones() >= CONSOLE_PROCESSORS as u32).then_some(others)
+}
+
+/// The processors the title's threads and the layer's frame threads are
+/// given as a preference (module's text): on an Intel hybrid processor with
+/// low-power efficiency cores and `LEONIDA_CORES` unset, all of the
+/// process's but those. `None` elsewhere, and nothing changes.
+fn preferred() -> Option<u64> {
+    static TO: OnceLock<Option<u64>> = OnceLock::new();
+    *TO.get_or_init(|| {
+        if mode() != Mode::Free
+            || std::env::var_os("LEONIDA_CORES").is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+            || !intel_hybrid()
+        {
+            return None;
+        }
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            return None;
+        }
+        let cores = classed_cores().ok()?;
+        let low = low_power(&cores, &third_level(u64::MAX));
+        let to = without_low_power(allowed as u64, low);
+        match to {
+            Some(to) => tracing::info!(
+                preferred = listed(to),
+                low_power = listed(low),
+                "thread placement: Intel hybrid processor; the title's threads and the layer's frame threads prefer \
+                 all but the low-power efficiency cores (CPU sets, no mask; LEONIDA_HYBRID_THREADS=0 leaves them free)"
+            ),
+            None => tracing::info!(
+                "thread placement: Intel hybrid processor without low-power efficiency cores to leave out; nothing \
+                 is bound"
+            ),
+        }
+        // (A host without CPU sets, as some Wine builds: nothing.)
+        to.filter(|&to| cpu_sets_of(to).is_some_and(|ids| !ids.is_empty()))
+    })
+}
+
+/// The host's CPU set ids of the processors of `mask` in group 0
+/// (`GetSystemCpuSetInformation`); `None` where the host has no CPU sets.
+fn cpu_sets_of(mask: u64) -> Option<Vec<u32>> {
+    let get = crate::host::function("kernel32.dll", "GetSystemCpuSetInformation")?;
+    // SAFETY: the host exports it with this signature.
+    let get: extern "system" fn(*mut u8, u32, *mut u32, *mut c_void, u32) -> i32 = unsafe { std::mem::transmute(get) };
+    let mut len = 0u32;
+    get(std::ptr::null_mut(), 0, &mut len, std::ptr::null_mut(), 0);
+    if len == 0 {
+        return None;
+    }
+    let mut words = vec![0u64; (len as usize).div_ceil(8)];
+    if get(words.as_mut_ptr().cast(), len, &mut len, std::ptr::null_mut(), 0) == 0 {
+        return None;
+    }
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).take(len as usize).collect();
+    Some(cpu_set_ids(&bytes, mask))
+}
+
+/// Of `SYSTEM_CPU_SET_INFORMATION` entries (size at 0, type at 4; for a CPU
+/// set, type 0: its id at 8, its group at 12 and its logical processor's
+/// number at 14), the ids of those in group 0 whose processor is in `mask`.
+fn cpu_set_ids(bytes: &[u8], mask: u64) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let mut at = 0;
+    while at + 8 <= bytes.len() {
+        let size = word(bytes, at, 4) as usize;
+        if size < 8 || at + size > bytes.len() {
+            break;
+        }
+        if word(bytes, at + 4, 4) == 0 && size >= 16 {
+            let (id, group, processor) = (word(bytes, at + 8, 4) as u32, word(bytes, at + 12, 2), bytes[at + 14]);
+            if group == 0 && processor < 64 && mask & 1 << processor != 0 {
+                ids.push(id);
+            }
+        }
+        at += size;
+    }
+    ids
+}
+
+/// Gives `thread` [`preferred`]'s processors as its CPU sets, if any.
+fn prefer(thread: *mut c_void) {
+    let Some(mask) = preferred() else { return };
+    static IDS: OnceLock<Option<Vec<u32>>> = OnceLock::new();
+    let Some(ids) = IDS.get_or_init(|| cpu_sets_of(mask)) else { return };
+    let Some(set) = crate::host::function("kernel32.dll", "SetThreadSelectedCpuSets") else { return };
+    // SAFETY: the host exports it with this signature.
+    let set: extern "system" fn(*mut c_void, *const u32, u32) -> i32 = unsafe { std::mem::transmute(set) };
+    if set(thread, ids.as_ptr(), ids.len() as u32) == 0 && BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "thread placement: the host refused a thread's CPU sets; it runs where the host puts it"
+        );
+    }
+}
+
+/// The recording threads an Intel hybrid processor gives room to on its
+/// performance cores ([`recording_threads_for`]); `None` elsewhere or with
+/// `LEONIDA_HYBRID_THREADS=0`. Read once.
+pub fn hybrid_recording_threads() -> Option<usize> {
+    static N: OnceLock<Option<usize>> = OnceLock::new();
+    *N.get_or_init(|| {
+        if !intel_hybrid() {
+            return None;
+        }
+        let cores = classed_cores().ok()?;
+        let fastest = cores.iter().map(|core| core.0).max()?;
+        let fast: Vec<u64> = cores.iter().filter(|core| core.0 == fastest).map(|core| core.1).collect();
+        let processors = fast.iter().map(|mask| mask.count_ones() as usize).sum();
+        let n = recording_threads_for(fast.len(), processors);
+        tracing::info!(
+            performance_cores = fast.len(),
+            performance_processors = processors,
+            recording_threads = n,
+            "thread placement: Intel hybrid processor; the recording threads are held to what its performance cores \
+             give room for (LEONIDA_HYBRID_THREADS=0 does not)"
+        );
+        Some(n)
+    })
+}
+
+/// The recording threads `cores` performance cores of `processors` logical
+/// processors give room for beside the title's main and render threads: the
+/// title's own five on six cores or fewer, six on seven to nine (eight
+/// without hyper-threading: six, render and main), eight on ten or more, or
+/// on eight with hyper-threading.
+fn recording_threads_for(cores: usize, processors: usize) -> usize {
+    match cores {
+        0..=6 => 5,
+        _ if cores >= 10 || (cores >= 8 && processors >= 16) => 8,
+        _ => 6,
+    }
+}
+
 /// Whose a bound thread is.
 #[derive(Clone, Copy)]
 enum Side {
@@ -480,9 +692,13 @@ enum Side {
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
+/// Binds `thread` to [`bound_to`]'s processors, if any; else gives it
+/// [`preferred`]'s, if any.
 fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
+    let Some(mask) = bound_to() else {
+        prefer(thread);
+        return;
+    };
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -571,7 +787,7 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    if bound_to().is_none() {
+    if bound_to().is_none() && preferred().is_none() {
         return create(attributes, stack, start, parameter, flags, id);
     }
     let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
@@ -741,11 +957,90 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::{
-        CONSOLE_PROCESSORS, CREATE_SUSPENDED, Mode, ecores_on, hybrid, largest_cache_mask, parse_mode,
-        resume_created_thread, slower_cores, wide,
+        CONSOLE_PROCESSORS, CREATE_SUSPENDED, Mode, cpu_set_ids, ecores_on, hybrid, is_intel_hybrid, largest_cache_mask,
+        low_power, parse_mode, recording_threads_for, resume_created_thread, slower_cores, wide, without_low_power,
     };
     use std::ffi::c_void;
     use std::ffi::OsStr;
+
+    /// Only `GenuineIntel` with CPUID's hybrid bit and cores of two classes
+    /// or more: an AMD processor, or an Intel one of one kind, changes nothing.
+    #[test]
+    fn only_an_intel_hybrid_processor_is_one() {
+        let two: Vec<(u8, u64)> = vec![(1, 0b11), (0, 0b100)];
+        let one: Vec<(u8, u64)> = vec![(0, 0b11), (0, 0b1100)];
+        assert!(is_intel_hybrid(b"GenuineIntel", 1 << 15, &two));
+        assert!(!is_intel_hybrid(b"GenuineIntel", 0, &two), "no hybrid bit");
+        assert!(!is_intel_hybrid(b"GenuineIntel", 1 << 15, &one), "one class");
+        assert!(!is_intel_hybrid(b"GenuineIntel", 1 << 15, &[]));
+        assert!(!is_intel_hybrid(b"AuthenticAMD", 1 << 15, &two), "AMD");
+        assert!(!is_intel_hybrid(b"AuthenticAMD", 0, &one));
+    }
+
+    /// Core Ultra 7 155H: the low-power efficiency cores are those under no
+    /// third-level cache with the performance cores; a Raptor Lake's
+    /// efficiency cores share it, and an AMD processor has none.
+    #[test]
+    fn low_power_cores_are_the_slower_ones_away_from_the_performance_cores_cache() {
+        // Performance cores 0-1 and 10-19 (class 2), efficiency 2-9 (class 1), low-power 20-21 (class 1).
+        let mut ultra: Vec<(u8, u64)> = vec![(2, 0b11)];
+        ultra.extend((0..5).map(|c| (2u8, 0b11u64 << (10 + 2 * c))));
+        ultra.extend((2..10).map(|p| (1u8, 1u64 << p)));
+        ultra.extend([(1u8, 1u64 << 20), (1u8, 1u64 << 21)]);
+        let caches = [(24u64 << 20, 0xF_FFFF)];
+        assert_eq!(low_power(&ultra, &caches), 0x30_0000);
+        // 22 processors, 20 left: preferred.
+        assert_eq!(without_low_power(0x3F_FFFF, 0x30_0000), Some(0xF_FFFF));
+        // Too few left for the console's processors, or none to leave: nothing.
+        assert_eq!(without_low_power(0x3_FFFF & !0xF, 0x3_0000), None);
+        assert_eq!(without_low_power(0xF_FFFF, 0x30_0000), None, "not among the process's");
+        assert_eq!(without_low_power(0xF_FFFF, 0), None);
+        // Raptor Lake 14700K: efficiency cores under the shared cache: none.
+        let mut raptor: Vec<(u8, u64)> = (0..8).map(|c| (1u8, 0b11u64 << (2 * c))).collect();
+        raptor.extend((16..28).map(|p| (0u8, 1u64 << p)));
+        assert_eq!(low_power(&raptor, &[(33 << 20, 0xFFF_FFFF)]), 0);
+        // One class (AMD): none.
+        let uniform: Vec<(u8, u64)> = (0..8).map(|c| (0u8, 0b11u64 << (2 * c))).collect();
+        assert_eq!(low_power(&uniform, &[(32 << 20, 0xFFFF)]), 0);
+        assert_eq!(low_power(&[], &[]), 0);
+    }
+
+    /// The recording threads by performance cores: the title's five at six
+    /// or fewer, six at eight without hyper-threading, eight with it or at
+    /// ten or more.
+    #[test]
+    fn recording_threads_fit_the_performance_cores() {
+        assert_eq!(recording_threads_for(4, 8), 5);
+        assert_eq!(recording_threads_for(6, 12), 5);
+        assert_eq!(recording_threads_for(8, 8), 6);
+        assert_eq!(recording_threads_for(8, 16), 8);
+        assert_eq!(recording_threads_for(7, 14), 6);
+        assert_eq!(recording_threads_for(10, 10), 8);
+    }
+
+    /// CPU set entries of 32 bytes: the ids of group 0's processors of the
+    /// mask, others and other types left out, a short entry ending the walk.
+    #[test]
+    fn cpu_set_ids_are_read_by_processor() {
+        let entry = |kind: u32, id: u32, group: u16, processor: u8| {
+            let mut e = vec![0u8; 32];
+            e[..4].copy_from_slice(&32u32.to_le_bytes());
+            e[4..8].copy_from_slice(&kind.to_le_bytes());
+            e[8..12].copy_from_slice(&id.to_le_bytes());
+            e[12..14].copy_from_slice(&group.to_le_bytes());
+            e[14] = processor;
+            e
+        };
+        let mut bytes = Vec::new();
+        for p in 0..6u8 {
+            bytes.extend(entry(0, 0x100 + u32::from(p), 0, p));
+        }
+        bytes.extend(entry(0, 0x200, 1, 2));
+        bytes.extend(entry(1, 0x300, 0, 3));
+        assert_eq!(cpu_set_ids(&bytes, 0b10_1101), vec![0x100, 0x102, 0x103, 0x105]);
+        bytes.extend([4, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(cpu_set_ids(&bytes, u64::MAX).len(), 6);
+    }
 
     #[test]
     fn a_recording_thread_goes_wide_onto_the_efficiency_cores_under_a_third_level_cache() {
