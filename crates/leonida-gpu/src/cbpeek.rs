@@ -160,4 +160,30 @@ mod tests {
         assert_eq!(line, "0x0=0x3f800000 (1) 0x8=?");
         assert_eq!(words(&[0x10], 0x10, |_| Some(0)), "");
     }
+
+    /// The peek is asked at both dispatch paths: the direct one and the
+    /// indirect one (after its compute bind succeeded), where the reflection
+    /// passes go.
+    #[test]
+    fn both_dispatch_paths_peek() {
+        let code = include_str!("draw.rs").replace("\r\n", "\n");
+        let body = |name: &str| {
+            let at = code.find(&format!("pub(crate) fn {name}(")).unwrap_or_else(|| panic!("{name} not found"));
+            let rest = &code[at..];
+            let end = ["\n    pub(crate) fn ", "\n    fn ", "\n    pub fn "]
+                .iter()
+                .filter_map(|m| rest[1..].find(m))
+                .min()
+                .unwrap_or(rest.len() - 1);
+            &rest[..end + 1]
+        };
+        for name in ["dispatch", "execute_indirect"] {
+            assert!(body(name).contains("crate::cbpeek::wanted()"), "{name} does not peek");
+        }
+        let indirect = body("execute_indirect");
+        let bind = indirect.find("DISPATCH => self.bind(list, p, true)").expect("indirect compute bind");
+        let gate = indirect[bind..].find("if !ran {").map(|i| i + bind).expect("ran test");
+        let peek = indirect.find("crate::cbpeek::wanted()").expect("peek");
+        assert!(peek > gate, "the indirect peek comes after the bind and its test");
+    }
 }

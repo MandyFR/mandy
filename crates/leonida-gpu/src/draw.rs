@@ -8563,6 +8563,13 @@ impl State {
             why("prepare failed");
             return false;
         }
+        // `LEONIDA_CB_PEEK`: as `dispatch` does; the reflection passes
+        // dispatch from indirect records, so a direct-only peek never sees them.
+        if kind == DISPATCH {
+            if let Some(peek) = crate::cbpeek::wanted() {
+                self.cb_peek(peek, p);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
