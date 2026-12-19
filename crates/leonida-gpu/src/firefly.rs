@@ -45,6 +45,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::host::HostList;
 
+pub(crate) mod temporal;
+
 /// The ratio over the brightest neighbour above which a pixel is clamped,
 /// when the switch gives none.
 pub(crate) const DEFAULT_K: f32 = 4.0;
