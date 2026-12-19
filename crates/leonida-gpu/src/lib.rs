@@ -75,6 +75,9 @@ mod firefly;
 /// The upscaler's resets counted by cause, and its inputs written to disk on
 /// demand (`LEONIDA_UPSCALER_INPUT_DUMP`, off by default).
 mod upscaler_dump;
+/// `leonida dlss-replay`: a capture of the upscaler's inputs given to DLSS
+/// again outside the game.
+pub mod dlss_replay;
 /// NVIDIA Reflex 2 Frame Warp, experimental, off by default.
 pub mod framewarp;
 pub mod rr;

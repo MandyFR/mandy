@@ -639,6 +639,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 causes,
                 flags: ctx_flags,
                 evaluated: result == ffx::OK,
+                dlss: None,
             },
         );
         // The list's run needs the context: destroyed only after it.

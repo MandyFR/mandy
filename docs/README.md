@@ -29,6 +29,7 @@ from source.
 | [pipeline-recipes.md](pipeline-recipes.md) | the shipped pipeline list, the first start, when it runs again, the file's format |
 | [environment-variables.md](environment-variables.md) | every `leonida.exe` subcommand and `LEONIDA_*` variable |
 | [dstorage-submit-benchmark.md](dstorage-submit-benchmark.md) | a DirectStorage submission benchmark |
+| [dlss-replay.md](dlss-replay.md) | `leonida dlss-replay`: a capture of the upscaler's inputs given to DLSS again outside the game |
 | [mandy-restore.md](mandy-restore.md) | (in French) the features of Mandy's earlier runtime and whether each is back in this version, with measurements |
 | [superpowers/specs/2026-12-10-launcher-sunrise-design.md](superpowers/specs/2026-12-10-launcher-sunrise-design.md) | the design notes of the launcher's look |
 

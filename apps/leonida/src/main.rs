@@ -298,6 +298,30 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// DLSS outside the game: the frames a capture of the upscaler's inputs wrote
+    /// (`LEONIDA_UPSCALER_INPUT_DUMP`) given in their order to a DLSS feature made with the game's parameters,
+    /// each output written as `frame-NNN-output.pfm` and `.json`, and `replay.json` (docs/dlss-replay.md).
+    /// NGX's model DLL as the game finds it (`LEONIDA_DLSS_PATH`, else `dlss\` beside this exe). Starts no game.
+    #[cfg(windows)]
+    DlssReplay {
+        /// The capture's folder (`upscaler-dumps\<time>-<n>`).
+        input: PathBuf,
+        /// Where the outputs go (made if missing).
+        output: PathBuf,
+        /// A folder of the same file names whose colour replaces the capture's (a colour changed off line).
+        #[arg(long, value_name = "DIR")]
+        color_from: Option<PathBuf>,
+        /// The preset (A to O, or NGX's number): else the capture's, else `LEONIDA_DLSS_PRESET` (K).
+        #[arg(long)]
+        preset: Option<String>,
+        /// The quality (dlaa, quality, balanced, performance, ultra-performance, ultra-quality, or 0 to 5):
+        /// else the capture's, else the one the sizes give.
+        #[arg(long)]
+        quality: Option<String>,
+        /// The render size the feature is made for, WxH: else the capture's, else its largest render size.
+        #[arg(long, value_name = "WxH", value_parser = leonida_gpu::dlss_replay::parse_size)]
+        feature_render: Option<[u32; 2]>,
+    },
     /// NVIDIA's shader heap for the game, through a driver profile of Mandy's own ("Mandy (shader
     /// heap)"): 1 or 2 GiB instead of the driver's 512 MiB, against device losses (0x887A0005) with ray
     /// tracing. Without an option: what applies now (reads only). Writing needs an administrator prompt.
@@ -493,6 +517,26 @@ fn main() -> Result<()> {
             recommend::run(exe.as_deref(), apply, decline, heap)
         }
         Command::ZipLogs => ziplogs::run(),
+        #[cfg(windows)]
+        Command::DlssReplay { input, output, color_from, preset, quality, feature_render } => {
+            let options = leonida_gpu::dlss_replay::Options { input, output, color_from, preset, quality, feature_render };
+            let summary = leonida_gpu::dlss_replay::run(&options).map_err(anyhow::Error::msg)?;
+            for line in &summary.lines {
+                println!("{line}");
+            }
+            println!(
+                "dlss-replay: {} frames, {} evaluated, {} feature(s) made; outputs BLAKE3 {} ({})",
+                summary.frames,
+                summary.evaluated,
+                summary.features,
+                summary.outputs_hash,
+                options.output.join("replay.json").display()
+            );
+            if summary.evaluated != summary.frames {
+                anyhow::bail!("{} of {} frames were not evaluated", summary.frames - summary.evaluated, summary.frames);
+            }
+            Ok(())
+        }
         Command::FgTools { json } => mods::fg_tools_report(json),
         #[cfg(windows)]
         Command::NvProfile {

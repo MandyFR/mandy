@@ -216,6 +216,11 @@ fn frames() -> Option<u32> {
     })
 }
 
+/// Whether `LEONIDA_UPSCALER_INPUT_DUMP` is on.
+pub(crate) fn on() -> bool {
+    frames().is_some()
+}
+
 /// The data folder (`LEONIDA_DATA_DIR`, else its default), else the
 /// working folder.
 fn base() -> PathBuf {
@@ -308,6 +313,56 @@ pub(crate) struct Sent {
     pub(crate) flags: u32,
     /// Whether the upscaler's evaluation succeeded.
     pub(crate) evaluated: bool,
+    /// DLSS's: what its feature and evaluation were given beyond the
+    /// title's description, for `leonida dlss-replay` ([`crate::dlss_replay`]).
+    pub(crate) dlss: Option<DlssSent>,
+}
+
+/// What a DLSS evaluation was given that the title's description does not
+/// say: the frame's JSON `"dlss"` object.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DlssSent {
+    /// The render size the feature was made for (the subrect is the
+    /// dispatch's render size).
+    pub(crate) feature_render: [u32; 2],
+    pub(crate) perf_quality: i32,
+    pub(crate) preset: u32,
+    pub(crate) create_flags: i32,
+    pub(crate) auto_exposure: bool,
+    /// Ray Reconstruction's feature evaluated (not Super Resolution's).
+    pub(crate) ray_reconstruction: bool,
+    /// The colour given was clamped (`LEONIDA_UPSCALER_FIREFLY_CLAMP`): the
+    /// dumped colour is the title's, before.
+    pub(crate) firefly_clamp: bool,
+    /// The title's reactive mask given as the bias mask (`LEONIDA_DLSS_REACTIVE`).
+    pub(crate) bias_mask: bool,
+    pub(crate) exposure_given: bool,
+    /// The frame time sent.
+    pub(crate) frame_ms: f32,
+    /// The output's `DXGI_FORMAT`.
+    pub(crate) output_format: u32,
+}
+
+impl DlssSent {
+    pub(crate) fn json(&self) -> String {
+        format!(
+            "{{ \"feature_render\": [{}, {}], \"perf_quality\": {}, \"preset\": {}, \"create_flags\": {}, \
+             \"auto_exposure\": {}, \"ray_reconstruction\": {}, \"firefly_clamp\": {}, \"bias_mask\": {}, \
+             \"exposure_given\": {}, \"frame_ms\": {}, \"output_format\": {} }}",
+            self.feature_render[0],
+            self.feature_render[1],
+            self.perf_quality,
+            self.preset,
+            self.create_flags,
+            self.auto_exposure,
+            self.ray_reconstruction,
+            self.firefly_clamp,
+            self.bias_mask,
+            self.exposure_given,
+            json_f32(self.frame_ms),
+            self.output_format,
+        )
+    }
 }
 
 fn read<T: Copy>(desc: *const u8, offset: usize) -> T {
@@ -480,7 +535,7 @@ fn meta(desc: *const u8, sent: &Sent, take: Take, frame: u64) -> String {
          \"jitter_sent\": {},\n  \"vectors_scale_title\": {},\n  \"vectors_scale_sent\": {},\n  \"reset_title\": {},\n  \
          \"reset_sent\": {},\n  \"reset_causes\": [{}],\n  \"frame_ms\": {},\n  \"pre_exposure\": {},\n  \
          \"camera_near\": {},\n  \"camera_far\": {},\n  \"camera_fov_vertical\": {},\n  \"view_space_to_meters\": {},\n  \
-         \"context_flags\": {},\n  \"dispatch_flags\": {},\n  \"matrices\": null",
+         \"context_flags\": {},\n  \"dispatch_flags\": {},\n  \"dlss\": {},\n  \"matrices\": null",
         take.session,
         take.index,
         sent.upscaler,
@@ -505,6 +560,7 @@ fn meta(desc: *const u8, sent: &Sent, take: Take, frame: u64) -> String {
         json_f32(read(desc, 0x1A8)),
         sent.flags,
         read::<u32>(desc, 0x1AC),
+        sent.dlss.map_or_else(|| "null".to_owned(), |d| d.json()),
     )
 }
 

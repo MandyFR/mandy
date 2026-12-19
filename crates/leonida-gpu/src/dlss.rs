@@ -1021,6 +1021,58 @@ fn preset_name(preset: u32) -> String {
 pub fn prepare() -> Result<String, String> {
     let _zone = leonida_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
+    let preset = preset();
+    let negate_jitter = parse_negate_jitter(std::env::var("LEONIDA_DLSS_JITTER").ok().as_deref());
+    let (core, model, layout, rr_missing) = start(host.device.as_raw(), preset, negate_jitter)?;
+    // Said at the start, with the other DLSS lines.
+    reactive_wanted();
+    crate::firefly::settings();
+    if crate::rr::asked() {
+        match &rr_missing {
+            None => tracing::info!("DLSS Ray Reconstruction: available (LEONIDA_DLSS_RR / dlss_rr asks for it)"),
+            Some(why) => tracing::warn!("DLSS Ray Reconstruction asked for but not available, DLSS Super Resolution runs: {why}"),
+        }
+    }
+    Ok(format!(
+        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
+        model.as_deref().unwrap_or("none (the program's own)"),
+        preset_name(preset),
+        layout.name,
+        if negate_jitter { ", jitter negated (LEONIDA_DLSS_JITTER=negate)" } else { "" }
+    ))
+}
+
+/// NGX made ready on `device` (a live `ID3D12Device`) with `preset`, the
+/// way [`prepare`] does it for the host device, for [`crate::dlss_replay`]:
+/// the line to print.
+pub(crate) fn prepare_on(device: *mut c_void, preset: u32) -> Result<String, String> {
+    let (core, model, layout, _) = start(device, preset, false)?;
+    Ok(format!(
+        "NGX core {core}, model folder {}, preset {}, parameter maps with {}",
+        model.as_deref().unwrap_or("none (the program's own)"),
+        preset_name(preset),
+        layout.name,
+    ))
+}
+
+/// The preset `LEONIDA_DLSS_PRESET` asks, as the game reads it.
+pub(crate) fn preset_asked() -> u32 {
+    preset()
+}
+
+/// A preset's letter or number, as [`parse_preset`] reads it.
+pub(crate) fn preset_of(value: &str) -> Result<u32, String> {
+    parse_preset(Some(value)).map_err(|v| format!("\"{v}\" is no preset NGX has (A to O, or 0 to 15)"))
+}
+
+/// Loads NGX's core, initialises it on `device`, checks that DLSS is there
+/// and the parameter maps' layout, and keeps it ([`NGX`]): the core's path,
+/// the model folder, the layout and why ray reconstruction cannot run.
+fn start(
+    device: *mut c_void,
+    preset: u32,
+    negate_jitter: bool,
+) -> Result<(String, Option<String>, Layout, Option<String>), String> {
     let (module, core) = load_core()?;
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
     let get_capability = export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
@@ -1085,7 +1137,7 @@ pub fn prepare() -> Result<String, String> {
             NGX_ENGINE_CUSTOM,
             c"1.0".as_ptr().cast(),
             data.as_ptr(),
-            host.device.as_raw(),
+            device,
             NGX_VERSION_API,
             info,
         )
@@ -1128,8 +1180,6 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LEONIDA_DLSS_PATH unset")
         ));
     }
-    let preset = preset();
-    let negate_jitter = parse_negate_jitter(std::env::var("LEONIDA_DLSS_JITTER").ok().as_deref());
     let _ = NGX.set(Ngx {
         capability: get_capability,
         allocate,
@@ -1142,22 +1192,7 @@ pub fn prepare() -> Result<String, String> {
         negate_jitter,
         rr_missing: rr_missing.clone(),
     });
-    // Said at the start, with the other DLSS lines.
-    reactive_wanted();
-    crate::firefly::settings();
-    if crate::rr::asked() {
-        match &rr_missing {
-            None => tracing::info!("DLSS Ray Reconstruction: available (LEONIDA_DLSS_RR / dlss_rr asks for it)"),
-            Some(why) => tracing::warn!("DLSS Ray Reconstruction asked for but not available, DLSS Super Resolution runs: {why}"),
-        }
-    }
-    Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
-        model.as_deref().unwrap_or("none (the program's own)"),
-        preset_name(preset),
-        layout.name,
-        if negate_jitter { ", jitter negated (LEONIDA_DLSS_JITTER=negate)" } else { "" }
-    ))
+    Ok((core, model, layout, rr_missing))
 }
 
 /// `LEONIDA_DLSS_JITTER=negate`, as [`leonida_core::switch::word`] reads it.
@@ -1592,6 +1627,43 @@ fn make_feature(
     auto_exposure: bool,
     rr: bool,
 ) -> Option<Feature> {
+    make_feature_for(ngx, ctx.flags, list, render, output, auto_exposure, rr, None)
+}
+
+/// Super Resolution's creation flags for a context's FidelityFX flags.
+fn create_flags(ctx_flags: u32, auto_exposure: bool) -> i32 {
+    let mut flags = 0;
+    if ctx_flags & FFX_HDR != 0 {
+        flags |= DLSS_IS_HDR;
+    }
+    if ctx_flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
+        flags |= DLSS_MV_LOW_RES;
+    }
+    if ctx_flags & FFX_MV_JITTERED != 0 {
+        flags |= DLSS_MV_JITTERED;
+    }
+    if ctx_flags & FFX_DEPTH_INVERTED != 0 {
+        flags |= DLSS_DEPTH_INVERTED;
+    }
+    if auto_exposure {
+        flags |= DLSS_AUTO_EXPOSURE;
+    }
+    flags
+}
+
+/// [`make_feature`] for a context's flags `ctx_flags`; `quality`, where
+/// given, in place of the one the sizes' ratio gives ([`perf_quality`]).
+#[allow(clippy::too_many_arguments)]
+fn make_feature_for(
+    ngx: &Ngx,
+    ctx_flags: u32,
+    list: *mut c_void,
+    render: [u32; 2],
+    output: [u32; 2],
+    auto_exposure: bool,
+    rr: bool,
+    quality: Option<i32>,
+) -> Option<Feature> {
     let _zone = leonida_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
@@ -1601,23 +1673,8 @@ fn make_feature(
         return None;
     }
     let map = Map { params, layout: ngx.layout };
-    let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
-    let mut flags = 0;
-    if ctx.flags & FFX_HDR != 0 {
-        flags |= DLSS_IS_HDR;
-    }
-    if ctx.flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
-        flags |= DLSS_MV_LOW_RES;
-    }
-    if ctx.flags & FFX_MV_JITTERED != 0 {
-        flags |= DLSS_MV_JITTERED;
-    }
-    if ctx.flags & FFX_DEPTH_INVERTED != 0 {
-        flags |= DLSS_DEPTH_INVERTED;
-    }
-    if auto_exposure {
-        flags |= DLSS_AUTO_EXPOSURE;
-    }
+    let quality = quality.unwrap_or_else(|| quality_for(render, output));
+    let flags = create_flags(ctx_flags, auto_exposure);
     map.set_u32(c"CreationNodeMask", 1);
     map.set_u32(c"VisibilityNodeMask", 1);
     map.set_u32(c"Width", render[0]);
@@ -1662,7 +1719,8 @@ fn make_feature(
     // (What the feature takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
     let memory = |when| {
-        if let Some(host) = crate::host::host() {
+        // (Not made here where there is none yet: the replay's process.)
+        if let Some(host) = crate::host::host_if_initialized() {
             host.log_video_memory(when);
         }
     };
@@ -1670,7 +1728,7 @@ fn make_feature(
     // The card's own memory in use by the system's count around the
     // creation: what the feature takes (NGX allocates it then), said with
     // the feature (other threads may allocate meanwhile: an estimate).
-    let own_used = || crate::host::host().and_then(|h| h.video_memory_groups()).map(|[own, _]| own[1]);
+    let own_used = || crate::host::host_if_initialized().and_then(|h| h.video_memory_groups()).map(|[own, _]| own[1]);
     let before = own_used();
     // SAFETY: an open host list, a map of the core's and its out pointer.
     let kind = if rr { NGX_FEATURE_RAY_RECONSTRUCTION } else { NGX_FEATURE_SUPER_SAMPLING };
@@ -2150,27 +2208,25 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 map.set_pointer(c"WorldToViewMatrix", kept[0].as_ptr().cast());
                 map.set_pointer(c"ViewToClipMatrix", kept[1].as_ptr().cast());
             }
-            map.set_resource(c"Color", color);
-            map.set_resource(c"Output", out);
-            map.set_resource(c"Depth", depth);
-            map.set_resource(c"MotionVectors", vectors);
-            map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
-            if reactive_wanted() {
-                // Null where this frame has none: the feature's parameters
-                // keep what an earlier evaluation set.
-                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", mask.unwrap_or(std::ptr::null_mut()));
-            }
-            map.set_f32(c"Jitter.Offset.X", jitter[0]);
-            map.set_f32(c"Jitter.Offset.Y", jitter[1]);
-            map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-            map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
-            map.set_i32(c"Reset", i32::from(reset));
-            map.set_f32(c"Sharpness", 0.0);
-            map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
-            map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", usable_pre_exposure(pre_exposure));
-            map.set_f32(c"DLSS.Exposure.Scale", 1.0);
-            map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+            set_evaluation(
+                &map,
+                &Evaluation {
+                    color,
+                    output: out,
+                    depth,
+                    vectors,
+                    exposure: exposure.unwrap_or(std::ptr::null_mut()),
+                    // Null where this frame has none: the feature's
+                    // parameters keep what an earlier evaluation set.
+                    bias_mask: reactive_wanted().then(|| mask.unwrap_or(std::ptr::null_mut())),
+                    jitter,
+                    scale,
+                    reset,
+                    render,
+                    pre_exposure,
+                    frame_ms,
+                },
+            );
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
             feature.history.evaluated(dispatch, result);
@@ -2183,6 +2239,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         // NGX left the list in a state of its own.
         state.after_foreign(list);
+        // Whether ray reconstruction's feature is the one evaluated last.
+        let mut rr_used = rr.is_some();
         if rr.is_some() {
             if succeeded(result) {
                 crate::rr::evaluated();
@@ -2197,6 +2255,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     (result, reset) = evaluate(&sr, None);
                     state.after_foreign(list);
                     feature = sr;
+                    rr_used = false;
                 }
             }
         }
@@ -2215,6 +2274,22 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 causes: causes.get(),
                 flags: ctx.flags,
                 evaluated: succeeded(result),
+                // Only while a capture can be asked (read once a run).
+                dlss: crate::upscaler_dump::on().then(|| crate::upscaler_dump::DlssSent {
+                    feature_render: feature.render,
+                    perf_quality: quality_for(feature.render, feature.output),
+                    preset: if rr_used { rr_preset() } else { ngx.preset },
+                    create_flags: create_flags(ctx.flags, feature.auto_exposure),
+                    auto_exposure: feature.auto_exposure,
+                    ray_reconstruction: rr_used,
+                    firefly_clamp: clamped.is_some(),
+                    bias_mask: reactive_wanted() && mask.is_some(),
+                    exposure_given: exposure.is_some(),
+                    frame_ms,
+                    // SAFETY: the output's live host texture.
+                    output_format: unsafe { ID3D12Resource::from_raw_borrowed(&out) }
+                        .map_or(0, |r| unsafe { r.GetDesc() }.Format.0 as u32),
+                }),
             },
         );
         // The list's run needs the feature: released only after it.
@@ -2278,6 +2353,105 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
     }
     code
+}
+
+/// What one evaluation is given beside its feature (and ray
+/// reconstruction's guides): the game's dispatch and the replay
+/// ([`crate::dlss_replay`]) set the same parameters through
+/// [`set_evaluation`].
+pub(crate) struct Evaluation {
+    pub(crate) color: *mut c_void,
+    pub(crate) output: *mut c_void,
+    pub(crate) depth: *mut c_void,
+    pub(crate) vectors: *mut c_void,
+    /// Null: none (the feature finds the exposure).
+    pub(crate) exposure: *mut c_void,
+    /// The current colour's bias mask, where it is given at all.
+    pub(crate) bias_mask: Option<*mut c_void>,
+    pub(crate) jitter: [f32; 2],
+    /// A 0 is sent as 1.
+    pub(crate) scale: [f32; 2],
+    pub(crate) reset: bool,
+    pub(crate) render: [u32; 2],
+    /// The title's; sent as [`usable_pre_exposure`] leaves it.
+    pub(crate) pre_exposure: f32,
+    pub(crate) frame_ms: f32,
+}
+
+fn set_evaluation(map: &Map, e: &Evaluation) {
+    map.set_resource(c"Color", e.color);
+    map.set_resource(c"Output", e.output);
+    map.set_resource(c"Depth", e.depth);
+    map.set_resource(c"MotionVectors", e.vectors);
+    map.set_resource(c"ExposureTexture", e.exposure);
+    if let Some(mask) = e.bias_mask {
+        map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", mask);
+    }
+    map.set_f32(c"Jitter.Offset.X", e.jitter[0]);
+    map.set_f32(c"Jitter.Offset.Y", e.jitter[1]);
+    map.set_f32(c"MV.Scale.X", if e.scale[0] == 0.0 { 1.0 } else { e.scale[0] });
+    map.set_f32(c"MV.Scale.Y", if e.scale[1] == 0.0 { 1.0 } else { e.scale[1] });
+    map.set_i32(c"Reset", i32::from(e.reset));
+    map.set_f32(c"Sharpness", 0.0);
+    map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", e.render[0]);
+    map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", e.render[1]);
+    map.set_f32(c"DLSS.Pre.Exposure", usable_pre_exposure(e.pre_exposure));
+    map.set_f32(c"DLSS.Exposure.Scale", 1.0);
+    map.set_f32(c"FrameTimeDeltaInMsec", e.frame_ms);
+}
+
+/// A Super Resolution feature made outside the game, on a list of
+/// [`crate::dlss_replay`]'s, with the parameters the game's dispatch would
+/// give it: released when dropped (NGX made ready by [`prepare_on`]).
+pub(crate) struct Replayed {
+    feature: Feature,
+    /// What it was made with: the perf-quality value and creation flags.
+    pub(crate) quality: i32,
+    pub(crate) flags: i32,
+}
+
+impl Replayed {
+    /// Made on `list` (an open `ID3D12GraphicsCommandList`, whose
+    /// recording it joins) for the context flags `ctx_flags`, as
+    /// [`make_feature`] makes it.
+    pub(crate) fn make(
+        list: *mut c_void,
+        ctx_flags: u32,
+        render: [u32; 2],
+        output: [u32; 2],
+        auto_exposure: bool,
+        quality: Option<i32>,
+    ) -> Result<Self, String> {
+        let ngx = NGX.get().ok_or("NGX is not ready")?;
+        let quality = quality.unwrap_or_else(|| quality_for(render, output));
+        let feature = {
+            let _held = lock();
+            make_feature_for(ngx, ctx_flags, list, render, output, auto_exposure, false, Some(quality))
+        }
+        .ok_or("NGX made no feature (its error is in the log)")?;
+        Ok(Self { feature, quality, flags: create_flags(ctx_flags, auto_exposure) })
+    }
+
+    /// One evaluation recorded into `list`: NGX's result.
+    pub(crate) fn evaluate(&self, list: *mut c_void, e: &Evaluation) -> u32 {
+        let Some(ngx) = NGX.get() else { return FFX_ERROR };
+        let map = Map { params: self.feature.params as *mut Params, layout: ngx.layout };
+        let _held = lock();
+        set_evaluation(&map, e);
+        // SAFETY: an open list, a live feature and its map.
+        unsafe { (ngx.evaluate)(list, self.feature.handle as *const c_void, map.params, std::ptr::null()) }
+    }
+}
+
+/// A dispatch's frame time as [`sane_inputs`] leaves it with the switch on
+/// (the replay's, for a capture that did not record what was sent).
+pub(crate) fn sane_frame_ms(frame_ms: f32) -> f32 {
+    sanitized([0.0; 2], [1.0; 2], frame_ms).0.2
+}
+
+/// The perf-quality value the game gives a feature of these sizes.
+pub(crate) fn quality_for(render: [u32; 2], output: [u32; 2]) -> i32 {
+    perf_quality(render[0] as f32 / output[0].max(1) as f32)
 }
 
 /// What `LEONIDA_DLSS_SANE_INPUTS` leaves of a dispatch's jitter, motion
