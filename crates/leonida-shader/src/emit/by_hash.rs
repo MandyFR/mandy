@@ -675,7 +675,52 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
+    if h == CULL_RAY_BINNING && cull_exact() {
+        return Some(CULL_EXACT_RULE);
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
+}
+
+/// CS_RayBudgeting_Cull_RayBinning (in [`STRIPPED_GONE`] and [`IDLE_LDS_READS`]): one console
+/// wave of 64 lanes a group (8 x 8 pixels), which bins its rays in 8 dwords of LDS with no
+/// `s_barrier` (lanes 0..7 zero them, every kept ray adds to its direction's, lanes 0..7 add
+/// them to the tile's counts). On a host of 32-lane waves it takes the form without its three
+/// early-outs (0x1a8, 0xba4, 0xbbc; marks kept), and the two host waves meet around its LDS
+/// accesses. [`cull_exact`] runs it as [`CULL_EXACT_RULE`] instead.
+const CULL_RAY_BINNING: u64 = 0x03e3e26783a5799b;
+
+/// The form [`cull_exact`] gives [`CULL_RAY_BINNING`]: two console lanes to a host thread, so
+/// that one host wave is the console's whole wave and nothing of it is left out or split.
+const CULL_EXACT_RULE: Rule = Rule::LanePairs;
+
+/// The variable of [`cull_exact`].
+pub const CULL_EXACT: &str = "LEONIDA_CULL_EXACT";
+
+#[cfg(test)]
+thread_local! {
+    /// [`cull_exact`] for a test on this thread, where set.
+    pub(super) static TEST_CULL_EXACT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_CULL_EXACT` (`1` or `on`, any case; off by default): CS_RayBudgeting_Cull_RayBinning
+/// ([`CULL_RAY_BINNING`]) on a host of 32-lane waves as the console runs it ([`CULL_EXACT_RULE`])
+/// rather than in the form without its early-outs, for an A/B of what that form decides (which
+/// pixels' rays are culled, bit 29 of their word, and the tile's ray counts). Where the rule
+/// does not translate the program it takes its form as before. Not one of the translator's
+/// switches (`crate::SWITCHES`): only that program's key takes it, through its rule
+/// ([`rules_for`]).
+pub fn cull_exact() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CULL_EXACT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var(CULL_EXACT).is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on")
+        })
+    })
 }
 
 /// [`rules_for`] of a program no table names.
@@ -1717,5 +1762,88 @@ mod tiled_shadow_tests {
         for h in SHADOWS {
             assert!(stripped_gone_of(h), "{h:#018x}");
         }
+    }
+}
+
+#[cfg(test)]
+mod cull_exact_tests {
+    use super::{CULL_EXACT_RULE, CULL_RAY_BINNING, Rule, TEST_CULL_EXACT, idle_lds_reads_of, rule_of, rules_digest, stripped_gone_of};
+
+    /// `f` with [`super::cull_exact`] at `on` on this thread, as it was again after.
+    fn with_cull_exact<R>(on: bool, f: impl FnOnce() -> R) -> R {
+        crate::ir::scoped(&TEST_CULL_EXACT, Some(on), f)
+    }
+
+    /// Off, the program keeps its lists and no rule; on, it takes lane pairs, and no other
+    /// program changes.
+    #[test]
+    fn the_switch_gives_lane_pairs_to_its_one_program() {
+        assert_eq!(CULL_EXACT_RULE, Rule::LanePairs);
+        with_cull_exact(false, || {
+            assert_eq!(rule_of(CULL_RAY_BINNING), None);
+            assert!(stripped_gone_of(CULL_RAY_BINNING));
+            assert!(idle_lds_reads_of(CULL_RAY_BINNING));
+        });
+        with_cull_exact(true, || {
+            assert_eq!(rule_of(CULL_RAY_BINNING), Some(Rule::LanePairs));
+            // (the lists stay: they only act in a stripped form, which lane pairs leave unused
+            // unless they refuse the program)
+            assert!(stripped_gone_of(CULL_RAY_BINNING));
+            assert!(idle_lds_reads_of(CULL_RAY_BINNING));
+            // its neighbours in the lists keep what they had
+            assert_eq!(rule_of(0x119ee96f602f1668), None);
+            assert_eq!(rule_of(0xd7db57731ada919b), Some(Rule::LanePairs));
+        });
+    }
+
+    /// The switch marks the key of its one program, only when on; every other program's
+    /// digest is the same either way.
+    #[test]
+    fn the_switch_keys_only_its_program() {
+        let digest = |h: u64, on: bool| {
+            with_cull_exact(on, || rules_digest(h, None, Default::default(), true, None))
+        };
+        assert_ne!(digest(CULL_RAY_BINNING, true), digest(CULL_RAY_BINNING, false));
+        for h in [0x119ee96f602f1668, 0x55679a0547649d0b, 0xd7db57731ada919b, 0x0123_4567_89ab_cdef] {
+            assert_eq!(digest(h, true), digest(h, false), "{h:016x}");
+        }
+    }
+
+    /// Over the user's own carved shader (`LEONIDA_CORPUS_DIR`, `<work>/shaders/dxbc`; ignored by
+    /// default, it needs the game's files): on a 32-lane host the switch gives the program
+    /// its lane pairs, one host wave with no meeting, which the DXIL validator takes. Run with
+    /// `cargo test -p leonida-shader cull_exact -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "reads the user's carved shaders (LEONIDA_CORPUS_DIR)"]
+    fn the_program_translates_with_the_switch() {
+        let Some(dir) = std::env::var_os("LEONIDA_CORPUS_DIR") else {
+            eprintln!("SKIP: LEONIDA_CORPUS_DIR is not set");
+            return;
+        };
+        let path = std::path::Path::new(&dir).join("_sr_tracing_CS_RayBudgeting_Cull_RayBinning_7e56ad0f_Wrapped.dxbc");
+        let Ok(bytes) = std::fs::read(&path) else {
+            eprintln!("SKIP: no {}", path.display());
+            return;
+        };
+        let c = super::Container::parse(&bytes).expect("container");
+        assert_eq!(super::hash(&c), CULL_RAY_BINNING);
+        let run = |on: bool| {
+            crate::ir::scoped(&crate::emit::lower::TEST_HOST_WAVE32, Some(true), || {
+                with_cull_exact(on, || crate::emit::translate(&bytes))
+            })
+        };
+        let off = run(false).expect("the form without early-outs");
+        let on = run(true).expect("lane pairs");
+        let mut v = crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref())
+            .unwrap_or_else(|e| panic!("no DXIL validator (set LEONIDA_DXIL): {e}"));
+        for (name, s) in [("off", &off), ("on", &on)] {
+            let mut copy = s.dxil.clone();
+            v.validate(&mut copy).unwrap_or_else(|e| panic!("{name}: DXIL validation failed: {e}"));
+            println!("{name}: {} bytes of DXIL, LDS meetings {:?}", s.dxil.len(), s.lds_meetings);
+        }
+        assert_ne!(off.dxil, on.dxil, "the switch changes the translation");
+        // (off, two host waves that meet around the bins; on, one host wave: no meeting)
+        assert_ne!(off.lds_meetings, [0, 0]);
+        assert_eq!(on.lds_meetings, [0, 0]);
     }
 }
