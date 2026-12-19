@@ -128,6 +128,13 @@
 // - Then (0x2ad4-0x2ae8) v17 = -1.0 where the index is 0x3ff or v21 == -1, else v20; a hit with v17 > 0 is projected
 //   to the screen and an image read there (0x2af8 onward) [I: screen-space colour of the reflected point].
 
+// LEONIDA_HLSL_COMMITTED_GUARD (on): the committed hit getters are read only on a committed triangle hit, the
+// miss keeping the values it had (DXR defines them only on a hit). The build's `committed-unguarded` variant
+// defines it 0: the reads as they were before.
+#ifndef LEONIDA_HLSL_COMMITTED_GUARD
+#define LEONIDA_HLSL_COMMITTED_GUARD 1
+#endif
+
 #include "view_heap_layout.hlsli"
 
 static uint _158;
@@ -923,6 +930,31 @@ void comp_main()
                                             bool _1585;
                                             float _1586;
                                             uint _1587;
+#if LEONIDA_HLSL_COMMITTED_GUARD
+                                            if (_1569)
+                                            {
+                                                uint _1580 = _1538.CommittedStatus();
+                                                float _1582 = _1538.CommittedRayT();
+                                                _1585 = _1580 == 1u;
+                                                _1586 = _1582;
+                                                [branch]
+                                                if (_1585)
+                                                {
+                                                    uint _1583 = _1538.CommittedGeometryIndex();
+                                                    _1587 = _1583 << 8u;
+                                                }
+                                                else
+                                                {
+                                                    _1587 = 0u;
+                                                }
+                                            }
+                                            else
+                                            {
+                                                _1585 = false;
+                                                _1586 = 0.0f;
+                                                _1587 = 0u;
+                                            }
+#else
                                             if (_1569)
                                             {
                                                 uint _1580 = _1538.CommittedStatus();
@@ -938,6 +970,7 @@ void comp_main()
                                                 _1586 = 0.0f;
                                                 _1587 = 0u;
                                             }
+#endif
                                             uint _1590 = uint(_1585);
                                             uint _1591 = _1585 ? asuint(_1586) : _1316;
                                             // The walk's cap flag counts as a hit (0x1470, 0x1484), and the cap's
@@ -1264,6 +1297,31 @@ void comp_main()
                                                 bool _1913;
                                                 float _1914;
                                                 uint _1915;
+#if LEONIDA_HLSL_COMMITTED_GUARD
+                                                if (_1899)
+                                                {
+                                                    uint _1908 = _1868.CommittedStatus();
+                                                    float _1910 = _1868.CommittedRayT();
+                                                    _1913 = _1908 == 1u;
+                                                    _1914 = _1910;
+                                                    [branch]
+                                                    if (_1913)
+                                                    {
+                                                        uint _1911 = _1868.CommittedGeometryIndex();
+                                                        _1915 = _1911 << 8u;
+                                                    }
+                                                    else
+                                                    {
+                                                        _1915 = 0u;
+                                                    }
+                                                }
+                                                else
+                                                {
+                                                    _1913 = false;
+                                                    _1914 = 0.0f;
+                                                    _1915 = 0u;
+                                                }
+#else
                                                 if (_1899)
                                                 {
                                                     uint _1908 = _1868.CommittedStatus();
@@ -1279,6 +1337,7 @@ void comp_main()
                                                     _1914 = 0.0f;
                                                     _1915 = 0u;
                                                 }
+#endif
                                                 uint _1917 = _1913 ? _1915 : 0u;
                                                 uint _1918 = uint(_1913);
                                                 uint _1919 = _1913 ? asuint(_1914) : _1687;
@@ -1411,6 +1470,31 @@ void comp_main()
                                                             bool _1989;
                                                             float _1990;
                                                             uint _1991;
+#if LEONIDA_HLSL_COMMITTED_GUARD
+                                                            if (_1975)
+                                                            {
+                                                                uint _1984 = _1956.CommittedStatus();
+                                                                float _1986 = _1956.CommittedRayT();
+                                                                _1989 = _1984 == 1u;
+                                                                _1990 = _1986;
+                                                                [branch]
+                                                                if (_1989)
+                                                                {
+                                                                    uint _1987 = _1956.CommittedGeometryIndex();
+                                                                    _1991 = _1987 << 8u;
+                                                                }
+                                                                else
+                                                                {
+                                                                    _1991 = 0u;
+                                                                }
+                                                            }
+                                                            else
+                                                            {
+                                                                _1989 = false;
+                                                                _1990 = 0.0f;
+                                                                _1991 = 0u;
+                                                            }
+#else
                                                             if (_1975)
                                                             {
                                                                 uint _1984 = _1956.CommittedStatus();
@@ -1426,6 +1510,7 @@ void comp_main()
                                                                 _1990 = 0.0f;
                                                                 _1991 = 0u;
                                                             }
+#endif
                                                             _2809 = uint(_1989);
                                                             _2811 = _1939;
                                                             _2813 = _1989 ? asuint(_1990) : asuint(_1941);

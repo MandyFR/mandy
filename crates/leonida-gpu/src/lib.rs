@@ -52,6 +52,7 @@ pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 mod mipwaves;
+mod agetrim;
 mod mip_bias;
 pub mod mips;
 mod bufobj;
@@ -150,6 +151,7 @@ pub mod query;
 pub mod queue;
 mod queues;
 pub mod reflex;
+mod reflex_cpu;
 pub mod regions;
 mod residency;
 pub mod resource;

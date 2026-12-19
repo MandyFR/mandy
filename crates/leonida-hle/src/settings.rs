@@ -1862,7 +1862,7 @@ mod tests {
             ("reflection_quality", 1.0),
         ];
         let (after, s) = applied(opts, &title);
-        assert_eq!(after, [1.0, 1.0, 3.0, 2.0, 0.0, 2.0, 0.0, 3.0]);
+        assert_eq!(after, [1.0, 1.0, 3.0, 2.0, 0.0, 2.0, 1.0, 3.0]);
         assert_eq!(s.opts[at(&s.opts, "bvh_quality")].title, Some(2.0), "the console's own is still known");
     }
 

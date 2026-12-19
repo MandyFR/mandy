@@ -250,6 +250,23 @@ pub(crate) fn fed_inplace_avx2() -> bool {
     env_default_on(&ON, "LEONIDA_FED_INPLACE_AVX2", "the fed heap's writes in place by the wide AVX2 copy")
 }
 
+/// Whether, where the fed graphics heap is written in place with no lock of
+/// the feed's, each thread that counts what was written (the announcing
+/// thread, and the enqueueing thread for its batch's pieces; the helper
+/// threads count nothing) counts the ranges and bytes of the frame line and
+/// of the copy queue's minute line in a stripe of counters of its own, with
+/// plain loads and stores, instead of with locked adds on counters every
+/// announcing thread shares
+/// (`LEONIDA_FED_LIGHT_COUNTERS`, `crate::heapfeed` `Light`; off by default
+/// until measured in game, `1` turns it on). The counts read the same either
+/// way; the writes in flight, their store fence and the submissions' wait
+/// are not changed. Only with [`fed_inplace_unlocked`] in force (which
+/// [`fed_inplace_helpers`] brings).
+pub(crate) fn fed_light_counters() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_FED_LIGHT_COUNTERS", "the fed heap's unlocked writers count in stripes of their own, with no locked add")
+}
+
 /// Whether the fed graphics heap's card buffer is made in card memory the CPU
 /// maps and written in place at the title's announcements, with no upload
 /// memory, no copy-queue copy and no wait for one (`LEONIDA_FED_INPLACE`,
@@ -535,6 +552,17 @@ pub(crate) fn opt_list_reuse() -> bool {
     env_bool(&ON, "LEONIDA_OPT_LIST_REUSE", "command-list reset/recycle fast path")
 }
 
+/// Whether a host copy's refresh fills the write watch's answer into a list
+/// the copy keeps (`crate::watch::writes_into`, `Shadow::lend_asking_list`)
+/// instead of a new one at each asking (`LEONIDA_WATCH_LIST_REUSE`, on by
+/// default: the answer is the same; `0` turns it off for A/B). Adapted from
+/// a GPL-3.0 port (see docs/credits.md).
+#[inline]
+pub(crate) fn watch_list_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_WATCH_LIST_REUSE", "write-watch answers into a list each copy keeps")
+}
+
 #[inline]
 pub(crate) fn opt_release_held() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -782,6 +810,14 @@ pub(crate) fn card_heap_kinds() -> bool {
 pub(crate) fn copy_slab_reuse() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_asked(&ON, "LEONIDA_COPY_SLAB_REUSE", "small heaps of host copies, ranges cleared by the card and placed again")
+}
+
+/// Whether the buffers of prebuilt ray-tracing structures are 2 MiB instead
+/// of 4 on a small card, two to a heap of `crate::heaps::FIXED_HEAP`
+/// (`LEONIDA_RT_SLAB_2M`, `crate::rt`'s slabs; off by default).
+pub(crate) fn rt_slab_2m() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_RT_SLAB_2M", "2 MiB buffers of prebuilt ray-tracing structures on a small card")
 }
 
 /// Whether the lists' scratch chunks no list holds are bounded at 32 MiB on a
@@ -1257,6 +1293,19 @@ mod tests {
         if std::env::var_os("LEONIDA_FED_INPLACE_UNLOCKED").is_none() {
             assert!(!super::fed_inplace_unlocked(), "LEONIDA_FED_INPLACE_UNLOCKED is off by default");
         }
+    }
+
+    /// Off unless asked for, read through the switch reader of the
+    /// optimizations off by default (whose values `flag_asked` holds).
+    #[test]
+    fn the_fed_heaps_light_counters_are_off_unless_asked_for() {
+        if std::env::var_os("LEONIDA_FED_LIGHT_COUNTERS").is_none() {
+            assert!(!super::fed_light_counters(), "LEONIDA_FED_LIGHT_COUNTERS is off by default");
+        }
+        let source = include_str!("perf_flags.rs").replace("\r\n", "\n");
+        let from = source.find("\npub(crate) fn fed_light_counters() -> bool {\n").expect("the switch");
+        let switch = &source[from..from + source[from..].find("\n}\n").expect("its end")];
+        assert!(switch.contains("env_asked(&ON, \"LEONIDA_FED_LIGHT_COUNTERS\","), "{switch}");
     }
 
     /// (The values the other port's switch test holds, against ours.)

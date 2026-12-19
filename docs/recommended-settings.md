@@ -94,7 +94,7 @@ picture alone.
 | `rt_lod_light_shadows`, `shadow_long_shadows`, `volumetrics_raymarch_resolution_unclamped` | on | off |
 | `map_msaa` | on | off; never checked in a run on this layer |
 | `directional_screen_space_shadow_quality` | 2 | 0; reported to break the picture above it |
-| `async_compute_enabled` | off | on |
+| `async_compute_enabled` | on | on |
 | `water_quality` | high | 4, above high |
 | `volumetrics_quality` | medium | 4, above medium |
 | `directional_shadow_quality`, `local_shadow_quality`, `shadow_alpha_shadow_quality`, `shadow_grass_shadows`, `shadow_soft_shadows` | high | |
@@ -106,8 +106,8 @@ picture alone.
 | `texture_quality` | high | no reader of it was found in the title |
 | `vehicle_texture_limit` | ultra | |
 | `weapon_texture_limit`, `texture_streaming_quality`, `timecycle_quality`, `volumetrics_lighting_quality` | medium | |
-| `scaling_mode` | 1/1 | only without an upscaler |
-| `rt_directional_shadows` low, `rt_dynamic_shadows` on, `shadow_alpha_tinted_shadows` on, `shadow_particle_shadows` on, `vehicle_hd_count` 2, `damage_models_enabled` on, `motion_blur` on, `decoration_texture_shift` 0, `tree_tessellation_enabled` off, `vrs_enabled` off | as written | the same |
+| `rt_directional_shadows` low, `rt_dynamic_shadows` on, `shadow_alpha_tinted_shadows` on, `shadow_particle_shadows` on, `vehicle_hd_count` 2, `damage_models_enabled` on, `decoration_texture_shift` 0, `tree_tessellation_enabled` off | as written | the same |
+| `vrs_enabled` | on | off |
 
 Its cost and its picture have not been measured yet. On a card under 12 GB the launcher and F1 say it may be too
 heavy; it is still offered.

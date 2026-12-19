@@ -46,6 +46,13 @@
 // Not established: how often the console's cap of 0xfffe node tests is reached for this pass's rays (it would
 // show as rays counted there and not here).
 
+// LEONIDA_HLSL_COMMITTED_GUARD (on): the committed hit getters are read only on a committed triangle hit, the
+// miss keeping the values it had (DXR defines them only on a hit). The build's `committed-unguarded` variant
+// defines it 0: the reads as they were before.
+#ifndef LEONIDA_HLSL_COMMITTED_GUARD
+#define LEONIDA_HLSL_COMMITTED_GUARD 1
+#endif
+
 #include "view_heap_layout.hlsli"
 
 static bool _3734;
@@ -354,7 +361,15 @@ void comp_main()
                 }
                 site1_hit = site1_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                 site1_t = site1_q.CommittedRayT();
+#if LEONIDA_HLSL_COMMITTED_GUARD
+                [branch]
+                if (site1_hit)
+                {
+                    site1_front = site1_q.CommittedTriangleFrontFace();
+                }
+#else
                 site1_front = site1_q.CommittedTriangleFrontFace();
+#endif
             }
             // v28 (committed triangle), v25 (t), v18 (hit kind, its value at E on a miss), v33 (count: 0).
             _288 = _287;
