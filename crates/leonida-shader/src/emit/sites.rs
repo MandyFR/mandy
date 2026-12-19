@@ -119,9 +119,44 @@ pub fn host_ray_queries() -> bool {
     !software && (host & HOST_INITIALIZED == 0 || host & HOST_RAY_QUERIES != 0)
 }
 
-/// Guard all committed queries on affected Intel devices.
+/// Whether the committed hit's getters are read only where a ray query committed a triangle
+/// hit (`Lower::ray_committed`, the site walks' join): on an Intel card under Windows always,
+/// elsewhere with [`committed_guard_everywhere`] (on by default) wherever the host takes ray
+/// queries. DXR gives the committed status and RayT on a miss, but the instance, geometry,
+/// primitive, front face, barycentrics and matrix getters only on a committed hit; read on a
+/// miss and selected away after, their value is the driver's to choose and the read itself is
+/// outside the specification. Guarded, a lane that missed calls none of them and takes the
+/// same values the select gave it.
 pub(crate) fn committed_guard() -> bool {
     HOST_RT.load(std::sync::atomic::Ordering::Acquire) & HOST_COMMITTED_GUARD != 0
+        || committed_guard_everywhere() && host_ray_queries()
+}
+
+/// The variable of [`committed_guard_everywhere`].
+pub const COMMITTED_GUARD: &str = "LEONIDA_RT_COMMITTED_GUARD";
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`committed_guard_everywhere`] as if the variable said so.
+    pub(crate) static TEST_COMMITTED_GUARD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_RT_COMMITTED_GUARD` (on unless `0`, `off` or `false`, any case): the guard of
+/// [`committed_guard`] on every host, not only Intel's. Not one of the translator's switches
+/// (`crate::SWITCHES`): [`committed_guard`] is already in the keys of the programs with a
+/// site (`by_hash::rules_for`), the only ones it changes.
+pub fn committed_guard_everywhere() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_COMMITTED_GUARD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| committed_guard_value(std::env::var(COMMITTED_GUARD).ok().as_deref()))
+}
+
+/// [`committed_guard_everywhere`] for the variable's value `value` (`None`: unset).
+fn committed_guard_value(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
 }
 
 /// The variable of [`degenerate_normal`].
@@ -5513,6 +5548,30 @@ pub(crate) fn note(hash: u64, what: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `LEONIDA_RT_COMMITTED_GUARD`: on unless it says `0`, `off` or `false`.
+    #[test]
+    fn the_committed_guard_switch_is_on_unless_turned_off() {
+        assert!(committed_guard_value(None));
+        for on in ["1", "on", "", "yes", " 1 "] {
+            assert!(committed_guard_value(Some(on)), "{on:?}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", "False"] {
+            assert!(!committed_guard_value(Some(off)), "{off:?}");
+        }
+    }
+
+    /// Without the Intel flag (no host chosen in a test), the committed hit's getters are
+    /// guarded with the switch on wherever the host takes ray queries, and not with it off.
+    #[test]
+    fn the_committed_guard_follows_the_switch_on_every_host() {
+        assert_eq!(HOST_RT.load(std::sync::atomic::Ordering::Acquire) & HOST_COMMITTED_GUARD, 0);
+        let before = TEST_COMMITTED_GUARD.replace(Some(true));
+        assert_eq!(committed_guard(), host_ray_queries());
+        TEST_COMMITTED_GUARD.set(Some(false));
+        assert!(!committed_guard());
+        TEST_COMMITTED_GUARD.set(before);
+    }
 
     const BODY: Body = Body {
         c: 0x100,
