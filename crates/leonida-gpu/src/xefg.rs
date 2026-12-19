@@ -485,6 +485,9 @@ struct Meter {
     /// Frames tagged with a HUD-less picture of ours, drawn or copied at the back buffer's size.
     ours: u32,
     pauses: u32,
+    /// Presents whose status Intel's call did not give (`last_status` failed):
+    /// their pictures are not counted.
+    no_status: u32,
     sleep_ms: f64,
     sleep_longest_ms: f32,
 }
@@ -504,12 +507,15 @@ impl Meter {
             hudless: 0,
             ours: 0,
             pauses: 0,
+            no_status: 0,
             sleep_ms: 0.0,
             sleep_longest_ms: 0.0,
         }
     }
 
-    fn presented(&mut self, shown: u32) {
+    /// A present: `shown` the pictures its status says it showed, `None` where the
+    /// status could not be read.
+    fn presented(&mut self, shown: Option<u32>) {
         let now = std::time::Instant::now();
         if let Some(last) = self.last {
             let ms = now.duration_since(last).as_secs_f32() * 1000.0;
@@ -519,11 +525,14 @@ impl Meter {
         }
         self.last = Some(now);
         self.presents += 1;
-        self.shown += u64::from(shown.max(1));
+        match shown {
+            Some(shown) => self.shown += u64::from(shown.max(1)),
+            None => self.no_status += 1,
+        }
         let secs = now.duration_since(self.start).as_secs_f64();
         if secs >= 5.0 {
             tracing::info!(
-                "XeSS frame generation: {:.1} presents a second, {:.1} pictures shown; between presents longest {:.1} ms, {} over 50 ms, {} over 100 ms; {} without inputs, {} without a HUD-less picture, {} tagged with the copy before the interface composite, {} with a HUD-less picture of ours at the back buffer's size, {} paused; XeLL waited {:.1} ms a present, longest {:.1}",
+                "XeSS frame generation: {:.1} presents a second, {:.1} pictures shown; between presents longest {:.1} ms, {} over 50 ms, {} over 100 ms; {} without inputs, {} without a HUD-less picture, {} tagged with the copy before the interface composite, {} with a HUD-less picture of ours at the back buffer's size, {} paused, {} without a status; XeLL waited {:.1} ms a present, longest {:.1}",
                 f64::from(self.presents) / secs,
                 self.shown as f64 / secs,
                 self.longest_ms,
@@ -534,6 +543,7 @@ impl Meter {
                 self.hudless,
                 self.ours,
                 self.pauses,
+                self.no_status,
                 self.sleep_ms / f64::from(self.presents.max(1)),
                 self.sleep_longest_ms,
             );
@@ -986,6 +996,13 @@ pub(crate) fn before_present() {
     }
 }
 
+/// `LEONIDA_XEFG_STATUS_CHECK` (on; `0`: off): a present's status is used only where
+/// `xefgSwapChainGetLastPresentStatus` succeeded. Off: whatever it left, as before.
+fn status_check() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_XEFG_STATUS_CHECK"))
+}
+
 /// Right after the present call: what the present showed.
 pub(crate) fn after_present() {
     let mut running = held();
@@ -993,12 +1010,22 @@ pub(crate) fn after_present() {
     let Some(api) = api() else { return };
     let mut status = PresentStatus::default();
     // SAFETY: live contexts and room for the answer.
-    unsafe {
+    let read = unsafe {
         (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
-        (api.last_status)(r.fg, &mut status);
-    }
+        (api.last_status)(r.fg, &mut status)
+    };
     r.id = r.id.wrapping_add(1);
-    r.meter.presented(status.frames_presented);
+    // A status Intel's call did not give is not read: nothing counted from it, no failure said from it
+    // (`LEONIDA_XEFG_STATUS_CHECK`, on).
+    let known = read == SUCCESS || !status_check();
+    if !known {
+        status = PresentStatus::default();
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.fetch_add(1, Relaxed) < 3 {
+            tracing::warn!(result = read, "XeSS frame generation: the present's status could not be read; not counted");
+        }
+    }
+    r.meter.presented(known.then_some(status.frames_presented));
     // The next frame starts here on the presenting thread: XeLL's wait for it.
     sleep(api, r);
     if r.enabled && status.frame_gen_result < 0 {
@@ -1022,6 +1049,17 @@ pub(crate) fn after_present() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A present without a status counts as a present, its pictures not at all.
+    #[test]
+    fn a_present_without_a_status_counts_no_pictures() {
+        let mut m = Meter::new();
+        m.presented(None);
+        assert_eq!((m.presents, m.shown, m.no_status), (1, 0, 1));
+        m.presented(Some(0));
+        m.presented(Some(2));
+        assert_eq!((m.presents, m.shown, m.no_status), (3, 3, 1));
+    }
 
     /// The copies of the last frames are kept, the oldest let go in order.
     #[test]
