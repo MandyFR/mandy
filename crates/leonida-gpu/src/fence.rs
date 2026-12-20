@@ -5,6 +5,7 @@
 use std::ffi::c_void;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -33,6 +34,12 @@ struct Fence {
     /// Signalled whenever [`set`] publishes a new fence value so null-event
     /// blocking callers of `SetEventOnCompletion` wake without lost signals.
     changed: Condvar,
+    /// The highest value a queue `Signal` of the title's asked this fence
+    /// for ([`announce`], with [`covered_wait`] only; 0 otherwise), lowered
+    /// when the fence is moved back. A null-event wait for a value at or
+    /// below it is met by that signal's [`set`], whatever else is in the
+    /// air behind it.
+    announced: AtomicU64,
     /// Null-event callers inside the wait on `changed`, so tests can tell
     /// when a waiter has blocked. Changed only while holding `waiters`.
     #[cfg(test)]
@@ -58,6 +65,7 @@ pub(crate) extern "system" fn create(
         flags,
         waiters: Mutex::new(Vec::new()),
         changed: Condvar::new(),
+        announced: AtomicU64::new(0),
         #[cfg(test)]
         blocked: std::sync::atomic::AtomicUsize::new(0),
     });
@@ -175,6 +183,31 @@ extern "system" fn completed(this: This) -> u64 {
 pub(crate) fn value(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
+/// `LEONIDA_FENCE_COVERED_WAIT`, read once: a null-event wait for a value a
+/// queue signal already covers waits for that signal only, instead of
+/// settling every submission in the air first. Off by default.
+pub(crate) fn covered_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_FENCE_COVERED_WAIT"))
+}
+
+/// A queue of the title's was asked to signal `this` to `value`. Called
+/// before the signal is held, put behind flights or set, so whichever way
+/// it goes it reaches [`set`] after this. Only with [`covered_wait`].
+pub(crate) fn announce(this: This, value: u64) {
+    fence(this).announced.fetch_max(value, Ordering::AcqRel);
+}
+
+/// How long a covered null-event wait sleeps before it looks again whether
+/// the queue signal still covers its value (a fence moved back lowers it).
+const COVERED_SLICE: Duration = Duration::from_millis(2);
+
+/// The longest a covered null-event wait goes without settling. Only a
+/// safety net: a queue signal is set by the thread that lands flights
+/// without any settle, but should one stand somewhere nothing lands it,
+/// the wait settles as an uncovered one does and goes on waiting.
+const COVERED_MOST: Duration = Duration::from_millis(50);
+
 impl Fence {
     /// Blocks until `self.value` reaches at least `value` (`SetEventOnCompletion`
     /// with a null event handle). Invokes `settle` once without holding
@@ -196,12 +229,87 @@ impl Fence {
         self.blocked.fetch_sub(1, Ordering::Relaxed);
         S_OK
     }
+
+    /// Whether a queue signal already asked for brings the fence to `value`.
+    fn covered(&self, value: u64) -> bool {
+        self.announced.load(Ordering::Acquire) >= value
+    }
+
+    /// [`Self::wait_null_event_with`] for [`covered_wait`]: `settle` runs
+    /// only when no queue signal covers `value` ([`Self::covered`]). A
+    /// covered wait sleeps in slices of `slice`, and settles (once, without
+    /// holding `self.waiters`) as soon as a look finds the signal no longer
+    /// covers it or `most` has passed; after a settle it waits as the
+    /// uncovered wait does. Signals from [`set`] cannot be lost: the value
+    /// is looked at under `self.waiters` before every sleep.
+    fn wait_null_event_covered(
+        &self,
+        value: u64,
+        settle: impl FnOnce(),
+        slice: Duration,
+        most: Duration,
+    ) -> HRESULT {
+        if self.value.load(Ordering::Acquire) >= value {
+            return S_OK;
+        }
+        if !self.covered(value) {
+            return self.wait_null_event_with(value, settle);
+        }
+        let started = std::time::Instant::now();
+        let mut settle = Some(settle);
+        let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        self.blocked.fetch_add(1, Ordering::Relaxed);
+        loop {
+            let (guard, slept) = self
+                .changed
+                .wait_timeout_while(waiters, slice, |_| {
+                    self.value.load(Ordering::Acquire) < value
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            waiters = guard;
+            if !slept.timed_out() {
+                break;
+            }
+            if !self.covered(value) || started.elapsed() >= most {
+                drop(waiters);
+                if let Some(settle) = settle.take() {
+                    settle();
+                }
+                waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+                waiters = self
+                    .changed
+                    .wait_while(waiters, |_| self.value.load(Ordering::Acquire) < value)
+                    .unwrap_or_else(|e| e.into_inner());
+                break;
+            }
+        }
+        drop(waiters);
+        #[cfg(test)]
+        self.blocked.fetch_sub(1, Ordering::Relaxed);
+        S_OK
+    }
 }
 
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let _zone = leonida_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
     if event.is_null() {
+        if covered_wait() {
+            // A queue signal that covers `value` is set by the thread that
+            // lands flights as soon as those ahead of it have run: only a
+            // wait no signal covers settles everything in the air.
+            return fence.wait_null_event_covered(
+                value,
+                || {
+                    if crate::host::late() {
+                        crate::host::settle_for_fence();
+                    }
+                },
+                COVERED_SLICE,
+                COVERED_MOST,
+            );
+        }
         return fence.wait_null_event_with(value, || {
             // With submissions sent to the card and not waited for
             // (`crate::host::late`) the signal may be behind them: settle
@@ -225,6 +333,13 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    // Moved back: a signal asked for before no longer says the value will
+    // come. (Never announced without `covered_wait`.)
+    if fence.announced.load(Ordering::Relaxed) > value
+        && fence.value.load(Ordering::Relaxed) > value
+    {
+        fence.announced.fetch_min(value, Ordering::AcqRel);
+    }
     fence.value.store(value, Ordering::Release);
     wake_address((&raw const fence.value).cast());
     crate::framewaits::reached(this as usize, value);
@@ -480,6 +595,144 @@ mod tests {
             assert_eq!(hr, S_OK);
             signaller.join().unwrap();
         }
+    }
+
+    /// A thread in [`Fence::wait_null_event_covered`] for `target`, its
+    /// settles counted in `settles`.
+    fn spawn_covered(
+        f: &Arc<TestFence>,
+        target: u64,
+        most: Duration,
+        settles: &Arc<AtomicUsize>,
+    ) -> Waiter {
+        let f = Arc::clone(f);
+        let settles = Arc::clone(settles);
+        let (send, returned) = mpsc::channel();
+        std::thread::spawn(move || {
+            let hr = fence(f.ptr()).wait_null_event_covered(
+                target,
+                || {
+                    settles.fetch_add(1, Ordering::Relaxed);
+                },
+                COVERED_SLICE,
+                most,
+            );
+            let _ = send.send(hr);
+        });
+        Waiter { target, returned }
+    }
+
+    #[test]
+    fn covered_wait_waits_for_the_signal_without_settling() {
+        let f = Arc::new(TestFence::new(0));
+        announce(f.ptr(), 8);
+        let settles = Arc::new(AtomicUsize::new(0));
+        let waiter = spawn_covered(&f, 8, HANG_GUARD, &settles);
+        f.wait_until_blocked(1);
+        // Several slices go by: the signal still covers it, nothing settles.
+        std::thread::sleep(COVERED_SLICE * 10);
+        waiter.assert_blocked();
+        set(f.ptr(), 5);
+        Waiter::short_while();
+        waiter.assert_blocked();
+        set(f.ptr(), 8);
+        waiter.assert_returns_ok();
+        assert_eq!(settles.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn uncovered_wait_settles_once_then_waits() {
+        let f = Arc::new(TestFence::new(0));
+        announce(f.ptr(), 3);
+        let settles = Arc::new(AtomicUsize::new(0));
+        let waiter = spawn_covered(&f, 5, HANG_GUARD, &settles);
+        f.wait_until_blocked(1);
+        assert_eq!(settles.load(Ordering::Relaxed), 1);
+        set(f.ptr(), 3);
+        Waiter::short_while();
+        waiter.assert_blocked();
+        set(f.ptr(), 5);
+        waiter.assert_returns_ok();
+        assert_eq!(settles.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn covered_wait_settles_once_the_signal_is_lowered() {
+        let f = Arc::new(TestFence::new(4));
+        announce(f.ptr(), 9);
+        let settles = Arc::new(AtomicUsize::new(0));
+        let waiter = spawn_covered(&f, 8, HANG_GUARD, &settles);
+        f.wait_until_blocked(1);
+        assert_eq!(settles.load(Ordering::Relaxed), 0);
+        // Moved back: the signal asked for no longer covers 8.
+        set(f.ptr(), 2);
+        assert!(!fence(f.ptr()).covered(8));
+        let start = std::time::Instant::now();
+        while settles.load(Ordering::Relaxed) == 0 {
+            assert!(
+                start.elapsed() < HANG_GUARD,
+                "the lowered wait never settled"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        waiter.assert_blocked();
+        set(f.ptr(), 8);
+        waiter.assert_returns_ok();
+        assert_eq!(settles.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn covered_wait_settles_after_the_longest_wait() {
+        let f = Arc::new(TestFence::new(0));
+        announce(f.ptr(), 5);
+        let settles = Arc::new(AtomicUsize::new(0));
+        let waiter = spawn_covered(&f, 5, Duration::from_millis(20), &settles);
+        let start = std::time::Instant::now();
+        while settles.load(Ordering::Relaxed) == 0 {
+            assert!(
+                start.elapsed() < HANG_GUARD,
+                "the covered wait never settled"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        waiter.assert_blocked();
+        set(f.ptr(), 5);
+        waiter.assert_returns_ok();
+        assert_eq!(settles.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn covered_wait_loses_no_signal_between_check_and_wait() {
+        let f = Arc::new(TestFence::new(0));
+        for round in 1..=64u64 {
+            announce(f.ptr(), round);
+            let f_s = Arc::clone(&f);
+            let signaller = std::thread::spawn(move || set(f_s.ptr(), round));
+            let hr = fence(f.ptr()).wait_null_event_covered(
+                round,
+                || panic!("covered: no settle"),
+                COVERED_SLICE,
+                HANG_GUARD,
+            );
+            assert_eq!(hr, S_OK);
+            signaller.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn announce_keeps_the_highest_and_only_a_move_back_lowers_it() {
+        let f = TestFence::new(0);
+        announce(f.ptr(), 7);
+        announce(f.ptr(), 4);
+        assert!(fence(f.ptr()).covered(7));
+        // A forward move below what was asked keeps it.
+        set(f.ptr(), 3);
+        set(f.ptr(), 5);
+        assert!(fence(f.ptr()).covered(7));
+        // A move back lowers it to the new value.
+        set(f.ptr(), 1);
+        assert!(!fence(f.ptr()).covered(2));
+        assert!(fence(f.ptr()).covered(1));
     }
 
     #[test]
