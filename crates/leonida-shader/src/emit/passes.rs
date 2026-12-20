@@ -61,9 +61,9 @@ switch!(
     /// `LEONIDA_FLM3`: not exact. The zero test of the console's legacy multiply (`0 * x = 0`) is
     /// left out where no infinity or NaN is seen to reach it, with inputs, constants, textures and
     /// buffers supposed finite; the programs of `by_hash::sound_legacy_muls` keep it unless bounds
-    /// prove it useless. (Off in the unit tests, which compare exact forms, but where one
-    /// asks for it.)
-    flm3_enabled, with_flm3, "LEONIDA_FLM3", !cfg!(test)
+    /// prove it useless. Off by default since 2.1.3: speckled dark asphalt under headlights
+    /// appeared with it in 2.1.0; `1` turns it on.
+    flm3_enabled, with_flm3, "LEONIDA_FLM3", false
 );
 switch!(
     /// `LEONIDA_FLM_FMAD`: the bounds of [`with_sound_legacy_muls`] for every program.
