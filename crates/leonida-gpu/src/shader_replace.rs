@@ -91,6 +91,20 @@ struct Binding {
     /// resource kind 16, in the records of `PSV0` version 1 and later; a raw
     /// SRV by its type).
     structure: bool,
+    /// DXIL's resource kind (the view's dimension), in the records of `PSV0` version 1 and later.
+    resource_kind: Option<u32>,
+}
+
+impl Binding {
+    /// Whether the binding is a view of the promoted table view shape `shape` ([`PromotedTable`]):
+    /// a raw view (SRV type 4, UAV type 7) exactly for the raw shape, a typed one (3, 6) for the
+    /// others, and the same dimension where the record gives one. (`PSV0` does not say whether a
+    /// view is read as integers.)
+    fn has_shape(&self, shape: u8) -> bool {
+        let kind = shape & !SHAPE_INTEGER;
+        let raw = matches!(self.kind, 4 | 7);
+        raw == (kind == SHAPE_RAW) && self.resource_kind.is_none_or(|k| k == u32::from(kind))
+    }
 }
 
 /// DXIL's resource kind of a `RaytracingAccelerationStructure`.
@@ -170,6 +184,9 @@ struct File {
     heap: bool,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
+    /// The bindings its `.cbvs`, `.srvs`, `.tsrvs` and `.tuavs` files declare ([`Promoted`]);
+    /// none without them.
+    promoted: Option<Promoted>,
     /// Same program and interface compiled for the 2M-slot descriptor heap.
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
@@ -282,6 +299,230 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+/// The first register of a promoted root view: `b<PROMOTED_BASE + k> space1` for a constant
+/// view, `t<PROMOTED_BASE + k> space1` for a buffer's bytes ([`Promoted`]). Every root view of
+/// the translation's is below it (the title's root parameters) or one of ours from
+/// `sites::SLOT_RTAS` on.
+pub(crate) const PROMOTED_BASE: u8 = 128;
+
+/// The register space of a replacement's one-descriptor table views ([`Promoted::tables`]).
+pub(crate) const PROMOTED_TABLE_SPACE: u32 = 2;
+
+/// The shape of a raw buffer view (DXIL's resource kind of a `ByteAddressBuffer`), and the bit
+/// of a shape that says the view is read as integers ([`PromotedTable::shape`]).
+pub(crate) const SHAPE_RAW: u8 = 11;
+const SHAPE_INTEGER: u8 = 0x80;
+
+/// The root SRVs one replacement may declare: `t128` to `t143`, a two-bit field each in the
+/// dword of shifts.
+const PROMOTED_SRVS: u8 = 16;
+
+/// What a replacement binds beyond the translation's interface, by the files beside its
+/// container (`<hash>.<stage>.cbvs`, `.srvs`, `.tsrvs`, `.tuavs`): views of the title's tables
+/// bound by the host at each draw or dispatch, so that the code reads them without looking them
+/// up in the table lists (`t<SLOT_TABLES>`). A replacement without those files has none, and no
+/// translation has any.
+///
+/// Each file has one view a line (decimal numbers, `#` begins a comment), named by the title's
+/// root parameter of its table and its entry there (a descriptor of 32 bytes):
+/// - `.cbvs`: `<b> <table> <entry>`: the constant view, as the root CBV `b<b> space1` (b from
+///   [`PROMOTED_BASE`]);
+/// - `.srvs`: `<t> <table> <entry> <bytes>`: the bytes of the buffer view (at least `bytes` of
+///   them read, 16 to 65,536), as the raw root SRV `t<t> space1` (t from [`PROMOTED_BASE`],
+///   [`PROMOTED_SRVS`] at most);
+/// - `.tsrvs`, `.tuavs`: `<t|u> <table> <entry> <shape>`: the view, as `t<t>` or `u<u>` in
+///   [`PROMOTED_TABLE_SPACE`] (one descriptor of a table), the shape the program declares it
+///   with ([`shape`]).
+///
+/// A root SRV is bound on 16 bytes, and a raw table view begins up to 12 bytes before the
+/// title's (as every raw view of the heap: `leonida_shader::emit::SLOT_SHIFTS`): the program adds
+/// those bytes, which it reads from one user-data dword (`shift <dword>` in any of `.srvs`,
+/// `.tsrvs`, `.tuavs`; `leonida_shader::emit::USER_PROMOTED_SHIFTS`), two bits each, the bytes
+/// over 4: root SRV `t<128 + k>` at field k (bits 2k and 2k + 1), raw table SRV `t<n>` at field
+/// 15 - n, raw table UAV `u<n>` at field 15 - b - n, b one past the highest raw table SRV's
+/// register (0 without one). The layout of another port's replacements, kept so that their
+/// sources build unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Promoted {
+    pub(crate) cbvs: Vec<PromotedRoot>,
+    pub(crate) srvs: Vec<PromotedRoot>,
+    /// The table SRVs, then the table UAVs, in their files' order.
+    pub(crate) tables: Vec<PromotedTable>,
+    /// The user-data dword of the shifts, where a raw view needs it.
+    pub(crate) shift_dword: Option<u32>,
+}
+
+/// A root view of [`Promoted`]: its register, the title's root parameter of its table, its
+/// entry there, and (an SRV's) the bytes the program reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PromotedRoot {
+    pub(crate) reg: u8,
+    pub(crate) table: u8,
+    pub(crate) entry: u32,
+    pub(crate) bytes: u32,
+}
+
+/// A table view of [`Promoted`]: its register (an unordered access view's with `uav`), the
+/// title's root parameter of its table and its entry there, its shape ([`shape`]), and the field
+/// of the dword of shifts it has (a raw view's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PromotedTable {
+    pub(crate) reg: u8,
+    pub(crate) uav: bool,
+    pub(crate) table: u8,
+    pub(crate) entry: u32,
+    pub(crate) shape: u8,
+    pub(crate) shift_field: Option<u8>,
+}
+
+impl PromotedTable {
+    /// A raw buffer view.
+    pub(crate) fn raw(&self) -> bool {
+        self.shape & !SHAPE_INTEGER == SHAPE_RAW
+    }
+}
+
+impl Promoted {
+    /// Whether the dword of shifts is read: a root SRV or a raw table view.
+    fn needs_shifts(&self) -> bool {
+        !self.srvs.is_empty() || self.tables.iter().any(PromotedTable::raw)
+    }
+
+    /// The fields of the raw table views, and the checks of the whole: a dword of shifts where
+    /// one is read, and no two views on one field.
+    fn finish(&mut self) -> Result<(), String> {
+        if self.needs_shifts() && self.shift_dword.is_none() {
+            return Err("a root SRV or a raw table view, and no `shift <dword>` line".to_owned());
+        }
+        let srv_fields =
+            self.tables.iter().filter(|t| !t.uav && t.raw()).map(|t| t.reg + 1).max().unwrap_or(0);
+        let mut taken = [false; 16];
+        for s in &self.srvs {
+            taken[usize::from(s.reg - PROMOTED_BASE)] = true;
+        }
+        for t in self.tables.iter_mut().filter(|t| t.raw()) {
+            let below = if t.uav { srv_fields } else { 0 };
+            let field = 15u8.checked_sub(below).and_then(|f| f.checked_sub(t.reg)).ok_or_else(|| {
+                format!("raw table view {}{} has no field of the dword of shifts", if t.uav { 'u' } else { 't' }, t.reg)
+            })?;
+            if std::mem::replace(&mut taken[usize::from(field)], true) {
+                return Err(format!(
+                    "raw table view {}{} and another view share field {field} of the dword of shifts",
+                    if t.uav { 'u' } else { 't' },
+                    t.reg
+                ));
+            }
+            t.shift_field = Some(field);
+        }
+        Ok(())
+    }
+
+    /// Adds the lines of the file `ext` (`cbvs`, `srvs`, `tsrvs` or `tuavs`) of text `text`.
+    fn read(&mut self, ext: &str, text: &str) -> Result<(), String> {
+        let mut any = false;
+        for (n, line) in text.lines().enumerate() {
+            let line = line.split('#').next().unwrap_or_default().trim();
+            if line.is_empty() {
+                continue;
+            }
+            let bad = |what: &str| format!("line {}: {what}", n + 1);
+            let words: Vec<&str> = line.split_whitespace().collect();
+            if let ["shift", dword] = words.as_slice() {
+                if ext == "cbvs" {
+                    return Err(bad("a `shift` line in a .cbvs file"));
+                }
+                let dword: u32 = dword.parse().map_err(|_| bad("a dword of shifts that is not a decimal number"))?;
+                if dword >= 64 {
+                    return Err(bad("a dword of shifts past the 64 a root signature holds"));
+                }
+                if self.shift_dword.is_some_and(|d| d != dword) {
+                    return Err(bad("another dword of shifts than the files' before"));
+                }
+                self.shift_dword = Some(dword);
+                continue;
+            }
+            let number = |at: usize, what: &str| -> Result<u32, String> {
+                words.get(at).and_then(|w| w.parse().ok()).ok_or_else(|| bad(&format!("{what} is not a decimal number")))
+            };
+            let reg = number(0, "the register")?;
+            let table = u8::try_from(number(1, "the root parameter")?).map_err(|_| bad("a root parameter past 255"))?;
+            let entry = number(2, "the entry")?;
+            match ext {
+                "cbvs" | "srvs" => {
+                    let wanted = if ext == "cbvs" { 3 } else { 4 };
+                    if words.len() != wanted {
+                        return Err(bad(&format!("not {wanted} numbers")));
+                    }
+                    let most = if ext == "cbvs" { u8::MAX - PROMOTED_BASE } else { PROMOTED_SRVS - 1 };
+                    let reg = u8::try_from(reg)
+                        .ok()
+                        .filter(|r| r.checked_sub(PROMOTED_BASE).is_some_and(|k| k <= most))
+                        .ok_or_else(|| bad(&format!("register {reg} out of {PROMOTED_BASE}..={}", PROMOTED_BASE + most)))?;
+                    let bytes = if ext == "srvs" { number(3, "the bytes read")? } else { 0 };
+                    if ext == "srvs" && !(16..=65_536).contains(&bytes) {
+                        return Err(bad("bytes read out of 16..=65536"));
+                    }
+                    let list = if ext == "cbvs" { &mut self.cbvs } else { &mut self.srvs };
+                    if list.iter().any(|v| v.reg == reg) {
+                        return Err(bad(&format!("register {reg} declared twice")));
+                    }
+                    list.push(PromotedRoot { reg, table, entry, bytes });
+                }
+                _ => {
+                    if words.len() != 4 {
+                        return Err(bad("not a register, a root parameter, an entry and a shape"));
+                    }
+                    let uav = ext == "tuavs";
+                    let reg = u8::try_from(reg).map_err(|_| bad("a register past 255"))?;
+                    let shape = shape(words[3]).ok_or_else(|| bad(&format!("unknown shape `{}`", words[3])))?;
+                    if self.tables.iter().any(|t| t.uav == uav && t.reg == reg) {
+                        return Err(bad(&format!("register {reg} declared twice")));
+                    }
+                    self.tables.push(PromotedTable { reg, uav, table, entry, shape, shift_field: None });
+                }
+            }
+            any = true;
+        }
+        if !any {
+            return Err("it declares no view".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// The shape a promoted table view's line names: DXIL's resource kind of the view the program
+/// declares (`raw` a `ByteAddressBuffer`, `buf` a typed buffer, `tex1d` to `tex2darray` the
+/// textures), [`SHAPE_INTEGER`] added for one read as integers (a `u` after the name).
+fn shape(word: &str) -> Option<u8> {
+    let (name, integer) = match word.strip_suffix('u') {
+        Some(name) => (name, SHAPE_INTEGER),
+        _ => (word, 0),
+    };
+    let kind = match name {
+        "raw" if integer == 0 => SHAPE_RAW,
+        "buf" => 10,
+        "tex1d" => 1,
+        "tex2d" => 2,
+        "tex3d" => 4,
+        "texcube" => 5,
+        "tex1darray" => 6,
+        "tex2darray" => 7,
+        _ => return None,
+    };
+    Some(kind | integer)
+}
+
+/// The extensions of the files of a replacement's promoted bindings ([`Promoted`]), in the order
+/// they are read (the table SRVs before the table UAVs, whose fields follow theirs).
+const PROMOTED_FILES: [&str; 4] = ["cbvs", "srvs", "tsrvs", "tuavs"];
+
+/// The promoted bindings of the replacement of program `hash` of `stage`, read beside it
+/// ([`Promoted`]), if it is used and has any: what the host pipeline binds for it beside the
+/// translation's interface (`pipeline::host`).
+pub(crate) fn promoted(hash: &str, stage: &str) -> Option<&'static Promoted> {
+    entry(hash, stage).and_then(|f| f.promoted.as_ref())
+}
+
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
@@ -294,77 +535,91 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
 /// or 16) cannot make their pipelines, so there the translation runs. RDNA (32
 /// and 64) and NVIDIA (32) take them. A test keeps the list in step with the
 /// sources.
-const WAVE32_ONLY: [u64; 71] = [
-    0x002e_93a6_cc2a_a355,
-    0x0273_7aba_304c_298a,
-    0x07c9_3bfb_77fe_cebb,
-    0x0873_f80d_d84a_3c5c,
-    0x08e5_0a38_1bf0_a55d,
-    0x0908_c3a8_5098_c08c,
-    0x0e64_f14f_ae06_0d04,
-    0x0f93_82de_7390_1605,
-    0x0fa0_a1fc_b90a_8d21,
-    0x1250_dc06_56b3_c091,
-    0x1782_9ac7_1aab_4e8d,
-    0x2219_25bf_9ed4_e06e,
-    0x22f3_f0f7_4693_bff9,
-    0x2561_af95_77c4_7289,
-    0x306e_8053_bb5c_7b83,
-    0x32ed_072b_9f84_5048,
-    0x3592_426e_3e91_42d8,
-    0x36f0_4a4e_d0ad_1d9b,
-    0x381e_f164_94cc_782d,
-    0x3adb_6fc8_6da1_1a5b,
-    0x3d12_1c93_c7f9_a057,
-    0x41d9_4341_5588_0e8a,
-    0x43ce_3255_529b_200a,
-    0x47c4_6db3_87f3_0d7e,
-    0x4e81_6e1e_f600_ddcf,
-    0x51ad_a146_938b_49a2,
-    0x534b_3645_dd34_4ab2,
-    0x559d_9f01_84e1_5fe3,
-    0x5f13_c955_0dc4_ab39,
-    0x645f_9200_02a6_a43f,
-    0x693d_1d78_7d4a_22eb,
-    0x6d7f_e774_5ab9_c6d8,
-    0x7ec1_22fc_9eed_f367,
-    0x8137_8347_8ebb_80e6,
-    0x8816_46f6_29ed_5b13,
-    0x8e5d_070d_8d47_93ea,
-    0x96cc_b14e_f981_fd85,
-    0x9701_445d_b7a7_e2f9,
-    0x9ac4_b1d1_24bf_5473,
-    0x9ad3_5778_22ed_8af2,
-    0xa1b2_0bc4_7e3c_9597,
-    0xa25e_d0e3_d4d5_21ba,
-    0xa41f_0b55_3a07_e79d,
-    0xa74a_0746_279f_960d,
-    0xa96b_b7e1_9625_fc8d,
-    0xaeb9_3e08_8825_0bd3,
-    0xafee_a48b_bb99_13ad,
-    0xb0f7_1128_0e29_8008,
-    0xb1e1_f8b5_8b12_a8bb,
-    0xb1eb_5db3_61c1_0621,
-    0xb58e_b3ca_6ee4_6427,
-    0xb8f3_f797_9d6b_bc50,
-    0xbe1e_7049_f0bd_75d0,
-    0xbe59_cd59_3738_e557,
-    0xc078_2359_1d4c_66c0,
-    0xc2d3_fdef_fa83_9418,
-    0xc446_97c4_f620_d86e,
-    0xca91_c139_2fd0_98a4,
-    0xcaf9_6a32_2914_5fa6,
-    0xd50c_03da_6d93_5d87,
-    0xd5f6_125b_5272_3fc9,
-    0xdbdb_f362_9872_7135,
-    0xe8c9_6235_8d86_2e3f,
-    0xe9c3_9e7e_fe3c_508d,
-    0xeae3_498e_6553_afa8,
-    0xf22a_76fc_b967_ee59,
-    0xf607_780a_a8e5_02d0,
-    0xf656_e96a_62bb_116b,
-    0xf76a_be01_1ea6_78b3,
-    0xfb51_5ca9_5d69_4c18,
+const WAVE32_ONLY: [u64; 85] = [
+    0x002e_93a6_cc2a_a355,
+    0x0273_7aba_304c_298a,
+    0x07c9_3bfb_77fe_cebb,
+    0x0873_f80d_d84a_3c5c,
+    0x08e5_0a38_1bf0_a55d,
+    0x0908_c3a8_5098_c08c,
+    0x0e64_f14f_ae06_0d04,
+    0x0f93_82de_7390_1605,
+    0x0fa0_a1fc_b90a_8d21,
+    0x1171_43a2_78e9_a631,
+    0x11bb_ed94_ee7a_3243,
+    0x1250_dc06_56b3_c091,
+    0x1782_9ac7_1aab_4e8d,
+    0x2219_25bf_9ed4_e06e,
+    0x22f3_f0f7_4693_bff9,
+    0x2561_af95_77c4_7289,
+    0x2dc3_64df_5d32_78b8,
+    0x306e_8053_bb5c_7b83,
+    0x32ed_072b_9f84_5048,
+    0x34fb_51b8_a031_2e82,
+    0x3592_426e_3e91_42d8,
+    0x36f0_4a4e_d0ad_1d9b,
+    0x381e_f164_94cc_782d,
+    0x3adb_6fc8_6da1_1a5b,
+    0x3d12_1c93_c7f9_a057,
+    0x41d9_4341_5588_0e8a,
+    0x43ce_3255_529b_200a,
+    0x47c4_6db3_87f3_0d7e,
+    0x488b_12f5_81b3_7bfc,
+    0x4e81_6e1e_f600_ddcf,
+    0x51ad_a146_938b_49a2,
+    0x534b_3645_dd34_4ab2,
+    0x559d_9f01_84e1_5fe3,
+    0x5772_4872_8544_d74b,
+    0x5f13_c955_0dc4_ab39,
+    0x645f_9200_02a6_a43f,
+    0x693d_1d78_7d4a_22eb,
+    0x6d7f_e774_5ab9_c6d8,
+    0x731a_3917_1b56_8298,
+    0x776d_835d_a5ff_a646,
+    0x7ec1_22fc_9eed_f367,
+    0x8137_8347_8ebb_80e6,
+    0x8816_46f6_29ed_5b13,
+    0x8cb2_7ccf_2d50_c606,
+    0x8e5d_070d_8d47_93ea,
+    0x922e_1d0e_e1e1_9a85,
+    0x940c_2635_dc13_12f4,
+    0x96cc_b14e_f981_fd85,
+    0x9701_445d_b7a7_e2f9,
+    0x9ac4_b1d1_24bf_5473,
+    0x9ad3_5778_22ed_8af2,
+    0xa1b2_0bc4_7e3c_9597,
+    0xa25e_d0e3_d4d5_21ba,
+    0xa41f_0b55_3a07_e79d,
+    0xa74a_0746_279f_960d,
+    0xa96b_b7e1_9625_fc8d,
+    0xaeb9_3e08_8825_0bd3,
+    0xafee_a48b_bb99_13ad,
+    0xb0f7_1128_0e29_8008,
+    0xb1e1_f8b5_8b12_a8bb,
+    0xb1eb_5db3_61c1_0621,
+    0xb58e_b3ca_6ee4_6427,
+    0xb8f3_f797_9d6b_bc50,
+    0xbe1e_7049_f0bd_75d0,
+    0xbe59_cd59_3738_e557,
+    0xbe6c_e5d8_49d5_1127,
+    0xc078_2359_1d4c_66c0,
+    0xc2d3_fdef_fa83_9418,
+    0xc446_97c4_f620_d86e,
+    0xca91_c139_2fd0_98a4,
+    0xcaf9_6a32_2914_5fa6,
+    0xd50c_03da_6d93_5d87,
+    0xd5f6_125b_5272_3fc9,
+    0xdbdb_f362_9872_7135,
+    0xdf11_dcd0_12cd_7382,
+    0xe8c9_6235_8d86_2e3f,
+    0xe9c3_9e7e_fe3c_508d,
+    0xeae3_498e_6553_afa8,
+    0xf0c9_1b4d_2578_f5bf,
+    0xf22a_76fc_b967_ee59,
+    0xf607_780a_a8e5_02d0,
+    0xf656_e96a_62bb_116b,
+    0xf76a_be01_1ea6_78b3,
+    0xfb51_5ca9_5d69_4c18,
     0xffd9_788b_a9fe_c033,
 ];
 
@@ -374,10 +629,16 @@ const WAVE32_ONLY: [u64; 71] = [
 /// heap; everywhere else its translation runs.
 const FACE_RIG: u64 = 0x0aa7_9340_9479_4dbf;
 
+/// The volumetric fog and cloud upsample and composite (`577248728544d74b`). Its replacement, from
+/// another port, was written and measured on NVIDIA cards only; on any other its translation runs, as
+/// there.
+const NVIDIA_ONLY: u64 = 0x5772_4872_8544_d74b;
+
 /// What [`host_allows`] reads of the host.
 #[derive(Debug, Clone, Copy)]
 struct Host {
     amd: bool,
+    nvidia: bool,
     wine: bool,
     /// The widest wave, in lanes (0 before the host device is made, offline).
     max_wave: u32,
@@ -389,6 +650,7 @@ impl Host {
     fn now() -> Self {
         Self {
             amd: leonida_shader::emit::host_amd(),
+            nvidia: leonida_shader::emit::host_nvidia(),
             wine: crate::host::on_wine(),
             max_wave: leonida_shader::emit::host_max_wave(),
             null_slot: leonida_shader::emit::view_heap_limit(),
@@ -406,6 +668,9 @@ fn host_allows(hash: u64, stage: &str, host: &Host) -> bool {
     }
     if hash == FACE_RIG {
         return host.amd && host.wine && host.max_wave == 64 && host.null_slot == 999_999;
+    }
+    if hash == NVIDIA_ONLY && !host.nvidia {
+        return false;
     }
     !(WAVE32_ONLY.contains(&hash) && host.max_wave != 0 && host.max_wave < 32)
 }
@@ -466,11 +731,85 @@ pub fn open() -> Result<(), String> {
             leonida_shader::emit::set_replacements_used();
             // Before the files load: an edit while reading changes this, so it fails closed.
             let _ = READ_IDENTITY.set(folder_identity(&dir));
+            // The raw versions of the shadows' programs, only where they may be used.
+            if crate::raw_shadows::mode() != crate::raw_shadows::Mode::Off {
+                let _ = RAW.set(read_raw(&dir.join("raw")));
+            }
             read(&dir).map(compact)
         })
         .as_ref()
         .map(|_| ())
         .map_err(Clone::clone)
+}
+
+/// The raw versions of the shadows' programs (`raw/` of the folder, `crate::raw_shadows`), by
+/// hash: read by [`open`] only with `LEONIDA_RAW_SHADOWS` on.
+static RAW: OnceLock<HashMap<ReplacementHash, File>> = OnceLock::new();
+
+/// The usable compute containers of `dir` (and their 2,097,152-slot builds beside them), by hash.
+fn read_raw(dir: &Path) -> HashMap<ReplacementHash, File> {
+    let mut found = HashMap::new();
+    let mut refused = 0u64;
+    let mut paths: Vec<PathBuf> = match std::fs::read_dir(dir) {
+        Ok(entries) => entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect(),
+        Err(e) => {
+            tracing::warn!(folder = %dir.display(), "raw shadows: no raw programs ({e}); the shadows go as before");
+            return found;
+        }
+    };
+    paths.sort();
+    for path in paths {
+        match load(&path) {
+            Ok(((hash, "compute"), mut file)) => {
+                let wide = dir.join("heap-2097152").join(path.file_name().expect("a file"));
+                file.wide = load_variant(&wide, &file, "raw wide", &mut refused).map(Box::new);
+                found.insert(ReplacementHash::parse(&hash).expect("key() validated the hash"), file);
+            }
+            Ok(_) => {
+                refused += 1;
+                tracing::warn!(file = %path.display(), "raw shadows: not a compute program, not used");
+            }
+            Err(why) => {
+                refused += 1;
+                tracing::warn!(file = %path.display(), "raw shadows: refused: {why}");
+            }
+        }
+    }
+    tracing::info!(folder = %dir.display(), usable = found.len(), refused, "raw shadows: raw programs read");
+    found
+}
+
+/// Whether the raw programs were read ([`open`], with `LEONIDA_RAW_SHADOWS` on).
+pub(crate) fn raw_read() -> bool {
+    RAW.get().is_some_and(|raw| !raw.is_empty())
+}
+
+/// Whether every raw program of `group` was read.
+pub(crate) fn raw_ready(group: crate::raw_shadows::Group) -> bool {
+    RAW.get().is_some_and(|raw| {
+        group.hashes().all(|hash| ReplacementHash::parse(hash).is_some_and(|h| raw.contains_key(&h)))
+    })
+}
+
+/// The code of the raw version of program `hash` for a host pipeline whose stage binds what `host`
+/// declares (with `promoted`, its replacement's promoted bindings): its container for the host's
+/// view heap, or why it cannot run there (a binding the host does not declare, native 16-bit types
+/// on a device without them).
+pub(crate) fn raw_code(hash: &str, host: &HostShader, promoted: Option<&Promoted>) -> Result<&'static [u8], String> {
+    let file = ReplacementHash::parse(hash)
+        .and_then(|h| RAW.get()?.get(&h))
+        .ok_or_else(|| "no raw program read".to_owned())?;
+    let file = pick_heap_variant(file).ok_or_else(|| "no build of the raw program for this view heap".to_owned())?;
+    if let Some(why) = device_refusal(file.native_16bit, crate::host::native_16bit_ops()) {
+        return Err(why.to_owned());
+    }
+    let undeclared = file.bindings.iter().find(|b| {
+        b.upper < b.lower || b.upper - b.lower >= 256 || (b.lower..=b.upper).any(|r| !declared(host, promoted, b, r))
+    });
+    if let Some(b) = undeclared {
+        return Err(format!("it binds {b}, which the host does not declare ({})", interface(host)));
+    }
+    Ok(&file.bytes)
 }
 
 /// Whether a `LEONIDA_SHADER_REPLACE` value is an off value: `0`, `off` or
@@ -613,6 +952,9 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    let (bound, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths
+        .into_iter()
+        .partition(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| PROMOTED_FILES.contains(&e)));
     for path in paths {
         match load(&path) {
             Ok((key, file)) => {
@@ -675,6 +1017,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
+    promote(&mut files, bound, &mut refused);
     attach_variants(dir, &mut files, &mut refused);
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
@@ -682,6 +1025,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+        with_promoted_bindings = files.values().filter(|f| f.promoted.is_some()).count(),
         refused,
         "shader replacements: folder read"
     );
@@ -689,6 +1033,58 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
     }
     Ok(files)
+}
+
+/// Gives the containers of `files` the promoted bindings the files `paths` beside them declare
+/// ([`Promoted`]). A container whose files do not read, or declare what cannot be bound, is not
+/// used: its code reads those views and nothing else binds them.
+fn promote(files: &mut HashMap<(String, &'static str), File>, paths: Vec<PathBuf>, refused: &mut u64) {
+    let mut found: HashMap<(String, &'static str), Result<Promoted, String>> = HashMap::new();
+    let mut stray = Vec::new();
+    // (by extension, in [`PROMOTED_FILES`]'s order: the table UAVs' fields follow the SRVs')
+    for ext in PROMOTED_FILES {
+        for path in paths.iter().filter(|p| p.extension().is_some_and(|e| e == ext)) {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let Some((hash, stage, _)) = key(name, &format!(".{ext}")) else {
+                stray.push((path, "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.<extension>".to_owned()));
+                continue;
+            };
+            if !files.contains_key(&(hash.clone(), stage)) {
+                stray.push((path, format!("a declaration of bindings with no usable {hash}.{stage}.dxil beside it")));
+                continue;
+            }
+            let promoted = found.entry((hash, stage)).or_insert_with(|| Ok(Promoted::default()));
+            if let Ok(p) = promoted {
+                let read = std::fs::read_to_string(path)
+                    .map_err(|e| format!("unreadable: {e}"))
+                    .and_then(|text| p.read(ext, &text));
+                if let Err(why) = read {
+                    *promoted = Err(format!("{name}: {why}"));
+                }
+            }
+        }
+    }
+    for (path, why) in stray {
+        *refused += 1;
+        tracing::warn!(file = %path.display(), "shader replacement bindings refused: {why}");
+    }
+    for (key, promoted) in found {
+        match promoted.and_then(|mut p| p.finish().map(|()| p)) {
+            Ok(p) => {
+                if let Some(file) = files.get_mut(&key) {
+                    file.promoted = Some(p);
+                }
+            }
+            Err(why) => {
+                *refused += 1;
+                let name = files.remove(&key).map(|f| f.path.display().to_string()).unwrap_or_default();
+                tracing::warn!(
+                    "shader replacement refused: its promoted bindings: {why}; the replacement {name} is not used, \
+                     the translation is"
+                );
+            }
+        }
+    }
 }
 
 fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
@@ -699,6 +1095,7 @@ fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Opt
         Ok((_, mut variant)) => {
             variant.views.clone_from(&base.views);
             variant.interface.clone_from(&base.interface);
+            variant.promoted.clone_from(&base.promoted);
             variant.heap = base.heap;
             Some(variant)
         }
@@ -963,6 +1360,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         views: Vec::new(),
         heap: false,
         interface: None,
+        promoted: None,
         wide: None,
         od: None,
         unguarded: None,
@@ -1024,6 +1422,7 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
                 lower: word(at + 8)?,
                 upper: word(at + 12)?,
                 structure: stride >= 24 && word(at + 16)? == KIND_STRUCTURE,
+                resource_kind: if stride >= 24 { Some(word(at + 16)?) } else { None },
             })
         })
         .collect()
@@ -1036,13 +1435,35 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
 /// are raw views or, the layer's own, root descriptors), immediate samplers
 /// at `s<n> space0`. A structure binds only at a host structure's slot
 /// (`t<SLOT_RTAS + k>`), and nothing else does.
-fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
+///
+/// With `promoted` (the replacement's, [`Promoted`]): also its root views at `b/t<128+> space1`
+/// and its table views in [`PROMOTED_TABLE_SPACE`], each of the shape it declares.
+fn declared(host: &HostShader, promoted: Option<&Promoted>, b: &Binding, register: u32) -> bool {
     let root = |slots: &[u8]| b.space == ROOT_CBV_SPACE && u8::try_from(register).is_ok_and(|r| slots.contains(&r));
+    let promoted_root = |views: fn(&Promoted) -> &[PromotedRoot]| {
+        b.space == ROOT_CBV_SPACE
+            && promoted.is_some_and(|p| views(p).iter().any(|v| u32::from(v.reg) == register))
+    };
+    let table = |uav: bool| {
+        b.space == PROMOTED_TABLE_SPACE
+            && promoted.is_some_and(|p| {
+                p.tables.iter().any(|t| t.uav == uav && u32::from(t.reg) == register && b.has_shape(t.shape))
+            })
+    };
     match b.kind {
         2 => {
-            (b.space == USER_DATA_SPACE && register == 0 && host.user_data_dwords() > 0) || root(&host.root_cbvs)
+            (b.space == USER_DATA_SPACE && register == 0 && host.user_data_dwords() > 0)
+                || root(&host.root_cbvs)
+                || promoted_root(|p| &p.cbvs)
         }
-        4 => root(&host.root_srvs) && u8::try_from(register).is_ok_and(is_rtas_slot) == b.structure,
+        4 if b.space == PROMOTED_TABLE_SPACE => table(false),
+        4 => {
+            (root(&host.root_srvs) && u8::try_from(register).is_ok_and(is_rtas_slot) == b.structure)
+                || (!b.structure && promoted_root(|p| &p.srvs))
+        }
+        3 => table(false),
+        6 => table(true),
+        7 if b.space == PROMOTED_TABLE_SPACE => table(true),
         7 => root(&host.root_uavs),
         1 => b.space == SAMPLER_SPACE && (register as usize) < host.static_samplers.len(),
         _ => false,
@@ -1139,6 +1560,51 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
         }
     }
     Ok(with)
+}
+
+/// `host` with the user-data dword of the shifts of `promoted`'s raw views
+/// (`leonida_shader::emit::USER_PROMOTED_SHIFTS`), where it reads one: at the dword its files
+/// name, which no dword of the translation's may be (the root constants then cover it).
+fn with_shifts(mut host: HostShader, promoted: Option<&Promoted>) -> Result<HostShader, String> {
+    let Some(dword) = promoted.and_then(|p| p.shift_dword) else {
+        return Ok(host);
+    };
+    if let Some(u) = host.user_data.iter().find(|u| u.index == dword) {
+        return Err(format!(
+            "its dword of shifts {dword} is the translation's user data (root parameter {} {:?} dword {})",
+            u.slot, u.root, u.dword
+        ));
+    }
+    host.user_data.push(UserData {
+        index: dword,
+        slot: 0,
+        root: RootType::Other(leonida_shader::emit::USER_PROMOTED_SHIFTS),
+        dword: 0,
+    });
+    Ok(host)
+}
+
+/// `promoted`'s bindings, for the log (nothing without any).
+fn promoted_text(promoted: Option<&Promoted>) -> String {
+    let Some(p) = promoted else {
+        return String::new();
+    };
+    let roots = |class: char, views: &[PromotedRoot]| {
+        views.iter().map(|v| format!("{class}{}={}/{}", v.reg, v.table, v.entry)).collect::<Vec<_>>().join(",")
+    };
+    let tables = p
+        .tables
+        .iter()
+        .map(|t| format!("{}{}={}/{}", if t.uav { 'u' } else { 't' }, t.reg, t.table, t.entry))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "; promoted: root CBVs space1 [{}], root SRVs space1 [{}], table views space{PROMOTED_TABLE_SPACE} [{tables}], \
+         shifts at dword {:?}",
+        roots('b', &p.cbvs),
+        roots('t', &p.srvs),
+        p.shift_dword
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1268,7 +1734,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         );
         return None;
     }
-    let with = match with_views(host, &file.views) {
+    let with = match with_views(host, &file.views).and_then(|with| with_shifts(with, file.promoted.as_ref())) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -1283,7 +1749,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     };
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
-        (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
+        (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, file.promoted.as_ref(), b, r))).then_some(b)
     });
     if let Some(b) = undeclared {
         REFUSED.fetch_add(1, Relaxed);
@@ -1292,8 +1758,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             stage,
             file = %file.path.display(),
             "shader replacement refused: it binds {b}, which the host does not declare for this program (it \
-             declares: {}); the translation is used",
-            interface(&with)
+             declares: {}{}); the translation is used",
+            interface(&with),
+            promoted_text(file.promoted.as_ref()),
         );
         return None;
     }
@@ -1336,6 +1803,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         heap_structures = file.heap,
         positions = if reads_positions(file) { "read" } else { "not read" },
         interface = %interface(host),
+        promoted = %promoted_text(file.promoted.as_ref()),
         "shader replaced"
     );
     Some(&file.path)
@@ -1507,6 +1975,99 @@ pub(crate) fn report() {
 }
 
 #[cfg(test)]
+mod promoted_tests {
+    use super::{Binding, Promoted, PromotedRoot, SHAPE_RAW, declared, shape};
+
+    fn read(files: &[(&str, &str)]) -> Result<Promoted, String> {
+        let mut p = Promoted::default();
+        for (ext, text) in files {
+            p.read(ext, text)?;
+        }
+        p.finish()?;
+        Ok(p)
+    }
+
+    /// The four files read into one set of views, the raw ones given their fields of the dword of
+    /// shifts: root SRV t<128 + k> at k, raw table SRV t<n> at 15 - n, raw table UAV u<n> past
+    /// the SRVs' (15 - (highest raw SRV + 1) - n).
+    #[test]
+    fn the_files_read_into_views_and_fields() {
+        let p = read(&[
+            ("cbvs", "# comment\n128 1 18\n130 0 3\n"),
+            ("srvs", "shift 7\n128 1 3 96\n129 0 28 2048\n"),
+            ("tsrvs", "0 0 35 raw\n1 0 33 raw\n2 1 1 buf\n3 0 86 tex2du\n"),
+            ("tuavs", "0 1 11 tex2d\n1 1 12 raw\n"),
+        ])
+        .unwrap();
+        assert_eq!(p.cbvs[1], PromotedRoot { reg: 130, table: 0, entry: 3, bytes: 0 });
+        assert_eq!(p.srvs[0].bytes, 96);
+        assert_eq!(p.shift_dword, Some(7));
+        let fields: Vec<_> = p.tables.iter().map(|t| (t.uav, t.reg, t.shift_field)).collect();
+        assert_eq!(
+            fields,
+            [(false, 0, Some(15)), (false, 1, Some(14)), (false, 2, None), (false, 3, None), (true, 0, None), (true, 1, Some(12))]
+        );
+        assert_eq!(p.tables[3].shape, 2 | 0x80);
+    }
+
+    /// What cannot be bound is refused: no dword of shifts for a raw view, two views on one field,
+    /// a root view below t128, bytes out of range, a register twice, an unknown shape.
+    #[test]
+    fn what_cannot_be_bound_is_refused() {
+        assert!(read(&[("srvs", "128 1 3 96\n")]).is_err());
+        assert!(read(&[("tsrvs", "0 0 1 raw\n")]).is_err());
+        assert!(read(&[("tsrvs", "0 0 1 tex2d\n")]).is_ok());
+        assert!(read(&[("srvs", "shift 6\n143 1 3 96\n"), ("tsrvs", "0 0 1 raw\n")]).is_err());
+        assert!(read(&[("srvs", "shift 6\n144 1 3 96\n")]).is_err());
+        assert!(read(&[("cbvs", "127 1 3\n")]).is_err());
+        assert!(read(&[("srvs", "shift 6\n128 1 3 8\n")]).is_err());
+        assert!(read(&[("cbvs", "128 1 3\n128 1 4\n")]).is_err());
+        assert!(read(&[("tsrvs", "0 0 1 cube9\n")]).is_err());
+        assert!(read(&[("srvs", "shift 6\n128 1 3 96\n"), ("tsrvs", "shift 7\n0 0 1 tex2d\n")]).is_err());
+        assert!(read(&[("cbvs", "# nothing\n")]).is_err());
+        assert_eq!(shape("raw"), Some(SHAPE_RAW));
+        assert_eq!(shape("bufu"), Some(10 | 0x80));
+        assert_eq!(shape("rawu"), None);
+    }
+
+    /// A replacement's promoted registers count as declared only with its files, each table view
+    /// of the shape it declares (raw against typed, and the dimension).
+    #[test]
+    fn promoted_registers_are_declared_by_the_files_alone() {
+        let host = leonida_shader::emit::HostShader {
+            stage: leonida_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            table_lists: Vec::new(),
+            root_constants: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            packed_outputs: false,
+        };
+        let p = read(&[("cbvs", "128 1 3\n"), ("srvs", "shift 6\n129 0 2 64\n"), ("tsrvs", "0 0 4 tex2d\n1 0 5 raw\n")]).unwrap();
+        let b = |kind, space, reg, resource_kind| Binding { kind, space, lower: reg, upper: reg, structure: false, resource_kind };
+        assert!(declared(&host, Some(&p), &b(2, 1, 128, None), 128));
+        assert!(!declared(&host, None, &b(2, 1, 128, None), 128));
+        assert!(declared(&host, Some(&p), &b(4, 1, 129, Some(11)), 129));
+        assert!(!declared(&host, Some(&p), &b(4, 1, 128, Some(11)), 128));
+        assert!(declared(&host, Some(&p), &b(3, 2, 0, Some(2)), 0));
+        assert!(!declared(&host, Some(&p), &b(3, 2, 0, Some(7)), 0), "another dimension");
+        assert!(declared(&host, Some(&p), &b(4, 2, 1, Some(11)), 1));
+        assert!(!declared(&host, Some(&p), &b(3, 2, 1, Some(10)), 1), "typed against raw");
+        assert!(!declared(&host, Some(&p), &b(6, 2, 0, Some(2)), 0), "an SRV is no UAV");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
 
@@ -1617,7 +2178,7 @@ mod tests {
     #[test]
     fn the_host_gates_keep_the_translation_where_a_replacement_cannot_run() {
         use super::{FACE_RIG, Host, WAVE32_ONLY, host_allows};
-        let host = |amd, wine, max_wave, null_slot| Host { amd, wine, max_wave, null_slot };
+        let host = |amd, wine, max_wave, null_slot| Host { amd, nvidia: !amd, wine, max_wave, null_slot };
         let nvidia = host(false, false, 32, 999_999);
         let arc = host(false, false, 16, 999_999);
         let radv = host(true, true, 64, 999_999);
@@ -1632,6 +2193,10 @@ mod tests {
         for other in [nvidia, arc, host(true, false, 64, 999_999), host(true, true, 32, 999_999), host(true, true, 64, 2_097_151)] {
             assert!(!host_allows(FACE_RIG, "compute", &other), "{other:?}");
         }
+        assert!(host_allows(super::NVIDIA_ONLY, "compute", &nvidia));
+        assert!(!host_allows(super::NVIDIA_ONLY, "compute", &radv));
+        let intel = Host { amd: false, nvidia: false, wine: false, max_wave: 32, null_slot: 999_999 };
+        assert!(!host_allows(super::NVIDIA_ONLY, "compute", &intel));
     }
 
     /// `WAVE32_ONLY` is the compute sources of `shaders/replace` the build compiles whose code, or an include's,
@@ -1657,8 +2222,7 @@ mod tests {
         for entry in std::fs::read_dir(&dir).unwrap() {
             let name = entry.unwrap().file_name().into_string().unwrap();
             let Some(stem) = name.strip_suffix(".compute.hlsl") else { continue };
-            let promoted = ["cbvs", "srvs", "tsrvs", "tuavs"].iter().any(|e| dir.join(format!("{stem}.compute.{e}")).is_file());
-            if promoted || super::retired(&name) || !declares(&dir, &name, &mut Vec::new()) {
+            if super::retired(&name) || !declares(&dir, &name, &mut Vec::new()) {
                 continue;
             }
             found.push(super::ReplacementHash::parse(stem).unwrap().0);

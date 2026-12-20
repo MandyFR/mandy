@@ -158,6 +158,7 @@ pub mod rootsize;
 mod rt;
 mod sampler;
 pub mod shader_cache;
+pub(crate) mod raw_shadows;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;

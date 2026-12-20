@@ -409,6 +409,22 @@ pub(crate) struct Stage {
     pub(crate) form: Form,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
+    /// The bindings its replacement declares beyond the translation's interface
+    /// (`crate::shader_replace::Promoted`) and where they go; none for a translation.
+    pub(crate) promoted: Option<PromotedPlan>,
+}
+
+/// Where a stage's promoted bindings (`crate::shader_replace::Promoted`) go: each root view at a
+/// root parameter of its own, and every table view at its place in one descriptor table, in
+/// the order of `views` (so that a program with tens of them takes one dword of the root
+/// signature's 64). The draw fills them at each bind (`crate::draw`).
+pub(crate) struct PromotedPlan {
+    pub(crate) promoted: &'static crate::shader_replace::Promoted,
+    /// The root parameters of `promoted.cbvs` and `promoted.srvs`, in their order.
+    pub(crate) cbvs: Vec<u32>,
+    pub(crate) srvs: Vec<u32>,
+    /// The root parameter of the table of `promoted.tables`, where there are any.
+    pub(crate) table: Option<u32>,
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -787,6 +803,8 @@ impl HostPipeline {
         // The ranges table parameters point at, alive until the root
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+        // The several ranges of a table of promoted views (`promoted_params`), alive as long.
+        let mut range_lists: Vec<Box<[D3D12_DESCRIPTOR_RANGE1]>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
@@ -823,6 +841,7 @@ impl HostPipeline {
                 },
                 form,
                 plan: Plan::of(translated),
+                promoted: None,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 && stage.user_data.is_none() {
@@ -926,6 +945,12 @@ impl HostPipeline {
                         ShaderVisibility: visibility,
                     });
                 }
+            }
+            // The bindings its replacement declares beyond the translation's (none for a translation).
+            if translated.replaced
+                && let Some(promoted) = crate::shader_replace::promoted(&shader.hash, shader.stage)
+            {
+                stage.promoted = Some(promoted_params(promoted, visibility, &mut params, &mut range_lists));
             }
             places.extend(super::samplers::places(&host.device, &t.static_samplers));
             for (n, s) in t.static_samplers.iter().enumerate() {
@@ -1505,6 +1530,67 @@ fn amd_root() -> bool {
             leonida_shader::emit::host_amd(),
         )
     })
+}
+
+/// Adds to `params` (and to `lists`, the ranges its table points at, alive until the root
+/// signature is made) the root parameters of a stage's promoted bindings `promoted`, seen by `visibility`:
+/// a root CBV `b<reg> space1` and a root SRV `t<reg> space1` each, and one descriptor table of
+/// every table view (`t/u<reg>` in `shader_replace::PROMOTED_TABLE_SPACE`), one descriptor
+/// each, at its place in `promoted.tables`. Descriptors and data are volatile, as for the
+/// translation's own views: the draw makes them anew at each bind.
+fn promoted_params(
+    promoted: &'static crate::shader_replace::Promoted,
+    visibility: D3D12_SHADER_VISIBILITY,
+    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+    lists: &mut Vec<Box<[D3D12_DESCRIPTOR_RANGE1]>>,
+) -> PromotedPlan {
+    let mut root = |kind: D3D12_ROOT_PARAMETER_TYPE, reg: u8| {
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: kind,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: u32::from(reg),
+                    RegisterSpace: ROOT_CBV_SPACE,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                },
+            },
+            ShaderVisibility: visibility,
+        });
+        params.len() as u32 - 1
+    };
+    let cbvs = promoted.cbvs.iter().map(|v| root(D3D12_ROOT_PARAMETER_TYPE_CBV, v.reg)).collect();
+    let srvs = promoted.srvs.iter().map(|v| root(D3D12_ROOT_PARAMETER_TYPE_SRV, v.reg)).collect();
+    let table = (!promoted.tables.is_empty()).then(|| {
+        // One range a view: the table's descriptors in the order of `tables`, each at its own
+        // register.
+        let list: Box<[D3D12_DESCRIPTOR_RANGE1]> = promoted
+            .tables
+            .iter()
+            .enumerate()
+            .map(|(at, view)| D3D12_DESCRIPTOR_RANGE1 {
+                RangeType: if view.uav { D3D12_DESCRIPTOR_RANGE_TYPE_UAV } else { D3D12_DESCRIPTOR_RANGE_TYPE_SRV },
+                NumDescriptors: 1,
+                BaseShaderRegister: u32::from(view.reg),
+                RegisterSpace: crate::shader_replace::PROMOTED_TABLE_SPACE,
+                Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                OffsetInDescriptorsFromTableStart: at as u32,
+            })
+            .collect();
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                    NumDescriptorRanges: list.len() as u32,
+                    pDescriptorRanges: list.as_ptr(),
+                },
+            },
+            ShaderVisibility: visibility,
+        });
+        // (the boxed slice stays where it is while `lists` grows)
+        lists.push(list);
+        params.len() as u32 - 1
+    });
+    PromotedPlan { promoted, cbvs, srvs, table }
 }
 
 /// The root parameter of a stage's `dwords` of user data.

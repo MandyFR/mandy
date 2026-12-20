@@ -2229,7 +2229,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if rr.is_some() {
             if succeeded(result) {
                 crate::rr::evaluated();
+                crate::raw_shadows::took(true);
             } else {
+                crate::raw_shadows::stopped();
                 // Super Resolution upscales this frame and the next ones.
                 crate::rr::broke("its evaluation failed: ", result_text(result));
                 drop(ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).take());
@@ -2248,6 +2250,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));
         if succeeded(result) {
+            if rr.is_none() {
+                // Super Resolution upscaled it: the shadows go as before (`crate::raw_shadows`).
+                crate::raw_shadows::took(false);
+            }
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;

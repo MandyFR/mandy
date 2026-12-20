@@ -547,6 +547,8 @@ pub(crate) struct State {
     /// tables' constants already filled, while no title write moved on in
     /// its order ([`constonce`]).
     constants_once: constonce::ConstantsOnce,
+    /// The shadows' chains of the list, where they may go raw (`crate::raw_shadows`).
+    raw_chains: crate::raw_shadows::Chains,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -1610,6 +1612,17 @@ const LIST_MOST: u32 = 1 << 14;
 /// end ([`crate::descriptor::Heap::end`]): when k < ceil((end − table) / 32).
 /// Found once for a table, so that no entry's test divides; past these, an
 /// entry has no record (`State::list_entry` names the null slot).
+/// Whether `view` is of the kind a replacement's table view declares: an unordered access
+/// view (with `uav`) or a shader resource view of a resource or of memory, a constant view read
+/// as bytes beside the latter (`State::promoted`).
+fn promoted_kind(view: &View, uav: bool) -> bool {
+    match view {
+        View::Unordered(..) | View::Placed(true, ..) => uav,
+        View::Shader(..) | View::Placed(false, ..) => !uav,
+        _ => false,
+    }
+}
+
 fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
     u32::try_from(heap.end().saturating_sub(table).div_ceil(32)).unwrap_or(u32::MAX)
 }
@@ -3176,6 +3189,7 @@ impl State {
             byte_views,
             table_const_raw_srv,
             constants_once,
+            raw_chains,
             tables_gone,
             upload_blocks,
             part,
@@ -3257,6 +3271,7 @@ impl State {
         byte_views.reuse();
         table_const_raw_srv.reuse();
         constants_once.clear();
+        *raw_chains = Default::default();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -4372,16 +4387,24 @@ impl State {
                 }
             }
         });
+        // A program of the shadows whose chain goes raw runs its raw pipeline, made under the same
+        // root signature (`crate::raw_shadows`).
+        let raw = if compute && crate::raw_shadows::armed() {
+            self.raw_chains.bind_pipeline(p)
+        } else {
+            crate::raw_shadows::Bound::default()
+        };
+        let pso = raw.pso.as_ref().map_or(&p.pso, |made| &made.0);
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        if self.host_pipeline != pso.as_raw() as usize {
             {
                 let _work = crate::phasework::enter(crate::phasework::Kind::CardPipeline);
-                // SAFETY: an open list and a live pipeline.
-                unsafe { l.SetPipelineState(&p.pso) };
+                // SAFETY: an open list and a live pipeline (a raw one lives for the run).
+                unsafe { l.SetPipelineState(pso) };
             }
-            self.host_pipeline = p.pso.as_raw() as usize;
-            list.binds_pipeline(&p.pso, &p.root, &p.name);
+            self.host_pipeline = pso.as_raw() as usize;
+            list.binds_pipeline(pso, &p.root, &p.name);
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -4459,11 +4482,24 @@ impl State {
             } else {
                 None
             };
+            // The views its replacement binds beyond the translation's interface
+            // (`crate::shader_replace::Promoted`), and the shifts of their raw ones.
+            let promoted_shifts = match &stage.promoted {
+                Some(promoted) => match self.promoted(list, promoted, compute) {
+                    Some(shifts) => shifts,
+                    None => return false,
+                },
+                None => 0,
+            };
             if let Some((param, dwords)) = stage.user_data {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
                 values.resize(dwords as usize, 0);
                 for u in &t.host.user_data {
+                    if u.root == RootType::Other(leonida_shader::emit::USER_PROMOTED_SHIFTS) {
+                        values[u.index as usize] = promoted_shifts;
+                        continue;
+                    }
                     if u.root == RootType::Other(leonida_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
@@ -4481,6 +4517,11 @@ impl State {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
+                }
+                // A raw sun trace reads dword 0 for nothing else: whether it tests near foliage's
+                // alpha (`crate::raw_shadows::sun_leaf_shadows`).
+                if raw.leaf && !values.is_empty() {
+                    values[0] = u32::from(crate::raw_shadows::sun_leaf_shadows());
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, &values) };
@@ -4678,6 +4719,121 @@ impl State {
         true
     }
 
+    /// Binds the views a stage's replacement declares beyond the translation's interface
+    /// (`plan`, `crate::shader_replace::Promoted`), each the view at its entry of the title's
+    /// table set now: a constant view as a root CBV, on 256 bytes (as a title's root constant
+    /// view, [`root_view`]); a buffer view's bytes as a root SRV, on 16 bytes below them (as a
+    /// title's root SRV, [`State::root_srv_place`]); the table views at their places in a run of
+    /// dynamic slots taken for this bind and held until the list's submission has run, each made
+    /// from the title's record (a constant view read as a raw buffer: a raw view of where its
+    /// constants lie, [`table_constants`]) and its memory made readable, or a view of nothing of
+    /// the shape the program declares where the entry holds no view of that kind. A view or root
+    /// view that cannot be resolved reads zeros. The dword of shifts of the raw ones (two bits
+    /// each, the bytes over 4, at the fields `Promoted` gives them). None if the draw must be
+    /// dropped: no view heap or no free run of slots for table views, nothing to bind for a root
+    /// view. Adapted from a GPL-3.0 port (see docs/credits.md).
+    fn promoted(&mut self, list: &HostList, plan: &crate::pipeline::host::PromotedPlan, compute: bool) -> Option<u32> {
+        let promoted = plan.promoted;
+        let mut shifts = 0u32;
+        for (v, &param) in promoted.cbvs.iter().zip(&plan.cbvs) {
+            let gpu = match self.promoted_view(compute, v.table, v.entry) {
+                Some(View::Constant(address, size)) if address != 0 && size != 0 => self
+                    .upload_view(list, address)
+                    .map(|(_, _, gpu, _)| gpu)
+                    .filter(|gpu| gpu % 256 == 0)
+                    .or_else(|| root_view(list, &mut self.memo, address, u64::from(size))),
+                _ => None,
+            };
+            if !root_at(&mut self.sent, list, Arg::Cbv, gpu, param, compute) {
+                return None;
+            }
+        }
+        for (v, &param) in promoted.srvs.iter().zip(&plan.srvs) {
+            let range = match self.promoted_view(compute, v.table, v.entry) {
+                Some(View::Constant(address, size)) => Some((address, u64::from(size))),
+                Some(view) => crate::descriptor::host::buffer_range(&view),
+                None => None,
+            };
+            // On 4 bytes, as a raw view's bytes are: the rest of 16 is the shift the shader adds.
+            let place = range
+                .filter(|&(address, len)| address != 0 && len != 0 && address.is_multiple_of(4))
+                .and_then(|(address, len)| self.root_srv_place(list, address, len.max(u64::from(v.bytes))));
+            let gpu = place.map(|(gpu, offset)| {
+                let bias = offset & 15;
+                shifts |= ((bias as u32 >> 2) & 3) << (2 * u32::from(v.reg - crate::shader_replace::PROMOTED_BASE));
+                gpu - bias
+            });
+            if !root_at(&mut self.sent, list, Arg::Srv, gpu, param, compute) {
+                return None;
+            }
+        }
+        let Some(param) = plan.table else {
+            return Some(shifts);
+        };
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => Some(crate::descriptor::heap(h as This)),
+        };
+        let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+            once!("draw: dropped, its replacement binds table views without a bound view heap");
+            return None;
+        };
+        let heap_key = std::ptr::from_ref(heap) as usize;
+        let n = promoted.tables.len() as u32;
+        let Some(first) = host.dynamic(n) else {
+            once!(n, "draw: dropped, no free run of slots for its replacement's table views");
+            return None;
+        };
+        self.dynamic.push((heap_key, first, n));
+        for (at, t) in promoted.tables.iter().enumerate() {
+            let index = first + at as u32;
+            let view = self.promoted_view(compute, t.table, t.entry);
+            let kind = if t.uav { ResourceType::Uav } else { ResourceType::Srv };
+            match view {
+                // A constant view read as a raw buffer: where its constants lie.
+                Some(View::Constant(address, size)) if !t.uav && t.raw() && address != 0 && size != 0 => {
+                    let at = match table_constants(list, host, &mut self.memo, &mut self.constants_once, address, size) {
+                        Some(Constants::At(buffer, offset)) => Some((buffer, offset)),
+                        Some(Constants::InHeap(units)) => {
+                            crate::heapfeed::card_buffer().map(|(buffer, ..)| (buffer, u64::from(units) * 16))
+                        }
+                        None => None,
+                    };
+                    match at {
+                        Some((buffer, offset)) => host.raw_at(index, &buffer, offset, u64::from(size)),
+                        None => host.null_raw_at(index),
+                    }
+                }
+                Some(view) if promoted_kind(&view, t.uav) => {
+                    if let Some(resource) = host.make_held(index, &view) {
+                        self.held.push(HeldResource(resource));
+                    }
+                    readable(list, kind, &view, None);
+                }
+                _ => host.null_shaped_at(index, t.uav, t.shape),
+            }
+            if let Some(field) = t.shift_field {
+                shifts |= ((host.shift_of(index) >> 2) & 3) << (2 * u32::from(field));
+            }
+        }
+        // SAFETY: an open list; the slots are in the bound view heap and held by the list.
+        unsafe { self.sent.set(list, compute, param, Arg::Table, host.gpu_handle(first).ptr) };
+        Some(shifts)
+    }
+
+    /// The view at entry `entry` of the title's table at root parameter `table` (of the compute
+    /// or graphics roots), if one is set there and the entry lies in its heap.
+    fn promoted_view(&self, compute: bool, table: u8, entry: u32) -> Option<View> {
+        let Some(&Root::Table(handle)) = self.roots_ref(compute).get(usize::from(table)) else {
+            return None;
+        };
+        let heap = self.heap_of(handle)?;
+        if entry >= entries_in(heap, handle) {
+            return None;
+        }
+        crate::descriptor::view(handle + u64::from(entry) * 32)
+    }
+
     /// Binds a root UAV: a raw unordered access view of the title buffer's
     /// host copy from `address` on, as a one-view table (a null view
     /// without an address, without a host copy shaders can write, or at an
@@ -4780,6 +4936,26 @@ impl State {
     /// first megabyte was never brought up to date - meshes without bodies,
     /// exploded triangles.)
     fn root_srv(&mut self, list: &HostList, address: u64, size: u64, biased: bool) -> Option<u64> {
+        let (gpu, offset) = self.root_srv_place(list, address, size)?;
+        match (biased, offset & 15) {
+            (true, bias) => Some(gpu - bias),
+            (false, 0) => Some(gpu),
+            (false, _) => {
+                once!(address = format_args!("{address:#x}"), "root SRV: not on 16 bytes, it reads zeros");
+                #[cfg(feature = "diagnostics")]
+                {
+                    crate::nullviews::path(crate::nullviews::PATH_ROOT);
+                    crate::nullviews::made_null(crate::descriptor::host::buffer_null::ROOT_OFF_16);
+                }
+                None
+            }
+        }
+    }
+
+    /// [`State::root_srv`]'s host place of the bytes at title `address`: their host GPU address
+    /// and their offset in the buffer that holds them, made ready for `list` to read `size` of
+    /// them. None without a host copy.
+    fn root_srv_place(&mut self, list: &HostList, address: u64, size: u64) -> Option<(u64, u64)> {
         #[cfg(feature = "diagnostics")]
         let null = |why: u8| {
             crate::nullviews::path(crate::nullviews::PATH_ROOT);
@@ -4811,16 +4987,7 @@ impl State {
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             (s.gpu(address), s.gpu(address) - base)
         };
-        match (biased, offset & 15) {
-            (true, bias) => Some(gpu - bias),
-            (false, 0) => Some(gpu),
-            (false, _) => {
-                once!(address = format_args!("{address:#x}"), "root SRV: not on 16 bytes, it reads zeros");
-                #[cfg(feature = "diagnostics")]
-                null(buffer_null::ROOT_OFF_16);
-                None
-            }
-        }
+        Some((gpu, offset))
     }
 
     /// `LEONIDA_FAST_HEAP_TABLES=0` disables the early `(list.id(), heaps)` cache
@@ -5431,6 +5598,10 @@ impl State {
         };
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
+            return;
+        }
+        // A helper pass of a shadow chain that goes raw (`crate::raw_shadows`): left out.
+        if crate::raw_shadows::armed() && self.raw_chains.skip_pipeline(p) {
             return;
         }
         // Begin first-use coverage before `bind` resolves the compute
@@ -8516,6 +8687,8 @@ impl State {
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
+            // (a helper pass of a shadow chain that goes raw is left out: `crate::raw_shadows`)
+            DISPATCH if crate::raw_shadows::armed() && self.raw_chains.skip_pipeline(p) => return true,
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
