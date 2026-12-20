@@ -60,7 +60,7 @@ const S_NOP: u32 = 0xBF80_0000;
 
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
-fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
+pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     CODE.iter()
         .filter(|r| r.every_host || super::host_uses_wave32())
@@ -449,12 +449,55 @@ const SHADOW_ATLAS_LAYOUT: &[u64] = &[
 /// group using shared half-open cell boundaries for non-native render/volume aspect ratios.
 const SUBMERGED_VOLUME_COLUMNS: u64 = 0x926c_46ba_b3b8_6bd6;
 
-/// Decal passes that guard transcendental reciprocals and square roots against non-finite outputs:
-/// `1` guards `v_rsq_f32`/`v_sqrt_f32`; `2` also guards `v_rcp_f32`.
+/// Decal passes that guard square roots against non-finite outputs: `1` guards
+/// `v_rsq_f32`/`v_sqrt_f32`. Reciprocals are guarded only at the sites of
+/// [`DECAL_GUARDED_RECIPROCALS`].
 const DECAL_FINITE_MATH: &[(u64, u8)] = &[
     (0xb968_8048_2a17_f632, 1),
-    (0xc418_3d3c_bee2_8e8e, 2),
+    (0xc418_3d3c_bee2_8e8e, 1),
 ];
+
+/// Decal passes whose `v_rcp_f32` at these machine offsets (bytes into the program) gives 0
+/// where its input is 0 or not finite, or its quotient is not finite. Only these sites: the
+/// vectorized decal resolve has 15 reciprocals, and the other 12 are its mask ramps, which
+/// need the console's own IEEE `1/x` (an infinite slope that saturates); zeroing them, as
+/// guarding every reciprocal did, cut the decals out.
+const DECAL_GUARDED_RECIPROCALS: &[(u64, &[usize])] = &[(0xc418_3d3c_bee2_8e8e, &[0x33c, 0x2e64, 0x2ed0])];
+
+/// A read of radiance that keeps its texel only where the ray ID read at the same place says a
+/// ray wrote it ([`RAY_CHECKED_TAPS`], `lower::Lower::ray_written`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RayChecked {
+    /// The radiance view: (root table slot, dword in the table), as `Lower::table_place` gives it.
+    pub radiance: (u8, u32),
+    /// The ray ID view, an unsigned 2D texture in the same table: (slot, dword) likewise.
+    pub ray_id: (u8, u32),
+    /// The ID's bit that marks a texel no ray wrote: such a texel reads as black.
+    pub no_ray: u32,
+    /// The machine offsets (bytes into the program) of the radiance `image_load`s checked.
+    pub taps: &'static [usize],
+}
+
+/// The water's temporal resolve (`CS_TemporalResolve2_Water`, `9a33a94e28209a2f`): its centre and
+/// its depth-guided neighbours mask bit 29 of the ray ID before they take a radiance texel (a
+/// texel with it set, the "no ray" mark among them, is skipped), but the ten taps of its two
+/// five-tap fallback searches (from `0x12244` and `0x1246c`) take radiance unchecked. Where no
+/// ray was traced the radiance texel is left unwritten (memory another pass aliases), and those
+/// taps take what was there: light fringes along the water's edges at night. Here the ten taps
+/// read the ray ID at the same coordinates and level and give black where bit 29 is set, as the
+/// checked taps never take it.
+const RAY_CHECKED_TAPS: &[(u64, RayChecked)] = &[(
+    0x9a33_a94e_2820_9a2f,
+    RayChecked {
+        radiance: (1, 13 * 8),
+        ray_id: (1, 6 * 8),
+        no_ray: 1 << 29,
+        taps: &[
+            0x12244, 0x12294, 0x122d0, 0x12314, 0x1236c, // the first search
+            0x1246c, 0x124bc, 0x124f8, 0x1253c, 0x12594, // the second
+        ],
+    },
+)];
 
 /// Programs whose raw buffer loads by lanes outside EXEC stay at byte 0
 /// (`lower::with_idle_raw_loads`): such a lane's address register holds anything.
@@ -506,8 +549,16 @@ pub(super) struct Lowering {
     pub shadow_atlas: bool,
     /// [`SUBMERGED_VOLUME_COLUMNS`]: partition 3D volume XY columns by dispatch group.
     pub submerged_volume_columns: bool,
-    /// [`DECAL_FINITE_MATH`]: 0 off, 1 guard `rsq`/`sqrt`, 2 guard `rsq`/`sqrt`/`rcp`.
+    /// [`DECAL_FINITE_MATH`]: 0 off, 1 guard `rsq`/`sqrt`.
     pub decal_finite_math: u8,
+    /// [`DECAL_GUARDED_RECIPROCALS`]: the machine offsets of the `v_rcp_f32` to guard.
+    pub decal_guarded_reciprocals: &'static [usize],
+    /// [`RAY_CHECKED_TAPS`].
+    pub ray_checked: Option<RayChecked>,
+    /// The program's hash and the ray-tracing diagnostics switched on for it
+    /// (`sites::rt_diagnostics`): only where one is on and its sites give the corners
+    /// (`sites::gives_corners`).
+    pub rt_diagnostics: Option<(u64, u8)>,
 }
 
 /// The lowering details of the program in `c`.
@@ -536,7 +587,15 @@ fn lowering_of(h: u64) -> Lowering {
         shadow_atlas: SHADOW_ATLAS_LAYOUT.contains(&h),
         submerged_volume_columns: h == SUBMERGED_VOLUME_COLUMNS,
         decal_finite_math: DECAL_FINITE_MATH.iter().find(|e| e.0 == h).map_or(0, |e| e.1),
+        decal_guarded_reciprocals: DECAL_GUARDED_RECIPROCALS.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
+        ray_checked: RAY_CHECKED_TAPS.iter().find(|e| e.0 == h).map(|e| e.1),
+        rt_diagnostics: rt_diagnostics_of(h, super::sites::rt_diagnostics()),
     }
+}
+
+/// [`Lowering::rt_diagnostics`] of the program with hash `h` for the diagnostics `on`.
+fn rt_diagnostics_of(h: u64, on: u8) -> Option<(u64, u8)> {
+    (on != 0 && super::sites::gives_corners(h)).then_some((h, on))
 }
 
 thread_local! {
@@ -557,6 +616,9 @@ thread_local! {
             shadow_atlas: false,
             submerged_volume_columns: false,
             decal_finite_math: 0,
+            decal_guarded_reciprocals: &[],
+            ray_checked: None,
+            rt_diagnostics: None,
         }) };
 }
 
@@ -694,10 +756,13 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         #[cfg(test)]
         None,
     );
+    // And `LEONIDA_POINT_ROUNDING` where it moves samples of this program
+    // (`point_round::moved_of`): every other program keeps its key.
+    let digest = super::point_round::keyed(digest, super::point_round::moved_of(&c, h, program.as_ref()));
     // And the bits of `LEONIDA_CONSTANTS_CBV` this program is translated with
     // (`shader::constants_cbv_for`), where there are any: a program they leave
     // out keeps its key.
-    match super::shader::constants_cbv_for(h) {
+    let digest = match super::shader::constants_cbv_for(h) {
         0 => digest,
         bits => {
             let mut f = blake3::Hasher::new();
@@ -706,7 +771,77 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             f.update(&bits.to_le_bytes());
             *f.finalize().as_bytes()
         }
+    };
+    // (the code is scanned only with the switch on)
+    let on = super::lower::cube_grad_sample();
+    let cube_grads = on
+        && program
+            .as_ref()
+            .is_none_or(|p| crate::gfx10::scan_features(&p.patched_code()).cube_grads);
+    let digest = cube_grads_keyed(digest, on, cube_grads);
+    // And `LEONIDA_RT_DEGENERATE_NORMAL` where the program's sites give the committed
+    // triangle's corners (`sites::gives_corners`): every other program keeps its key.
+    let on = super::sites::degenerate_normal();
+    let digest = degenerate_normal_keyed(digest, on, on && super::sites::gives_corners(h));
+    // And `LEONIDA_RT_STAND_IN_CORNERS` for those programs too.
+    let on = super::sites::stand_in_corners();
+    let digest = stand_in_corners_keyed(digest, on, on && super::sites::gives_corners(h));
+    // And the ray-tracing diagnostics switched on, for those programs too.
+    rt_diagnostics_keyed(digest, rt_diagnostics_of(h, super::sites::rt_diagnostics()))
+}
+
+/// `digest` ([`rules_for`]) with the ray-tracing diagnostics a program is lowered with
+/// ([`Lowering::rt_diagnostics`]): marked with their bits where there are any, as it was
+/// elsewhere.
+fn rt_diagnostics_keyed(digest: [u8; 32], diagnostics: Option<(u64, u8)>) -> [u8; 32] {
+    let Some((_, bits)) = diagnostics else {
+        return digest;
+    };
+    let mut f = blake3::Hasher::new();
+    f.update(&digest);
+    f.update(b"LEONIDA_RT_DIAGNOSTICS=");
+    f.update(&[bits]);
+    *f.finalize().as_bytes()
+}
+
+/// `digest` ([`rules_for`]) with `LEONIDA_RT_STAND_IN_CORNERS` (`sites::stand_in_corners`, `on`
+/// or not) for a program whose sites give the committed triangle's corners (`corners`):
+/// marked where the switch is on and changes the program, as it was elsewhere.
+fn stand_in_corners_keyed(digest: [u8; 32], on: bool, corners: bool) -> [u8; 32] {
+    if !(on && corners) {
+        return digest;
     }
+    let mut f = blake3::Hasher::new();
+    f.update(&digest);
+    f.update(b"LEONIDA_RT_STAND_IN_CORNERS=1");
+    *f.finalize().as_bytes()
+}
+
+/// `digest` ([`rules_for`]) with `LEONIDA_RT_DEGENERATE_NORMAL` (`sites::degenerate_normal`,
+/// `on` or not) for a program whose sites give the committed triangle's corners (`corners`):
+/// marked where the switch is on and changes the program, as it was elsewhere.
+fn degenerate_normal_keyed(digest: [u8; 32], on: bool, corners: bool) -> [u8; 32] {
+    if !(on && corners) {
+        return digest;
+    }
+    let mut f = blake3::Hasher::new();
+    f.update(&digest);
+    f.update(b"LEONIDA_RT_DEGENERATE_NORMAL=1");
+    *f.finalize().as_bytes()
+}
+
+/// `digest` ([`rules_for`]) with `LEONIDA_CUBE_GRAD_SAMPLE` (`lower::cube_grad_sample`, `on` or
+/// not) for a program that samples a cube with explicit gradients (`cube_grads`, or one whose
+/// code does not decode): marked where the switch is on and changes the program, as it was
+/// elsewhere.
+fn cube_grads_keyed(digest: [u8; 32], on: bool, cube_grads: bool) -> [u8; 32] {
+    if !(on && cube_grads) {
+        return digest;
+    }
+    let mut f = blake3::Hasher::new();
+    f.update(&digest);
+    f.update(b"LEONIDA_CUBE_GRAD_SAMPLE=1");
+    *f.finalize().as_bytes()
 }
 
 fn rules_digest(
@@ -811,7 +946,9 @@ fn rules_digest_with_scoped(
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             rounded_points, bounded_scalar_reads, uint_buffer, shadow_atlas, submerged_volume_columns,
-            decal_finite_math,
+            decal_finite_math, decal_guarded_reciprocals, ray_checked,
+            // keyed by `rt_diagnostics_keyed`, only where on
+            rt_diagnostics: _,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -848,6 +985,22 @@ fn rules_digest_with_scoped(
         if decal_finite_math != 0 {
             f.u64(21);
             f.u8(decal_finite_math);
+        }
+        if !decal_guarded_reciprocals.is_empty() {
+            f.u64(23);
+            f.u32(decal_guarded_reciprocals.len() as u32);
+            for &at in decal_guarded_reciprocals {
+                f.u64(at as u64);
+            }
+        }
+        if let Some(RayChecked { radiance, ray_id, no_ray, taps }) = ray_checked {
+            f.u64(24);
+            for (slot, dword) in [radiance, ray_id] {
+                f.u8(slot);
+                f.u32(dword);
+            }
+            f.u32(no_ray);
+            f.list(taps, |f, &at| f.usize(at));
         }
         any = true;
     }
@@ -976,6 +1129,90 @@ mod tests {
     }
 
     use super::*;
+
+    /// `LEONIDA_CUBE_GRAD_SAMPLE` marks the key only where it is on and the program samples a
+    /// cube with explicit gradients: every other key stays as it was.
+    #[test]
+    fn the_cube_gradient_switch_keys_only_the_programs_it_changes() {
+        let digest = [7u8; 32];
+        assert_eq!(cube_grads_keyed(digest, false, false), digest);
+        assert_eq!(cube_grads_keyed(digest, false, true), digest);
+        assert_eq!(cube_grads_keyed(digest, true, false), digest);
+        let marked = cube_grads_keyed(digest, true, true);
+        assert_ne!(marked, digest);
+        assert_ne!(cube_grads_keyed(NO_RULES, true, true), NO_RULES);
+        assert_ne!(cube_grads_keyed(NO_RULES, true, true), marked);
+    }
+
+    /// `LEONIDA_RT_DEGENERATE_NORMAL` marks the key only where it is on and the program's sites
+    /// give the committed triangle's corners: every other key stays as it was.
+    #[test]
+    fn the_degenerate_normal_switch_keys_only_the_programs_it_changes() {
+        let digest = [7u8; 32];
+        assert_eq!(degenerate_normal_keyed(digest, false, false), digest);
+        assert_eq!(degenerate_normal_keyed(digest, false, true), digest);
+        assert_eq!(degenerate_normal_keyed(digest, true, false), digest);
+        let marked = degenerate_normal_keyed(digest, true, true);
+        assert_ne!(marked, digest);
+        assert_ne!(marked, cube_grads_keyed(digest, true, true));
+    }
+
+    /// `LEONIDA_RT_STAND_IN_CORNERS` marks the key only where it is on and the program's sites
+    /// give the committed triangle's corners, and not as the degenerate-normal switch does.
+    #[test]
+    fn the_stand_in_corners_switch_keys_only_the_programs_it_changes() {
+        let digest = [7u8; 32];
+        assert_eq!(stand_in_corners_keyed(digest, false, false), digest);
+        assert_eq!(stand_in_corners_keyed(digest, false, true), digest);
+        assert_eq!(stand_in_corners_keyed(digest, true, false), digest);
+        let marked = stand_in_corners_keyed(digest, true, true);
+        assert_ne!(marked, digest);
+        assert_ne!(marked, degenerate_normal_keyed(digest, true, true));
+        assert_ne!(stand_in_corners_keyed(degenerate_normal_keyed(digest, true, true), true, true), marked);
+    }
+
+    /// The ray-tracing diagnostics mark the key only where one is on for the program (its sites
+    /// give the corners), each set of them in its own way.
+    #[test]
+    fn the_rt_diagnostics_key_only_the_programs_they_change() {
+        use super::super::sites::{RT_ALPHA_LOD0, RT_GLOBAL_LOAD_CHECK, RT_STORE_SCRUB, gives_corners, program_hash};
+        let digest = [7u8; 32];
+        assert_eq!(rt_diagnostics_keyed(digest, None), digest);
+        let marks: Vec<_> = [RT_STORE_SCRUB, RT_ALPHA_LOD0, RT_GLOBAL_LOAD_CHECK, RT_STORE_SCRUB | RT_ALPHA_LOD0]
+            .into_iter()
+            .map(|bits| rt_diagnostics_keyed(digest, Some((1, bits))))
+            .collect();
+        for (k, m) in marks.iter().enumerate() {
+            assert_ne!(*m, digest);
+            assert!(marks[k + 1..].iter().all(|o| o != m));
+            assert_ne!(*m, stand_in_corners_keyed(digest, true, true));
+        }
+        // Off, no program takes them; on, only those whose sites give the corners.
+        let corners = (0..).map_while(program_hash).find(|&h| gives_corners(h)).expect("a program");
+        let other = (0..).map_while(program_hash).find(|&h| !gives_corners(h)).expect("a program");
+        assert_eq!(rt_diagnostics_of(corners, 0), None);
+        assert_eq!(rt_diagnostics_of(corners, RT_STORE_SCRUB), Some((corners, RT_STORE_SCRUB)));
+        assert_eq!(rt_diagnostics_of(other, RT_STORE_SCRUB | RT_ALPHA_LOD0 | RT_GLOBAL_LOAD_CHECK), None);
+        assert_eq!(rt_diagnostics_of(0, RT_STORE_SCRUB), None);
+        assert_eq!(lowering_of(0).rt_diagnostics, None);
+    }
+
+    /// The candidate bodies are found by machine offset, from the first instruction up to J.
+    #[test]
+    fn a_candidate_body_is_found_by_offset() {
+        use super::super::sites::{in_candidate_body, program_hash, rt_diagnostic_programs};
+        let n = rt_diagnostic_programs();
+        assert!(n > 0 && n < (0..).map_while(program_hash).count());
+        let (h, c, j) = (0..)
+            .map_while(program_hash)
+            .find_map(|h| {
+                super::super::sites::candidate_body_of(h).map(|(c, j)| (h, c, j))
+            })
+            .expect("a program with a candidate body");
+        assert!(in_candidate_body(h, c));
+        assert!(in_candidate_body(h, j - 4));
+        assert!(!in_candidate_body(0, c));
+    }
 
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy
@@ -1367,6 +1604,34 @@ mod tests {
         for h in SHADOW_ATLAS_LAYOUT.iter().chain(ROUNDED_POINT_SAMPLES).chain(IDLE_RAW_LOADS).chain([&SUBMERGED_VOLUME_COLUMNS]) {
             assert_ne!(rules_digest(*h, None, Rules::default(), false, None), rules_digest(0, None, Rules::default(), false, None));
         }
+    }
+
+    /// The water resolve's ray ID check: one program, its ten fallback taps in two searches of
+    /// five at the same steps, the two views in one table, the "no ray" bit; and a key of its
+    /// own.
+    #[test]
+    fn ray_checked_taps_name_ten_loads_of_one_program() {
+        assert_eq!(RAY_CHECKED_TAPS.len(), 1);
+        let (h, r) = RAY_CHECKED_TAPS[0];
+        assert_eq!(h, 0x9a33_a94e_2820_9a2f);
+        assert_eq!(lowering_of(h).ray_checked, Some(r));
+        assert_eq!(lowering_of(h ^ 1).ray_checked, None);
+        assert_eq!(r.taps.len(), 10);
+        for (search, base) in [0x12244, 0x1246c].into_iter().enumerate() {
+            for (k, step) in [0, 0x50, 0x8c, 0xd0, 0x128].into_iter().enumerate() {
+                assert_eq!(r.taps[search * 5 + k], base + step, "search {search}, tap {k}");
+            }
+        }
+        // Machine offsets of instructions: dword-aligned.
+        assert!(r.taps.iter().all(|at| at % 4 == 0));
+        assert_eq!((r.radiance.0, r.ray_id.0), (1, 1), "one table");
+        assert_eq!((r.radiance.1 % 8, r.ray_id.1 % 8), (0, 0), "whole 8-dword image views");
+        assert_eq!(r.no_ray, 1 << 29);
+        // The program's key records the rule: without it, the key would be no rule's.
+        assert_ne!(
+            rules_digest(h, None, Rules::default(), false, None),
+            rules_digest(0, None, Rules::default(), false, None)
+        );
     }
 
     #[test]

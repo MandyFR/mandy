@@ -258,6 +258,10 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    /// Short ranges taken and not yet queued (`LEONIDA_FED_GATHER`, set at
+    /// the first fill): they go into the queue ahead of any range queued
+    /// after them, and at every send ([`Feed::flush_gathered`]).
+    gather: Option<Gather>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -315,6 +319,7 @@ impl Feed {
         Feed {
             heap: None,
             queued: Vec::new(),
+            gather: None,
             staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
             cards_own: Vec::new(),
             inplace: None,
@@ -726,7 +731,9 @@ thread_local! {
 /// the card's own ranges that this writer did not see waits for it,
 /// [`cards_own`]). The store fence runs before the writer leaves the
 /// count: a submission that waited for it finds the stores on the bus.
-/// The counts are added once, after.
+/// The counts are added once, after: into the counts every writer shares,
+/// or with `light` (`LEONIDA_FED_LIGHT_COUNTERS`) into this thread's stripe
+/// ([`Light`]).
 ///
 /// Two announcements of the same bytes made at the same moment by two
 /// threads leave either's read on the card (`noted`: counted with
@@ -737,6 +744,7 @@ fn write_unlocked(
     card: &crate::cardwrite::CardBytes,
     guard: InFlightGuard,
     noted: Option<Notes>,
+    light: Option<&'static Light>,
     wide: bool,
     own: &[(usize, usize)],
     start: usize,
@@ -781,6 +789,27 @@ fn write_unlocked(
         notes.end(shard);
     }
     drop(guard);
+    if let Some(light) = light {
+        // The same counts at the same places, on this thread's stripe.
+        let here = Some(light.here());
+        for (at, wrote) in wrote.into_iter().enumerate() {
+            if wrote > 0 {
+                tally_into(here, WROTE_AT + at, wrote);
+            }
+        }
+        if pieces > 0 {
+            tally_into(here, 2 * event as usize, pieces);
+            tally_into(here, 2 * event as usize + 1, kept as u64);
+        }
+        if faulted > 0 {
+            tally_into(here, FAULTED, faulted);
+        }
+        if kept < to - from {
+            tally_into(here, REFUSED, 1);
+            tally_into(here, REFUSED + 1, (to - from - kept) as u64);
+        }
+        return;
+    }
     for (count, wrote) in WROTE.iter().zip(wrote) {
         if wrote > 0 {
             count.fetch_add(wrote, Ordering::Relaxed);
@@ -927,13 +956,8 @@ fn written_direct_all(ranges: &[(usize, usize, Event)]) -> bool {
     // own ranges are read ([`write_unlocked`]); the helpers do not enter:
     // they are done before this thread leaves.
     let guard = IN_FLIGHT.enter();
-    let tally = |at: usize, n: u64| {
-        if at >= WROTE_AT {
-            WROTE[at - WROTE_AT].fetch_add(n, Ordering::Relaxed);
-        } else {
-            count(at, n);
-        }
-    };
+    let here = LIGHT.load(Ordering::Relaxed).then(|| LIGHT_COUNTS.here());
+    let tally = |at: usize, n: u64| tally_into(here, at, n);
     let (shared, bytes) =
         with_cards_own_here(|own| batch_into(card, guard, fastcopy::shared(), fastcopy::MIN_BYTES, own, (start, stop), ranges, copier_of(WIDE.load(Ordering::Relaxed), crate::cardzones::times()), tally));
     batched(shared == Some(true), bytes);
@@ -1093,6 +1117,8 @@ struct Asked {
     avx2: bool,
     /// Not asked, found: whether the processor has AVX2.
     has_avx2: bool,
+    /// `LEONIDA_FED_LIGHT_COUNTERS`.
+    light: bool,
 }
 
 /// What the feed does, fixed at the first fill ([`mode_of`]).
@@ -1119,6 +1145,10 @@ struct Mode {
     /// (`crate::safecopy::copy_known_wide`), under the lock, with no lock
     /// and in a batch alike ([`WIDE`]).
     wide: bool,
+    /// Written in place with no lock: the writers count what they wrote in
+    /// stripes of their threads' own ([`LIGHT`], [`Light`]). Only with
+    /// the unlocked writes.
+    light: bool,
 }
 
 /// What the feed does, from how the heap is fed (`in_place`: its card
@@ -1128,7 +1158,7 @@ struct Mode {
 fn mode_of(in_place: bool, checking: bool, asked: Asked) -> Mode {
     let helpers = in_place && asked.helpers && !checking;
     let unlocked = in_place && (asked.unlocked || asked.helpers) && !checking;
-    Mode { stage_unlocked: !in_place && asked.stage_unlocked && !checking, wait: in_place && (asked.wait || unlocked), unlocked, helpers, wide: in_place && asked.avx2 && asked.has_avx2 }
+    Mode { stage_unlocked: !in_place && asked.stage_unlocked && !checking, wait: in_place && (asked.wait || unlocked), unlocked, helpers, wide: in_place && asked.avx2 && asked.has_avx2, light: unlocked && asked.light }
 }
 
 /// [`Mode::stage_unlocked`], set by [`fill`] before the heap's range is
@@ -1138,13 +1168,20 @@ static STAGE_UNLOCKED: AtomicBool = AtomicBool::new(false);
 /// The switches of the feed's writes that are in force (what [`mode_of`]
 /// decided at the first fill, not what was asked), for the minute line.
 pub(crate) fn in_force() -> Vec<&'static str> {
-    in_force_of(
+    let mut switches = in_force_of(
         STAGE_UNLOCKED.load(Ordering::Relaxed),
         WAIT.load(Ordering::Relaxed),
         UNLOCKED.get().is_some(),
         helpers_on(),
         WIDE.load(Ordering::Relaxed),
-    )
+    );
+    if GATHERING.load(Ordering::Relaxed) {
+        switches.push("LEONIDA_FED_GATHER");
+    }
+    if LIGHT.load(Ordering::Relaxed) {
+        switches.push("LEONIDA_FED_LIGHT_COUNTERS");
+    }
+    switches
 }
 
 /// [`in_force`] of what was decided.
@@ -1358,6 +1395,235 @@ fn fed_minute(
 /// timed (those of [`TIMED_LEAST`] bytes or more) and their nanoseconds.
 static WROTE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// [`Mode::light`], set by [`fill`] before the heap's range is published:
+/// the writers outside the feed's lock count in [`LIGHT_COUNTS`], and the
+/// frame line adds what they counted to [`COUNTS`] and [`WROTE`].
+static LIGHT: AtomicBool = AtomicBool::new(false);
+
+/// The process's light counts ([`Light`]).
+static LIGHT_COUNTS: Light = Light::new();
+
+/// The stripes of a [`Light`] a thread can own, one bit each of
+/// [`Light::claimed`]; one more is shared.
+const LIGHT_STRIPES: usize = 64;
+const _: () = assert!(LIGHT_STRIPES == u64::BITS as usize);
+
+#[cfg(test)]
+thread_local! {
+    /// The looks for a free stripe this thread made ([`Light::claim`]).
+    static CLAIMS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The places of a stripe: those of [`COUNTS`], then those of [`WROTE`]
+/// from [`WROTE_AT`], as a batch's tally numbers them.
+const PLACES: usize = WROTE_AT + 5;
+
+/// One thread's counts, on lines no other thread's counts share (232 bytes
+/// on 256).
+#[repr(align(128))]
+struct Stripe([AtomicU64; PLACES]);
+
+/// `LEONIDA_FED_LIGHT_COUNTERS`: what the writers outside the feed's lock
+/// count, each thread in a stripe of its own. The counts every writer
+/// shares ([`COUNTS`], [`WROTE`]) take a locked add each, on lines every
+/// announcing thread writes, four an announcement; a stripe has one writer
+/// at a time, which adds with a plain load and store, and the reader only
+/// loads. A thread claims a stripe at its first count and gives it back
+/// when it ends ([`Owned`]); past [`LIGHT_STRIPES`] threads, the last
+/// stripe is shared and counted with locked adds, as before. An
+/// announcement's counts are made after its store fence; a batch's, piece
+/// by piece while the batch is written, on the enqueueing thread (the
+/// helper threads count nothing). The counts take no part in any order:
+/// the writes in flight ([`IN_FLIGHT`]) and the store fence are what a
+/// submission waits for, and stay as they were.
+struct Light {
+    /// [`LIGHT_STRIPES`] stripes a thread owns, then the shared one.
+    stripes: [Stripe; LIGHT_STRIPES + 1],
+    /// Bit `i`: a thread owns stripe `i`.
+    claimed: AtomicU64,
+    /// Stripes given back since the start: a thread that found none free
+    /// looks again only once this has moved ([`Light::here`]).
+    given: AtomicU64,
+    /// The sums of the last take ([`Light::taken`]): the stripes are never
+    /// cleared, since a reader that cleared one could lose a count its
+    /// owner was adding.
+    last: Mutex<[u64; PLACES]>,
+}
+
+impl Light {
+    const fn new() -> Light {
+        Light {
+            stripes: [const { Stripe([const { AtomicU64::new(0) }; PLACES]) }; LIGHT_STRIPES + 1],
+            claimed: AtomicU64::new(0),
+            given: AtomicU64::new(0),
+            last: Mutex::new([0; PLACES]),
+        }
+    }
+
+    /// A stripe no thread owns, now claimed; [`LIGHT_STRIPES`] (the shared
+    /// one) if every stripe is owned.
+    fn claim(&self) -> usize {
+        #[cfg(test)]
+        CLAIMS.set(CLAIMS.get() + 1);
+        let mut map = self.claimed.load(Ordering::Relaxed);
+        while map != u64::MAX {
+            let i = (!map).trailing_zeros() as usize;
+            // (`Acquire`: the last owner's counts, given back with
+            // `Release`, are seen before this thread adds to them.)
+            match self.claimed.compare_exchange_weak(map, map | 1 << i, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => return i,
+                Err(now) => map = now,
+            }
+        }
+        LIGHT_STRIPES
+    }
+
+    /// Stripe `i`'s owner gives it back, its counts kept.
+    fn give_back(&self, i: usize) {
+        self.claimed.fetch_and(!(1u64 << i), Ordering::Release);
+        // (After the bit: a thread that finds this count moved, with
+        // `Acquire`, finds the bit cleared.)
+        self.given.fetch_add(1, Ordering::Release);
+    }
+
+    /// Where this thread counts: the stripe it owns, claimed at its first
+    /// count; the shared one if none is free, if the thread is ending, or
+    /// if it owns one of another `Light` (tests). A thread that found none
+    /// free looks again only once a stripe has been given back since, not
+    /// at each count.
+    #[inline]
+    fn here(&'static self) -> Here {
+        let i = OWNED
+            .try_with(|owned| match owned.0.get() {
+                Some((light, i, given)) if std::ptr::eq(light, self) => {
+                    if i < LIGHT_STRIPES || self.given.load(Ordering::Acquire) == given { i } else { self.claimed_for(owned) }
+                }
+                Some(_) => LIGHT_STRIPES,
+                None => self.claimed_for(owned),
+            })
+            .unwrap_or(LIGHT_STRIPES);
+        Here { stripe: &self.stripes[i], owned: i < LIGHT_STRIPES }
+    }
+
+    /// A stripe claimed for this thread, or [`LIGHT_STRIPES`] if none is
+    /// free, kept in `owned` with the give-backs counted before the look.
+    #[cold]
+    fn claimed_for(&'static self, owned: &Owned) -> usize {
+        let given = self.given.load(Ordering::Acquire);
+        let i = self.claim();
+        owned.0.set(Some((self, i, given)));
+        i
+    }
+
+    /// What was counted since the last take, at each place: the sum of
+    /// every stripe, the shared one too, less the sum the last take found.
+    /// Each stripe only grows, so no sum is below the one before.
+    fn taken(&self) -> [u64; PLACES] {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sum = [0u64; PLACES];
+        for stripe in &self.stripes {
+            for (sum, count) in sum.iter_mut().zip(&stripe.0) {
+                *sum = sum.wrapping_add(count.load(Ordering::Relaxed));
+            }
+        }
+        let taken = std::array::from_fn(|i| sum[i].wrapping_sub(last[i]));
+        *last = sum;
+        taken
+    }
+}
+
+/// The stripe this thread owns in a [`Light`], given back when the thread
+/// ends; or [`LIGHT_STRIPES`] when it found none free, with the count of
+/// stripes given back at that look ([`Light::here`]).
+struct Owned(std::cell::Cell<Option<(&'static Light, usize, u64)>>);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if let Some((light, i, _)) = self.0.take()
+            && i < LIGHT_STRIPES
+        {
+            light.give_back(i);
+        }
+    }
+}
+
+thread_local! {
+    static OWNED: Owned = const { Owned(std::cell::Cell::new(None)) };
+}
+
+/// Where a thread counts in a [`Light`] ([`Light::here`]).
+#[derive(Clone, Copy)]
+struct Here {
+    stripe: &'static Stripe,
+    /// The thread owns the stripe: it is its one writer.
+    owned: bool,
+}
+
+impl Here {
+    /// `n` added at place `at` ([`PLACES`]).
+    #[inline]
+    fn add(self, at: usize, n: u64) {
+        let c = &self.stripe.0[at];
+        if self.owned {
+            c.store(c.load(Ordering::Relaxed).wrapping_add(n), Ordering::Relaxed);
+        } else {
+            c.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
+
+/// `n` counted at `at` (a place of [`COUNTS`], or of [`WROTE`] from
+/// [`WROTE_AT`]) by a writer outside the feed's lock: in the counts every
+/// writer shares, or with `LEONIDA_FED_LIGHT_COUNTERS` in its stripe
+/// `here`.
+#[inline]
+fn tally_into(here: Option<Here>, at: usize, n: u64) {
+    if let Some(here) = here {
+        here.add(at, n);
+    } else if at >= WROTE_AT {
+        WROTE[at - WROTE_AT].fetch_add(n, Ordering::Relaxed);
+    } else {
+        count(at, n);
+    }
+}
+
+/// The light counters' state, for the copy queue's minute line: the
+/// stripes owned now, and the writes in place counted since the start on
+/// stripes of their threads' own and on the shared one (the place
+/// [`WROTE_AT`], what "written in place" counts). A run can tell from it
+/// that the light path ran, and how much of it went to the shared stripe.
+fn light_line_of(light: &Light) -> String {
+    let owned = light.claimed.load(Ordering::Relaxed).count_ones();
+    let writes = |stripes: &[Stripe]| stripes.iter().fold(0u64, |sum, s| sum.wrapping_add(s.0[WROTE_AT].load(Ordering::Relaxed)));
+    format!(
+        "the fed heap's light counters (LEONIDA_FED_LIGHT_COUNTERS): {owned} of {LIGHT_STRIPES} stripes owned; writes in place since \
+         the start on own stripes {}, on the shared one {}",
+        writes(&light.stripes[..LIGHT_STRIPES]),
+        writes(&light.stripes[LIGHT_STRIPES..]),
+    )
+}
+
+/// [`light_line_of`] of the process's light counts where the switch is in
+/// force (`crate::copyshare`'s minute line, after the switches in force);
+/// nothing where it is not.
+pub(crate) fn light_line() -> Option<String> {
+    LIGHT.load(Ordering::Relaxed).then(|| light_line_of(&LIGHT_COUNTS))
+}
+
+/// The frame line's counts `c` ([`COUNTS`]) and `wrote` ([`WROTE`]), taken
+/// from the counts every writer shares, with what `light` counted since the
+/// last line added at each place.
+fn with_light(light: &Light, mut c: [u64; 2 * EVENTS + 6], mut wrote: [u64; 5]) -> ([u64; 2 * EVENTS + 6], [u64; 5]) {
+    let taken = light.taken();
+    for (count, light) in c.iter_mut().zip(&taken[..WROTE_AT]) {
+        *count += light;
+    }
+    for (count, light) in wrote.iter_mut().zip(&taken[WROTE_AT..]) {
+        *count += light;
+    }
+    (c, wrote)
+}
+
 /// Upload buffers made for the feed since the start: arenas, buffers of
 /// their own; and their bytes.
 static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -1485,6 +1751,232 @@ fn can_coalesce_span(
     }
 }
 
+/// The most bytes of a range that is gathered ([`Gather`]); a longer one
+/// is queued as before, behind what was gathered ahead of it.
+const GATHER_MOST: usize = 4096;
+
+/// The gathered bytes at which an announcement queues them
+/// ([`Feed::flush_gathered`]); every send queues the rest.
+const GATHER_FLUSH: usize = 1 << 20;
+
+/// Whether short ranges are gathered (`LEONIDA_FED_GATHER`): decided at the
+/// first fill ([`fill`]).
+static GATHERING: AtomicBool = AtomicBool::new(false);
+
+/// Since the last frame line: the ranges gathered and their bytes, the
+/// copies queued for them, the times they were queued, and those times
+/// that stopped short for upload memory not yet made (what was not queued
+/// stays gathered).
+static GATHERED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// One range gathered: where it goes in the card buffer, its bytes, and
+/// where they are in [`Gather::bytes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Gathered {
+    at: usize,
+    len: usize,
+    off: usize,
+}
+
+/// Gathered ranges that touch or overlap in the card buffer, `[from, to)`
+/// there: those of [`Gather::order`]`[lo..hi]`. One copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GatherRun {
+    from: usize,
+    to: usize,
+    lo: usize,
+    hi: usize,
+}
+
+/// The short ranges of the heap taken under the feed's lock into the PC's
+/// own memory, in the order they were taken (`LEONIDA_FED_GATHER`). They
+/// are queued as one copy for each [`GatherRun`]: where two overlap, the later
+/// one's bytes are the run's, as two copies queued one after the other
+/// land. A run is ranges that touch: no byte goes up that no range took.
+struct Gather {
+    writes: Vec<Gathered>,
+    bytes: Vec<u8>,
+    /// Kept from one queuing to the next: the ranges by where they go, the
+    /// runs, and a run's bytes put together.
+    order: Vec<usize>,
+    runs: Vec<GatherRun>,
+    block: Vec<u8>,
+}
+
+impl Gather {
+    const fn new() -> Gather {
+        Gather { writes: Vec::new(), bytes: Vec::new(), order: Vec::new(), runs: Vec::new(), block: Vec::new() }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.writes.is_empty()
+    }
+
+    /// `len` bytes of title memory at `src`, bound for `at` in the card
+    /// buffer, taken now.
+    fn take(&mut self, at: usize, src: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let off = self.bytes.len();
+        self.bytes.resize(off + len, 0);
+        take(src, self.bytes[off..].as_mut_ptr(), len);
+        self.writes.push(Gathered { at, len, off });
+    }
+
+    /// Each run's bytes to `send(at, bytes)`, by where they go. `Ok`: how
+    /// many runs went, and nothing is left. `Err`: those that went before
+    /// the one `send` refused, and what it said; the ranges of that run
+    /// and the runs after it stay gathered, in the order they were taken.
+    fn flush<E>(&mut self, mut send: impl FnMut(usize, &[u8]) -> Result<(), E>) -> Result<usize, (usize, E)> {
+        if self.writes.is_empty() {
+            return Ok(0);
+        }
+        runs_of(&self.writes, &mut self.order, &mut self.runs);
+        for k in 0..self.runs.len() {
+            let run = self.runs[k];
+            let sent = if run.hi - run.lo == 1 {
+                let w = self.writes[self.order[run.lo]];
+                send(run.from, &self.bytes[w.off..w.off + w.len])
+            } else {
+                // In the order taken: a later range's bytes over an
+                // earlier one's.
+                self.order[run.lo..run.hi].sort_unstable();
+                self.block.clear();
+                self.block.resize(run.to - run.from, 0);
+                for &i in &self.order[run.lo..run.hi] {
+                    let w = self.writes[i];
+                    self.block[w.at - run.from..w.at - run.from + w.len].copy_from_slice(&self.bytes[w.off..w.off + w.len]);
+                }
+                send(run.from, &self.block)
+            };
+            if let Err(e) = sent {
+                self.keep_from(k);
+                return Err((k, e));
+            }
+        }
+        let runs = self.runs.len();
+        self.writes.clear();
+        self.bytes.clear();
+        Ok(runs)
+    }
+
+    /// Only the ranges of run `k` and the runs after it stay, in the order
+    /// they were taken.
+    fn keep_from(&mut self, k: usize) {
+        let mut kept = self.order[self.runs[k].lo..].to_vec();
+        kept.sort_unstable();
+        let mut bytes = Vec::with_capacity(kept.iter().map(|&i| self.writes[i].len).sum());
+        let mut writes = Vec::with_capacity(kept.len());
+        for i in kept {
+            let w = self.writes[i];
+            writes.push(Gathered { at: w.at, len: w.len, off: bytes.len() });
+            bytes.extend_from_slice(&self.bytes[w.off..w.off + w.len]);
+        }
+        (self.writes, self.bytes) = (writes, bytes);
+    }
+}
+
+/// The runs of `writes` ([`GatherRun`]): `order` is their indices by where they
+/// go, those that go to one place in the order taken; a range joins the
+/// run before it where it begins at or before that run's end.
+fn runs_of(writes: &[Gathered], order: &mut Vec<usize>, runs: &mut Vec<GatherRun>) {
+    order.clear();
+    order.extend(0..writes.len());
+    order.sort_by_key(|&i| writes[i].at);
+    runs.clear();
+    for (k, &i) in order.iter().enumerate() {
+        let w = writes[i];
+        match runs.last_mut() {
+            Some(run) if w.at <= run.to => {
+                run.to = run.to.max(w.at + w.len);
+                run.hi = k + 1;
+            }
+            _ => runs.push(GatherRun { from: w.at, to: w.at + w.len, lo: k, hi: k + 1 }),
+        }
+    }
+}
+
+impl Feed {
+    /// The ranges gathered so far into the queue ([`Gather`]): upload
+    /// memory cut for each run, from `made` first, the run's bytes written
+    /// there and its copy queued. `Err`: a run wants upload memory not yet
+    /// made; the runs before it are queued, it and the rest stay gathered.
+    fn flush_gathered(&mut self, made: &mut Option<Made>) -> Result<(), Want> {
+        let Some(mut gather) = self.gather.take() else { return Ok(()) };
+        if gather.is_empty() {
+            self.gather = Some(gather);
+            return Ok(());
+        }
+        let result = gather.flush(|at, bytes| {
+            let Piece { buffer, offset, data, arena } = self.staging.cut_from(bytes.len() as u64, made)?;
+            // SAFETY: `data` is mapped upload memory of `bytes.len()`
+            // bytes, written by this section of the feed's lock alone.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+            self.push_queued(buffer, offset, arena, at as u64, bytes.len() as u64);
+            Ok(())
+        });
+        self.gather = Some(gather);
+        GATHERED[3].fetch_add(1, Ordering::Relaxed);
+        match result {
+            Ok(runs) => {
+                GATHERED[2].fetch_add(runs as u64, Ordering::Relaxed);
+                Ok(())
+            }
+            Err((runs, want)) => {
+                GATHERED[2].fetch_add(runs as u64, Ordering::Relaxed);
+                GATHERED[4].fetch_add(1, Ordering::Relaxed);
+                Err(want)
+            }
+        }
+    }
+}
+
+/// Before a send takes the queue (`LEONIDA_FED_GATHER`): the ranges
+/// gathered so far are queued, upload memory made for them with the lock
+/// let go where they want some, so that every range announced before the
+/// send goes with it. A range announced after this goes with it where the
+/// send's own section of the lock queues it ([`drained`]), else with the
+/// next send.
+fn gathered_out(lock: &'static Mutex<Feed>, make: impl Fn(Want) -> Option<Made>) {
+    let mut made: Option<Made> = None;
+    loop {
+        let mut feed = Held(lock.lock().unwrap_or_else(|e| e.into_inner()));
+        let result = feed.flush_gathered(&mut made);
+        drop(feed);
+        drop(made.take());
+        let Err(want) = result else { return };
+        match make(want) {
+            Some(m) => made = Some(m),
+            None => {
+                no_upload_memory();
+                return;
+            }
+        }
+    }
+}
+
+/// The frame line's words for the gathered ranges ([`GATHERED`]), per
+/// frame; empty where none were gathered.
+fn gathered_line(frames: f64) -> String {
+    let g = GATHERED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if g[0] == 0 && g[3] == 0 {
+        return String::new();
+    }
+    let n = |v: u64| v as f64 / frames;
+    format!(
+        "the fed graphics heap's short ranges gathered (LEONIDA_FED_GATHER) per frame: {:.1} ranges ({:.2} MB) gathered, \
+         {:.1} copies queued for them, {:.1} copies fewer than one a range, queued {:.2} times, {:.2} of them stopped \
+         short for upload memory not yet made",
+        n(g[0]),
+        g[1] as f64 / 1e6 / frames,
+        n(g[2]),
+        n(g[0].saturating_sub(g[2])),
+        n(g[3]),
+        n(g[4]),
+    )
+}
+
 impl Feed {
     /// Appends a queued copy, coalescing with the previous entry when both
     /// come from the same staging arena and touch contiguously in both upload
@@ -1525,6 +2017,24 @@ impl Feed {
             return Ok(());
         }
         let len = (to - from) as u64;
+        if let Some(gather) = &mut self.gather {
+            if to - from <= GATHER_MOST {
+                if gather.is_empty() {
+                    QUEUED.store(true, Ordering::Release);
+                }
+                gather.take(from - start, from, to - from);
+                GATHERED[0].fetch_add(1, Ordering::Relaxed);
+                GATHERED[1].fetch_add(len, Ordering::Relaxed);
+                if gather.bytes.len() >= GATHER_FLUSH {
+                    // Where that wants upload memory not yet made, they
+                    // stay gathered: a send makes it.
+                    let _ = self.flush_gathered(made);
+                }
+                return Ok(());
+            }
+            // Queued behind the ranges gathered before it.
+            self.flush_gathered(made)?;
+        }
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
@@ -1743,16 +2253,35 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             helpers: crate::perf_flags::fed_inplace_helpers(),
             avx2: crate::perf_flags::fed_inplace_avx2(),
             has_avx2: has_avx2(),
+            light: crate::perf_flags::fed_light_counters(),
         };
         let mode = mode_of(in_place, feed.checking(), asked);
+        let gather_asked = crate::perf_flags::fed_gather();
+        let gather = gather_asked && !in_place && !mode.stage_unlocked && !feed.checking();
+        if gather {
+            feed.gather = Some(Gather::new());
+        } else if gather_asked {
+            tracing::info!(
+                "the fed graphics heap: short ranges gathered (LEONIDA_FED_GATHER) only where it is fed by copies under the \
+                 feed's lock, without LEONIDA_FED_STAGE_UNLOCKED and the heap check: not in force"
+            );
+        }
+        GATHERING.store(gather, Ordering::Release);
         STAGE_UNLOCKED.store(mode.stage_unlocked, Ordering::Release);
         IN_PLACE.store(in_place, Ordering::Release);
         WAIT.store(mode.wait, Ordering::Release);
         HELPERS.store(mode.helpers, Ordering::Release);
         WIDE.store(mode.wide, Ordering::Release);
+        LIGHT.store(mode.light, Ordering::Release);
         feed.wide = mode.wide;
         if asked.avx2 && in_place && !mode.wide {
             tracing::info!("the fed graphics heap: the wide copy is on (LEONIDA_FED_INPLACE_AVX2) and the processor has no AVX2: not in force");
+        }
+        if asked.light && !mode.light {
+            tracing::info!(
+                "the fed graphics heap: the light counters (LEONIDA_FED_LIGHT_COUNTERS) only where it is written in place with no \
+                 lock of the feed's (LEONIDA_FED_INPLACE_UNLOCKED or LEONIDA_FED_INPLACE_HELPERS, without the heap check): not in force"
+            );
         }
         // The announcing threads' clone of the mapping, written out here
         // and nowhere else; the card's own ranges as they are, first.
@@ -1979,8 +2508,9 @@ pub fn written(address: usize, len: usize, event: Event) {
     {
         let guard = IN_FLIGHT.enter();
         let noted = crate::cardzones::times().then_some(NOTES);
+        let light = LIGHT.load(Ordering::Relaxed).then_some(&LIGHT_COUNTS);
         let wide = WIDE.load(Ordering::Relaxed);
-        with_cards_own_here(|own| write_unlocked(card, guard, noted, wide, own, start, address.max(start), end.min(stop), event));
+        with_cards_own_here(|own| write_unlocked(card, guard, noted, light, wide, own, start, address.max(start), end.min(stop), event));
         return;
     }
     let unlocked = STAGE_UNLOCKED.load(Ordering::Relaxed);
@@ -3214,6 +3744,7 @@ pub(crate) fn report(frames: f64) {
 pub(crate) fn line(frames: f64) {
     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     let wrote = WROTE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let (c, wrote) = if LIGHT.load(Ordering::Relaxed) { with_light(&LIGHT_COUNTS, c, wrote) } else { (c, wrote) };
     let waited = WAITED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let enqueue = ENQUEUE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let met = MET.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
@@ -3224,6 +3755,14 @@ pub(crate) fn line(frames: f64) {
     crate::copyshare::fed_second(fed);
     if !made() {
         return;
+    }
+    let gathered = gathered_line(frames);
+    if !gathered.is_empty() {
+        if crate::phasestats::on() {
+            tracing::info!("{gathered}");
+        } else {
+            tracing::debug!("{gathered}");
+        }
     }
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
@@ -3389,7 +3928,10 @@ fn drained<T>(
     with: impl FnOnce(&Feed) -> Option<T>,
 ) -> Option<(Vec<Queued>, T)> {
     let mut feed = Held(lock.lock().unwrap_or_else(|e| e.into_inner()));
-    QUEUED.store(false, Ordering::Release);
+    // The ranges gathered (`LEONIDA_FED_GATHER`) go in the queue taken;
+    // what wants upload memory not yet made waits for the next send.
+    let unsent = feed.flush_gathered(&mut None).is_err();
+    QUEUED.store(unsent, Ordering::Release);
     if feed.queued.is_empty() {
         return None;
     }
@@ -3412,6 +3954,9 @@ fn drained<T>(
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    if GATHERING.load(Ordering::Relaxed) {
+        gathered_out(&FEED, Want::make);
+    }
     let unlocked = STAGE_UNLOCKED.load(Ordering::Relaxed);
     let (queued, buffer) = drained(&FEED, &IN_FLIGHT, unlocked, number, card_buffer_of)?;
     if crate::cardzones::times() {
@@ -3425,6 +3970,9 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
+    if GATHERING.load(Ordering::Relaxed) {
+        gathered_out(&FEED, Want::make);
+    }
     let unlocked = STAGE_UNLOCKED.load(Ordering::Relaxed);
     let Some((queued, buffer)) = drained(&FEED, &IN_FLIGHT, unlocked, number, card_buffer_of) else { return };
     if crate::cardzones::times() {
@@ -4194,6 +4742,187 @@ mod tests {
         unsafe { ID3D12Resource::from_raw((&raw const BUFFERS[which]).cast_mut().cast()) }
     }
 
+    /// A small generator of the test's own, the same numbers every run.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((self.0 >> 33) as usize) % n.max(1)
+        }
+    }
+
+    /// Gathered ranges of `len` bytes at `at`, each of a byte of its own.
+    fn gathered(ranges: &[(usize, usize)]) -> Gather {
+        let mut gather = Gather::new();
+        for (n, &(at, len)) in ranges.iter().enumerate() {
+            let title = vec![n as u8 + 1; len];
+            gather.take(at, title.as_ptr() as usize, len);
+        }
+        gather
+    }
+
+    /// The copies a flush sends, as `(at, bytes)`, in the order sent.
+    fn sent_by(gather: &mut Gather) -> Vec<(usize, Vec<u8>)> {
+        let mut sent = Vec::new();
+        let runs = gather
+            .flush(|at, bytes| {
+                sent.push((at, bytes.to_vec()));
+                Ok::<(), ()>(())
+            })
+            .expect("nothing refused");
+        assert_eq!(runs, sent.len());
+        assert!(gather.is_empty() && gather.bytes.is_empty(), "nothing left once all went");
+        sent
+    }
+
+    #[test]
+    fn gathered_ranges_that_touch_or_overlap_go_as_one_copy_and_a_gap_keeps_two() {
+        // Two that touch, one that overlaps both (taken last: its bytes
+        // win), one past a gap of a byte.
+        let mut gather = gathered(&[(100, 16), (116, 16), (110, 10), (133, 8)]);
+        let sent = sent_by(&mut gather);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        let mut expect = vec![1u8; 10];
+        expect.extend([3u8; 10]);
+        expect.extend([2u8; 12]);
+        assert_eq!(sent[0], (100, expect));
+        assert_eq!(sent[1], (133, vec![4u8; 8]), "a gap of one byte is not filled");
+        // One range alone goes as it is.
+        assert_eq!(sent_by(&mut gathered(&[(7, 3)])), [(7, vec![1u8; 3])]);
+        assert!(sent_by(&mut Gather::new()).is_empty());
+    }
+
+    /// Whatever the ranges, the copies sent land, one after the other, the
+    /// same bytes as the ranges' own copies one by one would, and touch no
+    /// byte that no range took.
+    #[test]
+    fn gathered_copies_land_what_the_copies_one_by_one_land() {
+        let mut lcg = Lcg(0x5eed);
+        for round in 0..400 {
+            let size = 64 + lcg.below(4096);
+            let ranges: Vec<(usize, usize)> =
+                (0..1 + lcg.below(40)).map(|_| (lcg.below(size), 1 + lcg.below(GATHER_MOST.min(size / 4 + 1)))).collect();
+            let end = ranges.iter().map(|&(at, len)| at + len).max().unwrap();
+            let mut one_by_one = vec![0u8; end];
+            for (n, &(at, len)) in ranges.iter().enumerate() {
+                one_by_one[at..at + len].fill(n as u8 + 1);
+            }
+            let mut gathered_copies = vec![0u8; end];
+            let sent = sent_by(&mut gathered(&ranges));
+            for (at, bytes) in &sent {
+                assert!(bytes.iter().all(|&b| b != 0), "round {round}: a byte no range took went up");
+                gathered_copies[*at..*at + bytes.len()].copy_from_slice(bytes);
+            }
+            assert_eq!(gathered_copies, one_by_one, "round {round}: {ranges:?}");
+            assert!(sent.len() <= ranges.len());
+            // The copies sent are apart: their order does not matter.
+            let mut spans: Vec<(usize, usize)> = sent.iter().map(|(at, b)| (*at, at + b.len())).collect();
+            spans.sort_unstable();
+            assert!(spans.windows(2).all(|w| w[0].1 < w[1].0), "round {round}: {spans:?}");
+        }
+    }
+
+    /// A flush refused part way keeps the runs not sent, in the order
+    /// taken; the next flush sends them, and the two together land what
+    /// the copies one by one land.
+    #[test]
+    fn a_gathering_refused_part_way_keeps_the_rest_for_the_next() {
+        let ranges = [(0, 8), (40, 8), (44, 8), (80, 4), (4, 2)];
+        let mut gather = gathered(&ranges);
+        let mut sent = Vec::new();
+        let refused = gather.flush(|at, bytes| {
+            if !sent.is_empty() {
+                return Err("no upload memory");
+            }
+            sent.push((at, bytes.to_vec()));
+            Ok(())
+        });
+        assert_eq!(refused, Err((1, "no upload memory")));
+        assert_eq!(sent, [(0, vec![1, 1, 1, 1, 5, 5, 1, 1])]);
+        assert_eq!(
+            gather.writes.iter().map(|w| (w.at, w.len)).collect::<Vec<_>>(),
+            [(40, 8), (44, 8), (80, 4)],
+            "the rest, in the order taken"
+        );
+        assert_eq!(gather.bytes.len(), 20);
+        sent.extend(sent_by(&mut gather));
+        assert_eq!(sent[1..], [(40, [vec![2u8; 4], vec![3u8; 8]].concat()), (80, vec![4u8; 4])]);
+    }
+
+    /// With the gathering, short ranges are queued only ahead of a longer
+    /// one, which goes behind them, and at a drain, which takes them all;
+    /// every byte as the title held it when announced.
+    #[test]
+    fn gathered_ranges_are_queued_ahead_of_a_longer_one_and_at_a_drain() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        let arena = an_arena(&LOCK);
+        let title = leaked(16_384, |i| (i * 13 + 5) as u8);
+        let start = title.as_ptr() as usize;
+        let mut made: Option<Made> = None;
+        {
+            let mut feed = LOCK.lock().unwrap();
+            feed.gather = Some(Gather::new());
+            assert!(feed.queue(start, start + 100, start + 356, &mut made).is_ok());
+            assert!(feed.queue(start, start + 356, start + 400, &mut made).is_ok());
+            assert!(feed.queued.is_empty(), "short ranges are gathered, not queued");
+            // A longer range overlapping them: queued behind them.
+            assert!(feed.queue(start, start, start + 5000, &mut made).is_ok());
+            assert_eq!(as_queued(&feed.queued), [(100, 300, Some(0), 16, 1), (0, 5000, Some(0), 320, 1)]);
+            assert_eq!(&arena[16..316], &title[100..400]);
+            assert_eq!(&arena[320..5320], &title[..5000]);
+            // Two more short ones, apart: gathered until the drain.
+            assert!(feed.queue(start, start + 8000, start + 8100, &mut made).is_ok());
+            assert!(feed.queue(start, start + 6000, start + 6010, &mut made).is_ok());
+            assert_eq!(feed.queued.len(), 2);
+        }
+        let (taken, ()) = drained(&LOCK, &FLIGHT, false, 1, |_| Some(())).expect("all of it");
+        let lie: Vec<(u64, u64)> = taken.iter().map(|q| (q.at, q.len)).collect();
+        assert_eq!(lie, [(100, 300), (0, 5000), (6000, 10), (8000, 100)], "by where they go once gathered");
+        for q in &taken[2..] {
+            let (at, len, off) = (q.at as usize, q.len as usize, q.offset as usize);
+            assert_eq!(&arena[off..off + len], &title[at..at + len]);
+        }
+        let feed = LOCK.lock().unwrap();
+        assert!(feed.queued.is_empty() && feed.gather.as_ref().is_some_and(Gather::is_empty));
+    }
+
+    /// Without the gathering (the default), nothing is gathered: a short
+    /// range is queued at once, as before.
+    #[test]
+    fn without_the_gathering_a_short_range_is_queued_at_once() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        let _arena = an_arena(&LOCK);
+        let title = leaked(1024, |i| i as u8);
+        let start = title.as_ptr() as usize;
+        let mut feed = LOCK.lock().unwrap();
+        assert!(feed.gather.is_none());
+        assert!(feed.queue(start, start + 10, start + 20, &mut None).is_ok());
+        assert_eq!(as_queued(&feed.queued), [(10, 10, Some(0), 16, 1)]);
+    }
+
+    /// Each send queues what was gathered before it takes the queue, and
+    /// the switch is read once, at the first fill.
+    #[test]
+    fn the_sends_queue_what_was_gathered_first() {
+        let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+        let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
+        let body = |name: &str| {
+            let from = code.find(name).unwrap_or_else(|| panic!("{name}"));
+            &code[from..from + code[from..].find("\n}\n").expect("its end")]
+        };
+        for send in ["\npub(crate) fn take_for_send(", "\npub(crate) fn send("] {
+            let send = body(send);
+            let out = send.find("gathered_out(&FEED, Want::make)").unwrap_or_else(|| panic!("{send}"));
+            assert!(out < send.find("drained(").expect("the drain"), "{send}");
+        }
+        let drain = body("\nfn drained<T>(");
+        assert!(drain.find("feed.flush_gathered(").expect("queued in the drain") < drain.find("feed.queued.is_empty()").unwrap());
+        assert_eq!(code.matches("crate::perf_flags::fed_gather()").count(), 1);
+        let fill = body("\npub(crate) fn fill(");
+        assert!(fill.find("GATHERING.store(").expect("decided") < fill.find("RANGE[1].store(").unwrap());
+    }
     /// Memory of a test's own that outlives its threads: `len` bytes of
     /// `fill`.
     fn leaked(len: usize, fill: impl Fn(usize) -> u8) -> &'static mut [u8] {
@@ -4814,13 +5543,13 @@ mod tests {
         let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
         let from = code.find("\npub(crate) fn fill(").expect("fill");
         let fill = &code[from..from + code[from..].find("\n}\n").expect("its end")];
-        for switch in ["fed_stage_unlocked", "fed_inplace_wait", "fed_inplace_unlocked", "fed_inplace_helpers", "fed_inplace_avx2"] {
+        for switch in ["fed_stage_unlocked", "fed_inplace_wait", "fed_inplace_unlocked", "fed_inplace_helpers", "fed_inplace_avx2", "fed_light_counters"] {
             assert_eq!(code.matches(&format!("crate::perf_flags::{switch}()")).count(), 1, "{switch} is read in one place");
             assert_eq!(fill.matches(&format!("crate::perf_flags::{switch}()")).count(), 1, "{switch}: {fill}");
         }
         assert_eq!(fill.matches("mode_of(in_place, feed.checking(), asked)").count(), 1, "{fill}");
         let range = fill.find("RANGE[1].store(").expect("the range");
-        for set in ["STAGE_UNLOCKED.store(mode.stage_unlocked", "IN_PLACE.store(in_place", "WAIT.store(mode.wait", "HELPERS.store(mode.helpers", "WIDE.store(mode.wide", "feed.wide = mode.wide"] {
+        for set in ["STAGE_UNLOCKED.store(mode.stage_unlocked", "IN_PLACE.store(in_place", "WAIT.store(mode.wait", "HELPERS.store(mode.helpers", "WIDE.store(mode.wide", "LIGHT.store(mode.light", "feed.wide = mode.wide"] {
             assert!(fill.find(set).unwrap_or_else(|| panic!("`{set}` in {fill}")) < range, "`{set}` before the range");
         }
         assert_eq!(in_force_of(false, false, false, false, false), Vec::<&str>::new());
@@ -4875,7 +5604,7 @@ mod tests {
         let before = counts_now();
         for (at, len, event) in said {
             let (from, to) = (start + at, (start + at + len).min(start + 0x4000));
-            write_unlocked(unlocked, FLIGHT.enter(), None, false, &own, start, from, to, event);
+            write_unlocked(unlocked, FLIGHT.enter(), None, None, false, &own, start, from, to, event);
         }
         let without: Vec<u64> = counts_now().iter().zip(&before).map(|(n, b)| n - b).collect();
         assert_eq!(without, under, "the same counts");
@@ -4909,7 +5638,7 @@ mod tests {
                     go.wait();
                     for i in 0..EACH {
                         let from = start + (t * EACH + i) * PIECE;
-                        write_unlocked(card, FLIGHT.enter(), None, false, &[], start, from, from + PIECE, Event::WriteBack);
+                        write_unlocked(card, FLIGHT.enter(), None, None, false, &[], start, from, from + PIECE, Event::WriteBack);
                     }
                 })
             })
@@ -4931,9 +5660,9 @@ mod tests {
         let (card, _) = a_card(8192);
         let start = title.as_ptr() as usize;
         let fences = crate::cardwrite::FENCES.get();
-        write_unlocked(card, FLIGHT.enter(), None, false, &[], start, start + 100, start + 5000, Event::WriteBack);
+        write_unlocked(card, FLIGHT.enter(), None, None, false, &[], start, start + 100, start + 5000, Event::WriteBack);
         assert_eq!(crate::cardwrite::FENCES.get(), fences + 1, "one fence for a call that wrote");
-        write_unlocked(card, FLIGHT.enter(), None, false, &[(start, start + 8192)], start, start + 100, start + 5000, Event::WriteBack);
+        write_unlocked(card, FLIGHT.enter(), None, None, false, &[(start, start + 8192)], start, start + 100, start + 5000, Event::WriteBack);
         assert_eq!(crate::cardwrite::FENCES.get(), fences + 1, "none for a call wholly refused");
         let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
         let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
@@ -4967,7 +5696,7 @@ mod tests {
         let start = title.as_ptr() as usize;
         let writer = std::thread::spawn(move || {
             BEFORE_FENCE.set(Some(|| stopped(&AT, &GO)));
-            write_unlocked(card, FLIGHT.enter(), None, false, &[], start, start, start + 8192, Event::WriteBack);
+            write_unlocked(card, FLIGHT.enter(), None, None, false, &[], start, start, start + 8192, Event::WriteBack);
         });
         assert!(until(|| AT.load(Ordering::SeqCst)), "the writer did not write");
         let submission = std::thread::spawn(|| {
@@ -5019,7 +5748,7 @@ mod tests {
         let writer = std::thread::spawn(move || {
             BEFORE_FENCE.set(Some(|| stopped(&AT, &GO)));
             let guard = FLIGHT.enter();
-            with_cards_own_here(|own| write_unlocked(card, guard, None, false, own, start, start, start + 4096, Event::WriteBack));
+            with_cards_own_here(|own| write_unlocked(card, guard, None, None, false, own, start, start, start + 4096, Event::WriteBack));
         });
         assert!(until(|| AT.load(Ordering::SeqCst)), "the writer did not write");
         let change = std::thread::spawn(move || {
@@ -5036,7 +5765,7 @@ mod tests {
         // A writer from now on reads the new ranges: nothing of the card's own is written.
         let (after, after_bytes) = a_card(8192);
         let guard = FLIGHT.enter();
-        with_cards_own_here(|own| write_unlocked(after, guard, None, false, own, start, start, start + 8192, Event::WriteBack));
+        with_cards_own_here(|own| write_unlocked(after, guard, None, None, false, own, start, start, start + 8192, Event::WriteBack));
         assert!(after_bytes[..4096].iter().all(|&b| b == 0xAA));
         assert_eq!(&after_bytes[4096..], &title[4096..]);
         // Under the lock's path the change waits for nobody.
@@ -5052,7 +5781,7 @@ mod tests {
     #[test]
     fn the_unlocked_path_is_off_with_the_check_and_on_copies_and_forces_the_wait() {
         let asked = Asked { unlocked: true, ..Asked::default() };
-        let mode = |stage_unlocked, wait, unlocked| Mode { stage_unlocked, wait, unlocked, helpers: false, wide: false };
+        let mode = |stage_unlocked, wait, unlocked| Mode { stage_unlocked, wait, unlocked, helpers: false, wide: false, light: false };
         assert_eq!(mode_of(true, false, asked), mode(false, true, true), "asked, in place, unchecked");
         assert_eq!(mode_of(true, true, asked), mode(false, false, false), "with the check: under the lock");
         assert_eq!(mode_of(false, false, asked), mode(false, false, false), "fed by copies");
@@ -5513,9 +6242,9 @@ mod tests {
         #[test]
         fn helpers_force_unlocked_and_the_wait() {
             let asked = Asked { helpers: true, ..Asked::default() };
-            assert_eq!(mode_of(true, false, asked), Mode { stage_unlocked: false, wait: true, unlocked: true, helpers: true, wide: false });
-            assert_eq!(mode_of(true, true, asked), Mode { stage_unlocked: false, wait: false, unlocked: false, helpers: false, wide: false }, "with the check");
-            assert_eq!(mode_of(false, false, asked), Mode { stage_unlocked: false, wait: false, unlocked: false, helpers: false, wide: false }, "fed by copies");
+            assert_eq!(mode_of(true, false, asked), Mode { stage_unlocked: false, wait: true, unlocked: true, helpers: true, wide: false, light: false });
+            assert_eq!(mode_of(true, true, asked), Mode { stage_unlocked: false, wait: false, unlocked: false, helpers: false, wide: false, light: false }, "with the check");
+            assert_eq!(mode_of(false, false, asked), Mode { stage_unlocked: false, wait: false, unlocked: false, helpers: false, wide: false, light: false }, "fed by copies");
             assert!(!mode_of(true, false, Asked { unlocked: true, ..Asked::default() }).helpers, "not asked");
             assert_eq!(in_force_of(false, true, true, true, false), ["LEONIDA_FED_INPLACE_WAIT", "LEONIDA_FED_INPLACE_UNLOCKED", "LEONIDA_FED_INPLACE_HELPERS"]);
         }
@@ -5552,7 +6281,7 @@ mod tests {
             feed.wide = wide;
             assert!(feed.queue(start, start + 100, start + 4196, &mut made).is_ok());
             assert_eq!(wide_copies() - before, u64::from(wide), "a section of the lock, wide {wide}");
-            write_unlocked(card, FLIGHT.enter(), None, wide, &[], start, start + 5000, start + 8192, Event::WriteBack);
+            write_unlocked(card, FLIGHT.enter(), None, None, wide, &[], start, start + 5000, start + 8192, Event::WriteBack);
             assert_eq!(wide_copies() - before, 2 * u64::from(wide), "an unlocked write, wide {wide}");
             assert_eq!(copier_of(wide, false)(card, 4300, start + 4300, 600), crate::cardwrite::Wrote::Whole);
             assert_eq!(wide_copies() - before, 3 * u64::from(wide), "a batch's copier, wide {wide}");
@@ -5748,7 +6477,7 @@ mod tests {
         fn the_entry_points_read_what_the_first_fill_decided() {
             let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
             let code = source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests");
-            for switch in ["STAGE_UNLOCKED", "IN_PLACE", "WAIT", "HELPERS", "WIDE"] {
+            for switch in ["STAGE_UNLOCKED", "IN_PLACE", "WAIT", "HELPERS", "WIDE", "LIGHT"] {
                 assert!(!code.contains(&format!("!{switch}.load(")), "{switch} is read negated");
             }
             assert!(!code.contains("!helpers_on()") && !code.contains("UNLOCKED.get().is_none()"));
@@ -5761,7 +6490,9 @@ mod tests {
                 "the unlocked write first"
             );
             at("let wide = WIDE.load(Ordering::Relaxed);");
-            at("with_cards_own_here(|own| write_unlocked(card, guard, noted, wide, own, start, address.max(start), end.min(stop), event));\n        return;");
+            // Pins the announcement's light counts as the first fill decided them (M13); exact text, so a reflow breaks it on purpose.
+            at("let light = LIGHT.load(Ordering::Relaxed).then_some(&LIGHT_COUNTS);");
+            at("with_cards_own_here(|own| write_unlocked(card, guard, noted, light, wide, own, start, address.max(start), end.min(stop), event));\n        return;");
             at("lock: &FEED,\n        flight: &IN_FLIGHT,\n        unlocked,\n        noted: (unlocked && crate::cardzones::times()).then_some(NOTES),\n        staged: &STAGED,");
             assert_eq!(written.matches("STAGE_UNLOCKED").count(), 1);
             // The sends to the copy queue.
@@ -5835,7 +6566,7 @@ mod tests {
                     // An unlocked write around two ranges of the card's own.
                     let (from, to) = (end + 100, end + (1 << 20) + 77);
                     let own = [(start + from + 5000, start + from + 9000), (start + from + 300_000, start + from + 300_001)];
-                    write_unlocked(card, FLIGHT.enter(), None, wide, &own, start, start + from, start + to, Event::WriteBack);
+                    write_unlocked(card, FLIGHT.enter(), None, None, wide, &own, start, start + from, start + to, Event::WriteBack);
                     assert!(!FLIGHT.any(0) && !FLIGHT.any(1));
                     let held = card_holds(&device, &buffer, from as u64, (to - from) as u64);
                     let mut expected = title[from..to].to_vec();
@@ -5862,6 +6593,506 @@ mod tests {
                 }
             }
             assert!(ran > 0, "no adapter here has GPU_UPLOAD heaps: nothing was tested");
+        }
+    }
+
+    /// `LEONIDA_FED_LIGHT_COUNTERS`: the unlocked writers count in stripes
+    /// of their threads' own ([`Light`]).
+    mod light_tests {
+        use super::*;
+
+        /// The code before the tests.
+        fn code() -> String {
+            let source = include_str!("heapfeed.rs").replace("\r\n", "\n");
+            source.split("#[cfg(test)]\nmod tests {").next().expect("the code before the tests").to_string()
+        }
+
+        /// The item `name` begins in `code`, to the end of its `indent`.
+        fn item<'a>(code: &'a str, name: &str, end: &str) -> &'a str {
+            let from = code.find(name).unwrap_or_else(|| panic!("{name}"));
+            &code[from..from + code[from..].find(end).unwrap_or_else(|| panic!("the end of {name}"))]
+        }
+
+        /// A light take in the layout of [`counts_now`]: the counts but the
+        /// lock's time, then what was written in place but the time.
+        fn as_counts(taken: [u64; PLACES]) -> Vec<u64> {
+            let mut counts = taken[..WROTE_AT].to_vec();
+            counts[HELD_NS] = 0;
+            counts.extend_from_slice(&taken[WROTE_AT..WROTE_AT + 4]);
+            counts
+        }
+
+        /// In force only where the heap is written in place with no lock of
+        /// the feed's, and asked.
+        #[test]
+        fn the_light_counters_are_in_force_only_with_writes_outside_the_lock_and_asked() {
+            let light = |asked: Asked| Asked { light: true, ..asked };
+            let helpers = Asked { helpers: true, ..Asked::default() };
+            for (asked, in_place, checking, want, why) in [
+                (light(helpers), true, false, true, "the default's unlocked writes"),
+                (light(Asked { unlocked: true, ..Asked::default() }), true, false, true, "unlocked writes"),
+                (light(Asked::default()), true, false, false, "under the feed's lock"),
+                (light(helpers), true, true, false, "with the check"),
+                (light(helpers), false, false, false, "fed by copies"),
+                (helpers, true, false, false, "not asked"),
+            ] {
+                assert_eq!(mode_of(in_place, checking, asked).light, want, "{why}");
+            }
+        }
+
+        /// Two claims give two stripes; a stripe given back is claimed
+        /// again; with none free, the shared one.
+        #[test]
+        fn a_stripe_has_one_owner_at_a_time() {
+            static L: Light = Light::new();
+            let a = L.claim();
+            let b = L.claim();
+            assert!(a < LIGHT_STRIPES && b < LIGHT_STRIPES && a != b, "{a} {b}");
+            L.give_back(a);
+            assert_eq!(L.claim(), a, "given back, claimed again");
+            let mut all: Vec<usize> = (2..LIGHT_STRIPES).map(|_| L.claim()).collect();
+            all.extend([a, b]);
+            all.sort_unstable();
+            all.dedup();
+            assert_eq!(all.len(), LIGHT_STRIPES, "every stripe, once each");
+            assert_eq!(L.claim(), LIGHT_STRIPES, "none free: the shared stripe");
+        }
+
+        /// A thread's stripe is given back when the thread ends, its counts
+        /// kept; the next thread takes it over.
+        #[test]
+        fn a_threads_stripe_is_given_back_when_it_ends_and_its_counts_stay() {
+            static L: Light = Light::new();
+            let owned = std::thread::spawn(|| {
+                let here = L.here();
+                here.add(3, 5);
+                here.add(WROTE_AT, 7);
+                here.owned
+            })
+            .join()
+            .expect("a thread");
+            assert!(owned, "the thread owned a stripe");
+            assert_eq!(L.claimed.load(Ordering::SeqCst), 0, "given back at the thread's end");
+            let taken = L.taken();
+            assert_eq!((taken[3], taken[WROTE_AT]), (5, 7));
+            assert!(std::thread::spawn(|| {
+                let here = L.here();
+                here.add(3, 1);
+                here.owned
+            })
+            .join()
+            .expect("another thread"));
+            assert_eq!(L.taken()[3], 1, "added to what the stripe held");
+        }
+
+        /// With every stripe owned, a thread counts on the shared stripe;
+        /// the take sums every stripe, that one too.
+        #[test]
+        fn the_take_sums_every_stripe_the_shared_one_too() {
+            static L: Light = Light::new();
+            for i in 0..LIGHT_STRIPES {
+                assert_eq!(L.claim(), i);
+                Here { stripe: &L.stripes[i], owned: true }.add(1, 1);
+            }
+            let owned = std::thread::spawn(|| {
+                let here = L.here();
+                here.add(1, 1);
+                here.owned
+            })
+            .join()
+            .expect("a thread");
+            assert!(!owned, "no stripe free: the shared one");
+            assert_eq!(L.taken()[1], LIGHT_STRIPES as u64 + 1);
+        }
+
+        /// The take gives what was counted since the last take, and nothing
+        /// when nothing was.
+        #[test]
+        fn the_take_gives_what_was_counted_since_the_last_one() {
+            static L: Light = Light::new();
+            let here = L.here();
+            here.add(0, 2);
+            here.add(PLACES - 1, 9);
+            let taken = L.taken();
+            assert_eq!((taken[0], taken[PLACES - 1], taken.iter().sum::<u64>()), (2, 9, 11));
+            assert_eq!(L.taken(), [0; PLACES], "nothing since");
+            here.add(0, 3);
+            assert_eq!(L.taken()[0], 3);
+        }
+
+        /// Eight threads counting at once, each on its own stripe: the
+        /// totals are exact.
+        #[test]
+        fn eight_threads_counting_at_once_give_exact_totals() {
+            static L: Light = Light::new();
+            const EACH: u64 = 100_000;
+            let go = Arc::new(std::sync::Barrier::new(8));
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    let go = go.clone();
+                    std::thread::spawn(move || {
+                        let here = L.here();
+                        go.wait();
+                        for i in 0..EACH {
+                            here.add(WROTE_AT, 1);
+                            here.add(WROTE_AT + 1, i);
+                        }
+                        here.owned
+                    })
+                })
+                .collect();
+            for thread in threads {
+                assert!(thread.join().expect("a thread"), "each thread owned a stripe");
+            }
+            let taken = L.taken();
+            assert_eq!((taken[WROTE_AT], taken[WROTE_AT + 1]), (8 * EACH, 8 * (EACH * (EACH - 1) / 2)));
+        }
+
+        /// With the light counters an unlocked write counts what it counts
+        /// with the shared ones, place by place, and leaves the shared ones
+        /// alone.
+        #[test]
+        fn the_light_counters_count_what_the_shared_ones_count() {
+            static L: Light = Light::new();
+            static FLIGHT: WritesInFlight = WritesInFlight::new();
+            let _counted = counted();
+            let title: &'static [u8] = leaked(0x4000, |i| (i * 13 + i / 256 + 5) as u8);
+            let start = title.as_ptr() as usize;
+            let own = vec![(start + 0x100, start + 0x200), (start + 0x800, start + 0x900)];
+            let said = [
+                (0, 0x1000, Event::TransientRetired),
+                (0x1800, 0x2000, Event::WriteBack),
+                (0x150, 0x40, Event::Flip),
+                (0x3ff0, 0x100, Event::Material),
+                (0x2000, 0x10, Event::RecordPool),
+            ];
+            let (card, _) = a_card(0x4000);
+            let run = |light: Option<&'static Light>| {
+                let before = counts_now();
+                for (at, len, event) in said {
+                    let (from, to) = (start + at, (start + at + len).min(start + 0x4000));
+                    write_unlocked(card, FLIGHT.enter(), None, light, false, &own, start, from, to, event);
+                }
+                counts_now().iter().zip(&before).map(|(n, b)| n - b).collect::<Vec<u64>>()
+            };
+            let shared = run(None);
+            assert!(shared.iter().filter(|&&n| n > 0).count() > 8, "{shared:?}");
+            let left = run(Some(&L));
+            assert!(left.iter().all(|&n| n == 0), "the shared counts untouched: {left:?}");
+            assert_eq!(as_counts(L.taken()), shared, "the same counts");
+            assert!(!FLIGHT.any(0) && !FLIGHT.any(1));
+        }
+
+        /// Eight threads writing with the light counters at once: every
+        /// write and byte is counted.
+        #[test]
+        fn eight_threads_writing_with_the_light_counters_count_every_write() {
+            static L: Light = Light::new();
+            static FLIGHT: WritesInFlight = WritesInFlight::new();
+            const EACH: usize = 300;
+            const PIECE: usize = 160;
+            let _counted = counted();
+            let title: &'static [u8] = leaked(8 * EACH * PIECE, |i| (i * 31 + 7) as u8);
+            let (card, bytes) = a_card(title.len());
+            let start = title.as_ptr() as usize;
+            let go = Arc::new(std::sync::Barrier::new(8));
+            let writers: Vec<_> = (0..8)
+                .map(|t| {
+                    let go = go.clone();
+                    std::thread::spawn(move || {
+                        go.wait();
+                        for i in 0..EACH {
+                            let from = start + (t * EACH + i) * PIECE;
+                            write_unlocked(card, FLIGHT.enter(), None, Some(&L), false, &[], start, from, from + PIECE, Event::RecordPool);
+                        }
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().expect("a writer");
+            }
+            assert!(bytes == title, "every byte landed");
+            let taken = L.taken();
+            let e = 2 * Event::RecordPool as usize;
+            let (n, b) = ((8 * EACH) as u64, (8 * EACH * PIECE) as u64);
+            assert_eq!((taken[WROTE_AT], taken[WROTE_AT + 1], taken[e], taken[e + 1]), (n, b, n, b));
+        }
+
+        /// With the light counters a submission still waits for an
+        /// unlocked write that began before it, until that write has
+        /// fenced; the write's counts are there after.
+        #[test]
+        fn with_the_light_counters_a_submission_still_waits_for_an_unlocked_write_that_began_before_it() {
+            static L: Light = Light::new();
+            static FLIGHT: WritesInFlight = WritesInFlight::new();
+            static AT: AtomicBool = AtomicBool::new(false);
+            static GO: AtomicBool = AtomicBool::new(false);
+            static SENT: AtomicBool = AtomicBool::new(false);
+            let _counted = counted();
+            let title: &'static [u8] = leaked(8192, |i| (i * 3 + 1) as u8);
+            let (card, bytes) = a_card(8192);
+            let start = title.as_ptr() as usize;
+            let writer = std::thread::spawn(move || {
+                BEFORE_FENCE.set(Some(|| stopped(&AT, &GO)));
+                write_unlocked(card, FLIGHT.enter(), None, Some(&L), false, &[], start, start, start + 8192, Event::WriteBack);
+            });
+            assert!(until(|| AT.load(Ordering::SeqCst)), "the writer did not write");
+            let submission = std::thread::spawn(|| {
+                lists_met(&FLIGHT, true, true);
+                SENT.store(true, Ordering::SeqCst);
+            });
+            assert!(
+                until(|| FLIGHT.waiters.load(Ordering::SeqCst) == 1 || SENT.load(Ordering::SeqCst)),
+                "the submission neither waited nor went on"
+            );
+            assert!(!SENT.load(Ordering::SeqCst), "the submission went on with a write not yet fenced");
+            GO.store(true, Ordering::SeqCst);
+            submission.join().expect("the submission");
+            assert!(bytes == title, "the bytes are whole when the submission goes on");
+            writer.join().expect("the writer");
+            let taken = L.taken();
+            let e = 2 * Event::WriteBack as usize;
+            assert_eq!((taken[WROTE_AT], taken[WROTE_AT + 1], taken[e], taken[e + 1]), (1, 8192, 1, 8192));
+        }
+
+        /// A batch's tally with the light counters lands on the thread's
+        /// stripe at the places the shared one counts, and leaves the
+        /// shared counts alone.
+        #[test]
+        fn a_batchs_tally_counts_light_where_the_shared_one_counts() {
+            static L: Light = Light::new();
+            let _counted = counted();
+            let e = 2 * Event::TransientRelease as usize;
+            let steps = [(WROTE_AT, 1), (WROTE_AT + 1, 4096), (e, 1), (e + 1, 4096), (FAULTED, 1), (WROTE_AT + 2, 1), (REFUSED, 1), (REFUSED + 1, 30)];
+            let before = counts_now();
+            for (at, n) in steps {
+                tally_into(None, at, n);
+            }
+            let shared: Vec<u64> = counts_now().iter().zip(&before).map(|(n, b)| n - b).collect();
+            let wrote_outside = WROTE[2].load(Ordering::Relaxed);
+            let here = Some(L.here());
+            let before = counts_now();
+            for (at, n) in steps {
+                tally_into(here, at, n);
+            }
+            assert_eq!(counts_now(), before, "the shared counts untouched");
+            assert_eq!(WROTE[2].load(Ordering::Relaxed), wrote_outside);
+            let taken = L.taken();
+            assert_eq!(as_counts(taken), shared);
+            assert_eq!(taken[WROTE_AT + 2], 1);
+        }
+
+        /// The frame line adds the light take to the shared counts, place
+        /// by place.
+        #[test]
+        fn the_frame_line_adds_the_light_take_to_the_shared_counts() {
+            static L: Light = Light::new();
+            let here = L.here();
+            let m = 2 * Event::Material as usize;
+            here.add(m, 3);
+            here.add(WROTE_AT + 1, 500);
+            here.add(WROTE_AT + 4, 77);
+            let mut c = [0u64; 2 * EVENTS + 6];
+            c[m] = 10;
+            c[REFUSED] = 1;
+            let wrote = [4, 1000, 0, 0, 5];
+            let mut want = c;
+            want[m] = 13;
+            assert_eq!(with_light(&L, c, wrote), (want, [4, 1500, 0, 0, 82]));
+            assert_eq!(with_light(&L, c, wrote), (c, wrote), "nothing counted since");
+        }
+
+        /// The light path as designed: an owned stripe's add is a plain load
+        /// and store (no locked instruction); the hand-off of a stripe is
+        /// ordered (x86 compiles a Relaxed and a Release store alike, and a
+        /// Relaxed and an Acquire exchange, so only the source shows it);
+        /// the light counts come after the writer has fenced and left the
+        /// count; the entry points and the frame line read the switch's
+        /// static as the first fill set it.
+        #[test]
+        fn the_light_path_reads_as_designed() {
+            let code = code();
+            let add = item(&code, "\n    fn add(self, at: usize, n: u64) {", "\n    }\n");
+            let at = |what: &str| add.find(what).unwrap_or_else(|| panic!("`{what}` in {add}"));
+            // Pins the owned arm as a plain load and store, the shared arm as the one locked add (M10); exact text, so a reflow breaks it on purpose.
+            assert!(at("if self.owned {") < at("c.store(c.load(Ordering::Relaxed).wrapping_add(n), Ordering::Relaxed);"), "{add}");
+            assert!(at("c.store(c.load(Ordering::Relaxed).wrapping_add(n), Ordering::Relaxed);") < at("} else {"), "{add}");
+            assert!(at("} else {") < at("c.fetch_add(n, Ordering::Relaxed);"), "{add}");
+            assert_eq!(add.matches("fetch_add").count(), 1, "the shared stripe's add alone is locked: {add}");
+            // Pins the give-back's Release (M6a), which x86 compiles as a Relaxed one; exact text, so a reflow breaks it on purpose.
+            assert!(item(&code, "\n    fn give_back(&self, i: usize) {", "\n    }\n").contains("self.claimed.fetch_and(!(1u64 << i), Ordering::Release);"));
+            // Pins the claim's Acquire exchange (M6b), which x86 compiles as a Relaxed one; exact text, so a reflow breaks it on purpose.
+            assert!(item(&code, "\n    fn claim(&self) -> usize {", "\n    }\n").contains("self.claimed.compare_exchange_weak(map, map | 1 << i, Ordering::Acquire, Ordering::Relaxed)"));
+            let write = item(&code, "\nfn write_unlocked(", "\n}\n");
+            let at = |what: &str| write.find(what).unwrap_or_else(|| panic!("`{what}` in {write}"));
+            assert!(at("crate::cardwrite::fence();") < at("drop(guard);"), "{write}");
+            assert!(at("drop(guard);") < at("if let Some(light) = light {"), "the light counts after the count is left: {write}");
+            assert!(at("if let Some(light) = light {") < at("return;") && at("return;") < at("WROTE.iter()"), "then not the shared ones: {write}");
+            let all = item(&code, "\nfn written_direct_all(", "\n}\n");
+            let at = |what: &str| all.find(what).unwrap_or_else(|| panic!("`{what}` in {all}"));
+            assert!(at("let guard = IN_FLIGHT.enter();") < at("let here = LIGHT.load(Ordering::Relaxed).then(|| LIGHT_COUNTS.here());"), "{all}");
+            at("let tally = |at: usize, n: u64| tally_into(here, at, n);");
+            // (Named apart: `crate::host`'s test finds the frame line's head once in this file.)
+            let line = item(&code, &format!("\npub(crate) fn {}(frames: f64) {{", "line"), "\n}\n");
+            let at = |what: &str| line.find(what).unwrap_or_else(|| panic!("`{what}` in {line}"));
+            // Pins the frame line's merge of the light take (M14); exact text, so a reflow breaks it on purpose.
+            let merged = "let (c, wrote) = if LIGHT.load(Ordering::Relaxed) { with_light(&LIGHT_COUNTS, c, wrote) } else { (c, wrote) };";
+            assert!(at("let wrote = WROTE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));") < at(merged), "{line}");
+            assert!(at(merged) < at("let fed = fed_minute(fed_counts(&c), wrote,"), "{line}");
+            assert!(item(&code, "\npub(crate) fn in_force() -> Vec<&'static str> {", "\n}\n")
+                .contains("if LIGHT.load(Ordering::Relaxed) {\n        switches.push(\"LEONIDA_FED_LIGHT_COUNTERS\");\n    }"));
+            assert_eq!(code.matches("LIGHT.store(").count(), 1, "set in the first fill alone");
+            // The minute line's state of the light counters, said only where the switch is in force.
+            assert!(item(&code, "\npub(crate) fn light_line() -> Option<String> {", "\n}\n").contains("LIGHT.load(Ordering::Relaxed).then(|| light_line_of(&LIGHT_COUNTS))"));
+        }
+
+        /// A give-back counts itself in `given` after its bit is cleared, with
+        /// `Release`: a thread that finds the count moved finds the bit
+        /// cleared (counted first, a look could find the bit still set and
+        /// keep the new count, and stay on the shared stripe while a stripe
+        /// is free; the overflow test's barriers cannot show that race).
+        #[test]
+        fn a_give_back_is_counted_after_its_bit_is_cleared() {
+            let code = code();
+            let back = item(&code, "\n    fn give_back(&self, i: usize) {", "\n    }\n");
+            // Pins the bit cleared before `given` is counted, the count with Release (x86 compiles it as Relaxed); exact text, so a reflow breaks it on purpose.
+            let cleared = back.find("self.claimed.fetch_and(!(1u64 << i), Ordering::Release);").unwrap_or_else(|| panic!("{back}"));
+            let counted = back.find("self.given.fetch_add(1, Ordering::Release);").unwrap_or_else(|| panic!("{back}"));
+            assert!(cleared < counted, "{back}");
+        }
+
+        /// A look reads `given` with `Acquire` before it claims, and a count
+        /// compares it with `Acquire` too: a give-back the look did not see
+        /// makes the next count look again (read after the claim, a
+        /// give-back between the two would be lost until the next one).
+        #[test]
+        fn a_look_reads_the_give_backs_before_it_claims() {
+            let code = code();
+            let look = item(&code, "\n    fn claimed_for(&'static self, owned: &Owned) -> usize {", "\n    }\n");
+            // Pins `given` read with Acquire before the claim; exact text, so a reflow breaks it on purpose.
+            let read = look.find("let given = self.given.load(Ordering::Acquire);").unwrap_or_else(|| panic!("{look}"));
+            let claim = look.find("let i = self.claim();").unwrap_or_else(|| panic!("{look}"));
+            assert!(read < claim, "{look}");
+            // Pins the count's comparison with Acquire (x86 compiles it as Relaxed); exact text, so a reflow breaks it on purpose.
+            assert!(item(&code, "\n    fn here(&'static self) -> Here {", "\n    }\n").contains("self.given.load(Ordering::Acquire) == given"));
+        }
+
+        /// A thread that found no stripe free counts on the shared one and
+        /// does not look for a free stripe at each count: it looks again
+        /// only once a stripe has been given back, and then takes it.
+        #[test]
+        fn an_overflow_thread_claims_once_until_a_stripe_is_given_back() {
+            static L: Light = Light::new();
+            for i in 0..LIGHT_STRIPES {
+                assert_eq!(L.claim(), i);
+            }
+            let (looked, back) = (Arc::new(std::sync::Barrier::new(2)), Arc::new(std::sync::Barrier::new(2)));
+            let thread = {
+                let (looked, back) = (looked.clone(), back.clone());
+                std::thread::spawn(move || {
+                    let claims = CLAIMS.get();
+                    for _ in 0..1000 {
+                        let here = L.here();
+                        assert!(!here.owned, "none free: the shared stripe");
+                        here.add(WROTE_AT, 1);
+                    }
+                    let while_none_free = CLAIMS.get() - claims;
+                    looked.wait();
+                    back.wait();
+                    let here = L.here();
+                    for _ in 0..1000 {
+                        L.here().add(WROTE_AT, 1);
+                    }
+                    (while_none_free, CLAIMS.get() - claims, here.owned, std::ptr::eq(here.stripe, &L.stripes[5]))
+                })
+            };
+            looked.wait();
+            L.give_back(5);
+            back.wait();
+            assert_eq!(
+                thread.join().expect("the thread"),
+                (1, 2, true, true),
+                "one look while none was free, one more after the give-back, then the stripe given back"
+            );
+            assert_eq!(L.taken()[WROTE_AT], 2000);
+        }
+
+        /// The minute line's state of the light counters: the stripes owned
+        /// now, and the writes in place counted since the start on stripes
+        /// of their threads' own and on the shared one, the take aside;
+        /// under 200 characters with its indent, whatever the counts.
+        #[test]
+        fn the_light_line_says_the_stripes_owned_and_where_the_writes_were_counted() {
+            static L: Light = Light::new();
+            let line = |own: u64, shared: u64, owned: u32| {
+                format!(
+                    "the fed heap's light counters (LEONIDA_FED_LIGHT_COUNTERS): {owned} of 64 stripes owned; writes in place since the \
+                     start on own stripes {own}, on the shared one {shared}"
+                )
+            };
+            assert_eq!(light_line_of(&L), line(0, 0, 0));
+            assert!(std::thread::spawn(|| {
+                let here = L.here();
+                here.add(WROTE_AT, 5);
+                here.add(WROTE_AT + 1, 999);
+                here.owned
+            })
+            .join()
+            .expect("a thread"));
+            assert_eq!(light_line_of(&L), line(5, 0, 0), "the thread ended: its stripe given back, its counts kept");
+            for _ in 0..LIGHT_STRIPES {
+                assert!(L.claim() < LIGHT_STRIPES);
+            }
+            assert!(!std::thread::spawn(|| {
+                let here = L.here();
+                here.add(WROTE_AT, 3);
+                here.owned
+            })
+            .join()
+            .expect("a thread"));
+            assert_eq!(light_line_of(&L), line(5, 3, 64));
+            let _ = L.taken();
+            assert_eq!(light_line_of(&L), line(5, 3, 64), "since the start: a take changes nothing");
+            Here { stripe: &L.stripes[7], owned: true }.add(WROTE_AT, u64::MAX / 2);
+            Here { stripe: &L.stripes[LIGHT_STRIPES], owned: false }.add(WROTE_AT, u64::MAX / 2);
+            assert!(light_line_of(&L).len() + 2 <= 200, "{}", light_line_of(&L));
+        }
+
+        /// (From the second review.) More light writers than in-flight
+        /// shards at once: at least two share a shard, and every entry and
+        /// leave still counts: the count of writes in flight comes back to
+        /// 0 (a leave by plain load and store would lose some).
+        #[test]
+        fn light_writers_sharing_in_flight_shards_leave_the_count_empty() {
+            static L: Light = Light::new();
+            static FLIGHT: WritesInFlight = WritesInFlight::new();
+            const THREADS: usize = 2 * IN_FLIGHT_SHARDS + 1;
+            const EACH: usize = 2000;
+            const PIECE: usize = 64;
+            let _counted = counted();
+            let title: &'static [u8] = leaked(THREADS * PIECE, |i| (i * 7 + 3) as u8);
+            let (card, bytes) = a_card(title.len());
+            let start = title.as_ptr() as usize;
+            let go = Arc::new(std::sync::Barrier::new(THREADS));
+            let writers: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let go = go.clone();
+                    std::thread::spawn(move || {
+                        go.wait();
+                        let from = start + t * PIECE;
+                        for _ in 0..EACH {
+                            write_unlocked(card, FLIGHT.enter(), None, Some(&L), false, &[], start, from, from + PIECE, Event::RecordPool);
+                        }
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().expect("a writer");
+            }
+            assert!(bytes == title, "every byte landed");
+            let left: Vec<usize> = FLIGHT.shards.iter().flat_map(|s| s.0.iter().map(|c| c.load(Ordering::SeqCst))).collect();
+            assert!(left.iter().all(|&n| n == 0), "the count of writes in flight came back to 0: {left:?}");
+            assert_eq!(L.taken()[WROTE_AT], (THREADS * EACH) as u64);
         }
     }
 

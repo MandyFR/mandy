@@ -38,17 +38,18 @@ use crate::pipeline::host::HostPipeline;
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
 /// Whether draws are looked at for the colour without the interface:
-/// frame generation is on (`crate::dlssfg`, or Intel's swap chain presents,
-/// `crate::xefg`), and the capture has not been
-/// switched off with `LEONIDA_FG_HUDLESS=0` (the escape hatch if the composite
-/// detection ever misbehaves on a machine: frame generation then works
-/// exactly as it did before this capture existed).
+/// frame generation is on or paused for want of inputs
+/// (`crate::dlssfg::armed`), or Intel's swap chain presents
+/// (`crate::xefg`), and the capture has not been switched off with
+/// `LEONIDA_FG_HUDLESS=0` (the escape hatch if the composite detection ever
+/// misbehaves on a machine: frame generation then works exactly as it did
+/// before this capture existed).
 #[inline]
 pub(crate) fn wanted() -> bool {
     // Frame Warp looks for the composite too: a frame whose interface is
     // drawn into its picture is not warped ([`interface_in_picture`]).
     !switched_off()
-        && (crate::dlssfg::generated_each() != 0 || crate::xefg::presents() || crate::framewarp::runs())
+        && (crate::dlssfg::armed() || crate::xefg::presents() || crate::framewarp::runs())
 }
 
 /// `LEONIDA_FG_HUDLESS=0`: no colour without the interface is given to any

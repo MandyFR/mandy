@@ -121,12 +121,15 @@ mod made;
 mod meshexact;
 mod own_bits;
 pub mod passes;
+pub mod point_round;
 mod rect;
 mod sampler;
 mod shader;
 mod threading;
 pub(crate) mod tune;
 pub mod validator;
+pub mod reflect;
+pub mod vignette;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
@@ -394,7 +397,12 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     // amd-only: end
     let _zone = leonida_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
-    let native = translated_program(&c)?;
+    let mut native = translated_program(&c)?;
+    // (the composite's vignette, when the option leaves it out: [`vignette`])
+    vignette::apply(&mut native);
+    // (the reflections' upscale, when `LEONIDA_REFLECT_SKIPPED_TEXELS` or
+    // `LEONIDA_REFLECT_UPSCALE_DENOM` asks: [`reflect`])
+    reflect::apply(&mut native);
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.

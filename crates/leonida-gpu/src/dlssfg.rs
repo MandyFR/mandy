@@ -367,6 +367,9 @@ pub(crate) fn why_nothing() -> Option<crate::fg_notice::Why> {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
+    if held_for_optiscaler() && ASKED.load(Relaxed) != 0 {
+        return leonida_core::i18n::text("status.fg_held_optiscaler").to_owned();
+    }
     let asked = asked();
     if asked == 0 {
         return String::new();
@@ -449,7 +452,7 @@ pub(crate) fn streamline_count() -> u32 {
 /// The present is the layer's own generators' to take, or one of them still
 /// has pictures to let go of before Streamline has it.
 pub(crate) fn takes_presents() -> bool {
-    !left_to_streamline() || generated_each() != 0
+    !left_to_streamline() || armed()
 }
 
 /// A generator of the layer's takes over from Streamline in this run: DLSS's
@@ -458,9 +461,45 @@ pub(crate) fn takes_over() -> bool {
     can(Generator::Dlss) || can(Generator::Fsr)
 }
 
-/// What was asked for.
+/// What was asked for: none while held for OptiScaler ([`hold_for_optiscaler`]).
 fn asked() -> u32 {
-    ASKED.load(Relaxed)
+    held_count(HELD_FOR_OPTISCALER.load(Relaxed), ASKED.load(Relaxed))
+}
+
+/// The layer's frame generation is held off for the run: OptiScaler next to
+/// `leonida.exe` generates frames by itself, and two generators at once give
+/// frames out of step. Set at the start (`apps/leonida` `fgtools`), cleared
+/// when the player picks frame generation in the menu ([`player_chose`]).
+static HELD_FOR_OPTISCALER: AtomicBool = AtomicBool::new(false);
+
+/// The rule of [`asked`]: none while `held`, else what was asked for.
+fn held_count(held: bool, asked: u32) -> u32 {
+    if held { 0 } else { asked }
+}
+
+/// Holds the layer's frame generation off for the run, whatever is asked for
+/// ([`ask`] still keeps the count, which counts again on [`player_chose`]):
+/// none of its generators, nor Streamline, is asked for frames, so no feature,
+/// picture or swap chain of theirs is made, and the title's presents go the
+/// plain way. Reflex is the player's choice, as with frame generation off.
+pub fn hold_for_optiscaler() {
+    HELD_FOR_OPTISCALER.store(true, Relaxed);
+}
+
+/// The player picked a frame generation count in the menu while the game
+/// runs: a hold for OptiScaler ([`hold_for_optiscaler`]) is lifted, and what
+/// was asked for is taken at the next present.
+pub fn player_chose() {
+    if HELD_FOR_OPTISCALER.swap(false, Relaxed) {
+        tracing::warn!(
+            "frame generation: picked in the menu while OptiScaler generates by itself, so leonida's runs too for the rest of this session"
+        );
+    }
+}
+
+/// The layer's frame generation is held off for OptiScaler.
+pub fn held_for_optiscaler() -> bool {
+    HELD_FOR_OPTISCALER.load(Relaxed)
 }
 
 /// The generator asked for, and the count asked for within what it offers.
@@ -476,14 +515,27 @@ pub(crate) fn ours_generates() -> bool {
 
 /// The frames generated to each of the title's as of its last present (0:
 /// off), and the generator (its index and one; 0: off); changed only by
-/// [`switch`], under the lock of [`PRESENTING`], which holds a presenting
-/// side exactly while they are not 0.
+/// [`switch`] and [`idle`], under the lock of [`PRESENTING`], which holds a
+/// presenting side exactly while the generator is not 0. The count is 0
+/// with a presenting side too while generation is paused ([`PAUSED_EACH`]).
 static GENERATED_EACH: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicU32 = AtomicU32::new(0);
+/// While generation is paused ([`idle`], `LEONIDA_FG_PAUSE_IDLE`): the
+/// count in use before it, which [`GENERATED_EACH`] takes again at the next
+/// frame with inputs; 0 while it is not paused. Changed under the lock of
+/// [`PRESENTING`] only.
+static PAUSED_EACH: AtomicU32 = AtomicU32::new(0);
 
-/// The frames generated to each of the title's now (0: off).
+/// The frames generated to each of the title's now (0: off, or paused).
 pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
+}
+
+/// A generator of the layer's is in use: it generates, or it is paused
+/// while the title's frames come without inputs ([`idle`]), and wants the
+/// frame's inputs and the colour without the interface to take up again.
+pub(crate) fn armed() -> bool {
+    generated_each() != 0 || PAUSED_EACH.load(Relaxed) != 0
 }
 
 /// The generator that generates now.
@@ -1173,7 +1225,14 @@ struct Inputs {
     consumed: crate::framewarp::ConsumedInput,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+/// Our copies made so far: one pair, or with Intel's swap chain keeping
+/// the pairs it reads ([`pick_copies`]), up to [`MOST_COPIES`].
+static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
+
+/// The most pairs of copies kept apart for Intel's swap chain: the two it
+/// keeps (`crate::xefg`), the one a list of ours names until it has run, and
+/// the one the next dispatch writes.
+const MOST_COPIES: usize = 4;
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -1207,6 +1266,11 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// Since the start; by generator.
 static FEATURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
+/// Frames given no inputs since the start: every pair of copies still read
+/// by Intel's swap chain ([`pick_copies`]).
+static COPIES_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Features made anew after a `PlatformError` ([`remakes_after`]), since the start.
+static PLATFORM_REMADE: AtomicU64 = AtomicU64::new(0);
 
 /// For the report's line of every build ([`report_line`]), since the last:
 /// NGX evaluations that made a generated frame and those that failed, our
@@ -1341,9 +1405,22 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
+    let mut set = held(&COPIES);
+    let keys = [depth_key, vectors_key];
+    match pick_copies(&mut set, |c| c.made_for == keys, crate::xefg::keeps_inputs(), MOST_COPIES) {
+        Picked::Reused(copies) => return Some(copies),
+        Picked::Full => {
+            COPIES_REFUSED.fetch_add(1, Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(
+                    "frame generation: every pair of input copies is still read by Intel's swap chain; this frame \
+                     gives it no inputs (said once; counted)"
+                );
+            }
+            return None;
+        }
+        Picked::Make => {}
     }
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
@@ -1363,8 +1440,35 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
+    set.push(made.clone());
     Some(made)
+}
+
+/// What [`pick_copies`] found.
+enum Picked<T> {
+    /// A pair that fits, free to be written.
+    Reused(Arc<T>),
+    /// None: one is to be made, and pushed.
+    Make,
+    /// None, and no room for another.
+    Full,
+}
+
+/// Of `set`, our pairs of copies, one that `fits` the title's textures.
+/// Pairs that do not fit are let go (whoever holds one still has it). Not
+/// `apart`: the first that fits, whoever holds it (its writes and reads are
+/// in the graphics queue's order); else none is left, to make the one.
+/// `apart` (Intel's swap chain may read a pair after the list that tagged it
+/// has run, `crate::xefg::keeps_inputs`): only one nobody else holds, else
+/// one is made while there are fewer than `most`.
+fn pick_copies<T>(set: &mut Vec<Arc<T>>, fits: impl Fn(&T) -> bool, apart: bool, most: usize) -> Picked<T> {
+    set.retain(|c| fits(c));
+    let free = set.iter().position(|c| !apart || Arc::strong_count(c) == 1);
+    match free {
+        Some(at) => Picked::Reused(set[at].clone()),
+        None if apart && set.len() >= most => Picked::Full,
+        None => Picked::Make,
+    }
 }
 
 /// What the card's time in [`dispatched`]'s copies goes under
@@ -1378,7 +1482,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg`) and Intel's
     // (`crate::xefg`) tag the same copies.
     // Frame Warp reads the same copies and camera ([`take_for_framewarp`]).
-    if generated_each() == 0
+    if !armed()
         && streamline_count() == 0
         && !(crate::xefg::presents() && asked() != 0)
         && !crate::framewarp::runs()
@@ -1763,6 +1867,12 @@ struct Presenting {
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
+    /// The title's frames in a row that came without inputs ([`idle`]).
+    idle_frames: u32,
+    /// The feature was made anew after an evaluation NGX failed with
+    /// `PlatformError`, and no evaluation has succeeded since
+    /// ([`remakes_after`]).
+    platform_remade: bool,
     /// The first generated picture of the title's last frame, until the card
     /// has made it: our fence's value behind it, and the title's present.
     /// The pictures that wait are shown at their steps from when it is made
@@ -1982,6 +2092,8 @@ impl Presenting {
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
+            idle_frames: 0,
+            platform_remade: false,
             anchor: None,
             show: if crate::show_queue::presents() { Some(ShowSide::new(host)?) } else { None },
         })
@@ -3188,7 +3300,7 @@ fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
     }
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    held(&COPIES).clear();
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -3201,10 +3313,15 @@ fn switch(
     window: ([u32; 2], DXGI_FORMAT),
     (generator, wanted): (Generator, u32),
 ) -> u32 {
-    let current = generated_each();
+    // (Paused: the count in use is the one held.)
+    let current = match PAUSED_EACH.load(Relaxed) {
+        0 => generated_each(),
+        held => held,
+    };
     if wanted == current && (wanted == 0 || running() == Some(generator)) {
         return current;
     }
+    PAUSED_EACH.store(0, Relaxed);
     if wanted == 0 {
         if let Some(mut p) = presenting.take() {
             // The last frame's own picture before the caller presents this
@@ -3275,6 +3392,89 @@ fn switch(
     wanted
 }
 
+/// The title's frames in a row without inputs after which generation
+/// pauses ([`idle`]).
+const IDLE_FRAMES: u32 = 3;
+
+/// `LEONIDA_FG_PAUSE_IDLE` (on unless `0`, read once): generation pauses
+/// while the title's frames come without inputs ([`idle`]).
+fn pause_idle() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on_by_default("LEONIDA_FG_PAUSE_IDLE");
+        if !on {
+            tracing::info!("frame generation: no pause while the title's frames come without inputs (LEONIDA_FG_PAUSE_IDLE=0)");
+        }
+        on
+    })
+}
+
+/// A frame of the title's, with inputs or not (`has_inputs`), to a pause:
+/// the frames in a row without inputs after it, and whether generation is
+/// paused after it. It pauses at the `most`th frame in a row without inputs
+/// and takes up again at the first frame with them.
+fn idle_step(paused: bool, frames: u32, has_inputs: bool, most: u32) -> (u32, bool) {
+    if has_inputs {
+        return (0, false);
+    }
+    let frames = frames.saturating_add(1);
+    (frames, paused || frames >= most)
+}
+
+/// Generation pauses while the title's frames come without inputs (its
+/// map and pause screens draw no upscaled frame): the count generated is 0
+/// for whoever reads it (the frame limits of the low-latency modes, the
+/// overlay), the presenting side, its feature and its pictures are kept,
+/// and the first frame with inputs takes up the count `each` again with
+/// its history started anew. Under the lock of [`PRESENTING`], at a present
+/// with inputs or without them (`has_inputs`).
+fn idle(p: &mut Presenting, each: u32, has_inputs: bool) {
+    if !pause_idle() {
+        return;
+    }
+    let was = PAUSED_EACH.load(Relaxed) != 0;
+    let (frames, paused) = idle_step(was, p.idle_frames, has_inputs, IDLE_FRAMES);
+    p.idle_frames = frames;
+    if paused == was {
+        return;
+    }
+    if paused {
+        PAUSED_EACH.store(each, Relaxed);
+        GENERATED_EACH.store(0, Relaxed);
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                "frame generation: paused while the title's frames come without inputs (a map or pause screen); \
+                 taken up at the next frame with inputs (said once; LEONIDA_FG_PAUSE_IDLE=0 keeps it on)"
+            );
+        }
+    } else {
+        PAUSED_EACH.store(0, Relaxed);
+        GENERATED_EACH.store(each, Relaxed);
+        p.anew = true;
+        p.earlier = None;
+    }
+}
+
+/// NGX's `PlatformError`.
+const PLATFORM_ERROR: u32 = 0xBAD0_0002;
+
+/// `LEONIDA_FG_PLATFORM_RETRY` (on unless `0`, read once): one evaluation
+/// failed with `PlatformError` makes the feature anew ([`remakes_after`]).
+fn platform_retry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_FG_PLATFORM_RETRY"))
+}
+
+/// Whether a failed generation is answered by making the feature anew at
+/// the next frame, with its history reset, instead of being counted towards
+/// giving up: its evaluation failed with `PlatformError` (`platform_error`),
+/// the switch is `on`, and it was not made anew for that already since the
+/// last evaluation that succeeded (`remade`). A second one in a row counts.
+fn remakes_after(platform_error: bool, remade: bool, on: bool) -> bool {
+    on && platform_error && !remade
+}
+
 /// The title presents `shown` (a title texture's host copy of `size`)
 /// with the planes `over` it, in a window of `window`; `format` is the
 /// swap chain's, which fits `shown`. True: its picture is shown by us,
@@ -3299,7 +3499,7 @@ pub(crate) fn present(
     let hudless = crate::hudless::presented(&shown.texture);
     // (Streamline's again: what one of ours still has goes first.)
     let target = if left_to_streamline() { (Generator::Dlss, 0) } else { wanted() };
-    if target.1 == 0 && generated_each() == 0 {
+    if target.1 == 0 && !armed() {
         // Off, and nothing of ours is left.
         return false;
     }
@@ -3364,7 +3564,11 @@ pub(crate) fn present(
     if plain {
         return aside(p, &STEPPED_ASIDE);
     }
-    let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    let Some(inputs) = inputs else {
+        idle(p, each, false);
+        return aside(p, &NO_INPUTS);
+    };
+    idle(p, each, true);
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -3431,8 +3635,9 @@ pub(crate) fn present(
     let earlier = if reset { view } else { p.earlier.unwrap_or(view) };
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
-    // Why the generation failed, if it did.
+    // Why the generation failed, if it did; and whether NGX said `PlatformError`.
     let mut failure: Option<String> = None;
+    let mut platform_error = false;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
@@ -3503,6 +3708,7 @@ pub(crate) fn present(
                             if !succeeded(result) {
                                 RUN_EVALS_FAILED.fetch_add(1, Relaxed);
                                 failure = Some(evaluation_failure(result));
+                                platform_error = result == PLATFORM_ERROR;
                                 break;
                             }
                             RUN_EVALS.fetch_add(1, Relaxed);
@@ -3614,7 +3820,23 @@ pub(crate) fn present(
     }
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
-        if let Some(why) = failure {
+        if let Some(why) = &failure
+            && remakes_after(platform_error, p.platform_remade, platform_retry())
+        {
+            // The feature is made anew at the next frame, its history reset
+            // (`p.anew`); this failure is not counted towards giving up.
+            p.platform_remade = true;
+            if let Some(old) = p.feature.take() {
+                p.retire(Box::new(old));
+            }
+            p.refused = None;
+            PLATFORM_REMADE.fetch_add(1, Relaxed);
+            tracing::warn!(
+                "{} frame generation: {why}; the feature is made anew at the next frame (LEONIDA_FG_PLATFORM_RETRY=0 \
+                 counts it as a failure)",
+                generator.name()
+            );
+        } else if let Some(why) = failure {
             static SAID: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
             if !SAID[generator.index()].swap(true, Relaxed) {
                 tracing::error!(
@@ -3650,6 +3872,7 @@ pub(crate) fn present(
         return true;
     }
     p.failures = 0;
+    p.platform_remade = false;
     p.anew = false;
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
@@ -3700,6 +3923,7 @@ pub(crate) fn swap_chain_goes() {
     drop(p);
     forget_inputs();
     GENERATED_EACH.store(0, Relaxed);
+    PAUSED_EACH.store(0, Relaxed);
     RUNNING.store(0, Relaxed);
 }
 
@@ -3829,7 +4053,8 @@ pub(crate) fn report(frames: f64) {
          for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} failed with DLSS and \
          {:.2} with FSR (generation, feature or list), {:.2} resets, {:.2} of its own pictures shown late (the \
          next frame was there), {:.2} generated pictures let go; {} inputs of lists never submitted; since the \
-         start {} DLSS features and {} FSR contexts made, {} input copy pairs",
+         start {} DLSS features and {} FSR contexts made, {} input copy pairs ({} frames refused one), {} DLSS \
+         features made anew after a PlatformError",
         match (running(), generated_each()) {
             (Some(generator), n) if n != 0 => format!("{} {}x", generator.name(), n + 1),
             _ => "off".to_owned(),
@@ -3851,6 +4076,8 @@ pub(crate) fn report(frames: f64) {
         FEATURES[dlss].load(Relaxed),
         FEATURES[fsr].load(Relaxed),
         COPIES_MADE.load(Relaxed),
+        COPIES_REFUSED.load(Relaxed),
+        PLATFORM_REMADE.load(Relaxed),
     );
 }
 
@@ -3878,8 +4105,9 @@ pub(crate) struct XefgInputs {
     /// World to camera and camera to clip (without jitter), rows as the
     /// title has them; none without the title's camera.
     pub camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
-    /// Held until the list that tags them has run.
-    pub keep: Box<dyn std::any::Any + Send>,
+    /// Held until the list that tags them has run, and by Intel's swap
+    /// chain for some frames after (`crate::xefg::keeps_inputs`).
+    pub keep: Arc<dyn std::any::Any + Send + Sync>,
 }
 
 /// The inputs of the frame last submitted, taken (each frame's once): none
@@ -3907,7 +4135,7 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
         vectors_jittered: inputs.vectors_jittered,
         vectors_at_output: inputs.vectors_at_output,
         camera,
-        keep: Box::new(inputs.copies.clone()),
+        keep: inputs.copies.clone(),
     })
 }
 
@@ -4448,5 +4676,84 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
         assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::held_count;
+
+    /// Held for OptiScaler, no count is asked of any generator; lifted, the
+    /// count kept is asked again.
+    #[test]
+    fn a_hold_asks_for_nothing_and_keeps_the_count() {
+        for asked in 0..=5 {
+            assert_eq!(held_count(true, asked), 0, "{asked}");
+            assert_eq!(held_count(false, asked), asked, "{asked}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod pause_and_remake_tests {
+    use super::{Picked, idle_step, pick_copies, remakes_after};
+    use std::sync::Arc;
+
+    /// Pauses at the third frame in a row without inputs, stays paused
+    /// without them, and takes up again at the first frame with them.
+    #[test]
+    fn generation_pauses_after_frames_without_inputs_and_takes_up_with_them() {
+        let (mut paused, mut frames) = (false, 0);
+        let mut seen = Vec::new();
+        for has in [false, false, false, false, true, false, true] {
+            (frames, paused) = idle_step(paused, frames, has, 3);
+            seen.push(paused);
+        }
+        assert_eq!(seen, [false, false, true, true, false, false, false]);
+        // Frames with inputs between gaps start the count again.
+        assert_eq!(idle_step(false, 2, true, 3), (0, false));
+        assert_eq!(idle_step(true, u32::MAX, false, 3), (u32::MAX, true));
+    }
+
+    /// Only a PlatformError is answered by a feature made anew, once until an
+    /// evaluation succeeds, and never with the switch off.
+    #[test]
+    fn a_platform_error_remakes_the_feature_once() {
+        assert!(remakes_after(true, false, true));
+        assert!(!remakes_after(true, true, true), "a second one in a row counts");
+        assert!(!remakes_after(false, false, true), "another failure counts");
+        assert!(!remakes_after(true, false, false), "switched off");
+    }
+
+    /// Without Intel's swap chain: the pair that fits, whoever holds it; a
+    /// pair that does not fit is let go and one made.
+    #[test]
+    fn one_pair_is_reused_whoever_holds_it_when_not_kept_apart() {
+        let mut set = vec![Arc::new(1u32)];
+        let held = set[0].clone();
+        assert!(matches!(pick_copies(&mut set, |&c| c == 1, false, 4), Picked::Reused(c) if Arc::ptr_eq(&c, &held)));
+        assert!(matches!(pick_copies(&mut set, |&c| c == 2, false, 4), Picked::Make));
+        assert!(set.is_empty(), "the pair of another size is let go");
+    }
+
+    /// With Intel's swap chain: a pair still held elsewhere is not written;
+    /// pairs are made up to the most, then the frame gets none.
+    #[test]
+    fn a_pair_still_read_is_not_written_when_kept_apart() {
+        let mut set: Vec<Arc<u32>> = Vec::new();
+        let mut holders = Vec::new();
+        for _ in 0..4 {
+            assert!(matches!(pick_copies(&mut set, |&c| c == 7, true, 4), Picked::Make));
+            let made = Arc::new(7);
+            set.push(made.clone());
+            holders.push(made);
+        }
+        assert!(matches!(pick_copies(&mut set, |&c| c == 7, true, 4), Picked::Full));
+        let freed = holders.remove(1);
+        drop(freed);
+        match pick_copies(&mut set, |&c| c == 7, true, 4) {
+            Picked::Reused(c) => assert!(Arc::ptr_eq(&c, &set[1]), "the one nobody else holds"),
+            _ => panic!("a free pair is reused"),
+        }
     }
 }

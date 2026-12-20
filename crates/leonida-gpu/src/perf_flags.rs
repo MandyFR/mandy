@@ -64,14 +64,6 @@ pub(crate) fn default_on(var: &str) -> (bool, bool) {
     default_on_value(std::env::var_os(var).as_deref())
 }
 
-/// A switch that is off by default, read from the environment: whether
-/// its variable asks for it (`1`, `on`, `true` or `yes`). Read again at
-/// each call (the tests' look at a switch).
-#[cfg(test)]
-pub(crate) fn asked(var: &str) -> bool {
-    flag_asked(std::env::var_os(var).as_deref())
-}
-
 /// What the log line says of a switch's state: `default` or `set`.
 pub(crate) fn source(set: bool) -> &'static str {
     if set { "set" } else { "default" }
@@ -196,6 +188,18 @@ pub(crate) fn fed_stage_unlocked() -> bool {
     env_asked(&ON, "LEONIDA_FED_STAGE_UNLOCKED", "the fed heap's copies written into upload memory outside the feed's lock")
 }
 
+/// Whether, where the fed graphics heap is fed by copies under the feed's
+/// lock, its short ranges are gathered in the PC's memory and go up as one
+/// copy for each run of them that touch or overlap in the card buffer
+/// (`LEONIDA_FED_GATHER`, `crate::heapfeed`; off by default until measured
+/// in game, `1` turns it on). Not with `LEONIDA_FED_STAGE_UNLOCKED`, in
+/// place or with the heap check. Adapted from a GPL-3.0-or-later port (see
+/// docs/credits.md).
+pub(crate) fn fed_gather() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_FED_GATHER", "the fed heap's short ranges gathered and sent up as one copy a run")
+}
+
 /// Whether, where the fed graphics heap is written in place, each host
 /// submission waits ahead of its lists for the writes in place that began
 /// before it, and for their store fence (`LEONIDA_FED_INPLACE_WAIT`,
@@ -246,6 +250,23 @@ pub(crate) fn fed_inplace_avx2() -> bool {
     env_default_on(&ON, "LEONIDA_FED_INPLACE_AVX2", "the fed heap's writes in place by the wide AVX2 copy")
 }
 
+/// Whether, where the fed graphics heap is written in place with no lock of
+/// the feed's, each thread that counts what was written (the announcing
+/// thread, and the enqueueing thread for its batch's pieces; the helper
+/// threads count nothing) counts the ranges and bytes of the frame line and
+/// of the copy queue's minute line in a stripe of counters of its own, with
+/// plain loads and stores, instead of with locked adds on counters every
+/// announcing thread shares
+/// (`LEONIDA_FED_LIGHT_COUNTERS`, `crate::heapfeed` `Light`; off by default
+/// until measured in game, `1` turns it on). The counts read the same either
+/// way; the writes in flight, their store fence and the submissions' wait
+/// are not changed. Only with [`fed_inplace_unlocked`] in force (which
+/// [`fed_inplace_helpers`] brings).
+pub(crate) fn fed_light_counters() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_FED_LIGHT_COUNTERS", "the fed heap's unlocked writers count in stripes of their own, with no locked add")
+}
+
 /// Whether the fed graphics heap's card buffer is made in card memory the CPU
 /// maps and written in place at the title's announcements, with no upload
 /// memory, no copy-queue copy and no wait for one (`LEONIDA_FED_INPLACE`,
@@ -262,8 +283,9 @@ pub(crate) fn fed_inplace() -> bool {
 /// object's) are made in card memory the CPU maps and written in place at the
 /// title's events, with no upload memory and no copy-queue copy
 /// (`LEONIDA_HOSTCOPY_INPLACE`, `crate::shadow`; on by default, `0` turns it
-/// off); with [`hostcopy_inplace_async`] (off by default) the bus writer's
-/// thread writes them instead, after the event and before the next
+/// off); with [`hostcopy_inplace_async`] (on by default with a discrete card
+/// over 8.5 GiB) the bus writer's thread writes them instead, after the event
+/// and before the next
 /// submission's lists. 1 GiB alive at most, and only with room on the card;
 /// otherwise copies as before. The idea is from the same two ports as
 /// [`fed_inplace`]'s (see docs/credits.md); written anew here.
@@ -275,18 +297,225 @@ pub(crate) fn hostcopy_inplace() -> bool {
 /// Whether host copies written in place ([`hostcopy_inplace`]) are written
 /// by the bus writer's thread (`LEONIDA_HOSTCOPY_INPLACE_ASYNC`,
 /// `crate::buswrite`): a close or a first use pushes a job and goes on, the
-/// writer reads the title's bytes when it gets to it, and each host
-/// submission waits, before its lists go, for every job pushed before it.
-/// Off by default, `1` turns it on: the title's threads spend less time on
-/// closes (the writer's thread takes that work); measured 0.5 to 1.8 %
-/// slower where the card limits the frame at the reference setting, faster
-/// only on an RTX 3090 at a 1280x720 render (docs/environment-variables.md).
-/// Nothing without [`hostcopy_inplace`]. Diagnostics builds write at
-/// the title's events all the same (their check hashes the bytes there)
-/// and do not read the switch (`crate::shadow`'s `host_copy_writer`).
+/// writer reads the title's bytes when it gets to it, and the card reads
+/// a host submission's lists only once the writer got past every job pushed
+/// before it: the host queues wait on its fence (`LEONIDA_BUSWRITE_GPU_WAIT`,
+/// on by default), or the submission on the CPU.
+/// Set, its value decides (`0`, `off`, `false` or `no` off, any other value
+/// on); unset, on only for a discrete card of more than 8.5 GiB of its own
+/// memory ([`writer_choice`]). There the title's threads spend less time on
+/// closes (the writer's thread takes that work); on an RTX 3090 at the
+/// reference setting, the same frame rate where the card limits the frame,
+/// and fewer frames over 100 ms where the CPU does; on an RTX 5090 at that
+/// setting no loss shown, a gain not settled; on an RTX 4070 Laptop 8 GB at
+/// another setting about -2 % on two runs each, not settled
+/// (docs/environment-variables.md). The 8.5 GiB line is the small-card heap
+/// defaults', not a measured crossover. Nothing without [`hostcopy_inplace`].
+/// Diagnostics builds write at the title's events all the same (their check
+/// hashes the bytes there) and do not read the switch (`crate::shadow`'s
+/// `host_copy_writer`).
+///
+/// Decided once for the run by the host's making: with its card where it
+/// routes host copies to the writer ([`hostcopy_inplace_async_for`]),
+/// settled off where it turns the host away ([`hostcopy_inplace_async_away`]:
+/// no host copies in place there, neither the variable nor the card read),
+/// both in `Host::create`. Should neither have run (not in a run), the first
+/// ask here once the host is made decides with its card
+/// (`crate::cardmem::host_card`). Before the host is made nothing is
+/// decided: an ask then gets the switch as on a card not known (off unless
+/// the variable turns it on), and the host decides later. Uploads in place
+/// need the host's copies, so in a run only tests ask before it.
+#[inline]
 pub(crate) fn hostcopy_inplace_async() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_asked(&ON, "LEONIDA_HOSTCOPY_INPLACE_ASYNC", "host copies written in place by the bus writer's thread, not at the title's events")
+    writer_asked(&WRITER, || std::env::var_os(WRITER_VAR), || crate::host::host_if_initialized().is_some(), crate::cardmem::host_card)
+}
+
+/// [`hostcopy_inplace_async`] as the host's making asks it, with its card
+/// (`card`, asked only where the variable is unset): the decision for the
+/// run, said in one INFO line, where none was made before.
+pub(crate) fn hostcopy_inplace_async_for(card: impl FnOnce() -> Option<crate::cardmem::CardMemory>) -> bool {
+    writer_decided(&WRITER, || std::env::var_os(WRITER_VAR), card)
+}
+
+/// The bus writer's switch.
+const WRITER_VAR: &str = "LEONIDA_HOSTCOPY_INPLACE_ASYNC";
+
+/// The bus writer's switch once decided for the run
+/// ([`hostcopy_inplace_async`]).
+static WRITER: OnceLock<bool> = OnceLock::new();
+
+/// [`hostcopy_inplace_async`] settled off by the host's making where it
+/// does not write host copies in place (`why`, the bus writer's route,
+/// `Host::create`), said in one INFO line, with neither the variable nor
+/// the card read: a host that can never use the writer does not say it is
+/// on.
+pub(crate) fn hostcopy_inplace_async_away(why: WriterAway) {
+    writer_away(&WRITER, why);
+}
+
+/// The decision made, if any (the tests' snapshot of it).
+#[cfg(test)]
+pub(crate) fn hostcopy_inplace_async_decided() -> Option<bool> {
+    WRITER.get().copied()
+}
+
+/// Why a host does not write host copies in place, so never uses the bus
+/// writer: the first of these its route found (`Host::create`'s
+/// `bus_writer_route`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriterAway {
+    /// `LEONIDA_HOSTCOPY_INPLACE` off.
+    InPlaceOff,
+    /// No `GPU_UPLOAD` heaps (no large BAR, or the NVAPI route).
+    NoGpuUploadHeaps,
+    /// Under Wine or Proton.
+    Wine,
+}
+
+impl WriterAway {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::InPlaceOff => "host copies not written in place on this host: LEONIDA_HOSTCOPY_INPLACE off",
+            Self::NoGpuUploadHeaps => "host copies not written in place on this host: no GPU_UPLOAD heaps",
+            Self::Wine => "host copies not written in place on this host: under Wine",
+        }
+    }
+}
+
+/// The switch settled off on `cell` for a host turned away (`why`), said in
+/// one INFO line with the decided one's fields, nothing read; a decision
+/// made before stays.
+pub(crate) fn writer_away(cell: &OnceLock<bool>, why: WriterAway) -> bool {
+    *cell.get_or_init(|| {
+        tracing::info!(
+            on = false,
+            source = "not read",
+            reason = why.name(),
+            card_mb = "not read",
+            uma = "not read",
+            "perf: host copies written in place by the bus writer's thread, not at the title's events \
+             (LEONIDA_HOSTCOPY_INPLACE_ASYNC; unset, on for discrete cards over 8.5 GiB)"
+        );
+        false
+    })
+}
+
+/// Why the bus writer's switch has its value (its start-up INFO line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriterWhy {
+    /// `LEONIDA_HOSTCOPY_INPLACE_ASYNC` is set: its value decides.
+    Set,
+    /// Unset, a discrete card of more than
+    /// [`crate::cardmem::SMALL_DEFAULTS_MAX_MB`] MiB of its own memory: on.
+    LargeCard,
+    /// Unset, a discrete card of that much or less (8 GB cards and
+    /// smaller): off.
+    SmallCard,
+    /// Unset, a card that shares the PC's memory (UMA: an APU or integrated
+    /// GPU): off.
+    Uma,
+    /// Unset, the card's memory or whether it is UMA not known: off.
+    NotKnown,
+}
+
+impl WriterWhy {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Set => "set",
+            Self::LargeCard => "card over 8.5 GiB",
+            Self::SmallCard => "card of 8.5 GiB or less",
+            Self::Uma => "card sharing the PC's memory (UMA)",
+            Self::NotKnown => "card not known",
+        }
+    }
+}
+
+/// The bus writer's switch as [`writer_choice`] decides it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WriterChoice {
+    pub(crate) on: bool,
+    pub(crate) why: WriterWhy,
+    /// The card as it was asked: not read where the variable is set.
+    pub(crate) card: crate::cardmem::CardSaid,
+}
+
+/// The bus writer's switch from its variable's raw value (`raw`, `None`:
+/// unset) and the card, asked of `card` only where the variable leaves it
+/// to the card. A value set wins either way, read as [`default_on_value`]
+/// reads it (`0`, `off`, `false`, `no` off, any other value on); unset,
+/// empty or blank, on only for a discrete card of more than
+/// [`crate::cardmem::SMALL_DEFAULTS_MAX_MB`] MiB of its own memory, the line
+/// the small-card heap defaults go by: off on smaller cards, on a card that
+/// shares the PC's memory and where the card is not known.
+pub(crate) fn writer_choice(
+    raw: Option<&std::ffi::OsStr>,
+    card: impl FnOnce() -> Option<crate::cardmem::CardMemory>,
+) -> WriterChoice {
+    use crate::cardmem::CardSaid;
+    let (said, set) = default_on_value(raw);
+    if set {
+        return WriterChoice { on: said, why: WriterWhy::Set, card: CardSaid::NotRead };
+    }
+    let known = card();
+    let why = match known {
+        None => WriterWhy::NotKnown,
+        Some(c) if c.uma => WriterWhy::Uma,
+        Some(c) if c.mb > crate::cardmem::SMALL_DEFAULTS_MAX_MB => WriterWhy::LargeCard,
+        Some(_) => WriterWhy::SmallCard,
+    };
+    WriterChoice { on: why == WriterWhy::LargeCard, why, card: known.map_or(CardSaid::NotKnown, CardSaid::Known) }
+}
+
+/// The switch decided on `cell` at its first ask, from the variable's raw
+/// value (`raw`) and the card (`card`, asked only where the variable is
+/// unset), and said in one INFO line; every later ask gets that decision,
+/// nothing read again.
+pub(crate) fn writer_decided(
+    cell: &OnceLock<bool>,
+    raw: impl FnOnce() -> Option<std::ffi::OsString>,
+    card: impl FnOnce() -> Option<crate::cardmem::CardMemory>,
+) -> bool {
+    *cell.get_or_init(|| {
+        use crate::cardmem::CardSaid;
+        let c = writer_choice(raw().as_deref(), card);
+        tracing::info!(
+            on = c.on,
+            source = source(c.why == WriterWhy::Set),
+            reason = c.why.name(),
+            card_mb = %match c.card {
+                CardSaid::NotRead => "not read".to_owned(),
+                CardSaid::NotKnown => "not known".to_owned(),
+                CardSaid::Known(k) => k.mb.to_string(),
+            },
+            uma = %match c.card {
+                CardSaid::Known(k) => if k.uma { "yes" } else { "no" },
+                CardSaid::NotRead => "not read",
+                CardSaid::NotKnown => "not known",
+            },
+            "perf: host copies written in place by the bus writer's thread, not at the title's events \
+             (LEONIDA_HOSTCOPY_INPLACE_ASYNC; unset, on for discrete cards over 8.5 GiB)"
+        );
+        c.on
+    })
+}
+
+/// [`hostcopy_inplace_async`] on `cell`: the decision made; or, once the
+/// host is made (`host_made`), one made now with its card (`card`,
+/// [`writer_decided`]); before, nothing decided: the switch as on a card
+/// not known, the variable read again at the next ask.
+pub(crate) fn writer_asked(
+    cell: &OnceLock<bool>,
+    raw: impl FnOnce() -> Option<std::ffi::OsString>,
+    host_made: impl FnOnce() -> bool,
+    card: impl FnOnce() -> Option<crate::cardmem::CardMemory>,
+) -> bool {
+    if let Some(&on) = cell.get() {
+        return on;
+    }
+    if !host_made() {
+        return writer_choice(raw().as_deref(), || None).on;
+    }
+    writer_decided(cell, raw, card)
 }
 
 /// Whether a host submission waits for the bus writer where its lists are
@@ -321,6 +550,17 @@ pub(crate) fn opt_view_mirror() -> bool {
 pub(crate) fn opt_list_reuse() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LEONIDA_OPT_LIST_REUSE", "command-list reset/recycle fast path")
+}
+
+/// Whether a host copy's refresh fills the write watch's answer into a list
+/// the copy keeps (`crate::watch::writes_into`, `Shadow::lend_asking_list`)
+/// instead of a new one at each asking (`LEONIDA_WATCH_LIST_REUSE`, on by
+/// default: the answer is the same; `0` turns it off for A/B). Adapted from
+/// a GPL-3.0 port (see docs/credits.md).
+#[inline]
+pub(crate) fn watch_list_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_WATCH_LIST_REUSE", "write-watch answers into a list each copy keeps")
 }
 
 #[inline]
@@ -570,6 +810,14 @@ pub(crate) fn card_heap_kinds() -> bool {
 pub(crate) fn copy_slab_reuse() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_asked(&ON, "LEONIDA_COPY_SLAB_REUSE", "small heaps of host copies, ranges cleared by the card and placed again")
+}
+
+/// Whether the buffers of prebuilt ray-tracing structures are 2 MiB instead
+/// of 4 on a small card, two to a heap of `crate::heaps::FIXED_HEAP`
+/// (`LEONIDA_RT_SLAB_2M`, `crate::rt`'s slabs; off by default).
+pub(crate) fn rt_slab_2m() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_RT_SLAB_2M", "2 MiB buffers of prebuilt ray-tracing structures on a small card")
 }
 
 /// Whether the lists' scratch chunks no list holds are bounded at 32 MiB on a
@@ -1021,8 +1269,10 @@ pub(crate) fn worth_saying(n: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{deep_level, default_on_value, flag_asked, flag_on, source};
-    use std::ffi::OsStr;
+    use super::{WriterWhy, deep_level, default_on_value, flag_asked, flag_on, source, writer_asked, writer_choice, writer_decided};
+    use crate::cardmem::{CardMemory, CardSaid};
+    use std::ffi::{OsStr, OsString};
+    use std::sync::OnceLock;
 
     #[test]
     fn the_stage_switch_is_off_unless_asked_for() {
@@ -1043,6 +1293,19 @@ mod tests {
         if std::env::var_os("LEONIDA_FED_INPLACE_UNLOCKED").is_none() {
             assert!(!super::fed_inplace_unlocked(), "LEONIDA_FED_INPLACE_UNLOCKED is off by default");
         }
+    }
+
+    /// Off unless asked for, read through the switch reader of the
+    /// optimizations off by default (whose values `flag_asked` holds).
+    #[test]
+    fn the_fed_heaps_light_counters_are_off_unless_asked_for() {
+        if std::env::var_os("LEONIDA_FED_LIGHT_COUNTERS").is_none() {
+            assert!(!super::fed_light_counters(), "LEONIDA_FED_LIGHT_COUNTERS is off by default");
+        }
+        let source = include_str!("perf_flags.rs").replace("\r\n", "\n");
+        let from = source.find("\npub(crate) fn fed_light_counters() -> bool {\n").expect("the switch");
+        let switch = &source[from..from + source[from..].find("\n}\n").expect("its end")];
+        assert!(switch.contains("env_asked(&ON, \"LEONIDA_FED_LIGHT_COUNTERS\","), "{switch}");
     }
 
     /// (The values the other port's switch test holds, against ours.)
@@ -1171,18 +1434,231 @@ mod tests {
         }
     }
 
+    /// A discrete card of `mb` MiB of its own memory.
+    fn discrete(mb: u64) -> Option<CardMemory> {
+        Some(CardMemory { mb, uma: false })
+    }
+
+    /// A card of `mb` MiB that shares the PC's memory.
+    fn uma(mb: u64) -> Option<CardMemory> {
+        Some(CardMemory { mb, uma: true })
+    }
+
+    /// The bus writer's switch from the raw value `raw` on `card`: on, and why.
+    fn writer(raw: Option<&str>, card: Option<CardMemory>) -> (bool, WriterWhy) {
+        let c = writer_choice(raw.map(OsStr::new), || card);
+        (c.on, c.why)
+    }
+
+    /// The bus writer's switch unset, empty or blank: on only for a discrete
+    /// card of more than 8.5 GiB (8704 MiB) of its own memory; off at 8704
+    /// MiB and under (8 GB cards), on a card that shares the PC's memory,
+    /// and where the card is not known.
+    #[test]
+    fn the_bus_writer_unset_is_on_only_for_discrete_cards_over_8_5_gib() {
+        for raw in [None, Some(""), Some(" "), Some("\r\n")] {
+            for mb in [24576, 16384, 12288, 8705] {
+                assert_eq!(writer(raw, discrete(mb)), (true, WriterWhy::LargeCard), "{raw:?}, {mb} MiB");
+            }
+            for mb in [8704, 8192, 8188, 6144, 2048] {
+                assert_eq!(writer(raw, discrete(mb)), (false, WriterWhy::SmallCard), "{raw:?}, {mb} MiB");
+            }
+            for mb in [512, 8192, 16384, 24576] {
+                assert_eq!(writer(raw, uma(mb)), (false, WriterWhy::Uma), "{raw:?}, UMA {mb} MiB");
+            }
+            assert_eq!(writer(raw, None), (false, WriterWhy::NotKnown), "{raw:?}, the card not known");
+        }
+        assert_eq!(writer_choice(None, || discrete(24576)).card, CardSaid::Known(CardMemory { mb: 24576, uma: false }));
+        assert_eq!(writer_choice(None, || None).card, CardSaid::NotKnown);
+    }
+
+    /// The bus writer's switch set wins whatever the card, read as today
+    /// (`0`, `off`, `false`, `no` off, any other value on), and the card is
+    /// then not asked.
+    #[test]
+    fn the_bus_writer_set_wins_whatever_the_card() {
+        let cards = [discrete(24576), discrete(8705), discrete(8704), discrete(8192), uma(16384), None];
+        for card in cards {
+            for v in ["0", "off", "OFF", "false", "No", " 0 ", "off\r\n"] {
+                assert_eq!(writer(Some(v), card), (false, WriterWhy::Set), "{v:?} on {card:?}");
+            }
+            for v in ["1", "on", "true", "YES", " 1 ", "2", "bogus"] {
+                assert_eq!(writer(Some(v), card), (true, WriterWhy::Set), "{v:?} on {card:?}");
+            }
+        }
+        for v in ["0", "1"] {
+            let c = writer_choice(Some(OsStr::new(v)), || panic!("the card asked with the variable set to {v:?}"));
+            assert_eq!(c.card, CardSaid::NotRead);
+        }
+    }
+
+    /// The bus writer's switch is decided once for the run, by the first ask
+    /// that knows the host (the host's making asks with its card), and
+    /// never before the host is made: an ask then gets the switch as on a
+    /// card not known (off unless the variable turns it on) and leaves the
+    /// decision to the host. After it every ask gets that decision, nothing
+    /// read again.
+    #[test]
+    fn the_bus_writers_switch_is_decided_once_and_never_before_the_host() {
+        let unset = || None::<OsString>;
+        let cell = OnceLock::new();
+        assert!(!writer_asked(&cell, unset, || false, || panic!("the card asked before the host")), "before the host, unset: off");
+        assert!(
+            writer_asked(&cell, || Some(OsString::from("1")), || false, || panic!("the card asked before the host")),
+            "before the host, set: its value"
+        );
+        assert_eq!(cell.get(), None, "nothing decided before the host");
+        // The host's making decides, with its card.
+        assert!(writer_decided(&cell, unset, || discrete(24576)), "a 24 GiB card: on");
+        assert_eq!(cell.get(), Some(&true));
+        // Every later ask: that decision, nothing read again.
+        assert!(writer_asked(&cell, || panic!("the variable read again"), || panic!("the host asked again"), || panic!("the card asked again")));
+        assert!(writer_decided(&cell, || panic!("the variable read again"), || panic!("the card asked again")));
+        // Where nothing was decided at the host's making (not in a run: the
+        // host's making decides or settles it either way), the first ask once
+        // the host is made decides with the host's card.
+        for (mb, on) in [(24576, true), (8192, false)] {
+            let after = OnceLock::new();
+            assert_eq!(writer_asked(&after, unset, || true, || discrete(mb)), on, "{mb} MiB");
+            assert_eq!(after.get(), Some(&on));
+            assert_eq!(
+                writer_asked(&after, || panic!("the variable read again"), || panic!("the host asked again"), || panic!("the card asked again")),
+                on
+            );
+        }
+    }
+
+    /// Both readers of the bus writer's switch, the host's making (with its
+    /// card, `Host::create`, or settled off where the host is turned away)
+    /// and the uploads in place (`crate::shadow`'s `host_copy_writer`), ask
+    /// one decision: one cell, these three functions alone; the variable's
+    /// name is written once.
+    #[test]
+    fn both_readers_of_the_bus_writers_switch_ask_one_decision() {
+        let source = include_str!("perf_flags.rs").replace("\r\n", "\n");
+        let code = &source[..source.find("\n#[cfg(test)]\nmod tests {").expect("the tests")];
+        let squeezed = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let body = |head: &str| {
+            let from = code.find(head).unwrap_or_else(|| panic!("{head}"));
+            squeezed(&code[from..from + code[from..].find("\n}\n").expect("its end")])
+        };
+        assert!(
+            body("\npub(crate) fn hostcopy_inplace_async_for(").contains("writer_decided(&WRITER, || std::env::var_os(WRITER_VAR), card)"),
+            "the host's making"
+        );
+        assert!(body("\npub(crate) fn hostcopy_inplace_async_away(").contains("writer_away(&WRITER, why);"), "a host turned away");
+        assert!(
+            body("\npub(crate) fn hostcopy_inplace_async() -> bool {").contains(
+                "writer_asked(&WRITER, || std::env::var_os(WRITER_VAR), || crate::host::host_if_initialized().is_some(), crate::cardmem::host_card)"
+            ),
+            "the uploads in place"
+        );
+        assert_eq!(code.matches("&WRITER").count(), 3, "the cell asked by those three alone");
+        assert_eq!(code.matches("\"LEONIDA_HOSTCOPY_INPLACE_ASYNC\"").count(), 1, "the variable named once: WRITER_VAR");
+    }
+
+    /// Keeps the fields of each line logged at info or above on the test's
+    /// thread, as `name=value` (strings unquoted), the message apart. As the
+    /// host's tests' `Lines`, which keeps the message alone.
+    struct Fields(std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>);
+
+    impl tracing::Subscriber for Fields {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::INFO
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            #[derive(Default)]
+            struct Said {
+                message: String,
+                fields: Vec<String>,
+            }
+            impl tracing::field::Visit for Said {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.fields.push(format!("{}={value}", field.name()));
+                }
+
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    if field.name() == "message" {
+                        self.message = format!("{value:?}");
+                    } else {
+                        self.fields.push(format!("{}={value:?}", field.name()));
+                    }
+                }
+            }
+            let mut said = Said::default();
+            event.record(&mut said);
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push((said.message, said.fields.join(" ")));
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The bus writer's start-up line, once per decision: on or off, set or
+    /// by default (or not read, on a host turned away), why, the card's MiB
+    /// and whether it is UMA (not read where the variable is set or the host
+    /// turned away).
+    #[test]
+    fn the_bus_writers_start_up_line_says_on_or_off_set_or_default_why_and_the_card() {
+        use super::{WriterAway, writer_away};
+        let logged = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Fields(logged.clone()), || {
+            let cases: [(Option<&str>, Option<CardMemory>); 6] =
+                [(None, discrete(24576)), (None, discrete(8192)), (None, uma(16384)), (None, None), (Some("0"), discrete(24576)), (Some("1"), discrete(8192))];
+            for (raw, card) in cases {
+                let cell = OnceLock::new();
+                writer_decided(&cell, || raw.map(OsString::from), || card);
+                writer_decided(&cell, || panic!("the variable read again"), || panic!("the card asked again"));
+            }
+            for why in [WriterAway::InPlaceOff, WriterAway::NoGpuUploadHeaps, WriterAway::Wine] {
+                let cell = OnceLock::new();
+                writer_away(&cell, why);
+                writer_away(&cell, why);
+            }
+        });
+        let logged = logged.lock().unwrap();
+        let message = "perf: host copies written in place by the bus writer's thread, not at the title's events \
+                       (LEONIDA_HOSTCOPY_INPLACE_ASYNC; unset, on for discrete cards over 8.5 GiB)";
+        assert!(logged.iter().all(|(m, _)| m == message), "{logged:?}");
+        let fields: Vec<&str> = logged.iter().map(|(_, f)| f.as_str()).collect();
+        assert_eq!(
+            fields,
+            [
+                "on=true source=default reason=card over 8.5 GiB card_mb=24576 uma=no",
+                "on=false source=default reason=card of 8.5 GiB or less card_mb=8192 uma=no",
+                "on=false source=default reason=card sharing the PC's memory (UMA) card_mb=16384 uma=yes",
+                "on=false source=default reason=card not known card_mb=not known uma=not known",
+                "on=false source=set reason=set card_mb=not read uma=not read",
+                "on=true source=set reason=set card_mb=not read uma=not read",
+                "on=false source=not read reason=host copies not written in place on this host: LEONIDA_HOSTCOPY_INPLACE off card_mb=not read uma=not read",
+                "on=false source=not read reason=host copies not written in place on this host: no GPU_UPLOAD heaps card_mb=not read uma=not read",
+                "on=false source=not read reason=host copies not written in place on this host: under Wine card_mb=not read uma=not read",
+            ],
+            "one line per decision, none for the asks after it"
+        );
+    }
+
     /// The switches the measured settings leave off (read from the
     /// environment, as above).
     #[test]
     fn the_switches_left_out_of_the_measured_settings_are_off() {
-        let flags: [(&str, fn() -> bool); 7] = [
+        let flags: [(&str, fn() -> bool); 6] = [
             ("LEONIDA_OPT_FENCE_WAIT", super::opt_fence_wait),
             ("LEONIDA_SECONDARY_MIP_BIAS", super::secondary_mip_bias),
             ("LEONIDA_COPY_SLAB_REUSE", super::copy_slab_reuse),
             ("LEONIDA_COPY_BATCH_BARRIERS", super::copy_batch_barriers),
             ("LEONIDA_COPY_EARLY", super::copy_early),
             ("LEONIDA_BUSWRITE_WAIT_AT_SEND", super::buswrite_wait_at_send),
-            ("LEONIDA_HOSTCOPY_INPLACE_ASYNC", super::hostcopy_inplace_async),
         ];
         for (var, flag) in flags {
             if std::env::var_os(var).is_none() {

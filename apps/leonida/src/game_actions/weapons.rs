@@ -16,9 +16,125 @@
 //! (GPL-3.0), which takes them from VIper's map of 1.0.2.1 (Ancient-Souzou/Whiplash-Contribution, LGPL-2.1). Each
 //! function's first bytes are compared with this build's before it is called.
 
+use std::sync::Mutex;
+
 use crate::player::mem;
 
 use super::Game;
+
+/// HAS_PED_GOT_WEAPON (Ped, Hash, int, BOOL) and SET_CURRENT_PED_WEAPON (Ped, Hash, BOOL now, int, BOOL, BOOL, int).
+const HAS_PED_GOT_WEAPON: u64 = 0x770B_D743_7213_4FD0;
+const SET_CURRENT_PED_WEAPON: u64 = 0xAB68_83F3_5209_6D4D;
+const MAKE_PED_DROP_WEAPON: u64 = 0x1AFD_2C98_310B_39A2;
+
+/// A weapon whose place is taken: one of those carried there is taken in hand, put down, and the new one given.
+/// The title drops only the weapon in hand, and takes its time to bring it there.
+struct Swap {
+    wanted: u32,
+    /// Those that may go, in order, and the one in hand now.
+    others: Vec<u32>,
+    /// What comes next, and at which of the title's updates.
+    next: Next,
+    at: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Next {
+    Equip,
+    Drop,
+    Give,
+}
+
+static SWAP: Mutex<Option<Swap>> = Mutex::new(None);
+/// The title's updates between two steps: the weapon comes to the hand, or its place is seen free.
+const TO_HAND: u64 = 150;
+const TO_GROUND: u64 = 90;
+
+/// Those of `carried` that share a place with `wanted`: the title carries two small guns (pistols, submachine
+/// guns) and two large ones. The same kind comes first.
+fn in_its_place(wanted: u32, carried: &[u32]) -> Vec<u32> {
+    let kind_of = |hash: u32| {
+        leonida_menu::weapons::KINDS.iter().position(|(_, all)| all.iter().any(|w| w.hash == hash))
+    };
+    // 0 small, 1 large, 2 thrown.
+    let size = |kind: usize| match leonida_menu::weapons::KINDS[kind].0 {
+        "Pistols" | "Submachine guns" => 0,
+        "Thrown" => 2,
+        _ => 1,
+    };
+    let Some(mine) = kind_of(wanted) else { return Vec::new() };
+    let mut others: Vec<(bool, u32)> = carried
+        .iter()
+        .filter_map(|&hash| kind_of(hash).map(|kind| (kind, hash)))
+        .filter(|&(kind, hash)| hash != wanted && size(kind) == size(mine) && size(kind) != 2)
+        .map(|(kind, hash)| (kind != mine, hash))
+        .collect();
+    others.sort_by_key(|&(other_kind, _)| other_kind);
+    others.into_iter().map(|(_, hash)| hash).collect()
+}
+
+/// The weapons of the menu's list the player carries.
+unsafe fn carried(game: &Game) -> Result<Vec<u32>, String> {
+    // SAFETY: forwarded from this function's contract.
+    let [p0, p1] = unsafe { game.player_ref() }?;
+    let mut out = Vec::new();
+    for weapon in leonida_menu::weapons::KINDS.iter().flat_map(|(_, all)| *all) {
+        // SAFETY: the ped, a hash, an int and a BOOL.
+        let has = unsafe { game.native(HAS_PED_GOT_WEAPON, &[p0, p1, u64::from(weapon.hash), 0, 0]) }?;
+        if has[0] & 0xFF != 0 {
+            out.push(weapon.hash);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a swap has a step to take at this update.
+pub(super) fn waits(frame: u64) -> bool {
+    SWAP.try_lock().is_ok_and(|s| s.as_ref().is_some_and(|s| frame >= s.at))
+}
+
+/// # Safety
+/// On the title's thread, from the deferred call.
+pub(super) unsafe fn step(game: &Game, frame: u64) {
+    let mut swap = SWAP.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(now) = swap.as_mut().filter(|s| frame >= s.at) else { return };
+    let done = match now.next {
+        Next::Equip if now.others.is_empty() => Some(Err("no place made for it".to_owned())),
+        Next::Equip => {
+            let args = [u64::from(now.others[0]), 1, 0, 0, 0, 0];
+            (now.next, now.at) = (Next::Drop, frame + TO_HAND);
+            // SAFETY: the ped, a hash, and what the native takes after it.
+            unsafe { game.on_player(SET_CURRENT_PED_WEAPON, &args) }.err().map(Err)
+        }
+        Next::Drop => {
+            (now.next, now.at) = (Next::Give, frame + TO_GROUND);
+            // SAFETY: the ped, a BOOL, an int and two BOOLs.
+            unsafe { game.on_player(MAKE_PED_DROP_WEAPON, &[1, 0, 0, 0]) }.err().map(Err)
+        }
+        // SAFETY: forwarded from this function's contract.
+        Next::Give => match unsafe { give(game, &[now.wanted]) } {
+            Ok((1, _)) => Some(Ok(())),
+            Ok(_) => {
+                now.others.remove(0);
+                (now.next, now.at) = (Next::Equip, frame);
+                None
+            }
+            Err(why) => Some(Err(why)),
+        },
+    };
+    if let Some(done) = done {
+        match done {
+            Ok(()) => super::log(&format!("weapon {:08x}: given in another's place", now.wanted)),
+            Err(why) => {
+                super::log(&format!("weapon {:08x}: not given: {why}", now.wanted));
+                leonida_menu::knobs::tell(NO_ROOM, true);
+            }
+        }
+        *swap = None;
+    }
+}
+
+const NO_ROOM: &str = "You carry this weapon already, or have no room for its kind.";
 
 /// The functions called, by their place in the image, and the bytes each starts with on 1.0.2.1.
 const INVENTORY_OF: usize = 0x050A_B0D0;
@@ -122,6 +238,50 @@ fn weapons_of(all: &[u8], count: usize) -> Vec<u32> {
 /// # Safety
 /// On the title's thread, from the deferred call.
 pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
+    let items = weapon_items(game.base)?;
+    // SAFETY: forwarded from this function's contract.
+    let (given, full) = unsafe { give(game, &items) }?;
+    let all = items.len();
+    Ok(format!("{given} of {all} weapons given ({full} not taken: carried, or that kind full)"))
+}
+
+/// Gives the player one weapon, with ammunition.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+pub(super) unsafe fn give_one(game: &Game, hash: u32) -> Result<String, String> {
+    if !weapon_items(game.base)?.contains(&hash) {
+        leonida_menu::knobs::tell("The game does not have this weapon.", true);
+        return Err(format!("weapon {hash:08x} is not in the registry"));
+    }
+    // SAFETY: forwarded from this function's contract.
+    let (given, full) = unsafe { give(game, &[hash]) }?;
+    if given == 0 {
+        // SAFETY: as above.
+        let carried = unsafe { carried(game) }?;
+        let others = in_its_place(hash, &carried);
+        if carried.contains(&hash) || others.is_empty() {
+            leonida_menu::knobs::tell(NO_ROOM, true);
+            return Ok(format!("weapon {hash:08x}: carried already, or no place to make for it"));
+        }
+        // SAFETY: as above.
+        let in_car = unsafe { game.vehicle_ref() }.is_ok();
+        if in_car {
+            leonida_menu::knobs::tell("Get out of the vehicle to change weapons.", true);
+            return Ok(format!("weapon {hash:08x}: no change of weapons in a vehicle"));
+        }
+        *SWAP.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Swap { wanted: hash, others, next: Next::Equip, at: 0 });
+        return Ok(format!("weapon {hash:08x}: its place is taken, making room"));
+    }
+    Ok(format!("weapon {hash:08x}: {given} given, {full} not taken"))
+}
+
+/// Gives `items` one after the other: how many were added, and how many the inventory did not take.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+unsafe fn give(game: &Game, items: &[u32]) -> Result<(usize, usize), String> {
     if !super::effects::known_build(game) {
         return Err("Not this build: the inventory's places are known on 1.0.2.1 only.".into());
     }
@@ -138,7 +298,6 @@ pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
     let id =
         mem::read_vec(ped + ENTITY_ID, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let id = id.ok_or("the player's entity id is unreadable")?;
-    let items = weapon_items(game.base)?;
 
     // SAFETY: the title's functions, checked above, called on its thread as its give natives call them.
     unsafe {
@@ -166,9 +325,10 @@ pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
         }
         let inventory = inventory + INVENTORY_PART;
         let (mut given, mut full) = (0, 0);
-        for hash in &items {
+        for hash in items {
             let info = weapon_info(*hash);
             if info == 0 {
+                super::log(&format!("weapon {hash:08x}: the title has no information loaded for it"));
                 continue;
             }
             if can_add(inventory, info, 0) == 0 {
@@ -190,16 +350,26 @@ pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
                 given += 1;
             }
         }
-        Ok(format!(
-            "{given} of {} weapons given ({full} not taken: carried, or that kind full)",
-            items.len()
-        ))
+        Ok((given, full))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_weapon_takes_the_place_of_one_its_size() {
+        let hash = |label: &str| {
+            let all = leonida_menu::weapons::KINDS.iter().flat_map(|(_, all)| *all);
+            all.into_iter().find(|w| w.label == label).unwrap().hash
+        };
+        let carried = ["Zhang Wu Type 9", "Duke 1922", "Kozlov Hind", "Molotov"].map(hash);
+        assert_eq!(in_its_place(hash("Duke Mustang .357"), &carried), [carried[1], carried[0]]);
+        assert_eq!(in_its_place(hash("Hillinger Boomer"), &carried), [carried[2]]);
+        assert!(in_its_place(hash("Frag Grenade"), &carried).is_empty(), "thrown ones are not swapped");
+        assert!(in_its_place(carried[2], &carried).is_empty(), "not its own place");
+    }
 
     #[test]
     fn weapon_type_is_the_hash_of_weapon() {

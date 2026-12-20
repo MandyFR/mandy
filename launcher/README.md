@@ -3,6 +3,19 @@
 The desktop launcher, Tauri 2 + Svelte. `pnpm check`, `pnpm lint`, `pnpm test` and `pnpm build` for the front end,
 `cargo test --offline` in `src-tauri`, and `pnpm tauri build` for `Mandy.exe`.
 
+## Benchmark
+
+The Benchmark page uses [VIrage v0.7.2](https://github.com/VIrage-bench/VIrage/releases/tag/v0.7.2).
+The launcher downloads and checks the published Windows package on the first benchmark. The package includes its
+licenses and requires no separate Python install. Prepare the shaders before measuring. VIrage starts in a run-specific
+data directory with a copy of the picture settings. Each warm-up or measured run starts its own process.
+
+The history lives under `benchmarks` in the launcher’s configuration folder. Each entry contains Mandy's
+`mandy.json` and VIrage's run directory. The launcher shows the overall FPS and frame-time percentiles, the per-pass
+results and the adapter reported by the runtime. Only completed, measured runs on the same track revision can be
+selected together in the comparison. VIrage captures presentation intervals, so the launcher turns off frame
+generation during benchmarks. The history and notes are stored locally.
+
 ## Releases
 
 The updater (`src-tauri/src/updater.rs`) installs `mandy-win64.zip` from the latest release on Mandy's Forgejo, after

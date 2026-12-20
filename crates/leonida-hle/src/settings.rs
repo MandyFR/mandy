@@ -246,16 +246,19 @@ impl Free {
 
 /// The most the option `key` is let to have, above which the title's picture
 /// is reported to break, why, and the variable that lets it run; `None`:
-/// nothing holds it. `title` is the title's own value, the most of
-/// `rt_local_shadows` (not held while it is not known). The menu and the
-/// launcher do not show what is above; only the log says it.
+/// nothing holds it. `title` is the title's own value (unused today). The
+/// menu and the launcher do not show what is above; only the log says it.
 ///
-/// - `rt_local_shadows`: above the title's own, lamps cast blocky tiles.
+/// - `rt_local_shadows`: above Low, lamps cast blocky tiles and dark spots
+///   indoors, whatever value the title starts with.
 /// - `global_illumination_quality`: at Ultra, white fog outdoors.
-fn held(key: &str, title: Option<f64>, free: Free) -> Option<(f64, &'static str, &'static str)> {
+fn held(key: &str, _title: Option<f64>, free: Free) -> Option<(f64, &'static str, &'static str)> {
     match key {
+        // Low, the console's own: the title's value read at its first apply
+        // can be one an earlier run saved in the title's own settings, so it
+        // is not taken as the most.
         "rt_local_shadows" if !free.local => {
-            title.map(|most| (most, "local lights cast blocky tiles above it", "LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL"))
+            Some((0.0, "local lights cast blocky tiles and dark spots above Low", "LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL"))
         }
         "global_illumination_quality" if !free.gi_ultra => {
             Some((2.0, "above it outdoor white fog appears", "LEONIDA_RT_GI_ULTRA"))
@@ -445,7 +448,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "ps5-pro" => Some(1.0),
             _ => None,
         },
-        Target::NvapiCvv | Target::Trainer => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::Trainer | Target::NoVignette => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -506,6 +509,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => leonida_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => leonida_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        // Taken before the title runs ([`no_vignette`]).
+        Target::NoVignette => {}
         // Off or on from the next sample of the menu's thread on (`leonida_menu::set_trainer`).
         Target::Trainer => leonida_menu::set_trainer(value == Some(1.0)),
         Target::Language => {
@@ -572,6 +577,7 @@ fn ours_status(target: Target) -> String {
         Target::PicturePreset
         | Target::Language
         | Target::FirstPerson
+        | Target::NoVignette
         | Target::Trainer
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
@@ -712,6 +718,19 @@ mod layer_tests {
             assert_eq!(layer_value_in(&text, key).as_deref(), Some("default"), "{key}");
         }
     }
+}
+
+/// Whether this run leaves out the title's dark edges while aiming and at
+/// speed (the `no_vignette` option, `LEONIDA_NO_VIGNETTE`): the value the
+/// settings file or the variable gave it at the start. `apps/leonida`
+/// reads it once, before the title runs; false before [`load`].
+pub fn no_vignette() -> bool {
+    let guard = state();
+    guard.as_ref().is_some_and(|s| no_vignette_in(&s.opts))
+}
+
+fn no_vignette_in(opts: &[Opt]) -> bool {
+    opts.iter().find(|o| o.def.target == Target::NoVignette).and_then(Opt::written) == Some(1.0)
 }
 
 /// The console chosen in the settings menu for the next start: true for
@@ -1237,6 +1256,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NvapiCvv
             | Target::PicturePreset
             | Target::FirstPerson
+            | Target::NoVignette
             | Target::Trainer
             | Target::Language => None,
         }
@@ -1290,6 +1310,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NvapiCvv
             | Target::PicturePreset
             | Target::FirstPerson
+            | Target::NoVignette
             | Target::Trainer
             | Target::Language => {}
         }
@@ -1343,6 +1364,13 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) {
         if o.def.key == "rt_local_shadows" {
             if first {
                 RT_LOCAL_STARTED_LOW.store(value.unwrap_or(was) <= 0.0, Ordering::Relaxed);
+                // Said once: what the title started with, what the file asked
+                // and what runs, so a report says where a value above Low came from.
+                println!(
+                    "settings       rt_local_shadows: the title's {was}, asked {}, runs {}",
+                    asked.map_or_else(|| "nothing".to_owned(), |v| v.to_string()),
+                    value.unwrap_or(was)
+                );
             } else {
                 value = within_local_pool(o.def.key, value, RT_LOCAL_STARTED_LOW.load(Ordering::Relaxed));
             }
@@ -1523,8 +1551,8 @@ mod tests {
     };
 
     use super::{
-        Opt, Pick, Preset, State, apply_to, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu, parse,
-        put, state, take_preset,
+        Opt, Pick, Preset, State, apply_to, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
+        no_vignette_in, parse, put, state, take_preset,
     };
 
     #[test]
@@ -1709,6 +1737,29 @@ mod tests {
         opts.iter().map(Opt::written).collect()
     }
 
+    /// `no_vignette` is off unless the file or the variable turns it on;
+    /// the game's dark edges are kept by default.
+    #[test]
+    fn no_vignette_is_off_unless_asked() {
+        assert!(!no_vignette_in(&options()));
+        for text in ["0", "off", "default"] {
+            assert!(!no_vignette_in(&options_with(&[("no_vignette", text)])), "{text}");
+        }
+        for text in ["1", "on", "ON"] {
+            assert!(no_vignette_in(&options_with(&[("no_vignette", text)])), "{text}");
+        }
+        let mut env = options();
+        let i = at(&env, "no_vignette");
+        env[i].env = Some(("1".to_owned(), 1.0));
+        assert!(no_vignette_in(&env), "LEONIDA_NO_VIGNETTE=1 over a file without it");
+        let mut env_off = options_with(&[("no_vignette", "on")]);
+        env_off[i].env = Some(("0".to_owned(), 0.0));
+        assert!(!no_vignette_in(&env_off), "LEONIDA_NO_VIGNETTE=0 over the file's on");
+        let no = SETTINGS.iter().find(|s| s.key == "no_vignette").expect("the option");
+        assert_eq!((no.env, no.target.layer_default(), no.target.in_block()), (Some("LEONIDA_NO_VIGNETTE"), Some("off"), false));
+        assert!(matches!(no.when, leonida_game::settings::When::Start(_)), "applied before the title runs");
+    }
+
     /// The preset is beneath the player's values: it gives the options left at
     /// default theirs, changes no other, and a start without it is what it was.
     #[test]
@@ -1811,7 +1862,7 @@ mod tests {
             ("reflection_quality", 1.0),
         ];
         let (after, s) = applied(opts, &title);
-        assert_eq!(after, [1.0, 1.0, 3.0, 2.0, 0.0, 2.0, 0.0, 3.0]);
+        assert_eq!(after, [1.0, 1.0, 3.0, 2.0, 0.0, 2.0, 1.0, 3.0]);
         assert_eq!(s.opts[at(&s.opts, "bvh_quality")].title, Some(2.0), "the console's own is still known");
     }
 
@@ -1846,14 +1897,19 @@ mod tests {
     }
 
     #[test]
-    fn local_shadows_are_held_at_the_titles_value_and_the_other_options_are_free() {
+    fn local_shadows_are_held_at_low_and_the_other_options_are_free() {
         use super::{Free, clamp_ultra_setting};
         let none = Free::default();
         assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), Some(0.0), none), Some(0.0));
-        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(1.0), Some(2.0), none), Some(1.0));
-        // At default and with the title's not known: as asked.
-        assert_eq!(clamp_ultra_setting("rt_local_shadows", None, Some(3.0), none), None);
-        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), None, none), Some(3.0));
+        // Above Low even where the title started higher (a value an earlier
+        // run saved in the title's own settings).
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(1.0), Some(2.0), none), Some(0.0));
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", None, Some(3.0), none), Some(0.0));
+        // The title's not known yet: held all the same.
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), None, none), Some(0.0));
+        // Low asked, or left at a Low title: as asked.
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(0.0), Some(2.0), none), Some(0.0));
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", None, Some(0.0), none), None);
         let local = Free { local: true, ..none };
         assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), Some(0.0), local), Some(3.0));
         for key in [
@@ -1875,13 +1931,14 @@ mod tests {
         let keys = ["global_illumination_quality", "rt_local_shadows", "tree_quality"];
         let opts = options_with(&keys.map(|key| (key, "ultra")));
         let (after, s) = applied(opts, &keys.map(|key| (key, 1.0)));
-        assert_eq!(after, [2.0, 1.0, 3.0]);
+        // rt_local_shadows at Low though the title started at medium.
+        assert_eq!(after, [2.0, 0.0, 3.0]);
         let now = |key: &str| {
             let o = &s.opts[at(&s.opts, key)];
             (o.wanted.map(|i| o.def.choices[i].text), o.running == o.wanted, o.shown())
         };
         assert_eq!(now("global_illumination_quality"), (Some("high"), true, 3));
-        assert_eq!(now("rt_local_shadows"), (Some("medium"), true, 2));
+        assert_eq!(now("rt_local_shadows"), (Some("low"), true, 1));
         assert_eq!(now("tree_quality"), (Some("ultra"), true, 4));
     }
 

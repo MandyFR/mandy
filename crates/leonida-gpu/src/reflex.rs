@@ -136,6 +136,9 @@ struct Api {
     set_sleep_mode: unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32,
     sleep: unsafe extern "C" fn(*mut c_void) -> i32,
     marker: unsafe extern "C" fn(*mut c_void, *mut Marker) -> i32,
+    /// `NvAPI_D3D_GetLatency`, looked for with `LEONIDA_REFLEX_CPU_BOUND=1`
+    /// only ([`crate::reflex_cpu`]).
+    latency: Option<crate::reflex_cpu::GetLatency>,
 }
 
 /// What the driver's low latency mode is asked to be.
@@ -223,10 +226,13 @@ fn api() -> Option<&'static Api> {
     if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { None }
 }
 
+/// Held while a mode, or a pause of it ([`pause_driver`]), is given to the
+/// driver.
+static GIVING: Mutex<()> = Mutex::new(());
+
 /// Gives the mode asked for to the driver: one thread at a time.
 #[cold]
 fn give(wanted: u8) {
-    static GIVING: Mutex<()> = Mutex::new(());
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
     if GIVEN.load(Relaxed) == wanted {
         return;
@@ -278,6 +284,55 @@ fn give(wanted: u8) {
     };
     ACTIVE.store(active, Relaxed);
     GIVEN.store(wanted, Relaxed);
+    // A new mode: no pause, the CPU-bound verdict starts anew.
+    crate::reflex_cpu::given(LAST.load(Relaxed));
+}
+
+/// Pauses the driver's low latency mode (`paused`) or gives it back as asked
+/// for, through NVAPI, while the CPU-bound verdict of `generation` stands
+/// ([`crate::reflex_cpu`]). The markers stay on, so the driver's reports go
+/// on. A pause is no new mode: what is asked for and given stays.
+#[cold]
+fn pause_driver(api: &Api, paused: bool, generation: u64) {
+    let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+    if !ACTIVE.load(Relaxed) || crate::reflex_cpu::generation() != generation {
+        return;
+    }
+    let boost = !paused && GIVEN.load(Relaxed) == Mode::Boost as u8;
+    let mut mode = SleepMode {
+        version: version::<SleepMode>(),
+        low_latency: u8::from(!paused),
+        boost: u8::from(boost),
+        minimum_interval_us: 0,
+        use_markers: 1,
+        use_min_queue_time: 0,
+        reserved: [0; 30],
+    };
+    // SAFETY: the host device and a structure of the version it names.
+    let status = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
+    if status != 0 {
+        REFUSED.fetch_add(1, Relaxed);
+        // Once: a refused return is asked again at each frame (counted in
+        // the minute's line).
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(status, paused, "Reflex: the driver refused the change of the low latency mode while CPU-bound");
+        }
+    }
+    crate::reflex_cpu::applied(paused, generation, status == 0);
+}
+
+/// A frame presented through NVAPI's mode ([`around_present`]): the
+/// CPU-bound verdict, and the pause it asks for.
+fn cpu_bound_frame(api: &Api, frame: u64, present_us: u64) {
+    let held = crate::dlssfg::streamline_count() != 0 || crate::xefg::presents();
+    let want = crate::reflex_cpu::presented(frame, present_us, held, |results| {
+        // SAFETY: the host device and a structure of the version it names.
+        api.latency.map(|latency| unsafe { latency(api.device as *mut c_void, results) })
+    });
+    if let Some((paused, generation)) = want {
+        pause_driver(api, paused, generation);
+    }
 }
 
 fn load() -> Result<Api, String> {
@@ -294,7 +349,14 @@ fn load() -> Result<Api, String> {
             -1
         }
         tracing::info!("Reflex: through Streamline (its frame generation needs Streamline's Reflex and PCL markers)");
-        return Ok(Api { streamline: true, device: 0, set_sleep_mode: unused_mode, sleep: unused_sleep, marker: unused_marker });
+        return Ok(Api {
+            streamline: true,
+            device: 0,
+            set_sleep_mode: unused_mode,
+            sleep: unused_sleep,
+            marker: unused_marker,
+            latency: None,
+        });
     }
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
     // SAFETY: a terminated name.
@@ -334,7 +396,16 @@ fn load() -> Result<Api, String> {
     if status != 0 {
         return Err(format!("NvAPI_Initialize: status {status}"));
     }
-    Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
+    // SAFETY: NVAPI's function of that number, with its signature from
+    // NVAPI's header. Optional: without it the sleep stays.
+    let latency = crate::reflex_cpu::enabled()
+        .then(|| find(crate::reflex_cpu::GET_LATENCY, "NvAPI_D3D_GetLatency").ok())
+        .flatten()
+        .map(|f| unsafe { std::mem::transmute::<*mut c_void, crate::reflex_cpu::GetLatency>(f) });
+    if crate::reflex_cpu::enabled() && latency.is_none() {
+        tracing::info!("Reflex: NVAPI has no NvAPI_D3D_GetLatency; LEONIDA_REFLEX_CPU_BOUND has no effect");
+    }
+    Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker, latency })
 }
 
 /// Where the submission's and the present's markers go
@@ -516,7 +587,10 @@ fn sleep_enabled() -> bool {
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let mut frame = if every_frame(placement(), api.streamline) { number() } else { 0 };
-    if sleep_enabled() {
+    if sleep_enabled() && crate::reflex_cpu::skips_sleep() {
+        // The CPU limits the frame rate: the mode is paused, no sleep.
+        crate::reflex_cpu::skipped();
+    } else if sleep_enabled() {
         let _zone = leonida_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
@@ -528,7 +602,11 @@ pub fn tick_begin() {
         if refused {
             REFUSED.fetch_add(1, Relaxed);
         }
-        slept(before.elapsed().as_micros() as u64);
+        let us = before.elapsed().as_micros() as u64;
+        slept(us);
+        if !api.streamline {
+            crate::reflex_cpu::slept(us);
+        }
     }
     if frame == 0 {
         frame = number();
@@ -752,8 +830,13 @@ pub(crate) fn around_present<R>(call: impl FnOnce() -> R) -> R {
         end_submission(api, frame);
     }
     mark(api, frame, Kind::PresentStart);
+    let cpu_bound = !api.streamline && crate::reflex_cpu::enabled();
+    let before = cpu_bound.then(Instant::now);
     let result = call();
     mark(api, frame, Kind::PresentEnd);
+    if let Some(before) = before {
+        cpu_bound_frame(api, frame, before.elapsed().as_micros() as u64);
+    }
     result
 }
 

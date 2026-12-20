@@ -225,7 +225,7 @@ impl Config {
                 }
                 // A saved game folder without the whole game (a lone copy of the game's exe was taken for it, as
                 // 2.0.0 did with an exe in Downloads): a folder with the whole game found elsewhere replaces it.
-                // PLAY refuses an incomplete folder anyway; a complete one, picked or found, is never changed, nor
+                // PLAY only warns about an incomplete folder; a complete one, picked or found, is never changed, nor
                 // is anything while LEONIDA_GAME_DIR is set or the size check is turned off.
                 let skip_check = search.skip_check
                     || crate::diagnostics::file_check_skipped(&config.launch.advanced, None);

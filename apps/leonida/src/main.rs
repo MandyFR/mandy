@@ -17,6 +17,7 @@ mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod instance_list;
 mod jobpool;
 mod join_wake;
 #[cfg(test)]
@@ -25,6 +26,7 @@ mod mips;
 mod mods;
 mod out;
 mod phasesample;
+mod pool_take;
 mod player;
 mod pieces;
 #[cfg(windows)]
@@ -34,6 +36,8 @@ mod run;
 mod shader;
 mod subrender;
 mod translate;
+#[cfg(windows)]
+mod virage;
 #[cfg(windows)]
 mod warm;
 mod ziplogs;
@@ -427,6 +431,10 @@ fn main() -> Result<()> {
             if let Some(host) = host {
                 advisor::check(heap);
                 mods::load_all(host);
+            }
+            #[cfg(windows)]
+            if execute {
+                virage::load()?;
             }
             // The first start with the shipped pipeline list makes every pipeline of it before the title, whatever
             // started this exe (first_start.rs).

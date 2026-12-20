@@ -84,6 +84,10 @@ pub enum Target {
     /// The title's first-person view (`leonida_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// The dark corners the title adds while aiming and at speed
+    /// (`apps/leonida` `hooks.rs` `no_vignette`): 0 kept, 1 left out.
+    /// Applied once, before the title runs.
+    NoVignette,
     /// The trainer menu (`leonida-menu`, F4): 0 off, 1 on. Off, F4 opens
     /// nothing and the menu keeps no key from the title; the Lua mods run
     /// either way.
@@ -123,6 +127,7 @@ impl Target {
             Target::NvapiCvv | Target::PicturePreset => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::NoVignette => Some("off"),
             Target::Trainer => Some("off"),
         }
     }
@@ -150,6 +155,7 @@ impl Target {
             | Target::NvapiCvv
             | Target::PicturePreset
             | Target::FirstPerson
+            | Target::NoVignette
             | Target::Trainer
             | Target::Language => false,
         }
@@ -389,10 +395,8 @@ pub const PS5_PRO: &[(&str, &str)] = &[
     ("vehicle_texture_limit", "ultra"),
     ("vehicle_hd_count", "2"),
     ("weapon_texture_limit", "medium"),
-    ("motion_blur", "on"),
-    ("scaling_mode", "1/1"),
-    ("vrs_enabled", "off"),
-    ("async_compute_enabled", "off"),
+    ("vrs_enabled", "on"),
+    ("async_compute_enabled", "on"),
 ];
 
 /// The options of [`PS5_PRO`] the title keeps in a settings file of its own
@@ -407,6 +411,7 @@ pub const PS5_PRO_KEPT_BY_TITLE: &[(&str, &str)] = &[
     ("directional_screen_space_shadow_quality", "0"),
     ("async_compute_enabled", "on"),
     ("map_msaa", "off"),
+    ("vrs_enabled", "off"),
 ];
 
 /// The current key of a renamed option's old key; none for any other key.
@@ -653,6 +658,20 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LEONIDA_EXPOSURE"),
+    },
+    Setting {
+        key: "no_vignette",
+        page: Page::Picture,
+        label: "No vignette",
+        // `apps/leonida` `hooks.rs` `no_vignette`: two jumps of the title's
+        // exposure profile blend made unconditional, before the title runs, and
+        // the composite's vignette out of its translation (`leonida-shader`
+        // `emit/vignette.rs`).
+        about: "Takes away the faint vignette always around the picture, and the dark edges the game adds while you aim and when you go fast (the brightness no longer shifts then either; that part needs game build 1.0.2.1). Takes effect at the next start.",
+        target: Target::NoVignette,
+        choices: SWITCH,
+        when: When::Start("the game's code is changed once, before it runs"),
+        env: Some("LEONIDA_NO_VIGNETTE"),
     },
     Setting {
         key: "frame_generation",
@@ -1007,14 +1026,16 @@ mod ps5_pro_tests {
         for &(key, text) in PS5_PRO_KEPT_BY_TITLE {
             let own = value(key, text);
             // (Not in the preset: one taken out of it since, which an earlier run may have saved.)
-            if let Some(ours) = PS5_PRO.iter().find(|(k, _)| *k == key) {
+            // (Asynchronous compute: the console's own in the preset since 2.1.2, kept for a file an
+            // earlier preset, which had it off, may have saved.)
+            if let Some(ours) = PS5_PRO.iter().find(|(k, _)| *k == key && *k != "async_compute_enabled") {
                 assert_ne!(own, value(key, ours.1), "{key}");
             }
         }
         // The console's own already (read in the title's file).
         let same = [
             "shadow_alpha_tinted_shadows", "shadow_particle_shadows", "rt_dynamic_shadows", "tree_tessellation_enabled",
-            "damage_models_enabled", "motion_blur", "vrs_enabled",
+            "damage_models_enabled", "motion_blur",
         ];
         for &(key, _) in PS5_PRO {
             let s = SETTINGS.iter().find(|s| s.key == key).unwrap();

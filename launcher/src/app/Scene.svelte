@@ -23,6 +23,7 @@
   } = $props()
 
   const STILLS: Record<Exclude<Page, 'play'>, string> = {
+    benchmark: nightAvenue,
     setup: everglades,
     settings: causeway,
     // The beach still of PLAY's loop, standing still.

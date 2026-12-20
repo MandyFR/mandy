@@ -66,7 +66,8 @@ pub fn run(
     heap: Option<Option<u32>>,
 ) -> Result<()> {
     let hw = recommend::hardware();
-    let proposal = recommend::propose(hw, heap);
+    let optiscaler = crate::fgtools::optiscaler_generates(crate::fgtools::found());
+    let proposal = recommend::propose(hw, heap, optiscaler);
     let settings = settings_file(exe);
     let path = settings.as_ref().ok();
     let lines = match path {

@@ -418,7 +418,73 @@ impl Miss {
     }
 }
 
-/// Failed plain file reads only. Use the original handle for the retry,
+/// `LEONIDA_DSTORAGE_RETRY_UNCACHED` (on; `0`: off), read once: the record of
+/// a failed decode is read again past the system's file cache
+/// ([`read_uncached`]), so a bad cached page is not read a second time.
+fn uncached_retry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    cfg!(test) || *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_DSTORAGE_RETRY_UNCACHED"))
+}
+
+/// The record at `offset` read again into `out` past the system's file cache: the
+/// file opened anew from `file` (`ReOpenFile` with `FILE_FLAG_NO_BUFFERING`), the read
+/// widened to whole 4 KiB sectors at an aligned offset into an aligned buffer, and only
+/// a read that covers the whole record copied into `out`. `None` (nothing written to
+/// `out`) where any of that is refused: a volume that wants other sectors, a record
+/// past [`MAX_RECORD_BYTES`], a short read.
+#[cold]
+fn read_uncached(file: &std::fs::File, out: &mut [u8], offset: u64) -> Option<()> {
+    use std::os::windows::fs::FileExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, ReOpenFile};
+
+    const SECTOR: usize = 4096;
+    if out.is_empty() || out.len() > MAX_RECORD_BYTES {
+        return None;
+    }
+    let (start, skip, span) = sector_span(offset, out.len(), SECTOR)?;
+    // SAFETY: `file` is a live handle for the whole call; the new one is ours.
+    let handle = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_NO_BUFFERING) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: a handle `ReOpenFile` just returned, owned by this `File` alone.
+    let direct = unsafe { std::fs::File::from_raw_handle(handle) };
+    let mut bytes = Vec::<u8>::new();
+    bytes.try_reserve_exact(span + SECTOR - 1).ok()?;
+    bytes.resize(span + SECTOR - 1, 0);
+    let pad = bytes.as_ptr().align_offset(SECTOR);
+    let aligned = bytes.get_mut(pad..pad + span)?;
+    // (the end of the file may cut the last sector short, never the record)
+    if direct.seek_read(aligned, start).ok()? < skip + out.len() {
+        return None;
+    }
+    out.copy_from_slice(&aligned[skip..skip + out.len()]);
+    Some(())
+}
+
+/// For `len` bytes at `offset`, read in whole sectors of `sector` bytes: the aligned
+/// start, the bytes to skip there, and the whole sectors' length. `None` on overflow
+/// or past `i64::MAX`.
+fn sector_span(offset: u64, len: usize, sector: usize) -> Option<(u64, usize, usize)> {
+    let skip = (offset % sector as u64) as usize;
+    let start = offset - skip as u64;
+    let span = skip.checked_add(len)?.checked_next_multiple_of(sector)?;
+    (start.checked_add(span as u64)? <= i64::MAX as u64).then_some((start, skip, span))
+}
+
+/// A failed plain read's record read again: past the file cache first
+/// ([`uncached_retry`]), else as any read.
+#[cold]
+fn read_again(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
+    if uncached_retry() && read_uncached(file, out, offset).is_some() {
+        return Ok(());
+    }
+    super::read_exact_at(file, out, offset)
+}
+
+/// Failed plain file reads only. Use the original file for the retry,
 /// independently of the decoded cache. Never extend a borrowed memory span.
 #[cold]
 pub(super) fn recover(request: &Request, source: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
@@ -437,7 +503,7 @@ pub(super) fn recover(request: &Request, source: &[u8], out: &mut [u8]) -> Resul
         entry.id.as_ref().and_then(super::store::FileId::basename),
         request.offset,
         entry.length.or_else(|| entry.file.metadata().ok().map(|m| m.len())),
-        |buf, at| super::read_exact_at(&entry.file, buf, at),
+        |buf, at| read_again(&entry.file, buf, at),
     )
 }
 
@@ -558,6 +624,56 @@ pub(super) mod tests {
     use super::*;
     use std::cell::Cell;
 
+    /// [`sector_span`]: whole sectors around the record, the start aligned
+    /// down and the end up, and no span that overflows.
+    #[test]
+    fn a_record_is_read_in_the_whole_sectors_around_it() {
+        assert_eq!(sector_span(0, 1, 4096), Some((0, 0, 4096)));
+        assert_eq!(sector_span(4093, 3, 4096), Some((0, 4093, 4096)));
+        assert_eq!(sector_span(4093, 4, 4096), Some((0, 4093, 8192)));
+        assert_eq!(sector_span(4096, 4096, 4096), Some((4096, 0, 4096)));
+        assert_eq!(sector_span(8197, 10, 512), Some((8192, 5, 512)));
+        assert_eq!(sector_span(i64::MAX as u64, 2, 4096), None);
+        assert_eq!(sector_span(0, usize::MAX, 4096), None);
+    }
+
+    /// [`read_uncached`] gives the record's bytes wherever it starts, the
+    /// end of the file cutting its last sector short; a record past the
+    /// end, an empty one or one past [`MAX_RECORD_BYTES`] gives nothing and
+    /// leaves `out` as it was. A volume that refuses unbuffered reads at
+    /// these sizes gives nothing for every record (then the plain read is
+    /// tried), which the test allows.
+    #[test]
+    fn a_record_read_past_the_cache_is_the_files_bytes() {
+        let path = std::env::temp_dir().join(format!("leonida-uncached-{}.rpf", std::process::id()));
+        let bytes: Vec<u8> = (0..9000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let direct = {
+            let mut out = [0u8; 16];
+            read_uncached(&file, &mut out, 0).is_some()
+        };
+        for (at, len) in [(0usize, 1usize), (4093, 7), (4096, 4096), (8990, 10), (1, 8999)] {
+            let mut out = vec![0xA5; len];
+            match read_uncached(&file, &mut out, at as u64) {
+                Some(()) => assert_eq!(out, bytes[at..at + len], "{at}+{len}"),
+                None => {
+                    assert!(!direct, "{at}+{len} refused where the volume reads past the cache");
+                    assert!(out.iter().all(|&b| b == 0xA5));
+                }
+            }
+        }
+        for (at, len) in [(8995usize, 10usize), (9000, 1), (0, 0)] {
+            let mut out = vec![0xA5; len];
+            assert!(read_uncached(&file, &mut out, at as u64).is_none(), "{at}+{len}");
+            assert!(out.iter().all(|&b| b == 0xA5));
+        }
+        let mut big = vec![0u8; MAX_RECORD_BYTES + 1];
+        assert!(read_uncached(&file, &mut big, 0).is_none());
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+
     thread_local! {
         pub(in super::super) static NOTIFIED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
         pub(in super::super) static LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
@@ -654,8 +770,8 @@ pub(super) mod tests {
             refs: std::sync::atomic::AtomicU32::new(1),
             state: File::new(handle, Some(false), id),
         };
-        // Feed the pooled reader a different record. Recovery always uses
-        // the original handle, so no file needs to change while open.
+        // Feed the pooled reader a different record. Recovery always reads
+        // the original file, so no file needs to change while open.
         let alternate = path.with_extension("first");
         if let Some(bytes) = first_read {
             assert_eq!(bytes.len(), source.len());

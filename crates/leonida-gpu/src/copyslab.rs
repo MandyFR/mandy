@@ -534,6 +534,7 @@ mod tests {
 
     #[test]
     fn slot_only_returns_after_last_ref_drop_and_coalesces_off_lock() {
+        let _state_lock = crate::host::test_state_lock();
         let slabs = reusable(|| false);
         let a = slot(slabs, PoolKind::Owned, ALIGN);
         let b = slot(slabs, PoolKind::Owned, ALIGN);

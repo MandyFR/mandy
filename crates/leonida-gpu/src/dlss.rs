@@ -1142,6 +1142,10 @@ pub fn prepare() -> Result<String, String> {
         negate_jitter,
         rr_missing: rr_missing.clone(),
     });
+    // Said at the start, with the other DLSS lines.
+    reactive_wanted();
+    crate::firefly::settings();
+    crate::firefly::temporal::settings();
     if crate::rr::asked() {
         match &rr_missing {
             None => tracing::info!("DLSS Ray Reconstruction: available (LEONIDA_DLSS_RR / dlss_rr asks for it)"),
@@ -1733,6 +1737,124 @@ pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -
     crate::resource::host_resource(resource)
 }
 
+/// Where an upscale dispatch names its reactive mask (the `FfxApiResource`
+/// between the exposure and the transparency mask) and the state it says
+/// the mask is in (that resource's `state`).
+const REACTIVE_AT: usize = 0xD8;
+const REACTIVE_STATE_AT: usize = REACTIVE_AT + std::mem::offset_of!(crate::ffx::Resource, state);
+const _: () = assert!(REACTIVE_STATE_AT == 0x100);
+
+/// The legacy state DLSS reads the reactive mask in.
+const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+
+/// `LEONIDA_DLSS_REACTIVE`'s value: `1` turns it on, anything else (or
+/// nothing) leaves it off.
+fn parse_reactive(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Whether the title's reactive mask goes to DLSS as the current colour's
+/// bias mask (`LEONIDA_DLSS_REACTIVE=1`; off by default). Read once, said
+/// once.
+fn reactive_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_reactive(std::env::var("LEONIDA_DLSS_REACTIVE").ok().as_deref());
+        tracing::info!(
+            on,
+            "DLSS: the title's reactive mask {} (LEONIDA_DLSS_REACTIVE)",
+            if on { "is given as the current colour's bias mask" } else { "is not given" }
+        );
+        on
+    })
+}
+
+/// The legacy D3D12 state of a texture the title names in
+/// `FfxApiResourceState` `state`, where a texture can be in it: read states
+/// together (shader reads, copy source), or one write state alone (common,
+/// unordered access, copy destination, render target, depth). None for no
+/// state, a buffer's (indirect argument) or bits of none of these.
+fn texture_state(state: u32) -> Option<u32> {
+    const READS: u32 = crate::ffx::STATE_PIXEL_COMPUTE_READ | (1 << 4);
+    const ALONE: u32 = (1 << 0) | crate::ffx::STATE_UNORDERED_ACCESS | (1 << 5) | (1 << 8) | (1 << 9);
+    let reads = state != 0 && state & !READS == 0;
+    let alone = state.is_power_of_two() && state & ALONE != 0;
+    (reads || alone).then(|| crate::ffx::legacy_state(state))
+}
+
+/// What a dispatch does with the title's reactive mask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaskPlan {
+    /// Nothing given: the switch is off, the title names none, it has no
+    /// host copy, or the title states it in a state no texture is in.
+    Skip,
+    /// Given as it stands: the title states it readable already, or it is a
+    /// view placed in another texture in another format, whose copy (made by
+    /// [`input_resource`]) no title barrier tracks and rests in common.
+    AsIs,
+    /// Moved from this legacy state to [`NON_PIXEL_SHADER_RESOURCE`] before
+    /// its host copy is looked up, and back after DLSS's evaluations.
+    Moved(u32),
+}
+
+fn mask_plan(on: bool, named: bool, has_host: bool, alias: bool, state: u32) -> MaskPlan {
+    if !(on && named && has_host) {
+        return MaskPlan::Skip;
+    }
+    let Some(before) = texture_state(state) else { return MaskPlan::Skip };
+    if alias || before & NON_PIXEL_SHADER_RESOURCE != 0 { MaskPlan::AsIs } else { MaskPlan::Moved(before) }
+}
+
+/// The reactive mask held readable for DLSS: dropped, it goes back to the
+/// state the title stated it in (also on an early return).
+struct MaskHeld<'a> {
+    list: &'a crate::host::HostList,
+    resource: This,
+    before: u32,
+}
+
+impl Drop for MaskHeld<'_> {
+    fn drop(&mut self) {
+        crate::barriers::title_transition(self.list, self.resource as usize, u32::MAX, NON_PIXEL_SHADER_RESOURCE, self.before);
+    }
+}
+
+/// The reactive mask's host copy for DLSS, by [`mask_plan`], and what puts
+/// it back where it was moved for it. Warned once where the title states it
+/// in a state no texture is in.
+fn reactive_input<'a>(
+    list: &'a crate::host::HostList,
+    resource: This,
+    state: u32,
+) -> (Option<*mut c_void>, Option<MaskHeld<'a>>) {
+    let named = !resource.is_null();
+    let has_host = named && crate::resource::host_side(resource).is_some();
+    let alias = has_host && crate::resource::alias_of(resource).is_some();
+    let plan = mask_plan(reactive_wanted(), named, has_host, alias, state);
+    if has_host && texture_state(state).is_none() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                state = format_args!("{state:#x}"),
+                "DLSS: the title's reactive mask is stated in a state no texture is in; not given (said once)"
+            );
+        }
+    }
+    let held = match plan {
+        MaskPlan::Skip => return (None, None),
+        MaskPlan::AsIs => None,
+        MaskPlan::Moved(before) => {
+            crate::barriers::title_transition(list, resource as usize, u32::MAX, before, NON_PIXEL_SHADER_RESOURCE);
+            Some(MaskHeld { list, resource, before })
+        }
+    };
+    match input(list, resource) {
+        Some(mask) => (Some(mask), held),
+        // (`held`, dropped here, puts it back.)
+        None => (None, None),
+    }
+}
+
 /// The output's host copy: the title hands its upscaler an output in the
 /// unordered access layout.
 fn output(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
@@ -1777,14 +1899,23 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
-    let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
+    // The title's reactive mask (what its history should not be kept for:
+    // transparencies, particles, smoke) and the state it says it is in.
+    let (reactive, reactive_state) = (resource(REACTIVE_AT), read::<u32>(desc, REACTIVE_STATE_AT));
+    // The title's jitter, motion vector scale and frame time, as the upscaler
+    // and the frame generation behind it are given them: a value that is not
+    // finite (or a zero scale, a negative time) would poison the history.
+    let (jitter, scale, frame_ms) = sane_inputs(
+        [read(desc, 0x168), read(desc, 0x16C)],
+        [read(desc, 0x170), read(desc, 0x174)],
+        read(desc, 0x190),
+    );
+    let mut jitter = jitter;
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
     }
-    let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
-    let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;
     let dispatch_flags: u32 = read(desc, 0x1AC);
@@ -1860,9 +1991,59 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
+        // Readable until both evaluations (ray reconstruction's and its
+        // Super Resolution fallback) are recorded.
+        let (mask, mask_held) =
+            if reactive_wanted() { reactive_input(list, reactive, reactive_state) } else { (None, None) };
+        if mask.is_some() {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::info!("DLSS: the title's reactive mask is given (said once)");
+            }
+        }
+        // With `LEONIDA_UPSCALER_FIREFLY_CLAMP`, the colour's lone
+        // over-bright pixels clamped into a texture of ours, given in its place.
+        let clamped = crate::firefly::settings().and_then(|_| {
+            // SAFETY: the host texture of the title's colour, alive while
+            // the title's resource is, through this call.
+            let colour = unsafe { ID3D12Resource::from_raw_borrowed(&color) }?;
+            crate::firefly::record(list, state, colour, render)
+        });
+        let color = clamped.as_ref().map_or(color, ID3D12Resource::as_raw);
+        // With `LEONIDA_UPSCALER_SPIKE_CLAMP`, the colour's spikes over its
+        // own reprojected history bounded into a texture of ours, given in
+        // its place (after the spatial clamp, where that is on too).
+        let spiked = crate::firefly::temporal::settings().and_then(|_| {
+            // SAFETY: host textures alive while the title's resources are,
+            // through this call (the colour, or the spatial clamp's, which
+            // `clamped` holds).
+            let (colour, depth, vectors) = unsafe {
+                (
+                    ID3D12Resource::from_raw_borrowed(&color)?,
+                    ID3D12Resource::from_raw_borrowed(&depth)?,
+                    ID3D12Resource::from_raw_borrowed(&vectors)?,
+                )
+            };
+            crate::firefly::temporal::record(
+                list,
+                state,
+                &crate::firefly::temporal::Inputs {
+                    colour,
+                    depth,
+                    vectors,
+                    render,
+                    vectors_scale: scale,
+                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                    depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+                    reset,
+                    pre_exposure: usable_pre_exposure(pre_exposure),
+                },
+            )
+        });
+        let color = spiked.as_ref().map_or(color, ID3D12Resource::as_raw);
         let _direct = list.list.section();
         let raw = list.list.as_raw();
-        let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
+        let wanted_render = feature_render(ctx.max_render, render, upscale);
         let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
         // DLSS Ray Reconstruction (`crate::rr`), where it is asked for and
         // this frame has its guides and camera; else Super Resolution.
@@ -1988,6 +2169,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            if reactive_wanted() {
+                // Null where this frame has none: the feature's parameters
+                // keep what an earlier evaluation set.
+                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", mask.unwrap_or(std::ptr::null_mut()));
+            }
             map.set_f32(c"Jitter.Offset.X", jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
             map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
@@ -1996,7 +2182,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
+            map.set_f32(c"DLSS.Pre.Exposure", usable_pre_exposure(pre_exposure));
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.
@@ -2028,6 +2214,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 }
             }
         }
+        // DLSS has read the mask: back in the title's state.
+        drop(mask_held);
         // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));
         if succeeded(result) {
@@ -2091,9 +2279,251 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     code
 }
 
+/// What `LEONIDA_DLSS_SANE_INPUTS` leaves of a dispatch's jitter, motion
+/// vector scale and frame time: a jitter that is not finite is 0, a scale
+/// that is not finite or is 0 is 1, a frame time that is not finite or is
+/// negative is 16.667 ms. Every other value is passed as it is, to the bit.
+fn sane_inputs(jitter: [f32; 2], scale: [f32; 2], frame_ms: f32) -> ([f32; 2], [f32; 2], f32) {
+    let (sane, replaced) = sane_inputs_if(sane_inputs_on(), jitter, scale, frame_ms);
+    counted(replaced);
+    sane
+}
+
+/// [`sane_inputs`] for a switch already read: off, the inputs as they came.
+fn sane_inputs_if(
+    on: bool,
+    jitter: [f32; 2],
+    scale: [f32; 2],
+    frame_ms: f32,
+) -> (Sane, [u64; 3]) {
+    if on { sanitized(jitter, scale, frame_ms) } else { ((jitter, scale, frame_ms), [0; 3]) }
+}
+
+/// Jitter, motion vector scale and frame time.
+type Sane = ([f32; 2], [f32; 2], f32);
+
+/// [`sane_inputs`] with the switch on: the inputs and, per field (jitter,
+/// scale, frame time), how many values were replaced.
+fn sanitized(jitter: [f32; 2], scale: [f32; 2], frame_ms: f32) -> (Sane, [u64; 3]) {
+    let mut replaced = [0u64; 3];
+    let jitter = jitter.map(|j| {
+        if j.is_finite() {
+            j
+        } else {
+            replaced[0] += 1;
+            0.0
+        }
+    });
+    let scale = scale.map(|s| {
+        if s.is_finite() && s != 0.0 {
+            s
+        } else {
+            replaced[1] += 1;
+            1.0
+        }
+    });
+    let frame_ms = if frame_ms.is_finite() && frame_ms >= 0.0 {
+        frame_ms
+    } else {
+        replaced[2] += 1;
+        16.667
+    };
+    ((jitter, scale, frame_ms), replaced)
+}
+
+/// `LEONIDA_DLSS_SANE_INPUTS`: on unless `0`, read once.
+fn sane_inputs_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_DLSS_SANE_INPUTS"))
+}
+
+/// Values replaced since the last report, per field.
+static REPLACED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// When the replaced values were last reported.
+static REPORTED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// The least time between two reports of replaced values.
+const REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Add a dispatch's replaced values to the counts, and report them (INFO)
+/// if there are some and the last report was 60 s ago or more.
+fn counted(replaced: [u64; 3]) {
+    for (total, n) in REPLACED.iter().zip(replaced) {
+        if n != 0 {
+            total.fetch_add(n, Relaxed);
+        }
+    }
+    if REPLACED.iter().all(|t| t.load(Relaxed) == 0) {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let mut last = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    if !report_due(*last, now) {
+        return;
+    }
+    *last = Some(now);
+    drop(last);
+    let [jitter, scale, frame_ms] = [0, 1, 2].map(|i| REPLACED[i].swap(0, Relaxed));
+    tracing::info!(
+        jitter,
+        scale,
+        frame_ms,
+        "DLSS: inputs replaced by safe values since the last report \
+         (LEONIDA_DLSS_SANE_INPUTS=0 turns this off)"
+    );
+}
+
+/// Whether a report is due: none yet, or the last one 60 s ago or more.
+fn report_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= REPORT_EVERY)
+}
+
+/// The title's pre-exposure as DLSS is given it: as it is where it is
+/// finite and above 0, else 1. A NaN, an infinity, 0 or a negative value
+/// darkens, blanks or flickers the picture DLSS returns; only an exact 0
+/// was caught before.
+fn usable_pre_exposure(pre_exposure: f32) -> f32 {
+    if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 }
+}
+
+/// The render size a DLSS feature is made for: the context's largest render
+/// size, no larger than the output (NGX refuses a feature that renders more
+/// than it shows, which a context declared past its output asked for) and
+/// no smaller than this dispatch's render size.
+fn feature_render(max_render: [u32; 2], render: [u32; 2], output: [u32; 2]) -> [u32; 2] {
+    std::array::from_fn(|i| max_render[i].min(output[i]).max(render[i]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{History, newer_model_of, parse_negate_jitter, parse_preset};
+    use super::{MaskPlan, mask_plan, parse_reactive, texture_state};
+
+    #[test]
+    fn the_reactive_mask_switch_is_on_for_1_only() {
+        assert!(parse_reactive(Some("1")));
+        assert!(parse_reactive(Some(" 1 ")));
+        for off in [None, Some(""), Some("0"), Some("2"), Some("true"), Some("yes")] {
+            assert!(!parse_reactive(off), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn the_reactive_mask_dispatch_offsets_follow_the_other_resources() {
+        // Each `FfxApiResource` 0x30 bytes, its state at 0x28: after the
+        // exposure (0xA8), before the transparency mask (0x108).
+        assert_eq!(std::mem::size_of::<crate::ffx::Resource>(), 0x30);
+        assert_eq!(super::REACTIVE_AT, 0xA8 + 0x30);
+        assert_eq!(super::REACTIVE_STATE_AT, 0xD8 + 0x28);
+    }
+
+    #[test]
+    fn no_reactive_mask_gives_nothing() {
+        const COMPUTE_READ: u32 = 1 << 2;
+        // Off, none named, no host copy: nothing, whatever the state.
+        assert_eq!(mask_plan(false, true, true, false, COMPUTE_READ), MaskPlan::Skip);
+        assert_eq!(mask_plan(true, false, false, false, COMPUTE_READ), MaskPlan::Skip);
+        assert_eq!(mask_plan(true, true, false, false, COMPUTE_READ), MaskPlan::Skip);
+        // A state no texture is in: nothing, and nothing moved.
+        for state in [0, 1 << 6, 1 << 7, (1 << 1) | (1 << 2), (1 << 0) | (1 << 8), 0x8000_0004] {
+            assert_eq!(texture_state(state), None, "{state:#x}");
+            assert_eq!(mask_plan(true, true, true, false, state), MaskPlan::Skip, "{state:#x}");
+        }
+    }
+
+    #[test]
+    fn a_reactive_mask_is_moved_only_out_of_a_state_dlss_cannot_read() {
+        // Non-pixel shader resource already (alone or with other reads): as it stands.
+        for state in [1 << 2, (1 << 2) | (1 << 3), (1 << 2) | (1 << 4)] {
+            assert_eq!(mask_plan(true, true, true, false, state), MaskPlan::AsIs, "{state:#x}");
+        }
+        // A placed alias: its copy rests in common, never the title's state.
+        assert_eq!(mask_plan(true, true, true, true, 1 << 1), MaskPlan::AsIs);
+        // Else moved from the legacy state the title's names.
+        for (state, legacy) in [(1 << 0, 0), (1 << 1, 0x8), (1 << 3, 0x80), (1 << 4, 0x800), (1 << 5, 0x400), (1 << 8, 0x4), (1 << 9, 0x10)] {
+            assert_eq!(mask_plan(true, true, true, false, state), MaskPlan::Moved(legacy), "{state:#x}");
+        }
+    }
+    use super::{feature_render, usable_pre_exposure};
+    use super::{report_due, sane_inputs_if, sanitized};
+
+    #[test]
+    fn non_finite_inputs_are_replaced_and_counted_per_field() {
+        let bad = ([f32::NAN, f32::INFINITY], [f32::NEG_INFINITY, 0.0], f32::NAN);
+        let ((j, s, t), n) = sanitized(bad.0, bad.1, bad.2);
+        assert_eq!((j, s, t), ([0.0, 0.0], [1.0, 1.0], 16.667));
+        assert_eq!(n, [2, 2, 1]);
+        let ((j, s, t), n) = sanitized([0.25, f32::NAN], [-0.0, f32::NAN], -1.0);
+        assert_eq!((j, s, t), ([0.25, 0.0], [1.0, 1.0], 16.667));
+        assert_eq!(n, [1, 2, 1]);
+        assert_eq!(sanitized([0.0; 2], [1.0; 2], f32::INFINITY).1, [0, 0, 1]);
+    }
+
+    #[test]
+    fn normal_inputs_pass_to_the_bit() {
+        let jitter = [-0.4375, 0.062_5];
+        let scale = [-1.0, 0.5];
+        for frame in [0.0, 8.3, 16.667, 1000.0] {
+            let ((j, s, t), n) = sanitized(jitter, scale, frame);
+            assert_eq!(n, [0, 0, 0]);
+            assert_eq!(j.map(f32::to_bits), jitter.map(f32::to_bits));
+            assert_eq!(s.map(f32::to_bits), scale.map(f32::to_bits));
+            assert_eq!(t.to_bits(), frame.to_bits());
+        }
+        // A negative scale (flipped vectors) and a zero jitter are the title's.
+        assert_eq!(sanitized([0.0, -0.0], [-2.0, 3.0], 1.0).1, [0, 0, 0]);
+    }
+
+    #[test]
+    fn with_the_switch_off_the_inputs_are_as_before() {
+        let (j, s, t) = sane_inputs_if(false, [f32::NAN, 1.0], [0.0, f32::NAN], f32::NAN).0;
+        assert!(j[0].is_nan() && j[1] == 1.0 && s[0] == 0.0 && s[1].is_nan() && t.is_nan());
+        assert_eq!(sane_inputs_if(false, [f32::NAN; 2], [0.0; 2], f32::NAN).1, [0, 0, 0]);
+        let (sane, n) = sane_inputs_if(true, [f32::NAN, 1.0], [0.0, f32::NAN], f32::NAN);
+        assert_eq!((sane, n), (([0.0, 1.0], [1.0, 1.0], 16.667), [1, 2, 1]));
+    }
+
+    #[test]
+    fn the_switch_is_on_by_default_and_off_for_0() {
+        use std::ffi::OsStr;
+        let on = |v: Option<&str>| {
+            leonida_core::switch::value_on("LEONIDA_DLSS_SANE_INPUTS", v.map(OsStr::new))
+                || v.is_none()
+        };
+        assert!(on(None));
+        assert!(on(Some("1")));
+        assert!(!on(Some("0")));
+        assert!(!on(Some("0 ")));
+    }
+
+    #[test]
+    fn a_report_is_due_at_most_once_in_60_s() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        assert!(report_due(None, t0));
+        assert!(!report_due(Some(t0), t0 + Duration::from_secs(59)));
+        assert!(report_due(Some(t0), t0 + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn dlss_gets_a_finite_positive_pre_exposure_or_1() {
+        assert_eq!(usable_pre_exposure(0.5), 0.5);
+        assert_eq!(usable_pre_exposure(3.0), 3.0);
+        for bad in [0.0, -0.0, -2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(usable_pre_exposure(bad), 1.0, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_feature_renders_no_more_than_its_output_and_no_less_than_the_dispatch() {
+        // The context's largest render size, under the output.
+        assert_eq!(feature_render([1707, 960], [1280, 720], [2560, 1440]), [1707, 960]);
+        // A context declared past its output: the output.
+        assert_eq!(feature_render([3840, 2160], [1707, 960], [2560, 1440]), [2560, 1440]);
+        // A dispatch past the context's largest: the dispatch's.
+        assert_eq!(feature_render([1280, 720], [1707, 960], [2560, 1440]), [1707, 960]);
+        // Native.
+        assert_eq!(feature_render([2560, 1440], [2560, 1440], [2560, 1440]), [2560, 1440]);
+    }
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;

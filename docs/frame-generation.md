@@ -100,8 +100,12 @@ With nothing set, by card family:
 | RTX 50 | **not used** (multi frame generation of its own; reported) | Streamline backend picked (it is by default too) |
 | other (GTX, AMD, Intel) | not used | Streamline backend picked if Streamline's files are there |
 
-OptiScaler generating from other inputs (`FGInput=upscaler`, `fsrfg`, ...) changes no backend: leonida says to keep its
-own frame generation off. A missing Streamline file, a named `ngx` backend with `FGInput=dlssg`, and a DLSS preset
+OptiScaler generating from other inputs (`FGInput=upscaler`, `fsrfg`, ...) changes no backend, and leonida's own frame
+generation is paused for the session, whatever `settings.ini` says (the recommended settings write the same
+`frame_generation` line as the player, so a count there cannot say who chose it): two generators at once give frames
+out of step. The log warns of it and the menu's frame generation row says so. To run both anyway, set
+`LEONIDA_FRAME_GENERATION`, or pick a count in F1 while playing (that lifts the pause until the game closes).
+`leonida fg-tools --json` reports it as `chosen.frame_generation_held`. A missing Streamline file, a named `ngx` backend with `FGInput=dlssg`, and a DLSS preset
 forced in `OptiScaler.ini` are warned of.
 
 An unlocker on RTX 20/30 without OptiScaler's DLSS-G route is warned of at the start (its own DLSS-G start can fail

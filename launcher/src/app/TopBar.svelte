@@ -42,9 +42,15 @@
   let tabs = $state<Partial<Record<Page, HTMLButtonElement>>>({})
   let labels = $state<Partial<Record<Page, HTMLSpanElement>>>({})
   let underline = $state('')
+  let strip = $state<HTMLDivElement>()
+  let tabRow = $state<HTMLDivElement>()
+  let tabScale = $state(1)
 
   /** The underline sits under the label of the selected tab (not under its badge or dot). */
   function place(): void {
+    if (strip && tabRow?.offsetWidth) {
+      tabScale = Math.min(1, strip.clientWidth / tabRow.offsetWidth)
+    }
     const tab = tabs[page]
     const label = labels[page]
     if (!tab || !label) return
@@ -60,6 +66,14 @@
   $effect(() => {
     // The fonts arrive after the first layout and change the labels' widths.
     if (typeof document.fonts?.ready?.then === 'function') void document.fonts.ready.then(place)
+  })
+
+  $effect(() => {
+    if (!strip || !tabRow || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(place)
+    observer.observe(strip)
+    observer.observe(tabRow)
+    return () => observer.disconnect()
   })
 
   function onkeydown(event: KeyboardEvent, from: Page): void {
@@ -86,29 +100,38 @@
   <img class="mark" src={logo} alt="Mandy" />
   <!-- data-vt-moves: the tabs travel between PLAY and the other pages, so a press lost to that page change reaches a
        tab only once they stop, or when it was on that same tab before and after (withViewTransition). -->
-  <div class="tabs" role="tablist" aria-label={t('top.pages')} data-vt-moves>
-    {#each PAGES as id (id)}
-      <button
-        type="button"
-        role="tab"
-        id={tabId(id)}
-        aria-controls={page === id ? panelId(id) : undefined}
-        aria-selected={page === id}
-        tabindex={page === id ? 0 : -1}
-        bind:this={tabs[id]}
-        onclick={() => onnavigate(id)}
-        onkeydown={(event) => onkeydown(event, id)}
-      >
-        <span class="lbl" bind:this={labels[id]}>{t(PAGE_LABEL[id])}</span>
-        {#if id === 'setup' && toFix > 0}
-          <span class="n" data-testid="setup-badge">{toFix}</span>
-        {/if}
-        {#if id === 'console' && live}
-          <span class="live loop" data-testid="live-dot"></span>
-        {/if}
-      </button>
-    {/each}
-    <span class="ul" style:transform={underline}></span>
+  <div class="tabs-slot" bind:this={strip}>
+    <div
+      class="tabs"
+      bind:this={tabRow}
+      style:transform={`scale(${tabScale})`}
+      role="tablist"
+      aria-label={t('top.pages')}
+      data-vt-moves
+    >
+      {#each PAGES as id (id)}
+        <button
+          type="button"
+          role="tab"
+          id={tabId(id)}
+          aria-controls={page === id ? panelId(id) : undefined}
+          aria-selected={page === id}
+          tabindex={page === id ? 0 : -1}
+          bind:this={tabs[id]}
+          onclick={() => onnavigate(id)}
+          onkeydown={(event) => onkeydown(event, id)}
+        >
+          <span class="lbl" bind:this={labels[id]}>{t(PAGE_LABEL[id])}</span>
+          {#if id === 'setup' && toFix > 0}
+            <span class="n" data-testid="setup-badge">{toFix}</span>
+          {/if}
+          {#if id === 'console' && live}
+            <span class="live loop" data-testid="live-dot"></span>
+          {/if}
+        </button>
+      {/each}
+      <span class="ul" style:transform={underline}></span>
+    </div>
   </div>
   <div class="right" data-tauri-drag-region>
     {#if setup.diagnostic}
@@ -179,26 +202,35 @@
     filter: var(--logo-play-filter);
   }
 
+  .tabs-slot {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    margin-left: clamp(42px, calc(7vw - 15px), 78px);
+  }
   .tabs {
+    width: max-content;
     position: relative;
     display: flex;
     height: 100%;
     align-items: center;
     gap: 2px;
-    margin-left: 78px;
+    transform-origin: left center;
     view-transition-name: tabs;
   }
-  .onplay .tabs {
+  .onplay .tabs-slot {
     margin-left: 0;
   }
   .tabs button {
+    white-space: nowrap;
+    flex: none;
     position: relative;
     height: 100%;
-    padding: 0 14px;
-    font-size: var(--fs-tab);
+    padding: 0 clamp(3px, calc(2.2vw - 15px), 14px);
+    font-size: clamp(10px, calc(1vw + 2px), var(--fs-tab));
     font-weight: var(--fw-label);
     font-stretch: var(--stretch-mid);
-    letter-spacing: var(--tracking-tab);
+    letter-spacing: clamp(0px, calc(0.25vw - 2px), var(--tracking-tab));
     text-transform: uppercase;
     color: var(--sub);
     transition: color var(--dur-tab-colour) ease;
@@ -246,10 +278,12 @@
   }
 
   .right {
+    flex: none;
+    white-space: nowrap;
     margin-left: auto;
     display: flex;
     align-items: center;
-    gap: 14px;
+    gap: clamp(4px, calc(2vw - 13px), 14px);
     height: 100%;
   }
   .discord {
@@ -264,6 +298,11 @@
   .discord:hover,
   .discord:focus-visible {
     color: var(--fg);
+  }
+  @media (max-width: 990px) {
+    .discord {
+      display: none;
+    }
   }
   .diag {
     font-size: var(--fs-badge);

@@ -10,7 +10,11 @@
 //! under `shaders/`), or the compiler; and a `.views` or `.interface` file
 //! beside a source of the same name is copied beside the output. A file that fails,
 //! is misnamed, or names no source, and a subdirectory under
-//! `shaders/replace`, fails the build.
+//! `shaders/replace`, fails the build. A source that names
+//! `LEONIDA_HLSL_COMMITTED_GUARD` (its ray queries' committed hit getters read
+//! only on a committed triangle hit) is also compiled with it defined 0 into
+//! `committed-unguarded/` (and its `heap-2097152/`): the reads as they were
+//! before, which the layer takes with `LEONIDA_HLSL_COMMITTED_GUARD=0`.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
@@ -165,6 +169,7 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
+    unguarded: bool,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -173,6 +178,9 @@ fn compile(
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLEONIDA_VIEW_HEAP_SIZE={size}u"));
+    }
+    if unguarded {
+        command.arg("-DLEONIDA_HLSL_COMMITTED_GUARD=0");
     }
     let run = command
         .arg(from)
@@ -184,6 +192,13 @@ fn compile(
         return Err(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
     }
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+/// Whether a replacement source has the committed-read guard
+/// (`#ifndef LEONIDA_HLSL_COMMITTED_GUARD`): it is compiled a second time with
+/// the guard off, for `committed-unguarded/`.
+fn committed_guarded(source: &str) -> bool {
+    source.lines().any(|line| line.trim() == "#ifndef LEONIDA_HLSL_COMMITTED_GUARD")
 }
 
 /// How many dxc runs go at once. Large sources need no serial pass: dxc peaks
@@ -241,7 +256,7 @@ fn replacements() {
         include = include.max(modified(&compiler));
     }
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -281,23 +296,26 @@ fn replacements() {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
         });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
-        let variants: Vec<(PathBuf, Option<u32>, &str)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
+        let unguarded = committed_guarded(&source).then(|| out.join("committed-unguarded"));
+        let variants: Vec<(PathBuf, Option<u32>, &str, bool)> = [
+            (out.clone(), uses_layout.then_some(1_000_000), "-O3", false),
         ]
         .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3")))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od")))
+        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false)))
+        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", false)))
         .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od")
+            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false)
         }))
+        .chain(unguarded.clone().map(|dir| (dir, uses_layout.then_some(1_000_000), "-O3", true)))
+        .chain(unguarded.filter(|_| uses_layout).map(|dir| (dir.join("heap-2097152"), Some(2_097_152), "-O3", true)))
         .collect();
-        for (dir, heap_size, opt_flag) in variants {
+        for (dir, heap_size, opt_flag, unguarded) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, unguarded));
         }
     }
     if !jobs.is_empty() {
@@ -312,10 +330,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, unguarded)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, unguarded) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

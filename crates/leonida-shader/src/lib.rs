@@ -115,12 +115,15 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/meshexact.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/passes.rs"),
+        include_str!("emit/point_round.rs"),
+        include_str!("emit/reflect.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/sites/local.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/tune.rs"),
+        include_str!("emit/vignette.rs"),
         include_str!("emit/wave.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),
@@ -198,6 +201,8 @@ pub const SWITCHES: &[&str] = &[
     "LEONIDA_F16_INTRINSIC",
     "LEONIDA_JOINED_SCANS",
     "LEONIDA_LICM_CBUF",
+    // `emit::sites::host_ray_queries`: listed walks stay software walks.
+    "LEONIDA_SOFTWARE_RT",
 ];
 
 /// What a kept translation's key takes of switch `name` (one of [`SWITCHES`]) set to `value`, on a

@@ -74,6 +74,9 @@ pub struct CodeFeatures {
     pub bvh: bool,
     pub perm_or_indexed_vgpr: bool,
     pub backward_branch: bool,
+    /// A cube sampled with explicit gradients (`image_sample_d`, `image_sample_d_cl` of
+    /// `dim:SQ_RSRC_IMG_CUBE`), whose form `LEONIDA_CUBE_GRAD_SAMPLE` changes.
+    pub cube_grads: bool,
 }
 
 impl CodeFeatures {
@@ -81,10 +84,11 @@ impl CodeFeatures {
         bvh: true,
         perm_or_indexed_vgpr: true,
         backward_branch: true,
+        cube_grads: true,
     };
 
     fn is_all(self) -> bool {
-        self.bvh && self.perm_or_indexed_vgpr && self.backward_branch
+        self.bvh && self.perm_or_indexed_vgpr && self.backward_branch && self.cube_grads
     }
 }
 
@@ -97,6 +101,13 @@ pub fn scan_features(code: &[u8]) -> CodeFeatures {
         let name = inst.name();
         if inst.encoding == Encoding::Mimg && name.is_some_and(|n| n.starts_with("image_bvh")) {
             features.bvh = true;
+        }
+        // (the dimension: bits 3-5 of the first dword, 3 a cube)
+        if inst.encoding == Encoding::Mimg
+            && name.is_some_and(|n| n == "image_sample_d" || n == "image_sample_d_cl")
+            && inst.words[0] >> 3 & 7 == 3
+        {
+            features.cube_grads = true;
         }
         if name.is_some_and(|n| n == "v_perm_b32" || n.starts_with("v_movrel")) {
             features.perm_or_indexed_vgpr = true;
@@ -560,6 +571,17 @@ mod tests {
             scan_features(&bvh),
             CodeFeatures { bvh: true, ..CodeFeatures::default() }
         );
+
+        // image_sample_d_cl (MIMG op 0x23) and image_sample_d (0x22) of a cube (dim 3), and the
+        // same of a 2D image (dim 1) or a cube's image_sample_l (0x24): only the first two.
+        let mimg = |op: u32, dim: u32| [0xF000_0000 | op << 18 | 1 << 8 | dim << 3, 0x0006_0500, 0xBF81_0000];
+        for (op, dim, cube_grads) in [(0x23, 3, true), (0x22, 3, true), (0x23, 1, false), (0x24, 3, false)] {
+            assert_eq!(
+                scan_features(&to_bytes(&mimg(op, dim))),
+                CodeFeatures { cube_grads, ..CodeFeatures::default() },
+                "op {op:#x}, dim {dim}"
+            );
+        }
 
         // Forward-visited s_setpc_b64 whose far_jump resolves backward only after sorting:
         // 0x00: s_cbranch_scc0 +1 (-> 0x08, fallthrough 0x04 walked first)

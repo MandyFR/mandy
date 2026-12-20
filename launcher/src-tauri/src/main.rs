@@ -1,7 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod benchmark;
 mod config;
 mod diagnostics;
+#[cfg(windows)]
+mod dll_search;
 mod foreground;
 mod hardware;
 mod mods;
@@ -36,6 +39,7 @@ struct Launcher {
     operations: Arc<Mutex<()>>,
     settings_io: Arc<Mutex<()>>,
     runner: process::Runner,
+    benchmark: Arc<benchmark::Control>,
     /// The full game file check is running (PLAY waits for it).
     file_check: Arc<AtomicBool>,
     /// Asks the running full check to stop.
@@ -164,6 +168,60 @@ fn start_process(
     reply(state.runner.start(app, &state.base, config, kind, changes, diagnostic.unwrap_or(false)))
 }
 
+#[tauri::command]
+fn benchmark_history(state: State<'_, Launcher>) -> benchmark::Overview {
+    benchmark::overview(&state.base, &state.benchmark)
+}
+
+#[tauri::command]
+async fn start_benchmark(state: State<'_, Launcher>, config: Config, request: benchmark::Request) -> Reply<()> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let _operation = state.operations.try_lock().map_err(|_| "Another operation is in progress".to_owned())?;
+        if state.runner.busy() || state.file_check.load(Ordering::SeqCst) {
+            return Err("Wait for the game or file check to finish before starting VIrage.".into());
+        }
+        if process::prepare_state_now(&state.base, &config, stats::Identity::of) != stats::PrepareState::Prepared {
+            return Err("Prepare the shaders before starting VIrage.".into());
+        }
+        state.benchmark.cancel.store(false, Ordering::Release);
+        state.benchmark.active.store(true, Ordering::Release);
+        let result = benchmark::run(&state.base, &config, &request, &state.benchmark);
+        state.benchmark.active.store(false, Ordering::Release);
+        reply(result)
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn stop_benchmark(state: State<'_, Launcher>) {
+    state.benchmark.cancel.store(true, Ordering::Release);
+}
+
+#[tauri::command]
+async fn save_benchmark_report(app: AppHandle, png: Vec<u8>) -> Reply<bool> {
+    use tauri_plugin_dialog::DialogExt;
+
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") || png.len() > 16 * 1024 * 1024 {
+        return Err("Invalid benchmark report image".into());
+    }
+    async_runtime::spawn_blocking(move || {
+        let Some(file) = app
+            .dialog()
+            .file()
+            .add_filter("PNG", &["png"])
+            .set_file_name("mandy-virage-benchmark.png")
+            .blocking_save_file()
+        else {
+            return Ok(false);
+        };
+        let path = file.into_path().map_err(|error| error.to_string())?;
+        reply(settings::atomic_write(&path, &png))?;
+        Ok(true)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// Mandy's "Copy my info": the launcher, the PC, the options PLAY passes and the game folder's state, as text.
 #[tauri::command]
 async fn copy_info(state: State<'_, Launcher>, config: Config, diagnostic: bool) -> Reply<String> {
@@ -201,11 +259,14 @@ async fn save_logs(state: State<'_, Launcher>, config: Config, diagnostic: bool)
 /// progress as `gamefiles-progress` events; the result goes to the logs folder too (Copy my info reads it).
 #[tauri::command]
 async fn check_game_files(app: AppHandle, state: State<'_, Launcher>, config: Config) -> Reply<diagnostics::FullCheck> {
-    if state.runner.busy() {
-        return Err("Close the game first: the check reads the files it uses.".to_owned());
-    }
-    if state.file_check.swap(true, Ordering::SeqCst) {
-        return Err("The game files are already being checked.".to_owned());
+    {
+        let _operation = state.operations.try_lock().map_err(|_| "Another operation is in progress".to_owned())?;
+        if state.runner.busy() {
+            return Err("Close the game first: the check reads the files it uses.".to_owned());
+        }
+        if state.file_check.swap(true, Ordering::SeqCst) {
+            return Err("The game files are already being checked.".to_owned());
+        }
     }
     state.file_check_cancel.store(false, Ordering::SeqCst);
     let (running, cancel, base) = (state.file_check.clone(), state.file_check_cancel.clone(), state.base.clone());
@@ -426,6 +487,7 @@ async fn install_update(
 
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
+    ("virage", "https://github.com/VIrage-bench/VIrage"),
     ("mandy-releases", "https://git.leonida.now/leonida/mandy/releases"),
     // Mandy's Discord server, for help and news (the README's link).
     ("discord", "https://discord.gg/GrandTheftPC"),
@@ -894,6 +956,9 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
 }
 
 fn main() {
+    // Before anything loads a DLL: never one a mod left beside the launcher.
+    #[cfg(windows)]
+    dll_search::system32_only();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -917,6 +982,7 @@ fn main() {
                 operations: Arc::default(),
                 settings_io: Arc::default(),
                 runner: process::Runner::default(),
+                benchmark: Arc::default(),
                 file_check: Arc::default(),
                 file_check_cancel: Arc::default(),
             });
@@ -940,6 +1006,7 @@ fn main() {
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::CloseRequested { .. }) {
                 let _ = window.state::<Launcher>().runner.stop();
+                window.state::<Launcher>().benchmark.cancel.store(true, Ordering::Release);
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -954,6 +1021,10 @@ fn main() {
             save_settings,
             start_process,
             stop_process,
+            benchmark_history,
+            start_benchmark,
+            stop_benchmark,
+            save_benchmark_report,
             copy_info,
             save_logs,
             check_game_files,

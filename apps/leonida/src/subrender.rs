@@ -638,6 +638,8 @@ fn asked(most: usize) -> Option<usize> {
     let on = leonida_core::switch::on("LEONIDA_SUBRENDER_BY_CORES");
     let logical = leonida_hle::modules::placement::effective_frame_threads();
     let chosen = capped(wanted, on.then_some(logical), most);
+    // An Intel hybrid processor: no more than its performance cores give room for.
+    let chosen = held_to(chosen, leonida_hle::modules::placement::hybrid_recording_threads());
     tracing::info!(
         threads = chosen.unwrap_or(BUILT),
         asked = text.as_deref().map_or("unset", str::trim),
@@ -688,9 +690,29 @@ fn capped(wanted: Option<usize>, logical: Option<usize>, most: usize) -> Option<
     }
 }
 
+/// `chosen` held to `most` recording threads where there is such a limit
+/// (`leonida_hle::modules::placement::hybrid_recording_threads`): a lower
+/// count stays, and `most` at or below the title's [`BUILT`] leaves it its own.
+fn held_to(chosen: Option<usize>, most: Option<usize>) -> Option<usize> {
+    match (chosen, most) {
+        (Some(n), Some(most)) => Some(n.min(most)).filter(|&n| n > BUILT),
+        (chosen, _) => chosen,
+    }
+}
+
 #[cfg(test)]
 mod by_cores_tests {
-    use super::{BUILT, by_cores, capped, wanted};
+    use super::{BUILT, by_cores, capped, held_to, wanted};
+
+    #[test]
+    fn a_hybrid_processor_holds_the_count_to_its_performance_cores() {
+        assert_eq!(held_to(Some(8), None), Some(8), "elsewhere nothing changes");
+        assert_eq!(held_to(None, None), None);
+        assert_eq!(held_to(Some(8), Some(6)), Some(6));
+        assert_eq!(held_to(Some(6), Some(8)), Some(6), "a lower count stays");
+        assert_eq!(held_to(Some(8), Some(BUILT)), None, "the title's own five");
+        assert_eq!(held_to(None, Some(8)), None);
+    }
 
     #[test]
     fn by_cores_scales_with_the_title_processors() {

@@ -85,7 +85,9 @@ Two possibilities:
 ---
 
 ### 10. Can I disable lens flares or the vignette effect?
-There is currently no confirmed setting that disables the title's vignette or lens-flare effects. The settings menu exposes an **Untested** option named **Lens flare resolution shift** (`lens_flares_screen_res_div_exponent`, values `0`–`4`); its description says it divides the flare resolution by a power of two. This is a resolution control, not an on/off switch, and the project marks it untested, so it is not a verified fix for HDR or frame-generation artifacts. If you experiment with it, change only this value at a time and restore the original value if the image gets worse. For a useful bug report, include the Leonida build, GPU/driver, HDR state, frame-generation mode, and a comparison with HDR or frame generation disabled.
+The vignette while aiming and at speed: yes. Turn on **No vignette** in `F1` (Display, Image section; `no_vignette` in `settings.ini`) or set `LEONIDA_NO_VIGNETTE=1`, then restart the game: the dark edges the title adds when you aim or go fast are left out, and the exposure no longer shifts at those moments. It is off by default. The same option also leaves out the faint vignette the final picture always has (its shaders are translated without it, a few seconds the first time). The part while aiming and at speed needs game build 1.0.2.1.
+
+There is currently no confirmed setting that disables the title's lens-flare effects. The settings menu exposes an **Untested** option named **Lens flare resolution shift** (`lens_flares_screen_res_div_exponent`, values `0`–`4`); its description says it divides the flare resolution by a power of two. This is a resolution control, not an on/off switch, and the project marks it untested, so it is not a verified fix for HDR or frame-generation artifacts. If you experiment with it, change only this value at a time and restore the original value if the image gets worse. For a useful bug report, include the Leonida build, GPU/driver, HDR state, frame-generation mode, and a comparison with HDR or frame generation disabled.
 
 ---
 

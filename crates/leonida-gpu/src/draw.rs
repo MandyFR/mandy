@@ -25,8 +25,11 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+pub(crate) mod constonce;
+pub(crate) mod omdedup;
 pub(crate) mod rawviews;
 pub(crate) mod stagedmemo;
+pub(crate) mod targetviews;
 pub(crate) mod transient;
 
 use stagedmemo::{StagedMemo, StagedScope};
@@ -428,6 +431,12 @@ pub(crate) struct State {
     /// ([`State::set_again`]), whatever the title wrote into the
     /// descriptors since.
     target_views: Vec<crate::descriptor::RtvRecord>,
+    /// What the state set last on the host list as its targets
+    /// (`LEONIDA_TARGETS_DEDUP`, [`omdedup`]).
+    targets_sent: omdedup::Sent,
+    /// With `LEONIDA_TARGET_VIEW_CACHE`, the host views of targets the
+    /// state made, kept for the same views ([`targetviews`]).
+    target_cache: targetviews::TargetViews,
     depth_view: Option<crate::descriptor::RtvRecord>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
@@ -534,6 +543,10 @@ pub(crate) struct State {
     /// constants: per view heap, buffer, byte offset and length, the single
     /// slot. They go with the singles too.
     table_const_raw_srv: crate::host::FastMap<(usize, usize, u64, u64), u32>,
+    /// With `LEONIDA_TABLE_CONSTANTS_ONCE`, the scratch places of the list's
+    /// tables' constants already filled, while no title write moved on in
+    /// its order ([`constonce`]).
+    constants_once: constonce::ConstantsOnce,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -927,6 +940,8 @@ impl State {
         self.constant_places.clear();
         self.byte_views.clear();
         self.table_const_raw_srv.clear();
+        self.constants_once.clear();
+        self.target_cache.clear();
         self.tables_gone = true;
     }
 }
@@ -1648,6 +1663,7 @@ fn table_constants(
     list: &HostList,
     host: &crate::descriptor::host::HostHeap,
     memo: &mut Memo,
+    once: &mut constonce::ConstantsOnce,
     address: u64,
     size: u32,
 ) -> Option<Constants> {
@@ -1757,11 +1773,21 @@ fn table_constants(
     if crate::regions::touches_owned(address as usize, size as usize) {
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
     }
+    // The same bytes filled before with no title write since in the list's
+    // order: the fill would copy the same bytes (`LEONIDA_TABLE_CONSTANTS_ONCE`).
+    let once_on = constonce::on();
+    if once_on && let Some((buffer, offset)) = once.find(list, address, size) {
+        return Some(Constants::At(buffer, offset));
+    }
     let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
-    Some(Constants::At(buffer.to_owned(), offset))
+    let buffer = buffer.to_owned();
+    if once_on {
+        once.note(list, address, size, &buffer, offset);
+    }
+    Some(Constants::At(buffer, offset))
 }
 
 /// Diagnostics: the hash of the program of `pipeline` translated as `t`.
@@ -2649,16 +2675,17 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
     shadow.refresh(list, address, len, Ask::sizeless(Who::RootSrv));
 }
 
-/// Binds host address `gpu` as the root SRV at `param`, or with none the
-/// buffer of zeros (`crate::shadow::zeros`): what a null view reads. False
-/// if there is nothing to bind.
-fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
-    let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
+/// Binds host address `gpu` as the root view of `kind` (`Arg::Srv` or
+/// `Arg::Cbv`) at `param`, or with none the buffer of zeros
+/// (`crate::shadow::zeros`, 64 KiB: what a null view reads, and as much as
+/// a constant buffer view reads). False if there is nothing to bind.
+fn root_at(sent: &mut Sent, list: &HostList, kind: Arg, gpu: Option<u64>, param: u32, compute: bool) -> bool {
+    let Some(gpu) = crate::viewguard::root_source(gpu, crate::shadow::zeros) else {
         return false;
     };
     // SAFETY: an open list; the address is in a buffer the list holds, or
     // in the buffer of zeros, which lives as long as the process.
-    unsafe { sent.set(list, compute, param, Arg::Srv, gpu) };
+    unsafe { sent.set(list, compute, param, kind, gpu) };
     true
 }
 
@@ -3108,6 +3135,8 @@ impl State {
             depth_handle,
             targets_set,
             target_views,
+            targets_sent,
+            target_cache,
             depth_view,
             viewports,
             scissors,
@@ -3146,6 +3175,7 @@ impl State {
             constant_rows,
             byte_views,
             table_const_raw_srv,
+            constants_once,
             tables_gone,
             upload_blocks,
             part,
@@ -3177,6 +3207,8 @@ impl State {
         *depth_handle = 0;
         *targets_set = false;
         target_views.reuse();
+        targets_sent.clear();
+        target_cache.clear();
         *depth_view = None;
         viewports.reuse();
         scissors.reuse();
@@ -3224,6 +3256,7 @@ impl State {
         *constant_rows = 0;
         byte_views.reuse();
         table_const_raw_srv.reuse();
+        constants_once.clear();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -3503,9 +3536,27 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
+        let unchanged = self.targets_unchanged(list, handles, depth);
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
+        if unchanged {
+            // The views and their host textures are what the list has: the
+            // state's views stand (equal), the uses are noted again at the
+            // next draw as after a set.
+            omdedup::count_skipped();
+            self.targets_noted = None;
+            if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
+                crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
+            }
+            #[cfg(feature = "diagnostics")]
+            for record in self.target_views.iter().chain(&self.depth_view) {
+                if crate::resource::host_resource(record.resource).is_some() {
+                    crate::capture::note_target(record.resource);
+                }
+            }
+            return;
+        }
         self.targets_set = true;
         self.target_views.clear();
         for &h in handles {
@@ -3524,6 +3575,43 @@ impl State {
         self.targets_viewed(list);
     }
 
+    /// With `LEONIDA_TARGETS_DEDUP`, whether the views `handles` and `depth`
+    /// name now are what the state set last on `list`, of the same host
+    /// textures ([`omdedup`]): then the set is not passed on, and what the
+    /// state keeps of the targets stands (the handles too: the views they
+    /// name are the same). Not with DLSS Ray Reconstruction's watch of the
+    /// G-buffer, which sees every set.
+    fn targets_unchanged(&mut self, list: &HostList, handles: &[u64], depth: u64) -> bool {
+        const MOST: usize = 8;
+        if !omdedup::on() || !self.targets_set || handles.len() > MOST || crate::rr::gbuffer::watching() {
+            return false;
+        }
+        let mut views = [None; MOST];
+        let mut n = 0;
+        for &h in handles {
+            if let Some(record) = crate::descriptor::rtv_record(h) {
+                views[n] = Some(record);
+                n += 1;
+            }
+        }
+        let views = &views[..n];
+        let depth_view = crate::descriptor::dsv_record(depth);
+        let host_of = |record: &crate::descriptor::RtvRecord| {
+            crate::resource::host_resource(record.resource).map_or(0, |t| t.as_raw() as usize)
+        };
+        omdedup::unchanged(
+            &self.targets_sent,
+            self.targets_set,
+            omdedup::list_key(list),
+            &self.target_views,
+            self.depth_view.as_ref(),
+            views,
+            depth_view.as_ref(),
+            views.iter().map(|v| v.as_ref().map_or(0, host_of)),
+            depth_view.as_ref().map_or(0, host_of),
+        )
+    }
+
     /// The targets the title set last, set on `list`: host views of the
     /// views its handles named then.
     fn targets_viewed(&mut self, list: &HostList) {
@@ -3538,12 +3626,31 @@ impl State {
         let mut noted = list.list.noting().then(crate::deferrec::TargetSet::default);
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
+        // The views kept by the state (`LEONIDA_TARGET_VIEW_CACHE`), else made
+        // in the thread's own slots.
+        let cache = noted.is_none() && targetviews::on();
+        if cache {
+            self.target_cache.begin();
+        }
+        let target_cache = &mut self.target_cache;
+        let mut rtv = |slot: u32, texture: Option<&ID3D12Resource>, desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>| {
+            cache
+                .then(|| target_cache.rtv(host, texture, desc))
+                .flatten()
+                .unwrap_or_else(|| host.rtv(slot, texture, desc))
+        };
         // DLSS Ray Reconstruction finds the G-buffer by its targets' formats
         // (`crate::rr::gbuffer`): slot by slot, as bound.
         let watch_gbuffer = crate::rr::gbuffer::watching();
         let mut gbuffer = ([0u32; 9], [0usize; 8]);
+        self.targets_sent.list = Some(omdedup::list_key(list));
+        self.targets_sent.hosts.clear();
+        self.targets_sent.depth_host = 0;
+        omdedup::count_set();
         for record in &self.target_views {
-            let Some(texture) = crate::resource::host_resource(record.resource) else {
+            let host_texture = crate::resource::host_resource(record.resource);
+            self.targets_sent.hosts.push(host_texture.map_or(0, |t| t.as_raw() as usize));
+            let Some(texture) = host_texture else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -3556,7 +3663,7 @@ impl State {
                 if let Some(desc) = null {
                     match &mut noted {
                         Some(set) => set.colours.push((None, Some(desc))),
-                        None => rtvs.push(host.rtv(rtvs.len() as u32, None, Some(&desc))),
+                        None => rtvs.push(rtv(rtvs.len() as u32, None, Some(&desc))),
                     }
                 }
                 continue;
@@ -3577,13 +3684,14 @@ impl State {
             }
             match &mut noted {
                 Some(set) => set.colours.push((Some(texture.clone()), record.desc())),
-                None => rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref())),
+                None => rtvs.push(rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref())),
             }
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
+            self.targets_sent.depth_host = texture.as_raw() as usize;
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             #[cfg(feature = "diagnostics")]
@@ -3592,7 +3700,13 @@ impl State {
                 set.depth = Some((texture.clone(), record.depth_desc()));
                 return None;
             }
-            Some(host.dsv(texture, record.depth_desc().as_ref()))
+            let desc = record.depth_desc();
+            Some(
+                cache
+                    .then(|| self.target_cache.dsv(host, texture, desc.as_ref()))
+                    .flatten()
+                    .unwrap_or_else(|| host.dsv(texture, desc.as_ref())),
+            )
         });
         if watch_gbuffer {
             gbuffer.0[8] = u32::from(self.depth != 0);
@@ -4062,13 +4176,29 @@ impl State {
                     whole = false;
                     continue;
                 };
-                shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
+                let mut size = v.size;
+                if crate::viewguard::on() {
+                    // A view longer than its buffer is invalid on the host.
+                    size = crate::viewguard::backed_size(v.size, shadow.left(v.address));
+                    if size == 0 {
+                        once!("vertex buffer view: left unbound, its host copy has no bytes at the view's address");
+                        crate::viewguard::acted(crate::viewguard::Acted::VertexUnbound);
+                        // Asked again by the next draw.
+                        whole = false;
+                        continue;
+                    }
+                    if size < v.size {
+                        once!("vertex buffer view: cut to the bytes its host copy has");
+                        crate::viewguard::acted(crate::viewguard::Acted::VertexCut);
+                    }
+                }
+                shadow.refresh(list, v.address, u64::from(size), Ask::sized(Who::Vertex, u64::from(size)));
                 *view = D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
-                    SizeInBytes: v.size,
+                    SizeInBytes: size,
                     StrideInBytes: v.stride,
                 };
-                self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
+                self.input_copies.push((false, shadow, v.address, u64::from(size)));
             }
             // SAFETY: an open list; the views name live host buffers.
             unsafe {
@@ -4087,15 +4217,30 @@ impl State {
             let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
                 return false;
             };
-            shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
+            let mut size = v.size;
+            if crate::viewguard::on() {
+                // An indexed draw needs its index buffer: a copy with no
+                // bytes at the view's address drops the draw.
+                let Some(backed) = crate::viewguard::index_size(v.size, shadow.left(v.address)) else {
+                    once!("index buffer view: draw dropped, its host copy has no bytes at the view's address");
+                    crate::viewguard::acted(crate::viewguard::Acted::IndexDropped);
+                    return false;
+                };
+                if backed < v.size {
+                    once!("index buffer view: cut to the bytes its host copy has");
+                    crate::viewguard::acted(crate::viewguard::Acted::IndexCut);
+                }
+                size = backed;
+            }
+            shadow.refresh(list, v.address, u64::from(size), Ask::sized(Who::Index, u64::from(size)));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size,
+                SizeInBytes: size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
-            self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
+            self.input_copies.push((true, shadow, v.address, u64::from(size)));
             self.input_index = Some(index_key);
         }
         true
@@ -4387,7 +4532,13 @@ impl State {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader picks buffers from one that is not set"),
+                            None => {
+                                once!("view heap: a shader picks buffers from one that is not set");
+                                // A root view left unset is undefined: zeros.
+                                if crate::viewguard::on() && !self.bind_heap_table_zeros(list, param, compute) {
+                                    return false;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -4398,16 +4549,29 @@ impl State {
                         match self.view_shifts(list) {
                             // SAFETY: an open list; the list holds the table.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader reads buffers through one that is not set"),
+                            None => {
+                                once!("view heap: a shader reads buffers through one that is not set");
+                                // A root view left unset is undefined: zeros.
+                                if crate::viewguard::on() && !self.bind_heap_table_zeros(list, param, compute) {
+                                    return false;
+                                }
+                            }
                         }
                         continue;
                     }
                     let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
-                        // A root view left unset is undefined: zeros.
-                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
-                            return false;
+                        // A root view left unset is undefined: zeros (a
+                        // constant buffer view too, with the guards on).
+                        let kind = if srv { Arg::Srv } else { Arg::Cbv };
+                        if srv || crate::viewguard::on() {
+                            if !root_at(&mut self.sent, list, kind, None, param, compute) {
+                                return false;
+                            }
+                            if !srv {
+                                crate::viewguard::acted(crate::viewguard::Acted::UnsetCbv);
+                            }
                         }
                         continue;
                     };
@@ -4416,7 +4580,7 @@ impl State {
                         crate::nullviews::clear();
                         // The shader adds the bytes a raw view begins early by.
                         let gpu = self.root_srv(list, address, size, plan.biased(slot));
-                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                        if !root_at(&mut self.sent, list, Arg::Srv, gpu, param, compute) {
                             return false;
                         }
                         #[cfg(feature = "diagnostics")]
@@ -4429,11 +4593,19 @@ impl State {
                         .upload_view(list, address)
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
-                        continue;
-                    };
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                    let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size));
+                    if gpu.is_none() {
+                        if !crate::viewguard::on() {
+                            continue;
+                        }
+                        // No host copy of the address, or no scratch memory
+                        // for its bytes: zeros, not what the slot last held.
+                        once!(slot, "root view: a constant buffer view reads memory with no host copy, it reads zeros");
+                        crate::viewguard::acted(crate::viewguard::Acted::UncopiedCbv);
+                    }
+                    if !root_at(&mut self.sent, list, Arg::Cbv, gpu, param, compute) {
+                        return false;
+                    }
                 }
             }
             if !stage.table_lists.is_empty() || !stage.root_constants.is_empty() {
@@ -4691,6 +4863,20 @@ impl State {
             list.keep(buffer);
         }
         Some(gpu)
+    }
+
+    /// Binds the buffer of zeros standing for a view heap's stride or shift
+    /// table (`crate::shadow::heap_table_zeros`) as the root SRV at `param`,
+    /// for a shader that reads buffers through a view heap when none is set:
+    /// every slot reads no buffer. False if there is nothing to bind.
+    fn bind_heap_table_zeros(&mut self, list: &HostList, param: u32, compute: bool) -> bool {
+        let Some(gpu) = crate::shadow::heap_table_zeros() else {
+            return false;
+        };
+        // SAFETY: an open list; the buffer of zeros lives as long as the process.
+        unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
+        crate::viewguard::acted(crate::viewguard::Acted::HeapTable);
+        true
     }
 
     /// For a shader that picks buffers from the view heap by an index it
@@ -7424,7 +7610,7 @@ impl State {
             }
             // A constant view: where its constants lie, for the shader's
             // raw loads (`leonida_shader::emit::SLOT_TABLES`).
-            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, address, size) {
+            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, &mut self.constants_once, address, size) {
                 Some(Constants::InHeap(units)) => {
                     count(constant_kind);
                     // Diagnostics: the bytes kept for the compare once the

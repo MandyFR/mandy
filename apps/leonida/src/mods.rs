@@ -326,7 +326,9 @@ fn backend_choice(named: bool, for_optiscaler: bool, for_unlocker: bool, for_car
 
 /// OptiScaler next to `leonida.exe`, and the unlocker on a card where it does
 /// not start by itself: what `fgtools::plan` says is logged, the Streamline
-/// backend picked where OptiScaler stands in for DLSS-G, the menu's frame
+/// backend picked where OptiScaler stands in for DLSS-G, leonida's frame
+/// generation held off where OptiScaler generates by itself and
+/// `LEONIDA_FRAME_GENERATION` does not ask for it, the menu's frame
 /// generation status given OptiScaler's sentence, and one line says what was
 /// found and what was chosen. Call after [`load_mfg`], before the host device
 /// is made.
@@ -356,6 +358,7 @@ fn note_fg_tools() {
                 arch: leonida_hle::mfg::arch(),
                 backend: backend.as_deref(),
                 streamline: streamline.as_ref().map(|_| ()),
+                fg_explicit: crate::fgtools::fg_asked_by_env(std::env::var_os(crate::fgtools::FG_VAR).as_deref()),
             },
         );
         for (level, line) in &plan.lines {
@@ -366,6 +369,12 @@ fn note_fg_tools() {
         }
         if plan.streamline {
             leonida_hle::slfg::prefer();
+        }
+        if plan.hold_fg {
+            leonida_gpu::dlssfg::hold_for_optiscaler();
+        }
+        if crate::fgtools::optiscaler_generates(found) {
+            leonida_hle::settings::recommend::set_optiscaler_generates();
         }
         if let Some(note) = plan.note.clone() {
             leonida_hle::mfg::set_optiscaler(note);
@@ -416,6 +425,7 @@ pub fn fg_tools_report(json: bool) -> anyhow::Result<()> {
             arch,
             backend: backend.as_deref(),
             streamline: streamline.as_ref().map(|_| ()),
+            fg_explicit: crate::fgtools::fg_asked_by_env(std::env::var_os(crate::fgtools::FG_VAR).as_deref()),
         },
     );
     let for_unlocker = fg_choice(external, backend.is_some(), streamline.is_ok(), has_dll).streamline;

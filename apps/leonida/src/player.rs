@@ -614,13 +614,15 @@ fn parse_numbers(text: &str) -> Vec<f32> {
 }
 
 fn place(name: &str) -> Option<[f32; 3]> {
-    let (var, file) = match name {
-        "vice" => ("LEONIDA_VICE_CITY", "vice.txt"),
+    // Where it goes when nobody set another: a street of the city's busiest district (the autopilot's circuit).
+    let (var, file, default) = match name {
+        "vice" => ("LEONIDA_VICE_CITY", "vice.txt", [-1334.2, 819.0, 4.2]),
         _ => return None,
     };
     let text = std::env::var(var)
         .ok()
-        .or_else(|| std::fs::read_to_string(out_dir().join(file)).ok())?;
+        .or_else(|| std::fs::read_to_string(out_dir().join(file)).ok());
+    let Some(text) = text else { return Some(default) };
     match parse_numbers(&text)[..] {
         [x, y, z, ..] if [x, y, z].iter().all(|v| v.is_finite()) => Some([x, y, z]),
         _ => None,

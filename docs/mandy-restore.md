@@ -118,7 +118,7 @@
 | Présents réguliers | Moins d'à-coups visibles | `host.rs` | `LEONIDA_PRESENT_SMOOTH` (0,9) | coût +3 ms non confirmé au 2e run | équivalent : rythme dans `frame.rs` et `dlssfg.rs` | basse |
 | DLSS Ray Reconstruction | — | `rr.rs`, `rr/gbuffer.rs` | `LEONIDA_DLSS_RR` (off, feature `rr`) | 5090 : plus flou, -4 à -6 % | absent | ne pas remettre |
 | Ombres « paired » (11 `CS_ShadowRenderTiled*`) | — | `play-nvidia.ps1` `PAIRED_FOR` | — | 5090 : carrés noirs toujours là, aucun gain | absent | ne pas remettre |
-| Effets d'écran en option (vignette, profondeur de champ…) | — | idée (05/12) ; `LEONIDA_VIPATCH_NO_VIGNETTE` existait | — | — | absent (`docs/faq.md` §10) | basse |
+| Effets d'écran en option (vignette, profondeur de champ…) | — | idée (05/12) ; `LEONIDA_VIPATCH_NO_VIGNETTE` existait | — | — | vignette en visant et en vitesse : remise (option `no_vignette`, `LEONIDA_NO_VIGNETTE`, `docs/faq.md` §10) ; vignette permanente : remise par la même option (traducteur, `emit/vignette.rs`) ; profondeur de champ : absente (shaders) | basse |
 
 ## 4. Performance et mémoire
 

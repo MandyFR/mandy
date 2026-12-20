@@ -99,7 +99,7 @@ use crate::barriers::Stamped;
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -814,18 +814,90 @@ static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const
 
 /// Adds a landed list's stretches to the sums of `queue`.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
-    let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
-    let sums = sums.get_or_insert_with(Default::default);
-    for (k, mark) in marks.iter().enumerate() {
-        let ticks = t[k + 1].saturating_sub(t[k]);
-        let s = match sums.get_mut(mark.name.as_ref()) {
-            Some(s) => s,
-            None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
-        };
-        s.stretches += 1;
-        s.ticks += ticks;
-        s.longest = s.longest.max(ticks);
+    {
+        let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
+        let sums = sums.get_or_insert_with(Default::default);
+        for (k, mark) in marks.iter().enumerate() {
+            let ticks = t[k + 1].saturating_sub(t[k]);
+            let s = match sums.get_mut(mark.name.as_ref()) {
+                Some(s) => s,
+                None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
+            };
+            s.stretches += 1;
+            s.ticks += ticks;
+            s.longest = s.longest.max(ticks);
+        }
     }
+    if TRACKING.load(Ordering::Relaxed) {
+        let mut tracked = TRACKED.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, mark) in marks.iter().enumerate() {
+            let Cow::Borrowed(name) = &mark.name else { continue };
+            if let Some(entry) = tracked.iter_mut().find(|e| e.name == name.as_ptr() as usize) {
+                entry.sums[queue].add(t[k + 1].saturating_sub(t[k]));
+            }
+        }
+    }
+}
+
+/// Whether any work of the layer's own is tracked ([`track`]).
+static TRACKING: AtomicBool = AtomicBool::new(false);
+
+/// Work of the layer's own whose card time its owner reports itself, by
+/// the address of the name its marks are made with ([`own`]), summed by
+/// queue since [`tracked`] last took it. Apart from [`SUMS`], which the
+/// frame line's report takes every few seconds.
+struct Tracked {
+    name: usize,
+    sums: [Sum; 2],
+}
+
+static TRACKED: Mutex<Vec<Tracked>> = Mutex::new(Vec::new());
+
+/// What [`tracked`] gives: the card's time of the work in milliseconds, its
+/// stretches and the longest one.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TrackedTime {
+    pub(crate) ms: f64,
+    pub(crate) stretches: u64,
+    pub(crate) longest_ms: f64,
+}
+
+/// With the sums on (`LEONIDA_CARD_TIMES`), keeps the card's time of the
+/// work marked with `name` ([`own`], the same `&'static str`) for
+/// [`tracked`]. Nothing otherwise.
+pub(crate) fn track(name: &'static str) {
+    if !times() {
+        return;
+    }
+    let mut tracked = TRACKED.lock().unwrap_or_else(|e| e.into_inner());
+    if !tracked.iter().any(|t| t.name == name.as_ptr() as usize) {
+        tracked.push(Tracked { name: name.as_ptr() as usize, sums: Default::default() });
+    }
+    TRACKING.store(true, Ordering::Relaxed);
+}
+
+/// The card's time of the work [`track`]ed under `name` since the last
+/// call, both host queues together; None where it is not tracked (the sums
+/// off).
+pub(crate) fn tracked(name: &'static str) -> Option<TrackedTime> {
+    let sums = {
+        let mut tracked = TRACKED.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tracked.iter_mut().find(|t| t.name == name.as_ptr() as usize)?;
+        std::mem::take(&mut t.sums)
+    };
+    let host = crate::host::host_if_initialized()?;
+    let mut time = TrackedTime::default();
+    for (queue, s) in sums.iter().enumerate() {
+        if s.stretches == 0 {
+            continue;
+        }
+        let Some((_, hz)) = host.queue_clock(queue).filter(|&(_, hz)| hz != 0) else { continue };
+        let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
+        time.ms += ms(s.ticks);
+        time.stretches += s.stretches;
+        time.longest_ms = time.longest_ms.max(ms(s.longest));
+    }
+    Some(time)
 }
 
 /// The name of the time on a queue between its lists ([`between`]).

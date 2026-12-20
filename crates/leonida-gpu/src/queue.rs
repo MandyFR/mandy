@@ -1246,6 +1246,15 @@ extern "system" fn present(
             tracing::debug!(hits, misses, "shaders: from the cache and translated so far");
         }
     }
+    // One summary line of `LEONIDA_POINT_ROUNDING`, once the start's shaders are in.
+    if frame == 1024 && leonida_shader::emit::point_round::on() {
+        let (programs, samples) = leonida_shader::emit::point_round::totals();
+        tracing::info!(
+            programs,
+            samples,
+            "LEONIDA_POINT_ROUNDING: programs met so far with point samples moved, and those samples"
+        );
+    }
     crate::capture::frame_drew(frame, crate::draw::drawn());
     #[cfg(feature = "diagnostics")]
     if crate::capture::listed(frame) {

@@ -10,8 +10,8 @@
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -139,8 +139,9 @@ fn last(kind: u32) -> &'static AtomicU64 {
 
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
-/// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration, Duration) {
+/// let the next one end on the same tick), how long until it, the interval,
+/// and the clock's start and first tick it was counted from.
+fn next_tick(kind: u32) -> (u64, Duration, Duration, Instant, u64) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
@@ -157,7 +158,155 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
         tick,
         Duration::from_nanos(at.saturating_sub(elapsed) as u64),
         interval,
+        c.start,
+        c.first,
     )
+}
+
+/// `LEONIDA_FRAME_CAP_ABSOLUTE=1` (off by default): a blocking wait ends at
+/// its tick's own time (the clock's start plus whole intervals), read again
+/// just before sleeping, with at most [`SPIN_MAX`] of busy waiting at the
+/// end; and a wait more than an interval late starts the clock's ticks
+/// anew from it, so the next frame gets a whole interval instead of the
+/// rest of one.
+fn absolute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_FRAME_CAP_ABSOLUTE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The most a wait spins before its deadline; the rest is slept
+/// (`std::thread::sleep`, a high-resolution waitable timer on Windows 10
+/// 1803 and later).
+const SPIN_MAX: Duration = Duration::from_micros(500);
+
+/// The time of tick `tick` on a clock started at `start` on tick `first`.
+fn tick_time(start: Instant, first: u64, tick: u64, interval: Duration) -> Option<Instant> {
+    let n = u32::try_from(tick.checked_sub(first)?).ok()?;
+    start.checked_add(interval.checked_mul(n)?)
+}
+
+/// Whether a blocking wait ending at once on `tick` (a tick that passed)
+/// is more than an interval late: the tick after the last one a wait for
+/// its kind ended on is behind it, so a whole tick was missed. Only for a
+/// kind that has waited since the clock's ticks last started (`last` at or
+/// after `first`): a kind not waited for since is no lateness of a frame.
+fn late_beyond_interval(tick: u64, last: u64, first: u64) -> bool {
+    last >= first && tick > last.saturating_add(1)
+}
+
+/// Waits until `deadline`: sleeps while more than [`SPIN_MAX`] is left
+/// (each sleep ending [`SPIN_MAX`] before it), then spins the rest. Returns
+/// the time it spun and when it ended. The clock and the sleep are passed
+/// in, so that tests run without either.
+fn wait_until(
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration),
+) -> (Duration, Instant) {
+    loop {
+        let t = now();
+        let Some(left) = deadline.checked_duration_since(t) else {
+            return (Duration::ZERO, t);
+        };
+        if left > SPIN_MAX {
+            sleep(left - SPIN_MAX);
+            continue;
+        }
+        let mut end = t;
+        while end < deadline {
+            std::hint::spin_loop();
+            end = now();
+        }
+        return (end.saturating_duration_since(t), end);
+    }
+}
+
+/// The pacing's counters for `LEONIDA_PHASE_STATS=1`: how late the blocking
+/// waits that slept ended after their tick, how many were more than an
+/// interval late, and the time spun; a line every five seconds.
+struct PaceStats {
+    since: Option<Instant>,
+    /// Microseconds after the tick, one per wait that slept.
+    late_us: Vec<u32>,
+    beyond: u64,
+    rephased: u64,
+    spun: Duration,
+}
+
+static PACE_STATS: Mutex<PaceStats> = Mutex::new(PaceStats {
+    since: None,
+    late_us: Vec::new(),
+    beyond: 0,
+    rephased: 0,
+    spun: Duration::ZERO,
+});
+
+/// The value at `share` (0..=1) of `values` by nearest rank, sorted in
+/// place; 0 if none.
+fn quantile(values: &mut [u32], share: f64) -> u32 {
+    if values.is_empty() {
+        return 0;
+    }
+    values.sort_unstable();
+    let rank = (values.len() as f64 * share).ceil() as usize;
+    values[rank.clamp(1, values.len()) - 1]
+}
+
+/// Notes one blocking wait (`late`: how late it ended after a tick it
+/// slept to, if it did) and writes the line when five seconds have passed.
+fn note_pace(late: Option<Duration>, beyond: bool, rephased: bool, spun: Duration, now: Instant) {
+    let mut s = PACE_STATS.lock().unwrap_or_else(|e| e.into_inner());
+    let since = *s.since.get_or_insert(now);
+    if let Some(late) = late
+        && s.late_us.len() < 100_000
+    {
+        s.late_us
+            .push(u32::try_from(late.as_micros()).unwrap_or(u32::MAX));
+    }
+    s.beyond += u64::from(beyond);
+    s.rephased += u64::from(rephased);
+    s.spun += spun;
+    let span = now.saturating_duration_since(since);
+    if span < Duration::from_secs(5) {
+        return;
+    }
+    let mut late_us = std::mem::take(&mut s.late_us);
+    let n = late_us.len();
+    let mean = late_us.iter().map(|&v| u64::from(v)).sum::<u64>() as f64 / n.max(1) as f64;
+    let p99 = quantile(&mut late_us, 0.99);
+    let most = late_us.last().copied().unwrap_or(0);
+    tracing::info!(
+        "frame pacing (LEONIDA_PHASE_STATS, absolute deadlines {}): over {:.1} s, {n} waits slept to their tick, ended after it          {mean:.0} us on average, {p99} us at p99, {most} us at most; {} waits more than an interval late ({} ticks started anew);          {:.2} ms spun ({:.0} us a wait that slept)",
+        if absolute() { "on" } else { "off" },
+        span.as_secs_f64(),
+        s.beyond,
+        s.rephased,
+        s.spun.as_secs_f64() * 1e3,
+        s.spun.as_secs_f64() * 1e6 / n.max(1) as f64,
+    );
+    *s = PaceStats {
+        since: Some(now),
+        late_us,
+        beyond: 0,
+        rephased: 0,
+        spun: Duration::ZERO,
+    };
+    s.late_us.clear();
+}
+
+/// The clock's ticks start anew at `now` on `tick` (a wait more than an
+/// interval late ends on it), unless they were started anew since `start`
+/// and `first` were read.
+fn rephase(start: Instant, first: u64, tick: u64, now: Instant) -> bool {
+    let mut clock = clock();
+    match clock.as_mut() {
+        Some(c) if c.start == start && c.first == first && tick > first => {
+            c.start = now;
+            c.first = tick;
+            true
+        }
+        _ => false,
+    }
 }
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
@@ -174,8 +323,14 @@ pub(crate) extern "system" fn wait(
     leonida_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait, interval) = next_tick(kind);
+    let (mut tick, mut wait, interval, start, first) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
+    let blocking = limit >= interval;
+    let absolute = absolute();
+    let stats = crate::phasestats::on();
+    let previous = last(kind).load(Ordering::Relaxed);
+    let mut beyond = false;
+    let mut rephased = false;
     // A poll: its time is up before the clock's next tick can come.
     let _timed = crate::framewaits::call(if limit < interval {
         crate::framewaits::Call::EventPoll
@@ -190,16 +345,42 @@ pub(crate) extern "system" fn wait(
     if limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
         tick -= 1;
         wait = Duration::ZERO;
+        // More than an interval late: with absolute deadlines, the ticks
+        // start anew from here (no short frame to catch the old phase up).
+        if blocking && (absolute || stats) && late_beyond_interval(tick, previous, first) {
+            beyond = true;
+            if absolute {
+                rephased = rephase(start, first, tick, Instant::now());
+            }
+        }
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
+    let mut late = None;
+    let mut spun = Duration::ZERO;
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        let deadline = (blocking && !wait.is_zero() && (absolute || stats))
+            .then(|| tick_time(start, first, tick, interval))
+            .flatten();
+        match deadline {
+            Some(deadline) if absolute => {
+                let (s, end) = wait_until(deadline, Instant::now, std::thread::sleep);
+                spun = s;
+                late = Some(end.saturating_duration_since(deadline));
+            }
+            _ => {
+                std::thread::sleep(wait);
+                late = deadline.map(|d| Instant::now().saturating_duration_since(d));
+            }
+        }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
+    if stats && blocking {
+        note_pace(late, beyond, rephased, spun, Instant::now());
+    }
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
@@ -275,6 +456,122 @@ mod tests {
             assert_eq!(paced(SIXTIETH, cap), paced(SIXTIETH, MAX_CAP), "cap {cap}");
         }
         assert!(paced(SIXTIETH, u32::MAX) >= Duration::from_millis(4));
+    }
+
+    /// A clock for [`wait_until`]: each read moves it on by `step`, each
+    /// sleep by its length plus `overshoot`; the sleeps are kept.
+    fn fake(
+        at: Instant,
+        step: Duration,
+        overshoot: Duration,
+        deadline: Instant,
+    ) -> (Duration, Instant, Vec<Duration>) {
+        let t = std::cell::Cell::new(at);
+        let mut slept = Vec::new();
+        let (spun, end) = wait_until(
+            deadline,
+            || {
+                let now = t.get();
+                t.set(now + step);
+                now
+            },
+            |d| {
+                slept.push(d);
+                t.set(t.get() + d + overshoot);
+            },
+        );
+        (spun, end, slept)
+    }
+
+    #[test]
+    fn a_wait_sleeps_to_the_spin_margin_then_spins_at_most_it() {
+        let t0 = Instant::now();
+        let us = Duration::from_micros;
+        // 8 ms ahead, an exact sleep: one sleep to 0.5 ms before, then a spin.
+        let (spun, end, slept) = fake(t0, us(1), Duration::ZERO, t0 + us(8000));
+        assert_eq!(slept, [us(7500)]);
+        assert!(spun <= SPIN_MAX + us(1), "{spun:?}");
+        assert!(end >= t0 + us(8000) && end <= t0 + us(8001));
+        // A sleep that ends 0.3 ms late: less spinning, never past it.
+        let (spun, end, _) = fake(t0, us(1), us(300), t0 + us(8000));
+        assert!(spun <= us(201), "{spun:?}");
+        assert!(end <= t0 + us(8001));
+        // A sleep that ends 2 ms late: no spin at all, the lateness is the sleep's.
+        let (spun, end, _) = fake(t0, us(1), us(2000), t0 + us(8000));
+        assert_eq!(spun, Duration::ZERO);
+        assert_eq!(end, t0 + us(9501));
+        // Less than the margin ahead: only a spin.
+        let (spun, _, slept) = fake(t0, us(1), Duration::ZERO, t0 + us(300));
+        assert!(slept.is_empty());
+        assert!(spun <= us(301));
+        // Already past: returns at once.
+        let (spun, end, slept) = fake(t0 + us(50), us(1), Duration::ZERO, t0);
+        assert_eq!((spun, end, slept.len()), (Duration::ZERO, t0 + us(50), 0));
+    }
+
+    #[test]
+    fn an_early_wake_sleeps_again_instead_of_spinning_long() {
+        let t0 = Instant::now();
+        let us = Duration::from_micros;
+        // The first sleep wakes 3 ms early (-3 ms "overshoot" is not
+        // possible on a Cell of Instant, so sleep less by hand).
+        let t = std::cell::Cell::new(t0);
+        let mut sleeps = 0;
+        let (spun, end) = wait_until(
+            t0 + us(10_000),
+            || {
+                let now = t.get();
+                t.set(now + us(1));
+                now
+            },
+            |d| {
+                sleeps += 1;
+                let woke = if sleeps == 1 { d - us(3000) } else { d };
+                t.set(t.get() + woke);
+            },
+        );
+        assert_eq!(sleeps, 2);
+        assert!(spun <= SPIN_MAX + us(1));
+        assert!(end >= t0 + us(10_000));
+    }
+
+    #[test]
+    fn ticks_are_whole_intervals_from_the_start() {
+        let t0 = Instant::now();
+        let i = Duration::from_micros(16_667);
+        assert_eq!(tick_time(t0, 10, 13, i), Some(t0 + i * 3));
+        assert_eq!(tick_time(t0, 10, 10, i), Some(t0));
+        // A tick before the clock's first has no time.
+        assert_eq!(tick_time(t0, 10, 9, i), None);
+        // Many ticks on: no drift, each its own multiple of the interval.
+        for n in [1u64, 60, 3_600, 216_000] {
+            assert_eq!(tick_time(t0, 0, n, i), Some(t0 + i * n as u32));
+        }
+    }
+
+    #[test]
+    fn only_a_missed_whole_tick_is_late_beyond_an_interval() {
+        // Last ended on 5: ending on 6 now is less than an interval late.
+        assert!(!late_beyond_interval(6, 5, 0));
+        // On 7: tick 6 was missed.
+        assert!(late_beyond_interval(7, 5, 0));
+        // A kind that has not waited since the ticks started anew (its last
+        // before the clock's first) is not a late frame.
+        assert!(!late_beyond_interval(40, 5, 30));
+        assert!(late_beyond_interval(40, 30, 30));
+        assert!(!late_beyond_interval(u64::MAX, u64::MAX, 0));
+    }
+
+    #[test]
+    fn the_quantile_is_by_nearest_rank() {
+        assert_eq!(quantile(&mut [], 0.99), 0);
+        assert_eq!(quantile(&mut [7], 0.99), 7);
+        let mut v: Vec<u32> = (1..=100).rev().collect();
+        assert_eq!(quantile(&mut v, 0.99), 99);
+        assert_eq!(quantile(&mut v, 0.5), 50);
+        assert_eq!(quantile(&mut v, 1.0), 100);
+        let mut v: Vec<u32> = (1..=1000).collect();
+        assert_eq!(quantile(&mut v, 0.99), 990);
     }
 
     #[test]

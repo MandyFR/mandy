@@ -26,6 +26,13 @@
 //   stack are not declared.
 // The rest is the translation as it came: every name is a number of the decompile.
 
+// LEONIDA_HLSL_COMMITTED_GUARD (on): the committed hit getters are read only on a committed triangle hit, the
+// miss keeping the values it had (DXR defines them only on a hit). The build's `committed-unguarded` variant
+// defines it 0: the reads as they were before.
+#ifndef LEONIDA_HLSL_COMMITTED_GUARD
+#define LEONIDA_HLSL_COMMITTED_GUARD 1
+#endif
+
 #include "view_heap_layout.hlsli"
 
 static bool _16615;
@@ -655,8 +662,17 @@ void comp_main()
                         }
                         rq_hit = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                         rq_t = rq.CommittedRayT();
+#if LEONIDA_HLSL_COMMITTED_GUARD
+                        [branch]
+                        if (rq_hit)
+                        {
+                            rq_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
+                            rq_geometry = rq.CommittedGeometryIndex();
+                        }
+#else
                         rq_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
                         rq_geometry = rq.CommittedGeometryIndex();
+#endif
                     }
                     _4297 = rq_hit ? 1u : 0u;
                     _4298 = rq_hit ? 1u : 0u;
@@ -815,8 +831,17 @@ void comp_main()
                                 }
                                 rq_hit = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                                 rq_t = rq.CommittedRayT();
+#if LEONIDA_HLSL_COMMITTED_GUARD
+                                [branch]
+                                if (rq_hit)
+                                {
+                                    rq_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
+                                    rq_geometry = rq.CommittedGeometryIndex();
+                                }
+#else
                                 rq_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
                                 rq_geometry = rq.CommittedGeometryIndex();
+#endif
                             }
                             _7720 = rq_hit ? asuint(rq_t) : _4549;
                             _7721 = rq_hit ? 1u : 0u;
@@ -1240,8 +1265,17 @@ void comp_main()
                                         }
                                         rq_hit = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                                         rq_t = rq.CommittedRayT();
+#if LEONIDA_HLSL_COMMITTED_GUARD
+                                        [branch]
+                                        if (rq_hit)
+                                        {
+                                            rq_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
+                                            rq_geometry = rq.CommittedGeometryIndex();
+                                        }
+#else
                                         rq_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
                                         rq_geometry = rq.CommittedGeometryIndex();
+#endif
                                     }
                                     _11444 = rq_hit ? 1u : 0u;
                                     _11445 = rq_hit ? 1u : 0u;
@@ -1397,8 +1431,17 @@ void comp_main()
                                                 }
                                                 rq_hit = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                                                 rq_t = rq.CommittedRayT();
+#if LEONIDA_HLSL_COMMITTED_GUARD
+                                                [branch]
+                                                if (rq_hit)
+                                                {
+                                                    rq_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
+                                                    rq_geometry = rq.CommittedGeometryIndex();
+                                                }
+#else
                                                 rq_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
                                                 rq_geometry = rq.CommittedGeometryIndex();
+#endif
                                             }
                                             _14863 = rq_hit ? asuint(rq_t) : _11690;
                                             _14864 = rq_hit ? 1u : 0u;

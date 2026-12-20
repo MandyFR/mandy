@@ -47,6 +47,80 @@ fn add(i: usize, n: u64) {
     COUNTS[i].fetch_add(n, Relaxed);
 }
 
+/// `LEONIDA_FILL_PREFETCH=1` (off by default, read once): while the held
+/// fills run ([`AtClose::run`]), the source of the fill [`PREFETCH_AHEAD`]
+/// places further on is asked into the processor's cache
+/// (`crate::safecopy::prefetch`), so its bytes are on their way while the
+/// fills before it copy. The same bytes are copied to the same places, in
+/// the same order: only when they reach the cache changes.
+fn prefetch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on("LEONIDA_FILL_PREFETCH");
+        tracing::info!(on, "fills of table constant views at the close: sources asked ahead (LEONIDA_FILL_PREFETCH)");
+        on
+    })
+}
+
+/// How many fills ahead a source is asked for: enough to cover a load from
+/// memory (some hundred nanoseconds) behind copies of a few hundred bytes,
+/// few enough that the lines are still there when their copy comes.
+const PREFETCH_AHEAD: usize = 6;
+
+/// Since the last [`timed`] line, in every build: the runs of held fills,
+/// the fills, their nanoseconds summed over threads, and the fills whose
+/// source was asked ahead (with [`prefetch_on`]).
+static TIMES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// Milliseconds since [`clock`]'s start at which the next line is due.
+static NEXT_LINE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(LINE_EVERY_MS);
+/// The least time between two lines.
+const LINE_EVERY_MS: u64 = 60_000;
+
+fn clock() -> std::time::Instant {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *START.get_or_init(std::time::Instant::now)
+}
+
+/// Counts a run of `fills` held fills that took `took` (`asked`: with their
+/// sources asked ahead), and says the counts at INFO once a minute at most,
+/// on or off, so that both sides of an A/B read the same line.
+fn timed(fills: usize, asked: bool, took: std::time::Duration) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ns = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+    TIMES[0].fetch_add(1, Relaxed);
+    TIMES[1].fetch_add(fills as u64, Relaxed);
+    TIMES[2].fetch_add(ns, Relaxed);
+    if asked {
+        TIMES[3].fetch_add(fills as u64, Relaxed);
+    }
+    let now = u64::try_from(clock().elapsed().as_millis()).unwrap_or(u64::MAX);
+    let due = NEXT_LINE_MS.load(Relaxed);
+    if now < due || NEXT_LINE_MS.compare_exchange(due, now + LINE_EVERY_MS, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let [runs, fills, ns, ahead] = [0, 1, 2, 3].map(|i| TIMES[i].swap(0, Relaxed));
+    if fills == 0 {
+        return;
+    }
+    let (us_per_fill, ns_per_fill) = per_fill(ns, fills);
+    tracing::info!(
+        prefetch = prefetch_on(),
+        runs,
+        fills,
+        asked_ahead = ahead,
+        ms = ns / 1_000_000,
+        ns_per_fill,
+        "fills of table constant views at the close since the last line: the time summed over the recording \
+         threads, {us_per_fill:.3} us a fill (LEONIDA_FILL_PREFETCH)"
+    );
+}
+
+/// The time of a fill, in microseconds and whole nanoseconds, from the
+/// nanoseconds of `fills` fills (0 for none).
+fn per_fill(ns: u64, fills: u64) -> (f64, u64) {
+    if fills == 0 { (0.0, 0) } else { (ns as f64 / fills as f64 / 1e3, ns / fills) }
+}
+
 /// A list's fills held for its close: (destination in its scratch memory,
 /// source in title memory, bytes); with the check, the bytes each copied
 /// and where they are kept.
@@ -87,10 +161,23 @@ impl AtClose {
         if self.fills.is_empty() {
             return;
         }
+        self.run_ahead(closed, if prefetch_on() { PREFETCH_AHEAD } else { 0 });
+    }
+
+    /// [`Self::run`], each source asked `ahead` fills before its copy (0:
+    /// none asked).
+    fn run_ahead(&mut self, closed: bool, ahead: usize) {
         let _zone = leonida_tracy::zone!("list: fills of table constant views at the close");
-        #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        for &(dst, src, len) in &self.fills {
+        for &(_, src, len) in self.fills.iter().take(ahead) {
+            crate::safecopy::prefetch(src as *const u8, len);
+        }
+        for (i, &(dst, src, len)) in self.fills.iter().enumerate() {
+            if ahead != 0
+                && let Some(&(_, next, next_len)) = self.fills.get(i + ahead)
+            {
+                crate::safecopy::prefetch(next as *const u8, next_len);
+            }
             // Its source in place where views the runtime mapped show it
             // (`crate::safecopy::read`), as the step at submission reads it.
             let read = crate::safecopy::step();
@@ -127,6 +214,7 @@ impl AtClose {
         }
         #[cfg(not(feature = "diagnostics"))]
         let _ = closed;
+        timed(self.fills.len(), ahead != 0, started.elapsed());
         self.fills.clear();
     }
 
@@ -211,4 +299,52 @@ pub(crate) fn line(frames: f64) {
         f(at::LEFT_ELSEWHERE),
         f(at::UNCLOSED),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fills of `lens` bytes from one source buffer into one destination,
+    /// run `ahead` fills ahead; the destination afterwards.
+    fn filled(lens: &[usize], ahead: usize) -> (Vec<u8>, Vec<u8>) {
+        let total: usize = lens.iter().sum();
+        let src: Vec<u8> = (0..total).map(|i| (i * 7 + 3) as u8).collect();
+        let mut dst = vec![0u8; total];
+        let mut at = AtClose::default();
+        let mut offset = 0;
+        for &len in lens {
+            at.fills.push((dst.as_mut_ptr() as usize + offset, src.as_ptr() as usize + offset, len));
+            offset += len;
+        }
+        at.run_ahead(true, ahead);
+        assert!(at.is_empty(), "the fills are done and let go");
+        (src, dst)
+    }
+
+    #[test]
+    fn asking_ahead_copies_the_same_bytes_to_the_same_places() {
+        let many: Vec<usize> = (0..40).map(|i| [256, 64, 1024, 4096 + 16, 1, 300][i % 6]).collect();
+        for lens in [&[256usize][..], &[256, 512, 64][..], &many[..]] {
+            for ahead in [0, 1, PREFETCH_AHEAD, 64] {
+                let (src, dst) = filled(lens, ahead);
+                assert_eq!(src, dst, "{} fills, {ahead} ahead", lens.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_fill_is_timed_by_its_whole_nanoseconds() {
+        assert_eq!(per_fill(0, 0), (0.0, 0), "no fills: nothing divided");
+        assert_eq!(per_fill(3_000, 2), (1.5, 1_500));
+        assert_eq!(per_fill(1, 3).1, 0);
+    }
+
+    #[test]
+    fn the_switch_is_off_unless_asked() {
+        // (the process's environment does not set it for the tests)
+        if std::env::var_os("LEONIDA_FILL_PREFETCH").is_none() {
+            assert!(!prefetch_on());
+        }
+    }
 }

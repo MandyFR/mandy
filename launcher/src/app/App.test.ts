@@ -105,15 +105,16 @@ describe('start', () => {
 })
 
 describe('tabs', () => {
-  test('a tab list with the five pages in order; Play is selected', async () => {
+  test('a tab list with the six pages in order; Play is selected', async () => {
     await startPlain()
     const tabs = screen.getAllByRole('tab')
-    expect(tabs).toHaveLength(5)
+    expect(tabs).toHaveLength(6)
     expect(tabs[0]).toHaveAccessibleName('Play')
-    expect(tabs[1]).toHaveAccessibleName(/^PC Setup/)
-    expect(tabs[2]).toHaveAccessibleName('Settings')
-    expect(tabs[3]).toHaveAccessibleName('Mods')
-    expect(tabs[4]).toHaveAccessibleName('Console')
+    expect(tabs[1]).toHaveAccessibleName('Benchmark')
+    expect(tabs[2]).toHaveAccessibleName(/^PC Setup/)
+    expect(tabs[3]).toHaveAccessibleName('Settings')
+    expect(tabs[4]).toHaveAccessibleName('Mods')
+    expect(tabs[5]).toHaveAccessibleName('Console')
     expect(tabs[0]).toHaveAttribute('aria-selected', 'true')
     expect(screen.getByRole('tabpanel')).toHaveAccessibleName('Play')
   })
@@ -131,7 +132,7 @@ describe('tabs', () => {
     const user = userEvent.setup()
     screen.getByRole('tab', { name: 'Play' }).focus()
     await user.keyboard('{ArrowRight}')
-    expect(screen.getByRole('tab', { name: /PC Setup/ })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByRole('tab', { name: 'Benchmark' })).toHaveAttribute('aria-selected', 'true')
     await user.keyboard('{ArrowLeft}{ArrowLeft}')
     expect(screen.getByRole('tab', { name: 'Console' })).toHaveAttribute('aria-selected', 'true')
   })

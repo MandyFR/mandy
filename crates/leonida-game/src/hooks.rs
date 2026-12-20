@@ -461,6 +461,22 @@ pub struct CopyBack {
 /// A direct call in title code: where it is and its five bytes.
 pub use crate::mips::CallSite;
 
+/// A fixed array of 32-byte instance records the title appends to with one
+/// function and never checks for room (`apps/leonida` `instance_list.rs`,
+/// `LEONIDA_INSTANCE_LIST_GUARD`): with more instances than it holds, the
+/// append writes past its end, over the pointer to the next record kept just
+/// after it, and the title faults later in what it overwrote.
+#[derive(Debug, Clone, Copy)]
+pub struct InstanceList {
+    /// `append(instance) -> u64`: writes one record at the next-record
+    /// pointer and moves it on. The two known callers ignore what it returns.
+    pub append: Function,
+    /// The first record, in the image.
+    pub first: usize,
+    /// The next-record pointer, in the image, right after the last record.
+    pub next_at: usize,
+}
+
 /// The rain collision volume's height range, read by the height map's
 /// build after the next tick may have rewritten it
 /// (`leonida_hle::rainrange`): where the layer copies it and the two reads
@@ -1316,6 +1332,35 @@ pub struct JobPool {
     pub element_size: u32,
 }
 
+/// The title's take from one of its element pools (`apps/leonida` `pool_take.rs`).
+///
+/// `take(kind, source, key, flag, extra) -> element or 0` pops the pool's lock-free free list
+/// and makes an element in the slot. When the list is empty (head `empty`) or the pool's storage
+/// was never made, it runs an `int3` instead of returning its null, which every caller tests.
+///
+/// Signature, from the function's code and its four call sites (Microsoft x64): `ecx` kind,
+/// `rdx` source, `r8` pointer to the key (a pointer-sized key, read at once), `r9` a flag of
+/// which only `r9b` is read (a site sets only `r9b`, so the upper bits are not defined), and one
+/// 32-bit argument at `[rsp+0x28]` on entry (every site stores a dword at `[rsp+0x20]` before
+/// the call). The code reads no stack past it (`[rsp+0x80]` after its prologue is that
+/// argument) and no sixth argument. It returns the element or 0 in `rax`.
+#[derive(Debug, Clone, Copy)]
+pub struct PoolTake {
+    pub take: Function,
+    /// The window holding the null return (`xor edi, edi; jmp` to the epilogue), the `int3` both
+    /// checks branch to, and the `xor edi, edi` after it. `new` makes the `int3` a short jump
+    /// back to the null return.
+    pub trap: Load,
+    /// The title's global that points at the pool, and in the pool its storage pointer, elements
+    /// in use and free-list head.
+    pub pool: usize,
+    pub storage_at: usize,
+    pub in_use_at: usize,
+    pub head_at: usize,
+    /// The head's low 32 bits when no element is free.
+    pub empty: u32,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1358,6 +1403,7 @@ pub struct Hooks {
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub job_pool: Option<JobPool>,
+    pub pool_take: Option<PoolTake>,
     pub viewports: Option<Viewports>,
     /// `xmem_alloc_wc_256_or_break(size) -> address`: a block of ray-tracing structure memory
     /// from the write-combined heap (it calls `xmem_alloc_bvh_q(size, 1)` and breaks on a null
@@ -1407,10 +1453,14 @@ pub struct Hooks {
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
+    pub instance_list: Option<InstanceList>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
+    /// The two exposure profiles that darken the picture's edges while
+    /// aiming and at speed (`apps/leonida` `hooks.rs` `no_vignette`).
+    pub no_vignette: Option<NoVignette>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1791,6 +1841,33 @@ const HOOKS: &[Hooks] = &[Hooks {
         perspective: 0x6D0,
     }),
     subrender: Some(&crate::subrender::SUBRENDER),
+    // The take at title+0xC32580. Callers (all four `call` sites found by a scan of every
+    // executable section for `e8`/`e9` to it, and no pointer or `lea` of it): title+0x665418,
+    // +0x6655F4 and +0x549D228 each `test rax, rax` the result; +0x1BD8CCD returns it from
+    // `sub_141BD8C90`, whose only call (+0x1BD8C2A) tests it too.
+    pool_take: Some(PoolTake {
+        take: Function {
+            rva: 0xC3_2580,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        // xor edi, edi; jmp +0xA6 (the null return at +0x3B); int3; xor edi, edi.
+        // The `int3` at +0x42 and the first byte of the `xor` after it become `jmp -9`, to
+        // `xor edi, edi` at +0x3B; the window's last byte is left as it is. The two branches to
+        // the `int3` are the `je` at +0x65 and +0x9F (title+0xC325E3, +0xC3261F). A scan of every
+        // executable section for a short or near jmp, jcc or call to +0x42, +0x43 or +0x44 finds
+        // only those two: 0 branches to +0x43 or +0x44.
+        trap: Load {
+            rva: 0xC3_263B,
+            old: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xCC, 0x31, 0xFF],
+            new: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xEB, 0xF7, 0xFF],
+        },
+        pool: 0xA9E_C960,
+        storage_at: 0x0,
+        in_use_at: 0x10,
+        head_at: 0x20,
+        empty: 0x1_FFFE,
+    }),
     job_pool: Some(JobPool {
         // `call sub_1450CEF40` at title+0x5ADA160 in `sub_145ADA140`.
         size_lookup: CallSite { rva: 0x5AD_A160, bytes: [0xE8, 0xDB, 0x4D, 0x5F, 0xFF] },
@@ -2133,6 +2210,13 @@ const HOOKS: &[Hooks] = &[Hooks {
         draw_record_at: 0x60,
         draw_record: 92,
     }),
+    // The append at title+0x25E6310 (push rsi; push rdi; push rbx; mov eax, 0x20) and its
+    // array of 47,500 records of 32 bytes, followed by the next-record pointer.
+    instance_list: Some(InstanceList {
+        append: Function { rva: 0x25E_6310, entry: &[0x56, 0x57, 0x53, 0xB8, 0x20, 0x00, 0x00, 0x00], rip_relative: &[] },
+        first: 0x940_BFF0,
+        next_at: 0x957_F170,
+    }),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.
         prepare: Function { rva: 0x200_E050, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38], rip_relative: &[] },
@@ -2177,7 +2261,78 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    no_vignette: Some(NoVignette {
+        skips: [
+            // cmp byte [rip+...], 1; jne +27h; lea rcx, [profiles]; mov edx, joaat("spotmeter_aiming").
+            ProfileSkip { jne: 0x49_6AB6, rel8: 0x27, hash_at: 0x49_6AC0, hash: 0x1791_BD90 },
+            // test cl, 1; jne +43h; mov ecx, ...; xor edx, edx; call ...; test al, al; mov eax, ...;
+            // mov edx, joaat("spotmeter_fast").
+            ProfileSkip { jne: 0x49_6B51, rel8: 0x43, hash_at: 0x49_6B67, hash: 0xF2B6_FE6C },
+        ],
+    }),
 }];
+
+/// The dark edges the title gives the picture while the player aims and
+/// while moving fast. One function of the title (title+0x496970 in this
+/// build) blends exposure ("spot meter") profiles, each looked up by the
+/// `joaat` of its lower-case name: one for each camera state that is on,
+/// the default last. `spotmeter_aiming` and `spotmeter_fast` bring the
+/// vignette and move the spot the exposure is metered on. Each one's lookup
+/// and blend sits behind a short `jne` that is taken when its state is off;
+/// made a `jmp` with the same displacement, the block is never entered and
+/// the other profiles stay as they are. The composite's own vignette, drawn
+/// by a shader, is not this and is not changed.
+#[derive(Debug, Clone, Copy)]
+pub struct NoVignette {
+    /// The aiming profile's block, then the fast one's.
+    pub skips: [ProfileSkip; 2],
+}
+
+/// One exposure profile's block skipped by [`NoVignette`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfileSkip {
+    /// Offset in the image of the `jne rel8` over the block.
+    pub jne: usize,
+    /// Its displacement, past the end of the block.
+    pub rel8: u8,
+    /// Offset in the image of the `mov edx, imm32` immediate inside the
+    /// block: the profile's name hash, which the code must hold.
+    pub hash_at: usize,
+    /// `joaat` of the profile's lower-case name.
+    pub hash: u32,
+}
+
+impl ProfileSkip {
+    /// The two bytes as the title has them: `jne rel8`.
+    pub const fn stock(&self) -> [u8; 2] {
+        [0x75, self.rel8]
+    }
+
+    /// The two bytes that skip the block: `jmp rel8`.
+    pub const fn skipped(&self) -> [u8; 2] {
+        [0xEB, self.rel8]
+    }
+}
+
+impl NoVignette {
+    /// Why the code `read(offset, len)` gives is not the one this table
+    /// was made from (each jump and each profile's hash where it says),
+    /// or `None` when every place is as expected. Nothing is written
+    /// unless all of them are.
+    pub fn mismatch(&self, read: impl Fn(usize, usize) -> Vec<u8>) -> Option<String> {
+        for s in &self.skips {
+            let jump = read(s.jne, 2);
+            if jump != s.stock() {
+                return Some(format!("title+{:#x} is {jump:02x?}, not the jne {:02x?}", s.jne, s.stock()));
+            }
+            let hash = read(s.hash_at, 4);
+            if hash != s.hash.to_le_bytes() {
+                return Some(format!("title+{:#x} is {hash:02x?}, not the profile hash {:#010x}", s.hash_at, s.hash));
+            }
+        }
+        None
+    }
+}
 
 /// The title's first-person view, which no control of its reaches
 /// (`leonida_hle::firstperson`). Seen working in this build on foot and in a
@@ -2241,6 +2396,67 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    /// Jenkins' one-at-a-time hash, as the title names its profiles.
+    fn joaat(name: &str) -> u32 {
+        let mut h = 0u32;
+        for b in name.bytes() {
+            h = h.wrapping_add(u32::from(b.to_ascii_lowercase()));
+            h = h.wrapping_add(h << 10);
+            h ^= h >> 6;
+        }
+        h = h.wrapping_add(h << 3);
+        h ^= h >> 11;
+        h.wrapping_add(h << 15)
+    }
+
+    /// The two skipped blocks are the aiming and the fast profiles, by
+    /// their names' hashes; each jump goes forward past the hash it skips;
+    /// the patch only turns `jne` into `jmp`.
+    #[test]
+    fn the_vignette_skips_jump_over_the_two_named_profiles() {
+        assert_eq!(joaat("a"), 0xCA2E_9442);
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.no_vignette)
+            .expect("the build's entry");
+        for (s, name) in p.skips.iter().zip(["SPOTMETER_aiming", "SPOTMETER_fast"]) {
+            assert_eq!(s.hash, joaat(name), "{name}");
+            assert!(s.rel8 < 0x80, "{name}: a jump forward");
+            assert!(s.jne + 2 + usize::from(s.rel8) >= s.hash_at + 4, "{name}: past the profile's lookup");
+            assert!(s.hash_at > s.jne, "{name}");
+            assert_eq!((s.stock()[0], s.skipped()[0], s.stock()[1]), (0x75, 0xEB, s.skipped()[1]));
+        }
+    }
+
+    /// A made-up code image with both places as the table says is
+    /// accepted; one changed byte anywhere the table names is refused.
+    #[test]
+    fn the_vignette_patch_checks_every_place_first() {
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.no_vignette)
+            .expect("the build's entry");
+        let mut code = vec![0xCCu8; 0x49_6C00];
+        for s in &p.skips {
+            code[s.jne..s.jne + 2].copy_from_slice(&s.stock());
+            code[s.hash_at..s.hash_at + 4].copy_from_slice(&s.hash.to_le_bytes());
+        }
+        let read = |code: &[u8]| {
+            let code = code.to_vec();
+            move |at: usize, len: usize| code[at..at + len].to_vec()
+        };
+        assert_eq!(p.mismatch(read(&code)), None);
+        for s in &p.skips {
+            for at in [s.jne, s.jne + 1, s.hash_at, s.hash_at + 3] {
+                let mut other = code.clone();
+                other[at] ^= 0x01;
+                assert!(p.mismatch(read(&other)).is_some(), "title+{at:#x}");
+            }
+            // Already skipped (a second run in the same process) is not the stock code either.
+            let mut done = code.clone();
+            done[s.jne] = 0xEB;
+            assert!(p.mismatch(read(&done)).is_some());
+        }
     }
 
     #[test]

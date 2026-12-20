@@ -438,6 +438,16 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
+/// The figures of the last look, if it is under a second old, without
+/// asking the system and without waiting: `None` while another thread
+/// looks. For a thread off the frame (`crate::agetrim`) that must never
+/// make a frame's thread wait for it.
+pub(crate) fn figures_held() -> Option<Figures> {
+    let l = LOOK.try_lock().ok()?;
+    l.at.filter(|at| at.elapsed() < Duration::from_secs(1))?;
+    l.figures
+}
+
 /// The texture detail the player asked for (`leonida_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is
@@ -485,10 +495,64 @@ pub fn texture_drop_status() -> String {
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
+///
+/// With `LEONIDA_GROW_COUNTS_COPIES=1` (off by default), the copies of title
+/// memory [`may_place`] let onto the card since the look are counted too, as
+/// [`may_place`] counts them: both land on the card before the next look
+/// shows them in the use.
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    let placed = if grow_counts_copies() { PLACED_SINCE.load(Relaxed) } else { 0 };
+    let may = fits_growth(f.target(), f.used, grown, placed, bytes);
+    if !may && placed > 0 && fits_growth(f.target(), f.used, grown, 0, bytes) {
+        add(GROW_REFUSED_FOR_COPIES, 1);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                placed_mb = placed >> 20,
+                "card memory: a texture heap's growth refused for the copies of title memory let onto the card \
+                 this frame (LEONIDA_GROW_COUNTS_COPIES); said once, counted on the card's budget line"
+            );
+        });
+    }
+    may
+}
+
+/// Whether `bytes` more fit under `target` with the card's `used` bytes at
+/// the look, what the textures' heaps `grown` by and the copies `placed`
+/// since; no sum wraps.
+fn fits_growth(target: u64, used: u64, grown: u64, placed: u64, bytes: u64) -> bool {
+    u128::from(used) + u128::from(grown) + u128::from(placed) + u128::from(bytes) <= u128::from(target)
+}
+
+/// `LEONIDA_GROW_COUNTS_COPIES`: [`may_grow`] counts the copies admitted
+/// since the look. Read once.
+fn grow_counts_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on("LEONIDA_GROW_COUNTS_COPIES");
+        if on {
+            tracing::info!(
+                "card memory: the texture heaps' growth counts the copies of title memory let onto the card since \
+                 the frame's look (LEONIDA_GROW_COUNTS_COPIES)"
+            );
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_growth_counts_the_copies_placed_since_the_look() {
+    let (target, used, grown) = (6_000u64 << 20, 5_000u64 << 20, 200u64 << 20);
+    let room = target - used - grown;
+    assert!(fits_growth(target, used, grown, 0, room), "the line itself fits");
+    assert!(!fits_growth(target, used, grown, 0, room + 1));
+    assert!(!fits_growth(target, used, grown, 1, room), "a copy placed since takes its share");
+    assert!(fits_growth(target, used, grown, 300 << 20, room - (300 << 20)));
+    assert!(!fits_growth(u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX), "no sum wraps");
+    assert!(fits_growth(u64::MAX, u64::MAX, 0, 0, 0));
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -651,7 +715,10 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Heap growths refused only for the copies admitted since the look
+/// (`LEONIDA_GROW_COUNTS_COPIES`, [`may_grow`]).
+const GROW_REFUSED_FOR_COPIES: usize = 9;
+const COUNTS: usize = 10;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -694,7 +761,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         placed {} on 4 KiB, {} MB less than at 64 KiB{}",
         mb(f.target()),
         mb(f.budget),
         budget_why(&f),
@@ -709,6 +776,14 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
+        if grow_counts_copies() {
+            format!(
+                ", {} heap growths refused for the copies let onto the card since the look (LEONIDA_GROW_COUNTS_COPIES)",
+                c[GROW_REFUSED_FOR_COPIES]
+            )
+        } else {
+            String::new()
+        },
     )
 }
 
@@ -751,7 +826,7 @@ fn budget_why(f: &Figures) -> String {
 const SMALL_DEFAULTS_MIN_MB: u64 = 2048;
 /// Up to this dedicated memory (8.5 GiB, in MiB) a card gets the small-card
 /// defaults: 8 GB cards and smaller.
-const SMALL_DEFAULTS_MAX_MB: u64 = 8704;
+pub(crate) const SMALL_DEFAULTS_MAX_MB: u64 = 8704;
 /// The textures' heap size on a small card, in MiB.
 const SMALL_TEXHEAP_BLOCK_MB: u64 = 32;
 /// The words `LEONIDA_TEXHEAP_BLOCK_MB` takes.
@@ -874,14 +949,23 @@ fn heap_defaults_from(
     HeapDefaults { texheap_block_mb, texheap_why, spare_trim, spare_trim_why, card: said }
 }
 
+/// A card from its own memory in bytes (`bytes`, 0 where it is not known)
+/// and whether it shares the PC's memory (`uma`, `None` where the query
+/// failed): `None` where either is not known (under 1 MiB counts as 0).
+pub(crate) fn card_memory(bytes: u64, uma: Option<bool>) -> Option<CardMemory> {
+    let mb = bytes >> 20;
+    let uma = uma?;
+    (mb != 0).then_some(CardMemory { mb, uma })
+}
+
 /// The host's card: its own memory as the device's adapter gives it
 /// (`Host::adapter_memory`) and whether the device is UMA (`Host::is_uma`).
-/// `None` before the host is made, or where either is not known.
-fn host_card() -> Option<CardMemory> {
+/// `None` before the host is made, or where either is not known. The host's
+/// making builds its card the same way (`Host::create`, for the bus
+/// writer's switch).
+pub(crate) fn host_card() -> Option<CardMemory> {
     let host = crate::host::host_if_initialized()?;
-    let mb = host.adapter_memory() >> 20;
-    let uma = host.is_uma()?;
-    (mb != 0).then_some(CardMemory { mb, uma })
+    card_memory(host.adapter_memory(), host.is_uma())
 }
 
 /// The card's own memory in MiB, for a default that goes by the card; `None` before the host is made, or where it is
@@ -928,7 +1012,7 @@ pub(crate) fn heap_defaults() -> HeapDefaults {
 mod heap_defaults_tests {
     use std::ffi::OsStr;
 
-    use super::{CardMemory, CardSaid, DefaultWhy, HeapDefaults, SpareTrim, heap_defaults_from};
+    use super::{CardMemory, CardSaid, DefaultWhy, HeapDefaults, SMALL_DEFAULTS_MAX_MB, SpareTrim, card_memory, heap_defaults_from};
 
     const GB: u64 = 1024;
 
@@ -1035,6 +1119,21 @@ mod heap_defaults_tests {
         assert_eq!((d.texheap_block_mb, d.spare_trim, d.card), (16, SpareTrim::All, CardSaid::NotRead));
         // One unset: it is asked.
         assert_eq!(from(Some("16"), None, None).card, CardSaid::NotKnown);
+    }
+
+    /// A card is known from its own memory in bytes, in whole MiB, and
+    /// whether it is UMA; not where its memory is 0 (under 1 MiB: the
+    /// adapter not asked, or its description failed) or the UMA query
+    /// failed.
+    #[test]
+    fn a_card_is_known_with_its_memory_and_whether_it_is_uma() {
+        assert_eq!(card_memory(24 << 30, Some(false)), card(24 * GB));
+        assert_eq!(card_memory((8 << 30) + (512 << 20) + 4095, Some(false)), card(8 * GB + 512), "whole MiB");
+        assert_eq!(card_memory(512 << 20, Some(true)), Some(CardMemory { mb: 512, uma: true }));
+        assert_eq!(card_memory(0, Some(false)), None, "memory not known");
+        assert_eq!(card_memory((1 << 20) - 1, Some(false)), None, "under 1 MiB");
+        assert_eq!(card_memory(24 << 30, None), None, "UMA not known");
+        assert_eq!(SMALL_DEFAULTS_MAX_MB, 8 * GB + 512, "the bus writer's line too (crate::perf_flags::writer_choice)");
     }
 }
 

@@ -430,9 +430,21 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// written since tracking began: `(page number, asking)` in page order, and
 /// this asking's number, which is higher than any in the list but those the
 /// kernel just reported. `None` if the memory is neither write-watched nor
-/// view memory, which is guarded.
+/// view memory, which is guarded. The refreshes ask through
+/// [`writes_into`]; this form is the tests'.
+#[cfg(test)]
 pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    let mut written = Vec::new();
+    writes_into(start, end, &mut written).map(|now| (now, written))
+}
+
+/// [`writes`] into a list the caller keeps, so that a refresh asking at
+/// every submission allocates nothing once the list has room: `out` is
+/// emptied, then holds what [`writes`] would give, and the asking's number
+/// is returned. `None` (and `out` empty) where [`writes`] gives `None`.
+pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
     let _zone = leonida_tracy::zone_fine!("write watch: writes in a range");
+    out.clear();
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
@@ -441,26 +453,16 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     {
         let j = journal_read();
         if ahead_covers(&j.ahead, first, last) {
-            return Some((
-                j.ahead_asked,
-                j.written
-                    .range(first..last)
-                    .map(|(&p, &w)| (p, w))
-                    .collect(),
-            ));
+            out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+            return Some(j.ahead_asked);
         }
     }
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
     if ahead_covers(&j.ahead, first, last) {
-        return Some((
-            j.ahead_asked,
-            j.written
-                .range(first..last)
-                .map(|(&p, &w)| (p, w))
-                .collect(),
-        ));
+        out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+        return Some(j.ahead_asked);
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
@@ -523,13 +525,8 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     for page in guarded {
         written.insert(page, now);
     }
-    Some((
-        now,
-        written
-            .range(first..last)
-            .map(|(&p, &w)| (p, w))
-            .collect(),
-    ))
+    out.extend(written.range(first..last).map(|(&p, &w)| (p, w)));
+    Some(now)
 }
 
 /// The bytes of `[start, start + len)` the title wrote after the asking
@@ -2224,6 +2221,57 @@ mod tests {
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
         let plain = vec![0u8; 8192];
         assert!(written_spans(plain.as_ptr() as usize, plain.len(), 0).is_none());
+    }
+
+    /// `writes_into` with a list already used (other entries, room to
+    /// spare) gives what `writes` gives: the same pages and askings, in the
+    /// same order, nothing of the old entries; and an empty list with `None`
+    /// where `writes` says `None`.
+    #[cfg(windows)]
+    #[test]
+    fn writes_into_a_used_list_says_what_writes_says() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const LEN: usize = 4 * PAGE;
+        // SAFETY: new memory, write-watched as the title's is.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+        let base = base as usize;
+        assert_ne!(base, 0);
+        // SAFETY: inside the memory just made, written by this thread only.
+        let write = |at: usize| unsafe { ((base + at) as *mut u8).write_volatile(1) };
+        write(0);
+        write(2 * PAGE + 5);
+        // The journal is the process's and never forgets a page: memory
+        // another test released at this address (VirtualAlloc gives it
+        // again) may still be listed, as written at an older asking. Only
+        // this asking's entries are ours to name.
+        let at_asking = |list: &[(usize, u64)], now: u64| -> Vec<usize> {
+            assert!(list.iter().all(|&(p, w)| p >= base / PAGE && p < (base + LEN) / PAGE && w <= now), "{list:?}");
+            list.iter().filter(|&&(_, w)| w == now).map(|&(p, _)| p).collect()
+        };
+        let mut list = vec![(usize::MAX, 7u64); 9];
+        let now = writes_into(base, base + LEN, &mut list).expect("write-watched memory");
+        assert_eq!(at_asking(&list, now), [base / PAGE, base / PAGE + 2]);
+        // Nothing written since: the journal's answer, as `writes` gives it.
+        let (later, fresh) = writes(base, base + LEN).unwrap();
+        assert!(later > now);
+        assert_eq!(list, fresh);
+        // A page written again, asked into the same list over a part.
+        write(2 * PAGE);
+        let at = writes_into(base + PAGE, base + LEN, &mut list).unwrap();
+        assert_eq!(at_asking(&list, at), [base / PAGE + 2]);
+        assert!(!list.iter().any(|&(p, _)| p == base / PAGE), "cut to the range");
+        assert_eq!(writes(base + PAGE, base + LEN).unwrap().1, list);
+        // SAFETY: the memory made above.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+        let plain = vec![0u8; 2 * PAGE];
+        let (from, to) = (plain.as_ptr() as usize, plain.as_ptr() as usize + plain.len());
+        list.push((1, 1));
+        assert_eq!(writes(from, to), None);
+        assert_eq!(writes_into(from, to, &mut list), None);
+        assert!(list.is_empty());
     }
 
     #[test]

@@ -157,6 +157,54 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// The list the write watch's answers for this copy are put in
+    /// (`crate::watch::writes_into`), kept from one asking to the next so
+    /// that a refresh allocates none ([`Shadow::lend_asking_list`]).
+    asking_list: Mutex<Vec<(usize, u64)>>,
+}
+
+/// Entries of [`Shadow::asking_list`] kept between askings: a list grown
+/// past this by a big range gives the rest back (16 KiB per copy at most).
+const ASKING_LIST_KEPT: usize = 1024;
+
+/// The list a refresh puts the write watch's answer in
+/// ([`Shadow::lend_asking_list`]): the copy's own, or a new one where
+/// another thread holds it or `LEONIDA_WATCH_LIST_REUSE` is 0. What is in it
+/// is never read before an asking fills it (`crate::watch::writes_into`
+/// empties it first).
+enum AskingList<'a> {
+    Kept(std::sync::MutexGuard<'a, Vec<(usize, u64)>>),
+    Own(Vec<(usize, u64)>),
+}
+
+impl std::ops::Deref for AskingList<'_> {
+    type Target = Vec<(usize, u64)>;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            AskingList::Kept(list) => list,
+            AskingList::Own(list) => list,
+        }
+    }
+}
+
+impl std::ops::DerefMut for AskingList<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            AskingList::Kept(list) => list,
+            AskingList::Own(list) => list,
+        }
+    }
+}
+
+impl Drop for AskingList<'_> {
+    fn drop(&mut self) {
+        if let AskingList::Kept(list) = self
+            && list.capacity() > ASKING_LIST_KEPT
+        {
+            list.clear();
+            list.shrink_to(ASKING_LIST_KEPT);
+        }
+    }
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -2193,6 +2241,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            asking_list: Mutex::default(),
         }
     }
 
@@ -2989,9 +3038,21 @@ impl Shadow {
             return Some(0);
         }
         busy.into_iter().find_map(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => (!self.stale_pages(a, e, written).0.is_empty()).then_some(2),
+            Some((_, written)) => (!self.stale_pages(a, e, &written).0.is_empty()).then_some(2),
             None => Some(1),
         })
+    }
+
+    /// A list for the write watch's answers to a refresh of this copy
+    /// ([`AskingList`]): [`Shadow::asking_list`] if no other thread holds
+    /// it, else a new one, as with `LEONIDA_WATCH_LIST_REUSE=0`.
+    fn lend_asking_list(&self) -> AskingList<'_> {
+        if crate::perf_flags::watch_list_reuse()
+            && let Ok(list) = self.asking_list.try_lock()
+        {
+            return AskingList::Kept(list);
+        }
+        AskingList::Own(Vec::new())
     }
 
     /// Of the pages `written` (`crate::watch`) of `[from, to)` (inside the
@@ -2999,14 +3060,14 @@ impl Shadow {
     /// never took whole; with the taken buffers there. A taken buffer given
     /// back counts from here on ([`Shadow::takes_noted`]), as at a refresh:
     /// where shaders are writing, no refresh finds it.
-    fn stale_pages(&self, from: usize, to: usize, written: Vec<(usize, u64)>) -> (Vec<usize>, Vec<(usize, usize)>) {
+    fn stale_pages(&self, from: usize, to: usize, written: &[(usize, u64)]) -> (Vec<usize>, Vec<(usize, usize)>) {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let takes = self.takes_noted(from, to, &mut copied);
         let pages = written
-            .into_iter()
-            .filter(|&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-            .map(|(page, _)| page)
+            .iter()
+            .filter(|&&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
+            .map(|&(page, _)| page)
             .collect();
         (pages, takes)
     }
@@ -3054,6 +3115,7 @@ impl Shadow {
         }
         let base = start / PAGE;
         let mut title = vec![0u8; PAGE];
+        let mut written = self.lend_asking_list();
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
@@ -3061,11 +3123,11 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of one run's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, written)) = crate::watch::writes(a, e) else {
+            let Some(now) = crate::watch::writes_into(a, e, &mut written) else {
                 MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
                 return true;
             };
-            let (stale, takes) = self.stale_pages(a, e, written);
+            let (stale, takes) = self.stale_pages(a, e, &written);
             'pages: for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
                 if lo >= hi {
@@ -3276,7 +3338,8 @@ impl Shadow {
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
-                if let Some((now, written)) = crate::watch::writes(first, last) {
+                let mut written = self.lend_asking_list();
+                if let Some(now) = crate::watch::writes_into(first, last, &mut written) {
                     self.watched.store(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -3365,7 +3428,8 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
-            if let Some((now, written)) = crate::watch::writes(from, to) {
+            let mut written = self.lend_asking_list();
+            if let Some(now) = crate::watch::writes_into(from, to, &mut written) {
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -4670,9 +4734,10 @@ fn at_submission_after<R>(writer: Option<&'static crate::buswrite::Writer>, f: i
 }
 
 /// The bus writer that host copies written in place go to
-/// (`LEONIDA_HOSTCOPY_INPLACE_ASYNC`, `crate::buswrite`; off unless
-/// asked, `1`); none otherwise or in diagnostics builds: they are written
-/// at the title's events, as before.
+/// (`LEONIDA_HOSTCOPY_INPLACE_ASYNC`, `crate::buswrite`; set, as its value
+/// says; unset, on discrete cards over 8.5 GiB: the host's decision,
+/// `crate::perf_flags::hostcopy_inplace_async`); none otherwise or in
+/// diagnostics builds: they are written at the title's events, as before.
 fn host_copy_writer() -> Option<&'static crate::buswrite::Writer> {
     host_copy_writer_if(crate::perf_flags::hostcopy_inplace_async)
 }
@@ -5206,22 +5271,74 @@ pub(crate) fn in_null_page(address: u64) -> bool {
     address < NULL_PAGE
 }
 
-/// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
-/// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
-/// or `None` if it could not be made.
+/// A committed buffer of `bytes` zeros in `pool`, named `name`, that
+/// nothing writes: the buffer and its GPU address.
+fn zero_buffer(bytes: u64, pool: crate::hostmem::Pool, name: &'static str) -> Option<(ID3D12Resource, u64)> {
+    // A committed resource starts zeroed.
+    let (buffer, _) = host()?.shared_buffer(pool, bytes)?;
+    crate::host::name(&buffer, || name.into());
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    Some((buffer, gpu))
+}
+
+/// What `cell` holds, made by `make` at the first call that can. A make
+/// that fails (memory short) is not kept for good: it is tried again, but
+/// not in the frame `frame` it failed in, which `failed` notes (plus one:
+/// 0 is none), so a frame's draws do not each try it. Two calls racing may
+/// both make; one value is kept.
+fn made_once<'a, T>(
+    cell: &'a std::sync::OnceLock<T>,
+    failed: &AtomicU64,
+    frame: u64,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<&'a T> {
+    if let Some(made) = cell.get() {
+        return Some(made);
+    }
+    let mark = frame.saturating_add(1);
+    if failed.load(Ordering::Relaxed) == mark {
+        return None;
+    }
+    match make() {
+        Some(made) => Some(cell.get_or_init(|| made)),
+        None => {
+            failed.store(mark, Ordering::Relaxed);
+            None
+        }
+    }
+}
+
+/// A buffer of zeros of 64 KiB that nothing writes: what a root view at a
+/// null address reads ([`NULL_PAGE`]), and as much as a constant buffer
+/// view can read. Its GPU address, or `None` if it could not be made
+/// (tried again in a later frame, [`made_once`]).
 pub(crate) fn zeros() -> Option<u64> {
-    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
-    ZEROS
-        .get_or_init(|| {
-            // A committed resource starts zeroed.
-            let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
-            crate::host::name(&buffer, || "zeros for views at a null address".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some((buffer, gpu))
-        })
-        .as_ref()
-        .map(|z| z.1)
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    made_once(&ZEROS, &FAILED, crate::frame::current(), || {
+        zero_buffer(NULL_PAGE, crate::hostmem::Pool::Copies, "zeros for views at a null address")
+    })
+    .map(|z| z.1)
+}
+
+/// The bytes of the stride and shift tables a shader indexes by view heap
+/// slot (`leonida_shader::emit::SLOT_STRIDES`, `SLOT_SHIFTS`): a dword for
+/// every slot it can name. A root view has no bounds, so a buffer standing
+/// for one must be as long.
+const HEAP_TABLE_BYTES: u64 = leonida_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
+
+/// A buffer of [`HEAP_TABLE_BYTES`] zeros that nothing writes: the tables
+/// of a view heap a shader picks buffers from when the title set none, so
+/// every slot reads no buffer. Its GPU address, or `None` if it could not
+/// be made (tried again in a later frame, [`made_once`]).
+pub(crate) fn heap_table_zeros() -> Option<u64> {
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    made_once(&ZEROS, &FAILED, crate::frame::current(), || {
+        zero_buffer(HEAP_TABLE_BYTES, crate::hostmem::Pool::Bind, "zeros for the tables of a view heap not set")
+    })
+    .map(|z| z.1)
 }
 
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in
@@ -6166,18 +6283,23 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
 
 /// For device-removed reports: the copy of title memory whose host range
 /// starts closest below host GPU address `va`, and where `va` is in it.
+///
+/// Neither table is waited for: the thread that reports the removal may be
+/// the one that holds it, or another may hold it while it waits on the
+/// removed device, and a report that waits never ends. A busy table is
+/// said instead of its copies.
 pub(crate) fn near(va: u64) -> String {
-    let mut all: Vec<(u64, u64, u64)> = buffers()
-        .values()
-        .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
-        .collect();
-    all.extend(
-        LOOSE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+    let mut all: Vec<(u64, u64, u64)> = match unpoisoned(BUFFERS.try_read()) {
+        Some(buffers) => buffers
             .values()
-            .map(|s| (s.gpu, s.start, s.len)),
-    );
+            .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
+            .collect(),
+        None => return "; title memory copies unavailable (their table is busy)".into(),
+    };
+    match unpoisoned(LOOSE.try_lock()) {
+        Some(loose) => all.extend(loose.values().map(|s| (s.gpu, s.start, s.len))),
+        None => return "; title memory copies unavailable (the loose ones' table is busy)".into(),
+    }
     let below = all.iter().filter(|c| c.0 <= va).max();
     let above = all.iter().filter(|c| c.0 > va).min();
     let mut text = match below {
@@ -6196,9 +6318,112 @@ pub(crate) fn near(va: u64) -> String {
     text
 }
 
+/// A guard taken without waiting: `None` when another holds the lock, the
+/// guard itself when a thread panicked while holding it.
+fn unpoisoned<G>(taken: std::sync::TryLockResult<G>) -> Option<G> {
+    match taken {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The kept asking list is lent while free and given back with its room
+    /// (a big range's room past [`ASKING_LIST_KEPT`] returned); held, the
+    /// borrower gets a list of its own that leaves the kept one alone.
+    #[test]
+    fn an_asking_list_is_kept_with_bounded_room() {
+        let kept: Mutex<Vec<(usize, u64)>> = Mutex::default();
+        let lend = || match kept.try_lock() {
+            Ok(list) => AskingList::Kept(list),
+            Err(_) => AskingList::Own(Vec::new()),
+        };
+        {
+            let mut list = lend();
+            assert!(matches!(list, AskingList::Kept(_)));
+            list.extend((0..10).map(|p| (p, 1)));
+            let mut other = lend();
+            assert!(matches!(other, AskingList::Own(_)), "held: a list of its own");
+            other.push((99, 2));
+        }
+        let room = kept.lock().unwrap().capacity();
+        assert!(room >= 10 && room <= ASKING_LIST_KEPT, "small room kept");
+        assert_eq!(*kept.lock().unwrap(), (0..10).map(|p| (p, 1)).collect::<Vec<_>>(), "the other list left it alone");
+        {
+            let mut list = lend();
+            list.clear();
+            list.extend((0..4 * ASKING_LIST_KEPT).map(|p| (p, 3)));
+        }
+        let list = kept.lock().unwrap();
+        assert!(list.capacity() <= ASKING_LIST_KEPT && list.is_empty(), "big room given back");
+    }
+
+    /// A failed make is tried again, but only from the next frame; a made
+    /// value is kept and never made again.
+    #[test]
+    fn a_buffer_of_zeros_that_failed_is_made_again_in_a_later_frame() {
+        let cell = std::sync::OnceLock::new();
+        let failed = AtomicU64::new(0);
+        let mut makes = 0;
+        let mut ask = |frame: u64, gives: Option<u8>| {
+            made_once(&cell, &failed, frame, || {
+                makes += 1;
+                gives
+            })
+            .copied()
+        };
+        assert_eq!(ask(0, None), None);
+        assert_eq!(ask(0, Some(3)), None, "not again in the frame it failed in");
+        assert_eq!(ask(1, None), None);
+        assert_eq!(ask(4, Some(3)), Some(3));
+        assert_eq!(ask(4, Some(8)), Some(3));
+        assert_eq!(ask(9, None), Some(3));
+        assert_eq!(makes, 3);
+    }
+
+    /// A shader reads the dword of any slot it can name in a heap table
+    /// through a root view, which has no bounds: the zeros standing for one
+    /// hold them all, more than the 64 KiB buffer of zeros does.
+    #[test]
+    fn the_zeros_for_a_heap_table_cover_every_slot() {
+        assert_eq!(HEAP_TABLE_BYTES, u64::from(leonida_shader::emit::SLOT_STRIDES_COUNT) * 4);
+        assert!(HEAP_TABLE_BYTES > NULL_PAGE);
+    }
+
+    #[test]
+    fn a_removal_report_does_not_wait_for_a_busy_table() {
+        // As the thread whose failed call reports the removal while it holds
+        // the table: the lookup must come back, not wait for itself.
+        {
+            let _held = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+            assert!(near(0x1000).contains("unavailable"));
+        }
+        {
+            let _held = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(near(0x1000).contains("unavailable"));
+        }
+    }
+
+    #[test]
+    fn a_poisoned_lock_is_still_read_and_a_held_one_is_not() {
+        let lock = std::sync::Mutex::new(7);
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _g = lock.lock().unwrap();
+                panic!("poisons the lock");
+            })
+            .join()
+        });
+        assert!(lock.is_poisoned());
+        assert_eq!(unpoisoned(lock.try_lock()).map(|g| *g), Some(7));
+        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(unpoisoned(lock.try_lock()).is_none());
+        drop(held);
+    }
 
     #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
@@ -6658,7 +6883,7 @@ mod tests {
                 Some(copy)
             })
             .expect("the range let go is placed again");
-        // Its first use, as `lookup` makes it: with the bus writer (where asked, never in diagnostics
+        // Its first use, as `lookup` makes it: with the bus writer (as its switch and the card decide, never in diagnostics
         // builds) its job, and the card is read only after the wait a submission makes before its lists.
         let writer = host_copy_writer().is_some();
         let _ = bus_jobs();
@@ -6778,7 +7003,7 @@ mod tests {
             assert!(copy.taken && copy.readback.is_none() && copy.data.is_null());
             assert_eq!(refusals().2, before.2 + 1, "made: {}", HOSTCOPY_INPLACE.words());
             assert_eq!(HOSTCOPY_LIVE.bytes(), alive + len.next_multiple_of(1 << 16));
-            // With the bus writer (where asked, never in diagnostics builds) the close is its job,
+            // With the bus writer (as its switch and the card decide, never in diagnostics builds) the close is its job,
             // and the card is read only after the wait a submission makes before its lists.
             let writer = host_copy_writer().is_some();
             let _ = in_place_taken();
@@ -7004,6 +7229,32 @@ mod tests {
         }
     }
 
+    /// Back once `writer` refused a push and a wait was asked of it, with
+    /// the pushes it refused: the upload a test spawned got past its push
+    /// and waits for the job held, which may be let go now. Let go earlier
+    /// (that thread started late, on a loaded machine), the job would land
+    /// with nothing waiting behind it and the push would be taken. The
+    /// counts are summed, as `taken` sets them back to zero; a test that
+    /// counts refusals later (the spans one) adds what is returned here.
+    fn refused_and_waiting(writer: &crate::buswrite::Writer) -> u64 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (mut refused, mut asked) = (0, 0);
+        loop {
+            let c = writer.taken();
+            (refused, asked) = (refused + c.refused, asked + c.asked);
+            if refused > 0 && asked > 0 {
+                return refused;
+            }
+            let late = std::time::Instant::now() >= deadline;
+            assert!(
+                !late,
+                "after 5 s, refused {refused} and waits asked {asked} (both wanted): {}",
+                writer.state()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// A push the writer refuses is written here only once the writer got
     /// past every job pushed before it: an older job of the same copy, read
     /// before the title wrote the copy again, never lands over the newer
@@ -7036,6 +7287,7 @@ mod tests {
             let sends = test_sends();
             tx.send(in_place_or_pushed(&sends, Some(writer), copy, &copy.card, src, 16)).unwrap();
         });
+        assert_eq!(refused_and_waiting(writer), 1, "refused once");
         assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "refused, it waits for the older job first");
         *copy.go.0.lock().unwrap() = true;
         copy.go.1.notify_all();
@@ -7156,15 +7408,27 @@ mod tests {
         assert!(memory[200..].iter().all(|&b| b == 0xAA));
     }
 
-    /// Host copies go to the bus writer only where the switch asks it, and
-    /// never in diagnostics builds; the two places that write a copy's
-    /// upload in place go through the choice. (Run with the variable unset
-    /// and with `LEONIDA_HOSTCOPY_INPLACE_ASYNC=1`: either way the writer
-    /// follows it.)
+    /// Host copies go to the bus writer as its switch decides: the host's
+    /// decision once made (on a PC with a card, some of the lib's tests make
+    /// the host), before it as on a card not known (off unless the variable
+    /// turns it on), never in diagnostics builds; the two places that write
+    /// a copy's upload in place go through the choice. The writer is read
+    /// against one snapshot of the decision, the same before and after the
+    /// ask: a host made meanwhile by another test cannot fall between them.
+    /// (Run with the variable unset, with `LEONIDA_HOSTCOPY_INPLACE_ASYNC=0`
+    /// and with `=1`: the writer follows it.)
     #[test]
-    fn host_copies_go_to_the_bus_writer_only_where_asked() {
-        let on = crate::perf_flags::asked("LEONIDA_HOSTCOPY_INPLACE_ASYNC");
-        assert_eq!(host_copy_writer().is_some(), on && !cfg!(feature = "diagnostics"), "only where asked, never in diagnostics builds");
+    fn host_copies_go_to_the_bus_writer_as_its_switch_and_the_card_decide() {
+        let (writer, decided) = loop {
+            let decided = crate::perf_flags::hostcopy_inplace_async_decided();
+            let writer = host_copy_writer().is_some();
+            if crate::perf_flags::hostcopy_inplace_async_decided() == decided {
+                break (writer, decided);
+            }
+        };
+        let raw = std::env::var_os("LEONIDA_HOSTCOPY_INPLACE_ASYNC");
+        let on = decided.unwrap_or_else(|| crate::perf_flags::writer_choice(raw.as_deref(), || None).on);
+        assert_eq!(writer, on && !cfg!(feature = "diagnostics"), "as decided ({decided:?}), never in diagnostics builds");
         let source = include_str!("shadow.rs").replace("\r\n", "\n");
         let from = source.find("\nfn upload_in_place(").expect("the function");
         let body = &source[from..from + source[from..].find("\n}\n").expect("its end")];
@@ -7237,12 +7501,13 @@ mod tests {
             let spans = [(0, 100), (4096, 8192), (10_000, 10_010)];
             tx.send(spans_in_place_or_pushed(&sends, Some(writer), copy, &copy.card, src, &spans)).unwrap();
         });
+        let refused = refused_and_waiting(writer);
         assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "refused, it waits for the pushed span first");
         assert_eq!(writer.pushed(), 1, "the first span only");
         *copy.go.0.lock().unwrap() = true;
         copy.go.1.notify_all();
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("written once the writer got past it"), Up::Here);
-        assert_eq!(writer.taken().refused, 1);
+        assert_eq!(refused + writer.taken().refused, 1, "refused once");
         for (i, &b) in memory.iter().enumerate() {
             let sent = i < 100 || (4096..8192).contains(&i) || (10_000..10_010).contains(&i);
             assert_eq!(b, if sent { title[i] } else { 0xAA }, "byte {i}");
@@ -7447,6 +7712,7 @@ mod tests {
             let sends = test_sends();
             tx.send(at_submission(|| in_place_or_pushed(&sends, Some(writer), copy, &copy.card, src, 16))).unwrap();
         });
+        assert_eq!(refused_and_waiting(writer), 1, "refused once");
         assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "refused, it waits for the older job first");
         copy.go();
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("written"), Up::Here);
@@ -7661,12 +7927,19 @@ mod tests {
             // SAFETY: live objects of the host's device; the list is waited for.
             unsafe { crate::cardwrite::tests::card_holds(&host.device, &copy.buffer, from, len) }
         };
-        // With the bus writer (where asked, never in diagnostics
+        // With the bus writer (as its switch and the card decide, never in diagnostics
         // builds) the uploads below are its jobs: its thread writes them and
         // runs their fence, and the card is read only after the wait a
         // submission makes before its lists.
         let writer = host_copy_writer().is_some();
-        println!("bus writer: {writer}");
+        // Here the host's making asked the switch with its card: the writer
+        // is as the switch decides on this card (unset: on for a discrete
+        // card over 8.5 GiB, so on an RTX 3090).
+        let raw = std::env::var_os("LEONIDA_HOSTCOPY_INPLACE_ASYNC");
+        let card = crate::cardmem::host_card();
+        let chosen = crate::perf_flags::writer_choice(raw.as_deref(), || card);
+        println!("bus writer: {writer} ({:?}, card {card:?})", chosen.why);
+        assert_eq!(writer, chosen.on && !cfg!(feature = "diagnostics"), "the bus writer as the switch decides on this host's card");
         let _ = in_place_taken();
         let _ = bus_jobs();
         let _ = owned_sends(0);

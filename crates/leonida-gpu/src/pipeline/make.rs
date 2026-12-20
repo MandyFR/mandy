@@ -200,6 +200,23 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     pub(super) fn make(&self) {
+        self.make_unwinding(|| self.make_once());
+    }
+
+    /// `make` run so that a panic in it (the translator's, the driver's
+    /// wrapper's) ends this pipeline with no host pipeline, its waiters
+    /// woken, instead of ending the worker thread with waiters left asleep
+    /// on [`DONE`] and one worker fewer for the rest of the run.
+    fn make_unwinding(&self, make: impl FnOnce()) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).is_ok() {
+            return;
+        }
+        MAKE_PANICKED.fetch_add(1, Ordering::Relaxed);
+        tracing::error!(pipeline = %self.key, shaders = ?self.shaders, "pipeline: making it panicked; it is not made");
+        self.refuse();
+    }
+
+    fn make_once(&self) {
         if self.made.get().is_some() {
             return;
         }
@@ -2667,13 +2684,24 @@ fn world_load_admits(p: &Pending) -> bool {
         return true;
     }
     let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
-    if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+    if world_load_reads_commit(marked) && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
         refresh_drawn_commit_guard();
     }
     if !world_load_may_mark(marked, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
         return false;
     }
     WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed) < WORLD_LOAD_MAX
+}
+
+/// Whether [`world_load_admits`] reads the system's commit first, with
+/// `marked` creations marked so far: at every [`DRAWN_COMMIT_CHECK_STRIDE`]th
+/// one, while the load still marks. Once [`WORLD_LOAD_MAX`] (a multiple of
+/// the stride) is reached the count stands still, and every later creation
+/// of the load would read the commit again, one at a time under the guard's
+/// lock: a call that walks every process of the system, a few ms each, with
+/// nothing left to decide.
+fn world_load_reads_commit(marked: u64) -> bool {
+    marked < WORLD_LOAD_MAX && marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
 }
 
 /// [`world_load_admits`] for `marked` creations so far and the commit guard.
@@ -2809,6 +2837,10 @@ static FINISHED: AtomicU64 = AtomicU64::new(0);
 /// Pipelines not made because `warm-bad.txt` lists them ([`Pending::make`]).
 static NOT_MADE_BAD: AtomicU64 = AtomicU64::new(0);
 
+/// Pipelines whose making panicked and that were ended unmade
+/// ([`Pending::make_unwinding`]).
+static MAKE_PANICKED: AtomicU64 = AtomicU64::new(0);
+
 /// Leonida (tests): a pipeline refused because `warm-bad.txt` lists its key `key`, as [`Pending::make`] refuses it.
 #[cfg(test)]
 pub(crate) fn refused_for_a_list(key: &str) -> Arc<Pending> {
@@ -2903,6 +2935,7 @@ fn progress() {
                     workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
                     pipeline_queue_peak = BATCH_PEAK.load(Ordering::Relaxed),
                     not_made_warm_bad = NOT_MADE_BAD.load(Ordering::Relaxed),
+                    not_made_panicked = MAKE_PANICKED.load(Ordering::Relaxed),
                     shader_cache_hits,
                     shader_cache_misses,
                     worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
@@ -4107,6 +4140,13 @@ mod tests {
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
         assert!(world_load_may_mark(0, false));
         assert!(world_load_may_mark(WORLD_LOAD_MAX - 1, false));
+        // The commit is read at each stride while the load marks, not once
+        // it has marked all it may.
+        assert!(world_load_reads_commit(0));
+        assert!(world_load_reads_commit(DRAWN_COMMIT_CHECK_STRIDE));
+        assert!(!world_load_reads_commit(DRAWN_COMMIT_CHECK_STRIDE + 1));
+        assert!(!world_load_reads_commit(WORLD_LOAD_MAX));
+        assert!(!world_load_reads_commit(WORLD_LOAD_MAX + DRAWN_COMMIT_CHECK_STRIDE));
         assert!(!world_load_may_mark(WORLD_LOAD_MAX, false));
         assert!(!world_load_may_mark(0, true));
     }
@@ -4406,6 +4446,36 @@ mod tests {
             quad_unpacked: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
+    }
+
+    #[test]
+    fn a_panic_in_making_ends_the_pipeline_unmade_and_wakes_its_waiter() {
+        let p = pending("compute", "panics-while-made");
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let waiter = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                let (lock, done) = &DONE;
+                let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                ready.send(()).unwrap();
+                let (_held, timeout) = done
+                    .wait_timeout_while(held, std::time::Duration::from_secs(10), |_| p.made.get().is_none())
+                    .unwrap_or_else(|e| e.into_inner());
+                !timeout.timed_out() && matches!(p.made.get(), Some(None))
+            })
+        };
+        waiting.recv().unwrap();
+        let before = MAKE_PANICKED.load(Ordering::Relaxed);
+        // The thread that makes it lives on past the panic.
+        p.make_unwinding(|| panic!("the translator panicked"));
+        assert!(MAKE_PANICKED.load(Ordering::Relaxed) > before);
+        assert!(matches!(p.made.get(), Some(None)));
+        assert!(waiter.join().unwrap(), "the waiter is woken and sees it unmade");
+        // A pipeline made already is left as it is.
+        let q = pending("compute", "made-before-the-panic");
+        q.refuse();
+        q.make_unwinding(|| panic!("again"));
+        assert!(matches!(q.made.get(), Some(None)));
     }
 
     fn drained(queue: &mut Queue) -> Vec<String> {

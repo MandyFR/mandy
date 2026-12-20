@@ -221,8 +221,9 @@ impl<'a> Lower<'a> {
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(done, pred::EQ, status, one);
         // The committed hit's getters. With [`sites::committed_guard`] (an Intel card under
-        // Windows) they are read in a block of its own that only a committed triangle hit
-        // enters, so a lane that missed never calls a `Committed*` getter.
+        // Windows, and every host with `LEONIDA_RT_COMMITTED_GUARD`) they are read in a block
+        // of its own that only a committed triangle hit enters, so a lane that missed never
+        // calls a `Committed*` getter.
         let extended = site.extended_fields();
         let guarded = sites::committed_guard() && (site.needs_t() || extended);
         let at = if guarded {
@@ -327,13 +328,22 @@ impl<'a> Lower<'a> {
     /// array of the top level bound to structure view `view` ([`sites::SLOT_INSTANCES`]: the
     /// copy's byte offset in the pool for each instance index, or all ones for none). Where
     /// there is none (no hit, an instance whose bottom level has no copy, a geometry or
-    /// triangle past the copy's counts), the stand-in corners ([`Self::synthetic_triangle`]).
-    /// Nothing is read unless the counts before it say it is in the copy. Ends in a block of
-    /// its own (`self.cur`).
+    /// triangle past the copy's counts), the stand-in corners ([`Self::synthetic_triangle`]);
+    /// with `LEONIDA_RT_DEGENERATE_NORMAL` ([`sites::degenerate_normal`]) also where the copy's
+    /// corners make no normal ([`guard_corners`]). Nothing is read unless the counts before it
+    /// say it is in the copy. With `LEONIDA_RT_STAND_IN_CORNERS` ([`sites::stand_in_corners`],
+    /// a diagnostic) the stand-in corners always, and nothing read from the copy. Ends in a
+    /// block of its own (`self.cur`).
     fn committed_corners(&mut self, rq: V, hit: V, view: u32) -> [V; 9] {
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
         let c = self.cur;
         let stand_in = self.synthetic_triangle(c, rq);
+        if sites::stand_in_corners() {
+            let join = self.s.m.new_block();
+            self.s.m.terminate(c, Term::Br(join));
+            self.cur = join;
+            return stand_in;
+        }
         let array = self.s.root_uav_handle(sites::SLOT_INSTANCES + view as u8);
         let pool = self.s.root_uav_handle(sites::SLOT_POOL);
         let (undef, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
@@ -396,8 +406,10 @@ impl<'a> Lower<'a> {
             let byte = self.s.m.bin(read, Bin::Add, tri, off);
             corners.push(load(self, read, pool, byte, 3));
         }
+        let real: [V; 9] = std::array::from_fn(|k| corners[CORNERS[k / 3]][k % 3]);
+        // (`LEONIDA_RT_DEGENERATE_NORMAL`: a copy's triangle with no normal gives the stand-in's)
+        let real = guard_corners(&mut self.s, read, real, stand_in, sites::degenerate_normal());
         self.s.m.terminate(read, Term::Br(join));
-        let real: Vec<V> = CORNERS.iter().flat_map(|&k| corners[k].clone()).collect();
         self.cur = join;
         std::array::from_fn(|k| {
             let phi = self.s.m.phi(join, f32t);
@@ -416,7 +428,10 @@ impl<'a> Lower<'a> {
     /// the corners p, q, r its three loads give is (p - q) x (r - q) (q its triangle's first
     /// corner, p the second, r the third): here -A x (B - A) = -n, facing the ray's origin as
     /// a front face's does, which the title then turns by the hit kind. A direction of no
-    /// length (or not finite) gives three zero corners.
+    /// length (or not finite) makes n zero, and the basis of n = 0 is A = (1, 0, 0),
+    /// B = (0, 1, 0): the triangle of the direction +z, never three zero corners. With
+    /// `LEONIDA_RT_DEGENERATE_NORMAL` ([`sites::degenerate_normal`]) n is +z there
+    /// ([`unit_or_axis`]), which gives the same three corners.
     fn synthetic_triangle(&mut self, c: usize, rq: V) -> [V; 9] {
         let f32t = self.s.t.f32;
         let zero = self.s.m.f32(0);
@@ -446,6 +461,8 @@ impl<'a> Lower<'a> {
             let v = self.s.m.select(c, valid, v, zero);
             self.s.m.bin(c, Bin::Mul, v, scale)
         });
+        // (`LEONIDA_RT_DEGENERATE_NORMAL`: a direction of no length or not finite takes +z)
+        let n = unit_or_axis(&mut self.s, c, n, valid, sites::degenerate_normal());
         // sign = n.z >= 0 ? 1 : -1; a = -1 / (sign + n.z); b = n.x n.y a;
         // A = (1 + sign n.x^2 a, sign b, -sign n.x); B = (b, sign + n.y^2 a, -n.y)
         let nonnegative = self.s.m.cmp(c, pred::OGE, n[2], zero);
@@ -816,10 +833,11 @@ impl<'a> Lower<'a> {
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(d, pred::EQ, status, one);
-        // With [`sites::committed_guard`] (an Intel card under Windows) the committed
-        // hit's getters are in a block of their own that only a committed triangle hit
-        // enters, and a miss takes its values at the join; elsewhere they are read in `d`
-        // whatever the status, and the fields are selected after.
+        // With [`sites::committed_guard`] (an Intel card under Windows, and every host with
+        // `LEONIDA_RT_COMMITTED_GUARD`) the committed hit's getters are in a block of their
+        // own that only a committed triangle hit enters, and a miss takes its values at the
+        // join; elsewhere they are read in `d` whatever the status, and the fields are
+        // selected after.
         let guarded = sites::committed_guard();
         let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
         let hit_blocks = guarded.then(|| {
@@ -971,6 +989,69 @@ impl<'a> Lower<'a> {
     }
 }
 
+/// The squared length of the corners' normal at or below which [`real_triangle_valid`] takes
+/// the triangle as one with no normal: well above the subnormals a host flushes to zero, where
+/// the program's `v_rsq` of it is still finite.
+const LEAST_NORMAL2: f32 = 1.0e-30;
+
+/// In block `block`, whether the nine floats of corners in the order of the loads' elements
+/// (p, q, r: [`sites::Field::TriangleVertex`] 0, 3, 6) make a normal the program can normalize:
+/// every coordinate finite (`x - x` is NaN only for an infinite or NaN `x`), and the program's
+/// normal (p - q) x (r - q) of a squared length above [`LEAST_NORMAL2`] and finite (false
+/// where it is NaN).
+fn real_triangle_valid(s: &mut crate::emit::shader::Shader, block: usize, c: &[V; 9]) -> V {
+    let zero = s.m.f32(0);
+    let mut spread = zero;
+    for &x in c {
+        let d = s.m.bin(block, Bin::Sub, x, x);
+        spread = s.m.bin(block, Bin::Add, spread, d);
+    }
+    let finite = s.m.cmp(block, pred::ORD, spread, spread);
+    let edge = |s: &mut crate::emit::shader::Shader, from: usize, k: usize| s.m.bin(block, Bin::Sub, c[from + k], c[3 + k]);
+    let a: [V; 3] = std::array::from_fn(|k| edge(s, 0, k));
+    let b: [V; 3] = std::array::from_fn(|k| edge(s, 6, k));
+    let mut len2 = zero;
+    for (i, j) in [(1, 2), (2, 0), (0, 1)] {
+        let ab = s.m.bin(block, Bin::Mul, a[i], b[j]);
+        let ba = s.m.bin(block, Bin::Mul, a[j], b[i]);
+        let n = s.m.bin(block, Bin::Sub, ab, ba);
+        let square = s.m.bin(block, Bin::Mul, n, n);
+        len2 = s.m.bin(block, Bin::Add, len2, square);
+    }
+    let least = s.m.f32(LEAST_NORMAL2.to_bits());
+    let infinity = s.m.f32(f32::INFINITY.to_bits());
+    let above = s.m.cmp(block, pred::OGT, len2, least);
+    let below = s.m.cmp(block, pred::OLT, len2, infinity);
+    let normal = s.m.bin(block, Bin::And, above, below);
+    s.m.bin(block, Bin::And, finite, normal)
+}
+
+/// The corners `real` read from the host's copy, in block `block`: with `on`
+/// (`LEONIDA_RT_DEGENERATE_NORMAL`, [`sites::degenerate_normal`]) the stand-in's (`stand_in`,
+/// [`Lower::synthetic_triangle`], from a block before it) where they make no normal
+/// ([`real_triangle_valid`]); off, `real` itself and nothing emitted.
+fn guard_corners(s: &mut crate::emit::shader::Shader, block: usize, real: [V; 9], stand_in: [V; 9], on: bool) -> [V; 9] {
+    if !on {
+        return real;
+    }
+    let valid = real_triangle_valid(s, block, &real);
+    std::array::from_fn(|k| s.m.select(block, valid, real[k], stand_in[k]))
+}
+
+/// The unit direction `n` of [`Lower::synthetic_triangle`], in block `c`: with `on`
+/// (`LEONIDA_RT_DEGENERATE_NORMAL`) +z where the direction was not `valid` (of no length or not
+/// finite, `n` then zero); off, `n` itself and nothing emitted. The corners do not change: the
+/// basis of a zero `n` is already that of +z (`Lower::synthetic_triangle`): this changes the
+/// emitted code, not its result.
+fn unit_or_axis(s: &mut crate::emit::shader::Shader, c: usize, n: [V; 3], valid: V, on: bool) -> [V; 3] {
+    if !on {
+        return n;
+    }
+    let (zero, one) = (s.m.f32(0), s.m.f32(1.0f32.to_bits()));
+    let axis = [zero, zero, one];
+    std::array::from_fn(|k| s.m.select(c, valid, n[k], axis[k]))
+}
+
 fn heap_rtas_valid(s: &mut crate::emit::shader::Shader, block: usize, index: V, marker: V, limit: u32) -> V {
     let structure = s.m.i32(crate::emit::SHIFT_STRUCTURE);
     let set = s.m.bin(block, Bin::And, marker, structure);
@@ -1100,6 +1181,10 @@ mod ray_valid_tests {
                     constants = values.len();
                     return;
                 }
+                // (the float arithmetic of `real_triangle_valid`: no test here adds integers)
+                (12, 2) if ops[2] == Bin::Add as u64 => (f(0) + f(1)).to_bits(),
+                (12, 2) if ops[2] == Bin::Sub as u64 => (f(0) - f(1)).to_bits(),
+                (12, 2) if ops[2] == Bin::Mul as u64 => (f(0) * f(1)).to_bits(),
                 (12, 2) if ops[2] == Bin::And as u64 => read(0) & read(1),
                 (12, 2) if ops[2] == Bin::Xor as u64 => read(0) ^ read(1),
                 (12, 2) if ops[2] == Bin::AShr as u64 => ((read(0) as i32) >> (read(1) & 31)) as u32,
@@ -1109,6 +1194,7 @@ mod ray_valid_tests {
                 (12, 28) if ops[2] == u64::from(pred::IUGE) => u32::from(read(0) >= read(1)),
                 (12, 28) if ops[2] == u64::from(pred::SLE) => u32::from((read(0) as i32) <= (read(1) as i32)),
                 (12, 28) if ops[2] == u64::from(pred::OGT) => u32::from(f(0) > f(1)),
+                (12, 28) if ops[2] == u64::from(pred::OLT) => u32::from(f(0) < f(1)),
                 (12, 28) if ops[2] == u64::from(pred::ORD) => u32::from(!f(0).is_nan() && !f(1).is_nan()),
                 (12, 29) => read(usize::from(read(2) == 0)),
                 (12, 10) => return,
@@ -1133,6 +1219,103 @@ mod ray_valid_tests {
                 let at_cap = proceed_at_cap(s, block, count);
                 (at_cap, at_cap)
             }).0, expected);
+        }
+    }
+
+    /// [`guard_corners`] of the copy's corners `real` (in the loads' order) against a stand-in
+    /// of three distinct corners, `on` or not: the nine floats it gives, and the instructions
+    /// it emitted.
+    fn guarded(real: [f32; 9], on: bool) -> ([f32; 9], usize) {
+        let stand_in: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let mut out = [0.0f32; 9];
+        let mut emitted = 0;
+        for k in 0..9 {
+            let mut count = 0;
+            let bits = eval(false, |s, c| {
+                let r = real.map(|x| s.m.f32(x.to_bits()));
+                let st = stand_in.map(|x| s.m.f32(x.to_bits()));
+                // (the instructions between two marks)
+                let t = s.m.bool(true);
+                let mark = |s: &mut Shader| match s.m.bin(c, Bin::And, t, t) {
+                    V::Inst(i) => i as usize,
+                    _ => unreachable!(),
+                };
+                let before = mark(s);
+                let g = guard_corners(s, c, r, st, on);
+                count = mark(s) - before - 1;
+                if !on {
+                    assert_eq!(g, r, "off, the copy's corners themselves");
+                }
+                // (a constant through a select the evaluator can read)
+                let v = s.m.select(c, t, g[k], g[k]);
+                (v, v)
+            })
+            .0;
+            out[k] = f32::from_bits(bits);
+            emitted = count;
+        }
+        (out, emitted)
+    }
+
+    /// Off, nothing is emitted and the copy's corners stay, whatever they are; on, a triangle
+    /// with a normal keeps its corners and one with none (all three corners on a line, two
+    /// alike, of no size, a corner infinite or NaN, or a normal whose squared length is
+    /// 1e-30 or less) gets the stand-in's.
+    #[test]
+    fn degenerate_corners_take_the_stand_in_only_with_the_switch() {
+        let stand_in: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let good: [f32; 9] = [0.0, 1.0, 5.0, 1.0, -1.0, 5.0, -1.0, -1.0, 5.0];
+        let tiny: [f32; 9] = [1.0e-3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0e-3, 0.0];
+        let bad: [[f32; 9]; 6] = [
+            [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+            [3.0, 4.0, 5.0, 3.0, 4.0, 5.0, 7.0, 1.0, 2.0],
+            [0.0; 9],
+            [f32::INFINITY, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [0.0, f32::NAN, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [1.0e-16, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0e-16, 0.0],
+        ];
+        for real in bad.into_iter().chain([good, tiny]) {
+            let (out, emitted) = guarded(real, false);
+            assert_eq!(emitted, 0);
+            assert_eq!(out.map(f32::to_bits), real.map(f32::to_bits));
+        }
+        for real in [good, tiny] {
+            let (out, emitted) = guarded(real, true);
+            assert!(emitted > 0);
+            assert_eq!(out.map(f32::to_bits), real.map(f32::to_bits), "{real:?} lost its corners");
+        }
+        for real in bad {
+            assert_eq!(guarded(real, true).0, stand_in, "{real:?} kept its corners");
+        }
+    }
+
+    /// [`unit_or_axis`]: off, the direction as it is and nothing emitted; on, a valid one kept
+    /// and an invalid one (given as zero) made +z.
+    #[test]
+    fn a_direction_of_no_length_takes_an_axis_only_with_the_switch() {
+        let n = [0.6f32, 0.0, -0.8];
+        for (valid, on, expected) in [
+            (true, false, n),
+            (false, false, [0.0; 3]),
+            (true, true, n),
+            (false, true, [0.0, 0.0, 1.0]),
+        ] {
+            let given = if valid { n } else { [0.0; 3] };
+            for k in 0..3 {
+                let bits = eval(false, |s, c| {
+                    let v = given.map(|x| s.m.f32(x.to_bits()));
+                    let ok = s.m.bool(valid);
+                    let t = s.m.bool(true);
+                    let out = unit_or_axis(s, c, v, ok, on);
+                    if !on {
+                        assert_eq!(out, v);
+                    }
+                    let r = s.m.select(c, t, out[k], out[k]);
+                    (r, r)
+                })
+                .0;
+                assert_eq!(f32::from_bits(bits), expected[k], "valid {valid}, on {on}, element {k}");
+            }
         }
     }
 
@@ -1229,13 +1412,13 @@ mod ray_valid_tests {
 }
 #[cfg(test)]
 mod tests {
-    /// [`super::Lower::synthetic_triangle`]'s corners, as floats.
+    /// [`super::Lower::synthetic_triangle`]'s corners, as floats: a direction of no length or
+    /// not finite gives n zero, as the emitted selects do, not three zero corners.
     fn corners(direction: [f32; 3]) -> [[f32; 3]; 3] {
         let len2: f32 = direction.iter().map(|v| v * v).sum();
-        if !(len2 > 0.0 && len2 < f32::INFINITY) {
-            return [[0.0; 3]; 3];
-        }
-        let n = direction.map(|v| v * len2.max(1.0e-30).sqrt().recip());
+        let valid = len2 > 0.0 && len2 < f32::INFINITY;
+        let scale = if valid { len2.max(1.0e-30).sqrt().recip() } else { 0.0 };
+        let n = direction.map(|v| if valid { v * scale } else { 0.0 });
         let sign = if n[2] >= 0.0 { 1.0 } else { -1.0 };
         let a = -1.0 / (sign + n[2]);
         let b = n[0] * n[1] * a;
@@ -1268,6 +1451,14 @@ mod tests {
         assert!(dot(normal, [0.0, 0.0, 1.0]) < 0.0);
     }
 
+    /// The switch's key reaches the programs whose sites give the corners, and only those.
+    #[test]
+    fn the_programs_that_give_corners_are_found() {
+        assert!(!super::sites::gives_corners(0));
+        assert!((0..).map_while(super::sites::program_hash).any(super::sites::gives_corners));
+        assert!(!(0..).map_while(super::sites::program_hash).all(super::sites::gives_corners));
+    }
+
     /// The stand-in corners are finite, their edges from the first an orthonormal pair, and
     /// the title's normal from them, (p - q) x (r - q), faces the ray's origin.
     #[test]
@@ -1283,7 +1474,15 @@ mod tests {
             let n = d.map(|v| v / dot(d, d).sqrt());
             assert!((0..3).all(|k| (normal[k] + n[k]).abs() < 1.0e-4), "{normal:?} does not face the origin for {d:?}");
         }
-        assert!(corners([0.0; 3]).into_iter().flatten().all(|v| v == 0.0));
-        assert!(corners([f32::INFINITY, 0.0, 0.0]).into_iter().flatten().all(|v| v == 0.0));
+        // A direction of no length or not finite: the triangle of +z (n zero gives its basis),
+        // with a normal, never three zero corners.
+        let axis = corners([0.0, 0.0, 1.0]);
+        for d in [[0.0; 3], [f32::INFINITY, 0.0, 0.0], [f32::NAN, 1.0, 0.0], [f32::MAX, f32::MAX, 0.0]] {
+            let got = corners(d);
+            assert_eq!(got, axis, "{d:?}");
+            assert_eq!(got, [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], "{d:?}");
+            let [p, q, r] = got;
+            assert_eq!(cross(sub(p, q), sub(r, q)), [0.0, 0.0, -1.0], "{d:?}");
+        }
     }
 }

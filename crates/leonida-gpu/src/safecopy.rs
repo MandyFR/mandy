@@ -792,6 +792,48 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     copy_in_place(src, dst, len) == InPlace::Done
 }
 
+/// The most bytes from its start [`prefetch`] asks for of a range (and its
+/// last line): a table constant view's fill is mostly a few hundred bytes,
+/// and the processor's own stream prefetch follows a longer one.
+const PREFETCH_HEAD: usize = 512;
+
+/// The addresses of the cache lines [`prefetch`] asks for of `[src, src +
+/// len)`: an address every 64 bytes of its first [`PREFETCH_HEAD`] bytes,
+/// its last byte where that is in a line not asked yet, and the first byte
+/// of the next 4 KiB page where the range runs into it past those bytes
+/// (the processor's stream prefetch stops at a page's end). Every address
+/// lies in the range; at most 10.
+fn prefetch_lines(src: usize, len: usize) -> impl Iterator<Item = usize> {
+    let head = len.min(PREFETCH_HEAD);
+    let lines = (0..head).step_by(64).map(move |o| src.wrapping_add(o));
+    // (the line of the range's last byte, unless the head's last address is in it)
+    let end = src.wrapping_add(len.saturating_sub(1));
+    let head_end = src.wrapping_add(head.saturating_sub(1) / 64 * 64);
+    let last = (len != 0 && end / 64 != head_end / 64).then_some(end);
+    let to_page = 4096 - (src & 4095);
+    let page = (to_page < len && to_page >= head).then(|| src.wrapping_add(to_page));
+    lines.chain(last).chain(page)
+}
+
+/// Asks the processor to bring the start of `[src, src + len)` into its
+/// first-level cache (`prefetcht0`), for a copy of it some copies later.
+/// A hint only: it never faults, whatever the address (not mapped, a guard
+/// page, no access), and never consumes a guard page's one-shot fault; it
+/// writes nothing, and a copy that comes before the lines arrive only goes
+/// at its usual speed.
+pub(crate) fn prefetch(src: *const u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    for line in prefetch_lines(src as usize, len) {
+        // SAFETY: `prefetcht0` is a hint that reads no byte the program
+        // sees and never faults on any address.
+        unsafe {
+            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(line as *const i8);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (src, len);
+}
+
 /// How a copy in place with nothing asked first went ([`copy_in_place`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InPlace {
@@ -1297,5 +1339,52 @@ mod wide_tests {
             assert!(!operands.split_once(',').expect("two operands").1.contains("[rcx"), "{line}");
         }
         assert_eq!(body.matches("[rdx").count(), 17, "a load from the source for each store");
+    }
+}
+
+#[cfg(test)]
+mod prefetch_tests {
+    use super::{PREFETCH_HEAD, prefetch, prefetch_lines};
+
+    fn lines(src: usize, len: usize) -> Vec<usize> {
+        prefetch_lines(src, len).collect()
+    }
+
+    #[test]
+    fn every_line_asked_lies_in_the_range_and_its_ends_are_asked() {
+        for src in [0x1000usize, 0x1010, 0x1fc0, 0x1ff8, 0x2_0000 - 100] {
+            for len in [1usize, 8, 63, 64, 65, 200, 256, 511, 512, 513, 4096, 70_000] {
+                let asked = lines(src, len);
+                assert!(!asked.is_empty());
+                assert!(asked.len() <= 10, "{src:#x}+{len}: {} lines", asked.len());
+                assert!(asked.iter().all(|&a| a >= src && a < src + len), "{src:#x}+{len}: {asked:x?}");
+                assert_eq!(asked[0], src, "the first byte");
+                assert!(asked.iter().any(|&a| a / 64 == (src + len - 1) / 64), "{src:#x}+{len}: the last line");
+            }
+        }
+        assert!(lines(0x1000, 0).is_empty(), "nothing asked of an empty range");
+    }
+
+    #[test]
+    fn a_range_running_into_the_next_page_asks_its_first_line() {
+        // 0x1f00 + 1000 crosses 0x2000 past the head's bytes.
+        let asked = lines(0x1e00, 1000);
+        assert!(0x2000 - 0x1e00 >= PREFETCH_HEAD);
+        assert!(asked.contains(&0x2000), "{asked:x?}");
+        // Within the head already: not asked twice.
+        let asked = lines(0x1f80, 600);
+        assert_eq!(asked.iter().filter(|&&a| a == 0x2000).count(), 1, "{asked:x?}");
+        // A range inside one page asks no other.
+        assert!(lines(0x1000, 2000).iter().all(|&a| a < 0x2000));
+    }
+
+    #[test]
+    fn asking_never_faults_whatever_the_address() {
+        prefetch(std::ptr::null(), 4096);
+        prefetch(64 as *const u8, 1);
+        prefetch(0x7ff0_0000_0000 as *const u8, 100_000);
+        let bytes = vec![5u8; 300];
+        prefetch(bytes.as_ptr(), bytes.len());
+        assert_eq!(bytes, vec![5u8; 300], "nothing written");
     }
 }

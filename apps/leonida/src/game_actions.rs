@@ -16,10 +16,14 @@
 //!   `pause <0|1>`, `weather <n|name|free>`, `nudge <dx> <dy> <dz> [frames]`, `spawn <model name|0x key>` (a
 //!   vehicle of any model the title has, made by the spawn its vehicle cheats call), `god <0|1>` (the player
 //!   invincible, through the title's natives found by their handlers: `leonida_loader::natives`),
-//!   `teleport <x> <y> <z>` (the title's own teleport, SET_ENTITY_COORDS, in the world's coordinates; the menu's
+//!   `lookpush <x> <y> <secs>` (the right stick pushed, -1..1 each, for that long: a turning speed, 0 s
+//!   keeps it until the next push), `teleport <x> <y> <z>` (the title's own teleport, SET_ENTITY_COORDS, in the world's coordinates; the menu's
 //!   Teleport page goes there too), `lift <metres>` (that far above the player's place in the world),
 //!   `action <menu id>` (a menu action, such as `action weapons.all`) and
 //!   `native <0x hash> [slots]` (any native, its results into the log: the arguments are the asker's).
+//!   `menu <menu id> [value]` gives any item of the menu a value as its keys would, `check` logs the items that
+//!   cannot be done.
+//! - `LEONIDA_GAME_ACTIONS_FILE=<path>` does the lines added to that file as they come, the same commands.
 //! - `LEONIDA_GAME_ACTIONS_WARP=1` lets a teleport write the ped's position on the title's thread: an
 //!   experiment, the title's own function for moving a ped was not found.
 //!
@@ -28,7 +32,7 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -40,8 +44,11 @@ use crate::out::{say, say_err};
 use crate::player::mem;
 
 mod effects;
+mod flight;
+mod peds;
 mod placed;
 mod weapons;
+mod world;
 
 /// The title's deferred call takes four words: what the function is given, the function, how its argument is
 /// copied into the queue and how the copy is dropped (the pattern of `Site::Defer` fills them in that order).
@@ -110,8 +117,17 @@ pub enum Request {
     },
     /// What the runtime sees of the title, into the log.
     Info,
+    /// A push on the right stick, each axis in -1..=1 (relative: a speed of turning, not an angle), held for so
+    /// many seconds, then ended.
+    LookPush {
+        x: f32,
+        y: f32,
+        seconds: f32,
+    },
     /// A trainer action done by natives ([`effects`]), by its index there.
     Effect(usize),
+    /// One weapon, by its item's hash (`leonida_menu::weapons`).
+    Weapon(u32),
     /// A trainer toggle ([`effects`]) set on or off, by its menu id (for tests: the menu sets it itself).
     Toggle(String, bool),
 }
@@ -143,6 +159,29 @@ static BROKEN: AtomicBool = AtomicBool::new(false);
 /// The wanted level last seen (-1: not yet), and whether the menu wants it read again.
 static WANTED: AtomicI32 = AtomicI32::new(-1);
 static SAMPLE: AtomicBool = AtomicBool::new(false);
+/// The wanted level the menu asked for last, and when: the title takes it some updates later.
+static WANTED_ASKED: Mutex<Option<(i32, Instant)>> = Mutex::new(None);
+/// How long the level asked for is shown while the title still says another.
+const WANTED_WAIT: Duration = Duration::from_secs(3);
+
+/// Shows the wanted level the title says, but for one asked for that it has not taken yet: shown, the old one came
+/// back for a moment, and the next press counted from it.
+fn wanted_seen(level: i32) {
+    let mut asked = WANTED_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((on_its_way, since)) = *asked {
+        if level != on_its_way && since.elapsed() < WANTED_WAIT {
+            return;
+        }
+        *asked = None;
+    }
+    WANTED.store(level, Ordering::Relaxed);
+}
+
+/// Shows `level` at once, as the menu asks for it.
+fn wanted_asked(level: i32) {
+    *WANTED_ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some((level, Instant::now()));
+    WANTED.store(level, Ordering::Relaxed);
+}
 /// God mode as last asked, and the update it was last given to the title at: kept up (a ped made anew, after a
 /// death or a switch of character, is not invincible).
 static GOD: AtomicBool = AtomicBool::new(false);
@@ -154,6 +193,13 @@ static WORLD: Mutex<Option<[f32; 3]>> = Mutex::new(None);
 static WORLD_AT: AtomicU64 = AtomicU64::new(0);
 const WORLD_EVERY: u64 = 15;
 static CLOCK_SYNC: AtomicBool = AtomicBool::new(false);
+/// The time of day the clock is held at. The title's own switch does not hold it (the clock went on with its byte
+/// set, 2026-12-16), so the time is given again while this is on.
+static CLOCK_HELD: Mutex<Option<(i32, i32, i32)>> = Mutex::new(None);
+
+fn clock_held() -> Option<(i32, i32, i32)> {
+    *CLOCK_HELD.lock().unwrap_or_else(|e| e.into_inner())
+}
 /// The position a warp holds, and for how many more frames.
 static WARP: Mutex<Option<([f32; 3], u32)>> = Mutex::new(None);
 /// The deferred call copies four bytes of this; what they are does not matter.
@@ -241,6 +287,8 @@ const SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
 /// a ped's reference (two slots); it resets the ped's wanted state.
 const SET_ENTITY_COORDS: u64 = 0xF9F5_FD94_F97B_C258;
 const CLEAR_PLAYER_WANTED_LEVEL: u64 = 0x6D73_8559_B1B4_6693;
+/// VI_RAISE_PLAYER_WANTED_LEVEL (Ped player, int level): never lowers.
+const RAISE_PLAYER_WANTED_LEVEL: u64 = 0x88C9_7E5E_37D8_2C5F;
 /// GET_ENTITY_COORDS: an entity's reference (two slots) and a flag; its place in the world as four floats (two
 /// slots). The title keeps an entity's place at +0x70 relative to an origin of its own, which this native turns into
 /// the world's coordinates SET_ENTITY_COORDS takes: a place read at +0x70 and set through the native was elsewhere
@@ -482,6 +530,8 @@ fn give_up(
     if let_model_go {
         let_go(wait.key);
     }
+    // Seen after over a hundred different models in one run (2026-12-16); each loads in a run of its own.
+    leonida_menu::knobs::tell("The game could not load this model now: try again in a moment.", true);
     format!(
         "update {frame}: vehicle {:#018x} not spawned: model not reported loaded after {} updates \
          (the title's spawn would wait for it inside the title's update)",
@@ -789,6 +839,10 @@ fn index_of(hashes: &[u32], hash: u32) -> Option<usize> {
 enum Command {
     Do(Request),
     WeatherNamed(String),
+    /// An item of the menu by its id, and the value its keys would give it.
+    Menu(String, Option<f64>),
+    /// Every item of the menu that cannot be done now, into the log.
+    Check,
 }
 
 fn parse_command(text: &str) -> Result<Command, String> {
@@ -813,6 +867,16 @@ fn parse_command(text: &str) -> Result<Command, String> {
     };
     Ok(Command::Do(match name {
         "info" => Request::Info,
+        "lookpush" => {
+            let (x, y, seconds) = (float(0)?, float(1)?, float(2)?);
+            if !(-1.0..=1.0).contains(&x) || !(-1.0..=1.0).contains(&y) {
+                return Err("lookpush: x and y are from -1 to 1".into());
+            }
+            if !(0.0..=60.0).contains(&seconds) {
+                return Err("lookpush: the seconds are from 0 to 60".into());
+            }
+            Request::LookPush { x, y, seconds }
+        }
         "cheat" => Request::Cheat(u32::try_from(int(0)?).map_err(|_| "cheat: a number from 0 on")?),
         "wanted" => Request::Wanted(int(0)?),
         "time" => Request::Time {
@@ -890,8 +954,106 @@ fn parse_command(text: &str) -> Result<Command, String> {
                 args,
             }
         }
+        "menu" => {
+            let id = rest.first().ok_or("menu: an item's id, and its value")?;
+            let value = if rest.len() > 1 { Some(f64::from(float(1)?)) } else { None };
+            return Ok(Command::Menu((*id).to_owned(), value));
+        }
+        "check" => return Ok(Command::Check),
         _ => return Err(format!("{name}: not a command")),
     }))
+}
+
+/// What the menu gives item `id` for `value`: by the item's kind, as the menu itself would.
+fn menu_value(id: &str, value: Option<f64>) -> Result<Value, String> {
+    use leonida_menu::model::Kind;
+    let kind = leonida_menu::tree::pages().into_iter().flat_map(|p| p.items).find(|i| i.id == id).map(|i| i.kind);
+    let given = || value.ok_or_else(|| format!("menu: {id} takes a value"));
+    Ok(match kind.ok_or_else(|| format!("menu: {id} is not an item"))? {
+        Kind::Toggle => Value::Bool(given()? != 0.0),
+        Kind::Number { .. } => Value::Number(given()?),
+        Kind::Choice(_) => Value::Index(given()? as usize),
+        _ => Value::None,
+    })
+}
+
+/// Does a command of a test: queued for the title's thread, or given to the menu's own hook as a key press would.
+fn run_command(command: Command) {
+    let request = match command {
+        Command::Do(request) => request,
+        Command::WeatherNamed(name) => {
+            let found = GAME.get().and_then(Game::weather).and_then(|w| index_of(&w.hashes, joaat(&name)));
+            match found {
+                Some(index) => Request::Weather(index as u32),
+                None => return log(&format!("the title has no weather type named {name}")),
+            }
+        }
+        Command::Menu(id, value) => {
+            let can = available(&id);
+            let done = match can {
+                Some(Err(why)) => format!("cannot be done: {why}"),
+                // As the menu does: the player's own teleports.
+                None => {
+                    use leonida_menu::actions::GameActions;
+                    let mut player = leonida_menu::actions::Player;
+                    // The player's own positions are on no page until it opens.
+                    let made = ["teleport.slot.", "teleport.forget.", "teleport.save_as"].iter().any(|start| id.starts_with(start));
+                    let item = if made {
+                        Some((leonida_menu::shelf::lasting(&id), Ok(Value::None)))
+                    } else {
+                        let known = leonida_menu::tree::pages().into_iter().flat_map(|p| p.items).find(|i| i.id == id);
+                        known.map(|item| (item.id, menu_value(&id, value)))
+                    };
+                    match item {
+                        Some((id, Ok(value))) => format!("{:?}", player.available(id).and_then(|()| player.apply(id, value))),
+                        _ => "not an item".to_owned(),
+                    }
+                }
+                Some(Ok(())) => match menu_value(&id, value) {
+                    Ok(value) => format!("{:?}", apply(&id, value)),
+                    Err(why) => why,
+                },
+            };
+            return log(&format!("menu {id} {value:?}: {done}"));
+        }
+        Command::Check => {
+            for item in leonida_menu::tree::pages().into_iter().flat_map(|p| p.items) {
+                if !item.id.is_empty() && !item.id.starts_with("go.") {
+                    match available(item.id) {
+                        Some(Ok(())) => {}
+                        Some(Err(why)) => log(&format!("check {}: {why}", item.id)),
+                        None => log(&format!("check {}: nothing of the title's stands behind it", item.id)),
+                    }
+                }
+            }
+            return log("check done");
+        }
+    };
+    log(&format!("asking {request:?} (updates so far: {})", FRAMES.load(Ordering::Relaxed)));
+    ask(request);
+}
+
+/// `LEONIDA_GAME_ACTIONS_FILE`: the lines added to that file are commands, done as they come (a test that looks at
+/// what each did before it asks the next).
+fn follow_file(path: PathBuf) {
+    let mut done = std::fs::metadata(&path).map_or(0, |m| m.len() as usize);
+    let spawned = std::thread::Builder::new().name("leonida-game-actions-file".into()).spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let Ok(text) = std::fs::read(&path) else { continue };
+        done = done.min(text.len());
+        let Some(end) = text[done..].iter().rposition(|b| *b == b'\n') else { continue };
+        let new = String::from_utf8_lossy(&text[done..done + end]).into_owned();
+        done += end + 1;
+        for line in new.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            match parse_command(line) {
+                Ok(command) => run_command(command),
+                Err(why) => log(&format!("{line}: {why}")),
+            }
+        }
+    });
+    if spawned.is_err() {
+        log("the commands' file could not be followed");
+    }
 }
 
 /// `LEONIDA_GAME_ACTIONS_RUN`: `<seconds>:<command>` parts between `;`, in the order given.
@@ -995,7 +1157,6 @@ const WANTED_SITES: &[Site] = &[
     Site::PlayerPed,
 ];
 const CLOCK_SITES: &[Site] = &[Site::ClockSet, Site::ClockTime];
-const PAUSE_SITES: &[Site] = &[Site::ClockPaused];
 const WEATHER_SITES: &[Site] = &[
     Site::WeatherForce,
     Site::WeatherClear,
@@ -1171,8 +1332,15 @@ impl Game {
                     }
                 }
                 // SAFETY: forwarded from this function's contract.
-                let after = unsafe { self.wanted_level(ped) }.unwrap_or(-1);
-                WANTED.store(after, Ordering::Relaxed);
+                let mut after = unsafe { self.wanted_level(ped) }.unwrap_or(-1);
+                // The first star is not always taken by the cheats' function: the native the scripts raise it with.
+                if after < level && self.natives.find(RAISE_PLAYER_WANTED_LEVEL).is_some() {
+                    // SAFETY: the player's two slots, then an int.
+                    unsafe { self.on_player(RAISE_PLAYER_WANTED_LEVEL, &[level as u64]) }?;
+                    // SAFETY: forwarded from this function's contract.
+                    after = unsafe { self.wanted_level(ped) }.unwrap_or(-1);
+                }
+                wanted_seen(after);
                 Ok(format!("wanted level {now} -> {level} asked, now {after}"))
             }
             Request::Time {
@@ -1187,6 +1355,10 @@ impl Game {
                     return Err(missing.into());
                 };
                 let before = self.clock();
+                // A time given while the clock is held is the one it is held at.
+                if let Some(held) = CLOCK_HELD.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    *held = (hour, minute, second);
+                }
                 let set: unsafe extern "win64" fn(i32, i32, i32) =
                     // SAFETY: the address of the title's function, found by its pattern.
                     unsafe { std::mem::transmute(set) };
@@ -1224,10 +1396,11 @@ impl Game {
                 }
             }
             Request::ClockPaused(paused) => {
-                let at = self.at(Site::ClockPaused).ok_or(missing)?;
-                // The title's own setter is this one store.
-                if !mem::write(at, &[u8::from(paused)]) {
-                    return Err("the clock's switch could not be written".into());
+                let held = if paused { Some(self.clock().ok_or("the clock does not read")?) } else { None };
+                *CLOCK_HELD.lock().unwrap_or_else(|e| e.into_inner()) = held;
+                // The title's own switch as well: its setter is this one store.
+                if let Some(at) = self.at(Site::ClockPaused) {
+                    mem::write(at, &[u8::from(paused)]);
                 }
                 Ok(format!(
                     "clock {}",
@@ -1391,8 +1564,11 @@ impl Game {
             }
             // SAFETY: forwarded from this function's contract.
             Request::Info => Ok(unsafe { self.info(frame) }),
+            Request::LookPush { x, y, seconds } => Ok(look_push(x, y, seconds)),
             // SAFETY: forwarded from this function's contract.
             Request::Effect(index) => unsafe { effects::run(self, index) },
+            // SAFETY: forwarded from this function's contract.
+            Request::Weapon(hash) => unsafe { weapons::give_one(self, hash) },
             Request::Toggle(ref id, on) => effects::set(id, on).ok_or_else(|| format!("{id} is not a menu toggle")),
         }
     }
@@ -1813,6 +1989,7 @@ impl Game {
         // The global `player_context` reads: the vehicle the player is in, null on foot.
         let vehicle = self.at(Site::PlayerVehicle).and_then(mem::read_u64);
         let _ = writeln!(s, "  player's vehicle {vehicle:x?}");
+        let _ = writeln!(s, "  {}", camera_line());
         // SAFETY: forwarded from this function's contract.
         let wanted = ped.and_then(|ped| unsafe { self.wanted_level(ped) });
         let _ = writeln!(s, "  wanted level {wanted:?}, clock {:?}", self.clock());
@@ -1911,7 +2088,7 @@ impl Game {
         {
             // SAFETY: forwarded from this function's contract.
             let level = unsafe { self.wanted_level(ped) }.unwrap_or(-1);
-            WANTED.store(level, Ordering::Relaxed);
+            wanted_seen(level);
         }
         if WORLD_ON.load(Ordering::Relaxed)
             && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY
@@ -1936,11 +2113,19 @@ impl Game {
         unsafe { placed::step(self, frame) };
         // SAFETY: forwarded from this function's contract.
         unsafe { effects::enter_spawned(self, frame) };
-        if CLOCK_SYNC.load(Ordering::Relaxed) && self.sites.has(CLOCK_SITES) {
-            let (hour, minute, second) = local_time();
+        // SAFETY: forwarded from this function's contract.
+        unsafe { peds::step(self, frame) };
+        // SAFETY: forwarded from this function's contract.
+        unsafe { weapons::step(self, frame) };
+        // SAFETY: forwarded from this function's contract.
+        unsafe { world::step(self) };
+        let sync = CLOCK_SYNC.load(Ordering::Relaxed);
+        let wanted = if sync { Some(local_time()) } else { clock_held() };
+        if let Some((hour, minute, second)) = wanted.filter(|_| self.sites.has(CLOCK_SITES)) {
+            // The PC's clock moves with the title's: a minute apart is close enough. A held one does not move at all.
             if self
                 .clock()
-                .is_some_and(|(h, m, _)| (h, m) != (hour, minute))
+                .is_some_and(|(h, m, s)| (h, m) != (hour, minute) || (!sync && s != second))
             {
                 // SAFETY: forwarded from this function's contract.
                 let _ = unsafe {
@@ -1994,11 +2179,14 @@ fn work_waits(frame: u64) -> bool {
         // A script reads the spawned vehicle: kept up as the rest.
         || (frame.is_multiple_of(30) && SPAWNED.try_lock().is_ok_and(|s| s.wanted))
         // What is kept up is looked at twice a second or so.
-        || (frame.is_multiple_of(30) && CLOCK_SYNC.load(Ordering::Relaxed))
+        || (frame.is_multiple_of(30) && (CLOCK_SYNC.load(Ordering::Relaxed) || clock_held().is_some()))
         || (GOD.load(Ordering::Relaxed) && frame >= GOD_AT.load(Ordering::Relaxed) + GOD_EVERY)
         || (WORLD_ON.load(Ordering::Relaxed) && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY)
         || effects::waits(frame)
         || placed::waits()
+        || peds::waits(frame)
+        || weapons::waits(frame)
+        || world::waits()
 }
 
 /// How many of the title's updates apart god mode is given to the player again while it is on.
@@ -2125,6 +2313,7 @@ fn script_command(text: &str) -> Result<(), String> {
                 found.ok_or_else(|| format!("the title has no weather type named {name}"))? as u32,
             )
         }
+        Command::Menu(..) | Command::Check => return Err("menu and check are for tests, not for a script".into()),
     };
     let spawn = matches!(request, Request::Spawn(_));
     if spawn {
@@ -2188,6 +2377,12 @@ fn script_spawned() -> Option<[u64; 2]> {
 }
 
 fn script_look(x: f32, y: f32) {
+    // A newer push of a script ends an older `lookpush`'s timer's effect.
+    LOOK_PUSH.fetch_add(1, Ordering::Relaxed);
+    set_look(x, y);
+}
+
+fn set_look(x: f32, y: f32) {
     let axis = |v: f32| {
         if v.is_finite() {
             v.clamp(-1.0, 1.0)
@@ -2196,6 +2391,81 @@ fn script_look(x: f32, y: f32) {
         }
     };
     leonida_hle::modules::gameinput::set_scripted_look(axis(x), axis(y));
+}
+
+/// The push [`look_push`] made last, so that an older one's end does not end a newer one.
+static LOOK_PUSH: AtomicU64 = AtomicU64::new(0);
+
+/// `lookpush`: the right stick pushed by `x`, `y` for `seconds`, then back to none, by the same push a script's
+/// `leonida.look` makes. Zero seconds leaves it until the next `lookpush` (or `leonida.look`) ends it.
+fn look_push(x: f32, y: f32, seconds: f32) -> String {
+    let id = LOOK_PUSH.fetch_add(1, Ordering::Relaxed) + 1;
+    set_look(x, y);
+    if seconds > 0.0 {
+        let wait = Duration::from_secs_f32(seconds);
+        let spawned = std::thread::Builder::new()
+            .name("leonida-look-push".into())
+            .spawn(move || {
+                std::thread::sleep(wait);
+                if LOOK_PUSH.load(Ordering::Relaxed) == id {
+                    set_look(0.0, 0.0);
+                    log(&format!("lookpush {id}: ended"));
+                }
+            });
+        if spawned.is_err() {
+            set_look(0.0, 0.0);
+            return "lookpush: the timer thread could not be started, no push made".into();
+        }
+    }
+    format!("lookpush {id}: right stick ({x}, {y}) for {seconds} s")
+}
+
+/// The back row of the camera matrix as the render side last read it (the bits of three floats), and the count
+/// of reads (0: never read). The angles are worked out by `info`, not on the render thread.
+static CAMERA_BACK: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+static CAMERA_READS: AtomicU64 = AtomicU64::new(0);
+
+/// Heading and tilt, in degrees, of a camera matrix (rows right, up, back and position, a camera-space point times
+/// the matrix is the world point). The view direction is minus the back row. Convention, to confirm in the game:
+/// world Z is up, heading is clockwise from world +Y seen from above ([0, 360): +X is 90), tilt is positive
+/// looking up (-90 to 90). `None` for a matrix with no usable direction.
+fn view_angles(matrix: &[[f32; 4]; 4]) -> Option<(f32, f32)> {
+    let back = matrix[2];
+    let (fx, fy, fz) = (-back[0], -back[1], -back[2]);
+    let len = (fx * fx + fy * fy + fz * fz).sqrt();
+    if !len.is_finite() || len < 1.0e-3 {
+        return None;
+    }
+    // Straight up or down has no heading: 0, not whatever the signs of two zeros make of atan2.
+    let heading = if fx.hypot(fy) < 1.0e-6 { 0.0 } else { fx.atan2(fy).to_degrees().rem_euclid(360.0) };
+    let tilt = (fz / len).clamp(-1.0, 1.0).asin().to_degrees();
+    Some((heading, tilt))
+}
+
+/// Kept for `info`, from the render thread: three stores, and nothing while the game actions are off.
+pub fn note_camera(matrix: &[[f32; 4]; 4]) {
+    if GAME.get().is_none() {
+        return;
+    }
+    for (slot, v) in CAMERA_BACK.iter().zip(matrix[2]) {
+        slot.store(v.to_bits(), Ordering::Relaxed);
+    }
+    CAMERA_READS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `info`'s line for the camera.
+fn camera_line() -> String {
+    if CAMERA_READS.load(Ordering::Relaxed) == 0 {
+        return "camera: not read".into();
+    }
+    let back = CAMERA_BACK.each_ref().map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+    let matrix = [[0.0; 4], [0.0; 4], [back[0], back[1], back[2], 0.0], [0.0; 4]];
+    match view_angles(&matrix) {
+        Some((heading, tilt)) => format!(
+            "camera: heading {heading:.1} deg (clockwise from +Y, Z up), tilt {tilt:.1} deg (up positive), as the last frame drawn"
+        ),
+        None => "camera: read, but its direction is not usable".into(),
+    }
 }
 
 /// `leonida.exit(seconds)`: from a thread of ours, so that what the script wrote is on disk by then.
@@ -2255,7 +2525,12 @@ pub fn warp(to: [f32; 3], hold_ms: u32) -> Option<Result<String, String>> {
         .all(|&hash| game.natives.find(hash).is_some())
     {
         return Some(game.ready(&[], true).map(|()| {
-            ask(Request::Teleport { to });
+            // Held there until the ground is loaded, the vehicle driven with the player.
+            if flight::can_arrive(game) {
+                flight::arrive(to, false);
+            } else {
+                ask(Request::Teleport { to });
+            }
             format!(
                 "asked the title to set the player at ({:.1}, {:.1}, {:.1})",
                 to[0], to[1], to[2]
@@ -2279,6 +2554,9 @@ pub fn on() -> bool {
 
 fn available(id: &str) -> Option<Result<(), String>> {
     let game = GAME.get()?;
+    if leonida_menu::weapons::find(id).is_some() {
+        return effects::available(game, "weapons.all");
+    }
     Some(match id {
         "player.heal" => game.ready(CHEAT_SITES, true),
         "player.god" => game.ready(&[], true).and_then(|()| {
@@ -2292,16 +2570,23 @@ fn available(id: &str) -> Option<Result<(), String>> {
         }),
         id if SPAWNS.contains(&id) || id.starts_with("spawn.v.") => game.ready(CHEAT_SITES, true),
         "player.wanted" | "player.clear_wanted" => game.ready(WANTED_SITES, true),
-        "time.hour" | "time.forward" | "time.back" | "time.system" => {
+        "time.preset" | "time.hour" | "time.forward" | "time.back" | "time.system" => {
             game.ready(CLOCK_SITES, false)
         }
-        "time.paused" => game.ready(PAUSE_SITES, false),
+        "time.paused" => game.ready(CLOCK_SITES, false),
         "weather.type" | "weather.index" | "weather.freeze" => game.ready(WEATHER_SITES, false).and_then(|()| {
             game.weather().map(|_| ()).ok_or_else(|| "Not yet: the title's weather types are not loaded.".to_owned())
         }),
-        _ => return effects::available(game, id),
+        _ => {
+            return peds::available(game, id)
+                .or_else(|| world::available(game, id))
+                .or_else(|| effects::available(game, id));
+        }
     })
 }
+
+/// The times of day offered by name, in the order of the menu's `DAYTIMES`, from the earliest.
+const PRESETS: [(i32, i32); 6] = [(6, 0), (9, 0), (12, 0), (16, 0), (19, 30), (23, 30)];
 
 fn value(id: &str) -> Option<Value> {
     let game = GAME.get()?;
@@ -2313,11 +2598,13 @@ fn value(id: &str) -> Option<Value> {
         }
         "player.god" => Value::Bool(GOD.load(Ordering::Relaxed)),
         "time.hour" => Value::Number(f64::from(game.clock().map_or(0, |(hour, _, _)| hour))),
+        "time.preset" => {
+            let now = game.clock().map_or(0, |(hour, minute, _)| hour * 60 + minute);
+            // Before dawn is still the night.
+            Value::Index(PRESETS.iter().rposition(|(h, m)| h * 60 + m <= now).unwrap_or(PRESETS.len() - 1))
+        }
         "time.paused" => {
-            let paused = game
-                .at(Site::ClockPaused)
-                .and_then(|at| mem::read_vec(at, 1));
-            Value::Bool(paused.is_some_and(|b| b[0] != 0))
+            Value::Bool(clock_held().is_some())
         }
         "time.system" => Value::Bool(CLOCK_SYNC.load(Ordering::Relaxed)),
         "weather.type" => {
@@ -2329,16 +2616,24 @@ fn value(id: &str) -> Option<Value> {
         }
         "weather.index" => Value::Number(game.weather().map_or(0.0, |w| f64::from(w.next))),
         "weather.freeze" => Value::Bool(game.weather().is_some_and(|w| w.forced != u32::MAX)),
-        _ => return effects::value(id).map(Value::Bool),
+        _ => {
+            return peds::value(id).or_else(|| world::value(id)).or_else(|| effects::value(id).map(Value::Bool));
+        }
     })
 }
 
 fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
     let game = GAME.get()?;
+    if let Some(done) = peds::apply(id, value).or_else(|| world::apply(id, value)) {
+        return Some(done);
+    }
     let asked = |request: Request, line: String| -> Result<Option<String>, String> {
         ask(request);
         Ok(Some(line))
     };
+    if let Some(weapon) = leonida_menu::weapons::find(id) {
+        return Some(asked(Request::Weapon(weapon.hash), "Sent to the game.".into()));
+    }
     Some(match (id, value) {
         ("player.heal", _) => asked(
             Request::Cheat(CHEAT_HEALTH),
@@ -2379,17 +2674,16 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
         }
         ("player.wanted", Value::Number(level)) => {
             let level = level.round().clamp(0.0, 6.0) as i32;
-            // Shown at once; the title's answer replaces it at its next update.
-            WANTED.store(level, Ordering::Relaxed);
+            wanted_asked(level);
             asked(
                 Request::Wanted(level),
                 format!("Asked for wanted level {level}."),
             )
         }
-        ("player.clear_wanted", _) => asked(
-            Request::Wanted(0),
-            "Asked for the wanted level to be cleared.".into(),
-        ),
+        ("player.clear_wanted", _) => {
+            wanted_asked(0);
+            asked(Request::Wanted(0), "Asked for the wanted level to be cleared.".into())
+        }
         ("player.god", Value::Bool(on)) => {
             // Shown at once; kept up on the title's thread while on.
             GOD.store(on, Ordering::Relaxed);
@@ -2406,6 +2700,10 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
         ("time.hour", Value::Number(hour)) => {
             let hour = (hour.round() as i32).rem_euclid(24);
             asked(Request::Hour(hour), format!("Asked for {hour}:00."))
+        }
+        ("time.preset", Value::Index(i)) if i < PRESETS.len() => {
+            let (hour, minute) = PRESETS[i];
+            asked(Request::Time { hour, minute, second: 0 }, "Sent to the game.".into())
         }
         ("time.forward", _) => asked(Request::Hours(1), "Asked for an hour on.".into()),
         ("time.back", _) => asked(Request::Hours(-1), "Asked for an hour back.".into()),
@@ -2462,7 +2760,7 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
         (id, Value::Bool(on)) if effects::value(id).is_some() => Ok(effects::set(id, on)),
         (id, _) if effects::action_index(id).is_some() => {
             let index = effects::action_index(id).unwrap_or_default();
-            asked(Request::Effect(index), format!("Asked the title: {id}."))
+            asked(Request::Effect(index), "Sent to the game.".into())
         }
         _ => return None,
     })
@@ -2477,29 +2775,7 @@ fn run_script(script: Vec<(f32, Command)>) {
             for (at, command) in script {
                 let wait = Duration::from_secs_f32(at).saturating_sub(start.elapsed());
                 std::thread::sleep(wait);
-                let request = match command {
-                    Command::Do(request) => request,
-                    Command::WeatherNamed(name) => {
-                        let found = GAME
-                            .get()
-                            .and_then(Game::weather)
-                            .and_then(|w| index_of(&w.hashes, joaat(&name)));
-                        match found {
-                            Some(index) => Request::Weather(index as u32),
-                            None => {
-                                log(&format!(
-                                    "at {at} s: the title has no weather type named {name}"
-                                ));
-                                continue;
-                            }
-                        }
-                    }
-                };
-                log(&format!(
-                    "at {at} s: asking {request:?} (updates so far: {})",
-                    FRAMES.load(Ordering::Relaxed)
-                ));
-                ask(request);
+                run_command(command);
             }
         });
     if spawned.is_err() {
@@ -2615,6 +2891,9 @@ fn start(
         look: script_look,
         exit: script_exit,
     });
+    if let Some(path) = std::env::var_os("LEONIDA_GAME_ACTIONS_FILE") {
+        follow_file(path.into());
+    }
     if let Ok(text) = std::env::var("LEONIDA_GAME_ACTIONS_RUN") {
         match parse_script(&text) {
             Ok(script) => run_script(script),
@@ -3330,9 +3609,54 @@ mod tests {
     }
 
     #[test]
+    fn view_angles_follow_the_stated_convention() {
+        // The back row gives the view direction (its minus), so a back of -Y looks along +Y.
+        let row = |a: [f32; 3]| [a[0], a[1], a[2], 0.0];
+        let m = |back: [f32; 3]| [row([1.0, 0.0, 0.0]), row([0.0, 0.0, 1.0]), row(back), [0.0, 0.0, 0.0, 1.0]];
+        let near = |got: Option<(f32, f32)>, want: (f32, f32)| {
+            let (h, t) = got.expect("angles");
+            assert!((h - want.0).abs() < 1e-3 && (t - want.1).abs() < 1e-3, "{h} {t} != {want:?}");
+        };
+        near(view_angles(&m([0.0, -1.0, 0.0])), (0.0, 0.0)); // looking along +Y
+        near(view_angles(&m([-1.0, 0.0, 0.0])), (90.0, 0.0)); // along +X
+        near(view_angles(&m([0.0, 1.0, 0.0])), (180.0, 0.0)); // along -Y
+        near(view_angles(&m([1.0, 0.0, 0.0])), (270.0, 0.0)); // along -X
+        near(view_angles(&m([0.0, 0.0, -1.0])), (0.0, 90.0)); // straight up
+        let half = 0.5f32.sqrt();
+        near(view_angles(&m([-half, -half, 0.0])), (45.0, 0.0));
+        near(view_angles(&m([0.0, -half, half])), (0.0, -45.0)); // looking down
+        assert_eq!(view_angles(&m([0.0, 0.0, 0.0])), None);
+        assert_eq!(view_angles(&m([f32::NAN, 0.0, 0.0])), None);
+    }
+
+    #[test]
+    fn the_wanted_level_asked_for_is_shown_until_the_title_has_it() {
+        let shown = || WANTED.load(Ordering::Relaxed);
+        wanted_seen(0);
+        wanted_asked(1);
+        assert_eq!(shown(), 1);
+        wanted_seen(0);
+        assert_eq!(shown(), 1, "the title has not taken it yet");
+        wanted_seen(1);
+        wanted_seen(0);
+        assert_eq!(shown(), 0, "taken, then lost: what the title says again");
+        wanted_asked(5);
+        *WANTED_ASKED.lock().unwrap() = Instant::now().checked_sub(WANTED_WAIT).map(|since| (5, since));
+        wanted_seen(2);
+        assert_eq!(shown(), 2, "never taken: not shown for ever");
+    }
+
+    #[test]
     fn script_commands_read() {
         let d = |r| Ok(Command::Do(r));
         assert_eq!(parse_command("info"), d(Request::Info));
+        assert_eq!(
+            parse_command("lookpush 0.5 -0.25 2"),
+            d(Request::LookPush { x: 0.5, y: -0.25, seconds: 2.0 })
+        );
+        assert!(parse_command("lookpush 2 0 1").is_err());
+        assert!(parse_command("lookpush 0 0 61").is_err());
+        assert!(parse_command("lookpush 0 0").is_err());
         assert_eq!(parse_command(" cheat 2 "), d(Request::Cheat(2)));
         assert_eq!(parse_command("wanted 3"), d(Request::Wanted(3)));
         assert_eq!(

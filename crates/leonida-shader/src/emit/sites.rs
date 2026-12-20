@@ -119,9 +119,186 @@ pub fn host_ray_queries() -> bool {
     !software && (host & HOST_INITIALIZED == 0 || host & HOST_RAY_QUERIES != 0)
 }
 
-/// Guard all committed queries on affected Intel devices.
+/// Whether the committed hit's getters are read only where a ray query committed a triangle
+/// hit (`Lower::ray_committed`, the site walks' join): on an Intel card under Windows always,
+/// elsewhere with [`committed_guard_everywhere`] (on by default) wherever the host takes ray
+/// queries. DXR gives the committed status and RayT on a miss, but the instance, geometry,
+/// primitive, front face, barycentrics and matrix getters only on a committed hit; read on a
+/// miss and selected away after, their value is the driver's to choose and the read itself is
+/// outside the specification. Guarded, a lane that missed calls none of them and takes the
+/// same values the select gave it.
 pub(crate) fn committed_guard() -> bool {
     HOST_RT.load(std::sync::atomic::Ordering::Acquire) & HOST_COMMITTED_GUARD != 0
+        || committed_guard_everywhere() && host_ray_queries()
+}
+
+/// The variable of [`committed_guard_everywhere`].
+pub const COMMITTED_GUARD: &str = "LEONIDA_RT_COMMITTED_GUARD";
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`committed_guard_everywhere`] as if the variable said so.
+    pub(crate) static TEST_COMMITTED_GUARD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_RT_COMMITTED_GUARD` (on unless `0`, `off` or `false`, any case): the guard of
+/// [`committed_guard`] on every host, not only Intel's. Not one of the translator's switches
+/// (`crate::SWITCHES`): [`committed_guard`] is already in the keys of the programs with a
+/// site (`by_hash::rules_for`), the only ones it changes.
+pub fn committed_guard_everywhere() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_COMMITTED_GUARD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| committed_guard_value(std::env::var(COMMITTED_GUARD).ok().as_deref()))
+}
+
+/// [`committed_guard_everywhere`] for the variable's value `value` (`None`: unset).
+fn committed_guard_value(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+}
+
+/// The variable of [`degenerate_normal`].
+pub const DEGENERATE_NORMAL: &str = "LEONIDA_RT_DEGENERATE_NORMAL";
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`degenerate_normal`] as if the variable said so.
+    pub(crate) static TEST_DEGENERATE_NORMAL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_RT_DEGENERATE_NORMAL` (`1` or `on`, any case; off by default): the committed
+/// triangle's corners read from the host's copy (`Lower::committed_corners`) that make no
+/// normal (their cross product not finite or of squared length 1e-30 or less, or a corner not
+/// finite) are replaced by the stand-in corners a hit without a copy gets, so that the
+/// program's `v_rsq` of the normal's length is finite. Not one of the translator's switches
+/// (`crate::SWITCHES`): only the keys of the programs whose sites give the corners take it
+/// ([`gives_corners`], `by_hash::rules_for`).
+pub fn degenerate_normal() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DEGENERATE_NORMAL.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var(DEGENERATE_NORMAL).is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on")
+        })
+    })
+}
+
+/// The variable of [`stand_in_corners`].
+pub const STAND_IN_CORNERS: &str = "LEONIDA_RT_STAND_IN_CORNERS";
+
+/// `LEONIDA_RT_STAND_IN_CORNERS` (`1` or `on`, any case; off by default): a diagnostic. The
+/// committed triangle's corners (`Lower::committed_corners`) are always the stand-in corners a
+/// hit without a copy gets (`Lower::synthetic_triangle`), never those read from the host's
+/// copy of the bottom level's positions (nothing is read from it). Where an artifact stays
+/// with it on, the copy's corners are not its cause. Not one of the translator's switches
+/// (`crate::SWITCHES`): only the keys of the programs whose sites give the corners take it
+/// ([`gives_corners`], `by_hash::rules_for`).
+pub fn stand_in_corners() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var(STAND_IN_CORNERS).is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on")
+        })
+    })
+}
+
+/// Whether the program with this hash has a site that gives the committed triangle's corners
+/// (one with extended fields, [`Site::extended_fields`]: their query reads the corners).
+pub(crate) fn gives_corners(hash: u64) -> bool {
+    table().iter().any(|e| e.hash == hash && e.sites.iter().any(Site::extended_fields))
+}
+
+/// The variable of [`rt_diagnostics`]'s [`RT_STORE_SCRUB`] bit.
+pub const STORE_SCRUB: &str = "LEONIDA_RT_STORE_SCRUB";
+/// The variable of [`rt_diagnostics`]'s [`RT_ALPHA_LOD0`] bit.
+pub const ALPHA_LOD0: &str = "LEONIDA_RT_ALPHA_LOD0";
+/// The variable of [`rt_diagnostics`]'s [`RT_GLOBAL_LOAD_CHECK`] bit.
+pub const GLOBAL_LOAD_CHECK: &str = "LEONIDA_RT_GLOBAL_LOAD_CHECK";
+
+/// `LEONIDA_RT_STORE_SCRUB`: every float a typed buffer store or an image store writes is made
+/// finite (a NaN or an infinity becomes +0) and at most 65504 (`Lower::scrub_stored`).
+pub const RT_STORE_SCRUB: u8 = 1;
+/// `LEONIDA_RT_ALPHA_LOD0`: an `image_sample_l` inside a site's candidate body (the
+/// non-opaque candidate's test, [`Body::c`] to [`Body::j`]) reads level 0, not the level the
+/// program computed ([`in_candidate_body`]).
+pub const RT_ALPHA_LOD0: u8 = 2;
+/// `LEONIDA_RT_GLOBAL_LOAD_CHECK`: a `global_load_*` from title memory by address
+/// (`Lower::memory_load`) gives 0 where the address is null, not a multiple of 4, or on a
+/// page the host's directory has no copy of.
+pub const RT_GLOBAL_LOAD_CHECK: u8 = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`rt_diagnostics`] as if the variables said so.
+    pub(crate) static TEST_RT_DIAGNOSTICS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: [`in_candidate_body`] as if every program had one body, from
+    /// `c` up to `j`.
+    pub(crate) static TEST_CANDIDATE_BODY: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The ray-tracing diagnostics switched on ([`RT_STORE_SCRUB`], [`RT_ALPHA_LOD0`],
+/// [`RT_GLOBAL_LOAD_CHECK`]; each variable `1` or `on`, any case; all off by default). Not
+/// translator switches (`crate::SWITCHES`): they change only the programs whose sites give
+/// the committed triangle's corners ([`gives_corners`], `by_hash::lowering`), and only their
+/// keys take them (`by_hash::rules_for`).
+pub fn rt_diagnostics() -> u8 {
+    #[cfg(test)]
+    if let Some(on) = TEST_RT_DIAGNOSTICS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let set = |name: &str| {
+            std::env::var(name).is_ok_and(|v| {
+                let v = v.trim();
+                v == "1" || v.eq_ignore_ascii_case("on")
+            })
+        };
+        [(STORE_SCRUB, RT_STORE_SCRUB), (ALPHA_LOD0, RT_ALPHA_LOD0), (GLOBAL_LOAD_CHECK, RT_GLOBAL_LOAD_CHECK)]
+            .into_iter()
+            .filter(|&(name, _)| set(name))
+            .fold(0, |bits, (_, bit)| bits | bit)
+    })
+}
+
+/// Whether the machine offset `at` of the program with this hash lies in one of its sites'
+/// candidate bodies ([`Body::c`] up to [`Body::j`]).
+pub(crate) fn in_candidate_body(hash: u64, at: usize) -> bool {
+    #[cfg(test)]
+    if let Some((c, j)) = TEST_CANDIDATE_BODY.get() {
+        return (c..j).contains(&at);
+    }
+    table()
+        .iter()
+        .filter(|e| e.hash == hash)
+        .flat_map(|e| e.sites.iter())
+        .filter_map(|s| s.body.as_ref())
+        .any(|b| (b.c..b.j).contains(&at))
+}
+
+/// For tests: the first candidate body of the program with this hash, as ([`Body::c`],
+/// [`Body::j`]).
+#[cfg(test)]
+pub(crate) fn candidate_body_of(hash: u64) -> Option<(usize, usize)> {
+    table()
+        .iter()
+        .filter(|e| e.hash == hash)
+        .flat_map(|e| e.sites.iter())
+        .find_map(|s| s.body.as_ref())
+        .map(|b| (b.c, b.j))
+}
+
+/// How many programs the ray-tracing diagnostics ([`rt_diagnostics`]) can change: those whose
+/// sites give the corners ([`gives_corners`]).
+pub fn rt_diagnostic_programs() -> usize {
+    (0..).map_while(program_hash).filter(|&h| gives_corners(h)).count()
 }
 
 /// D3D12 ray flags.
@@ -5371,6 +5548,30 @@ pub(crate) fn note(hash: u64, what: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `LEONIDA_RT_COMMITTED_GUARD`: on unless it says `0`, `off` or `false`.
+    #[test]
+    fn the_committed_guard_switch_is_on_unless_turned_off() {
+        assert!(committed_guard_value(None));
+        for on in ["1", "on", "", "yes", " 1 "] {
+            assert!(committed_guard_value(Some(on)), "{on:?}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", "False"] {
+            assert!(!committed_guard_value(Some(off)), "{off:?}");
+        }
+    }
+
+    /// Without the Intel flag (no host chosen in a test), the committed hit's getters are
+    /// guarded with the switch on wherever the host takes ray queries, and not with it off.
+    #[test]
+    fn the_committed_guard_follows_the_switch_on_every_host() {
+        assert_eq!(HOST_RT.load(std::sync::atomic::Ordering::Acquire) & HOST_COMMITTED_GUARD, 0);
+        let before = TEST_COMMITTED_GUARD.replace(Some(true));
+        assert_eq!(committed_guard(), host_ray_queries());
+        TEST_COMMITTED_GUARD.set(Some(false));
+        assert!(!committed_guard());
+        TEST_COMMITTED_GUARD.set(before);
+    }
 
     const BODY: Body = Body {
         c: 0x100,

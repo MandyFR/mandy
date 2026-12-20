@@ -401,7 +401,7 @@ fn prepare_env(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
 
 /// PLAY's environment for a question asked of leonida.exe (`fg-tools`, `recommend`), with nothing written: no shader
 /// cache folder made, the MFG Unlocker's first-launch menu left as it is.
-fn question_env(config: &Config, root: &Path) -> Result<Command> {
+pub(crate) fn question_env(config: &Config, root: &Path) -> Result<Command> {
     env_for(config, root, Kind::Play, false)
 }
 
@@ -1368,8 +1368,9 @@ impl Runner {
         let root = runtime_dir(&config.paths.leonida_exe)?;
         let mut first = prepare_command(&config, &root, kind)?;
         let diagnostic = diagnostic && kind == Kind::Play;
-        // PLAY checks the game folder against the manifest's sizes first (Mandy's LAUNCHER-FILE-CHECK): a folder that
-        // lacks a file starts, then stops at the title's own breakpoint while loading, with nothing to say why.
+        // PLAY checks the game folder against the manifest's sizes first (Mandy's LAUNCHER-FILE-CHECK) and only notes
+        // what differs: a folder that lacks a file may stop at the title's own breakpoint while loading, and the log
+        // then says why; a folder from another packaging, whose sizes differ, still starts.
         let files_note = if kind == Kind::Play {
             Some(crate::diagnostics::play_gate(&config.paths.game_dir, &config.launch.advanced)?)
         } else {

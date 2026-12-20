@@ -13,8 +13,9 @@
 //! one to a plain counter of its thread, added to its phase when the job
 //! ends; a list's reset and close take a clock read each. The render
 //! thread folds the frame's counters into the line's at the end of each
-//! `frame_run_render_phases`; one line comes every five seconds with the
-//! frame line.
+//! `frame_run_render_phases`, or at the present when none ran since the
+//! last (the title stops calling it after loading); one line comes every
+//! five seconds with the frame line.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -189,9 +190,9 @@ static ALL_JOBS: AtomicU64 = AtomicU64::new(0);
 /// The render thread in `frame_run_render_phases` since the last line:
 /// its time, its wait (time not in a job of its own), the longest wait.
 static RUN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-/// A `frame_run_render_phases` was seen: frames end there, not at
-/// presents.
-static RUN_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Where frames end: at `frame_run_render_phases` while the title calls it
+/// (loading), at presents once it stops.
+static FRAME_END: FrameEnd = FrameEnd::new();
 static NEXT_THREAD: AtomicU32 = AtomicU32::new(0);
 /// Heap buffer passes since the last line by the phase whose job took them
 /// (its slot + 1; 0: a thread in no phase job).
@@ -385,7 +386,7 @@ pub fn run_start() -> Option<Run> {
     if !on() {
         return None;
     }
-    RUN_SEEN.store(true, Ordering::Relaxed);
+    FRAME_END.run_started();
     Some(Run { at: now(), own: OWN.get() })
 }
 
@@ -407,11 +408,35 @@ pub fn run_end(run: Option<Run>) {
 }
 
 /// At each present: the frame's counters folded when no
-/// `frame_run_render_phases` is seen (the title kept its own recording
-/// threads, so that function is not hooked).
+/// `frame_run_render_phases` started since the last present (the title
+/// stops calling it after loading, or kept its own recording threads, so
+/// that function is not hooked); one that did folds them at its end.
 pub(crate) fn frame() {
-    if on() && !RUN_SEEN.load(Ordering::Relaxed) {
+    if on() && FRAME_END.present_folds() {
         fold(None);
+    }
+}
+
+/// Whether a present ends the frame: not when a `frame_run_render_phases`
+/// started since the last present, whose end folds the frame (so a frame
+/// both paths see is folded once).
+pub(crate) struct FrameEnd {
+    run_since_present: std::sync::atomic::AtomicBool,
+}
+
+impl FrameEnd {
+    pub(crate) const fn new() -> Self {
+        Self { run_since_present: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    /// At the start of `frame_run_render_phases`.
+    pub(crate) fn run_started(&self) {
+        self.run_since_present.store(true, Ordering::Relaxed);
+    }
+
+    /// At a present: whether it folds the frame.
+    pub(crate) fn present_folds(&self) -> bool {
+        !self.run_since_present.swap(false, Ordering::Relaxed)
     }
 }
 
@@ -573,6 +598,9 @@ pub(crate) fn report() {
     tracing::info!("{}", text(&totals, &passes, &phases));
     crate::phasework::report(frames);
     crate::deferrec::report(frames);
+    crate::draw::constonce::report(frames);
+    crate::draw::omdedup::report(frames);
+    crate::draw::targetviews::report(frames);
 }
 
 #[cfg(test)]
@@ -590,6 +618,42 @@ mod tests {
             alone += add;
         }
         alone
+    }
+
+    /// Runs events through a [`FrameEnd`]: `r` a whole
+    /// `frame_run_render_phases` (its end always folds), `s` its start and
+    /// `e` its end apart, `p` a present. The frames folded.
+    fn folds_of(events: &str) -> u32 {
+        let end = FrameEnd::new();
+        let mut folds = 0;
+        for c in events.chars() {
+            match c {
+                'r' => {
+                    end.run_started();
+                    folds += 1;
+                }
+                's' => end.run_started(),
+                'e' => folds += 1,
+                'p' => folds += u32::from(end.present_folds()),
+                _ => unreachable!(),
+            }
+        }
+        folds
+    }
+
+    #[test]
+    fn a_frame_both_paths_see_ends_once() {
+        assert_eq!(folds_of("rp"), 1);
+        assert_eq!(folds_of("rprprp"), 3);
+        // A present while the run is under way does not fold it a second time.
+        assert_eq!(folds_of("spe"), 1);
+    }
+
+    #[test]
+    fn presents_alone_count_frames() {
+        assert_eq!(folds_of("ppp"), 3);
+        // Loading ran the phases, then the title stopped calling them.
+        assert_eq!(folds_of("rprpppp"), 5);
     }
 
     #[test]

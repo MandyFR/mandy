@@ -172,6 +172,19 @@ pub struct GameHook {
 
 static GAME: OnceLock<GameHook> = OnceLock::new();
 
+/// What came of something asked, known only after the menu had answered: the line and whether it warns.
+static TOLD: Mutex<Option<(String, bool)>> = Mutex::new(None);
+
+/// Shows `line` in the open menu's help box, as the answer to what was asked last.
+pub fn tell(line: &str, warns: bool) {
+    *TOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some((line.to_owned(), warns));
+}
+
+/// Takes what was told ([`tell`]).
+pub(crate) fn told() -> Option<(String, bool)> {
+    TOLD.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 /// The runtime can act in the title (once; later calls change nothing).
 pub fn provide_game(hook: GameHook) {
     let _ = GAME.set(hook);

@@ -402,6 +402,42 @@ mod gpu {
         }
     }
 
+    #[test]
+    fn store_scrub_bounds_typed_float_stores_only_when_on() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+        use crate::emit::sites::{RT_ALPHA_LOD0, RT_GLOBAL_LOAD_CHECK, RT_STORE_SCRUB};
+        let names = crate::emit::lower::int_image_load_tests::dxil_names;
+        // buffer_store_format_xyzw v[1:4] through the typed view at table dword 484.
+        let mut body = vec![vop1(0x001, 5, 128)]; // element 0
+        let mut descriptor = s_load_dwordx4(12, 4);
+        descriptor[1] |= 484 * 4;
+        body.extend(descriptor);
+        body.extend(mubuf(0x07, 1, 5, 12, true, 0));
+        let lower = |bits: u8| {
+            let _lowering = enter_lowering(Lowering {
+                rt_diagnostics: (bits != 0).then_some((1, bits)),
+                ..Lowering::default()
+            });
+            build_cs_with_table_entry(&body, false, Some((480, ResourceType::Uav)), |_| {}).dxil
+        };
+        let (off, on) = (lower(0), lower(RT_STORE_SCRUB));
+        assert_ne!(off, on);
+        let count = |d: &[u8], name: &str| names(d).iter().filter(|n| *n == name).count();
+        assert_eq!(count(&off, "dx.op.isSpecialFloat.f32"), 0);
+        assert!(count(&on, "dx.op.isSpecialFloat.f32") > 0);
+        assert!(count(&on, "dx.op.binary.f32") > count(&off, "dx.op.binary.f32"));
+        assert_eq!(off, lower(RT_ALPHA_LOD0 | RT_GLOBAL_LOAD_CHECK));
+        // A raw dword store (the program's only store here) is left as it is.
+        let raw = |bits: u8| {
+            let _lowering = enter_lowering(Lowering {
+                rt_diagnostics: (bits != 0).then_some((1, bits)),
+                ..Lowering::default()
+            });
+            build_valu_cs(&[vop1(0x001, 0, 256 + 1)]).dxil
+        };
+        assert_eq!(raw(0), raw(RT_STORE_SCRUB));
+    }
+
     /// One GPU test at a time (several at once on WARP have hung or
     /// crashed the test process in cool_fox's runs).
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -3912,13 +3948,43 @@ mod image_rule_tests {
 
         let (_, ops0) = lower_cs_wave64(&w, 0, Lowering::default());
         let (_, ops1) = lower_cs_wave64(&w, 0, Lowering { decal_finite_math: 1, ..Lowering::default() });
-        let (_, ops2) = lower_cs_wave64(&w, 0, Lowering { decal_finite_math: 2, ..Lowering::default() });
         let c0 = ops0.iter().filter(|o| o.contains("isSpecialFloat")).count();
         let c1 = ops1.iter().filter(|o| o.contains("isSpecialFloat")).count();
-        let c2 = ops2.iter().filter(|o| o.contains("isSpecialFloat")).count();
         assert_eq!(c0, 0, "default lowering must not emit decal finite guards");
         assert!(c1 >= 3, "decal_finite_math=1 must guard rsq and sqrt (got {c1})");
-        assert!(c2 > c1, "decal_finite_math=2 must also guard rcp (got {c2} vs {c1})");
+    }
+
+    /// Ahead of the words `lower_cs_wave64` is given: `s_mov_b32` and `s_load_dwordx4`.
+    const DECAL_TEST_PROLOGUE_BYTES: usize = 4 + 8;
+
+    /// The decal reciprocal guard applies only at the machine offsets it lists: the other
+    /// reciprocals of the program stay plain `1/x`, as on the console.
+    #[test]
+    fn decal_reciprocal_guard_only_at_listed_offsets() {
+        let mut w = vec![
+            vop1(0x2a, 2, v(0)), // v_rcp_f32 v2, v0
+            vop1(0x2a, 4, v(2)), // v_rcp_f32 v4, v2
+            vop1(0x2a, 5, v(4)), // v_rcp_f32 v5, v4
+            vop1(0x01, 3, int(0)),
+        ];
+        w.extend(mubuf_store_raw(5, 3, 0));
+        const P: usize = DECAL_TEST_PROLOGUE_BYTES;
+        let one: &'static [usize] = &[P + 4];
+        let two: &'static [usize] = &[P, P + 8];
+        let count = |lowering: Lowering| {
+            let (_, ops) = lower_cs_wave64(&w, 0, lowering);
+            ops.iter().filter(|o| o.contains("isSpecialFloat")).count()
+        };
+        let none = count(Lowering::default());
+        let level1 = count(Lowering { decal_finite_math: 1, ..Lowering::default() });
+        let guard1 = count(Lowering { decal_guarded_reciprocals: one, ..Lowering::default() });
+        let guard2 = count(Lowering { decal_guarded_reciprocals: two, ..Lowering::default() });
+        let off_site = count(Lowering { decal_guarded_reciprocals: &[1, 2, 3], ..Lowering::default() });
+        assert_eq!(none, 0, "no guard without the list");
+        assert_eq!(level1, 0, "the rsq/sqrt level must not guard reciprocals");
+        assert!(guard1 > 0, "a listed reciprocal is guarded");
+        assert_eq!(guard2, 2 * guard1, "each listed reciprocal is guarded, and only those");
+        assert_eq!(off_site, 0, "offsets that name no reciprocal guard nothing");
     }
 
     #[test]

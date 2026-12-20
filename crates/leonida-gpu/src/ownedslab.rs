@@ -1388,6 +1388,7 @@ mod tests {
     /// the submissions running have finished.
     #[test]
     fn ranges_let_go_go_through_retire() {
+        let _state_lock = crate::host::test_state_lock();
         let c = counts();
         let mut slabs = slabs(c, Some(retire_freed::<u32>));
         let spot = slabs.place(ALIGN, true, || Some(1)).unwrap();

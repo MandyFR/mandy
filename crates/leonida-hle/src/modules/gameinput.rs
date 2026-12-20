@@ -153,6 +153,9 @@ pub fn shutdown() {
     {
         haptics::stop();
         playstation::stop_rumble();
+        // With SDL reading the pads no HID reader of ours runs: the SDL
+        // thread releases them.
+        sdl::release();
         host::stop_xinput_rumble();
     }
 }
@@ -1303,6 +1306,8 @@ impl State {
         let own = std::array::from_fn(|slot| self.slots[slot].connected);
         let taken_over = if on { self.takeover.poll(&mut pads, own, self.slots[FALLBACK].connected) } else { None };
         let fallback = taken_over.or_else(|| (!any_pad && !held_back).then(PadState::default));
+        // What every pad and the keyboard ask together, for the trainer's free flight.
+        let mut axes = [0.0f32; 4];
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -1311,8 +1316,16 @@ impl State {
             // start screen) never heard the keyboard.
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
             let pad = pad.map(|p| with_look(with_keys(p, &keys), scripted_look(blocked)));
+            if let Some(p) = &pad {
+                for (held, now) in axes.iter_mut().zip([p.left_x, p.left_y, p.left_trigger, p.right_trigger]) {
+                    if now.abs() > held.abs() {
+                        *held = now;
+                    }
+                }
+            }
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
+        leonida_menu::flight::set_axes(axes);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
@@ -2639,7 +2652,7 @@ fn the_buttons_the_trainer_reads_are_kept_from_every_pad() {
     let mut pads: [Option<PadState>; PADS] = std::array::from_fn(|slot| (slot != 1).then_some(all));
     hold_buttons(&mut pads, host::our_buttons(PAD_MENU));
     let menu = host::our_buttons(PAD_MENU);
-    assert_eq!(menu.count_ones(), 6, "the d-pad, A and B");
+    assert_eq!(menu.count_ones(), 7, "the d-pad, A, B and X");
     for pad in pads.iter().flatten() {
         assert_eq!(pad.buttons & menu, 0, "none of the menu's buttons");
         assert_eq!(pad.buttons, all.buttons & !menu, "every other button");

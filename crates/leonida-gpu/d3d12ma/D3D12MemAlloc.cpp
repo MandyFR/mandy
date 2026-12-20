@@ -19,6 +19,11 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 //
+// Leonida: AMD's D3D12 Memory Allocator 3.3.0 with local changes, each marked "Leonida" in
+// this file: the narrowed worst-case search of `BlockMetadata_TLSF::CreateAllocationRequest`
+// (`g_LeonidaNarrowSearch`), and its list indices starting at `m_ListsCount` instead of 0. An
+// update of the allocator must carry them over.
+//
 
 #include "D3D12MemAlloc.h"
 
@@ -4848,8 +4853,12 @@ void BlockMetadata_TLSF::GetAllocationInfo(AllocHandle allocHandle, VIRTUAL_ALLO
 // list from the start, as released. Idea from skuza-oss/vodka v0.6.1 (a3afc7a, work by iPixzl).
 // `g_LeonidaNarrowed`: the searches it made shorter (the layer's test of it, `texheap.rs`). A local
 // patch of this file (search "Leonida"): an update of D3D12MA must carry it over; the test fails without it.
+// Also local: the list indices of `CreateAllocationRequest` start at `m_ListsCount`, not 0 (below).
 std::atomic<bool> g_LeonidaNarrowSearch{false};
 std::atomic<UINT64> g_LeonidaNarrowed{0};
+// Leonida: the free lists the worst-case walk of `CreateAllocationRequest` went through (the layer's
+// test of the list indices starting at `m_ListsCount`, `texheap.rs`).
+std::atomic<UINT64> g_LeonidaWorstCaseLists{0};
 
 bool BlockMetadata_TLSF::CreateAllocationRequest(
     UINT64 allocSize,
@@ -4884,8 +4893,13 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     else
         sizeForNextList += smallSizeStep;
 
-    UINT32 nextListIndex = 0;
-    UINT32 prevListIndex = 0;
+    // Leonida: a lookup that finds nothing leaves its index as it was. Starting both at the end
+    // of the lists (as VulkanMemoryAllocator's TLSF does) makes a missed lookup of the larger
+    // bucket end the worst-case walk below, instead of walking every list again from list 1:
+    // that miss means every list from sizeForNextList's on is empty, and the one list below it
+    // that can hold the allocation (the best-fit bucket) was walked already.
+    UINT32 nextListIndex = m_ListsCount;
+    UINT32 prevListIndex = m_ListsCount;
     Block* nextListBlock = NULL;
     Block* prevListBlock = NULL;
 
@@ -5013,16 +5027,22 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
         if (nextListIndex != from || searchEnd != m_ListsCount)
             g_LeonidaNarrowed.fetch_add(1, std::memory_order_relaxed);
     }
+    const UINT32 walkFrom = nextListIndex;
     while (++nextListIndex < searchEnd)
     {
         nextListBlock = m_FreeList[nextListIndex];
         while (nextListBlock)
         {
             if (CheckBlock(*nextListBlock, nextListIndex, allocSize, allocAlignment, pAllocationRequest))
+            {
+                g_LeonidaWorstCaseLists.fetch_add(nextListIndex - walkFrom, std::memory_order_relaxed);
                 return true;
+            }
             nextListBlock = nextListBlock->NextFree();
         }
     }
+    if (searchEnd > walkFrom + 1)
+        g_LeonidaWorstCaseLists.fetch_add(searchEnd - walkFrom - 1, std::memory_order_relaxed);
 
     // No more memory sadly
     return false;

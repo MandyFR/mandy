@@ -22,7 +22,7 @@ The card's **family** comes from its name and PCI vendor: `rtx20`, `rtx30`, `rtx
 | `resolution` (settings.ini) | `1920x1080` only while `3840x2160` is set | same | same | `2560x1440` on a 16:9 1440p display | `2560x1440` on a 16:9 1440p display |
 | `upscaler_mode` | (left alone) | (left alone) | `balanced` | `quality` | `quality` |
 | `texture_detail` | `2 levels down` | `2 levels down` | `1 level down` | (left alone) | (left alone) |
-| `frame_generation` | - | - | - | `2x` on RTX 40/50 and RX 6000/7000/9000, only while at `default` | same |
+| `frame_generation` | - | - | - | `2x` on RTX 40/50 and RX 6000/7000/9000, only while at `default`, and never while OptiScaler next to `leonida.exe` generates frames by itself | same |
 | `stream_budget` (menu / launcher `--stream-budget`) | `default` | `default` | `default` | `default` while above half the card's memory | same |
 | `card_budget` (menu / launcher `--card-budget`) | `default` while above the card's memory | same | same | same | same |
 | `global_illumination_quality` | `high` only while `ultra` is set on an RX 9000 | | | | |
@@ -94,7 +94,7 @@ picture alone.
 | `rt_lod_light_shadows`, `shadow_long_shadows`, `volumetrics_raymarch_resolution_unclamped` | on | off |
 | `map_msaa` | on | off; never checked in a run on this layer |
 | `directional_screen_space_shadow_quality` | 2 | 0; reported to break the picture above it |
-| `async_compute_enabled` | off | on |
+| `async_compute_enabled` | on | on |
 | `water_quality` | high | 4, above high |
 | `volumetrics_quality` | medium | 4, above medium |
 | `directional_shadow_quality`, `local_shadow_quality`, `shadow_alpha_shadow_quality`, `shadow_grass_shadows`, `shadow_soft_shadows` | high | |
@@ -106,8 +106,8 @@ picture alone.
 | `texture_quality` | high | no reader of it was found in the title |
 | `vehicle_texture_limit` | ultra | |
 | `weapon_texture_limit`, `texture_streaming_quality`, `timecycle_quality`, `volumetrics_lighting_quality` | medium | |
-| `scaling_mode` | 1/1 | only without an upscaler |
-| `rt_directional_shadows` low, `rt_dynamic_shadows` on, `shadow_alpha_tinted_shadows` on, `shadow_particle_shadows` on, `vehicle_hd_count` 2, `damage_models_enabled` on, `motion_blur` on, `decoration_texture_shift` 0, `tree_tessellation_enabled` off, `vrs_enabled` off | as written | the same |
+| `rt_directional_shadows` low, `rt_dynamic_shadows` on, `shadow_alpha_tinted_shadows` on, `shadow_particle_shadows` on, `vehicle_hd_count` 2, `damage_models_enabled` on, `decoration_texture_shift` 0, `tree_tessellation_enabled` off | as written | the same |
+| `vrs_enabled` | on | off |
 
 Its cost and its picture have not been measured yet. On a card under 12 GB the launcher and F1 say it may be too
 heavy; it is still offered.

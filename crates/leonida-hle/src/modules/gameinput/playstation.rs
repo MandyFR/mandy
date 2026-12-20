@@ -408,8 +408,10 @@ pub(super) fn triggers() -> Triggers {
         TriggerSetting::Demo => return title_demo_effect(),
         _ => {}
     }
+    // The in-game "Vibration & Haptics Strength" at 0 mutes the effects the
+    // title keeps sending after `set_feedback_strength` cleared the held ones.
     let intensity = trigger_intensity();
-    if intensity == super::ps5_trigger::Intensity::Off {
+    if intensity == super::ps5_trigger::Intensity::Off || !super::Feedback::current().enabled() {
         return Triggers::default();
     }
     let raw = per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS));
@@ -447,6 +449,37 @@ pub(super) fn resolve_trigger_transition(sent: Triggers, wanted: Triggers) -> Tr
     Triggers {
         left: transition(sent.left, wanted.left),
         right: transition(sent.right, wanted.right),
+    }
+}
+
+/// The part of a DualSense output report from its flags on (the effects
+/// block) that carries the trigger effects in `triggers`, each with its
+/// flag, the motors, audio and lights left as they are: what SDL's
+/// `SDL_SendGamepadEffect` takes for a PS5 pad. `None` when neither trigger
+/// has anything to send.
+pub(super) fn trigger_effect_block(triggers: Triggers) -> Option<[u8; 32]> {
+    let mut block = [0u8; 32];
+    if triggers.right[0] != 0 {
+        block[0] |= 0x04;
+        block[10..21].copy_from_slice(&triggers.right);
+    }
+    if triggers.left[0] != 0 {
+        block[0] |= 0x08;
+        block[21..32].copy_from_slice(&triggers.left);
+    }
+    (block[0] != 0).then_some(block)
+}
+
+/// A PlayStation pad that SDL opened (`true`), or the last one SDL had open
+/// went (`false`). While SDL reads the pads no HID reader of ours runs to
+/// say so, and the PS5-only hooks follow whether one is connected.
+#[cfg(windows)]
+pub(super) fn sdl_connected(any: bool) {
+    use std::sync::atomic::Ordering;
+    CONNECTED_NOW.store(any, Ordering::Release);
+    sync_active_hooks();
+    if !enabled() {
+        clear_effects();
     }
 }
 
@@ -570,7 +603,7 @@ pub(super) fn lightbar() -> Option<[u8; 3]> {
 }
 
 /// The colour the PS5 build puts back with a type 2 effect on the light bar.
-const LIGHTBAR_DEFAULT: [u8; 3] = [0, 0, 0x40];
+pub(super) const LIGHTBAR_DEFAULT: [u8; 3] = [0, 0, 0x40];
 
 /// Points the title's pad apply at [`apply_hook`], which forwards the effects
 /// it builds and then runs the original, and installs the PS5 R2 vehicle notch
@@ -2791,6 +2824,63 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn in_game_strength_0_mutes_trigger_effects_the_title_sends_after() {
+        use std::sync::atomic::Ordering;
+
+        // Run in an isolated child process: the feedback generation is
+        // global and other tests read the triggers.
+        const CHILD: &str = "LEONIDA_TEST_TRIGGER_MUTE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        CONNECTED_NOW.store(true, Ordering::Release);
+        let weapon = super::super::ps5_trigger::encode(super::super::ps5_trigger::Trigger::Weapon {
+            start: 2,
+            end: 6,
+            strength: 8,
+        });
+        let hold = || {
+            *HOOKED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers {
+                left: [0; 11],
+                right: weapon,
+            };
+        };
+        hold();
+        assert_eq!(triggers().right, weapon);
+
+        // Slider at 0: the held effect is dropped, and one the title sends
+        // afterwards is not passed on either.
+        super::super::set_feedback_strength(0);
+        assert_eq!(triggers(), Triggers::default());
+        hold();
+        assert_eq!(triggers(), Triggers::default());
+        assert_eq!(
+            resolve_trigger_transition(Triggers { left: [0; 11], right: weapon }, triggers()).right,
+            effect_off()
+        );
+
+        // Back above 0: the title's effects reach the pad again.
+        super::super::set_feedback_strength(5);
+        hold();
+        assert_eq!(triggers().right, weapon);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn shutdown_is_idempotent_uninitialized_and_through_disconnect_with_active_trigger() {
         use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
@@ -2934,6 +3024,37 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(8));
         }
+    }
+}
+
+#[cfg(test)]
+mod sdl_effect_tests {
+    use super::{Triggers, effect_off, rumble_report_with_lightbar, trigger_effect_block, title_presets, Sony};
+
+    #[test]
+    fn the_effects_block_is_the_usb_report_after_its_id_with_trigger_flags_only() {
+        let triggers = Triggers {
+            left: title_presets::resistance(title_presets::VEH_BRAKE_HEAVY),
+            right: title_presets::resistance(title_presets::RIFLE_SHOTGUN_SNIPER),
+        };
+        let block = trigger_effect_block(triggers).unwrap();
+        assert_eq!(block[0], 0x0C);
+        assert!(block[1..10].iter().all(|&b| b == 0), "motors, audio and lights untouched");
+        let report = rumble_report_with_lightbar(Sony::DualSense, false, 48, 0, 0, triggers, None);
+        assert_eq!(report[0], 0x02);
+        assert_eq!(&block[10..32], &report[11..33]);
+    }
+
+    #[test]
+    fn one_trigger_or_a_release_or_nothing() {
+        let right_only = Triggers { left: [0; 11], right: effect_off() };
+        let block = trigger_effect_block(right_only).unwrap();
+        assert_eq!(block[0], 0x04);
+        assert_eq!(block[10], 0x05);
+        assert!(block[21..32].iter().all(|&b| b == 0));
+        let left_only = Triggers { left: effect_off(), right: [0; 11] };
+        assert_eq!(trigger_effect_block(left_only).unwrap()[0], 0x08);
+        assert_eq!(trigger_effect_block(Triggers::default()), None);
     }
 }
 

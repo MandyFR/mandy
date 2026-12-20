@@ -226,7 +226,7 @@
 //! store; levels detiled again that differ from what filled the found
 //! texture (`LEONIDA_KEPT_CHECK`); no budget reported for the card.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -359,8 +359,9 @@ struct Change {
     /// Its buffers not yet landed and detiled.
     open: u32,
     issued: bool,
-    /// The new levels' pieces detiled from its buffers, (level, slice).
-    done: BTreeSet<(u32, u32)>,
+    /// The new levels' pieces detiled from its buffers: one word of level
+    /// bits per slice ([`LevelBits`]).
+    done: LevelBits,
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
     /// Its texture was found in the store ([`Store::find`]): the change is
@@ -868,7 +869,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         hosted,
         open: 0,
         issued: false,
-        done: BTreeSet::new(),
+        done: LevelBits::default(),
         name,
         found,
         found_hashes,
@@ -1471,11 +1472,115 @@ pub fn landed(into: Destination, ok: bool) {
             r.cpu_image = cpu_image_of(r, &shape);
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
-        c.done.extend(d.done);
+        let slices = c.shape.as_deref().map_or(0, piece_slices);
+        c.done.note(d.done, slices);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
         advance(&mut m.store, handle, r);
     });
+}
+
+/// The slices whose pieces a change of `shape` needs: one for a volume.
+fn piece_slices(shape: &Shape) -> u32 {
+    let layout = shape.layout();
+    if layout.desc.dimension == leonida_formats::texture::Dimension::Tex3d { 1 } else { layout.slices }
+}
+
+/// The (level, slice) pieces a change has detiled, as one word of level
+/// bits per slice instead of a sorted set of pairs: noting a buffer's pieces
+/// and counting those still missing at completion touch one word per slice,
+/// and nothing is allocated past the first buffer. Adapted from a GPL-3.0
+/// port (see docs/credits.md).
+#[derive(Default)]
+struct LevelBits(Vec<u32>);
+
+impl LevelBits {
+    /// Notes the pieces detiled. Only the first `slices` slices are kept: the
+    /// others are none the change asks for (see [`Self::missing`]), and a slice
+    /// number past them does not grow the list. A level past the word's bits
+    /// is in no layout (16 levels at most) and is not noted.
+    fn note(&mut self, pieces: impl IntoIterator<Item = (u32, u32)>, slices: u32) {
+        for (level, slice) in pieces {
+            let (Some(bit), true) = (1u32.checked_shl(level), slice < slices) else { continue };
+            let slice = slice as usize;
+            if slice >= self.0.len() {
+                self.0.resize(slice + 1, 0);
+            }
+            self.0[slice] |= bit;
+        }
+    }
+
+    /// How many pieces of levels `[levels.0, levels.1)` over slices
+    /// `0..slices` were not noted.
+    fn missing(&self, levels: (u32, u32), slices: u32) -> usize {
+        let (first, end) = (levels.0, levels.1.max(levels.0));
+        let from = |level: u32| u32::MAX.checked_shl(level).unwrap_or(0);
+        let mask = from(first) & !from(end);
+        let wanted = (end - first) as usize * slices as usize;
+        let noted: usize = self.0.iter().take(slices as usize).map(|bits| (bits & mask).count_ones() as usize).sum();
+        wanted - noted
+    }
+}
+
+#[cfg(test)]
+mod level_bits_tests {
+    use super::LevelBits;
+    use std::collections::BTreeSet;
+
+    /// What the set of pairs it replaces counted.
+    fn missing_in_set(done: &BTreeSet<(u32, u32)>, levels: (u32, u32), slices: u32) -> usize {
+        (levels.0..levels.1).flat_map(|level| (0..slices).map(move |slice| (level, slice))).filter(|p| !done.contains(p)).count()
+    }
+
+    #[test]
+    fn counts_the_same_missing_pieces_as_the_set_of_pairs() {
+        // A fixed sequence, so that a failure repeats.
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n) as u32
+        };
+        for _ in 0..2_000 {
+            let slices: u32 = [1, 2, 6, 7, 64, 2048][next(6) as usize];
+            let mips: u32 = 1 + next(16);
+            let mut set = BTreeSet::new();
+            let mut bits = LevelBits::default();
+            for _ in 0..next(6) {
+                // A buffer's pieces, some twice, some of slices past the
+                // layout's.
+                let pieces: Vec<(u32, u32)> = (0..next(40)).map(|_| (next(u64::from(mips)), next(u64::from(slices) + 3))).collect();
+                set.extend(pieces.iter().copied());
+                bits.note(pieces, slices);
+            }
+            let first = next(u64::from(mips) + 1);
+            let end = first + next(u64::from(mips + 1 - first));
+            assert_eq!(bits.missing((first, end), slices), missing_in_set(&set, (first, end), slices));
+        }
+    }
+
+    #[test]
+    fn edges_of_the_level_range() {
+        let mut bits = LevelBits::default();
+        assert_eq!(bits.missing((0, 0), 4), 0, "no levels: nothing missing");
+        assert_eq!(bits.missing((3, 2), 4), 0, "an empty range is not negative");
+        bits.note([(15, 0), (15, 1), (31, 0)], 2);
+        assert_eq!(bits.missing((15, 16), 2), 0);
+        assert_eq!(bits.missing((0, 32), 1), 30, "levels 15 and 31 of slice 0 noted");
+        bits.note([(32, 0), (u32::MAX, 0)], 2);
+        assert_eq!(bits.missing((0, 32), 1), 30, "a level past the word is not noted");
+    }
+
+    #[test]
+    fn a_slice_past_the_layout_does_not_grow_the_list() {
+        let mut bits = LevelBits::default();
+        bits.note([(0, 5), (0, u32::MAX)], 2);
+        assert!(bits.0.is_empty());
+        bits.note([(1, 1)], 2);
+        assert_eq!(bits.0, [0, 2]);
+        assert_eq!(bits.missing((0, 2), 2), 3);
+    }
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
@@ -1599,6 +1704,162 @@ fn relocated(
     r
 }
 
+/// Level 0 of `part` (slice `part.slice` of `layout`, read from `tiled`)
+/// detiled once into a plain image with tight rows, the one the title's CPU
+/// reads, and its rows copied into the part's upload memory `upload` at the
+/// footprint's pitch: one detiling where there were two of the same bytes.
+/// The bytes between rows are not written, as the detiling into the
+/// footprint does not write them. `None`, with nothing written, where the
+/// footprint's rows are not the image's (a volume, several samples, another
+/// row size or count): the caller detiles both as before. Adapted from a
+/// GPL-3.0 port (see docs/credits.md).
+fn tight_level_zero(
+    layout: &leonida_formats::texture::Layout,
+    tiled: &[u8],
+    part: &crate::texture::Part,
+    row_bytes: u64,
+    upload: &mut [u8],
+) -> Option<Vec<u8>> {
+    let m = layout.mips.first()?;
+    let f = part.footprint.Footprint;
+    let pitch = f.RowPitch as usize;
+    let row = m.width as usize * layout.desc.element_bytes as usize;
+    if layout.desc.dimension == leonida_formats::texture::Dimension::Tex3d
+        || layout.desc.samples != 1
+        || f.Depth != 1
+        || part.mip != 0
+        || part.rows != m.height
+        || m.height == 0
+        || row == 0
+        || row_bytes != row as u64
+        || pitch < row
+    {
+        return None;
+    }
+    let rows = m.height as usize;
+    // The footprint's bytes need not run past its last row's end.
+    let span = (rows - 1).checked_mul(pitch)?.checked_add(row)?;
+    let upload = upload.get_mut(..span)?;
+    let mut image = vec![0u8; row.checked_mul(rows)?];
+    let len = image.len();
+    layout.detile(tiled, 0, part.slice, &mut image, row, len).ok()?;
+    if pitch == row {
+        upload.copy_from_slice(&image);
+    } else {
+        for (out, src) in upload.chunks_mut(pitch).zip(image.chunks_exact(row)) {
+            out[..row].copy_from_slice(src);
+        }
+    }
+    Some(image)
+}
+
+#[cfg(test)]
+mod tight_level_zero_tests {
+    use super::*;
+    use leonida_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+    fn layout(dimension: Dimension, block: u32, element_bytes: u32, swizzle: Swizzle) -> Layout {
+        Layout::new(&Desc {
+            dimension,
+            width: 45,
+            height: 23,
+            depth: 4,
+            mips: 3,
+            element_bytes,
+            block,
+            samples: 1,
+            swizzle,
+        })
+        .expect("a layout")
+    }
+
+    fn part(slice: u32, rows: u32, pitch: usize) -> crate::texture::Part {
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        footprint.Footprint.RowPitch = pitch as u32;
+        footprint.Footprint.Depth = 1;
+        crate::texture::Part { mip: 0, slice, footprint, rows }
+    }
+
+    /// The same bytes as the two detilings it replaces: the footprint's
+    /// rows (and nothing between or after them) and the tight image.
+    #[test]
+    fn matches_the_two_detilings_it_replaces() {
+        for swizzle in [Swizzle::SW_64KB_S, Swizzle::LINEAR] {
+            for (block, element_bytes) in [(1, 4), (1, 8), (4, 8), (4, 16)] {
+                let layout = layout(Dimension::Tex2d, block, element_bytes, swizzle);
+                let m = layout.mips[0];
+                let row = (m.width * element_bytes) as usize;
+                // Distinct bytes in every slice and level.
+                let tiled: Vec<u8> = (0..layout.size as usize).map(|i| (i * 7 % 253) as u8).collect();
+                for slice in [0, 3] {
+                    for pitch in [row, row.next_multiple_of(256)] {
+                        let p = part(slice, m.height, pitch);
+                        let n = pitch * m.height as usize;
+                        let mut old = vec![0xA5u8; n];
+                        assert!(crate::texture::detile_into(&layout, &tiled, old.as_mut_ptr(), std::slice::from_ref(&p)));
+                        let mut tight = vec![0u8; row * m.height as usize];
+                        let len = tight.len();
+                        layout.detile(&tiled, 0, slice, &mut tight, row, len).expect("detiled");
+                        let mut new = vec![0xA5u8; n];
+                        let image = tight_level_zero(&layout, &tiled, &p, row as u64, &mut new).expect("tight rows");
+                        assert_eq!(image, tight, "{swizzle:?} {block} {element_bytes} slice {slice} pitch {pitch}");
+                        assert_eq!(new, old, "{swizzle:?} {block} {element_bytes} slice {slice} pitch {pitch}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A relocated layout (a buffer holding one slice's level 0) gives the
+    /// slice's bytes as the full one does.
+    #[test]
+    fn a_relocated_slice_gives_the_same_image() {
+        let layout = layout(Dimension::Tex2d, 4, 16, Swizzle::SW_64KB_S);
+        let m = layout.mips[0];
+        let row = (m.width * 16) as usize;
+        let tiled: Vec<u8> = (0..layout.size as usize).map(|i| (i * 13 % 251) as u8).collect();
+        let (start, end) = place(&layout, 0, 2);
+        let moved = relocated(&layout, 2, start, end - start, &[(0, 2)], 0);
+        let mut whole = vec![0u8; row * m.height as usize];
+        let mut cut = whole.clone();
+        let full = tight_level_zero(&layout, &tiled, &part(2, m.height, row), row as u64, &mut whole).expect("whole");
+        let one = tight_level_zero(&moved, &tiled[start as usize..end as usize], &part(0, m.height, row), row as u64, &mut cut)
+            .expect("relocated");
+        assert_eq!(full, one);
+        assert_eq!(whole, cut);
+    }
+
+    /// Where the footprint's rows are not the image's, nothing is written
+    /// and the caller detiles as before.
+    #[test]
+    fn other_rows_are_left_to_the_caller() {
+        let flat = layout(Dimension::Tex2d, 1, 4, Swizzle::SW_64KB_S);
+        let volume = layout(Dimension::Tex3d, 1, 4, Swizzle::SW_64KB_S);
+        let tiled = vec![1u8; flat.size.max(volume.size) as usize];
+        let (row, rows) = (45 * 4, 23);
+        let pitch = 256;
+        let mut upload = vec![0xA5u8; pitch * rows as usize];
+        let short = pitch * (rows as usize - 1) + row - 1;
+        let mut deep = part(0, rows, pitch);
+        deep.footprint.Footprint.Depth = 2;
+        let mut level_one = part(0, rows, pitch);
+        level_one.mip = 1;
+        for (l, tiled, p, row_bytes, len) in [
+            (&volume, &tiled[..], part(0, rows, pitch), row as u64, upload.len()),
+            (&flat, &tiled[..], deep, row as u64, upload.len()),
+            (&flat, &tiled[..], level_one, row as u64, upload.len()),
+            (&flat, &tiled[..], part(0, rows - 1, pitch), row as u64, upload.len()),
+            (&flat, &tiled[..], part(0, rows, row - 4), row as u64, upload.len()),
+            (&flat, &tiled[..], part(0, rows, pitch), row as u64 + 4, upload.len()),
+            (&flat, &tiled[..], part(0, rows, pitch), row as u64, short),
+            (&flat, &[][..], part(0, rows, pitch), row as u64, upload.len()),
+        ] {
+            assert!(tight_level_zero(l, tiled, &p, row_bytes, &mut upload[..len]).is_none());
+        }
+        assert!(upload.iter().all(|&b| b == 0xA5), "nothing written");
+    }
+}
+
 /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
 /// range's image from `offset` (`bytes`) into upload memory, as uploads into
 /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
@@ -1684,7 +1945,7 @@ fn detile(
         total = total.next_multiple_of(PLACEMENT);
         f.Offset = total;
         total += n;
-        parts.push((level, slice, sub, f, rows, row_bytes));
+        parts.push((level, slice, sub, f, rows, row_bytes, n));
     }
     if parts.is_empty() {
         return d;
@@ -1707,17 +1968,31 @@ fn detile(
             relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
             (&relocated_layout, 0)
         };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
+        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
             parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
+        // The title's CPU reads level 0 ([`tight_level_zero`]): detiled once,
+        // into its plain image, and its upload copied from there. It is kept
+        // only once every other level of the slice is detiled too.
+        let mut cpu_image = None;
+        let mut detile_parts = Vec::with_capacity(these.len());
+        for &&(level, _, _, footprint, rows, row_bytes, n) in &these {
+            let part = crate::texture::Part { mip: level - shift, slice: in_layout, footprint, rows };
+            if cpu && level == 0 && shift == 0 && cpu_image.is_none() {
+                // SAFETY: the upload memory holds `n` bytes at the part's
+                // offset, which no other part's footprint meets.
+                let upload = unsafe { std::slice::from_raw_parts_mut(data.add(footprint.Offset as usize), n as usize) };
+                cpu_image = tight_level_zero(r, bytes, &part, row_bytes, upload);
+                if cpu_image.is_some() {
+                    continue;
+                }
+            }
+            detile_parts.push(part);
+        }
+        if !detile_parts.is_empty() && !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
-        for &&(level, slice, sub, f, rows, row_bytes) in &these {
+        for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
             d.done.push((level, slice));
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
@@ -1729,8 +2004,12 @@ fn detile(
             f.Offset += at;
             copies.push((sub, f));
         }
-        // The title's CPU reads level 0: a plain image of it, tight rows.
-        if cpu && these.iter().any(|p| p.0 == 0) {
+        // The title's CPU reads level 0: a plain image of it, tight rows
+        // (detiled on its own where its upload's rows could not be copied
+        // from it).
+        if let Some(image) = cpu_image {
+            d.cpu.push((slice, image));
+        } else if cpu && these.iter().any(|p| p.0 == 0) {
             let m = &layout.mips[0];
             let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
             let mut image = vec![0u8; row_bytes * m.height as usize];
@@ -1801,11 +2080,8 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         return;
     }
     let layout = shape.layout();
-    let slices = if layout.desc.dimension == leonida_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    let missing = (c.new.0..c.new.1.min(layout.desc.mips))
-        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
-        .filter(|p| !c.done.contains(p))
-        .count();
+    let slices = piece_slices(&shape);
+    let missing = c.done.missing((c.new.0, c.new.1.min(layout.desc.mips)), slices);
     if missing > 0 {
         premise(PLACE, || {
             format!(
@@ -2007,6 +2283,12 @@ struct Stored {
     bytes: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
+    /// With `LEONIDA_VRAM_AGE_TRIM` (`crate::agetrim`): when it was kept,
+    /// in milliseconds since the start and the frame; made again after a
+    /// drop of that trim's.
+    kept_ms: u64,
+    kept_frame: u64,
+    back: bool,
 }
 
 /// Every complete mip texture on the card by its name (module comment,
@@ -2025,6 +2307,10 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// With `LEONIDA_VRAM_AGE_TRIM`: the textures `crate::agetrim` dropped,
+    /// with when; those asked for again since, until made.
+    age_dropped: HashMap<Name, u64>,
+    age_remade: HashSet<Name>,
 }
 
 impl Store {
@@ -2034,6 +2320,15 @@ impl Store {
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
+            if crate::agetrim::on()
+                && let Some(at) = self.age_dropped.remove(&name)
+            {
+                crate::agetrim::remade(crate::agetrim::now_ms().saturating_sub(at));
+                if self.age_remade.len() >= crate::agetrim::REMEMBERED {
+                    self.age_remade.clear();
+                }
+                self.age_remade.insert(name);
+            }
             return None;
         };
         if s.key != *key {
@@ -2074,7 +2369,11 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        let back = crate::agetrim::on() && self.age_remade.remove(&name);
+        self.by_name.insert(
+            name,
+            Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes, kept_ms: 0, kept_frame: 0, back },
+        );
         true
     }
 
@@ -2093,6 +2392,9 @@ impl Store {
         };
         self.tick += 1;
         (s.since, s.bytes) = (self.tick, bytes);
+        if crate::agetrim::on() {
+            (s.kept_ms, s.kept_frame) = (crate::agetrim::now_ms(), crate::frame::current());
+        }
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
@@ -2177,6 +2479,12 @@ impl Store {
     /// Kept texture `name`, out of [`Store::kept`] already, leaves the store
     /// (counted): its bytes.
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
+        self.take_named(frame, name).map(|s| s.bytes)
+    }
+
+    /// [`Store::drop_named`], the texture handed back for its caller to let
+    /// go (out of the handles' lock).
+    fn take_named(&mut self, frame: u64, name: Name) -> Option<Stored> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
@@ -2184,7 +2492,55 @@ impl Store {
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(s.bytes)
+        Some(s)
+    }
+
+    /// The kept textures untouched for `ms` and `frames` at `now`, offered
+    /// to `crate::agetrim`; one another holder has (a slot that showed it)
+    /// or whose copies have not been sent is offered held.
+    fn age_offer(&self, now: (u64, u64), ms: u64, frames: u64, out: &mut Vec<crate::agetrim::Candidate>) {
+        for (&since, name) in &self.kept {
+            let Some(s) = self.by_name.get(name) else { continue };
+            let c = crate::agetrim::Candidate {
+                key: since,
+                ms: s.kept_ms,
+                frame: s.kept_frame,
+                bytes: s.bytes,
+                held: Arc::strong_count(&s.hosted) > 1 || !s.hosted.ready(),
+                back: s.back,
+            };
+            if s.users == 0 && crate::agetrim::idle(now, &c, ms, frames) {
+                out.push(c);
+            }
+        }
+    }
+
+    /// Those of `chosen` still kept as they were offered, with no user and
+    /// no other holder ([`crate::agetrim::still_cold`]), leave the store,
+    /// counted as every dropped kept texture: they are handed back with
+    /// their bytes, for the caller to let go out of the lock.
+    fn age_drop(&mut self, chosen: &[crate::agetrim::Candidate]) -> Vec<(Arc<Hosted>, u64)> {
+        let frame = crate::frame::current();
+        let now = crate::agetrim::now_ms();
+        let mut gone = Vec::new();
+        for c in chosen {
+            let Some(&name) = self.kept.get(&c.key) else { continue };
+            let cold = self.by_name.get(&name).is_some_and(|s| {
+                crate::agetrim::still_cold(s.users, s.kept_ms, c, Arc::strong_count(&s.hosted) > 1 || !s.hosted.ready())
+            });
+            if !cold {
+                continue;
+            }
+            self.kept.remove(&c.key);
+            if let Some(s) = self.take_named(frame, name) {
+                if self.age_dropped.len() >= crate::agetrim::REMEMBERED {
+                    self.age_dropped.clear();
+                }
+                self.age_dropped.insert(name, now);
+                gone.push((s.hosted, s.bytes));
+            }
+        }
+        gone
     }
 }
 
@@ -2259,6 +2615,32 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+/// `crate::agetrim`'s offer: the kept textures idle for `ms` and `frames`
+/// at `now`; nothing when the handles' lock is held (never waited for).
+pub(crate) fn age_trim_offer(now: (u64, u64), ms: u64, frames: u64, out: &mut Vec<crate::agetrim::Candidate>) {
+    let Ok(g) = MIPS.try_read() else {
+        crate::agetrim::skipped();
+        return;
+    };
+    if let Some(m) = g.as_ref() {
+        m.store.age_offer(now, ms, frames, out);
+    }
+}
+
+/// `crate::agetrim`'s drop of `chosen` (`Store::age_drop`): the textures
+/// that left, to be let go by the caller out of the lock; none when the
+/// handles' lock is held (never waited for).
+pub(crate) fn age_trim_drop(chosen: &[crate::agetrim::Candidate]) -> Vec<(Arc<Hosted>, u64)> {
+    let Ok(mut g) = MIPS.try_write() else {
+        crate::agetrim::skipped();
+        return Vec::new();
+    };
+    let Some(m) = g.as_mut() else { return Vec::new() };
+    let gone = m.store.age_drop(chosen);
+    sync_kept_bytes(m);
+    gone
+}
+
 /// The latest title frame checked by a submission, plus one. Zero means
 /// no submission has checked the store yet.
 static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
@@ -2267,6 +2649,7 @@ static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
 /// textures enforce the same limit in `Store::release`. The caller holds
 /// the host submission lock, so repeated submissions take the fast path.
 pub(crate) fn submission() {
+    crate::agetrim::start();
     if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current() {
         let wait = !crate::perf_flags::mips_trim_try();
         if !trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, wait, crate::frame::current, Store::trim) {
@@ -2366,7 +2749,14 @@ const GUARDED_REFUSED: u32 = 4;
 /// `crate::cardmem::heap_defaults`) makes the heaps; counted in heaps, 32 MB
 /// ones would let a pass run with half the room, nearer the unguarded
 /// compaction that cost an RTX 4060 its fps.
-const GUARD_FREE_BYTES: u64 = 3 * (64 << 20);
+const GUARD_FREE_BYTES: u64 = GUARD_FREE_HEAPS * GUARD_HEAP;
+/// The heaps of [`GUARD_FREE_BYTES`], and their size. Where
+/// `LEONIDA_TEXHEAP_COMPACT_SLACK` says another number of heaps, the guard
+/// waits for that many instead ([`guard_free_bytes`]).
+const GUARD_FREE_HEAPS: u64 = 3;
+const GUARD_HEAP: u64 = 64 << 20;
+/// The most heaps `LEONIDA_TEXHEAP_COMPACT_SLACK` takes (1 GB free).
+const GUARD_FREE_HEAPS_MOST: u64 = 16;
 /// The time after which a pass stops making its textures' new places
 /// ([`place_moves`]), on the submitting thread: no new place is begun once
 /// it is past (the one being made then finishes), and what was placed is
@@ -2447,6 +2837,10 @@ fn compact_mode() -> Compact {
         );
         let asked = parse_compact(raw.as_deref().map(|v| v.to_string_lossy()).as_deref());
         let mode = with_guard(asked, guarded());
+        // The guard's free space read now, so its line (if set) is at the start.
+        if mode != Compact::Off && guarded() {
+            guard_free_bytes();
+        }
         if mode != Compact::Off {
             tracing::info!(
                 ?mode,
@@ -2505,15 +2899,63 @@ pub(crate) fn compaction_on() -> bool {
 
 /// The guard of the guarded compaction: whether the pools' heaps, of
 /// `pooled` bytes with `taken` of them in pieces, hold free space enough
-/// for a pass to be worth it. At least [`GUARD_FREE_BYTES`], whatever the
-/// heaps' size, and a quarter of the heaps' bytes, the quarter not
-/// waited for while the card's use is past its target (`card_over`): the
-/// streaming thins the textures then.
+/// for a pass to be worth it. At least `least` ([`guard_free_bytes`]:
+/// [`GUARD_FREE_BYTES`] unless set), whatever the heaps' size, and a
+/// quarter of the heaps' bytes, the quarter not waited for while the card's
+/// use is past its target (`card_over`): the streaming thins the textures
+/// then.
 /// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later), its
 /// `compaction_wanted`.
-fn guard_lets(pooled: u64, taken: u64, card_over: bool) -> bool {
+fn guard_lets_from(pooled: u64, taken: u64, card_over: bool, least: u64) -> bool {
     let free = pooled.saturating_sub(taken);
-    free >= GUARD_FREE_BYTES && (card_over || free.saturating_mul(4) >= pooled)
+    free >= least && (card_over || free.saturating_mul(4) >= pooled)
+}
+
+/// [`guard_lets_from`] at the default free space, [`GUARD_FREE_BYTES`].
+#[cfg(test)]
+fn guard_lets(pooled: u64, taken: u64, card_over: bool) -> bool {
+    guard_lets_from(pooled, taken, card_over, GUARD_FREE_BYTES)
+}
+
+/// The free space under which the guard lets no pass run: the heaps of
+/// 64 MB that `LEONIDA_TEXHEAP_COMPACT_SLACK` says ([`parse_slack`]), else
+/// [`GUARD_FREE_BYTES`] as before. Read once; an INFO line says a number
+/// other than the default, a WARN line a value it does not take (the
+/// default is kept).
+fn guard_free_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let raw = std::env::var_os("LEONIDA_TEXHEAP_COMPACT_SLACK");
+        let said = raw.as_deref().map(|v| v.to_string_lossy());
+        let heaps = parse_slack(said.as_deref());
+        match heaps {
+            Some(n) if n != GUARD_FREE_HEAPS => tracing::info!(
+                heaps = n,
+                mb = n * (GUARD_HEAP >> 20),
+                default_heaps = GUARD_FREE_HEAPS,
+                "streamed textures: the guarded compaction waits for this many free heaps of 64 MB \
+                 (LEONIDA_TEXHEAP_COMPACT_SLACK)"
+            ),
+            None if said.as_deref().is_some_and(|v| !v.trim().is_empty()) => tracing::warn!(
+                value = %said.as_deref().unwrap_or_default(),
+                default_heaps = GUARD_FREE_HEAPS,
+                "LEONIDA_TEXHEAP_COMPACT_SLACK takes a whole number of heaps from 1 to {GUARD_FREE_HEAPS_MOST}; \
+                 the default is kept"
+            ),
+            _ => {}
+        }
+        heaps.unwrap_or(GUARD_FREE_HEAPS) * GUARD_HEAP
+    })
+}
+
+/// `LEONIDA_TEXHEAP_COMPACT_SLACK`'s heaps: a whole number from 1 to
+/// [`GUARD_FREE_HEAPS_MOST`], spaces around it left out; `None` where
+/// unset, empty or anything else.
+fn parse_slack(value: Option<&str>) -> Option<u64> {
+    value
+        .map(str::trim)
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| (1..=GUARD_FREE_HEAPS_MOST).contains(n))
 }
 
 /// Whether the card's use alone is past its target, of its figures
@@ -2641,7 +3083,7 @@ fn compaction_places(mode: Compact) -> bool {
     let guarded = guarded();
     if guarded {
         let Some([_, pooled, taken]) = crate::texheap::pools_held() else { return false };
-        if !guard_lets(pooled, taken, card_over(figures)) {
+        if !guard_lets_from(pooled, taken, card_over(figures), guard_free_bytes()) {
             COMPACTED[6].fetch_add(1, Relaxed);
             return false;
         }
@@ -3348,9 +3790,9 @@ mod refused_tests {
 #[cfg(test)]
 mod compact_tests {
     use super::{
-        COMPACT_BYTES, COMPACT_REFUSED, COMPACT_TEXTURES, Compact, GUARD_FREE_BYTES, GUARDED_DEFAULT, GUARDED_REFUSED,
-        GUARDED_TEXTURES, Listing, Move, Name, PassBudget, READY_FRAMES, Seen, card_over, compact_pressed, drops_kept_of, guard_lets,
-        member_still, parse_compact, parse_guarded, publish_each, read_listing, ready_expired, run_moves,
+        COMPACT_BYTES, COMPACT_REFUSED, COMPACT_TEXTURES, Compact, GUARD_FREE_BYTES, GUARD_FREE_HEAPS_MOST, GUARD_HEAP, GUARDED_DEFAULT, GUARDED_REFUSED,
+        GUARDED_TEXTURES, Listing, Move, Name, PassBudget, READY_FRAMES, Seen, card_over, compact_pressed, drops_kept_of, guard_lets, guard_lets_from,
+        member_still, parse_compact, parse_guarded, parse_slack, publish_each, read_listing, ready_expired, run_moves,
         single_plane_subresources, slot_window, take_window, window_step, window_text, with_guard,
     };
     use windows::Win32::Graphics::Direct3D12::*;
@@ -3662,6 +4104,36 @@ mod compact_tests {
         assert!(guard_lets(1344 << 20, 476 << 20, false));
         // No heaps.
         assert!(!guard_lets(0, 0, true));
+    }
+
+    /// `LEONIDA_TEXHEAP_COMPACT_SLACK`: a whole number of 64 MB heaps from 1
+    /// to 16, anything else the default (192 MB); with 2, a pass may run
+    /// where 2 heaps are free and not under them.
+    #[test]
+    fn the_guards_free_heaps_can_be_set() {
+        assert_eq!(parse_slack(None), None);
+        assert_eq!(parse_slack(Some("")), None);
+        assert_eq!(parse_slack(Some("  ")), None);
+        assert_eq!(parse_slack(Some("2")), Some(2));
+        assert_eq!(parse_slack(Some(" 3 ")), Some(3));
+        assert_eq!(parse_slack(Some("16")), Some(GUARD_FREE_HEAPS_MOST));
+        for bad in ["0", "17", "-1", "2.5", "two", "1e2"] {
+            assert_eq!(parse_slack(Some(bad)), None, "{bad}");
+        }
+        assert_eq!(GUARD_HEAP, 64 << 20);
+        let b = GUARD_HEAP;
+        let two = 2 * GUARD_HEAP;
+        for over in [false, true] {
+            assert!(guard_lets_from(8 * b, 6 * b, over, two), "2 heaps free of 8, a quarter");
+            assert!(!guard_lets_from(8 * b, 6 * b + 1, over, two), "a byte short of 2");
+            assert!(!guard_lets(8 * b, 6 * b, over), "the default waits for 3");
+        }
+        assert!(!guard_lets_from(21 * b, 19 * b, false, two), "2 of 21: the quarter still asked");
+        assert!(guard_lets_from(21 * b, 19 * b, true, two), "2 of 21 with the card over");
+        // The default is the same rule as before.
+        for (pooled, taken, over) in [(21 * b, 18 * b, true), (21 * b, 18 * b, false), (20 * b, 15 * b, false), (0, 0, true)] {
+            assert_eq!(guard_lets_from(pooled, taken, over, GUARD_FREE_BYTES), guard_lets(pooled, taken, over));
+        }
     }
 
     /// The guard is 192 MB free whatever the heaps' size: with heaps of

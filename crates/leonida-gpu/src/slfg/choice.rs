@@ -252,6 +252,19 @@ pub(crate) enum Fallback {
     NoFrames,
     /// It ran and its frame generation was never on: a call refused.
     NeverOn,
+    /// Streamline refused: Windows' hardware-accelerated GPU scheduling (HAGS) is off.
+    NoHardwareScheduling,
+}
+
+impl Fallback {
+    /// What Streamline's refusal comes to: `code` is its answer when it named
+    /// one, `reason` the words of the failure when the player cannot mend it.
+    pub(crate) fn for_refusal(code: Option<i32>, reason: String) -> Fallback {
+        match code {
+            Some(super::abi::RESULT_OS_DISABLED_HWS) => Fallback::NoHardwareScheduling,
+            _ => Fallback::Failed(reason),
+        }
+    }
 }
 
 static FALLBACK: Mutex<Option<Fallback>> = Mutex::new(None);
@@ -269,6 +282,9 @@ pub(crate) fn fell_back(why: Fallback) {
         Fallback::NeverOn => tracing::warn!(
             "frame generation: Streamline's never turned on though the frames had its inputs (its lines above say why); DLSS frame generation goes through leonida's own path (NGX) until the next start"
         ),
+        Fallback::NoHardwareScheduling => tracing::warn!(
+            "frame generation: Streamline refused it because hardware-accelerated GPU scheduling (HAGS) is off in Windows; turn it on in Settings > System > Display > Graphics > Change default graphics settings, restart the PC, and DLSS frame generation goes through Streamline again. Until then it goes through leonida's own path (NGX)"
+        ),
         // Their lines are [`line`]'s and the host's.
         Fallback::Missing(_) | Fallback::Remembered | Fallback::NextStart => {}
     }
@@ -281,6 +297,7 @@ pub(crate) fn gave_way() -> Option<crate::fg_notice::Why> {
     use crate::fg_notice::Why;
     match FALLBACK.lock().unwrap_or_else(|e| e.into_inner()).as_ref()? {
         Fallback::Missing(_) => Some(Why::NoFiles),
+        Fallback::NoHardwareScheduling => Some(Why::NoHardwareScheduling),
         Fallback::Failed(_) | Fallback::NoFrames | Fallback::NeverOn => Some(Why::GaveWay),
         // Nothing is wrong: said in the menu alone.
         Fallback::Remembered | Fallback::NextStart => None,
@@ -302,6 +319,10 @@ pub(crate) fn note() -> Option<String> {
         Fallback::Failed(reason) => format("status.fg_sl_failed", &[&reason]),
         Fallback::NoFrames => text("status.fg_sl_no_frames").to_owned(),
         Fallback::NeverOn => format("status.fg_sl_failed", &[&"its frame generation never turned on"]),
+        Fallback::NoHardwareScheduling => format(
+            "status.fg_sl_failed",
+            &[&"hardware-accelerated GPU scheduling is off in Windows (Settings > System > Display > Graphics)"],
+        ),
     })
 }
 
@@ -355,6 +376,20 @@ pub(super) fn forget() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_for_hardware_scheduling_is_told_to_the_player() {
+        let why = || "DLSS Frame Generation or Reflex is not supported on this adapter (see above)".to_owned();
+        let fell = Fallback::for_refusal(Some(super::super::abi::RESULT_OS_DISABLED_HWS), why());
+        assert_eq!(fell, Fallback::NoHardwareScheduling);
+        *FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = Some(fell);
+        assert_eq!(gave_way(), Some(crate::fg_notice::Why::NoHardwareScheduling));
+        *FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // Any other answer stays the generic one.
+        let other = Fallback::for_refusal(Some(super::super::abi::RESULT_ADAPTER_NOT_SUPPORTED), why());
+        assert_eq!(other, Fallback::Failed(why()));
+        assert_eq!(Fallback::for_refusal(None, why()), Fallback::Failed(why()));
+    }
 
     /// With Streamline as both families' default, whatever it is now.
     fn on_both(facts: Facts) -> Choice {

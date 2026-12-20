@@ -37,6 +37,8 @@ pub fn run(
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = leonida_hle::runtime::Title::from_manifest(&manifest);
     let settings = settings_path(&cfg, title_dir);
+    // The trainer menu's favourites and positions, beside the settings.
+    leonida_menu::shelf::open(&settings.with_file_name("trainer.txt"));
     use_caches(&cfg, &settings)?;
     let images = cfg.cache_subdir("images")?;
     // DirectStorage's decoded results, beside the translations.
@@ -224,6 +226,7 @@ pub fn run(
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     crate::jobpool::install(&hash, image.base());
+    crate::pool_take::install(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
@@ -262,7 +265,12 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::no_vignette(&hash, image.base());
+    if let Some(line) = leonida_shader::emit::reflect::summary() {
+        tracing::info!("{line}");
+    }
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::instance_list::install(&hash, image.base(), image.info().size_of_image as usize);
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { leonida_hle::mapmouse::install(image.base()) };
@@ -290,6 +298,8 @@ pub fn run(
     leonida_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    #[cfg(windows)]
+    crate::virage::title_mapped(exe, &image)?;
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);

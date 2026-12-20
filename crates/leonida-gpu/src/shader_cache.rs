@@ -67,6 +67,49 @@ fn build() -> &'static [u8; 32] {
                 "LEONIDA_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
+        if leonida_shader::emit::point_round::on() {
+            tracing::info!(
+                "LEONIDA_POINT_ROUNDING: point samples through an immediate sampler that rounds move up by 1/512 texel \
+                 in every program (only the programs with such samples are translated again)"
+            );
+        }
+        if leonida_shader::emit::sites::degenerate_normal() {
+            tracing::info!(
+                "LEONIDA_RT_DEGENERATE_NORMAL: on: a hit triangle whose copied corners make no normal takes the stand-in corners \
+                 (only the programs whose ray queries give the corners are translated again)"
+            );
+        }
+        if leonida_shader::emit::sites::stand_in_corners() {
+            tracing::info!(
+                "LEONIDA_RT_STAND_IN_CORNERS: on: every hit triangle takes the stand-in corners, none from the copy of the positions \
+                 (a diagnostic; only the programs whose ray queries give the corners are translated again)"
+            );
+        }
+        let diagnostics = leonida_shader::emit::sites::rt_diagnostics();
+        if diagnostics != 0 {
+            let programs = leonida_shader::emit::sites::rt_diagnostic_programs();
+            if diagnostics & leonida_shader::emit::sites::RT_STORE_SCRUB != 0 {
+                tracing::info!(
+                    programs,
+                    "LEONIDA_RT_STORE_SCRUB: on: typed buffer and image stores write +0 for a float that is not finite \
+                     and at most 65504 (a diagnostic; only the programs whose ray queries give the corners are translated again)"
+                );
+            }
+            if diagnostics & leonida_shader::emit::sites::RT_ALPHA_LOD0 != 0 {
+                tracing::info!(
+                    programs,
+                    "LEONIDA_RT_ALPHA_LOD0: on: image_sample_l inside a ray query's candidate body reads level 0 \
+                     (a diagnostic; only the programs whose ray queries give the corners are translated again)"
+                );
+            }
+            if diagnostics & leonida_shader::emit::sites::RT_GLOBAL_LOAD_CHECK != 0 {
+                tracing::info!(
+                    programs,
+                    "LEONIDA_RT_GLOBAL_LOAD_CHECK: on: global loads from title memory give 0 at a null or unaligned address \
+                     or on a page without a copy (a diagnostic; only the programs whose ray queries give the corners are translated again)"
+                );
+            }
+        }
         let mut hash = blake3::Hasher::new();
         for source in leonida_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
             hash.update(&(source.len() as u64).to_le_bytes());
@@ -183,8 +226,17 @@ fn in_cache(cache: &Cache, build: &[u8; 32], id: &'static str, translate: Transl
         build,
         leonida_shader::emit::host_uses_wave32(),
         leonida_shader::emit::differs_by_diagnostics(container),
-        // (and the setting of the plain legacy products, `LEONIDA_LEGACY_MUL`)
-        &leonida_shader::emit::lmul::keyed(leonida_shader::emit::rules_for(container)),
+        // (and the setting of the plain legacy products, `LEONIDA_LEGACY_MUL`, and, for the
+        // composites it changes only, the `no_vignette` option: `leonida_shader::emit::vignette`;
+        // for the reflections' upscale it changes only, `LEONIDA_REFLECT_SKIPPED_TEXELS` and
+        // `LEONIDA_REFLECT_UPSCALE_DENOM`: `leonida_shader::emit::reflect`)
+        &leonida_shader::emit::reflect::keyed(
+            container,
+            leonida_shader::emit::vignette::keyed(
+                container,
+                leonida_shader::emit::lmul::keyed(leonida_shader::emit::rules_for(container)),
+            ),
+        ),
         container,
         |c: &[u8]| translate(c).map_err(|e| e.to_string()),
     )
