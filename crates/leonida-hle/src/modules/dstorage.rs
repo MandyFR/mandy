@@ -1044,8 +1044,8 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
         // `Lanes::finish` publishes status completion.
         job.request.release_file();
         lanes = scheduler.lock();
-        lanes.finish(&job, result.map(drop));
-        if std::mem::take(&mut lanes.starved) {
+        let freed = lanes.finish(&job, result.map(drop));
+        if wakes_starved(freed, exact_wake()) && std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
         if lanes.finished_waiters > 0 {
@@ -1198,7 +1198,9 @@ impl Lanes {
         self.staged -= std::mem::take(&mut job.staging);
     }
 
-    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+    /// Ends `job`'s run; whether it gave staging back (only then can a
+    /// worker refused for staging take a read now, [`wakes_starved`]).
+    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) -> bool {
         if !job.burst {
             self.busy_primaries = self.busy_primaries.saturating_sub(1);
         }
@@ -1210,6 +1212,7 @@ impl Lanes {
             }
             lane.flush();
         }
+        job.staging != 0
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
@@ -1275,18 +1278,27 @@ impl Lane {
 
     /// Writes the status entries whose earlier reads have all finished.
     fn flush(&mut self) {
+        if self.statuses.is_empty() {
+            return;
+        }
+        // Writing statuses moves neither read front: the earliest read not
+        // finished is the same for the whole run (reads of a lane start in
+        // order, so a running one is before every queued one).
+        let first_read = self.running.first_key_value().map(|r| *r.0).or_else(|| self.reads.front().map(|r| r.0));
         while let Some(&(seq, _)) = self.statuses.front() {
-            let waiting = self.reads.front().map(|r| r.0);
-            if waiting.into_iter().chain(self.running.first_key_value().map(|r| *r.0)).any(|s| s < seq) {
+            if first_read.is_some_and(|s| s < seq) {
                 return;
             }
             let Some((_, status)) = self.statuses.pop_front() else {
                 return;
             };
-            let later = self.failures.split_off(&seq);
-            let first = std::mem::replace(&mut self.failures, later)
-                .into_values()
-                .next();
+            // The first failure of a read before this status, if any; the
+            // later ones stay for the statuses after it. No split (and no
+            // new map) when no read before it failed.
+            let first = self.failures.first_key_value().and_then(|(&s, &hr)| (s < seq).then_some(hr));
+            if first.is_some() {
+                self.failures = self.failures.split_off(&seq);
+            }
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
@@ -1891,6 +1903,27 @@ fn libdeflate_on() -> bool {
         tracing::info!(on, "dstorage: zlib streams inflated by libdeflate (LEONIDA_LIBDEFLATE), by zlib-rs for those it refuses");
         on
     })
+}
+
+/// `LEONIDA_DSTORAGE_EXACT_WAKE` (on unless `0`, `off`, `false`, `no`):
+/// a finished read wakes the workers refused for staging only when it gave
+/// staging back. A read whose staging went back before its mip landed, or
+/// a read that had none, frees nothing they wait for: waking them all made
+/// each take the scheduler's lock to be refused again, while the flag that
+/// says they wait stays set for the next read that does give some back.
+fn exact_wake() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LEONIDA_DSTORAGE_EXACT_WAKE").map_or(true, |v| switch_on(&v));
+        tracing::info!(on, "dstorage: workers refused for staging woken only by a read that gave staging back (LEONIDA_DSTORAGE_EXACT_WAKE)");
+        on
+    })
+}
+
+/// Whether a finished read wakes the workers refused for staging: it gave
+/// staging back (`freed`), or the switch is off (any finished read did).
+fn wakes_starved(freed: bool, exact: bool) -> bool {
+    freed || !exact
 }
 
 /// A switch's value: `0`, `off`, `false` and `no` (any case) are off.
@@ -2811,6 +2844,55 @@ mod queue_tests {
             assert!(lanes.lanes[&1].statuses.is_empty());
             assert!(lanes.lanes[&1].running.is_empty());
         }
+        release(array);
+    }
+
+    #[test]
+    fn only_a_read_that_gave_staging_back_wakes_the_refused_workers() {
+        assert!(wakes_starved(true, true));
+        assert!(!wakes_starved(false, true));
+        assert!(wakes_starved(false, false));
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        push_read(&mut lanes, 1, 10 << 20);
+        let mut early = lanes.start().unwrap();
+        push_read(&mut lanes, 1, 4 << 20);
+        let plain = lanes.start().unwrap();
+        push_read(&mut lanes, 1, 12 << 20);
+        assert!(lanes.start().is_none());
+        assert!(lanes.starved);
+        // Staging given back before the landing: that release woke them, the
+        // finish frees nothing more.
+        lanes.release_staging(&mut early);
+        assert!(!lanes.finish(&early, Ok(())));
+        assert!(lanes.finish(&plain, Ok(())));
+        assert_eq!(lanes.staged, 0);
+        assert!(lanes.start().is_some());
+    }
+
+    #[test]
+    fn each_status_reports_the_first_failure_of_its_own_reads_only() {
+        let array = status_array_for_test(3);
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        let lane = lanes.lanes.get_mut(&1).unwrap();
+        for (index, reads) in [2u32, 0, 1].into_iter().enumerate() {
+            for _ in 0..reads {
+                lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
+            }
+            lane.unsubmitted.push(test_status(array, index as u32));
+        }
+        lanes.submit(1);
+        let first = lanes.start().unwrap();
+        let second = lanes.start().unwrap();
+        let last = lanes.start().unwrap();
+        lanes.finish(&last, Err(E_INVALIDARG));
+        lanes.finish(&second, Err(E_OUTOFMEMORY));
+        assert_eq!([0, 1, 2].map(|i| status_result(array, i)), [E_PENDING; 3]);
+        lanes.finish(&first, Ok(()));
+        assert_eq!([0, 1, 2].map(|i| status_result(array, i)), [E_OUTOFMEMORY, S_OK, E_INVALIDARG]);
+        assert!(lanes.lanes[&1].failures.is_empty());
+        assert!(lanes.lanes[&1].statuses.is_empty());
         release(array);
     }
 
