@@ -547,6 +547,8 @@ pub(crate) struct State {
     /// tables' constants already filled, while no title write moved on in
     /// its order ([`constonce`]).
     constants_once: constonce::ConstantsOnce,
+    /// The shadows' chains of the list, where they may go raw (`crate::raw_shadows`).
+    raw_chains: crate::raw_shadows::Chains,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -3187,6 +3189,7 @@ impl State {
             byte_views,
             table_const_raw_srv,
             constants_once,
+            raw_chains,
             tables_gone,
             upload_blocks,
             part,
@@ -3268,6 +3271,7 @@ impl State {
         byte_views.reuse();
         table_const_raw_srv.reuse();
         constants_once.clear();
+        *raw_chains = Default::default();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -4383,16 +4387,24 @@ impl State {
                 }
             }
         });
+        // A program of the shadows whose chain goes raw runs its raw pipeline, made under the same
+        // root signature (`crate::raw_shadows`).
+        let raw = if compute && crate::raw_shadows::armed() {
+            self.raw_chains.bind_pipeline(p)
+        } else {
+            crate::raw_shadows::Bound::default()
+        };
+        let pso = raw.pso.as_ref().map_or(&p.pso, |made| &made.0);
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        if self.host_pipeline != pso.as_raw() as usize {
             {
                 let _work = crate::phasework::enter(crate::phasework::Kind::CardPipeline);
-                // SAFETY: an open list and a live pipeline.
-                unsafe { l.SetPipelineState(&p.pso) };
+                // SAFETY: an open list and a live pipeline (a raw one lives for the run).
+                unsafe { l.SetPipelineState(pso) };
             }
-            self.host_pipeline = p.pso.as_raw() as usize;
-            list.binds_pipeline(&p.pso, &p.root, &p.name);
+            self.host_pipeline = pso.as_raw() as usize;
+            list.binds_pipeline(pso, &p.root, &p.name);
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -4505,6 +4517,11 @@ impl State {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
+                }
+                // A raw sun trace reads dword 0 for nothing else: whether it tests near foliage's
+                // alpha (`crate::raw_shadows::sun_leaf_shadows`).
+                if raw.leaf && !values.is_empty() {
+                    values[0] = u32::from(crate::raw_shadows::sun_leaf_shadows());
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, &values) };
@@ -5581,6 +5598,10 @@ impl State {
         };
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
+            return;
+        }
+        // A helper pass of a shadow chain that goes raw (`crate::raw_shadows`): left out.
+        if crate::raw_shadows::armed() && self.raw_chains.skip_pipeline(p) {
             return;
         }
         // Begin first-use coverage before `bind` resolves the compute
@@ -8666,6 +8687,8 @@ impl State {
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
+            // (a helper pass of a shadow chain that goes raw is left out: `crate::raw_shadows`)
+            DISPATCH if crate::raw_shadows::armed() && self.raw_chains.skip_pipeline(p) => return true,
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };

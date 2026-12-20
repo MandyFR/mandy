@@ -731,11 +731,85 @@ pub fn open() -> Result<(), String> {
             leonida_shader::emit::set_replacements_used();
             // Before the files load: an edit while reading changes this, so it fails closed.
             let _ = READ_IDENTITY.set(folder_identity(&dir));
+            // The raw versions of the shadows' programs, only where they may be used.
+            if crate::raw_shadows::mode() != crate::raw_shadows::Mode::Off {
+                let _ = RAW.set(read_raw(&dir.join("raw")));
+            }
             read(&dir).map(compact)
         })
         .as_ref()
         .map(|_| ())
         .map_err(Clone::clone)
+}
+
+/// The raw versions of the shadows' programs (`raw/` of the folder, `crate::raw_shadows`), by
+/// hash: read by [`open`] only with `LEONIDA_RAW_SHADOWS` on.
+static RAW: OnceLock<HashMap<ReplacementHash, File>> = OnceLock::new();
+
+/// The usable compute containers of `dir` (and their 2,097,152-slot builds beside them), by hash.
+fn read_raw(dir: &Path) -> HashMap<ReplacementHash, File> {
+    let mut found = HashMap::new();
+    let mut refused = 0u64;
+    let mut paths: Vec<PathBuf> = match std::fs::read_dir(dir) {
+        Ok(entries) => entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect(),
+        Err(e) => {
+            tracing::warn!(folder = %dir.display(), "raw shadows: no raw programs ({e}); the shadows go as before");
+            return found;
+        }
+    };
+    paths.sort();
+    for path in paths {
+        match load(&path) {
+            Ok(((hash, "compute"), mut file)) => {
+                let wide = dir.join("heap-2097152").join(path.file_name().expect("a file"));
+                file.wide = load_variant(&wide, &file, "raw wide", &mut refused).map(Box::new);
+                found.insert(ReplacementHash::parse(&hash).expect("key() validated the hash"), file);
+            }
+            Ok(_) => {
+                refused += 1;
+                tracing::warn!(file = %path.display(), "raw shadows: not a compute program, not used");
+            }
+            Err(why) => {
+                refused += 1;
+                tracing::warn!(file = %path.display(), "raw shadows: refused: {why}");
+            }
+        }
+    }
+    tracing::info!(folder = %dir.display(), usable = found.len(), refused, "raw shadows: raw programs read");
+    found
+}
+
+/// Whether the raw programs were read ([`open`], with `LEONIDA_RAW_SHADOWS` on).
+pub(crate) fn raw_read() -> bool {
+    RAW.get().is_some_and(|raw| !raw.is_empty())
+}
+
+/// Whether every raw program of `group` was read.
+pub(crate) fn raw_ready(group: crate::raw_shadows::Group) -> bool {
+    RAW.get().is_some_and(|raw| {
+        group.hashes().all(|hash| ReplacementHash::parse(hash).is_some_and(|h| raw.contains_key(&h)))
+    })
+}
+
+/// The code of the raw version of program `hash` for a host pipeline whose stage binds what `host`
+/// declares (with `promoted`, its replacement's promoted bindings): its container for the host's
+/// view heap, or why it cannot run there (a binding the host does not declare, native 16-bit types
+/// on a device without them).
+pub(crate) fn raw_code(hash: &str, host: &HostShader, promoted: Option<&Promoted>) -> Result<&'static [u8], String> {
+    let file = ReplacementHash::parse(hash)
+        .and_then(|h| RAW.get()?.get(&h))
+        .ok_or_else(|| "no raw program read".to_owned())?;
+    let file = pick_heap_variant(file).ok_or_else(|| "no build of the raw program for this view heap".to_owned())?;
+    if let Some(why) = device_refusal(file.native_16bit, crate::host::native_16bit_ops()) {
+        return Err(why.to_owned());
+    }
+    let undeclared = file.bindings.iter().find(|b| {
+        b.upper < b.lower || b.upper - b.lower >= 256 || (b.lower..=b.upper).any(|r| !declared(host, promoted, b, r))
+    });
+    if let Some(b) = undeclared {
+        return Err(format!("it binds {b}, which the host does not declare ({})", interface(host)));
+    }
+    Ok(&file.bytes)
 }
 
 /// Whether a `LEONIDA_SHADER_REPLACE` value is an off value: `0`, `off` or
