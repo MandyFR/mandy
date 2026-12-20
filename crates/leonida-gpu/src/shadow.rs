@@ -6190,7 +6190,10 @@ fn ask_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool, reads: 
 }
 
 /// Says an ask through the window `[start, start + len)` as an error where
-/// its reach ([`ask_reach`]) meets a taken buffer; whether it did.
+/// its reach ([`ask_reach`]) meets a taken buffer; whether it did. The
+/// error names the reach itself (`at`, `bytes`): for a view that reads part
+/// of its buffer, `address` is the buffer's start, and the buffers the
+/// error lists would be looked for from there, not where the view reads.
 fn say_reach_taken(
     address: u64,
     end: u64,
@@ -6203,7 +6206,7 @@ fn say_reach_taken(
     let (at, bytes) = ask_reach(address, end, start + len, unsized_ask, reads);
     let meets = crate::regions::touches_taken(at as usize, bytes as usize);
     if meets {
-        crate::regions::ask_reaches_taken(address as usize, bytes as usize, start as usize, len as usize, asker);
+        crate::regions::ask_reaches_taken(at as usize, bytes as usize, start as usize, len as usize, asker);
     }
     meets
 }
@@ -6372,12 +6375,16 @@ mod tests {
             let meets = say_reach_taken(base, base + width, base, width, false, reads, here);
             (meets, crate::regions::WINDOW_READS_TAKEN.load(Relaxed) - before)
         };
+        let last = || crate::regions::LAST_WINDOW_READ.with(|last| last.get());
         // The whole extent met the taken buffer: the old, wrong answer.
         assert_eq!(said(None), (true, 1));
+        assert_eq!(last(), (base as usize, width as usize));
         // A view below the taken buffer reads none of it.
         assert_eq!(said(Some((base, 0x1000))), (false, 0));
-        // A view over it does.
+        // A view over it does, and the error names the range it reads, not
+        // the buffer's start, where the buffers it lists are looked for.
         assert_eq!(said(Some((taken + 0x800, 0x100))), (true, 1));
+        assert_eq!(last(), ((taken + 0x800) as usize, 0x100));
         assert!(crate::regions::untake(taken as usize));
     }
 
