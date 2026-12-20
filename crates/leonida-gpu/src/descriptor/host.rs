@@ -2725,7 +2725,7 @@ pub(crate) fn buffer_copy_watched(
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::found(base, width)
+        && let Some(shadow) = crate::shadow::found_reading(base, width, Some((address, len)))
     {
         return Some((Some(((shadow, address, len), (base, width))), watch));
     }

@@ -5212,6 +5212,16 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// ask that uses the copy and lets it go.
 #[track_caller]
 pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
+    found_reading(address, len, None)
+}
+
+/// [`found`] for an ask made by the whole buffer `[address, address + len)`
+/// of a view that reads `reads` (address, bytes) of it alone: the copy
+/// found is the same, but an ask through a window outside buffers is said
+/// to reach a taken buffer only where `reads` does ([`ask_reach`]), not
+/// where the buffer's whole extent does.
+#[track_caller]
+pub(crate) fn found_reading(address: u64, len: u64, reads: Option<(u64, u64)>) -> Option<Found> {
     let end = address.checked_add(len.max(1))?;
     // A piece's address (`crate::pieces`): its buffer's host copy object.
     if crate::pieces::holds(address, len) {
@@ -5238,7 +5248,7 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
             kept.retain(|k| k.opened == opened);
         }
     });
-    lookup(address, len, end).map(Found::Shared)
+    lookup(address, len, end, reads).map(Found::Shared)
 }
 
 /// The first 64 KiB of the address space: never mapped on Windows (nor
@@ -5798,7 +5808,7 @@ pub(crate) fn found_unwritten(address: u64, len: u64) -> Option<Asked> {
 /// alive, the bytes of copies in the card's memory, the small copies) its
 /// drop takes back (`impl Drop for Shadow`).
 #[track_caller]
-fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+fn lookup(address: u64, len: u64, end: u64, reads: Option<(u64, u64)>) -> Option<Arc<Shadow>> {
     // Upload memory made for a copy's first upload ([`first_sends`]),
     // carried to the next try. Declared before the table's guards: what is
     // left of it is dropped after they are let go.
@@ -5810,7 +5820,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         let (key, seen, plan) = {
             let map = buffers();
             let Some((key, from, until)) = holding_span(&map, address, end) else {
-                return missed(map, address, end, len);
+                return missed(map, address, end, len, reads);
             };
             let entry = &map[&key];
             if let Some(shadow) = &entry.shadow {
@@ -6078,7 +6088,13 @@ fn shared_copy_buffer(size: u64) -> Option<(ID3D12Resource, *mut u8, Option<crat
 /// lookup read it, is let go first): no copy in the first 64 KiB, else the
 /// window outside buffers ([`loose`]).
 #[track_caller]
-fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64, len: u64) -> Option<Arc<Shadow>> {
+fn missed<M: std::ops::Deref<Target = Buffers>>(
+    map: M,
+    address: u64,
+    end: u64,
+    len: u64,
+    reads: Option<(u64, u64)>,
+) -> Option<Arc<Shadow>> {
     // The miss count (`crate::bufobj`): an ask in the two heaps that
     // finds no registered object, and whether it begins inside a
     // registered buffer and ends beyond it.
@@ -6102,7 +6118,7 @@ fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64, 
         let what = if crossing { Miss::Crossing } else { Miss::Unknown };
         crate::bufobj::missed(address as usize, (end - address) as usize, std::panic::Location::caller(), what);
     }
-    loose(address, end, len <= 1)
+    loose(address, end, len <= 1, reads)
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (
@@ -6166,8 +6182,37 @@ fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (
     (address, until.max(address.saturating_add(1)) - address)
 }
 
+/// [`window_reach`], or, for an ask made by the whole buffer of a view that
+/// reads `reads` (address, bytes) of it alone, that range: the view reads
+/// nothing else through the window.
+fn ask_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool, reads: Option<(u64, u64)>) -> (u64, u64) {
+    reads.unwrap_or_else(|| window_reach(address, end, window_end, unsized_ask))
+}
+
+/// Says an ask through the window `[start, start + len)` as an error where
+/// its reach ([`ask_reach`]) meets a taken buffer; whether it did. The
+/// error names the reach itself (`at`, `bytes`): for a view that reads part
+/// of its buffer, `address` is the buffer's start, and the buffers the
+/// error lists would be looked for from there, not where the view reads.
+fn say_reach_taken(
+    address: u64,
+    end: u64,
+    start: u64,
+    len: u64,
+    unsized_ask: bool,
+    reads: Option<(u64, u64)>,
+    asker: &'static std::panic::Location<'static>,
+) -> bool {
+    let (at, bytes) = ask_reach(address, end, start + len, unsized_ask, reads);
+    let meets = crate::regions::touches_taken(at as usize, bytes as usize);
+    if meets {
+        crate::regions::ask_reaches_taken(at as usize, bytes as usize, start as usize, len as usize, asker);
+    }
+    meets
+}
+
 #[track_caller]
-fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
+fn loose(address: u64, end: u64, unsized_ask: bool, reads: Option<(u64, u64)>) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     let (start, len) = window_of(address, end, WINDOW);
     // A window that would begin in the first 64 KiB, for an ask above it
@@ -6201,16 +6246,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         // taken since the window was made may lie in its reach (an ask
         // without a length reads on to the window's end; a sized ask may
         // start below the buffer and run into it).
-        let (at, bytes) = window_reach(address, end, start + len, unsized_ask);
-        if crate::regions::touches_taken(at as usize, bytes as usize) {
-            crate::regions::ask_reaches_taken(
-                address as usize,
-                bytes as usize,
-                start as usize,
-                len as usize,
-                std::panic::Location::caller(),
-            );
-        }
+        say_reach_taken(address, end, start, len, unsized_ask, reads, std::panic::Location::caller());
         note(shadow);
         return Some(shadow.clone());
     }
@@ -6240,16 +6276,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             len as usize,
             std::panic::Location::caller(),
         );
-        let (at, bytes) = window_reach(address, end, start + len, unsized_ask);
-        if crate::regions::touches_taken(at as usize, bytes as usize) {
-            crate::regions::ask_reaches_taken(
-                address as usize,
-                bytes as usize,
-                start as usize,
-                len as usize,
-                std::panic::Location::caller(),
-            );
-        }
+        say_reach_taken(address, end, start, len, unsized_ask, reads, std::panic::Location::caller());
     }
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
     let mapped = window_mapped_for(len);
@@ -6331,6 +6358,35 @@ fn unpoisoned<G>(taken: std::sync::TryLockResult<G>) -> Option<G> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A view of part of a buffer outside the buffer objects asks for the
+    /// whole buffer: a taken buffer in the buffer's extent but outside the
+    /// range the view reads is not read through the window; one in the
+    /// range is.
+    #[test]
+    fn a_view_reaches_a_taken_buffer_only_in_the_range_it_reads() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (base, width) = (0x6666_0000_0000u64, 0x10_0000u64);
+        let taken = base + 0x8_0000;
+        assert!(crate::regions::take(taken as usize, 0x1000));
+        let here = std::panic::Location::caller();
+        let said = |reads| {
+            let before = crate::regions::WINDOW_READS_TAKEN.load(Relaxed);
+            let meets = say_reach_taken(base, base + width, base, width, false, reads, here);
+            (meets, crate::regions::WINDOW_READS_TAKEN.load(Relaxed) - before)
+        };
+        let last = || crate::regions::LAST_WINDOW_READ.with(|last| last.get());
+        // The whole extent met the taken buffer: the old, wrong answer.
+        assert_eq!(said(None), (true, 1));
+        assert_eq!(last(), (base as usize, width as usize));
+        // A view below the taken buffer reads none of it.
+        assert_eq!(said(Some((base, 0x1000))), (false, 0));
+        // A view over it does, and the error names the range it reads, not
+        // the buffer's start, where the buffers it lists are looked for.
+        assert_eq!(said(Some((taken + 0x800, 0x100))), (true, 1));
+        assert_eq!(last(), ((taken + 0x800) as usize, 0x100));
+        assert!(crate::regions::untake(taken as usize));
+    }
 
     /// The kept asking list is lent while free and given back with its room
     /// (a big range's room past [`ASKING_LIST_KEPT`] returned); held, the

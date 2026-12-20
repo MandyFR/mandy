@@ -1694,6 +1694,13 @@ pub(crate) fn window_over_taken(at: usize, len: usize, start: usize, bytes: usiz
 /// since the start.
 pub(crate) static WINDOW_READS_TAKEN: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+std::thread_local! {
+    /// The last range `[at, at + len)` [`ask_reaches_taken`] said on this
+    /// thread: what its error names, checked by the tests.
+    pub(crate) static LAST_WINDOW_READ: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// An ask of `[at, at + len)` made at `asker`, through the window
 /// `[start, start + bytes)` of title memory outside buffers, reads part of
 /// a taken buffer: on the card it gets the window's bytes there, left alone
@@ -1702,6 +1709,8 @@ pub(crate) static WINDOW_READS_TAKEN: AtomicU64 = AtomicU64::new(0);
 /// first [`SAID_EACH`] one by one with the buffers met and the frame.
 #[cold]
 pub(crate) fn ask_reaches_taken(at: usize, len: usize, start: usize, bytes: usize, asker: &'static std::panic::Location<'static>) {
+    #[cfg(test)]
+    LAST_WINDOW_READ.with(|last| last.set((at, len)));
     let nth = WINDOW_READS_TAKEN.fetch_add(1, Relaxed) + 1;
     if nth <= SAID_EACH || nth.is_power_of_two() {
         tracing::error!(
