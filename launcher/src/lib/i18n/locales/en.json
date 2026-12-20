@@ -1378,5 +1378,13 @@
   "window.close": "Close",
   "window.maximize": "Maximize",
   "window.minimize": "Minimize",
-  "window.restore": "Restore"
+  "window.restore": "Restore",
+  "setting.dlss_rr.choice.off": "Off",
+  "setting.dlss_rr.choice.on": "On",
+  "setting.dlss_rr.hint": "One network upscales and cleans the ray-traced light: less grain and fewer black dots. Experimental; needs an RTX card and nvngx_dlssd.dll. Costs frame rate",
+  "setting.dlss_rr.label": "DLSS Ray Reconstruction",
+  "setting.no_vignette.choice.off": "Off",
+  "setting.no_vignette.choice.on": "On",
+  "setting.no_vignette.hint": "Removes the vignette around the picture and the dark edges while aiming and at speed. Takes effect at the next start",
+  "setting.no_vignette.label": "No vignette"
 }

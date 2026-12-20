@@ -1394,5 +1394,13 @@
   "window.close": "Закрыть",
   "window.maximize": "Развернуть",
   "window.minimize": "Свернуть",
-  "window.restore": "Восстановить"
+  "window.restore": "Восстановить",
+  "setting.dlss_rr.choice.off": "Выкл.",
+  "setting.dlss_rr.choice.on": "Вкл.",
+  "setting.dlss_rr.hint": "Одна сеть масштабирует и очищает свет трассировки лучей: меньше зерна и чёрных точек. Экспериментально; нужна карта RTX и nvngx_dlssd.dll. Снижает FPS",
+  "setting.dlss_rr.label": "DLSS Ray Reconstruction",
+  "setting.no_vignette.choice.off": "Выкл.",
+  "setting.no_vignette.choice.on": "Вкл.",
+  "setting.no_vignette.hint": "Убирает виньетку вокруг изображения и тёмные края при прицеливании и на скорости. Действует со следующего запуска",
+  "setting.no_vignette.label": "Без виньетки"
 }

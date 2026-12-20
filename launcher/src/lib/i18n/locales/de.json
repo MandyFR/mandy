@@ -1378,5 +1378,13 @@
   "window.close": "Schließen",
   "window.maximize": "Maximieren",
   "window.minimize": "Minimieren",
-  "window.restore": "Wiederherstellen"
+  "window.restore": "Wiederherstellen",
+  "setting.dlss_rr.choice.off": "Aus",
+  "setting.dlss_rr.choice.on": "An",
+  "setting.dlss_rr.hint": "Ein Netz skaliert und säubert das Raytracing-Licht: weniger Rauschen und schwarze Punkte. Experimentell; braucht eine RTX-Karte und nvngx_dlssd.dll. Kostet Bilder pro Sekunde",
+  "setting.dlss_rr.label": "DLSS Ray Reconstruction",
+  "setting.no_vignette.choice.off": "Aus",
+  "setting.no_vignette.choice.on": "An",
+  "setting.no_vignette.hint": "Entfernt die Vignette um das Bild und die dunklen Ränder beim Zielen und bei hoher Geschwindigkeit. Wirkt ab dem nächsten Start",
+  "setting.no_vignette.label": "Keine Vignette"
 }
