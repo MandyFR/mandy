@@ -1035,7 +1035,10 @@ pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Reso
     {
         return None;
     }
-    let n = if at_pixel.is_some() { u64::from(PIXEL_SIDE * PIXEL_SIDE) } else { u64::from(CELLS.0 * CELLS.1) };
+    let n = match at_pixel {
+        Some(points) => (points.len() as u64) * u64::from(PIXEL_SIDE * PIXEL_SIDE),
+        None => u64::from(CELLS.0 * CELLS.1),
+    };
     let (buffer, base) = {
         let mut cells = CELL_READS.lock().unwrap_or_else(|e| e.into_inner());
         if cells.is_none() {
@@ -1087,7 +1090,10 @@ pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Reso
         crate::barriers::record_textures(list, &[read]);
         for i in 0..n as u32 {
             let (x, y) = match at_pixel {
-                Some(at) => pixel_cell(at, i, d.Width as u32, d.Height),
+                Some(points) => {
+                    let block = PIXEL_SIDE * PIXEL_SIDE;
+                    pixel_cell(points[(i / block) as usize], i % block, d.Width as u32, d.Height)
+                }
                 None => (
                     (2 * (i % CELLS.0) + 1) * d.Width as u32 / (2 * CELLS.0),
                     (2 * (i / CELLS.0) + 1) * d.Height / (2 * CELLS.1),
@@ -1126,21 +1132,31 @@ pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Reso
 #[cfg(feature = "diagnostics")]
 const PIXEL_SIDE: u32 = PIXEL_SIDE_ANY;
 
-/// `LEONIDA_CAPTURE_PIXEL=<x>,<y>`: the pixel whose history the dumped
-/// frames' `frame-<n>-cells.txt` gives, in fractions of the picture (a
-/// pixel's column over the picture's width, its row over its height), so
-/// that it falls on the same place of targets of other sizes.
+/// The most points [`pixel`] takes.
 #[cfg(feature = "diagnostics")]
-fn pixel() -> Option<(f32, f32)> {
-    static AT: std::sync::OnceLock<Option<(f32, f32)>> = std::sync::OnceLock::new();
-    *AT.get_or_init(|| {
-        let value = std::env::var("LEONIDA_CAPTURE_PIXEL").ok()?;
-        let at = parse_pixel(&value);
-        if at.is_none() {
-            tracing::warn!("LEONIDA_CAPTURE_PIXEL: {value:?} is not x,y in fractions of the picture (0 to 1); the grid is read");
+const PIXELS_MOST: usize = 8;
+
+/// `LEONIDA_PROBE_PIXELS=<x>,<y>[;<x>,<y>...]`: the pixels whose history the
+/// dumped frames' `frame-<n>-cells.txt` gives, in fractions of the picture (a
+/// pixel's column over the picture's width, its row over its height), so
+/// that each falls on the same place of targets of other sizes. `None`
+/// (unset, or no point read): the fixed grid.
+#[cfg(feature = "diagnostics")]
+fn pixel() -> Option<&'static [(f32, f32)]> {
+    static AT: std::sync::OnceLock<Vec<(f32, f32)>> = std::sync::OnceLock::new();
+    let at = AT.get_or_init(|| {
+        let Ok(value) = std::env::var("LEONIDA_PROBE_PIXELS") else { return Vec::new() };
+        let mut points = Vec::new();
+        for point in value.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+            match parse_pixel(point) {
+                Some(p) if points.len() < PIXELS_MOST => points.push(p),
+                Some(_) => tracing::warn!("LEONIDA_PROBE_PIXELS: more than {PIXELS_MOST} points; {point:?} left out"),
+                None => tracing::warn!("LEONIDA_PROBE_PIXELS: {point:?} is not x,y in fractions of the picture (0 to 1); left out"),
+            }
         }
-        at
-    })
+        points
+    });
+    (!at.is_empty()).then_some(at.as_slice())
 }
 
 /// [`pixel`] of a value: two numbers from 0 to 1, separated by a comma.
@@ -1319,26 +1335,26 @@ fn dump_cells(frame: u64) {
             let o = (SLOT * slot) as usize;
             u32::from_be_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
         };
-        if let Some(at) = pixel() {
+        if let Some(points) = pixel() {
+            let block = u64::from(PIXEL_SIDE * PIXEL_SIDE);
             let _ = writeln!(
                 file,
-                "pixel history at {:.5},{:.5} of each draw's first target ({PIXEL_SIDE}x{PIXEL_SIDE} pixels around it, cell {} the pixel itself); {} draws read, {} not for want of slots",
-                at.0,
-                at.1,
-                PIXEL_SIDE * PIXEL_SIDE / 2,
+                "pixel history at {points:?} of each draw's first target ({PIXEL_SIDE}x{PIXEL_SIDE} pixels around each, cell p<point>.{} the point itself); {} draws read, {} not for want of slots",
+                block / 2,
                 mine.len(),
                 full
             );
-            let _ = writeln!(file, "<line in frame-{frame}-ops.txt> <target> f<format> <cell>:<bytes before>><bytes after> (<values before> > <values after>) ...");
+            let _ = writeln!(file, "<line in frame-{frame}-ops.txt> <target> f<format> p<point>.<cell>:<bytes before>><bytes after> (<values before> > <values after>) ...");
             for &(_, op, target, before, after) in &mine {
                 let format = formats.get(&before).copied().unwrap_or(0);
                 let Some(size) = texel_bytes(format) else { continue };
                 let texel = |slot: u64| &bytes[(SLOT * slot) as usize..][..size];
-                let changed: Vec<String> = (0..u64::from(PIXEL_SIDE * PIXEL_SIDE))
+                let changed: Vec<String> = (0..points.len() as u64 * block)
                     .filter(|&i| texel(before + i) != texel(after + i))
                     .map(|i| {
                         let (b, a) = (texel(before + i), texel(after + i));
-                        format!("{i}:{}>{} ({} > {})", hex(b), hex(a), texel_values(format, b), texel_values(format, a))
+                        let (point, cell) = (i / block, i % block);
+                        format!("p{point}.{cell}:{}>{} ({} > {})", hex(b), hex(a), texel_values(format, b), texel_values(format, a))
                     })
                     .collect();
                 if !changed.is_empty() {
