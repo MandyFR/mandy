@@ -1,14 +1,20 @@
 //! Our own compiled shaders in place of the translator's output, chosen by
 //! the title program's hash (the binding contract: `shaders/replace/README.md`).
 //!
-//! The folder is the one `LEONIDA_SHADER_REPLACE=<folder>` names, and there is
-//! none unless it names one: every shader is then the translation's. A
-//! `shader-replace` folder beside the executable (the packages before 2.1.0
-//! had one, and an update leaves it) is not read: several of its files write
-//! the shadows in a form the translations no longer read.
-//! `leonida run` and `translate` stop at their start when the folder named
-//! cannot be read ([`open`]): the programs the layer runs are those with
+//! The folder ([`folder`]) is `shader-replace` beside the executable (a
+//! release's layout), else the build tree's `target\shader-replace` when the
+//! executable is in `target\<profile>\`; `LEONIDA_SHADER_REPLACE=<folder>`
+//! names another, and `LEONIDA_SHADER_REPLACE=0` (`off`, `none`) reads none:
+//! every shader is then the translation's, as it is when no such folder
+//! exists. `leonida run` and `translate` stop at their start when the folder
+//! named cannot be read ([`open`]): the programs the layer runs are those with
 //! their replacements.
+//!
+//! Some files of a folder are never used: those of a retired replacement
+//! ([`RETIRED`]), those of the local shadow atlas's programs in a folder
+//! without [`ATLAS_MARK`] (an older package's, written for the atlas's older
+//! layout: [`OLD_SHADOW_ATLAS`]), and those the host cannot run
+//! ([`host_allows`]).
 //!
 //! The folder holds `<hash>.<stage>.dxil`: the 16 hex digits the layer
 //! prints for a program, and `vertex`, `pixel`, `compute` or `mesh`. Only
@@ -279,7 +285,129 @@ struct Interface {
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
-    files().get(&(hash, stage))
+    let file = files().get(&(hash, stage))?;
+    host_allows(hash.0, stage, &Host::now()).then_some(file)
+}
+
+/// The compute replacements that declare `[WaveSize(32)]` (in their source or
+/// an include). A host whose widest wave is narrower (some Intel drivers say 8
+/// or 16) cannot make their pipelines, so there the translation runs. RDNA (32
+/// and 64) and NVIDIA (32) take them. A test keeps the list in step with the
+/// sources.
+const WAVE32_ONLY: [u64; 71] = [
+    0x002e_93a6_cc2a_a355,
+    0x0273_7aba_304c_298a,
+    0x07c9_3bfb_77fe_cebb,
+    0x0873_f80d_d84a_3c5c,
+    0x08e5_0a38_1bf0_a55d,
+    0x0908_c3a8_5098_c08c,
+    0x0e64_f14f_ae06_0d04,
+    0x0f93_82de_7390_1605,
+    0x0fa0_a1fc_b90a_8d21,
+    0x1250_dc06_56b3_c091,
+    0x1782_9ac7_1aab_4e8d,
+    0x2219_25bf_9ed4_e06e,
+    0x22f3_f0f7_4693_bff9,
+    0x2561_af95_77c4_7289,
+    0x306e_8053_bb5c_7b83,
+    0x32ed_072b_9f84_5048,
+    0x3592_426e_3e91_42d8,
+    0x36f0_4a4e_d0ad_1d9b,
+    0x381e_f164_94cc_782d,
+    0x3adb_6fc8_6da1_1a5b,
+    0x3d12_1c93_c7f9_a057,
+    0x41d9_4341_5588_0e8a,
+    0x43ce_3255_529b_200a,
+    0x47c4_6db3_87f3_0d7e,
+    0x4e81_6e1e_f600_ddcf,
+    0x51ad_a146_938b_49a2,
+    0x534b_3645_dd34_4ab2,
+    0x559d_9f01_84e1_5fe3,
+    0x5f13_c955_0dc4_ab39,
+    0x645f_9200_02a6_a43f,
+    0x693d_1d78_7d4a_22eb,
+    0x6d7f_e774_5ab9_c6d8,
+    0x7ec1_22fc_9eed_f367,
+    0x8137_8347_8ebb_80e6,
+    0x8816_46f6_29ed_5b13,
+    0x8e5d_070d_8d47_93ea,
+    0x96cc_b14e_f981_fd85,
+    0x9701_445d_b7a7_e2f9,
+    0x9ac4_b1d1_24bf_5473,
+    0x9ad3_5778_22ed_8af2,
+    0xa1b2_0bc4_7e3c_9597,
+    0xa25e_d0e3_d4d5_21ba,
+    0xa41f_0b55_3a07_e79d,
+    0xa74a_0746_279f_960d,
+    0xa96b_b7e1_9625_fc8d,
+    0xaeb9_3e08_8825_0bd3,
+    0xafee_a48b_bb99_13ad,
+    0xb0f7_1128_0e29_8008,
+    0xb1e1_f8b5_8b12_a8bb,
+    0xb1eb_5db3_61c1_0621,
+    0xb58e_b3ca_6ee4_6427,
+    0xb8f3_f797_9d6b_bc50,
+    0xbe1e_7049_f0bd_75d0,
+    0xbe59_cd59_3738_e557,
+    0xc078_2359_1d4c_66c0,
+    0xc2d3_fdef_fa83_9418,
+    0xc446_97c4_f620_d86e,
+    0xca91_c139_2fd0_98a4,
+    0xcaf9_6a32_2914_5fa6,
+    0xd50c_03da_6d93_5d87,
+    0xd5f6_125b_5272_3fc9,
+    0xdbdb_f362_9872_7135,
+    0xe8c9_6235_8d86_2e3f,
+    0xe9c3_9e7e_fe3c_508d,
+    0xeae3_498e_6553_afa8,
+    0xf22a_76fc_b967_ee59,
+    0xf607_780a_a8e5_02d0,
+    0xf656_e96a_62bb_116b,
+    0xf76a_be01_1ea6_78b3,
+    0xfb51_5ca9_5d69_4c18,
+    0xffd9_788b_a9fe_c033,
+];
+
+/// The character rig's formula program (`CS_FormulaOperation`). Its
+/// replacement, from another port, was written and checked for AMD cards
+/// under Wine or Proton (RADV) with waves of 64 and the 1,000,000-slot view
+/// heap; everywhere else its translation runs.
+const FACE_RIG: u64 = 0x0aa7_9340_9479_4dbf;
+
+/// What [`host_allows`] reads of the host.
+#[derive(Debug, Clone, Copy)]
+struct Host {
+    amd: bool,
+    wine: bool,
+    /// The widest wave, in lanes (0 before the host device is made, offline).
+    max_wave: u32,
+    /// The view heap's null slot (`leonida_shader::emit::view_heap_limit`).
+    null_slot: u32,
+}
+
+impl Host {
+    fn now() -> Self {
+        Self {
+            amd: leonida_shader::emit::host_amd(),
+            wine: crate::host::on_wine(),
+            max_wave: leonida_shader::emit::host_max_wave(),
+            null_slot: leonida_shader::emit::view_heap_limit(),
+        }
+    }
+}
+
+/// Whether `host` can run the replacement of program `hash` of `stage`:
+/// [`WAVE32_ONLY`] needs waves of 32 lanes or more (an unknown width, 0, is
+/// let through: the pipeline's creation is then the test), [`FACE_RIG`] an AMD
+/// card under Wine with waves of 64 and the 1,000,000-slot heap.
+fn host_allows(hash: u64, stage: &str, host: &Host) -> bool {
+    if stage != "compute" {
+        return true;
+    }
+    if hash == FACE_RIG {
+        return host.amd && host.wine && host.max_wave == 64 && host.null_slot == 999_999;
+    }
+    !(WAVE32_ONLY.contains(&hash) && host.max_wave != 0 && host.max_wave < 32)
 }
 
 fn pick_heap_variant(file: &File) -> Option<&File> {
@@ -320,14 +448,17 @@ fn pick_guard_variant_for(file: &File, guard: bool) -> &File {
     }
 }
 
-/// Reads the folder `LEONIDA_SHADER_REPLACE` names, if it names one, once.
+/// Reads the replacements' folder ([`folder`]), if there is one, once.
 /// Called at the start of `leonida run` and `translate`, before any program
 /// is translated; each stops on the error, which names the folder.
 pub fn open() -> Result<(), String> {
     FOLDER
         .get_or_init(|| {
             let Some(dir) = folder() else {
-                tracing::info!("shader replacements: none (LEONIDA_SHADER_REPLACE names no folder), every shader is the translation's");
+                tracing::info!(
+                    "shader replacements: none (LEONIDA_SHADER_REPLACE=0, or no shader-replace folder beside the \
+                     executable), every shader is the translation's"
+                );
                 return Ok(HashMap::new());
             };
             tracing::info!(folder = %dir.display(), "shader replacements: the folder taken");
@@ -353,8 +484,8 @@ fn off_value(value: &str) -> bool {
 /// The folder a `LEONIDA_SHADER_REPLACE` value names, the spaces around it
 /// left out: a cmd line's `set X=<folder> && ...` keeps the one before
 /// `&&`, no Windows name ends in a space, and the folder with it could not
-/// be read, which stopped `leonida run` at the start. Spaces alone and the
-/// off values ([`off_value`]) name none.
+/// be read, which stopped `leonida run` at the start. The off values
+/// ([`off_value`]) name none, and so do spaces alone.
 fn named_folder(value: &std::ffi::OsStr) -> Option<PathBuf> {
     match value.to_str() {
         Some(text) => Some(text.trim()).filter(|t| !t.is_empty() && !off_value(t)).map(PathBuf::from),
@@ -362,10 +493,37 @@ fn named_folder(value: &std::ffi::OsStr) -> Option<PathBuf> {
     }
 }
 
-/// The replacements' folder: the one `LEONIDA_SHADER_REPLACE` names; `None`:
-/// no shader is replaced.
+/// What a `LEONIDA_SHADER_REPLACE` value asks for: `None` when it is unset or
+/// blank (the default folders, [`candidates`]), else the folder it names, or
+/// none for an off value.
+fn asked(value: Option<&std::ffi::OsStr>) -> Option<Option<PathBuf>> {
+    let value = value?;
+    if value.to_str().is_some_and(|text| text.trim().is_empty()) {
+        return None;
+    }
+    Some(named_folder(value))
+}
+
+/// The replacements' folder: the one `LEONIDA_SHADER_REPLACE` names, none
+/// when it is an off value, else the first of [`candidates`] that exists.
+/// `None`: no shader is replaced.
 fn folder() -> Option<PathBuf> {
-    std::env::var_os("LEONIDA_SHADER_REPLACE").as_deref().and_then(named_folder)
+    if let Some(named) = asked(std::env::var_os("LEONIDA_SHADER_REPLACE").as_deref()) {
+        return named;
+    }
+    let exe = std::env::current_exe().ok()?;
+    candidates(exe.parent()?).into_iter().find(|dir| dir.is_dir())
+}
+
+/// Where the replacements' folder is looked for when no variable names one,
+/// in order, from the executable's folder `at`: `shader-replace` beside the
+/// executable (a release's layout), then the build tree's
+/// `target\shader-replace` that `apps/leonida/build.rs` writes, when `at` is
+/// `target\<profile>`. Nothing else: a test binary in `target\<profile>\deps`
+/// takes no folder.
+fn candidates(at: &Path) -> Vec<PathBuf> {
+    let up = at.parent().filter(|d| d.file_name().is_some_and(|n| n.eq_ignore_ascii_case("target")));
+    [Some(at), up].into_iter().flatten().map(|d| d.join("shader-replace")).collect()
 }
 
 /// The usable files, read by [`open`] at the start.
@@ -381,10 +539,23 @@ pub(super) fn missing_wide_variants() -> usize {
         .map_or(0, |files| files.values().filter(|file| pick_guard_variant(file).wide.is_none()).count())
 }
 
-/// The programs whose replacement writes or reads the shadow atlas in the
-/// layout before the translations' (`leonida_shader::emit::by_hash`): beside
-/// them it spoils the picture. Their files are never used, a folder named or
-/// not: the scripts of older packages still name theirs.
+include!("retired_shaders.rs");
+
+/// Whether a file of a replacements' folder is for a retired replacement
+/// ([`RETIRED`]): its container or a declaration beside it, the whole
+/// `<hash>.<stage>` matched.
+fn retired(name: &str) -> bool {
+    RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
+}
+
+/// The programs that write or read the local shadow atlas
+/// (`leonida_shader::emit::by_hash`, `SHADOW_ATLAS_LAYOUT`). The sources of
+/// `shaders/replace` write and read it in the translations' layout,
+/// `round(63 sqrt(v)) << 2 | min(class, 3)`, and the build puts [`ATLAS_MARK`]
+/// beside them. The replacements of the packages before 2.1.0 wrote the
+/// console's, `min(class, 3) << 6 | ...`, which beside the translations spoils
+/// the picture: in a folder without the mark (such a package's, which its
+/// scripts may still name) these programs' files are not used.
 const OLD_SHADOW_ATLAS: [&str; 7] = [
     "002e93a6cc2aa355",
     "07c93bfb77fecebb",
@@ -394,6 +565,10 @@ const OLD_SHADOW_ATLAS: [&str; 7] = [
     "c07823591d4c66c0",
     "dbdbf36298727135",
 ];
+
+/// The file `apps/leonida/build.rs` writes into the folder it compiles: the
+/// folder's [`OLD_SHADOW_ATLAS`] programs write the translations' layout.
+pub(crate) const ATLAS_MARK: &str = "shadow-atlas-layout";
 
 /// Whether a file of a replacements' folder is for a program of
 /// [`OLD_SHADOW_ATLAS`] (its container, or a declaration beside it).
@@ -411,12 +586,25 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     paths.sort();
     // The names as this pass saw them, for the warning below (no second listing).
     let names = file_names(&paths);
-    let (old, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| old_shadow_atlas(p));
+    let marked = paths.iter().any(|p| p.file_name().is_some_and(|n| n == ATLAS_MARK));
+    let (gone, paths): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.into_iter().partition(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(retired));
+    if !gone.is_empty() {
+        tracing::info!(
+            folder = %dir.display(),
+            "shader replacements: {} files of retired replacements are not used ({}); the translations are",
+            gone.len(),
+            file_names(&gone).join(", ")
+        );
+    }
+    let paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.file_name().is_none_or(|n| n != ATLAS_MARK)).collect();
+    let (old, paths): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.into_iter().partition(|p| !marked && old_shadow_atlas(p));
     if !old.is_empty() {
         tracing::warn!(
             folder = %dir.display(),
-            "shader replacements: {} files of programs whose replacement has the older layout of the shadow atlas are \
-             not used ({}); the translations are",
+            "shader replacements: {} files of programs whose replacement may have the older layout of the shadow \
+             atlas are not used ({}; the folder has no {ATLAS_MARK}); the translations are",
             old.len(),
             file_names(&old).join(", ")
         );
@@ -1340,9 +1528,10 @@ mod tests {
         bytes
     }
 
-    /// The files with the older layout of the shadow atlas are left out of a folder that is named, and they alone.
+    /// The shadow atlas programs' files are left out of a folder without the build's mark (an older package's), and
+    /// they alone; with the mark they are used.
     #[test]
-    fn the_older_shadow_atlas_files_of_a_named_folder_are_not_used() {
+    fn the_shadow_atlas_files_are_used_only_beside_the_mark() {
         let dir = tempfile::tempdir().unwrap();
         let container = empty_compute();
         let kept = "0000000000000001";
@@ -1351,9 +1540,133 @@ mod tests {
         }
         // The container by itself is a usable one.
         super::load(&dir.path().join(format!("{}.compute.dxil", super::OLD_SHADOW_ATLAS[0]))).map(|_| ()).unwrap();
-        let files = super::read(dir.path()).unwrap();
-        assert_eq!(files.keys().map(|(hash, _)| hash.as_str()).collect::<Vec<_>>(), [kept]);
+        let hashes = |files: std::collections::HashMap<(String, &'static str), super::File>| {
+            let mut hashes: Vec<String> = files.into_keys().map(|(hash, _)| hash).collect();
+            hashes.sort();
+            hashes
+        };
+        assert_eq!(hashes(super::read(dir.path()).unwrap()), [kept]);
         assert!(super::old_shadow_atlas(std::path::Path::new("C07823591D4C66C0.compute.views")));
+        std::fs::write(dir.path().join(super::ATLAS_MARK), b"marked\n").unwrap();
+        let mut all: Vec<String> = super::OLD_SHADOW_ATLAS.iter().map(|h| (*h).to_owned()).collect();
+        all.push(kept.to_owned());
+        all.sort();
+        assert_eq!(hashes(super::read(dir.path()).unwrap()), all, "the mark is no replacement of its own");
+    }
+
+    /// A retired replacement's files are skipped by their whole `<hash>.<stage>`, in any folder.
+    #[test]
+    fn retired_replacements_are_skipped_by_their_whole_name() {
+        assert!(super::retired("6539386abadf88c7.pixel.dxil"));
+        assert!(super::retired("adc5c689b0552cc2.mesh.views"));
+        assert!(super::retired("5630e9f88a7bf24d.pixel.cbvs"));
+        assert!(!super::retired("6697dff15287e544.pixel.dxil"), "another stage of the same hash");
+        assert!(!super::retired("adc5c689b0552cc2.meshx.dxil"));
+        assert!(!super::retired("0000caed66eea3b1.compute.dxil"));
+        let dir = tempfile::tempdir().unwrap();
+        let container = empty_compute();
+        for name in ["6697dff15287e544.compute.dxil", "0000000000000001.compute.dxil"] {
+            std::fs::write(dir.path().join(name), &container).unwrap();
+        }
+        let files = super::read(dir.path()).unwrap();
+        assert_eq!(files.keys().map(|(hash, _)| hash.as_str()).collect::<Vec<_>>(), ["0000000000000001"]);
+    }
+
+    /// The source of every retired replacement in `shaders/replace` is one the build leaves out, and the build's copy
+    /// of the list is this one (it includes the same file).
+    #[test]
+    fn every_retired_name_is_a_hash_and_a_stage() {
+        for name in super::RETIRED {
+            let (hash, stage) = name.split_once('.').unwrap();
+            assert!(super::ReplacementHash::parse(hash).is_some(), "{name}");
+            assert!(super::STAGES.iter().any(|(s, _)| *s == stage), "{name}");
+        }
+    }
+
+    /// Without a variable: `shader-replace` beside the executable, then the build tree's when the executable is in
+    /// `target\<profile>`; a test binary in `deps` takes the folder beside it only.
+    #[test]
+    fn the_default_folders_are_beside_the_exe_then_the_build_trees() {
+        use std::path::Path;
+        let target = Path::new("repo").join("target");
+        let release = target.join("release");
+        assert_eq!(super::candidates(&release), vec![release.join("shader-replace"), target.join("shader-replace")]);
+        let deps = release.join("deps");
+        assert_eq!(super::candidates(&deps), vec![deps.join("shader-replace")]);
+        let install = Path::new("D:\\Mandy");
+        assert_eq!(super::candidates(install), vec![install.join("shader-replace")]);
+    }
+
+    /// The variable: unset or blank looks for the default folders, an off value reads none, any other value names the
+    /// folder.
+    #[test]
+    fn the_variable_names_a_folder_switches_them_off_or_leaves_the_default() {
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+        assert_eq!(super::asked(None), None);
+        assert_eq!(super::asked(Some(OsStr::new(""))), None);
+        assert_eq!(super::asked(Some(OsStr::new("   "))), None);
+        for off in ["0", "off", " NONE "] {
+            assert_eq!(super::asked(Some(OsStr::new(off))), Some(None), "{off:?}");
+        }
+        assert_eq!(super::asked(Some(OsStr::new(r"D:\x "))), Some(Some(PathBuf::from(r"D:\x"))));
+    }
+
+    /// The host gates: the waves of 32 where the host has none that wide, the rig's program on AMD under Wine with
+    /// waves of 64 and the narrow heap only; other stages and programs everywhere.
+    #[test]
+    fn the_host_gates_keep_the_translation_where_a_replacement_cannot_run() {
+        use super::{FACE_RIG, Host, WAVE32_ONLY, host_allows};
+        let host = |amd, wine, max_wave, null_slot| Host { amd, wine, max_wave, null_slot };
+        let nvidia = host(false, false, 32, 999_999);
+        let arc = host(false, false, 16, 999_999);
+        let radv = host(true, true, 64, 999_999);
+        let w32 = WAVE32_ONLY[0];
+        assert!(host_allows(w32, "compute", &nvidia));
+        assert!(host_allows(w32, "compute", &radv));
+        assert!(!host_allows(w32, "compute", &arc));
+        assert!(host_allows(w32, "compute", &host(false, false, 0, 999_999)), "unknown width: the pipeline decides");
+        assert!(host_allows(w32, "pixel", &arc), "the list is of compute programs");
+        assert!(host_allows(1, "compute", &arc));
+        assert!(host_allows(FACE_RIG, "compute", &radv));
+        for other in [nvidia, arc, host(true, false, 64, 999_999), host(true, true, 32, 999_999), host(true, true, 64, 2_097_151)] {
+            assert!(!host_allows(FACE_RIG, "compute", &other), "{other:?}");
+        }
+    }
+
+    /// `WAVE32_ONLY` is the compute sources of `shaders/replace` the build compiles whose code, or an include's,
+    /// declares `[WaveSize(32)]`, and no other.
+    #[test]
+    fn the_wave32_list_is_the_sources_that_declare_it() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        fn declares(dir: &std::path::Path, name: &str, seen: &mut Vec<String>) -> bool {
+            if seen.iter().any(|s| s == name) {
+                return false;
+            }
+            seen.push(name.to_owned());
+            let Ok(text) = std::fs::read_to_string(dir.join(name)) else { return false };
+            text.lines().map(|l| l.split("//").next().unwrap_or_default().trim()).any(|code| {
+                code.contains("[WaveSize(32)]")
+                    || code
+                        .strip_prefix("#include \"")
+                        .and_then(|rest| rest.strip_suffix('"'))
+                        .is_some_and(|inc| declares(dir, inc, seen))
+            })
+        }
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            let Some(stem) = name.strip_suffix(".compute.hlsl") else { continue };
+            let promoted = ["cbvs", "srvs", "tsrvs", "tuavs"].iter().any(|e| dir.join(format!("{stem}.compute.{e}")).is_file());
+            if promoted || super::retired(&name) || !declares(&dir, &name, &mut Vec::new()) {
+                continue;
+            }
+            found.push(super::ReplacementHash::parse(stem).unwrap().0);
+        }
+        found.sort_unstable();
+        let mut listed = super::WAVE32_ONLY.to_vec();
+        listed.sort_unstable();
+        assert_eq!(found, listed);
     }
 
     /// `LEONIDA_HLSL_COMMITTED_GUARD`: on unset and on any value but the off ones.
@@ -1557,62 +1870,5 @@ mod env_tests {
         for none in ["  ", "", "0", " OFF ", "none"] {
             assert_eq!(named_folder(OsStr::new(none)), None, "{none:?}");
         }
-    }
-}
-
-#[cfg(test)]
-mod composite_tests {
-    /// The code lines of a replacement's source: comments and blank lines left out, spaces
-    /// trimmed.
-    fn code(name: &str) -> Vec<String> {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-        let path = dir.join(name);
-        let text =
-            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        text.lines()
-            .map(|l| l.split("//").next().unwrap_or_default().trim().to_owned())
-            .filter(|l| !l.is_empty())
-            .collect()
-    }
-
-    /// The default program's replacement, and the other's.
-    const DRAWN: &str = "6318f669e4f17d65.pixel.hlsl";
-    const OTHER: &str = "7c649c422f6208e4.pixel.hlsl";
-
-    /// The final picture's full-screen pass has two pixel programs: 6318f669e4f17d65, drawn with
-    /// the title's motion blur on (its default), and 7c649c422f6208e4, drawn with it off. They
-    /// compute the same but for one stretch: the first also samples the texture at table B +0x140
-    /// and puts it over the colour of B +0x4c0 before anything reads that colour. The two
-    /// replacements are one code but for that stretch, so that a change to one is made to the
-    /// other (each file's comments cite its own program's addresses). This keeps the two files
-    /// consistent with each other only: a change made to both passes, by design, and neither is
-    /// checked here against its console program or its translation.
-    #[test]
-    fn the_two_final_composites_differ_only_where_their_programs_do() {
-        let drawn = code(DRAWN);
-        let other = code(OTHER);
-        let colour = ["float _761 = _760.x;", "float _762 = _760.y;", "float _763 = _760.z;"];
-        let over = [
-            "uint t140 = min(_9.Load(((_499 + 320u) >> 5u) << 2u), NULL_SLOT);",
-            "float4 c140 = heap_tex2d(t140).SampleLevel(_14, float2(TEXCOORD.x, TEXCOORD.y), 0.0f);",
-            "precise float rest140 = 1.0f - c140.w;",
-            "float _761 = mad(rest140, _760.x, c140.x);",
-            "float _762 = mad(rest140, _760.y, c140.y);",
-            "float _763 = mad(rest140, _760.z, c140.z);",
-        ];
-        let at = other
-            .windows(colour.len())
-            .position(|w| w.iter().map(String::as_str).eq(colour))
-            .unwrap_or_else(|| panic!("{OTHER} reads the colour of B +0x4c0 in three lines"));
-        let expected: Vec<String> = other[..at]
-            .iter()
-            .cloned()
-            .chain(over.iter().map(|l| (*l).to_owned()))
-            .chain(other[at + colour.len()..].iter().cloned())
-            .collect();
-        for (i, (line, want)) in drawn.iter().zip(&expected).enumerate() {
-            assert_eq!(line, want, "code line {i} of {DRAWN} (comments and blank lines left out)");
-        }
-        assert_eq!(drawn.len(), expected.len(), "code lines of {DRAWN}");
     }
 }

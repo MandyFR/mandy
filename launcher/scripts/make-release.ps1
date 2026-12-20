@@ -9,9 +9,10 @@
     leonida.exe          the game's runtime (-Leonida)
     pipeline-recipes.bin the shipped pipeline list (-Recipes)
     vcruntime140.dll, vcruntime140_1.dll, msvcp140.dll   Microsoft's Visual C++ runtime, only with -Runtime
+    shader-replace/...   the compiled replacement shaders (-ShaderReplace, target\shader-replace of the build), which
+                         the game loads from shader-replace beside leonida.exe (LEONIDA_SHADER_REPLACE=0 reads none)
     LICENSE              the project's licence (-License, the repository's LICENSE by default)
-  Nothing else goes in: no game data, no config, no replacement shaders (the game reads none unless
-  LEONIDA_SHADER_REPLACE names a folder), no other file.
+  Nothing else goes in: no game data, no config, no other file.
 
   The launcher is NOT stored as mandy.exe: the updater writes mandy.exe as a plain file beside leonida.exe (where
   Mandy.exe runs, the same file on Windows), and once it has written mandy.exe it deletes leonida.exe there (its
@@ -22,7 +23,7 @@
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File launcher\scripts\make-release.ps1 `
     -Launcher D:\leonida-targets\target-launcher\release\Mandy.exe -Leonida <bin>\leonida.exe `
-    -Recipes <bin>\pipeline-recipes.bin -Out D:\mandy-release-2.1.0
+    -Recipes <bin>\pipeline-recipes.bin -ShaderReplace <repo>\target\shader-replace -Out D:\mandy-release-2.1.0
 #>
 [CmdletBinding()]
 param(
@@ -30,6 +31,9 @@ param(
   [Parameter(Mandatory = $true)] [string] $Leonida,
   [Parameter(Mandatory = $true)] [string] $Recipes,
   [Parameter(Mandatory = $true)] [string] $Out,
+  # The compiled replacement shaders: the build's target\shader-replace (apps/leonida/build.rs), with its variant
+  # folders and its shadow-atlas-layout mark. Required: without them the game runs without its replacement shaders.
+  [Parameter(Mandatory = $true)] [string] $ShaderReplace,
   # The licence to ship; the repository's LICENSE when not given.
   [string] $License,
   # A folder holding vcruntime140.dll, vcruntime140_1.dll and msvcp140.dll; without it the DLLs are left out.
@@ -71,6 +75,20 @@ if ($Runtime) {
   }
 }
 # release-entries-end
+
+# The compiled replacement shaders, under shader-replace/ as the game looks for them beside leonida.exe (the updater
+# takes any file under shader-replace/), then the licence.
+if (-not (Test-Path -LiteralPath $ShaderReplace -PathType Container)) { throw "-ShaderReplace folder not found: $ShaderReplace" }
+$shaderRoot = (Resolve-Path -LiteralPath $ShaderReplace).Path
+$shaderFiles = @(Get-ChildItem -LiteralPath $shaderRoot -Recurse -File | Where-Object { $_.Extension -ne '.part' })
+if ($shaderFiles.Count -eq 0) { throw "-ShaderReplace holds no file: $ShaderReplace" }
+if (-not (Test-Path -LiteralPath (Join-Path $shaderRoot 'shadow-atlas-layout') -PathType Leaf)) {
+  throw "-ShaderReplace has no shadow-atlas-layout mark (not a build of this tree): $ShaderReplace"
+}
+foreach ($file in $shaderFiles) {
+  $relative = $file.FullName.Substring($shaderRoot.Length).TrimStart('\', '/') -replace '\\', '/'
+  $entries["shader-replace/$relative"] = Get-InputFile $file.FullName "-ShaderReplace $relative"
+}
 
 $entries['LICENSE'] = Get-InputFile $License '-License'
 # The notices of the third-party code built into leonida.exe (libraries under MIT, Apache-2.0, BSD and the like),
@@ -124,7 +142,7 @@ $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvar
 
 $mib = [math]::Round($zipItem.Length / 1MB, 1)
 Write-Host ''
-Write-Host "Entries : $($names.Count) ($($names -join ', '))"
+Write-Host "Entries : $($names.Count) ($(@($names | Where-Object { $_ -notlike 'shader-replace/*' }) -join ', '), and $(@($names | Where-Object { $_ -like 'shader-replace/*' }).Count) under shader-replace/)"
 Write-Host "Zip     : $zipPath"
 Write-Host "Size    : $($zipItem.Length) bytes ($mib MiB)"
 Write-Host "SHA-256 : $hash"

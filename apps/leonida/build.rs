@@ -2,8 +2,9 @@
 //! SDK's runtime (`src/agility.rs`), and compiles the replacement shaders.
 //!
 //! The replacement shaders (`shaders/replace/`, its `README.md`) go to
-//! `target/shader-replace/`, compiled; the layer loads them only where
-//! `LEONIDA_SHADER_REPLACE` names the folder. They are compiled
+//! `target/shader-replace/`, compiled; the layer loads that folder from
+//! beside the executable (from `target\<profile>\`, one level up) or the
+//! one `LEONIDA_SHADER_REPLACE` names. They are compiled
 //! here so that no build of the program leaves them out or behind their
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source, any include (`*.hlsli`, `*.h`
@@ -15,6 +16,14 @@
 //! only on a committed triangle hit) is also compiled with it defined 0 into
 //! `committed-unguarded/` (and its `heap-2097152/`): the reads as they were
 //! before, which the layer takes with `LEONIDA_HLSL_COMMITTED_GUARD=0`.
+//!
+//! Two kinds of source are kept but not compiled: a retired replacement
+//! (`crates/leonida-gpu/src/retired_shaders.rs`, which the loader shares), and
+//! one with a promoted-binding declaration beside it (`.cbvs`, `.srvs`,
+//! `.tsrvs`, `.tuavs`): it binds root views at `b/t128+ space1` and one-dword
+//! table views in `space2`, which only another port's translator and host
+//! give, so every host here would refuse it. The folder also gets
+//! [`ATLAS_MARK`]: its shadow atlas programs write the layer's layout.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
@@ -97,6 +106,23 @@ fn main() {
     replacements();
 }
 
+include!("../../crates/leonida-gpu/src/retired_shaders.rs");
+
+/// The extensions of a promoted-binding declaration (see the top of this file).
+const PROMOTED: [&str; 4] = ["cbvs", "srvs", "tsrvs", "tuavs"];
+
+/// The file the loader requires beside the seven programs of the local shadow
+/// atlas (`shader_replace::ATLAS_MARK`): their sources write the atlas as the
+/// translations do, `round(63 sqrt(v)) << 2 | min(class, 3)`. The folder of an
+/// older package, whose files wrote `min(class, 3) << 6 | ...`, has none.
+const ATLAS_MARK: &str = "shadow-atlas-layout";
+
+/// Whether the source `<stem>.hlsl` in `sources` is kept out of the build:
+/// retired, or with a promoted-binding declaration beside it.
+fn not_compiled(sources: &Path, stem: &str) -> bool {
+    RETIRED.contains(&stem) || PROMOTED.iter().any(|ext| sources.join(format!("{stem}.{ext}")).is_file())
+}
+
 /// A replacement's stage names and dxc's target profiles.
 const STAGES: [(&str, &str); 4] = [("compute", "cs_6_6"), ("pixel", "ps_6_6"), ("vertex", "vs_6_6"), ("mesh", "ms_6_6")];
 
@@ -128,7 +154,7 @@ fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
         let Some(kind) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
-        if !matches!(kind, "hlsl" | "hlsli" | "h" | "views" | "interface") {
+        if !matches!(kind, "hlsl" | "hlsli" | "h" | "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs") {
             continue;
         }
         println!("cargo:rerun-if-changed={}", path.display());
@@ -263,6 +289,10 @@ fn replacements() {
         else {
             continue;
         };
+        if PROMOTED.contains(&kind) {
+            // Data for the promoted bindings only (see the top of this file).
+            continue;
+        }
         if !matches!(kind, "hlsl" | "views" | "interface") {
             continue;
         }
@@ -270,6 +300,9 @@ fn replacements() {
             failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
             continue;
         };
+        if not_compiled(&sources, name) {
+            continue;
+        }
         let from = modified(path);
         if kind != "hlsl" {
             // A `.views`/`.interface` is data for the `.hlsl` of the same
@@ -343,6 +376,13 @@ fn replacements() {
         let mut compile_failed = compile_failed.into_inner().unwrap();
         compile_failed.sort_by_key(|(index, _)| *index);
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
+    }
+    let mark = out.join(ATLAS_MARK);
+    let said = "the local shadow atlas: round(63 sqrt(v)) << 2 | min(class, 3)\n";
+    if std::fs::read_to_string(&mark).ok().as_deref() != Some(said)
+        && let Err(e) = std::fs::write(&mark, said)
+    {
+        failed.push(format!("{}: {e}", mark.display()));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }

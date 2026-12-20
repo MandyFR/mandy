@@ -2,10 +2,30 @@
 
 HLSL of our own for title programs whose translation is the wrong shape: written by hand, or made from
 the translation (below, "From a translation"). Each file here,
-`<hash>.<stage>.hlsl`, compiles to `target/shader-replace/<hash>.<stage>.dxil`; a run with
-`LEONIDA_SHADER_REPLACE=<folder, as a Windows path>` uses the compiled container in place of the translator's code for
-that program. Without the variable no shader is replaced, and no release holds these files. Seven of them write the
-shadows in a form the translations no longer read. The mechanism and what it checks: `crates/leonida-gpu/src/shader_replace.rs`.
+`<hash>.<stage>.hlsl`, compiles to `target/shader-replace/<hash>.<stage>.dxil`; every run uses the compiled
+container in place of the translator's code for that program. The layer reads `shader-replace` beside the executable
+(a release ships the compiled folder there; a source build's `target\release\leonida.exe` takes
+`target\shader-replace`), `LEONIDA_SHADER_REPLACE=<folder, as a Windows path>` names another and
+`LEONIDA_SHADER_REPLACE=0` reads none. The mechanism and what it checks: `crates/leonida-gpu/src/shader_replace.rs`.
+
+The sources come from another port's set (`docs/credits.md`), renamed to this layer's macros and with their heap slots
+written through `view_heap_layout.hlsli` (below). Some of them are kept but not compiled:
+
+- **Retired** (`crates/leonida-gpu/src/retired_shaders.rs`): found to break the picture. The loader also skips their
+  files by name in any folder, so an older package's copy is not taken.
+- **Promoted bindings** (a `.cbvs`, `.srvs`, `.tsrvs` or `.tuavs` beside the source): root views at `b/t128+ space1`
+  and one-dword table views in `space2`, a binding scheme of another port's translator and host that this layer does
+  not have. Every host here would refuse them at their first use, so the build leaves them out. The declarations stay
+  for a port of that scheme.
+
+The seven programs of the local shadow atlas (`002e93a6cc2aa355`, `07c93bfb77fecebb`, `0e64f14fae060d04`,
+`96ccb14ef981fd85`, `b1eb5db361c10621`, `c07823591d4c66c0`, `dbdbf36298727135`) write and read the atlas byte as the
+translations do, `round(63 sqrt(v)) << 2 | min(class, 3)`. The build writes `shadow-atlas-layout` beside them; a folder
+without it (a package before this one, whose files wrote `min(class, 3) << 6 | ...`) keeps their translations.
+
+Compute replacements that declare `[WaveSize(32)]` are not used on a host whose widest wave is narrower, and
+`0aa7934094794dbf` (the character rig's formulas) only on AMD under Wine or Proton with waves of 64
+(`shader_replace::host_allows`); a test keeps the list in step with these sources.
 
 - `<hash>`: the program's 16 lower-case hex digits as the layer's log prints them (`hash=` in "first bind",
   "shader translated").

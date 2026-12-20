@@ -1357,7 +1357,8 @@ mod tests {
     /// between two starts makes nothing again: the note's id is the list's hash, the book's fingerprint (the
     /// translation, which takes in only the translator's own switches, `leonida_shader::SWITCHES`, and the host; the
     /// driver), the naming hash (source files) and the replacement shaders' digest (the files of the folder
-    /// `LEONIDA_SHADER_REPLACE` names, or that it names none), none of which reads the environment otherwise.
+    /// `LEONIDA_SHADER_REPLACE` names or the one beside the executable, or that there is none), none of which reads the
+    /// environment otherwise.
     /// Each start is a process of its own with the id's parts as the product computes them ([`Real`]'s identity and
     /// naming; the blobs taken as kept). A translation switch changed alone does make it again: the check can fail.
     /// (Beta's warm manifest held every `LEONIDA_` variable but a deny-list, and such a variable re-ran the first start:
@@ -1398,7 +1399,7 @@ mod tests {
     /// same whatever the folder holds: a replacement update makes only the renamed blobs, not the whole list. It is
     /// another one with a folder than without, on purpose: the compute programs' tables leave their root while
     /// replacements are used (`leonida_shader::emit::root_tables`). Without a folder it is the usual one, whether the
-    /// variable is unset or `0`, and one after the other makes nothing. Each start is a process
+    /// variable is `0` or unset with no `shader-replace` beside the executable, and one after the other makes nothing. Each start is a process
     /// of its own with the id's parts as the product computes them ([`Real`]'s identity and naming; the blobs taken as
     /// kept); the reader refuses these bytes with a warning, and the folder's files count all the same.
     #[test]

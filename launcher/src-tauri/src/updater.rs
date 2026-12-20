@@ -1878,8 +1878,9 @@ mod tests {
             assert_eq!(allowed_release_entry(name), Some(PathBuf::from(name)), "{name}");
         }
         assert!(!names.contains(&"mandy.exe"));
-        // No replacement shaders since 2.1.0: the game reads none unless it is told to.
-        assert!(!script.contains("shader-replace/"), "the release holds no shader-replace");
+        // The compiled replacement shaders, under shader-replace/ where the game reads them beside leonida.exe.
+        assert!(script.contains("$entries[\"shader-replace/$relative\"]"), "the release holds shader-replace");
+        assert!(allowed_release_entry("shader-replace/heap-2097152/0123456789abcdef.compute.dxil").is_some());
         assert!(script.contains("\"$hash  $AssetName`n\""), "SHA256SUMS.txt line");
         let line = format!("{}  {ASSET_NAME}\n", "ab".repeat(32));
         assert_eq!(parse_checksum(&line, ASSET_NAME), Some("ab".repeat(32)));
@@ -1913,7 +1914,7 @@ mod tests {
             assert!(names.iter().any(|n| n == required), "{required} missing: {names:?}");
         }
         assert!(!names.iter().any(|n| n.eq_ignore_ascii_case("mandy.exe")), "{names:?}");
-        assert!(!names.iter().any(|n| n.starts_with("shader-replace/")), "{names:?}");
+        assert!(names.iter().any(|n| n == "shader-replace/shadow-atlas-layout"), "{names:?}");
 
         let install = tempfile::tempdir().unwrap();
         let (launcher, installed_mandy_exe) = apply_archive(File::open(&zip_path).unwrap(), install.path()).unwrap();
