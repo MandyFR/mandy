@@ -30,6 +30,12 @@ const EVERY: Duration = Duration::from_millis(500);
 /// second), in tenths of a frame a second (0: none yet).
 static FPS_TENTHS: AtomicU32 = AtomicU32::new(0);
 
+/// Leonida: the frames a second the frame line counted last, none before its first second.
+pub(crate) fn fps_now() -> Option<f32> {
+    let tenths = FPS_TENTHS.load(Ordering::Relaxed);
+    (tenths > 0).then(|| tenths as f32 / 10.0)
+}
+
 /// The frame line counted `fps` frames a second over its last second.
 pub(crate) fn rate(fps: f64) {
     FPS_TENTHS.store((fps * 10.0).round() as u32, Ordering::Relaxed);

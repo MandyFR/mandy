@@ -1166,6 +1166,8 @@ pub(super) fn card_view(r: &Review, pad: bool) -> leonida_menu::settings::MenuVi
         summary: Vec::new(),
         pending: None,
         reset_keys: None,
+        live: None,
+        opacity: None,
     }
 }
 

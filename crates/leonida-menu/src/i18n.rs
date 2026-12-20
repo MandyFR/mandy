@@ -138,6 +138,7 @@ pub fn current_tag() -> &'static str {
 /// the host's catalog (`locales/*.json`). Once a host gives its lookup
 /// ([`set_host`]), these words come from that catalog, in the host's language.
 pub const WORDS: &[(&str, &str)] = &[
+    ("cards.back_to_default", "Back to default"),
     ("cards.change", "Change"),
     ("cards.choices", "Choices"),
     ("cards.choose", "Choose"),
@@ -152,11 +153,14 @@ pub const WORDS: &[(&str, &str)] = &[
     ("cards.live", "Live"),
     ("cards.more_above", "\u{2191} more"),
     ("cards.more_below", "\u{2193} more"),
+    ("cards.no_figures", "No figures yet"),
+    ("cards.now", "Right now"),
     ("cards.opens", "opens"),
     ("cards.page", "Page"),
     ("cards.recommended", "Recommended"),
     ("cards.restart", "Restart"),
     ("cards.title", "Settings \u{b7} F1"),
+    ("cards.video_memory", "Video memory"),
 ];
 
 /// A host catalog's lookup: the text of a message key in the host's current

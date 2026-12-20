@@ -40,6 +40,8 @@ pub fn from_pad(pad: bool) {
 }
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
+/// How often the card "Right now" takes fresh numbers while the menu is open.
+const LIVE_EVERY: Duration = Duration::from_millis(500);
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
@@ -99,6 +101,8 @@ pub(super) struct Rebind {
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
+    /// When the card "Right now" is painted again with fresh numbers, while the menu is open.
+    live_due: Option<Instant>,
     /// While waiting for the key to bind.
     pub(super) rebind: Option<Rebind>,
     /// Ignore the menu's keys until what opened it (or bound a key) is let go.
@@ -409,6 +413,11 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     s.menu.last_pad_buttons = pad_buttons;
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
+    // The numbers of the card "Right now", fresh about twice a second while the menu shows.
+    if s.menu.open && s.menu.live_due.is_none_or(|due| now >= due) {
+        s.menu.live_due = Some(now + LIVE_EVERY);
+        show(s);
+    }
     // The settings import's file dialog ran on a thread of its own: take its
     // result, and give the title and the menu nothing while it is open.
     if let Some(result) = share::take_picked() {

@@ -112,6 +112,16 @@ pub(crate) fn acknowledge(result: windows::core::HRESULT, ack: Option<PresentAck
     }
 }
 
+/// Leonida: the numbers of the F1 menu's card "Right now": the frames a second the frame line counted last (an
+/// atomic F3's pill reads too) and the card's memory in use against its budget, in MB, asked of the system as F3's
+/// panel asks it. Nothing is locked; none of either before there is one.
+pub fn live_figures() -> (Option<f32>, Option<(u64, u64)>) {
+    let vram = crate::host::host_if_initialized()
+        .and_then(|h| h.video_memory())
+        .map(|[budget, used, ..]| (used >> 20, budget >> 20));
+    (pill::fps_now(), vram)
+}
+
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
     take_away(Place::Middle);

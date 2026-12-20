@@ -58,6 +58,10 @@ opus-pure = "0.2.4"
 # The `leonida` binary's global allocator (MIT; Microsoft's mimalloc, built
 # from C++ source with the host compiler, no malloc override).
 mimalloc = { version = "0.1.52", default-features = false }
+# The F1 menu's built-in face (`leonida-menu`, `embedded.rs`): TrueType outlines rasterised by `ab_glyph`
+# (Apache-2.0), a WOFF2 file inflated by `brotli-decompressor` (BSD-3-Clause or MIT).
+ab_glyph = "0.2.32"
+brotli-decompressor = "6.4.2"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

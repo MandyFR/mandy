@@ -13,9 +13,10 @@ use std::sync::{Arc, Mutex};
 use leonida_game::settings::When;
 use leonida_menu::i18n::Lang;
 use leonida_menu::settings::{
-    ButtonKind, Detail, Device, Entry, Hit, Layout, Mark, MenuView, ResetKeys, Setting, Spot, Tone,
+    ButtonKind, Detail, Device, Entry, Hit, Layout, Live, Mark, MenuView, ResetKeys, Setting, Spot, Tone,
 };
-use leonida_menu::style::{Canvas, Rgba, Type, colour};
+use leonida_menu::settings::ink as colour;
+use leonida_menu::style::{Canvas, Rgba, Type};
 
 use super::State;
 use super::look::{self, Item, Line};
@@ -217,6 +218,11 @@ pub(super) fn menu_view(s: &State) -> MenuView {
         pending: None,
         // The menu's keys: Space (the pad's X) for the row's default, F
         // (the pad's Y) for the page's reset.
+        live: Some({
+            let (fps, vram) = leonida_gpu::overlay::live_figures();
+            Live { fps, vram }
+        }),
+        opacity: None,
         reset_keys: Some(ResetKeys {
             default: (
                 if v.pad { "X" } else { "Space" }.to_owned(),
@@ -347,6 +353,8 @@ impl Maps {
     fn show(&mut self, view: &MenuView) -> u64 {
         let mut key = view.clone();
         key.hover = None;
+        // The live numbers change twice a second: not a change of what a click is on.
+        key.live = None;
         if self.view.as_ref() != Some(&key) {
             self.retire();
             self.view = Some(key);
@@ -459,6 +467,10 @@ fn mouse_on(s: &mut State, act: MouseAct, hit: Option<Hit>, spot: Option<Spot>) 
             }
             let tab = s.menu.look.tab;
             let entry = match hit {
+                Some(Hit::Reset) => {
+                    look::act_on(s, super::menu::RESET);
+                    return (true, true);
+                }
                 None | Some(Hit::Button(_)) => return (hit.is_some(), false),
                 Some(Hit::Tab(i)) => {
                     look::select_tab(s, i);
@@ -564,6 +576,26 @@ pub(super) fn apply(s: &mut State, act: MouseAct, at: &Pointed) -> (bool, bool) 
 /// atlases of sizes no longer shown do not stay.
 static FONTS: Mutex<Option<(f32, Type)>> = Mutex::new(None);
 
+/// The cards' scale on an output `w` by `h`: the crate's, times the menus' size (`menu::SIZES`), never past the
+/// output's edges.
+fn menu_scale(w: u32, h: u32) -> f32 {
+    use leonida_menu::settings::size::{HEIGHT, WIDTH};
+    let size = leonida_menu::knobs::MENU_SCALE.get().clamp(0.5, 2.0);
+    (leonida_menu::settings::scale_for(w, h) * size)
+        .min(w as f32 * 0.96 / WIDTH)
+        .min(h as f32 * 0.96 / HEIGHT)
+}
+
+/// Where the cards' letters come from: the system's fonts until a face is built in
+/// (`leonida_menu::embedded::FACE_FILE`), then that face, the system's fonts for what it lacks.
+fn font_source() -> Box<dyn leonida_menu::font::FontSource + Send> {
+    if leonida_menu::embedded::available() {
+        Box::new(leonida_menu::embedded::Embedded::new(leonida_menu::gdi::GdiSmooth))
+    } else {
+        Box::new(leonida_menu::gdi::GdiSmooth)
+    }
+}
+
 /// The menu painted for an output `w` by `h`: the cards at the crate's scale
 /// for it, in the middle, over the tint.
 fn paint(
@@ -574,10 +606,10 @@ fn paint(
     if w < 64 || h < 36 {
         return None;
     }
-    let scale = leonida_menu::settings::scale_for(w, h);
+    let scale = menu_scale(w, h);
     let mut fonts = FONTS.lock().unwrap_or_else(|e| e.into_inner());
     if fonts.as_ref().is_none_or(|(at, _)| *at != scale) {
-        *fonts = Some((scale, Type::new(Box::new(leonida_menu::gdi::GdiSmooth))));
+        *fonts = Some((scale, Type::new(font_source())));
     }
     let (_, fonts) = fonts.as_mut()?;
     for text in texts(v, leonida_core::i18n::lookup) {
@@ -1292,5 +1324,76 @@ mod tests {
         };
         assert_eq!(on_cards(&laid, 0.5, 0.5), (400.0, 200.0));
         assert_eq!(on_cards(&laid, 0.0, 0.0), (-100.0, -50.0));
+    }
+
+    /// A picture behind the menu for the previews: a dusk-like gradient with a few soft bands, so that the tint
+    /// and the panel's see-through show (no game picture is used).
+    fn backdrop(w: u32, h: u32) -> Vec<[u8; 3]> {
+        let mut px = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+                let band = ((fx * 9.0 + fy * 4.0).sin() * 0.5 + 0.5) * 30.0;
+                let r = 40.0 + 120.0 * (1.0 - fy) * fx + band;
+                let g = 50.0 + 60.0 * fy + band * 0.6;
+                let b = 90.0 + 80.0 * (1.0 - fx) + band * 0.3;
+                px.push([r.min(255.0) as u8, g.min(255.0) as u8, b.min(255.0) as u8]);
+            }
+        }
+        px
+    }
+
+    /// The menu of `s` at its tab `tab`, painted for a 1920 x 1080 output and written as a PNG to `path`.
+    fn write_preview(s2: &mut State, tab: usize, path: &std::path::Path) {
+        let (w, h) = (1920u32, 1080u32);
+        s2.menu.look.tab = tab;
+        let mut v = menu_view(s2);
+        // Sample numbers for the picture's card "Right now" (no game runs here).
+        v.live = Some(Live { fps: Some(62.0), vram: Some((5_870, 7_680)) });
+        let mut fonts = Type::new(font_source());
+        for text in texts(&v, leonida_core::i18n::lookup) {
+            fonts.want(text);
+        }
+        let scale = menu_scale(w, h);
+        let (cards, _, _) = leonida_menu::settings::paint_scaled(&v, scale, &mut fonts);
+        let at = leonida_menu::settings::origin(w, h, (cards.w as u32, cards.h as u32));
+        let over = compose(&cards, at, w, h, tint(menu::see(s2)));
+        let back = backdrop(w, h);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for (o, b) in over.iter().zip(&back) {
+            let a = u32::from(o[3]);
+            for c in 0..3 {
+                rgb.push(((u32::from(o[c]) * a + u32::from(b[c]) * (255 - a)) / 255) as u8);
+            }
+        }
+        let png = leonida_menu::png::encode(w, h, 3, (w * 3) as usize, &rgb);
+        std::fs::write(path, png).expect("the preview is written");
+    }
+
+    /// Writes the menu's HUD tab and its Upscaling tab, in French, as PNGs into the folder `LEONIDA_F1_SHOTS`
+    /// names (with a prefix from `LEONIDA_F1_SHOTS_TAG`): `cargo test -p leonida-hle --lib f1_previews -- --ignored`.
+    #[test]
+    #[ignore = "writes PNG previews of the menu: set LEONIDA_F1_SHOTS to a folder"]
+    fn f1_previews() {
+        let Some(dir) = std::env::var_os("LEONIDA_F1_SHOTS") else {
+            return;
+        };
+        let tag = std::env::var("LEONIDA_F1_SHOTS_TAG").unwrap_or_else(|_| "f1".to_owned());
+        std::fs::create_dir_all(&dir).expect("the folder");
+        leonida_core::i18n::set_language(Some("fr"));
+        leonida_menu::i18n::set_host(leonida_core::i18n::lookup);
+        let mut s = state(None);
+        // A changed value, so that its mark shows.
+        if let Some(o) = s.opts.iter().position(|o| o.def.key == "motion_blur") {
+            s.opts[o].wanted = Some(1);
+        }
+        let names = ["look.tab.hud", "look.tab.upscaling", "look.tab.display", "look.tab.frames"];
+        for name in names {
+            let Some(tab) = look::tabs(&s).iter().position(|t| t.name == name) else {
+                continue;
+            };
+            let file = format!("{tag}-{}.png", name.trim_start_matches("look.tab."));
+            write_preview(&mut s, tab, &std::path::Path::new(&dir).join(file));
+        }
     }
 }

@@ -12,7 +12,46 @@
 
 use crate::font::{Atlas, Face};
 use crate::i18n::{Lang, tr_in};
-use crate::style::{Canvas, Rect, Type, baseline, colour, fit, mix, wrap, wrap_at_most};
+use crate::style::{Canvas, Rect, Type, baseline, fit, mix, wrap, wrap_at_most};
+
+/// Leonida: the F1 menu's colours, from the launcher's design tokens (`launcher/src/styles/tokens.css`): graphite
+/// neutrals, the cream of its segmented controls and one accent, its pink. The F3 panel keeps [`crate::style::colour`].
+pub mod ink {
+    use crate::style::Rgba;
+    /// The panel's ground (`--surface-menu`), at the menu's default opacity.
+    pub const GROUND: Rgba = [0x12, 0x0f, 0x15, 242];
+    /// The band of the brand and the tabs, and the tracks of the controls.
+    pub const RAIL: Rgba = [0x0c, 0x0a, 0x0e, 255];
+    /// A group's card, and a row lit by the mouse or picked (white at 4 and 9 % over the ground).
+    pub const SURFACE: Rgba = [0x1b, 0x18, 0x1e, 255];
+    pub const SURFACE_2: Rgba = [0x26, 0x23, 0x29, 255];
+    /// Lines (`--line`, white at 10 %).
+    pub const HAIRLINE: Rgba = [0x2a, 0x27, 0x2d, 255];
+    /// Text (`--fg`), quieter text (`--mute`, 70 %) and the quietest (`--sub`, 46 %).
+    pub const TEXT: Rgba = [0xfb, 0xf8, 0xf4, 255];
+    pub const MUTED: Rgba = [0xb5, 0xb2, 0xb1, 255];
+    pub const SUB: Rgba = [0x7d, 0x7b, 0x7c, 255];
+    /// The one accent (`--pink`): the picked row's edge, a value that is not the default, the main button.
+    pub const PINK: Rgba = [0xf9, 0x48, 0x8c, 255];
+    pub const PRIMARY: Rgba = PINK;
+    /// The chosen value of a segmented control (`--cream`) and the dark text on it and on the pink (`--ink`).
+    pub const CREAM: Rgba = [0xf1, 0xec, 0xe6, 255];
+    pub const INK: Rgba = [0x17, 0x13, 0x1a, 255];
+    /// Focus rings (`--focus-ring`, white at 50 %).
+    pub const FOCUS: Rgba = [0x88, 0x86, 0x87, 255];
+    pub const OK: Rgba = [0x9f, 0xe0, 0xb5, 255];
+    pub const WARN: Rgba = [0xff, 0xa7, 0x7a, 255];
+    pub const BAD: Rgba = [0xff, 0x8e, 0x8e, 255];
+    /// Keycaps: the top and bottom of their face, and their edge.
+    pub const KEY_TOP: Rgba = [0x2b, 0x28, 0x2f, 255];
+    pub const KEY_BOTTOM: Rgba = [0x22, 0x1f, 0x25, 255];
+    pub const KEY_EDGE: Rgba = [0x3d, 0x39, 0x42, 255];
+
+    /// `c` with alpha `a`.
+    pub const fn with_alpha(c: Rgba, a: u8) -> Rgba {
+        [c[0], c[1], c[2], a]
+    }
+}
 
 /// When a change applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,9 +86,9 @@ impl Impact {
     /// Its ink: the costly ones stand out.
     pub fn ink(self) -> crate::style::Rgba {
         match self {
-            Impact::Low => colour::MUTED,
-            Impact::Medium => colour::TEXT,
-            Impact::High => colour::WARN,
+            Impact::Low => ink::MUTED,
+            Impact::Medium => ink::TEXT,
+            Impact::High => ink::WARN,
         }
     }
 }
@@ -84,7 +123,7 @@ impl Setting {
 }
 
 /// The ink of a choice the card cannot run, and of the hints' quieter words.
-const DIM: crate::style::Rgba = colour::with_alpha(colour::MUTED, 150);
+const DIM: crate::style::Rgba = ink::with_alpha(ink::MUTED, 150);
 
 /// A line of a page.
 #[derive(Clone, Debug, PartialEq)]
@@ -146,6 +185,17 @@ pub enum Spot {
     /// An entry of the page (a setting's card).
     Entry(usize),
     Button(usize),
+    /// Leonida: the detail panel's "back to default" button.
+    Reset,
+}
+
+/// Leonida: what the game runs at right now, for the card at the top of the detail panel (the numbers F3 reads).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Live {
+    /// Frames a second over the last second; none before the first second.
+    pub fps: Option<f32>,
+    /// The card's memory in use and the budget the system gives the game, in MB; none where it cannot be asked.
+    pub vram: Option<(u64, u64)>,
 }
 
 /// The menu as it is to be painted.
@@ -179,7 +229,14 @@ pub struct MenuView {
     /// Leonida: the host's own keys for a value's default and for the page's reset ([`ResetKeys`]); `None`: the
     /// crate's (R recommended, D default; the pad's X and Y).
     pub reset_keys: Option<ResetKeys>,
+    /// Leonida: the numbers of the card "Right now" over the detail panel (none: no such card).
+    pub live: Option<Live>,
+    /// Leonida: how solid the panel's ground is, in percent (none: [`OPACITY_DEFAULT`]).
+    pub opacity: Option<u8>,
 }
+
+/// Leonida: the panel's ground so far, 242 of 255.
+pub const OPACITY_DEFAULT: u8 = 95;
 
 /// Leonida: a host's keys that set values back, each a key's (or pad button's) name and what it does, translated.
 #[derive(Clone, Debug, PartialEq)]
@@ -219,6 +276,8 @@ pub struct Layout {
     pub list: Option<Rect>,
     pub first: usize,
     pub last: usize,
+    /// Leonida: the detail panel's "back to default" button, where it is drawn.
+    pub reset: Option<Rect>,
 }
 
 /// What a point of the menu is on.
@@ -238,6 +297,8 @@ pub enum Hit {
     /// A card elsewhere than its controls.
     Entry(usize),
     Button(usize),
+    /// Leonida: the detail panel's "back to default" button.
+    Reset,
 }
 
 fn inside(r: &Rect, x: f32, y: f32) -> bool {
@@ -251,6 +312,9 @@ pub fn hit(layout: &Layout, x: f32, y: f32) -> Option<Hit> {
     }
     if let Some(i) = layout.buttons.iter().position(|r| inside(r, x, y)) {
         return Some(Hit::Button(i));
+    }
+    if layout.reset.is_some_and(|r| inside(&r, x, y)) {
+        return Some(Hit::Reset);
     }
     if let Some(&(entry, value, _)) = layout.choices.iter().find(|(_, _, r)| inside(r, x, y)) {
         return Some(Hit::Choice { entry, value });
@@ -270,6 +334,7 @@ pub fn spot(layout: &Layout, x: f32, y: f32) -> Option<Spot> {
     match hit(layout, x, y)? {
         Hit::Tab(i) => Some(Spot::Tab(i)),
         Hit::Button(i) => Some(Spot::Button(i)),
+        Hit::Reset => Some(Spot::Reset),
         Hit::Choice { entry, .. } | Hit::Step { entry, .. } | Hit::Entry(entry) => {
             Some(Spot::Entry(entry))
         }
@@ -293,13 +358,15 @@ pub mod size {
     pub const MAIN_PAD_TOP: f32 = 18.0;
     pub const TITLE_PX: f32 = 22.0;
     pub const LEAD_PX: f32 = 13.0;
-    pub const GROUP_PX: f32 = 12.0;
-    pub const GROUP: f32 = 30.0;
+    pub const GROUP_PX: f32 = 13.0;
+    /// A group's heading, with the room before it (its rows share one card).
+    pub const GROUP: f32 = 34.0;
     pub const LABEL_PX: f32 = 14.0;
     pub const HELP_PX: f32 = 12.0;
     pub const ROW_PAD_Y: f32 = 11.0;
     pub const ROW_PAD_X: f32 = 16.0;
-    pub const ROW_GAP: f32 = 6.0;
+    /// The rows of a group touch, a line between them.
+    pub const ROW_GAP: f32 = 0.0;
     pub const ROW_RADIUS: f32 = 10.0;
     pub const SEG_PX: f32 = 12.5;
     pub const SEG_HEIGHT: f32 = 28.0;
@@ -314,6 +381,11 @@ pub mod size {
     pub const STRIP_PX: f32 = 12.5;
     /// Leonida: the line over the buttons ([`super::MenuView::pending`]).
     pub const PENDING: f32 = 20.0;
+    /// Leonida: the card "Right now" over the detail panel ([`super::MenuView::live`]).
+    pub const LIVE: f32 = 96.0;
+    pub const LIVE_PX: f32 = 22.0;
+    /// Leonida: the width of the dot column before a row's label (the pink dot of a value that is not the default).
+    pub const DOT_COL: f32 = 12.0;
 }
 
 /// The scale for a picture `height` lines high.
@@ -413,6 +485,8 @@ struct Fonts<'a> {
     seg: &'a Atlas,
     seg_on: &'a Atlas,
     tab: &'a Atlas,
+    tab_on: &'a Atlas,
+    live: &'a Atlas,
     key: &'a Atlas,
     hint: &'a Atlas,
     button: &'a Atlas,
@@ -454,7 +528,7 @@ fn keycap(c: &mut Canvas, f: &Fonts, s: f32, x: f32, top: f32, text: &str) -> f3
     let w = (f.key.measure(text) as f32 + 12.0 * s).max(h);
     let b = Rect::new(x, top, w, h);
     let r = 6.0 * s;
-    c.shape(b, r, (b.y0, b.y1), |_| colour::KEY_EDGE);
+    c.shape(b, r, (b.y0, b.y1), |_| ink::KEY_EDGE);
     // The face, with a thicker edge below.
     let face = Rect {
         x0: b.x0 + 1.0,
@@ -464,7 +538,7 @@ fn keycap(c: &mut Canvas, f: &Fonts, s: f32, x: f32, top: f32, text: &str) -> f3
     };
     let (t, bt) = (face.y0, face.h().max(1.0));
     for y in face.y0 as i32..face.y1 as i32 {
-        let ink = mix(colour::KEY_TOP, colour::KEY_BOTTOM, (y as f32 - t) / bt);
+        let ink = mix(ink::KEY_TOP, ink::KEY_BOTTOM, (y as f32 - t) / bt);
         c.shape(face, r - 1.0, (y as f32, y as f32 + 1.0), |_| ink);
     }
     c.text(
@@ -472,7 +546,7 @@ fn keycap(c: &mut Canvas, f: &Fonts, s: f32, x: f32, top: f32, text: &str) -> f3
         x + (w - f.key.measure(text) as f32) / 2.0,
         baseline(f.key, face.y0, face.h()),
         text,
-        colour::TEXT,
+        ink::TEXT,
     );
     x + w
 }
@@ -487,14 +561,14 @@ fn pad_button(c: &mut Canvas, f: &Fonts, s: f32, x: f32, top: f32, text: &str) -
     let h = size::KEY * s;
     let w = pad_button_width(f, s, text);
     let b = Rect::new(x, top, w, h);
-    c.round_rect(b, h / 2.0, colour::SURFACE_2);
-    c.outline(b, h / 2.0, 1.0, colour::KEY_EDGE);
+    c.round_rect(b, h / 2.0, ink::SURFACE_2);
+    c.outline(b, h / 2.0, 1.0, ink::KEY_EDGE);
     c.text(
         f.key,
         x + (w - f.key.measure(text) as f32) / 2.0,
         baseline(f.key, top, h),
         text,
-        colour::TEXT,
+        ink::TEXT,
     );
     x + w
 }
@@ -512,8 +586,8 @@ fn pad_button_width(f: &Fonts, s: f32, text: &str) -> f32 {
 fn dpad(c: &mut Canvas, s: f32, x: f32, top: f32, right: bool) -> f32 {
     let h = size::KEY * s;
     let b = Rect::new(x, top, h, h);
-    c.round_rect(b, 6.0 * s, colour::SURFACE_2);
-    c.outline(b, 6.0 * s, 1.0, colour::KEY_EDGE);
+    c.round_rect(b, 6.0 * s, ink::SURFACE_2);
+    c.outline(b, 6.0 * s, 1.0, ink::KEY_EDGE);
     let (cx, cy) = (x + h / 2.0, top + h / 2.0);
     let (arm, half) = (h * 0.32, (h * 0.11).max(1.0));
     c.round_rect(
@@ -524,7 +598,7 @@ fn dpad(c: &mut Canvas, s: f32, x: f32, top: f32, right: bool) -> f32 {
             y1: cy + half,
         },
         half,
-        colour::TEXT,
+        ink::TEXT,
     );
     c.round_rect(
         Rect {
@@ -534,7 +608,7 @@ fn dpad(c: &mut Canvas, s: f32, x: f32, top: f32, right: bool) -> f32 {
             y1: cy + arm,
         },
         half,
-        colour::TEXT,
+        ink::TEXT,
     );
     if right {
         c.round_rect(
@@ -545,7 +619,7 @@ fn dpad(c: &mut Canvas, s: f32, x: f32, top: f32, right: bool) -> f32 {
                 y1: cy + half,
             },
             half,
-            colour::VIOLET,
+            ink::FOCUS,
         );
     }
     x + h
@@ -680,7 +754,7 @@ fn hints(
                     dpad(c, s, x, key_top, *right);
                 }
                 Hint::Label(t) => {
-                    c.text(f.hint, x + 1.0 * s, base, t, colour::MUTED);
+                    c.text(f.hint, x + 1.0 * s, base, t, ink::MUTED);
                 }
                 Hint::Dim(t) => {
                     c.text(f.hint, x, base, t, dim);
@@ -715,9 +789,9 @@ fn button(
     let b = Rect::new(right - w, top, w, h);
     let r = 8.0 * s;
     let (ground, edge, ink) = match kind {
-        ButtonKind::Primary => (Some(colour::PRIMARY), None, [0xff, 0xff, 0xff, 0xff]),
-        ButtonKind::Ghost => (None, Some(colour::HAIRLINE), colour::MUTED),
-        ButtonKind::Warn => (None, Some(colour::WARN), colour::WARN),
+        ButtonKind::Primary => (Some(ink::PRIMARY), None, ink::INK),
+        ButtonKind::Ghost => (None, Some(ink::HAIRLINE), ink::MUTED),
+        ButtonKind::Warn => (None, Some(ink::WARN), ink::WARN),
     };
     if let Some(g) = ground {
         c.round_rect(b, r, g);
@@ -727,7 +801,7 @@ fn button(
             b.inset(-3.0 * s),
             r + 3.0 * s,
             (2.0 * s).max(1.5),
-            colour::VIOLET,
+            ink::FOCUS,
         );
     }
     if let Some(e) = edge {
@@ -736,16 +810,16 @@ fn button(
             r,
             1.0,
             if focused || hovered {
-                colour::VIOLET
+                ink::FOCUS
             } else {
                 e
             },
         );
     } else if hovered && !focused {
-        c.outline(b, r, 1.0, colour::VIOLET);
+        c.outline(b, r, 1.0, ink::FOCUS);
     }
     let ink = if (focused || hovered) && kind == ButtonKind::Ghost {
-        colour::TEXT
+        ink::TEXT
     } else {
         ink
     };
@@ -789,6 +863,8 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
         hint,
         button_font,
         strip_font,
+        tab_on,
+        live_font,
     ] = fonts.atlases([
         (Face::Bold, px(20.0)),
         (Face::Bold, px(TITLE_PX)),
@@ -803,6 +879,8 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
         (Face::Body, px(HINT_PX)),
         (Face::Body, px(BUTTON_PX)),
         (Face::Body, px(STRIP_PX)),
+        (Face::Bold, px(TAB_PX)),
+        (Face::Bold, px(LIVE_PX)),
     ]);
     let lang = view.lang;
     // The mark column: as wide as the longer of Live and Restart, and of the fps impact badges when a card has one.
@@ -830,6 +908,8 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
         seg,
         seg_on,
         tab,
+        tab_on,
+        live: live_font,
         key,
         hint,
         button: button_font,
@@ -845,22 +925,29 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
     };
     let all = Rect::new(0.0, 0.0, w, h);
     let r = RADIUS * s;
-    c.round_rect(all, r, colour::with_alpha(colour::GROUND, 242));
+    let opacity = view.opacity.unwrap_or(OPACITY_DEFAULT).clamp(50, 100);
+    c.round_rect(
+        all,
+        r,
+        ink::with_alpha(ink::GROUND, (u32::from(opacity) * 255 / 100).min(255) as u8),
+    );
     let header = (HEADER * s).round();
     let footer_top = (h - FOOTER * s).round();
-    // The band of the brand and the tabs, in the old rail's colour, inside the rounded corners.
-    c.shape(all, r, (0.0, header), |_| colour::RAIL);
-    c.outline(all, r, 1.0, colour::HAIRLINE);
+    // The band of the brand and the tabs, a shade darker than the ground, inside the rounded corners.
+    c.shape(all, r, (0.0, header), |_| {
+        ink::with_alpha(ink::RAIL, (u32::from(opacity) * 255 / 100).min(255) as u8)
+    });
+    c.outline(all, r, 1.0, ink::HAIRLINE);
     // (No violet-to-pink bar on top: OreoFR, 2026-12-05.)
     let x = MAIN_PAD_X * s;
     let brand_base = baseline(f.brand, 0.0, BRAND_ROW * s);
-    let end = crate::mark::paint(&mut c, x, BRAND_ROW * s, s, colour::TEXT);
+    let end = crate::mark::paint(&mut c, x, BRAND_ROW * s, s, ink::TEXT);
     c.text(
-        f.help,
-        end + 12.0 * s,
+        f.brand,
+        end + 14.0 * s,
         brand_base,
         f.tr("Settings \u{b7} F1"),
-        colour::MUTED,
+        ink::TEXT,
     );
     paint_tabs(
         &mut c,
@@ -871,7 +958,7 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
         (BRAND_ROW * s, TAB * s),
         &mut layout,
     );
-    c.rect(Rect::new(0.0, header - 1.0, w, 1.0), colour::HAIRLINE);
+    c.rect(Rect::new(0.0, header - 1.0, w, 1.0), ink::HAIRLINE);
     // The detail panel on the right, a card as the settings are.
     // (With a line over the buttons, the panel ends above it: [`MenuView::pending`].)
     let pending_h = if view.pending.is_some() {
@@ -885,7 +972,16 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
         x1: w - MAIN_PAD_X * s,
         y1: footer_top - 12.0 * s - pending_h,
     };
-    paint_detail(&mut c, &f, s, view, detail);
+    // The card "Right now" on top, the picked setting's card under it.
+    let detail = match &view.live {
+        Some(live) => {
+            let card = Rect { y1: detail.y0 + LIVE * s, ..detail };
+            paint_live(&mut c, &f, s, live, card);
+            Rect { y0: card.y1 + 10.0 * s, ..detail }
+        }
+        None => detail,
+    };
+    paint_detail(&mut c, &f, s, view, detail, &mut layout);
     if let Some((text, waiting)) = &view.pending {
         let base = baseline(f.help, detail.y1 + 2.0 * s, pending_h + 10.0 * s);
         let text = fit(f.help, text, detail.w());
@@ -895,9 +991,9 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
             base,
             &text,
             if *waiting {
-                colour::WARN
+                ink::WARN
             } else {
-                colour::MUTED
+                ink::MUTED
             },
         );
     }
@@ -911,7 +1007,7 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
         left,
         y + f.title.ascent as f32,
         &fit(f.title, &page, right - left),
-        colour::TEXT,
+        ink::TEXT,
     );
     y += f.title.height() as f32 + 4.0 * s;
     let lead_base = y + f.lead.ascent as f32;
@@ -920,7 +1016,7 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
         left,
         lead_base,
         &fit(f.lead, &view.lead, right - left),
-        colour::MUTED,
+        ink::MUTED,
     );
     if let Some((note, good)) = &view.note {
         let text = format!(" \u{b7} {note}");
@@ -929,7 +1025,7 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
             end,
             lead_base,
             &fit(f.lead, &text, (right - end).max(0.0)),
-            if *good { colour::OK } else { colour::WARN },
+            if *good { ink::OK } else { ink::WARN },
         );
     }
     y += f.lead.height() as f32 + 6.0 * s;
@@ -965,8 +1061,28 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
             right,
             y - 2.0 * s,
             f.tr("\u{2191} more"),
-            colour::MUTED,
+            ink::MUTED,
         );
+    }
+    // A group's rows share one card: each run of rows shown gets its card first, the rows over it.
+    let mut top = y;
+    let mut run: Option<f32> = None;
+    for (i, entry) in view.entries.iter().enumerate().take(last).skip(first) {
+        let eh = heights[i];
+        match entry {
+            Entry::Group(_) => {
+                if let Some(from) = run.take() {
+                    group_card(&mut c, s, Rect { x0: left, y0: from, x1: right, y1: top });
+                }
+            }
+            Entry::Setting(_) => {
+                run.get_or_insert(top);
+            }
+        }
+        top += eh;
+    }
+    if let Some(from) = run {
+        group_card(&mut c, s, Rect { x0: left, y0: from, x1: right, y1: top });
     }
     for (i, entry) in view.entries.iter().enumerate().take(last).skip(first) {
         let eh = heights[i];
@@ -974,35 +1090,38 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
             Entry::Group(name) => {
                 c.text(
                     f.group,
-                    left,
-                    y + eh - 9.0 * s,
+                    left + 2.0 * s,
+                    y + eh - 10.0 * s,
                     &fit(f.group, name, right - left),
-                    colour::MUTED,
+                    ink::TEXT,
                 );
             }
             Entry::Setting(setting) => {
                 let card = Rect::new(left, y, right - left, eh - ROW_GAP * s);
                 let picked = view.selected == Some(i);
                 let hovered = view.hover == Some(Spot::Entry(i));
-                c.round_rect(
-                    card,
-                    ROW_RADIUS * s,
-                    if picked || hovered {
-                        colour::SURFACE_2
-                    } else {
-                        colour::SURFACE
-                    },
-                );
-                c.outline(
-                    card,
-                    ROW_RADIUS * s,
-                    1.0,
-                    if picked {
-                        colour::VIOLET
-                    } else {
-                        colour::HAIRLINE
-                    },
-                );
+                // The line over a row that follows another of its group.
+                if i > first && matches!(view.entries.get(i - 1), Some(Entry::Setting(_))) {
+                    c.rect(Rect::new(card.x0 + 1.0, card.y0, card.w() - 2.0, 1.0), ink::HAIRLINE);
+                }
+                if picked || hovered {
+                    let lit = Rect {
+                        x0: card.x0 + 1.0,
+                        y0: card.y0 + 1.0,
+                        x1: card.x1 - 1.0,
+                        y1: card.y1 - 1.0,
+                    };
+                    c.round_rect(lit, 6.0 * s, if picked { ink::SURFACE_2 } else { ink::with_alpha(ink::SURFACE_2, 150) });
+                }
+                if picked {
+                    // The one pink edge of the list: the row the keys act on.
+                    let bar = (3.0 * s).round().max(2.0);
+                    c.round_rect(
+                        Rect::new(card.x0 + 1.0, card.y0 + 8.0 * s, bar, card.h() - 16.0 * s),
+                        bar / 2.0,
+                        ink::PINK,
+                    );
+                }
                 layout.cards.push((i, card));
                 paint_setting(&mut c, &f, s, card, setting, picked, i, &mut layout);
             }
@@ -1015,11 +1134,11 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
             right,
             footer_top - 4.0 * s,
             f.tr("\u{2193} more"),
-            colour::MUTED,
+            ink::MUTED,
         );
     }
     // The bar along the bottom.
-    c.rect(Rect::new(0.0, footer_top, w, 1.0), colour::HAIRLINE);
+    c.rect(Rect::new(0.0, footer_top, w, 1.0), ink::HAIRLINE);
     let fh = h - footer_top;
     let mut bx = w - MAIN_PAD_X * s;
     let btop = footer_top + (fh - BUTTON * s) / 2.0;
@@ -1066,11 +1185,17 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
     )
 }
 
+/// Leonida: the card a group's rows share, from its first row shown to its last.
+fn group_card(c: &mut Canvas, s: f32, b: Rect) {
+    c.round_rect(b, size::ROW_RADIUS * s, ink::SURFACE);
+    c.outline(b, size::ROW_RADIUS * s, 1.0, ink::HAIRLINE);
+}
+
 /// Leonida: the summary strip in `b`: its parts one after the other with a dot between, each in its tone (Info: the
 /// text colour), as many as fit (the last one shown cut to fit). Its height.
 fn paint_summary(c: &mut Canvas, f: &Fonts, s: f32, parts: &[(String, Tone)], b: Rect) -> f32 {
-    c.round_rect(b, 8.0 * s, colour::RAIL);
-    c.outline(b, 8.0 * s, 1.0, colour::HAIRLINE);
+    c.round_rect(b, 8.0 * s, ink::RAIL);
+    c.outline(b, 8.0 * s, 1.0, ink::HAIRLINE);
     let base = baseline(f.strip, b.y0, b.h());
     let (mut x, end) = (b.x0 + 12.0 * s, b.x1 - 12.0 * s);
     let gap = " \u{b7} ";
@@ -1079,12 +1204,12 @@ fn paint_summary(c: &mut Canvas, f: &Fonts, s: f32, parts: &[(String, Tone)], b:
             if x + f.strip.measure(gap) as f32 >= end {
                 break;
             }
-            x = c.text(f.strip, x, base, gap, colour::MUTED);
+            x = c.text(f.strip, x, base, gap, ink::MUTED);
         }
         let ink = match tone {
-            Tone::Ok => colour::OK,
-            Tone::Warn => colour::WARN,
-            Tone::Info => colour::TEXT,
+            Tone::Ok => ink::OK,
+            Tone::Warn => ink::WARN,
+            Tone::Info => ink::TEXT,
         };
         let text = fit(f.strip, text, (end - x).max(0.0));
         if text.is_empty() {
@@ -1139,6 +1264,21 @@ fn paint_tabs(
         (left, right)
     };
     let (first, shift) = strip(&widths, view.page, to - from);
+    // The pills' track, under the tabs shown.
+    let shown_w: f32 = {
+        let mut x = from + shift;
+        let mut end = from;
+        for (i, tw) in widths.iter().enumerate() {
+            if i >= first && x + tw <= to + 0.5 {
+                end = x + tw;
+            }
+            x += tw;
+        }
+        end - from
+    };
+    let track = Rect::new(from - 3.0 * s, top + 2.0 * s, shown_w + 6.0 * s, height - 4.0 * s);
+    c.round_rect(track, track.h() / 2.0, ink::with_alpha(ink::SURFACE, 230));
+    c.outline(track, track.h() / 2.0, 1.0, ink::HAIRLINE);
     let mut x = from + shift;
     let mut shown_last = 0;
     for (i, (name, tw)) in view.pages.iter().zip(&widths).enumerate() {
@@ -1152,29 +1292,23 @@ fn paint_tabs(
         shown_last = i;
         let on = i == view.page;
         let hovered = view.hover == Some(Spot::Tab(i));
-        if on || hovered {
-            c.rect(b, colour::SURFACE);
-        }
+        // The page shown is a lighter pill; the one under the mouse a fainter one.
+        let pill = Rect { x0: b.x0, y0: b.y0 + 5.0 * s, x1: b.x1, y1: b.y1 - 5.0 * s };
         if on {
-            c.rect(
-                Rect::new(
-                    b.x0,
-                    b.y1 - (3.0 * s).round().max(2.0),
-                    b.w(),
-                    (3.0 * s).round().max(2.0),
-                ),
-                colour::PINK,
-            );
+            c.round_rect(pill, pill.h() / 2.0, ink::SURFACE_2);
+            c.outline(pill, pill.h() / 2.0, 1.0, ink::with_alpha(ink::HAIRLINE, 255));
+        } else if hovered {
+            c.round_rect(pill, pill.h() / 2.0, ink::with_alpha(ink::SURFACE_2, 140));
         }
         c.text(
-            f.tab,
+            if on { f.tab_on } else { f.tab },
             b.x0 + pad,
             baseline(f.tab, b.y0, b.h()),
             name,
             if on || hovered {
-                colour::TEXT
+                ink::TEXT
             } else {
-                colour::MUTED
+                ink::MUTED
             },
         );
         layout.tabs.push(b);
@@ -1182,23 +1316,51 @@ fn paint_tabs(
     if scrolled {
         let base = baseline(f.help, top, height);
         if first > 0 {
-            c.text(f.help, left, base, "\u{2039}", colour::MUTED);
+            c.text(f.help, left, base, "\u{2039}", ink::MUTED);
         }
         if shown_last + 1 < view.pages.len() {
-            c.text_right(f.help, right, base, "\u{203a}", colour::MUTED);
+            c.text_right(f.help, right, base, "\u{203a}", ink::MUTED);
         }
     }
 }
 
 /// The panel on the right, a card as the settings are: the picked setting's name, what it does, its choices and
 /// its status lines; with none picked (a button, the Controls page), the page's name and lead.
-fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect) {
+fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect, layout: &mut Layout) {
     use size::*;
-    c.round_rect(b, ROW_RADIUS * s, colour::SURFACE);
-    c.outline(b, ROW_RADIUS * s, 1.0, colour::HAIRLINE);
+    c.round_rect(b, ROW_RADIUS * s, ink::SURFACE);
+    c.outline(b, ROW_RADIUS * s, 1.0, ink::HAIRLINE);
     let (left, right) = (b.x0 + ROW_PAD_X * s, b.x1 - ROW_PAD_X * s);
     let width = right - left;
-    let bottom = b.y1 - ROW_PAD_Y * s;
+    let mut bottom = b.y1 - ROW_PAD_Y * s;
+    // The button that sets the picked value back to its default, at the bottom (Leonida).
+    if let Some(detail) = view.detail.as_ref().filter(|d| d.default.is_some()) {
+        let key = match &view.reset_keys {
+            Some(k) => k.default.0.as_str(),
+            None if view.device == Device::Pad => "Y",
+            None => "D",
+        };
+        let at_default = detail.chosen == detail.default;
+        let hovered = view.hover == Some(Spot::Reset);
+        let h = BUTTON * s;
+        let top = bottom - h;
+        let label = f.tr("Back to default");
+        let kw = keycap_width(f, s, key);
+        let bw = (f.button.measure(label) as f32 + kw + 34.0 * s).min(width);
+        let r = Rect::new(left, top, bw, h);
+        c.round_rect(r, 6.0 * s, if hovered && !at_default { ink::SURFACE_2 } else { ink::with_alpha(ink::SURFACE_2, 120) });
+        c.outline(r, 6.0 * s, 1.0, if hovered && !at_default { ink::FOCUS } else { ink::HAIRLINE });
+        let end = keycap(c, f, s, r.x0 + 6.0 * s, top + (h - KEY * s) / 2.0, key);
+        c.text(
+            f.button,
+            end + 10.0 * s,
+            baseline(f.button, top, h),
+            &fit(f.button, label, (r.x1 - end - 14.0 * s).max(0.0)),
+            if at_default { ink::SUB } else { ink::TEXT },
+        );
+        layout.reset = Some(r);
+        bottom = top - 10.0 * s;
+    }
     let mut y = b.y0 + ROW_PAD_Y * 1.5 * s;
     let line = |atlas: &Atlas| atlas.height() as f32 * 1.05;
     let Some(detail) = &view.detail else {
@@ -1208,22 +1370,22 @@ fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect) {
             left,
             y + f.label.ascent as f32,
             &fit(f.label, &page, width),
-            colour::TEXT,
+            ink::TEXT,
         );
         y += line(f.label) + 4.0 * s;
         for l in &wrap_at_most(f.help, &view.lead, width, 8) {
-            c.text(f.help, left, y + f.help.ascent as f32, l, colour::MUTED);
+            c.text(f.help, left, y + f.help.ascent as f32, l, ink::MUTED);
             y += line(f.help);
         }
         return;
     };
     for l in &wrap_at_most(f.label, &detail.title, width, 2) {
-        c.text(f.label, left, y + f.label.ascent as f32, l, colour::TEXT);
+        c.text(f.label, left, y + f.label.ascent as f32, l, ink::TEXT);
         y += line(f.label);
     }
     y += 4.0 * s;
     for l in &wrap_at_most(f.help, &detail.text, width, 6) {
-        c.text(f.help, left, y + f.help.ascent as f32, l, colour::MUTED);
+        c.text(f.help, left, y + f.help.ascent as f32, l, ink::MUTED);
         y += line(f.help);
     }
     // The status lines go at the bottom; the choices fill what is between.
@@ -1244,7 +1406,7 @@ fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect) {
             left,
             y + f.group.ascent as f32,
             &fit(f.group, f.tr("Choices"), width),
-            colour::MUTED,
+            ink::MUTED,
         );
         if detail.default.is_some() {
             // The legend of the default's dot, on the heading's right, with the key that sets it (D, the pad's Y, or the
@@ -1260,13 +1422,13 @@ fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect) {
                 right,
                 y + f.group.ascent as f32,
                 &legend,
-                colour::MUTED,
+                ink::MUTED,
             );
             c.dot(
                 after - 7.0 * s,
                 y + f.group.ascent as f32 * 0.62,
                 2.5 * s,
-                colour::MUTED,
+                ink::MUTED,
             );
         }
         y += line(f.group) + 4.0 * s;
@@ -1285,16 +1447,15 @@ fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect) {
             if on {
                 // The chosen one as a segmented control shows it.
                 let seg_box = Rect::new(left - 6.0 * s, y, width + 12.0 * s, row - 2.0 * s);
-                c.round_rect(seg_box, 6.0 * s, colour::SURFACE_2);
-                c.outline(seg_box, 6.0 * s, 1.0, colour::VIOLET);
+                c.round_rect(seg_box, 4.0 * s, ink::CREAM);
             }
             let atlas = if on { f.seg_on } else { f.seg };
             let ink = if detail.disabled.get(k).copied().unwrap_or(false) {
-                DIM
+                if on { ink::with_alpha(ink::INK, 150) } else { DIM }
             } else if on {
-                colour::TEXT
+                ink::INK
             } else {
-                colour::MUTED
+                ink::MUTED
             };
             // (Room kept on the right for the arrow, when the row has one.)
             let arrow_w = arrow.map_or(0.0, |a| f.seg.measure(a) as f32 + 4.0 * s);
@@ -1311,7 +1472,7 @@ fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect) {
                     right - 12.0 * s,
                     baseline(f.seg, y, row - 2.0 * s),
                     arrow,
-                    colour::MUTED,
+                    ink::MUTED,
                 );
             }
             if detail.default == Some(k) {
@@ -1319,7 +1480,7 @@ fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect) {
                     right - 3.0 * s,
                     y + (row - 2.0 * s) / 2.0,
                     2.5 * s,
-                    colour::MUTED,
+                    if on { ink::INK } else { ink::MUTED },
                 );
             }
             y += row;
@@ -1328,9 +1489,9 @@ fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect) {
     let mut y = status_top;
     for (lines, tone) in &status {
         let ink = match tone {
-            Tone::Ok => colour::OK,
-            Tone::Warn => colour::WARN,
-            Tone::Info => colour::MUTED,
+            Tone::Ok => ink::OK,
+            Tone::Warn => ink::WARN,
+            Tone::Info => ink::MUTED,
         };
         let first = y;
         for l in lines.iter().take(3) {
@@ -1340,7 +1501,7 @@ fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect) {
                 y + f.help.ascent as f32,
                 l,
                 if *tone == Tone::Info {
-                    colour::MUTED
+                    ink::MUTED
                 } else {
                     ink
                 },
@@ -1357,6 +1518,54 @@ fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect) {
         y += 6.0 * s;
     }
 }
+/// Leonida: the card "Right now": the frame rate in large figures, the card's memory in use against its budget with
+/// a bar (amber past 90 %, red past it all).
+fn paint_live(c: &mut Canvas, f: &Fonts, s: f32, live: &Live, b: Rect) {
+    use size::*;
+    c.round_rect(b, ROW_RADIUS * s, ink::SURFACE);
+    c.outline(b, ROW_RADIUS * s, 1.0, ink::HAIRLINE);
+    let (left, right) = (b.x0 + ROW_PAD_X * s, b.x1 - ROW_PAD_X * s);
+    let mut y = b.y0 + ROW_PAD_Y * s;
+    c.text(f.group, left, y + f.group.ascent as f32, f.tr("Right now"), ink::MUTED);
+    // The frame rate, on the heading's line, at the right.
+    let fps = live.fps.filter(|v| *v > 0.0);
+    let figure = fps.map_or_else(|| "\u{2013}".to_owned(), |v| format!("{v:.0}"));
+    let unit = " fps";
+    c.text_right(f.help, right, y + f.live.ascent as f32, unit, ink::MUTED);
+    c.text_right(
+        f.live,
+        right - f.help.measure(unit) as f32,
+        y + f.live.ascent as f32,
+        &figure,
+        ink::TEXT,
+    );
+    y += f.live.height() as f32 + 6.0 * s;
+    // The card's memory.
+    let words = f.tr("Video memory");
+    let base = y + f.help.ascent as f32;
+    c.text(f.help, left, base, words, ink::MUTED);
+    let Some((used, budget)) = live.vram.filter(|v| v.1 > 0) else {
+        c.text_right(f.help, right, base, f.tr("No figures yet"), ink::SUB);
+        return;
+    };
+    let gb = |mb: u64| mb as f32 / 1024.0;
+    c.text_right(f.help, right, base, &format!("{:.1} / {:.1} GB", gb(used), gb(budget)), ink::TEXT);
+    y += f.help.height() as f32 + 6.0 * s;
+    let share = used as f32 / budget as f32;
+    let bar_h = (5.0 * s).round().max(3.0);
+    let track = Rect::new(left, y, right - left, bar_h);
+    c.round_rect(track, bar_h / 2.0, ink::RAIL);
+    let fill = if share > 1.0 {
+        ink::BAD
+    } else if share > 0.9 {
+        ink::WARN
+    } else {
+        ink::CREAM
+    };
+    let w = (track.w() * share.clamp(0.0, 1.0)).max(bar_h);
+    c.round_rect(Rect::new(left, y, w, bar_h), bar_h / 2.0, fill);
+}
+
 /// Leonida: the arrow on the right of choice `k` of `many`, of which `shown` from `start` are shown: up on the first
 /// row when there are more above, down on the last when there are more below.
 fn more_mark(k: usize, start: usize, shown: usize, many: usize) -> Option<&'static str> {
@@ -1408,14 +1617,14 @@ fn paint_setting(
         Mark::Live => {
             let live = f.tr("Live");
             let w = f.help.measure(live) as f32;
-            c.text_right(f.help, right, mark_base, live, colour::OK);
-            c.dot(right - w - 8.0 * s, mark_mid, 3.0 * s, colour::OK);
+            c.text_right(f.help, right, mark_base, live, ink::OK);
+            c.dot(right - w - 8.0 * s, mark_mid, 3.0 * s, ink::OK);
         }
         Mark::Restart => {
             let ink = if setting.changed {
-                colour::WARN
+                ink::WARN
             } else {
-                colour::MUTED
+                ink::MUTED
             };
             c.text_right(f.help, right, mark_base, f.tr("Restart"), ink);
         }
@@ -1439,7 +1648,7 @@ fn paint_setting(
             controls_right,
             baseline(f.label, mid - 10.0 * s, 20.0 * s),
             &setting.shown,
-            colour::TEXT,
+            ink::TEXT,
         )
     } else if setting.chosen.is_some() && segmented_fits(&seg_w, 2.0 * s, room) {
         let total = seg_w.iter().sum::<f32>() + 2.0 * s * (seg_w.len() as f32 + 1.0);
@@ -1450,24 +1659,23 @@ fn paint_setting(
             SEG_HEIGHT * s,
         )
         .snapped();
-        c.round_rect(b, 8.0 * s, colour::RAIL);
-        c.outline(b, 8.0 * s, 1.0, colour::HAIRLINE);
+        c.round_rect(b, 6.0 * s, ink::RAIL);
         let mut x = b.x0 + 2.0 * s;
         for (i, (v, sw)) in setting.values.iter().zip(&seg_w).enumerate() {
             let on = setting.chosen == Some(i);
             let seg_box = Rect::new(x, b.y0 + 2.0 * s, *sw, b.h() - 4.0 * s);
             if on {
-                c.round_rect(seg_box, 6.0 * s, colour::SURFACE_2);
-                c.outline(seg_box, 6.0 * s, 1.0, colour::VIOLET);
+                // The chosen value as the launcher shows it: a cream knob, dark text.
+                c.round_rect(seg_box, 4.0 * s, if picked { ink::CREAM } else { ink::with_alpha(ink::CREAM, 225) });
             }
             let atlas = if on { f.seg_on } else { f.seg };
             let tx = x + (sw - atlas.measure(v) as f32) / 2.0;
             let ink = if setting.is_disabled(i) {
-                DIM
+                if on { ink::with_alpha(ink::INK, 150) } else { DIM }
             } else if on {
-                colour::TEXT
+                ink::INK
             } else {
-                colour::MUTED
+                ink::MUTED
             };
             c.text(atlas, tx, baseline(atlas, seg_box.y0, seg_box.h()), v, ink);
             if setting.default == Some(i) {
@@ -1476,7 +1684,7 @@ fn paint_setting(
                     (seg_box.x0 + seg_box.x1) / 2.0,
                     seg_box.y1 - 2.5 * s,
                     1.6 * s,
-                    colour::MUTED,
+                    if on { ink::INK } else { ink::MUTED },
                 );
             }
             layout.choices.push((entry, i, seg_box));
@@ -1492,15 +1700,15 @@ fn paint_setting(
         );
         let base = baseline(f.label, mid - 10.0 * s, 20.0 * s);
         let arrows = if picked {
-            colour::VIOLET
+            ink::FOCUS
         } else {
-            colour::MUTED
+            ink::MUTED
         };
         let after = c.text_right(f.label, controls_right, base, "\u{203a}", arrows);
         let ink = if setting.chosen.is_some_and(|k| setting.is_disabled(k)) {
             DIM
         } else {
-            colour::TEXT
+            ink::TEXT
         };
         let x = c.text_right(f.label, after - 8.0 * s, base, &value, ink);
         if setting.chosen.is_some() && setting.chosen == setting.default {
@@ -1509,7 +1717,7 @@ fn paint_setting(
                 (x + after - 8.0 * s) / 2.0,
                 mid + 13.0 * s,
                 1.6 * s,
-                colour::MUTED,
+                ink::MUTED,
             );
         }
         let before = c.text_right(f.label, x - 8.0 * s, base, "\u{2039}", arrows);
@@ -1537,7 +1745,12 @@ fn paint_setting(
         ));
         before
     };
-    // Label and help.
+    // Label and help, after the dot column: a pink dot when the value is not the default.
+    let changed = setting.default.is_some() && setting.chosen.is_some() && setting.chosen != setting.default;
+    if changed {
+        c.dot(left + 2.0 * s, mid, 3.0 * s, ink::PINK);
+    }
+    let left = left + DOT_COL * s;
     let text_w = (controls_left - 16.0 * s - left).max(40.0 * s);
     let lines = if setting.help.is_empty() {
         Vec::new()
@@ -1551,11 +1764,11 @@ fn paint_setting(
         left,
         y + f.label.ascent as f32,
         &fit(f.label, &setting.label, text_w),
-        colour::TEXT,
+        ink::TEXT,
     );
     y += f.label.height() as f32;
     for line in lines.iter().take(2) {
-        c.text(f.help, left, y + f.help.ascent as f32, line, colour::MUTED);
+        c.text(f.help, left, y + f.help.ascent as f32, line, ink::MUTED);
         y += f.help.height() as f32 * 0.95;
     }
 }
@@ -1629,6 +1842,8 @@ mod tests {
             summary: Vec::new(),
             pending: None,
             reset_keys: None,
+            live: None,
+            opacity: None,
         }
     }
 
@@ -1713,12 +1928,15 @@ mod tests {
 
     #[test]
     fn the_menu_paints_at_its_size_with_its_parts() {
-        let view = view();
         let mut fonts = Type::new(Box::new(Dots));
+        // At the default opacity the panel lets a little of the game through; fully opaque, the band is the rail.
+        let see_through = paint(&view(), 1000, &mut fonts);
+        assert!(see_through.at(600, 20)[3] < 255, "the default panel is not fully opaque");
+        let view = MenuView { opacity: Some(100), ..view() };
         let c = paint(&view, 1000, &mut fonts);
         assert_eq!((c.w, c.h), (1120, 790));
         assert_eq!(c.at(0, 0)[3], 0, "rounded corner");
-        assert_eq!(c.at(600, 20), colour::RAIL, "the header band");
+        assert_eq!(c.at(600, 20), ink::RAIL, "the header band");
         let pad = MenuView {
             device: Device::Pad,
             ..view
@@ -2037,6 +2255,8 @@ mod tests {
                         true,
                     )),
                     reset_keys: None,
+                    live: None,
+                    opacity: None,
                 };
                 for (width, height) in [(1280, 720), (1920, 1080), (3840, 2160), (1024, 768)] {
                     let mut fonts = Type::new(Box::new(Dots));

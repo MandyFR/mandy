@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 zlib-rs.workspace = true
+ab_glyph.workspace = true
+brotli-decompressor.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
