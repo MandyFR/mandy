@@ -331,7 +331,8 @@ pub(crate) fn use_caches(cfg: &leonida_core::Config, settings: &Path) -> Result<
         cfg.cache_subdir("shaders")?,
         pipelines_dir(cfg, settings)?,
     );
-    // Our replacement shaders, if LEONIDA_SHADER_REPLACE names a folder of them, before the title starts.
+    // Our replacement shaders (shader-replace beside the exe, or the folder LEONIDA_SHADER_REPLACE names; none with
+    // LEONIDA_SHADER_REPLACE=0), before the title starts.
     leonida_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     Ok(())
 }

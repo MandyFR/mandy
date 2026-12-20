@@ -259,7 +259,8 @@ cargo build --release --locked -p leonida          # target\release\leonida.exe
 ```
 
 The build also compiles the replacement shaders of [`shaders/replace`](shaders/replace) into
-`target\shader-replace` (used only where `LEONIDA_SHADER_REPLACE` names that folder), and the first start
+`target\shader-replace` (which `target\release\leonida.exe` reads, as a release's reads the `shader-replace` beside it;
+`LEONIDA_SHADER_REPLACE=0` reads none), and the first start
 finds `pipeline-recipes.bin` at the root of the source tree it was built from. Then run `first-start` and `run` as
 above with `target\release\leonida.exe`. `cargo build --profile diag -p leonida --features diagnostics` builds the
 diagnostics variant (debug-level logs, frame capture).

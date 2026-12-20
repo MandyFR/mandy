@@ -3952,7 +3952,7 @@ pub fn set_host_max_wave(lanes: u32) {
 }
 
 /// The host GPU's widest wave ([`set_host_max_wave`]).
-pub(crate) fn host_max_wave() -> u32 {
+pub fn host_max_wave() -> u32 {
     #[cfg(test)]
     if let Some(lanes) = TEST_HOST_WAVE.get() {
         return lanes;

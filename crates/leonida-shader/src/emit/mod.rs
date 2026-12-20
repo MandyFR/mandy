@@ -141,7 +141,7 @@ pub use sampler::StaticSampler;
 pub use amd::{host_amd, host_rdna2, rdna2_device, set_host_amd, set_host_rdna2};
 pub use shader::SLOT_STRIDE_CBV;
 // amd-only: end
-pub use lower::{host_float_bits, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
+pub use lower::{host_float_bits, host_max_wave, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
 pub use passes::{host_native_16bit, set_host_native_16bit};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use rect::rect_list_gs;

@@ -55,7 +55,7 @@ Forgejo forge. **Pull requests for version 2 target the `beta` branch**; `main` 
 | `crates/leonida-shader` | the console's shaders to DXIL |
 | `crates/leonida-formats`, `leonida-game`, `leonida-pipeline` | texture layouts and codecs; the title's own formats and hooks; conversions into the cache |
 | `crates/leonida-menu`, `leonida-lua` | the F3 panel and F4 trainer menu; the Lua mods |
-| `shaders/replace` | hand-written replacement shaders (not shipped; used only with `LEONIDA_SHADER_REPLACE`) |
+| `shaders/replace` | hand-written replacement shaders (shipped compiled in `shader-replace`; `LEONIDA_SHADER_REPLACE=0` turns them off) |
 | `pipeline-recipes.bin` | the shipped pipeline recipes: keys, states and hashes only ([docs/pipeline-recipes.md](docs/pipeline-recipes.md)) |
 | `launcher/` | the Mandy launcher (Tauri 2: Svelte in `src/`, Rust in `src-tauri/`) |
 | `locales/` | the runtime's translations (JSON) |

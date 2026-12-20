@@ -431,8 +431,8 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
 
     config::validate_path("gameDir", &paths.game_dir)?;
     config::validate_path("cacheDir", &paths.cache_dir)?;
-    // No shader is replaced unless the player chose a folder. The one beside leonida.exe is not one to choose: it is
-    // what a release before 2.1.0 left there, and its shaders no longer go with the game's others.
+    // The game reads the shader-replace folder beside leonida.exe by itself, so that one is not named; only another
+    // folder the player chose is.
     let shader_replace = Some(&paths.shader_replace)
         .filter(|dir| !dir.as_os_str().is_empty() && !same_folder(dir, &root.join("shader-replace")));
     if let Some(dir) = shader_replace {
@@ -3415,10 +3415,10 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         found
     }
 
-    /// PLAY and the shader step name no folder of replacement shaders, with the one an older release left beside
-    /// leonida.exe or without it, unless the player chose another.
+    /// PLAY and the shader step name no folder of replacement shaders, with the release's beside leonida.exe (which
+    /// the game reads by itself) or without it, unless the player chose another.
     #[test]
-    fn no_shader_is_replaced_unless_a_folder_was_chosen() {
+    fn only_a_chosen_folder_of_replacement_shaders_is_named() {
         let temp = tempfile::tempdir().unwrap();
         let (root, _, _, mut config) = fixture(temp.path());
         let said = |config: &Config, kind| env_value(&prepare_command(config, &root, kind).unwrap(), "LEONIDA_SHADER_REPLACE");
