@@ -254,11 +254,31 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     }
 }
 
+/// Every name a module of ours exports (the registry does not change once
+/// made), for [`host_override`]'s early answer.
+fn overridden_name(name: &str) -> bool {
+    static NAMES: std::sync::LazyLock<std::collections::HashSet<&'static str>> =
+        std::sync::LazyLock::new(|| registry().iter().flat_map(|m| m.exports.iter().map(|e| e.name)).collect());
+    NAMES.contains(name)
+}
+
+/// `LEONIDA_FAST_PROC_LOOKUP` (on unless `0`, `off`, `false`, `no`): the
+/// title's `GetProcAddress` of a host function goes straight to the host
+/// when no module of ours exports that name, without the image table's
+/// lock and the module path query of every lookup. Same answers.
+fn fast_override_reject() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LEONIDA_FAST_PROC_LOOKUP")
+            .is_ok_and(|v| ["0", "off", "false", "no"].iter().any(|w| v.trim().eq_ignore_ascii_case(w)))
+    })
+}
+
 /// What a host module's `name` (or ordinal) is bound to at import binding
 /// when we override it: a title that looks a function up by name must not
 /// get past our overrides (the network guard, path rewriting).
 fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
-    if module.is_null() || runtime::image_path(module as usize).is_some() {
+    if module.is_null() {
         return None;
     }
     let symbol = if (name as usize) < 0x1_0000 {
@@ -266,6 +286,15 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
     } else {
         narrow(name)
     };
+    // A name no module of ours exports cannot be overridden: no need for
+    // the image table's lock or the module's path (the title looks native
+    // functions up by name while it plays, events and waits among them).
+    if fast_override_reject() && !overridden_name(&symbol) {
+        return None;
+    }
+    if runtime::image_path(module as usize).is_some() {
+        return None;
+    }
     let mut path = [0u16; 260];
     let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
     let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
@@ -1049,6 +1078,15 @@ mod priority_tests {
 #[cfg(test)]
 mod tests {
     use super::{host_abort_line, wide_to_code_page};
+
+    #[test]
+    fn only_names_a_module_of_ours_exports_can_be_overridden() {
+        for name in super::registry().iter().flat_map(|m| m.exports.iter().map(|e| e.name)) {
+            assert!(super::overridden_name(name), "{name}");
+        }
+        assert!(!super::overridden_name("ReleaseSemaphore"));
+        assert!(!super::overridden_name(""));
+    }
 
     #[test]
     fn a_thread_that_makes_sound_keeps_the_priority_it_asks() {
