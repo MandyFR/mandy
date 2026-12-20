@@ -4,7 +4,7 @@
 //! itself). Every lookup checks the build's hash first.
 
 /// First 16 hex digits of the BLAKE3 of the Series X 1.0.2.1 executable.
-const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
+pub(crate) const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
 
 /// The watchdog's heartbeat (title+0x71b6338): a time three of the title's
 /// functions store there as it advances. The watchdog thread looks at it

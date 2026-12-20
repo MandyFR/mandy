@@ -374,6 +374,132 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
+/// The `int3` a frame pool allocation stops on when its pool has no room
+/// (title+0x31f50 in 1.0.2.1), with the bytes found there.
+const FRAME_POOL_STOP: usize = 0x31f50;
+const FRAME_POOL_STOP_BYTES: [u8; 5] = [0xcc, 0x48, 0x89, 0xe9, 0xe8];
+/// Where the same function loads its pool's word (title+0x31ee0):
+/// `lea rax, [rip + ...]` then `mov r14, [rax + r12*8]`.
+const FRAME_POOL_LOAD: usize = 0x31ee0;
+const FRAME_POOL_LOAD_BYTES: [u8; 11] = [0x48, 0x8d, 0x05, 0x59, 0xc4, 0x77, 0x07, 0x4e, 0x8b, 0x34, 0xe0];
+/// The instruction after the load and its flag test (title+0x31ef4): from
+/// there the function works with the word in `r14`.
+const FRAME_POOL_RESUME: usize = 0x31ef4;
+/// The pools' words, one per pool (title+0x77ae340), and how many pools.
+const FRAME_POOL_WORDS: usize = 0x77a_e340;
+const FRAME_POOLS: u64 = 6;
+/// How long a stop waits for the set-up to write its pool's word.
+const FRAME_POOL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Resumed stops logged, at most.
+const FRAME_POOL_LOGGED: u32 = 8;
+
+/// What a breakpoint turned out to be for [`frame_pool_written`].
+#[derive(Debug, PartialEq, Eq)]
+enum FramePoolStop {
+    /// Anything else: another place, another build, other bytes, or a pool
+    /// whose word was already written (set up and full: the title's own stop).
+    NotThis,
+    /// The frame pool stop on a word read as 0 that stayed 0 for the whole wait.
+    NeverWritten,
+    /// The word is written now: `r14` takes `word`, execution goes on at `rip`.
+    Resume { word: u64, rip: u64 },
+}
+
+/// The title's frame pools hand out memory between two marks kept in one
+/// 64-bit word per pool. The pool's set-up (title+0xcc8570, on its own
+/// thread) writes the word first; an allocation loads it once
+/// (title+0x31ee0) and, with no room, stops on `int3` (title+0x31f50).
+///
+/// Early in the start another thread can allocate from a pool before the
+/// set-up has run: it loads 0, finds no room and stops ("Game Init, frame
+/// 0", about one start in 22). When that stop is taken on a word loaded as
+/// 0, this waits (at most [`FRAME_POOL_WAIT`]) for the set-up to write it
+/// and has the allocation go on after its load with the word as written. A
+/// word still 0 after the wait, or one loaded as written, leaves the stop
+/// fatal as before.
+///
+/// `at` is the breakpoint's address, `pool` and `loaded` the title's `r12`
+/// and `r14`; `module` names `at` as `module+rva`, `read` reads memory.
+fn frame_pool_written(
+    at: usize,
+    pool: u64,
+    loaded: u64,
+    module: impl FnOnce() -> Option<String>,
+    read: impl Fn(usize, &mut [u8]) -> bool,
+    wait: std::time::Duration,
+) -> FramePoolStop {
+    if loaded != 0 || pool >= FRAME_POOLS {
+        return FramePoolStop::NotThis;
+    }
+    let Some(base) = at.checked_sub(FRAME_POOL_STOP) else {
+        return FramePoolStop::NotThis;
+    };
+    let ours = module().is_some_and(|m| {
+        m.starts_with(&format!("leonida-image-{}", crate::hooks::BUILD_1_0_2_1))
+            && m.ends_with(&format!("+{FRAME_POOL_STOP:#x}"))
+    });
+    let mut stop = [0u8; FRAME_POOL_STOP_BYTES.len()];
+    let mut load = [0u8; FRAME_POOL_LOAD_BYTES.len()];
+    if !ours
+        || !read(at, &mut stop)
+        || stop != FRAME_POOL_STOP_BYTES
+        || !read(base + FRAME_POOL_LOAD, &mut load)
+        || load != FRAME_POOL_LOAD_BYTES
+    {
+        return FramePoolStop::NotThis;
+    }
+    let address = base + FRAME_POOL_WORDS + pool as usize * 8;
+    let started = std::time::Instant::now();
+    loop {
+        let mut word = [0u8; 8];
+        if !read(address, &mut word) {
+            return FramePoolStop::NeverWritten;
+        }
+        match u64::from_le_bytes(word) {
+            0 if started.elapsed() < wait => std::thread::sleep(std::time::Duration::from_millis(1)),
+            0 => return FramePoolStop::NeverWritten,
+            word => return FramePoolStop::Resume { word, rip: (base + FRAME_POOL_RESUME) as u64 },
+        }
+    }
+}
+
+/// [`frame_pool_written`] for the exception being dispatched: true when the
+/// thread was set to go on.
+///
+/// # Safety
+/// `info` is the exception pointers the system passed to the handler, with a
+/// record and a context.
+unsafe fn resume_frame_pool(info: *mut EXCEPTION_POINTERS) -> bool {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static RESUMED: AtomicU32 = AtomicU32::new(0);
+    // SAFETY: the caller checked both pointers.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT {
+        return false;
+    }
+    let at = record.ExceptionAddress as usize;
+    let started = std::time::Instant::now();
+    match frame_pool_written(at, context.R12, context.R14, || module_of(at), diagnostic_read, FRAME_POOL_WAIT) {
+        FramePoolStop::NotThis => false,
+        FramePoolStop::NeverWritten => {
+            tracing::warn!(pool = context.R12, "frame pool stop: the pool's word is still 0 after the wait; the stop is fatal");
+            false
+        }
+        FramePoolStop::Resume { word, rip } => {
+            if RESUMED.fetch_add(1, Relaxed) < FRAME_POOL_LOGGED {
+                tracing::warn!(
+                    pool = context.R12,
+                    waited_ms = started.elapsed().as_millis() as u64,
+                    "frame pool read before its set-up wrote it: waited for the set-up, the allocation goes on"
+                );
+            }
+            context.R14 = word;
+            context.Rip = rip;
+            true
+        }
+    }
+}
+
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // A fault inside the heap-corruption report (its unwind reading a
     // damaged frame) must not enter emulation or another report.
@@ -397,6 +523,10 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // SAFETY: as above; record and context checked non-null.
+    if unsafe { resume_frame_pool(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.
@@ -1869,5 +1999,121 @@ mod heap_tests {
             assert_eq!(lower.matches("leonida: unhandled exception 0xc0000374 at ").count(), 1, "{report}");
             assert!(!lower.contains("0xc0000005"), "{report}");
         }
+    }
+}
+
+#[cfg(test)]
+mod frame_pool_tests {
+    use super::{
+        FRAME_POOL_LOAD, FRAME_POOL_LOAD_BYTES, FRAME_POOL_RESUME, FRAME_POOL_STOP, FRAME_POOL_STOP_BYTES,
+        FRAME_POOL_WORDS, FramePoolStop, frame_pool_written,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    const BASE: usize = 0x7ff6_0000_0000;
+    const STOP: usize = BASE + FRAME_POOL_STOP;
+    const WORD: u64 = 0x0040_0000_0000_0000;
+    const SHORT: Duration = Duration::from_millis(5);
+
+    /// A fake image at `BASE`: the stop's and the load's bytes, and pool 1's
+    /// word as `word` holds it. Nothing else is readable.
+    fn image(word: Arc<AtomicU64>) -> impl Fn(usize, &mut [u8]) -> bool {
+        move |at, out: &mut [u8]| {
+            let bytes = if at == STOP {
+                FRAME_POOL_STOP_BYTES.to_vec()
+            } else if at == BASE + FRAME_POOL_LOAD {
+                FRAME_POOL_LOAD_BYTES.to_vec()
+            } else if at == BASE + FRAME_POOL_WORDS + 8 {
+                word.load(Ordering::Acquire).to_le_bytes().to_vec()
+            } else {
+                return false;
+            };
+            out.copy_from_slice(&bytes[..out.len()]);
+            true
+        }
+    }
+
+    fn fixed(word: u64) -> impl Fn(usize, &mut [u8]) -> bool {
+        image(Arc::new(AtomicU64::new(word)))
+    }
+
+    fn named(rva: usize) -> impl FnOnce() -> Option<String> {
+        move || Some(format!("leonida-image-{}.dll+{rva:#x}", crate::hooks::BUILD_1_0_2_1))
+    }
+
+    #[test]
+    fn a_word_written_by_then_resumes_after_the_load() {
+        assert_eq!(
+            frame_pool_written(STOP, 1, 0, named(FRAME_POOL_STOP), fixed(WORD), SHORT),
+            FramePoolStop::Resume { word: WORD, rip: (BASE + FRAME_POOL_RESUME) as u64 }
+        );
+    }
+
+    #[test]
+    fn a_word_written_during_the_wait_resumes_with_that_word() {
+        let word = Arc::new(AtomicU64::new(0));
+        let setup = {
+            let word = word.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                word.store(WORD, Ordering::Release);
+            })
+        };
+        let found = frame_pool_written(STOP, 1, 0, named(FRAME_POOL_STOP), image(word), Duration::from_secs(5));
+        setup.join().unwrap();
+        assert_eq!(found, FramePoolStop::Resume { word: WORD, rip: (BASE + FRAME_POOL_RESUME) as u64 });
+    }
+
+    #[test]
+    fn a_word_never_written_leaves_the_stop_after_the_whole_wait() {
+        let started = Instant::now();
+        assert_eq!(
+            frame_pool_written(STOP, 1, 0, named(FRAME_POOL_STOP), fixed(0), Duration::from_millis(30)),
+            FramePoolStop::NeverWritten
+        );
+        assert!(started.elapsed() >= Duration::from_millis(30));
+        // A word that cannot be read (pool 2 is not in the fake image) is not waited for.
+        assert_eq!(
+            frame_pool_written(STOP, 2, 0, named(FRAME_POOL_STOP), fixed(WORD), Duration::from_secs(5)),
+            FramePoolStop::NeverWritten
+        );
+    }
+
+    #[test]
+    fn any_other_breakpoint_is_left_alone() {
+        let unasked = || -> Option<String> { panic!("module asked for") };
+        // A pool loaded as written (set up and full), and a pool number past the last.
+        assert_eq!(frame_pool_written(STOP, 1, WORD, unasked, fixed(WORD), SHORT), FramePoolStop::NotThis);
+        assert_eq!(frame_pool_written(STOP, 6, 0, unasked, fixed(WORD), SHORT), FramePoolStop::NotThis);
+        // Another place in the image, another build, no module.
+        assert_eq!(frame_pool_written(STOP, 1, 0, named(0x131f50), fixed(WORD), SHORT), FramePoolStop::NotThis);
+        let other = || Some("leonida-image-0123456789abcdef.dll+0x31f50".to_owned());
+        assert_eq!(frame_pool_written(STOP, 1, 0, other, fixed(WORD), SHORT), FramePoolStop::NotThis);
+        assert_eq!(frame_pool_written(STOP, 1, 0, || None, fixed(WORD), SHORT), FramePoolStop::NotThis);
+        // Other bytes at the stop or the load.
+        let nothing = |_: usize, _: &mut [u8]| false;
+        assert_eq!(frame_pool_written(STOP, 1, 0, named(FRAME_POOL_STOP), nothing, SHORT), FramePoolStop::NotThis);
+        let other_load = |at: usize, out: &mut [u8]| {
+            if at == STOP {
+                out.copy_from_slice(&FRAME_POOL_STOP_BYTES);
+            } else {
+                out.fill(0x90);
+            }
+            true
+        };
+        assert_eq!(frame_pool_written(STOP, 1, 0, named(FRAME_POOL_STOP), other_load, SHORT), FramePoolStop::NotThis);
+        // An address below the stop's offset cannot be the image.
+        assert_eq!(frame_pool_written(0x1000, 1, 0, named(FRAME_POOL_STOP), fixed(WORD), SHORT), FramePoolStop::NotThis);
+    }
+
+    /// The load, its flag test (9 bytes) and the resume point follow each
+    /// other, a short way before the stop.
+    #[test]
+    fn the_resume_point_follows_the_load_in_the_same_function() {
+        assert_eq!(FRAME_POOL_LOAD + FRAME_POOL_LOAD_BYTES.len() + 9, FRAME_POOL_RESUME);
+        const { assert!(FRAME_POOL_RESUME < FRAME_POOL_STOP && FRAME_POOL_STOP - FRAME_POOL_RESUME < 0x80) };
+        assert_eq!(FRAME_POOL_STOP_BYTES[0], 0xcc);
     }
 }
