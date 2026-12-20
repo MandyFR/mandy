@@ -285,14 +285,16 @@ type File = *mut c_void;
 
 // kernel32 and its file API sets.
 
-/// `LEONIDA_FILE_CACHED` (off by default; `1` on, read once): a read-only,
+/// `LEONIDA_FILE_CACHED` (on by default; `0`, `off`, `false`, `no` off; read once): a read-only,
 /// non-overlapped open of a title file goes to the host without
 /// `FILE_FLAG_NO_BUFFERING` and `FILE_FLAG_RANDOM_ACCESS`, so Windows' file
 /// cache and read-ahead serve its many small synchronous reads instead of
 /// the drive each time. The bytes read are the same; opens that may write,
 /// and overlapped ones, keep their flags. The first open of each kind of
 /// flags is logged with its path either way, to see which files the title
-/// opens unbuffered.
+/// opens unbuffered. Measured: the start to the world 50.9 -> 44.6 s on an
+/// RTX 4070 Laptop (2 runs each) and 36.9 -> 32.8 s on an RTX 5090 (3 each),
+/// the frame rate the same.
 mod cached {
     use std::sync::Mutex;
 
@@ -305,7 +307,7 @@ mod cached {
     fn wanted() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
-            let on = leonida_core::switch::on("LEONIDA_FILE_CACHED");
+            let on = leonida_core::switch::on_by_default("LEONIDA_FILE_CACHED");
             tracing::info!(on, "title files: read-only opens through the host's file cache (LEONIDA_FILE_CACHED)");
             on
         })
