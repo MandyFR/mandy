@@ -285,6 +285,84 @@ type File = *mut c_void;
 
 // kernel32 and its file API sets.
 
+/// `LEONIDA_FILE_CACHED` (off by default; `1` on, read once): a read-only,
+/// non-overlapped open of a title file goes to the host without
+/// `FILE_FLAG_NO_BUFFERING` and `FILE_FLAG_RANDOM_ACCESS`, so Windows' file
+/// cache and read-ahead serve its many small synchronous reads instead of
+/// the drive each time. The bytes read are the same; opens that may write,
+/// and overlapped ones, keep their flags. The first open of each kind of
+/// flags is logged with its path either way, to see which files the title
+/// opens unbuffered.
+mod cached {
+    use std::sync::Mutex;
+
+    const NO_BUFFERING: u32 = 0x2000_0000;
+    const RANDOM_ACCESS: u32 = 0x1000_0000;
+    const OVERLAPPED: u32 = 0x4000_0000;
+    /// `GENERIC_WRITE`, `GENERIC_ALL`, `FILE_WRITE_DATA`, `FILE_APPEND_DATA`.
+    const WRITES: u32 = 0x4000_0000 | 0x1000_0000 | 0x0000_0002 | 0x0000_0004;
+
+    fn wanted() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = leonida_core::switch::on("LEONIDA_FILE_CACHED");
+            tracing::info!(on, "title files: read-only opens through the host's file cache (LEONIDA_FILE_CACHED)");
+            on
+        })
+    }
+
+    /// The flags an open of `access` and `flags` goes to the host with.
+    pub(super) fn sent(access: u32, flags: u32, on: bool) -> u32 {
+        if on && access & WRITES == 0 && flags & OVERLAPPED == 0 {
+            flags & !(NO_BUFFERING | RANDOM_ACCESS)
+        } else {
+            flags
+        }
+    }
+
+    /// [`sent`] with the switch, the first open of each kind said.
+    pub(super) fn flags(path: impl FnOnce() -> String, access: u32, flags: u32) -> u32 {
+        let out = sent(access, flags, wanted());
+        let kind = (flags & 0xFFFF_0000, access & WRITES == 0);
+        static KINDS: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+        let mut kinds = KINDS.lock().unwrap_or_else(|e| e.into_inner());
+        if kinds.len() < 32 && !kinds.contains(&kind) {
+            kinds.push(kind);
+            tracing::info!(
+                flags = format_args!("{flags:#010x}"),
+                sent = format_args!("{out:#010x}"),
+                access = format_args!("{access:#010x}"),
+                path = path(),
+                "title file: the first open with these flags"
+            );
+        }
+        out
+    }
+
+    #[test]
+    fn only_read_only_synchronous_opens_lose_the_unbuffered_flags() {
+        const READ: u32 = 0x8000_0000;
+        assert_eq!(sent(READ, NO_BUFFERING, true), 0);
+        assert_eq!(sent(READ, NO_BUFFERING | RANDOM_ACCESS | 0x80, true), 0x80);
+        assert_eq!(sent(READ, NO_BUFFERING, false), NO_BUFFERING);
+        assert_eq!(sent(READ, OVERLAPPED | NO_BUFFERING, true), OVERLAPPED | NO_BUFFERING);
+        assert_eq!(sent(READ | 0x4000_0000, NO_BUFFERING, true), NO_BUFFERING);
+        assert_eq!(sent(0x0000_0002, NO_BUFFERING, true), NO_BUFFERING);
+    }
+}
+
+/// A NUL-terminated wide path as text, for the log.
+fn shown(path: *const u16) -> String {
+    if path.is_null() {
+        return String::new();
+    }
+    // SAFETY: a NUL-terminated wide path (the host's or the title's).
+    unsafe {
+        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
+    }
+}
+
 pub extern "system" fn CreateFileW(
     path: *const u16,
     access: u32,
@@ -295,6 +373,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
+    let flags = cached::flags(|| shown(p.ptr()), access, flags);
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -317,6 +396,7 @@ pub extern "system" fn CreateFileA(
 ) -> Handle {
     match narrow(path) {
         Some(p) => {
+            let flags = cached::flags(|| shown(p.as_ptr()), access, flags);
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
                 access,
@@ -328,6 +408,9 @@ pub extern "system" fn CreateFileA(
             )
         }
         None => {
+            // SAFETY: the title passes a NUL-terminated path, or none.
+            let name = || if path.is_null() { String::new() } else { unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned() };
+            let flags = cached::flags(name, access, flags);
             host!("kernel32.dll", "CreateFileA": extern "system" fn(*const c_char, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 path,
                 access,
