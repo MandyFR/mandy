@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod draw_records;
 mod fgtools;
 #[cfg(windows)]
 mod first_start;
