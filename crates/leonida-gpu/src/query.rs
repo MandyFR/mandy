@@ -573,6 +573,12 @@ fn drain_open<T>(open: &mut Vec<T>, mut finish: impl FnMut(T)) {
 /// old answer, and the counts are resolved into the chunks' buffers.
 pub(crate) fn close(list: &crate::host::HostList) {
     use windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION;
+    // A list no query touched since its reset (most of them) has no slot
+    // taken and none open: nothing to end or resolve, and no lock to take
+    // at each close. Every slot is taken where `touched` is set first.
+    if !list.queries().has_work() {
+        return;
+    }
     let mut q = list.queries().state();
     if q.used == 0 && q.open.is_empty() {
         return;
@@ -743,6 +749,14 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod close_tests {
     use super::drain_open;
+
+    #[test]
+    fn a_list_no_query_touched_needs_no_close_work() {
+        let list = super::OnList::default();
+        assert!(!list.has_work());
+        list.mark_touched_for_test();
+        assert!(list.has_work());
+    }
 
     #[test]
     fn draining_open_queries_keeps_the_vector_allocation() {

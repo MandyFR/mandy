@@ -403,14 +403,21 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, 
 /// or no host is made yet (the frame line's telemetry asks too, and must
 /// not make one).
 fn look() -> (Option<Figures>, u64) {
+    let (figures, heaps, _) = look_seen();
+    (figures, heaps)
+}
+
+/// [`look`], and the look the answer is from: its frame and time (`None`
+/// where no look was kept).
+fn look_seen() -> (Option<Figures>, u64, Option<(u64, Instant)>) {
     // Before the look is kept: a later caller with a host gets its own.
     let Some(host) = crate::host::host_if_initialized() else {
-        return (None, 0);
+        return (None, 0, None);
     };
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+    if still_held(l.frame, l.at, frame, Instant::now()) {
+        return (l.figures, l.heaps, l.at.map(|at| (l.frame, at)));
     }
     let asked = ASKED.load(Relaxed);
     l.figures = host.video_memory().map(|[system, used, ..]| {
@@ -429,13 +436,63 @@ fn look() -> (Option<Figures>, u64) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    (l.figures, l.heaps, l.at.map(|at| (l.frame, at)))
+}
+
+/// Whether a look made in frame `looked` at `at` still holds in `frame` at
+/// `now`: the same frame, and less than [`HELD`] since.
+fn still_held(looked: u64, at: Option<Instant>, frame: u64, now: Instant) -> bool {
+    looked == frame && at.is_some_and(|at| now.saturating_duration_since(at) < HELD)
+}
+
+/// A thread's copy of the last look it got ([`figures`]): its frame, its
+/// time and its figures. Plain data, no destructor.
+#[derive(Clone, Copy)]
+struct Seen {
+    frame: u64,
+    at: Option<Instant>,
+    figures: Option<Figures>,
+}
+
+thread_local! {
+    static SEEN: std::cell::Cell<Seen> = const { std::cell::Cell::new(Seen { frame: 0, at: None, figures: None }) };
+}
+
+/// `LEONIDA_FIGURES_PER_THREAD` (on unless `0`, `off`, `false`, `no`): each
+/// thread keeps the figures of the last look it got and uses them again
+/// while that look holds (the same frame, under [`HELD`]), as [`look`]
+/// would give them, without taking [`LOOK`]'s lock. Submission, streaming,
+/// the mip worker and the draws ask for the figures many times a frame;
+/// they all queued on that one lock for the same answer.
+fn figures_per_thread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LEONIDA_FIGURES_PER_THREAD").is_ok_and(|v| {
+            ["0", "off", "false", "no"].iter().any(|w| v.trim().eq_ignore_ascii_case(w))
+        });
+        tracing::info!(on, "card memory: figures kept by each thread while the frame's look holds (LEONIDA_FIGURES_PER_THREAD)");
+        on
+    })
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
-    look().0
+    if !figures_per_thread() {
+        return look().0;
+    }
+    let frame = crate::frame::current();
+    if let Ok(seen) = SEEN.try_with(std::cell::Cell::get)
+        && seen.figures.is_some()
+        && still_held(seen.frame, seen.at, frame, Instant::now())
+    {
+        return seen.figures;
+    }
+    let (figures, _, seen) = look_seen();
+    if let Some((frame, at)) = seen {
+        let _ = SEEN.try_with(|s| s.set(Seen { frame, at: Some(at), figures }));
+    }
+    figures
 }
 
 /// The figures of the last look, if it is under a second old, without
@@ -1448,5 +1505,23 @@ mod tests {
         for auto in [None, Some(""), Some("   "), Some("auto"), Some("maybe")] {
             assert_eq!(parse_alias_share_override(auto.map(OsStr::new)), None, "{auto:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod per_thread_tests {
+    use super::{HELD, still_held};
+    use std::time::Instant;
+
+    #[test]
+    fn a_kept_look_holds_for_its_frame_and_under_held_only() {
+        let at = Instant::now();
+        assert!(!still_held(7, None, 7, at));
+        assert!(still_held(7, Some(at), 7, at));
+        assert!(still_held(7, Some(at), 7, at + HELD / 2));
+        assert!(!still_held(7, Some(at), 7, at + HELD));
+        assert!(!still_held(7, Some(at), 8, at));
+        // A clock read before the look (another thread's) still holds.
+        assert!(still_held(7, Some(at + HELD), 7, at));
     }
 }
