@@ -477,6 +477,40 @@ pub struct InstanceList {
     pub next_at: usize,
 }
 
+/// The title's pool of 48-byte draw records (the records
+/// `gpupool_record48_rebuild_q` writes, `HeapEvents::record_pool`), made
+/// once at start for 20,000 records, and its allocator's exit with none left
+/// (`apps/leonida` `draw_records.rs`, `LEONIDA_DRAW_RECORDS`). With every
+/// record taken the allocator returns null and its caller writes the record
+/// there: an access violation writing at title+0x4F3FC13 in dense scenes.
+#[derive(Debug, Clone, Copy)]
+pub struct DrawRecordRoom {
+    /// The call of the function that lays the frame heaps out
+    /// (title+0xCC8170); the pool is made later, from the extent it wrote.
+    pub laid_out: CallSite,
+    /// Offsets in the image: the records' address (u64) and their size in
+    /// bytes (u32), as the layout writes them.
+    pub records: usize,
+    pub bytes: usize,
+    /// The address and size (u64 each) of the region the layout reserves
+    /// and commits whole; the records are the last thing in it, and the rest
+    /// of it is unused.
+    pub region: usize,
+    pub region_size: usize,
+    /// A record's size, and the most records the title's code holds: the
+    /// list of records given back in a frame (image+0x8F71F50) has 40,000
+    /// places and no bound check.
+    pub record: usize,
+    pub most: usize,
+    /// In the allocator (title+0x4F3FAD0), after its lock is released:
+    /// `mov [rsi],eax` (the index, to the caller) and `mov rax,rdi` (the
+    /// address). With no record left rdi is null there.
+    pub taken: Function,
+    /// Offset in the image of the index (u32) of the record that stands for
+    /// none: made first, what a set starts with, never given back.
+    pub none: usize,
+}
+
 /// The rain collision volume's height range, read by the height map's
 /// build after the next tick may have rewritten it
 /// (`leonida_hle::rainrange`): where the layer copies it and the two reads
@@ -1454,6 +1488,7 @@ pub struct Hooks {
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
     pub instance_list: Option<InstanceList>,
+    pub draw_record_room: Option<DrawRecordRoom>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
@@ -2217,6 +2252,21 @@ const HOOKS: &[Hooks] = &[Hooks {
         first: 0x940_BFF0,
         next_at: 0x957_F170,
     }),
+    // The frame heaps' layout, called at title+0xCBA720, and the draw-record
+    // pool's allocator: 20,000 records of 48 bytes at start. From VODKA's
+    // `15449c1` (GPL-3.0-or-later, see docs/credits.md).
+    draw_record_room: Some(DrawRecordRoom {
+        laid_out: CallSite { rva: 0xCB_A720, bytes: [0xE8, 0x4B, 0xDA, 0x00, 0x00] },
+        records: 0x77A_E2F8,
+        bytes: 0x77A_E300,
+        region: 0x77A_EB08,
+        region_size: 0x77A_EB18,
+        record: 48,
+        most: 40_000,
+        // mov [rsi],eax; mov rax,rdi.
+        taken: Function { rva: 0x4F3_FC06, entry: &[0x89, 0x06, 0x48, 0x89, 0xF8], rip_relative: &[] },
+        none: 0x6BA_7C30,
+    }),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.
         prepare: Function { rva: 0x200_E050, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38], rip_relative: &[] },
@@ -2456,6 +2506,36 @@ mod tests {
             let mut done = code.clone();
             done[s.jne] = 0xEB;
             assert!(p.mismatch(read(&done)).is_some());
+        }
+    }
+
+    /// The record pool's table agrees with the heap events' view of the same
+    /// pool and with the title's limits.
+    #[test]
+    fn the_draw_record_room_matches_the_record_pool() {
+        for h in HOOKS {
+            let Some(room) = h.draw_record_room else {
+                continue;
+            };
+            if let Some(events) = h.heap_events {
+                assert_eq!(room.record, events.record_pool.record);
+                // The allocator's exit lies after the rebuild's entry.
+                assert!(
+                    events.record_rebuild.rva + events.record_rebuild.entry.len() <= room.taken.rva
+                );
+            }
+            let [op, rel @ ..] = room.laid_out.bytes;
+            assert_eq!(op, 0xE8, "a call rel32");
+            let callee =
+                (room.laid_out.rva + 5).checked_add_signed(i32::from_le_bytes(rel) as isize);
+            assert_eq!(callee, Some(0xCC_8170));
+            // The list of records given back in a frame: a count, then `most`
+            // places (0x27108 bytes).
+            assert_eq!(8 + room.most * 4, 0x2_7108);
+            // An index has 17 bits; all set ends the free list.
+            assert!(room.most < 0x1_FFFF);
+            assert_eq!(room.taken.entry, &[0x89, 0x06, 0x48, 0x89, 0xF8]);
+            assert!(room.records < room.bytes && room.region < room.region_size);
         }
     }
 
