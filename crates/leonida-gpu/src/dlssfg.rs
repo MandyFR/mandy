@@ -3876,6 +3876,20 @@ pub(crate) fn present(
     p.anew = false;
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
+    // On a reset (a camera cut, a frame before that was not generated, the
+    // title's own reset) the generator starts over and may leave the generated
+    // pictures as they were, holding an older frame that would flash on
+    // screen: the title's own picture is shown alone instead.
+    if reset && reset_shows_title() {
+        if p.show.is_some() {
+            p.to_show(VecDeque::from([Shown::Kept]));
+            drop(presenting);
+            WAITING.notify_one();
+        } else {
+            p.show(host, Shown::Kept);
+        }
+        return true;
+    }
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     crate::host::frames_generated();
     if p.show.is_some() {
@@ -3925,6 +3939,13 @@ pub(crate) fn swap_chain_goes() {
     GENERATED_EACH.store(0, Relaxed);
     PAUSED_EACH.store(0, Relaxed);
     RUNNING.store(0, Relaxed);
+}
+
+/// Whether a reset frame shows the title's own picture alone, not the
+/// generated ones (`LEONIDA_FG_RESET_TITLE`, on unless `0`).
+fn reset_shows_title() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_FG_RESET_TITLE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Whether the steps between shown pictures start when the card has made
