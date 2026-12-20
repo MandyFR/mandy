@@ -974,6 +974,11 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
+    // Told before it is held, put behind flights or set: a CPU wait for a
+    // value it covers then waits for it alone.
+    if crate::fence::covered_wait() {
+        crate::fence::announce(fence, value);
+    }
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
