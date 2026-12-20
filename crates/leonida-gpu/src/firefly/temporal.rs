@@ -48,8 +48,9 @@
 //!    brighter than the bound too (the light changed there, not a spike) or
 //!    it was bounded the [`RELEASE`] frames before it (a light that stays);
 //!    with the low bound on, likewise a pixel darker than the darkest
-//!    history of the 3x3 over `k_low` is scaled up to that, unless its 8
-//!    neighbours are all under it too (a shadow that comes), it was raised
+//!    history of the 3x3 over `k_low` is brought up to that, the light it
+//!    lacks added in the hue of its 8 neighbours, unless these are all
+//!    under it too (a shadow that comes), it was raised
 //!    the [`RELEASE`] frames before, or it is under [`DARKEST_RAISED`] of the
 //!    bound (black: its hue is noise, left as it is). The frames in a row
 //!    count one way: a run the other way starts again from 0;
@@ -255,7 +256,7 @@ pub(crate) struct Streak {
 }
 
 /// The rule the shader runs for a pixel whose history is there: `colour`
-/// (already divided by the pre-exposure), the luminance of its 8 neighbours
+/// (already divided by the pre-exposure), its 8 neighbours
 /// (likewise), the 3x3 history around the reprojected place, the history
 /// there, the frames it was bounded in a row before (and which way). Gives
 /// the colour, the history to keep, the frames bounded in a row now and what
@@ -265,7 +266,7 @@ pub(crate) struct Streak {
 #[cfg(test)]
 pub(crate) fn bound(
     colour: [f32; 3],
-    neighbours: [f32; 8],
+    neighbours: [[f32; 3]; 8],
     history_around: [f32; 9],
     history_here: f32,
     was: Streak,
@@ -280,7 +281,7 @@ pub(crate) fn bound(
         let bound = k * most;
         if l > bound {
             let run = if was.low { 0 } else { was.frames };
-            if neighbours.iter().all(|&n| n > bound) {
+            if neighbours.iter().all(|&n| luma(n) > bound) {
                 return (colour, blend(l), none, Outcome::LightChanged);
             }
             if run >= RELEASE {
@@ -294,13 +295,18 @@ pub(crate) fn bound(
         let floor = least / k_low;
         if l < floor && l > floor * DARKEST_RAISED {
             let run = if was.low { was.frames } else { 0 };
-            if neighbours.iter().all(|&n| n < floor) {
+            if neighbours.iter().all(|&n| luma(n) < floor) {
                 return (colour, blend(l), none, Outcome::LightChanged);
             }
             if run >= RELEASE {
                 return (colour, blend(l), none, Outcome::Released);
             }
-            return (scaled(floor / l), blend(floor), Streak { frames: run + 1, low: true }, Outcome::Raised);
+            // Not scaled: a point the headlights miss holds the sky's light
+            // alone, and scaling that gives a blue point on a warm road.
+            let light = neighbours.iter().fold([0.0f32; 3], |s, n| std::array::from_fn(|i| s[i] + n[i].max(0.0)));
+            let lacks = (floor - l) / luma(light);
+            let raised = std::array::from_fn(|i| colour[i] + light[i] * lacks);
+            return (raised, blend(floor), Streak { frames: run + 1, low: true }, Outcome::Raised);
         }
     }
     (colour, blend(l), none, Outcome::Kept)
@@ -404,8 +410,10 @@ uint history_pack(float l, uint rzh, uint streak, bool low) {
 }
 
 // Whether the 8 neighbours of `p` are all beyond `b`: above it, or under it.
-bool all_beyond(int2 p, int2 last, float b, bool above) {
+// `light` their colours' sum, for its hue.
+bool all_beyond(int2 p, int2 last, float b, bool above, out float3 light) {
     bool all_b = true;
+    light = 0.0;
     [unroll] for (int ny = -1; ny <= 1; ny++) {
         [unroll] for (int nx = -1; nx <= 1; nx++) {
             if (nx == 0 && ny == 0) {
@@ -413,7 +421,9 @@ bool all_beyond(int2 p, int2 last, float b, bool above) {
             }
             int2 r = clamp(p + int2(nx, ny), int2(0, 0), last);
             float4 n = colour.Load(int3(r, 0));
-            float nl = finite4(n) ? luma(n) * inv_pre : 0.0;
+            n = finite4(n) ? n : 0.0;
+            float nl = luma(n) * inv_pre;
+            light += max(n.rgb, 0.0);
             all_b = all_b && (above ? nl > b : nl < b);
         }
     }
@@ -468,7 +478,8 @@ uint spike(int2 p) {
                 float bound = k * most;
                 if (l > bound) {
                     uint run = was_low ? 0u : was;
-                    if (run < release && !all_beyond(p, last, bound, true)) {
+                    float3 light;
+                    if (run < release && !all_beyond(p, last, bound, true, light)) {
                         o = float4(c.rgb * (bound / l), c.a);
                         l = bound;
                         did = 1u;
@@ -481,8 +492,10 @@ uint spike(int2 p) {
                 float floor_ = least * inv_k_low;
                 if (l < floor_ && l > floor_ * darkest) {
                     uint run = was_low ? was : 0u;
-                    if (run < release && !all_beyond(p, last, floor_, false)) {
-                        o = float4(c.rgb * (floor_ / l), c.a);
+                    float3 light;
+                    if (run < release && !all_beyond(p, last, floor_, false, light)) {
+                        // Not all under the floor, which is over 0: `light` has some.
+                        o = float4(c.rgb + light * ((floor_ - l) / (luma(float4(light, 0.0)) * inv_pre)), c.a);
                         l = floor_;
                         did = 2u;
                         streak = run + 1u;
@@ -1081,8 +1094,8 @@ fn per_mille(part: u32, whole: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Clamps, DARKEST_RAISED, DEFAULT_ALPHA, DEFAULT_K, DEFAULT_K_LOW, Outcome, RELEASE, Settings, Streak, bound,
-        clamps, luma, pack, parse, parse_low, per_mille, same_surface, shader, unpack,
+        Clamps, DARKEST_RAISED, DEFAULT_ALPHA, DEFAULT_K, DEFAULT_K_LOW, Outcome, RELEASE, Settings, Streak, clamps,
+        luma, pack, parse, parse_low, per_mille, same_surface, shader, unpack,
     };
 
     const S: Settings = Settings { k: DEFAULT_K, alpha: DEFAULT_ALPHA };
@@ -1092,6 +1105,18 @@ mod tests {
     const L: Clamps = Clamps { high: None, low: Some(DEFAULT_K_LOW), alpha: DEFAULT_ALPHA };
     /// Both.
     const B: Clamps = Clamps { high: Some(DEFAULT_K), low: Some(DEFAULT_K_LOW), alpha: DEFAULT_ALPHA };
+
+    /// [`super::bound`] among grey neighbours of these luminances.
+    fn bound(
+        colour: [f32; 3],
+        neighbours: [f32; 8],
+        around: [f32; 9],
+        here: f32,
+        was: Streak,
+        c: Clamps,
+    ) -> ([f32; 3], f32, Streak, Outcome) {
+        super::bound(colour, neighbours.map(|n| [n; 3]), around, here, was, c)
+    }
 
     const fn up(frames: u32) -> Streak {
         Streak { frames, low: false }
@@ -1175,7 +1200,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dark_point_under_its_history_is_raised_to_the_darkest_history_over_k_low_keeping_its_hue() {
+    fn a_dark_point_under_its_history_is_raised_to_the_darkest_history_over_k_low() {
         let history = [1.0, 0.9, 1.0, 1.1, 1.0, 0.8, 1.0, 1.0, 0.95];
         // Neighbours around the history: a dark point among the reflection.
         let neighbours = [1.0, 0.5, 0.9, 1.0, 1.2, 1.0, 0.8, 1.1];
@@ -1185,7 +1210,9 @@ mod tests {
             let (out, kept, streak, what) = bound(colour, neighbours, history, 1.0, up(0), c);
             assert_eq!(what, Outcome::Raised);
             assert!((luma(out) - floor).abs() < 1e-5, "{}", luma(out));
-            assert!((out[0] / out[1] - 2.0).abs() < 1e-5 && (out[1] / out[2] - 2.0).abs() < 1e-5);
+            // Its own light, and the same of each channel from grey neighbours.
+            let added = floor - luma(colour);
+            assert!((0..3).all(|i| (out[i] - colour[i] - added).abs() < 1e-5), "{out:?}");
             assert!((kept - (0.9 * 1.0 + 0.1 * floor)).abs() < 1e-5);
             assert_eq!(streak, down(1));
         }
@@ -1196,6 +1223,24 @@ mod tests {
         assert_eq!(bound(at, neighbours, history, 1.0, up(0), L).3, Outcome::Kept);
         // A dark history raises nothing.
         assert_eq!(bound([0.0001; 3], [0.0; 8], [0.0; 9], 0.0, up(0), L).3, Outcome::Kept);
+    }
+
+    #[test]
+    fn a_dark_point_is_raised_in_its_neighbours_hue_not_its_own() {
+        // A road under the headlights, warm, and a point they miss: the
+        // sky's light alone, blue. Scaled, it came out twice as blue as red.
+        let road = [1.0, 0.8, 0.6];
+        let missed = [0.01, 0.012, 0.02];
+        let (out, _, _, what) = super::bound(missed, [road; 8], [luma(road); 9], luma(road), up(0), L);
+        assert_eq!(what, Outcome::Raised);
+        assert!((luma(out) - luma(road) / DEFAULT_K_LOW).abs() < 1e-5, "{}", luma(out));
+        assert!((out[2] / out[0] - 0.6).abs() < 0.03, "{out:?}");
+        // A neighbour's negative channel takes no light away.
+        let mut n = [road; 8];
+        n[0] = [-5.0, 0.0, 0.0];
+        let (out, _, _, what) = super::bound(missed, n, [luma(road); 9], luma(road), up(0), L);
+        assert_eq!(what, Outcome::Raised);
+        assert!((out[2] / out[0] - 0.6).abs() < 0.03, "{out:?}");
     }
 
     #[test]
