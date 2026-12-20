@@ -1384,5 +1384,13 @@
   "window.close": "Fermer",
   "window.maximize": "Agrandir",
   "window.minimize": "Réduire",
-  "window.restore": "Restaurer"
+  "window.restore": "Restaurer",
+  "setting.dlss_rr.choice.off": "Non",
+  "setting.dlss_rr.choice.on": "Oui",
+  "setting.dlss_rr.hint": "Un seul réseau agrandit et nettoie la lumière du ray tracing : moins de grain et de points noirs. Expérimental ; il faut une carte RTX et nvngx_dlssd.dll. Coûte des fps",
+  "setting.dlss_rr.label": "DLSS Ray Reconstruction",
+  "setting.no_vignette.choice.off": "Non",
+  "setting.no_vignette.choice.on": "Oui",
+  "setting.no_vignette.hint": "Enlève le vignettage autour de l’image et les bords sombres en visée et à grande vitesse. Prend effet au prochain lancement",
+  "setting.no_vignette.label": "Sans vignette"
 }
