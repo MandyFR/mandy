@@ -1496,6 +1496,14 @@ pub struct Hooks {
     /// The two exposure profiles that darken the picture's edges while
     /// aiming and at speed (`apps/leonida` `hooks.rs` `no_vignette`).
     pub no_vignette: Option<NoVignette>,
+    /// The Screen Probes reset's latch of the GI probe spacing (`apps/leonida`
+    /// `hooks.rs` `gi_probe_latch`): `cmp r15d, esi; cmovae r15d, esi`, where
+    /// `esi` is the selected GI quality row's spacing and `r15d` the spacing
+    /// the previous reset kept, keeps the smaller of the two. Once one reset
+    /// ran at Ultra (spacing 8), a later one at High (32) keeps 8 while the
+    /// probe buffers are sized for 32. The `cmovae` becomes `mov r15d, esi;
+    /// nop`: the selected row's spacing, always (the `cmp` and its flags stay).
+    pub gi_probe_latch: Option<Load>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2320,6 +2328,13 @@ const HOOKS: &[Hooks] = &[Hooks {
             ProfileSkip { jne: 0x49_6B51, rel8: 0x43, hash_at: 0x49_6B67, hash: 0xF2B6_FE6C },
         ],
     }),
+    gi_probe_latch: Some(Load {
+        rva: 0x1EE_805E,
+        // cmp r15d, esi; cmovae r15d, esi
+        old: &[0x41, 0x39, 0xF7, 0x44, 0x0F, 0x43, 0xFE],
+        // cmp r15d, esi; mov r15d, esi; nop
+        new: &[0x41, 0x39, 0xF7, 0x41, 0x89, 0xF7, 0x90],
+    }),
 }];
 
 /// The dark edges the title gives the picture while the player aims and
@@ -2425,6 +2440,22 @@ pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
 
 #[cfg(test)]
 mod tests {
+    /// The GI probe latch keeps the `cmp` and turns only the `cmovae r15d, esi`
+    /// (`44 0F 43 FE`) into `mov r15d, esi; nop` (`41 89 F7 90`), same length.
+    #[test]
+    fn the_gi_probe_latch_takes_the_selected_spacing() {
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.gi_probe_latch)
+            .expect("the build's entry");
+        assert_eq!(l.rva, 0x1EE_805E);
+        assert_eq!(l.old.len(), 7);
+        assert_eq!(l.new.len(), l.old.len());
+        assert_eq!(l.old[..3], [0x41, 0x39, 0xF7], "cmp r15d, esi");
+        assert_eq!(l.new[..3], l.old[..3], "the cmp is kept");
+        assert_eq!(l.old[3..], [0x44, 0x0F, 0x43, 0xFE], "cmovae r15d, esi");
+        assert_eq!(l.new[3..], [0x41, 0x89, 0xF7, 0x90], "mov r15d, esi; nop");
+    }
+
     use super::*;
 
     /// The early return's `je` is retargeted from the plain epilogue to the
