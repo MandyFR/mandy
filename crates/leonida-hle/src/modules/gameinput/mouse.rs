@@ -3131,6 +3131,17 @@ fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     if len > 1.0 { (x / len, y / len) } else { (x, y) }
 }
 
+/// Whether the keys take their driving meaning: at the wheel, and no shop menu
+/// open. In a mod shop the player still sits at the wheel, but the keys work a
+/// menu there: Ctrl (Classic PC's B) has to go back, not lean.
+fn driving_controls(
+    wanted: bool,
+    seat: crate::vehicle::Seat,
+    shop_menu: impl FnOnce() -> bool,
+) -> bool {
+    wanted && seat == crate::vehicle::Seat::Driver && !shop_menu()
+}
+
 fn eval_buttons(
     cfg: &Bindings,
     keys: &[KeyState],
@@ -3445,7 +3456,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         crate::vehicle::Seat::None
     };
-    let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
+    let driving = driving_controls(
+        crate::vehicle::keyboard_driving(),
+        seat,
+        crate::mousehook::is_shop_menu_active,
+    );
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
@@ -4242,6 +4257,21 @@ pub(crate) mod tests {
         apply_driving_overrides(&cfg, &keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!((lt, rt, ly), (0.0, 1.0, 1.0));
         assert_eq!(buttons & A, 0, "Shift lean should suppress on-foot A binding");
+    }
+
+    #[test]
+    fn ctrl_goes_back_in_a_shop_menu_at_the_wheel_and_leans_on_the_road() {
+        use crate::vehicle::Seat;
+        let cfg = build_bindings(&preset_entries(Profile::Classic));
+        let press = |shop: bool| {
+            let driving = driving_controls(true, Seat::Driver, || shop);
+            eval_buttons(&cfg, &[ks(0xA2)], 0, driving, false, false)
+        };
+        assert_eq!(press(true), B, "Ctrl is Back in the mod shop");
+        assert_eq!(press(false), 0, "Ctrl only leans on the road");
+        assert!(!driving_controls(false, Seat::Driver, || false));
+        assert!(!driving_controls(true, Seat::Passenger, || false));
+        assert!(!driving_controls(true, Seat::None, || false));
     }
 
     #[test]
