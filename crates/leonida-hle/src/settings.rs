@@ -826,6 +826,10 @@ pub fn load(path: PathBuf) {
     }
     // The F3 pill and panel speak the menu's language from here on.
     leonida_menu::i18n::set_host_language(leonida_core::i18n::language);
+    // The menus' size, as the F1 menu last set it.
+    leonida_menu::knobs::MENU_SCALE.set(
+        f32::from(menu::size_of_text(menu_value(&path, "menu_size").as_deref())) / 100.0,
+    );
     let file = file::File::parse(&text);
     let mut opts: Vec<Opt> = SETTINGS
         .iter()

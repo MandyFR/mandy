@@ -47,7 +47,7 @@ fn mark_of(s: &State, item: Item) -> Mark {
             }
         }
         Item::Console if super::menu::console_fixed() => Mark::Info,
-        Item::See | Item::Layout | Item::Bind(_) => Mark::Live,
+        Item::See | Item::MenuSize | Item::MenuOpacity | Item::Layout | Item::Bind(_) => Mark::Live,
         Item::Heap | Item::Console | Item::KeyboardDriving => Mark::Restart,
         Item::Export | Item::Import | Item::Restart | Item::Recommend | Item::KeyReset => Mark::Info,
     }
@@ -222,7 +222,7 @@ pub(super) fn menu_view(s: &State) -> MenuView {
             let (fps, vram) = leonida_gpu::overlay::live_figures();
             Live { fps, vram }
         }),
-        opacity: None,
+        opacity: Some(super::menu::menu_opacity(s)),
         reset_keys: Some(ResetKeys {
             default: (
                 if v.pad { "X" } else { "Space" }.to_owned(),

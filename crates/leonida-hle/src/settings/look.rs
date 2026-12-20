@@ -33,6 +33,10 @@ pub(super) enum Item {
     Opt(usize),
     Console,
     See,
+    /// The menus' size (`menu::SIZES`).
+    MenuSize,
+    /// How solid the menu's panel is (`menu::OPACITIES`).
+    MenuOpacity,
     /// NVIDIA's shader heap.
     Heap,
     /// One of `super::extra::STARTS`.
@@ -77,7 +81,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.image", &["gamma", "exposure", "no_vignette"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*see", "*export", "*import", "*recommend", "picture_preset", "*restart"]),
+            ("look.section.menu", &["*export", "*import", "*recommend", "picture_preset", "*restart"]),
         ],
     ),
     (
@@ -118,7 +122,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.hud",
         &[
             ("look.section.indicators", &["+advisor"]),
-            ("look.section.menu", &["trainer"]),
+            ("look.section.menu", &["*menu_size", "*menu_opacity", "*see", "trainer"]),
         ],
     ),
     (
@@ -188,6 +192,12 @@ pub(super) fn tabs(s: &State) -> Vec<Tab> {
                         .filter_map(|&k| {
                             if k == "*see" {
                                 return Some(Item::See);
+                            }
+                            if k == "*menu_size" {
+                                return Some(Item::MenuSize);
+                            }
+                            if k == "*menu_opacity" {
+                                return Some(Item::MenuOpacity);
                             }
                             if k == "*layout" {
                                 return Some(Item::Layout);
@@ -300,6 +310,8 @@ pub(super) fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         }
         Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
+        Item::MenuSize => Some((menu::SIZES.len(), position(&menu::SIZES, menu::menu_size(s)))),
+        Item::MenuOpacity => Some((menu::OPACITIES.len(), position(&menu::OPACITIES, menu::menu_opacity(s)))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
         _ => None,
@@ -335,6 +347,8 @@ pub(super) fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::See => menu::set_see(s, menu::SEES[to]),
+        Item::MenuSize => menu::set_menu_size(s, menu::SIZES[to]),
+        Item::MenuOpacity => menu::set_menu_opacity(s, menu::OPACITIES[to]),
         Item::Console => {
             if (to == 1) != menu::series_s(s) {
                 menu::switch_console(s);
@@ -395,6 +409,22 @@ pub(super) fn wheel(s: &mut State, notches: i32) -> bool {
         s.menu.note = None;
     }
     moved
+}
+
+/// Where `now` is among `values` (the first where it is none of them).
+fn position(values: &[u8], now: u8) -> usize {
+    values.iter().position(|&v| v == now).unwrap_or(0)
+}
+
+/// The value of `values` a press goes to from `now`: the default on a reset, else the one before or after, going
+/// round.
+fn step_in(values: &[u8], now: u8, default: u8, reset: bool, back: bool) -> u8 {
+    if reset {
+        return default;
+    }
+    let n = values.len();
+    let at = position(values, now);
+    values[if back { (at + n - 1) % n } else { (at + 1) % n }]
 }
 
 /// Keyboard driving's default, on but with the Modern PC keys (0 off, 1 on).
@@ -572,6 +602,14 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::SEES[if back { (now + count - 1) % count } else { (now + 1) % count }]
                 };
                 menu::set_see(s, to);
+            }
+            Some(Item::MenuSize) => {
+                let to = step_in(&menu::SIZES, menu::menu_size(s), menu::SIZE_DEFAULT, act & RESET != 0, back);
+                menu::set_menu_size(s, to);
+            }
+            Some(Item::MenuOpacity) => {
+                let to = step_in(&menu::OPACITIES, menu::menu_opacity(s), menu::OPACITY_DEFAULT, act & RESET != 0, back);
+                menu::set_menu_opacity(s, to);
             }
             Some(Item::Console) if menu::console_fixed() => {
                 s.menu.note = Some(t("look.console.cli").to_owned());
@@ -768,6 +806,18 @@ pub(super) fn view(s: &State) -> View {
                         pending: false,
                     }
                 }
+                Item::MenuSize => Line::Row {
+                    label: t("look.menu_size.label").to_owned(),
+                    value: format!("{} %", menu::menu_size(s)),
+                    values: menu::SIZES.iter().map(|v| format!("{v} %")).collect(),
+                    pending: false,
+                },
+                Item::MenuOpacity => Line::Row {
+                    label: t("look.menu_opacity.label").to_owned(),
+                    value: format!("{} %", menu::menu_opacity(s)),
+                    values: menu::OPACITIES.iter().map(|v| format!("{v} %")).collect(),
+                    pending: false,
+                },
                 Item::See => Line::Row {
                     label: t("look.see.label").to_owned(),
                     value: format!("{} %", menu::see(s)),
@@ -877,6 +927,16 @@ pub(super) fn view(s: &State) -> View {
                 notes,
             )
         }
+        Some(Item::MenuSize) => (
+            t("look.menu_size.about").to_owned(),
+            menu::SIZES.iter().map(|&v| (format!("{v} %"), v == menu::menu_size(s))).collect(),
+            Vec::new(),
+        ),
+        Some(Item::MenuOpacity) => (
+            t("look.menu_opacity.about").to_owned(),
+            menu::OPACITIES.iter().map(|&v| (format!("{v} %"), v == menu::menu_opacity(s))).collect(),
+            Vec::new(),
+        ),
         Some(Item::See) => (
             t("look.see.about").to_owned(),
             menu::SEES.iter().map(|&v| (format!("{v} %"), v == menu::see(s))).collect(),

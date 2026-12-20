@@ -192,6 +192,45 @@ pub(super) fn set_see(s: &mut State, to: u8) {
     set_value(s, "see", Some(&to.to_string()));
 }
 
+/// The menu's sizes, in percent of the size it had so far (`leonida_menu::knobs::MENU_SCALE`, which the trainer
+/// menu and the Lua mods share).
+pub(super) const SIZES: [u8; 7] = [80, 90, 100, 110, 120, 130, 140];
+pub(super) const SIZE_DEFAULT: u8 = 100;
+
+/// A size kept in the menu's file, if it is one of [`SIZES`].
+pub(super) fn size_of_text(text: Option<&str>) -> u8 {
+    text.and_then(|v| v.trim().parse().ok()).filter(|v| SIZES.contains(v)).unwrap_or(SIZE_DEFAULT)
+}
+
+/// The menu's size, in percent.
+pub(super) fn menu_size(s: &State) -> u8 {
+    size_of_text(value(s, "menu_size").as_deref())
+}
+
+/// The menu's size set to `to` percent, at once and in the menu's file.
+pub(super) fn set_menu_size(s: &mut State, to: u8) {
+    set_value(s, "menu_size", (to != SIZE_DEFAULT).then(|| to.to_string()).as_deref());
+    leonida_menu::knobs::MENU_SCALE.set(f32::from(to) / 100.0);
+}
+
+/// How solid the menu's panel is, in percent: the ground under its cards (the text and controls stay solid).
+pub(super) const OPACITIES: [u8; 7] = [70, 75, 80, 85, 90, 95, 100];
+/// The panel's ground so far: 242 of 255.
+pub(super) const OPACITY_DEFAULT: u8 = 95;
+
+/// The panel's opacity, in percent.
+pub(super) fn menu_opacity(s: &State) -> u8 {
+    value(s, "menu_opacity")
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|v| OPACITIES.contains(v))
+        .unwrap_or(OPACITY_DEFAULT)
+}
+
+/// The panel's opacity set to `to` percent and kept in the menu's file.
+pub(super) fn set_menu_opacity(s: &mut State, to: u8) {
+    set_value(s, "menu_opacity", (to != OPACITY_DEFAULT).then(|| to.to_string()).as_deref());
+}
+
 /// The other console for the next start.
 pub(super) fn switch_console(s: &mut State) {
     let to = !series_s(s);
