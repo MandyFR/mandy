@@ -3067,6 +3067,120 @@ pub fn no_vignette(blake3_hex: &str, base: usize) {
     }
 }
 
+/// `LEONIDA_GI_PROBE_LATCH`: on unless `0` (or `off`, `false`).
+fn gi_probe_latch_on(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+}
+
+/// What the GI probe latch's bytes in the image are.
+#[derive(Debug, PartialEq, Eq)]
+enum LatchBytes {
+    /// The build's own instructions: patch them.
+    Stock,
+    /// Already the replacement: nothing to write.
+    Patched,
+    /// Anything else: leave them.
+    Other,
+}
+
+fn gi_probe_latch_bytes(found: &[u8], l: &leonida_game::hooks::Load) -> LatchBytes {
+    if found == l.old {
+        LatchBytes::Stock
+    } else if found == l.new {
+        LatchBytes::Patched
+    } else {
+        LatchBytes::Other
+    }
+}
+
+/// The GI probe spacing of the selected quality, at every Screen Probes reset
+/// (`leonida_game::hooks::Hooks::gi_probe_latch`). The title keeps the smaller
+/// of the previous spacing and the selected row's: after a reset at Ultra
+/// (spacing 8), a reset at High (32, the Ultra -> High clamp included) keeps 8
+/// while High sizes the probes for 32, and the indirect light seems to follow
+/// the camera over foliage at night. The `cmovae` becomes a `mov`: seven bytes,
+/// compared before they are written. On unless `LEONIDA_GI_PROBE_LATCH=0`.
+///
+/// Ported from Tequila v0.5.0 (recompdev, GPL-3.0-or-later), `rtultra.rs`
+/// (`PROBE_LATCH`), commits b0c0fcc and 1cafbf8; see `docs/credits.md`.
+pub fn gi_probe_latch(blake3_hex: &str, base: usize) {
+    if !gi_probe_latch_on(std::env::var("LEONIDA_GI_PROBE_LATCH").ok().as_deref()) {
+        tracing::info!("hook: GI probe spacing latch left as the title has it (LEONIDA_GI_PROBE_LATCH=0)");
+        return;
+    }
+    let Some(l) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.gi_probe_latch) else {
+        tracing::warn!("hook: none for this build (GI probe spacing latch): an Ultra -> High change keeps Ultra's spacing");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
+    // a read of its code at the table's offset, which lies inside it.
+    let found = unsafe { std::slice::from_raw_parts((base + l.rva) as *const u8, l.old.len()) }.to_vec();
+    match gi_probe_latch_bytes(&found, &l) {
+        LatchBytes::Stock => {}
+        LatchBytes::Patched => {
+            tracing::info!("hook: GI probe spacing latch at title+{:#x} already takes the selected row", l.rva);
+            return;
+        }
+        LatchBytes::Other => {
+            tracing::warn!(
+                "hook: GI probe spacing latch at title+{:#x} not patched: bytes are {found:02x?}, expected {:02x?}",
+                l.rva,
+                l.old
+            );
+            return;
+        }
+    }
+    // SAFETY: the table is for this exact image, mapped at `base`, the bytes
+    // compared above (and again by the patch), no title thread runs yet; the
+    // seven bytes are whole instructions (`cmp`, `cmovae`) replaced by as many
+    // (`cmp`, `mov`, `nop`), and no branch lands inside them.
+    match unsafe { leonida_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!(
+            "hook: GI probe spacing latch at title+{:#x} patched: each Screen Probes reset takes the selected GI quality's spacing (cmovae -> mov)",
+            l.rva
+        ),
+        Err(e) => tracing::warn!("hook: GI probe spacing latch at title+{:#x} not patched: {e}", l.rva),
+    }
+}
+
+#[cfg(test)]
+mod gi_probe_latch_tests {
+    use super::{LatchBytes, RETAIL_BUILD, gi_probe_latch_bytes, gi_probe_latch_on};
+
+    fn latch() -> leonida_game::hooks::Load {
+        leonida_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.gi_probe_latch).expect("the build's entry")
+    }
+
+    #[test]
+    fn the_switch_is_on_unless_turned_off() {
+        assert!(gi_probe_latch_on(None));
+        for on in ["1", "on", "", "yes"] {
+            assert!(gi_probe_latch_on(Some(on)), "{on:?}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false"] {
+            assert!(!gi_probe_latch_on(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_stock_bytes_are_patched() {
+        let l = latch();
+        assert_eq!(gi_probe_latch_bytes(l.old, &l), LatchBytes::Stock);
+        assert_eq!(gi_probe_latch_bytes(l.new, &l), LatchBytes::Patched);
+        for at in 0..l.old.len() {
+            let mut other = l.old.to_vec();
+            other[at] ^= 0x01;
+            assert_eq!(gi_probe_latch_bytes(&other, &l), LatchBytes::Other, "byte {at}");
+        }
+        assert_eq!(gi_probe_latch_bytes(&l.old[..6], &l), LatchBytes::Other);
+    }
+
+    #[test]
+    fn no_entry_for_another_build() {
+        assert!(leonida_game::hooks::hooks("0000").and_then(|h| h.gi_probe_latch).is_none());
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`leonida_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
