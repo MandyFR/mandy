@@ -2063,7 +2063,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let _direct = list.list.section();
         let raw = list.list.as_raw();
         let wanted_render = feature_render(ctx.max_render, render, upscale);
-        let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+        let auto_exposure = (ctx.flags & FFX_AUTO_EXPOSURE != 0 && !title_exposure()) || exposure.is_none();
         // DLSS Ray Reconstruction (`crate::rr`), where it is asked for and
         // this frame has its guides and camera; else Super Resolution.
         let rr_inputs = if crate::rr::wanted() {
@@ -2212,7 +2212,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
             map.set_f32(c"DLSS.Pre.Exposure", usable_pre_exposure(pre_exposure));
-            map.set_f32(c"DLSS.Exposure.Scale", 1.0);
+            map.set_f32(c"DLSS.Exposure.Scale", exposure_scale());
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
@@ -2410,6 +2410,37 @@ fn report_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool
 /// finite and above 0, else 1. A NaN, an infinity, 0 or a negative value
 /// darkens, blanks or flickers the picture DLSS returns; only an exact 0
 /// was caught before.
+/// `LEONIDA_DLSS_TITLE_EXPOSURE` (off; read once): where a dispatch names an
+/// exposure texture, the feature is made to read it even when the title's
+/// context asks the upscaler to find the exposure itself.
+fn title_exposure() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on("LEONIDA_DLSS_TITLE_EXPOSURE");
+        if on {
+            tracing::info!("DLSS: the title's exposure texture is read where a dispatch names one (LEONIDA_DLSS_TITLE_EXPOSURE)");
+        }
+        on
+    })
+}
+
+/// `LEONIDA_DLSS_EXPOSURE_SCALE` (1 when unset; a finite value from 0.01 to
+/// 100, read once): DLSS's `DLSS.Exposure.Scale`, for measuring.
+fn exposure_scale() -> f32 {
+    static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        let scale = parse_exposure_scale(std::env::var("LEONIDA_DLSS_EXPOSURE_SCALE").ok().as_deref());
+        if scale != 1.0 {
+            tracing::info!(scale, "DLSS: exposure scale (LEONIDA_DLSS_EXPOSURE_SCALE)");
+        }
+        scale
+    })
+}
+
+fn parse_exposure_scale(value: Option<&str>) -> f32 {
+    value.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && (0.01..=100.0).contains(v)).unwrap_or(1.0)
+}
+
 fn usable_pre_exposure(pre_exposure: f32) -> f32 {
     if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 }
 }
@@ -2531,6 +2562,17 @@ mod tests {
         assert!(report_due(None, t0));
         assert!(!report_due(Some(t0), t0 + Duration::from_secs(59)));
         assert!(report_due(Some(t0), t0 + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn the_exposure_scale_is_a_finite_value_in_range_or_1() {
+        use super::parse_exposure_scale;
+        assert_eq!(parse_exposure_scale(None), 1.0);
+        assert_eq!(parse_exposure_scale(Some(" 0.3 ")), 0.3);
+        assert_eq!(parse_exposure_scale(Some("16")), 16.0);
+        for bad in ["0", "-1", "NaN", "inf", "1000", "x"] {
+            assert_eq!(parse_exposure_scale(Some(bad)), 1.0, "{bad}");
+        }
     }
 
     #[test]
