@@ -1135,6 +1135,8 @@
   "settings.paths.language.option.fr": "Français",
   "settings.paths.language.option.pt": "Português",
   "settings.paths.language.option.ru": "Русский",
+  "settings.paths.minimizeWhilePlaying.hint": "Возвращается на передний план, как только игра закрывается, даже после сбоя.",
+  "settings.paths.minimizeWhilePlaying.label": "Сворачивать лаунчер во время игры",
   "settings.paths.nvProfile.hint": "Размер кэша шейдеров и многопоточность для игры",
   "settings.paths.nvProfile.label": "Профиль драйвера NVIDIA",
   "settings.paths.nvProfile.not_nvidia": "Только для видеокарт NVIDIA",

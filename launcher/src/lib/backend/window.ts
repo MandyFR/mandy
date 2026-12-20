@@ -3,6 +3,8 @@ import type { Unlisten } from './events'
 
 export interface WindowControls {
   minimize(): Promise<void>
+  /** Brings a minimised window back and gives it the focus (after a game that minimised it ends). */
+  restore(): Promise<void>
   toggleMaximize(): Promise<void>
   close(): Promise<void>
   startDragging(): Promise<void>
@@ -24,6 +26,11 @@ export interface WindowControls {
 export function createWindowControls(): WindowControls {
   return {
     minimize: () => getCurrentWindow().minimize(),
+    restore: async () => {
+      const win = getCurrentWindow()
+      await win.unminimize()
+      await win.setFocus()
+    },
     toggleMaximize: () => getCurrentWindow().toggleMaximize(),
     close: () => getCurrentWindow().close(),
     startDragging: () => getCurrentWindow().startDragging(),

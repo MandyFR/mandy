@@ -24,6 +24,8 @@ export interface RunDeps {
   beforeStart: () => Promise<void>
   /** Called once each time a run that was active ends in ready or failed. */
   onEnded: () => void
+  /** Called once each time a run reaches playing (the game is up). */
+  onPlaying?: () => void
 }
 
 const ACTIVE: ReadonlySet<RunState['kind']> = new Set(['starting', 'preparing', 'playing', 'stopping'])
@@ -115,8 +117,10 @@ export class RunStore {
     // A refused stop's message stays while the run keeps its kind (a preparation's progress does not hide it).
     if (after.kind !== before.kind) this.#error = null
     // Any move out of ready or failed is a new run (one whose start was missed can fail straight from ready).
-    if (after.kind === 'playing') this.#reachedPlaying = true
-    else if (before.kind === 'ready' || before.kind === 'failed') this.#reachedPlaying = false
+    if (after.kind === 'playing') {
+      this.#reachedPlaying = true
+      if (before.kind !== 'playing') this.#deps.onPlaying?.()
+    } else if (before.kind === 'ready' || before.kind === 'failed') this.#reachedPlaying = false
     if (ACTIVE.has(before.kind) && (after.kind === 'ready' || after.kind === 'failed')) {
       this.#kind = null
       this.#deps.onEnded()

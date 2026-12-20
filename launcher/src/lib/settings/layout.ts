@@ -14,7 +14,7 @@ export type FieldSource =
   | { kind: 'path'; key: keyof Paths }
   /** A settings.rs definition key (settings.ini). */
   | { kind: 'setting'; key: string }
-  | { kind: 'app'; key: 'language' | 'theme' | 'uiSize' }
+  | { kind: 'app'; key: 'language' | 'theme' | 'uiSize' | 'minimizeWhilePlaying' }
   /** A button that does something (no value): the NVIDIA driver profile, the shader cache. */
   | { kind: 'action'; key: 'nvProfile' | 'clearCache' | 'shortcuts' }
 
@@ -113,7 +113,7 @@ const opt = (value: string, label?: MessageId): LayoutOption => (label ? { value
 const launch = (key: keyof LaunchOptions): OwnSource => ({ kind: 'launch', key })
 const path = (key: keyof Paths): OwnSource => ({ kind: 'path', key })
 const setting = (key: string): Extract<FieldSource, { kind: 'setting' }> => ({ kind: 'setting', key })
-const app = (key: 'language' | 'theme' | 'uiSize'): OwnSource => ({ kind: 'app', key })
+const app = (key: 'language' | 'theme' | 'uiSize' | 'minimizeWhilePlaying'): OwnSource => ({ kind: 'app', key })
 const action = (key: 'nvProfile' | 'clearCache' | 'shortcuts'): OwnSource => ({ kind: 'action', key })
 
 /** Frame generation reads Off for `default` (the setting's default) and for an explicit `off`. */
@@ -254,6 +254,10 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         },
       ),
       own('skipIntro', launch('skipIntro'), 'switch', { label: 'settings.paths.skipIntro.label' }),
+      own('minimizeWhilePlaying', app('minimizeWhilePlaying'), 'switch', {
+        label: 'settings.paths.minimizeWhilePlaying.label',
+        hint: 'settings.paths.minimizeWhilePlaying.hint',
+      }),
     ]),
     // The trainer menu (F4), off by default: the game's F1 menu shows the same option, changed while the game runs.
     section('in_game', 'settings.paths.section.in_game', [row('trainer', setting('trainer'), 'segmented')]),

@@ -1129,6 +1129,8 @@
   "settings.paths.language.option.fr": "Français",
   "settings.paths.language.option.pt": "Português",
   "settings.paths.language.option.ru": "Русский",
+  "settings.paths.minimizeWhilePlaying.hint": "Vuelve al frente en cuanto el juego se cierra, también tras un fallo.",
+  "settings.paths.minimizeWhilePlaying.label": "Minimizar el launcher durante la partida",
   "settings.paths.nvProfile.hint": "Tamaño de la caché de shaders y uso de subprocesos del juego",
   "settings.paths.nvProfile.label": "Perfil del controlador NVIDIA",
   "settings.paths.nvProfile.not_nvidia": "Solo para tarjetas gráficas NVIDIA",
