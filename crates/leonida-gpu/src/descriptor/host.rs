@@ -1922,6 +1922,56 @@ impl HostHeap {
         crate::shows::wrote(self.cpu(index), None, "null");
     }
 
+    /// Makes slot `index` (a dynamic one) a view of nothing of the shape a program declares
+    /// (DXIL's resource kind: 1 to 7 the textures, 10 a typed buffer, 11 a raw one; the 0x80 bit
+    /// for integers), a shader resource or with `uav` an unordered access view: reads give
+    /// zeros, writes are dropped. For a replacement's table view whose title entry holds no view
+    /// of that kind (`crate::shader_replace::Promoted`).
+    pub(crate) fn null_shaped_at(&self, index: u32, uav: bool, shape: u8) {
+        let kind = shape & 0x7f;
+        if kind == 11 {
+            return if uav { self.null_raw_uav_at(index) } else { self.null_raw_at(index) };
+        }
+        self.keep(index, None);
+        self.set_shift(index, 0);
+        let Some(host) = host() else { return };
+        let format = if shape & 0x80 != 0 { DXGI_FORMAT_R32_UINT } else { DXGI_FORMAT_R32_FLOAT };
+        let at = self.cpu(index);
+        // SAFETY: a slot of our heap; a null resource is allowed with a description.
+        unsafe {
+            if uav {
+                let (dimension, anonymous) = match kind {
+                    1 => (D3D12_UAV_DIMENSION_TEXTURE1D, D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture1D: Default::default() }),
+                    4 => (D3D12_UAV_DIMENSION_TEXTURE3D, D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_UAV { WSize: u32::MAX, ..Default::default() } }),
+                    6 => (D3D12_UAV_DIMENSION_TEXTURE1DARRAY, D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture1DArray: D3D12_TEX1D_ARRAY_UAV { ArraySize: 1, ..Default::default() } }),
+                    7 => (D3D12_UAV_DIMENSION_TEXTURE2DARRAY, D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_UAV { ArraySize: 1, ..Default::default() } }),
+                    10 => (D3D12_UAV_DIMENSION_BUFFER, D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: 1, ..Default::default() } }),
+                    _ => (D3D12_UAV_DIMENSION_TEXTURE2D, D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: Default::default() }),
+                };
+                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: format, ViewDimension: dimension, Anonymous: anonymous };
+                host.device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&desc), at);
+            } else {
+                let (dimension, anonymous) = match kind {
+                    1 => (D3D12_SRV_DIMENSION_TEXTURE1D, D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture1D: D3D12_TEX1D_SRV { MipLevels: 1, ..Default::default() } }),
+                    4 => (D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_SRV { MipLevels: 1, ..Default::default() } }),
+                    5 => (D3D12_SRV_DIMENSION_TEXTURECUBE, D3D12_SHADER_RESOURCE_VIEW_DESC_0 { TextureCube: D3D12_TEXCUBE_SRV { MipLevels: 1, ..Default::default() } }),
+                    6 => (D3D12_SRV_DIMENSION_TEXTURE1DARRAY, D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture1DArray: D3D12_TEX1D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() } }),
+                    7 => (D3D12_SRV_DIMENSION_TEXTURE2DARRAY, D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() } }),
+                    10 => (D3D12_SRV_DIMENSION_BUFFER, D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { NumElements: 1, ..Default::default() } }),
+                    _ => (D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } }),
+                };
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: dimension,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: anonymous,
+                };
+                host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at);
+            }
+        }
+        crate::shows::wrote(at, None, "null");
+    }
+
     /// The shader-visible handle of slot `index`.
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         D3D12_GPU_DESCRIPTOR_HANDLE {

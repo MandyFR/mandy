@@ -550,6 +550,11 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// programs of mesh-shader pipelines (objects drawn black or flashing). The
 /// same rows read at an unknown row are always right.
 pub const USER_ZERO: u32 = 0x10a;
+/// `RootType::Other` code of a user-data dword the host computes for a replacement shader that
+/// declares promoted bindings (`leonida-gpu` `shader_replace`, `.srvs`/`.tsrvs`/`.tuavs`): two bits
+/// per raw view, the bytes it begins before the title's view (0, 4, 8 or 12) over 4. No translation
+/// declares it. (`USER_CONSTANT_ROWS` takes 0x10b.)
+pub const USER_PROMOTED_SHIFTS: u32 = 0x10c;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

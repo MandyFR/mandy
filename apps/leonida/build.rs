@@ -8,8 +8,10 @@
 //! here so that no build of the program leaves them out or behind their
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source, any include (`*.hlsli`, `*.h`
-//! under `shaders/`), or the compiler; and a `.views` or `.interface` file
-//! beside a source of the same name is copied beside the output. A file that fails,
+//! under `shaders/`), or the compiler; and a `.views` or `.interface` file, and
+//! the files of a replacement's promoted bindings (`.cbvs`, `.srvs`, `.tsrvs`,
+//! `.tuavs`: `crates/leonida-gpu/src/shader_replace.rs`, `Promoted`), beside a
+//! source of the same name are copied beside the output. A file that fails,
 //! is misnamed, or names no source, and a subdirectory under
 //! `shaders/replace`, fails the build. A source that names
 //! `LEONIDA_HLSL_COMMITTED_GUARD` (its ray queries' committed hit getters read
@@ -17,12 +19,8 @@
 //! `committed-unguarded/` (and its `heap-2097152/`): the reads as they were
 //! before, which the layer takes with `LEONIDA_HLSL_COMMITTED_GUARD=0`.
 //!
-//! Two kinds of source are kept but not compiled: a retired replacement
-//! (`crates/leonida-gpu/src/retired_shaders.rs`, which the loader shares), and
-//! one with a promoted-binding declaration beside it (`.cbvs`, `.srvs`,
-//! `.tsrvs`, `.tuavs`): it binds root views at `b/t128+ space1` and one-dword
-//! table views in `space2`, which only another port's translator and host
-//! give, so every host here would refuse it. The folder also gets
+//! A retired replacement's source (`crates/leonida-gpu/src/retired_shaders.rs`,
+//! which the loader shares) is kept but not compiled. The folder also gets
 //! [`ATLAS_MARK`]: its shadow atlas programs write the layer's layout.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
@@ -108,19 +106,15 @@ fn main() {
 
 include!("../../crates/leonida-gpu/src/retired_shaders.rs");
 
-/// The extensions of a promoted-binding declaration (see the top of this file).
-const PROMOTED: [&str; 4] = ["cbvs", "srvs", "tsrvs", "tuavs"];
-
 /// The file the loader requires beside the seven programs of the local shadow
 /// atlas (`shader_replace::ATLAS_MARK`): their sources write the atlas as the
 /// translations do, `round(63 sqrt(v)) << 2 | min(class, 3)`. The folder of an
 /// older package, whose files wrote `min(class, 3) << 6 | ...`, has none.
 const ATLAS_MARK: &str = "shadow-atlas-layout";
 
-/// Whether the source `<stem>.hlsl` in `sources` is kept out of the build:
-/// retired, or with a promoted-binding declaration beside it.
-fn not_compiled(sources: &Path, stem: &str) -> bool {
-    RETIRED.contains(&stem) || PROMOTED.iter().any(|ext| sources.join(format!("{stem}.{ext}")).is_file())
+/// Whether the source `<stem>.hlsl` is kept out of the build: retired.
+fn not_compiled(stem: &str) -> bool {
+    RETIRED.contains(&stem)
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -289,24 +283,21 @@ fn replacements() {
         else {
             continue;
         };
-        if PROMOTED.contains(&kind) {
-            // Data for the promoted bindings only (see the top of this file).
-            continue;
-        }
-        if !matches!(kind, "hlsl" | "views" | "interface") {
+        if !matches!(kind, "hlsl" | "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs") {
             continue;
         }
         let Some(profile) = profile(name) else {
             failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
             continue;
         };
-        if not_compiled(&sources, name) {
+        if not_compiled(name) {
             continue;
         }
         let from = modified(path);
         if kind != "hlsl" {
-            // A `.views`/`.interface` is data for the `.hlsl` of the same
-            // name (the stem): one without it would be copied for nothing.
+            // A `.views`/`.interface` (or a promoted binding's file) is data
+            // for the `.hlsl` of the same name (the stem): one without it
+            // would be copied for nothing.
             let source = sources.join(format!("{name}.hlsl"));
             if !source.is_file() {
                 failed.push(format!(
