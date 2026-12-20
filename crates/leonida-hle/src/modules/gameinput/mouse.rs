@@ -3156,7 +3156,13 @@ fn eval_buttons(
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
     // enables/disables Auto Drive as prompted on screen.
-    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
+    // Ctrl keeps its button in Cinematic Camera: the title asks to hold it there
+    // (Classic PC's B, Enable Auto Drive).
+    let lean_key = |vk: u8| match vk {
+        0x10 | 0xA0 | 0xA1 => true,
+        0x11 | 0xA2 | 0xA3 => !cinematic,
+        _ => false,
+    };
     let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
     let mut buttons = cfg
         .buttons
@@ -3258,7 +3264,8 @@ fn apply_driving_overrides(
             *buttons |= RIGHT_SHOULDER;
         }
     }
-    *left_y = on(0x10) - on(0x11);
+    // (In Cinematic Camera Ctrl is a button, see `eval_buttons`.)
+    *left_y = on(0x10) - if cinematic { 0.0 } else { on(0x11) };
 }
 
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
@@ -4272,6 +4279,20 @@ pub(crate) mod tests {
         assert!(!driving_controls(false, Seat::Driver, || false));
         assert!(!driving_controls(true, Seat::Passenger, || false));
         assert!(!driving_controls(true, Seat::None, || false));
+    }
+
+    #[test]
+    fn ctrl_is_a_button_in_cinematic_camera_and_leans_otherwise() {
+        let cfg = build_bindings(&preset_entries(Profile::Classic));
+        let hold = |keys: &[KeyState], cinematic: bool| {
+            let mut buttons = eval_buttons(&cfg, keys, 0, true, cinematic, false);
+            let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
+            apply_driving_overrides(&cfg, keys, 0, false, cinematic, &mut buttons, &mut lt, &mut rt, &mut ly);
+            (buttons, ly)
+        };
+        assert_eq!(hold(&[ks(0xA2)], true), (B, 0.0), "held for Auto Drive, no lean");
+        assert_eq!(hold(&[ks(0xA2)], false), (0, -1.0), "leans on the road");
+        assert_eq!(hold(&[ks(0xA0)], true), (0, 1.0), "Shift still leans");
     }
 
     #[test]
