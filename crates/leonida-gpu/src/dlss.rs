@@ -1197,16 +1197,34 @@ struct Feature {
 
 /// Only the dispatch following a successful evaluation can reproject from
 /// this feature's history. The title's motion vectors span one frame.
+/// A history older than this is not reprojected from either: the title
+/// stopped upscaling meanwhile (a full-screen menu, a pause, a load), and its
+/// next frame's motion vectors do not span the time since.
+const HISTORY_GAP_MS: u64 = 1000;
+
 #[derive(Default)]
 struct History {
     /// Context dispatches start at one. Zero means the feature has no history.
     next_dispatch: AtomicU64,
+    /// When the last successful evaluation ran ([`now_ms`]).
+    evaluated_ms: AtomicU64,
+}
+
+/// Milliseconds since the first call: the clock [`History`] compares.
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
 impl History {
     /// Called under the NGX lock, together with the evaluation.
-    fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
-        title_reset || self.next_dispatch.load(Relaxed) != dispatch
+    fn needs_reset(&self, dispatch: u64, title_reset: bool, now: u64) -> bool {
+        title_reset || self.next_dispatch.load(Relaxed) != dispatch || self.stale(now)
+    }
+
+    /// Whether the history is there but older than [`HISTORY_GAP_MS`].
+    fn stale(&self, now: u64) -> bool {
+        self.next_dispatch.load(Relaxed) != 0 && now.saturating_sub(self.evaluated_ms.load(Relaxed)) > HISTORY_GAP_MS
     }
 
     /// Whether the feature has a history that `dispatch` does not follow:
@@ -1216,8 +1234,9 @@ impl History {
         next != 0 && next != dispatch
     }
 
-    fn evaluated(&self, dispatch: u64, result: u32) {
+    fn evaluated(&self, dispatch: u64, result: u32, now: u64) {
         self.next_dispatch.store(if succeeded(result) { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
+        self.evaluated_ms.store(now, Relaxed);
     }
 }
 
@@ -2154,7 +2173,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     );
                 }
             }
-            let reset = feature.history.needs_reset(dispatch, title_reset);
+            let now = now_ms();
+            if feature.history.stale(now) && !title_reset && !feature.history.skipped(dispatch) {
+                static SAID_GAP: AtomicU64 = AtomicU64::new(0);
+                if SAID_GAP.fetch_add(1, Relaxed) < 3 {
+                    tracing::info!(
+                        dispatch,
+                        "DLSS: history restarted, the upscaler had nothing for over a second (said 3 times at most)"
+                    );
+                }
+            }
+            let reset = feature.history.needs_reset(dispatch, title_reset, now);
             if let Some((outputs, camera)) = guides {
                 let mut kept = feature.camera.lock().unwrap_or_else(|e| e.into_inner());
                 *kept = *camera;
@@ -2187,7 +2216,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
-            feature.history.evaluated(dispatch, result);
+            feature.history.evaluated(dispatch, result, now);
             (result, reset)
         };
         let (mut feature, mut result, mut reset) = {
@@ -2547,27 +2576,27 @@ mod tests {
     #[test]
     fn a_missed_dispatch_resets_history_once() {
         let history = History::default();
-        assert!(history.needs_reset(1, false));
-        history.evaluated(1, NGX_SUCCESS);
-        assert!(!history.needs_reset(2, false));
+        assert!(history.needs_reset(1, false, 0));
+        history.evaluated(1, NGX_SUCCESS, 0);
+        assert!(!history.needs_reset(2, false, 0));
         // Dispatch 2 has no host list or input, so NGX never sees it.
-        assert!(history.needs_reset(3, false));
-        history.evaluated(3, NGX_SUCCESS);
-        assert!(!history.needs_reset(4, false));
+        assert!(history.needs_reset(3, false, 0));
+        history.evaluated(3, NGX_SUCCESS, 0);
+        assert!(!history.needs_reset(4, false, 0));
     }
 
     #[test]
     fn a_failed_camera_cut_is_retried_on_the_next_evaluation() {
         let history = History::default();
-        history.evaluated(1, NGX_SUCCESS);
-        assert!(history.needs_reset(2, true));
-        history.evaluated(2, NGX_FAIL);
-        assert!(history.needs_reset(3, false));
-        history.evaluated(3, NGX_FAIL);
-        assert!(history.needs_reset(4, false));
-        history.evaluated(4, NGX_SUCCESS);
-        assert!(!history.needs_reset(5, false));
-        assert!(History::default().needs_reset(5, false));
+        history.evaluated(1, NGX_SUCCESS, 0);
+        assert!(history.needs_reset(2, true, 0));
+        history.evaluated(2, NGX_FAIL, 0);
+        assert!(history.needs_reset(3, false, 0));
+        history.evaluated(3, NGX_FAIL, 0);
+        assert!(history.needs_reset(4, false, 0));
+        history.evaluated(4, NGX_SUCCESS, 0);
+        assert!(!history.needs_reset(5, false, 0));
+        assert!(History::default().needs_reset(5, false, 0));
     }
 
     #[test]
@@ -2575,11 +2604,27 @@ mod tests {
         let history = History::default();
         // A new feature and one whose evaluation failed have no history to skip from.
         assert!(!history.skipped(1));
-        history.evaluated(1, NGX_SUCCESS);
+        history.evaluated(1, NGX_SUCCESS, 0);
         assert!(!history.skipped(2));
         assert!(history.skipped(3));
-        history.evaluated(3, NGX_FAIL);
+        history.evaluated(3, NGX_FAIL, 0);
         assert!(!history.skipped(4));
+    }
+
+    #[test]
+    fn a_history_left_for_over_a_second_restarts_once() {
+        let history = History::default();
+        history.evaluated(1, NGX_SUCCESS, 5_000);
+        // The next dispatch within the second follows on.
+        assert!(!history.stale(5_900));
+        assert!(!history.needs_reset(2, false, 5_900));
+        // A menu kept the title from upscaling for a second and a half.
+        assert!(history.stale(6_500));
+        assert!(history.needs_reset(2, false, 6_500));
+        history.evaluated(2, NGX_SUCCESS, 6_500);
+        assert!(!history.needs_reset(3, false, 6_530));
+        // No history, nothing stale.
+        assert!(!History::default().stale(1_000_000));
     }
 
     #[test]
