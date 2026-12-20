@@ -215,6 +215,86 @@ pub(crate) fn gives_corners(hash: u64) -> bool {
     table().iter().any(|e| e.hash == hash && e.sites.iter().any(Site::extended_fields))
 }
 
+/// The variable of [`tmin_floor`].
+pub const TMIN_FLOOR: &str = "LEONIDA_RT_TMIN_FLOOR";
+/// The variable of [`tmin_floor_programs`]: the programs [`tmin_floor`] is limited to.
+pub const TMIN_SITES: &str = "LEONIDA_RT_SITES";
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`tmin_floor_for`] as if every program took this floor
+    /// (`Some(0.0)`: none).
+    pub(crate) static TEST_TMIN_FLOOR: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_RT_TMIN_FLOOR=<f>` (off by default): a diagnostic for shadow acne (a ray that
+/// hits the surface it leaves). Each ray-query site traces from
+/// `max(t min, f * max(|ox|, |oy|, |oz|, 1))` instead of the title's t min (clamped to t max,
+/// `rayquery::emit_tmin_floor`): a floor relative to the size of the origin, as the spacing
+/// of floats there grows with it; within 1 of the world's origin it is `f` itself. Unset,
+/// `0`, negative, not finite or not a number: off.
+pub fn tmin_floor() -> Option<f32> {
+    static ON: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| tmin_floor_value(std::env::var(TMIN_FLOOR).ok().as_deref()))
+}
+
+/// [`tmin_floor`] for the variable's value `value` (`None`: unset).
+pub(crate) fn tmin_floor_value(value: Option<&str>) -> Option<f32> {
+    let f: f32 = value?.trim().parse().ok()?;
+    (f.is_finite() && f > 0.0).then_some(f)
+}
+
+/// `LEONIDA_RT_SITES=<hash,...>`: the program hashes (hexadecimal, `0x` optional, separated
+/// by commas or spaces) [`tmin_floor`] is limited to; unset or empty: every program with a
+/// site. A value that names no hash limits it to none.
+pub fn tmin_floor_programs() -> Option<&'static [u64]> {
+    static LIST: std::sync::OnceLock<Option<Vec<u64>>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| tmin_sites_value(std::env::var(TMIN_SITES).ok().as_deref())).as_deref()
+}
+
+/// [`tmin_floor_programs`] for the variable's value `value` (`None`: unset).
+pub(crate) fn tmin_sites_value(value: Option<&str>) -> Option<Vec<u64>> {
+    let value = value?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    Some(
+        value
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .filter_map(|w| {
+                let w = w.strip_prefix("0x").or_else(|| w.strip_prefix("0X")).unwrap_or(w);
+                u64::from_str_radix(w, 16).ok()
+            })
+            .collect(),
+    )
+}
+
+/// The t min floor ([`tmin_floor`]) the program with this hash is translated with: only a
+/// program with a site, on a host that takes ray queries, and one of [`tmin_floor_programs`]
+/// where they are limited. Not one of the translator's switches (`crate::SWITCHES`): only
+/// the keys of the programs it changes take it (`by_hash::rules_for`).
+pub fn tmin_floor_for(hash: u64) -> Option<f32> {
+    #[cfg(test)]
+    if let Some(f) = TEST_TMIN_FLOOR.get() {
+        return (f > 0.0).then_some(f);
+    }
+    let f = tmin_floor()?;
+    if !host_ray_queries() || !table().iter().any(|e| e.hash == hash) {
+        return None;
+    }
+    match tmin_floor_programs() {
+        Some(listed) if !listed.contains(&hash) => None,
+        _ => Some(f),
+    }
+}
+
+/// How many programs [`tmin_floor`] changes (the start-up line).
+pub fn tmin_floor_program_count() -> usize {
+    (0..).map_while(program_hash).filter(|&h| tmin_floor_for(h).is_some()).count()
+}
+
 /// The variable of [`rt_diagnostics`]'s [`RT_STORE_SCRUB`] bit.
 pub const STORE_SCRUB: &str = "LEONIDA_RT_STORE_SCRUB";
 /// The variable of [`rt_diagnostics`]'s [`RT_ALPHA_LOD0`] bit.

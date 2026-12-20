@@ -595,12 +595,16 @@ impl<'a> Lower<'a> {
     /// Whether the ray is valid (every input ordered, `max(tmin, 0.0) <= tmax`, and a structure
     /// from the view heap at one of the title's slots: `in_heap`, [`Ray::in_heap`]), along with
     /// the non-negative `tmin` so `0.0 <= TMin <= TMax` holds unconditionally (in `self.cur`).
+    /// With `LEONIDA_RT_TMIN_FLOOR` on for the program (`sites::tmin_floor_for`), the `tmin`
+    /// given back is raised to the floor ([`emit_tmin_floor`]); `valid` stays the title's.
     fn ray_valid(&mut self, tmin: V, clamp_tmin: bool, tmax: V, origin: [V; 3], direction: [V; 3], in_heap: Option<V>) -> (V, V) {
         let (mut valid, tmin) = emit_ray_valid(&mut self.s, self.cur, tmin, clamp_tmin, tmax, origin, direction);
         if let Some(in_heap) = in_heap {
             let c = self.cur;
             valid = self.s.m.bin(c, Bin::And, valid, in_heap);
         }
+        let floor = sites::tmin_floor_for(crate::emit::by_hash::current_hash());
+        let tmin = apply_tmin_floor(&mut self.s, self.cur, tmin, tmax, origin, floor);
         (valid, tmin)
     }
 
@@ -1143,6 +1147,44 @@ fn emit_ray_valid(
     (valid, clamped_tmin)
 }
 
+/// `tmin` raised to the floor `floor` ([`emit_tmin_floor`]) where there is one, else `tmin`
+/// itself and nothing emitted.
+fn apply_tmin_floor(s: &mut crate::emit::shader::Shader, c: usize, tmin: V, tmax: V, origin: [V; 3], floor: Option<f32>) -> V {
+    match floor {
+        Some(f) => emit_tmin_floor(s, c, tmin, tmax, origin, f),
+        None => tmin,
+    }
+}
+
+/// `LEONIDA_RT_TMIN_FLOOR` (`sites::tmin_floor`, a diagnostic) in block `c`: the non-negative
+/// `tmin` of [`emit_ray_valid`] raised to `floor * max(|ox|, |oy|, |oz|, 1)`, then lowered to
+/// `max(tmax, +0)` where the floor passes `tmax`, so `+0 <= TMin <= TMax` still holds wherever
+/// the ray is valid. Which rays are valid does not change (the check reads the title's `tmin`):
+/// a ray shorter than the floor is traced over the empty span at `tmax` rather than dropped,
+/// so the switch changes only where rays start. An origin component that is not a number is
+/// passed over in the scale (its ray is invalid anyway).
+fn emit_tmin_floor(s: &mut crate::emit::shader::Shader, c: usize, tmin: V, tmax: V, origin: [V; 3], floor: f32) -> V {
+    let (i32t, f32t) = (s.t.i32, s.t.f32);
+    let abs_mask = s.m.i32(0x7fff_ffff);
+    let mut scale = s.m.f32(1.0f32.to_bits());
+    for &o in &origin {
+        let bits = s.m.cast(c, Cast::Bitcast, o, i32t);
+        let bits = s.m.bin(c, Bin::And, bits, abs_mask);
+        let a = s.m.cast(c, Cast::Bitcast, bits, f32t);
+        let larger = s.m.cmp(c, pred::OGT, a, scale);
+        scale = s.m.select(c, larger, a, scale);
+    }
+    let f = s.m.f32(floor.to_bits());
+    let lift = s.m.bin(c, Bin::Mul, f, scale);
+    let raise = s.m.cmp(c, pred::OGT, lift, tmin);
+    let t = s.m.select(c, raise, lift, tmin);
+    let zero = s.m.f32(0);
+    let tmax_pos = s.m.cmp(c, pred::OGT, tmax, zero);
+    let top = s.m.select(c, tmax_pos, tmax, zero);
+    let over = s.m.cmp(c, pred::OGT, t, top);
+    s.m.select(c, over, top, t)
+}
+
 #[cfg(test)]
 mod ray_valid_tests {
     use super::*;
@@ -1408,6 +1450,93 @@ mod ray_valid_tests {
             assert_eq!(run(ftz_mode, POS_ZERO, false, ONE, QNAN, ONE).0, 0);
             assert_eq!(run(ftz_mode, POS_ZERO, false, ONE, POS_ZERO, QNAN).0, 0);
         }
+    }
+
+    /// `LEONIDA_RT_TMIN_FLOOR`: off, the module is the one without it; on, `tmin` is raised to
+    /// the floor relative to the origin's size and never passes `tmax`, and the rays the title's
+    /// check rejects (a NaN, `tmin` past `tmax`) are rejected all the same.
+    #[test]
+    fn the_tmin_floor_raises_tmin_only_when_on_and_keeps_validity() {
+        const ZERO: u32 = 0x0000_0000;
+        const NEG_ZERO: u32 = 0x8000_0000;
+        const QNAN: u32 = 0x7fc0_0000;
+        let one = 1.0f32.to_bits();
+        let build = |s: &mut Shader, c: usize, tmin: u32, clamp: bool, tmax: u32, o: [f32; 3], floor: Option<f32>| {
+            let z = s.m.f32(ZERO);
+            let origin = o.map(|v| s.m.f32(v.to_bits()));
+            let dir = [s.m.f32(one), z, z];
+            let (tmin_v, tmax_v) = (s.m.f32(tmin), s.m.f32(tmax));
+            let (valid, t) = emit_ray_valid(s, c, tmin_v, clamp, tmax_v, origin, dir);
+            (valid, apply_tmin_floor(s, c, t, tmax_v, origin, floor))
+        };
+        let module = |floor: Option<f32>| {
+            let mut shader = Shader::new(false);
+            let c = shader.entry;
+            let _ = build(&mut shader, c, ZERO, true, one, [3.0, -7.0, 2.0], floor);
+            shader.m.terminate(c, Term::Ret);
+            shader.m.write()
+        };
+        // Off: the same module, byte for byte, as without the switch.
+        let plain = {
+            let mut shader = Shader::new(false);
+            let c = shader.entry;
+            let z = shader.m.f32(ZERO);
+            let origin = [3.0f32, -7.0, 2.0].map(|v| shader.m.f32(v.to_bits()));
+            let dir = [shader.m.f32(one), z, z];
+            let (tmin_v, tmax_v) = (shader.m.f32(ZERO), shader.m.f32(one));
+            let _ = emit_ray_valid(&mut shader, c, tmin_v, true, tmax_v, origin, dir);
+            shader.m.terminate(c, Term::Ret);
+            shader.m.write()
+        };
+        assert_eq!(module(None), plain);
+        assert_ne!(module(Some(1.0e-4)), plain);
+
+        let run = |ftz: bool, tmin: u32, clamp: bool, tmax: u32, o: [f32; 3], floor: Option<f32>| {
+            let (valid, t) = eval(ftz, |s, c| build(s, c, tmin, clamp, tmax, o, floor));
+            (valid, f32::from_bits(t))
+        };
+        let far = 1.0e6f32.to_bits();
+        for ftz in [false, true] {
+            // Off: the clamped title's t min.
+            assert_eq!(run(ftz, ZERO, true, far, [5000.0, 0.0, 0.0], None), (1, 0.0));
+            // Near the world's origin the floor is `f` itself.
+            assert_eq!(run(ftz, ZERO, true, far, [0.25, -0.5, 0.0], Some(1.0e-4)), (1, 1.0e-4));
+            assert_eq!(run(ftz, NEG_ZERO, true, far, [0.0; 3], Some(1.0e-4)), (1, 1.0e-4));
+            // Far from it, the floor grows with the largest component's magnitude.
+            assert_eq!(run(ftz, ZERO, true, far, [10.0, -5000.0, 3.0], Some(1.0e-4)), (1, 1.0e-4 * 5000.0));
+            // A larger t min of the title's is kept.
+            assert_eq!(run(ftz, 2.0f32.to_bits(), false, far, [5000.0, 0.0, 0.0], Some(1.0e-4)), (1, 2.0));
+            // A floor past t max stops at t max: the ray stays valid, over an empty span.
+            assert_eq!(run(ftz, ZERO, true, 0.25f32.to_bits(), [5000.0, 0.0, 0.0], Some(1.0e-4)), (1, 0.25));
+            assert_eq!(run(ftz, ZERO, true, ZERO, [5000.0, 0.0, 0.0], Some(1.0e-4)), (1, 0.0));
+            let (_, t) = run(ftz, ZERO, true, NEG_ZERO, [5000.0, 0.0, 0.0], Some(1.0e-4));
+            assert_eq!(t.to_bits(), ZERO, "t min stays +0 for a t max of -0");
+            // Rejected as before: a NaN t min, t max or origin, and t min past t max.
+            assert_eq!(run(ftz, QNAN, true, one, [1.0, 0.0, 0.0], Some(1.0e-4)).0, 0);
+            assert_eq!(run(ftz, ZERO, true, QNAN, [1.0, 0.0, 0.0], Some(1.0e-4)).0, 0);
+            assert_eq!(run(ftz, ZERO, true, one, [f32::NAN, 0.0, 0.0], Some(1.0e-4)).0, 0);
+            assert_eq!(run(ftz, 2.0f32.to_bits(), false, one, [1.0, 0.0, 0.0], Some(1.0e-4)).0, 0);
+            assert_eq!(run(ftz, 2.0f32.to_bits(), false, one, [1.0, 0.0, 0.0], None).0, 0);
+        }
+    }
+
+    /// The variables' values: a positive finite floor or none; hashes in hexadecimal.
+    #[test]
+    fn the_tmin_floor_variables_parse() {
+        use super::sites::{tmin_floor_value, tmin_sites_value};
+        assert_eq!(tmin_floor_value(None), None);
+        assert_eq!(tmin_floor_value(Some(" 1e-4 ")), Some(1.0e-4));
+        assert_eq!(tmin_floor_value(Some("0.001")), Some(0.001));
+        for off in ["", "0", "-1e-4", "nan", "inf", "abc"] {
+            assert_eq!(tmin_floor_value(Some(off)), None, "{off}");
+        }
+        assert_eq!(tmin_sites_value(None), None);
+        assert_eq!(tmin_sites_value(Some("  ")), None);
+        assert_eq!(
+            tmin_sites_value(Some("0x00ab12cd34ef5678, 9991e29feaa26e3e 0XFF")),
+            Some(vec![0x00ab_12cd_34ef_5678, 0x9991_e29f_eaa2_6e3e, 0xff])
+        );
+        assert_eq!(tmin_sites_value(Some("zz")), Some(vec![]));
     }
 }
 #[cfg(test)]

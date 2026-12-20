@@ -85,6 +85,17 @@ fn build() -> &'static [u8; 32] {
                  (a diagnostic; only the programs whose ray queries give the corners are translated again)"
             );
         }
+        if let Some(floor) = leonida_shader::emit::sites::tmin_floor() {
+            let programs = leonida_shader::emit::sites::tmin_floor_program_count();
+            let listed = leonida_shader::emit::sites::tmin_floor_programs().map(<[u64]>::len);
+            tracing::info!(
+                floor,
+                programs,
+                ?listed,
+                "LEONIDA_RT_TMIN_FLOOR: on: ray queries start at max(t min, floor * max(|origin|, 1)), clamped to t max \
+                 (a diagnostic; LEONIDA_RT_SITES limits it to the listed programs; only the programs it changes are translated again)"
+            );
+        }
         let diagnostics = leonida_shader::emit::sites::rt_diagnostics();
         if diagnostics != 0 {
             let programs = leonida_shader::emit::sites::rt_diagnostic_programs();

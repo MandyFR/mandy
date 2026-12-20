@@ -787,7 +787,23 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let on = super::sites::stand_in_corners();
     let digest = stand_in_corners_keyed(digest, on, on && super::sites::gives_corners(h));
     // And the ray-tracing diagnostics switched on, for those programs too.
-    rt_diagnostics_keyed(digest, rt_diagnostics_of(h, super::sites::rt_diagnostics()))
+    let digest = rt_diagnostics_keyed(digest, rt_diagnostics_of(h, super::sites::rt_diagnostics()));
+    // And `LEONIDA_RT_TMIN_FLOOR` where it changes the program (`sites::tmin_floor_for`).
+    tmin_floor_keyed(digest, super::sites::tmin_floor_for(h))
+}
+
+/// `digest` ([`rules_for`]) with the t min floor a program is translated with
+/// (`sites::tmin_floor_for`): marked with the floor's bits where there is one, as it was
+/// elsewhere.
+fn tmin_floor_keyed(digest: [u8; 32], floor: Option<f32>) -> [u8; 32] {
+    let Some(floor) = floor else {
+        return digest;
+    };
+    let mut f = blake3::Hasher::new();
+    f.update(&digest);
+    f.update(b"LEONIDA_RT_TMIN_FLOOR=");
+    f.update(&floor.to_bits().to_le_bytes());
+    *f.finalize().as_bytes()
 }
 
 /// `digest` ([`rules_for`]) with the ray-tracing diagnostics a program is lowered with
@@ -1169,6 +1185,19 @@ mod tests {
         assert_ne!(marked, digest);
         assert_ne!(marked, degenerate_normal_keyed(digest, true, true));
         assert_ne!(stand_in_corners_keyed(degenerate_normal_keyed(digest, true, true), true, true), marked);
+    }
+
+    /// `LEONIDA_RT_TMIN_FLOOR` marks the key only where it changes the program, each floor in
+    /// its own way.
+    #[test]
+    fn the_tmin_floor_keys_only_the_programs_it_changes() {
+        let digest = [7u8; 32];
+        assert_eq!(tmin_floor_keyed(digest, None), digest);
+        let a = tmin_floor_keyed(digest, Some(1.0e-4));
+        let b = tmin_floor_keyed(digest, Some(1.0e-3));
+        assert_ne!(a, digest);
+        assert_ne!(a, b);
+        assert_ne!(a, rt_diagnostics_keyed(digest, Some((1, 1))));
     }
 
     /// The ray-tracing diagnostics mark the key only where one is on for the program (its sites
