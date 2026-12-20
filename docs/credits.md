@@ -463,6 +463,9 @@ What Mandy takes from each project, file by file. The short list is in the READM
 - **[TrustNo1/Darner](https://github.com/TrustNo1/Darner)** (GPL-3.0-or-later): its `f5456b63` is the source of the
   non-uniform handles of views picked by a first-lane read that helper lanes have their own value of
   (`LEONIDA_HELPER_HANDLES`, `Lower::helper_address` in `crates/leonida-shader/src/emit/lower.rs`) and of its test.
+  Its `62dfe406` is the source of the frame pool stop at title+0x31f50 resumed once the pool's set-up has written its
+  word (`resume_frame_pool` in `crates/leonida-loader/src/crash.rs`): the offsets, the bytes checked there and the
+  resume point after the load. Written here: the handler, the bounded wait and the tests.
 - **dilih's fork of larpcity/larp** (GPL-3.0-or-later), version 1.4.2 (`3cce948`): 64-bit integer compares and the
   carry of `v_mad_u64_u32` made dword by dword (`LEONIDA_DWORD_COMPARES`, `Lower::compare64`), which it credits to Tom
   Stefanou (`1c7f13e89`) and DILIH (`79c0c93f9`). Written here: one function for both, and the test over every compare.
