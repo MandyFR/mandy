@@ -108,6 +108,7 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/container.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/hpairs.rs"),
+        include_str!("emit/inexact.rs"),
         include_str!("emit/lmul.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),

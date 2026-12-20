@@ -292,20 +292,29 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
 }
 
-/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size. The rows
+/// Whether pictures are saved at full size (`LEONIDA_CAPTURE_FULL`): else
+/// every other pixel of every other row, which loses a lone pixel.
+fn full_size() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_CAPTURE_FULL"))
+}
+
+/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size (full size
+/// with [`full_size`]). The rows
 /// are taken here; the picture is compressed and written by a thread of
 /// its own (on the submitting thread that was 18% of its time with every
 /// 8th frame saved: a run's profile).
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
+    let step = if full_size() { 1 } else { 2 };
+    let (w, h) = ((width / step).max(1), (height / step).max(1));
+    // Filter byte 0 per row, then RGB of every `step`th pixel of every `step`th row.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
+        let row = &rows[(step as usize * y).min(height as usize - 1) * pitch..];
         for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
+            let p = &row[(step as usize * x).min(width as usize - 1) * 4..][..3];
             if bgra {
                 raw.extend([p[2], p[1], p[0]]);
             } else {
@@ -992,6 +1001,8 @@ struct Cells {
     draws: Vec<(u64, u64, usize, u64, u64)>,
     /// Draws not read for want of slots.
     full: u64,
+    /// With [`pixel`]: the format of the target whose cells start at a slot.
+    formats: std::collections::HashMap<u64, u32>,
 }
 
 #[cfg(feature = "diagnostics")]
@@ -1010,7 +1021,13 @@ pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Reso
     }
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
-    if !matches!(d.Format.0, 27..=29 | 87 | 90 | 91)
+    let at_pixel = pixel();
+    let colour = if at_pixel.is_some() {
+        texel_bytes(d.Format.0 as u32).is_some()
+    } else {
+        matches!(d.Format.0, 27..=29 | 87 | 90 | 91)
+    };
+    if !colour
         || d.SampleDesc.Count != 1
         || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
         || d.Width < 64
@@ -1018,7 +1035,7 @@ pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Reso
     {
         return None;
     }
-    let n = u64::from(CELLS.0 * CELLS.1);
+    let n = if at_pixel.is_some() { u64::from(PIXEL_SIDE * PIXEL_SIDE) } else { u64::from(CELLS.0 * CELLS.1) };
     let (buffer, base) = {
         let mut cells = CELL_READS.lock().unwrap_or_else(|e| e.into_inner());
         if cells.is_none() {
@@ -1049,7 +1066,7 @@ pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Reso
                     .ok()?;
             }
             crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, buffer.as_ref()?);
-            *cells = Some(Cells { buffer: buffer?, next: 0, draws: Vec::new(), full: 0 });
+            *cells = Some(Cells { buffer: buffer?, next: 0, draws: Vec::new(), full: 0, formats: std::collections::HashMap::new() });
         }
         let cells = cells.as_mut()?;
         if cells.next + n > CELL_SLOTS {
@@ -1057,6 +1074,9 @@ pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Reso
             return None;
         }
         cells.next += n;
+        if at_pixel.is_some() {
+            cells.formats.insert(cells.next - n, d.Format.0 as u32);
+        }
         (cells.buffer.clone(), cells.next - n)
     };
     const RENDER_TARGET: u32 = 0x4;
@@ -1065,11 +1085,14 @@ pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Reso
     // SAFETY: an open list; locations naming live resources.
     unsafe {
         crate::barriers::record_textures(list, &[read]);
-        for i in 0..CELLS.0 * CELLS.1 {
-            let (x, y) = (
-                (2 * (i % CELLS.0) + 1) * d.Width as u32 / (2 * CELLS.0),
-                (2 * (i / CELLS.0) + 1) * d.Height / (2 * CELLS.1),
-            );
+        for i in 0..n as u32 {
+            let (x, y) = match at_pixel {
+                Some(at) => pixel_cell(at, i, d.Width as u32, d.Height),
+                None => (
+                    (2 * (i % CELLS.0) + 1) * d.Width as u32 / (2 * CELLS.0),
+                    (2 * (i / CELLS.0) + 1) * d.Height / (2 * CELLS.1),
+                ),
+            };
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&buffer),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -1099,6 +1122,160 @@ pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Reso
     Some(base)
 }
 
+/// The side of the block of pixels [`probe_cells`] reads around [`pixel`].
+#[cfg(feature = "diagnostics")]
+const PIXEL_SIDE: u32 = PIXEL_SIDE_ANY;
+
+/// `LEONIDA_CAPTURE_PIXEL=<x>,<y>`: the pixel whose history the dumped
+/// frames' `frame-<n>-cells.txt` gives, in fractions of the picture (a
+/// pixel's column over the picture's width, its row over its height), so
+/// that it falls on the same place of targets of other sizes.
+#[cfg(feature = "diagnostics")]
+fn pixel() -> Option<(f32, f32)> {
+    static AT: std::sync::OnceLock<Option<(f32, f32)>> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| {
+        let value = std::env::var("LEONIDA_CAPTURE_PIXEL").ok()?;
+        let at = parse_pixel(&value);
+        if at.is_none() {
+            tracing::warn!("LEONIDA_CAPTURE_PIXEL: {value:?} is not x,y in fractions of the picture (0 to 1); the grid is read");
+        }
+        at
+    })
+}
+
+/// [`pixel`] of a value: two numbers from 0 to 1, separated by a comma.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn parse_pixel(value: &str) -> Option<(f32, f32)> {
+    let (x, y) = value.split_once(',')?;
+    let (x, y) = (x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?);
+    ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some((x, y))
+}
+
+/// Cell `i` of the block around `at` in a target of `width` x `height`:
+/// row by row, the pixel at `at` in the middle, clamped to the target.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn pixel_cell(at: (f32, f32), i: u32, width: u32, height: u32) -> (u32, u32) {
+    let centre = |f: f32, size: u32| ((f * size as f32) as u32).min(size - 1);
+    let (cx, cy) = (centre(at.0, width), centre(at.1, height));
+    let half = PIXEL_SIDE_ANY / 2;
+    let (dx, dy) = (i % PIXEL_SIDE_ANY, i / PIXEL_SIDE_ANY);
+    ((cx + dx).saturating_sub(half).min(width - 1), (cy + dy).saturating_sub(half).min(height - 1))
+}
+
+/// [`PIXEL_SIDE`] for the functions tests reach in every build.
+const PIXEL_SIDE_ANY: u32 = 5;
+
+/// The bytes a texel of DXGI format `format` takes, for the formats
+/// [`texel_values`] reads; `None` for the others.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn texel_bytes(format: u32) -> Option<usize> {
+    match format {
+        2 => Some(16),             // R32G32B32A32_FLOAT
+        10 | 16 => Some(8),        // R16G16B16A16_FLOAT, R32G32_FLOAT
+        24 | 26 | 27..=29 | 34 | 41 | 87 | 90 | 91 => Some(4),
+        54 => Some(2),             // R16_FLOAT
+        _ => None,
+    }
+}
+
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn half_float(h: u16) -> f32 {
+    let (sign, exp, man) = (u32::from(h >> 15), u32::from(h >> 10) & 0x1f, u32::from(h) & 0x3ff);
+    let magnitude = match exp {
+        0 => man as f32 * (2f32).powi(-24),
+        31 if man == 0 => f32::INFINITY,
+        31 => f32::NAN,
+        _ => f32::from_bits(((exp + 112) << 23) | (man << 13)),
+    };
+    if sign == 1 { -magnitude } else { magnitude }
+}
+
+/// A float of `man_bits` mantissa bits and 5 exponent bits, no sign (the
+/// channels of R11G11B10_FLOAT).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn small_float(bits: u32, man_bits: u32) -> f32 {
+    let (exp, man) = (bits >> man_bits & 0x1f, bits & ((1 << man_bits) - 1));
+    match exp {
+        0 => man as f32 * (2f32).powi(-14 - man_bits as i32),
+        31 if man == 0 => f32::INFINITY,
+        31 => f32::NAN,
+        _ => f32::from_bits(((exp + 112) << 23) | (man << (23 - man_bits))),
+    }
+}
+
+/// The channels of a texel of format `format` ([`texel_bytes`]), as numbers.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn texel_values(format: u32, b: &[u8]) -> String {
+    let word = |i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+    let half = |i: usize| half_float(u16::from_le_bytes([b[2 * i], b[2 * i + 1]]));
+    let values: Vec<f32> = match format {
+        2 => (0..4).map(|i| f32::from_bits(word(i))).collect(),
+        10 => (0..4).map(half).collect(),
+        16 => (0..2).map(|i| f32::from_bits(word(i))).collect(),
+        24 => {
+            let w = word(0);
+            vec![(w & 0x3ff) as f32 / 1023.0, (w >> 10 & 0x3ff) as f32 / 1023.0, (w >> 20 & 0x3ff) as f32 / 1023.0, (w >> 30) as f32 / 3.0]
+        }
+        26 => {
+            let w = word(0);
+            vec![small_float(w & 0x7ff, 6), small_float(w >> 11 & 0x7ff, 6), small_float(w >> 22, 5)]
+        }
+        27..=29 => b[..4].iter().map(|&c| f32::from(c) / 255.0).collect(),
+        87 | 90 | 91 => [2, 1, 0, 3].iter().map(|&i| f32::from(b[i]) / 255.0).collect(),
+        34 => (0..2).map(half).collect(),
+        41 => vec![f32::from_bits(word(0))],
+        54 => vec![half(0)],
+        _ => Vec::new(),
+    };
+    values.iter().map(|v| format!("{v:.4}")).collect::<Vec<_>>().join(",")
+}
+
+#[cfg(test)]
+mod pixel_tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_pixel_in_fractions() {
+        assert_eq!(parse_pixel(" 0.25 , 0.5"), Some((0.25, 0.5)));
+        assert_eq!(parse_pixel("1,0"), Some((1.0, 0.0)));
+        assert_eq!(parse_pixel("1280,720"), None);
+        assert_eq!(parse_pixel("0.5"), None);
+        assert_eq!(parse_pixel("x,0.5"), None);
+    }
+
+    #[test]
+    fn the_block_is_centred_and_clamped() {
+        // The middle cell is the pixel itself.
+        assert_eq!(pixel_cell((0.5, 0.5), 12, 100, 50), (50, 25));
+        assert_eq!(pixel_cell((0.5, 0.5), 0, 100, 50), (48, 23));
+        assert_eq!(pixel_cell((0.5, 0.5), 24, 100, 50), (52, 27));
+        // At the edges the block stays inside the target.
+        assert_eq!(pixel_cell((0.0, 0.0), 0, 100, 50), (0, 0));
+        assert_eq!(pixel_cell((1.0, 1.0), 24, 100, 50), (99, 49));
+    }
+
+    #[test]
+    fn texels_read_as_numbers() {
+        // R16G16B16A16_FLOAT: 1.0, -2.0, 0.5, 0
+        let b = [0x00, 0x3c, 0x00, 0xc0, 0x00, 0x38, 0x00, 0x00];
+        assert_eq!(texel_values(10, &b), "1.0000,-2.0000,0.5000,0.0000");
+        // R11G11B10_FLOAT: 1.0 in each channel (exponent 15, no mantissa).
+        let w: u32 = (15 << 6) | ((15 << 6) << 11) | ((15 << 5) << 22);
+        assert_eq!(texel_values(26, &w.to_le_bytes()), "1.0000,1.0000,1.0000");
+        // B8G8R8A8: blue 255, red 0.
+        assert_eq!(texel_values(87, &[255, 0, 0, 255]), "0.0000,0.0000,1.0000,1.0000");
+        assert_eq!(texel_bytes(10), Some(8));
+        assert_eq!(texel_bytes(71), None);
+        assert_eq!(hex(&[0xab, 0x01]), "ab01");
+        assert!(half_float(0x7c00).is_infinite() && half_float(0x7e00).is_nan());
+    }
+}
+
 /// Notes a draw (line `op` of the frame's operations) into `target` whose
 /// grid was read into the slots from `before` and, after it, from `after`.
 #[cfg(feature = "diagnostics")]
@@ -1126,6 +1303,7 @@ fn dump_cells(frame: u64) {
     if cells.draws.is_empty() {
         cells.next = 0;
     }
+    let formats = if cells.draws.is_empty() { std::mem::take(&mut cells.formats) } else { cells.formats.clone() };
     if mine.is_empty() {
         return;
     }
@@ -1141,6 +1319,35 @@ fn dump_cells(frame: u64) {
             let o = (SLOT * slot) as usize;
             u32::from_be_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
         };
+        if let Some(at) = pixel() {
+            let _ = writeln!(
+                file,
+                "pixel history at {:.5},{:.5} of each draw's first target ({PIXEL_SIDE}x{PIXEL_SIDE} pixels around it, cell {} the pixel itself); {} draws read, {} not for want of slots",
+                at.0,
+                at.1,
+                PIXEL_SIDE * PIXEL_SIDE / 2,
+                mine.len(),
+                full
+            );
+            let _ = writeln!(file, "<line in frame-{frame}-ops.txt> <target> f<format> <cell>:<bytes before>><bytes after> (<values before> > <values after>) ...");
+            for &(_, op, target, before, after) in &mine {
+                let format = formats.get(&before).copied().unwrap_or(0);
+                let Some(size) = texel_bytes(format) else { continue };
+                let texel = |slot: u64| &bytes[(SLOT * slot) as usize..][..size];
+                let changed: Vec<String> = (0..u64::from(PIXEL_SIDE * PIXEL_SIDE))
+                    .filter(|&i| texel(before + i) != texel(after + i))
+                    .map(|i| {
+                        let (b, a) = (texel(before + i), texel(after + i));
+                        format!("{i}:{}>{} ({} > {})", hex(b), hex(a), texel_values(format, b), texel_values(format, a))
+                    })
+                    .collect();
+                if !changed.is_empty() {
+                    let _ = writeln!(file, "{op} {target:#x} f{format} {}", changed.join(" "));
+                }
+            }
+            cells.buffer.Unmap(0, None);
+            return;
+        }
         let _ = writeln!(
             file,
             "grid {}x{} of each draw's first target; {} draws read, {} not for want of slots",

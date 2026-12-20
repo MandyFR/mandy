@@ -176,17 +176,35 @@ pub fn host_native_16bit() -> bool {
     HOST_NATIVE_16BIT.load(Ordering::Relaxed) == 1
 }
 
-/// Whether 16-bit additions and products are the card's own in the program being emitted.
+/// [`flm3_enabled`] for the program being emitted: off where `LEONIDA_INEXACT_HASHES` leaves it
+/// exact (`super::inexact`).
+pub(crate) fn flm3() -> bool {
+    flm3_enabled() && !super::inexact::exact_now()
+}
+
+/// [`joined_scans`] for the program being emitted: off where `LEONIDA_INEXACT_HASHES` leaves it
+/// exact (`super::inexact`).
+pub(crate) fn joined_scans_on() -> bool {
+    joined_scans() && !super::inexact::exact_now()
+}
+
+/// Whether 16-bit additions and products are the card's own in the program being emitted (never
+/// where `LEONIDA_INEXACT_HASHES` leaves it exact: `super::inexact`).
 pub(crate) fn native_f16() -> bool {
     use super::tune::{NativeF16Mode, current_tune};
-    native_f16_asked()
+    !super::inexact::exact_now()
+        && native_f16_asked()
         && host_native_16bit()
         && current_tune().and_then(|t| t.native_f16) != Some(NativeF16Mode::Off)
 }
 
-/// Whether fused multiply-adds and joins of 16-bit values are the card's own.
+/// Whether fused multiply-adds and joins of 16-bit values are the card's own (never where
+/// `LEONIDA_INEXACT_HASHES` leaves the program exact: `super::inexact`).
 pub(crate) fn native_f16_ext_on() -> bool {
     use super::tune::{NativeF16Mode, current_tune};
+    if super::inexact::exact_now() {
+        return false;
+    }
     match current_tune().and_then(|t| t.native_f16) {
         Some(NativeF16Mode::ExpandedFma) => true,
         Some(NativeF16Mode::Off | NativeF16Mode::Basic6) => false,

@@ -64,9 +64,10 @@ thread_local! {
 pub(super) fn on() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST.get() {
-        return on;
+        return on && !super::inexact::exact_now();
     }
-    plain_where_proven()
+    // (never where `LEONIDA_INEXACT_HASHES` leaves the program exact: `super::inexact`)
+    plain_where_proven() && !super::inexact::exact_now()
 }
 
 /// For tests: the setting on this thread (`None`: as the environment says); the old setting.

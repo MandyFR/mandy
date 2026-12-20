@@ -52,3 +52,7 @@ Each can change a picture, and says what it supposes.
 `by_hash::SOUND_LEGACY_MULS` lists the programs `LEONIDA_FLM3` does not suppose anything for: they read zero factors from
 memory beside HDR values that can be infinite. There a zero test goes only where bounds prove it needless, and a zero
 product keeps its sign. A program found to show such points goes into that list.
+
+`LEONIDA_INEXACT_HASHES` ([environment-variables.md](environment-variables.md)) keeps these forms, the plain products of
+`LEONIDA_LEGACY_MUL` and `LEONIDA_JOINED_SCANS` to the programs it names, every other one exact: halving the list (or a
+range of hashes) from run to run finds the one program behind an artefact.

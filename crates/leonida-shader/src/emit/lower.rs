@@ -4559,7 +4559,7 @@ impl<'a> Lower<'a> {
                 s.lds_dwords = s.lds_dwords.min(own);
             }
             let derived = group_derived(p, x.io);
-            if super::passes::joined_scans() && !derived.is_empty() && s.lds_dwords > 0 {
+            if super::passes::joined_scans_on() && !derived.is_empty() && s.lds_dwords > 0 {
                 bounds = Some((s.lds_dwords, derived));
             }
             // each host wave on its own, with no barrier but the console's ([`super::by_hash::OWN_BARRIERS`])
@@ -4749,7 +4749,7 @@ impl<'a> Lower<'a> {
                 Some((_, small, all)) => (!small).then(|| all.clone()),
                 None => sized.then(|| fixed.whole_blocks(x.st).map(<[bool]>::to_vec)).flatten(),
             };
-            if super::passes::joined_scans()
+            if super::passes::joined_scans_on()
                 && !own_barriers
                 && !LOCAL_WAVES.get()
                 && let Some(every) = every
@@ -5691,7 +5691,7 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
-        let folds = super::passes::joined_scans();
+        let folds = super::passes::joined_scans_on();
         // amd-only: begin
         // (`LOOP_EXIT` gives the loop the same one exit in its own way)
         let folds = folds && !super::amd::LOOP_EXIT.on();
@@ -7461,7 +7461,7 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
-        if super::passes::flm3_enabled() {
+        if super::passes::flm3() {
             return self.legacy_mul_of_finite(a, b, guard);
         }
         legacy_product_in(&mut self.s, c, a, b)

@@ -87,7 +87,7 @@ impl PassConfig {
         let w4 = crate::emit::host_nvidia() && crate::emit::host_uses_wave32();
         Self {
             passes,
-            flm3: crate::emit::passes::flm3_enabled(),
+            flm3: crate::emit::passes::flm3(),
             bounded_loops: crate::emit::passes::bounded_loops_enabled(),
             half_joins: crate::emit::passes::native_f16_ext_on(),
             uniform_viewid: crate::emit::passes::uniform_viewid_enabled(),

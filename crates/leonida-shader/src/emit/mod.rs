@@ -111,6 +111,7 @@ mod container;
 mod counted;
 pub mod lmul;
 pub mod hpairs;
+pub mod inexact;
 /// The 16-bit pairs kept packed, translated with each level.
 #[cfg(test)]
 mod hpairs_tests;

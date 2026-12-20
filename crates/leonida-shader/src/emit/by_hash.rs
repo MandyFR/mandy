@@ -787,7 +787,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let on = super::sites::stand_in_corners();
     let digest = stand_in_corners_keyed(digest, on, on && super::sites::gives_corners(h));
     // And the ray-tracing diagnostics switched on, for those programs too.
-    rt_diagnostics_keyed(digest, rt_diagnostics_of(h, super::sites::rt_diagnostics()))
+    let digest = rt_diagnostics_keyed(digest, rt_diagnostics_of(h, super::sites::rt_diagnostics()));
+    // And `LEONIDA_INEXACT_HASHES` where it leaves this program exact (`inexact::keyed`).
+    super::inexact::keyed(digest, h)
 }
 
 /// `digest` ([`rules_for`]) with the ray-tracing diagnostics a program is lowered with
