@@ -346,6 +346,14 @@ pub fn resetting() {
     }
 }
 
+/// Whether the next frame reset is to be answered by DLSS or FSR: what is
+/// asked for now, not what the last reset took ([`answers`]), so a live
+/// switch counts before it is taken. For the settings that the title's
+/// jitter depends on (`leonida_hle::settings`, `taa`).
+pub fn external_requested() -> bool {
+    wanted() && NOT_USED.get().is_none() && asked_upscaler() != OWN
+}
+
 /// DLSS or FSR answers in place of the title's own upscaler (for the
 /// detour of its pick): the layer answers the title's FidelityFX path.
 pub fn answers() -> bool {
@@ -2063,7 +2071,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let _direct = list.list.section();
         let raw = list.list.as_raw();
         let wanted_render = feature_render(ctx.max_render, render, upscale);
-        let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+        let title_auto = ctx.flags & FFX_AUTO_EXPOSURE != 0;
+        let auto_exposure_of = |rr: bool| finds_exposure(rr, title_auto, exposure.is_some(), own_exposure());
         // DLSS Ray Reconstruction (`crate::rr`), where it is asked for and
         // this frame has its guides and camera; else Super Resolution.
         let rr_inputs = if crate::rr::wanted() {
@@ -2092,8 +2101,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // not: the list's state is NGX's from then on.
         let made_here = std::cell::Cell::new(false);
         let take_feature = |rr: bool| {
+            let auto_exposure = auto_exposure_of(rr);
             let mut slot = if rr { &ctx.rr_feature } else { &ctx.feature }.lock().unwrap_or_else(|e| e.into_inner());
-            // With no exposure texture the feature finds the exposure.
+            // Where the feature is to find the exposure, one made without it does not fit.
             let fits = slot.as_ref().is_some_and(|f| {
                 f.output == upscale
                     && if rr { f.render == wanted_render } else { render[0] <= f.render[0] && render[1] <= f.render[1] }
@@ -2412,6 +2422,31 @@ fn report_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool
     last.is_none_or(|t| now.saturating_duration_since(t) >= REPORT_EVERY)
 }
 
+/// Whether a DLSS feature is made to find the exposure itself (`DLSS_AUTO_EXPOSURE`).
+///
+/// The title asks its FidelityFX upscaler to, and that request is passed on. Without it (`own` off)
+/// Super Resolution averages a dark scene's black samples better (fewer dark specks on roads under
+/// headlights, preset K), but it no longer tells old samples from new ones in the dark: whoever runs
+/// at night leaves copies of themselves behind. Ray Reconstruction always keeps the title's request.
+fn finds_exposure(rr: bool, title: bool, given: bool, own: bool) -> bool {
+    (rr || own) && (title || !given)
+}
+
+/// `LEONIDA_DLSS_AUTO_EXPOSURE` (on): `0` has DLSS Super Resolution take the colour as it is.
+fn own_exposure() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::word_in(
+            "LEONIDA_DLSS_AUTO_EXPOSURE",
+            std::env::var_os("LEONIDA_DLSS_AUTO_EXPOSURE").as_deref(),
+            &["0", "off", "false", "no"],
+        )
+        .is_none();
+        tracing::info!(on, "DLSS: Super Resolution finds the exposure itself (LEONIDA_DLSS_AUTO_EXPOSURE)");
+        on
+    })
+}
+
 /// The title's pre-exposure as DLSS is given it: as it is where it is
 /// finite and above 0, else 1. A NaN, an infinity, 0 or a negative value
 /// darkens, blanks or flickers the picture DLSS returns; only an exact 0
@@ -2537,6 +2572,19 @@ mod tests {
         assert!(report_due(None, t0));
         assert!(!report_due(Some(t0), t0 + Duration::from_secs(59)));
         assert!(report_due(Some(t0), t0 + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn the_title_s_exposure_request_is_kept_unless_super_resolution_is_told_not_to() {
+        use super::finds_exposure;
+        for (title, given) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert!(!finds_exposure(false, title, given, false), "{title} {given}");
+            // The switch brings back the title's request, or the missing texture's.
+            let asked = title || !given;
+            assert_eq!(finds_exposure(false, title, given, true), asked);
+            assert_eq!(finds_exposure(true, title, given, false), asked);
+            assert_eq!(finds_exposure(true, title, given, true), asked);
+        }
     }
 
     #[test]

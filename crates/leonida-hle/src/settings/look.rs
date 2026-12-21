@@ -79,6 +79,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure", "no_vignette"]),
+            (
+                "look.section.colors",
+                &["color_cine", "color_saturation", "color_contrast", "color_warmth", "color_tint", "color_tint_strength"],
+            ),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*export", "*import", "*recommend", "picture_preset", "*restart"]),
@@ -137,6 +141,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 "look.section.neural",
                 &[
                     "neural_rendering", "neural_intensity", "neural_tone", "neural_structure", "neural_skin", "neural_style",
+                    "neural_level",
                 ],
             ),
             ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),

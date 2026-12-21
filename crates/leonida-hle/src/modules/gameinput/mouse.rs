@@ -3131,6 +3131,24 @@ fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     if len > 1.0 { (x / len, y / len) } else { (x, y) }
 }
 
+/// Whether the keys take their driving meaning: at the wheel, and no shop menu
+/// open. In a mod shop the player still sits at the wheel, but the keys work a
+/// menu there: Ctrl (Classic PC's B) has to go back, not lean.
+fn driving_controls(
+    wanted: bool,
+    seat: crate::vehicle::Seat,
+    shop_menu: impl FnOnce() -> bool,
+) -> bool {
+    wanted && seat == crate::vehicle::Seat::Driver && !shop_menu()
+}
+
+/// Whether Ctrl is B (Classic PC's Back). It then keeps its button in Cinematic
+/// Camera, where the title asks to hold it (Enable Auto Drive), and does not
+/// lean; bound to anything else it leans there as on the road.
+fn ctrl_goes_back(cfg: &Bindings) -> bool {
+    cfg.buttons.iter().any(|&(vk, bit)| matches!(vk, 0x11 | 0xA2 | 0xA3) && bit & B != 0)
+}
+
 fn eval_buttons(
     cfg: &Bindings,
     keys: &[KeyState],
@@ -3145,7 +3163,12 @@ fn eval_buttons(
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
     // enables/disables Auto Drive as prompted on screen.
-    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
+    let ctrl_leans = !(cinematic && ctrl_goes_back(cfg));
+    let lean_key = |vk: u8| match vk {
+        0x10 | 0xA0 | 0xA1 => true,
+        0x11 | 0xA2 | 0xA3 => ctrl_leans,
+        _ => false,
+    };
     let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
     let mut buttons = cfg
         .buttons
@@ -3247,7 +3270,7 @@ fn apply_driving_overrides(
             *buttons |= RIGHT_SHOULDER;
         }
     }
-    *left_y = on(0x10) - on(0x11);
+    *left_y = on(0x10) - if cinematic && ctrl_goes_back(cfg) { 0.0 } else { on(0x11) };
 }
 
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
@@ -3445,7 +3468,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         crate::vehicle::Seat::None
     };
-    let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
+    let driving = driving_controls(
+        crate::vehicle::keyboard_driving(),
+        seat,
+        crate::mousehook::is_shop_menu_active,
+    );
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
@@ -4242,6 +4269,38 @@ pub(crate) mod tests {
         apply_driving_overrides(&cfg, &keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!((lt, rt, ly), (0.0, 1.0, 1.0));
         assert_eq!(buttons & A, 0, "Shift lean should suppress on-foot A binding");
+    }
+
+    #[test]
+    fn ctrl_goes_back_in_a_shop_menu_at_the_wheel_and_leans_on_the_road() {
+        use crate::vehicle::Seat;
+        let cfg = build_bindings(&preset_entries(Profile::Classic));
+        let press = |shop: bool| {
+            let driving = driving_controls(true, Seat::Driver, || shop);
+            eval_buttons(&cfg, &[ks(0xA2)], 0, driving, false, false)
+        };
+        assert_eq!(press(true), B, "Ctrl is Back in the mod shop");
+        assert_eq!(press(false), 0, "Ctrl only leans on the road");
+        assert!(!driving_controls(false, Seat::Driver, || false));
+        assert!(!driving_controls(true, Seat::Passenger, || false));
+        assert!(!driving_controls(true, Seat::None, || false));
+    }
+
+    #[test]
+    fn ctrl_is_a_button_in_cinematic_camera_and_leans_otherwise() {
+        let hold_with = |profile: Profile, keys: &[KeyState], cinematic: bool| {
+            let cfg = build_bindings(&preset_entries(profile));
+            let mut buttons = eval_buttons(&cfg, keys, 0, true, cinematic, false);
+            let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
+            apply_driving_overrides(&cfg, keys, 0, false, cinematic, &mut buttons, &mut lt, &mut rt, &mut ly);
+            (buttons, ly)
+        };
+        let hold = |keys: &[KeyState], cinematic: bool| hold_with(Profile::Classic, keys, cinematic);
+        assert_eq!(hold(&[ks(0xA2)], true), (B, 0.0), "held for Auto Drive, no lean");
+        assert_eq!(hold(&[ks(0xA2)], false), (0, -1.0), "leans on the road");
+        assert_eq!(hold(&[ks(0xA0)], true), (0, 1.0), "Shift still leans");
+        // Modern: Ctrl is not B, so it is not what the title asks to hold.
+        assert_eq!(hold_with(Profile::Modern, &[ks(0xA2)], true), (0, -1.0), "leans there too");
     }
 
     #[test]

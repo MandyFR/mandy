@@ -34,6 +34,24 @@ pub enum Neural {
     Skin,
 }
 
+/// Which of the colour filters on the finished picture an option sets
+/// ([`Target::Color`], `leonida_gpu::color`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Color {
+    /// 0.5 to 1.5, 1 unchanged.
+    Saturation,
+    /// 0.5 to 1.5, 1 unchanged.
+    Contrast,
+    /// -1 (cool) to 1 (warm), 0 unchanged.
+    Warmth,
+    /// The tint's hue in degrees.
+    TintHue,
+    /// 0 (off) to 1.
+    TintStrength,
+    /// The cinema look's strength, 0 (off) to 1.
+    Cine,
+}
+
 /// What an option sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -58,6 +76,8 @@ pub enum Target {
     NeuralStrength(Neural),
     /// Which of NVIDIA's looks it gives, 0 to 2.
     NeuralStyle,
+    /// Passes of its network a frame, 1 to 3 (`leonida_gpu::dlssnr::ask_level`).
+    NeuralLevel,
     /// NVIDIA Reflex 2 Frame Warp (`leonida_gpu::framewarp`): 0 off, 1 on.
     FrameWarp,
     /// DLSS Ray Reconstruction in place of DLSS Super Resolution
@@ -65,6 +85,9 @@ pub enum Target {
     RayReconstruction,
     /// Live exposure brightness offset in EV (`leonida_gpu::planes`): -2.0 to +2.0.
     Exposure,
+    /// One of the colour filters on the finished picture
+    /// (`leonida_gpu::color`), live; all off by default.
+    Color(Color),
     HudPlacement,
     HudScale,
     /// The pictures frame generation makes to each of the title's frames
@@ -115,9 +138,14 @@ impl Target {
             Target::NeuralStrength(Neural::Intensity) => Some("1"),
             Target::NeuralStrength(_) => Some("0.5"),
             Target::NeuralStyle => Some("the DLL's own"),
+            Target::NeuralLevel => Some("x1"),
             Target::FrameWarp => Some("off"),
             Target::RayReconstruction => Some("off"),
             Target::Exposure => Some("0.0 EV"),
+            Target::Color(Color::Saturation | Color::Contrast) => Some("1.0"),
+            Target::Color(Color::Warmth) => Some("0.0"),
+            Target::Color(Color::TintHue) => Some("orange"),
+            Target::Color(Color::TintStrength | Color::Cine) => Some("off"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
@@ -144,11 +172,13 @@ impl Target {
             | Target::NeuralRendering
             | Target::NeuralStrength(_)
             | Target::NeuralStyle
+            | Target::NeuralLevel
             | Target::FrameWarp
             | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::Color(_)
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -280,6 +310,31 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// The colour filters' saturation and contrast.
+const COLOR_SCALE: &[Choice] = &[
+    c("0.5", 0.5),
+    c("0.6", 0.6),
+    c("0.7", 0.7),
+    c("0.8", 0.8),
+    c("0.9", 0.9),
+    c("1.0", 1.0),
+    c("1.1", 1.1),
+    c("1.2", 1.2),
+    c("1.3", 1.3),
+    c("1.4", 1.4),
+    c("1.5", 1.5),
+];
+/// The tint colours, by their hue in degrees.
+pub const TINT_COLOURS: &[Choice] = &[
+    c("red", 0.0),
+    c("orange", 30.0),
+    c("gold", 50.0),
+    c("green", 120.0),
+    c("teal", 180.0),
+    c("blue", 215.0),
+    c("violet", 275.0),
+    c("rose", 330.0),
+];
 /// The strengths neural rendering is offered at.
 const NEURAL_STRENGTH: &[Choice] = &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
@@ -337,9 +392,12 @@ pub const PICTURE_PRESET: &str = "picture_preset";
 /// the player's keeps it, and nothing of the preset is written into the
 /// settings file, so without the preset everything is as it was.
 ///
-/// The values are another project's preset of that name, all of them
-/// (docs/credits.md), not read from a PS5 Pro nor from the title's data. Each
-/// takes the place of the title's own, a higher one too
+/// The values are another project's preset of that name, all of them but one
+/// (docs/credits.md): `volumetrics_raymarch_resolution_unclamped`, on there,
+/// is left at the console's off, for sunlit fog and exhaust turned to noise
+/// in motion with the preset (issue 3850; not reproduced here). They are not
+/// read from a PS5 Pro nor from the title's data. Each takes the place of the
+/// title's own, a higher one too
 /// (`leonida_hle::settings::applying`): the Series X has 4 (its Custom level)
 /// for water and volumetrics, and asynchronous compute on.
 ///
@@ -369,7 +427,6 @@ pub const PS5_PRO: &[(&str, &str)] = &[
     ("lighting_quality", "high"),
     ("volumetrics_quality", "medium"),
     ("volumetrics_lighting_quality", "medium"),
-    ("volumetrics_raymarch_resolution_unclamped", "on"),
     ("subsurface_scatter_quality", "high"),
     ("particle_quality", "high"),
     ("pom_quality", "high"),
@@ -616,6 +673,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LEONIDA_DLSS_NR_STYLE"),
     },
     Setting {
+        key: "neural_level",
+        page: Page::Picture,
+        label: "Neural rendering: level",
+        about: "How many times a frame neural rendering reworks the picture, each time over the last: x1 once, as before; x2 and x3 give a stronger look and cost about as much frame rate and card memory again each. Cards with 8 GB or less stay at x1.",
+        target: Target::NeuralLevel,
+        choices: &[c("x1", 1.0), c("x2", 2.0), c("x3", 3.0)],
+        when: When::Now,
+        env: Some("LEONIDA_DLSS_NR_LEVEL"),
+    },
+    Setting {
         key: "hud_placement",
         page: Page::Picture,
         label: "HUD placement",
@@ -658,6 +725,88 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LEONIDA_EXPOSURE"),
+    },
+    Setting {
+        key: "color_cine",
+        page: Page::Picture,
+        label: "Cinema look",
+        about: "A vivid three-strip film look of our own: the red, green and blue pulled apart, a little more contrast and a warmer light. Adds to the other colour settings. Live; off by default.",
+        target: Target::Color(Color::Cine),
+        choices: &[c("off", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)],
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_CINE"),
+    },
+    Setting {
+        key: "color_saturation",
+        page: Page::Picture,
+        label: "Saturation",
+        about: "How strong the colours are on the finished picture: below 1 paler, above 1 more vivid. 1 leaves them as they are. Live.",
+        target: Target::Color(Color::Saturation),
+        choices: COLOR_SCALE,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_SATURATION"),
+    },
+    Setting {
+        key: "color_contrast",
+        page: Page::Picture,
+        label: "Contrast",
+        about: "Above 1 darker darks and brighter lights, below 1 a flatter picture, around the middle grey; black and white stay where they are, and HDR highlights are not cut. 1 leaves the picture as it is. Live.",
+        target: Target::Color(Color::Contrast),
+        choices: COLOR_SCALE,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_CONTRAST"),
+    },
+    Setting {
+        key: "color_warmth",
+        page: Page::Picture,
+        label: "Warm / cool",
+        about: "Moves the white towards warm (above 0, amber) or cool (below 0, blue) at the same brightness. 0 leaves it as it is. Live.",
+        target: Target::Color(Color::Warmth),
+        choices: &[
+            c("-1.0", -1.0),
+            c("-0.8", -0.8),
+            c("-0.6", -0.6),
+            c("-0.4", -0.4),
+            c("-0.2", -0.2),
+            c("0.0", 0.0),
+            c("+0.2", 0.2),
+            c("+0.4", 0.4),
+            c("+0.6", 0.6),
+            c("+0.8", 0.8),
+            c("+1.0", 1.0),
+        ],
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_WARMTH"),
+    },
+    Setting {
+        key: "color_tint",
+        page: Page::Picture,
+        label: "Tint colour",
+        about: "The colour the tint gives the picture, once Tint strength is above off. Live.",
+        target: Target::Color(Color::TintHue),
+        choices: TINT_COLOURS,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_TINT"),
+    },
+    Setting {
+        key: "color_tint_strength",
+        page: Page::Picture,
+        label: "Tint strength",
+        about: "How much of the tint colour goes into the picture at the same brightness: off none, 1 a picture in shades of that colour alone. Live.",
+        target: Target::Color(Color::TintStrength),
+        choices: &[
+            c("off", 0.0),
+            c("0.1", 0.1),
+            c("0.2", 0.2),
+            c("0.3", 0.3),
+            c("0.4", 0.4),
+            c("0.5", 0.5),
+            c("0.6", 0.6),
+            c("0.8", 0.8),
+            c("1", 1.0),
+        ],
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_TINT_STRENGTH"),
     },
     Setting {
         key: "no_vignette",
@@ -1032,6 +1181,10 @@ mod ps5_pro_tests {
                 assert_ne!(own, value(key, ours.1), "{key}");
             }
         }
+        // Fog and exhaust: the console's own ray marching, put back where an earlier preset had it on.
+        let fog = "volumetrics_raymarch_resolution_unclamped";
+        assert!(PS5_PRO.iter().all(|(k, _)| *k != fog));
+        assert!(PS5_PRO_KEPT_BY_TITLE.contains(&(fog, "off")));
         // The console's own already (read in the title's file).
         let same = [
             "shadow_alpha_tinted_shadows", "shadow_particle_shadows", "rt_dynamic_shadows", "tree_tessellation_enabled",

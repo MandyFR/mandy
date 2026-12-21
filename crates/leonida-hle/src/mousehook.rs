@@ -361,6 +361,24 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
+/// Whether the title shows a shop's menu (`shop_menu`). Always false without
+/// the direct camera, whose known build the HUD table is read for.
+pub fn is_shop_menu_active() -> bool {
+    static LAST: AtomicBool = AtomicBool::new(false);
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: `BASE` is set only for the known build; the table is checked by `hud_table`.
+    let open = base != 0
+        && unsafe {
+            hud_table(base).is_some_and(|(entries, count)| {
+                hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
+            })
+        };
+    if LAST.swap(open, Ordering::Relaxed) != open {
+        tracing::debug!(open, "vehicle controls: shop menu changed");
+    }
+    open
+}
+
 /// Places the look hook when `LEONIDA_MOUSE_CAMERA=direct` and the image is
 /// build 1.0.2.1 (its hook's prologue matches).
 ///
@@ -403,7 +421,31 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{
+        HUD_PAUSE_MENU, HUD_SHOP_MENU, HUD_STD_STATE_VFN, hud_comp_visible, parse_direct_camera,
+    };
+
+    #[test]
+    fn a_hud_component_is_found_by_its_hash_and_its_visible_bits() {
+        let base = super::PREFERRED;
+        let mut vtbl = [0u64; 6];
+        vtbl[5] = (base + HUD_STD_STATE_VFN) as u64; // +0x28
+        let shown = |vis: u32| {
+            let mut comp = [0u64; 8];
+            comp[0] = vtbl.as_ptr() as u64;
+            comp[6] = u64::from(vis) << 32; // +0x34
+            comp[7] = 2 << 16; // +0x38: 0, +0x3a: 2
+            let table = [u64::from(HUD_SHOP_MENU), comp.as_ptr() as u64];
+            let at = table.as_ptr() as u64;
+            // SAFETY: a table of one entry, whose component and vtable live here.
+            unsafe {
+                assert!(!hud_comp_visible(base, at, 1, HUD_PAUSE_MENU), "not in the table");
+                hud_comp_visible(base, at, 1, HUD_SHOP_MENU)
+            }
+        };
+        assert!(shown(2));
+        assert!(!shown(1));
+    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {

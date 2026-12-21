@@ -1200,6 +1200,7 @@ mod tests {
                 targets: self.targets,
                 depth_format: self.depth_format,
                 samples: self.samples,
+                ..Default::default()
             }
         }
     }

@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use leonida_game::hooks::SettingsManager;
 use leonida_game::settings::{
-    BLOCK_SIZE, Kind, Neural, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target, When, size, size_of,
+    BLOCK_SIZE, Color, Kind, Neural, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target, When, size, size_of,
 };
 
 pub use menu::{
@@ -355,6 +355,14 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
 }
 
 /// The environment's value for `s`, if a variable fixes it.
+/// A level of neural rendering as `LEONIDA_DLSS_NR_LEVEL` gives it: `x2`,
+/// `2x` or `2`; out of range, the nearest level; no number, none.
+fn neural_level(text: &str) -> Option<f64> {
+    let t = text.trim();
+    let number = t.strip_prefix(['x', 'X']).or_else(|| t.strip_suffix(['x', 'X'])).unwrap_or(t);
+    number.parse::<u32>().ok().map(|v| f64::from(v.clamp(1, 3)))
+}
+
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = if matches!(s.target, Target::OutputSize { .. }) {
@@ -408,6 +416,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             text.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))
         }
         Target::NeuralStyle => text.trim().parse::<u32>().ok().filter(|v| *v < 3).map(f64::from),
+        Target::NeuralLevel => neural_level(&text),
         Target::FrameWarp | Target::RayReconstruction => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -417,6 +426,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
+        // A number in the filter's range (the tint's colour also by its
+        // name, its strength and the cinema look also off).
+        Target::Color(part) => color_value(part, s.choices, &text),
         // One of the option's own values, by its text.
         Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
@@ -473,6 +485,37 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     }
 }
 
+/// The layer's filter a colour option sets.
+fn color_part(part: Color) -> leonida_gpu::color::Part {
+    use leonida_gpu::color::Part;
+    match part {
+        Color::Saturation => Part::Saturation,
+        Color::Contrast => Part::Contrast,
+        Color::Warmth => Part::Warmth,
+        Color::TintHue => Part::TintHue,
+        Color::TintStrength => Part::TintStrength,
+        Color::Cine => Part::Cine,
+    }
+}
+
+/// A colour option's value from its text: a number in the filter's range
+/// (`+0.4` as `0.4`), `off` for the tint's strength and the cinema look,
+/// and for the tint's colour one of its names or a hue in degrees.
+fn color_value(part: Color, choices: &[leonida_game::settings::Choice], text: &str) -> Option<f64> {
+    let t = text.trim();
+    if let Some(c) = choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)) {
+        return Some(c.value);
+    }
+    if t.eq_ignore_ascii_case("off") && matches!(part, Color::TintStrength | Color::Cine) {
+        return Some(0.0);
+    }
+    let (low, high) = color_part(part).range();
+    t.trim_start_matches('+')
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && (f64::from(low)..=f64::from(high)).contains(v))
+}
+
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
@@ -500,9 +543,11 @@ fn ours(target: Target, value: Option<f64>) {
             value.map(|v| v as f32),
         ),
         Target::NeuralStyle => leonida_gpu::dlssnr::ask_style(value.map(|v| v as u32)),
+        Target::NeuralLevel => leonida_gpu::dlssnr::ask_level(value.map(|v| v as u32)),
         Target::FrameWarp => leonida_gpu::framewarp::ask(value == Some(1.0)),
         Target::RayReconstruction => leonida_gpu::rr::ask(value == Some(1.0)),
         Target::Exposure => leonida_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
+        Target::Color(part) => leonida_gpu::color::ask(color_part(part), value),
         Target::HudPlacement => leonida_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => leonida_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => leonida_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
@@ -551,6 +596,14 @@ fn display_choice(target: Target, text: &str) -> String {
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
         "unlimited" => Some("menu.choice.unlimited"),
+        "red" => Some("menu.choice.red"),
+        "orange" => Some("menu.choice.orange"),
+        "gold" => Some("menu.choice.gold"),
+        "green" => Some("menu.choice.green"),
+        "teal" => Some("menu.choice.teal"),
+        "blue" => Some("menu.choice.blue"),
+        "violet" => Some("menu.choice.violet"),
+        "rose" => Some("menu.choice.rose"),
         "ps5-pro" => return "PS5 Pro".to_owned(),
         _ => None,
     };
@@ -567,9 +620,11 @@ fn ours_status(target: Target) -> String {
         Target::Sharpening => leonida_gpu::sharpen::status(),
         Target::NeuralRendering => leonida_gpu::dlssnr::status(),
         Target::NeuralStrength(_) | Target::NeuralStyle => String::new(),
+        Target::NeuralLevel => leonida_gpu::dlssnr::level_status(),
         Target::FrameWarp => leonida_gpu::framewarp::status(),
         Target::RayReconstruction => leonida_gpu::rr::status(),
         Target::Exposure => leonida_gpu::planes::exposure_status(),
+        Target::Color(_) => leonida_gpu::color::status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => leonida_gpu::dlssfg::status(),
         Target::TextureDetail => leonida_gpu::cardmem::texture_drop_status(),
@@ -1249,11 +1304,13 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NeuralRendering
             | Target::NeuralStrength(_)
             | Target::NeuralStyle
+            | Target::NeuralLevel
             | Target::FrameWarp
             | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::Color(_)
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1303,11 +1360,13 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NeuralRendering
             | Target::NeuralStrength(_)
             | Target::NeuralStyle
+            | Target::NeuralLevel
             | Target::FrameWarp
             | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::Color(_)
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1319,6 +1378,36 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Language => {}
         }
     }
+}
+
+/// Whether `taa = 0` must not reach the title's block: DLSS or FSR is to
+/// answer the next reset, and `LEONIDA_ALLOW_TAA_OFF` is not `1`. The title
+/// jitters its camera only while its TAA setting is above 0 (the check in
+/// `frame_settings_apply_sharpen_taa_fsr`), and a temporal upscaler given
+/// no jitter resolves nothing finer than the render size.
+fn jitter_needed() -> bool {
+    static ALLOW_OFF: OnceLock<bool> = OnceLock::new();
+    let allow_off = *ALLOW_OFF.get_or_init(|| allows_taa_off(std::env::var("LEONIDA_ALLOW_TAA_OFF").ok().as_deref()));
+    !allow_off && leonida_gpu::dlss::external_requested()
+}
+
+fn allows_taa_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// The `taa` value written into a block: ours, unless it is 0 while the
+/// jitter is needed ([`jitter_needed`]); then the title's own value when it
+/// is above 0, else 1 (the title's default). The file keeps its `taa = 0`,
+/// which applies again once the title's own upscaler runs. Said once.
+fn jitter_kept(value: Option<f64>, title: Option<f64>, needed: bool) -> Option<f64> {
+    if !needed || value != Some(0.0) {
+        return value;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        println!("settings       taa = 0 left out while DLSS or FSR upscales: the title jitters its camera only with TAA on (LEONIDA_ALLOW_TAA_OFF=1 keeps it off)");
+    });
+    Some(title.filter(|&t| t > 0.0).unwrap_or(1.0))
 }
 
 /// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
@@ -1365,6 +1454,9 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) {
         }
         let asked = o.written().or(o.own.filter(|own| *own != was));
         let mut value = clamp_ultra_setting(o.def.key, asked, o.title, Free::now());
+        if o.def.key == "taa" {
+            value = jitter_kept(value, o.title, jitter_needed());
+        }
         if o.def.key == "rt_local_shadows" {
             if first {
                 RT_LOCAL_STARTED_LOW.store(value.unwrap_or(was) <= 0.0, Ordering::Relaxed);
@@ -1493,6 +1585,7 @@ pub unsafe fn asking(manager: usize) {
         if o.def.target.in_block()
             && let asked = pick.map(|i| o.def.choices[i].value).or(o.preset)
             && let Some(v) = clamp_ultra_setting(o.def.key, asked, o.title, Free::now()).or(o.title)
+            && let Some(v) = if o.def.key == "taa" { jitter_kept(Some(v), o.title, jitter_needed()) } else { Some(v) }
         {
             let started_low = RT_LOCAL_STARTED_LOW.load(Ordering::Relaxed);
             let v = within_local_pool(o.def.key, Some(v), started_low).unwrap_or(v);
@@ -1554,6 +1647,7 @@ mod tests {
         BLOCK_SIZE, PICTURE_PRESET, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target, size_of,
     };
 
+    use super::{allows_taa_off, jitter_kept};
     use super::{
         Opt, Pick, Preset, State, apply_to, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
         no_vignette_in, parse, put, state, take_preset,
@@ -1651,6 +1745,21 @@ mod tests {
         assert_eq!(said.load(Ordering::Relaxed), 16);
     }
 
+    /// `taa = 0` is kept out of the block only while DLSS or FSR is to
+    /// upscale, and then gives the title's positive value or 1.
+    #[test]
+    fn taa_off_keeps_the_jitter_under_an_external_upscaler() {
+        assert_eq!(jitter_kept(Some(0.0), Some(2.0), true), Some(2.0));
+        assert_eq!(jitter_kept(Some(0.0), Some(0.0), true), Some(1.0));
+        assert_eq!(jitter_kept(Some(0.0), None, true), Some(1.0));
+        assert_eq!(jitter_kept(Some(0.0), Some(2.0), false), Some(0.0));
+        assert_eq!(jitter_kept(Some(1.0), Some(2.0), true), Some(1.0));
+        assert_eq!(jitter_kept(None, Some(2.0), true), None);
+        assert!(allows_taa_off(Some(" 1 ")));
+        assert!(!allows_taa_off(Some("0")));
+        assert!(!allows_taa_off(None));
+    }
+
     /// The title's first [`applying`] of a block holding its own `taa`:
     /// with `taa` at default the block keeps the title's value (nothing of
     /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
@@ -1720,6 +1829,44 @@ mod tests {
                 own: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn colour_options_read_their_numbers_names_and_off() {
+        use super::{color_part, color_value, display_choice};
+        use leonida_game::settings::{Color, When};
+        let def = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect("the option");
+        let sat = def("color_saturation");
+        assert_eq!(color_value(Color::Saturation, sat.choices, " 1.3 "), Some(1.3));
+        assert_eq!(color_value(Color::Saturation, sat.choices, "1.25"), Some(1.25));
+        assert_eq!(color_value(Color::Saturation, sat.choices, "2"), None);
+        assert_eq!(color_value(Color::Saturation, sat.choices, "off"), None);
+        let warmth = def("color_warmth");
+        assert_eq!(color_value(Color::Warmth, warmth.choices, "+0.4"), Some(0.4));
+        assert_eq!(color_value(Color::Warmth, warmth.choices, "-1"), Some(-1.0));
+        let tint = def("color_tint");
+        assert_eq!(color_value(Color::TintHue, tint.choices, "Teal"), Some(180.0));
+        assert_eq!(color_value(Color::TintHue, tint.choices, "95"), Some(95.0));
+        assert_eq!(color_value(Color::TintHue, tint.choices, "purple"), None);
+        for (key, part) in [("color_tint_strength", Color::TintStrength), ("color_cine", Color::Cine)] {
+            assert_eq!(color_value(part, def(key).choices, "OFF"), Some(0.0), "{key}");
+            assert_eq!(color_value(part, def(key).choices, "0.35"), Some(0.35), "{key}");
+            assert_eq!(color_value(part, def(key).choices, "1.5"), None, "{key}");
+        }
+        // Every colour option is live, of the layer's own, and its default
+        // changes nothing.
+        let mut seen = 0;
+        for s in SETTINGS.iter().filter(|s| matches!(s.target, Target::Color(_))) {
+            seen += 1;
+            assert_eq!(s.when, When::Now, "{}", s.key);
+            assert!(!s.target.in_block(), "{}", s.key);
+            let Target::Color(part) = s.target else { unreachable!() };
+            let default = s.target.layer_default().expect("a default");
+            let value = color_value(part, s.choices, default).expect("the default is a value");
+            assert_eq!(value as f32, color_part(part).default_value(), "{}", s.key);
+            assert!(!display_choice(s.target, default).is_empty());
+        }
+        assert_eq!(seen, 6);
     }
 
     fn at(opts: &[Opt], key: &str) -> usize {
@@ -1999,6 +2146,25 @@ mod tests {
         // SAFETY: as above.
         unsafe { std::env::remove_var(VAR) };
         got
+    }
+
+    #[test]
+    fn a_neural_level_is_x_or_a_number_and_held_to_1_to_3() {
+        assert_eq!(super::neural_level("x1"), Some(1.0));
+        assert_eq!(super::neural_level(" X3 "), Some(3.0));
+        assert_eq!(super::neural_level("2x"), Some(2.0));
+        assert_eq!(super::neural_level("2"), Some(2.0));
+        assert_eq!(super::neural_level("0"), Some(1.0));
+        assert_eq!(super::neural_level("8"), Some(3.0));
+        assert_eq!(super::neural_level("strong"), None);
+        assert_eq!(super::neural_level(""), None);
+        // The menu's and settings.ini's texts are its choices, x1 the default.
+        let def = SETTINGS.iter().find(|s| s.key == "neural_level").unwrap();
+        assert_eq!(def.target, Target::NeuralLevel);
+        assert_eq!(def.target.layer_default(), Some(def.choices[0].text));
+        for c in def.choices {
+            assert_eq!(super::neural_level(c.text), Some(c.value), "{}", c.text);
+        }
     }
 
     #[test]

@@ -129,6 +129,9 @@ fn f32_to_half(v: f32) -> u16 {
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
     let man = bits & 0x7f_ffff;
+    if (bits >> 23) & 0xff == 0xff && man != 0 {
+        return sign | 0x7e00; // a NaN stays a (quiet) NaN, with its sign
+    }
     if exp >= 31 {
         return sign | 0x7c00; // too large: infinity
     }
@@ -147,8 +150,49 @@ fn f32_to_half(v: f32) -> u16 {
         let m = q + u32::from(r > halfway || (r == halfway && (q & 1) != 0));
         return sign | m as u16;
     }
-    // Rounded to nearest: a carry out of the mantissa is added into the
-    // exponent (`2 - 2^-12` is 2.0); at most it reaches infinity, 0x7c00.
+    // Rounded to nearest, ties to even, as the card converts: a carry out of
+    // the mantissa is added into the exponent (`2 - 2^-12` is 2.0); at most
+    // it reaches infinity, 0x7c00.
     let half = (exp as u32) << 10;
-    sign | (half + ((man + 0x1000) >> 13)) as u16
+    let (kept, dropped) = (man >> 13, man & 0x1fff);
+    let up = u32::from(dropped > 0x1000 || (dropped == 0x1000 && kept & 1 != 0));
+    sign | (half + kept + up) as u16
+}
+
+#[cfg(test)]
+mod half_tests {
+    use super::{f32_to_half, half_to_f32};
+
+    /// Exactly halfway between two halves goes to the even one; above it, up.
+    #[test]
+    fn halfway_rounds_to_the_even_half() {
+        let ulp = 2f32.powi(-10);
+        assert_eq!(f32_to_half(1.0 + ulp / 2.0), 0x3c00);
+        assert_eq!(f32_to_half(1.0 + 1.5 * ulp), 0x3c02);
+        assert_eq!(f32_to_half(1.0 + ulp / 2.0 + 2f32.powi(-20)), 0x3c01);
+        assert_eq!(f32_to_half(2.0 - 2f32.powi(-12)), 0x4000);
+        assert_eq!(f32_to_half(65504.0), 0x7bff);
+        assert_eq!(f32_to_half(65520.0), 0x7c00);
+        assert_eq!(f32_to_half(-1.5), 0xbe00);
+    }
+
+    #[test]
+    fn nan_and_infinity_keep_their_kind_and_sign() {
+        assert_eq!(f32_to_half(f32::NAN) & 0x7e00, 0x7e00);
+        assert_eq!(f32_to_half(-f32::NAN) & 0xfe00, 0xfe00);
+        assert!(half_to_f32(f32_to_half(f32::NAN)).is_nan());
+        assert_eq!(f32_to_half(f32::INFINITY), 0x7c00);
+        assert_eq!(f32_to_half(f32::NEG_INFINITY), 0xfc00);
+    }
+
+    /// Every half goes back to itself.
+    #[test]
+    fn every_finite_half_round_trips() {
+        for h in 0..=u16::MAX {
+            if h & 0x7c00 == 0x7c00 {
+                continue;
+            }
+            assert_eq!(f32_to_half(half_to_f32(h)), h, "{h:#06x}");
+        }
+    }
 }

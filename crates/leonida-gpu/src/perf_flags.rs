@@ -833,15 +833,19 @@ pub(crate) fn bind_spare_trim() -> bool {
 /// compacted size once the card has built them
 /// (`LEONIDA_RT_COMPACT_PREBUILT`, `crate::rt`; `0` turns it off, `1` on).
 /// On by default on NVIDIA cards only: it was measured on no other, and one
-/// report elsewhere names a lost device on the Radeon RX 9000 series.
+/// report elsewhere names a lost device on the Radeon RX 9000 series. Not by
+/// default on an RTX 50 (Blackwell) either: the copies into the compacted
+/// ranges were reported to lose the device there too; `1` still turns it on.
 pub(crate) fn rt_compact_prebuilt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_default(
-        &ON,
-        "LEONIDA_RT_COMPACT_PREBUILT",
-        "prebuilt ray-tracing structures compacted",
-        leonida_shader::emit::host_nvidia,
-    )
+    env_default(&ON, "LEONIDA_RT_COMPACT_PREBUILT", "prebuilt ray-tracing structures compacted", || {
+        compact_prebuilt_by_default(leonida_shader::emit::host_nvidia(), crate::mfg::arch() == crate::mfg::Arch::Blackwell)
+    })
+}
+
+/// [`rt_compact_prebuilt`]'s default: an NVIDIA card older than the RTX 50.
+const fn compact_prebuilt_by_default(nvidia: bool, blackwell: bool) -> bool {
+    nvidia && !blackwell
 }
 
 /// Whether the cached table of bottom levels goes once obsolete for a second or
@@ -1273,6 +1277,15 @@ mod tests {
     use crate::cardmem::{CardMemory, CardSaid};
     use std::ffi::{OsStr, OsString};
     use std::sync::OnceLock;
+
+    /// Prebuilt compaction is on by default on NVIDIA cards but the RTX 50.
+    #[test]
+    fn prebuilt_compaction_defaults_off_on_blackwell_and_other_vendors() {
+        assert!(super::compact_prebuilt_by_default(true, false));
+        assert!(!super::compact_prebuilt_by_default(true, true));
+        assert!(!super::compact_prebuilt_by_default(false, false));
+        assert!(!super::compact_prebuilt_by_default(false, true));
+    }
 
     #[test]
     fn the_stage_switch_is_off_unless_asked_for() {

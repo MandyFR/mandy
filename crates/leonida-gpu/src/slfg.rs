@@ -973,6 +973,11 @@ static REFLEX_MODE: AtomicU32 = AtomicU32::new(u32::MAX);
 /// microseconds; 0 none.
 static CAP_US: AtomicU32 = AtomicU32::new(0);
 
+/// Reflex's frame limit for the shown-frame cap, in microseconds; 0 none.
+pub(crate) fn frame_limit_us() -> u32 {
+    CAP_US.load(Relaxed)
+}
+
 /// The shown-frame cap (`LEONIDA_FG_FRAME_CAP`) kept to the multiplier
 /// DLSS-G was switched to: Reflex's frame limit given again when it changes.
 /// Off (the default), nothing is done.
