@@ -82,10 +82,17 @@ pub enum Site {
     /// that is the player is taken out of a vehicle, and with what the title's own "the vehicle this ped is in"
     /// gives when the player's ped is set (`docs/gameinput.md`).
     PlayerVehicle,
+    /// A vehicle's transmission component from its entity id: `(id: u32) -> pointer or null`. Its gearbox is at
+    /// 10h: gear count +E4h, current gear +D4h, reverse gear +F4h (-1: none), first forward gear +F8h (from the
+    /// component, the 10h counted; read by ViceHook, 0x000NULL/vicehook src/gamefields.cpp, MIT).
+    VehTransmission,
+    /// A vehicle's drive component from its entity id: `(id: u32) -> pointer or null`. The engine is the object it
+    /// points to at +F0h: speed +34h, redline +70h, idle +74h (floats, radians a second).
+    VehDrive,
 }
 
 /// How many [`Site`]s there are.
-pub const SITES: usize = Site::PlayerVehicle as usize + 1;
+pub const SITES: usize = Site::VehDrive as usize + 1;
 
 /// The queue the title's own cheats are deferred to (`mov ecx, 4` in the pattern of [`Site::Defer`], whose
 /// stores are the closure's four words).
@@ -226,6 +233,25 @@ const PLACES: &[Place] = &[
         pattern: "56 57 48 83 EC 38 48 89 CE 48 8D 0D ?? ?? ?? ?? 48 89 F2 E8 ?? ?? ?? ?? 48 85 F6 0F 84 ?? ?? ?? ?? \
                   48 89 F1 E8 ?? ?? ?? ?? 84 C0 0F 85",
         takes: &[(Site::PlayerVehicle, Take::Rel { at: 12, next: 16 })],
+    },
+    Place {
+        what: "the getter of a vehicle's transmission component",
+        // The pool lookup by entity id (ViceHook's veh_trans): mov eax, ecx; and eax, 3E0000h; cmp eax, 40000h;
+        // jne; and ecx, 1FFFFh; imul ecx, [..]; mov rax, [..]; add ecx, 10h; movzx eax, word [rax + rcx*2];
+        // cmp rax, FFFFh; je; mov rcx, [..]; imul rax, [rcx + 108h]; add rax, [rcx + 100h]; ret. What the
+        // getters of the other components and kinds of entity share is left open.
+        pattern: "89 C8 25 00 00 3E 00 3D 00 00 04 00 75 3A ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? \
+                  83 C1 10 0F B7 04 48 ?? ?? ?? ?? ?? ?? 74 17 ?? ?? ?? ?? ?? ?? ?? \
+                  48 0F AF 81 08 01 00 00 48 03 81 00 01 00 00 C3",
+        takes: &[(Site::VehTransmission, Take::At(0))],
+    },
+    Place {
+        what: "the getter of a vehicle's drive component",
+        // The same lookup with 12h, 128h and 120h (ViceHook's veh_drive).
+        pattern: "89 C8 25 00 00 3E 00 3D 00 00 04 00 75 3A ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? \
+                  83 C1 12 0F B7 04 48 ?? ?? ?? ?? ?? ?? 74 17 ?? ?? ?? ?? ?? ?? ?? \
+                  48 0F AF 81 28 01 00 00 48 03 81 20 01 00 00 C3",
+        takes: &[(Site::VehDrive, Take::At(0))],
     },
 ];
 
