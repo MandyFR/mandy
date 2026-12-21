@@ -1,7 +1,7 @@
 # Playing together (F1 > Online)
 
 The Online tab opens or joins a session with other players: they appear in your world with their looks, moves,
-weapons and vehicles, and share the host's time, weather and traffic. The engine is Menyoo DX12's
+weapons and vehicles, and share the host's time and weather (not its traffic: `LEONIDA_ONLINE_TRAFFIC`). The engine is Menyoo DX12's
 ([credits](credits.md)), so its players and ours can meet.
 
 ## Starting
