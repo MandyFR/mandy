@@ -544,6 +544,11 @@ pub(crate) struct State {
     /// constants: per view heap, buffer, byte offset and length, the single
     /// slot. They go with the singles too.
     table_const_raw_srv: crate::host::FastMap<(usize, usize, u64, u64), u32>,
+    /// The views of tables' entries the list made at single slots
+    /// ([`Own::View`]): per view heap and slot, the count of changes
+    /// (`stage::seq`) each stands under ([`State::single_stands`]). They go
+    /// with the singles too.
+    single_stamps: crate::host::FastMap<(usize, u32), u64>,
     /// With `LEONIDA_TABLE_CONSTANTS_ONCE`, the scratch places of the list's
     /// tables' constants already filled, while no title write moved on in
     /// its order ([`constonce`]).
@@ -949,6 +954,7 @@ impl State {
         self.constant_places.clear();
         self.byte_views.clear();
         self.table_const_raw_srv.clear();
+        self.single_stamps.clear();
         self.constants_once.clear();
         self.constants_ended.clear();
         self.target_cache.clear();
@@ -3210,6 +3216,7 @@ impl State {
             constant_rows,
             byte_views,
             table_const_raw_srv,
+            single_stamps,
             constants_once,
             constants_ended,
             in_place_bytes,
@@ -3294,6 +3301,7 @@ impl State {
         *constant_rows = 0;
         byte_views.reuse();
         table_const_raw_srv.reuse();
+        single_stamps.reuse();
         constants_once.clear();
         constants_ended.clear();
         *in_place_bytes = 0;
@@ -7887,13 +7895,17 @@ impl State {
                 }
             },
             Some(view) => {
-                let index = match kept_as(Own::View) {
+                let index = match kept_as(Own::View).filter(|&index| self.single_stands((heap_key, index), &view)) {
                     Some(index) => index,
                     None => {
+                        // (Read before the view is made: a change told meanwhile
+                        // has it made again at the next walk.)
+                        let stamp = stage::seq();
                         let index = self.single(heap_key, host)?;
                         if let Some(resource) = host.make_held(index, &view) {
                             self.held.push(HeldResource(resource));
                         }
+                        self.single_stamps.insert((heap_key, index), stamp);
                         index
                     }
                 };
@@ -7909,6 +7921,26 @@ impl State {
                 Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
             }
         }
+    }
+
+    /// Whether the view of `view` the list made at its single slot `at` (by
+    /// view heap) shows what it names now: no change told since met it
+    /// (`stage::changed`). A staged view that a change meets is found gone by
+    /// the walk; one of the list's own, no change finds: it went on showing
+    /// the texture a streamed one had before its levels changed, beside draws
+    /// that show the new one. (`LEONIDA_SINGLE_VIEWS_FRESH`; adapted from a
+    /// GPL-3.0 port, see docs/credits.md.)
+    fn single_stands(&mut self, at: (usize, u32), view: &View) -> bool {
+        if !crate::perf_flags::single_views_fresh() {
+            return true;
+        }
+        let Some(stamp) = self.single_stamps.get_mut(&at) else { return true };
+        let now = crate::descriptor::stage::seq();
+        if now != *stamp && crate::descriptor::stage::view_met_since(*stamp, view) {
+            return false;
+        }
+        *stamp = now;
+        true
     }
 
     /// The single slot of the list's own that shows the `size` bytes of
@@ -10530,6 +10562,39 @@ mod picks_tests {
         println!(
             "bench_published_spans_vs_rebuild (80k slots, 6.4k copies, {PASSES} passes): naive_spans={naive_spans_us:.2} us/pass, cached_spans={cached_spans_us:.2} us/pass, take_put_1k={take_put_us:.2} us/pass, update_noop_1k={update_noop_us:.2} us/pass"
         );
+    }
+}
+
+#[cfg(test)]
+mod single_stands_tests {
+    use super::{State, View};
+
+    /// A shader view of the texture at `address`, a mip handle or memory.
+    fn view(address: u64) -> View {
+        let mut desc = [0; 16];
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        View::Placed(false, [3; 14], desc)
+    }
+
+    #[test]
+    fn a_change_of_its_texture_alone_ends_a_view_at_a_slot_of_the_list_s_own() {
+        use crate::descriptor::stage::{changed, seq};
+        let handle = crate::mips::HANDLE | (1 << 24) | 0x5E_0017;
+        let mut state = State::default();
+        // (One the list has no count for stands, as before.)
+        assert!(state.single_stands((7, 18), &view(handle)));
+        state.single_stamps.insert((7, 18), seq());
+        assert!(state.single_stands((7, 18), &view(handle)));
+        // Another handle's levels change: it stands, under the count now.
+        changed(handle + 1, handle + 2);
+        assert!(state.single_stands((7, 18), &view(handle)));
+        changed(handle, handle + 1);
+        assert!(!state.single_stands((7, 18), &view(handle)));
+        assert!(!state.single_stands((7, 18), &view(handle)), "until it is made again");
+        // Made again: it stands. Another heap's slot of that number is another's.
+        state.single_stamps.insert((7, 18), seq());
+        assert!(state.single_stands((7, 18), &view(handle)));
+        assert!(state.single_stands((9, 18), &view(handle)));
     }
 }
 

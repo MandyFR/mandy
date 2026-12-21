@@ -817,6 +817,13 @@ pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
     log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
 }
 
+/// Whether a change told after `stamp` met what `view` shows (its
+/// [`range`]): for a view a list made at a slot of its own, which no change
+/// finds ([`changed`]).
+pub(crate) fn view_met_since(stamp: u64, view: &View) -> bool {
+    range(view).is_some_and(|range| met_since(stamp, range))
+}
+
 /// [`met_since`] over the long log (`LEONIDA_STREAM_HISTORY`): a view whose
 /// stamp is more than [`MET_LOOK`] changes old counts as met, and is made
 /// again, rather than walking up to [`super::STREAM_HISTORY`] entries for

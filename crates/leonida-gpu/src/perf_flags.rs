@@ -1084,6 +1084,15 @@ pub(crate) fn mips_repair() -> bool {
     env_default_on(&ON, "LEONIDA_MIPS_REPAIR", "a texture that lacks mip levels takes them from a read of the whole texture")
 }
 
+/// Whether a view a list made at a slot of its own (no staged slot was free,
+/// or another thread was making it) is made again where what it shows
+/// changed since, a streamed texture's levels above all (`crate::draw`
+/// `State::single_stands`; on by default, `0` keeps it to the list's end).
+pub(crate) fn single_views_fresh() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_SINGLE_VIEWS_FRESH", "a list's own views are made again when their texture changed")
+}
+
 /// Whether a submission that finds the mip store's lock held passes its turn
 /// to trim the store rather than wait for it (`crate::mips`
 /// `trim_store_for_submission`; on by default, `0` waits, as before 2.0.5).
@@ -1394,7 +1403,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 51] = [
+        let flags: [(&str, fn() -> bool); 52] = [
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
             ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
@@ -1408,6 +1417,7 @@ mod tests {
             ("LEONIDA_HEAP_RETRY", super::heap_retry),
             ("LEONIDA_MIPS_KEEP_COMPLETE", super::mips_keep_complete),
             ("LEONIDA_MIPS_REPAIR", super::mips_repair),
+            ("LEONIDA_SINGLE_VIEWS_FRESH", super::single_views_fresh),
             ("LEONIDA_MIPS_TRIM_TRY", super::mips_trim_try),
             ("LEONIDA_WC_DEMAND_FAST", super::wc_demand_fast),
             ("LEONIDA_DESC_FAST", super::desc_fast),
