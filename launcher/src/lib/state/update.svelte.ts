@@ -4,7 +4,7 @@ import type { Config } from '../backend/types'
 import { t } from '../i18n/index.svelte'
 import type { Notify } from './notify'
 import type { UpdateState } from './playScreen'
-import { messageOf } from '../util'
+import { releaseError } from './releaseError'
 
 export interface UpdateDeps {
   commands: Pick<Commands, 'checkUpdate' | 'installUpdate'>
@@ -42,7 +42,7 @@ export class UpdateStore {
       const info = await this.#deps.commands.checkUpdate()
       this.#state = info.updateAvailable ? { kind: 'available', info } : { kind: 'up-to-date' }
     } catch (error) {
-      this.#state = { kind: 'failed', message: messageOf(error) }
+      this.#state = { kind: 'failed', message: releaseError(error) }
     }
   }
 
@@ -68,7 +68,7 @@ export class UpdateStore {
       })
       await this.#deps.commands.installUpdate(this.#deps.config().paths.leonidaExe)
     } catch (error) {
-      this.#state = { kind: 'failed', message: messageOf(error) }
+      this.#state = { kind: 'failed', message: releaseError(error) }
     } finally {
       unlisten?.()
     }
