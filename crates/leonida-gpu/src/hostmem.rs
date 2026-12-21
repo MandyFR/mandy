@@ -400,6 +400,7 @@ static PASS_UNSAID: AtomicBool = AtomicBool::new(false);
 pub(crate) fn second() {
     // The placed buffers' spares under pressure (`LEONIDA_HEAP_SPARE_TRIM`).
     crate::heaps::second();
+    crate::detile_gpu::trim_idle();
     // Where the card's memory goes (`LEONIDA_CARD_POOLS`).
     crate::cardsave::line();
     // The driver's shader cache out of the working set (`LEONIDA_DRIVER_CACHE_TRIM`).

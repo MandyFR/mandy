@@ -751,6 +751,10 @@ pub(crate) enum Op {
     /// this go ahead of the submission whose drain has it, and the slots
     /// showing the handle are made again after them.
     Shows { handle: u64, hosted: Arc<Hosted> },
+    /// One level detiled on the card (`crate::detile_gpu`, `LEONIDA_DETILE_GPU`)
+    /// into `subresource` of a change's texture: a pass writes its rows in
+    /// scratch memory, and the copy reads them there.
+    GpuUpload { into: Arc<Hosted>, subresource: u32, prepared: Box<crate::detile_gpu::Prepared> },
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
@@ -1462,9 +1466,7 @@ pub fn landed(into: Destination, ok: bool) {
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
-        if let Some(upload) = d.upload {
-            queue([upload]);
-        }
+        queue(d.gpu.into_iter().chain(d.upload));
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
         }
@@ -1589,6 +1591,8 @@ const PLACEMENT: u64 = 512;
 /// What a buffer's detiling made.
 struct Detiled {
     upload: Option<Op>,
+    /// Levels detiled on the card ([`Op::GpuUpload`]), queued with `upload`.
+    gpu: Vec<Op>,
     /// The upload memory's mapping, from the start of its buffer (the
     /// footprints' offsets are from there): null with no upload.
     base: *const u8,
@@ -1892,6 +1896,7 @@ fn detile(
     let _zone = leonida_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
         upload: None,
+        gpu: Vec::new(),
         base: std::ptr::null(),
         done: Vec::new(),
         misplaced: false,
@@ -1942,10 +1947,41 @@ fn detile(
             d.misplaced = true;
             continue;
         };
-        total = total.next_multiple_of(PLACEMENT);
-        f.Offset = total;
-        total += n;
+        f.Offset = 0;
         parts.push((level, slice, sub, f, rows, row_bytes, n));
+    }
+    // A level of a streaming thread's read that the card detiles
+    // (`crate::detile_gpu`) is not detiled here; one it does not take, or
+    // has no room for, is detiled here as before. The title's CPU reads of
+    // level 0 and the kept textures' hashes need the bytes on the CPU.
+    if wait && !cpu && !hashes && crate::detile_gpu::enabled() {
+        let mut cpu_parts = Vec::with_capacity(parts.len());
+        for part in parts {
+            let (level, slice, sub, f, rows, row_bytes, n) = part;
+            let m = &layout.mips[(level - shift) as usize];
+            let source = (|| {
+                if rows != m.height || row_bytes != u64::from(m.width) * u64::from(layout.desc.element_bytes) || f.Footprint.Depth != 1 {
+                    return None;
+                }
+                let (start, end) = place(layout, level - shift, slice);
+                let tiled = bytes.get(usize::try_from(start.checked_sub(offset)?).ok()?..usize::try_from(end.checked_sub(offset)?).ok()?)?;
+                crate::detile_gpu::prepare(layout, level - shift, tiled, f, n)
+            })();
+            match source {
+                Some(prepared) => {
+                    d.done.push((level, slice));
+                    add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+                    d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared: Box::new(prepared) });
+                }
+                None => cpu_parts.push(part),
+            }
+        }
+        parts = cpu_parts;
+    }
+    for part in &mut parts {
+        total = total.next_multiple_of(PLACEMENT);
+        part.3.Offset = total;
+        total += part.6;
     }
     if parts.is_empty() {
         return d;
@@ -1973,6 +2009,7 @@ fn detile(
         // The title's CPU reads level 0 ([`tight_level_zero`]): detiled once,
         // into its plain image, and its upload copied from there. It is kept
         // only once every other level of the slice is detiled too.
+        let clock = crate::detile_gpu::stats::clock();
         let mut cpu_image = None;
         let mut detile_parts = Vec::with_capacity(these.len());
         for &&(level, _, _, footprint, rows, row_bytes, n) in &these {
@@ -1992,6 +2029,7 @@ fn detile(
             add(NOT_DETILED, 1);
             continue;
         }
+        crate::detile_gpu::stats::cpu(these.iter().map(|p| u64::from(p.3.Footprint.RowPitch) * u64::from(p.4)).sum(), clock);
         for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
             d.done.push((level, slice));
             if hashes {
