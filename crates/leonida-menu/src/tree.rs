@@ -807,6 +807,39 @@ mod tests {
     }
 
     #[test]
+    fn the_bundled_mods_pages_sit_in_vehicles_and_the_others_under_mods() {
+        let _one = knobs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mod_page = |title: &str| crate::mods::ModPage {
+            title: title.into(),
+            items: vec![crate::mods::ModItem {
+                label: "On".into(),
+                help: String::new(),
+                kind: crate::mods::ModKind::Toggle(false),
+            }],
+        };
+        let alone = pages()[VEHICLE].items.len();
+        let submenus = |p: &Page| {
+            let to = |i: &Item| if let Kind::Submenu(to) = i.kind { Some((i.label, to)) } else { None };
+            p.items.iter().filter_map(to).collect::<Vec<_>>()
+        };
+        // In the order the mods loaded; Vehicles keeps its own order, after its first item.
+        crate::mods::set_pages(vec![mod_page("Speedometer"), mod_page("Mine"), mod_page("Autopilot")]);
+        let all = with_mods(pages(), true);
+        assert_eq!(all[VEHICLE].items.len(), alone + 2);
+        assert_eq!(all[VEHICLE].items[1].kind, Kind::Submenu(MODS + 3));
+        assert_eq!(all[VEHICLE].items[2].kind, Kind::Submenu(MODS + 1));
+        assert_eq!((all[MODS + 3].title, all[MODS + 1].title), ("Autopilot", "Speedometer"));
+        assert_eq!(submenus(&all[MODS]), [("Mine", MODS + 2)]);
+        assert!(all[MAIN].items.iter().any(|i| i.kind == Kind::Submenu(MODS)));
+        // With no other mod's page, the main page has no Mods item.
+        crate::mods::set_pages(vec![mod_page("Autopilot"), mod_page("Speedometer")]);
+        let all = with_mods(pages(), true);
+        assert_eq!(all[VEHICLE].items.len(), alone + 2);
+        assert!(all[MAIN].items.iter().all(|i| i.kind != Kind::Submenu(MODS)));
+        crate::mods::set_pages(vec![]);
+    }
+
+    #[test]
     fn the_whole_menu_is_searched_its_own_items_first() {
         assert!(search_all("  ").is_empty());
         let labels = |q: &str| search_all(q).iter().map(|i| i.label).collect::<Vec<_>>();
