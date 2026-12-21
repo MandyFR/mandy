@@ -1,13 +1,15 @@
 //! What the settings menu shows: which tab and section each option is in,
-//! the option the cursor is on and what a press does to it. How it all
-//! looks is the cards' (`super::cards`).
+//! the option the cursor is on, what is said of it and what a press does to
+//! it. What a row can be set to is `super::choices`'s; how it all looks is the
+//! cards' (`super::cards`).
 
-
-use leonida_game::settings::{Page, When};
+use leonida_game::settings::{Page, Target, When};
+use leonida_menu::settings::{Detail, Tone};
 
 use crate::modules::gameinput::mouse;
 
 use super::State;
+use super::choices::{self, Choices};
 use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, UP};
 
 /// Where the cursor is.
@@ -25,6 +27,24 @@ pub(super) struct Place {
     pub(super) pad: bool,
     /// What the mouse is over (lit there).
     pub(super) hover: Option<leonida_menu::settings::Spot>,
+    /// The slider the mouse holds, until it lets go.
+    pub(super) drag: Option<Drag>,
+    /// The start options changed in this run, with what each was at the start
+    /// (`super::extra::STARTS`): the ones that wait for the next start.
+    pub(super) started_with: std::collections::BTreeMap<usize, usize>,
+}
+
+/// A slider held by the mouse: its row, and the value the mouse is at.
+#[derive(Clone)]
+pub(super) struct Drag {
+    pub(super) tab: usize,
+    pub(super) row: usize,
+    /// The picture it was caught on: the menu's size may change under it (its
+    /// own slider does that).
+    pub(super) on: std::sync::Arc<super::cards::Laid>,
+    pub(super) slide: leonida_menu::settings::Slide,
+    /// To be taken at the next poll.
+    pub(super) to: Option<usize>,
 }
 
 /// A row of a tab: an option (an index into the state's) or one of the menu's own.
@@ -62,7 +82,7 @@ pub(super) enum Item {
 
 pub(super) struct Section {
     pub(super) title: &'static str,
-    items: Vec<Item>,
+    pub(super) items: Vec<Item>,
 }
 
 pub(super) struct Tab {
@@ -70,22 +90,51 @@ pub(super) struct Tab {
     pub(super) sections: Vec<Section>,
 }
 
-/// The tested options' places: tab, then its sections and their keys. A
-/// key that is not an option is passed over; `*` marks the menu's own rows, `=` a
+/// The options' places: tab, then its sections and their keys. Every page but
+/// the last holds what any player may want; what is technical, experimental or
+/// for finding a fault is on the last one. A key that is not an option is
+/// passed over; `*` marks the menu's own rows, `+` a start option, `=` a
 /// control's key.
 const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
-        "look.tab.display",
+        "look.tab.picture",
         &[
-            ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
-            ("look.section.image", &["gamma", "exposure", "no_vignette"]),
+            ("look.section.upscaler", &["upscaler", "upscaler_mode", "upscaler_sharpening"]),
+            ("look.section.smooth", &["frame_generation", "reflex", "frame_rate"]),
             (
                 "look.section.colors",
-                &["color_cine", "color_saturation", "color_contrast", "color_warmth", "color_tint", "color_tint_strength"],
+                &[
+                    "exposure", "color_cine", "color_saturation", "color_contrast", "color_warmth", "color_tint",
+                    "color_tint_strength",
+                ],
             ),
-            ("look.section.language", &["language"]),
-            ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*export", "*import", "*recommend", "picture_preset", "*restart"]),
+        ],
+    ),
+    (
+        "look.tab.quality",
+        &[
+            ("look.section.preset", &["*recommend", "*console", "+graphics_preset"]),
+            (
+                "look.section.detail",
+                &["texture_detail", "object_detail_distance", "grass_lod", "tree_quality", "particle_quality"],
+            ),
+            (
+                "look.section.light",
+                &[
+                    "directional_shadow_quality", "local_shadow_quality", "lighting_quality", "global_illumination_quality",
+                    "reflection_quality",
+                ],
+            ),
+            ("look.section.water", &["water_quality", "volumetrics_quality"]),
+            ("look.section.effects", &["motion_blur", "no_vignette"]),
+        ],
+    ),
+    (
+        "look.tab.display",
+        &[
+            ("look.section.output", &["+display_mode", "resolution", "+stretch"]),
+            ("look.section.menu", &["language", "*menu_size", "*menu_opacity", "*see", "trainer"]),
+            ("look.section.settings", &["*export", "*import", "*restart"]),
         ],
     ),
     (
@@ -94,7 +143,11 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+            ("look.section.pad", &["+controls", "+prompts"]),
+            (
+                "look.section.dualsense",
+                &["+ds_triggers", "+ds_trigger_strength", "+ds_haptics", "+haptics_gain", "+ds_lightbar"],
+            ),
         ],
     ),
     (
@@ -122,44 +175,40 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.puzzle", &["=left_stick_drag", "=right_stick_drag"]),
         ],
     ),
+    // The last tab: also where every option without a place of its own goes.
     (
-        "look.tab.hud",
+        "look.tab.advanced",
         &[
-            ("look.section.indicators", &["+advisor"]),
-            ("look.section.menu", &["*menu_size", "*menu_opacity", "*see", "trainer"]),
-        ],
-    ),
-    (
-        "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
-    ),
-    (
-        "look.tab.upscaling",
-        &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "dlss_rr"]),
+            ("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"]),
+            (
+                "look.section.generation",
+                &["frame_generator", "+fg_backend", "+mfg_unlocker", "frame_warp", "sync_interval"],
+            ),
+            (
+                "look.section.engine",
+                &["dlss_rr", "scaling_mode", "taa", "gamma", "motion_blur_limit", "motion_blur_scale"],
+            ),
             (
                 "look.section.neural",
                 &[
-                    "neural_rendering", "neural_intensity", "neural_tone", "neural_structure", "neural_skin", "neural_style",
-                    "neural_level",
+                    "neural_rendering", "neural_level", "neural_style", "neural_intensity", "neural_tone",
+                    "neural_structure", "neural_skin",
                 ],
             ),
-            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
-        ],
-    ),
-    (
-        "look.tab.frames",
-        &[
-            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
-            ("look.section.compat", &["+mfg_unlocker"]),
-            ("look.section.latency", &["reflex", "frame_warp"]),
-            ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
+            ("look.section.wide", &["hud_placement", "hud_scale"]),
+            ("look.section.start", &["+advisor"]),
         ],
     ),
 ];
 
-/// The untested options' tabs, by their keys.
-const UNTESTED_TABS: [&str; 4] = ["look.tab.quality", "look.tab.shadows", "look.tab.textures", "look.tab.water"];
+/// The option shown as a value of the console's row (PS5 Pro is the Series X
+/// with it), as the launcher shows it.
+pub(super) const IN_CONSOLE_ROW: &str = "picture_preset";
+
+/// The sections of the options the title reads whose effect here is not
+/// checked yet, by what they are of ([`untested_tab`]).
+const UNTESTED: [&str; 4] =
+    ["look.section.untested_other", "look.section.untested_shadows", "look.section.untested_textures", "look.section.untested_water"];
 
 fn untested_tab(key: &str) -> usize {
     if key.contains("shadow") || key.starts_with("rt_") {
@@ -237,7 +286,7 @@ pub(super) fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*console" {
                                 return Some(Item::Console);
                             }
-                            let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture)?;
+                            let o = find(k)?;
                             placed[o] = true;
                             Some(Item::Opt(o))
                         })
@@ -246,20 +295,22 @@ pub(super) fn tabs(s: &State) -> Vec<Tab> {
                 .collect(),
         })
         .collect();
-    // Tested options this layout does not name: under "Other" in the first tab.
-    let other: Vec<Item> = (0..s.opts.len())
-        .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture)
-        .map(Item::Opt)
-        .collect();
-    tabs[0].sections.push(Section { title: "look.section.other", items: other });
-    let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
+    // The options this layout does not name, in the last tab: the tested ones
+    // under "Other", the others by what they are of.
+    let mut other: Vec<Item> = Vec::new();
+    let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED.len()];
     for (o, opt) in s.opts.iter().enumerate() {
-        if opt.def.page == Page::Untested {
-            untested[untested_tab(opt.def.key)].push(Item::Opt(o));
+        if placed[o] || opt.def.key == IN_CONSOLE_ROW {
+            continue;
+        }
+        match opt.def.page {
+            Page::Picture => other.push(Item::Opt(o)),
+            Page::Untested => untested[untested_tab(opt.def.key)].push(Item::Opt(o)),
         }
     }
-    for (name, items) in UNTESTED_TABS.iter().zip(untested) {
-        tabs.push(Tab { name, sections: vec![Section { title: "look.section.untested", items }] });
+    if let Some(last) = tabs.last_mut() {
+        last.sections.push(Section { title: "look.section.other", items: other });
+        last.sections.extend(UNTESTED.iter().zip(untested).map(|(title, items)| Section { title, items }));
     }
     for t in &mut tabs {
         t.sections.retain(|s| !s.items.is_empty());
@@ -269,13 +320,13 @@ pub(super) fn tabs(s: &State) -> Vec<Tab> {
 }
 
 /// The sets of keys, in the order they are chosen from, and their names.
-const LAYOUTS: [(mouse::Profile, &str); 3] = [
+pub(super) const LAYOUTS: [(mouse::Profile, &str); 3] = [
     (mouse::Profile::Classic, "look.layout.classic"),
     (mouse::Profile::Modern, "look.layout.modern"),
     (mouse::Profile::Custom, "look.layout.custom"),
 ];
 
-fn layout_now() -> usize {
+pub(super) fn layout_now() -> usize {
     let now = mouse::profile();
     LAYOUTS.iter().position(|l| l.0 == now).unwrap_or(0)
 }
@@ -302,66 +353,142 @@ fn t(key: &str) -> &str {
     leonida_core::i18n::text(key)
 }
 
-/// The menu's share of a press: `act`, the actions pressed or repeating.
 /// How many values a row has and the index of the one it has, in the order
-/// the help lists them; none for a row whose value is not chosen here.
+/// they are shown; none for a row whose value is not chosen here.
 pub(super) fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
-    match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].shown() + 1, menu::index(s.opts[o].wanted))),
-        Item::Layout => Some((LAYOUTS.len(), layout_now())),
-        Item::Heap => {
-            let now = super::extra::asked().or(super::extra::heap().flatten());
-            Some((super::extra::HEAPS.len(), super::extra::HEAPS.iter().position(|&mb| Some(mb) == now).unwrap_or(0)))
-        }
-        Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
-        Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
-        Item::MenuSize => Some((menu::SIZES.len(), position(&menu::SIZES, menu::menu_size(s)))),
-        Item::MenuOpacity => Some((menu::OPACITIES.len(), position(&menu::OPACITIES, menu::menu_opacity(s)))),
-        Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
-        Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
-        _ => None,
+    if fixed(s, *item) {
+        return None;
     }
+    choices::of(s, *item).map(|c| (c.list.len(), c.at))
 }
 
 /// The row given its value `to`, an index as [`values_of`] counts.
 pub(super) fn set_to(s: &mut State, item: Item, to: usize) {
+    let Some(c) = choices::of(s, item) else { return };
+    let Some(raw) = c.list.get(to).map(|c| c.raw) else { return };
+    if to == c.at && c.own.is_none() {
+        return;
+    }
+    set_raw(s, item, raw);
+}
+
+/// The row given the value its own setter counts as `raw` ([`choices::Choice`]).
+fn set_raw(s: &mut State, item: Item, raw: usize) {
     match item {
         Item::Opt(o) => {
-            if menu::index(s.opts[o].wanted) != to && menu::offered(s, o, menu::pick(to)) {
+            if menu::index(s.opts[o].wanted) != raw && menu::offered(s, o, menu::pick(raw)) {
                 menu::player_picked(s, o);
-                menu::change(s, o, menu::pick(to));
+                menu::change(s, o, menu::pick(raw));
             }
         }
         Item::Layout => {
-            if to != layout_now()
-                && let Err(e) = mouse::set_profile(LAYOUTS[to].0)
+            if raw != layout_now()
+                && let Err(e) = mouse::set_profile(LAYOUTS[raw].0)
             {
                 s.menu.note = Some(leonida_core::i18n::format("look.key.failed", &[&t("look.layout.label"), &e]));
             }
         }
         Item::Heap => {
-            let mb = super::extra::HEAPS[to];
-            let now = super::extra::asked().or(super::extra::heap().flatten());
-            if Some(mb) != now && !super::extra::set_heap(mb) {
+            // (Past the sizes: "Auto", what the driver has while nothing was asked.)
+            if let Some(&mb) = super::extra::HEAPS.get(raw)
+                && !super::extra::set_heap(mb)
+            {
                 s.menu.note = Some(t("look.heap.refused").to_owned());
             }
         }
+        Item::Start(i) if super::extra::STARTS[i].key == "graphics_preset" => super::extra::toggle_performance_preset(s),
         Item::Start(i) => {
-            if super::extra::current(s, i) != to || super::extra::own_text(i).is_some() {
-                super::extra::set(s, i, to);
+            let was = super::extra::current(s, i);
+            super::extra::set(s, i, raw);
+            if !start_is_live(super::extra::STARTS[i].key) {
+                s.menu.look.started_with.entry(i).or_insert(was);
             }
         }
-        Item::See => menu::set_see(s, menu::SEES[to]),
-        Item::MenuSize => menu::set_menu_size(s, menu::SIZES[to]),
-        Item::MenuOpacity => menu::set_menu_opacity(s, menu::OPACITIES[to]),
-        Item::Console => {
-            if (to == 1) != menu::series_s(s) {
-                menu::switch_console(s);
-            }
-        }
-        Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
+        Item::See => menu::set_see(s, menu::SEES[raw]),
+        Item::MenuSize => menu::set_menu_size(s, menu::SIZES[raw]),
+        Item::MenuOpacity => menu::set_menu_opacity(s, menu::OPACITIES[raw]),
+        Item::Console => set_console(s, raw),
+        Item::KeyboardDriving => menu::set_keyboard_driving(s, raw != 0),
         Item::Restart | Item::Export | Item::Import | Item::Recommend | Item::KeyReset | Item::Bind(_) => {}
     }
+}
+
+/// The option of the picture preset, PS5 Pro.
+fn pro(s: &State) -> Option<usize> {
+    s.opts.iter().position(|o| o.def.key == IN_CONSOLE_ROW)
+}
+
+/// Whether the console is (or will be) the Series S: the one of the command
+/// line where that fixes it.
+fn on_series_s(s: &State) -> bool {
+    if menu::console_fixed() {
+        crate::console::current() == crate::console::Console::SeriesS
+    } else {
+        menu::series_s(s)
+    }
+}
+
+/// The console row's value: 0 the Series S, 1 the Series X, 2 the Series X with
+/// the PS5 Pro picture preset.
+pub(super) fn console_now(s: &State) -> usize {
+    if on_series_s(s) {
+        0
+    } else {
+        1 + usize::from(pro(s).is_some_and(|o| value_of(&s.opts[o]).is_some_and(|v| v != 0.0)))
+    }
+}
+
+/// The console row given its value `to` ([`console_now`]).
+fn set_console(s: &mut State, to: usize) {
+    if on_series_s(s) != (to == 0) {
+        if menu::console_fixed() {
+            s.menu.note = Some(t("look.console.cli").to_owned());
+            return;
+        }
+        menu::switch_console(s);
+    }
+    if let Some(o) = pro(s)
+        && s.opts[o].env.is_none()
+    {
+        menu::change(s, o, (to == 2).then_some(0));
+    }
+}
+
+/// Whether a row's value is fixed this run (by the environment or the command
+/// line): only told.
+pub(super) fn fixed(s: &State, item: Item) -> bool {
+    match item {
+        Item::Opt(o) => s.opts[o].env.is_some(),
+        Item::Start(i) => super::extra::fixed(i),
+        // (The Series X given there still has the PS5 Pro's picture to choose.)
+        Item::Console => menu::console_fixed() && on_series_s(s),
+        _ => false,
+    }
+}
+
+/// The values of a row that cannot be chosen, by their place in it: neural
+/// rendering's "on" where the run lacks what it needs (its status says what),
+/// the other console where the command line fixes it, more generated frames
+/// than there can be. Empty: all can.
+pub(super) fn dimmed(s: &State, item: Item, c: &Choices) -> Vec<bool> {
+    let out: Vec<bool> = match item {
+        Item::Opt(o) => {
+            let on = leonida_gpu::dlssnr::missing().and_then(|_| menu::neural_on(s.opts[o].def));
+            c.list
+                .iter()
+                .map(|x| {
+                    let pick = menu::pick(x.raw);
+                    (on.is_some() && pick == on) || !menu::offered(s, o, pick)
+                })
+                .collect()
+        }
+        Item::Console if menu::console_fixed() => {
+            let series_s = on_series_s(s);
+            c.list.iter().map(|x| (x.raw == 0) != series_s).collect()
+        }
+        _ => Vec::new(),
+    };
+    if out.contains(&true) { out } else { Vec::new() }
 }
 
 /// The cursor put on row `row` of tab `tab` (a click on its card), out of a
@@ -416,24 +543,8 @@ pub(super) fn wheel(s: &mut State, notches: i32) -> bool {
     moved
 }
 
-/// Where `now` is among `values` (the first where it is none of them).
-fn position(values: &[u8], now: u8) -> usize {
-    values.iter().position(|&v| v == now).unwrap_or(0)
-}
-
-/// The value of `values` a press goes to from `now`: the default on a reset, else the one before or after, going
-/// round.
-fn step_in(values: &[u8], now: u8, default: u8, reset: bool, back: bool) -> u8 {
-    if reset {
-        return default;
-    }
-    let n = values.len();
-    let at = position(values, now);
-    values[if back { (at + n - 1) % n } else { (at + 1) % n }]
-}
-
 /// Keyboard driving's default, on but with the Modern PC keys (0 off, 1 on).
-fn keyboard_driving_default() -> usize {
+pub(super) fn keyboard_driving_default() -> usize {
     usize::from(mouse::profile() != mouse::Profile::Modern)
 }
 
@@ -443,6 +554,57 @@ fn reset_keys(s: &mut State) {
         Ok(_) => t("look.key_reset.done").to_owned(),
         Err(e) => leonida_core::i18n::format("look.key.failed", &[&t("look.key_reset.label"), &e]),
     });
+}
+
+/// The row back to its default, where it has one and is not at it.
+fn reset_row(s: &mut State, item: Item) {
+    if fixed(s, item) {
+        return;
+    }
+    match item {
+        Item::Opt(o) => menu::change(s, o, None),
+        Item::Start(i) if super::extra::STARTS[i].key == "graphics_preset" => {
+            if super::extra::performance_backup_available(s) {
+                super::extra::restore_performance_preset(s);
+            }
+        }
+        _ => {
+            if let Some(c) = choices::of(s, item)
+                && let Some(d) = c.default
+            {
+                set_to(s, item, d);
+            }
+        }
+    }
+}
+
+/// Why a fixed row does not change.
+fn say_fixed(s: &mut State, item: Item) {
+    s.menu.note = Some(match item {
+        Item::Opt(o) => leonida_core::i18n::format("menu.note.fixed_by_env", &[&s.opts[o].def.env.unwrap_or("")]),
+        Item::Console => t("look.console.cli").to_owned(),
+        _ => t("look.start.fixed").to_owned(),
+    });
+}
+
+/// The row's value before or after the one it has, `back` or on: no further
+/// than either end of its values, past those that cannot be chosen; with two,
+/// Enter takes the other one.
+fn step_row(s: &mut State, item: Item, back: bool, enter: bool) {
+    let Some(c) = choices::of(s, item) else { return };
+    let n = c.list.len();
+    let faded = dimmed(s, item, &c);
+    let open = |to: &usize| !faded.get(*to).copied().unwrap_or(false);
+    let to = if n == 2 && (enter || c.control == leonida_menu::settings::Control::Switch) {
+        Some(1 - c.at.min(1))
+    } else if back {
+        (0..c.at).rev().find(open)
+    } else {
+        (c.at + 1..n).find(open)
+    };
+    if let Some(to) = to {
+        set_to(s, item, to);
+    }
 }
 
 /// The menu's share of a press: `act`, the actions pressed or repeating.
@@ -460,16 +622,12 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
         if act & CONFIRM != 0 {
-            for item in &list {
-                match *item {
-                    Item::Opt(o) if s.opts[o].env.is_none() => menu::change(s, o, None),
-                    // The mouse's rows with the rest of their tab.
-                    Item::Start(i) if super::extra::of_controls(i) && !super::extra::fixed(i) => super::extra::set(s, i, 0),
+            for &item in &list {
+                match item {
+                    // A set of keys goes with every key, which that row resets.
+                    Item::Layout => {}
                     Item::KeyReset => reset_keys(s),
-                    Item::KeyboardDriving if mouse::keyboard_driving_wanted() != (keyboard_driving_default() == 1) => {
-                        menu::set_keyboard_driving(s, keyboard_driving_default() == 1)
-                    }
-                    _ => {}
+                    _ => reset_row(s, item),
                 }
             }
             s.menu.look.ask_reset = false;
@@ -513,7 +671,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         s.menu.look.choosing = Some(now);
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
-        match list.get(at) {
+        match list.get(at).copied() {
             Some(Item::Export) => {
                 if act & CONFIRM != 0 {
                     s.menu.note = Some(super::share::export(s));
@@ -558,7 +716,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
-            Some(&Item::Bind(c)) => {
+            Some(Item::Bind(c)) => {
                 if act & CONFIRM != 0 {
                     menu::start_rebind(s, c);
                 } else if act & RESET != 0 {
@@ -566,141 +724,14 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     s.menu.note = Some(menu::bound_note(c, done));
                 }
             }
-            Some(Item::Heap) => {
-                if act & RESET == 0 {
-                    let now = super::extra::asked().or(super::extra::heap().flatten());
-                    let to = match now {
-                        Some(1024) if !back => 2048,
-                        Some(2048) if back => 1024,
-                        Some(mb @ (1024 | 2048)) => mb,
-                        _ => if back { 2048 } else { 1024 },
-                    };
-                    if Some(to) != now && !super::extra::set_heap(to) {
-                        s.menu.note = Some(t("look.heap.refused").to_owned());
-                    }
-                }
-            }
-            Some(&Item::Start(i)) if super::extra::STARTS[i].key == "graphics_preset" => {
-                if act & CONFIRM != 0 {
-                    super::extra::toggle_performance_preset(s);
-                } else if act & RIGHT != 0 {
-                    super::extra::apply_performance_preset(s);
-                } else if act & (RESET | LEFT) != 0 {
-                    super::extra::restore_performance_preset(s);
-                }
-            }
-            Some(&Item::Start(i)) if super::extra::fixed(i) => {
-                s.menu.note = Some(t("look.start.fixed").to_owned());
-            }
-            Some(&Item::Start(i)) => {
-                let n = super::extra::STARTS[i].values.len();
-                let now = super::extra::current(s, i);
-                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
-                super::extra::set(s, i, to);
-            }
-            Some(Item::See) => {
-                let now = menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(2);
-                let count = menu::SEES.len();
-                let to = if act & RESET != 0 {
-                    menu::SEE_DEFAULT
-                } else {
-                    menu::SEES[if back { (now + count - 1) % count } else { (now + 1) % count }]
-                };
-                menu::set_see(s, to);
-            }
-            Some(Item::MenuSize) => {
-                let to = step_in(&menu::SIZES, menu::menu_size(s), menu::SIZE_DEFAULT, act & RESET != 0, back);
-                menu::set_menu_size(s, to);
-            }
-            Some(Item::MenuOpacity) => {
-                let to = step_in(&menu::OPACITIES, menu::menu_opacity(s), menu::OPACITY_DEFAULT, act & RESET != 0, back);
-                menu::set_menu_opacity(s, to);
-            }
-            Some(Item::Console) if menu::console_fixed() => {
-                s.menu.note = Some(t("look.console.cli").to_owned());
-            }
-            Some(Item::Console) => {
-                if act & RESET == 0 || menu::series_s(s) {
-                    menu::switch_console(s);
-                }
-            }
-            Some(Item::KeyboardDriving) => {
-                let now = usize::from(mouse::keyboard_driving_wanted());
-                let to = if act & RESET != 0 { keyboard_driving_default() } else { 1 - now };
-                if to != now {
-                    menu::set_keyboard_driving(s, to != 0);
-                }
-            }
-            Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
-                Some(var) => s.menu.note = Some(leonida_core::i18n::format("menu.note.fixed_by_env", &[&var])),
-                None if act & RESET != 0 => menu::change(s, o, None),
-                None => {
-                    let count = s.opts[o].shown() + 1;
-                    let now = menu::index(s.opts[o].wanted);
-                    let step = |i: usize| if back { (i + count - 1) % count } else { (i + 1) % count };
-                    // Past what the row does not offer (XeSS frame generation's
-                    // 3x and up off Intel cards, `menu::offered`).
-                    let mut next = step(now);
-                    while next != now && !menu::offered(s, o, menu::pick(next)) {
-                        next = step(next);
-                    }
-                    menu::player_picked(s, o);
-                    menu::change(s, o, menu::pick(next));
-                }
-            },
+            Some(item) if fixed(s, item) => say_fixed(s, item),
+            Some(item) if act & RESET != 0 => reset_row(s, item),
+            Some(item) => step_row(s, item, back, act & CONFIRM != 0),
             None => {}
         }
     } else if act & BACK != 0 {
         menu::close(s);
     }
-}
-
-/// A line of the list as it is laid out.
-#[derive(Clone)]
-pub(super) enum Line {
-    Heading,
-    Row { label: String, value: String, values: Vec<String>, pending: bool },
-}
-
-/// What the menu shows, read from the state under its lock.
-#[derive(Clone)]
-pub(super) struct View {
-    pub(super) tab: usize,
-    pub(super) lines: Vec<Line>,
-    pub(super) picked: usize,
-    pub(super) help_text: String,
-    pub(super) options: Vec<(String, bool)>,
-    /// The option the cursor is on while a value is chosen from the list.
-    pub(super) choosing: Option<usize>,
-    pub(super) notes: Vec<String>,
-    pub(super) foot_note: Option<String>,
-    pub(super) pad: bool,
-    pub(super) ask_reset: bool,
-    pub(super) words: Words,
-}
-
-/// The look's own words in the language shown.
-#[derive(Clone)]
-pub(super) struct Words {
-    pub(super) reset_title: String,
-    pub(super) reset_text: String,
-    pub(super) yes: String,
-    pub(super) no: String,
-}
-
-fn upper(text: &str, chinese: bool) -> String {
-    if chinese { text.to_owned() } else { text.to_uppercase() }
-}
-
-fn heap_name(mb: Option<u32>) -> String {
-    match mb {
-        Some(mb) => format!("{mb} MiB"),
-        None => format!("512 MiB ({})", t("look.heap.driver_default")),
-    }
-}
-
-fn console_name(series_s: bool) -> &'static str {
-    if series_s { "Xbox Series S" } else { "Xbox Series X" }
 }
 
 /// Whether a start option (`super::extra::STARTS`) takes effect at once
@@ -714,337 +745,232 @@ pub(super) fn start_is_live(key: &str) -> bool {
         || (key == "vehicle_auto_center" && crate::vehicle::auto_center_hook_active())
 }
 
+/// A row's name.
+pub(super) fn label(s: &State, item: Item) -> String {
+    let key = match item {
+        Item::Opt(o) => return menu::setting_label(s.opts[o].def).to_owned(),
+        Item::Start(i) => return t(&format!("look.start.{}.label", super::extra::STARTS[i].key)).to_owned(),
+        Item::Bind(c) => return key_label(c),
+        Item::Console => "look.console.label",
+        Item::See => "look.see.label",
+        Item::MenuSize => "look.menu_size.label",
+        Item::MenuOpacity => "look.menu_opacity.label",
+        Item::Heap => "look.heap.label",
+        Item::Export => "look.share.export.label",
+        Item::Import => "look.share.import.label",
+        Item::Recommend => "recommend.row.label",
+        Item::Restart => "look.restart.label",
+        Item::KeyboardDriving => "controls.keyboard_driving.label",
+        Item::Layout => "look.layout.label",
+        Item::KeyReset => "look.key_reset.label",
+    };
+    t(key).to_owned()
+}
+
+/// What the button of a row that does something says, or the key bound.
+pub(super) fn action(s: &State, item: Item) -> Option<String> {
+    Some(match item {
+        Item::Export => t("look.share.export.value").to_owned(),
+        Item::Import => t("look.share.import.value").to_owned(),
+        Item::Recommend => t("recommend.row.value").to_owned(),
+        Item::Restart => t("look.restart.value").to_owned(),
+        Item::KeyReset => t("look.key_reset.value").to_owned(),
+        Item::Bind(c) if s.menu.rebind.is_some_and(|r| r.control == c) => t("look.key.waiting").to_owned(),
+        Item::Bind(c) => key_text(c),
+        _ => return None,
+    })
+}
+
+/// What a row does, in a plain sentence or two.
+fn about(s: &State, item: Item) -> String {
+    let key = match item {
+        Item::Opt(o) => return menu::setting_about(s.opts[o].def).to_owned(),
+        Item::Start(i) => return t(&format!("look.start.{}.about", super::extra::STARTS[i].key)).to_owned(),
+        Item::Export => return leonida_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
+        Item::Console => ["look.console.about_s", "look.console.about_x", "look.console.about_pro"][console_now(s)],
+        Item::See => "look.see.about",
+        Item::MenuSize => "look.menu_size.about",
+        Item::MenuOpacity => "look.menu_opacity.about",
+        Item::Heap => "look.heap.about",
+        Item::Import => "look.share.import.about",
+        Item::Recommend => "recommend.row.about",
+        Item::Restart => "look.restart.about",
+        Item::KeyboardDriving => "controls.about.keyboard_driving",
+        Item::Layout => "look.layout.about",
+        Item::KeyReset => "look.key_reset.about",
+        Item::Bind(_) => "look.key.about",
+    };
+    t(key).to_owned()
+}
+
+/// Whether a change of the row's value waits for the next start; none for a
+/// row that has no value.
+fn at_next_start(s: &State, item: Item) -> Option<bool> {
+    Some(match item {
+        Item::Opt(o) => matches!(s.opts[o].when(s.live), When::Start(_)),
+        Item::Start(i) => !start_is_live(super::extra::STARTS[i].key),
+        Item::Console | Item::Heap | Item::KeyboardDriving => true,
+        Item::See | Item::MenuSize | Item::MenuOpacity | Item::Layout | Item::Bind(_) => false,
+        Item::Export | Item::Import | Item::Recommend | Item::Restart | Item::KeyReset => return None,
+    })
+}
+
+/// Whether the row's value is not the one this run has: it waits for the next
+/// start.
+fn waits(s: &State, item: Item) -> bool {
+    match item {
+        Item::Opt(o) => {
+            let opt = &s.opts[o];
+            opt.env.is_none() && opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_))
+        }
+        Item::Start(i) => s.menu.look.started_with.get(&i).is_some_and(|&was| was != super::extra::current(s, i)),
+        Item::Console => {
+            let running = crate::console::current() == crate::console::Console::SeriesS;
+            on_series_s(s) != running || pro(s).is_some_and(|o| waits(s, Item::Opt(o)))
+        }
+        Item::Heap => super::extra::asked().is_some_and(|a| super::extra::heap() != Some(Some(a))),
+        Item::KeyboardDriving => mouse::keyboard_driving_wanted() != crate::vehicle::keyboard_driving(),
+        _ => false,
+    }
+}
+
+/// How many settings wait for the next start, over every tab.
+pub(super) fn waiting(s: &State) -> usize {
+    tabs(s).iter().flat_map(rows).filter(|&i| waits(s, i)).count()
+}
+
+/// What is known of a row: when it applies, its default, the size it gives.
+fn facts(s: &State, item: Item, c: Option<&Choices>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut fact = |key: &str, value: String| out.push((t(key).to_owned(), value));
+    if let Item::Opt(o) = item
+        && let Some(size) = render_size(s, &s.opts[o])
+    {
+        fact("look.fact.size", format!("{} \u{d7} {}", size.0, size.1));
+    }
+    if !fixed(s, item)
+        && let Some(later) = at_next_start(s, item)
+    {
+        fact("look.fact.applies", t(if later { "look.fact.next_start" } else { "look.fact.now" }).to_owned());
+    }
+    if let Some(name) = c.and_then(|c| c.list.get(c.default?)).map(|d| d.name.clone()) {
+        fact("look.fact.default", name);
+    }
+    out
+}
+
+/// How a row stands: what waits, what does not work here, what it needs.
+fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
+    let mut out: Vec<(String, Tone)> = Vec::new();
+    let mut say = |text: String, tone: Tone| {
+        if !text.trim().is_empty() {
+            out.push((text, tone));
+        }
+    };
+    if waits(s, item) {
+        say(t("look.status.waits").to_owned(), Tone::Warn);
+    }
+    match item {
+        Item::Opt(o) => {
+            let opt = &s.opts[o];
+            if let (Some((text, _)), Some(var)) = (&opt.env, opt.def.env) {
+                say(leonida_core::i18n::format("look.status.fixed", &[&format!("{var}={text}")]), Tone::Warn);
+            }
+            if unused(s, opt) {
+                let key = if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" };
+                say(t(key).to_owned(), Tone::Warn);
+            }
+            if s.manager.is_none() && opt.def.target.in_block() && !cfg!(test) {
+                say(t("menu.status.no_hooks").to_owned(), Tone::Warn);
+            }
+            if says_how_it_runs(opt.def.target) {
+                say(super::ours_status(opt.def.target), Tone::Info);
+            }
+            if opt.def.page == Page::Untested {
+                say(t("menu.page_about.untested").to_owned(), Tone::Info);
+            }
+        }
+        Item::Start(i) if super::extra::fixed(i) => {
+            say(leonida_core::i18n::format("look.status.fixed", &[&super::extra::STARTS[i].first.unwrap_or("")]), Tone::Warn);
+        }
+        Item::Console => {
+            if menu::console_fixed() {
+                say(t("look.console.cli").to_owned(), Tone::Info);
+            }
+            if console_now(s) == 2 && too_heavy(super::recommend::hardware().vram_mb) {
+                say(t("look.ps5_pro.memory").to_owned(), Tone::Warn);
+            }
+        }
+        Item::Heap => {
+            if super::extra::heap().is_none() {
+                say(t("look.heap.unknown").to_owned(), Tone::Info);
+            }
+            say(t("look.heap.admin").to_owned(), Tone::Info);
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The layer's options that can say how they run (which upscaler answers, what
+/// a missing file is), as far as a player has use for it.
+fn says_how_it_runs(target: Target) -> bool {
+    matches!(
+        target,
+        Target::Upscaler
+            | Target::FrameGeneration
+            | Target::FrameGenerator
+            | Target::Reflex
+            | Target::FrameWarp
+            | Target::RayReconstruction
+            | Target::NeuralRendering
+            | Target::NeuralLevel
+            | Target::TextureDetail
+            | Target::NvapiCvv
+    )
+}
+
+/// What stands on the right for the row picked: its name, what it does, what
+/// is known of it and how it stands; its values while one is chosen.
+#[derive(Clone)]
+pub(super) struct View {
+    pub(super) tab: usize,
+    /// The row picked, among the tab's.
+    pub(super) picked: usize,
+    pub(super) detail: Option<Detail>,
+    pub(super) foot_note: Option<String>,
+    pub(super) pad: bool,
+    pub(super) ask_reset: bool,
+}
+
 pub(super) fn view(s: &State) -> View {
-    let chinese = leonida_core::i18n::language().starts_with("zh");
     let tabs = tabs(s);
     let tab = s.menu.look.tab.min(tabs.len() - 1);
     let list = rows(&tabs[tab]);
-    let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
-    let console_words = [console_name(false).to_owned(), console_name(true).to_owned()];
-    let mut lines = Vec::new();
-    let mut picked = 0;
-    let mut n = 0;
-    let mut pending_any = false;
-    for section in &tabs[tab].sections {
-        lines.push(Line::Heading);
-        for item in &section.items {
-            if n == at {
-                picked = lines.len();
-            }
-            n += 1;
-            lines.push(match *item {
-                Item::Export => Line::Row {
-                    label: t("look.share.export.label").to_owned(),
-                    value: t("look.share.export.value").to_owned(),
-                    values: vec![t("look.share.export.value").to_owned()],
-                    pending: false,
-                },
-                Item::Import => Line::Row {
-                    label: t("look.share.import.label").to_owned(),
-                    value: t("look.share.import.value").to_owned(),
-                    values: vec![t("look.share.import.value").to_owned()],
-                    pending: false,
-                },
-                Item::Recommend => Line::Row {
-                    label: t("recommend.row.label").to_owned(),
-                    value: t("recommend.row.value").to_owned(),
-                    values: vec![t("recommend.row.value").to_owned()],
-                    pending: false,
-                },
-                Item::Restart => Line::Row {
-                    label: t("look.restart.label").to_owned(),
-                    value: t("look.restart.value").to_owned(),
-                    values: vec![t("look.restart.value").to_owned()],
-                    pending: false,
-                },
-                Item::KeyboardDriving => {
-                    let on = mouse::keyboard_driving_wanted();
-                    let pending = on != crate::vehicle::keyboard_driving();
-                    pending_any |= pending;
-                    Line::Row {
-                        label: t("controls.keyboard_driving.label").to_owned(),
-                        value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
-                        values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
-                        pending,
-                    }
-                }
-                Item::Layout => Line::Row {
-                    label: t("look.layout.label").to_owned(),
-                    value: t(LAYOUTS[layout_now()].1).to_owned(),
-                    values: LAYOUTS.iter().map(|l| t(l.1).to_owned()).collect(),
-                    pending: false,
-                },
-                Item::KeyReset => Line::Row {
-                    label: t("look.key_reset.label").to_owned(),
-                    value: String::new(),
-                    values: Vec::new(),
-                    pending: false,
-                },
-                Item::Bind(c) => {
-                    let value = if s.menu.rebind.is_some_and(|r| r.control == c) {
-                        t("look.key.waiting").to_owned()
-                    } else {
-                        key_text(c)
-                    };
-                    Line::Row { label: key_label(c), values: vec![value.clone()], value, pending: false }
-                }
-                Item::Heap => {
-                    let read = super::extra::heap();
-                    let pending = super::extra::asked().is_some_and(|a| Some(Some(a)) != read);
-                    pending_any |= pending;
-                    let shown = super::extra::asked().map(Some).or(read);
-                    Line::Row {
-                        label: t("look.heap.label").to_owned(),
-                        value: shown.map_or_else(|| t("look.heap.unknown").to_owned(), heap_name),
-                        values: super::extra::HEAPS.iter().map(|&mb| heap_name(Some(mb))).collect(),
-                        pending,
-                    }
-                }
-                Item::Start(i) => {
-                    let o = &super::extra::STARTS[i];
-                    let at = super::extra::current(s, i);
-                    let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
-                    Line::Row {
-                        label: t(&format!("look.start.{}.label", o.key)).to_owned(),
-                        value: super::extra::own_text(i).unwrap_or_else(|| values[at].clone()),
-                        values,
-                        pending: false,
-                    }
-                }
-                Item::MenuSize => Line::Row {
-                    label: t("look.menu_size.label").to_owned(),
-                    value: format!("{} %", menu::menu_size(s)),
-                    values: menu::SIZES.iter().map(|v| format!("{v} %")).collect(),
-                    pending: false,
-                },
-                Item::MenuOpacity => Line::Row {
-                    label: t("look.menu_opacity.label").to_owned(),
-                    value: format!("{} %", menu::menu_opacity(s)),
-                    values: menu::OPACITIES.iter().map(|v| format!("{v} %")).collect(),
-                    pending: false,
-                },
-                Item::See => Line::Row {
-                    label: t("look.see.label").to_owned(),
-                    value: format!("{} %", menu::see(s)),
-                    values: menu::SEES.iter().map(|v| format!("{v} %")).collect(),
-                    pending: false,
-                },
-                Item::Console => {
-                    let chosen = menu::series_s(s);
-                    let running = crate::console::current() == crate::console::Console::SeriesS;
-                    let pending = !menu::console_fixed() && chosen != running;
-                    pending_any |= pending;
-                    Line::Row {
-                        label: t("look.console.label").to_owned(),
-                        value: console_words[usize::from(chosen)].clone(),
-                        values: console_words.to_vec(),
-                        pending,
-                    }
-                }
-                Item::Opt(o) => {
-                    let opt = &s.opts[o];
-                    let label = menu::setting_label(opt.def).to_owned();
-                    match &opt.env {
-                        Some((text, v)) => {
-                            let text = with_most(opt, Some(*v), text.clone());
-                            Line::Row { label, value: text.clone(), values: vec![text], pending: false }
-                        }
-                        None => {
-                            let values: Vec<String> = std::iter::once(opt.display_text(None))
-                                .chain((0..opt.shown()).map(|i| opt.display_text(Some(i))))
-                                .collect();
-                            let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
-                            pending_any |= pending;
-                            let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
-                            let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
-                            Line::Row { label, value, values, pending }
-                        }
-                    }
-                }
-            });
+    let picked = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
+    let detail = list.get(picked).map(|&item| {
+        let c = choices::of(s, item);
+        let choosing = s.menu.look.choosing.filter(|_| c.is_some());
+        Detail {
+            title: label(s, item),
+            text: about(s, item),
+            facts: facts(s, item, c.as_ref()),
+            status: status(s, item),
+            choices: match (&c, choosing) {
+                (Some(c), Some(_)) => c.list.iter().map(|x| named_with_size(s, item, x)).collect(),
+                _ => Vec::new(),
+            },
+            chosen: choosing,
+            disabled: c.as_ref().map_or_else(Vec::new, |c| dimmed(s, item, c)),
+            reset: !fixed(s, item) && c.as_ref().is_some_and(Choices::changed),
         }
-    }
-    let (help_text, options, mut notes) = match list.get(at) {
-        Some(Item::Export) => (
-            leonida_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
-            Vec::new(),
-            vec![t("look.share.effect").to_owned()],
-        ),
-        Some(Item::Import) => (
-            t("look.share.import.about").to_owned(),
-            Vec::new(),
-            vec![t("look.share.effect").to_owned()],
-        ),
-        Some(Item::Recommend) => (
-            t("recommend.row.about").to_owned(),
-            Vec::new(),
-            vec![t("recommend.row.effect").to_owned()],
-        ),
-        Some(Item::Restart) => (
-            t("look.restart.about").to_owned(),
-            Vec::new(),
-            Vec::new(),
-        ),
-        Some(Item::KeyboardDriving) => (
-            t("controls.about.keyboard_driving").to_owned(),
-            vec![
-                (t("menu.choice.off").to_owned(), !mouse::keyboard_driving_wanted()),
-                (t("menu.choice.on").to_owned(), mouse::keyboard_driving_wanted()),
-            ],
-            Vec::new(),
-        ),
-        Some(Item::Layout) => (
-            t("look.layout.about").to_owned(),
-            LAYOUTS.iter().enumerate().map(|(i, l)| (t(l.1).to_owned(), i == layout_now())).collect(),
-            Vec::new(),
-        ),
-        Some(Item::KeyReset) => (t("look.key_reset.about").to_owned(), Vec::new(), Vec::new()),
-        Some(Item::Bind(_)) => (t("look.key.about").to_owned(), Vec::new(), Vec::new()),
-        Some(Item::Heap) => {
-            let read = super::extra::heap();
-            let mut notes = vec![t("look.heap.admin").to_owned()];
-            if read.is_none() {
-                notes.push(t("look.heap.unknown").to_owned());
-            }
-            if let Some(a) = super::extra::asked() {
-                notes.push(format!("\t{}", leonida_core::i18n::format("look.heap.asked", &[&heap_name(Some(a))])));
-            }
-            (
-                t("look.heap.about").to_owned(),
-                super::extra::HEAPS.iter().map(|&mb| (heap_name(Some(mb)), read == Some(Some(mb)))).collect(),
-                notes,
-            )
-        }
-        Some(&Item::Start(i)) => {
-            let o = &super::extra::STARTS[i];
-            let at = super::extra::current(s, i);
-            let mut notes = if start_is_live(o.key) {
-                Vec::new()
-            } else {
-                vec![t("look.console.next").to_owned()]
-            };
-            if super::extra::fixed(i) {
-                notes.push(leonida_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
-            }
-            (
-                t(&format!("look.start.{}.about", o.key)).to_owned(),
-                o.values.iter().enumerate().map(|(j, v)| (super::extra::name(v.1).to_owned(), j == at)).collect(),
-                notes,
-            )
-        }
-        Some(Item::MenuSize) => (
-            t("look.menu_size.about").to_owned(),
-            menu::SIZES.iter().map(|&v| (format!("{v} %"), v == menu::menu_size(s))).collect(),
-            Vec::new(),
-        ),
-        Some(Item::MenuOpacity) => (
-            t("look.menu_opacity.about").to_owned(),
-            menu::OPACITIES.iter().map(|&v| (format!("{v} %"), v == menu::menu_opacity(s))).collect(),
-            Vec::new(),
-        ),
-        Some(Item::See) => (
-            t("look.see.about").to_owned(),
-            menu::SEES.iter().map(|&v| (format!("{v} %"), v == menu::see(s))).collect(),
-            Vec::new(),
-        ),
-        Some(Item::Console) => {
-            let chosen = menu::series_s(s);
-            let running = crate::console::current() == crate::console::Console::SeriesS;
-            let mut notes = vec![t("look.console.next").to_owned()];
-            if menu::console_fixed() {
-                notes.push(t("look.console.cli").to_owned());
-            }
-            notes.push(format!("\t{}", leonida_core::i18n::format("menu.status.this_run", &[&console_name(running)])));
-            (
-                t("look.console.about").to_owned(),
-                vec![(console_words[0].clone(), !chosen), (console_words[1].clone(), chosen)],
-                notes,
-            )
-        }
-        Some(&Item::Opt(o)) => {
-            let opt = &s.opts[o];
-            // The default named for whose it is: the game's or the layer's.
-            let layer = opt.def.target.layer_default().is_some();
-            let short = leonida_core::i18n::text(if layer { "menu.value.default" } else { "menu.value.title" });
-            let shown = opt.display_text(None);
-            let whose = t(if layer { "look.default.layer_name" } else { "look.default.title_name" });
-            // "Default (Leonida): DLSS ...", the value known after a colon.
-            let detail = shown.strip_prefix(short).map(str::trim).and_then(|d| d.strip_prefix('(')).and_then(|d| d.strip_suffix(')'));
-            let default_text = match detail {
-                _ if opt.preset.is_some() => shown.clone(),
-                Some(d) if !d.is_empty() => format!("{whose}: {d}"),
-                _ => whose.to_owned(),
-            };
-            let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.shown()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
-            let mut notes = Vec::new();
-            if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
-                let (w, h) = output_size(s);
-                notes.push(leonida_core::i18n::format("look.res.output", &[&format!("{w} × {h}")]));
-                if unused(s, opt) {
-                    notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
-                }
-            }
-            if opt.def.target == leonida_game::settings::Target::PicturePreset {
-                if menu::series_s(s) {
-                    notes.push(t("look.ps5_pro.series_x").to_owned());
-                }
-                if too_heavy(super::recommend::hardware().vram_mb) {
-                    notes.push(t("look.ps5_pro.memory").to_owned());
-                }
-            }
-            match (&opt.env, opt.def.env) {
-                (Some((text, _)), Some(var)) => notes.push(leonida_core::i18n::format("menu.effect.env", &[&var, text])),
-                _ => {
-                    let when = opt.when(s.live);
-                    let soon = matches!(when, When::Now | When::Reset);
-                    let running = if opt.wanted != opt.running && !soon {
-                        leonida_core::i18n::format("menu.status.this_run", &[&opt.display_text(opt.running)])
-                    } else {
-                        super::ours_status(opt.def.target)
-                    };
-                    // A line after a tab: plain help under the pink note, in white.
-                    notes.push(format!("{}\t{running}", super::file::when_localized(when)));
-                }
-            }
-            if opt.env.is_none() {
-                // What the first value, the default, is.
-                let key = if opt.def.target.layer_default().is_some() { "look.default.layer" } else { "look.default.title" };
-                notes.push(format!("	{}", t(key)));
-            }
-            if s.manager.is_none() && opt.def.target.in_block() {
-                notes.push(t("menu.status.no_hooks").to_owned());
-            }
-            (menu::setting_about(opt.def).to_owned(), options, notes)
-        }
-        None => (String::new(), Vec::new(), Vec::new()),
-    };
-    if tabs[tab].sections.iter().any(|s| s.title == "look.section.untested") {
-        notes.push(format!("\t{}", t("menu.page_about.untested")));
-    }
-    let foot_note = match &s.menu.note {
-        Some(note) => Some(note.clone()),
-        None if pending_any => Some(t("look.pending_restart").to_owned()),
-        None => None,
-    };
-    View {
-        tab,
-        lines,
-        picked,
-        help_text,
-        options,
-        choosing: s.menu.look.choosing,
-        notes,
-        foot_note,
-        pad: s.menu.look.pad,
-        ask_reset: s.menu.look.ask_reset,
-        words: Words {
-            reset_title: upper(t("look.reset.title"), chinese),
-            reset_text: t("look.reset.text").to_owned(),
-            yes: upper(t("look.reset.yes"), chinese),
-            no: upper(t("look.reset.no"), chinese),
-        },
-    }
+    });
+    let foot_note = s.menu.note.clone().or_else(|| match waiting(s) {
+        0 => None,
+        1 => Some(t("look.waiting.one").to_owned()),
+        n => Some(leonida_core::i18n::format("look.waiting.many", &[&n])),
+    });
+    View { tab, picked, detail, foot_note, pad: s.menu.look.pad, ask_reset: s.menu.look.ask_reset }
 }
 
 /// Whether the PS5 Pro preset may be too heavy for a card of `vram_mb` MiB:
@@ -1090,49 +1016,51 @@ fn unused(s: &State, opt: &super::Opt) -> bool {
     }
 }
 
-/// A frame generation choice of `value` (frames generated to each, 1 for 2x),
-/// with what runs for it where Streamline takes less on this card: never 3x
-/// where it makes 2x.
-fn with_most(opt: &super::Opt, value: Option<f64>, text: String) -> String {
-    let most = (opt.def.key == "frame_generation").then(leonida_gpu::slfg::most_times).flatten();
-    match (value, most) {
-        (Some(v), Some(most)) if !menu::within_most(v, Some(most)) => {
-            leonida_core::i18n::format("look.fg.capped", &[&text, &most])
+/// The size the game's picture is computed at with the value the option has
+/// (none for an option that does not set it, or that does nothing now).
+fn render_size(s: &State, opt: &super::Opt) -> Option<(u32, u32)> {
+    if unused(s, opt) {
+        return None;
+    }
+    size_with(s, opt, value_of(opt).or_else(|| choices::default_value(opt))?)
+}
+
+/// The size the picture is computed at with `value` of the render scale or of
+/// the upscaler's mode.
+fn size_with(s: &State, opt: &super::Opt, value: f64) -> Option<(u32, u32)> {
+    let (w, h) = output_size(s);
+    match opt.def.key {
+        "scaling_mode" => {
+            let c = opt.def.choices.iter().find(|c| (c.value - value).abs() < 1e-4)?;
+            let (a, b) = c.text.split_once('/')?;
+            let (a, b): (f64, f64) = (a.parse().ok()?, b.parse().ok()?);
+            Some(((w as f64 * a / b).round() as u32, (h as f64 * a / b).round() as u32))
         }
-        _ => text,
+        "upscaler_mode" => {
+            let side = |x: u32| (((x as f64 * value) / 16.0).round() as u32 * 16).max(16);
+            Some((side(w), side(h)))
+        }
+        _ => None,
     }
 }
 
-/// The render size of a value of the render scale or of the upscaler's mode,
-/// after its name: "2/3 · 1280 × 720".
-fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> String {
-    let text = with_most(opt, pick.map(|i| opt.def.choices[i].value), text);
-    let (w, h) = output_size(s);
-    let size = match opt.def.key {
-        "scaling_mode" => {
-            let i = match pick {
-                Some(i) => Some(i),
-                None => opt.title.map(|v| v as usize),
+/// A value's name in the list it is chosen from: with the size it gives, where
+/// it sets one ("Quality · 1712 × 960").
+fn named_with_size(s: &State, item: Item, c: &choices::Choice) -> String {
+    let size = match item {
+        Item::Opt(o) => {
+            let opt = &s.opts[o];
+            let value = match menu::pick(c.raw) {
+                Some(i) => Some(opt.def.choices[i].value),
+                None => choices::default_value(opt),
             };
-            i.and_then(|i| opt.def.choices.get(i)).and_then(|c| {
-                let (a, b) = c.text.split_once('/')?;
-                let (a, b): (f64, f64) = (a.parse().ok()?, b.parse().ok()?);
-                Some(((w as f64 * a / b).round() as u32, (h as f64 * a / b).round() as u32))
-            })
-        }
-        "upscaler_mode" => {
-            let r = match &opt.env {
-                Some((_, v)) => *v,
-                None => pick.map_or(0.5, |i| opt.def.choices[i].value),
-            };
-            let side = |x: u32| (((x as f64 * r) / 16.0).round() as u32 * 16).max(16);
-            Some((side(w), side(h)))
+            value.and_then(|v| size_with(s, opt, v))
         }
         _ => None,
     };
     match size {
-        Some((a, b)) => format!("{text} · {a} × {b}"),
-        None => text,
+        Some((w, h)) => format!("{} \u{b7} {w} \u{d7} {h}", c.name),
+        None => c.name.clone(),
     }
 }
 
@@ -1148,6 +1076,81 @@ mod tests {
         assert_eq!(untested_tab("texture_distance_hd_models"), 2);
         assert_eq!(untested_tab("object_detail_distance"), 2);
         assert_eq!(untested_tab("lighting_quality"), 0);
+    }
+
+    /// What each tab of the menu held before its pages were put together (its
+    /// tested rows; the untested options are read from the table).
+    const BEFORE: &[&str] = &[
+        "*console", "+display_mode", "resolution", "frame_rate", "sync_interval", "gamma", "exposure", "no_vignette",
+        "color_cine", "color_saturation", "color_contrast", "color_warmth", "color_tint", "color_tint_strength",
+        "language", "+stretch", "*export", "*import", "*recommend", "picture_preset", "*restart", "+sensitivity",
+        "+invert_y", "+wheel_invert", "first_person", "+vehicle_auto_center", "*keyboard_driving", "+controls",
+        "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain", "*layout",
+        "*key_reset", "+advisor", "*menu_size", "*menu_opacity", "*see", "trainer", "+stream_budget", "+card_budget",
+        "*heap", "nvapi_cvv", "upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "dlss_rr",
+        "neural_rendering", "neural_intensity", "neural_tone", "neural_structure", "neural_skin", "neural_style",
+        "neural_level", "taa", "texture_detail", "+graphics_preset", "frame_generation", "frame_generator",
+        "+fg_backend", "+mfg_unlocker", "reflex", "frame_warp", "motion_blur", "motion_blur_limit",
+        "motion_blur_scale", "hud_placement", "hud_scale",
+    ];
+
+    /// The key a row had in the layout's notation.
+    fn notation(s: &State, item: Item) -> String {
+        match item {
+            Item::Opt(o) => s.opts[o].def.key.to_owned(),
+            Item::Start(i) => format!("+{}", super::super::extra::STARTS[i].key),
+            Item::Bind(c) => format!("={}", mouse::CONTROLS[c].key),
+            Item::Console => "*console".to_owned(),
+            Item::See => "*see".to_owned(),
+            Item::MenuSize => "*menu_size".to_owned(),
+            Item::MenuOpacity => "*menu_opacity".to_owned(),
+            Item::Heap => "*heap".to_owned(),
+            Item::Export => "*export".to_owned(),
+            Item::Import => "*import".to_owned(),
+            Item::Recommend => "*recommend".to_owned(),
+            Item::Restart => "*restart".to_owned(),
+            Item::KeyboardDriving => "*keyboard_driving".to_owned(),
+            Item::Layout => "*layout".to_owned(),
+            Item::KeyReset => "*key_reset".to_owned(),
+        }
+    }
+
+    /// Fewer tabs, and not one setting less: what the menu shows now is what
+    /// it showed, each once (the picture preset is the console row's PS5 Pro).
+    #[test]
+    fn no_setting_is_lost_with_the_tabs() {
+        let s = super::super::cards::tests::state(None);
+        let tabs = tabs(&s);
+        assert_eq!(tabs.len(), 6);
+        let mut now: Vec<String> = tabs.iter().flat_map(rows).map(|i| notation(&s, i)).collect();
+        now.push("picture_preset".to_owned());
+        let untested = s.opts.iter().filter(|o| o.def.page == Page::Untested).map(|o| o.def.key.to_owned());
+        let keys = mouse::CONTROLS.iter().map(|m| format!("={}", m.key));
+        let mut before: Vec<String> = BEFORE.iter().map(|k| (*k).to_owned()).chain(untested).chain(keys).collect();
+        now.sort_unstable();
+        before.sort_unstable();
+        assert_eq!(now, before);
+        assert!(!tabs.iter().any(|t| t.sections.iter().any(|s| s.title == "look.section.other")), "every tested one has its place");
+        // The console row does have the picture preset.
+        let c = choices::of(&s, Item::Console).expect("its values");
+        assert_eq!(c.list.last().map(|c| c.name.as_str()), Some("PS5 Pro"));
+    }
+
+    /// Every text of the menu's own is in the catalogs: none is shown as its key.
+    #[test]
+    fn every_row_and_section_has_its_words() {
+        let s = super::super::cards::tests::state(None);
+        for tab in tabs(&s) {
+            assert!(leonida_core::i18n::lookup(tab.name).is_some(), "{}", tab.name);
+            for section in &tab.sections {
+                assert!(leonida_core::i18n::lookup(section.title).is_some(), "{}", section.title);
+                for &item in &section.items {
+                    for text in [label(&s, item), about(&s, item)] {
+                        assert!(!text.is_empty() && !text.starts_with("look.") && !text.starts_with("setting."), "{text}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

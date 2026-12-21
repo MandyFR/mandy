@@ -152,13 +152,13 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "stream_budget",
         store: Store::Menu,
-        values: &[("", "menu.value.default"), ("2000", "2000 MB"), ("3000", "3000 MB"), ("4000", "4000 MB"), ("5000", "5000 MB"), ("6000", "6000 MB")],
+        values: &[("", "menu.choice.auto"), ("2000", "2000 MB"), ("3000", "3000 MB"), ("4000", "4000 MB"), ("5000", "5000 MB"), ("6000", "6000 MB")],
         first: Some("--stream-budget"),
     },
     Start {
         key: "card_budget",
         store: Store::Menu,
-        values: &[("", "menu.value.default"), ("4096", "4096 MB"), ("6144", "6144 MB"), ("8192", "8192 MB"), ("10240", "10240 MB"), ("12288", "12288 MB")],
+        values: &[("", "menu.choice.auto"), ("4096", "4096 MB"), ("6144", "6144 MB"), ("8192", "8192 MB"), ("10240", "10240 MB"), ("12288", "12288 MB")],
         first: Some("--card-budget"),
     },
     Start {
@@ -179,12 +179,6 @@ pub(super) fn start(key: &str) -> Option<usize> {
 /// A value's name as shown.
 pub(super) fn name(text: &'static str) -> &'static str {
     leonida_core::i18n::lookup(text).unwrap_or(text)
-}
-
-/// Whether a start option is one of `controls.ini`'s, which the layer holds
-/// and writes (`crate::modules::gameinput::mouse`).
-pub(super) fn of_controls(i: usize) -> bool {
-    matches!(STARTS[i].store, Store::Controls)
 }
 
 /// The value the layer holds of a `controls.ini` option, as it is written there.

@@ -19,6 +19,7 @@
 //! (`leonida_game::settings::When::Reset`).
 
 mod cards;
+mod choices;
 mod extra;
 mod file;
 mod look;
@@ -143,37 +144,6 @@ impl Opt {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
             },
-        }
-    }
-
-    /// Display text for the F10 overlay menu (localised, unlike [`Self::text`]).
-    fn display_text(&self, pick: Pick) -> String {
-        match pick {
-            Some(i) => display_choice(self.def.target, self.def.choices[i].text),
-            None if let Some(v) = self.preset => {
-                format!("PS5 Pro ({})", display_choice(self.def.target, &self.number(v)))
-            }
-            None if let Some(v) = self.auto => {
-                format!("{} ({})", display_choice(self.def.target, "auto"), self.number(v))
-            }
-            None if let Some(ours) = self.def.target.layer_default() => {
-                let default_word = leonida_core::i18n::text("menu.value.default");
-                let ours_label = match self.def.target {
-                    Target::Upscaler | Target::FrameGenerator => {
-                        leonida_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
-                    }
-                    _ => display_choice(self.def.target, ours),
-                };
-                format!("{default_word} ({ours_label})")
-            }
-            None => {
-                let title_word = leonida_core::i18n::text("menu.value.title");
-                let most = self.most(Free::now()).unwrap_or(f64::INFINITY);
-                match self.title.map(|v| v.min(most)) {
-                    Some(v) => format!("{title_word} ({})", self.number(v)),
-                    None => title_word.to_owned(),
-                }
-            }
         }
     }
 
@@ -604,7 +574,18 @@ fn display_choice(target: Target, text: &str) -> String {
         "blue" => Some("menu.choice.blue"),
         "violet" => Some("menu.choice.violet"),
         "rose" => Some("menu.choice.rose"),
+        "centered" => Some("menu.choice.centered"),
+        "screen edges" => Some("menu.choice.screen_edges"),
+        "style 1" | "style 2" | "style 3" => {
+            return leonida_core::i18n::format("menu.choice.style", &[&text.trim_start_matches("style ")]);
+        }
+        // Names, written as their makers do.
         "ps5-pro" => return "PS5 Pro".to_owned(),
+        "dlss" => return "DLSS".to_owned(),
+        "fsr" => return "FSR".to_owned(),
+        "dittosr" | "ditto" => return "DittoSR".to_owned(),
+        "mvfg" => return "MVFG".to_owned(),
+        "xefg" => return "XeFG".to_owned(),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| leonida_core::i18n::text(k).to_owned())

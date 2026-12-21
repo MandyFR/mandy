@@ -242,6 +242,8 @@ pub(super) fn switch_console(s: &mut State) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseAct {
     Move,
+    /// A move with the left button down.
+    Drag,
     Click,
     /// The wheel turned: notches, up positive.
     Wheel(i32),
@@ -261,11 +263,17 @@ pub fn mouse(act: MouseAct, fx: f32, fy: f32) -> bool {
     if !s.menu.open {
         return false;
     }
+    match act {
+        // (Held or not, the slider's value is given at the next poll.)
+        MouseAct::Drag if super::cards::drag(s, fx, fy) => return false,
+        MouseAct::Drag | MouseAct::Wheel(_) => {}
+        MouseAct::Move | MouseAct::Click => s.menu.look.drag = s.menu.look.drag.take().filter(|d| d.to.is_some()),
+    }
     let Some(at) = super::cards::point(fx, fy) else {
         return false;
     };
     match act {
-        MouseAct::Move => {
+        MouseAct::Move | MouseAct::Drag => {
             if super::cards::apply(s, act, &at).1 {
                 show(s);
             }
@@ -291,17 +299,19 @@ const MENU_KEYS: [u8; 1] = [0x70];
 /// The most clicks and wheel turns kept between two polls.
 const MOUSE_QUEUED_MAX: usize = 8;
 
-/// The clicks and wheel turns taken since the last poll, made.
+/// The clicks and wheel turns taken since the last poll, and the slider the
+/// mouse holds, made.
 fn mouse_queued(s: &mut State) {
     let queued = std::mem::take(&mut s.menu.mouse);
-    if queued.is_empty() || !s.menu.open {
+    if !s.menu.open {
         return;
     }
-    let mut changed = false;
+    let mut changed = super::cards::dragged(s);
     for (act, at) in &queued {
         changed |= super::cards::apply(s, *act, at).1;
     }
-    if changed {
+    // (A click on the way out closed it.)
+    if changed && s.menu.open {
         show(s);
     }
 }
@@ -637,6 +647,7 @@ pub(super) fn close(s: &mut State) {
     s.menu.review = None;
     s.menu.look.choosing = None;
     s.menu.look.ask_reset = false;
+    s.menu.look.drag = None;
     super::set_menu_open(false);
     s.menu.opened_with = None;
     s.menu.rebind = None;
