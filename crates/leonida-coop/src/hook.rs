@@ -12197,6 +12197,24 @@ fn apply_force_weather_with_precip(
     }
 }
 
+/// Leonida: the weather a session holds in this player's world, -1 for none.
+static COOP_HELD_WEATHER: AtomicI32 = AtomicI32::new(-1);
+
+/// The weather of the session's host, held until the session ends ([`release_coop_weather`]).
+fn hold_coop_weather(base: u64, rvas: &RvaTable, weather: i32, rain: f32) {
+    COOP_HELD_WEATHER.store(weather, Ordering::Relaxed);
+    apply_force_weather_with_precip(base, rvas, weather, weather, rain, true);
+}
+
+/// The session is over: the title's own weather goes on from the one the host had.
+fn release_coop_weather(base: u64, rvas: &RvaTable) {
+    let held = COOP_HELD_WEATHER.swap(-1, Ordering::Relaxed);
+    if held >= 0 && base > 0x10000 {
+        apply_force_weather_with_precip(base, rvas, held, held, 0.0, false);
+        apply_weather_intensity(base, rvas, 0.0);
+    }
+}
+
 /// Cleanly detaches a ped from its current vehicle seat via verified `fn_ped_detach_from_vehicle`
 /// (`0x4_0000_0000u64`) + `fn_clear_ped_tasks`, preventing destruction-while-seated glitches.
 fn detach_ped_from_vehicle(base: u64, rvas: &RvaTable, ped: u64) {
@@ -31156,6 +31174,7 @@ fn remove_guest_coop_objective_blip(base: u64, rvas: &RvaTable) {
 fn clear_all_coop_runtime_caches(base: u64, rvas: &RvaTable, local_ped: u64) {
     COOP_TRANSITION_SETTLE_TICKS.store(0, Ordering::Relaxed);
     COOP_TRANSITION_PINS_RELEASED.store(false, Ordering::Release);
+    release_coop_weather(base, rvas);
     COOP_HOST_DOOR_LAST_PEER_COUNT.store(0, Ordering::Relaxed);
     remove_guest_coop_objective_blip(base, rvas);
     if let Ok(mut et) = COOP_PEER_VEH_EXT_TIRES.lock() {
@@ -43053,14 +43072,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             apply_snow_coverage(base, rvas, want_snow);
         }
         if env.weather_id != weather_id || env.rain_level > 0.01 {
-            apply_force_weather_with_precip(
-                base,
-                rvas,
-                env.weather_id,
-                env.weather_id,
-                env.rain_level,
-                true,
-            );
+            hold_coop_weather(base, rvas, env.weather_id, env.rain_level);
         }
     } else {
         if let Some((h, m)) = actions.sync_clock
@@ -43077,7 +43089,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         if let Some(wid) = actions.sync_weather
             && wid != weather_id
         {
-            apply_force_weather_with_precip(base, rvas, wid, wid, 0.0, true);
+            hold_coop_weather(base, rvas, wid, 0.0);
         }
     }
 
@@ -50743,7 +50755,7 @@ fn apply_server_sync_world_cmd(
 ) {
     let (w_opt, clk_opt) = sanitize_server_world_sync(weather_idx, hour, minute);
     if let Some(w) = w_opt {
-        apply_force_weather_with_precip(base, rvas, w, w, 0.0, true);
+        hold_coop_weather(base, rvas, w, 0.0);
     }
     if let Some((h, m)) = clk_opt {
         if rvas.fn_clock_set_time != 0 {

@@ -47,9 +47,12 @@ moves you next to the host, and what you spend, lose or do counts. So before eac
 `online\saves-<date>` beside `settings.ini` (the five newest copies are kept). To go back: close the game, and put the
 content of that folder in place of the `saves` folder beside `settings.ini`.
 
-What the original engine allows and is refused here (`crates/leonida-coop/src/guard.rs`): a host or server setting
-your money or wanted level, giving effects, placing props or vehicles by command, pulling you across the map, and its
-story mode, which ends the guests' own missions. Missions are not played together.
+Of what a host, a player or a server sends, only what is named in `crates/leonida-coop/src/guard.rs` reaches the
+game: the players with their vehicles, shots and explosions, and the host's traffic, passers-by, time and weather
+(given back to the game when the session ends). Everything else the original engine does is left out: a host or
+server setting your money or wanted level, giving effects, placing props or vehicles by command, pulling you across
+the map, fading your screen or holding your camera, opening or locking doors, and its story mode, which ends the
+guests' own missions. Joining still takes you next to the host, once. Missions are not played together.
 
 ## The game's code
 
