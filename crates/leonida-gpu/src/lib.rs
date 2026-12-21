@@ -39,6 +39,7 @@ mod sparse;
 pub mod cardmem;
 mod cardwrite;
 mod hostmem;
+mod unnamed;
 mod copyshare;
 mod poolheap;
 mod ownedslab;

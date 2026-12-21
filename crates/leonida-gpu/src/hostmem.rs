@@ -402,6 +402,8 @@ pub(crate) fn second() {
     crate::heaps::second();
     // Where the card's memory goes (`LEONIDA_CARD_POOLS`).
     crate::cardsave::line();
+    // What no pool names, and how it grows (`LEONIDA_CARD_UNNAMED`).
+    crate::unnamed::second();
     // The driver's shader cache out of the working set (`LEONIDA_DRIVER_CACHE_TRIM`).
     crate::drivercache::start();
     let start = *START.get_or_init(Instant::now);
@@ -545,7 +547,7 @@ const MOST: usize = 200;
 /// `; `-separated part on the first line, every further part on a line of
 /// its own indented two spaces, and a part that would pass [`MOST`]
 /// continued, after the `, ` where it would, on a further indented line.
-fn continued(text: &str) -> String {
+pub(crate) fn continued(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + text.len() / 32);
     for (i, part) in text.split("; ").enumerate() {
         let mut width = 0;
