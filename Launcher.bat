@@ -28,7 +28,7 @@ if not defined PYW for %%P in (pythonw.exe) do set "PYW=%%~$PATH:P"
 if defined PYW (start "" "%PYW%" -I "%~dp0tools\leonida_launcher.py" && exit /b 0)
 echo Mandy 2 is out: the new launcher replaces this one. Download Mandy.exe from the releases page and run it.
 echo Your saves are not moved automatically: use Import saves in the new launcher.
-echo https://clearfieldswimming.com/leonida/mandy/releases/latest
-start "" "https://clearfieldswimming.com/leonida/mandy/releases/latest"
+echo https://github.com/MandyFR/mandy/releases/latest
+start "" "https://github.com/MandyFR/mandy/releases/latest"
 if not defined LEONIDA_NO_PAUSE pause
 exit /b 0

@@ -1,6 +1,6 @@
 # Setup, Quick Start & Save Migration Guide
 
-> **Important:** This repository (**Mandy**, `git.leonida.now/leonida/mandy`) contains **only** the open-source `leonida.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
+> **Important:** This repository (**Mandy**, `github.com/MandyFR/mandy`) contains **only** the open-source `leonida.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
 
 ---
 
@@ -12,7 +12,7 @@ To run the game, you need **two things**:
 
 > [!WARNING]
 > **Download a `...-FULL.zip` release package (not "Source code (zip)")!**
-> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://git.leonida.now/leonida/mandy/releases/latest) for a first install, or extract **`...-UPDATE.zip`** over an existing `Leonida\` folder to update without losing saves or caches.
+> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/MandyFR/mandy/releases/latest) for a first install, or extract **`...-UPDATE.zip`** over an existing `Leonida\` folder to update without losing saves or caches.
 
 Expected `Leonida\` folder layout:
 ```text
@@ -125,7 +125,7 @@ Leonida does not require an external launcher, but if you want to build and laun
    {
      "id": "leonida",
      "name": "Mandy",
-     "gitUrl": "https://git.leonida.now/leonida/mandy.git",
+     "gitUrl": "https://github.com/MandyFR/mandy.git",
      "dependencies": [
        { "name": "Git", "wingetId": "Git.Git", "check": "command:git" },
        { "name": "Visual Studio Build Tools (C++)", "wingetId": "Microsoft.VisualStudio.2022.BuildTools", "check": "vsbuildtools" },
@@ -136,7 +136,7 @@ Leonida does not require an external launcher, but if you want to build and laun
      ],
      "exe": "target\\release\\leonida.exe",
      "launchArgs": "run \"{gameExe}\" --execute",
-     "notes": "Mandy build of leonida (git.leonida.now/leonida/mandy). Not the original author's original leonida or another fork.",
+     "notes": "Mandy build of leonida (github.com/MandyFR/mandy). Not the original author's original leonida or another fork.",
      "recommended": {}
    }
    ```
