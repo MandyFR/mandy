@@ -53,40 +53,50 @@ pub(crate) struct MapPad {
 
 const PREFERRED: usize = 0x1_4000_0000;
 
+/// Code of the title known by its length and its FNV-1a, not by its bytes: none of them are kept here.
+struct Code {
+    len: usize,
+    fnv: u64,
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
 const MAP_MGR: usize = 0x074f_c260;
 const MAP_INPUT_HANDLER_VTABLE: usize = 0x061b_ae50;
 const MAP_UPDATE_ENTRY: usize = 0x0232_2ea0;
-const MAP_UPDATE_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
+const MAP_UPDATE_PROLOGUE: Code = Code { len: 8, fnv: 0x1d8c_6e68_bc55_19d1 };
 const MAP_BIND_INPUT: usize = 0x0232_3df0;
-const MAP_BIND_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40];
+const MAP_BIND_PROLOGUE: Code = Code { len: 7, fnv: 0xe38b_d9e4_3fe7_9752 };
 const MAP_UNBIND_INPUT: usize = 0x0232_2a20;
-const MAP_UNBIND_PROLOGUE: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x20];
-const MAP_UNBIND_CHECK: [u8; 10] = [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x83, 0x79, 0x48, 0x00];
+const MAP_UNBIND_PROLOGUE: Code = Code { len: 5, fnv: 0xfd28_db75_7896_511c };
+const MAP_UNBIND_CHECK: Code = Code { len: 10, fnv: 0x9034_bf2c_de76_5074 };
 const MAP_DTOR_ENTRY: usize = 0x0232_2dc0;
-const MAP_DTOR_PROLOGUE: [u8; 6] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28];
+const MAP_DTOR_PROLOGUE: Code = Code { len: 6, fnv: 0x8f01_0f00_e3b4_ee83 };
 const MAP_GET_CAM_SITE: usize = 0x0232_2ec3;
 const MAP_GET_CAM_TARGET: usize = 0x0232_4020;
 const MAP_CENTER_CURSOR_SITE: usize = 0x0232_3392;
 const MAP_ADD_TARGET_DELTA: usize = 0x022d_aac0;
-const MAP_ADD_TARGET_DELTA_PROLOGUE: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x60];
+const MAP_ADD_TARGET_DELTA_PROLOGUE: Code = Code { len: 5, fnv: 0xfd28_9b75_7895_e45c };
 const MAP_ZOOM_STEP_PIVOT: usize = 0x022d_af20;
-const MAP_ZOOM_STEP_PIVOT_PROLOGUE: [u8; 12] = [0x48, 0x83, 0xec, 0x28, 0x48, 0x83, 0xb9, 0xc0, 0x01, 0x00, 0x00, 0x00];
+const MAP_ZOOM_STEP_PIVOT_PROLOGUE: Code = Code { len: 12, fnv: 0xfa93_2c96_ef1a_9111 };
 const MAP_SCREEN_NORM_TO_WORLD: usize = 0x022d_a8c0;
-const MAP_SCREEN_NORM_TO_WORLD_PROLOGUE: [u8; 8] = [0x56, 0x48, 0x83, 0xec, 0x30, 0x48, 0x89, 0xce];
+const MAP_SCREEN_NORM_TO_WORLD_PROLOGUE: Code = Code { len: 8, fnv: 0xb43e_d17d_8b03_63e3 };
 const MAP_SET_INTERIOR_MODE: usize = 0x022d_a980;
-const MAP_SET_INTERIOR_MODE_PROLOGUE: [u8; 8] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48];
+const MAP_SET_INTERIOR_MODE_PROLOGUE: Code = Code { len: 8, fnv: 0x8cf4_98d8_9571_6b4e };
 const MAP_ON_DRAG_POST: usize = 0x022c_9be0;
-const MAP_ON_DRAG_POST_PROLOGUE: [u8; 8] = [0x56, 0x48, 0x83, 0xec, 0x40, 0xc4, 0xe2, 0x79];
+const MAP_ON_DRAG_POST_PROLOGUE: Code = Code { len: 8, fnv: 0x87c3_a7e0_3d34_13a5 };
 const MAP_SET_CURSOR_NORM: usize = 0x0232_46d0;
-const MAP_SET_CURSOR_NORM_PROLOGUE: [u8; 8] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x50, 0xc5];
+const MAP_SET_CURSOR_NORM_PROLOGUE: Code = Code { len: 8, fnv: 0x8e70_b5d8_96b3_eea5 };
 const MAP_INIT_CURSOR: usize = 0x0232_4060;
-const MAP_INIT_CURSOR_PROLOGUE: [u8; 8] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0x48, 0x89];
+const MAP_INIT_CURSOR_PROLOGUE: Code = Code { len: 8, fnv: 0x97c0_4175_ecde_1048 };
 const MAP_SET_CURSOR_ACTIVE: usize = 0x0232_40c0;
-const MAP_SET_CURSOR_ACTIVE_PROLOGUE: [u8; 8] = [0x48, 0x81, 0xc1, 0x59, 0x01, 0x00, 0x00, 0x45];
+const MAP_SET_CURSOR_ACTIVE_PROLOGUE: Code = Code { len: 8, fnv: 0xd409_b7cb_ab2e_8c2a };
 const MAP_MARK_PANNED: usize = 0x0232_4120;
-const MAP_MARK_PANNED_PROLOGUE: [u8; 8] = [0x38, 0x91, 0x5b, 0x01, 0x00, 0x00, 0x75, 0x01];
+const MAP_MARK_PANNED_PROLOGUE: Code = Code { len: 8, fnv: 0xd3c4_9951_e53a_6130 };
 const MAP_MGR_RESET_IDLE: usize = 0x022d_dfc0;
-const MAP_MGR_RESET_IDLE_PROLOGUE: [u8; 8] = [0xc7, 0x81, 0xb8, 0x04, 0x00, 0x00, 0x00, 0x00];
+const MAP_MGR_RESET_IDLE_PROLOGUE: Code = Code { len: 8, fnv: 0x2a40_95c8_0a98_75a9 };
 /// The map counts as open while its handler updated this recently.
 const MAP_UPDATE_STALE_US: u64 = 250_000;
 
@@ -228,12 +238,28 @@ fn image_size(base: usize) -> usize {
     }
 }
 
-fn bytes_match(base: usize, rva: usize, expected: &[u8]) -> bool {
-    if rva.saturating_add(expected.len()) > image_size(base) {
-        return false;
+/// The bytes there now, `None` when they are not the code expected.
+fn code_at(base: usize, rva: usize, expected: &Code) -> Option<Vec<u8>> {
+    if rva.saturating_add(expected.len) > image_size(base) {
+        return None;
     }
     // SAFETY: inside the mapped image, whose headers gave its size.
-    unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) == expected }
+    let now = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len) };
+    (fnv1a(now) == expected.fnv).then(|| now.to_vec())
+}
+
+fn bytes_match(base: usize, rva: usize, expected: &Code) -> bool {
+    code_at(base, rva, expected).is_some()
+}
+
+/// `callhook::hook_entry` on code checked by its [`Code`].
+///
+/// # Safety
+/// As `callhook::hook_entry`.
+unsafe fn hook_code(base: usize, rva: usize, expected: &Code, before: callhook::Before) -> Result<(), String> {
+    let now = code_at(base, rva, expected).ok_or("the code there differs")?;
+    // SAFETY: the caller's promise.
+    unsafe { callhook::hook_entry(base + rva, &now, before) }.map_err(|e| e.to_string())
 }
 
 #[repr(C, align(16))]
@@ -1075,22 +1101,22 @@ pub unsafe fn install(base: usize) {
     }
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the prologue.
-    if let Err(e) = unsafe { callhook::hook_entry(base + MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE, map_update_entered) } {
+    if let Err(e) = unsafe { hook_code(base, MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE, map_update_entered) } {
         BASE.store(0, Ordering::Release);
         tracing::warn!(error = %e, "mouse and keyboard: no mouse on the map (its update differs)");
         return;
     }
     // SAFETY: as above, each checked.
     unsafe {
-        if let Err(e) = callhook::hook_entry(base + MAP_BIND_INPUT, &MAP_BIND_PROLOGUE, map_bind_entered) {
+        if let Err(e) = hook_code(base, MAP_BIND_INPUT, &MAP_BIND_PROLOGUE, map_bind_entered) {
             tracing::warn!(error = %e, "mouse and keyboard: map bind hook not placed");
         }
         if bytes_match(base, MAP_UNBIND_INPUT, &MAP_UNBIND_CHECK)
-            && let Err(e) = callhook::hook_entry(base + MAP_UNBIND_INPUT, &MAP_UNBIND_PROLOGUE, map_unbind_or_dtor_entered)
+            && let Err(e) = hook_code(base, MAP_UNBIND_INPUT, &MAP_UNBIND_PROLOGUE, map_unbind_or_dtor_entered)
         {
             tracing::warn!(error = %e, "mouse and keyboard: map unbind hook not placed");
         }
-        if let Err(e) = callhook::hook_entry(base + MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE, map_unbind_or_dtor_entered) {
+        if let Err(e) = hook_code(base, MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE, map_unbind_or_dtor_entered) {
             tracing::warn!(error = %e, "mouse and keyboard: map destructor hook not placed");
         }
     }
@@ -1148,6 +1174,15 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FNV-1a's published values, and one changed bit is not the code expected.
+    #[test]
+    fn code_is_known_by_its_key() {
+        assert_eq!(super::fnv1a(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(super::fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(super::fnv1a(b"foobar"), 0x8594_4171_f739_67e8);
+        assert_ne!(super::fnv1a(b"foobar"), super::fnv1a(b"foobas"));
+    }
 
     #[test]
     fn swapped_buttons_ask_for_the_other_physical_button() {
