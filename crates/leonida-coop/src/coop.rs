@@ -1692,6 +1692,8 @@ struct ChatEntry {
     sender: String,
     text: String,
     created_ms: u64,
+    /// Leonida: the line's number (`leonida_hud.rs`).
+    number: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2760,10 +2762,12 @@ fn push_chat_locked(rt: &mut CoopRuntime, sender: String, text: String) {
         sender.trim().chars().take(24).collect()
     };
     let now_ms = coop_now_ms();
+    let number = next_chat_number();
     rt.chat_messages.push(ChatEntry {
         sender: clean_sender.clone(),
         text: clean_text.clone(),
         created_ms: now_ms,
+        number,
     });
     if rt.chat_messages.len() > MAX_ACTIVE_CHAT_LINES {
         let drop_n = rt.chat_messages.len() - MAX_ACTIVE_CHAT_LINES;
@@ -2773,6 +2777,7 @@ fn push_chat_locked(rt: &mut CoopRuntime, sender: String, text: String) {
         sender: clean_sender,
         text: clean_text,
         created_ms: now_ms,
+        number,
     });
     if rt.chat_history.len() > MAX_ACTIVE_CHAT_LINES {
         let drop_n = rt.chat_history.len() - MAX_ACTIVE_CHAT_LINES;
@@ -4075,6 +4080,8 @@ fn clear_hud_snapshot() {
     if let Ok(mut g) = COOP_HUD_SNAPSHOT.lock() {
         *g = None;
     }
+    // Leonida: `leonida_hud.rs`.
+    *HUD_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if let Ok(mut b) = COOP_TRANSPORT_TIER_BADGE.lock() {
         b.clear();
     }
@@ -4189,6 +4196,8 @@ fn build_session_pill_line(
 }
 
 fn publish_hud_snapshot_locked(rt: &mut CoopRuntime, now_ms: u64) {
+    // Leonida: for its own display (`leonida_hud.rs`).
+    publish_hud_view(rt, now_ms);
     let tier_badge = compute_transport_tier_badge_locked(rt);
     if let Ok(mut b) = COOP_TRANSPORT_TIER_BADGE.try_lock() {
         *b = tier_badge.clone();
@@ -22205,6 +22214,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
 }
 
 include!("../leonida_rx.rs");
+include!("../leonida_hud.rs");
 
 #[cfg(test)]
 mod tests {
