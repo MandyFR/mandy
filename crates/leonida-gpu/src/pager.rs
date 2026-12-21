@@ -238,6 +238,25 @@ fn stream_budget_of(asked: u64, process_budget: u64, physical: u64, fifths: impl
     third(process_budget, physical)
 }
 
+/// The WARN line of a budget `launch` asked for that is a quarter or more
+/// over the automatic one for this card, `auto` (bytes; 0: none, a card of
+/// 10 GiB or more): `None` where it is not, or where none was asked for. An
+/// asked-for budget always stands, and past what the card holds beside the
+/// rest, the system moves textures to the PC's memory: one player's 2600 MB on
+/// a 6 GB card, 1.5 GB over its target, ended at 2.3 fps (issue 3851).
+fn over_auto_line(launch: u64, auto: u64) -> Option<String> {
+    (launch != 0 && auto != 0 && launch >= auto + auto / 4).then(|| {
+        format!(
+            "streamed memory: the budget asked for at launch, {} MB, is well over the {} MB this card would get \
+             by itself; if the game slows down a lot after a while (the card's memory full, textures moved to the \
+             PC's), set it back to default (the launcher's streaming budget, the settings menu's stream_budget, \
+             or no --stream-budget)",
+            launch >> 20,
+            auto >> 20,
+        )
+    })
+}
+
 /// The process's card budget [`auto_stream_budget`] goes by, in bytes (0:
 /// no figures): the budget before a small card's margin
 /// (`crate::cardmem::Figures::unplanned`), so the margin does not lower the
@@ -306,6 +325,11 @@ fn lower_budget() {
             source
         );
         return;
+    }
+    if launch != 0
+        && let Some(line) = over_auto_line(launch, auto_stream_budget(0, process, physical))
+    {
+        tracing::warn!("{line}");
     }
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
@@ -1961,6 +1985,23 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    /// A budget asked for a quarter or more over the automatic one is said,
+    /// with both; one near it or under it, none asked for, and a card with no
+    /// automatic budget are not. The player's 6 GB card of issue 3851 is.
+    #[test]
+    fn a_budget_asked_well_over_the_automatic_one_is_said() {
+        let mb = |n: u64| n << 20;
+        let auto = stream_budget_of(0, mb(4857), 6 << 30, || false);
+        assert_eq!(auto, third(mb(4857), 6 << 30));
+        let line = over_auto_line(mb(2600), auto).expect("2600 MB on a 6 GB card");
+        assert!(line.contains("2600 MB") && line.contains(&format!("{} MB", auto >> 20)), "{line}");
+        assert!(over_auto_line(mb(1250), mb(1000)).is_some());
+        assert!(over_auto_line(mb(1249), mb(1000)).is_none());
+        assert!(over_auto_line(mb(500), mb(1000)).is_none());
+        assert!(over_auto_line(0, mb(1000)).is_none(), "none asked for");
+        assert!(over_auto_line(mb(2600), 0).is_none(), "a card with no automatic budget");
+    }
 
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
