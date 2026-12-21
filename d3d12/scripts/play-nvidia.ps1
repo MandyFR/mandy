@@ -2,5 +2,5 @@
 # which points to Mandy 2. Mandy 2 replaces it: nothing is started here.
 Write-Host "Mandy 2 is out: the new launcher replaces this one. Download Mandy.exe from the releases page and run it."
 Write-Host "Your saves are not moved automatically: use Import saves in the new launcher."
-Write-Host "https://clearfieldswimming.com/leonida/mandy/releases/latest"
+Write-Host "https://github.com/MandyFR/mandy/releases/latest"
 exit 1

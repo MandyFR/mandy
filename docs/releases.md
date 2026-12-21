@@ -1,6 +1,6 @@
 # Releases — which one do I download?
 
-Mandy releases are on this repository's [releases page](https://clearfieldswimming.com/leonida/mandy/releases). Each
+Mandy releases are on this repository's [releases page](https://github.com/MandyFR/mandy/releases). Each
 release holds:
 
 - **`mandy-win64.zip`**: the Mandy launcher (`mandy-launcher.exe`), the game's runtime (`leonida.exe`), the shipped

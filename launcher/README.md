@@ -18,11 +18,13 @@ generation during benchmarks. The history and notes are stored locally.
 
 ## Releases
 
-The updater (`src-tauri/src/updater.rs`) installs `mandy-win64.zip` from the latest release on Mandy's Forgejo, after
-checking it against `SHA256SUMS.txt`. When the Forgejo cannot be reached (no connection, a timeout, an HTTP 5xx; not an
-HTTP 404), the updater and the standalone install read the same release from GitHub instead (`MandyFR/mandy`, the
-`GITHUB_REPO` constant), with the same checks, and the update card says so. Attach the same two files to the release of
-the same tag on both. `scripts/make-release.ps1` makes them:
+GitHub (`MandyFR/mandy`, the `GITHUB_REPO` constant of `src-tauri/src/updater.rs`) is the one source for versions and
+checksums: the updater and the standalone install read the release's number, notes and `SHA256SUMS.txt` there and
+nowhere else. When GitHub cannot be reached, or refuses requests for now (its API answers 60 an hour per address), there
+is no update and the launcher says why. One launch asks it once. `mandy-win64.zip` comes from GitHub too; when GitHub
+does not give it, the mirror's file of the same tag is tried, and kept only with the SHA-256 of GitHub's
+`SHA256SUMS.txt`. A release exists for the players once it is on GitHub with both files.
+`scripts/make-release.ps1` makes them:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File launcher\scripts\make-release.ps1 `
@@ -39,4 +41,5 @@ powershell -ExecutionPolicy Bypass -File launcher\scripts\make-release.ps1 `
 - `SHA256SUMS.txt` is one line, `<sha256>  mandy-win64.zip`. The script prints the zip's size and SHA-256.
 - Before uploading, check the folder with the updater's own code:
   `$env:MANDY_RELEASE_DIR='<folder>'; cargo test --offline release_zip -- --ignored` (in `src-tauri`).
-- Then tag the version (`v2.0.0`) and attach both files to its release, on the Forgejo and on GitHub.
+- Then tag the version (`v2.0.0`) and attach both files to its release on GitHub. The mirror only needs the same
+  `mandy-win64.zip` under the same tag.

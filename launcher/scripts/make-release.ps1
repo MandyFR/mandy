@@ -148,4 +148,4 @@ Write-Host "Size    : $($zipItem.Length) bytes ($mib MiB)"
 Write-Host "SHA-256 : $hash"
 Write-Host "Sums    : $sumsPath"
 Write-Host ''
-Write-Host "Next: tag v$Version on Mandy's Forgejo and attach both files to its release: $AssetName and $ChecksumsName."
+Write-Host "Next: tag v$Version on Mandy's GitHub and attach both files to its release: $AssetName and $ChecksumsName. The launcher reads versions and checksums there only."

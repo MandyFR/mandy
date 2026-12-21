@@ -764,6 +764,19 @@ describe('version and update', () => {
     expect(alert).toHaveTextContent('Could not check for updates')
     expect(alert).toHaveTextContent('offline')
   })
+
+  test('GitHub out of reach: no update on offer, and a click says why', async () => {
+    const gone =
+      '[github-unreachable] GitHub cannot be reached. Try again later: Connecting to https://api.github.com/x'
+    await startPlain({ commands: { checkUpdate: () => Promise.reject(new Error(gone)) } })
+    await waitFor(() => expect(stores.update.state.kind).toBe('failed'))
+    expect(screen.queryByTestId('update-pill')).not.toBeInTheDocument()
+    await userEvent.setup().click(screen.getByRole('button', { name: 'v2.0.0' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('Could not check for updates')
+    expect(alert).toHaveTextContent("GitHub, where Mandy's versions are published, cannot be reached.")
+    expect(alert).not.toHaveTextContent('github-unreachable')
+  })
 })
 
 /**
