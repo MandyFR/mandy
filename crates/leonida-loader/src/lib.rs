@@ -52,7 +52,7 @@ pub use crash::{
 };
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
-pub use live_patch::patch_live;
+pub use live_patch::{branches_into, movable, patch_live};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};

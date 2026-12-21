@@ -48774,6 +48774,212 @@ mod prologue_key_tests {
     }
 }
 
+/// Leonida: placing a hook on code of our own.
+#[cfg(test)]
+mod place_hook_tests {
+    use super::*;
+
+    // Hand-written, not the title's: lea eax, [rcx+1]; add eax, 2; add eax, 3; add eax, 4;
+    // nop x2; ret. Fourteen bytes before the ret: f(x) = x + 10.
+    const CODE: [u8; 15] = [
+        0x8D, 0x41, 0x01, 0x83, 0xC0, 0x02, 0x83, 0xC0, 0x03, 0x83, 0xC0, 0x04, 0x90, 0x90, 0xC3,
+    ];
+    type F = extern "system" fn(u32) -> u32;
+
+    fn page(code: &[u8]) -> usize {
+        // SAFETY: a page of ours, filled and left mapped.
+        unsafe {
+            let mem = VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+            .cast::<u8>();
+            assert!(!mem.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), mem, code.len());
+            let _ = FlushInstructionCache(GetCurrentProcess(), mem.cast(), code.len());
+            mem as usize
+        }
+    }
+
+    fn bytes(at: usize) -> [u8; 15] {
+        // SAFETY: a page of `page`.
+        unsafe { *(at as *const [u8; 15]) }
+    }
+
+    fn call(at: usize, x: u32) -> u32 {
+        // SAFETY: `CODE` or what a hook made of it.
+        let f: F = unsafe { std::mem::transmute(at) };
+        f(x)
+    }
+
+    static TRAMP: AtomicUsize = AtomicUsize::new(0);
+
+    extern "system" fn detour(x: u32) -> u32 {
+        call(TRAMP.load(Ordering::Acquire), x) + 1000
+    }
+
+    #[test]
+    fn a_hook_goes_where_the_key_says_and_the_original_still_runs() {
+        let at = page(&CODE);
+        let key = PrologueKey::<14>::new("test_ok", prologue_fnv1a(&CODE[..14]));
+        let mut slot = None;
+        assert_eq!(call(at, 5), 15);
+        install_inline_hook_n(at, &key, detour as *const () as usize, &mut slot, &TRAMP)
+            .expect("placed");
+        assert_eq!(call(at, 5), 1015);
+        assert!(slot.is_some());
+    }
+
+    /// Without the check of the prologue, or that of its instructions, this writes over code it
+    /// does not know.
+    #[test]
+    fn other_code_is_left_alone() {
+        static NONE: AtomicUsize = AtomicUsize::new(0);
+        let to = detour as *const () as usize;
+        // Another build's code: one byte differs.
+        let mut other = CODE;
+        other[5] = 7;
+        let at = page(&other);
+        let key = PrologueKey::<14>::new("test_other_code", prologue_fnv1a(&CODE[..14]));
+        let mut slot = None;
+        assert!(install_inline_hook_n(at, &key, to, &mut slot, &NONE).is_err());
+        assert!(slot.is_none() && bytes(at) == other && call(at, 5) == 20);
+
+        // The expected bytes, but the last one cuts an instruction (add eax, 4 over 12 to 14).
+        let cut = [
+            0x8D, 0x41, 0x01, 0x83, 0xC0, 0x02, 0x83, 0xC0, 0x03, 0x90, 0x90, 0x90, 0x83, 0xC0,
+            0x04,
+        ];
+        // The expected bytes, but they read memory beside them (mov eax, [rip+8]).
+        let beside = [
+            0x8B, 0x05, 0x08, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3,
+        ];
+        for code in [cut, beside] {
+            let at = page(&code);
+            let key = PrologueKey::<14>::new("test_not_movable", prologue_fnv1a(&code[..14]));
+            assert!(install_inline_hook_n(at, &key, to, &mut slot, &NONE).is_err());
+            assert!(slot.is_none() && bytes(at) == code);
+        }
+        assert_eq!(NONE.load(Ordering::Relaxed), 0);
+    }
+
+    /// A call is redirected and given back; a call to something else is left alone.
+    #[test]
+    fn a_call_is_redirected_and_given_back() {
+        // At 0: sub rsp, 28h; call 20h; add rsp, 28h; ret. At 20h: `CODE`.
+        let mut code = [0xCCu8; 0x2F];
+        code[..4].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+        code[4..9].copy_from_slice(&call_bytes(0x20 - 9));
+        code[9..14].copy_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        code[0x20..].copy_from_slice(&CODE);
+        let at = page(&code);
+        extern "system" fn wrapper(x: u32) -> u32 {
+            x + 500
+        }
+        let to = wrapper as *const () as usize;
+        assert_eq!(call(at, 5), 15);
+        let h = patch_tail_jump_callsite("test_call", at + 4, at + 0x20, to).expect("redirected");
+        assert_eq!(call(at, 5), 505);
+        restore_callsite(&h);
+        assert_eq!(call(at, 5), 15);
+        assert!(patch_tail_jump_callsite("test_call_other", at + 4, at + 0x21, to).is_none());
+        assert_eq!(call(at, 5), 15);
+    }
+
+    /// The hooks' own places in the player's title: `LEONIDA_TITLE_EXE` names it (it is only
+    /// read). Says how many are good, and the names of those that are not; never a byte of it.
+    #[test]
+    #[ignore = "reads the player's own copy of the title"]
+    fn every_prologue_of_the_title_can_be_moved() {
+        let Some(path) = std::env::var_os("LEONIDA_TITLE_EXE") else {
+            println!("SKIP: LEONIDA_TITLE_EXE is not set");
+            return;
+        };
+        let file = std::fs::read(path).expect("the title's executable");
+        let r = trainer::RvaTable::leonida_embedded();
+        let mut bad = std::collections::BTreeMap::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut places = 0;
+        macro_rules! check {
+            ($($key:ident: $($rva:ident)+;)*) => {$($(
+                places += 1;
+                seen.insert($key.name);
+                if let Err(why) = in_file(&file, r.$rva, &$key) {
+                    bad.insert($key.name, format!("{}: {why}", stringify!($rva)));
+                }
+            )+)*};
+        }
+        check! {
+            CCONTROL_DISABLE_PROLOGUE: fn_ccontrol_disable_action;
+            CCONTROL_DISABLE_HARD_PROLOGUE: fn_ccontrol_disable_action_hard;
+            WEP_SEL_DISABLE_PROLOGUE: fn_set_ped_weapon_selection_enabled;
+            HIDE_WEP_PROLOGUE: fn_hide_ped_equipped_weapons;
+            SAFEHOUSE_STRIP_HANDLE_PROLOGUE: fn_remove_ped_weapons_of_type fn_remove_all_ped_weapons_of_category fn_hide_ped_weapon_for_cutscene;
+            SET_ALLOW_WEP_PROLOGUE: fn_set_allow_weapon_for_ped;
+            PED_ZONE_RESTRICTION_CHECK_PROLOGUE: fn_ped_zone_restriction_check;
+            CAN_EQUIP_INTERIOR_PROLOGUE: fn_can_ped_equip_in_interior;
+            PLAYER_ZONE_RESTRICT_ACCUM_PROLOGUE: fn_player_zone_restrict_accum;
+            PLAYER_ZONE_RESTRICT_UPDATE_PROLOGUE: fn_player_zone_restrict_update;
+            PLAYER_TARGETING_NOFIRE_ZONE_PROLOGUE: fn_player_targeting_nofire_zone_update;
+            DAMAGE_RESTRICT_ZONE_PROLOGUE: fn_is_pos_in_damage_restrict_zone;
+            CAN_ATTACKER_DAMAGE_VICTIM_PROLOGUE: fn_can_attacker_damage_victim;
+            IS_PED_FIRING_BLOCKED_PROLOGUE: fn_is_ped_firing_blocked;
+            CAN_PED_FIRE_WEAPON_PROLOGUE: fn_can_ped_fire_weapon;
+            SPATIAL_VOL_TEST_BIT_PROLOGUE: fn_spatial_vol_test_bit;
+            PED_MIN_HEALTH_FLOOR_PROLOGUE: fn_get_ped_min_health_floor;
+            PED_INJURED_THRESHOLD_PROLOGUE: fn_has_ped_injured_health_threshold;
+            PED_CLAMP_NEW_HEALTH_PROLOGUE: fn_clamp_ped_new_health;
+            PED_CAN_INCAP_PROLOGUE: fn_can_ped_be_incapacitated;
+            PED_ZONE_PLAYER_DMG_BLOCK_PROLOGUE: fn_ped_zone_player_dmg_block;
+            VEH_POPULATE_COLOR_STATE_PROLOGUE: fn_veh_populate_color_state;
+        }
+        println!("{} of {} prologues good, {places} places", seen.len() - bad.len(), seen.len());
+        assert!(bad.is_empty(), "{bad:#?}");
+        assert_eq!(seen.len(), 22);
+    }
+
+    /// Whether the hook of `key` could be placed at `rva` of the title in `file`: the key fits,
+    /// the bytes can be moved, and no branch of the function comes back into them.
+    fn in_file<const N: usize>(
+        file: &[u8],
+        rva: u64,
+        key: &PrologueKey<N>,
+    ) -> Result<(), String> {
+        let rva = usize::try_from(rva).map_err(|e| e.to_string())?;
+        if rva == 0 {
+            return Err("no address".into());
+        }
+        let u32_at = |at: usize| -> Option<usize> {
+            Some(u32::from_le_bytes(file.get(at..at + 4)?.try_into().ok()?) as usize)
+        };
+        let pe = u32_at(0x3C).ok_or("no PE header")?;
+        let sections = u32_at(pe + 4).ok_or("no PE header")? >> 16;
+        let table = pe + 24 + (u32_at(pe + 20).ok_or("no PE header")? & 0xFFFF);
+        let at = (0..sections)
+            .find_map(|i| {
+                let s = table + i * 40;
+                let (va, size, raw) = (u32_at(s + 12)?, u32_at(s + 16)?, u32_at(s + 20)?);
+                (va..va + size).contains(&rva).then(|| rva - va + raw)
+            })
+            .ok_or("outside the file")?;
+        let code: &[u8; N] = file
+            .get(at..at + N)
+            .and_then(|b| b.try_into().ok())
+            .ok_or("outside the file")?;
+        if !key.matches(code) {
+            return Err("other bytes than the key's".into());
+        }
+        leonida_loader::movable(code, rva)?;
+        let body = &file[at..file.len().min(at + 0x4000)];
+        if leonida_loader::branches_into(body, rva, 1..N) {
+            return Err("a branch of the function comes back into them".into());
+        }
+        Ok(())
+    }
+}
+
 struct ActiveInlineHookN<const N: usize> {
     target: usize,
     orig_bytes: [u8; N],
@@ -48805,6 +49011,8 @@ fn install_inline_hook_n<const N: usize>(
     if !expected_prologue.matches(&cur) {
         return Err("Target prologue bytes mismatch");
     }
+    // The key says the bytes are the expected ones, not that they run from the trampoline.
+    leonida_loader::movable(&cur, target)?;
     let tramp = unsafe {
         VirtualAlloc(
             std::ptr::null(),

@@ -5,11 +5,16 @@
 //! 14-byte jump) are written with every other thread of the process stopped, and only once none
 //! of them is between the first byte and the last: such a thread would go on in the middle of
 //! the new instruction. A thread at the first byte itself is fine, it runs the new code whole.
+//!
+//! [`movable`] tells whether a function's first bytes can run elsewhere, which a hook that keeps
+//! the original callable needs: a matching hash says they are the expected bytes, not that they
+//! can be moved.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
+use iced_x86::{Decoder, DecoderOptions, FlowControl};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_CONTROL_AMD64, FlushInstructionCache, GetThreadContext,
@@ -35,6 +40,53 @@ static STOPPING: Mutex<()> = Mutex::new(());
 
 pub(crate) fn one_at_a_time() -> MutexGuard<'static, ()> {
     STOPPING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether `code`, the first bytes of the function at `at`, can run from another address as they
+/// are: whole instructions that end at the last byte, none that jumps, calls or returns, none
+/// that names memory by its own address. `Err` says what stands in the way.
+pub fn movable(code: &[u8], at: usize) -> Result<(), &'static str> {
+    let mut decoder = Decoder::with_ip(64, code, at as u64, DecoderOptions::NONE);
+    if code.is_empty() {
+        return Err("no instruction");
+    }
+    while decoder.can_decode() {
+        let one = decoder.decode();
+        if one.is_invalid() {
+            // Also an instruction the last byte cuts.
+            return Err("they do not end with an instruction");
+        }
+        if one.flow_control() != FlowControl::Next {
+            return Err("one of them jumps, calls or returns");
+        }
+        if one.is_ip_rel_memory_operand() {
+            return Err("one of them addresses memory from where it is");
+        }
+    }
+    Ok(())
+}
+
+/// Whether an instruction of the function `body`, which starts at `at`, jumps to a byte of
+/// `within` (offsets from its start). Reads instructions one after the other up to the first run
+/// of padding: enough for a check made beforehand, on a file.
+pub fn branches_into(body: &[u8], at: usize, within: std::ops::Range<usize>) -> bool {
+    let mut decoder = Decoder::with_ip(64, body, at as u64, DecoderOptions::NONE);
+    while decoder.can_decode() {
+        let one = decoder.decode();
+        if one.is_invalid() || one.code() == iced_x86::Code::Int3 {
+            break;
+        }
+        if matches!(
+            one.flow_control(),
+            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
+        ) && (one.near_branch_target() as usize)
+            .checked_sub(at)
+            .is_some_and(|to| within.contains(&to))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Writes `new` over the bytes `old` at `target` while the title runs. On an error the code is
@@ -259,6 +311,42 @@ mod tests {
             FlushInstructionCache(GetCurrentProcess(), mem, code.len());
             mem as usize
         }
+    }
+
+    // Hand-written instructions, none of them from the title.
+    const SUB_RSP: [u8; 4] = [0x48, 0x83, 0xEC, 0x28];
+    const MOV_EAX_5: [u8; 5] = [0xB8, 5, 0, 0, 0];
+    const ADD_RSP: [u8; 4] = [0x48, 0x83, 0xC4, 0x28];
+
+    #[test]
+    fn whole_plain_instructions_are_movable_and_nothing_else_is() {
+        let plain = [&SUB_RSP[..], &MOV_EAX_5, &ADD_RSP].concat();
+        assert_eq!(movable(&plain, 0x1000), Ok(()));
+        for cut in [1, 2, 3, 5, 8, 10] {
+            assert!(movable(&plain[..cut], 0x1000).is_err(), "cut at {cut}");
+        }
+        let with = |last: &[u8]| movable(&[&SUB_RSP[..], last].concat(), 0x1000);
+        assert!(with(&[0x8B, 0x05, 1, 0, 0, 0]).is_err(), "mov eax, [rip+1]");
+        assert!(with(&[0x48, 0x8D, 0x0D, 1, 0, 0, 0]).is_err(), "lea rcx, [rip+1]");
+        assert!(with(&[0x74, 0x02]).is_err(), "je +2");
+        assert!(with(&[0xEB, 0x02]).is_err(), "jmp +2");
+        assert!(with(&[0xE8, 1, 0, 0, 0]).is_err(), "call +1");
+        assert!(with(&[0xFF, 0xD0]).is_err(), "call rax");
+        assert!(with(&[0xE3, 0x02]).is_err(), "jrcxz +2");
+        assert!(with(&[0xC3]).is_err(), "ret");
+        assert!(with(&[0x06]).is_err(), "no such instruction");
+        assert!(movable(&[], 0x1000).is_err());
+    }
+
+    #[test]
+    fn a_branch_back_into_the_first_bytes_is_found() {
+        // sub rsp, 28h; mov eax, 5; jmp to `to`; ret.
+        let with = |to: i8| {
+            [&SUB_RSP[..], &MOV_EAX_5, &[0xEB, (to - 11) as u8, 0xC3]].concat()
+        };
+        assert!(branches_into(&with(4), 0x1000, 1..9));
+        assert!(!branches_into(&with(0), 0x1000, 1..9), "its start");
+        assert!(!branches_into(&with(9), 0x1000, 1..9), "after them");
     }
 
     /// Fourteen bytes across a 16-byte line, changed back and forth under a thread that runs them:
