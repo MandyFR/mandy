@@ -471,8 +471,8 @@ fn joined_gradients_asked(value: Option<&str>) -> bool {
 }
 
 /// `digest` ([`rules_for`]) marked for a pixel program `LEONIDA_JOINED_GRADIENTS` may rewrite
-/// (`rewritten`: the switch on, and the program's code has an implicit-level sample and
-/// narrows its lanes, `gfx10::CodeFeatures::masked_implicit_samples`): every other program
+/// (`rewritten`: the switch on, and the program's code narrows its lanes,
+/// `gfx10::CodeFeatures::narrows_lanes`): every other program
 /// keeps its key, and those are prepared again only when the switch changes.
 fn joined_gradients_keyed(digest: [u8; 32], rewritten: bool) -> [u8; 32] {
     if !rewritten {
@@ -818,7 +818,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // scanned only with the switch on; a program that does not decode is marked).
     let joined = joined_gradients_on()
         && program.as_ref().is_none_or(|p| {
-            p.stage == crate::native::HwStage::Ps && crate::gfx10::scan_features(&p.patched_code()).masked_implicit_samples
+            p.stage == crate::native::HwStage::Ps && crate::gfx10::scan_features(&p.patched_code()).narrows_lanes
         });
     let digest = joined_gradients_keyed(digest, joined);
     // And `LEONIDA_RT_DEGENERATE_NORMAL` where the program's sites give the committed

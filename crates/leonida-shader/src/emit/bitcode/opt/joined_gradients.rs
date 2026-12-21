@@ -10,16 +10,23 @@
 //! layers), the gradient is undefined and the read can land on an unrelated level: a single
 //! pixel with a steep normal or a wrong colour, dark under a headlight.
 //!
-//! The rewrite finds every `sample` and `sampleBias` in a block a branch on a value that may
-//! differ between lanes (`UniformAnalysis`: not wave-uniform) leaves to some lanes only. The
-//! nearest block above it that no such branch leaves out is where every lane of the quad runs;
-//! there the coordinates are made again from the same terms (pure arithmetic only: no phi of
-//! the branch, no memory read) and their fine derivatives taken. The read becomes a read by
+//! The rewrite finds every `sample` and `sampleBias` in a block that a branch on a pixel's own
+//! value, not wave-uniform (`UniformAnalysis`), leaves to some lanes of a quad only. The nearest
+//! block above it that no such branch leaves out is where every lane of the quad runs; there
+//! the coordinates are made again from the same terms and their fine derivatives taken. Made
+//! again: pure arithmetic; the phi of a two-way choice, as a `select` on the branch's
+//! condition; and reads of memory the program does not write (a view without the UAV flag, or
+//! any view of a program that stores to no buffer) at a given place (raw and typed buffers,
+//! constants, `textureLoad`, `sampleLevel`), which give the same value there. Not: a loop's phi, a derivative, an implicit read. The read becomes a read by
 //! gradients (`sampleGrad`) with those, in its own branch, with the same view, sampler,
 //! offsets and clamp; a bias becomes the gradients scaled by `2^bias`. Where every lane of the
 //! quad is in the branch the gradients are those of the same values, as before; where it is
 //! not they are now defined. A read whose coordinates cannot be made again above the branch,
 //! or whose view's shape is not known, is left as it is.
+//!
+//! The derivatives (`DerivCoarse`/`DerivFine`) and quad reads (`quadReadLaneAt` at a fixed
+//! lane, `quadOp`) of those blocks, such as the ones a material's own level choice is made of,
+//! move to that block above too, on their operand made again there, when it can be.
 
 use super::pressure::post_dominators;
 use super::*;
@@ -35,7 +42,12 @@ const FINE: [u32; 2] = [85, 86];
 /// `dx.op.unary` `Exp` (base 2).
 const EXP2: u32 = 21;
 /// The most instructions made again for the coordinates of one read.
-const MOST_MADE: usize = 96;
+const MOST_MADE: usize = 192;
+/// Reads of memory the program does not write (a view without the UAV flag, or any view when
+/// the program stores to no buffer) that are made again above a branch too: the same place
+/// gives the same value there.
+const READS: [&str; 5] =
+    ["dx.op.rawBufferLoad.", "dx.op.bufferLoad.", "dx.op.textureLoad.", "dx.op.sampleLevel.", "dx.op.cbufferLoadLegacy."];
 
 /// The gradient components of a view of DXIL resource kind `kind`: 1D and 1D arrays take
 /// one, 2D and 2D arrays two, 3D, cubes and cube arrays three; other kinds take no sample.
@@ -337,6 +349,19 @@ impl Module {
         }
     }
 
+    /// Whether `view` is an annotated handle of a view the program cannot write (no UAV flag,
+    /// bit 12 of the first property word).
+    fn read_only_view(&self, view: V) -> bool {
+        let V::Inst(h) = view else { return false };
+        let Op::Call(f, args) = &self.insts[h as usize].op else { return false };
+        if self.funcs[*f as usize].name != "dx.op.annotateHandle" {
+            return false;
+        }
+        let Some(&V::Const(p)) = args.get(2) else { return false };
+        let Const::Aggregate(fields) = &self.consts[p as usize].1 else { return false };
+        fields.first().is_some_and(|&k| matches!(self.consts[k as usize].1, Const::Int(w) if w & 0x1000 == 0))
+    }
+
     /// The implicit-level reads of the split blocks.
     fn split_reads(&self, reached: &[bool], split: &[bool]) -> Vec<Read> {
         let mut reads = Vec::new();
@@ -360,9 +385,35 @@ impl Module {
         reads
     }
 
+    /// The derivatives (`DerivCoarse`/`DerivFine`) and quad reads (`quadReadLaneAt` at a fixed
+    /// lane, `quadOp`) of the split blocks, in the order of the dominator tree: each takes its
+    /// value from lanes a split quad has not run.
+    fn split_quad_ops(&self, tree: &Tree, split: &[bool]) -> Vec<(usize, u32)> {
+        let mut ops = Vec::new();
+        for &b in tree.order.iter().filter(|&&b| split[b]) {
+            for &id in &self.blocks[b].body {
+                let Op::Call(f, args) = &self.insts[id as usize].op else { continue };
+                let name = self.funcs[*f as usize].name.as_str();
+                let code = args.first().and_then(|&a| self.int_k(a)).map(|k| k.1);
+                let fixed = |n: usize| args.get(n).is_some_and(|&a| self.int_k(a).is_some());
+                let quad = match code {
+                    Some(83..=86) => name.starts_with("dx.op.unary."),
+                    Some(122) => name.starts_with("dx.op.quadReadLaneAt.") && fixed(2),
+                    Some(123) => name.starts_with("dx.op.quadOp.") && fixed(2),
+                    _ => false,
+                };
+                if quad && args.len() >= 2 {
+                    ops.push((b, id));
+                }
+            }
+        }
+        ops
+    }
+
     /// `v` available at the end of block `at`: itself when it is made in a block that dominates
     /// `at`, otherwise made again there from such values, through pure instructions only
     /// ([`speculable_call`]; no phi, no memory). `None` when it cannot be.
+    #[allow(clippy::too_many_arguments)]
     fn made_at(
         &mut self,
         at: usize,
@@ -371,6 +422,7 @@ impl Module {
         tree: &Tree,
         made: &mut HashMap<(usize, V), V>,
         budget: &mut usize,
+        loads: bool,
     ) -> Option<V> {
         let V::Inst(i) = v else { return Some(v) };
         let h = *home.get(i as usize)?;
@@ -385,6 +437,9 @@ impl Module {
         }
         *budget = budget.checked_sub(1)?;
         let Inst { ty, op } = self.insts[i as usize].clone();
+        if let Op::Phi(incoming) = &op {
+            return self.made_choice(at, i, h, incoming, home, tree, made, budget, loads);
+        }
         let pure = match &op {
             Op::Bin(b, a, _, _) => {
                 let float = matches!(self.types[self.type_of(*a).0 as usize], TypeDef::Float | TypeDef::Half | TypeDef::Double);
@@ -393,7 +448,10 @@ impl Module {
             }
             Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
             Op::Call(f, args) => {
-                speculable_call(&self.funcs[*f as usize].name, args.first().and_then(|&a| self.int_k(a)).map(|k| k.1))
+                let name = &self.funcs[*f as usize].name;
+                speculable_call(name, args.first().and_then(|&a| self.int_k(a)).map(|k| k.1))
+                    || (READS.iter().any(|r| name.starts_with(r))
+                        && (loads || args.get(1).is_some_and(|&h| self.read_only_view(h))))
             }
             Op::Phi(_) | Op::Gep(..) | Op::Load(_) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => false,
         };
@@ -404,7 +462,7 @@ impl Module {
         for_each_operand(&op, |o| operands.push(o));
         let mut again = Vec::with_capacity(operands.len());
         for o in operands {
-            again.push(self.made_at(at, o, home, tree, made, budget)?);
+            again.push(self.made_at(at, o, home, tree, made, budget, loads)?);
         }
         let mut op = op;
         let mut next = again.into_iter();
@@ -414,32 +472,106 @@ impl Module {
         Some(m)
     }
 
+    /// A phi `i` of block `join` made again at `at` as the choice it is: `join`'s immediate
+    /// dominator ends in a branch on `c`, and each of the two incoming values comes from one
+    /// way of it (the way's block dominates the edge, or the edge is the way itself); then
+    /// `select(c, from the true way, from the false way)`, each made again at `at`. Any other
+    /// phi (a loop's, one of more ways) cannot be.
+    #[allow(clippy::too_many_arguments)]
+    fn made_choice(
+        &mut self,
+        at: usize,
+        i: u32,
+        join: usize,
+        incoming: &[(V, usize)],
+        home: &[usize],
+        tree: &Tree,
+        made: &mut HashMap<(usize, V), V>,
+        budget: &mut usize,
+        loads: bool,
+    ) -> Option<V> {
+        let d = *tree.idom.get(join)?;
+        let Some(Term::CondBr(c, t, f)) = self.blocks.get(d)?.term else { return None };
+        if d == join || t == f {
+            return None;
+        }
+        let way = |p: usize| {
+            if p == d {
+                (t == join).then_some(true).or((f == join).then_some(false))
+            } else if t != join && tree.dominates(t, p) {
+                Some(true)
+            } else if f != join && tree.dominates(f, p) {
+                Some(false)
+            } else {
+                None
+            }
+        };
+        let [(a, pa), (b, pb)] = incoming else { return None };
+        let (wa, wb) = (way(*pa)?, way(*pb)?);
+        if wa == wb {
+            return None;
+        }
+        let (yes, no) = if wa { (*a, *b) } else { (*b, *a) };
+        let c = self.made_at(at, c, home, tree, made, budget, loads)?;
+        let yes = self.made_at(at, yes, home, tree, made, budget, loads)?;
+        let no = self.made_at(at, no, home, tree, made, budget, loads)?;
+        let m = self.select(at, c, yes, no);
+        made.insert((at, V::Inst(i)), m);
+        Some(m)
+    }
+
     /// The rewrite of the module comment. Returns whether the program changed.
     pub(crate) fn joined_layer_gradients(&mut self) -> bool {
         let reached = self.reached();
         let split = self.split_quad_blocks(&reached);
         let reads = self.split_reads(&reached, &split);
-        if reads.is_empty() {
+        let tree = self.dominator_tree();
+        let quad_ops = self.split_quad_ops(&tree, &split);
+        if reads.is_empty() && quad_ops.is_empty() {
             return false;
         }
-        let tree = self.dominator_tree();
         let mut home = vec![usize::MAX; self.insts.len()];
         for (b, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
             for &i in blk.phis.iter().chain(&blk.body) {
                 home[i as usize] = b;
             }
         }
+        // (memory the program never writes reads the same above a branch)
+        let loads = !self.has_any_buffer_stores();
         let float = self.float();
         let undef = self.undef(float);
         let mut made = HashMap::default();
         let mut derivatives = HashMap::<(usize, V), [V; 2]>::default();
         let mut changed = false;
-        for r in &reads {
-            // The nearest block above the read that every lane of its quads runs.
-            let mut at = r.block;
+        let whole_above = |b: usize| {
+            let mut at = b;
             while split[at] && at != 0 {
                 at = tree.idom[at];
             }
+            (!split[at]).then_some(at)
+        };
+        // Derivatives and quad reads in split blocks run where the quad is whole, on their
+        // operand made again there (in the order of the dominator tree: one moved is there for
+        // the next).
+        for (block, id) in quad_ops {
+            let Some(at) = whole_above(block) else { continue };
+            let Op::Call(_, args) = &self.insts[id as usize].op else { unreachable!() };
+            let operand = args[1];
+            let mut budget = MOST_MADE;
+            let Some(v) = self.made_at(at, operand, &home, &tree, &mut made, &mut budget, loads) else {
+                continue;
+            };
+            self.blocks[block].body.retain(|&i| i != id);
+            if let Op::Call(_, args) = &mut self.insts[id as usize].op {
+                args[1] = v;
+            }
+            self.blocks[at].body.push(id);
+            home[id as usize] = at;
+            changed = true;
+        }
+        for r in &reads {
+            // The nearest block above the read that every lane of its quads runs.
+            let Some(at) = whole_above(r.block) else { continue };
             let Op::Call(_, args) = &self.insts[r.id as usize].op else {
                 unreachable!()
             };
@@ -447,15 +579,12 @@ impl Module {
             let Some(width) = self.view_kind(args[1]).and_then(gradient_width) else {
                 continue;
             };
-            if split[at] {
-                continue;
-            }
             // [axis][component]
             let mut grads = [[undef; 3]; 2];
             let mut budget = MOST_MADE;
             let mut whole = true;
             for k in 0..width {
-                let Some(c) = self.made_at(at, args[3 + k], &home, &tree, &mut made, &mut budget) else {
+                let Some(c) = self.made_at(at, args[3 + k], &home, &tree, &mut made, &mut budget, loads) else {
                     whole = false;
                     break;
                 };
@@ -638,9 +767,10 @@ mod tests {
         }
     }
 
-    /// A read in a branch on a value the quad shares, a read whose coordinate is a phi of its
-    /// branch, and one through a view whose shape is not known stay implicit; a biased read in
-    /// a per-pixel branch takes its gradients scaled by `2^bias`.
+    /// A read in a branch on a value the quad shares, a read at a loop's phi and one through a
+    /// view whose shape is not known stay implicit; a read at the phi of an inner choice takes
+    /// the gradients of that choice made above; a biased read in a per-pixel branch takes its
+    /// gradients scaled by `2^bias`; a derivative in the branch moves above it.
     #[test]
     fn only_reads_a_quad_may_split_on_are_rewritten() {
         let mut s = Shader::new(true);
@@ -669,41 +799,66 @@ mod tests {
         let kept_uniform = sample(&mut s, uni, view, input[0], input[1]);
         s.m.terminate(uni, Term::Br(after));
         // A per-pixel branch: an inner diamond makes a phi, then three reads.
-        let (arm, a, b, inner, tail) = (s.m.new_block(), s.m.new_block(), s.m.new_block(), s.m.new_block(), s.m.new_block());
+        let (arm, a, b, inner, lp, tail) =
+            (s.m.new_block(), s.m.new_block(), s.m.new_block(), s.m.new_block(), s.m.new_block(), s.m.new_block());
         let has = s.m.cmp(after, pred::OGT, input[2], half);
         s.m.terminate(after, Term::CondBr(has, arm, tail));
         let more = s.m.cmp(arm, pred::OGT, input[3], half);
+        let two = s.m.f32(2.0f32.to_bits());
+        let scaled = s.m.bin(arm, Bin::Mul, input[0], two);
         s.m.terminate(arm, Term::CondBr(more, a, b));
         s.m.terminate(a, Term::Br(inner));
         s.m.terminate(b, Term::Br(inner));
         let phi = s.m.phi(inner, f32t);
         s.m.set_phi(phi, vec![(input[0], a), (input[1], b)]);
-        let kept_phi = sample(&mut s, inner, view, phi, input[1]);
+        let chosen = sample(&mut s, inner, view, phi, input[1]);
+        let derivative = s.op(inner, "unary.f32", Attr::ReadNone, f32t, 85, &[scaled]);
         let kept_unknown = sample(&mut s, inner, unknown, input[0], input[1]);
         let bias = s.m.f32(1.5f32.to_bits());
         let biased = s.op(inner, "sampleBias.f32", Attr::ReadOnly, s.t.res_ret, 61, &[
             view, sampler, input[0], input[1], undef, undef, zero, zero, undef_i, bias, undef,
         ]);
         let mut sum = s.m.f32(0);
-        for r in [kept_uniform, kept_phi, kept_unknown, biased] {
+        sum = s.m.bin(inner, Bin::Add, sum, derivative);
+        for r in [kept_uniform, chosen, kept_unknown, biased] {
             let block = block_of(&s.m, r).unwrap();
             let e = s.m.extract(block, r, 0);
             if block == inner {
                 sum = s.m.bin(inner, Bin::Add, sum, e);
             }
         }
-        s.m.terminate(inner, Term::Br(tail));
+        // A loop: its phi is no choice of one branch.
+        s.m.terminate(inner, Term::Br(lp));
+        let k = s.m.phi(lp, f32t);
+        let next = s.m.bin(lp, Bin::Mul, k, half);
+        s.m.set_phi(k, vec![(input[0], inner), (next, lp)]);
+        let kept_loop = sample(&mut s, lp, view, k, input[1]);
+        let e = s.m.extract(lp, kept_loop, 0);
+        let looped = s.m.bin(lp, Bin::Add, sum, e);
+        let again = s.m.cmp(lp, pred::OGT, next, input[3]);
+        s.m.terminate(lp, Term::CondBr(again, lp, tail));
         let total = s.m.phi(tail, f32t);
         let nothing = s.m.f32(0);
-        s.m.set_phi(total, vec![(nothing, after), (sum, inner)]);
+        s.m.set_phi(total, vec![(nothing, after), (looped, lp)]);
         let out = [s.m.i32(0), s.m.i32(0), s.m.i8(0)];
         s.op(tail, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[out[0], out[1], out[2], total]);
         s.m.terminate(tail, Term::Ret);
 
         assert!(s.m.joined_layer_gradients());
-        for kept in [kept_uniform, kept_phi, kept_unknown] {
+        for kept in [kept_uniform, kept_loop, kept_unknown] {
             assert_eq!(name_of(&s.m, id(kept)), "dx.op.sample.f32");
         }
+        // The choice made above: the derivatives of a select made in `after`.
+        assert_eq!(name_of(&s.m, id(chosen)), "dx.op.sampleGrad.f32");
+        let Op::Call(_, c) = s.m.insts[id(chosen) as usize].op.clone() else { unreachable!() };
+        let Op::Call(_, d) = s.m.insts[id(c[10]) as usize].op.clone() else { unreachable!() };
+        assert!(matches!(s.m.insts[id(d[1]) as usize].op, Op::Select(..)));
+        assert_eq!(block_of(&s.m, d[1]), Some(after));
+        // The derivative now runs in `after`, of the product made again there.
+        assert_eq!(block_of(&s.m, derivative), Some(after));
+        let Op::Call(_, d) = s.m.insts[id(derivative) as usize].op.clone() else { unreachable!() };
+        assert_ne!(d[1], scaled);
+        assert_eq!(block_of(&s.m, d[1]), Some(after));
         assert_eq!(name_of(&s.m, id(biased)), "dx.op.sampleGrad.f32");
         let Op::Call(_, args) = s.m.insts[id(biased) as usize].op.clone() else { unreachable!() };
         // Each gradient the derivative made in `after` (the inputs' own) times 2^bias, in the read's block.

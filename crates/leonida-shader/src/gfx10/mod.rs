@@ -77,11 +77,10 @@ pub struct CodeFeatures {
     /// A cube sampled with explicit gradients (`image_sample_d`, `image_sample_d_cl` of
     /// `dim:SQ_RSRC_IMG_CUBE`), whose form `LEONIDA_CUBE_GRAD_SAMPLE` changes.
     pub cube_grads: bool,
-    /// An image sample that takes its level from implicit gradients (`image_sample`, with
-    /// `_b`, `_cl` or `_o` only; not compares) in a program that narrows its lanes (an
-    /// instruction writes `exec` other than `s_wqm`, or a `v_cmpx`): such a sample may run in
-    /// a branch only part of a quad takes, whose form `LEONIDA_JOINED_GRADIENTS` changes.
-    pub masked_implicit_samples: bool,
+    /// A program that narrows its lanes (an instruction writes `exec` other than `s_wqm`, or a
+    /// `v_cmpx`): its implicit-level samples, derivatives and quad reads may run in a branch
+    /// only part of a quad takes, whose form `LEONIDA_JOINED_GRADIENTS` changes.
+    pub narrows_lanes: bool,
 }
 
 impl CodeFeatures {
@@ -90,11 +89,11 @@ impl CodeFeatures {
         perm_or_indexed_vgpr: true,
         backward_branch: true,
         cube_grads: true,
-        masked_implicit_samples: true,
+        narrows_lanes: true,
     };
 
     fn is_all(self) -> bool {
-        self.bvh && self.perm_or_indexed_vgpr && self.backward_branch && self.cube_grads && self.masked_implicit_samples
+        self.bvh && self.perm_or_indexed_vgpr && self.backward_branch && self.cube_grads && self.narrows_lanes
     }
 }
 
@@ -103,16 +102,11 @@ impl CodeFeatures {
 /// [`CodeFeatures::ALL`].
 pub fn scan_features(code: &[u8]) -> CodeFeatures {
     let mut features = CodeFeatures::default();
-    let (mut implicit_sample, mut narrows) = (false, false);
     let res = walk_code(code, |inst, flow| {
         let name = inst.name();
-        if inst.encoding == Encoding::Mimg && name.is_some_and(implicit_level_sample) {
-            implicit_sample = true;
-        }
         if name.is_some_and(|n| narrows_lanes(inst, n)) {
-            narrows = true;
+            features.narrows_lanes = true;
         }
-        features.masked_implicit_samples = implicit_sample && narrows;
         if inst.encoding == Encoding::Mimg && name.is_some_and(|n| n.starts_with("image_bvh")) {
             features.bvh = true;
         }
@@ -141,13 +135,6 @@ pub fn scan_features(code: &[u8]) -> CodeFeatures {
     } else {
         features
     }
-}
-
-/// An image sample whose level comes from implicit gradients: `image_sample` with no suffix
-/// but `_b`, `_cl` and `_o` (not `_l`, `_lz`, `_d`, `_cd`, nor a compare's `_c`).
-fn implicit_level_sample(name: &str) -> bool {
-    name.strip_prefix("image_sample")
-        .is_some_and(|rest| rest.split('_').skip(1).all(|part| matches!(part, "b" | "cl" | "o")))
 }
 
 /// Whether `inst` (named `name`) can leave lanes of a quad out: a write of `exec` (its
@@ -614,30 +601,17 @@ mod tests {
             );
         }
 
-        // An implicit-level sample (image_sample 0x20, _b 0x25) in a program that writes exec
-        // (s_and_saveexec_b32 s1, vcc_lo; s_mov_b32 exec_lo, s2): only those two together, and
-        // neither s_wqm_b32 exec_lo, exec_lo, nor a sample at a given level (_l 0x24) or a
-        // compare (_c 0x28) counts.
+        // A program that writes exec (s_and_saveexec_b32 s1, vcc_lo; s_mov_b32 exec_lo, s2;
+        // v_cmpx_eq_u32 is not built here) narrows its lanes; s_wqm_b32 exec_lo, exec_lo does not.
         let saveexec = 0xBE80_0000 | 1 << 16 | 0x3C << 8 | 106;
         let restore = 0xBE80_0000 | 126 << 16 | 0x03 << 8 | 2;
         let wqm = 0xBE80_0000 | 126 << 16 | 0x09 << 8 | 126;
-        let sample = |op: u32| [0xF000_0000 | op << 18 | 1 << 8 | 1 << 3, 0x0006_0500];
-        for (narrow, op, masked) in [
-            (Some(saveexec), 0x20, true),
-            (Some(restore), 0x25, true),
-            (Some(wqm), 0x20, false),
-            (None, 0x20, false),
-            (Some(saveexec), 0x24, false),
-            (Some(saveexec), 0x28, false),
-        ] {
+        let sample = [0xF000_0000 | 0x20 << 18 | 1 << 8 | 1 << 3, 0x0006_0500];
+        for (narrow, narrows) in [(Some(saveexec), true), (Some(restore), true), (Some(wqm), false), (None, false)] {
             let mut words: Vec<u32> = narrow.into_iter().collect();
-            words.extend(sample(op));
+            words.extend(sample);
             words.push(0xBF81_0000);
-            assert_eq!(
-                scan_features(&to_bytes(&words)).masked_implicit_samples,
-                masked,
-                "{narrow:?}, op {op:#x}"
-            );
+            assert_eq!(scan_features(&to_bytes(&words)).narrows_lanes, narrows, "{narrow:?}");
         }
 
         // Forward-visited s_setpc_b64 whose far_jump resolves backward only after sorting:
