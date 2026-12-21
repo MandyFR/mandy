@@ -1076,6 +1076,14 @@ pub(crate) fn mips_keep_complete() -> bool {
     env_default_on(&ON, "LEONIDA_MIPS_KEEP_COMPLETE", "an incomplete change of mip levels never replaces a complete texture")
 }
 
+/// Whether a streamed texture that lacks levels takes them all from a read
+/// that holds the whole texture (`crate::mips` `read_levels`; on by default,
+/// `0` takes only the levels the change brings, as before).
+pub(crate) fn mips_repair() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_MIPS_REPAIR", "a texture that lacks mip levels takes them from a read of the whole texture")
+}
+
 /// Whether a submission that finds the mip store's lock held passes its turn
 /// to trim the store rather than wait for it (`crate::mips`
 /// `trim_store_for_submission`; on by default, `0` waits, as before 2.0.5).
@@ -1386,7 +1394,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 50] = [
+        let flags: [(&str, fn() -> bool); 51] = [
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
             ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
@@ -1399,6 +1407,7 @@ mod tests {
             ("LEONIDA_RT_WRITE_RECHECK", super::rt_write_recheck),
             ("LEONIDA_HEAP_RETRY", super::heap_retry),
             ("LEONIDA_MIPS_KEEP_COMPLETE", super::mips_keep_complete),
+            ("LEONIDA_MIPS_REPAIR", super::mips_repair),
             ("LEONIDA_MIPS_TRIM_TRY", super::mips_trim_try),
             ("LEONIDA_WC_DEMAND_FAST", super::wc_demand_fast),
             ("LEONIDA_DESC_FAST", super::desc_fast),
