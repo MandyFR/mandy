@@ -121,6 +121,7 @@ pub mod phasestats;
 pub mod phasework;
 mod fillclose;
 mod formatviews;
+mod hairtables;
 mod halves;
 pub mod hdr;
 pub mod hwinfo;

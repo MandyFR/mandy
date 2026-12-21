@@ -715,6 +715,9 @@ pub(crate) struct HostPipeline {
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
+    /// A program of the hair resolve, whose table names the hair's colour
+    /// textures (`crate::hairtables`).
+    pub(crate) hair_resolve: bool,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
@@ -1078,6 +1081,7 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,
+                hair_resolve: bound.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash)),
                 mesh: false,
                 pso,
                 root,
@@ -1135,6 +1139,7 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: false,
+                hair_resolve: false,
                 mesh: true,
                 pso,
                 root,
@@ -1262,6 +1267,7 @@ impl HostPipeline {
         );
         Some(HostPipeline {
             compute: false,
+            hair_resolve: false,
             mesh: false,
             pso,
             root,
