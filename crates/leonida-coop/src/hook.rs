@@ -3386,11 +3386,9 @@ static ACTIVE_TINT_VEH_PTR: AtomicU64 = AtomicU64::new(0);
 
 static ACTIVE_TINT_COLOR32: AtomicU32 = AtomicU32::new(0);
 
-/// Verified 16-byte RIP-free, branch-free prologue of `fn_veh_populate_color_state` (`0x05516c80`):
-/// `push rbp; push r15; push r14; push r13; push r12; push rsi; push rdi; push rbx; sub rsp, 0x28`.
-pub(crate) const VEH_POPULATE_COLOR_STATE_PROLOGUE: [u8; 16] = [
-    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28,
-];
+/// Verified 16-byte RIP-free, branch-free prologue of `fn_veh_populate_color_state` (`0x05516c80`).
+pub(crate) const VEH_POPULATE_COLOR_STATE_PROLOGUE: PrologueKey<16> =
+    PrologueKey(0xfcda_a4ca_6e64_06cd);
 
 static VEH_POPULATE_COLOR_HOOK: Mutex<Option<ActiveInlineHookN<16>>> = Mutex::new(None);
 
@@ -5235,17 +5233,13 @@ fn clear_player_combat_disable_flags(base: u64, rvas: &RvaTable, ped: u64) {
 }
 
 /// Verified 16-byte RIP-free, branch-free prologue of `CControlActionMgr::DisableAction` (`0x0198c8a0`).
-const CCONTROL_DISABLE_PROLOGUE: [u8; 16] = [
-    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x71, 0x08, 0x48, 0x89, 0xCF,
-];
+const CCONTROL_DISABLE_PROLOGUE: PrologueKey<16> = PrologueKey(0x850b_3f5b_335a_881f);
 
-/// Verified 16-byte RIP-free, branch-free prologue of `CControlActionMgr::DisableActionHard`:
-/// `push r15; push r14; push r12; push rsi; push rdi; push rbx; sub rsp, 0xc8`.
+/// Verified 16-byte RIP-free, branch-free prologue of `CControlActionMgr::DisableActionHard`.
 /// Invoked per-frame by `CPlayerTargeting::Update` & weapon tasks to hard-disable
 /// `0x2b1c`, `0x2cdc`, `0x2d3c`, `0x2fc0`, `0x2ef0`, and `0x2eb8` inside no-fire/friendly zones!
-pub(crate) const CCONTROL_DISABLE_HARD_PROLOGUE: [u8; 16] = [
-    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xC8, 0x00, 0x00, 0x00,
-];
+pub(crate) const CCONTROL_DISABLE_HARD_PROLOGUE: PrologueKey<16> =
+    PrologueKey(0x7509_0af1_cae4_2e4a);
 
 /// Verified player `CControl` combat/fire/aim/detonate/melee/unarmed 3-byte `ActionId` slot offsets
 /// (`0x2a50 + InputType * 4`, `GH #32` / `GH #130`).
@@ -5460,12 +5454,8 @@ fn unblock_player_combat_controls(base: u64, rvas: &RvaTable, install_guard: boo
     }
 }
 
-/// Verified 17-byte RIP-free, branch-free prologue of `set_ped_weapon_selection_enabled` (`0x04ab6100`):
-/// `push r15; push r14; push rsi; push rdi; push rbp; push rbx; sub rsp, 0x58; mov ebx, ecx; mov rax, [rdx]`.
-const WEP_SEL_DISABLE_PROLOGUE: [u8; 17] = [
-    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58, 0x89, 0xCB, 0x48, 0x8B,
-    0x02,
-];
+/// Verified 17-byte RIP-free, branch-free prologue of `set_ped_weapon_selection_enabled` (`0x04ab6100`).
+const WEP_SEL_DISABLE_PROLOGUE: PrologueKey<17> = PrologueKey(0x62d6_5b24_ad81_7e01);
 
 static WEP_SEL_DISABLE_HOOK: Mutex<Option<ActiveInlineHookN<17>>> = Mutex::new(None);
 
@@ -5543,12 +5533,8 @@ fn ensure_wep_sel_disable_hook_installed(base: u64, rvas: &RvaTable) {
 }
 
 /// Verified 17-byte RIP-free, branch-free prologue of `WEAPON::HIDE_PED_EQUIPPED_WEAPONS`
-/// (`fn_hide_ped_equipped_weapons`):
-/// `push rbx; sub rsp, 0x50; mov rax, [rcx]; mov rcx, [rcx+8]; mov [rsp+0x20], rax`.
-pub(crate) const HIDE_WEP_PROLOGUE: [u8; 17] = [
-    0x53, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x8B, 0x01, 0x48, 0x8B, 0x49, 0x08, 0x48, 0x89, 0x44, 0x24,
-    0x20,
-];
+/// (`fn_hide_ped_equipped_weapons`).
+pub(crate) const HIDE_WEP_PROLOGUE: PrologueKey<17> = PrologueKey(0x040e_737c_9165_f3ae);
 
 static HIDE_WEP_HOOK: Mutex<Option<ActiveInlineHookN<17>>> = Mutex::new(None);
 
@@ -5616,18 +5602,12 @@ fn ensure_hide_wep_hook_installed(base: u64, rvas: &RvaTable) {
 
 /// Verified 17-byte RIP-free, branch-free prologue shared by `remove_ped_weapons_of_type`
 /// (`0x04aa5f00`), `remove_all_ped_weapons_of_category` (`0x05f33dc0`), and
-/// `hide_ped_weapon_for_cutscene` (`0x04aa9090`):
-/// `push rsi; sub rsp, 0x30; mov rax, [rcx]; mov rcx, [rcx+8]; mov [rsp+0x20], rax`.
-pub(crate) const SAFEHOUSE_STRIP_HANDLE_PROLOGUE: [u8; 17] = [
-    0x56, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0x01, 0x48, 0x8B, 0x49, 0x08, 0x48, 0x89, 0x44, 0x24,
-    0x20,
-];
+/// `hide_ped_weapon_for_cutscene` (`0x04aa9090`).
+pub(crate) const SAFEHOUSE_STRIP_HANDLE_PROLOGUE: PrologueKey<17> =
+    PrologueKey(0x188c_8fed_d16c_7655);
 
-/// Verified 15-byte RIP-free, branch-free prologue of `set_allow_weapon_for_ped` (`0x04aa4200`):
-/// `push r15; push r14; push rsi; push rdi; push rbp; push rbx; sub rsp, 0x38; mov rax, [rcx]`.
-pub(crate) const SET_ALLOW_WEP_PROLOGUE: [u8; 15] = [
-    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38, 0x48, 0x8B, 0x01,
-];
+/// Verified 15-byte RIP-free, branch-free prologue of `set_allow_weapon_for_ped` (`0x04aa4200`).
+pub(crate) const SET_ALLOW_WEP_PROLOGUE: PrologueKey<15> = PrologueKey(0xb489_0073_04ae_0b48);
 
 static REMOVE_WEP_TYPE_HOOK: Mutex<Option<ActiveInlineHookN<17>>> = Mutex::new(None);
 
@@ -5703,63 +5683,45 @@ pub(crate) const WEAPON_ZONE_BLOCK_MASK_1: u32 = (1 << (0x2f - 32))
 pub(crate) const WEAPON_ZONE_BLOCK_MASK_2: u32 =
     (1 << (0x40 - 64)) | (1 << (0x42 - 64)) | (1 << (0x49 - 64));
 
-/// Verified 14-byte RIP-free, branch-free prologue of `is_ped_firing_blocked`:
-/// `push r15; push r14; push r12; push rsi; push rdi; push rbp; push rbx; sub rsp, 0x20`.
+/// Verified 14-byte RIP-free, branch-free prologue of `is_ped_firing_blocked`.
 /// Invoked by throwable detonation & weapon action tasks.
-pub(crate) const IS_PED_FIRING_BLOCKED_PROLOGUE: [u8; 14] = [
-    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20,
-];
+pub(crate) const IS_PED_FIRING_BLOCKED_PROLOGUE: PrologueKey<14> =
+    PrologueKey(0x9157_2ca3_28bb_decd);
 
-/// Verified 16-byte RIP-free, branch-free prologue of `can_ped_fire_weapon`:
-/// `push rsi; sub rsp, 0x40; vmovaps xmm0, [rcx + 0x70]; mov edx, [rcx + 0x9c]`.
+/// Verified 16-byte RIP-free, branch-free prologue of `can_ped_fire_weapon`.
 /// Checks zone rule 5, friendly-target block, and `is_ped_firing_blocked`.
-pub(crate) const CAN_PED_FIRE_WEAPON_PROLOGUE: [u8; 16] = [
-    0x56, 0x48, 0x83, 0xEC, 0x40, 0xC5, 0xF8, 0x28, 0x41, 0x70, 0x8B, 0x91, 0x9C, 0x00, 0x00, 0x00,
-];
+pub(crate) const CAN_PED_FIRE_WEAPON_PROLOGUE: PrologueKey<16> = PrologueKey(0xa092_46cb_68fc_8112);
 
-/// Verified 21-byte RIP-free, branch-free prologue of `ped_zone_restriction_check` (`0x005778d0`):
-/// `push r14; push rsi; push rdi; push rbx; sub rsp, 0x2b8; vmovaps [rsp + 0x2a0], xmm6`.
-pub(crate) const PED_ZONE_RESTRICTION_CHECK_PROLOGUE: [u8; 21] = [
-    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xB8, 0x02, 0x00, 0x00, 0xC5, 0xF8, 0x29, 0xB4,
-    0x24, 0xA0, 0x02, 0x00, 0x00,
-];
+/// Verified 21-byte RIP-free, branch-free prologue of `ped_zone_restriction_check` (`0x005778d0`).
+pub(crate) const PED_ZONE_RESTRICTION_CHECK_PROLOGUE: PrologueKey<21> =
+    PrologueKey(0xfa15_dd5a_c5ec_8c3d);
 
-/// Verified 15-byte RIP-free, branch-free prologue of `fn_can_ped_equip_in_interior` (`0x00545200`):
-/// `push r15; push r14; push rsi; push rdi; push rbp; push rbx; sub rsp, 0x28; mov rdi, rcx`.
+/// Verified 15-byte RIP-free, branch-free prologue of `fn_can_ped_equip_in_interior` (`0x00545200`).
 /// Gate 0 inside `0x01138760` (`DirectDraw_FullGate`) that rejects firearm draw inside interiors/safehouses.
-pub(crate) const CAN_EQUIP_INTERIOR_PROLOGUE: [u8; 15] = [
-    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCF,
-];
+pub(crate) const CAN_EQUIP_INTERIOR_PROLOGUE: PrologueKey<15> = PrologueKey(0x5cb4_bdeb_2a6b_54a4);
 
-/// Verified 18-byte RIP-free, branch-free prologue of `player_zone_restrict_update` (`0x040f2e00`):
-/// `push r15..rbx; sub rsp, 0x3e0`. Per-frame updater that recomputes `[CPlayerInfo + 0x1080] + 0x18..+0x24`
+/// Verified 18-byte RIP-free, branch-free prologue of `player_zone_restrict_update` (`0x040f2e00`).
+/// Per-frame updater that recomputes `[CPlayerInfo + 0x1080] + 0x18..+0x24`
 /// (96-bit restriction bitmask read directly by `0x0255d34c` -> Event `0x17b` neighborhood weapon block,
 /// `0x02840090`, `0x02b4ca43`, `0x040baec7`, `0x00d520fe`, `0x00d52e8e`, and `0x005778d0`).
-pub(crate) const PLAYER_ZONE_RESTRICT_UPDATE_PROLOGUE: [u8; 18] = [
-    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xE0, 0x03,
-    0x00, 0x00,
-];
+pub(crate) const PLAYER_ZONE_RESTRICT_UPDATE_PROLOGUE: PrologueKey<18> =
+    PrologueKey(0x53a3_272b_8c66_5951);
 
-/// Verified 17-byte RIP-free, branch-free prologue of `player_zone_restrict_accum` (`0x040f3260`):
-/// `push rsi; push rdi; sub rsp, 0x28; mov rsi, rcx; mov ecx, [rdx+0x14]; mov rdi, rdx; mov dl, 1`.
+/// Verified 17-byte RIP-free, branch-free prologue of `player_zone_restrict_accum` (`0x040f3260`).
 /// Spatial volume accumulator callback inside `0x040f2e00`; stripping weapon-block bits here ensures
 /// `[sub_80 + 0x18..+0x24]` never receives weapon-block bits before `old ^ new` zone-change diffing.
-pub(crate) const PLAYER_ZONE_RESTRICT_ACCUM_PROLOGUE: [u8; 17] = [
-    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE, 0x8B, 0x4A, 0x14, 0x48, 0x89, 0xD7, 0xB2,
-    0x01,
-];
+pub(crate) const PLAYER_ZONE_RESTRICT_ACCUM_PROLOGUE: PrologueKey<17> =
+    PrologueKey(0x0e65_3fc5_d94d_a34a);
 
-/// Verified 19-byte RIP-free, branch-free prologue of `player_targeting_nofire_zone_update` (`0x0103cd40`):
-/// `push r15..rbx; sub rsp, 0x218`. Single-caller (`0x0103b0a4`) per-frame targeting updater that
+/// Verified 19-byte RIP-free, branch-free prologue of `player_targeting_nofire_zone_update` (`0x0103cd40`).
+/// Single-caller (`0x0103b0a4`) per-frame targeting updater that
 /// queries no-fire spatial volumes (flag bit `0x20` -> `[+0x15f0]`), protected-area volumes
 /// (flag bit `0x37` -> `[+0x15f1]`), and friendly/protected targets (`[+0x15f2]`). When
 /// `Weapons Anywhere` is ON, clearing `[+0x15f0..+0x15f3]` and returning early lifts both the
 /// firing lock (`0x00d1bb00` -> `0x00d1b470`) and the defensive circle-slash reticle (`0x027f23c0`)
 /// inside safehouses/porches/safezones while preserving `[+0x15f3]` wall-obstruction checks.
-pub(crate) const PLAYER_TARGETING_NOFIRE_ZONE_PROLOGUE: [u8; 19] = [
-    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x18,
-    0x02, 0x00, 0x00,
-];
+pub(crate) const PLAYER_TARGETING_NOFIRE_ZONE_PROLOGUE: PrologueKey<19> =
+    PrologueKey(0x24cb_223d_f1b4_7c3d);
 
 static LOCAL_PED_ENTITY_ID: AtomicU32 = AtomicU32::new(0);
 
@@ -6300,60 +6262,32 @@ fn ensure_safehouse_weapon_strip_hooks_installed(base: u64, rvas: &RvaTable) {
     ensure_firing_unblock_hooks_installed(base, rvas);
 }
 
-/// Verified 16-byte RIP-free, branch-free prologue of `is_pos_in_damage_restrict_zone`:
-/// `push rsi; push rdi; sub rsp, 0x58; vmovaps [rsp+0x40], xmm6; vmovaps xmm6, [rcx]`.
-const DAMAGE_RESTRICT_ZONE_PROLOGUE: [u8; 16] = [
-    0x56, 0x57, 0x48, 0x83, 0xEC, 0x58, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x40, 0xC5, 0xF8, 0x28, 0x31,
-];
+/// Verified 16-byte RIP-free, branch-free prologue of `is_pos_in_damage_restrict_zone`.
+const DAMAGE_RESTRICT_ZONE_PROLOGUE: PrologueKey<16> = PrologueKey(0x8789_bfc1_ee1b_1d1d);
 
-/// Verified 17-byte RIP-free, branch-free prologue of `spatial_vol_test_bit(pos, flag_bit) -> u8`:
-/// `sub rsp, 0x38; vmovaps xmm0, [rcx]; lea rcx, [rsp+0x20]; vmovaps [rcx], xmm0`.
+/// Verified 17-byte RIP-free, branch-free prologue of `spatial_vol_test_bit(pos, flag_bit) -> u8`.
 /// Root single-bit spatial-volume check invoked for non-player entities (thrown C4 explosives,
 /// poured fuel trails, fire ignition positions, and direct weapon-action checks).
-const SPATIAL_VOL_TEST_BIT_PROLOGUE: [u8; 17] = [
-    0x48, 0x83, 0xEC, 0x38, 0xC5, 0xF8, 0x28, 0x01, 0x48, 0x8D, 0x4C, 0x24, 0x20, 0xC5, 0xF8, 0x29,
-    0x01,
-];
+const SPATIAL_VOL_TEST_BIT_PROLOGUE: PrologueKey<17> = PrologueKey(0x7955_c38c_f64c_92e4);
 
-/// Verified 14-byte RIP-free, branch-free prologue of `get_ped_min_health_floor`:
-/// `push rsi; sub rsp, 0x30; vmovaps [rsp+0x20], xmm6; mov rsi, rcx`.
-const PED_MIN_HEALTH_FLOOR_PROLOGUE: [u8; 14] = [
-    0x56, 0x48, 0x83, 0xEC, 0x30, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20, 0x48, 0x89, 0xCE,
-];
+/// Verified 14-byte RIP-free, branch-free prologue of `get_ped_min_health_floor`.
+const PED_MIN_HEALTH_FLOOR_PROLOGUE: PrologueKey<14> = PrologueKey(0xe88f_ffd7_b4bc_320f);
 
-/// Verified 14-byte RIP-free, branch-free prologue of `has_ped_injured_health_threshold`:
-/// `push rsi; sub rsp, 0x20; mov rsi, rcx; mov ecx, [rcx + 0x9c]`.
-const PED_INJURED_THRESHOLD_PROLOGUE: [u8; 14] = [
-    0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x8B, 0x89, 0x9C, 0x00, 0x00, 0x00,
-];
+/// Verified 14-byte RIP-free, branch-free prologue of `has_ped_injured_health_threshold`.
+const PED_INJURED_THRESHOLD_PROLOGUE: PrologueKey<14> = PrologueKey(0x4f0f_58c9_272e_b3bf);
 
-/// Verified 18-byte RIP-free, branch-free prologue of `clamp_ped_new_health`:
-/// `push r15; push r14; push rsi; push rdi; push rbp; push rbx; sub rsp, 0x48; vmovaps [rsp+0x30], xmm7`.
-const PED_CLAMP_NEW_HEALTH_PROLOGUE: [u8; 18] = [
-    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x48, 0xC5, 0xF8, 0x29, 0x7C,
-    0x24, 0x30,
-];
+/// Verified 18-byte RIP-free, branch-free prologue of `clamp_ped_new_health`.
+const PED_CLAMP_NEW_HEALTH_PROLOGUE: PrologueKey<18> = PrologueKey(0x459c_a4f3_1ede_211c);
 
-/// Verified 19-byte RIP-free, branch-free prologue of `can_ped_be_incapacitated`:
-/// `push rsi; push rdi; sub rsp, 0x28; mov rax, [rcx+0x20]; mov rsi, rcx; mov ecx, [rax+0x264]`.
-const PED_CAN_INCAP_PROLOGUE: [u8; 19] = [
-    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x41, 0x20, 0x48, 0x89, 0xCE, 0x8B, 0x88, 0x64,
-    0x02, 0x00, 0x00,
-];
+/// Verified 19-byte RIP-free, branch-free prologue of `can_ped_be_incapacitated`.
+const PED_CAN_INCAP_PROLOGUE: PrologueKey<19> = PrologueKey(0x0fa5_b0b1_fa9a_5c93);
 
 /// Verified 15-byte RIP-free, branch-free prologue of `ped_zone_player_dmg_block` (called right after
-/// the per-tick zone updater sets `[sub80 + 0x101] |= 0x04` to block player-owned bullets inside clubs):
-/// `push rsi; push rdi; push rbx; sub rsp, 0x40; mov rax, [rcx+0x08]; mov rdi, [rax+0x10]`.
-const PED_ZONE_PLAYER_DMG_BLOCK_PROLOGUE: [u8; 15] = [
-    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x8B, 0x41, 0x08, 0x48, 0x8B, 0x78, 0x10,
-];
+/// the per-tick zone updater sets `[sub80 + 0x101] |= 0x04` to block player-owned bullets inside clubs).
+const PED_ZONE_PLAYER_DMG_BLOCK_PROLOGUE: PrologueKey<15> = PrologueKey(0x4f9c_1e50_7e8a_fc83);
 
-/// Verified 19-byte RIP-free, branch-free prologue of `can_attacker_damage_victim(attacker, weapon_info, victim) -> u8`:
-/// `push r15; push r14; push r13; push r12; push rsi; push rdi; push rbp; push rbx; sub rsp, 0x98`.
-const CAN_ATTACKER_DAMAGE_VICTIM_PROLOGUE: [u8; 19] = [
-    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x98,
-    0x00, 0x00, 0x00,
-];
+/// Verified 19-byte RIP-free, branch-free prologue of `can_attacker_damage_victim(attacker, weapon_info, victim) -> u8`.
+const CAN_ATTACKER_DAMAGE_VICTIM_PROLOGUE: PrologueKey<19> = PrologueKey(0x1622_2812_cd06_3667);
 
 static DAMAGE_RESTRICT_ZONE_HOOK: Mutex<Option<ActiveInlineHookN<16>>> = Mutex::new(None);
 
@@ -48780,6 +48714,50 @@ fn invoke_put_ped_into_melee_coop(
 // Schema v49 (`v3.3.9`, `#777`): Native Per-Species Animal Attack Animations
 // ============================================================================
 
+/// What an inline hook expects at its target before it patches it: the length `N` of the
+/// prologue it moves to its trampoline and the FNV-1a (64-bit) of those `N` bytes as they are in
+/// the title's memory. Only the key is kept here, never the bytes (no byte of the title's
+/// executable is in the repository); a target whose bytes do not give the key is left alone.
+pub(crate) struct PrologueKey<const N: usize>(pub(crate) u64);
+
+impl<const N: usize> PrologueKey<N> {
+    /// Whether `bytes`, read at a hook's target, are the prologue this key was taken from.
+    #[inline]
+    pub(crate) fn matches(&self, bytes: &[u8; N]) -> bool {
+        prologue_fnv1a(bytes) == self.0
+    }
+}
+
+/// FNV-1a, 64-bit (offset basis `0xcbf29ce484222325`, prime `0x100000001b3`), the hash the
+/// repository keys the title's code by elsewhere.
+#[inline]
+pub(crate) fn prologue_fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+#[cfg(test)]
+mod prologue_key_tests {
+    use super::*;
+
+    #[test]
+    fn the_key_is_fnv1a_64_and_any_other_byte_is_refused() {
+        // The published FNV-1a 64-bit values of "" and "a".
+        assert_eq!(prologue_fnv1a(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(prologue_fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+        // Bytes of our own, not the title's.
+        let ours: [u8; 14] = *b"leonida-14-byt";
+        let key = PrologueKey::<14>(prologue_fnv1a(&ours));
+        assert!(key.matches(&ours));
+        for i in 0..ours.len() {
+            let mut other = ours;
+            other[i] ^= 1;
+            assert!(!key.matches(&other), "byte {i}");
+        }
+    }
+}
+
 struct ActiveInlineHookN<const N: usize> {
     target: usize,
     orig_bytes: [u8; N],
@@ -48793,7 +48771,7 @@ unsafe impl<const N: usize> Send for ActiveInlineHookN<N> {}
 
 fn install_inline_hook_n<const N: usize>(
     target: usize,
-    expected_prologue: &[u8; N],
+    expected_prologue: &PrologueKey<N>,
     detour: usize,
     slot: &mut Option<ActiveInlineHookN<N>>,
     trampoline_out: &AtomicUsize,
@@ -48808,7 +48786,7 @@ fn install_inline_hook_n<const N: usize>(
     let Some(cur) = trainer::safe_read::<[u8; N]>(target) else {
         return Err("Target prologue unreadable");
     };
-    if &cur != expected_prologue {
+    if !expected_prologue.matches(&cur) {
         return Err("Target prologue bytes mismatch");
     }
     let tramp = unsafe {
@@ -48824,7 +48802,8 @@ fn install_inline_hook_n<const N: usize>(
     }
     let ret_addr = (target + N) as u64;
     let mut tbuf = [0x90u8; 48];
-    tbuf[0..N].copy_from_slice(expected_prologue);
+    // The bytes moved are the ones just read and checked against the key.
+    tbuf[0..N].copy_from_slice(&cur);
     tbuf[N..N + 6].copy_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]);
     tbuf[N + 6..N + 14].copy_from_slice(&ret_addr.to_le_bytes());
     let total_len = N + 14;
@@ -48862,7 +48841,7 @@ fn install_inline_hook_n<const N: usize>(
     }
     *slot = Some(ActiveInlineHookN {
         target,
-        orig_bytes: *expected_prologue,
+        orig_bytes: cur,
         trampoline: tramp,
     });
     Ok(())
