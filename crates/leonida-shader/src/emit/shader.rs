@@ -1343,13 +1343,11 @@ impl Shader {
         }
     }
 
-    /// `LEONIDA_JOINED_GRADIENTS` (`by_hash::JOINED_GRADIENTS`): the listed pixel programs' layer
-    /// reads take their gradients from where their coordinates are made.
+    /// `LEONIDA_JOINED_GRADIENTS`: a pixel program's implicit-level reads in branches only part of
+    /// a quad may take read by gradients made where the whole quad runs
+    /// (`bitcode::opt::joined_gradients`).
     fn joined_layer_gradients(&mut self) {
-        if self.pixel
-            && super::by_hash::joined_gradients(super::by_hash::current_hash())
-            && self.m.joined_layer_gradients()
-        {
+        if self.pixel && super::by_hash::joined_gradients_on() && self.m.joined_layer_gradients() {
             self.m.verify_after("joined_layer_gradients");
         }
     }

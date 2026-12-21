@@ -449,14 +449,6 @@ const SHADOW_ATLAS_LAYOUT: &[u64] = &[
 /// group using shared half-open cell boundaries for non-native render/volume aspect ratios.
 const SUBMERGED_VOLUME_COLUMNS: u64 = 0x926c_46ba_b3b8_6bd6;
 
-/// Layered materials whose normal reads, each in the branch of its layer, take the gradients
-/// of their coordinate pairs from the block that makes the pairs (`LEONIDA_JOINED_GRADIENTS`,
-/// `bitcode::opt::joined_gradients`). `d4f7cbbbf181e452` is the patched asphalt's material: its
-/// four layer reads sit in four branches on per-pixel weights, and where two neighbours of a
-/// quad take different layers the host's implicit gradient is undefined (single dark pixels
-/// under headlights on the patches).
-const JOINED_GRADIENTS: &[u64] = &[0xd4f7_cbbb_f181_e452];
-
 #[cfg(test)]
 thread_local! {
     static TEST_JOINED_GRADIENTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -478,13 +470,10 @@ fn joined_gradients_asked(value: Option<&str>) -> bool {
     })
 }
 
-/// Whether program `h` gets [`JOINED_GRADIENTS`]'s rewrite on this run.
-pub(super) fn joined_gradients(h: u64) -> bool {
-    joined_gradients_on() && JOINED_GRADIENTS.contains(&h)
-}
-
-/// `digest` ([`rules_for`]) marked for a program [`joined_gradients`] rewrites: every other
-/// program keeps its key, and this one is prepared again only when the switch changes.
+/// `digest` ([`rules_for`]) marked for a pixel program `LEONIDA_JOINED_GRADIENTS` may rewrite
+/// (`rewritten`: the switch on, and the program's code has an implicit-level sample and
+/// narrows its lanes, `gfx10::CodeFeatures::masked_implicit_samples`): every other program
+/// keeps its key, and those are prepared again only when the switch changes.
 fn joined_gradients_keyed(digest: [u8; 32], rewritten: bool) -> [u8; 32] {
     if !rewritten {
         return digest;
@@ -825,8 +814,13 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             .as_ref()
             .is_none_or(|p| crate::gfx10::scan_features(&p.patched_code()).cube_grads);
     let digest = cube_grads_keyed(digest, on, cube_grads);
-    // And `LEONIDA_JOINED_GRADIENTS` for the programs it rewrites.
-    let digest = joined_gradients_keyed(digest, joined_gradients(h));
+    // And `LEONIDA_JOINED_GRADIENTS` for the pixel programs it may rewrite (the code is
+    // scanned only with the switch on; a program that does not decode is marked).
+    let joined = joined_gradients_on()
+        && program.as_ref().is_none_or(|p| {
+            p.stage == crate::native::HwStage::Ps && crate::gfx10::scan_features(&p.patched_code()).masked_implicit_samples
+        });
+    let digest = joined_gradients_keyed(digest, joined);
     // And `LEONIDA_RT_DEGENERATE_NORMAL` where the program's sites give the committed
     // triangle's corners (`sites::gives_corners`): every other program keeps its key.
     let on = super::sites::degenerate_normal();
