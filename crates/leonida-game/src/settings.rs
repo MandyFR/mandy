@@ -63,6 +63,9 @@ pub enum Target {
     /// The driver's low latency mode (`leonida_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// The pacer that shows frames slower than the cap at even intervals
+    /// (`leonida_gpu::frame::ask_pacer`): 0 off, 1 on.
+    FramePacer,
     /// What answers the title's upscaler (`leonida_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -149,6 +152,7 @@ impl Target {
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
+            Target::FramePacer => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
@@ -167,6 +171,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::FramePacer
             | Target::Upscaler
             | Target::Sharpening
             | Target::NeuralRendering
@@ -542,6 +547,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("unlimited", 1000.0)],
         when: When::Now,
         env: Some("LEONIDA_FRAME_RATE"),
+    },
+    Setting {
+        key: "frame_pacer",
+        page: Page::Picture,
+        label: "Even frame intervals",
+        about: "Below the frame-rate cap, holds back a frame that is ready early, so that frames follow one another at even intervals instead of short and long ones. It does not raise the frame rate, and adds a few milliseconds of input delay. Paused during frame generation.",
+        target: Target::FramePacer,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LEONIDA_FRAME_PACER"),
     },
     Setting {
         key: "upscaler",

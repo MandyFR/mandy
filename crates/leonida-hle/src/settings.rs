@@ -417,7 +417,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         }
         Target::NeuralStyle => text.trim().parse::<u32>().ok().filter(|v| *v < 3).map(f64::from),
         Target::NeuralLevel => neural_level(&text),
-        Target::FrameWarp | Target::RayReconstruction => match text.trim().to_ascii_lowercase().as_str() {
+        Target::FrameWarp | Target::RayReconstruction | Target::FramePacer => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
@@ -526,6 +526,7 @@ fn ours(target: Target, value: Option<f64>) {
             Some(2.0) => Mode::Boost,
             _ => Mode::On,
         }),
+        Target::FramePacer => leonida_gpu::frame::ask_pacer(value == Some(1.0)),
         Target::FrameGeneration => {
             leonida_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
@@ -615,6 +616,7 @@ fn display_choice(target: Target, text: &str) -> String {
 fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => leonida_gpu::reflex::status(),
+        Target::FramePacer => leonida_gpu::frame::pacer_status(),
         Target::FrameGeneration => leonida_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => leonida_gpu::dlss::status(),
         Target::Sharpening => leonida_gpu::sharpen::status(),
@@ -1295,6 +1297,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             )),
             Target::UpscalerScale
             | Target::Reflex
+            | Target::FramePacer
             | Target::Upscaler
             | Target::Sharpening
             | Target::NeuralRendering
@@ -1351,6 +1354,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             }
             Target::UpscalerScale
             | Target::Reflex
+            | Target::FramePacer
             | Target::Upscaler
             | Target::Sharpening
             | Target::NeuralRendering
