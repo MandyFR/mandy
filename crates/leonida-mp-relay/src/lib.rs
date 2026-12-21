@@ -661,9 +661,19 @@ struct UnauthIpRateState {
     rl_notified: bool,
 }
 
-/// Entries a rate-limit table may hold. A full table refuses new addresses until the cleanup
-/// drops the ones silent for two seconds, instead of growing at the pace of forged addresses.
+/// Entries a rate-limit table may hold: it does not grow at the pace of forged addresses.
 const MAX_RATE_ENTRIES: usize = 16_384;
+
+/// Room for `key` in a rate-limit table. A full one forgets another address, any: refusing the
+/// new ones instead would let a flood of forged addresses keep every player out.
+fn make_room<K: Copy + Eq + std::hash::Hash, V>(table: &mut HashMap<K, V>, key: &K) {
+    if table.len() >= MAX_RATE_ENTRIES
+        && !table.contains_key(key)
+        && let Some(other) = table.keys().next().copied()
+    {
+        table.remove(&other);
+    }
+}
 
 /// The per-IP limits besides the general one for packets of strangers.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -729,9 +739,7 @@ impl RelayEngine {
         if cap == 0 {
             return (true, false);
         }
-        if self.rate_map.len() >= MAX_RATE_ENTRIES && !self.rate_map.contains_key(&src) {
-            return (false, false);
-        }
+        make_room(&mut self.rate_map, &src);
         let entry = self.rate_map.entry(src).or_insert(EndpointRateState {
             window_start: now,
             count: 0,
@@ -770,11 +778,7 @@ impl RelayEngine {
             return (true, false);
         }
         let key = (limit, limited_ip(ip));
-        if self.unauth_ip_rate_map.len() >= MAX_RATE_ENTRIES
-            && !self.unauth_ip_rate_map.contains_key(&key)
-        {
-            return (false, false);
-        }
+        make_room(&mut self.unauth_ip_rate_map, &key);
         let entry = self
             .unauth_ip_rate_map
             .entry(key)
@@ -814,9 +818,7 @@ impl RelayEngine {
                 .fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        if self.rate_map.len() >= MAX_RATE_ENTRIES && !self.rate_map.contains_key(&src) {
-            return false;
-        }
+        make_room(&mut self.rate_map, &src);
         let entry = self.rate_map.entry(src).or_insert(EndpointRateState {
             window_start: now,
             count: 0,
@@ -1202,9 +1204,8 @@ impl RelayEngine {
                 let mut left_cleanly = false;
                 if let Some(room) = self.rooms.get_mut(&room_code) {
                     let before = room.peers.len();
-                    room.peers.retain(|p| {
-                        !(p.peer_id == peer_id && (p.addr == src || p.addr.ip() == src.ip()))
-                    });
+                    // From the player's own port: others may share its address (one router).
+                    room.peers.retain(|p| !(p.peer_id == peer_id && p.addr == src));
                     if room.peers.len() != before {
                         left_cleanly = true;
                         if room.peers.is_empty() {
