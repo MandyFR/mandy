@@ -122,6 +122,8 @@ pub fn report_crashes() {
         EXCEPTION_CONTINUE_SEARCH
     }
     crate::console_insn::configure();
+    let limit = repeats_limited(std::env::var("LEONIDA_FIRST_CHANCE_LIMIT").ok().as_deref());
+    REPEATS_LIMITED.store(limit, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: registers handlers that only read the exception they are
     // given; the title's own filter, once it sets one, takes the place of
     // ours and calls `report_unhandled` first.
@@ -530,15 +532,94 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.
-    if is_fatal(unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
-        // SAFETY: as above.
-        unsafe { report("first-chance exception", info, false) };
+    // SAFETY: as above.
+    let (code, at) = unsafe { ((*(*info).ExceptionRecord).ExceptionCode, (*(*info).ExceptionRecord).ExceptionAddress as usize) };
+    if is_fatal(code) {
+        match first_chance(&SITES, code, at) {
+            // SAFETY: as above.
+            FirstChance::Report => unsafe { report("first-chance exception", info, false) },
+            FirstChance::Quiet => {}
+            FirstChance::Summary(seen) => eprintln!(
+                "leonida: first-chance exception {:#010x} at {} seen {seen} times; only the first {REPORTS_PER_SITE} were reported in full",
+                code as u32,
+                locate(at)
+            ),
+        }
         // SAFETY: as above.
         if unsafe { writes_zero(&*(*info).ExceptionRecord) } && stacks_at_kill() {
             crate::stacks::dump_stacks();
         }
     }
     EXCEPTION_CONTINUE_SEARCH
+}
+
+/// Faulting instructions whose first-chance access violations are counted:
+/// a mod (or a library) that catches its own faults can raise thousands a
+/// second, and a full report with its stack walk for each costs the frame
+/// more than the fault itself. A site past the table is always reported.
+const SITE_COUNT: usize = 64;
+/// Full reports for one faulting instruction; after them a one-line summary
+/// at each power of two.
+const REPORTS_PER_SITE: u32 = 8;
+
+struct Site {
+    at: std::sync::atomic::AtomicUsize,
+    seen: std::sync::atomic::AtomicU32,
+}
+
+impl Site {
+    const fn new() -> Self {
+        Self { at: std::sync::atomic::AtomicUsize::new(0), seen: std::sync::atomic::AtomicU32::new(0) }
+    }
+}
+
+static SITES: [Site; SITE_COUNT] = [const { Site::new() }; SITE_COUNT];
+
+/// `LEONIDA_FIRST_CHANCE_LIMIT`, read once at [`report_crashes`] (the
+/// handler reads no environment): on unless `0`, `off`, `false` or `no`.
+static REPEATS_LIMITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn repeats_limited(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FirstChance {
+    /// The full report.
+    Report,
+    /// Counted only.
+    Quiet,
+    /// One line: the site has been seen this many times.
+    Summary(u32),
+}
+
+/// What a first-chance exception `code` at `at` gets, without a lock (any
+/// thread, inside the vectored handler). Only access violations are
+/// limited: a heap corruption needs its own report and a stack overflow
+/// the report that skips the module lookup, and every other code is rare.
+fn first_chance(sites: &[Site], code: i32, at: usize) -> FirstChance {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+    if code != EXCEPTION_ACCESS_VIOLATION || at == 0 || !REPEATS_LIMITED.load(Relaxed) {
+        return FirstChance::Report;
+    }
+    for site in sites {
+        let owner = match site.at.compare_exchange(0, at, AcqRel, Acquire) {
+            Ok(_) => at,
+            Err(current) => current,
+        };
+        if owner != at {
+            continue;
+        }
+        let seen = site.seen.fetch_add(1, Relaxed).saturating_add(1);
+        return if seen <= REPORTS_PER_SITE {
+            FirstChance::Report
+        } else if seen.is_power_of_two() {
+            FirstChance::Summary(seen)
+        } else {
+            FirstChance::Quiet
+        };
+    }
+    FirstChance::Report
 }
 
 /// A write to address 0: how the title kills itself on purpose. Its
@@ -2115,5 +2196,55 @@ mod frame_pool_tests {
         assert_eq!(FRAME_POOL_LOAD + FRAME_POOL_LOAD_BYTES.len() + 9, FRAME_POOL_RESUME);
         const { assert!(FRAME_POOL_RESUME < FRAME_POOL_STOP && FRAME_POOL_STOP - FRAME_POOL_RESUME < 0x80) };
         assert_eq!(FRAME_POOL_STOP_BYTES[0], 0xcc);
+    }
+}
+
+#[cfg(test)]
+mod first_chance_tests {
+    use super::{EXCEPTION_ACCESS_VIOLATION as AV, FATAL, FirstChance, REPORTS_PER_SITE, Site, first_chance, repeats_limited};
+
+    #[test]
+    fn a_repeating_access_violation_is_reported_then_summed_up() {
+        let sites = [const { Site::new() }; 4];
+        for _ in 0..REPORTS_PER_SITE {
+            assert_eq!(first_chance(&sites, AV, 0x1000), FirstChance::Report);
+        }
+        let mut lines = Vec::new();
+        for _ in REPORTS_PER_SITE..1024 {
+            match first_chance(&sites, AV, 0x1000) {
+                FirstChance::Quiet => {}
+                FirstChance::Summary(n) => lines.push(n),
+                FirstChance::Report => panic!("a full report past the limit"),
+            }
+        }
+        assert_eq!(lines, [16, 32, 64, 128, 256, 512, 1024]);
+        // Another instruction has its own reports.
+        assert_eq!(first_chance(&sites, AV, 0x2000), FirstChance::Report);
+    }
+
+    #[test]
+    fn other_codes_a_null_address_and_a_full_table_are_always_reported() {
+        let sites = [const { Site::new() }; 2];
+        for at in [0x10, 0x20] {
+            for _ in 0..=REPORTS_PER_SITE {
+                first_chance(&sites, AV, at);
+            }
+        }
+        for _ in 0..100 {
+            assert_eq!(first_chance(&sites, AV, 0x30), FirstChance::Report);
+            assert_eq!(first_chance(&sites, AV, 0), FirstChance::Report);
+            for code in FATAL.into_iter().filter(|&c| c != AV) {
+                assert_eq!(first_chance(&sites, code, 0x10), FirstChance::Report, "{code:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_switch_is_on_unless_said_off() {
+        assert!(repeats_limited(None));
+        assert!(repeats_limited(Some("1")));
+        for off in ["0", "off", "FALSE", " no "] {
+            assert!(!repeats_limited(Some(off)), "{off}");
+        }
     }
 }

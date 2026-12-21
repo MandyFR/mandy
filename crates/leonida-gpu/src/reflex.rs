@@ -552,6 +552,53 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
     }
 }
 
+/// `LEONIDA_SL_REFLEX_SLEEP`: when the pre-tick sleep goes through
+/// Streamline (`slReflexSleep`). The mode and every marker are given in
+/// all three cases; only the sleep itself is left out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlSleep {
+    /// Every tick (unset, `1`): as before.
+    Always,
+    /// `auto`: not while DLSS frame generation runs through an unlocker
+    /// (an external MFG Unlocker, or an RTX 20/30, which has DLSS frame
+    /// generation only through one), unless Reflex limits the frame rate
+    /// for the shown-frame cap. Native DLSS-G on RTX 40/50 keeps it.
+    Auto,
+    /// `0`: never.
+    Off,
+}
+
+fn parse_sl_sleep(value: Option<&str>) -> SlSleep {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("auto") => SlSleep::Auto,
+        Some("0" | "off" | "false" | "no") => SlSleep::Off,
+        _ => SlSleep::Always,
+    }
+}
+
+const fn sl_sleeps(policy: SlSleep, dlss_fg: bool, unlocked: bool, frame_limit: bool) -> bool {
+    match policy {
+        SlSleep::Always => true,
+        SlSleep::Auto => !(dlss_fg && unlocked) || frame_limit,
+        SlSleep::Off => false,
+    }
+}
+
+fn sl_sleep_now() -> bool {
+    static POLICY: OnceLock<SlSleep> = OnceLock::new();
+    let policy = *POLICY.get_or_init(|| {
+        let policy = parse_sl_sleep(std::env::var("LEONIDA_SL_REFLEX_SLEEP").ok().as_deref());
+        tracing::info!(?policy, "Reflex: the sleep through Streamline (LEONIDA_SL_REFLEX_SLEEP)");
+        policy
+    });
+    if policy != SlSleep::Auto {
+        return policy == SlSleep::Always;
+    }
+    let dlss_fg = crate::dlssfg::running() == Some(crate::dlssfg::Generator::Dlss);
+    let unlocked = crate::mfg::external_loaded() || crate::mfg::arch() == crate::mfg::Arch::AmpereTuring;
+    sl_sleeps(policy, dlss_fg, unlocked, crate::slfg::frame_limit_us() != 0)
+}
+
 /// The calls while the mode is on, without giving the driver a change of
 /// what is asked for (the queue calls' path: [`queue_turn`]).
 fn active_api() -> Option<&'static Api> {
@@ -593,7 +640,9 @@ pub fn tick_begin() {
     } else if sleep_enabled() {
         let _zone = leonida_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
-        let refused = if api.streamline {
+        let refused = if api.streamline && !sl_sleep_now() {
+            false
+        } else if api.streamline {
             crate::slfg::reflex_sleep(frame) != 0
         } else {
             // SAFETY: the host device.
@@ -947,6 +996,34 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::{Kind, Mode, Placement, Steps, Submitting, every_frame, parse_placement, parse_sleep_enabled, paused_for_xefg};
+    use super::{SlSleep, parse_sl_sleep, sl_sleeps};
+
+    #[test]
+    fn the_streamline_sleep_policy_defaults_to_every_tick() {
+        assert_eq!(parse_sl_sleep(None), SlSleep::Always);
+        assert_eq!(parse_sl_sleep(Some("1")), SlSleep::Always);
+        assert_eq!(parse_sl_sleep(Some("bogus")), SlSleep::Always);
+        assert_eq!(parse_sl_sleep(Some(" AUTO ")), SlSleep::Auto);
+        for off in ["0", "off", "false", "no"] {
+            assert_eq!(parse_sl_sleep(Some(off)), SlSleep::Off, "{off}");
+        }
+    }
+
+    /// `auto` leaves the sleep out only while unlocked DLSS-G runs with no
+    /// frame limit of Reflex's; the other two ignore the state.
+    #[test]
+    fn auto_skips_the_sleep_only_under_unlocked_dlss_fg() {
+        for dlss_fg in [false, true] {
+            for unlocked in [false, true] {
+                for limit in [false, true] {
+                    assert!(sl_sleeps(SlSleep::Always, dlss_fg, unlocked, limit));
+                    assert!(!sl_sleeps(SlSleep::Off, dlss_fg, unlocked, limit));
+                    let skip = dlss_fg && unlocked && !limit;
+                    assert_eq!(sl_sleeps(SlSleep::Auto, dlss_fg, unlocked, limit), !skip);
+                }
+            }
+        }
+    }
 
     #[test]
     fn reflex_markers_default_to_work_and_legacy_is_read() {

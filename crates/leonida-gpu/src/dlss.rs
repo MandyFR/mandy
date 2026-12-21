@@ -346,6 +346,14 @@ pub fn resetting() {
     }
 }
 
+/// Whether the next frame reset is to be answered by DLSS or FSR: what is
+/// asked for now, not what the last reset took ([`answers`]), so a live
+/// switch counts before it is taken. For the settings that the title's
+/// jitter depends on (`leonida_hle::settings`, `taa`).
+pub fn external_requested() -> bool {
+    wanted() && NOT_USED.get().is_none() && asked_upscaler() != OWN
+}
+
 /// DLSS or FSR answers in place of the title's own upscaler (for the
 /// detour of its pick): the layer answers the title's FidelityFX path.
 pub fn answers() -> bool {

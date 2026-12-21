@@ -1317,6 +1317,36 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
     }
 }
 
+/// Whether `taa = 0` must not reach the title's block: DLSS or FSR is to
+/// answer the next reset, and `LEONIDA_ALLOW_TAA_OFF` is not `1`. The title
+/// jitters its camera only while its TAA setting is above 0 (the check in
+/// `frame_settings_apply_sharpen_taa_fsr`), and a temporal upscaler given
+/// no jitter resolves nothing finer than the render size.
+fn jitter_needed() -> bool {
+    static ALLOW_OFF: OnceLock<bool> = OnceLock::new();
+    let allow_off = *ALLOW_OFF.get_or_init(|| allows_taa_off(std::env::var("LEONIDA_ALLOW_TAA_OFF").ok().as_deref()));
+    !allow_off && leonida_gpu::dlss::external_requested()
+}
+
+fn allows_taa_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// The `taa` value written into a block: ours, unless it is 0 while the
+/// jitter is needed ([`jitter_needed`]); then the title's own value when it
+/// is above 0, else 1 (the title's default). The file keeps its `taa = 0`,
+/// which applies again once the title's own upscaler runs. Said once.
+fn jitter_kept(value: Option<f64>, title: Option<f64>, needed: bool) -> Option<f64> {
+    if !needed || value != Some(0.0) {
+        return value;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        println!("settings       taa = 0 left out while DLSS or FSR upscales: the title jitters its camera only with TAA on (LEONIDA_ALLOW_TAA_OFF=1 keeps it off)");
+    });
+    Some(title.filter(|&t| t > 0.0).unwrap_or(1.0))
+}
+
 /// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
 /// values into `block`, which the title is about to make current; the
 /// title's own values read from it first where ours are not in it.
@@ -1361,6 +1391,9 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) {
         }
         let asked = o.written().or(o.own.filter(|own| *own != was));
         let mut value = clamp_ultra_setting(o.def.key, asked, o.title, Free::now());
+        if o.def.key == "taa" {
+            value = jitter_kept(value, o.title, jitter_needed());
+        }
         if o.def.key == "rt_local_shadows" {
             if first {
                 RT_LOCAL_STARTED_LOW.store(value.unwrap_or(was) <= 0.0, Ordering::Relaxed);
@@ -1489,6 +1522,7 @@ pub unsafe fn asking(manager: usize) {
         if o.def.target.in_block()
             && let asked = pick.map(|i| o.def.choices[i].value).or(o.preset)
             && let Some(v) = clamp_ultra_setting(o.def.key, asked, o.title, Free::now()).or(o.title)
+            && let Some(v) = if o.def.key == "taa" { jitter_kept(Some(v), o.title, jitter_needed()) } else { Some(v) }
         {
             let started_low = RT_LOCAL_STARTED_LOW.load(Ordering::Relaxed);
             let v = within_local_pool(o.def.key, Some(v), started_low).unwrap_or(v);
@@ -1550,6 +1584,7 @@ mod tests {
         BLOCK_SIZE, PICTURE_PRESET, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target, size_of,
     };
 
+    use super::{allows_taa_off, jitter_kept};
     use super::{
         Opt, Pick, Preset, State, apply_to, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
         no_vignette_in, parse, put, state, take_preset,
@@ -1645,6 +1680,21 @@ mod tests {
         assert_eq!(said.load(Ordering::Relaxed), 16);
         assert!(!lod_say(&said), "sixteen lines a run");
         assert_eq!(said.load(Ordering::Relaxed), 16);
+    }
+
+    /// `taa = 0` is kept out of the block only while DLSS or FSR is to
+    /// upscale, and then gives the title's positive value or 1.
+    #[test]
+    fn taa_off_keeps_the_jitter_under_an_external_upscaler() {
+        assert_eq!(jitter_kept(Some(0.0), Some(2.0), true), Some(2.0));
+        assert_eq!(jitter_kept(Some(0.0), Some(0.0), true), Some(1.0));
+        assert_eq!(jitter_kept(Some(0.0), None, true), Some(1.0));
+        assert_eq!(jitter_kept(Some(0.0), Some(2.0), false), Some(0.0));
+        assert_eq!(jitter_kept(Some(1.0), Some(2.0), true), Some(1.0));
+        assert_eq!(jitter_kept(None, Some(2.0), true), None);
+        assert!(allows_taa_off(Some(" 1 ")));
+        assert!(!allows_taa_off(Some("0")));
+        assert!(!allows_taa_off(None));
     }
 
     /// The title's first [`applying`] of a block holding its own `taa`:
