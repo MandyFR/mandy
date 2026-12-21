@@ -544,6 +544,11 @@ fn menu_scale(w: u32, h: u32) -> f32 {
     scale_at(w, h, leonida_menu::knobs::MENU_SCALE.get())
 }
 
+/// How wide the cards are on an output `w` by `h`.
+pub(crate) fn menu_width(w: u32, h: u32) -> f32 {
+    menu_scale(w, h) * leonida_menu::settings::size::WIDTH
+}
+
 /// [`menu_scale`] for the menus' size `size` (1: as they are).
 fn scale_at(w: u32, h: u32, size: f32) -> f32 {
     use leonida_menu::settings::size::{HEIGHT, WIDTH};
@@ -555,7 +560,7 @@ fn scale_at(w: u32, h: u32, size: f32) -> f32 {
 
 /// Where the cards' letters come from: the system's fonts until a face is built in
 /// (`leonida_menu::embedded::FACE_FILE`), then that face, the system's fonts for what it lacks.
-fn font_source() -> Box<dyn leonida_menu::font::FontSource + Send> {
+pub(crate) fn font_source() -> Box<dyn leonida_menu::font::FontSource + Send> {
     if leonida_menu::embedded::available() {
         Box::new(leonida_menu::embedded::Embedded::new(leonida_menu::gdi::GdiSmooth))
     } else {

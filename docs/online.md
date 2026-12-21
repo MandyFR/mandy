@@ -19,8 +19,21 @@ Be in the game's world, open F1 and go to Online.
 Until you are in a session the tab says it plainly: nothing is encrypted, the other players and Menyoo's servers see
 your IP address and your name, so play only with people you know.
 
-In a session the tab has the invite to copy, the chat (press Enter, type), the players and Leave. The chat shows only
-in F1.
+In a session the tab has the invite to copy, the chat (press Enter, type), the players and Leave.
+
+## In game
+
+- **Names**: each other player's name over their head with a thin bar of health (pink under a quarter), smaller and
+  fainter with the distance. Out of view, a mark at the edge of the screen says which way they are and how far; from
+  250 m on the mark is used in view too.
+- **The card**, top right: how many players, the ping and their names, for 8 seconds when someone joins or leaves, and
+  beside F1 while it is open.
+- **Messages**, bottom left over the minimap: who joined or left and the chat, 6 seconds each, 5 at most.
+- **Y** writes to everyone without opening F1 (`online_chat` in F1 > Keys): Enter sends, Esc cancels, and the game gets
+  none of what you type.
+
+The three can be turned off in the tab, under "Shown in game" (`names`, `card` and `messages` in `online.ini`, `0` for
+off). No name shows over the pause menu or the map.
 
 ## What it touches
 

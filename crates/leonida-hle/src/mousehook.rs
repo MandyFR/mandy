@@ -361,6 +361,24 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
+/// Whether the title is paused or shows its own menu over the world (the map
+/// among them): no name of a player belongs over that. Always false without
+/// the direct camera, whose known build these are read for.
+pub fn is_world_covered() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: as in [`is_radial_wheel_active`].
+    unsafe {
+        [UI_FRONTEND_ACTIVE, USER_PAUSE, MENU_PAUSE, SYS_PAUSE]
+            .into_iter()
+            .any(|at| *((base + at) as *const u8) != 0)
+            || hud_table(base)
+                .is_some_and(|(entries, count)| hud_comp_visible(base, entries, count, HUD_PAUSE_MENU))
+    }
+}
+
 /// Whether the title shows a shop's menu (`shop_menu`). Always false without
 /// the direct camera, whose known build the HUD table is read for.
 pub fn is_shop_menu_active() -> bool {

@@ -175,6 +175,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ),
             ("look.section.dpad", &["=menu", "=view", "=dpad_up", "=dpad_down", "=dpad_left", "=dpad_right"]),
             ("look.section.puzzle", &["=left_stick_drag", "=right_stick_drag"]),
+            ("online.tab", &["=online_chat"]),
         ],
     ),
     // The last tab: also where every option without a place of its own goes.
@@ -417,7 +418,7 @@ fn set_raw(s: &mut State, item: Item, raw: usize) {
         Item::MenuOpacity => menu::set_menu_opacity(s, menu::OPACITIES[raw]),
         Item::Console => set_console(s, raw),
         Item::KeyboardDriving => menu::set_keyboard_driving(s, raw != 0),
-        Item::Online(super::online::Row::OpenPort) => super::online::set_open_port(s, raw != 0),
+        Item::Online(row) if row.is_switch() => super::online::set_switch(s, row, raw != 0),
         Item::Restart | Item::Export | Item::Import | Item::Recommend | Item::KeyReset | Item::Bind(_) | Item::Online(_) => {}
     }
 }
@@ -725,7 +726,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
-            Some(Item::Online(row)) if row != super::online::Row::OpenPort => {
+            Some(Item::Online(row)) if !row.is_switch() => {
                 if act & CONFIRM != 0 {
                     super::online::run(s, row);
                 }

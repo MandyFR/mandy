@@ -33,6 +33,7 @@ mod host;
 pub mod mousehook;
 pub mod modules;
 pub mod online;
+mod online_hud;
 pub mod inputnames;
 mod registry;
 pub mod rainrange;

@@ -120,7 +120,7 @@ pub(super) struct Menu {
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
     /// Closed, and the title ignores everything held at close until released (bounded by `SWALLOW_MAX`).
-    swallow: Option<Swallow>,
+    pub(super) swallow: Option<Swallow>,
     /// A line for the next panel (a confirmation or refused change).
     pub(super) note: Option<String>,
     /// The menu's own file (style, console, see-through and the start
@@ -573,6 +573,14 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if changed {
             show(s);
         }
+        return true;
+    }
+
+    // The online chat over the game, F1 closed: its key, then what is typed. None of it is the title's.
+    if !s.menu.open
+        && super::online::over_game(s, held, pad_buttons, raw_vks, now)
+    {
+        s.menu.held = held;
         return true;
     }
 

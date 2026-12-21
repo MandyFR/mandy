@@ -1403,8 +1403,9 @@ fn host() -> Box<dyn Source> {
 }
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| {
-    // While the F1 settings menu is open the trainer (F4) reads neither keys nor pad, and keeps none from it.
-    leonida_menu::knobs::provide_keyboard_elsewhere(crate::settings::menu_open);
+    // While the F1 settings menu is open (or an online chat line is typed) the trainer (F4) reads neither keys nor
+    // pad, and keeps none from it.
+    leonida_menu::knobs::provide_keyboard_elsewhere(crate::settings::keyboard_taken);
     Hub::start(tape::wrap(script::wrap(host())))
 });
 

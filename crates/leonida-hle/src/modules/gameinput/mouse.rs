@@ -410,7 +410,18 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         aliases: &["flightgear"],
         default_text: "G",
     },
+    // Writes to the players of an online session (`crate::online_hud`): the title is never given it
+    // then, and without a session the key does what it did.
+    ControlMeta {
+        key: "online_chat",
+        aliases: &["onlinechat"],
+        default_text: CHAT_KEY,
+    },
 ];
+
+/// The key that writes to an online session's players: Y has no use in either
+/// ready-made layout (T is the phone in Classic PC).
+const CHAT_KEY: &str = "Y";
 
 /// The keys that fly an aircraft from the pilot's seat (`flight_*`,
 /// `flight_gear` in `controls.ini`). All unbound by default (the Modern PC
@@ -496,6 +507,43 @@ struct Bindings {
     right_drag_vks: Vec<u8>,
     /// Pilot-seat keys. None by default.
     flight: FlightBinds,
+    /// Opens the online chat over the game ([`chat_key_held`]).
+    chat_vks: Vec<u8>,
+}
+
+impl Bindings {
+    /// Whether the title is given something for the key `vk`.
+    fn plays(&self, vk: u8) -> bool {
+        self.buttons.iter().any(|&(k, _)| k == vk)
+            || [self.left_trigger_vk, self.right_trigger_vk, self.handbrake_vk, self.right_stick_mouse_vk].contains(&vk)
+            || self.flight.claims(vk)
+            || [
+                &self.focus_vks,
+                &self.move_up,
+                &self.move_down,
+                &self.move_left,
+                &self.move_right,
+                &self.walk_vks,
+                &self.horn_vks,
+                &self.radio_vks,
+                &self.headlights_vks,
+                &self.left_drag_vks,
+                &self.right_drag_vks,
+            ]
+            .into_iter()
+            .any(|keys| keys.contains(&vk))
+    }
+}
+
+/// Whether a key that opens the online chat is among the keys down, `vks`.
+pub(crate) fn chat_key_held(vks: &[u8]) -> bool {
+    let cfg = load_config();
+    vks.iter().any(|vk| cfg.chat_vks.contains(vk) || side_of(*vk).is_some_and(|both| cfg.chat_vks.contains(&both)))
+}
+
+/// Either Shift, Ctrl or Alt as the key that names both.
+fn side_of(vk: u8) -> Option<u8> {
+    matches!(vk, 0xA0..=0xA5).then(|| 0x10 + (vk - 0xA0) / 2)
 }
 
 fn parse_vk(name: &str) -> Option<u8> {
@@ -922,7 +970,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
             .unwrap_or_default()
     };
 
-    Bindings {
+    let mut bindings = Bindings {
         buttons,
         focus_vks: key_for(&["focus"], 0x14),
         left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
@@ -951,7 +999,17 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
             fire: flight_keys(&["flight_fire", "flightfire"]),
             gear: flight_keys(&["flight_gear", "flightgear"]),
         },
+        chat_vks: optional_keys(&["online_chat", "onlinechat"]),
+    };
+    // The key it has by itself gives way to what a player's own layout does with it.
+    if !custom.contains_key("online_chat")
+        && !custom.contains_key("onlinechat")
+        && let Some(vk) = parse_vk(CHAT_KEY)
+        && !bindings.plays(vk)
+    {
+        bindings.chat_vks.push(vk);
     }
+    bindings
 }
 
 /// Updates `key = value` inside an INI text in place while preserving comments,
@@ -1373,6 +1431,7 @@ pub(crate) fn format_binding(control_key: &str) -> String {
             if names.is_empty() { "(unbound)".to_owned() } else { names.join(", ") }
         }
         None if meta.default_text == "none" => "(unbound)".to_owned(),
+        None if meta.key == "online_chat" && guard.bindings.chat_vks.is_empty() => "(unbound)".to_owned(),
         None => meta.default_text.to_owned(),
     }
 }
@@ -4084,7 +4143,27 @@ pub(crate) mod tests {
             left_drag_vks: Vec::new(),
             right_drag_vks: Vec::new(),
             flight: FlightBinds::default(),
+            chat_vks: vec![b'Y'],
         }
+    }
+
+    #[test]
+    fn the_chat_key_is_free_in_the_ready_made_layouts_and_gives_way_to_a_players_own() {
+        for p in [Profile::Classic, Profile::Modern] {
+            let b = build_bindings(&preset_entries(p));
+            assert!(!b.plays(b'Y'), "{p:?}");
+            assert_eq!(b.chat_vks, [b'Y'], "{p:?}");
+        }
+        let with = |entries: &[(&str, &str)]| {
+            build_bindings(&entries.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect()).chat_vks
+        };
+        assert!(with(&[("horn", "Y")]).is_empty(), "the player's horn stays theirs");
+        assert_eq!(with(&[("online_chat", "K")]), [b'K']);
+        assert_eq!(with(&[("horn", "Y"), ("online_chat", "Y")]), [b'Y'], "asked for: as asked");
+        assert!(with(&[("online_chat", "none")]).is_empty());
+        // Files written before the key are still the layout they were.
+        assert_eq!(infer_profile(&preset_entries(Profile::Classic)), Profile::Classic);
+        assert_eq!((side_of(0xA0), side_of(0xA3), side_of(b'Y')), (Some(0x10), Some(0x11), None));
     }
 
     fn keys_of(

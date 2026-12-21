@@ -12,6 +12,8 @@
 //! call [`step`] (`apps/leonida/src/game_actions/online.rs`), copies the saves aside
 //! (`xgamesave::copy_saves`) and connects.
 //!
+//! What a session shows over the game, F1 closed: `crate::online_hud`.
+//!
 //! What other players cannot do to this one's game: `leonida_coop::guard`.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -195,6 +197,9 @@ pub fn go(settings: &Path, ask: Ask, name: &str) -> Result<(), String> {
                 tell(why);
             }
             WAS_ON.store(active(), Ordering::Release);
+            if active() {
+                crate::online_hud::begin();
+            }
             BUSY.store(false, Ordering::Release);
         });
     started.map(|_| ()).map_err(|e| {
@@ -339,6 +344,11 @@ pub fn leave() {
 /// Whether a session is on. Lock-free.
 pub fn active() -> bool {
     attached() && coop::is_active()
+}
+
+/// Whether the player is not the one who left the last session: it ended by itself.
+pub(crate) fn ended_by_itself() -> bool {
+    !active() && !GIVEN_UP.load(Ordering::Acquire)
 }
 
 /// Whether a connection is being made.

@@ -266,9 +266,19 @@ fn within_local_pool(key: &str, v: Option<f64>, started_low: bool) -> Option<f64
     if key == "rt_local_shadows" && started_low && v.is_some_and(|v| v > 0.0) { Some(0.0) } else { v }
 }
 
-pub(super) fn menu_open() -> bool {
+pub(crate) fn menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
 }
+
+/// Whether the keys pressed now are none of the title's: the F1 menu is open, or a line is typed
+/// over the game for an online session.
+pub(super) fn keyboard_taken() -> bool {
+    menu_open() || online::chatting()
+}
+
+pub(crate) use cards::font_source;
+pub(crate) use cards::menu_width;
+pub(crate) use online::{chat_key, draft};
 
 pub(super) fn set_menu_open(open: bool) {
     MENU_OPEN.store(open, Ordering::Relaxed);
