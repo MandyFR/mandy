@@ -1786,6 +1786,66 @@ fn the_benchmark_mod_ships_disabled_loads_and_waits_for_the_world() {
     assert_eq!(status(&rt, "leonida_benchmark"), Status::Running);
 }
 
+/// The gunfight mod against a title of its own making: time goes by 20 ms a frame, 60 ms every 100th frame of the
+/// fight. The whole run is played, and what it asked and what it measured are read.
+#[test]
+fn the_gunfight_mod_ships_disabled_and_measures_a_calm_and_a_fight() {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mods/leonida_gunfight");
+    let manifest = std::fs::read_to_string(source.join("mod.json")).unwrap();
+    assert!(!crate::manifest::parse("leonida_gunfight", &manifest).unwrap().enabled);
+    let title = r#"
+        local real, now, frame, wanted = leonida, 0, 0, 0
+        local leonida = setmetatable({
+          time = function() return now end,
+          frame = function() return frame end,
+          player_position = function() if now > 12 then return 1.0, 2.0, 3.0 end end,
+          game = function(c)
+            real.log("game", c)
+            wanted = tonumber(c:match("^wanted (%d)")) or wanted
+            if c:match("^weather") then return nil, "no weather" end
+            return true
+          end,
+          exit = function() real.log("exit") end,
+        }, { __index = real })
+        real.on("frame", function()
+          frame = frame + 1
+          now = now + (wanted > 0 and frame % 100 == 0 and 0.060 or 0.020)
+        end)
+    "#;
+    let code = format!("{title}{}", include_str!("../../../mods/leonida_gunfight/main.lua"));
+    let (dir, fake, mut rt) = rig(&[("leonida_gunfight", &code)]);
+    let mut frame = 0;
+    while !fake.of("leonida_gunfight").iter().any(|l| l == "exit") {
+        frame += 1;
+        assert!(frame < 20_000, "the run never ends: {:?}", fake.last_log());
+        pass(&mut rt, frame);
+    }
+    assert_eq!(status(&rt, "leonida_gunfight"), Status::Running);
+    let logs = fake.of("leonida_gunfight");
+    let at = |what: &str| logs.iter().position(|l| l == what).unwrap_or_else(|| panic!("{what}: {logs:?}"));
+    // No damage before the police come, and none of it left behind.
+    assert!(at("game god 1") < at("game wanted 4"));
+    assert!(at("game wanted 4") < at("game god 0"));
+    assert_eq!(logs.iter().rev().find(|l| l.starts_with("game wanted")).unwrap(), "game wanted 0");
+    // The level is asked again through the 200 s of police, and what the title refused is said.
+    assert!(logs.iter().filter(|l| *l == "game wanted 4").count() >= 35);
+    assert!(logs.iter().any(|l| l.contains("refused: weather 1 no weather")), "{logs:?}");
+    // The trigger was pulled, and let go at the end.
+    assert!(fake.injected.borrow().iter().any(|k| k == &[b'X']));
+    assert!(fake.injected.borrow().last().unwrap().is_empty());
+    let report = std::fs::read_to_string(dir.path().join("leonida_gunfight/report.txt")).unwrap();
+    let row = |name: &str| -> Vec<f64> {
+        let line = report.lines().find(|l| l.starts_with(name)).unwrap_or_else(|| panic!("{report}"));
+        line.split_whitespace().skip(1).map(|w| w.parse().unwrap()).collect()
+    };
+    // frames, fps, p99, p99.9, worst, >33, >50, >100 a minute, merged
+    let (calm, fight) = (row("calm"), row("fight"));
+    assert_eq!((calm[1], calm[4], calm[6], calm[8]), (50.0, 20.0, 0.0, 0.0), "{report}");
+    assert_eq!((fight[3], fight[4], fight[7], fight[8]), (60.0, 60.0, 0.0, 0.0), "{report}");
+    // One frame of 60 ms for 99 of 20 ms: 29.4 a minute.
+    assert!((fight[6] - 29.4).abs() < 0.5, "{report}");
+}
+
 #[test]
 fn the_autopilot_mod_loads_shows_its_indicator_and_takes_its_keys() {
     let code = include_str!("../../../mods/autopilot/main.lua");
