@@ -17,7 +17,16 @@ pub fn leonida_attach(base: u64, rvas: RvaTable) {
         base,
         rvas: Arc::new(rvas),
     });
+    crate::guard::set(true);
     HOOK_INSTALLED.store(true, Ordering::Release);
+}
+
+/// Whether [`leonida_tick`] has something to do: a session, one just left whose characters are
+/// still to go, or a queued command. Lock-free.
+pub fn leonida_needs_tick() -> bool {
+    HAS_QUEUED_CMDS.load(Ordering::Acquire)
+        || crate::coop::is_active()
+        || crate::coop::has_pending_despawns()
 }
 
 /// The base and table [`leonida_attach`] was given.
@@ -48,6 +57,10 @@ pub fn leonida_tick() {
         && let Ok(mut q) = CMD_QUEUE.try_lock()
     {
         while let Some(c) = q.pop_front() {
+            if crate::guard::refuses(&c) {
+                tracing::warn!("online: a command from outside refused");
+                continue;
+            }
             batch.retain(|prev| !cmd_is_same_coalesce_slot(prev, &c));
             batch.push(c);
         }

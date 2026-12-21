@@ -54,6 +54,8 @@ pub(super) enum Item {
     KeyReset,
     /// The key of a control, an index of `mouse::CONTROLS`.
     Bind(usize),
+    /// A row of the Online tab (`super::online`).
+    Online(super::online::Row),
 }
 
 pub(super) struct Section {
@@ -242,6 +244,9 @@ pub(super) fn tabs(s: &State) -> Vec<Tab> {
         .map(Item::Opt)
         .collect();
     tabs[0].sections.push(Section { title: "look.section.other", items: other });
+    let online = super::online::sections().into_iter();
+    let online = online.map(|(title, rows)| Section { title, items: rows.into_iter().map(Item::Online).collect() });
+    tabs.push(Tab { name: super::online::TAB, sections: online.collect() });
     let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
     for (o, opt) in s.opts.iter().enumerate() {
         if opt.def.page == Page::Untested {
@@ -346,7 +351,7 @@ pub(super) fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import | Item::Recommend | Item::KeyReset | Item::Bind(_) => {}
+        Item::Restart | Item::Export | Item::Import | Item::Recommend | Item::KeyReset | Item::Bind(_) | Item::Online(_) => {}
     }
 }
 
@@ -526,6 +531,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     } else {
                         s.menu.note = Some(t("look.key_reset.again").to_owned());
                     }
+                }
+            }
+            Some(&Item::Online(row)) => {
+                if act & CONFIRM != 0 {
+                    super::online::run(s, row);
                 }
             }
             Some(&Item::Bind(c)) => {
@@ -742,6 +752,7 @@ pub(super) fn view(s: &State) -> View {
                     values: Vec::new(),
                     pending: false,
                 },
+                Item::Online(row) => super::online::line(&s.path, row),
                 Item::Bind(c) => {
                     let value = if s.menu.rebind.is_some_and(|r| r.control == c) {
                         t("look.key.waiting").to_owned()
@@ -849,6 +860,7 @@ pub(super) fn view(s: &State) -> View {
             Vec::new(),
         ),
         Some(Item::KeyReset) => (t("look.key_reset.about").to_owned(), Vec::new(), Vec::new()),
+        Some(&Item::Online(row)) => super::online::help(&s.path, row),
         Some(Item::Bind(_)) => (t("look.key.about").to_owned(), Vec::new(), Vec::new()),
         Some(Item::Heap) => {
             let read = super::extra::heap();

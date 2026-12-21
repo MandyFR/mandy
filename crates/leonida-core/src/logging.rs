@@ -53,11 +53,12 @@ const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
 };
 
 /// The filter without `LEONIDA_LOG`: info, and in a diagnostics build the
-/// debug lines of the layer's own crates (every target starting `leonida`).
+/// debug lines of the layer's own crates (every target starting `leonida`). The online engine only
+/// warns: its other lines hold the chat and the players' addresses, and players share their logs.
 const DEFAULT: &str = if cfg!(feature = "diagnostics") {
-    "info,leonida=debug"
+    "info,leonida=debug,leonida_coop=warn"
 } else {
-    "info"
+    "info,leonida_coop=warn"
 };
 
 pub fn init() {

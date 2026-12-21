@@ -48,7 +48,7 @@ fn mark_of(s: &State, item: Item) -> Mark {
         Item::Console if super::menu::console_fixed() => Mark::Info,
         Item::See | Item::Layout | Item::Bind(_) => Mark::Live,
         Item::Heap | Item::Console | Item::KeyboardDriving => Mark::Restart,
-        Item::Export | Item::Import | Item::Restart | Item::Recommend | Item::KeyReset => Mark::Info,
+        Item::Export | Item::Import | Item::Restart | Item::Recommend | Item::KeyReset | Item::Online(_) => Mark::Info,
     }
 }
 
@@ -481,7 +481,7 @@ fn mouse_on(s: &mut State, act: MouseAct, hit: Option<Hit>, spot: Option<Spot>) 
                 Some(_)
                     if matches!(
                         item,
-                        Some(Item::Bind(_) | Item::Export | Item::Import | Item::Recommend)
+                        Some(Item::Bind(_) | Item::Export | Item::Import | Item::Recommend | Item::Online(_))
                     ) =>
                 {
                     look::act_on(s, CONFIRM)

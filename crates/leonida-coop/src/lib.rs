@@ -2,10 +2,11 @@
 //! LICENSE-MIT and docs/credits.md). `coop` is its `src/coop.rs`; `hook`, `trainer`, `config` and
 //! `names` hold the items of its files that the multiplayer reaches, unchanged; `shim` stands in
 //! for the parts of Menyoo left out (its menu, overlay, plugins and scripts).
-#![allow(dead_code, unused_imports, unused_variables, unused_mut, unused_assignments, unreachable_code, clippy::all)]
+#![allow(dead_code, unused_imports, unused_variables, unused_mut, unused_assignments, unreachable_code, unexpected_cfgs, clippy::all)]
 
 pub mod config;
 pub mod coop;
+pub mod guard;
 pub mod hook;
 pub mod names;
 pub mod trainer;

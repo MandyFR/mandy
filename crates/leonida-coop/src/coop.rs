@@ -6463,6 +6463,9 @@ pub fn set_story_sync(on: bool) {
 
 #[inline]
 pub fn story_sync_enabled() -> bool {
+    if crate::guard::on() {
+        return false; // Leonida: no missions together (`guard`).
+    }
     COOP_STORY_SYNC.load(Ordering::Relaxed)
         || (is_active()
             && COOP_MODE.load(Ordering::Relaxed) == COOP_MODE_CLIENT
@@ -19442,7 +19445,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         max_players,
                         designated_partner_peer_id,
                     } => {
-                        if sender_is_story_auth {
+                        if sender_is_story_auth && !crate::guard::on() {
                             let clamped = (*max_players).clamp(2, 4);
                             rt.story_coop_mode = *story_coop;
                             rt.story_coop_max_players = clamped;

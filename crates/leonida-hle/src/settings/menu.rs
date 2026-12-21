@@ -506,6 +506,18 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
     }
 
+    // A text being typed on the Online tab takes every key and click.
+    if s.menu.open
+        && let Some(changed) = super::online::typing(s, held, raw_vks)
+    {
+        s.menu.mouse.clear();
+        s.menu.held = held;
+        if changed {
+            show(s);
+        }
+        return true;
+    }
+
     mouse_queued(s);
     let pressed = held & !s.menu.held;
     s.menu.held = held;
@@ -580,6 +592,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             show(s);
         }
+    } else if super::online::changed(s, now) {
+        show(s);
     }
     true
 }
@@ -591,6 +605,7 @@ pub(super) fn close(s: &mut State) {
     s.menu.look.ask_reset = false;
     super::set_menu_open(false);
     s.menu.opened_with = None;
+    super::online::stop_typing();
     s.menu.rebind = None;
     mouse::set_capturing_rebind(false);
     s.menu.dialog_release = None;
