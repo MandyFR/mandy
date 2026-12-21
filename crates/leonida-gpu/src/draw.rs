@@ -125,6 +125,19 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 12] = [
 // declared costs a snapshot and a compare of its bytes: 3.97 GB a frame in
 // 31 submissions, 0.49 s of snapshots and 0.28 s of comparing.
 
+/// Whether a draw whose quad sample mask enables `pixels` of the quad's four is
+/// left out rather than drawn whole while its variant is made: one pixel at
+/// most, and a first stage that stores nothing ([`State::faint_unmade`]).
+fn faint(pixels: u32, stores: bool) -> bool {
+    pixels <= 1 && !stores
+}
+
+/// `LEONIDA_FAINT_FADE` (on; takes effect on restart).
+fn faint_fade() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::perf_flags::default_on("LEONIDA_FAINT_FADE").0)
+}
+
 /// What the quad sample mask does to a draw ([`State::quad_class`]).
 #[derive(Clone, Copy)]
 enum Quad {
@@ -3432,7 +3445,8 @@ impl State {
 
     /// A draw with the bound pipeline whose quad sample mask enables no pixel
     /// and whose first stage stores nothing: it is not recorded (no pixel of
-    /// it exists, and its vertices leave nothing behind).
+    /// it exists, and its vertices leave nothing behind). Nor is a nearly
+    /// invisible one whose variant is not made yet ([`Self::faint_unmade`]).
     fn masked_out(&mut self) -> bool {
         if self.quad_mask.is_none() {
             return false;
@@ -3447,7 +3461,27 @@ impl State {
             quad_count(QuadN::Skipped, 1);
             self.quad_used();
         }
-        out
+        out || self.faint_unmade(p)
+    }
+
+    /// A draw whose quad sample mask enables one pixel of the quad and whose
+    /// mask variant is not made yet (`crate::pipeline::quad_pipeline`, which
+    /// queues it), with a first stage that stores nothing: left out for those
+    /// frames. Such a mask is a screen-door fade near its invisible end (a
+    /// character appearing, still in the pose before its animation; a level
+    /// of detail going). Drawn whole, as the other masks are meanwhile, it
+    /// flashes opaque for some frames, which an upscaler or frame generation
+    /// then smears into a ghost. `LEONIDA_FAINT_FADE=0`: drawn whole.
+    fn faint_unmade(&mut self, p: &HostPipeline) -> bool {
+        if !faint_fade() {
+            return false;
+        }
+        let Quad::Pixels(pixels, _) = self.quad_class(p) else {
+            return false;
+        };
+        let stores = p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
+        faint(pixels.count_ones(), stores)
+            && crate::pipeline::quad_pipeline(self.pipeline as This).is_none_or(|v| v.rects != p.rects || v.mesh != p.mesh)
     }
 
     /// The host pipeline a draw with `p`, the bound pipeline's, runs with:
@@ -9851,6 +9885,14 @@ mod tests {
     /// A placed texture's slot settled in a list stands for its reads there
     /// alone: not through a texture written in it (nothing of the list's is
     /// behind it), but at another host list, and at another serial.
+    #[test]
+    fn only_a_nearly_invisible_fade_that_stores_nothing_waits_for_its_variant() {
+        use super::faint;
+        assert!(faint(0, false) && faint(1, false));
+        assert!(!faint(2, false) && !faint(3, false) && !faint(4, false), "seen well enough: drawn whole meanwhile");
+        assert!(!faint(0, true) && !faint(1, true), "what the first stage stores is needed");
+    }
+
     #[test]
     fn a_settled_placed_texture_stands_for_its_list_and_no_longer() {
         let (list, _log) = crate::host::pix_test_support::mock_host_list();
