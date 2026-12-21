@@ -1,79 +1,112 @@
-//! Leonida: the F1 settings menu (`leonida-gpu`, `host/menu.rs`) in the
-//! launcher's look ([`crate::style`]): the pages as tabs across the top
-//! (Q and E, Tab, LB and RB, or a click turn them), the page's settings as
-//! cards under small group headings with every choice shown as a segmented
-//! control (or `‹ value ›` when the choices do not fit), each marked Live or
-//! Restart, a panel on the right that tells what the picked setting does,
-//! its choices and how it stands this run, and a bar along the bottom with
-//! the keys (or the pad's buttons, whichever was used last) and the save
-//! actions. Plain data in, pixels and where each part was drawn
-//! ([`Layout`], for the mouse: [`hit`]) out: what the settings are and what
-//! the keys do is `host/menu.rs`'s.
+//! Leonida: the F1 settings menu in the launcher's look: the wordmark and the pages as pills across the top (Q and E,
+//! Tab, LB and RB, or a click turn them), a line that says what the game runs at, the page's settings as rows of one
+//! panel (a name and one control each), a card on the right that tells of the picked one (what it does, when it
+//! applies, its default), and a bar along the bottom with the few keys that matter. Plain data in, pixels and where
+//! each part was drawn ([`Layout`], for the mouse: [`hit`]) out: what the settings are and what the keys do is the
+//! host's.
+//!
+//! The look is the launcher's: every colour, radius and size below names the token of `launcher/src/styles/tokens.css`
+//! (or the component) it comes from. The one control the launcher does not have is the gauge of a setting with levels
+//! ([`Control::Level`]).
 
 use crate::font::{Atlas, Face};
 use crate::i18n::{Lang, tr_in};
-use crate::style::{Canvas, Rect, Type, baseline, colour, fit, mix, wrap, wrap_at_most};
+use crate::style::{Canvas, Rect, Rgba, Type, baseline, fit, wrap_at_most};
 
-/// When a change applies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mark {
-    /// At once.
-    Live,
-    /// At the next start.
-    Restart,
-    /// Nothing to change (a line that only tells).
+/// Leonida: the F1 menu's colours, the launcher's own values (`tokens.css`); its whites with an alpha are kept so, laid
+/// over the panel as the launcher lays them. The F3 panel keeps [`crate::style::colour`].
+pub mod ink {
+    use crate::style::Rgba;
+    /// The window's ground (`--surface-menu`), at the menu's default opacity.
+    pub const GROUND: Rgba = [18, 15, 21, 242];
+    /// The panel of the rows (`--panel`).
+    pub const PANEL: Rgba = [11, 8, 14, 204];
+    /// A card (`--surface-card`, `--callout-bg`).
+    pub const CARD: Rgba = [255, 255, 255, 13];
+    /// The tint laid over the game (the dark of `--swatch-ring`).
+    pub const RAIL: Rgba = [0x0c, 0x0a, 0x0e, 255];
+    /// Lines (`--line`).
+    pub const LINE: Rgba = [255, 255, 255, 26];
+    /// The picked row, as the picked tab of the launcher's settings (`--ui-hover`), and the one under the mouse
+    /// (`--ui-row-hover`).
+    pub const PICKED: Rgba = [255, 255, 255, 20];
+    pub const HOVER: Rgba = [255, 255, 255, 10];
+    /// A field's box (`--ui-field`) and the same under the mouse (`--ui-field-hover`).
+    pub const FIELD: Rgba = [255, 255, 255, 18];
+    pub const FIELD_HOVER: Rgba = [255, 255, 255, 28];
+    /// The track of segments and pills (`--ui-track`).
+    pub const TRACK: Rgba = [255, 255, 255, 15];
+    /// A switch that is off, the rest of a slider (`--ui-switch-off`), the scroll bar (`--ui-scroll-thumb`).
+    pub const OFF: Rgba = [255, 255, 255, 41];
+    /// The edge of a plain button (`--ui-ghost-line`).
+    pub const GHOST: Rgba = [255, 255, 255, 66];
+    /// Text (`--fg`), quieter text (`--mute`) and the quietest (`--sub`).
+    pub const TEXT: Rgba = [251, 248, 244, 255];
+    pub const MUTED: Rgba = [251, 248, 244, 179];
+    pub const SUB: Rgba = [251, 248, 244, 117];
+    /// The one accent (`--pink`): the dot of a changed setting and the levels of a gauge.
+    pub const PINK: Rgba = [0xf9, 0x48, 0x8c, 255];
+    /// What is chosen or on (`--cream`) and the dark text on it (`--ink`).
+    pub const CREAM: Rgba = [0xf1, 0xec, 0xe6, 255];
+    pub const INK: Rgba = [0x17, 0x13, 0x1a, 255];
+    pub const WHITE: Rgba = [255, 255, 255, 255];
+    /// The ring around a slider's thumb (`--range-thumb-ring`).
+    pub const THUMB_RING: Rgba = [0, 0, 0, 64];
+    /// Focus rings (`--focus-ring`).
+    pub const FOCUS: Rgba = [255, 255, 255, 128];
+    pub const OK: Rgba = [0x9f, 0xe0, 0xb5, 255];
+    pub const WARN: Rgba = [0xff, 0xa7, 0x7a, 255];
+    pub const BAD: Rgba = [0xff, 0x8e, 0x8e, 255];
+
+    /// `c` with alpha `a`.
+    pub const fn with_alpha(c: Rgba, a: u8) -> Rgba {
+        [c[0], c[1], c[2], a]
+    }
+
+    /// `c` faded as the launcher fades what cannot be used (`--dim-opacity`).
+    pub const fn dim(c: Rgba) -> Rgba {
+        [c[0], c[1], c[2], (c[3] as u32 * 42 / 100) as u8]
+    }
+}
+
+/// How a setting's value is chosen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Control {
+    /// Only told (set elsewhere).
+    #[default]
     Info,
+    /// Off or on, the values in that order.
+    Switch,
+    /// A number: a slider, its value beside it.
+    Slider,
+    /// One of a few names: segments when they fit, else `‹ value ›`.
+    Choice,
+    /// Levels from the lowest to the highest: `‹ value ›` over a gauge filled up to the chosen one, each level taken by
+    /// a click. The values before `from` are none of the levels ("Auto").
+    Level { from: usize },
+    /// Something to do.
+    Button,
+    /// A key bound to a control.
+    Key,
+    /// A text that is typed or only shown (a code, an address), in a field.
+    Text,
 }
 
-/// Leonida: how much a setting costs in frames a second, shown as a badge under its Live / Restart mark and as a
-/// line of the detail panel (only on the rows where it means something; `host/menu.rs` picks it per row).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Impact {
-    Low,
-    Medium,
-    High,
-}
-
-impl Impact {
-    /// Its words, in English (the painter and the menu translate them).
-    pub fn text(self) -> &'static str {
-        match self {
-            Impact::Low => "fps impact: low",
-            Impact::Medium => "fps impact: medium",
-            Impact::High => "fps impact: high",
-        }
-    }
-
-    /// Its ink: the costly ones stand out.
-    pub fn ink(self) -> crate::style::Rgba {
-        match self {
-            Impact::Low => colour::MUTED,
-            Impact::Medium => colour::TEXT,
-            Impact::High => colour::WARN,
-        }
-    }
-}
-
-/// A setting's card.
-#[derive(Clone, Debug, PartialEq)]
+/// A setting's row.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Setting {
     pub label: String,
-    pub help: String,
     /// The choices' names.
     pub values: Vec<String>,
     /// The choice made, or `None` for a value that is none of them (`shown` says it).
     pub chosen: Option<usize>,
     pub shown: String,
-    pub mark: Mark,
-    /// Changed since the start (or the last save).
+    pub control: Control,
+    /// Not at its default: marked with the pink dot after its name.
     pub changed: bool,
-    /// The choices this card cannot run (as long as `values`; empty: all can): drawn dimmed, stepped over by the
-    /// arrows and not taken by a click (`host/menu.rs`). A value chosen earlier that is one of them stays chosen.
+    /// The choices this card cannot run (as long as `values`; empty: all can): drawn dimmed. A value chosen earlier
+    /// that is one of them stays chosen.
     pub disabled: Vec<bool>,
-    /// Leonida: what it costs in frames a second (none: not shown).
-    pub impact: Option<Impact>,
-    /// Leonida: the choice that is the row's default, marked with a small dot (none: not marked).
-    pub default: Option<usize>,
 }
 
 impl Setting {
@@ -83,15 +116,14 @@ impl Setting {
     }
 }
 
-/// The ink of a choice the card cannot run, and of the hints' quieter words.
-const DIM: crate::style::Rgba = colour::with_alpha(colour::MUTED, 150);
-
 /// A line of a page.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Entry {
-    /// A small heading over the cards after it.
+    /// A small heading over the rows after it.
     Group(String),
     Setting(Setting),
+    /// A few words between the rows, wrapped; not picked.
+    Text(String),
 }
 
 /// What was used last, for the hints.
@@ -102,20 +134,19 @@ pub enum Device {
     Pad,
 }
 
-/// A button's look.
+/// A button's look (the launcher's `Button.svelte`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonKind {
-    /// The one violet action.
     Primary,
     Ghost,
     /// Attention (reset).
     Warn,
 }
 
-/// How a status line of the detail panel is coloured.
+/// How a status line of the detail card is coloured.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
-    /// Applies now.
+    /// Works now.
     Ok,
     /// Waits, or is not used.
     Warn,
@@ -123,29 +154,46 @@ pub enum Tone {
     Info,
 }
 
-/// The panel on the right: what the picked setting is.
+/// The card on the right: what the picked setting is.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Detail {
     pub title: String,
-    /// One or two plain sentences on what it does.
+    /// A plain sentence or two on what it does.
     pub text: String,
+    /// What is known of it, a name and a value each ("Default", "Performance").
+    pub facts: Vec<(String, String)>,
+    /// How it stands this run, where there is something to say.
+    pub status: Vec<(String, Tone)>,
+    /// While a value is picked from the list: its choices, in place of the facts.
     pub choices: Vec<String>,
     pub chosen: Option<usize>,
     /// The choices the card cannot run (as [`Setting::disabled`]), drawn dimmed.
     pub disabled: Vec<bool>,
-    /// Leonida: the default choice, marked with a small dot (as [`Setting::default`]).
-    pub default: Option<usize>,
-    /// How it stands this run (waits for a restart, set elsewhere, what runs now).
-    pub status: Vec<(String, Tone)>,
+    /// The value differs from its default: the button that sets it back is shown.
+    pub reset: bool,
 }
 
 /// A part of the menu under the mouse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Spot {
     Tab(usize),
-    /// An entry of the page (a setting's card).
+    /// An entry of the page (a setting's row).
     Entry(usize),
     Button(usize),
+    /// The detail card's "back to default" button.
+    Reset,
+    /// The button that resets the page.
+    ResetPage,
+    Close,
+}
+
+/// Leonida: what the game runs at right now (the numbers F3 reads).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Live {
+    /// Frames a second over the last second; none before the first second.
+    pub fps: Option<f32>,
+    /// The card's memory in use and the budget the system gives the game, in MB; none where it cannot be asked.
+    pub vram: Option<(u64, u64)>,
 }
 
 /// The menu as it is to be painted.
@@ -153,8 +201,10 @@ pub enum Spot {
 pub struct MenuView {
     pub pages: Vec<String>,
     pub page: usize,
+    /// The line over the page, a short title and a sentence (none: the page's name and `lead`).
+    pub heading: Option<(String, String)>,
     pub lead: String,
-    /// A note after the lead (saved, could not save), and whether it is good news.
+    /// A line in the bar along the bottom, and whether it is good news.
     pub note: Option<(String, bool)>,
     pub entries: Vec<Entry>,
     /// The entry picked, if it is a setting (else a button is).
@@ -164,30 +214,31 @@ pub struct MenuView {
     pub device: Device,
     /// The language of the menu's own words (the view's texts come translated).
     pub lang: Lang,
-    /// The panel on the right (none: the page's lead stands there).
+    /// The card on the right (none: no such card).
     pub detail: Option<Detail>,
     /// What the mouse is over.
     pub hover: Option<Spot>,
     /// The first entry shown, when the wheel moved the list (else the list follows the picked one).
     pub first: Option<usize>,
-    /// Leonida: the strip under the lead, on every page: what the values chosen come to (render and output size,
-    /// upscaler, frame generation, estimated video memory), each part in its tone (Info: plain text).
-    pub summary: Vec<(String, Tone)>,
-    /// Leonida: what saving would do, over the buttons ("3 changes, 2 at the next start"), and whether some wait for
-    /// the next start (then in the Warn colour).
-    pub pending: Option<(String, bool)>,
-    /// Leonida: the host's own keys for a value's default and for the page's reset ([`ResetKeys`]); `None`: the
-    /// crate's (R recommended, D default; the pad's X and Y).
+    /// Leonida: the keys that set the row's value and the whole page back to their defaults (none: no such keys, and no
+    /// button for the page).
     pub reset_keys: Option<ResetKeys>,
+    /// Leonida: the numbers of the line over the page and of the memory card (none: neither).
+    pub live: Option<Live>,
+    /// Leonida: how solid the window's ground is, in percent (none: [`OPACITY_DEFAULT`]).
+    pub opacity: Option<u8>,
 }
 
-/// Leonida: a host's keys that set values back, each a key's (or pad button's) name and what it does, translated.
+/// Leonida: the window's ground so far, 242 of 255.
+pub const OPACITY_DEFAULT: u8 = 95;
+
+/// Leonida: a host's keys (or pad buttons) that set values back, by their names.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResetKeys {
-    /// The row's value back to its default (also named by the detail's legend of the default's dot).
-    pub default: (String, String),
+    /// The row's value back to its default.
+    pub default: String,
     /// Every value of the page back to its default.
-    pub page: (String, String),
+    pub page: String,
 }
 
 /// Where the bar along the bottom put its parts: the hints' end and the
@@ -196,8 +247,23 @@ pub struct ResetKeys {
 pub struct Footer {
     pub hints_end: f32,
     pub buttons_left: f32,
-    /// Whether the key that closes the menu is among the hints.
-    pub close_shown: bool,
+}
+
+/// A slider as painted: its entry, how many values it has and its track.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Slide {
+    pub entry: usize,
+    pub steps: usize,
+    pub track: Rect,
+}
+
+impl Slide {
+    /// The value under `x`, the nearest one past either end.
+    pub fn value_at(&self, x: f32) -> usize {
+        let last = self.steps.saturating_sub(1);
+        let share = (x - self.track.x0) / self.track.w().max(1.0);
+        (share.clamp(0.0, 1.0) * last as f32).round() as usize
+    }
 }
 
 /// Where the parts of a painted menu stand, in its pixels: what a click or the mouse is over ([`hit`]).
@@ -207,26 +273,37 @@ pub struct Layout {
     pub size: (u32, u32),
     /// Each page's tab.
     pub tabs: Vec<Rect>,
-    /// The cards shown: their entry and box.
+    /// The rows shown: their entry and box.
     pub cards: Vec<(usize, Rect)>,
-    /// The choices of a segmented control: entry, choice, box.
+    /// The parts that take a value: entry, choice, box (a segment, a level of a gauge, a switch, a row's button).
     pub choices: Vec<(usize, usize, Rect)>,
     /// The arrows of a `‹ value ›`: entry, step (-1, +1), box.
     pub steps: Vec<(usize, isize, Rect)>,
+    pub sliders: Vec<Slide>,
     /// The buttons along the bottom, in the view's order.
     pub buttons: Vec<Rect>,
-    /// The list of cards, the first entry shown and the one after the last.
+    /// The list of rows, the first entry shown and the one after the last.
     pub list: Option<Rect>,
     pub first: usize,
     pub last: usize,
+    /// Leonida: the detail card's "back to default" button, the page's reset button and the one that closes the menu,
+    /// where they are drawn.
+    pub reset: Option<Rect>,
+    pub reset_page: Option<Rect>,
+    pub close: Option<Rect>,
 }
 
 /// What a point of the menu is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
     Tab(usize),
-    /// A choice of a segmented control.
+    /// A part that takes a value: a segment, a level, a switch (its other state), a row's button (0).
     Choice {
+        entry: usize,
+        value: usize,
+    },
+    /// A slider, at the value under the point (dragged from there on).
+    Slide {
         entry: usize,
         value: usize,
     },
@@ -235,9 +312,14 @@ pub enum Hit {
         entry: usize,
         step: isize,
     },
-    /// A card elsewhere than its controls.
+    /// A row elsewhere than its control.
     Entry(usize),
     Button(usize),
+    /// Leonida: the detail card's "back to default" button.
+    Reset,
+    /// Leonida: the button that resets the page.
+    ResetPage,
+    Close,
 }
 
 fn inside(r: &Rect, x: f32, y: f32) -> bool {
@@ -246,14 +328,30 @@ fn inside(r: &Rect, x: f32, y: f32) -> bool {
 
 /// What the point (`x`, `y`) of the menu laid out as `layout` is on.
 pub fn hit(layout: &Layout, x: f32, y: f32) -> Option<Hit> {
+    let on = |r: &Option<Rect>| r.is_some_and(|r| inside(&r, x, y));
     if let Some(i) = layout.tabs.iter().position(|r| inside(r, x, y)) {
         return Some(Hit::Tab(i));
     }
     if let Some(i) = layout.buttons.iter().position(|r| inside(r, x, y)) {
         return Some(Hit::Button(i));
     }
+    if on(&layout.close) {
+        return Some(Hit::Close);
+    }
+    if on(&layout.reset) {
+        return Some(Hit::Reset);
+    }
+    if on(&layout.reset_page) {
+        return Some(Hit::ResetPage);
+    }
     if let Some(&(entry, value, _)) = layout.choices.iter().find(|(_, _, r)| inside(r, x, y)) {
         return Some(Hit::Choice { entry, value });
+    }
+    // Easier to catch than its four pixels: as high as a field, and a thumb's width past either end.
+    let reach = size::RANGE_THUMB * layout.size.1 as f32 / size::HEIGHT;
+    let caught = |t: &Rect| Rect { x0: t.x0 - reach, y0: t.y0 - reach, x1: t.x1 + reach, y1: t.y1 + reach };
+    if let Some(slide) = layout.sliders.iter().find(|l| inside(&caught(&l.track), x, y)) {
+        return Some(Hit::Slide { entry: slide.entry, value: slide.value_at(x) });
     }
     if let Some(&(entry, step, _)) = layout.steps.iter().find(|(_, _, r)| inside(r, x, y)) {
         return Some(Hit::Step { entry, step });
@@ -265,56 +363,86 @@ pub fn hit(layout: &Layout, x: f32, y: f32) -> Option<Hit> {
         .map(|&(entry, _)| Hit::Entry(entry))
 }
 
-/// What the mouse at (`x`, `y`) lights: a tab, a card or a button.
+/// What the mouse at (`x`, `y`) lights: a tab, a row or a button.
 pub fn spot(layout: &Layout, x: f32, y: f32) -> Option<Spot> {
     match hit(layout, x, y)? {
         Hit::Tab(i) => Some(Spot::Tab(i)),
         Hit::Button(i) => Some(Spot::Button(i)),
-        Hit::Choice { entry, .. } | Hit::Step { entry, .. } | Hit::Entry(entry) => {
+        Hit::Reset => Some(Spot::Reset),
+        Hit::ResetPage => Some(Spot::ResetPage),
+        Hit::Close => Some(Spot::Close),
+        Hit::Choice { entry, .. } | Hit::Slide { entry, .. } | Hit::Step { entry, .. } | Hit::Entry(entry) => {
             Some(Spot::Entry(entry))
         }
     }
 }
 
-/// Sizes at a 1000-line picture (the menu is scaled with the picture's height).
+/// Sizes at a 1000-line picture (the menu is scaled with the picture's height): the launcher's, by their token.
 pub mod size {
     pub const WIDTH: f32 = 1120.0;
     pub const HEIGHT: f32 = 790.0;
-    pub const RADIUS: f32 = 16.0;
-    pub const BRAND_ROW: f32 = 48.0;
-    /// The tab strip: as high as a page of the old rail, its text as the rail's.
-    pub const TAB: f32 = 36.0;
-    pub const TAB_PX: f32 = 14.0;
-    pub const TAB_PAD: f32 = 12.0;
-    pub const HEADER: f32 = 92.0;
-    pub const DETAIL: f32 = 300.0;
-    pub const FOOTER: f32 = 56.0;
-    pub const MAIN_PAD_X: f32 = 28.0;
-    pub const MAIN_PAD_TOP: f32 = 18.0;
-    pub const TITLE_PX: f32 = 22.0;
-    pub const LEAD_PX: f32 = 13.0;
-    pub const GROUP_PX: f32 = 12.0;
-    pub const GROUP: f32 = 30.0;
-    pub const LABEL_PX: f32 = 14.0;
-    pub const HELP_PX: f32 = 12.0;
-    pub const ROW_PAD_Y: f32 = 11.0;
-    pub const ROW_PAD_X: f32 = 16.0;
-    pub const ROW_GAP: f32 = 6.0;
-    pub const ROW_RADIUS: f32 = 10.0;
-    pub const SEG_PX: f32 = 12.5;
-    pub const SEG_HEIGHT: f32 = 28.0;
-    pub const SEG_PAD: f32 = 10.0;
-    pub const MARK: f32 = 58.0;
-    pub const KEY: f32 = 24.0;
-    pub const HINT_PX: f32 = 12.5;
-    pub const BUTTON_PX: f32 = 13.0;
-    pub const BUTTON: f32 = 30.0;
-    /// Leonida: the summary strip under the lead ([`super::MenuView::summary`]).
-    pub const STRIP: f32 = 28.0;
-    pub const STRIP_PX: f32 = 12.5;
-    /// Leonida: the line over the buttons ([`super::MenuView::pending`]).
-    pub const PENDING: f32 = 20.0;
+    /// `--r-win`, `--r-panel`, `--r-callout`, `--r-control`, `--r-segmented`, `--r-knob`, `--r-pills`, `--r-pill`,
+    /// `--r-button`.
+    pub const R_WIN: f32 = 12.0;
+    pub const R_PANEL: f32 = 10.0;
+    pub const R_CARD: f32 = 8.0;
+    pub const R_CONTROL: f32 = 6.0;
+    pub const R_KNOB: f32 = 4.0;
+    pub const R_PILLS: f32 = 7.0;
+    pub const R_PILL: f32 = 5.0;
+    pub const R_BUTTON: f32 = 5.0;
+    /// `--topbar-h`.
+    pub const HEADER: f32 = 58.0;
+    /// The line that says what the game runs at.
+    pub const STRIP: f32 = 68.0;
+    pub const FOOTER: f32 = 52.0;
+    pub const PAD_X: f32 = 28.0;
+    /// `--spanel-pad`'s sides, shared between the panel and its rows (a picked row reaches past its text).
+    pub const PANEL_PAD: f32 = 10.0;
+    pub const ROW_PAD: f32 = 14.0;
+    /// `--side-gap`.
+    pub const GAP: f32 = 12.0;
+    pub const DETAIL: f32 = 304.0;
+    /// `--card-pad`.
+    pub const CARD_PAD: f32 = 16.0;
+    /// `--row-min-h`.
+    pub const ROW: f32 = 50.0;
+    /// A group's heading, with the room before it.
+    pub const GROUP: f32 = 38.0;
+    /// `--fs-drawer-title` (the frame rate), `--fs-card-title`, `--fs-row`, `--fs-control`, `--fs-hint`, `--fs-section`
+    /// (one more: the launcher sets its headings in capitals), `--fs-button-small`, `--fs-badge`.
+    pub const FIGURE_PX: f32 = 24.0;
+    pub const TITLE_PX: f32 = 15.0;
+    pub const LABEL_PX: f32 = 13.5;
+    pub const CONTROL_PX: f32 = 12.5;
+    pub const HINT_PX: f32 = 12.0;
+    pub const KEY_PX: f32 = 11.0;
+    /// A control's box, one width for every field: a slider with its value (`--range-w`, its gap and its number).
+    pub const FIELD_W: f32 = 226.0;
+    pub const FIELD_H: f32 = 34.0;
+    /// `Segmented.svelte`: the room around a segment and beside its text.
+    pub const SEG_H: f32 = 32.0;
+    pub const SEG_GAP: f32 = 2.0;
+    pub const SEG_PAD: f32 = 11.0;
+    pub const SEG_MOST: f32 = 300.0;
+    /// `--switch-w`, `--switch-h`, `--switch-knob`.
+    pub const SWITCH_W: f32 = 40.0;
+    pub const SWITCH_H: f32 = 22.0;
+    pub const SWITCH_KNOB: f32 = 16.0;
+    /// `--range-w`, `--range-h`, `--range-thumb`.
+    pub const RANGE_W: f32 = 170.0;
+    pub const RANGE_H: f32 = 4.0;
+    pub const RANGE_THUMB: f32 = 16.0;
+    /// `--button-h-small`, `--button-pad-small`.
+    pub const BUTTON_H: f32 = 28.0;
+    pub const BUTTON_PAD: f32 = 11.0;
+    pub const KEY: f32 = 22.0;
+    /// `--select-min-w`: a bound key's box.
+    pub const KEY_BOX: f32 = 150.0;
 }
+
+/// The most levels a gauge shows apart; with more, the value and its arrows only.
+pub const MOST_LEVELS: usize = 7;
 
 /// The scale for a picture `height` lines high.
 pub fn scale(height: u32) -> f32 {
@@ -350,14 +478,6 @@ pub fn origin(width: u32, height: u32, menu: (u32, u32)) -> (i32, i32) {
         ((width as i32 - menu.0 as i32) / 2).max(0),
         ((height as i32 - menu.1 as i32) / 2).max(0),
     )
-}
-
-/// Whether choices `widths` wide (each with its padding) fit a segmented
-/// control at most `room` wide: six at most.
-pub fn segmented_fits(widths: &[f32], gap: f32, room: f32) -> bool {
-    !widths.is_empty()
-        && widths.len() <= 6
-        && widths.iter().sum::<f32>() + gap * (widths.len() as f32 + 1.0) <= room
 }
 
 /// The entries shown from `first`: the one after the last that fits `room`.
@@ -404,22 +524,15 @@ pub fn window_from(heights: &[f32], first: usize, room: f32) -> (usize, usize) {
 
 /// The atlases the menu is painted with.
 struct Fonts<'a> {
-    brand: &'a Atlas,
+    figure: &'a Atlas,
     title: &'a Atlas,
-    lead: &'a Atlas,
-    group: &'a Atlas,
     label: &'a Atlas,
-    help: &'a Atlas,
-    seg: &'a Atlas,
-    seg_on: &'a Atlas,
-    tab: &'a Atlas,
-    key: &'a Atlas,
+    control: &'a Atlas,
+    control_on: &'a Atlas,
     hint: &'a Atlas,
-    button: &'a Atlas,
-    strip: &'a Atlas,
+    hint_on: &'a Atlas,
+    key: &'a Atlas,
     lang: Lang,
-    /// The width of the Live / Restart column, by the longer of the two.
-    mark: f32,
 }
 
 impl Fonts<'_> {
@@ -428,276 +541,123 @@ impl Fonts<'_> {
     }
 }
 
-/// The height of an entry (with the gap after it) for a list `width` wide.
+/// The height of a line of a text.
+fn text_line(f: &Fonts) -> f32 {
+    (f.hint.height() as f32 * 1.12).round()
+}
+
+/// The lines of a text between the rows, in a list `width` wide.
+fn text_lines(f: &Fonts, s: f32, text: &str, width: f32) -> Vec<String> {
+    wrap_at_most(f.hint, text, width - 2.0 * size::ROW_PAD * s, 6)
+}
+
+/// The height of an entry in a list `width` wide.
 fn entry_height(entry: &Entry, f: &Fonts, s: f32, width: f32) -> f32 {
-    use size::*;
     match entry {
-        Entry::Group(_) => GROUP * s,
-        Entry::Setting(setting) => {
-            let text_w = width * 0.5;
-            let lines = if setting.help.is_empty() {
-                0
-            } else {
-                wrap(f.help, &setting.help, text_w).len().min(2)
-            };
-            let text = ROW_PAD_Y * 2.0 * s
-                + f.label.height() as f32
-                + lines as f32 * f.help.height() as f32 * 0.95;
-            text.max((SEG_HEIGHT + ROW_PAD_Y * 2.0) * s).round() + ROW_GAP * s
-        }
+        Entry::Group(_) => (size::GROUP * s).round(),
+        Entry::Setting(_) => (size::ROW * s).round(),
+        Entry::Text(text) => (text_lines(f, s, text, width).len() as f32 * text_line(f) + 14.0 * s).round(),
     }
 }
 
-/// A raised key with `text` on it, from `x` in a band from `top`; where it ends.
-fn keycap(c: &mut Canvas, f: &Fonts, s: f32, x: f32, top: f32, text: &str) -> f32 {
+/// A chevron centred on (`x`, `y`), as the launcher's lists have one: pointing right, or left.
+fn chevron(c: &mut Canvas, s: f32, x: f32, y: f32, right: bool, ink: Rgba) {
+    let (d, h) = (if right { 2.2 * s } else { -2.2 * s }, 4.4 * s);
+    c.polyline(&[(x - d, y - h), (x + d, y), (x - d, y + h)], (1.6 * s).max(1.1), ink);
+}
+
+/// A key with `text` on it, from `x` in a band from `top`; where it ends.
+fn keycap(c: &mut Canvas, f: &Fonts, s: f32, x: f32, top: f32, text: &str, round: bool) -> f32 {
     let h = size::KEY * s;
-    let w = (f.key.measure(text) as f32 + 12.0 * s).max(h);
+    let w = keycap_width(f, s, text);
     let b = Rect::new(x, top, w, h);
-    let r = 6.0 * s;
-    c.shape(b, r, (b.y0, b.y1), |_| colour::KEY_EDGE);
-    // The face, with a thicker edge below.
-    let face = Rect {
-        x0: b.x0 + 1.0,
-        y0: b.y0 + 1.0,
-        x1: b.x1 - 1.0,
-        y1: b.y1 - (3.0 * s).round().max(2.0),
-    };
-    let (t, bt) = (face.y0, face.h().max(1.0));
-    for y in face.y0 as i32..face.y1 as i32 {
-        let ink = mix(colour::KEY_TOP, colour::KEY_BOTTOM, (y as f32 - t) / bt);
-        c.shape(face, r - 1.0, (y as f32, y as f32 + 1.0), |_| ink);
-    }
-    c.text(
-        f.key,
-        x + (w - f.key.measure(text) as f32) / 2.0,
-        baseline(f.key, face.y0, face.h()),
-        text,
-        colour::TEXT,
-    );
+    let r = if round { h / 2.0 } else { size::R_BUTTON * s };
+    c.round_rect(b, r, ink::FIELD);
+    c.outline(b, r, 1.0, ink::LINE);
+    c.text(f.key, x + (w - f.key.measure(text) as f32) / 2.0, baseline(f.key, top, h), text, ink::TEXT);
     x + w
 }
 
-/// A keycap's width.
 fn keycap_width(f: &Fonts, s: f32, text: &str) -> f32 {
     (f.key.measure(text) as f32 + 12.0 * s).max(size::KEY * s)
 }
 
-/// A round pad button (A, B) or a pill (LB, RB) with `text`; where it ends.
-fn pad_button(c: &mut Canvas, f: &Fonts, s: f32, x: f32, top: f32, text: &str) -> f32 {
-    let h = size::KEY * s;
-    let w = pad_button_width(f, s, text);
-    let b = Rect::new(x, top, w, h);
-    c.round_rect(b, h / 2.0, colour::SURFACE_2);
-    c.outline(b, h / 2.0, 1.0, colour::KEY_EDGE);
-    c.text(
-        f.key,
-        x + (w - f.key.measure(text) as f32) / 2.0,
-        baseline(f.key, top, h),
-        text,
-        colour::TEXT,
-    );
-    x + w
-}
-
-fn pad_button_width(f: &Fonts, s: f32, text: &str) -> f32 {
-    let h = size::KEY * s;
-    if text.len() == 1 {
-        h
-    } else {
-        f.key.measure(text) as f32 + 16.0 * s
-    }
-}
-
-/// The pad's d-pad: a cross on a round key, its right arm lit when `right`; where it ends.
-fn dpad(c: &mut Canvas, s: f32, x: f32, top: f32, right: bool) -> f32 {
+/// The pad's d-pad: a cross on a key.
+fn dpad(c: &mut Canvas, s: f32, x: f32, top: f32) {
     let h = size::KEY * s;
     let b = Rect::new(x, top, h, h);
-    c.round_rect(b, 6.0 * s, colour::SURFACE_2);
-    c.outline(b, 6.0 * s, 1.0, colour::KEY_EDGE);
+    c.round_rect(b, size::R_BUTTON * s, ink::FIELD);
+    c.outline(b, size::R_BUTTON * s, 1.0, ink::LINE);
     let (cx, cy) = (x + h / 2.0, top + h / 2.0);
     let (arm, half) = (h * 0.32, (h * 0.11).max(1.0));
-    c.round_rect(
-        Rect {
-            x0: cx - arm,
-            y0: cy - half,
-            x1: cx + arm,
-            y1: cy + half,
-        },
-        half,
-        colour::TEXT,
-    );
-    c.round_rect(
-        Rect {
-            x0: cx - half,
-            y0: cy - arm,
-            x1: cx + half,
-            y1: cy + arm,
-        },
-        half,
-        colour::TEXT,
-    );
-    if right {
-        c.round_rect(
-            Rect {
-                x0: cx + half,
-                y0: cy - half,
-                x1: cx + arm,
-                y1: cy + half,
-            },
-            half,
-            colour::VIOLET,
-        );
-    }
-    x + h
+    c.round_rect(Rect { x0: cx - arm, y0: cy - half, x1: cx + arm, y1: cy + half }, half, ink::TEXT);
+    c.round_rect(Rect { x0: cx - half, y0: cy - arm, x1: cx + half, y1: cy + arm }, half, ink::TEXT);
 }
 
 /// A part of the bar of hints.
 enum Hint<'a> {
     Key(&'a str),
     Pad(&'a str),
-    Dpad(bool),
+    Dpad,
     Label(&'a str),
-    Dim(&'a str),
 }
 
-/// The width of a hint's part.
 fn hint_width(f: &Fonts, s: f32, part: &Hint) -> f32 {
-    let h = size::KEY * s;
     match part {
-        Hint::Key(t) => keycap_width(f, s, t) + 4.0 * s,
-        Hint::Pad(t) => pad_button_width(f, s, t) + 4.0 * s,
-        Hint::Dpad(_) => h + 4.0 * s,
-        Hint::Label(t) => f.hint.measure(t) as f32 + 1.0 * s + 14.0 * s,
-        Hint::Dim(t) => f.hint.measure(t) as f32 + 3.0 * s,
+        Hint::Key(t) | Hint::Pad(t) => keycap_width(f, s, t) + 4.0 * s,
+        Hint::Dpad => size::KEY * s + 4.0 * s,
+        Hint::Label(t) => f.hint.measure(t) as f32 + 20.0 * s,
     }
 }
 
-/// The bar of hints: keys or pad buttons, each with what it does, as many
-/// groups as fit before `limit` (the buttons' left edge); where it ends.
-#[allow(clippy::too_many_arguments)]
-fn hints(
-    c: &mut Canvas,
-    f: &Fonts,
-    s: f32,
-    mut x: f32,
-    top: f32,
-    h: f32,
-    device: Device,
-    keys: Option<&ResetKeys>,
-    limit: f32,
-) -> (f32, bool) {
+/// The keys (or pad buttons) that matter, each with what it does, as many as fit before `limit`; where they end.
+fn hints(c: &mut Canvas, f: &Fonts, s: f32, mut x: f32, (top, h): (f32, f32), device: Device, limit: f32) -> f32 {
     let key_top = top + (h - size::KEY * s) / 2.0;
     let base = baseline(f.hint, top, h);
     let groups: Vec<Vec<Hint>> = match device {
         Device::Keyboard => vec![
-            vec![
-                Hint::Key("\u{2191}"),
-                Hint::Key("\u{2193}"),
-                Hint::Label(f.tr("Choose")),
-            ],
-            vec![
-                Hint::Key("\u{2190}"),
-                Hint::Key("\u{2192}"),
-                Hint::Label(f.tr("Change")),
-            ],
+            vec![Hint::Key("\u{2191}"), Hint::Key("\u{2193}"), Hint::Label(f.tr("Choose"))],
+            vec![Hint::Key("\u{2190}"), Hint::Key("\u{2192}"), Hint::Label(f.tr("Change"))],
             vec![Hint::Key("Tab"), Hint::Label(f.tr("Page"))],
-            vec![Hint::Key("Enter"), Hint::Label(f.tr("Confirm"))],
-            vec![Hint::Key("Esc"), Hint::Label(f.tr("Close"))],
-            match keys {
-                Some(k) => vec![Hint::Key(&k.default.0), Hint::Label(&k.default.1)],
-                None => vec![Hint::Key("R"), Hint::Label(f.tr("Recommended"))],
-            },
-            match keys {
-                Some(k) => vec![Hint::Key(&k.page.0), Hint::Label(&k.page.1)],
-                None => vec![Hint::Key("D"), Hint::Label(f.tr("Default"))],
-            },
         ],
         Device::Pad => vec![
-            vec![Hint::Dpad(false), Hint::Label(f.tr("Choose \u{b7} change"))],
+            vec![Hint::Dpad, Hint::Label(f.tr("Choose \u{b7} change"))],
             vec![Hint::Pad("LB"), Hint::Pad("RB"), Hint::Label(f.tr("Page"))],
             vec![Hint::Pad("A"), Hint::Label(f.tr("Confirm"))],
-            vec![Hint::Pad("B"), Hint::Label(f.tr("Close"))],
-            // The combinations that open and close it, exactly: View + Menu, LB + RB + View. The bar names the
-            // pad's buttons as an Xbox pad does (LB, RB, A, B above), so these too. None uses RB with the d-pad:
-            // players reported it switches the character in game.
-            vec![
-                Hint::Pad("View"),
-                Hint::Dim("+"),
-                Hint::Pad("Menu"),
-                Hint::Dim("/"),
-                Hint::Pad("LB"),
-                Hint::Dim("+"),
-                Hint::Pad("RB"),
-                Hint::Dim("+"),
-                Hint::Pad("View"),
-                Hint::Dim(f.tr("opens")),
-            ],
-            match keys {
-                Some(k) => vec![Hint::Pad(&k.default.0), Hint::Label(&k.default.1)],
-                None => vec![Hint::Pad("X"), Hint::Label(f.tr("Recommended"))],
-            },
-            match keys {
-                Some(k) => vec![Hint::Pad(&k.page.0), Hint::Label(&k.page.1)],
-                None => vec![Hint::Pad("Y"), Hint::Label(f.tr("Default"))],
-            },
         ],
     };
-    let dim = DIM;
-    // Short of room, the groups are kept by how much they are needed (move, page, close, change, confirm, the
-    // opening combination) and shown in their order. The page key comes second: players did not find how to reach
-    // the other pages when it was the first to go (OreoFR, 2026-12-05). The key that closes the menu stays third. The
-    // keys that set values back come last, each on its own (Leonida: the row's default, then the page's reset).
-    let need: [usize; 7] = match device {
-        Device::Keyboard => [0, 2, 4, 1, 3, 5, 6],
-        Device::Pad => [0, 1, 3, 2, 4, 5, 6],
-    };
-    let widths: Vec<f32> = groups
-        .iter()
-        .map(|g| g.iter().map(|p| hint_width(f, s, p)).sum())
-        .collect();
-    let mut kept = [false; 7];
-    let mut used = x;
-    for i in need {
-        if i < widths.len() && used + widths[i] <= limit {
-            kept[i] = true;
-            used += widths[i];
+    for group in &groups {
+        let wide: f32 = group.iter().map(|p| hint_width(f, s, p)).sum();
+        if x + wide > limit {
+            break;
         }
-    }
-    for (i, group) in groups.into_iter().enumerate() {
-        if !kept[i] {
-            continue;
-        }
-        for part in &group {
-            let end = x + hint_width(f, s, part);
+        for part in group {
             match part {
                 Hint::Key(t) => {
-                    keycap(c, f, s, x, key_top, t);
+                    keycap(c, f, s, x, key_top, t, false);
                 }
                 Hint::Pad(t) => {
-                    pad_button(c, f, s, x, key_top, t);
+                    keycap(c, f, s, x, key_top, t, true);
                 }
-                Hint::Dpad(right) => {
-                    dpad(c, s, x, key_top, *right);
-                }
+                Hint::Dpad => dpad(c, s, x, key_top),
                 Hint::Label(t) => {
-                    c.text(f.hint, x + 1.0 * s, base, t, colour::MUTED);
-                }
-                Hint::Dim(t) => {
-                    c.text(f.hint, x, base, t, dim);
+                    c.text(f.hint, x + 3.0 * s, base, t, ink::MUTED);
                 }
             }
-            x = end;
+            x += hint_width(f, s, part);
         }
     }
-    let close = if device == Device::Keyboard {
-        kept[4]
-    } else {
-        kept[3]
-    };
-    (x, close)
+    x
 }
 
-/// A button; `focused` gets the violet ring, `hovered` the violet edge. Its box.
+/// How a button stands.
+#[derive(Clone, Copy, Default)]
+struct Lit {
+    focused: bool,
+    hovered: bool,
+}
+
+/// The launcher's small button ending at `right`, a key (round for a pad's) before its words when it has one; its box.
 #[allow(clippy::too_many_arguments)]
 fn button(
     c: &mut Canvas,
@@ -705,69 +665,50 @@ fn button(
     s: f32,
     right: f32,
     top: f32,
-    text: &str,
+    (key, text): (Option<(&str, bool)>, &str),
     kind: ButtonKind,
-    focused: bool,
-    hovered: bool,
+    lit: Lit,
 ) -> Rect {
-    let h = size::BUTTON * s;
-    let w = f.button.measure(text) as f32 + 24.0 * s;
-    let b = Rect::new(right - w, top, w, h);
-    let r = 8.0 * s;
-    let (ground, edge, ink) = match kind {
-        ButtonKind::Primary => (Some(colour::PRIMARY), None, [0xff, 0xff, 0xff, 0xff]),
-        ButtonKind::Ghost => (None, Some(colour::HAIRLINE), colour::MUTED),
-        ButtonKind::Warn => (None, Some(colour::WARN), colour::WARN),
+    let h = size::BUTTON_H * s;
+    let pad = size::BUTTON_PAD * s;
+    let left_pad = if key.is_some() { 3.0 * s } else { pad };
+    let w = button_width(f, s, key.map(|k| k.0), text);
+    let b = Rect::new((right - w).round(), top.round(), w, h);
+    let r = size::R_BUTTON * s;
+    let ink = match kind {
+        ButtonKind::Primary => {
+            c.round_rect(b, r, if lit.hovered { ink::WHITE } else { ink::CREAM });
+            ink::INK
+        }
+        ButtonKind::Ghost | ButtonKind::Warn => {
+            let warn = kind == ButtonKind::Warn;
+            if lit.hovered {
+                c.round_rect(b, r, ink::PICKED);
+            }
+            c.outline(b, r, 1.0, if warn { ink::BAD } else { ink::GHOST });
+            if warn { ink::BAD } else { ink::TEXT }
+        }
     };
-    if let Some(g) = ground {
-        c.round_rect(b, r, g);
+    if lit.focused {
+        c.outline(b.inset(-4.0 * s), r + 4.0 * s, (2.0 * s).max(1.5), ink::FOCUS);
     }
-    if focused {
-        c.outline(
-            b.inset(-3.0 * s),
-            r + 3.0 * s,
-            (2.0 * s).max(1.5),
-            colour::VIOLET,
-        );
+    let mut x = b.x0 + left_pad;
+    if let Some((k, round)) = key {
+        x = keycap(c, f, s, x, top + (h - size::KEY * s) / 2.0, k, round) + 8.0 * s;
     }
-    if let Some(e) = edge {
-        c.outline(
-            b,
-            r,
-            1.0,
-            if focused || hovered {
-                colour::VIOLET
-            } else {
-                e
-            },
-        );
-    } else if hovered && !focused {
-        c.outline(b, r, 1.0, colour::VIOLET);
-    }
-    let ink = if (focused || hovered) && kind == ButtonKind::Ghost {
-        colour::TEXT
-    } else {
-        ink
-    };
-    c.text(
-        f.button,
-        b.x0 + 12.0 * s,
-        baseline(f.button, top, h),
-        text,
-        ink,
-    );
+    c.text(f.hint_on, x, baseline(f.hint_on, b.y0, h), text, ink);
     b
+}
+
+fn button_width(f: &Fonts, s: f32, key: Option<&str>, text: &str) -> f32 {
+    let pad = size::BUTTON_PAD * s;
+    let before = key.map_or(pad, |k| 3.0 * s + keycap_width(f, s, k) + 8.0 * s);
+    before + f.hint_on.measure(text) as f32 + pad
 }
 
 /// Paints the menu for a picture `height` lines high.
 pub fn paint(view: &MenuView, height: u32, fonts: &mut Type) -> Canvas {
-    paint_laid_out(view, height, fonts).0
-}
-
-/// [`paint`], and where the bar along the bottom put its parts.
-pub fn paint_laid_out(view: &MenuView, height: u32, fonts: &mut Type) -> (Canvas, Footer) {
-    let (c, footer, _) = paint_scaled(view, scale(height), fonts);
-    (c, footer)
+    paint_scaled(view, scale(height), fonts).0
 }
 
 /// The menu painted at scale `s` ([`scale_for`]), where the bar along the bottom put its parts and where every
@@ -775,324 +716,176 @@ pub fn paint_laid_out(view: &MenuView, height: u32, fonts: &mut Type) -> (Canvas
 pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Footer, Layout) {
     use size::*;
     let px = |v: f32| (v * s).round().max(1.0) as u32;
-    let [
-        brand,
-        title,
-        lead,
-        group,
-        label,
-        help,
-        seg,
-        seg_on,
-        tab,
-        key,
-        hint,
-        button_font,
-        strip_font,
-    ] = fonts.atlases([
-        (Face::Bold, px(20.0)),
+    let [figure, title, label, control, control_on, hint, hint_on, key] = fonts.atlases([
+        (Face::Bold, px(FIGURE_PX)),
         (Face::Bold, px(TITLE_PX)),
-        (Face::Body, px(LEAD_PX)),
-        (Face::Bold, px(GROUP_PX)),
-        (Face::Body, px(LABEL_PX)),
-        (Face::Body, px(HELP_PX)),
-        (Face::Body, px(SEG_PX)),
-        (Face::Bold, px(SEG_PX)),
-        (Face::Body, px(TAB_PX)),
-        (Face::Bold, px(12.0)),
+        (Face::Bold, px(LABEL_PX)),
+        (Face::Body, px(CONTROL_PX)),
+        (Face::Bold, px(CONTROL_PX)),
         (Face::Body, px(HINT_PX)),
-        (Face::Body, px(BUTTON_PX)),
-        (Face::Body, px(STRIP_PX)),
+        (Face::Bold, px(HINT_PX)),
+        (Face::Bold, px(KEY_PX)),
     ]);
-    let lang = view.lang;
-    // The mark column: as wide as the longer of Live and Restart, and of the fps impact badges when a card has one.
-    let impacts = view
-        .entries
-        .iter()
-        .any(|e| matches!(e, Entry::Setting(st) if st.impact.is_some()));
-    let badges: &[Impact] = if impacts {
-        &[Impact::Low, Impact::Medium, Impact::High]
-    } else {
-        &[]
-    };
-    let mark = [tr_in(lang, "Restart"), tr_in(lang, "Live")]
-        .into_iter()
-        .chain(badges.iter().map(|b| tr_in(lang, b.text())))
-        .map(|t| help.measure(t) as f32 + 14.0 * s)
-        .fold(MARK * s, f32::max);
-    let f = Fonts {
-        brand,
-        title,
-        lead,
-        group,
-        label,
-        help,
-        seg,
-        seg_on,
-        tab,
-        key,
-        hint,
-        button: button_font,
-        strip: strip_font,
-        lang,
-        mark,
-    };
+    let f = Fonts { figure, title, label, control, control_on, hint, hint_on, key, lang: view.lang };
     let (w, h) = ((WIDTH * s).round(), (HEIGHT * s).round());
     let mut c = Canvas::new(w as u32, h as u32);
-    let mut layout = Layout {
-        size: (w as u32, h as u32),
-        ..Default::default()
-    };
+    let mut layout = Layout { size: (w as u32, h as u32), ..Default::default() };
     let all = Rect::new(0.0, 0.0, w, h);
-    let r = RADIUS * s;
-    c.round_rect(all, r, colour::with_alpha(colour::GROUND, 242));
+    let opacity = view.opacity.unwrap_or(OPACITY_DEFAULT).clamp(50, 100);
+    let ground = ink::with_alpha(ink::GROUND, (u32::from(opacity) * 255 / 100).min(255) as u8);
+    c.round_rect(all, R_WIN * s, ground);
+    c.outline(all, R_WIN * s, 1.0, ink::LINE);
+    let (left, right) = (PAD_X * s, w - PAD_X * s);
+    let pad_keys = view.device == Device::Pad;
+
+    // The bar on top: the wordmark, the pages, the way out.
     let header = (HEADER * s).round();
-    let footer_top = (h - FOOTER * s).round();
-    // The band of the brand and the tabs, in the old rail's colour, inside the rounded corners.
-    c.shape(all, r, (0.0, header), |_| colour::RAIL);
-    c.outline(all, r, 1.0, colour::HAIRLINE);
-    // (No violet-to-pink bar on top: OreoFR, 2026-12-05.)
-    let x = MAIN_PAD_X * s;
-    let brand_base = baseline(f.brand, 0.0, BRAND_ROW * s);
-    let end = crate::mark::paint(&mut c, x, BRAND_ROW * s, s, colour::TEXT);
-    c.text(
-        f.help,
-        end + 12.0 * s,
-        brand_base,
-        f.tr("Settings \u{b7} F1"),
-        colour::MUTED,
-    );
-    paint_tabs(
-        &mut c,
-        &f,
-        s,
-        view,
-        (x, w - x),
-        (BRAND_ROW * s, TAB * s),
-        &mut layout,
-    );
-    c.rect(Rect::new(0.0, header - 1.0, w, 1.0), colour::HAIRLINE);
-    // The detail panel on the right, a card as the settings are.
-    // (With a line over the buttons, the panel ends above it: [`MenuView::pending`].)
-    let pending_h = if view.pending.is_some() {
-        PENDING * s
-    } else {
-        0.0
-    };
-    let detail = Rect {
-        x0: (w - (DETAIL + MAIN_PAD_X) * s).round(),
-        y0: header + MAIN_PAD_TOP * s,
-        x1: w - MAIN_PAD_X * s,
-        y1: footer_top - 12.0 * s - pending_h,
-    };
-    paint_detail(&mut c, &f, s, view, detail);
-    if let Some((text, waiting)) = &view.pending {
-        let base = baseline(f.help, detail.y1 + 2.0 * s, pending_h + 10.0 * s);
-        let text = fit(f.help, text, detail.w());
-        c.text_right(
-            f.help,
-            detail.x1,
-            base,
-            &text,
-            if *waiting {
-                colour::WARN
-            } else {
-                colour::MUTED
-            },
-        );
+    let mark_h = 18.0 * s;
+    let brand = crate::mark::paint_tall(&mut c, left, (header - mark_h) / 2.0, mark_h, ink::TEXT);
+    let close_key = if pad_keys { "B" } else { "Esc" };
+    let words = f.tr("Close");
+    let cap = keycap_width(&f, s, close_key);
+    let wide = cap + 8.0 * s + f.hint.measure(words) as f32;
+    let close = Rect::new(right - wide, (header - KEY * s) / 2.0, wide, KEY * s);
+    let ink = if view.hover == Some(Spot::Close) { ink::TEXT } else { ink::MUTED };
+    c.text(f.hint, close.x0, baseline(f.hint, close.y0, close.h()), words, ink);
+    keycap(&mut c, &f, s, right - cap, close.y0, close_key, pad_keys);
+    layout.close = Some(close);
+    paint_tabs(&mut c, &f, s, view, (brand + 26.0 * s, close.x0 - 20.0 * s), header, &mut layout);
+
+    // What the game runs at, or the page's name.
+    let strip = Rect::new(left, header, right - left, (STRIP * s).round());
+    let mut words_right = right;
+    if let Some(live) = &view.live {
+        words_right = paint_fps(&mut c, &f, s, live, &strip) - 24.0 * s;
     }
-    // The page: its title and lead, then the cards.
-    let left = MAIN_PAD_X * s;
-    let right = detail.x0 - 16.0 * s;
-    let mut y = header + MAIN_PAD_TOP * s;
     let page = view.pages.get(view.page).cloned().unwrap_or_default();
-    c.text(
-        f.title,
-        left,
-        y + f.title.ascent as f32,
-        &fit(f.title, &page, right - left),
-        colour::TEXT,
-    );
-    y += f.title.height() as f32 + 4.0 * s;
-    let lead_base = y + f.lead.ascent as f32;
-    let end = c.text(
-        f.lead,
-        left,
-        lead_base,
-        &fit(f.lead, &view.lead, right - left),
-        colour::MUTED,
-    );
-    if let Some((note, good)) = &view.note {
-        let text = format!(" \u{b7} {note}");
-        c.text(
-            f.lead,
-            end,
-            lead_base,
-            &fit(f.lead, &text, (right - end).max(0.0)),
-            if *good { colour::OK } else { colour::WARN },
-        );
-    }
-    y += f.lead.height() as f32 + 6.0 * s;
-    if !view.summary.is_empty() {
-        y += paint_summary(
-            &mut c,
-            &f,
-            s,
-            &view.summary,
-            Rect::new(left, y, right - left, STRIP * s),
-        ) + 8.0 * s;
-    }
-    let room = footer_top - 12.0 * s - y;
-    layout.list = Some(Rect {
-        x0: left,
-        y0: y,
-        x1: right,
-        y1: footer_top,
-    });
-    let heights: Vec<f32> = view
-        .entries
-        .iter()
-        .map(|e| entry_height(e, &f, s, right - left))
-        .collect();
-    let (first, last) = match view.first {
-        Some(first) => window_from(&heights, first, room),
-        None => window(&heights, view.selected, room),
+    let (head, sub) = match &view.heading {
+        Some((head, sub)) => (head.clone(), sub.clone()),
+        None => (page, view.lead.clone()),
     };
-    (layout.first, layout.last) = (first, last);
-    if first > 0 {
-        c.text_right(
-            f.help,
-            right,
-            y - 2.0 * s,
-            f.tr("\u{2191} more"),
-            colour::MUTED,
-        );
+    let under = if sub.is_empty() { 0.0 } else { 3.0 * s + f.hint.height() as f32 };
+    let mut y = strip.y0 + (strip.h() - f.title.height() as f32 - under) / 2.0;
+    c.text(f.title, left, y + f.title.ascent as f32, &fit(f.title, &head, words_right - left), ink::TEXT);
+    y += f.title.height() as f32 + 3.0 * s;
+    c.text(f.hint, left, y + f.hint.ascent as f32, &fit(f.hint, &sub, words_right - left), ink::MUTED);
+
+    // The rows on the left, what the picked one is on the right.
+    let footer_top = (h - FOOTER * s).round();
+    let (top, bottom) = (strip.y1, footer_top - GAP * s);
+    let detail = Rect { x0: (right - DETAIL * s).round(), y0: top, x1: right, y1: bottom };
+    let panel = Rect { x0: left, y0: top, x1: detail.x0 - GAP * s, y1: bottom };
+    paint_list(&mut c, &f, s, view, panel, &mut layout);
+    let mut card_top = detail.y0;
+    if let Some(live) = &view.live {
+        card_top = paint_memory(&mut c, &f, s, live, detail) + GAP * s;
     }
-    for (i, entry) in view.entries.iter().enumerate().take(last).skip(first) {
-        let eh = heights[i];
-        match entry {
-            Entry::Group(name) => {
-                c.text(
-                    f.group,
-                    left,
-                    y + eh - 9.0 * s,
-                    &fit(f.group, name, right - left),
-                    colour::MUTED,
-                );
-            }
-            Entry::Setting(setting) => {
-                let card = Rect::new(left, y, right - left, eh - ROW_GAP * s);
-                let picked = view.selected == Some(i);
-                let hovered = view.hover == Some(Spot::Entry(i));
-                c.round_rect(
-                    card,
-                    ROW_RADIUS * s,
-                    if picked || hovered {
-                        colour::SURFACE_2
-                    } else {
-                        colour::SURFACE
-                    },
-                );
-                c.outline(
-                    card,
-                    ROW_RADIUS * s,
-                    1.0,
-                    if picked {
-                        colour::VIOLET
-                    } else {
-                        colour::HAIRLINE
-                    },
-                );
-                layout.cards.push((i, card));
-                paint_setting(&mut c, &f, s, card, setting, picked, i, &mut layout);
-            }
-        }
-        y += eh;
-    }
-    if last < view.entries.len() {
-        c.text_right(
-            f.help,
-            right,
-            footer_top - 4.0 * s,
-            f.tr("\u{2193} more"),
-            colour::MUTED,
-        );
-    }
+    paint_detail(&mut c, &f, s, view, Rect { y0: card_top, ..detail }, &mut layout);
+
     // The bar along the bottom.
-    c.rect(Rect::new(0.0, footer_top, w, 1.0), colour::HAIRLINE);
-    let fh = h - footer_top;
-    let mut bx = w - MAIN_PAD_X * s;
-    let btop = footer_top + (fh - BUTTON * s) / 2.0;
+    c.rect(Rect::new(0.0, footer_top, w, 1.0), ink::LINE);
+    let bar = (footer_top, h - footer_top);
+    let button_top = bar.0 + (bar.1 - BUTTON_H * s) / 2.0;
+    let mut end = right;
+    if let Some(k) = view.reset_keys.as_ref().filter(|_| view.buttons.is_empty()) {
+        let lit = Lit { focused: false, hovered: view.hover == Some(Spot::ResetPage) };
+        let named = (Some((k.page.as_str(), pad_keys)), f.tr("Reset tab"));
+        let b = button(&mut c, &f, s, end, button_top, named, ButtonKind::Ghost, lit);
+        layout.reset_page = Some(b);
+        end = b.x0 - 14.0 * s;
+    }
     // The buttons share at most half the bar, the keys the rest; a longer label is cut.
-    let most = (w - 2.0 * MAIN_PAD_X * s) / 2.0 / view.buttons.len().max(1) as f32 - 8.0 * s;
+    let most = (w - 2.0 * PAD_X * s) / 2.0 / view.buttons.len().max(1) as f32 - 12.0 * s;
     let mut boxes = vec![Rect::new(0.0, 0.0, 0.0, 0.0); view.buttons.len()];
     for (i, (text, kind)) in view.buttons.iter().enumerate().rev() {
-        let text = fit(f.button, text, most - 24.0 * s);
-        let hovered = view.hover == Some(Spot::Button(i));
-        let b = button(
-            &mut c,
-            &f,
-            s,
-            bx,
-            btop,
-            &text,
-            *kind,
-            view.button == Some(i),
-            hovered,
-        );
+        let text = fit(f.hint_on, text, most - 2.0 * BUTTON_PAD * s);
+        let lit = Lit { focused: view.button == Some(i), hovered: view.hover == Some(Spot::Button(i)) };
+        let b = button(&mut c, &f, s, end, button_top, (None, &text), *kind, lit);
         boxes[i] = b;
-        bx = b.x0 - 8.0 * s;
+        end = b.x0 - 12.0 * s;
     }
     layout.buttons = boxes;
-    let (hints_end, close_shown) = hints(
-        &mut c,
-        &f,
-        s,
-        MAIN_PAD_X * s,
-        footer_top,
-        fh,
-        view.device,
-        view.reset_keys.as_ref(),
-        bx - 8.0 * s,
-    );
-    (
-        c,
-        Footer {
-            hints_end,
-            buttons_left: bx + 8.0 * s,
-            close_shown,
-        },
-        layout,
-    )
+    let hints_end = hints(&mut c, &f, s, left, bar, view.device, end - 8.0 * s);
+    if let Some((note, good)) = &view.note {
+        let text = fit(f.hint, note, (end - hints_end - 20.0 * s).max(0.0));
+        let ink = if *good { ink::OK } else { ink::WARN };
+        c.text_right(f.hint, end - 4.0 * s, baseline(f.hint, bar.0, bar.1), &text, ink);
+    }
+    (c, Footer { hints_end, buttons_left: end }, layout)
 }
 
-/// Leonida: the summary strip in `b`: its parts one after the other with a dot between, each in its tone (Info: the
-/// text colour), as many as fit (the last one shown cut to fit). Its height.
-fn paint_summary(c: &mut Canvas, f: &Fonts, s: f32, parts: &[(String, Tone)], b: Rect) -> f32 {
-    c.round_rect(b, 8.0 * s, colour::RAIL);
-    c.outline(b, 8.0 * s, 1.0, colour::HAIRLINE);
-    let base = baseline(f.strip, b.y0, b.h());
-    let (mut x, end) = (b.x0 + 12.0 * s, b.x1 - 12.0 * s);
-    let gap = " \u{b7} ";
-    for (i, (text, tone)) in parts.iter().enumerate() {
-        if i > 0 {
-            if x + f.strip.measure(gap) as f32 >= end {
-                break;
+/// The frame rate, at the right of the line over the page; where it starts.
+fn paint_fps(c: &mut Canvas, f: &Fonts, s: f32, live: &Live, b: &Rect) -> f32 {
+    let figure = live.fps.filter(|v| *v > 0.0).map_or_else(|| "\u{2013}".to_owned(), |v| format!("{v:.0}"));
+    let base = baseline(f.figure, b.y0, b.h());
+    let unit = c.text_right(f.hint, b.x1, base, "fps", ink::MUTED);
+    c.text_right(f.figure, unit - 6.0 * s, base, &figure, ink::TEXT)
+}
+
+/// The page's rows in the panel `b`, as many as fit from the first that shows the picked one.
+fn paint_list(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect, layout: &mut Layout) {
+    use size::*;
+    c.round_rect(b, R_PANEL * s, ink::PANEL);
+    c.outline(b, R_PANEL * s, 1.0, ink::LINE);
+    let inner = b.inset(PANEL_PAD * s);
+    let heights: Vec<f32> = view.entries.iter().map(|e| entry_height(e, f, s, inner.w() - 4.0 * s)).collect();
+    let (first, last) = match view.first {
+        Some(first) => window_from(&heights, first, inner.h()),
+        None => window(&heights, view.selected, inner.h()),
+    };
+    layout.list = Some(b);
+    (layout.first, layout.last) = (first, last);
+    let more = first > 0 || last < view.entries.len();
+    // Room on the right for the scroll bar where there is one.
+    let right = if more { inner.x1 - 4.0 * s } else { inner.x1 };
+    let mut y = inner.y0;
+    for (i, entry) in view.entries.iter().enumerate().take(last).skip(first) {
+        let row = Rect::new(inner.x0, y, right - inner.x0, heights[i]);
+        y += heights[i];
+        let setting = match entry {
+            Entry::Group(name) => {
+                let room = row.w() - 2.0 * ROW_PAD * s;
+                c.text(f.hint_on, row.x0 + ROW_PAD * s, row.y1 - 9.0 * s, &fit(f.hint_on, name, room), ink::SUB);
+                continue;
             }
-            x = c.text(f.strip, x, base, gap, colour::MUTED);
-        }
-        let ink = match tone {
-            Tone::Ok => colour::OK,
-            Tone::Warn => colour::WARN,
-            Tone::Info => colour::TEXT,
+            Entry::Text(text) => {
+                let mut at = row.y0 + 7.0 * s;
+                for l in text_lines(f, s, text, inner.w() - 4.0 * s) {
+                    c.text(f.hint, row.x0 + ROW_PAD * s, at + f.hint.ascent as f32, &l, ink::MUTED);
+                    at += text_line(f);
+                }
+                continue;
+            }
+            Entry::Setting(setting) => setting,
         };
-        let text = fit(f.strip, text, (end - x).max(0.0));
-        if text.is_empty() {
-            break;
+        let picked = view.selected == Some(i);
+        let hovered = view.hover == Some(Spot::Entry(i));
+        if i > first && matches!(view.entries.get(i - 1), Some(Entry::Setting(_))) {
+            c.rect(Rect::new(row.x0 + ROW_PAD * s, row.y0, row.w() - 2.0 * ROW_PAD * s, 1.0), ink::LINE);
         }
-        x = c.text(f.strip, x, base, &text, ink);
+        let lit = Rect { x0: row.x0, y0: row.y0 + 2.0, x1: row.x1, y1: row.y1 - 1.0 };
+        if picked {
+            // As the launcher marks the tab it shows: a lighter box and a cream edge.
+            c.round_rect(lit, R_CONTROL * s, ink::PICKED);
+            let bar = (2.0 * s).round().max(2.0);
+            c.round_rect(Rect::new(lit.x0, lit.y0 + 9.0 * s, bar, lit.h() - 18.0 * s), bar / 2.0, ink::CREAM);
+        } else if hovered {
+            c.round_rect(lit, R_CONTROL * s, ink::HOVER);
+        }
+        layout.cards.push((i, row));
+        paint_setting(c, f, s, row, setting, picked || hovered, i, layout);
     }
-    b.h()
+    if more {
+        let total: f32 = heights.iter().sum::<f32>().max(1.0);
+        let before: f32 = heights[..first].iter().sum();
+        let shown: f32 = heights[first..last].iter().sum();
+        let track = inner.h();
+        let (from, tall) = (track * before / total, (track * shown / total).max(24.0 * s));
+        // At the end the bar ends with the list, whatever the rows left off the last screen.
+        let from = if last == view.entries.len() { track - tall } else { from.min(track - tall) };
+        let wide = (4.0 * s).round().max(3.0);
+        c.round_rect(Rect::new(b.x1 - 3.0 * s - wide, inner.y0 + from, wide, tall), wide / 2.0, ink::OFF);
+    }
 }
 
 /// The tab strip's first tab shown and the x it starts at, for tabs `widths` wide in `room`: all from the left
@@ -1113,250 +906,229 @@ pub fn strip(widths: &[f32], page: usize, room: f32) -> (usize, f32) {
     (first, -widths[..first].iter().sum::<f32>())
 }
 
-/// The tabs across `(left, right)` in a band `(top, height)`, in the look the rail's pages had: the page shown on
-/// the surface colour with the pink mark, the others muted. Too many to fit: the strip scrolls to the page shown.
+/// The pages across `(left, right)` in a band `height` high, as the launcher's pills (`Filters.svelte`): one track, the
+/// page shown a cream pill. Too many to fit: the strip scrolls to the page shown.
 fn paint_tabs(
     c: &mut Canvas,
     f: &Fonts,
     s: f32,
     view: &MenuView,
     (left, right): (f32, f32),
-    (top, height): (f32, f32),
+    height: f32,
     layout: &mut Layout,
 ) {
-    let pad = size::TAB_PAD * s;
-    let widths: Vec<f32> = view
-        .pages
-        .iter()
-        .map(|t| f.tab.measure(t) as f32 + 2.0 * pad)
-        .collect();
-    let arrow = f.help.measure("\u{203a}") as f32 + 8.0 * s;
-    let total: f32 = widths.iter().sum();
-    let scrolled = total > right - left;
-    let (from, to) = if scrolled {
-        (left + arrow, right - arrow)
-    } else {
-        (left, right)
-    };
+    // (Closer together before any of them goes off the strip.)
+    let named: f32 = view.pages.iter().map(|t| f.control_on.measure(t) as f32 + 2.0 * s).sum();
+    let room = (right - left - named) / (2.0 * view.pages.len().max(1) as f32);
+    let pad = (size::SEG_PAD * s).min(room.max(6.0 * s));
+    let widths: Vec<f32> = view.pages.iter().map(|t| f.control_on.measure(t) as f32 + 2.0 * pad + 2.0 * s).collect();
+    let arrow = 14.0 * s;
+    let scrolled = widths.iter().sum::<f32>() > right - left + 0.5;
+    let (from, to) = if scrolled { (left + arrow, right - arrow) } else { (left, right) };
     let (first, shift) = strip(&widths, view.page, to - from);
+    let pill_h = 28.0 * s;
+    let top = (height - pill_h) / 2.0;
     let mut x = from + shift;
-    let mut shown_last = 0;
-    for (i, (name, tw)) in view.pages.iter().zip(&widths).enumerate() {
-        let b = Rect::new(x, top, *tw, height);
-        x += tw;
-        if i < first || b.x1 > to + 0.5 {
-            // Off the strip: no box for the mouse.
-            layout.tabs.push(Rect::new(0.0, 0.0, 0.0, 0.0));
-            continue;
+    let mut end = from;
+    let mut boxes = Vec::new();
+    for (i, wide) in widths.iter().enumerate() {
+        let b = Rect::new(x, top, *wide, pill_h);
+        x += wide;
+        // Off the strip: no box for the mouse.
+        let shown = i >= first && b.x1 <= to + 0.5;
+        if shown {
+            end = b.x1;
         }
-        shown_last = i;
+        boxes.push(shown.then_some(b));
+    }
+    let around = 3.0 * s;
+    let track = Rect { x0: from - around, y0: top - around, x1: end + around, y1: top + pill_h + around };
+    c.round_rect(track, size::R_PILLS * s, ink::TRACK);
+    for (i, (name, b)) in view.pages.iter().zip(&boxes).enumerate() {
+        let Some(b) = b else { continue };
         let on = i == view.page;
-        let hovered = view.hover == Some(Spot::Tab(i));
-        if on || hovered {
-            c.rect(b, colour::SURFACE);
-        }
         if on {
-            c.rect(
-                Rect::new(
-                    b.x0,
-                    b.y1 - (3.0 * s).round().max(2.0),
-                    b.w(),
-                    (3.0 * s).round().max(2.0),
-                ),
-                colour::PINK,
-            );
+            c.round_rect(Rect { x0: b.x0 + s, x1: b.x1 - s, ..*b }, size::R_PILL * s, ink::CREAM);
         }
-        c.text(
-            f.tab,
-            b.x0 + pad,
-            baseline(f.tab, b.y0, b.h()),
-            name,
-            if on || hovered {
-                colour::TEXT
-            } else {
-                colour::MUTED
-            },
-        );
-        layout.tabs.push(b);
+        let ink = if on {
+            ink::INK
+        } else if view.hover == Some(Spot::Tab(i)) {
+            ink::TEXT
+        } else {
+            ink::MUTED
+        };
+        c.text(f.control_on, b.x0 + pad + s, baseline(f.control_on, b.y0, b.h()), name, ink);
     }
     if scrolled {
-        let base = baseline(f.help, top, height);
+        let mid = height / 2.0;
         if first > 0 {
-            c.text(f.help, left, base, "\u{2039}", colour::MUTED);
+            chevron(c, s, left + 2.0 * s, mid, false, ink::MUTED);
         }
-        if shown_last + 1 < view.pages.len() {
-            c.text_right(f.help, right, base, "\u{203a}", colour::MUTED);
+        if boxes.last().is_some_and(Option::is_none) {
+            chevron(c, s, right - 2.0 * s, mid, true, ink::MUTED);
         }
     }
+    layout.tabs = boxes.into_iter().map(|b| b.unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0))).collect();
 }
 
-/// The panel on the right, a card as the settings are: the picked setting's name, what it does, its choices and
-/// its status lines; with none picked (a button, the Controls page), the page's name and lead.
-fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect) {
+/// The card of the video memory in use against its budget, at the top of `b` (its bar amber past 90 %, red past it
+/// all); where it ends.
+fn paint_memory(c: &mut Canvas, f: &Fonts, s: f32, live: &Live, b: Rect) -> f32 {
     use size::*;
-    c.round_rect(b, ROW_RADIUS * s, colour::SURFACE);
-    c.outline(b, ROW_RADIUS * s, 1.0, colour::HAIRLINE);
-    let (left, right) = (b.x0 + ROW_PAD_X * s, b.x1 - ROW_PAD_X * s);
-    let width = right - left;
-    let bottom = b.y1 - ROW_PAD_Y * s;
-    let mut y = b.y0 + ROW_PAD_Y * 1.5 * s;
-    let line = |atlas: &Atlas| atlas.height() as f32 * 1.05;
-    let Some(detail) = &view.detail else {
-        let page = view.pages.get(view.page).cloned().unwrap_or_default();
-        c.text(
-            f.label,
-            left,
-            y + f.label.ascent as f32,
-            &fit(f.label, &page, width),
-            colour::TEXT,
-        );
-        y += line(f.label) + 4.0 * s;
-        for l in &wrap_at_most(f.help, &view.lead, width, 8) {
-            c.text(f.help, left, y + f.help.ascent as f32, l, colour::MUTED);
-            y += line(f.help);
-        }
-        return;
+    let b = Rect { y1: b.y0 + 64.0 * s, ..b };
+    c.round_rect(b, R_CARD * s, ink::CARD);
+    c.outline(b, R_CARD * s, 1.0, ink::LINE);
+    let (left, right) = (b.x0 + CARD_PAD * s, b.x1 - CARD_PAD * s);
+    let base = baseline(f.control_on, b.y0 + 12.0 * s, 20.0 * s);
+    c.text(f.control_on, left, base, f.tr("Video memory"), ink::TEXT);
+    let Some((used, budget)) = live.vram.filter(|v| v.1 > 0) else {
+        c.text_right(f.hint, right, base, f.tr("No figures yet"), ink::SUB);
+        return b.y1;
     };
-    for l in &wrap_at_most(f.label, &detail.title, width, 2) {
-        c.text(f.label, left, y + f.label.ascent as f32, l, colour::TEXT);
-        y += line(f.label);
-    }
-    y += 4.0 * s;
-    for l in &wrap_at_most(f.help, &detail.text, width, 6) {
-        c.text(f.help, left, y + f.help.ascent as f32, l, colour::MUTED);
-        y += line(f.help);
-    }
-    // The status lines go at the bottom; the choices fill what is between.
+    let gb = |mb: u64| mb as f32 / 1024.0;
+    let of = format!(" / {:.1} {}", gb(budget), f.tr("GB"));
+    let x = c.text_right(f.control, right, base, &of, ink::MUTED);
+    c.text_right(f.control_on, x, base, &format!("{:.1}", gb(used)), ink::TEXT);
+    let share = used as f32 / budget as f32;
+    let tall = (RANGE_H * s).round().max(3.0);
+    let track = Rect::new(left, (b.y1 - 18.0 * s).round(), right - left, tall);
+    c.round_rect(track, tall / 2.0, ink::OFF);
+    let fill = if share > 1.0 {
+        ink::BAD
+    } else if share > 0.9 {
+        ink::WARN
+    } else {
+        ink::CREAM
+    };
+    c.round_rect(Rect::new(left, track.y0, (track.w() * share.clamp(0.0, 1.0)).max(tall), tall), tall / 2.0, fill);
+    b.y1
+}
+
+/// The card of the picked setting, at the top of `b` and as high as what it says: its name, what it does, what is known
+/// of it, how it stands, and the button back to its default when it is not at it. While a value is picked from the
+/// list, the choices stand in place of the facts.
+fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect, layout: &mut Layout) {
+    use size::*;
+    let Some(detail) = &view.detail else { return };
+    let (left, right) = (b.x0 + CARD_PAD * s, b.x1 - CARD_PAD * s);
+    let width = right - left;
+    let line = text_line(f);
+    let title_line = f.title.height() as f32;
+    let fact_h = (26.0 * s).round();
+    let choosing = !detail.choices.is_empty();
+    let title = wrap_at_most(f.title, &detail.title, width, 2);
+    let text = wrap_at_most(f.hint, &detail.text, width, if choosing { 3 } else { 8 });
     let status: Vec<(Vec<String>, Tone)> = detail
         .status
         .iter()
-        .map(|(t, tone)| (wrap_at_most(f.help, t, width - 14.0 * s, 3), *tone))
+        .filter(|_| !choosing)
+        .map(|(t, tone)| (wrap_at_most(f.hint, t, width - 14.0 * s, 5), *tone))
         .collect();
-    let status_h: f32 = status
-        .iter()
-        .map(|(lines, _)| lines.len().min(3) as f32 * line(f.help) + 6.0 * s)
-        .sum();
-    let status_top = (bottom - status_h).max(y);
-    if !detail.choices.is_empty() {
-        y += 12.0 * s;
-        c.text(
-            f.group,
-            left,
-            y + f.group.ascent as f32,
-            &fit(f.group, f.tr("Choices"), width),
-            colour::MUTED,
-        );
-        if detail.default.is_some() {
-            // The legend of the default's dot, on the heading's right, with the key that sets it (D, the pad's Y, or the
-            // host's own).
-            let key = match &view.reset_keys {
-                Some(k) => k.default.0.as_str(),
-                None if view.device == Device::Pad => "Y",
-                None => "D",
-            };
-            let legend = format!("{} \u{b7} {key}", f.tr("default"));
-            let after = c.text_right(
-                f.help,
-                right,
-                y + f.group.ascent as f32,
-                &legend,
-                colour::MUTED,
-            );
-            c.dot(
-                after - 7.0 * s,
-                y + f.group.ascent as f32 * 0.62,
-                2.5 * s,
-                colour::MUTED,
-            );
+    // Its height first: the card is no larger than what it says.
+    let gap = 12.0 * s;
+    let mut tall = 2.0 * CARD_PAD * s + title.len() as f32 * title_line;
+    if !text.is_empty() {
+        tall += 6.0 * s + text.len() as f32 * line;
+    }
+    let mut shown = 0;
+    if choosing {
+        tall += gap;
+        shown = (((b.h() - tall) / fact_h).floor().max(1.0) as usize).min(detail.choices.len());
+        tall += shown as f32 * fact_h;
+    } else {
+        if !detail.facts.is_empty() {
+            tall += gap + detail.facts.len() as f32 * fact_h;
         }
-        y += line(f.group) + 4.0 * s;
-        let row = line(f.seg) + 6.0 * s;
-        let room = ((status_top - 8.0 * s - y) / row).floor().max(0.0) as usize;
-        let many = detail.choices.len();
-        // Too many to show: those around the chosen one.
-        let shown = room.min(many);
-        let start = detail
-            .chosen
-            .map_or(0, |k| k.saturating_sub(shown / 2))
-            .min(many - shown);
-        for (k, choice) in detail.choices.iter().enumerate().skip(start).take(shown) {
-            let on = detail.chosen == Some(k);
-            let arrow = more_mark(k, start, shown, many);
-            if on {
-                // The chosen one as a segmented control shows it.
-                let seg_box = Rect::new(left - 6.0 * s, y, width + 12.0 * s, row - 2.0 * s);
-                c.round_rect(seg_box, 6.0 * s, colour::SURFACE_2);
-                c.outline(seg_box, 6.0 * s, 1.0, colour::VIOLET);
-            }
-            let atlas = if on { f.seg_on } else { f.seg };
-            let ink = if detail.disabled.get(k).copied().unwrap_or(false) {
-                DIM
-            } else if on {
-                colour::TEXT
-            } else {
-                colour::MUTED
-            };
-            // (Room kept on the right for the arrow, when the row has one.)
-            let arrow_w = arrow.map_or(0.0, |a| f.seg.measure(a) as f32 + 4.0 * s);
-            c.text(
-                atlas,
-                left,
-                baseline(atlas, y, row - 2.0 * s),
-                &fit(atlas, choice, width - 12.0 * s - arrow_w),
-                ink,
-            );
-            if let Some(arrow) = arrow {
-                c.text_right(
-                    f.seg,
-                    right - 12.0 * s,
-                    baseline(f.seg, y, row - 2.0 * s),
-                    arrow,
-                    colour::MUTED,
-                );
-            }
-            if detail.default == Some(k) {
-                c.dot(
-                    right - 3.0 * s,
-                    y + (row - 2.0 * s) / 2.0,
-                    2.5 * s,
-                    colour::MUTED,
-                );
-            }
-            y += row;
+        for (lines, _) in &status {
+            tall += 8.0 * s + lines.len() as f32 * line;
+        }
+        if detail.reset {
+            tall += gap + BUTTON_H * s;
         }
     }
-    let mut y = status_top;
-    for (lines, tone) in &status {
-        let ink = match tone {
-            Tone::Ok => colour::OK,
-            Tone::Warn => colour::WARN,
-            Tone::Info => colour::MUTED,
-        };
-        let first = y;
-        for l in lines.iter().take(3) {
-            c.text(
-                f.help,
-                left + 12.0 * s,
-                y + f.help.ascent as f32,
-                l,
-                if *tone == Tone::Info {
-                    colour::MUTED
-                } else {
-                    ink
-                },
-            );
-            y += line(f.help);
-        }
-        // The dot the Live mark has.
-        c.dot(
-            left + 3.0 * s,
-            first + f.help.ascent as f32 * 0.62,
-            3.0 * s,
-            ink,
-        );
+    let b = Rect { y1: (b.y0 + tall).min(b.y1), ..b };
+    c.round_rect(b, R_CARD * s, ink::CARD);
+    c.outline(b, R_CARD * s, 1.0, ink::LINE);
+
+    let mut y = b.y0 + CARD_PAD * s;
+    for l in &title {
+        c.text(f.title, left, y + f.title.ascent as f32, l, ink::TEXT);
+        y += title_line;
+    }
+    if !text.is_empty() {
         y += 6.0 * s;
+        for l in &text {
+            c.text(f.hint, left, y + f.hint.ascent as f32, l, ink::MUTED);
+            y += line;
+        }
+    }
+    y += gap;
+    if choosing {
+        let list = Rect { x0: left - 6.0 * s, y0: y, x1: right + 6.0 * s, y1: b.y1 };
+        paint_choices(c, f, s, detail, list, shown, fact_h);
+        return;
+    }
+    if detail.facts.is_empty() {
+        y -= gap;
+    }
+    for (name, value) in &detail.facts {
+        c.rect(Rect::new(left, y, width, 1.0), ink::LINE);
+        let base = baseline(f.hint, y, fact_h);
+        let end = c.text(f.hint, left, base, name, ink::MUTED);
+        let room = (right - end - 12.0 * s).max(0.0);
+        c.text_right(f.hint_on, right, base, &fit(f.hint_on, value, room), ink::TEXT);
+        y += fact_h;
+    }
+    for (lines, tone) in &status {
+        y += 8.0 * s;
+        let (dot, ink) = match tone {
+            Tone::Ok => (ink::OK, ink::MUTED),
+            Tone::Warn => (ink::WARN, ink::WARN),
+            Tone::Info => (ink::SUB, ink::MUTED),
+        };
+        c.dot(left + 3.0 * s, y + f.hint.ascent as f32 * 0.62, 3.0 * s, dot);
+        for l in lines {
+            c.text(f.hint, left + 14.0 * s, y + f.hint.ascent as f32, l, ink);
+            y += line;
+        }
+    }
+    if detail.reset {
+        y += gap;
+        let key = view.reset_keys.as_ref().map(|k| (k.default.as_str(), view.device == Device::Pad));
+        let bare = button_width(f, s, key.map(|k| k.0), "");
+        let words = fit(f.hint_on, f.tr("Back to default"), width - bare);
+        let wide = button_width(f, s, key.map(|k| k.0), &words);
+        let lit = Lit { focused: false, hovered: view.hover == Some(Spot::Reset) };
+        layout.reset = Some(button(c, f, s, left + wide, y, (key, &words), ButtonKind::Ghost, lit));
     }
 }
+
+/// The choices of the setting a value is picked for, `shown` of them around the one the cursor is on, `tall` each, as
+/// the launcher's lists show theirs.
+fn paint_choices(c: &mut Canvas, f: &Fonts, s: f32, detail: &Detail, b: Rect, shown: usize, tall: f32) {
+    let many = detail.choices.len();
+    let start = detail.chosen.map_or(0, |k| k.saturating_sub(shown / 2)).min(many - shown);
+    let (left, right) = (b.x0 + 10.0 * s, b.x1 - 10.0 * s);
+    let mut y = b.y0;
+    for (k, choice) in detail.choices.iter().enumerate().skip(start).take(shown) {
+        let on = detail.chosen == Some(k);
+        let ink = if on { ink::INK } else { ink::MUTED };
+        if on {
+            c.round_rect(Rect::new(b.x0, y, b.w(), tall - 1.0), size::R_PILL * s, ink::CREAM);
+        }
+        let arrow = more_mark(k, start, shown, many);
+        let room = right - left - if arrow.is_some() { 16.0 * s } else { 0.0 };
+        let atlas = if on { f.control_on } else { f.control };
+        let faded = detail.disabled.get(k).copied().unwrap_or(false);
+        let base = baseline(atlas, y, tall - 1.0);
+        c.text(atlas, left, base, &fit(atlas, choice, room), if faded { ink::dim(ink) } else { ink });
+        if let Some(arrow) = arrow {
+            c.text_right(f.control, right, base, arrow, ink);
+        }
+        y += tall;
+    }
+}
+
 /// Leonida: the arrow on the right of choice `k` of `many`, of which `shown` from `start` are shown: up on the first
 /// row when there are more above, down on the last when there are more below.
 fn more_mark(k: usize, start: usize, shown: usize, many: usize) -> Option<&'static str> {
@@ -1373,191 +1145,216 @@ fn more_mark(k: usize, start: usize, shown: usize, many: usize) -> Option<&'stat
     }
 }
 
-/// A setting's card: label and help on the left; the choices and the mark on the right. Where its choices or
-/// arrows are goes into `layout` under entry `entry`.
+/// Where a control is painted: its right edge and the middle of its row, its entry, and whether its row is lit.
+#[derive(Clone, Copy)]
+struct At {
+    right: f32,
+    mid: f32,
+    entry: usize,
+    lit: bool,
+}
+
+/// A setting's row: its name, the dot of one that is not at its default, and its control at the right. Where the
+/// control's parts are goes into `layout` under the row's entry.
 #[allow(clippy::too_many_arguments)]
 fn paint_setting(
     c: &mut Canvas,
     f: &Fonts,
     s: f32,
-    card: Rect,
+    row: Rect,
     setting: &Setting,
-    picked: bool,
+    lit: bool,
     entry: usize,
     layout: &mut Layout,
 ) {
     use size::*;
-    let (left, right) = (card.x0 + ROW_PAD_X * s, card.x1 - ROW_PAD_X * s);
-    // The mark.
-    let mark_left = right - f.mark;
-    let mid = card.y0 + card.h() / 2.0;
-    // With an fps impact badge, the mark goes up a little and the badge under it.
-    let badge = setting.impact.filter(|_| setting.mark != Mark::Info);
-    let mark_mid = if badge.is_some() { mid - 8.0 * s } else { mid };
-    let mark_base = baseline(f.help, mark_mid - 10.0 * s, 20.0 * s);
-    if let Some(impact) = badge {
-        c.text_right(
-            f.help,
-            right,
-            baseline(f.help, mid - 2.0 * s, 20.0 * s),
-            f.tr(impact.text()),
-            impact.ink(),
-        );
-    }
-    match setting.mark {
-        Mark::Live => {
-            let live = f.tr("Live");
-            let w = f.help.measure(live) as f32;
-            c.text_right(f.help, right, mark_base, live, colour::OK);
-            c.dot(right - w - 8.0 * s, mark_mid, 3.0 * s, colour::OK);
+    let (left, right) = (row.x0 + ROW_PAD * s, row.x1 - ROW_PAD * s);
+    let mid = (row.y0 + row.h() / 2.0 + 0.5).round();
+    let at = At { right, mid, entry, lit };
+    let control = match setting.control {
+        Control::Info => {
+            let text = fit(f.control_on, &setting.shown, (right - left) * 0.5);
+            c.text_right(f.control_on, right, baseline(f.control_on, mid - 10.0 * s, 20.0 * s), &text, ink::SUB)
         }
-        Mark::Restart => {
-            let ink = if setting.changed {
-                colour::WARN
-            } else {
-                colour::MUTED
-            };
-            c.text_right(f.help, right, mark_base, f.tr("Restart"), ink);
+        Control::Switch => paint_switch(c, s, at, setting, layout),
+        Control::Slider => paint_slider(c, f, s, at, setting, layout),
+        Control::Choice => match segments(f, s, setting) {
+            Some(widths) => paint_segments(c, f, s, at, setting, &widths, layout),
+            None => paint_field(c, f, s, at, setting, None, layout),
+        },
+        Control::Level { from } => {
+            let levels = setting.values.len().saturating_sub(from);
+            let gauge = (2..=MOST_LEVELS).contains(&levels).then_some(from);
+            paint_field(c, f, s, at, setting, gauge, layout)
         }
-        Mark::Info => {}
-    }
-    // The choices.
-    let controls_right = if setting.mark == Mark::Info {
-        right
-    } else {
-        mark_left - 8.0 * s
+        Control::Button => {
+            let state = Lit { focused: false, hovered: lit };
+            let text = fit(f.hint_on, &setting.shown, FIELD_W * s);
+            let b = button(c, f, s, right, mid - BUTTON_H * s / 2.0, (None, &text), ButtonKind::Ghost, state);
+            layout.choices.push((entry, 0, b));
+            b.x0
+        }
+        Control::Text => {
+            let b = Rect::new(right - FIELD_W * s, mid - FIELD_H * s / 2.0, FIELD_W * s, FIELD_H * s).snapped();
+            c.round_rect(b, R_CONTROL * s, if lit { ink::FIELD_HOVER } else { ink::FIELD });
+            c.outline(b, R_CONTROL * s, 1.0, ink::LINE);
+            let text = fit(f.control_on, &setting.shown, b.w() - 24.0 * s);
+            c.text(f.control_on, b.x0 + 12.0 * s, baseline(f.control_on, b.y0, b.h()), &text, ink::TEXT);
+            layout.choices.push((entry, 0, b));
+            b.x0
+        }
+        Control::Key => {
+            let wide = (f.control_on.measure(&setting.shown) as f32 + 24.0 * s).clamp(KEY_BOX * s, FIELD_W * s);
+            let b = Rect::new(right - wide, mid - BUTTON_H * s / 2.0, wide, BUTTON_H * s).snapped();
+            c.round_rect(b, R_CONTROL * s, if lit { ink::FIELD_HOVER } else { ink::FIELD });
+            c.outline(b, R_CONTROL * s, 1.0, ink::LINE);
+            let text = fit(f.control_on, &setting.shown, wide - 16.0 * s);
+            let x = b.x0 + (wide - f.control_on.measure(&text) as f32) / 2.0;
+            c.text(f.control_on, x, baseline(f.control_on, b.y0, b.h()), &text, ink::TEXT);
+            b.x0
+        }
     };
-    let seg_w: Vec<f32> = setting
-        .values
-        .iter()
-        .map(|v| f.seg_on.measure(v) as f32 + 2.0 * SEG_PAD * s)
-        .collect();
-    let room = (controls_right - left) * 0.55;
-    let controls_left = if setting.mark == Mark::Info {
-        c.text_right(
-            f.label,
-            controls_right,
-            baseline(f.label, mid - 10.0 * s, 20.0 * s),
-            &setting.shown,
-            colour::TEXT,
-        )
-    } else if setting.chosen.is_some() && segmented_fits(&seg_w, 2.0 * s, room) {
-        let total = seg_w.iter().sum::<f32>() + 2.0 * s * (seg_w.len() as f32 + 1.0);
-        let b = Rect::new(
-            controls_right - total,
-            mid - SEG_HEIGHT * s / 2.0,
-            total,
-            SEG_HEIGHT * s,
-        )
-        .snapped();
-        c.round_rect(b, 8.0 * s, colour::RAIL);
-        c.outline(b, 8.0 * s, 1.0, colour::HAIRLINE);
-        let mut x = b.x0 + 2.0 * s;
-        for (i, (v, sw)) in setting.values.iter().zip(&seg_w).enumerate() {
-            let on = setting.chosen == Some(i);
-            let seg_box = Rect::new(x, b.y0 + 2.0 * s, *sw, b.h() - 4.0 * s);
-            if on {
-                c.round_rect(seg_box, 6.0 * s, colour::SURFACE_2);
-                c.outline(seg_box, 6.0 * s, 1.0, colour::VIOLET);
-            }
-            let atlas = if on { f.seg_on } else { f.seg };
-            let tx = x + (sw - atlas.measure(v) as f32) / 2.0;
-            let ink = if setting.is_disabled(i) {
-                DIM
-            } else if on {
-                colour::TEXT
-            } else {
-                colour::MUTED
-            };
-            c.text(atlas, tx, baseline(atlas, seg_box.y0, seg_box.h()), v, ink);
-            if setting.default == Some(i) {
-                // The default's dot, at the bottom of its segment.
-                c.dot(
-                    (seg_box.x0 + seg_box.x1) / 2.0,
-                    seg_box.y1 - 2.5 * s,
-                    1.6 * s,
-                    colour::MUTED,
-                );
-            }
-            layout.choices.push((entry, i, seg_box));
-            x += sw + 2.0 * s;
-        }
-        b.x0
-    } else {
-        // `‹ value ›`.
-        let value = fit(
-            f.label,
-            &setting.shown,
-            room - f.label.measure("\u{2039}  \u{203a}") as f32,
-        );
-        let base = baseline(f.label, mid - 10.0 * s, 20.0 * s);
-        let arrows = if picked {
-            colour::VIOLET
-        } else {
-            colour::MUTED
-        };
-        let after = c.text_right(f.label, controls_right, base, "\u{203a}", arrows);
-        let ink = if setting.chosen.is_some_and(|k| setting.is_disabled(k)) {
-            DIM
-        } else {
-            colour::TEXT
-        };
-        let x = c.text_right(f.label, after - 8.0 * s, base, &value, ink);
-        if setting.chosen.is_some() && setting.chosen == setting.default {
-            // The value shown is the default: its dot under it.
-            c.dot(
-                (x + after - 8.0 * s) / 2.0,
-                mid + 13.0 * s,
-                1.6 * s,
-                colour::MUTED,
-            );
-        }
-        let before = c.text_right(f.label, x - 8.0 * s, base, "\u{2039}", arrows);
-        // The arrows' boxes, wider than their marks for the mouse.
-        let half = SEG_HEIGHT * s / 2.0;
-        layout.steps.push((
-            entry,
-            -1,
-            Rect {
-                x0: before - 8.0 * s,
-                y0: mid - half,
-                x1: x - 2.0 * s,
-                y1: mid + half,
-            },
-        ));
-        layout.steps.push((
-            entry,
-            1,
-            Rect {
-                x0: after - 2.0 * s,
-                y0: mid - half,
-                x1: controls_right + 8.0 * s,
-                y1: mid + half,
-            },
-        ));
-        before
-    };
-    // Label and help.
-    let text_w = (controls_left - 16.0 * s - left).max(40.0 * s);
-    let lines = if setting.help.is_empty() {
-        Vec::new()
-    } else {
-        wrap_at_most(f.help, &setting.help, text_w, 2)
-    };
-    let block = f.label.height() as f32 + lines.len().min(2) as f32 * f.help.height() as f32 * 0.95;
-    let mut y = mid - block / 2.0;
-    c.text(
-        f.label,
-        left,
-        y + f.label.ascent as f32,
-        &fit(f.label, &setting.label, text_w),
-        colour::TEXT,
-    );
-    y += f.label.height() as f32;
-    for line in lines.iter().take(2) {
-        c.text(f.help, left, y + f.help.ascent as f32, line, colour::MUTED);
-        y += f.help.height() as f32 * 0.95;
+    let dot = if setting.changed { 17.0 * s } else { 0.0 };
+    let label = fit(f.label, &setting.label, (control - 18.0 * s - left - dot).max(40.0 * s));
+    let end = c.text(f.label, left, baseline(f.label, mid - 10.0 * s, 20.0 * s), &label, ink::TEXT);
+    if setting.changed {
+        c.dot(end + 11.0 * s, mid, 3.0 * s, ink::PINK);
     }
+}
+
+/// The launcher's switch (`Switch.svelte`); where it starts. A click takes the other state.
+fn paint_switch(c: &mut Canvas, s: f32, at: At, setting: &Setting, layout: &mut Layout) -> f32 {
+    use size::*;
+    let on = setting.chosen == Some(1);
+    let other = usize::from(!on);
+    let b = Rect::new(at.right - SWITCH_W * s, at.mid - SWITCH_H * s / 2.0, SWITCH_W * s, SWITCH_H * s).snapped();
+    let faded = |ink: Rgba| if setting.is_disabled(other) { ink::dim(ink) } else { ink };
+    let half = b.h() / 2.0;
+    c.round_rect(b, half, faded(if on { ink::CREAM } else { ink::OFF }));
+    let x = if on { b.x1 - half } else { b.x0 + half };
+    c.dot(x, b.y0 + half, SWITCH_KNOB * s / 2.0, faded(if on { ink::INK } else { ink::WHITE }));
+    layout.choices.push((at.entry, other, b.inset(-6.0 * s)));
+    b.x0
+}
+
+/// The launcher's slider and its number (`SettingRow.svelte`, `.rng`); where it starts.
+fn paint_slider(c: &mut Canvas, f: &Fonts, s: f32, at: At, setting: &Setting, layout: &mut Layout) -> f32 {
+    use size::*;
+    let steps = setting.values.len();
+    let base = baseline(f.control_on, at.mid - 10.0 * s, 20.0 * s);
+    c.text_right(f.control_on, at.right, base, &setting.shown, ink::TEXT);
+    let widest = setting.values.iter().map(|v| f.control_on.measure(v)).max().unwrap_or(0) as f32;
+    let number = widest.max((FIELD_W - RANGE_W - 12.0) * s);
+    let tall = (RANGE_H * s).round().max(2.0);
+    let x1 = at.right - number - 12.0 * s;
+    let track = Rect::new(x1 - RANGE_W * s, (at.mid - tall / 2.0).round(), RANGE_W * s, tall).snapped();
+    c.round_rect(track, tall / 2.0, ink::OFF);
+    let share = setting.chosen.unwrap_or(0) as f32 / steps.saturating_sub(1).max(1) as f32;
+    let x = track.x0 + track.w() * share;
+    if share > 0.0 {
+        c.round_rect(Rect { x1: x, ..track }, tall / 2.0, ink::CREAM);
+    }
+    let (cy, thumb) = (track.y0 + tall / 2.0, RANGE_THUMB * s / 2.0);
+    c.dot(x, cy, thumb + 4.0 * s, ink::THUMB_RING);
+    c.dot(x, cy, thumb, ink::WHITE);
+    layout.sliders.push(Slide { entry: at.entry, steps, track });
+    track.x0 - thumb
+}
+
+/// The widths of a choice's segments, when they fit side by side.
+fn segments(f: &Fonts, s: f32, setting: &Setting) -> Option<Vec<f32>> {
+    let widths: Vec<f32> =
+        setting.values.iter().map(|v| f.control_on.measure(v) as f32 + 2.0 * size::SEG_PAD * s).collect();
+    (setting.chosen.is_some() && segmented_fits(&widths, size::SEG_GAP * s, size::SEG_MOST * s)).then_some(widths)
+}
+
+/// Whether choices `widths` wide (each with its padding) fit a segmented
+/// control at most `room` wide: six at most.
+pub fn segmented_fits(widths: &[f32], gap: f32, room: f32) -> bool {
+    !widths.is_empty()
+        && widths.len() <= 6
+        && widths.iter().sum::<f32>() + gap * (widths.len() as f32 + 1.0) <= room
+}
+
+/// The launcher's segmented control (`Segmented.svelte`); where it starts.
+fn paint_segments(
+    c: &mut Canvas,
+    f: &Fonts,
+    s: f32,
+    at: At,
+    setting: &Setting,
+    widths: &[f32],
+    layout: &mut Layout,
+) -> f32 {
+    use size::*;
+    let gap = SEG_GAP * s;
+    let total = widths.iter().sum::<f32>() + gap * (widths.len() as f32 + 1.0);
+    let b = Rect::new(at.right - total, at.mid - SEG_H * s / 2.0, total, SEG_H * s).snapped();
+    c.round_rect(b, R_CONTROL * s, ink::TRACK);
+    let mut x = b.x0 + gap;
+    for (i, (v, wide)) in setting.values.iter().zip(widths).enumerate() {
+        let on = setting.chosen == Some(i);
+        let seg = Rect::new(x, b.y0 + gap, *wide, b.h() - 2.0 * gap);
+        if on {
+            c.round_rect(seg, R_KNOB * s, ink::CREAM);
+        }
+        let atlas = if on { f.control_on } else { f.control };
+        let ink = if on { ink::INK } else { ink::MUTED };
+        let ink = if setting.is_disabled(i) { ink::dim(ink) } else { ink };
+        let text_x = x + (wide - atlas.measure(v) as f32) / 2.0;
+        c.text(atlas, text_x, baseline(atlas, seg.y0, seg.h()), v, ink);
+        layout.choices.push((at.entry, i, seg));
+        x += wide + gap;
+    }
+    b.x0
+}
+
+/// `‹ value ›` in the box of the launcher's lists (`Select.svelte`), one width for all; where it starts. With `gauge`,
+/// the levels from that value on stand under it, filled up to the chosen one, each taken by a click. An arrow with
+/// nothing past it is faded.
+fn paint_field(
+    c: &mut Canvas,
+    f: &Fonts,
+    s: f32,
+    at: At,
+    setting: &Setting,
+    gauge: Option<usize>,
+    layout: &mut Layout,
+) -> f32 {
+    use size::*;
+    let b = Rect::new(at.right - FIELD_W * s, at.mid - FIELD_H * s / 2.0, FIELD_W * s, FIELD_H * s).snapped();
+    c.round_rect(b, R_CONTROL * s, if at.lit { ink::FIELD_HOVER } else { ink::FIELD });
+    c.outline(b, R_CONTROL * s, 1.0, ink::LINE);
+    let side = 30.0 * s;
+    let many = setting.values.len();
+    let cy = (b.y0 + b.y1) / 2.0;
+    let arrow = |past: bool| if past { ink::MUTED } else { ink::dim(ink::SUB) };
+    chevron(c, s, b.x0 + side / 2.0, cy, false, arrow(setting.chosen.is_none_or(|k| k > 0)));
+    chevron(c, s, b.x1 - side / 2.0, cy, true, arrow(setting.chosen.is_none_or(|k| k + 1 < many)));
+    layout.steps.push((at.entry, -1, Rect { x1: b.x0 + side, ..b }));
+    layout.steps.push((at.entry, 1, Rect { x0: b.x1 - side, ..b }));
+    let middle = Rect { x0: b.x0 + side, x1: b.x1 - side, ..b };
+    let text = fit(f.control_on, &setting.shown, middle.w());
+    let x = middle.x0 + (middle.w() - f.control_on.measure(&text) as f32) / 2.0;
+    let dimmed = setting.chosen.is_some_and(|k| setting.is_disabled(k));
+    let ink = if dimmed { ink::dim(ink::TEXT) } else { ink::TEXT };
+    let text_h = if gauge.is_some() { b.h() - 9.0 * s } else { b.h() };
+    c.text(f.control_on, x, baseline(f.control_on, b.y0, text_h), &text, ink);
+    if let Some(from) = gauge {
+        let levels = many - from;
+        let gap = 3.0 * s;
+        let wide = (middle.w() + gap) / levels as f32;
+        let tall = (3.0 * s).round().max(2.0);
+        let y = (b.y1 - 6.0 * s).round() - tall;
+        for k in 0..levels {
+            let x0 = middle.x0 + k as f32 * wide;
+            let filled = setting.chosen.is_some_and(|at| at >= from + k);
+            let mark = Rect::new(x0, y, wide - gap, tall);
+            c.round_rect(mark, tall / 2.0, if filled { ink::PINK } else { ink::OFF });
+            layout.choices.push((at.entry, from + k, Rect { x0, x1: x0 + wide, ..b }));
+        }
+    }
+    b.x0
 }
 
 #[cfg(test)]
@@ -1565,75 +1362,65 @@ mod tests {
     use super::*;
     use crate::font::Dots;
 
-    fn setting(values: &[&str], chosen: usize, mark: Mark) -> Setting {
+    fn setting(values: &[&str], chosen: usize, control: Control) -> Setting {
         Setting {
             label: "Window shape".into(),
-            help: "The game draws 16:9".into(),
             values: values.iter().map(|v| (*v).to_owned()).collect(),
             chosen: Some(chosen),
             shown: values[chosen].into(),
-            mark,
-            changed: false,
-            disabled: Vec::new(),
-            impact: None,
-            default: None,
+            control,
+            ..Default::default()
         }
     }
 
+    const LEVELS: [&str; 5] = ["Auto", "Low", "Medium", "High", "Ultra"];
+
+    /// A page with one row of each control.
     fn view() -> MenuView {
         MenuView {
             pages: vec!["Picture".into(), "Display".into(), "Tools".into()],
             page: 1,
-            lead: "Rows marked Live change the picture now".into(),
-            note: Some(("1 change waiting".into(), false)),
+            lead: "How the game's picture is shown".into(),
             entries: vec![
                 Entry::Group("Window".into()),
+                Entry::Setting(setting(&["16:9", "21:9", "32:9", "Screen"], 0, Control::Choice)),
                 Entry::Setting(setting(
-                    &["16:9", "21:9", "32:9", "Screen"],
-                    0,
-                    Mark::Restart,
-                )),
-                Entry::Setting(setting(
-                    &[
-                        "Default (K)",
-                        "K transformer",
-                        "J transformer",
-                        "M transformer",
-                        "L transformer",
-                        "x",
-                        "y",
-                    ],
+                    &["Default (K)", "K transformer", "J transformer", "M transformer", "L transformer", "x", "y"],
                     1,
-                    Mark::Live,
+                    Control::Choice,
                 )),
+                Entry::Setting(setting(&["Off", "On"], 1, Control::Switch)),
+                Entry::Setting(setting(&["0", "1", "2", "3", "4"], 2, Control::Slider)),
+                Entry::Setting(setting(&LEVELS, 3, Control::Level { from: 1 })),
+                Entry::Setting(setting(&["Choose..."], 0, Control::Button)),
+                Entry::Setting(setting(&["Left Ctrl"], 0, Control::Key)),
             ],
             selected: Some(1),
-            buttons: vec![
-                ("Save for next start".into(), ButtonKind::Ghost),
-                ("Save and restart now".into(), ButtonKind::Primary),
-            ],
-            button: None,
-            device: Device::Keyboard,
-            lang: Lang::En,
+            buttons: vec![("No".into(), ButtonKind::Ghost), ("Apply".into(), ButtonKind::Primary)],
             detail: Some(Detail {
                 title: "Window shape".into(),
                 text: "The shape of the game's window.".into(),
-                choices: vec!["16:9".into(), "21:9".into()],
-                chosen: Some(0),
-                disabled: Vec::new(),
-                default: Some(0),
+                facts: vec![("Default".into(), "16:9".into())],
                 status: vec![("Applies at the next start".into(), Tone::Warn)],
+                reset: true,
+                ..Default::default()
             }),
-            hover: None,
-            first: None,
-            summary: Vec::new(),
-            pending: None,
-            reset_keys: None,
+            reset_keys: Some(ResetKeys { default: "Space".into(), page: "F".into() }),
+            ..Default::default()
         }
+    }
+
+    fn laid(v: &MenuView, s: f32) -> Layout {
+        paint_scaled(v, s, &mut Type::new(Box::new(Dots))).2
     }
 
     fn centre(r: &Rect) -> (f32, f32) {
         ((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0)
+    }
+
+    fn at_centre(l: &Layout, r: &Rect) -> Option<Hit> {
+        let (x, y) = centre(r);
+        hit(l, x, y)
     }
 
     #[test]
@@ -1654,34 +1441,15 @@ mod tests {
     }
 
     #[test]
-    fn the_hosts_reset_keys_take_the_place_of_the_crates() {
-        let mut fonts = Type::new(Box::new(Dots));
-        let own = view();
-        let mut host = view();
-        host.reset_keys = Some(ResetKeys {
-            default: ("Space".into(), "Default of the row".into()),
-            page: ("F".into(), "Reset the page".into()),
-        });
-        let (a, fa, _) = paint_scaled(&own, 1.0, &mut fonts);
-        let (b, fb, _) = paint_scaled(&host, 1.0, &mut fonts);
-        assert_ne!(a.px, b.px, "other keys, other words");
-        assert_ne!(fa.hints_end, fb.hints_end);
-        assert!(fb.hints_end <= fb.buttons_left, "still before the buttons");
-    }
-
-    #[test]
     fn segmented_controls_take_six_short_choices_at_most() {
         assert!(segmented_fits(&[40.0; 6], 2.0, 300.0));
-        assert!(
-            !segmented_fits(&[40.0; 7], 2.0, 1000.0),
-            "seven are too many"
-        );
+        assert!(!segmented_fits(&[40.0; 7], 2.0, 1000.0), "seven are too many");
         assert!(!segmented_fits(&[200.0, 200.0], 2.0, 300.0), "too wide");
         assert!(!segmented_fits(&[], 2.0, 300.0));
     }
 
     #[test]
-    fn the_window_keeps_the_picked_card_in_view() {
+    fn the_window_keeps_the_picked_row_in_view() {
         let h = [10.0; 20];
         assert_eq!(window(&h, None, 55.0), (0, 5));
         assert_eq!(window(&h, Some(3), 55.0), (0, 5));
@@ -1695,56 +1463,37 @@ mod tests {
     }
 
     #[test]
-    fn the_wheel_scrolls_no_further_than_the_last_card() {
+    fn the_wheel_scrolls_no_further_than_the_last_row() {
         let h = [10.0; 20];
         assert_eq!(window_from(&h, 0, 55.0), (0, 5));
         assert_eq!(window_from(&h, 7, 55.0), (7, 12));
-        assert_eq!(
-            window_from(&h, 99, 55.0),
-            (15, 20),
-            "the last card ends the window"
-        );
-        assert_eq!(
-            window_from(&[10.0; 3], 2, 55.0),
-            (0, 3),
-            "all fit: from the top"
-        );
+        assert_eq!(window_from(&h, 99, 55.0), (15, 20), "the last row ends the window");
+        assert_eq!(window_from(&[10.0; 3], 2, 55.0), (0, 3), "all fit: from the top");
     }
 
     #[test]
     fn the_menu_paints_at_its_size_with_its_parts() {
-        let view = view();
         let mut fonts = Type::new(Box::new(Dots));
+        // At the default opacity the window lets a little of the game through; fully opaque, it is its ground.
+        let see_through = paint(&view(), 1000, &mut fonts);
+        assert!(see_through.at(560, 5)[3] < 255, "not fully opaque by default");
+        let view = MenuView { opacity: Some(100), ..view() };
         let c = paint(&view, 1000, &mut fonts);
         assert_eq!((c.w, c.h), (1120, 790));
         assert_eq!(c.at(0, 0)[3], 0, "rounded corner");
-        assert_eq!(c.at(600, 20), colour::RAIL, "the header band");
-        let pad = MenuView {
-            device: Device::Pad,
-            ..view
-        };
+        assert_eq!(c.at(560, 5), [18, 15, 21, 255], "the launcher's menu surface");
+        let pad = MenuView { device: Device::Pad, ..view };
         assert_eq!(paint(&pad, 1000, &mut fonts).w, 1120);
     }
 
     #[test]
     fn a_narrow_picture_gets_a_smaller_menu() {
-        assert_eq!(
-            scale_for(1920, 1000),
-            1000.0 * MOST_HIGH / size::HEIGHT,
-            "by the height share"
-        );
+        assert_eq!(scale_for(1920, 1000), 1000.0 * MOST_HIGH / size::HEIGHT, "by the height share");
         assert!(scale_for(800, 1200) * size::WIDTH <= 800.0 * MOST_WIDE);
-        for (w, h) in [
-            (1280, 720),
-            (1920, 1080),
-            (2560, 1080),
-            (1024, 768),
-            (3840, 2160),
-        ] {
+        for (w, h) in [(1280, 720), (1920, 1080), (2560, 1080), (1024, 768), (3840, 2160)] {
             let s = scale_for(w, h);
             assert!(
-                s * size::WIDTH <= w as f32 * MOST_WIDE + 0.5
-                    && s * size::HEIGHT <= h as f32 * MOST_HIGH + 0.5,
+                s * size::WIDTH <= w as f32 * MOST_WIDE + 0.5 && s * size::HEIGHT <= h as f32 * MOST_HIGH + 0.5,
                 "{w}x{h}"
             );
         }
@@ -1760,37 +1509,19 @@ mod tests {
     fn the_menu_takes_the_same_room_on_screen_whatever_the_buffer() {
         let close = |a: f32, b: f32| (a - b).abs() < 0.01;
         // A 1920x1080 buffer on a 3840x2160 screen: as a 3840x2160 buffer there.
-        assert!(close(
-            on_screen((1920, 1080), (3840, 2160)),
-            on_screen((3840, 2160), (3840, 2160))
-        ));
-        assert!(close(
-            scale_for_shown(1920, 1080, Some((3840, 2160))),
-            scale_for(3840, 2160) / 2.0
-        ));
+        assert!(close(on_screen((1920, 1080), (3840, 2160)), on_screen((3840, 2160), (3840, 2160))));
+        assert!(close(scale_for_shown(1920, 1080, Some((3840, 2160))), scale_for(3840, 2160) / 2.0));
         // A 3840x2160 buffer in a 1920x1080 window: as a 1920x1080 buffer there.
-        assert!(close(
-            on_screen((3840, 2160), (1920, 1080)),
-            on_screen((1920, 1080), (1920, 1080))
-        ));
-        assert!(close(
-            scale_for_shown(3840, 2160, Some((1920, 1080))),
-            scale_for(1920, 1080) * 2.0
-        ));
+        assert!(close(on_screen((3840, 2160), (1920, 1080)), on_screen((1920, 1080), (1920, 1080))));
+        assert!(close(scale_for_shown(3840, 2160, Some((1920, 1080))), scale_for(1920, 1080) * 2.0));
         // 2560x1440 and 3840x2160 buffers on a 3440x1440 screen: alike, held by the height share, not the width's.
         let a = on_screen((3440, 1440), (3440, 1440));
-        assert!(
-            close(a, on_screen((2560, 1440), (3440, 1440)))
-                && close(a, on_screen((3840, 2160), (3440, 1440)))
-        );
+        assert!(close(a, on_screen((2560, 1440), (3440, 1440))) && close(a, on_screen((3840, 2160), (3440, 1440))));
         assert!(scale_for_shown(3440, 1440, Some((3440, 1440))) * size::WIDTH < 3440.0 * MOST_WIDE);
         // The shares hold in the picture: a 2880-line buffer on a 1440-line screen is not held at the 2.5 ceiling.
         let s = scale_for_shown(5120, 2880, Some((2560, 1440)));
         assert!(close(s, 2.0 * scale_for(2560, 1440)) && s > scale(2880));
-        assert!(
-            s * size::HEIGHT <= 2880.0 * MOST_HIGH + 0.5
-                && s * size::WIDTH <= 5120.0 * MOST_WIDE + 0.5
-        );
+        assert!(s * size::HEIGHT <= 2880.0 * MOST_HIGH + 0.5 && s * size::WIDTH <= 5120.0 * MOST_WIDE + 0.5);
         // Unknown: as before.
         for (w, h) in [(1280, 720), (1920, 1080), (3440, 1440), (3840, 2160)] {
             assert_eq!(scale_for_shown(w, h, None), scale_for(w, h));
@@ -1804,22 +1535,23 @@ mod tests {
     }
 
     #[test]
-    fn a_click_on_a_tab_names_its_page() {
+    fn a_click_on_a_tab_names_its_page_and_one_on_close_closes() {
         let view = view();
-        let mut fonts = Type::new(Box::new(Dots));
         for s in [0.72, 1.0, 2.16] {
-            let (_, _, layout) = paint_scaled(&view, s, &mut fonts);
+            let layout = laid(&view, s);
             assert_eq!(layout.tabs.len(), view.pages.len());
             for (i, tab) in layout.tabs.iter().enumerate() {
                 let (x, y) = centre(tab);
                 assert_eq!(hit(&layout, x, y), Some(Hit::Tab(i)), "scale {s}");
                 assert_eq!(spot(&layout, x, y), Some(Spot::Tab(i)));
             }
-            // Left to right, not overlapping, inside the menu.
+            // Left to right, not overlapping, clear of the way out.
             for pair in layout.tabs.windows(2) {
                 assert!(pair[0].x1 <= pair[1].x0 + 0.01, "{pair:?}");
             }
-            assert!(layout.tabs.last().unwrap().x1 <= layout.size.0 as f32);
+            let close = layout.close.expect("the way out");
+            assert!(layout.tabs.last().unwrap().x1 <= close.x0);
+            assert_eq!(at_centre(&layout, &close), Some(Hit::Close));
             assert_eq!(hit(&layout, 2.0, 2.0), None, "the corner is nothing");
         }
     }
@@ -1833,234 +1565,202 @@ mod tests {
         assert_eq!(strip(&[10.0; 9], 8, 35.0), (6, -60.0));
         assert_eq!(strip(&[10.0; 9], 5, 35.0), (3, -30.0));
         let mut v = view();
-        v.pages = (0..9)
-            .map(|i| format!("A rather long page name {i}"))
-            .collect();
-        let mut fonts = Type::new(Box::new(Dots));
+        v.pages = (0..9).map(|i| format!("A rather long page name {i}")).collect();
         for page in [0, 4, 8] {
             v.page = page;
-            let (_, _, layout) = paint_scaled(&v, 1.0, &mut fonts);
+            let layout = laid(&v, 1.0);
             assert_eq!(layout.tabs.len(), 9);
             let shown: Vec<&Rect> = layout.tabs.iter().filter(|r| r.w() > 0.0).collect();
             assert!(shown.len() < 9, "they do not all fit");
             for r in &shown {
-                assert!(
-                    r.x0 >= size::MAIN_PAD_X && r.x1 <= layout.size.0 as f32 - size::MAIN_PAD_X,
-                    "{r:?}"
-                );
+                assert!(r.x0 >= size::PAD_X && r.x1 <= layout.close.unwrap().x0, "{r:?}");
             }
-            let (x, y) = centre(&layout.tabs[page]);
-            assert_eq!(
-                hit(&layout, x, y),
-                Some(Hit::Tab(page)),
-                "the page shown is on the strip"
-            );
+            assert_eq!(at_centre(&layout, &layout.tabs[page]), Some(Hit::Tab(page)), "the page shown is on the strip");
         }
     }
 
     #[test]
-    fn every_page_name_fits_one_strip_at_1080p() {
-        use crate::i18n::{LANGS, tr_in};
-        let pages = [
-            "Picture",
-            "Lighting",
-            "Memory",
-            "Frame generation",
-            "Display",
-            "Stats",
-            "Controls",
-            "Tools",
-            "Advanced",
-        ];
-        for lang in LANGS {
-            let mut v = view();
-            v.pages = pages.iter().map(|p| tr_in(lang, p).to_owned()).collect();
-            v.lang = lang;
-            let mut fonts = Type::new(Box::new(Dots));
-            let (_, _, layout) = paint_scaled(&v, scale_for(1920, 1080), &mut fonts);
-            assert!(
-                layout.tabs.iter().all(|r| r.w() > 0.0),
-                "{lang:?}: every tab on one line"
-            );
-        }
-    }
-    #[test]
-    fn a_click_on_a_card_its_choices_or_its_arrows_names_them() {
+    fn a_click_on_each_control_takes_its_value() {
         let view = view();
-        let mut fonts = Type::new(Box::new(Dots));
-        let (_, _, layout) = paint_scaled(&view, 1.0, &mut fonts);
-        // Both settings shown; the group heading is no card.
-        assert_eq!(
-            layout.cards.iter().map(|(e, _)| *e).collect::<Vec<_>>(),
-            [1, 2]
-        );
-        // The first: a segmented control of four.
-        let segs: Vec<_> = layout.choices.iter().filter(|(e, ..)| *e == 1).collect();
-        assert_eq!(segs.len(), 4);
-        for &&(entry, value, r) in &segs {
-            let (x, y) = centre(&r);
-            assert_eq!(hit(&layout, x, y), Some(Hit::Choice { entry, value }));
-        }
-        // The second has seven choices: `‹ value ›`, its arrows step back and forth.
-        let steps: Vec<_> = layout.steps.iter().filter(|(e, ..)| *e == 2).collect();
-        assert_eq!(
-            steps.iter().map(|(_, st, _)| *st).collect::<Vec<_>>(),
-            [-1, 1]
-        );
-        for &&(entry, step, r) in &steps {
-            let (x, y) = centre(&r);
-            assert_eq!(hit(&layout, x, y), Some(Hit::Step { entry, step }));
-        }
-        assert!(steps[0].2.x1 <= steps[1].2.x0, "back is left of on");
-        // The label side of a card is the card.
-        let (_, card) = layout.cards[0];
-        assert_eq!(
-            hit(&layout, card.x0 + 20.0, (card.y0 + card.y1) / 2.0),
-            Some(Hit::Entry(1))
-        );
-        assert_eq!(
-            spot(&layout, card.x0 + 20.0, (card.y0 + card.y1) / 2.0),
-            Some(Spot::Entry(1))
-        );
-        // The buttons.
-        assert_eq!(layout.buttons.len(), 2);
-        for (i, b) in layout.buttons.iter().enumerate() {
-            let (x, y) = centre(b);
-            assert_eq!(hit(&layout, x, y), Some(Hit::Button(i)));
+        for s in [0.72, 1.0, 2.16] {
+            let layout = laid(&view, s);
+            assert_eq!(layout.cards.iter().map(|(e, _)| *e).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6, 7]);
+            let parts = |entry: usize| -> Vec<(usize, Rect)> {
+                layout.choices.iter().filter(|(e, ..)| *e == entry).map(|&(_, v, r)| (v, r)).collect()
+            };
+            // Segments, a level each of the gauge ("Auto" is none), the switch's other state, the button.
+            for (entry, values) in [(1, vec![0, 1, 2, 3]), (3, vec![0]), (5, vec![1, 2, 3, 4]), (6, vec![0])] {
+                let got = parts(entry);
+                assert_eq!(got.iter().map(|p| p.0).collect::<Vec<_>>(), values, "entry {entry}");
+                for (value, r) in got {
+                    assert_eq!(at_centre(&layout, &r), Some(Hit::Choice { entry, value }));
+                }
+            }
+            // `‹ value ›`: too many choices for segments, and the gauge's own arrows.
+            for entry in [2, 5] {
+                let steps: Vec<_> = layout.steps.iter().filter(|(e, ..)| *e == entry).collect();
+                assert_eq!(steps.iter().map(|(_, st, _)| *st).collect::<Vec<_>>(), [-1, 1]);
+                for &&(entry, step, r) in &steps {
+                    assert_eq!(at_centre(&layout, &r), Some(Hit::Step { entry, step }));
+                }
+                assert!(steps[0].2.x1 <= steps[1].2.x0, "back is left of on");
+            }
+            assert!(parts(2).is_empty());
+            // The name's side of a row is the row.
+            let (_, row) = layout.cards[0];
+            let (x, y) = (row.x0 + 20.0, (row.y0 + row.y1) / 2.0);
+            assert_eq!(hit(&layout, x, y), Some(Hit::Entry(1)));
+            assert_eq!(spot(&layout, x, y), Some(Spot::Entry(1)));
+            for (i, b) in layout.buttons.iter().enumerate() {
+                assert_eq!(at_centre(&layout, b), Some(Hit::Button(i)));
+            }
+            assert_eq!(at_centre(&layout, &layout.reset.expect("back to the default")), Some(Hit::Reset));
         }
     }
 
     #[test]
-    fn every_language_fits_the_bar_and_the_cards() {
+    fn a_slider_gives_the_nearest_value_past_its_ends_too() {
+        let layout = laid(&view(), 1.0);
+        let slide = layout.sliders[0];
+        assert_eq!((slide.entry, slide.steps, slide.track.w()), (4, 5, 170.0));
+        let (x, y) = centre(&slide.track);
+        assert_eq!(hit(&layout, x, y), Some(Hit::Slide { entry: 4, value: 2 }));
+        assert_eq!(hit(&layout, x, y + 12.0), Some(Hit::Slide { entry: 4, value: 2 }), "caught beside its line");
+        assert_eq!(slide.value_at(slide.track.x0 - 500.0), 0);
+        assert_eq!(slide.value_at(slide.track.x1 + 500.0), 4);
+        assert_eq!(slide.value_at(slide.track.x0 + 170.0 * 0.3), 1);
+    }
+
+    #[test]
+    fn every_field_has_one_width_and_one_right_edge() {
+        let layout = laid(&view(), 1.0);
+        let ends = |entry: usize| {
+            let of: Vec<Rect> = layout.steps.iter().filter(|(e, ..)| *e == entry).map(|&(_, _, r)| r).collect();
+            (of[0].x0, of[1].x1)
+        };
+        assert_eq!(ends(2), ends(5));
+        assert_eq!(ends(2).1 - ends(2).0, size::FIELD_W);
+    }
+
+    #[test]
+    fn a_gauge_fills_up_to_the_level_chosen() {
+        let mut fonts = Type::new(Box::new(Dots));
+        for (chosen, filled) in [(0, 0), (1, 1), (3, 3), (4, 4)] {
+            let mut v = view();
+            v.entries[5] = Entry::Setting(setting(&LEVELS, chosen, Control::Level { from: 1 }));
+            let (c, _, layout) = paint_scaled(&v, 1.0, &mut fonts);
+            let pink = layout
+                .choices
+                .iter()
+                .filter(|(e, ..)| *e == 5)
+                .filter(|(_, _, r)| c.at(((r.x0 + r.x1) / 2.0) as i32, r.y1 as i32 - 8) == ink::PINK)
+                .count();
+            assert_eq!(pink, filled, "level {chosen}");
+        }
+        // Too many levels to tell apart: the value and its arrows only.
+        let many: Vec<String> = (0..9).map(|i| i.to_string()).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let mut v = view();
+        v.entries[5] = Entry::Setting(setting(&many, 2, Control::Level { from: 0 }));
+        let layout = laid(&v, 1.0);
+        assert!(layout.choices.iter().all(|(e, ..)| *e != 5));
+        assert_eq!(layout.steps.iter().filter(|(e, ..)| *e == 5).count(), 2);
+    }
+
+    #[test]
+    fn what_is_on_is_cream_and_a_changed_setting_has_its_pink_dot() {
+        let mut fonts = Type::new(Box::new(Dots));
+        let mut v = view();
+        let (c, _, layout) = paint_scaled(&v, 1.0, &mut fonts);
+        let switch = layout.choices.iter().find(|(e, ..)| *e == 3).unwrap().2;
+        let y = ((switch.y0 + switch.y1) / 2.0) as i32;
+        assert_eq!(c.at(switch.x0 as i32 + 12, y), ink::CREAM, "the launcher's switch");
+        let (_, row) = layout.cards[0];
+        let pink = |c: &Canvas| {
+            let y = ((row.y0 + row.y1) / 2.0) as i32;
+            (row.x0 as i32..row.x1 as i32).any(|x| c.at(x, y) == ink::PINK)
+        };
+        assert!(!pink(&c));
+        if let Entry::Setting(set) = &mut v.entries[1] {
+            set.changed = true;
+        }
+        assert!(pink(&paint_scaled(&v, 1.0, &mut fonts).0));
+    }
+
+    #[test]
+    fn the_page_has_its_reset_button_unless_other_buttons_ask() {
+        let mut v = view();
+        assert_eq!(laid(&v, 1.0).reset_page, None, "asked something: only the answers");
+        v.buttons.clear();
+        let layout = laid(&v, 1.0);
+        assert_eq!(at_centre(&layout, &layout.reset_page.expect("the button")), Some(Hit::ResetPage));
+        v.reset_keys = None;
+        assert_eq!(laid(&v, 1.0).reset_page, None);
+        // At its default, the setting has no button back to it.
+        v.detail.as_mut().unwrap().reset = false;
+        assert_eq!(laid(&v, 1.0).reset, None);
+    }
+
+    #[test]
+    fn a_text_takes_its_lines_and_a_shown_field_is_as_wide_as_the_others() {
+        let mut v = view();
+        let short = laid(&v, 1.0);
+        v.entries.insert(1, Entry::Text("A few words on what the page is for. ".repeat(6)));
+        v.entries.insert(2, Entry::Setting(setting(&["AB12-CD34"], 0, Control::Text)));
+        v.selected = Some(2);
+        let layout = laid(&v, 1.0);
+        assert!(layout.cards.iter().all(|(e, _)| *e != 1), "the words are no row");
+        assert!(layout.cards[0].1.y0 > short.cards[0].1.y0 + 20.0, "they take their lines");
+        let field = layout.choices.iter().find(|(e, ..)| *e == 2).unwrap().2;
+        assert_eq!(field.w(), size::FIELD_W);
+    }
+
+    #[test]
+    fn every_language_fits_the_bar_and_the_rows() {
         use crate::i18n::{LANGS, tr_in};
         for lang in LANGS {
             for device in [Device::Keyboard, Device::Pad] {
                 let t = |s: &str| tr_in(lang, s).to_owned();
-                let card = |label: &str, help: &str, values: &[&str], mark| {
-                    Entry::Setting(Setting {
-                        label: t(label),
-                        help: t(help),
-                        values: values.iter().map(|v| t(v)).collect(),
-                        chosen: Some(0),
-                        shown: t(values[0]),
-                        mark,
-                        changed: true,
-                        disabled: Vec::new(),
-                        impact: Some(Impact::High),
-                        default: Some(0),
-                    })
-                };
-                let view = MenuView {
-                    pages: [
-                        "Picture",
-                        "Lighting",
-                        "Memory",
-                        "Frame generation",
-                        "Display",
-                        "Stats",
-                        "Controls",
-                        "Tools",
-                        "Advanced",
-                    ]
-                    .iter()
-                    .map(|p| t(p))
-                    .collect(),
-                    page: 3,
-                    lead: t(
-                        "Rows marked Live change the picture now. The others apply at the next start.",
-                    ),
-                    note: Some((t("Reset. Play defaults at the next start"), true)),
-                    entries: vec![
-                        Entry::Group(t("DLSS frame generation")),
-                        card(
-                            "DLSS frame generation",
-                            "3x and more: RTX 50. With ray tracing, only if asked for.",
-                            &["Off", "2x", "3x", "4x", "5x", "6x"],
-                            Mark::Restart,
-                        ),
-                        card(
-                            "Fill the window",
-                            "How a 16:9 picture fills a wider window.",
-                            &["Auto", "Black bars", "Stretch to fill"],
-                            Mark::Live,
-                        ),
-                        card(
-                            "Texture recheck",
-                            "",
-                            &["Off", "Every 60 frames", "Every 15 frames"],
-                            Mark::Restart,
-                        ),
-                    ],
-                    selected: Some(1),
-                    buttons: vec![
-                        (t("Reset"), ButtonKind::Warn),
-                        (t("Save for next start"), ButtonKind::Ghost),
-                        (t("Save and restart now"), ButtonKind::Primary),
-                    ],
-                    button: None,
-                    device,
-                    lang,
-                    detail: Some(Detail {
-                        title: t("DLSS frame generation"),
-                        text: t("3x and more: RTX 50. With ray tracing, only if asked for."),
-                        choices: ["Off", "2x", "3x", "4x", "5x", "6x"]
-                            .iter()
-                            .map(|v| t(v))
-                            .collect(),
-                        chosen: Some(0),
-                        disabled: Vec::new(),
-                        default: Some(0),
-                        status: vec![(t("Applied at the next start"), Tone::Warn)],
-                    }),
-                    hover: None,
-                    first: None,
-                    summary: vec![
-                        (
-                            t("Render {render} \u{2192} output {output}")
-                                .replace("{render}", "1280x720")
-                                .replace("{output}", "1920x1080"),
-                            Tone::Info,
-                        ),
-                        ("DLSS \u{b7} Quality".into(), Tone::Info),
-                        (t("FG {choice}").replace("{choice}", "DLSS 2x"), Tone::Info),
-                        (
-                            t("VRAM est. {used} / {card} GB")
-                                .replace("{used}", "9.1")
-                                .replace("{card}", "8"),
-                            Tone::Warn,
-                        ),
-                    ],
-                    pending: Some((
-                        t("{n} changes, {k} at the next start")
-                            .replace("{n}", "3")
-                            .replace("{k}", "2"),
-                        true,
-                    )),
-                    reset_keys: None,
-                };
+                let mut v = view();
+                v.lang = lang;
+                v.device = device;
+                // Seven pages, as many as the menu is to have.
+                v.pages = ["Picture", "Lighting", "Display", "Controls", "Tools", "Memory", "Advanced"].map(t).to_vec();
+                v.page = 6;
+                v.live = Some(Live { fps: Some(62.0), vram: Some((5_870, 7_680)) });
+                v.note = Some((t("Reset. Play defaults at the next start"), true));
+                v.buttons = vec![
+                    (t("Reset"), ButtonKind::Warn),
+                    (t("Save for next start"), ButtonKind::Ghost),
+                    (t("Save and restart now"), ButtonKind::Primary),
+                ];
                 for (width, height) in [(1280, 720), (1920, 1080), (3840, 2160), (1024, 768)] {
                     let mut fonts = Type::new(Box::new(Dots));
                     let s = scale_for(width, height);
-                    let (c, footer, layout) = paint_scaled(&view, s, &mut fonts);
-                    assert!(
-                        footer.hints_end <= footer.buttons_left,
-                        "{lang:?} {device:?} {height}: {footer:?}"
-                    );
-                    assert!(
-                        footer.buttons_left >= size::MAIN_PAD_X * s,
-                        "{lang:?} {height}: buttons off the menu"
-                    );
-                    assert!(
-                        footer.close_shown,
-                        "{lang:?} {device:?} {height}: the key that closes it is shown"
-                    );
+                    let (c, footer, layout) = paint_scaled(&v, s, &mut fonts);
+                    assert!(footer.hints_end <= footer.buttons_left, "{lang:?} {device:?} {height}: {footer:?}");
+                    assert!(footer.buttons_left >= size::PAD_X * s, "{lang:?} {height}: buttons off the menu");
                     assert_eq!(c.w as f32, (size::WIDTH * s).round());
-                    assert!(
-                        c.w as u32 <= width,
-                        "{lang:?} {width}x{height}: wider than the picture"
-                    );
-                    assert_eq!(layout.tabs.len(), 9);
+                    assert!(c.w as u32 <= width, "{lang:?} {width}x{height}: wider than the picture");
+                    assert!(layout.tabs.iter().all(|r| r.w() > 0.0), "{lang:?} {width}x{height}: every page on one line");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_rows_and_the_cards_stay_inside_the_menu_at_every_size() {
+        // The menus' sizes, 80 to 140 %, and the smallest output.
+        for (w, h) in [(1280, 720), (1920, 1080)] {
+            for size in [0.8, 1.0, 1.4] {
+                let layout = laid(&view(), scale_for(w, h) * size);
+                let (mw, mh) = (layout.size.0 as f32, layout.size.1 as f32);
+                let parts = layout.cards.iter().map(|c| c.1);
+                let parts = parts.chain(layout.choices.iter().map(|c| c.2)).chain(layout.steps.iter().map(|c| c.2));
+                for r in parts.chain(layout.sliders.iter().map(|l| l.track)).chain(layout.reset).chain(layout.close) {
+                    assert!(r.x0 >= 0.0 && r.y0 >= 0.0 && r.x1 <= mw && r.y1 <= mh, "{w}x{h} {size}: {r:?}");
+                }
+                assert_eq!(layout.last, view().entries.len(), "all eight lines fit");
             }
         }
     }
@@ -2068,68 +1768,23 @@ mod tests {
     #[test]
     fn disabled_choices_are_painted_dimmed_without_a_panic() {
         let mut v = view();
-        // A segmented control with its chosen value and another one disabled, and a `‹ value ›` with its chosen
-        // one disabled.
-        if let Entry::Setting(card) = &mut v.entries[1] {
-            card.disabled = vec![true, false, true, false];
-        }
-        if let Entry::Setting(card) = &mut v.entries[2] {
-            card.disabled = vec![false, true, false, false, false, false, false];
-        }
-        // Shorter and longer than the values: read as enabled past the end.
-        v.detail.as_mut().unwrap().disabled = vec![false, true, true];
-        let mut fonts = Type::new(Box::new(Dots));
-        for s in [0.72, 1.0, 2.16] {
-            let (c, _, layout) = paint_scaled(&v, s, &mut fonts);
-            assert_eq!(c.w as f32, (size::WIDTH * s).round());
-            // The disabled choices still have their boxes (a click on one is the menu's to ignore).
-            assert_eq!(layout.choices.iter().filter(|(e, ..)| *e == 1).count(), 4);
-        }
-        let Entry::Setting(card) = &v.entries[1] else {
-            unreachable!()
-        };
-        assert!(card.is_disabled(0) && !card.is_disabled(1) && !card.is_disabled(9));
-    }
-
-    #[test]
-    fn the_summary_strip_the_impact_badges_and_the_pending_line_take_their_room() {
-        let mut v = view();
-        let mut fonts = Type::new(Box::new(Dots));
-        let (_, _, plain) = paint_scaled(&v, 1.0, &mut fonts);
-        v.summary = vec![
-            (
-                "Render 1280x720 \u{2192} output 1920x1080".into(),
-                Tone::Info,
-            ),
-            ("VRAM est. 9.1 / 8 GB".into(), Tone::Warn),
-        ];
-        v.pending = Some(("Changes: 3 \u{b7} at the next start: 2".into(), true));
         for entry in &mut v.entries {
-            if let Entry::Setting(card) = entry {
-                card.impact = Some(Impact::High);
-                card.default = Some(1);
+            if let Entry::Setting(set) = entry {
+                set.disabled = vec![true, false, true];
             }
         }
+        let detail = v.detail.as_mut().unwrap();
+        // Shorter and longer than the values: read as enabled past the end.
+        detail.choices = vec!["16:9".into(), "21:9".into()];
+        detail.chosen = Some(0);
+        detail.disabled = vec![false, true, true];
         for s in [0.72, 1.0, 2.16] {
-            let (c, _, layout) = paint_scaled(&v, s, &mut fonts);
-            assert_eq!(c.w as f32, (size::WIDTH * s).round());
-            assert_eq!(layout.cards.len(), 2, "both cards still shown");
-            // Choices keep their boxes with the badge's wider mark column.
+            let layout = laid(&v, s);
+            // The disabled choices still have their boxes (a click on one is the menu's to ignore).
             assert_eq!(layout.choices.iter().filter(|(e, ..)| *e == 1).count(), 4);
+            assert_eq!(layout.reset, None, "a value is being picked");
         }
-        // The strip pushes the list down.
-        let (_, _, strip) = paint_scaled(&v, 1.0, &mut fonts);
-        assert!(
-            strip.cards[0].1.y0 > plain.cards[0].1.y0 + size::STRIP - 1.0,
-            "{:?} {:?}",
-            strip.cards[0],
-            plain.cards[0]
-        );
-        // A strip with more than fits is cut, not drawn past the list.
-        v.summary = (0..40)
-            .map(|i| (format!("part number {i}"), Tone::Info))
-            .collect();
-        let _ = paint_scaled(&v, 1.0, &mut fonts);
-        assert_eq!(Impact::High.text(), "fps impact: high");
+        let Entry::Setting(set) = &v.entries[1] else { unreachable!() };
+        assert!(set.is_disabled(0) && !set.is_disabled(1) && !set.is_disabled(9));
     }
 }

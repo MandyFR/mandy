@@ -479,4 +479,8 @@ pub(crate) const TABLE: &[(&str, [&str; 5])] = &[
     ("Medium", ["Moyen", "Medio", "Médio", "Mittel", "Среднее"]),
     ("High", ["Élevé", "Alto", "Alto", "Hoch", "Высокое"]),
     ("Ultra", ["Ultra", "Ultra", "Ultra", "Ultra", "Ультра"]),
+    ("Right now", ["En ce moment", "Ahora mismo", "Agora", "Gerade jetzt", "Сейчас"]),
+    ("Video memory", ["Mémoire vidéo", "Memoria de vídeo", "Memória de vídeo", "Grafikspeicher", "Видеопамять"]),
+    ("No figures yet", ["Pas encore de chiffres", "Aún no hay cifras", "Ainda sem números", "Noch keine Werte", "Данных пока нет"]),
+    ("Back to default", ["Revenir au défaut", "Volver al valor por defecto", "Voltar ao padrão", "Auf Standard zurück", "Вернуть по умолчанию"]),
 ];

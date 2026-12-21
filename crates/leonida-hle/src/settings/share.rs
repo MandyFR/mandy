@@ -89,6 +89,13 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
         out.push(entry(SETTINGS_SECTION, o.def.key, text));
     }
     out.push(entry(MENU_SECTION, "see", menu::see(s).to_string()));
+    // The menu's size and opacity only when they were set in the menu (else they stay at their defaults).
+    if menu::value(s, "menu_size").is_some() {
+        out.push(entry(MENU_SECTION, "menu_size", menu::menu_size(s).to_string()));
+    }
+    if menu::value(s, "menu_opacity").is_some() {
+        out.push(entry(MENU_SECTION, "menu_opacity", menu::menu_opacity(s).to_string()));
+    }
     // The console only when it was chosen in the menu: else it follows the host.
     if menu::value(s, "console").is_some() {
         out.push(entry(MENU_SECTION, "console", if menu::series_s(s) { "series-s" } else { "series-x" }));
@@ -182,6 +189,8 @@ pub(super) fn parse(text: &str) -> Result<Vec<Line>, String> {
 #[derive(Debug, PartialEq)]
 pub(super) enum MenuSet {
     See(u8),
+    Size(u8),
+    Opacity(u8),
     Console { series_s: bool },
 }
 
@@ -260,6 +269,14 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                 "style" | "text" => {}
                 "see" => match l.value.parse::<u8>().ok().filter(|v| menu::SEES.contains(v)) {
                     Some(v) => plan.menu.push(MenuSet::See(v)),
+                    None => bad(&mut plan),
+                },
+                "menu_size" => match l.value.parse::<u8>().ok().filter(|v| menu::SIZES.contains(v)) {
+                    Some(v) => plan.menu.push(MenuSet::Size(v)),
+                    None => bad(&mut plan),
+                },
+                "menu_opacity" => match l.value.parse::<u8>().ok().filter(|v| menu::OPACITIES.contains(v)) {
+                    Some(v) => plan.menu.push(MenuSet::Opacity(v)),
                     None => bad(&mut plan),
                 },
                 "console" => match l.value.to_ascii_lowercase().as_str() {
@@ -386,6 +403,8 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     for set in std::mem::take(&mut plan.menu) {
         match set {
             MenuSet::See(v) => menu::set_see(s, v),
+            MenuSet::Size(v) => menu::set_menu_size(s, v),
+            MenuSet::Opacity(v) => menu::set_menu_opacity(s, v),
             MenuSet::Console { series_s } => {
                 if menu::console_fixed() {
                     plan.skipped.push((format!("{MENU_SECTION}.console"), "fixed on the command line".to_owned()));

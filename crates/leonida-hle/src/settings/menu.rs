@@ -40,6 +40,8 @@ pub fn from_pad(pad: bool) {
 }
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
+/// How often the card "Right now" takes fresh numbers while the menu is open.
+const LIVE_EVERY: Duration = Duration::from_millis(500);
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
@@ -99,6 +101,8 @@ pub(super) struct Rebind {
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
+    /// When the card "Right now" is painted again with fresh numbers, while the menu is open.
+    live_due: Option<Instant>,
     /// While waiting for the key to bind.
     pub(super) rebind: Option<Rebind>,
     /// Ignore the menu's keys until what opened it (or bound a key) is let go.
@@ -188,6 +192,45 @@ pub(super) fn set_see(s: &mut State, to: u8) {
     set_value(s, "see", Some(&to.to_string()));
 }
 
+/// The menu's sizes, in percent of the size it had so far (`leonida_menu::knobs::MENU_SCALE`, which the trainer
+/// menu and the Lua mods share).
+pub(super) const SIZES: [u8; 7] = [80, 90, 100, 110, 120, 130, 140];
+pub(super) const SIZE_DEFAULT: u8 = 100;
+
+/// A size kept in the menu's file, if it is one of [`SIZES`].
+pub(super) fn size_of_text(text: Option<&str>) -> u8 {
+    text.and_then(|v| v.trim().parse().ok()).filter(|v| SIZES.contains(v)).unwrap_or(SIZE_DEFAULT)
+}
+
+/// The menu's size, in percent.
+pub(super) fn menu_size(s: &State) -> u8 {
+    size_of_text(value(s, "menu_size").as_deref())
+}
+
+/// The menu's size set to `to` percent, at once and in the menu's file.
+pub(super) fn set_menu_size(s: &mut State, to: u8) {
+    set_value(s, "menu_size", (to != SIZE_DEFAULT).then(|| to.to_string()).as_deref());
+    leonida_menu::knobs::MENU_SCALE.set(f32::from(to) / 100.0);
+}
+
+/// How solid the menu's panel is, in percent: the ground under its cards (the text and controls stay solid).
+pub(super) const OPACITIES: [u8; 7] = [70, 75, 80, 85, 90, 95, 100];
+/// The panel's ground so far: 242 of 255.
+pub(super) const OPACITY_DEFAULT: u8 = 95;
+
+/// The panel's opacity, in percent.
+pub(super) fn menu_opacity(s: &State) -> u8 {
+    value(s, "menu_opacity")
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|v| OPACITIES.contains(v))
+        .unwrap_or(OPACITY_DEFAULT)
+}
+
+/// The panel's opacity set to `to` percent and kept in the menu's file.
+pub(super) fn set_menu_opacity(s: &mut State, to: u8) {
+    set_value(s, "menu_opacity", (to != OPACITY_DEFAULT).then(|| to.to_string()).as_deref());
+}
+
 /// The other console for the next start.
 pub(super) fn switch_console(s: &mut State) {
     let to = !series_s(s);
@@ -199,6 +242,8 @@ pub(super) fn switch_console(s: &mut State) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseAct {
     Move,
+    /// A move with the left button down.
+    Drag,
     Click,
     /// The wheel turned: notches, up positive.
     Wheel(i32),
@@ -218,11 +263,17 @@ pub fn mouse(act: MouseAct, fx: f32, fy: f32) -> bool {
     if !s.menu.open {
         return false;
     }
+    match act {
+        // (Held or not, the slider's value is given at the next poll.)
+        MouseAct::Drag if super::cards::drag(s, fx, fy) => return false,
+        MouseAct::Drag | MouseAct::Wheel(_) => {}
+        MouseAct::Move | MouseAct::Click => s.menu.look.drag = s.menu.look.drag.take().filter(|d| d.to.is_some()),
+    }
     let Some(at) = super::cards::point(fx, fy) else {
         return false;
     };
     match act {
-        MouseAct::Move => {
+        MouseAct::Move | MouseAct::Drag => {
             if super::cards::apply(s, act, &at).1 {
                 show(s);
             }
@@ -248,17 +299,19 @@ const MENU_KEYS: [u8; 1] = [0x70];
 /// The most clicks and wheel turns kept between two polls.
 const MOUSE_QUEUED_MAX: usize = 8;
 
-/// The clicks and wheel turns taken since the last poll, made.
+/// The clicks and wheel turns taken since the last poll, and the slider the
+/// mouse holds, made.
 fn mouse_queued(s: &mut State) {
     let queued = std::mem::take(&mut s.menu.mouse);
-    if queued.is_empty() || !s.menu.open {
+    if !s.menu.open {
         return;
     }
-    let mut changed = false;
+    let mut changed = super::cards::dragged(s);
     for (act, at) in &queued {
         changed |= super::cards::apply(s, *act, at).1;
     }
-    if changed {
+    // (A click on the way out closed it.)
+    if changed && s.menu.open {
         show(s);
     }
 }
@@ -409,6 +462,11 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     s.menu.last_pad_buttons = pad_buttons;
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
+    // The numbers of the card "Right now", fresh about twice a second while the menu shows.
+    if s.menu.open && s.menu.live_due.is_none_or(|due| now >= due) {
+        s.menu.live_due = Some(now + LIVE_EVERY);
+        show(s);
+    }
     // The settings import's file dialog ran on a thread of its own: take its
     // result, and give the title and the menu nothing while it is open.
     if let Some(result) = share::take_picked() {
@@ -589,6 +647,7 @@ pub(super) fn close(s: &mut State) {
     s.menu.review = None;
     s.menu.look.choosing = None;
     s.menu.look.ask_reset = false;
+    s.menu.look.drag = None;
     super::set_menu_open(false);
     s.menu.opened_with = None;
     s.menu.rebind = None;

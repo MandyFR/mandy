@@ -330,6 +330,11 @@ pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(named_generator(which), Relaxed);
 }
 
+/// Leonida: the generator taken when none is asked for (1 DLSS, 2 FSR), so that the settings menu names it.
+pub fn by_default() -> u32 {
+    if matches!(choose(0, can), Generator::Fsr) { 2 } else { 1 }
+}
+
 /// The number [`ask_generator`] keeps for `which`.
 fn named_generator(which: Option<u32>) -> u32 {
     match which {

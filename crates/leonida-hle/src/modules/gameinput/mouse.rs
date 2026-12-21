@@ -2739,6 +2739,8 @@ pub fn handle_window_message(
         && let Some((fx, fy)) = client_fraction(hwnd, message, lparam)
     {
         let act = match message {
+            // MK_LBUTTON: a slider is dragged.
+            wm::WM_MOUSEMOVE if wparam & 1 != 0 => crate::settings::MouseAct::Drag,
             wm::WM_MOUSEMOVE => crate::settings::MouseAct::Move,
             wm::WM_LBUTTONDOWN => crate::settings::MouseAct::Click,
             _ => crate::settings::MouseAct::Wheel(wheel_notches(((wparam >> 16) as u16) as i16)),

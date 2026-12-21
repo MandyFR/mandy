@@ -134,29 +134,21 @@ pub fn current_tag() -> &'static str {
     HOST_LANGUAGE.get().map_or_else(|| current().code(), |language| language())
 }
 
-/// The menu's own words (its key hints, marks and badges), as message keys of
+/// The menu's own words (its key hints and buttons), as message keys of
 /// the host's catalog (`locales/*.json`). Once a host gives its lookup
 /// ([`set_host`]), these words come from that catalog, in the host's language.
 pub const WORDS: &[(&str, &str)] = &[
+    ("cards.back_to_default", "Back to default"),
     ("cards.change", "Change"),
-    ("cards.choices", "Choices"),
     ("cards.choose", "Choose"),
     ("cards.choose_change", "Choose \u{b7} change"),
     ("cards.close", "Close"),
     ("cards.confirm", "Confirm"),
-    ("cards.default", "Default"),
-    ("cards.default_lower", "default"),
-    ("cards.impact_high", "fps impact: high"),
-    ("cards.impact_low", "fps impact: low"),
-    ("cards.impact_medium", "fps impact: medium"),
-    ("cards.live", "Live"),
-    ("cards.more_above", "\u{2191} more"),
-    ("cards.more_below", "\u{2193} more"),
-    ("cards.opens", "opens"),
+    ("cards.gb", "GB"),
+    ("cards.no_figures", "No figures yet"),
     ("cards.page", "Page"),
-    ("cards.recommended", "Recommended"),
-    ("cards.restart", "Restart"),
-    ("cards.title", "Settings \u{b7} F1"),
+    ("cards.reset_tab", "Reset tab"),
+    ("cards.video_memory", "Video memory"),
 ];
 
 /// A host catalog's lookup: the text of a message key in the host's current
@@ -334,7 +326,7 @@ mod tests {
     fn fake_host(key: &str) -> Option<&'static str> {
         match key {
             "cards.close" => Some("Schließen (host)"),
-            "cards.live" => Some("实时"),
+            "cards.page" => Some("页面"),
             _ => None,
         }
     }
@@ -342,7 +334,7 @@ mod tests {
     #[test]
     fn a_host_catalog_gives_the_menu_words_and_leaves_the_rest() {
         assert_eq!(host_text(fake_host, "Close"), Some("Schließen (host)"));
-        assert_eq!(host_text(fake_host, "Live"), Some("实时"));
+        assert_eq!(host_text(fake_host, "Page"), Some("页面"));
         assert_eq!(
             host_text(fake_host, "Confirm"),
             Some("Confirm"),

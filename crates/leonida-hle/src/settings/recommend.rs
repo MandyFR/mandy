@@ -1070,7 +1070,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
 /// the detail panel, Apply and Cancel along the bottom.
 pub(super) fn card_view(r: &Review, pad: bool) -> leonida_menu::settings::MenuView {
     use leonida_menu::settings::{
-        ButtonKind, Detail, Device, Entry, Mark, MenuView, Setting, Tone as CardTone,
+        ButtonKind, Control, Detail, Device, Entry, MenuView, Setting, Tone as CardTone,
     };
     let mut entries = vec![Entry::Group(t("recommend.changes").to_owned())];
     for c in &r.changes {
@@ -1080,23 +1080,12 @@ pub(super) fn card_view(r: &Review, pad: bool) -> leonida_menu::settings::MenuVi
         );
         entries.push(Entry::Setting(Setting {
             label: label(c),
-            help: String::new(),
             shown: to.clone(),
             values: vec![from, to],
             chosen: Some(1),
-            mark: if c.fixed.is_some() {
-                Mark::Info
-            } else {
-                Mark::Restart
-            },
-            changed: false,
-            disabled: if c.fixed.is_some() {
-                vec![true; 2]
-            } else {
-                Vec::new()
-            },
-            impact: None,
-            default: None,
+            // What it is, then what it would be.
+            control: if c.fixed.is_some() { Control::Info } else { Control::Choice },
+            ..Default::default()
         }));
     }
     let advice: Vec<(String, CardTone)> = r
@@ -1117,11 +1106,8 @@ pub(super) fn card_view(r: &Review, pad: bool) -> leonida_menu::settings::MenuVi
             let detail = Detail {
                 title: label(c),
                 text: t(c.line.why).to_owned(),
-                choices: Vec::new(),
-                chosen: None,
-                disabled: Vec::new(),
-                default: None,
                 status,
+                ..Detail::default()
             };
             (Some(r.picked + 1), Some(detail))
         }
@@ -1152,8 +1138,7 @@ pub(super) fn card_view(r: &Review, pad: bool) -> leonida_menu::settings::MenuVi
     MenuView {
         pages: vec![t("recommend.title").to_owned()],
         page: 0,
-        lead: r.hardware.clone(),
-        note: Some((t("recommend.ask").to_owned(), false)),
+        heading: Some((t("recommend.ask").to_owned(), r.hardware.clone())),
         entries,
         selected,
         buttons,
@@ -1161,11 +1146,7 @@ pub(super) fn card_view(r: &Review, pad: bool) -> leonida_menu::settings::MenuVi
         device: if pad { Device::Pad } else { Device::Keyboard },
         lang: leonida_menu::i18n::Lang::En,
         detail,
-        hover: None,
-        first: None,
-        summary: Vec::new(),
-        pending: None,
-        reset_keys: None,
+        ..Default::default()
     }
 }
 

@@ -163,26 +163,6 @@ pub(super) fn when(when: When) -> String {
     }
 }
 
-/// Localised version of [`when`] for the F10 overlay menu.
-pub(super) fn when_localized(when: When) -> String {
-    match when {
-        When::Now => leonida_core::i18n::text("menu.effect.now").to_owned(),
-        When::Reset => leonida_core::i18n::text("menu.effect.reset").to_owned(),
-        When::Start(why) => leonida_core::i18n::format("menu.effect.start", &[&localize_start_reason(why)]),
-    }
-}
-
-fn localize_start_reason(why: &str) -> &str {
-    let key = match why {
-        "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
-        "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
-        "the game reads some of these settings only while it starts" => "setting.start_reason.picture_preset",
-        "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
-        _ => return why,
-    };
-    leonida_core::i18n::text(key)
-}
-
 /// The file as it is written when there is none: every option at its
 /// default, which leaves the title's own values.
 pub(super) fn default_text() -> String {
