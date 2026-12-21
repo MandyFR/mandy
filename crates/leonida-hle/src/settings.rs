@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use leonida_game::hooks::SettingsManager;
 use leonida_game::settings::{
-    BLOCK_SIZE, Kind, Neural, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target, When, size, size_of,
+    BLOCK_SIZE, Color, Kind, Neural, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target, When, size, size_of,
 };
 
 pub use menu::{
@@ -417,6 +417,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
+        // A number in the filter's range (the tint's colour also by its
+        // name, its strength and the cinema look also off).
+        Target::Color(part) => color_value(part, s.choices, &text),
         // One of the option's own values, by its text.
         Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
@@ -473,6 +476,37 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     }
 }
 
+/// The layer's filter a colour option sets.
+fn color_part(part: Color) -> leonida_gpu::color::Part {
+    use leonida_gpu::color::Part;
+    match part {
+        Color::Saturation => Part::Saturation,
+        Color::Contrast => Part::Contrast,
+        Color::Warmth => Part::Warmth,
+        Color::TintHue => Part::TintHue,
+        Color::TintStrength => Part::TintStrength,
+        Color::Cine => Part::Cine,
+    }
+}
+
+/// A colour option's value from its text: a number in the filter's range
+/// (`+0.4` as `0.4`), `off` for the tint's strength and the cinema look,
+/// and for the tint's colour one of its names or a hue in degrees.
+fn color_value(part: Color, choices: &[leonida_game::settings::Choice], text: &str) -> Option<f64> {
+    let t = text.trim();
+    if let Some(c) = choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)) {
+        return Some(c.value);
+    }
+    if t.eq_ignore_ascii_case("off") && matches!(part, Color::TintStrength | Color::Cine) {
+        return Some(0.0);
+    }
+    let (low, high) = color_part(part).range();
+    t.trim_start_matches('+')
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && (f64::from(low)..=f64::from(high)).contains(v))
+}
+
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
@@ -503,6 +537,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameWarp => leonida_gpu::framewarp::ask(value == Some(1.0)),
         Target::RayReconstruction => leonida_gpu::rr::ask(value == Some(1.0)),
         Target::Exposure => leonida_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
+        Target::Color(part) => leonida_gpu::color::ask(color_part(part), value),
         Target::HudPlacement => leonida_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => leonida_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => leonida_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
@@ -551,6 +586,14 @@ fn display_choice(target: Target, text: &str) -> String {
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
         "unlimited" => Some("menu.choice.unlimited"),
+        "red" => Some("menu.choice.red"),
+        "orange" => Some("menu.choice.orange"),
+        "gold" => Some("menu.choice.gold"),
+        "green" => Some("menu.choice.green"),
+        "teal" => Some("menu.choice.teal"),
+        "blue" => Some("menu.choice.blue"),
+        "violet" => Some("menu.choice.violet"),
+        "rose" => Some("menu.choice.rose"),
         "ps5-pro" => return "PS5 Pro".to_owned(),
         _ => None,
     };
@@ -570,6 +613,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameWarp => leonida_gpu::framewarp::status(),
         Target::RayReconstruction => leonida_gpu::rr::status(),
         Target::Exposure => leonida_gpu::planes::exposure_status(),
+        Target::Color(_) => leonida_gpu::color::status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => leonida_gpu::dlssfg::status(),
         Target::TextureDetail => leonida_gpu::cardmem::texture_drop_status(),
@@ -1250,6 +1294,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::Color(_)
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1304,6 +1349,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::Color(_)
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1716,6 +1762,44 @@ mod tests {
                 own: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn colour_options_read_their_numbers_names_and_off() {
+        use super::{color_part, color_value, display_choice};
+        use leonida_game::settings::{Color, When};
+        let def = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect("the option");
+        let sat = def("color_saturation");
+        assert_eq!(color_value(Color::Saturation, sat.choices, " 1.3 "), Some(1.3));
+        assert_eq!(color_value(Color::Saturation, sat.choices, "1.25"), Some(1.25));
+        assert_eq!(color_value(Color::Saturation, sat.choices, "2"), None);
+        assert_eq!(color_value(Color::Saturation, sat.choices, "off"), None);
+        let warmth = def("color_warmth");
+        assert_eq!(color_value(Color::Warmth, warmth.choices, "+0.4"), Some(0.4));
+        assert_eq!(color_value(Color::Warmth, warmth.choices, "-1"), Some(-1.0));
+        let tint = def("color_tint");
+        assert_eq!(color_value(Color::TintHue, tint.choices, "Teal"), Some(180.0));
+        assert_eq!(color_value(Color::TintHue, tint.choices, "95"), Some(95.0));
+        assert_eq!(color_value(Color::TintHue, tint.choices, "purple"), None);
+        for (key, part) in [("color_tint_strength", Color::TintStrength), ("color_cine", Color::Cine)] {
+            assert_eq!(color_value(part, def(key).choices, "OFF"), Some(0.0), "{key}");
+            assert_eq!(color_value(part, def(key).choices, "0.35"), Some(0.35), "{key}");
+            assert_eq!(color_value(part, def(key).choices, "1.5"), None, "{key}");
+        }
+        // Every colour option is live, of the layer's own, and its default
+        // changes nothing.
+        let mut seen = 0;
+        for s in SETTINGS.iter().filter(|s| matches!(s.target, Target::Color(_))) {
+            seen += 1;
+            assert_eq!(s.when, When::Now, "{}", s.key);
+            assert!(!s.target.in_block(), "{}", s.key);
+            let Target::Color(part) = s.target else { unreachable!() };
+            let default = s.target.layer_default().expect("a default");
+            let value = color_value(part, s.choices, default).expect("the default is a value");
+            assert_eq!(value as f32, color_part(part).default_value(), "{}", s.key);
+            assert!(!display_choice(s.target, default).is_empty());
+        }
+        assert_eq!(seen, 6);
     }
 
     fn at(opts: &[Opt], key: &str) -> usize {
