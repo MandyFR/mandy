@@ -2233,6 +2233,19 @@ mod tests {
         assert_eq!(found, listed);
     }
 
+    /// The two local shadow denoisers store the mean of a fresh pixel's nine visibilities: their sum
+    /// runs to 9 and overflows the six bits of the atlas byte into its class.
+    #[test]
+    fn the_local_shadow_denoisers_average_the_nine_samples() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        for (hash, last, sum) in [("b1eb5db361c10621", "_5309", "_5303"), ("c07823591d4c66c0", "_5311", "_5305")] {
+            let source = std::fs::read_to_string(dir.join(format!("{hash}.compute.hlsl"))).expect(hash);
+            let mean = format!("(asfloat({last}) + asfloat({sum})) * (1.0f / 9.0f);");
+            assert_eq!(source.matches(&mean).count(), 1, "{hash}");
+            assert!(!source.contains(&format!("= asfloat({last}) + asfloat({sum});")), "{hash}: the sum is stored");
+        }
+    }
+
     /// `LEONIDA_HLSL_COMMITTED_GUARD`: on unset and on any value but the off ones.
     #[test]
     fn the_committed_guard_switch_is_on_unless_turned_off() {
